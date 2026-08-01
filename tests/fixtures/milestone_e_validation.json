@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "suite_id": "milestone-e-add-one-differential",
+  "cases": [
+    {
+      "case_id": "ordinary_and_repeated",
+      "entry_symbol": "add_one",
+      "signature": "i32_i32",
+      "arguments": [
+        {
+          "type": "int32",
+          "value": 41
+        }
+      ],
+      "repeat": 2
+    },
+    {
+      "case_id": "signed_boundary",
+      "entry_symbol": "add_one",
+      "signature": "i32_i32",
+      "arguments": [
+        {
+          "type": "int32",
+          "value": -1
+        }
+      ],
+      "repeat": 2
+    }
+  ]
+}

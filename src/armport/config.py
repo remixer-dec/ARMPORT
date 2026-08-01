@@ -1,0 +1,287 @@
+"""Strict release-profile loading for the one-command pipeline."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .errors import InputError
+from .io import read_json, sha256_file
+
+CONFIG_SCHEMA_VERSION = 1
+
+_ROOT_KEYS = {
+    "schema_version",
+    "output_dir",
+    "provider",
+    "analysis",
+    "translation",
+    "toolchain",
+    "validation",
+    "release",
+}
+_SECTION_KEYS = {
+    "analysis": {"prototypes", "max_instructions"},
+    "translation": {
+        "layouts",
+        "target_style",
+        "jobs",
+        "allow_partial",
+        "force",
+    },
+    "toolchain": {
+        "assembler",
+        "linker",
+        "target",
+        "sysroot",
+        "allow_non_android_toolchain",
+        "library_paths",
+        "libraries",
+        "linker_arguments",
+    },
+    "validation": {"loader", "differential", "application"},
+    "release": {"reproducibility_runs"},
+}
+_RUNNER_KEYS = {"command", "timeout"}
+_SUITE_RUNNER_KEYS = {"suite", "command", "timeout"}
+_TARGET_STYLES = {"debug", "speed", "size", "unknown_production"}
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedRunConfig:
+    path: Path
+    sha256: str
+    settings: dict[str, Any]
+    provider: dict[str, Any] | None
+
+
+def load_run_config(path: Path) -> LoadedRunConfig:
+    """Load and validate one release profile without accepting unknown fields."""
+
+    resolved = path.resolve()
+    value = read_json(resolved)
+    _reject_unknown("config", value, _ROOT_KEYS)
+    if value.get("schema_version") != CONFIG_SCHEMA_VERSION:
+        raise InputError(
+            f"{resolved}: schema_version must be {CONFIG_SCHEMA_VERSION}"
+        )
+
+    settings: dict[str, Any] = {}
+    base = resolved.parent
+    if "output_dir" in value:
+        settings["output_dir"] = _path(
+            value["output_dir"], base, "config.output_dir"
+        )
+
+    for section_name in _SECTION_KEYS:
+        section = value.get(section_name, {})
+        _mapping(section, f"config.{section_name}")
+        _reject_unknown(
+            f"config.{section_name}", section, _SECTION_KEYS[section_name]
+        )
+
+    analysis = value.get("analysis", {})
+    if "prototypes" in analysis:
+        settings["prototypes"] = _path(
+            analysis["prototypes"], base, "config.analysis.prototypes"
+        )
+    if "max_instructions" in analysis:
+        settings["max_instructions"] = _positive_int(
+            analysis["max_instructions"], "config.analysis.max_instructions"
+        )
+
+    translation = value.get("translation", {})
+    if "layouts" in translation:
+        settings["layouts"] = _path(
+            translation["layouts"], base, "config.translation.layouts"
+        )
+    if "target_style" in translation:
+        style = _string(
+            translation["target_style"], "config.translation.target_style"
+        )
+        if style not in _TARGET_STYLES:
+            raise InputError(
+                "config.translation.target_style must be debug, speed, size, "
+                "or unknown_production"
+            )
+        settings["target_style"] = style
+    if "jobs" in translation:
+        settings["jobs"] = _positive_int(
+            translation["jobs"], "config.translation.jobs"
+        )
+    for key in ("allow_partial", "force"):
+        if key in translation:
+            settings[key] = _boolean(
+                translation[key], f"config.translation.{key}"
+            )
+
+    toolchain = value.get("toolchain", {})
+    for key in ("assembler", "linker", "target"):
+        if key in toolchain:
+            settings[key] = _string(
+                toolchain[key], f"config.toolchain.{key}"
+            )
+    if "sysroot" in toolchain:
+        settings["sysroot"] = _path(
+            toolchain["sysroot"], base, "config.toolchain.sysroot"
+        )
+    if "allow_non_android_toolchain" in toolchain:
+        settings["allow_non_android_toolchain"] = _boolean(
+            toolchain["allow_non_android_toolchain"],
+            "config.toolchain.allow_non_android_toolchain",
+        )
+    if "library_paths" in toolchain:
+        settings["library_paths"] = [
+            _path(item, base, f"config.toolchain.library_paths[{index}]")
+            for index, item in enumerate(
+                _list(toolchain["library_paths"], "config.toolchain.library_paths")
+            )
+        ]
+    for key in ("libraries", "linker_arguments"):
+        if key in toolchain:
+            settings[key] = [
+                _string(item, f"config.toolchain.{key}[{index}]")
+                for index, item in enumerate(
+                    _list(toolchain[key], f"config.toolchain.{key}")
+                )
+            ]
+
+    validation = value.get("validation", {})
+    for name, setting_prefix, suite_required in (
+        ("loader", "loader", False),
+        ("differential", "validation", True),
+        ("application", "application", True),
+    ):
+        if name not in validation:
+            continue
+        runner = validation[name]
+        _mapping(runner, f"config.validation.{name}")
+        _reject_unknown(
+            f"config.validation.{name}",
+            runner,
+            _SUITE_RUNNER_KEYS if suite_required else _RUNNER_KEYS,
+        )
+        if "command" not in runner:
+            raise InputError(f"config.validation.{name}.command is required")
+        settings[f"{setting_prefix}_command"] = _string(
+            runner["command"], f"config.validation.{name}.command"
+        )
+        if suite_required:
+            if "suite" not in runner:
+                raise InputError(f"config.validation.{name}.suite is required")
+            settings[f"{setting_prefix}_suite"] = _path(
+                runner["suite"], base, f"config.validation.{name}.suite"
+            )
+        if "timeout" in runner:
+            settings[f"{setting_prefix}_timeout"] = _positive_int(
+                runner["timeout"], f"config.validation.{name}.timeout"
+            )
+
+    release = value.get("release", {})
+    if "reproducibility_runs" in release:
+        runs = _positive_int(
+            release["reproducibility_runs"],
+            "config.release.reproducibility_runs",
+        )
+        if runs < 2:
+            raise InputError(
+                "config.release.reproducibility_runs must be at least 2"
+            )
+        settings["reproducibility_runs"] = runs
+
+    provider = _provider(value.get("provider"), base)
+    return LoadedRunConfig(
+        path=resolved,
+        sha256=sha256_file(resolved),
+        settings=settings,
+        provider=provider,
+    )
+
+
+def _provider(value: Any, base: Path) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    _mapping(value, "config.provider")
+    kind = _string(value.get("kind"), "config.provider.kind")
+    common = {"kind", "timeout"}
+    if kind == "command":
+        allowed = common | {"command"}
+        required = "command"
+    elif kind == "http":
+        allowed = common | {"url", "token_env"}
+        required = "url"
+    elif kind == "record":
+        allowed = common | {"directory"}
+        required = "directory"
+    else:
+        raise InputError(
+            "config.provider.kind must be command, http, or record"
+        )
+    _reject_unknown("config.provider", value, allowed)
+    if required not in value:
+        raise InputError(f"config.provider.{required} is required")
+
+    result: dict[str, Any] = {"kind": kind}
+    if kind == "command":
+        result["command"] = _string(
+            value["command"], "config.provider.command"
+        )
+    elif kind == "http":
+        result["url"] = _string(value["url"], "config.provider.url")
+        if "token_env" in value:
+            result["token_env"] = _string(
+                value["token_env"], "config.provider.token_env"
+            )
+    else:
+        result["directory"] = _path(
+            value["directory"], base, "config.provider.directory"
+        )
+    if "timeout" in value:
+        result["timeout"] = _positive_int(
+            value["timeout"], "config.provider.timeout"
+        )
+    return result
+
+
+def _mapping(value: Any, location: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise InputError(f"{location} must be an object")
+    return value
+
+
+def _list(value: Any, location: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise InputError(f"{location} must be an array")
+    return value
+
+
+def _reject_unknown(
+    location: str, value: dict[str, Any], allowed: set[str]
+) -> None:
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise InputError(f"{location} has unknown field: {unknown[0]}")
+
+
+def _string(value: Any, location: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise InputError(f"{location} must be a non-empty string")
+    return value
+
+
+def _positive_int(value: Any, location: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise InputError(f"{location} must be a positive integer")
+    return value
+
+
+def _boolean(value: Any, location: str) -> bool:
+    if not isinstance(value, bool):
+        raise InputError(f"{location} must be a boolean")
+    return value
+
+
+def _path(value: Any, base: Path, location: str) -> Path:
+    path = Path(_string(value, location)).expanduser()
+    return path if path.is_absolute() else (base / path).resolve()

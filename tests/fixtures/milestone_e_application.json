@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "application_id": "milestone-e-controlled-native-consumer",
+  "paths": [
+    {
+      "path_id": "repeated_scalar_calls_and_boundary",
+      "steps": [
+        {
+          "entry_symbol": "add_one",
+          "signature": "i32_i32",
+          "arguments": [
+            0
+          ],
+          "expected": {
+            "return_value": {
+              "type": "int32",
+              "value": 1
+            }
+          }
+        },
+        {
+          "entry_symbol": "add_one",
+          "signature": "i32_i32",
+          "arguments": [
+            41
+          ],
+          "expected": {
+            "return_value": {
+              "type": "int32",
+              "value": 42
+            }
+          }
+        },
+        {
+          "entry_symbol": "add_one",
+          "signature": "i32_i32",
+          "arguments": [
+            -1
+          ],
+          "expected": {
+            "return_value": {
+              "type": "int32",
+              "value": 0
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
