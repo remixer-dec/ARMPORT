@@ -1,0 +1,118 @@
+{
+  "schema_version": 1,
+  "status": "passed",
+  "date": "2026-07-29",
+  "scope": "Milestone E pre-release validation exit gate",
+  "input": {
+    "kind": "source-free ARMv7 Android ET_DYN at pipeline entry",
+    "sha256": "5f12ba2f45ecf5b1cf5a013b52b36dd644c1501b857078623a35e4e150a72411",
+    "functions": 2,
+    "decode_rejections": 0,
+    "eligibility": "eligible_native"
+  },
+  "output": {
+    "elf": "ELF64 AArch64 ET_DYN",
+    "sha256": "76a54528fe43e8732cb1380c247b1624fdd7d2b02b4d9ea25d98f3588f4c5bcd",
+    "gnu_build_id": "31af8f58e789a62f9f38daf4dd54c15cb60cf2ba",
+    "soname": "libarmport_gate.so",
+    "exports": [
+      "add_one"
+    ]
+  },
+  "pipeline": {
+    "status": "linked",
+    "pre_release": true,
+    "failures": 0,
+    "configuration_digest": "de50b958bf58bea0b6c06abd56e12437755bbb93cd6712bca900b52bf0ae0d7e"
+  },
+  "toolchain": {
+    "distribution": "Android NDK r29",
+    "clang": "Android clang 21.0.0 (13989888, r563880c)",
+    "target": "aarch64-linux-android21"
+  },
+  "loader": {
+    "runtime": "Android Bionic linker64",
+    "runtime_build": "aosp-android-latest-release:15885347",
+    "execution": "native AArch64 process on an AArch64 Linux host",
+    "linker_sha256": "66dbcc3abe60311c82180eed987e760c437b6b63d702f5cba1932f582ef5bff0",
+    "probe_sha256": "6805fdf27f7adedc29568aa49a6be09c4c4e41417dbd48380921700a93489a47",
+    "library_sha256_bound": true,
+    "dlopen": true,
+    "constructors": "completed",
+    "resolved_exports": [
+      "add_one"
+    ]
+  },
+  "differential_validation": {
+    "suite_sha256": "08e209dbe63908fc9f3e2c564deaaef7a37f56c751f58b91ccddd37abe24f7d0",
+    "cases": 2,
+    "case_repeats": 2,
+    "passed": 2,
+    "failed": 0,
+    "execution_evidence_complete": true,
+    "source_runtime": {
+      "architecture": "armv7",
+      "runtime": "Android API-24 Bionic under qemu-arm",
+      "qemu_sha256": "34e957e02a505cf394fb7818e216be62b0352ba4065417e932a04f90c2b0eb1d",
+      "official_linker_sha256": "b9c6e172a16c5e1337cca905bc3457392e877ffc3b040e250929a5ca56afdaaa",
+      "sandbox_patched_linker_sha256": "8d8b0768952c575276448cfa8c737038dbe39b292819d0352de1ec9040b81116",
+      "probe_sha256": "6867e3bfd3b79e83f25b07b58e3b826257ac2df942719b818a8987af00f80a38"
+    },
+    "target_runtime": {
+      "architecture": "aarch64",
+      "runtime": "AOSP AArch64 Bionic linker64",
+      "linker_sha256": "66dbcc3abe60311c82180eed987e760c437b6b63d702f5cba1932f582ef5bff0",
+      "probe_sha256": "6805fdf27f7adedc29568aa49a6be09c4c4e41417dbd48380921700a93489a47"
+    },
+    "observed_returns": [
+      42,
+      0
+    ]
+  },
+  "application_integration": {
+    "kind": "controlled native Android/Bionic consumer",
+    "suite_sha256": "5568ffb58abe997ccf2ee0aac60c3b85bf8fd5c5ccd7f9ab0a8209a0956063ef",
+    "application_id": "milestone-e-controlled-native-consumer",
+    "path_id": "repeated_scalar_calls_and_boundary",
+    "loaded": true,
+    "constructors": "completed",
+    "observed_returns": [
+      1,
+      42,
+      0
+    ],
+    "resolved_dependencies": [],
+    "first_failing_export": null,
+    "execution_evidence_complete": true
+  },
+  "reproducibility": {
+    "runs": 2,
+    "identical_output_sha256": true,
+    "reference_sha256": "76a54528fe43e8732cb1380c247b1624fdd7d2b02b4d9ea25d98f3588f4c5bcd",
+    "replay_sha256": [
+      "76a54528fe43e8732cb1380c247b1624fdd7d2b02b4d9ea25d98f3588f4c5bcd"
+    ]
+  },
+  "gates": {
+    "complete_native_link": true,
+    "eligible_shared_object": true,
+    "android_toolchain": true,
+    "object_verification": true,
+    "module_reconstruction": true,
+    "post_link_elf_audit": true,
+    "loader_validation": true,
+    "behavioral_validation": true,
+    "application_integration": true,
+    "reproducibility": true,
+    "compatibility_report": true
+  },
+  "regression_tests": {
+    "passed": 76,
+    "failed": 0
+  },
+  "notes": [
+    "The ARMv7 runtime uses one audited two-byte linker branch patch that bypasses only personality tuning denied by the outer container sandbox; the Bionic loader and libraries otherwise come from the official API-24 system image.",
+    "The application gate is a controlled native Bionic consumer. It does not claim Java/ART, arbitrary JNI lifecycle, or full APK coverage.",
+    "The temporary host compiler compatibility shim was removed after the gate run."
+  ]
+}
