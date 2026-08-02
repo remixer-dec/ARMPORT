@@ -1,0 +1,116 @@
+{
+  "schema_version": 1,
+  "status": "passed",
+  "date": "2026-07-29",
+  "scope": "Milestone F reproducible release-operation exit gate",
+  "invocation": {
+    "workflow": "armport run INPUT --config PROFILE",
+    "manual_stage_execution": false,
+    "material_cli_overrides": []
+  },
+  "input": {
+    "kind": "source-free ARMv7 Android ET_DYN at pipeline entry",
+    "sha256": "5f12ba2f45ecf5b1cf5a013b52b36dd644c1501b857078623a35e4e150a72411",
+    "functions": 2,
+    "decode_rejections": 0,
+    "eligibility": "eligible_native"
+  },
+  "profile": {
+    "schema_version": 1,
+    "sha256": "aaa15ebe7ca1e84b91b5ad249f04cebf50117f7fec7894cc852be0f3ee488d42",
+    "effective_configuration_digest": "f84bf5bffaaaa45ff9382d2f6059fb227a62f4fc1597e708c2326fb0f3888c74",
+    "provider_kind": "command",
+    "provider_command_digest": "487b940c416f0720d4c2b59843ea51549fbcbaee191e36f3cb79f3de935dc7de",
+    "provider_adapter_sha256": "b7c72a9958b9b20a440420ae793bbe8cce07b5242ea5933bc7d02f267a188ecf"
+  },
+  "output": {
+    "elf": "ELF64 AArch64 ET_DYN",
+    "sha256": "76a54528fe43e8732cb1380c247b1624fdd7d2b02b4d9ea25d98f3588f4c5bcd",
+    "gnu_build_id": "31af8f58e789a62f9f38daf4dd54c15cb60cf2ba",
+    "soname": "libarmport_gate.so",
+    "exports": [
+      "add_one"
+    ],
+    "unchanged_from_milestone_e": true
+  },
+  "provenance": {
+    "manifest_schema_version": 1,
+    "manifest_sha256": "7c7c2217420b75d01c94b1d9a06be48e3c9c1870f736653eec620eea94b22e51",
+    "armport_version": "0.1.0",
+    "python": "3.14.4",
+    "capstone": "5.0.7",
+    "pyelftools": "0.32",
+    "contract_versions_recorded": 7,
+    "stage_intervals_recorded": 14,
+    "generated_artifacts_hash_bound": true,
+    "provider_command_copied": false,
+    "provider_endpoint_copied": false
+  },
+  "toolchain": {
+    "distribution": "Android NDK r29",
+    "clang": "Android clang 21.0.0 (13989888, r563880c)",
+    "target": "aarch64-linux-android21",
+    "clang_sha256": "d326ed4fc4f71e5315b9ce388fc23ec792f81652ca7b29e66294de6ed2520844",
+    "lld_sha256": "9f7df260a1a6cd02e3274c1d57ff22b2745791b85fb38a958051ebcd31e42900"
+  },
+  "runtime_validation": {
+    "loader": {
+      "status": "passed",
+      "runtime": "AOSP AArch64 Bionic linker64",
+      "execution_evidence_complete": true
+    },
+    "differential": {
+      "status": "passed",
+      "source_runtime": "Android API-24 ARMv7 Bionic under qemu-arm",
+      "target_runtime": "AOSP AArch64 Bionic",
+      "qemu_sha256": "34e957e02a505cf394fb7818e216be62b0352ba4065417e932a04f90c2b0eb1d",
+      "suite_sha256": "08e209dbe63908fc9f3e2c564deaaef7a37f56c751f58b91ccddd37abe24f7d0",
+      "cases": 2,
+      "case_repeats": 2,
+      "passed": 2,
+      "failed": 0,
+      "execution_evidence_complete": true
+    },
+    "application": {
+      "status": "passed",
+      "kind": "controlled native Android/Bionic consumer",
+      "suite_sha256": "5568ffb58abe997ccf2ee0aac60c3b85bf8fd5c5ccd7f9ab0a8209a0956063ef",
+      "path_id": "repeated_scalar_calls_and_boundary",
+      "first_failing_export": null,
+      "execution_evidence_complete": true
+    }
+  },
+  "reproducibility": {
+    "runs": 2,
+    "identical_output_sha256": true,
+    "reference_sha256": "76a54528fe43e8732cb1380c247b1624fdd7d2b02b4d9ea25d98f3588f4c5bcd",
+    "replay_sha256": [
+      "76a54528fe43e8732cb1380c247b1624fdd7d2b02b4d9ea25d98f3588f4c5bcd"
+    ]
+  },
+  "gates": {
+    "complete_native_link": true,
+    "eligible_shared_object": true,
+    "android_toolchain": true,
+    "object_verification": true,
+    "module_reconstruction": true,
+    "post_link_elf_audit": true,
+    "loader_validation": true,
+    "behavioral_validation": true,
+    "application_integration": true,
+    "reproducibility": true,
+    "compatibility_report": true,
+    "release_profile": true,
+    "release_manifest": true
+  },
+  "regression_tests": {
+    "passed": 82,
+    "failed": 0
+  },
+  "notes": [
+    "The command provider is a deterministic fixture used to prove the orchestration gate; this record does not claim production model quality.",
+    "The application gate remains a controlled native Bionic consumer, not a Java/ART or full APK integration claim.",
+    "The ARMv7 API-24 sandbox linker patch remains the narrowly audited personality-tuning bypass documented by Milestone E.",
+    "The temporary host compiler compatibility shim was removed after the gate run."
+  ]
+}
