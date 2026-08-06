@@ -46,15 +46,22 @@ def trace_module_provenance(
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     working = deepcopy(known_prototypes)
     inferred: dict[str, dict[str, Any]] = {}
-    traces: dict[str, dict[str, Any]] = {}
     symbol_counts = Counter(_base_symbol(str(packet.symbol)) for packet in packets)
+    callers_by_target: dict[str, list[Any]] = defaultdict(list)
+    for packet in packets:
+        for target in {
+            _base_symbol(str(call)) for call in packet.calls
+        }:
+            callers_by_target[target].append(packet)
+
+    traces = {
+        packet.function_id: trace_function_provenance(packet, working)
+        for packet in packets
+    }
+    inference_candidates = list(packets)
     for _ in range(8):
-        traces = {
-            packet.function_id: trace_function_provenance(packet, working)
-            for packet in packets
-        }
         additions: dict[str, dict[str, Any]] = {}
-        for packet in packets:
+        for packet in inference_candidates:
             symbol = _base_symbol(str(packet.symbol))
             if symbol_counts[symbol] != 1:
                 continue
@@ -90,10 +97,22 @@ def trace_module_provenance(
             return traces, inferred
         inferred.update(additions)
         working.update(additions)
-    traces = {
-        packet.function_id: trace_function_provenance(packet, working)
-        for packet in packets
-    }
+
+        # A newly proven return role can change only functions that call that
+        # symbol.  Retracing every unrelated function on every propagation
+        # round made large C++ corpus scans needlessly quadratic in practice.
+        # Preserve packet order so inference and serialized evidence remain
+        # deterministic.
+        affected_ids = {
+            caller.function_id
+            for symbol in additions
+            for caller in callers_by_target.get(symbol, [])
+        }
+        inference_candidates = [
+            packet for packet in packets if packet.function_id in affected_ids
+        ]
+        for packet in inference_candidates:
+            traces[packet.function_id] = trace_function_provenance(packet, working)
     return traces, inferred
 
 

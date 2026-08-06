@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,8 @@ from .context import build_signature_context
 from .io import read_json
 from .models import FunctionPacket, SCHEMA_VERSION
 from .provenance import trace_module_provenance
+
+ANALYSIS_CONTRACT_VERSION = 2
 
 _ALLOCATORS = {
     "malloc",
@@ -58,17 +61,22 @@ def load_prototypes(path: Path | None) -> dict[str, Any]:
 
 
 def analyze_functions(
-    raw_packets: list[dict[str, Any]],
+    raw_packets: Iterable[dict[str, Any]],
     *,
     prototypes: dict[str, Any] | None = None,
     inventory: dict[str, Any] | None = None,
     max_instructions: int = 1500,
+    build_layout_graph: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """Classify packets and produce one evidence-backed module layout graph."""
 
     packets = [FunctionPacket.from_dict(item) for item in raw_packets]
+    # These shallow views become the analyzed output. Keeping them beside the
+    # dataclass wrappers costs one small mapping per function, not a second copy
+    # of every instruction and evidence tree.
+    packet_views = [packet.to_dict() for packet in packets]
     known, signature_evidence = build_signature_context(
-        raw_packets,
+        packet_views,
         inventory=inventory,
         user_prototypes=prototypes,
     )
@@ -84,18 +92,57 @@ def analyze_functions(
             traces[packet.function_id],
             max_instructions=max_instructions,
         )
+    for packet, view in zip(packets, packet_views):
+        view["has_variadic_call"] = packet.has_variadic_call
+        view["classification"] = packet.classification
 
-    candidates = _build_layout_candidates(packets, traces)
-    clusters, evidence_edges = _cluster_object_candidates(
-        packets, candidates, traces
-    )
-    cluster_by_candidate = {
-        candidate_id: cluster["cluster_id"]
-        for cluster in clusters
-        for candidate_id in cluster["candidate_ids"]
+    provenance_summary = {
+        function_id: {
+            key: len(value)
+            for key, value in trace.items()
+            if isinstance(value, list) and value
+        }
+        for function_id, trace in sorted(traces.items())
+        if any(isinstance(value, list) and value for value in trace.values())
     }
-    for candidate in candidates:
-        candidate["cluster_id"] = cluster_by_candidate[candidate["candidate_id"]]
+    layout_trace_ids = {
+        packet.function_id
+        for packet in packets
+        if packet.classification["lane"] == "context_sensitive"
+    }
+    # Full traces are large. Once classification and the compact provenance
+    # summary are fixed, direct/unsupported functions cannot contribute an
+    # object candidate or family edge, so retaining their event trees serves
+    # no later semantic consumer.
+    traces = {
+        function_id: trace
+        for function_id, trace in traces.items()
+        if function_id in layout_trace_ids
+    }
+
+    if build_layout_graph:
+        candidates = _build_layout_candidates(packets, traces)
+        clusters, evidence_edges = _cluster_object_candidates(
+            packets, candidates, traces
+        )
+        cluster_by_candidate = {
+            candidate_id: cluster["cluster_id"]
+            for cluster in clusters
+            for candidate_id in cluster["candidate_ids"]
+        }
+        for candidate in candidates:
+            candidate["cluster_id"] = cluster_by_candidate[
+                candidate["candidate_id"]
+            ]
+    else:
+        # Coverage-only callers need signature/provenance classification, but
+        # never consume the cross-function object-family graph.  Building that
+        # graph is intentionally exhaustive and can be quadratic for large C++
+        # modules, so make the narrower scope explicit instead of paying for
+        # evidence that the caller will discard.
+        candidates = []
+        clusters = []
+        evidence_edges = []
 
     lane_counts: dict[str, int] = defaultdict(int)
     for packet in packets:
@@ -113,15 +160,8 @@ def analyze_functions(
         },
         "global_users": _global_users(packets),
         "layout_clusters": clusters,
-        "provenance_summary": {
-            function_id: {
-                key: len(value)
-                for key, value in trace.items()
-                if isinstance(value, list) and value
-            }
-            for function_id, trace in sorted(traces.items())
-            if any(isinstance(value, list) and value for value in trace.values())
-        },
+        "layout_graph_generated": build_layout_graph,
+        "provenance_summary": provenance_summary,
         "unsupported_functions": [
             {
                 "function_id": packet.function_id,
@@ -139,19 +179,24 @@ def analyze_functions(
         )
     } if inventory else set()
     context["import_lowerings"] = import_lowerings_for(inventory_imports)
+    candidate_function_ids = {
+        str(item["function_id"])
+        for item in candidates
+        if item.get("function_id")
+    }
     layout_document = {
         "schema_version": SCHEMA_VERSION,
         "status": "candidates",
+        "layout_graph_generated": build_layout_graph,
         "object_candidates": candidates,
         "object_clusters": clusters,
         "evidence_edges": evidence_edges,
         "provenance": [
             traces[function_id] for function_id in sorted(traces)
-            if candidates and any(
-                item["function_id"] == function_id for item in candidates
-            )
+            if function_id in candidate_function_ids
         ],
         "rules": {
+            "similarity_edge_policy": "deterministic_spanning_star_v1",
             "roles": [
                 "pointer",
                 "code_pointer",
@@ -169,7 +214,7 @@ def analyze_functions(
             "unsupported_operations_kill_facts": True,
         },
     }
-    return [packet.to_dict() for packet in packets], context, layout_document
+    return packet_views, context, layout_document
 
 
 def _classify(
@@ -181,7 +226,20 @@ def _classify(
     unsupported: list[str] = []
     if packet.decode_confidence != 1.0:
         unsupported.append("decode confidence is not exact")
-    if packet.has_switch:
+    if (
+        packet.extraction_evidence.get("decoder_contract") is not None
+        and not _exact_decoder_contract(packet)
+    ):
+        unsupported.append("decoder assumptions are missing, inconsistent, or unproved")
+    ownership = packet.extraction_evidence.get("ownership") or {}
+    if (
+        ownership.get("contract") == "multi_entry_group"
+        and not _exact_multi_entry_contract(packet, ownership)
+    ):
+        unsupported.append(
+            "multi-entry group lacks exact instruction-boundary entry contracts"
+        )
+    if packet.has_switch and not _lowerable_bounded_a32_tables(packet):
         unsupported.append("unresolved switch or jump-table dispatch")
     if packet.has_indirect_control_flow:
         unsupported.append("unresolved indirect control flow")
@@ -249,6 +307,198 @@ def _classify(
         "reasons": ["no deterministic pointer-layout risk found"],
         "layout_sensitive": False,
     }
+
+
+def _exact_decoder_contract(packet: FunctionPacket) -> bool:
+    contract = packet.extraction_evidence.get("decoder_contract")
+    proof = packet.extraction_evidence.get("entry_mode_proof")
+    expected_mode = "thumb" if packet.source_isa.startswith("thumb") else "arm"
+    expected_alignment = 2 if expected_mode == "thumb" else 4
+    architecture = (
+        contract.get("architecture", {}) if isinstance(contract, dict) else {}
+    )
+    attributes = (
+        architecture.get("attributes", {})
+        if isinstance(architecture, dict)
+        else {}
+    )
+    expected_features: list[str] = []
+    if isinstance(attributes, dict):
+        if attributes.get("TAG_CPU_ARCH_PROFILE") == 77:
+            expected_features.append("mclass")
+        if attributes.get("TAG_CPU_ARCH") in {
+            14, 15, 16, 17, 18, 19, 20, 21, 22
+        }:
+            expected_features.append("armv8")
+    if (
+        not isinstance(contract, dict)
+        or contract.get("schema_version") != 3
+        or contract.get("backend") != "capstone"
+        or contract.get("operand_serialization") != "stable_structural_v1"
+        or contract.get("isa_state") != expected_mode
+        or contract.get("endianness") != "little"
+        or contract.get("required_entry_alignment") != expected_alignment
+        or contract.get("control_flow_policy")
+        != "recursive_descent_from_proven_entries_v3"
+        or contract.get("linear_sweep") is not False
+        or contract.get("skipdata") is not False
+        or contract.get("successful_decode_is_not_state_evidence") is not True
+        or contract.get("admitted") is not True
+        or not isinstance(architecture, dict)
+        or architecture.get("machine") != "EM_ARM"
+        or architecture.get("elf_class") != 32
+        or architecture.get("endianness") != "little"
+        or architecture.get("attribute_conflicts", [])
+        or architecture.get("attribute_parse_errors", [])
+        or not isinstance(attributes, dict)
+        or (
+            expected_mode == "arm"
+            and (
+                attributes.get("TAG_CPU_ARCH_PROFILE") == 77
+                or attributes.get("TAG_ARM_ISA_USE") == 0
+            )
+        )
+        or (
+            expected_mode == "thumb"
+            and attributes.get("TAG_THUMB_ISA_USE") == 0
+        )
+        or contract.get("capstone_mode_features") != sorted(expected_features)
+        or not isinstance(proof, dict)
+        or proof.get("method") != "independent_isa_state_evidence_v3"
+        or proof.get("selected_mode") != expected_mode
+        or proof.get("decoder_used_to_choose_mode") is not False
+        or contract.get("entry_mode_proof") != proof
+    ):
+        return False
+    proof_entries = proof.get("entries")
+    independent_sources = {
+        "elf_stt_func_low_bit",
+        "elf_mapping_symbol_span",
+        "relocated_pointer_low_bit",
+        "direct_interworking_edge",
+        "ehabi_relocation_symbol_low_bit",
+        "hash_bound_mproj_guest_pc",
+    }
+    if not isinstance(proof_entries, list) or not proof_entries:
+        return False
+    if any(
+        not isinstance(entry, dict)
+        or entry.get("mode") != expected_mode
+        or not isinstance(entry.get("sources"), list)
+        or not independent_sources.intersection(entry["sources"])
+        for entry in proof_entries
+    ):
+        return False
+    boundary = packet.extraction_evidence.get("boundary", {})
+    try:
+        section_index = int(boundary["section_index"])
+        section_offset = int(boundary["section_offset"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    module_hash_prefix = packet.module_id.rsplit(":", 1)[-1]
+    for entry in proof_entries:
+        if "hash_bound_mproj_guest_pc" not in entry["sources"]:
+            continue
+        state_proofs = entry.get("state_proofs")
+        if not isinstance(state_proofs, list) or not state_proofs:
+            return False
+        expected_section_offset = section_offset + int(entry.get("offset", -1))
+        for state_proof in state_proofs:
+            guest_ids = (
+                state_proof.get("guest_ids")
+                if isinstance(state_proof, dict)
+                else None
+            )
+            try:
+                guest_modes_match = bool(guest_ids) and all(
+                    ("thumb" if int(guest_id, 0) & 1 else "arm")
+                    == expected_mode
+                    for guest_id in guest_ids
+                )
+            except (TypeError, ValueError):
+                guest_modes_match = False
+            if (
+                not isinstance(state_proof, dict)
+                or state_proof.get("method") != "hash_bound_mproj_guest_pc_v1"
+                or state_proof.get("mode") != expected_mode
+                or state_proof.get("section_index") != section_index
+                or state_proof.get("section_offset") != expected_section_offset
+                or not str(state_proof.get("source_sha256", "")).startswith(
+                    module_hash_prefix
+                )
+                or len(str(state_proof.get("source_sha256", ""))) != 64
+                or len(str(state_proof.get("cache_sha256", ""))) != 64
+                or len(str(state_proof.get("evidence_id", ""))) != 64
+                or len(str(state_proof.get("entry_digest", ""))) != 64
+                or not isinstance(guest_ids, list)
+                or not guest_modes_match
+            ):
+                return False
+    valid_sizes = {2, 4} if expected_mode == "thumb" else {4}
+    return all(
+        isinstance(instruction, dict)
+        and isinstance(instruction.get("offset"), int)
+        and int(instruction["offset"]) % expected_alignment == 0
+        and instruction.get("size") in valid_sizes
+        for instruction in packet.instructions
+    )
+
+
+def _exact_multi_entry_contract(
+    packet: FunctionPacket, ownership: dict[str, Any]
+) -> bool:
+    entries = ownership.get("entries")
+    if not isinstance(entries, list) or len(entries) < 2:
+        return False
+    offsets = {
+        int(item.get("offset", -1))
+        for item in packet.instructions
+        if isinstance(item, dict)
+    }
+    seen: set[int] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return False
+        offset = entry.get("offset")
+        if (
+            not isinstance(offset, int)
+            or offset not in offsets
+            or offset in seen
+            or entry.get("mode") not in {"arm", "thumb"}
+            or not isinstance(entry.get("name"), str)
+            or not entry.get("name")
+        ):
+            return False
+        seen.add(offset)
+    return 0 in seen
+
+
+def _lowerable_bounded_a32_tables(
+    packet: FunctionPacket,
+) -> list[dict[str, Any]]:
+    """Return only exact table proofs admitted by deterministic lowering."""
+
+    if not packet.has_switch or packet.has_indirect_control_flow:
+        return []
+    tables = packet.extraction_evidence.get("jump_tables", [])
+    if not isinstance(tables, list) or not tables:
+        return []
+    result: list[dict[str, Any]] = []
+    for table in tables:
+        if (
+            not isinstance(table, dict)
+            or table.get("kind") != "a32_add_pc_branch_veneers"
+            or table.get("bounds_proof")
+            != "adjacent_cmp_and_addls_same_index_register"
+            or table.get("target_proof")
+            != "complete_in_range_unconditional_a32_branch_veneers"
+            or int(table.get("entry_count", 0)) <= 0
+            or len(table.get("target_offsets", []))
+            != int(table.get("entry_count", 0))
+        ):
+            return []
+        result.append(table)
+    return result
 
 
 def _build_layout_candidates(
@@ -470,6 +720,7 @@ def _cluster_object_candidates(
     traces: dict[str, dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     parent = {item["candidate_id"]: item["candidate_id"] for item in candidates}
+    packet_by_id = {packet.function_id: packet for packet in packets}
     candidate_by_origin = {
         (item["function_id"], item["origin"]["origin_id"]): item["candidate_id"]
         for item in candidates
@@ -518,7 +769,10 @@ def _cluster_object_candidates(
                 parent[right_root] = left_root
 
     for caller in packets:
-        for call in traces[caller.function_id]["call_sites"]:
+        caller_trace = traces.get(caller.function_id)
+        if caller_trace is None:
+            continue
+        for call in caller_trace["call_sites"]:
             callee = packet_by_symbol.get(str(call.get("target")))
             if callee is None:
                 continue
@@ -553,7 +807,10 @@ def _cluster_object_candidates(
                     )
 
     for packet in packets:
-        for site in traces[packet.function_id]["allocation_sites"]:
+        packet_trace = traces.get(packet.function_id)
+        if packet_trace is None:
+            continue
+        for site in packet_trace["allocation_sites"]:
             source = candidate_by_origin.get(
                 (packet.function_id, _fact_origin(site.get("source")))
             )
@@ -581,7 +838,10 @@ def _cluster_object_candidates(
                 )
 
     for caller in packets:
-        for call in traces[caller.function_id]["call_sites"]:
+        caller_trace = traces.get(caller.function_id)
+        if caller_trace is None:
+            continue
+        for call in caller_trace["call_sites"]:
             callee = packet_by_symbol.get(str(call.get("target")))
             if callee is None or call.get("conditional"):
                 continue
@@ -594,7 +854,10 @@ def _cluster_object_candidates(
             )
             if result is None:
                 continue
-            for returned in traces[callee.function_id]["return_values"]:
+            callee_trace = traces.get(callee.function_id)
+            if callee_trace is None:
+                continue
+            for returned in callee_trace["return_values"]:
                 source = candidate_by_origin.get(
                     (callee.function_id, _fact_origin(returned.get("value")))
                 )
@@ -612,79 +875,135 @@ def _cluster_object_candidates(
                         links_family=True,
                     )
 
-    for index, left in enumerate(candidates):
-        left_packet = next(
-            item for item in packets if item.function_id == left["function_id"]
-        )
-        left_offsets = {
-            int(item["armv7_offset"]) for item in left["fields"]
+    # Candidate similarity is sparse evidence. Generate only pairs that share
+    # a global, call edge, allocation size, or copy size instead of comparing
+    # every candidate to every other candidate.
+    candidate_by_id = {
+        str(item["candidate_id"]): item for item in candidates
+    }
+    candidates_by_function: dict[str, list[str]] = defaultdict(list)
+    globals_index: dict[str, list[str]] = defaultdict(list)
+    allocation_size_index: dict[int, list[str]] = defaultdict(list)
+    copy_size_index: dict[int, list[str]] = defaultdict(list)
+    offsets_by_candidate: dict[str, set[int]] = {}
+    globals_by_candidate: dict[str, set[str]] = {}
+    allocation_sizes_by_candidate: dict[str, set[int]] = {}
+    copy_sizes_by_candidate: dict[str, set[int]] = {}
+    for candidate in candidates:
+        candidate_id = str(candidate["candidate_id"])
+        function_id = str(candidate["function_id"])
+        packet = packet_by_id[function_id]
+        candidates_by_function[function_id].append(candidate_id)
+        offsets_by_candidate[candidate_id] = {
+            int(item["armv7_offset"]) for item in candidate["fields"]
         }
-        for right in candidates[index + 1 :]:
-            right_packet = next(
-                item for item in packets if item.function_id == right["function_id"]
+        packet_globals = set(packet.global_references)
+        globals_by_candidate[candidate_id] = packet_globals
+        for symbol in packet_globals:
+            globals_index[symbol].append(candidate_id)
+        allocation_sizes = _candidate_constant_sizes(
+            candidate, "allocation_sites"
+        )
+        allocation_sizes_by_candidate[candidate_id] = allocation_sizes
+        for size in allocation_sizes:
+            allocation_size_index[size].append(candidate_id)
+        copy_sizes = _candidate_constant_sizes(candidate, "copy_sites")
+        copy_sizes_by_candidate[candidate_id] = copy_sizes
+        for size in copy_sizes:
+            copy_size_index[size].append(candidate_id)
+
+    global_pairs = _spanning_pairs_from_inverted_index(globals_index)
+    allocation_pairs = _spanning_pairs_from_inverted_index(
+        allocation_size_index
+    )
+    copy_pairs = _spanning_pairs_from_inverted_index(copy_size_index)
+    call_pairs: set[tuple[str, str]] = set()
+    function_ids_by_symbol: dict[str, list[str]] = defaultdict(list)
+    for packet in packets:
+        function_ids_by_symbol[_base_symbol(packet.symbol)].append(
+            packet.function_id
+        )
+    for caller in packets:
+        left_candidates = candidates_by_function.get(caller.function_id, [])
+        if not left_candidates:
+            continue
+        for target in {_base_symbol(item) for item in caller.calls}:
+            for target_id in function_ids_by_symbol.get(target, []):
+                for left_id in left_candidates:
+                    for right_id in candidates_by_function.get(target_id, []):
+                        if left_id != right_id:
+                            call_pairs.add(tuple(sorted((left_id, right_id))))
+
+    relation_pairs = sorted(
+        global_pairs | allocation_pairs | copy_pairs | call_pairs
+    )
+    for left_id, right_id in relation_pairs:
+        left = candidate_by_id[left_id]
+        right = candidate_by_id[right_id]
+        overlap = _jaccard(
+            offsets_by_candidate[left_id], offsets_by_candidate[right_id]
+        )
+        if (left_id, right_id) in global_pairs and overlap:
+            add_edge(
+                left_id,
+                right_id,
+                "shared_global_and_offsets",
+                0.65,
+                {
+                    "globals": sorted(
+                        globals_by_candidate[left_id]
+                        & globals_by_candidate[right_id]
+                    ),
+                    "offset_jaccard": overlap,
+                },
+                links_family=False,
             )
-            right_offsets = {
-                int(item["armv7_offset"]) for item in right["fields"]
-            }
-            overlap = _jaccard(left_offsets, right_offsets)
-            shared_globals = sorted(
-                set(left_packet.global_references)
-                & set(right_packet.global_references)
+        if (left_id, right_id) in call_pairs and overlap:
+            add_edge(
+                left_id,
+                right_id,
+                "call_graph_proximity_and_offsets",
+                0.55,
+                {"offset_jaccard": overlap},
+                links_family=False,
             )
-            if shared_globals and overlap:
-                add_edge(
-                    left["candidate_id"],
-                    right["candidate_id"],
-                    "shared_global_and_offsets",
-                    0.65,
-                    {"globals": shared_globals, "offset_jaccard": overlap},
-                    links_family=False,
-                )
-            directly_connected = (
-                _base_symbol(right_packet.symbol)
-                in {_base_symbol(item) for item in left_packet.calls}
-                or _base_symbol(left_packet.symbol)
-                in {_base_symbol(item) for item in right_packet.calls}
+        if (left_id, right_id) in allocation_pairs:
+            add_edge(
+                left_id,
+                right_id,
+                "common_allocation_size",
+                0.45,
+                {
+                    "armv7_sizes": sorted(
+                        allocation_sizes_by_candidate[left_id]
+                        & allocation_sizes_by_candidate[right_id]
+                    )
+                },
+                links_family=False,
             )
-            if directly_connected and overlap:
-                add_edge(
-                    left["candidate_id"],
-                    right["candidate_id"],
-                    "call_graph_proximity_and_offsets",
-                    0.55,
-                    {"offset_jaccard": overlap},
-                    links_family=False,
-                )
-            shared_allocation_sizes = sorted(
-                _candidate_constant_sizes(left, "allocation_sites")
-                & _candidate_constant_sizes(right, "allocation_sites")
+        if (left_id, right_id) in copy_pairs:
+            add_edge(
+                left_id,
+                right_id,
+                "common_copy_size",
+                0.45,
+                {
+                    "armv7_sizes": sorted(
+                        copy_sizes_by_candidate[left_id]
+                        & copy_sizes_by_candidate[right_id]
+                    )
+                },
+                links_family=False,
             )
-            if shared_allocation_sizes:
-                add_edge(
-                    left["candidate_id"],
-                    right["candidate_id"],
-                    "common_allocation_size",
-                    0.45,
-                    {"armv7_sizes": shared_allocation_sizes},
-                    links_family=False,
-                )
-            shared_copy_sizes = sorted(
-                _candidate_constant_sizes(left, "copy_sites")
-                & _candidate_constant_sizes(right, "copy_sites")
-            )
-            if shared_copy_sizes:
-                add_edge(
-                    left["candidate_id"],
-                    right["candidate_id"],
-                    "common_copy_size",
-                    0.45,
-                    {"armv7_sizes": shared_copy_sizes},
-                    links_family=False,
-                )
 
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for candidate in candidates:
         grouped[find(candidate["candidate_id"])].append(candidate)
+    family_edges_by_root: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for edge in edges:
+        left_root = find(str(edge["left_candidate"]))
+        if left_root == find(str(edge["right_candidate"])):
+            family_edges_by_root[left_root].append(edge)
     clusters: list[dict[str, Any]] = []
     for ordinal, members in enumerate(
         sorted(
@@ -694,12 +1013,8 @@ def _cluster_object_candidates(
         1,
     ):
         candidate_ids = sorted(item["candidate_id"] for item in members)
-        cluster_edges = [
-            edge
-            for edge in edges
-            if edge["left_candidate"] in candidate_ids
-            and edge["right_candidate"] in candidate_ids
-        ]
+        cluster_root = find(candidate_ids[0])
+        cluster_edges = family_edges_by_root.get(cluster_root, [])
         clusters.append(
             {
                 "cluster_id": f"cluster_{ordinal}",
@@ -753,6 +1068,27 @@ def _candidate_constant_sizes(
             except (KeyError, TypeError, ValueError):
                 pass
     return result
+
+
+def _spanning_pairs_from_inverted_index(
+    index: dict[Any, list[str]],
+) -> set[tuple[str, str]]:
+    """Represent each shared-fact bucket with a deterministic linear star.
+
+    Similarity edges do not merge object families.  Materializing every pair
+    in a common global/size bucket therefore adds quadratic report volume
+    without adding evidence.  An edge from the canonical anchor to every other
+    member preserves complete bucket membership in linear space and time.
+    """
+
+    pairs: set[tuple[str, str]] = set()
+    for candidate_ids in index.values():
+        members = sorted(set(candidate_ids))
+        if len(members) < 2:
+            continue
+        anchor = members[0]
+        pairs.update((anchor, member) for member in members[1:])
+    return pairs
 
 
 def _jaccard(left: set[int], right: set[int]) -> float:

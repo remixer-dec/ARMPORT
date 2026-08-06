@@ -6,7 +6,7 @@ without making every pipeline consumer depend on a schema framework.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Literal
 
 SCHEMA_VERSION = 1
@@ -41,7 +41,11 @@ class FunctionPacket:
     schema_version: int = SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        # Packet instruction trees are immutable pipeline evidence.  asdict()
+        # recursively copied every instruction and briefly doubled large APK
+        # corpora during analysis; a shallow field projection preserves the
+        # exact JSON contract without duplicating the evidence graph.
+        return {item.name: getattr(self, item.name) for item in fields(self)}
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "FunctionPacket":
@@ -85,6 +89,13 @@ class TranslationManifest:
     attempt: int = 0
     diagnostics: list[dict[str, Any]] = field(default_factory=list)
     model_metadata: dict[str, Any] = field(default_factory=dict)
+    engine: dict[str, Any] = field(default_factory=dict)
+    engine_route: list[str] = field(default_factory=list)
+    function_plan_id: str | None = None
+    region_ids: list[str] = field(default_factory=list)
+    engine_result_id: str | None = None
+    engine_attempts: list[dict[str, Any]] = field(default_factory=list)
+    target: dict[str, Any] = field(default_factory=dict)
     schema_version: int = SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:

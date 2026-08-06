@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from .errors import DependencyError, InputError
-from .io import sha256_file
+from .io import sha256_file, stable_digest
+from .ownership import ownership_blockers
 
 SHF_WRITE = 0x1
 SHF_ALLOC = 0x2
@@ -275,6 +276,8 @@ def assess_module_eligibility(
     functions: list[dict[str, Any]],
     rejected_decode: list[dict[str, Any]],
     module_plan: dict[str, Any] | None = None,
+    executable_ownership: dict[str, Any] | None = None,
+    native_ownership_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return a fail-closed module gate using inventory and decode evidence."""
 
@@ -349,26 +352,40 @@ def assess_module_eligibility(
             "the code-only pipeline requires at least one exact function packet",
         )
 
-    decoded_coverage = _collect_decoded_coverage(
-        inventory["executable_coverage"], functions
-    )
-    for coverage in decoded_coverage:
-        if coverage["role"] == "linker_plt":
-            continue
-        if coverage["overlaps"]:
+    if executable_ownership is None:
+        decoded_coverage = _collect_decoded_coverage(
+            inventory["executable_coverage"], functions
+        )
+        for coverage in decoded_coverage:
+            if coverage["role"] == "linker_plt":
+                continue
+            if coverage["overlaps"]:
+                block(
+                    "OVERLAPPING_FUNCTION_RANGES",
+                    "executable bytes have overlapping function interpretations",
+                    section=coverage["section"],
+                    ranges=coverage["overlaps"],
+                )
+            for gap in coverage["unexplained_ranges"]:
+                block(
+                    "EXECUTABLE_COVERAGE_INCOMPLETE",
+                    "executable bytes are not covered by an exact function range",
+                    section=coverage["section"],
+                    offset=gap["offset"],
+                    size=gap["size"],
+                )
+    else:
+        for item in ownership_blockers(
+            executable_ownership, native_ownership_plan
+        ):
             block(
-                "OVERLAPPING_FUNCTION_RANGES",
-                "executable bytes have overlapping function interpretations",
-                section=coverage["section"],
-                ranges=coverage["overlaps"],
-            )
-        for gap in coverage["unexplained_ranges"]:
-            block(
-                "EXECUTABLE_COVERAGE_INCOMPLETE",
-                "executable bytes are not covered by an exact function range",
-                section=coverage["section"],
-                offset=gap["offset"],
-                size=gap["size"],
+                str(item["code"]),
+                str(item["message"]),
+                **{
+                    key: value
+                    for key, value in item.items()
+                    if key not in {"code", "message"}
+                },
             )
 
     for rejection in rejected_decode:
@@ -379,7 +396,38 @@ def assess_module_eligibility(
             function_id=rejection.get("function_id"),
         )
 
-    extracted_symbols = {item["symbol"] for item in functions}
+    native_plan_body = {
+        key: value
+        for key, value in (native_ownership_plan or {}).items()
+        if key != "plan_id"
+    }
+    native_plan_valid = bool(
+        isinstance(native_ownership_plan, dict)
+        and native_ownership_plan.get("schema_version") == 2
+        and native_ownership_plan.get("plan_id") == stable_digest(native_plan_body)
+    )
+    extracted_symbols = {
+        str(name)
+        for item in functions
+        for name in [
+            item["symbol"],
+            *(
+                entry.get("name")
+                for entry in item.get("extraction_evidence", {})
+                .get("ownership", {})
+                .get("entries", [])
+                if isinstance(entry, dict) and entry.get("exported")
+            ),
+        ]
+    }
+    if native_plan_valid:
+        extracted_symbols.update(
+            str(alias["name"])
+            for function in native_ownership_plan.get("functions", {}).values()
+            if isinstance(function, dict)
+            for alias in function.get("same_address_aliases", [])
+            if isinstance(alias, dict) and isinstance(alias.get("name"), str)
+        )
     function_name_counts: dict[str, int] = {}
     for function in functions:
         name = str(function["symbol"])
@@ -845,6 +893,11 @@ def _collect_symbol_inventory(
     aliases: list[dict[str, Any]] = []
     alias_groups: dict[tuple[Any, ...], set[str]] = {}
     for item in exports:
+        if not isinstance(item["section_index"], int):
+            # Absolute/special symbols are still inventoried and rejected by
+            # the normal uncertain-definition gate, but they cannot name an
+            # ELF section or participate in section-address alias grouping.
+            continue
         key = (
             item["section_index"],
             int(item["value"]) & (~1 if item["type"] == "STT_FUNC" else -1),
@@ -1171,17 +1224,16 @@ def _relocation_target(
     offset: int,
     elf_type: str,
 ) -> dict[str, Any]:
-    if 0 < target_index < len(sections):
+    # ET_REL offsets are section-relative and sh_info is authoritative. Dynamic
+    # relocation sections in ET_DYN/ET_EXEC files may use sh_info as a PLT
+    # association even though r_offset names the actual GOT slot, so resolve
+    # those offsets by allocated virtual-address containment first.
+    if elf_type == "ET_REL" and 0 < target_index < len(sections):
         section = sections[target_index]
-        relative = (
-            offset
-            if elf_type == "ET_REL"
-            else offset - int(section["address"])
-        )
         return {
             "section": section["name"],
             "section_index": target_index,
-            "section_offset": relative,
+            "section_offset": offset,
             "writable": section["flags"]["writable"],
             "executable": section["flags"]["executable"],
             "tls": section["flags"]["tls"],

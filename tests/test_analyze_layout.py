@@ -1,18 +1,141 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from armport.analyze import analyze_functions
 from armport.context import build_signature_context, parse_jni_symbol
 from armport.errors import ProviderError
-from armport.layout import layouts_for_function, validate_and_freeze_layouts
+from armport.layout import (
+    layouts_for_function,
+    plan_layouts,
+    validate_and_freeze_layouts,
+)
 from armport.provenance import trace_function_provenance
 from armport.models import FunctionPacket
+from armport.provenance import trace_function_provenance
 
 from .helpers import packet
 
 
 class AnalyzeAndLayoutTests(unittest.TestCase):
+    def test_tampered_decoder_contract_is_never_classified_as_direct(self) -> None:
+        source = packet(function_id="m:decode", symbol="decode")
+        source["extraction_evidence"] = {
+            "entry_mode_proof": {
+                "method": "independent_isa_state_evidence_v3",
+                "selected_mode": "arm",
+                "decoder_used_to_choose_mode": False,
+            },
+            "decoder_contract": {
+                "schema_version": 3,
+                "backend": "capstone",
+                "operand_serialization": "stable_structural_v1",
+                "architecture": {
+                    "machine": "EM_ARM",
+                    "elf_class": 32,
+                    "endianness": "little",
+                },
+                "isa_state": "thumb",
+                "endianness": "little",
+                "required_entry_alignment": 2,
+                "control_flow_policy": "recursive_descent_from_proven_entries_v3",
+                "linear_sweep": False,
+                "skipdata": False,
+                "successful_decode_is_not_state_evidence": True,
+                "admitted": True,
+            },
+        }
+
+        analyzed, _, _ = analyze_functions(
+            [source], build_layout_graph=False
+        )
+
+        self.assertEqual(analyzed[0]["classification"]["lane"], "unsupported")
+        self.assertIn(
+            "decoder assumptions are missing, inconsistent, or unproved",
+            analyzed[0]["classification"]["reasons"],
+        )
+
+    def test_coverage_scope_skips_unused_layout_graph_without_changing_lanes(
+        self,
+    ) -> None:
+        direct = packet(function_id="m:direct", symbol="direct")
+        unsupported = packet(
+            function_id="m:indirect", symbol="indirect", indirect=True
+        )
+
+        with (
+            patch(
+                "armport.analyze._build_layout_candidates"
+            ) as build_candidates,
+            patch(
+                "armport.analyze._cluster_object_candidates"
+            ) as cluster_candidates,
+        ):
+            analyzed, context, document = analyze_functions(
+                [direct, unsupported], build_layout_graph=False
+            )
+
+        self.assertFalse(build_candidates.called)
+        self.assertFalse(cluster_candidates.called)
+        self.assertFalse(context["layout_graph_generated"])
+        self.assertFalse(document["layout_graph_generated"])
+        self.assertEqual(document["object_candidates"], [])
+        self.assertEqual(document["object_clusters"], [])
+        self.assertEqual(
+            {
+                item["function_id"]: item["classification"]["lane"]
+                for item in analyzed
+            },
+            {"m:direct": "direct", "m:indirect": "unsupported"},
+        )
+
+    def test_pointer_return_inference_retraces_only_affected_callers(
+        self,
+    ) -> None:
+        factory = packet(
+            function_id="m:factory",
+            symbol="factory",
+            calls=["malloc"],
+            instructions=[
+                _immediate_instruction(0, "mov", "r0", 16),
+                _call_instruction(4, "malloc"),
+                _return_instruction(8),
+            ],
+        )
+        caller = packet(
+            function_id="m:caller",
+            symbol="caller",
+            calls=["factory"],
+            instructions=[
+                _call_instruction(0, "factory"),
+                _return_instruction(4),
+            ],
+        )
+        unrelated = [
+            packet(function_id=f"m:unrelated-{index}", symbol=f"u{index}")
+            for index in range(40)
+        ]
+
+        with patch(
+            "armport.provenance.trace_function_provenance",
+            wraps=trace_function_provenance,
+        ) as traced:
+            _, context, _ = analyze_functions(
+                [factory, caller, *unrelated], build_layout_graph=False
+            )
+
+        self.assertEqual(
+            context["known_prototypes"]["factory"]["return_role"], "pointer"
+        )
+        self.assertEqual(
+            context["known_prototypes"]["caller"]["return_role"], "pointer"
+        )
+        # One initial pass plus the caller affected by the factory's inferred
+        # return role.  Unrelated functions are not retraced.
+        self.assertEqual(traced.call_count, len(unrelated) + 3)
+
     def test_adds_builtin_and_conventional_jni_signatures_without_sources(
         self,
     ) -> None:
@@ -218,6 +341,30 @@ class AnalyzeAndLayoutTests(unittest.TestCase):
                     ]
                 },
             )
+
+    def test_no_provider_freezes_layout_candidates_as_unresolved(self) -> None:
+        candidates = {
+            "object_candidates": [
+                {
+                    "candidate_id": "candidate_1",
+                    "function_id": "m:f",
+                    "cluster_id": "cluster_1",
+                }
+            ]
+        }
+
+        frozen = plan_layouts(
+            provider=None,
+            candidates=candidates,
+            module_context={},
+            functions=[],
+        )
+
+        self.assertEqual(frozen["status"], "frozen")
+        self.assertEqual(frozen["object_families"], [])
+        self.assertEqual(
+            frozen["unresolved_candidates"], ["candidate_1"]
+        )
 
     def test_rejects_assigned_family_that_omits_observed_field(self) -> None:
         with self.assertRaisesRegex(ProviderError, "omit observed"):
@@ -906,6 +1053,28 @@ class AnalyzeAndLayoutTests(unittest.TestCase):
                 for edge in candidates["evidence_edges"]
             )
         )
+
+    def test_shared_fact_similarity_edges_use_a_linear_spanning_star(self) -> None:
+        sources = []
+        for index in range(5):
+            source = packet(
+                function_id=f"m:shared-{index}",
+                symbol=f"shared_{index}",
+                instructions=[_load_instruction(0, "r2", "r0", 4)],
+            )
+            source["global_references"] = ["shared_state"]
+            sources.append(source)
+
+        _, _, document = analyze_functions(sources)
+
+        shared_edges = [
+            edge
+            for edge in document["evidence_edges"]
+            if edge["kind"] == "shared_global_and_offsets"
+        ]
+        self.assertEqual(len(shared_edges), 4)
+        self.assertTrue(all(not edge["links_family"] for edge in shared_edges))
+        self.assertEqual(len(document["object_clusters"]), 5)
 
     def test_exact_call_argument_transfer_merges_object_family(self) -> None:
         caller = packet(

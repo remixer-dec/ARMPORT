@@ -10,6 +10,7 @@ from typing import Any
 
 from . import __version__
 from .analyze import analyze_functions, load_prototypes
+from .apk import translate_apk
 from .config import LoadedRunConfig, load_run_config
 from .errors import (
     ArmportError,
@@ -24,10 +25,14 @@ from .inventory import assess_module_eligibility, inventory_elf
 from .layout import plan_layouts, validate_and_freeze_layouts
 from .link import link_shared_library
 from .module_builder import plan_module_reconstruction
+from .mproj_bridge import prepare_mproj_bridge
 from .pipeline import RunOptions, run_pipeline
 from .provider import CommandProvider, HttpJsonProvider, ModelProvider, RecordingProvider
+from .project_service import serve_dashboard
 from .release import command_identity
+from .target_profile import load_target_profile
 from .translate import translate_functions
+from .translation_artifacts import publish_translation_artifacts
 from .validate import run_validation_suite
 from .verify import resolve_assembler, verify_translations
 
@@ -60,6 +65,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="strict versioned release profile; explicit CLI options override it",
     )
     run.add_argument("-o", "--output-dir", type=Path)
+    run.add_argument(
+        "--target-profile",
+        type=Path,
+        help="strict ARMv7-to-AArch64 dependency and runtime profile",
+    )
+    run.add_argument(
+        "--target-reference-elf",
+        type=Path,
+        help=(
+            "optional paired AArch64 consumer used to corroborate dependency "
+            "and import mappings"
+        ),
+    )
     _add_provider_options(run, required=False, defaults=False)
     _add_analysis_options(run, defaults=False)
     _add_toolchain_options(run, include_linker=True, defaults=False)
@@ -72,6 +90,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--target-style",
         choices=["debug", "speed", "size", "unknown_production"],
         default=None,
+    )
+    run.add_argument(
+        "--translation-route",
+        type=_translation_route,
+        help="ordered comma-separated engine names (available: rules, llm, edge, mproj)",
+    )
+    run.add_argument(
+        "--mproj-cache",
+        type=Path,
+        help="optional existing MX64/v15 cache for the input ELF",
+    )
+    run.add_argument(
+        "--mproj-pretranslator",
+        type=Path,
+        help="optional host-native Mproj pretranslator used to create a cache",
     )
     run.add_argument("--jobs", type=_positive_int)
     run.add_argument(
@@ -106,6 +139,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="identical final link executions required for pre-release",
     )
 
+    apk = commands.add_parser(
+        "apk", help="translate missing ARM64 libraries and rebuild an APK"
+    )
+    apk.add_argument("apk", type=Path, help="input APK containing armeabi-v7a libraries")
+    apk.add_argument("--config", type=Path, required=True, help="ARMport release profile used for each translated library")
+    apk.add_argument("-o", "--output", type=Path, required=True, help="rebuilt APK path")
+    apk.add_argument("--work-dir", type=Path, help="directory for inventory, plans, and per-library runs")
+    apk.add_argument("--zipalign", help="zipalign executable or command; discovered from PATH by default")
+    apk.add_argument("--apksigner", help="apksigner executable or command; discovered from PATH by default")
+    apk.add_argument("--keystore", type=Path, help="APK signing keystore")
+    apk.add_argument("--key-alias", help="keystore alias used for APK signing")
+    apk.add_argument("--ks-pass-env", help="environment variable holding the keystore password")
+    apk.add_argument("--key-pass-env", help="optional environment variable holding the key password")
+    apk.add_argument("--key", type=Path, help="unencrypted PKCS#8 private key for APK signing")
+    apk.add_argument("--cert", type=Path, help="X.509 certificate paired with --key")
+    apk.add_argument(
+        "--allow-unsigned",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="emit a diagnostic-only unsigned APK (or use config.apk.allow_unsigned)",
+    )
+    apk.add_argument("--validation-command", help="optional device runner reading one APK validation request as JSON")
+    apk.add_argument("--validation-timeout", type=_positive_int)
+    apk.add_argument(
+        "--preserve-existing-arm64",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="reuse valid arm64-v8a peers already in the APK (default: true; configurable)",
+    )
+
     scan = commands.add_parser("scan", help="strictly extract one ARMv7 ELF")
     scan.add_argument("elf", type=Path)
     scan.add_argument("-o", "--output-dir", type=Path, required=True)
@@ -135,9 +198,28 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["debug", "speed", "size", "unknown_production"],
         default="unknown_production",
     )
+    translate.add_argument(
+        "--target",
+        default="aarch64-linux-android21",
+        help="target triple included in translation identity",
+    )
+    translate.add_argument(
+        "--translation-route",
+        type=_translation_route,
+        default=["llm"],
+        help="ordered comma-separated engine names (available: rules, llm, edge, mproj)",
+    )
+    translate.add_argument(
+        "--mproj-source",
+        type=Path,
+        help="original ARM ELF used to validate a stand-alone Mproj import",
+    )
+    translate.add_argument("--mproj-cache", type=Path)
+    translate.add_argument("--mproj-pretranslator", type=Path)
+    translate.add_argument("--target-profile", type=Path)
     translate.add_argument("--jobs", type=_positive_int, default=1)
     translate.add_argument("--force", action="store_true")
-    _add_provider_options(translate, required=True)
+    _add_provider_options(translate, required=False)
 
     verify = commands.add_parser(
         "verify", help="assemble, lint, and optionally repair translations once"
@@ -169,6 +251,32 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("--runner-command", required=True)
     validate.add_argument("--timeout", type=_positive_int, default=120)
     validate.add_argument("-o", "--output", type=Path)
+
+    ui = commands.add_parser(
+        "ui", help="serve the project dashboard and safe pipeline controls"
+    )
+    ui.add_argument(
+        "--workspace",
+        type=Path,
+        default=Path("armport-workspace"),
+        help="workspace root (default: ./armport-workspace)",
+    )
+    ui.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="localhost bind host (default: 127.0.0.1)",
+    )
+    ui.add_argument(
+        "--port",
+        type=_nonnegative_int,
+        default=8787,
+        help="local port, or 0 to choose an available port (default: 8787)",
+    )
+    ui.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="permit an unauthenticated non-loopback bind (development use only)",
+    )
     return parser
 
 
@@ -184,6 +292,40 @@ def main(arguments: list[str] | None = None) -> int:
                 if summary["status"] == "linked"
                 else EXIT_INCOMPLETE
             )
+        if args.command == "apk":
+            report = translate_apk(
+                args.apk,
+                config_path=args.config,
+                output_apk=args.output,
+                work_dir=args.work_dir,
+                zipalign_command=args.zipalign,
+                apksigner_command=args.apksigner,
+                keystore=args.keystore,
+                key_alias=args.key_alias,
+                keystore_password_env=args.ks_pass_env,
+                key_password_env=args.key_pass_env,
+                private_key=args.key,
+                certificate=args.cert,
+                allow_unsigned=args.allow_unsigned,
+                validation_command=args.validation_command,
+                validation_timeout=args.validation_timeout,
+                preserve_existing_arm64=args.preserve_existing_arm64,
+                progress=_print_progress,
+            )
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return (
+                EXIT_SUCCESS
+                if report["status"] == "packaged"
+                else EXIT_INCOMPLETE
+            )
+        if args.command == "ui":
+            serve_dashboard(
+                args.workspace,
+                host=args.host,
+                port=args.port,
+                allow_remote=args.allow_remote,
+            )
+            return EXIT_SUCCESS
         if args.command == "scan":
             result = _scan(args)
         elif args.command == "analyze":
@@ -232,7 +374,10 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             return cli_value
         return settings.get(config_name or cli_name, default)
 
-    provider, provider_identity = _run_provider(args, loaded)
+    route = option("translation_route", ["llm"])
+    provider, provider_identity = _run_provider(
+        args, loaded, required=bool({"llm", "edge"} & set(route))
+    )
     output = option("output_dir", Path("armport-out") / args.elf.stem)
     return run_pipeline(
         RunOptions(
@@ -242,6 +387,11 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             prototypes_path=option("prototypes", None),
             approved_layouts_path=option("layouts", None),
             target_style=option("target_style", "unknown_production"),
+            translation_route=route,
+            mproj_cache=option("mproj_cache", None),
+            mproj_pretranslator=option("mproj_pretranslator", None),
+            target_profile_path=option("target_profile", None),
+            target_reference_elf=option("target_reference_elf", None),
             jobs=option("jobs", 1),
             max_instructions=option("max_instructions", 1500),
             assembler_command=option("assembler", None),
@@ -317,10 +467,42 @@ def _analyze(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _translate(args: argparse.Namespace) -> dict[str, Any]:
-    provider = _provider_from_args(args, required=True)
+    provider = _provider_from_args(
+        args,
+        required=bool({"llm", "edge"} & set(args.translation_route)),
+    )
     packets = list(read_jsonl(args.functions))
     context = read_json(args.context)
     candidates = read_json(args.layout_candidates)
+    if (args.mproj_cache or args.mproj_pretranslator) and not args.mproj_source:
+        raise InputError(
+            "--mproj-source is required with --mproj-cache or --mproj-pretranslator"
+        )
+    target_profile = (
+        load_target_profile(args.target_profile) if args.target_profile else None
+    )
+    if target_profile is not None:
+        context["target_profile"] = {
+            "configured": True,
+            "name": target_profile["name"],
+            "profile_id": target_profile["profile_id"],
+            "profile_sha256": target_profile["profile_sha256"],
+        }
+    mproj_engine = None
+    if args.mproj_source:
+        mproj_engine = prepare_mproj_bridge(
+            source_path=args.mproj_source,
+            packets=packets,
+            cache_path=args.mproj_cache,
+            pretranslator_path=args.mproj_pretranslator,
+            generated_cache_path=(
+                args.output_dir / "mproj-cache" / f"{args.mproj_source.name}.mproj"
+            ),
+            report_path=args.output_dir / "mproj-import.json",
+            target_profile=target_profile,
+        )
+        if mproj_engine is not None:
+            context["mproj_evidence"] = mproj_engine.evidence()
     if args.layouts:
         frozen = validate_and_freeze_layouts(read_json(args.layouts), candidates)
     else:
@@ -341,8 +523,12 @@ def _translate(args: argparse.Namespace) -> dict[str, Any]:
         generated_dir=args.output_dir / "generated",
         manifest_dir=args.output_dir / "manifests",
         target_style=args.target_style,
+        target=args.target,
+        translation_route=args.translation_route,
         jobs=args.jobs,
         force=args.force,
+        artifact_dir=args.output_dir,
+        engines={"mproj": mproj_engine} if mproj_engine is not None else None,
     )
     write_jsonl(args.output_dir / "failures.jsonl", failures)
     return {
@@ -373,6 +559,13 @@ def _verify(args: argparse.Namespace) -> dict[str, Any]:
         frozen_layouts=read_json(args.layouts),
         provider=provider,
     )
+    artifact_dir = args.manifest_dir.parent
+    if (artifact_dir / "translation-plan.json").is_file():
+        publish_translation_artifacts(
+            artifact_dir,
+            packets=packets,
+            manifests=verified,
+        )
     write_jsonl(args.object_dir / "failures.jsonl", failures)
     return {
         "verified": sum(item.get("status") == "verified" for item in verified),
@@ -416,6 +609,13 @@ def _read_manifests(directory: Path) -> list[dict[str, Any]]:
         for path in sorted(directory.glob("*.json"))
         if path.is_file()
     ]
+
+
+def _nonnegative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be zero or greater")
+    return parsed
 
 
 def _add_provider_options(
@@ -501,8 +701,11 @@ def _provider_from_args(
 
 
 def _run_provider(
-    args: argparse.Namespace, loaded: LoadedRunConfig | None
-) -> tuple[ModelProvider, dict[str, Any]]:
+    args: argparse.Namespace,
+    loaded: LoadedRunConfig | None,
+    *,
+    required: bool,
+) -> tuple[ModelProvider | None, dict[str, Any]]:
     cli_provider = _provider_from_args(args, required=False)
     if cli_provider is not None:
         timeout = args.provider_timeout or 600
@@ -531,9 +734,14 @@ def _run_provider(
 
     definition = loaded.provider if loaded else None
     if not definition:
-        raise ProviderError(
-            "a model provider is required in --config or on the command line"
-        )
+        if required:
+            raise ProviderError(
+                "the selected model route requires a provider in --config or on the command line"
+            )
+        return None, {
+            "kind": "none",
+            "reason": "translation route does not use a model engine",
+        }
     kind = definition["kind"]
     timeout = int(
         args.provider_timeout
@@ -589,6 +797,8 @@ def _material_config_overrides(args: argparse.Namespace) -> list[str]:
         "loader_command",
         "loader_timeout",
         "max_instructions",
+        "mproj_cache",
+        "mproj_pretranslator",
         "prototypes",
         "provider_command",
         "provider_timeout",
@@ -599,6 +809,9 @@ def _material_config_overrides(args: argparse.Namespace) -> list[str]:
         "sysroot",
         "target",
         "target_style",
+        "target_profile",
+        "target_reference_elf",
+        "translation_route",
         "validation_command",
         "validation_suite",
         "validation_timeout",
@@ -628,6 +841,15 @@ def _at_least_two(value: str) -> int:
     if parsed < 2:
         raise argparse.ArgumentTypeError("must be at least 2")
     return parsed
+
+
+def _translation_route(value: str) -> list[str]:
+    route = [item.strip() for item in value.split(",") if item.strip()]
+    if not route:
+        raise argparse.ArgumentTypeError("must name at least one engine")
+    if len(route) != len(set(route)):
+        raise argparse.ArgumentTypeError("cannot contain duplicate engines")
+    return route
 
 
 if __name__ == "__main__":

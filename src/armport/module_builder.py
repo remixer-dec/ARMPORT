@@ -54,13 +54,41 @@ def plan_module_reconstruction(
     path: Path,
     inventory: dict[str, Any],
     functions: list[dict[str, Any]],
+    *,
+    native_ownership_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Plan only state that can be migrated without inferring source types."""
 
     ELFFile, SymbolTableSection = _load_dependencies()
     diagnostics: list[dict[str, Any]] = []
     section_plans: list[dict[str, Any]] = []
-    function_symbols = {str(item["symbol"]) for item in functions}
+    function_symbols = {
+        str(name)
+        for item in functions
+        for name in [
+            item["symbol"],
+            *(
+                entry.get("name")
+                for entry in item.get("extraction_evidence", {})
+                .get("ownership", {})
+                .get("entries", [])
+                if isinstance(entry, dict) and entry.get("name")
+            ),
+        ]
+    }
+    alias_groups = [
+        dict(item)
+        for item in (native_ownership_plan or {}).get("alias_groups", [])
+        if isinstance(item, dict)
+    ]
+    for function in (native_ownership_plan or {}).get("functions", {}).values():
+        if not isinstance(function, dict):
+            continue
+        function_symbols.update(
+            str(item["name"])
+            for item in function.get("same_address_aliases", [])
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        )
     relocations_by_target: dict[int, list[dict[str, Any]]] = {}
     for group in inventory.get("relocations", []):
         for relocation in group.get("entries", []):
@@ -293,6 +321,7 @@ def plan_module_reconstruction(
         inventory,
         section_plans=section_plans,
         function_symbols=function_symbols,
+        alias_groups=alias_groups,
         diagnostics=diagnostics,
     )
 
@@ -303,6 +332,7 @@ def plan_module_reconstruction(
         "initializers": initializer_plan,
         "dynamic": dynamic_plan,
         "exports": exported_names,
+        "function_aliases": alias_groups,
         "import_lowerings": lowerings,
         "import_lowering_records": lowering_records(lowerings),
         "allowed_imports": allowed_imports,
@@ -653,6 +683,24 @@ def _resolve_pointer_entries(
                     int(boundary["section_offset"]),
                 )
             ] = str(function["symbol"])
+    for function in functions:
+        evidence = function.get("extraction_evidence", {})
+        boundary = evidence.get("boundary", {})
+        section_index = boundary.get("section_index")
+        section_offset = boundary.get("section_offset")
+        if not isinstance(section_index, int) or not isinstance(section_offset, int):
+            continue
+        for entry in evidence.get("ownership", {}).get("entries", []):
+            if (
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("offset"), int)
+                or not isinstance(entry.get("name"), str)
+            ):
+                continue
+            function_locations.setdefault(
+                (section_index, section_offset + int(entry["offset"])),
+                str(entry["name"]),
+            )
 
     for plan in plans:
         if plan.get("encoding") != "pointer_table":
@@ -946,6 +994,7 @@ def _check_export_and_alias_support(
     *,
     section_plans: list[dict[str, Any]],
     function_symbols: set[str],
+    alias_groups: list[dict[str, Any]],
     diagnostics: list[dict[str, Any]],
 ) -> None:
     data_names = {
@@ -985,6 +1034,20 @@ def _check_export_and_alias_support(
     for alias in inventory.get("symbols", {}).get("aliases", []):
         names = {str(item).split("@", 1)[0] for item in alias.get("symbols", [])}
         if names <= data_names:
+            continue
+        matching_contract = next(
+            (
+                item
+                for item in alias_groups
+                if item.get("status") == "planned_exact"
+                and item.get("kind") == "same_address_function_aliases"
+                and set(item.get("symbols", [])) == names
+                and item.get("section") == alias.get("section")
+                and item.get("value") == alias.get("value")
+            ),
+            None,
+        )
+        if matching_contract is not None and names <= function_symbols:
             continue
         diagnostics.append(
             _diagnostic(

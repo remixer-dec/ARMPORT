@@ -3,13 +3,402 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from armport.extract import _function_identity, _proven_plt_layout, scan_elf
+from armport.extract import (
+    _DiscoveredTarget,
+    _Mapping,
+    _RelocationEvidence,
+    _Seed,
+    _Symbol,
+    _collect_relocated_code_pointer_seeds,
+    _decode_reachable,
+    _executable_sections,
+    _function_identity,
+    _load_dependencies,
+    _merge_discovered_targets,
+    _proven_plt_layout,
+    scan_elf,
+)
 
-from .helpers import write_arm_call_elf, write_arm_elf, write_arm_exidx_elf
+from .helpers import (
+    write_arm_call_elf,
+    write_arm_elf,
+    write_arm_exidx_elf,
+    write_arm_legacy_call_elf,
+    write_arm_tail_elf,
+)
 
 
 class ExtractTests(unittest.TestCase):
+    def test_coprocessor_operands_are_stable_structural_values(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf_path = Path(temporary) / "wmmx-operands.o"
+            write_arm_elf(
+                elf_path,
+                text=bytes.fromhex(
+                    "0181b0fc"  # ldc2 p1, c8, [r0], #4
+                    "1eff2fe1"  # bx lr
+                ),
+            )
+            first, first_rejected = scan_elf(elf_path)
+            second, second_rejected = scan_elf(elf_path)
+
+        self.assertEqual(first_rejected, [])
+        self.assertEqual(second_rejected, [])
+        self.assertEqual(first, second)
+        self.assertEqual(
+            first[0]["instructions"][0]["operands"],
+            [
+                {"type": "coprocessor", "value": 1},
+                {"type": "coprocessor_register", "value": 8},
+                {
+                    "type": "memory",
+                    "base": "r0",
+                    "index": None,
+                    "displacement": 0,
+                    "scale": 1,
+                    "shift_type": 0,
+                    "shift_value": 0,
+                },
+                {"type": "immediate", "value": 4},
+            ],
+        )
+        self.assertNotIn("ArmOp object", str(first))
+
+    def test_proven_legacy_call_into_sized_owner_becomes_typed_entry(self) -> None:
+        class Section:
+            name = ".text"
+
+            def __getitem__(self, key: str) -> int:
+                return {"sh_addr": 0x1000, "sh_size": 0x80}[key]
+
+        class Elf:
+            @staticmethod
+            def get_section(index: int) -> Section:
+                self.assertEqual(index, 7)
+                return Section()
+
+        owner = _Symbol(
+            name="owner",
+            section_index=7,
+            address=0x1000,
+            size=0x40,
+            thumb=False,
+            exported=False,
+        )
+        candidates = {(7, 0x1000): owner}
+        added, issues = _merge_discovered_targets(
+            elf=Elf(),
+            candidates=candidates,
+            targets={
+                _DiscoveredTarget(
+                    section_index=7,
+                    address=0x1020,
+                    thumb=False,
+                    source="a32_mov_lr_pc_direct_call",
+                    target_kind="legacy_call_candidate",
+                )
+            },
+        )
+
+        self.assertTrue(added)
+        self.assertEqual(issues, [])
+        self.assertEqual(len(owner.alternate_entries), 1)
+        entry = owner.alternate_entries[0]
+        self.assertEqual(entry.address, 0x1020)
+        self.assertEqual(entry.kind, "legacy_direct_call_entry")
+        self.assertEqual(entry.seed_sources, ("a32_mov_lr_pc_direct_call",))
+
+    def test_register_shift_records_architectural_register_not_capstone_id(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf_path = Path(temporary) / "register-shift.o"
+            write_arm_elf(
+                elf_path,
+                text=bytes.fromhex(
+                    "113283e0"  # add r3, r3, r1, lsl r2
+                    "1eff2fe1"  # bx lr
+                ),
+            )
+            functions, rejected = scan_elf(elf_path)
+
+        self.assertEqual(rejected, [])
+        shifted = functions[0]["instructions"][0]["operands"][2]
+        self.assertEqual(shifted["shift_type"], 7)
+        self.assertEqual(shifted["shift_register"], "r2")
+        self.assertNotIn("shift_value", shifted)
+
+    def test_unknown_entry_mode_is_rejected_before_capstone(self) -> None:
+        capstone, arm_const, elf_types = _load_dependencies()
+        ELFFile = elf_types[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            elf_path = Path(temporary) / "unknown-mode.o"
+            write_arm_elf(
+                elf_path,
+                text=bytes.fromhex(
+                    "010080e2"  # add r0, r0, #1
+                    "1eff2fe1"  # bx lr
+                ),
+            )
+            with elf_path.open("rb") as handle, patch(
+                "armport.extract._decode_reachable_known_mode"
+            ) as decode:
+                elf = ELFFile(handle)
+                decoded = _decode_reachable(
+                    elf=elf,
+                    symbol=_Symbol(
+                        name="hidden_entry",
+                        section_index=1,
+                        address=0,
+                        size=8,
+                        thumb=None,
+                        exported=False,
+                        identity_source="hidden",
+                        boundary_source="next_entry_point",
+                        seed_sources=("arm_exidx",),
+                    ),
+                    mappings=[],
+                    relocations={},
+                    address_relocations={},
+                    address_names={},
+                    capstone=capstone,
+                    arm_const=arm_const,
+                    executable_sections=_executable_sections(elf),
+                    symbol_by_address={},
+                )
+
+        decode.assert_not_called()
+        self.assertIn("successful ARM/Thumb decode", decoded.error or "")
+        proof = decoded.evidence["entry_mode_proof"]
+        self.assertIsNone(proof["selected_mode"])
+        self.assertFalse(proof["decoder_used_to_choose_mode"])
+        self.assertFalse(decoded.evidence["decoder_contract"]["admitted"])
+
+    def test_misaligned_arm_entry_is_rejected_before_capstone(self) -> None:
+        capstone, arm_const, elf_types = _load_dependencies()
+        ELFFile = elf_types[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            elf_path = Path(temporary) / "misaligned-entry.o"
+            write_arm_elf(
+                elf_path,
+                text=bytes.fromhex("00001eff2fe1"),
+            )
+            with elf_path.open("rb") as handle, patch(
+                "armport.extract._decode_reachable_known_mode"
+            ) as decode:
+                elf = ELFFile(handle)
+                decoded = _decode_reachable(
+                    elf=elf,
+                    symbol=_Symbol(
+                        name="misaligned_entry",
+                        section_index=1,
+                        address=2,
+                        size=4,
+                        thumb=False,
+                        exported=False,
+                    ),
+                    mappings=[],
+                    relocations={},
+                    address_relocations={},
+                    address_names={},
+                    capstone=capstone,
+                    arm_const=arm_const,
+                    executable_sections=_executable_sections(elf),
+                    symbol_by_address={},
+                )
+
+        decode.assert_not_called()
+        self.assertIn("not 4-byte aligned", decoded.error or "")
+
+    def test_misaligned_code_mapping_is_not_an_instruction_boundary(self) -> None:
+        capstone, arm_const, elf_types = _load_dependencies()
+        ELFFile = elf_types[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            elf_path = Path(temporary) / "misaligned-mapping.o"
+            write_arm_elf(elf_path)
+            with elf_path.open("rb") as handle:
+                elf = ELFFile(handle)
+                decoded = _decode_reachable(
+                    elf=elf,
+                    symbol=_Symbol(
+                        name="mapped_entry",
+                        section_index=1,
+                        address=0,
+                        size=8,
+                        thumb=False,
+                        exported=False,
+                    ),
+                    mappings=[_Mapping(address=2, kind="a")],
+                    relocations={},
+                    address_relocations={},
+                    address_names={},
+                    capstone=capstone,
+                    arm_const=arm_const,
+                    executable_sections=_executable_sections(elf),
+                    symbol_by_address={},
+                )
+
+        self.assertIn("mapping symbol", decoded.error or "")
+
+    def test_function_symbol_in_nonexecutable_section_never_reaches_capstone(
+        self,
+    ) -> None:
+        capstone, arm_const, elf_types = _load_dependencies()
+        ELFFile = elf_types[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            elf_path = Path(temporary) / "data-is-not-code.o"
+            write_arm_elf(elf_path)
+            with elf_path.open("rb") as handle, patch(
+                "armport.extract._decode_reachable_known_mode"
+            ) as decode:
+                elf = ELFFile(handle)
+                decoded = _decode_reachable(
+                    elf=elf,
+                    symbol=_Symbol(
+                        name="false_function",
+                        section_index=3,
+                        address=0,
+                        size=4,
+                        thumb=False,
+                        exported=False,
+                    ),
+                    mappings=[],
+                    relocations={},
+                    address_relocations={},
+                    address_names={},
+                    capstone=capstone,
+                    arm_const=arm_const,
+                    executable_sections=_executable_sections(elf),
+                    symbol_by_address={},
+                )
+
+        decode.assert_not_called()
+        self.assertIn("not marked executable", decoded.error or "")
+
+    def test_conflicting_entry_state_evidence_never_reaches_decoder(self) -> None:
+        symbol = _Symbol(
+            name="conflicted_entry",
+            section_index=1,
+            address=0,
+            size=4,
+            thumb=False,
+            exported=False,
+            state_conflicts=("incoming_edge:direct_call",),
+        )
+        with patch("armport.extract._decode_reachable_known_mode") as decode:
+            result = _decode_reachable(
+                elf=object(),
+                symbol=symbol,
+                mappings=[],
+                relocations={},
+                address_relocations={},
+                address_names={},
+                capstone=object(),
+                arm_const=object(),
+                executable_sections=[],
+                symbol_by_address={},
+            )
+
+        decode.assert_not_called()
+        self.assertIn("state evidence conflicts", result.error or "")
+        self.assertEqual(result.targets, set())
+
+    def test_relocated_initializer_and_pointer_slots_seed_exact_code(self) -> None:
+        class Section:
+            def __init__(self, name: str, address: int, size: int, flags: int) -> None:
+                self.name = name
+                self.values = {
+                    "sh_addr": address,
+                    "sh_size": size,
+                    "sh_flags": flags,
+                }
+
+            def __getitem__(self, key: str) -> int:
+                return self.values[key]
+
+        class Elf:
+            def __init__(self) -> None:
+                self.sections = [
+                    Section("", 0, 0, 0),
+                    Section(".text", 0x1000, 0x100, 0x6),
+                ]
+
+            def iter_sections(self):
+                return iter(self.sections)
+
+        initializer = _RelocationEvidence(
+            address=0x3000,
+            type_number=23,
+            type_name="R_ARM_RELATIVE",
+            symbol=None,
+            symbol_value=None,
+            symbol_type=None,
+            addend=0x1021,
+            target_section_index=2,
+            target_section=".init_array",
+            target_section_offset=0,
+        )
+        pointer = _RelocationEvidence(
+            address=0x4000,
+            type_number=23,
+            type_name="R_ARM_RELATIVE",
+            symbol=None,
+            symbol_value=None,
+            symbol_type=None,
+            addend=0x1040,
+            target_section_index=3,
+            target_section=".data.rel.ro",
+            target_section_offset=0,
+        )
+        outside = _RelocationEvidence(
+            address=0x4004,
+            type_number=23,
+            type_name="R_ARM_RELATIVE",
+            symbol=None,
+            symbol_value=None,
+            symbol_type=None,
+            addend=0x9000,
+            target_section_index=3,
+            target_section=".data.rel.ro",
+            target_section_offset=4,
+        )
+
+        seeds = _collect_relocated_code_pointer_seeds(
+            Elf(),
+            {
+                initializer.address: initializer,
+                pointer.address: pointer,
+                outside.address: outside,
+            },
+        )
+
+        self.assertEqual(
+            [
+                (item.section_index, item.address, item.thumb, item.source)
+                for item in seeds
+            ],
+            [
+                (1, 0x1020, True, "initializer_relocation:.init_array"),
+                (1, 0x1040, False, "relocated_code_pointer:.data.rel.ro"),
+            ],
+        )
+
+    def test_scan_reuses_exact_discovery_decode_for_final_extraction(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "input.o"
+            write_arm_elf(elf)
+            with patch(
+                "armport.extract._decode_reachable",
+                wraps=_decode_reachable,
+            ) as decode:
+                functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(functions), 1)
+        self.assertEqual(decode.call_count, 1)
+
     def test_plt_symbols_require_a_proven_arm_layout(self) -> None:
         self.assertEqual(_proven_plt_layout(".plt", 32 + 7 * 16, 7), (32, 16))
         self.assertEqual(_proven_plt_layout(".plt", 20 + 5 * 12, 5), (20, 12))
@@ -97,6 +486,97 @@ class ExtractTests(unittest.TestCase):
             function["extraction_evidence"]["coverage"]["complete"]
         )
 
+    def test_indexed_pc_load_is_not_misclassified_as_literal_data(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "indexed-pc.o"
+            write_arm_elf(
+                elf,
+                text=bytes.fromhex(
+                    "03309fe7"  # ldr r3, [pc, r3]
+                    "010080e2"  # add r0, r0, #1
+                    "1eff2fe1"  # bx lr
+                ),
+            )
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(functions), 1)
+        function = functions[0]
+        self.assertEqual(
+            [item["mnemonic"] for item in function["instructions"]],
+            ["ldr", "add", "bx"],
+        )
+        self.assertEqual(function["embedded_data"], [])
+
+    def test_indexed_pc_got_pair_requires_and_records_exact_relocation(self) -> None:
+        relocation = _RelocationEvidence(
+            address=0x100C,
+            type_number=21,
+            type_name="R_ARM_GLOB_DAT",
+            symbol="global_object",
+            symbol_value=0,
+            symbol_type="STT_OBJECT",
+            addend=0,
+            target_section_index=3,
+            target_section=".got",
+            target_section_offset=12,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "pic-got.o"
+            write_arm_elf(
+                elf,
+                text=bytes.fromhex(
+                    "04309fe5"  # ldr r3, [pc, #4] -> literal at offset 12
+                    "03009fe7"  # ldr r0, [pc, r3] -> slot 0x100c
+                    "1eff2fe1"  # bx lr
+                    "00100000"  # unsigned PC-relative GOT displacement
+                ),
+            )
+            with patch(
+                "armport.extract._collect_address_relocations",
+                return_value={relocation.address: relocation},
+            ):
+                functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(functions[0]["global_references"], ["global_object"])
+        reference = functions[0]["extraction_evidence"][
+            "pic_global_references"
+        ][0]
+        self.assertEqual(reference["producer_instruction_offset"], 0)
+        self.assertEqual(reference["consumer_instruction_offset"], 4)
+        self.assertEqual(reference["literal_offset"], 12)
+        self.assertEqual(reference["relocation_type"], "R_ARM_GLOB_DAT")
+        self.assertEqual(reference["symbol"], "global_object")
+        self.assertEqual(
+            functions[0]["instructions"][1]["symbolic_reference"],
+            "global_object",
+        )
+        self.assertEqual(
+            functions[0]["extraction_evidence"]["regions"][-1]["evidence"],
+            "relocation_backed_got_offset",
+        )
+
+    def test_indexed_pc_pair_without_relocation_stays_raw_literal(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "unproved-pic.o"
+            write_arm_elf(
+                elf,
+                text=bytes.fromhex(
+                    "04309fe5"
+                    "03009fe7"
+                    "1eff2fe1"
+                    "00100000"
+                ),
+            )
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(
+            functions[0]["extraction_evidence"]["pic_global_references"], []
+        )
+        self.assertEqual(functions[0]["global_references"], [".Ldata_000c"])
+
     def test_known_linker_trap_fill_is_proven_padding(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             elf = Path(temporary) / "padding.o"
@@ -135,13 +615,245 @@ class ExtractTests(unittest.TestCase):
         self.assertTrue(hidden["symbol"].startswith("hidden_"))
         self.assertEqual(
             hidden["extraction_evidence"]["identity"]["seed_sources"],
-            ["arm_exidx", "direct_call"],
+            ["arm_exidx_relocated_symbol", "direct_call"],
         )
         self.assertEqual(
             hidden["extraction_evidence"]["unwind"]["kind"], "cantunwind"
         )
         self.assertNotIn(
             "address", str(hidden["extraction_evidence"]).lower()
+        )
+
+    def test_abi_transparent_direct_tail_recovers_stable_hidden_function(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "tail.o"
+            write_arm_tail_elf(elf)
+            first, first_rejected = scan_elf(elf)
+            second, second_rejected = scan_elf(elf)
+
+        self.assertEqual(first_rejected, [])
+        self.assertEqual(second_rejected, [])
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 2)
+        wrapper = next(item for item in first if item["symbol"] == "add_one")
+        hidden = next(item for item in first if item["symbol"] != "add_one")
+        self.assertEqual(wrapper["calls"], [hidden["symbol"]])
+        self.assertEqual(
+            wrapper["extraction_evidence"]["direct_tail_edges"],
+            [
+                {
+                    "instruction_offset": 0,
+                    "target_section_index": 1,
+                    "target_section": ".text",
+                    "target_section_offset": 4,
+                    "target_symbol": hidden["symbol"],
+                    "target_identity_kind": "function_entry",
+                    "target_mode": "arm",
+                    "status": "function_entry",
+                    "proof": "whole_candidate_aapcs_tail_state_transparent_v1",
+                    "protected_registers": [
+                        "lr", "r10", "r11", "r4", "r5", "r6", "r7", "r8", "r9", "sp"
+                    ],
+                    "clobbered_protected_registers": [],
+                    "observed_protected_register_writes": [],
+                    "frame_proof": None,
+                }
+            ],
+        )
+        self.assertEqual(
+            hidden["extraction_evidence"]["identity"]["seeds"],
+            [
+                {
+                    "source": "abi_transparent_direct_tail",
+                    "confidence": "exact_aapcs_tail_edge",
+                }
+            ],
+        )
+
+    def test_direct_tail_with_changed_aapcs_state_remains_fragment_evidence(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "stateful-tail.o"
+            write_arm_tail_elf(elf, stateful=True)
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(functions), 1)
+        self.assertEqual(functions[0]["symbol"], "add_one")
+        edge = functions[0]["extraction_evidence"]["direct_tail_edges"][0]
+        self.assertEqual(edge["status"], "cold_or_shared_fragment")
+        self.assertEqual(edge["proof"], "aapcs_tail_state_not_transparent")
+        self.assertEqual(edge["target_identity_kind"], "stateful_code_fragment")
+        self.assertTrue(edge["target_symbol"].startswith("hidden_"))
+        self.assertEqual(functions[0]["calls"], [edge["target_symbol"]])
+        self.assertEqual(
+            edge["clobbered_protected_registers"], ["sp"]
+        )
+
+    def test_balanced_frame_direct_tail_recovers_function_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "balanced-tail.o"
+            write_arm_tail_elf(elf, balanced=True)
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(functions), 2)
+        wrapper = next(item for item in functions if item["symbol"] == "add_one")
+        target = next(item for item in functions if item["symbol"] != "add_one")
+        self.assertEqual(wrapper["calls"], [target["symbol"]])
+        edge = wrapper["extraction_evidence"]["direct_tail_edges"][0]
+        self.assertEqual(edge["status"], "function_entry")
+        self.assertEqual(
+            edge["proof"], "canonical_balanced_aapcs_tail_epilogue_v1"
+        )
+        self.assertEqual(edge["clobbered_protected_registers"], [])
+        self.assertEqual(edge["frame_proof"]["saved_registers"], ["lr"])
+        self.assertEqual(
+            target["extraction_evidence"]["identity"]["seed_sources"],
+            ["balanced_aapcs_direct_tail"],
+        )
+
+    def test_a32_mov_lr_pc_branch_pair_recovers_direct_call_target(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "legacy-call.o"
+            write_arm_legacy_call_elf(elf)
+            first, first_rejected = scan_elf(elf)
+            second, second_rejected = scan_elf(elf)
+
+        self.assertEqual(first_rejected, [])
+        self.assertEqual(second_rejected, [])
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 2)
+        caller = next(item for item in first if item["symbol"] == "add_one")
+        callee = next(item for item in first if item["symbol"] != "add_one")
+        self.assertEqual(caller["calls"], [callee["symbol"]])
+        self.assertEqual(
+            caller["extraction_evidence"]["direct_call_idioms"],
+            [
+                {
+                    "kind": "a32_mov_lr_pc_branch_call",
+                    "producer_instruction_offset": 4,
+                    "branch_instruction_offset": 8,
+                    "return_instruction_offset": 12,
+                    "target_section": ".text",
+                    "target_section_offset": 16,
+                    "target_mode": "arm",
+                    "proof": "adjacent_unconditional_a32_mov_lr_pc_and_branch",
+                }
+            ],
+        )
+        self.assertEqual(
+            callee["extraction_evidence"]["identity"]["seeds"],
+            [
+                {
+                    "source": "a32_mov_lr_pc_direct_call",
+                    "confidence": "exact_legacy_direct_call_edge",
+                }
+            ],
+        )
+
+    def test_a32_mov_non_lr_branch_pair_does_not_seed_a_function(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "legacy-call-near-miss.o"
+            write_arm_legacy_call_elf(elf, wrong_link_register=True)
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(functions, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("unexplained range", rejected[0]["reason"])
+
+    def test_a32_mov_lr_pc_pair_at_owner_boundary_remains_cold_evidence(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "legacy-call-boundary.o"
+            write_arm_legacy_call_elf(elf, return_at_owner_boundary=True)
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(functions), 1)
+        evidence = functions[0]["extraction_evidence"]
+        self.assertEqual(evidence["direct_call_idioms"], [])
+        self.assertEqual(
+            evidence["direct_tail_edges"][0]["status"],
+            "cold_or_shared_fragment",
+        )
+
+    def test_a32_mov_lr_pc_pair_with_literal_continuation_is_not_a_call(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "legacy-inline-data.o"
+            write_arm_legacy_call_elf(elf, return_is_literal=True)
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(functions), 1)
+        evidence = functions[0]["extraction_evidence"]
+        self.assertEqual(evidence["direct_call_idioms"], [])
+        self.assertEqual(evidence["regions"][1]["kind"], "data")
+        self.assertEqual(
+            evidence["direct_tail_edges"][0]["status"],
+            "cold_or_shared_fragment",
+        )
+
+    def test_interior_relocation_seed_forms_one_multi_entry_group(self) -> None:
+        text = bytes.fromhex(
+            "000000ea"  # primary entry branches to offset 8
+            "010080e2"  # alternate entry: add r0, r0, #1
+            "1eff2fe1"  # shared return
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "multi-entry.o"
+            write_arm_elf(elf, text=text)
+            with patch(
+                "armport.extract._collect_relocated_code_pointer_seeds",
+                return_value=[
+                    _Seed(
+                        section_index=1,
+                        address=4,
+                        thumb=False,
+                        source="relocated_code_pointer:.data.rel.ro",
+                    )
+                ],
+            ):
+                first, first_rejected = scan_elf(elf)
+                second, second_rejected = scan_elf(elf)
+
+        self.assertEqual(first_rejected, [])
+        self.assertEqual(second_rejected, [])
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 1)
+        ownership = first[0]["extraction_evidence"]["ownership"]
+        self.assertEqual(ownership["contract"], "multi_entry_group")
+        self.assertTrue(ownership["translated_once"])
+        self.assertEqual(
+            [item["offset"] for item in ownership["entries"]], [0, 4]
+        )
+        self.assertIn(".Lsrc_0004:", first[0]["assembly"])
+
+    def test_multi_entry_seed_with_conflicting_mapping_state_is_rejected(self) -> None:
+        text = bytes.fromhex("000000ea010080e21eff2fe1")
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "multi-entry-conflict.o"
+            write_arm_elf(elf, text=text)
+            with patch(
+                "armport.extract._collect_relocated_code_pointer_seeds",
+                return_value=[
+                    _Seed(
+                        section_index=1,
+                        address=4,
+                        thumb=True,
+                        source="relocated_code_pointer:.data.rel.ro",
+                    )
+                ],
+            ):
+                functions, rejected = scan_elf(elf)
+
+        self.assertEqual(functions, [])
+        self.assertTrue(
+            any("state evidence conflicts" in item["reason"] for item in rejected)
         )
 
     def test_rejects_unreachable_bytes_that_are_not_data_or_padding(self) -> None:
@@ -186,6 +898,179 @@ class ExtractTests(unittest.TestCase):
 
         self.assertEqual(functions, [])
         self.assertEqual(len(rejected), 1)
+        self.assertIn("indirect control flow", rejected[0]["reason"])
+
+    def test_single_slot_writeback_ldm_is_a_proven_stack_return(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "ldm-stack-return.o"
+            write_arm_elf(elf, text=bytes.fromhex("0080bde8"))
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(functions), 1)
+        self.assertEqual(
+            functions[0]["extraction_evidence"]["stack_returns"],
+            [
+                {
+                    "instruction_offset": 0,
+                    "kind": "load_multiple_stack_return",
+                    "stack_delta": 4,
+                    "source_load_width": 4,
+                    "return_address_source": "stack_pointer",
+                    "registers_restored": ["pc"],
+                    "addressing_mode": "increment_after",
+                }
+            ],
+        )
+
+    def test_ldm_stack_return_requires_writeback(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "ldm-no-writeback.o"
+            write_arm_elf(elf, text=bytes.fromhex("00809de8"))
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(functions, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("indirect control flow", rejected[0]["reason"])
+
+    def test_post_indexed_stack_load_is_a_proven_return(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "stack-return.o"
+            write_arm_elf(elf, text=bytes.fromhex("08f09de4"))
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(functions), 1)
+        self.assertEqual(
+            functions[0]["extraction_evidence"]["stack_returns"],
+            [
+                {
+                    "instruction_offset": 0,
+                    "kind": "post_indexed_stack_return",
+                    "stack_delta": 8,
+                    "source_load_width": 4,
+                    "return_address_source": "stack_pointer",
+                }
+            ],
+        )
+
+    def test_conditional_post_indexed_stack_return_preserves_fallthrough(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "conditional-stack-return.o"
+            write_arm_elf(
+                elf,
+                text=bytes.fromhex(
+                    "08f09d14"  # ldrne pc, [sp], #8
+                    "1eff2fe1"  # bx lr on the fallthrough path
+                ),
+            )
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(functions), 1)
+        self.assertEqual(
+            functions[0]["extraction_evidence"]["stack_returns"],
+            [
+                {
+                    "instruction_offset": 0,
+                    "kind": "post_indexed_stack_return",
+                    "stack_delta": 8,
+                    "source_load_width": 4,
+                    "return_address_source": "stack_pointer",
+                    "condition": "ne",
+                    "fallthrough_preserves_stack": True,
+                }
+            ],
+        )
+
+    def test_post_indexed_non_stack_pc_load_remains_indirect(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "computed-return.o"
+            write_arm_elf(elf, text=bytes.fromhex("08f090e4"))
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(functions, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("indirect control flow", rejected[0]["reason"])
+
+    def test_recovers_only_guarded_bounded_thumb_jump_table(self) -> None:
+        # cmp r0,#1; bhi default; tbb [pc,r0]; two table bytes; three
+        # return blocks.  TBB targets are relative to its PC value at offset 8.
+        bounded = bytes.fromhex(
+            "012806d8dfe800f001030a207047142070471e207047"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "switch.o"
+            write_arm_elf(elf, text=bounded, thumb=True)
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(functions), 1)
+        function = functions[0]
+        self.assertTrue(function["has_switch"])
+        table = function["extraction_evidence"]["jump_tables"][0]
+        self.assertEqual(table["entry_count"], 2)
+        self.assertEqual(table["target_offsets"], [10, 14])
+        self.assertEqual(table["default_target"], 18)
+        self.assertEqual(table["bounds_proof"],
+                         "immediate_unsigned_guard_on_same_index_register")
+        self.assertEqual(function["embedded_data"][0]["bytes"], "0103")
+
+    def test_rejects_unguarded_thumb_jump_table(self) -> None:
+        unbounded = bytes.fromhex("dfe800f001030a20704714207047")
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "switch.o"
+            write_arm_elf(elf, text=unbounded, thumb=True)
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(functions, [])
+        self.assertIn("unresolved jump table", rejected[0]["reason"])
+
+    def test_recovers_only_exact_bounded_a32_branch_veneer_table(self) -> None:
+        bounded = bytes.fromhex(
+            "010050e3"  # cmp r0, #1
+            "00f18f90"  # addls pc, pc, r0, lsl #2
+            "030000ea"  # b default at offset 28
+            "000000ea"  # case 0 veneer -> offset 20
+            "000000ea"  # case 1 veneer -> offset 24
+            "1eff2fe1"  # case 0: bx lr
+            "1eff2fe1"  # case 1: bx lr
+            "1eff2fe1"  # default: bx lr
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "a32-switch.o"
+            write_arm_elf(elf, text=bounded)
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(functions), 1)
+        function = functions[0]
+        self.assertTrue(function["has_switch"])
+        self.assertFalse(function["has_indirect_control_flow"])
+        table = function["extraction_evidence"]["jump_tables"][0]
+        self.assertEqual(table["kind"], "a32_add_pc_branch_veneers")
+        self.assertEqual(table["maximum_index"], 1)
+        self.assertEqual(table["target_offsets"], [12, 16])
+        self.assertEqual(table["resolved_target_offsets"], [20, 24])
+        self.assertEqual(table["default_target"], 8)
+
+    def test_rejects_a32_jump_table_with_out_of_range_veneer(self) -> None:
+        unbounded_target = bytes.fromhex(
+            "010050e3"
+            "00f18f90"
+            "030000ea"
+            "000000ea"
+            "0a0000ea"  # case 1 veneer branches beyond the function
+            "1eff2fe1"
+            "1eff2fe1"
+            "1eff2fe1"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "a32-switch-near-miss.o"
+            write_arm_elf(elf, text=unbounded_target)
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(functions, [])
         self.assertIn("indirect control flow", rejected[0]["reason"])
 
 

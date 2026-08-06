@@ -26,7 +26,7 @@ _STRIDE_ROLES = {"pointer_array", "fixed_width", "unknown"}
 
 def plan_layouts(
     *,
-    provider: ModelProvider,
+    provider: ModelProvider | None,
     candidates: dict[str, Any],
     module_context: dict[str, Any],
     functions: list[dict[str, Any]],
@@ -40,6 +40,22 @@ def plan_layouts(
             "object_families": [],
             "unresolved_candidates": [],
         }
+
+    if provider is None:
+        # Layout admission is local to its consumers.  Freezing every observed
+        # candidate as unresolved lets independent functions proceed while the
+        # layout-sensitive functions still decline fail-closed.
+        return validate_and_freeze_layouts(
+            {
+                "object_families": [],
+                "unresolved_candidates": sorted(
+                    str(item["candidate_id"])
+                    for item in object_candidates
+                    if item.get("candidate_id")
+                ),
+            },
+            candidates,
+        )
 
     relevant_ids = {
         item["function_id"] for item in object_candidates if item.get("function_id")

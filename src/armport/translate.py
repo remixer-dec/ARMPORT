@@ -1,17 +1,43 @@
-"""Whole-function model translation orchestration."""
+"""Pluggable translation orchestration with the LLM compatibility engine."""
 
 from __future__ import annotations
 
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
+from collections.abc import Sequence
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
-from .errors import ProviderError
+from .edge_engine import EdgeTranslationEngine
+from .errors import InputError, ProviderError
 from .io import read_json, safe_name, stable_digest, write_json
 from .layout import layouts_for_function
 from .models import SCHEMA_VERSION, TranslationManifest
 from .provider import ModelProvider
+from .region_composer import (
+    REGION_COMPOSER_VERSION,
+    CompositionError,
+    RegionFragment,
+    compose_function,
+)
+from .rule_engine import RuleTranslationEngine
+from .translation_artifacts import (
+    TranslationEventLog,
+    publish_translation_artifacts,
+    write_translation_plan,
+)
+from .translation_engine import (
+    ENGINE_CONTRACT_VERSION,
+    LLM_ENGINE_VERSION,
+    EngineRequest,
+    EngineResult,
+    TranslationEngine,
+    TranslationRegion,
+    build_function_plan,
+    composition_regions_from_plan,
+    region_from_plan,
+)
 
 _FORBIDDEN_DIRECTIVES = {
     ".abort",
@@ -28,54 +54,322 @@ _RAW_CONTROL_TARGET = re.compile(
     r"(?:#?0x[0-9a-fA-F]{5,})",
     re.MULTILINE,
 )
+_FUNCTION_LEVEL_DIRECTIVES = {
+    ".text",
+    ".section",
+    ".global",
+    ".globl",
+    ".hidden",
+    ".type",
+    ".size",
+}
+
+
+class LlmTranslationEngine(TranslationEngine):
+    """Model-backed engine for whole functions and proven regions."""
+
+    name = "llm"
+    version = LLM_ENGINE_VERSION
+    capabilities = ("full_function", "instruction_run")
+
+    def __init__(self, provider: ModelProvider):
+        self.provider = provider
+
+    def translate(self, engine_request: EngineRequest) -> EngineResult:
+        is_region = engine_request.region.kind != "full_function"
+        request = build_translation_request(
+            packet=engine_request.packet,
+            module_context=engine_request.module_context,
+            layout_facts=engine_request.layout_facts,
+            target_style=engine_request.target_style,
+            target=engine_request.target,
+            function_plan=engine_request.function_plan,
+            region=engine_request.region,
+        )
+        try:
+            response = self.provider.invoke(request)
+            if response.get("status") in {"declined", "unsupported"}:
+                return EngineResult(
+                    status="declined",
+                    diagnostics=[
+                        str(response.get("reason", "model declined translation"))
+                    ],
+                )
+            assembly, analysis, metadata = _validate_translation_response(response)
+            _validate_layout_acknowledgement(
+                analysis, engine_request.layout_facts
+            )
+        except ProviderError as error:
+            return EngineResult(status="failed", diagnostics=[str(error)])
+
+        if is_region:
+            metadata = {
+                **metadata,
+                "assembly_kind": "region_body",
+                "boundary_contract": {
+                    "entry_state": engine_request.region.entry_state,
+                    "exit_state": engine_request.region.exit_state,
+                },
+            }
+        assembly_errors = (
+            _validate_region_assembly_text(assembly)
+            if is_region
+            else validate_model_assembly(
+                assembly, engine_request.packet["symbol"]
+            )
+        )
+        repair_attempts = 0
+        if assembly_errors:
+            repair_attempts = 1
+            repair_request = {
+                "contract_version": 2,
+                "task": "repair_translation",
+                "instructions": [
+                    "Repair the assembly policy defects without changing behavior.",
+                    (
+                        "Return one complete replacement region body; this is the "
+                        "only retry."
+                        if is_region
+                        else "Return one complete replacement function; this is "
+                        "the only retry."
+                    ),
+                ],
+                "response_schema": request["response_schema"],
+                "original_function": request["function"],
+                "function_plan": engine_request.function_plan,
+                "region": engine_request.region.to_dict(),
+                "previous_translation": assembly,
+                "previous_analysis": analysis,
+                "frozen_layout_facts": engine_request.layout_facts,
+                "diagnostics": [
+                    {
+                        "checker": "assembly_policy",
+                        "code": "invalid_model_assembly",
+                        "message": message,
+                        "severity": "error",
+                    }
+                    for message in assembly_errors
+                ],
+                "required_corrections": assembly_errors,
+            }
+            try:
+                repaired = self.provider.invoke(repair_request)
+                assembly, analysis, metadata = _validate_translation_response(
+                    repaired
+                )
+                _validate_layout_acknowledgement(
+                    analysis, engine_request.layout_facts
+                )
+                if is_region:
+                    metadata = {
+                        **metadata,
+                        "assembly_kind": "region_body",
+                        "boundary_contract": {
+                            "entry_state": engine_request.region.entry_state,
+                            "exit_state": engine_request.region.exit_state,
+                        },
+                    }
+                assembly_errors = (
+                    _validate_region_assembly_text(assembly)
+                    if is_region
+                    else validate_model_assembly(
+                        assembly, engine_request.packet["symbol"]
+                    )
+                )
+                if assembly_errors:
+                    raise ProviderError("; ".join(assembly_errors))
+            except ProviderError as error:
+                return EngineResult(
+                    status="failed",
+                    diagnostics=[str(error)],
+                    repair_attempts=repair_attempts,
+                )
+        return EngineResult(
+            status="translated",
+            assembly=assembly,
+            analysis=analysis,
+            metadata=metadata,
+            repair_attempts=repair_attempts,
+        )
 
 
 def translate_functions(
-    packets: list[dict[str, Any]],
+    packets: Sequence[dict[str, Any]],
     *,
-    provider: ModelProvider,
+    provider: ModelProvider | None,
     module_context: dict[str, Any],
     layout_candidates: dict[str, Any],
     frozen_layouts: dict[str, Any],
     generated_dir: Path,
     manifest_dir: Path,
     target_style: str = "unknown_production",
+    target: str = "aarch64-linux-android21",
+    translation_route: list[str] | None = None,
     jobs: int = 1,
     force: bool = False,
+    artifact_dir: Path | None = None,
+    engines: dict[str, TranslationEngine] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Translate every supported function, returning manifests and failures."""
 
     generated_dir.mkdir(parents=True, exist_ok=True)
     manifest_dir.mkdir(parents=True, exist_ok=True)
+    route = list(translation_route or ["llm"])
+    if not route:
+        raise InputError("translation route must contain at least one engine")
+    if len(route) != len(set(route)):
+        raise InputError("translation route cannot contain duplicate engines")
+    registry: dict[str, TranslationEngine] = {
+        "rules": RuleTranslationEngine(),
+    }
+    if provider is not None:
+        registry["llm"] = LlmTranslationEngine(provider)
+        registry["edge"] = EdgeTranslationEngine(provider)
+    if engines:
+        registry.update(engines)
+    missing_engines = [name for name in route if name not in registry]
+    if missing_engines:
+        raise InputError(
+            "translation engine is not available: " + missing_engines[0]
+        )
 
-    def process(packet: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    plans: list[dict[str, Any]] = []
+    for packet in packets:
+        layout_facts, _ = _layout_state_for_packet(
+            packet, layout_candidates, frozen_layouts
+        )
+        native_ownership = (
+            module_context.get("native_ownership_plan", {})
+            .get("functions", {})
+            .get(str(packet["function_id"]))
+        )
+        plans.append(
+            build_function_plan(
+                packet=packet,
+                related_prototypes=_related_prototypes(packet, module_context),
+                layout_facts=layout_facts,
+                target_style=target_style,
+                target=target,
+                route=route,
+                native_ownership=(
+                    native_ownership
+                    if isinstance(native_ownership, dict)
+                    else None
+                ),
+            )
+        )
+    plans_by_id = {str(item["function_id"]): item for item in plans}
+    event_log: TranslationEventLog | None = None
+    aggregate_plan: dict[str, Any] | None = None
+    if artifact_dir is not None:
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        aggregate_plan = write_translation_plan(
+            artifact_dir,
+            plans=plans,
+            route=route,
+            target=target,
+            target_style=target_style,
+            engines=[registry[name].identity() for name in route],
+        )
+        event_log = TranslationEventLog(
+            artifact_dir / "translation-events.jsonl"
+        )
+        event_log.emit(
+            "translation_session_started",
+            plan_digest=aggregate_plan["plan_digest"],
+            route=route,
+            target=target,
+            functions=len(packets),
+            force=force,
+        )
+
+    def process(
+        packet: dict[str, Any],
+    ) -> tuple[
+        dict[str, Any], dict[str, Any] | None, dict[str, Any]
+    ]:
         return _translate_one(
             packet=packet,
-            provider=provider,
+            function_plan=plans_by_id[str(packet["function_id"])],
+            route=route,
+            engines=registry,
             module_context=module_context,
             layout_candidates=layout_candidates,
             frozen_layouts=frozen_layouts,
             generated_dir=generated_dir,
             manifest_dir=manifest_dir,
             target_style=target_style,
+            target=target,
             force=force,
+            event_log=event_log,
         )
 
-    results: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
+    results: list[
+        tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]
+    ] = []
     if jobs <= 1:
         results = [process(packet) for packet in packets]
     else:
-        with ThreadPoolExecutor(max_workers=jobs) as executor:
-            futures = {executor.submit(process, packet): packet for packet in packets}
-            for future in as_completed(futures):
-                results.append(future.result())
+        results = _bounded_parallel_map(packets, process, jobs=jobs)
 
-    manifests = sorted((item[0] for item in results), key=lambda item: item["function_id"])
+    manifests = sorted(
+        (item[0] for item in results), key=lambda item: item["function_id"]
+    )
     failures = sorted(
         (item[1] for item in results if item[1] is not None),
         key=lambda item: item["function_id"],
     )
+    outcomes = sorted(
+        (item[2] for item in results), key=lambda item: item["function_id"]
+    )
+    if artifact_dir is not None:
+        _, engine_summary = publish_translation_artifacts(
+            artifact_dir,
+            packets=packets,
+            manifests=manifests,
+            outcomes=outcomes,
+        )
+        if event_log is not None:
+            event_log.emit(
+                "translation_session_completed",
+                plan_digest=(
+                    aggregate_plan.get("plan_digest") if aggregate_plan else None
+                ),
+                manifests=len(manifests),
+                failures=len(failures),
+                engine_counts=engine_summary.get("engines", {}),
+            )
     return manifests, failures
+
+
+def _bounded_parallel_map(
+    packets: Sequence[dict[str, Any]],
+    process: Any,
+    *,
+    jobs: int,
+) -> list[tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]]:
+    """Keep only a small packet window in memory while workers are active."""
+
+    iterator = iter(packets)
+    results: list[
+        tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]
+    ] = []
+    with ThreadPoolExecutor(max_workers=jobs) as executor:
+        pending: set[Any] = set()
+        for _ in range(max(jobs * 2, 1)):
+            try:
+                pending.add(executor.submit(process, next(iterator)))
+            except StopIteration:
+                break
+        while pending:
+            completed, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in completed:
+                results.append(future.result())
+                try:
+                    pending.add(executor.submit(process, next(iterator)))
+                except StopIteration:
+                    pass
+    return results
 
 
 def build_translation_request(
@@ -84,15 +378,31 @@ def build_translation_request(
     module_context: dict[str, Any],
     layout_facts: list[dict[str, Any]],
     target_style: str,
+    target: str = "aarch64-linux-android21",
+    function_plan: dict[str, Any] | None = None,
+    region: TranslationRegion | None = None,
 ) -> dict[str, Any]:
     related_prototypes = _related_prototypes(packet, module_context)
     related_lowerings = _related_import_lowerings(packet, module_context)
-    return {
-        "contract_version": 2,
-        "task": "translate_function",
-        "instructions": [
+    is_region = region is not None and region.kind != "full_function"
+    task_instructions = (
+        [
+            "Translate only the requested proven region into AArch64 body lines.",
+            "Honor its entry and exit state exactly; do not create a new ABI frame.",
+            "Keep planned source labels exactly so other regions can branch to them.",
+            "Emit no function, visibility, size, section, or include directives.",
+        ]
+        if is_region
+        else [
             "Recompile the complete ARMv7 function as native AArch64 assembly.",
             "Preserve observable behavior; regenerate control flow and stack frames.",
+        ]
+    )
+    return {
+        "contract_version": 2,
+        "task": "translate_region" if is_region else "translate_function",
+        "instructions": [
+            *task_instructions,
             "Use AAPCS64 and symbolic ELF references suitable for Android linking.",
             "Use the provided deterministic ARM-only import lowerings when relevant.",
             "Use frozen layout facts exactly. Do not independently move fields.",
@@ -117,10 +427,14 @@ def build_translation_request(
                 "assumptions": [],
             },
             "assembly": (
-                ".text\\n.p2align 2\\n.global SYMBOL\\n"
-                + ("" if packet["exported"] else ".hidden SYMBOL\\n")
-                + ".type SYMBOL, %function\\n"
-                "SYMBOL:\\n    ...\\n.size SYMBOL, .-SYMBOL\\n"
+                "AArch64 body lines only; local labels are allowed"
+                if is_region
+                else (
+                    ".text\\n.p2align 2\\n.global SYMBOL\\n"
+                    + ("" if packet["exported"] else ".hidden SYMBOL\\n")
+                    + ".type SYMBOL, %function\\n"
+                    "SYMBOL:\\n    ...\\n.size SYMBOL, .-SYMBOL\\n"
+                )
             ),
             "model_metadata": {},
         },
@@ -129,6 +443,7 @@ def build_translation_request(
             "abi": "AAPCS64",
             "platform": "android",
             "style": target_style,
+            "triple": target,
         },
         "function": {
             key: packet[key]
@@ -150,6 +465,13 @@ def build_translation_request(
         "known_prototypes": related_prototypes,
         "import_lowerings": related_lowerings,
         "frozen_layout_facts": layout_facts,
+        "function_plan": function_plan,
+        "region": region.to_dict() if region is not None else None,
+        "region_source_instructions": (
+            _source_instructions_for_region(packet, function_plan, region)
+            if is_region and function_plan is not None and region is not None
+            else []
+        ),
         "explicit_uncertainties": [
             field
             for family in layout_facts
@@ -185,18 +507,63 @@ def validate_model_assembly(assembly: str, symbol: str) -> list[str]:
     return errors
 
 
+def _validate_region_assembly_text(assembly: str) -> list[str]:
+    errors: list[str] = []
+    if not assembly.strip():
+        return ["region assembly is empty"]
+    if "```" in assembly:
+        errors.append("region assembly contains a Markdown code fence")
+    for line_number, line in enumerate(assembly.splitlines(), 1):
+        stripped = line.strip().lower()
+        directive = stripped.split(None, 1)[0] if stripped else ""
+        if directive in _FORBIDDEN_DIRECTIVES | _FUNCTION_LEVEL_DIRECTIVES:
+            errors.append(
+                f"line {line_number}: region contains forbidden directive {directive}"
+            )
+    if _RAW_CONTROL_TARGET.search(assembly):
+        errors.append("region assembly contains a raw absolute target")
+    return errors
+
+
+def _source_instructions_for_region(
+    packet: dict[str, Any],
+    function_plan: dict[str, Any],
+    region: TranslationRegion,
+) -> list[dict[str, Any]]:
+    planned = function_plan.get("instructions", [])
+    source = packet.get("instructions", [])
+    if not isinstance(planned, list) or not isinstance(source, list):
+        return []
+    by_id = {
+        str(plan_item["instruction_id"]): source_item
+        for plan_item, source_item in zip(planned, source)
+        if isinstance(plan_item, dict)
+        and plan_item.get("instruction_id")
+        and isinstance(source_item, dict)
+    }
+    return [
+        {"instruction_id": instruction_id, **by_id[instruction_id]}
+        for instruction_id in region.instruction_ids
+        if instruction_id in by_id
+    ]
+
+
 def _translate_one(
     *,
     packet: dict[str, Any],
-    provider: ModelProvider,
+    function_plan: dict[str, Any],
+    route: list[str],
+    engines: dict[str, TranslationEngine],
     module_context: dict[str, Any],
     layout_candidates: dict[str, Any],
     frozen_layouts: dict[str, Any],
     generated_dir: Path,
     manifest_dir: Path,
     target_style: str,
+    target: str,
     force: bool,
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    event_log: TranslationEventLog | None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
     function_id = packet["function_id"]
     file_stem = safe_name(function_id)
     source_path = generated_dir / f"{file_stem}.S"
@@ -204,50 +571,133 @@ def _translate_one(
     classification = packet.get("classification") or {}
     lane = classification.get("lane")
 
-    layout_facts: list[dict[str, Any]] = []
-    unresolved: list[str] = []
-    if lane == "context_sensitive":
-        layout_facts, unresolved = layouts_for_function(
-            function_id, layout_candidates, frozen_layouts
-        )
+    layout_facts, unresolved = _layout_state_for_packet(
+        packet, layout_candidates, frozen_layouts
+    )
+    engine_identities = [engines[name].identity() for name in route]
     source_digest = stable_digest(
         {
             "packet": packet,
+            "function_plan": function_plan,
             "layout_facts": layout_facts,
             "known_prototypes": _related_prototypes(packet, module_context),
             "import_lowerings": _related_import_lowerings(packet, module_context),
+            "behavior_differences": _function_evidence(
+                module_context.get("behavior_differences"), str(packet["function_id"])
+            ),
+            "mproj_evidence": _function_evidence(
+                module_context.get("mproj_evidence"), str(packet["function_id"])
+            ),
             "target_style": target_style,
-            "cache_contract_version": 4,
+            "target": target,
+            "translation_route": route,
+            "engines": engine_identities,
+            "cache_contract_version": 6,
         }
     )
+    outcome: dict[str, Any] = {
+        "function_id": function_id,
+        "cached": False,
+        "engine": None,
+        "engine_attempts": [],
+    }
 
-    if not force and source_path.exists() and manifest_path.exists():
+    verifier_diagnostics: list[dict[str, Any]] = []
+    if not force and manifest_path.exists():
         cached = read_json(manifest_path)
+        cache_matches = cached.get("source_digest") == source_digest
+        if cache_matches:
+            verifier_diagnostics = [
+                dict(item)
+                for item in cached.get("diagnostics", [])
+                if isinstance(item, dict)
+            ]
         if (
-            cached.get("source_digest") == source_digest
+            source_path.exists()
+            and cache_matches
             and cached.get("status") in {"translated", "verified"}
         ):
-            return cached, None
+            identity = cached.get("engine")
+            outcome["cached"] = True
+            outcome["engine"] = (
+                identity.get("name") if isinstance(identity, dict) else None
+            )
+            if event_log is not None:
+                event_log.emit(
+                    "function_cache_hit",
+                    function_id=function_id,
+                    plan_id=function_plan["plan_id"],
+                    source_digest=source_digest,
+                    engine=outcome["engine"],
+                )
+            return cached, None, outcome
+        cached_failure = (
+            _cached_terminal_failure(cached, route=route)
+            if cache_matches
+            else None
+        )
+        if cached_failure is not None:
+            attempts = cached.get("engine_attempts", [])
+            last_attempt = next(
+                (
+                    item
+                    for item in reversed(attempts)
+                    if isinstance(item, dict) and item.get("engine")
+                ),
+                None,
+            ) if isinstance(attempts, list) else None
+            outcome["cached"] = True
+            outcome["engine"] = (
+                str(last_attempt["engine"])
+                if isinstance(last_attempt, dict)
+                else None
+            )
+            if event_log is not None:
+                event_log.emit(
+                    "function_terminal_cache_hit",
+                    function_id=function_id,
+                    plan_id=function_plan["plan_id"],
+                    source_digest=source_digest,
+                    status=cached.get("status"),
+                    engine=outcome["engine"],
+                )
+            return cached, cached_failure, outcome
 
-    if lane == "unsupported":
+    unsupported_capable_route = any(
+        "classified_unsupported_full_function" in engines[name].capabilities
+        for name in route
+    )
+    if lane == "unsupported" and not unsupported_capable_route:
         reasons = classification.get("reasons", ["unsupported function"])
-        return _write_failure_manifest(
+        manifest, failure = _write_failure_manifest(
             manifest_path=manifest_path,
             function_id=function_id,
             source_digest=source_digest,
             status="unsupported",
             reasons=[str(item) for item in reasons],
+            engine_route=route,
+            function_plan=function_plan,
+            target=target,
         )
-    if lane not in {"direct", "context_sensitive"}:
-        return _write_failure_manifest(
+        _emit_function_completion(event_log, manifest)
+        return manifest, failure, outcome
+    if lane not in {"direct", "context_sensitive"} and not (
+        lane == "unsupported" and unsupported_capable_route
+    ):
+        manifest, failure = _write_failure_manifest(
             manifest_path=manifest_path,
             function_id=function_id,
             source_digest=source_digest,
             status="translation_failed",
             reasons=["function has not been classified"],
+            engine_route=route,
+            function_plan=function_plan,
+            target=target,
         )
+        _emit_function_completion(event_log, manifest)
+        return manifest, failure, outcome
     if unresolved:
-        return _write_failure_manifest(
+        manifest, failure = _write_failure_manifest(
             manifest_path=manifest_path,
             function_id=function_id,
             source_digest=source_digest,
@@ -256,84 +706,766 @@ def _translate_one(
                 "layout planning left unresolved candidates: "
                 + ", ".join(sorted(unresolved))
             ],
+            engine_route=route,
+            function_plan=function_plan,
+            target=target,
         )
+        _emit_function_completion(event_log, manifest)
+        return manifest, failure, outcome
 
-    request = build_translation_request(
+    failure_reasons: list[str] = []
+    attempts: list[dict[str, Any]] = []
+
+    composition, region_attempts, region_reasons = _try_region_composition(
         packet=packet,
+        function_plan=function_plan,
+        route=route,
+        engines=engines,
         module_context=module_context,
         layout_facts=layout_facts,
+        manifest_dir=manifest_dir,
         target_style=target_style,
+        target=target,
+        source_digest=source_digest,
+        force=force,
+        event_log=event_log,
+        verifier_diagnostics=verifier_diagnostics,
     )
-    try:
-        response = provider.invoke(request)
-        assembly, analysis, metadata = _validate_translation_response(response)
-        _validate_layout_acknowledgement(analysis, layout_facts)
-    except ProviderError as error:
-        return _write_failure_manifest(
-            manifest_path=manifest_path,
+    attempts.extend(region_attempts)
+    outcome["engine_attempts"] = attempts
+    if composition is not None:
+        assembly, analysis, metadata, result_id, engine_identity, region_ids = (
+            composition
+        )
+        source_path.write_text(assembly.rstrip() + "\n", encoding="utf-8")
+        manifest = TranslationManifest(
             function_id=function_id,
             source_digest=source_digest,
-            status="translation_failed",
-            reasons=[str(error)],
-        )
+            status="translated",
+            output_file=str(source_path),
+            analysis=analysis,
+            assumptions=[
+                str(item) for item in analysis.get("assumptions", [])
+            ],
+            attempt=max(
+                (
+                    int(item.get("repair_attempts", 0))
+                    for item in attempts
+                    if item.get("selected_for_composition")
+                ),
+                default=0,
+            ),
+            model_metadata=metadata,
+            engine=engine_identity,
+            engine_route=route,
+            function_plan_id=str(function_plan["plan_id"]),
+            region_ids=region_ids,
+            engine_result_id=result_id,
+            engine_attempts=attempts,
+            target={"triple": target, "style": target_style},
+        ).to_dict()
+        write_json(manifest_path, manifest)
+        outcome["engine"] = "composed"
+        outcome["composition"] = True
+        _emit_function_completion(event_log, manifest)
+        return manifest, None, outcome
 
-    assembly_errors = validate_model_assembly(assembly, packet["symbol"])
-    attempt = 0
-    if assembly_errors:
-        attempt = 1
-        repair_request = {
-            "contract_version": 2,
-            "task": "repair_translation",
-            "instructions": [
-                "Repair the assembly policy defects without changing behavior.",
-                "Return one complete replacement function; this is the only retry.",
-            ],
-            "response_schema": request["response_schema"],
-            "original_function": request["function"],
-            "previous_translation": assembly,
-            "previous_analysis": analysis,
-            "frozen_layout_facts": layout_facts,
-            "diagnostics": [
-                {
-                    "checker": "assembly_policy",
-                    "code": "invalid_model_assembly",
-                    "message": message,
-                    "severity": "error",
-                }
-                for message in assembly_errors
-            ],
-            "required_corrections": assembly_errors,
-        }
-        try:
-            repaired = provider.invoke(repair_request)
-            assembly, analysis, metadata = _validate_translation_response(repaired)
-            _validate_layout_acknowledgement(analysis, layout_facts)
-            assembly_errors = validate_model_assembly(assembly, packet["symbol"])
-            if assembly_errors:
-                raise ProviderError("; ".join(assembly_errors))
-        except ProviderError as error:
-            return _write_failure_manifest(
-                manifest_path=manifest_path,
-                function_id=function_id,
-                source_digest=source_digest,
-                status="translation_failed",
-                reasons=[str(error)],
-                attempt=attempt,
+    failure_reasons.extend(region_reasons)
+    region = region_from_plan(function_plan)
+    for route_index, engine_name in enumerate(route):
+        if (
+            lane == "unsupported"
+            and "classified_unsupported_full_function"
+            not in engines[engine_name].capabilities
+        ):
+            failure_reasons.append(
+                f"{engine_name}: engine does not prove classified-unsupported functions"
             )
+            continue
+        result, attempt_record = _run_engine_attempt(
+            packet=packet,
+            function_plan=function_plan,
+            region=region,
+            engine_name=engine_name,
+            engine=engines[engine_name],
+            route_index=route_index,
+            module_context=module_context,
+            layout_facts=layout_facts,
+            target_style=target_style,
+            target=target,
+            source_digest=source_digest,
+            event_log=event_log,
+            prior_attempts=attempts,
+            verifier_diagnostics=verifier_diagnostics,
+        )
+        attempts.append(attempt_record)
+        outcome["engine_attempts"] = attempts
+        if result.status != "translated":
+            reasons = result.diagnostics or [f"{engine_name} declined the region"]
+            failure_reasons.extend(
+                f"{engine_name}: {reason}" for reason in reasons
+            )
+            continue
 
-    source_path.write_text(assembly.rstrip() + "\n", encoding="utf-8")
-    manifest = TranslationManifest(
+        assert result.assembly is not None
+        source_path.write_text(
+            result.assembly.rstrip() + "\n", encoding="utf-8"
+        )
+        manifest = TranslationManifest(
+            function_id=function_id,
+            source_digest=source_digest,
+            status="translated",
+            output_file=str(source_path),
+            analysis=result.analysis,
+            assumptions=[
+                str(item) for item in result.analysis.get("assumptions", [])
+            ],
+            attempt=result.repair_attempts,
+            model_metadata=result.metadata,
+            engine=engines[engine_name].identity(),
+            engine_route=route,
+            function_plan_id=str(function_plan["plan_id"]),
+            region_ids=[region.region_id],
+            engine_result_id=str(attempt_record["result_id"]),
+            engine_attempts=attempts,
+            target={"triple": target, "style": target_style},
+        ).to_dict()
+        write_json(manifest_path, manifest)
+        outcome["engine"] = engine_name
+        _emit_function_completion(event_log, manifest)
+        return manifest, None, outcome
+
+    manifest, failure = _write_failure_manifest(
+        manifest_path=manifest_path,
         function_id=function_id,
         source_digest=source_digest,
-        status="translated",
-        output_file=str(source_path),
-        analysis=analysis,
-        assumptions=[str(item) for item in analysis.get("assumptions", [])],
-        attempt=attempt,
-        model_metadata=metadata,
-    ).to_dict()
-    write_json(manifest_path, manifest)
-    return manifest, None
+        status="translation_failed",
+        reasons=failure_reasons or ["translation route produced no result"],
+        attempt=max(
+            (int(item.get("repair_attempts", 0)) for item in attempts),
+            default=0,
+        ),
+        engine_route=route,
+        function_plan=function_plan,
+        engine_attempts=attempts,
+        target=target,
+    )
+    _emit_function_completion(event_log, manifest)
+    return manifest, failure, outcome
+
+
+def _try_region_composition(
+    *,
+    packet: dict[str, Any],
+    function_plan: dict[str, Any],
+    route: list[str],
+    engines: dict[str, TranslationEngine],
+    module_context: dict[str, Any],
+    layout_facts: list[dict[str, Any]],
+    manifest_dir: Path,
+    target_style: str,
+    target: str,
+    source_digest: str,
+    force: bool,
+    event_log: TranslationEventLog | None,
+    verifier_diagnostics: list[dict[str, Any]],
+) -> tuple[
+    tuple[
+        str,
+        dict[str, Any],
+        dict[str, Any],
+        str,
+        dict[str, Any],
+        list[str],
+    ]
+    | None,
+    list[dict[str, Any]],
+    list[str],
+]:
+    """Try an exact region cover before the safe whole-function fallback."""
+
+    regions = composition_regions_from_plan(function_plan)
+    if not regions:
+        return None, [], []
+
+    attempts: list[dict[str, Any]] = []
+    failure_reasons: list[str] = []
+    selected: list[
+        tuple[TranslationRegion, EngineResult, dict[str, Any]]
+    ] = []
+    fragment_root = (
+        manifest_dir / "regions" / safe_name(str(packet["function_id"]))
+    )
+    for region in regions:
+        accepted: tuple[EngineResult, dict[str, Any]] | None = None
+        for route_index, engine_name in enumerate(route):
+            artifact_path = fragment_root / (
+                f"{region.region_id}-{safe_name(engine_name)}.json"
+            )
+            result, record = _run_engine_attempt(
+                packet=packet,
+                function_plan=function_plan,
+                region=region,
+                engine_name=engine_name,
+                engine=engines[engine_name],
+                route_index=route_index,
+                module_context=module_context,
+                layout_facts=layout_facts,
+                target_style=target_style,
+                target=target,
+                source_digest=source_digest,
+                event_log=event_log,
+                fragment_artifact_path=artifact_path,
+                fragment_artifact=str(artifact_path.relative_to(manifest_dir)),
+                force=force,
+                prior_attempts=attempts,
+                verifier_diagnostics=verifier_diagnostics,
+            )
+            attempts.append(record)
+            if result.status == "translated":
+                accepted = result, record
+                break
+            reasons = result.diagnostics or [
+                f"{engine_name} declined region {region.region_id}"
+            ]
+            failure_reasons.extend(
+                f"{engine_name}/{region.region_id}: {reason}"
+                for reason in reasons
+            )
+        if accepted is None:
+            if event_log is not None:
+                event_log.emit(
+                    "function_composition_abandoned",
+                    function_id=packet["function_id"],
+                    plan_id=function_plan["plan_id"],
+                    uncovered_region_id=region.region_id,
+                    reason="route left the region uncovered",
+                )
+            return None, attempts, failure_reasons
+        selected.append((region, *accepted))
+
+    fragments = [
+        RegionFragment(
+            region_id=region.region_id,
+            engine=str(record["engine"]),
+            engine_result_id=str(record["result_id"]),
+            instruction_ids=region.instruction_ids,
+            entry_state=region.entry_state,
+            exit_state=region.exit_state,
+            assembly_body=result.assembly or "",
+        )
+        for region, result, record in selected
+    ]
+    try:
+        assembly, composition = compose_function(
+            packet=packet,
+            function_plan=function_plan,
+            fragments=fragments,
+        )
+    except CompositionError as error:
+        failure_reasons.append(f"composer: {error}")
+        if event_log is not None:
+            event_log.emit(
+                "function_composition_abandoned",
+                function_id=packet["function_id"],
+                plan_id=function_plan["plan_id"],
+                reason=str(error),
+            )
+        return None, attempts, failure_reasons
+
+    assembly_errors = validate_model_assembly(
+        assembly, str(packet["symbol"])
+    )
+    if assembly_errors:
+        failure_reasons.extend(
+            f"composer: {message}" for message in assembly_errors
+        )
+        if event_log is not None:
+            event_log.emit(
+                "function_composition_abandoned",
+                function_id=packet["function_id"],
+                plan_id=function_plan["plan_id"],
+                reason="; ".join(assembly_errors),
+            )
+        return None, attempts, failure_reasons
+
+    result_id = "result-" + stable_digest(
+        {
+            "composer": REGION_COMPOSER_VERSION,
+            "plan_id": function_plan["plan_id"],
+            "fragment_result_ids": [
+                record["result_id"] for _, _, record in selected
+            ],
+            "assembly": assembly,
+        }
+    )[:20]
+    matched_rules = [
+        rule
+        for _, result, _ in selected
+        for rule in result.metadata.get("matched_rules", [])
+        if isinstance(rule, dict)
+    ]
+    for _, _, record in selected:
+        record["selected_for_composition"] = True
+        record["composition_result_id"] = result_id
+    analysis = {
+        "function_kind": "verified_region_composition",
+        "argument_roles": {},
+        "control_flow_changes": [],
+        "layout_facts_used": [
+            str(item["object_family"])
+            for item in layout_facts
+            if item.get("object_family")
+        ],
+        "assumptions": [],
+    }
+    metadata = {
+        "assembly_kind": "complete_function",
+        "composition": composition,
+        "matched_rules": matched_rules,
+    }
+    identity = {
+        "contract_version": ENGINE_CONTRACT_VERSION,
+        "name": "composed",
+        "version": REGION_COMPOSER_VERSION,
+        "capabilities": ["mixed_regions", "whole_function"],
+    }
+    if event_log is not None:
+        event_log.emit(
+            "function_composition_completed",
+            function_id=packet["function_id"],
+            plan_id=function_plan["plan_id"],
+            result_id=result_id,
+            region_ids=[region.region_id for region in regions],
+            engines=[record["engine"] for _, _, record in selected],
+        )
+    return (
+        assembly,
+        analysis,
+        metadata,
+        result_id,
+        identity,
+        [region.region_id for region in regions],
+    ), attempts, failure_reasons
+
+
+def _run_engine_attempt(
+    *,
+    packet: dict[str, Any],
+    function_plan: dict[str, Any],
+    region: TranslationRegion,
+    engine_name: str,
+    engine: TranslationEngine,
+    route_index: int,
+    module_context: dict[str, Any],
+    layout_facts: list[dict[str, Any]],
+    target_style: str,
+    target: str,
+    source_digest: str,
+    event_log: TranslationEventLog | None,
+    fragment_artifact_path: Path | None = None,
+    fragment_artifact: str | None = None,
+    force: bool = False,
+    prior_attempts: list[dict[str, Any]] | None = None,
+    verifier_diagnostics: list[dict[str, Any]] | None = None,
+) -> tuple[EngineResult, dict[str, Any]]:
+    prior_attempts = list(prior_attempts or [])
+    verifier_diagnostics = list(verifier_diagnostics or [])
+    engine_input_digest = stable_digest(
+        {
+            "packet": packet,
+            "engine": engine.identity(),
+            "function_plan": function_plan,
+            "region": region.to_dict(),
+            "module_context": module_context,
+            "layout_facts": layout_facts,
+            "target_style": target_style,
+            "target": target,
+            "prior_attempts": [
+                _stable_attempt_context(item) for item in prior_attempts
+            ],
+            "verifier_diagnostics": verifier_diagnostics,
+        }
+    )
+    attempt_id = "attempt-" + stable_digest(
+        {
+            "source_digest": source_digest,
+            "engine": engine.identity(),
+            "route_index": route_index,
+            "region_id": region.region_id,
+        }
+    )[:20]
+    if fragment_artifact_path is not None and not force:
+        cached = _load_region_fragment(
+            fragment_artifact_path,
+            function_id=str(packet["function_id"]),
+            plan_id=str(function_plan["plan_id"]),
+            region=region,
+            engine=engine,
+            engine_name=engine_name,
+            input_digest=engine_input_digest,
+            layout_facts=layout_facts,
+        )
+        if cached is not None:
+            result, record = cached
+            record["cached"] = True
+            record["duration_ms"] = 0.0
+            record["fragment_artifact"] = fragment_artifact
+            if event_log is not None:
+                event_log.emit(
+                    "region_fragment_cache_hit",
+                    function_id=packet["function_id"],
+                    plan_id=function_plan["plan_id"],
+                    region_id=region.region_id,
+                    attempt_id=record["attempt_id"],
+                    result_id=record["result_id"],
+                    engine=engine_name,
+                    input_digest=engine_input_digest,
+                )
+            return result, record
+
+    if event_log is not None:
+        event_log.emit(
+            "engine_attempt_started",
+            function_id=packet["function_id"],
+            plan_id=function_plan["plan_id"],
+            region_id=region.region_id,
+            attempt_id=attempt_id,
+            engine=engine.identity(),
+            input_digest=engine_input_digest,
+        )
+    started = time.perf_counter_ns()
+    try:
+        result = engine.translate(
+            EngineRequest(
+                packet=packet,
+                function_plan=function_plan,
+                region=region,
+                module_context=module_context,
+                layout_facts=layout_facts,
+                target_style=target_style,
+                target=target,
+                prior_attempts=tuple(prior_attempts),
+                verifier_diagnostics=tuple(verifier_diagnostics),
+            )
+        )
+    except Exception as error:  # Engine extensions must fail as records.
+        result = EngineResult(status="failed", diagnostics=[str(error)])
+    result = _normalize_engine_result(result)
+    duration_ms = round((time.perf_counter_ns() - started) / 1_000_000, 3)
+    if result.status == "translated":
+        result = (
+            _validate_engine_result(result, packet, layout_facts)
+            if region.kind == "full_function"
+            else _validate_region_engine_result(result, region, layout_facts)
+        )
+    output_digest = stable_digest(
+        {
+            "status": result.status,
+            "assembly": result.assembly,
+            "analysis": result.analysis,
+            "metadata": result.metadata,
+            "diagnostics": result.diagnostics,
+        }
+    )
+    result_id = "result-" + stable_digest(
+        {"attempt_id": attempt_id, "output_digest": output_digest}
+    )[:20]
+    record = {
+        "attempt_id": attempt_id,
+        "result_id": result_id,
+        "engine": engine_name,
+        "engine_version": engine.version,
+        "engine_contract_version": engine.identity()["contract_version"],
+        "region_id": region.region_id,
+        "kind": "whole_function" if region.kind == "full_function" else "region",
+        "input_digest": engine_input_digest,
+        "output_digest": output_digest,
+        "status": result.status,
+        "duration_ms": duration_ms,
+        "repair_attempts": result.repair_attempts,
+        "diagnostics": list(result.diagnostics),
+        "reason_codes": _reason_codes(result.metadata),
+        "case_id": result.metadata.get("case_id"),
+        "case_digest": result.metadata.get("case_digest"),
+        "proposal_kind": result.metadata.get("proposal_kind"),
+        "reported_usage": _reported_metadata(result.metadata, "usage"),
+        "reported_cost": _reported_metadata(result.metadata, "cost"),
+    }
+    if fragment_artifact is not None:
+        record["fragment_artifact"] = fragment_artifact
+    if fragment_artifact_path is not None:
+        write_json(
+            fragment_artifact_path,
+            {
+                "schema_version": 1,
+                "kind": "region_attempt",
+                "function_id": packet["function_id"],
+                "plan_id": function_plan["plan_id"],
+                "region": region.to_dict(),
+                "engine": engine.identity(),
+                "input_digest": engine_input_digest,
+                "attempt": record,
+                "result": _engine_result_to_dict(result),
+                "validation_status": (
+                    "passed" if result.status == "translated" else "not_translated"
+                ),
+                "verification_status": "pending",
+            },
+        )
+    if event_log is not None:
+        event_log.emit(
+            "engine_attempt_completed",
+            function_id=packet["function_id"],
+            plan_id=function_plan["plan_id"],
+            region_id=region.region_id,
+            attempt_id=attempt_id,
+            result_id=result_id,
+            engine=engine_name,
+            status=result.status,
+            duration_ms=duration_ms,
+            diagnostics=list(result.diagnostics),
+        )
+    return result, record
+
+
+def _stable_attempt_context(value: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value.get(key)
+        for key in (
+            "attempt_id",
+            "result_id",
+            "engine",
+            "engine_version",
+            "region_id",
+            "kind",
+            "status",
+            "diagnostics",
+            "reason_codes",
+            "verification_status",
+        )
+    }
+
+
+def _normalize_engine_result(value: Any) -> EngineResult:
+    if not isinstance(value, EngineResult):
+        return EngineResult(
+            status="failed",
+            diagnostics=["translation engine returned an invalid result"],
+        )
+    if value.status not in {"translated", "declined", "failed"}:
+        return EngineResult(
+            status="failed",
+            diagnostics=[
+                f"translation engine returned invalid status {value.status!r}"
+            ],
+        )
+    if not isinstance(value.metadata, dict):
+        return EngineResult(
+            status="failed",
+            diagnostics=["translation engine metadata must be an object"],
+        )
+    if not isinstance(value.diagnostics, list):
+        return EngineResult(
+            status="failed",
+            diagnostics=["translation engine diagnostics must be an array"],
+        )
+    return value
+
+
+def _validate_region_engine_result(
+    result: EngineResult,
+    region: TranslationRegion,
+    layout_facts: list[dict[str, Any]],
+) -> EngineResult:
+    if not isinstance(result.assembly, str) or not result.assembly.strip():
+        return EngineResult(
+            status="failed",
+            diagnostics=["translated region assembly must be a non-empty string"],
+        )
+    if not isinstance(result.analysis, dict):
+        return EngineResult(
+            status="failed",
+            diagnostics=["translated region analysis must be an object"],
+        )
+    try:
+        _validate_layout_acknowledgement(result.analysis, layout_facts)
+    except ProviderError as error:
+        return EngineResult(status="failed", diagnostics=[str(error)])
+    errors = _validate_region_assembly_text(result.assembly)
+    if result.metadata.get("assembly_kind") != "region_body":
+        errors.append("region result does not declare assembly_kind=region_body")
+    boundary = result.metadata.get("boundary_contract")
+    if not isinstance(boundary, dict) or boundary != {
+        "entry_state": region.entry_state,
+        "exit_state": region.exit_state,
+    }:
+        errors.append("region result changed its boundary-state contract")
+    if errors:
+        return EngineResult(status="failed", diagnostics=errors)
+    return result
+
+
+def _engine_result_to_dict(result: EngineResult) -> dict[str, Any]:
+    return {
+        "status": result.status,
+        "assembly": result.assembly,
+        "analysis": result.analysis,
+        "metadata": result.metadata,
+        "diagnostics": result.diagnostics,
+        "repair_attempts": result.repair_attempts,
+    }
+
+
+def _load_region_fragment(
+    path: Path,
+    *,
+    function_id: str,
+    plan_id: str,
+    region: TranslationRegion,
+    engine: TranslationEngine,
+    engine_name: str,
+    input_digest: str,
+    layout_facts: list[dict[str, Any]],
+) -> tuple[EngineResult, dict[str, Any]] | None:
+    if not path.is_file():
+        return None
+    try:
+        value = read_json(path)
+        if (
+            value.get("schema_version") != 1
+            or value.get("kind") != "region_attempt"
+            or value.get("function_id") != function_id
+            or value.get("plan_id") != plan_id
+            or value.get("region") != region.to_dict()
+            or value.get("engine") != engine.identity()
+            or value.get("input_digest") != input_digest
+            or value.get("validation_status") != "passed"
+            or value.get("verification_status") in {"failed", "superseded"}
+        ):
+            return None
+        raw_result = value.get("result")
+        raw_attempt = value.get("attempt")
+        if not isinstance(raw_result, dict) or not isinstance(raw_attempt, dict):
+            return None
+        result = EngineResult(
+            status=raw_result.get("status"),
+            assembly=raw_result.get("assembly"),
+            analysis=raw_result.get("analysis", {}),
+            metadata=raw_result.get("metadata", {}),
+            diagnostics=raw_result.get("diagnostics", []),
+            repair_attempts=int(raw_result.get("repair_attempts", 0)),
+        )
+        result = _normalize_engine_result(result)
+        result = _validate_region_engine_result(result, region, layout_facts)
+        if result.status != "translated":
+            return None
+        output_digest = stable_digest(
+            {
+                "status": result.status,
+                "assembly": result.assembly,
+                "analysis": result.analysis,
+                "metadata": result.metadata,
+                "diagnostics": result.diagnostics,
+            }
+        )
+        attempt_id = raw_attempt.get("attempt_id")
+        if (
+            not isinstance(attempt_id, str)
+            or raw_attempt.get("input_digest") != input_digest
+            or raw_attempt.get("region_id") != region.region_id
+            or raw_attempt.get("engine") != engine_name
+            or raw_attempt.get("engine_version") != engine.version
+            or raw_attempt.get("status") != "translated"
+            or raw_attempt.get("output_digest") != output_digest
+            or raw_attempt.get("result_id")
+            != "result-"
+            + stable_digest(
+                {"attempt_id": attempt_id, "output_digest": output_digest}
+            )[:20]
+        ):
+            return None
+        return result, dict(raw_attempt)
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _validate_engine_result(
+    result: EngineResult,
+    packet: dict[str, Any],
+    layout_facts: list[dict[str, Any]],
+) -> EngineResult:
+    if not isinstance(result.assembly, str):
+        return EngineResult(
+            status="failed",
+            diagnostics=["translated engine result assembly must be a string"],
+            repair_attempts=result.repair_attempts,
+        )
+    if not isinstance(result.analysis, dict):
+        return EngineResult(
+            status="failed",
+            diagnostics=["translated engine result analysis must be an object"],
+            repair_attempts=result.repair_attempts,
+        )
+    try:
+        _validate_layout_acknowledgement(result.analysis, layout_facts)
+    except ProviderError as error:
+        return EngineResult(
+            status="failed",
+            diagnostics=[str(error)],
+            repair_attempts=result.repair_attempts,
+        )
+    errors = validate_model_assembly(result.assembly, str(packet["symbol"]))
+    if errors:
+        return EngineResult(
+            status="failed",
+            diagnostics=errors,
+            repair_attempts=result.repair_attempts,
+        )
+    return result
+
+
+def _layout_state_for_packet(
+    packet: dict[str, Any],
+    layout_candidates: dict[str, Any],
+    frozen_layouts: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    classification = packet.get("classification") or {}
+    if classification.get("lane") != "context_sensitive":
+        return [], []
+    return layouts_for_function(
+        str(packet["function_id"]), layout_candidates, frozen_layouts
+    )
+
+
+def _reported_metadata(metadata: dict[str, Any], key: str) -> Any:
+    value = metadata.get(key)
+    if isinstance(value, (dict, int, float)) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _reason_codes(metadata: dict[str, Any]) -> list[str]:
+    value = metadata.get("reason_codes", [])
+    if not isinstance(value, list):
+        return []
+    return [str(item) for item in value if isinstance(item, str) and item]
+
+
+def _emit_function_completion(
+    event_log: TranslationEventLog | None, manifest: dict[str, Any]
+) -> None:
+    if event_log is None:
+        return
+    engine = manifest.get("engine")
+    event_log.emit(
+        "function_translation_completed",
+        function_id=manifest["function_id"],
+        plan_id=manifest.get("function_plan_id"),
+        status=manifest.get("status"),
+        engine=(engine.get("name") if isinstance(engine, dict) else None),
+        result_id=manifest.get("engine_result_id"),
+    )
 
 
 def _validate_translation_response(
@@ -412,6 +1544,49 @@ def _related_import_lowerings(
     }
 
 
+def _function_evidence(value: Any, function_id: str) -> Any:
+    if isinstance(value, dict) and function_id in value:
+        return value[function_id]
+    return value
+
+
+def _cached_terminal_failure(
+    manifest: dict[str, Any], *, route: list[str]
+) -> dict[str, Any] | None:
+    """Rebuild one exact deterministic failure without rerunning its route."""
+
+    status = manifest.get("status")
+    cacheable = status in {"unsupported", "unsupported_layout"} or (
+        status == "translation_failed" and route == ["rules"]
+    )
+    if (
+        not cacheable
+        or manifest.get("output_file") is not None
+        or manifest.get("engine_route") != route
+        or not isinstance(manifest.get("function_id"), str)
+    ):
+        return None
+    diagnostics = manifest.get("diagnostics")
+    if not isinstance(diagnostics, list) or not diagnostics:
+        return None
+    reasons = [
+        str(item["message"])
+        for item in diagnostics
+        if isinstance(item, dict)
+        and item.get("checker") == "orchestrator"
+        and isinstance(item.get("message"), str)
+        and item["message"]
+    ]
+    if not reasons:
+        return None
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "function_id": manifest["function_id"],
+        "status": status,
+        "reasons": reasons,
+    }
+
+
 def _write_failure_manifest(
     *,
     manifest_path: Path,
@@ -420,6 +1595,10 @@ def _write_failure_manifest(
     status: str,
     reasons: list[str],
     attempt: int = 0,
+    engine_route: list[str] | None = None,
+    function_plan: dict[str, Any] | None = None,
+    engine_attempts: list[dict[str, Any]] | None = None,
+    target: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     diagnostics = [
         {
@@ -440,6 +1619,17 @@ def _write_failure_manifest(
         assumptions=[],
         attempt=attempt,
         diagnostics=diagnostics,
+        engine_route=list(engine_route or []),
+        function_plan_id=(
+            str(function_plan["plan_id"]) if function_plan else None
+        ),
+        region_ids=(
+            [str(item["region_id"]) for item in function_plan.get("regions", [])]
+            if function_plan
+            else []
+        ),
+        engine_attempts=list(engine_attempts or []),
+        target={"triple": target} if target else {},
     ).to_dict()
     write_json(manifest_path, manifest)
     failure = {

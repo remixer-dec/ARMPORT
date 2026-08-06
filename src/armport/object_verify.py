@@ -47,6 +47,11 @@ def inspect_function_object(
     source_globals: list[str] | None = None,
     prototype: dict[str, Any] | None = None,
     known_prototypes: dict[str, Any] | None = None,
+    approved_indirect_mnemonics: set[str] | None = None,
+    allow_native_unwind: bool = False,
+    entry_symbols: list[str] | None = None,
+    stateful_entries: list[dict[str, Any]] | None = None,
+    alias_symbols: list[str] | None = None,
 ) -> tuple[dict[str, Any], list[CheckDiagnostic]]:
     """Disassemble one ET_REL function and check its real CFG and relocations."""
 
@@ -60,6 +65,13 @@ def inspect_function_object(
         "relocations": [],
         "calls": [],
         "global_references": [],
+        "approved_indirect_mnemonics": sorted(approved_indirect_mnemonics or set()),
+        "native_unwind_allowed": allow_native_unwind,
+        "entry_symbols": sorted(entry_symbols or []),
+        "stateful_entries": sorted(
+            stateful_entries or [], key=lambda item: str(item.get("name", ""))
+        ),
+        "alias_symbols": sorted(alias_symbols or []),
     }
     try:
         (
@@ -87,10 +99,22 @@ def inspect_function_object(
                 return report, diagnostics
 
             definitions = []
+            definitions_by_name: dict[str, list[Any]] = {}
             for section in elf.iter_sections():
                 if not isinstance(section, SymbolTableSection):
                     continue
                 for candidate in section.iter_symbols():
+                    if candidate.name in {
+                        *(entry_symbols or []),
+                        *(
+                            str(item.get("name", ""))
+                            for item in (stateful_entries or [])
+                        ),
+                        *(alias_symbols or []),
+                    }:
+                        definitions_by_name.setdefault(candidate.name, []).append(
+                            candidate
+                        )
                     if (
                         candidate.name == symbol
                         and candidate["st_shndx"] != "SHN_UNDEF"
@@ -116,6 +140,125 @@ def inspect_function_object(
                 return report, diagnostics
             section_index, start, size = next(iter(unique))
             section = elf.get_section(section_index)
+            if size <= 0 or start < 0 or start + size > int(section["sh_size"]):
+                diagnostics.append(
+                    _error(
+                        "object_function_range_invalid",
+                        "function symbol has an empty or out-of-range extent",
+                    )
+                )
+                return report, diagnostics
+            if start % 4 or size % 4 or int(section["sh_addralign"]) < 4:
+                diagnostics.append(
+                    _error(
+                        "object_instruction_boundary_invalid",
+                        (
+                            "AArch64 function start, size, and section alignment "
+                            "must preserve four-byte instruction boundaries"
+                        ),
+                    )
+                )
+                return report, diagnostics
+            entry_addresses: set[int] = {start}
+            for entry_symbol in sorted(set(entry_symbols or [])):
+                entry_definitions = definitions_by_name.get(entry_symbol, [])
+                entry_unique = {
+                    (
+                        int(item["st_shndx"]),
+                        int(item["st_value"]),
+                        int(item["st_size"]),
+                    )
+                    for item in entry_definitions
+                    if isinstance(item["st_shndx"], int)
+                    and str(item["st_info"]["type"]) == "STT_FUNC"
+                }
+                if len(entry_unique) != 1:
+                    diagnostics.append(
+                        _error(
+                            "object_entry_definition_invalid",
+                            f"expected one exact object entry for {entry_symbol!r}",
+                        )
+                    )
+                    continue
+                entry_section, entry_start, entry_size = next(iter(entry_unique))
+                if (
+                    entry_section != section_index
+                    or entry_start <= start
+                    or entry_start >= start + size
+                    or entry_size <= 0
+                    or entry_start + entry_size > start + size
+                    or entry_start % 4
+                    or entry_size % 4
+                ):
+                    diagnostics.append(
+                        _error(
+                            "object_entry_range_invalid",
+                            f"native entry {entry_symbol!r} is outside its ownership body",
+                        )
+                    )
+                    continue
+                entry_addresses.add(entry_start)
+            for stateful_entry in sorted(
+                stateful_entries or [], key=lambda item: str(item.get("name", ""))
+            ):
+                stateful_name = str(stateful_entry.get("name", ""))
+                stateful_definitions = definitions_by_name.get(stateful_name, [])
+                stateful_unique = {
+                    (
+                        int(item["st_shndx"]),
+                        int(item["st_value"]),
+                        int(item["st_size"]),
+                        str(item["st_info"]["type"]),
+                    )
+                    for item in stateful_definitions
+                    if isinstance(item["st_shndx"], int)
+                }
+                if len(stateful_unique) != 1:
+                    diagnostics.append(
+                        _error(
+                            "object_stateful_entry_definition_invalid",
+                            f"expected one exact stateful join {stateful_name!r}",
+                        )
+                    )
+                    continue
+                join_section, join_start, join_size, join_type = next(
+                    iter(stateful_unique)
+                )
+                if (
+                    join_section != section_index
+                    or not start < join_start < start + size
+                    or join_start % 4
+                    or join_size != 0
+                    or join_type != "STT_NOTYPE"
+                    or stateful_entry.get("flags_live") is not False
+                    or len(stateful_entry.get("live_in_registers", []))
+                    != len(stateful_entry.get("native_registers", []))
+                ):
+                    diagnostics.append(
+                        _error(
+                            "object_stateful_entry_contract_invalid",
+                            f"stateful join {stateful_name!r} is not one hidden interior code label",
+                        )
+                    )
+            for alias_symbol in sorted(set(alias_symbols or [])):
+                alias_definitions = definitions_by_name.get(alias_symbol, [])
+                alias_unique = {
+                    (
+                        int(item["st_shndx"]),
+                        int(item["st_value"]),
+                        int(item["st_size"]),
+                        str(item["st_info"]["type"]),
+                    )
+                    for item in alias_definitions
+                    if isinstance(item["st_shndx"], int)
+                }
+                if alias_unique != {(section_index, start, size, "STT_FUNC")}:
+                    diagnostics.append(
+                        _error(
+                            "object_function_alias_invalid",
+                            f"alias {alias_symbol!r} does not share the primary function extent",
+                        )
+                    )
             flags = int(section["sh_flags"])
             if not flags & 0x4 or flags & 0x1:
                 diagnostics.append(
@@ -130,6 +273,7 @@ def inspect_function_object(
                     other_index != section_index
                     and int(other["sh_size"])
                     and other_flags & 0x2
+                    and not (allow_native_unwind and other.name == ".eh_frame")
                 ):
                     diagnostics.append(
                         _error(
@@ -140,23 +284,43 @@ def inspect_function_object(
                             ),
                         )
                     )
-            if size <= 0 or start < 0 or start + size > int(section["sh_size"]):
-                diagnostics.append(
-                    _error(
-                        "object_function_range_invalid",
-                        "function symbol has an empty or out-of-range extent",
-                    )
-                )
-                return report, diagnostics
-
             code = section.data()[start : start + size]
+            report["decoder_contract"] = {
+                "schema_version": 1,
+                "backend": "capstone",
+                "architecture": "aarch64",
+                "isa_state": "a64",
+                "endianness": "little",
+                "starting_address": start,
+                "required_entry_alignment": 4,
+                "entry_addresses": sorted(entry_addresses),
+                "code_evidence": {
+                    "elf_type": "ET_REL",
+                    "section_index": section_index,
+                    "executable": bool(flags & 0x4),
+                    "writable": bool(flags & 0x1),
+                },
+                "skipdata": False,
+            }
             disassembler = Cs(
                 constants["CS_ARCH_ARM64"], constants["CS_MODE_LITTLE_ENDIAN"]
             )
             disassembler.detail = True
+            disassembler.skipdata = False
             instructions = list(disassembler.disasm(code, start))
-            consumed = sum(item.size for item in instructions)
-            if consumed != size or not instructions:
+            cursor = start
+            contiguous = True
+            for item in instructions:
+                if (
+                    int(item.address) != cursor
+                    or int(item.address) % 4
+                    or int(item.size) != 4
+                ):
+                    contiguous = False
+                    break
+                cursor += int(item.size)
+            consumed = cursor - start
+            if consumed != size or not instructions or not contiguous:
                 diagnostics.append(
                     _error(
                         "object_decode_incomplete",
@@ -205,6 +369,7 @@ def inspect_function_object(
                     size=size,
                     relocation_by_offset=relocation_by_offset,
                     constants=constants,
+                    approved_indirect_mnemonics=approved_indirect_mnemonics or set(),
                 )
             )
             diagnostics.extend(
@@ -213,6 +378,7 @@ def inspect_function_object(
                     start=start,
                     relocation_by_offset=relocation_by_offset,
                     constants=constants,
+                    entry_addresses=entry_addresses,
                 )
             )
             diagnostics.extend(
@@ -317,6 +483,7 @@ def _check_control_flow(
     size: int,
     relocation_by_offset: dict[int, dict[str, Any]],
     constants: dict[str, int],
+    approved_indirect_mnemonics: set[str],
 ) -> list[CheckDiagnostic]:
     diagnostics: list[CheckDiagnostic] = []
     addresses = {int(item.address) for item in instructions}
@@ -347,6 +514,8 @@ def _check_control_flow(
         immediate = _direct_target(instruction, constants)
         if immediate is None:
             if instruction.mnemonic in {"br", "blr"}:
+                if instruction.mnemonic in approved_indirect_mnemonics:
+                    continue
                 diagnostics.append(
                     _error(
                         "object_indirect_control_flow",
@@ -405,6 +574,7 @@ def _check_abi_paths(
     start: int,
     relocation_by_offset: dict[int, dict[str, Any]],
     constants: dict[str, int],
+    entry_addresses: set[int] | None = None,
 ) -> list[CheckDiagnostic]:
     diagnostics: list[CheckDiagnostic] = []
     index_by_address = {
@@ -412,8 +582,17 @@ def _check_abi_paths(
         for index, instruction in enumerate(instructions)
     }
     initial = _PathState(0, (), frozenset())
-    states: dict[int, _PathState] = {0: initial}
-    queue: deque[int] = deque([0])
+    entry_indices = {
+        index_by_address[address]
+        for address in (entry_addresses or {start})
+        if address in index_by_address
+    }
+    if not entry_indices:
+        entry_indices = {0}
+    states: dict[int, _PathState] = {
+        index: initial for index in sorted(entry_indices)
+    }
+    queue: deque[int] = deque(sorted(entry_indices))
     merge_reported: set[int] = set()
     while queue:
         index = queue.popleft()

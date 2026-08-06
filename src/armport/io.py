@@ -7,9 +7,13 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
+
+
+JSONL_INDEX_SCHEMA_VERSION = 1
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -36,11 +40,307 @@ def read_jsonl(path: Path) -> Iterator[dict[str, Any]]:
 
 
 def write_jsonl(path: Path, values: Iterable[dict[str, Any]]) -> None:
-    text = "".join(
-        json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n"
-        for value in values
+    """Atomically stream canonical JSONL without materializing the corpus."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
     )
-    _atomic_text(path, text)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            for value in values:
+                handle.write(_jsonl_record(value))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def write_indexed_jsonl(
+    path: Path,
+    values: Iterable[dict[str, Any]],
+    *,
+    index_path: Path,
+    record_key: str = "function_id",
+) -> dict[str, Any]:
+    """Write canonical JSONL plus a deterministic content-addressed index."""
+
+    writer = IndexedJsonlWriter(
+        path, index_path=index_path, record_key=record_key
+    )
+    with writer:
+        for value in values:
+            writer.write(value)
+    if writer.index_document is None:  # pragma: no cover - context guarantees it
+        raise RuntimeError("indexed JSONL writer did not publish an index")
+    return writer.index_document
+
+
+class IndexedJsonlWriter:
+    """Atomic streaming writer for a packet corpus and its integrity index."""
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        index_path: Path,
+        record_key: str = "function_id",
+    ):
+        self.path = path
+        self.index_path = index_path
+        self.record_key = record_key
+        self.index_document: dict[str, Any] | None = None
+        self._temporary: str | None = None
+        self._handle: BinaryIO | None = None
+        self._records: list[dict[str, Any]] = []
+        self._source_digest = hashlib.sha256()
+        self._offset = 0
+        self._seen: set[str] = set()
+
+    def __enter__(self) -> "IndexedJsonlWriter":
+        if self._handle is not None:
+            raise RuntimeError("indexed JSONL writer is already open")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, self._temporary = tempfile.mkstemp(
+            prefix=f".{self.path.name}.", suffix=".tmp", dir=self.path.parent
+        )
+        self._handle = os.fdopen(descriptor, "wb")
+        return self
+
+    def write(self, value: dict[str, Any]) -> None:
+        if self._handle is None:
+            raise RuntimeError("indexed JSONL writer is not open")
+        key = _jsonl_key(value, self.record_key, self.path)
+        if key in self._seen:
+            raise ValueError(
+                f"{self.path} has duplicate {self.record_key} {key!r}"
+            )
+        self._seen.add(key)
+        encoded = _jsonl_record(value)
+        self._handle.write(encoded)
+        self._source_digest.update(encoded)
+        self._records.append(
+            {
+                "key": key,
+                "ordinal": len(self._records),
+                "offset": self._offset,
+                "length": len(encoded),
+                "sha256": hashlib.sha256(encoded).hexdigest(),
+            }
+        )
+        self._offset += len(encoded)
+
+    def close(self) -> dict[str, Any]:
+        if self._handle is None or self._temporary is None:
+            raise RuntimeError("indexed JSONL writer is not open")
+        handle, temporary = self._handle, self._temporary
+        self._handle = None
+        self._temporary = None
+        try:
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+            os.replace(temporary, self.path)
+        except BaseException:
+            handle.close()
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+            raise
+        body = {
+            "schema_version": JSONL_INDEX_SCHEMA_VERSION,
+            "record_key": self.record_key,
+            "source": {
+                "name": self.path.name,
+                "bytes": self._offset,
+                "sha256": self._source_digest.hexdigest(),
+            },
+            "records": self._records,
+        }
+        self.index_document = {**body, "index_id": stable_digest(body)}
+        write_json(self.index_path, self.index_document)
+        return self.index_document
+
+    def abort(self) -> None:
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
+        if self._temporary is not None:
+            try:
+                os.unlink(self._temporary)
+            except FileNotFoundError:
+                pass
+            self._temporary = None
+
+    def __exit__(self, error_type: Any, error: Any, traceback: Any) -> None:
+        if error_type is None:
+            self.close()
+        else:
+            self.abort()
+
+
+def build_jsonl_index(
+    path: Path,
+    *,
+    index_path: Path,
+    record_key: str = "function_id",
+) -> dict[str, Any]:
+    """Index an existing JSONL artifact without rewriting its bytes."""
+
+    records: list[dict[str, Any]] = []
+    source_digest = hashlib.sha256()
+    offset = 0
+    seen: set[str] = set()
+    with path.open("rb") as handle:
+        for line_number, encoded in enumerate(handle, 1):
+            source_digest.update(encoded)
+            if not encoded.strip():
+                offset += len(encoded)
+                continue
+            try:
+                value = json.loads(encoded)
+            except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                raise ValueError(f"{path}:{line_number} is invalid JSON") from error
+            if not isinstance(value, dict):
+                raise ValueError(f"{path}:{line_number} is not a JSON object")
+            key = _jsonl_key(value, record_key, path)
+            if key in seen:
+                raise ValueError(f"{path} has duplicate {record_key} {key!r}")
+            seen.add(key)
+            records.append(
+                {
+                    "key": key,
+                    "ordinal": len(records),
+                    "offset": offset,
+                    "length": len(encoded),
+                    "sha256": hashlib.sha256(encoded).hexdigest(),
+                }
+            )
+            offset += len(encoded)
+    body = {
+        "schema_version": JSONL_INDEX_SCHEMA_VERSION,
+        "record_key": record_key,
+        "source": {
+            "name": path.name,
+            "bytes": offset,
+            "sha256": source_digest.hexdigest(),
+        },
+        "records": records,
+    }
+    index = {**body, "index_id": stable_digest(body)}
+    write_json(index_path, index)
+    return index
+
+
+@dataclass(frozen=True, slots=True)
+class IndexedJsonl(Sequence[dict[str, Any]]):
+    """A repeatable packet sequence whose records are loaded only on demand."""
+
+    path: Path
+    index_path: Path
+    index_document: dict[str, Any]
+    _records: tuple[dict[str, Any], ...]
+    _by_key: dict[str, dict[str, Any]]
+
+    @classmethod
+    def open(
+        cls,
+        path: Path,
+        *,
+        index_path: Path,
+        record_key: str = "function_id",
+        verify_content: bool = False,
+    ) -> "IndexedJsonl":
+        index = read_json(index_path)
+        if index.get("schema_version") != JSONL_INDEX_SCHEMA_VERSION:
+            raise ValueError(f"{index_path} has an unsupported JSONL index schema")
+        index_body = {key: value for key, value in index.items() if key != "index_id"}
+        if index.get("index_id") != stable_digest(index_body):
+            raise ValueError(f"{index_path} failed its index digest")
+        if index.get("record_key") != record_key:
+            raise ValueError(
+                f"{index_path} indexes {index.get('record_key')!r}, not "
+                f"{record_key!r}"
+            )
+        source = index.get("source", {})
+        if source.get("name") != path.name or source.get("bytes") != path.stat().st_size:
+            raise ValueError(f"{index_path} does not describe {path}")
+        if verify_content and source.get("sha256") != sha256_file(path):
+            raise ValueError(f"{index_path} content digest does not match {path}")
+        raw_records = index.get("records")
+        if not isinstance(raw_records, list):
+            raise ValueError(f"{index_path} records must be an array")
+        records = tuple(raw_records)
+        source_bytes = int(source["bytes"])
+        for ordinal, record in enumerate(records):
+            if not isinstance(record, dict):
+                raise ValueError(f"{index_path} contains a non-object record")
+            try:
+                record_offset = int(record["offset"])
+                record_length = int(record["length"])
+                record_ordinal = int(record["ordinal"])
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"{index_path} contains an invalid record") from error
+            if (
+                record_ordinal != ordinal
+                or record_offset < 0
+                or record_length <= 0
+                or record_offset + record_length > source_bytes
+                or not isinstance(record.get("sha256"), str)
+            ):
+                raise ValueError(f"{index_path} contains an invalid record extent")
+        by_key = {str(item.get("key")): item for item in records}
+        if len(by_key) != len(records):
+            raise ValueError(f"{index_path} contains duplicate record keys")
+        return cls(path, index_path, index, records, by_key)
+
+    @property
+    def record_key(self) -> str:
+        return str(self.index_document["record_key"])
+
+    @property
+    def index_id(self) -> str:
+        return str(self.index_document["index_id"])
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        return read_jsonl(self.path)
+
+    def __getitem__(self, index: int | slice) -> Any:
+        if isinstance(index, slice):
+            return [self._read_record(item) for item in self._records[index]]
+        return self._read_record(self._records[index])
+
+    def get_by_id(self, key: str) -> dict[str, Any] | None:
+        record = self._by_key.get(str(key))
+        return self._read_record(record) if record is not None else None
+
+    def iter_canonical(self) -> Iterator[dict[str, Any]]:
+        for record in sorted(self._records, key=lambda item: str(item["key"])):
+            yield self._read_record(record)
+
+    def _read_record(self, record: dict[str, Any]) -> dict[str, Any]:
+        with self.path.open("rb") as handle:
+            handle.seek(int(record["offset"]))
+            encoded = handle.read(int(record["length"]))
+        if hashlib.sha256(encoded).hexdigest() != record.get("sha256"):
+            raise ValueError(
+                f"{self.path} record {record.get('key')!r} failed its digest"
+            )
+        value = json.loads(encoded)
+        if not isinstance(value, dict):
+            raise ValueError(f"{self.path} indexed record is not a JSON object")
+        if str(value.get(self.record_key)) != str(record.get("key")):
+            raise ValueError(f"{self.path} indexed record key does not match")
+        return value
 
 
 def sha256_file(path: Path) -> str:
@@ -56,6 +356,22 @@ def stable_digest(value: Any) -> str:
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _jsonl_record(value: dict[str, Any]) -> bytes:
+    if not isinstance(value, dict):
+        raise ValueError("JSONL values must be objects")
+    return (
+        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        + "\n"
+    ).encode("utf-8")
+
+
+def _jsonl_key(value: dict[str, Any], record_key: str, path: Path) -> str:
+    key = value.get(record_key)
+    if key is None or isinstance(key, (dict, list)):
+        raise ValueError(f"{path} record is missing scalar key {record_key!r}")
+    return str(key)
 
 
 def safe_name(value: str, max_length: int = 72) -> str:
@@ -82,4 +398,3 @@ def _atomic_text(path: Path, text: str) -> None:
         except FileNotFoundError:
             pass
         raise
-

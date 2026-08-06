@@ -7,13 +7,15 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .errors import ProviderError, ToolchainError
-from .io import safe_name, write_json
+from .io import safe_name, stable_digest, write_json
 from .layout import layouts_for_function
 from .models import CheckDiagnostic
 from .object_verify import inspect_function_object
@@ -23,6 +25,7 @@ from .translate import (
     _validate_translation_response,
     validate_model_assembly,
 )
+from .translation_artifacts import update_region_fragment_verification
 
 _SIDE_EFFECT_CALLS = {
     "malloc",
@@ -121,7 +124,7 @@ def resolve_assembler(
 
 
 def verify_translations(
-    packets: list[dict[str, Any]],
+    packets: Sequence[dict[str, Any]],
     manifests: list[dict[str, Any]],
     *,
     assembler: Assembler,
@@ -135,18 +138,34 @@ def verify_translations(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Verify outputs and perform no more than one repair per function."""
 
-    packet_by_id = {packet["function_id"]: packet for packet in packets}
+    indexed_get = getattr(packets, "get_by_id", None)
+    packet_by_id = (
+        None
+        if callable(indexed_get)
+        else {packet["function_id"]: packet for packet in packets}
+    )
     verified: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
 
     for manifest in sorted(manifests, key=lambda item: item["function_id"]):
         function_id = manifest["function_id"]
-        packet = packet_by_id.get(function_id)
+        packet = (
+            indexed_get(function_id)
+            if callable(indexed_get)
+            else packet_by_id.get(function_id)  # type: ignore[union-attr]
+        )
         if packet is None:
             continue
         if manifest.get("status") not in {"translated", "verified"}:
             verified.append(manifest)
             continue
+        engine_identity = manifest.get("engine")
+        composition_result_id = (
+            manifest.get("engine_result_id")
+            if isinstance(engine_identity, dict)
+            and engine_identity.get("name") == "composed"
+            else None
+        )
         source = Path(str(manifest["output_file"]))
         diagnostics = _run_checks(
             packet=packet,
@@ -160,6 +179,9 @@ def verify_translations(
                 object_report_dir / f"{safe_name(function_id)}.json"
                 if object_report_dir
                 else None
+            ),
+            verification_policy=_engine_verification_policy(
+                manifest, packet, module_context
             ),
         )
         errors = [item for item in diagnostics if item.severity == "error"]
@@ -185,6 +207,34 @@ def verify_translations(
 
         manifest["diagnostics"] = [item.to_dict() for item in diagnostics]
         manifest["status"] = "translation_failed" if errors else "verified"
+        manifest["verification"] = {
+            "status": "failed" if errors else "passed",
+            "diagnostics": len(diagnostics),
+            "errors": len(errors),
+        }
+        final_status = "failed" if errors else "passed"
+        fragment_status = (
+            final_status
+            if composition_result_id is not None
+            and manifest.get("engine_result_id") == composition_result_id
+            else "superseded"
+        )
+        for attempt_record in manifest.get("engine_attempts", []):
+            if not isinstance(attempt_record, dict):
+                continue
+            if attempt_record.get("selected_for_composition"):
+                attempt_record["verification_status"] = fragment_status
+            elif (
+                attempt_record.get("result_id")
+                == manifest.get("engine_result_id")
+            ):
+                attempt_record["verification_status"] = final_status
+        if composition_result_id is not None:
+            update_region_fragment_verification(
+                manifest_dir,
+                manifest=manifest,
+                status=fragment_status,
+            )
         manifest_path = manifest_dir / f"{safe_name(function_id)}.json"
         write_json(manifest_path, manifest)
         verified.append(manifest)
@@ -737,6 +787,7 @@ def _run_checks(
     layout_candidates: dict[str, Any],
     frozen_layouts: dict[str, Any],
     object_report_path: Path | None,
+    verification_policy: dict[str, Any] | None = None,
 ) -> list[CheckDiagnostic]:
     if not source.is_file():
         return [
@@ -747,6 +798,24 @@ def _run_checks(
             )
         ]
     assembly = source.read_text(encoding="utf-8")
+    policy = verification_policy or {}
+    effective_packet = packet
+    if policy.get("native_ownership_valid"):
+        source_calls = policy.get("source_calls_override")
+        source_globals = policy.get("source_globals_override")
+        effective_packet = {
+            **packet,
+            **(
+                {"calls": list(source_calls)}
+                if isinstance(source_calls, list)
+                else {}
+            ),
+            **(
+                {"global_references": list(source_globals)}
+                if isinstance(source_globals, list)
+                else {}
+            ),
+        }
     diagnostics = [
         CheckDiagnostic(
             checker="assembly_policy",
@@ -755,6 +824,16 @@ def _run_checks(
         )
         for message in validate_model_assembly(assembly, packet["symbol"])
     ]
+    if policy.get("native_ownership_present") and not policy.get(
+        "native_ownership_valid"
+    ):
+        diagnostics.append(
+            CheckDiagnostic(
+                checker="ownership",
+                code="native_ownership_contract_invalid",
+                message="native ownership metadata does not match the module plan",
+            )
+        )
     if not diagnostics:
         diagnostics.extend(assembler.assemble(source, object_path))
     prototype = module_context.get("known_prototypes", {}).get(
@@ -764,12 +843,32 @@ def _run_checks(
         object_report, object_diagnostics = inspect_function_object(
             object_path,
             symbol=str(packet["symbol"]),
-            source_calls=[str(item) for item in packet.get("calls", [])],
+            source_calls=[
+                str(item) for item in effective_packet.get("calls", [])
+            ],
             source_globals=[
-                str(item) for item in packet.get("global_references", [])
+                str(item)
+                for item in effective_packet.get("global_references", [])
             ],
             prototype=prototype,
             known_prototypes=module_context.get("known_prototypes", {}),
+            approved_indirect_mnemonics=set(
+                (verification_policy or {}).get(
+                    "approved_indirect_mnemonics", []
+                )
+            ),
+            allow_native_unwind=bool(
+                (verification_policy or {}).get("allow_native_unwind", False)
+            ),
+            entry_symbols=[
+                str(item) for item in policy.get("entry_symbols", [])
+            ],
+            stateful_entries=[
+                dict(item) for item in policy.get("stateful_entries", [])
+            ],
+            alias_symbols=[
+                str(item) for item in policy.get("alias_symbols", [])
+            ],
         )
         diagnostics.extend(object_diagnostics)
         if object_report_path is not None:
@@ -777,13 +876,206 @@ def _run_checks(
     diagnostics.extend(lint_aapcs64(assembly, prototype=prototype))
     diagnostics.extend(
         structural_checks(
-            packet=packet,
+            packet=effective_packet,
             assembly=assembly,
             layout_candidates=layout_candidates,
             frozen_layouts=frozen_layouts,
         )
     )
     return _deduplicate_diagnostics(diagnostics)
+
+
+def _engine_verification_policy(
+    manifest: dict[str, Any],
+    packet: dict[str, Any],
+    module_context: dict[str, Any],
+) -> dict[str, Any]:
+    metadata = manifest.get("model_metadata", {})
+    cache_match = metadata.get("cache_match", {}) if isinstance(metadata, dict) else {}
+    edge_plan = (
+        cache_match.get("approved_native_edge_plan", {})
+        if isinstance(cache_match, dict)
+        else {}
+    )
+    kind = edge_plan.get("kind") if isinstance(edge_plan, dict) else None
+    approved: list[str] = []
+    if kind == "indirect_call":
+        approved = ["blr"]
+    elif kind in {"indirect_tail_call", "jump_table_dispatch"}:
+        approved = ["br"]
+    engine = manifest.get("engine", {})
+    native_contract = (
+        metadata.get("native_control_flow_contract", {})
+        if isinstance(metadata, dict)
+        else {}
+    )
+    tables = packet.get("extraction_evidence", {}).get("jump_tables", [])
+    exact_rule_table = bool(
+        isinstance(engine, dict)
+        and engine.get("name") == "rules"
+        and metadata.get("rule_set") in {
+            "exact-composable-v6",
+            "exact-composable-v7",
+            "exact-composable-v8",
+            "exact-composable-v9",
+            "exact-composable-v10",
+            "exact-composable-v11",
+            "exact-composable-v12",
+            "exact-composable-v13",
+            "exact-composable-v14",
+            "exact-composable-v15",
+            "exact-composable-v16",
+            "exact-composable-v17",
+            "exact-composable-v18",
+            "exact-composable-v19",
+        }
+        and isinstance(native_contract, dict)
+        and native_contract.get("kind") == "exact_bounded_a32_jump_table_v1"
+        and native_contract.get("approved_indirect_mnemonics") == ["br"]
+        and native_contract.get("source_proof_digest") == stable_digest(tables)
+        and packet.get("has_switch") is True
+        and packet.get("has_indirect_control_flow") is False
+        and isinstance(tables, list)
+        and bool(tables)
+        and all(
+            isinstance(table, dict)
+            and table.get("kind") == "a32_add_pc_branch_veneers"
+            and table.get("bounds_proof")
+            == "adjacent_cmp_and_addls_same_index_register"
+            and table.get("target_proof")
+            == "complete_in_range_unconditional_a32_branch_veneers"
+            for table in tables
+        )
+    )
+    if exact_rule_table:
+        approved = ["br"]
+    native_metadata = (
+        metadata.get("native_ownership_contract", {})
+        if isinstance(metadata, dict)
+        else {}
+    )
+    module_native_plan = module_context.get("native_ownership_plan", {})
+    module_native_body = (
+        {
+            key: value
+            for key, value in module_native_plan.items()
+            if key != "plan_id"
+        }
+        if isinstance(module_native_plan, dict)
+        else {}
+    )
+    module_native_valid = bool(
+        isinstance(module_native_plan, dict)
+        and module_native_plan.get("schema_version") == 2
+        and module_native_plan.get("plan_id")
+        == stable_digest(module_native_body)
+    )
+    packet_contract = (
+        module_native_plan.get("functions", {}).get(
+            str(packet["function_id"]), {}
+        )
+        if isinstance(module_native_plan, dict)
+        else {}
+    )
+    native_entries = (
+        packet_contract.get("native_entries", [])
+        if isinstance(packet_contract, dict)
+        else []
+    )
+    expected_entry_symbols = sorted(
+        str(item["name"])
+        for item in native_entries
+        if isinstance(item, dict)
+        and int(item.get("offset", 0)) > 0
+        and item.get("native_kind") != "external_owner"
+    )
+    expected_stateful_entries = sorted(
+        (
+            {
+                "name": str(item["name"]),
+                "live_in_registers": list(item.get("live_in_registers", [])),
+                "native_registers": list(item.get("native_registers", [])),
+                "flags_live": item.get("flags_live"),
+            }
+            for item in (
+                packet_contract.get("stateful_entries", [])
+                if isinstance(packet_contract, dict)
+                else []
+            )
+            if isinstance(item, dict)
+        ),
+        key=lambda item: item["name"],
+    )
+    expected_alias_symbols = sorted(
+        str(item["name"])
+        for item in (
+            packet_contract.get("same_address_aliases", [])
+            if isinstance(packet_contract, dict)
+            else []
+        )
+        if isinstance(item, dict) and isinstance(item.get("name"), str)
+    )
+    transfer = (
+        packet_contract.get("shared_tail_transfer")
+        if isinstance(packet_contract, dict)
+        else None
+    )
+    native_special = bool(
+        expected_entry_symbols
+        or expected_stateful_entries
+        or expected_alias_symbols
+        or isinstance(transfer, dict)
+    )
+    native_valid = bool(
+        native_special
+        and module_native_valid
+        and isinstance(engine, dict)
+        and engine.get("name") == "rules"
+        and metadata.get("rule_set") == "exact-composable-v19"
+        and isinstance(native_metadata, dict)
+        and native_metadata.get("kind") == "exact_native_ownership_group_v1"
+        and native_metadata.get("plan_id") == module_native_plan.get("plan_id")
+        and native_metadata.get("function_contract_digest")
+        == stable_digest(packet_contract)
+        and native_metadata.get("entry_symbols") == expected_entry_symbols
+        and native_metadata.get("stateful_entry_symbols")
+        == [item["name"] for item in expected_stateful_entries]
+        and native_metadata.get("alias_symbols") == expected_alias_symbols
+        and native_metadata.get("shared_tail_target")
+        == (
+            transfer.get("target_symbol")
+            if isinstance(transfer, dict)
+            else None
+        )
+    )
+    native_unwind = (
+        cache_match.get("native_unwind")
+        if isinstance(cache_match, dict)
+        else None
+    )
+    return {
+        "approved_indirect_mnemonics": approved,
+        "allow_native_unwind": (
+            isinstance(native_unwind, dict)
+            and native_unwind.get("kind") == "dwarf_cfi"
+        ),
+        "native_ownership_metadata": native_metadata,
+        "native_ownership_present": native_special or bool(native_metadata),
+        "native_ownership_valid": native_valid,
+        "entry_symbols": expected_entry_symbols if native_valid else [],
+        "stateful_entries": expected_stateful_entries if native_valid else [],
+        "alias_symbols": expected_alias_symbols if native_valid else [],
+        "source_calls_override": (
+            list(packet_contract.get("source_calls", []))
+            if native_valid
+            else None
+        ),
+        "source_globals_override": (
+            list(packet_contract.get("source_globals", []))
+            if native_valid
+            else None
+        ),
+    }
 
 
 def _repair_and_recheck(
@@ -835,6 +1127,23 @@ def _repair_and_recheck(
         ],
     }
     manifest["attempt"] = 1
+    engine_identity = manifest.get("engine") or {
+        "name": "llm",
+        "version": "legacy-verification-repair",
+        "contract_version": 1,
+    }
+    input_digest = stable_digest(
+        {
+            "source_digest": manifest.get("source_digest"),
+            "previous_translation": previous,
+            "diagnostics": [item.to_dict() for item in initial_diagnostics],
+            "layout_facts": layout_facts,
+        }
+    )
+    repair_attempt_id = "attempt-" + stable_digest(
+        {"kind": "verification_repair", "input_digest": input_digest}
+    )[:20]
+    started = time.perf_counter_ns()
     try:
         response = provider.invoke(request)
         assembly, analysis, metadata = _validate_translation_response(response)
@@ -843,6 +1152,16 @@ def _repair_and_recheck(
         if policy_errors:
             raise ProviderError("; ".join(policy_errors))
     except ProviderError as error:
+        duration_ms = round((time.perf_counter_ns() - started) / 1_000_000, 3)
+        _record_verification_repair_attempt(
+            manifest,
+            engine_identity=engine_identity,
+            attempt_id=repair_attempt_id,
+            input_digest=input_digest,
+            status="failed",
+            duration_ms=duration_ms,
+            diagnostics=[str(error)],
+        )
         return [
             *initial_diagnostics,
             CheckDiagnostic(
@@ -851,6 +1170,7 @@ def _repair_and_recheck(
                 message=str(error),
             ),
         ]
+    duration_ms = round((time.perf_counter_ns() - started) / 1_000_000, 3)
     backup = source.with_suffix(".attempt0.S")
     shutil.copy2(source, backup)
     source.write_text(assembly.rstrip() + "\n", encoding="utf-8")
@@ -859,6 +1179,26 @@ def _repair_and_recheck(
         str(item) for item in analysis.get("assumptions", [])
     ]
     manifest["model_metadata"] = metadata
+    result_id = "result-" + stable_digest(
+        {
+            "attempt_id": repair_attempt_id,
+            "assembly": assembly,
+            "analysis": analysis,
+            "metadata": metadata,
+        }
+    )[:20]
+    _record_verification_repair_attempt(
+        manifest,
+        engine_identity=engine_identity,
+        attempt_id=repair_attempt_id,
+        input_digest=input_digest,
+        status="translated",
+        duration_ms=duration_ms,
+        diagnostics=[],
+        result_id=result_id,
+        metadata=metadata,
+    )
+    manifest["engine_result_id"] = result_id
     return _run_checks(
         packet=packet,
         source=source,
@@ -868,6 +1208,65 @@ def _repair_and_recheck(
         layout_candidates=layout_candidates,
         frozen_layouts=frozen_layouts,
         object_report_path=object_report_path,
+        verification_policy=_engine_verification_policy(
+            manifest, packet, module_context
+        ),
+    )
+
+
+def _record_verification_repair_attempt(
+    manifest: dict[str, Any],
+    *,
+    engine_identity: dict[str, Any],
+    attempt_id: str,
+    input_digest: str,
+    status: str,
+    duration_ms: float,
+    diagnostics: list[str],
+    result_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    metadata = metadata or {}
+    usage = metadata.get("usage")
+    cost = metadata.get("cost")
+    manifest.setdefault("engine_attempts", []).append(
+        {
+            "attempt_id": attempt_id,
+            "result_id": result_id,
+            "engine": str(engine_identity.get("name", "llm")),
+            "engine_version": str(engine_identity.get("version", "unknown")),
+            "engine_contract_version": engine_identity.get(
+                "contract_version", 1
+            ),
+            "region_id": (
+                manifest.get("region_ids", [None])[0]
+                if manifest.get("region_ids")
+                else None
+            ),
+            "kind": "verification_repair",
+            "input_digest": input_digest,
+            "output_digest": (
+                stable_digest(
+                    {
+                        "status": status,
+                        "result_id": result_id,
+                        "diagnostics": diagnostics,
+                        "metadata": metadata,
+                    }
+                )
+            ),
+            "status": status,
+            "duration_ms": duration_ms,
+            "repair_attempts": 0,
+            "diagnostics": diagnostics,
+            "reported_usage": usage if isinstance(usage, dict) else None,
+            "reported_cost": (
+                cost
+                if isinstance(cost, (dict, int, float))
+                and not isinstance(cost, bool)
+                else None
+            ),
+        }
     )
 
 

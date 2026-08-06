@@ -7,19 +7,26 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .analyze import analyze_functions, load_prototypes
+from .analyze import (
+    ANALYSIS_CONTRACT_VERSION,
+    analyze_functions,
+    load_prototypes,
+)
 from .application import application_failure, run_application_integration
 from .compatibility import build_compatibility_report
 from .elf_audit import audit_linked_elf, elf_audit_failure
 from .errors import InputError, ToolchainError
 from .extract import scan_elf
 from .io import (
+    IndexedJsonl,
+    build_jsonl_index,
     read_json,
     read_jsonl,
     safe_name,
     sha256_file,
     stable_digest,
     write_json,
+    write_indexed_jsonl,
     write_jsonl,
 )
 from .inventory import (
@@ -35,10 +42,32 @@ from .module_builder import (
     plan_module_reconstruction,
     write_module_support,
 )
+from .mproj_bridge import (
+    build_mproj_guest_isa_state_evidence,
+    parse_mproj_cache,
+    prepare_mproj_bridge,
+    run_mproj_pretranslator,
+)
+from .ownership import (
+    build_executable_ownership,
+    plan_native_ownership_lowering,
+)
 from .provider import ModelProvider
 from .release import StageRecorder, build_run_manifest
 from .reproduce import compare_relinked_outputs, reproducibility_failure
+from .sharding import (
+    publish_function_shard_summary,
+    publish_indexed_function_shards,
+    publish_translation_function_shards,
+)
+from .target_profile import (
+    DEPENDENCY_RESOLUTION_SCHEMA_VERSION,
+    load_target_profile,
+    resolve_target_dependencies,
+    target_profile_import_lowerings,
+)
 from .translate import translate_functions
+from .translation_artifacts import publish_translation_artifacts
 from .validate import run_validation_suite, validation_failure
 from .verify import resolve_assembler, verify_translations
 
@@ -49,10 +78,15 @@ Progress = Callable[[str, dict[str, Any]], None]
 class RunOptions:
     input_elf: Path
     output_dir: Path
-    provider: ModelProvider
+    provider: ModelProvider | None
     prototypes_path: Path | None = None
     approved_layouts_path: Path | None = None
     target_style: str = "unknown_production"
+    translation_route: list[str] = field(default_factory=lambda: ["llm"])
+    mproj_cache: Path | None = None
+    mproj_pretranslator: Path | None = None
+    target_profile_path: Path | None = None
+    target_reference_elf: Path | None = None
     jobs: int = 1
     max_instructions: int = 1500
     assembler_command: str | None = None
@@ -95,22 +129,41 @@ def run_pipeline(
         )
     if options.reproducibility_runs < 2:
         raise InputError("reproducibility_runs must be at least 2")
+    if options.target_reference_elf is not None and options.target_profile_path is None:
+        raise InputError("target_reference_elf requires a target profile")
     timings = StageRecorder(progress)
     emit = timings.emit
     root = options.output_dir
     root.mkdir(parents=True, exist_ok=True)
     paths = {
         "functions": root / "functions.jsonl",
+        "functions_index": root / "functions.index.json",
         "rejected_decode": root / "rejected_decode.jsonl",
+        "entry_evidence": root / "entry-evidence.jsonl",
+        "executable_ownership": root / "executable-ownership.json",
         "module_inventory": root / "module_inventory.json",
         "module_plan": root / "module_plan.json",
+        "dependency_resolution": root / "dependency-resolution.json",
         "module_assembly": root / "module-support.S",
         "module_object": root / "module-support.o",
         "version_script": root / "exports.map",
         "analyzed_functions": root / "analyzed_functions.jsonl",
+        "analyzed_functions_index": root / "analyzed_functions.index.json",
+        "analysis_checkpoint": root / "analysis-checkpoint.json",
         "module_context": root / "module_context.json",
         "layout_candidates": root / "layout_candidates.json",
         "approved_layouts": root / "approved_layouts.json",
+        "translation_plan": root / "translation-plan.json",
+        "translation_coverage": root / "translation-coverage.jsonl",
+        "translation_events": root / "translation-events.jsonl",
+        "engine_summary": root / "engine-summary.json",
+        "pipeline_scalability": root / "pipeline-scalability.json",
+        "function_shards": root / "function-shards.json",
+        "function_shard_root": root / "function-shards",
+        "partial_translation_report": root / "partial-translation-report.json",
+        "mproj_import": root / "mproj-import.json",
+        "mproj_isa_state": root / "mproj-isa-state.json",
+        "mproj_generated_cache": root / "mproj-cache" / f"{options.input_elf.name}.mproj",
         "generated": root / "generated",
         "manifests": root / "manifests",
         "objects": root / "objects",
@@ -135,12 +188,39 @@ def run_pipeline(
     paths["reproducibility"].unlink(missing_ok=True)
     paths["compatibility"].unlink(missing_ok=True)
     paths["run_manifest"].unlink(missing_ok=True)
+    paths["partial_translation_report"].unlink(missing_ok=True)
+    paths["pipeline_scalability"].unlink(missing_ok=True)
+    paths["mproj_import"].unlink(missing_ok=True)
+    paths["mproj_isa_state"].unlink(missing_ok=True)
     input_digest = sha256_file(options.input_elf)
+    if options.mproj_cache and options.mproj_pretranslator:
+        raise InputError(
+            "choose either an existing Mproj cache or a pretranslator, not both"
+        )
+    mproj_execution: dict[str, Any] | None = None
+    effective_mproj_cache = options.mproj_cache
+    if options.mproj_pretranslator is not None:
+        mproj_execution = run_mproj_pretranslator(
+            binary=options.mproj_pretranslator,
+            source_path=options.input_elf,
+            output_path=paths["mproj_generated_cache"],
+        )
+        effective_mproj_cache = paths["mproj_generated_cache"]
+    mproj_isa_state: dict[str, Any] | None = None
+    if effective_mproj_cache is not None:
+        mproj_isa_state = build_mproj_guest_isa_state_evidence(
+            cache=parse_mproj_cache(effective_mproj_cache),
+            source_path=options.input_elf,
+        )
+        write_json(paths["mproj_isa_state"], mproj_isa_state)
     state_key = stable_digest(
         {
             "input": input_digest,
             "input_path": str(options.input_elf.resolve()),
-            "schema": 6,
+            "schema": 20,
+            "mproj_isa_state_evidence_id": (
+                mproj_isa_state.get("evidence_id") if mproj_isa_state else None
+            ),
             "target_style": options.target_style,
             "max_instructions": options.max_instructions,
             "prototype_digest": (
@@ -158,6 +238,8 @@ def run_pipeline(
         and previous_state.get("state_key") == state_key
         and paths["functions"].is_file()
         and paths["rejected_decode"].is_file()
+        and paths["entry_evidence"].is_file()
+        and paths["executable_ownership"].is_file()
         and paths["module_inventory"].is_file()
     )
 
@@ -167,21 +249,89 @@ def run_pipeline(
         if reuse_scan
         else inventory_elf(options.input_elf)
     )
+    target_profile = (
+        load_target_profile(options.target_profile_path)
+        if options.target_profile_path
+        else None
+    )
+    dependency_resolution = (
+        resolve_target_dependencies(
+            source_inventory=inventory,
+            profile=target_profile,
+            target_reference_elf=options.target_reference_elf,
+        )
+        if target_profile is not None
+        else {
+            "schema_version": DEPENDENCY_RESOLUTION_SCHEMA_VERSION,
+            "status": "not_configured",
+            "reason_code": "TARGET_PROFILE_NOT_CONFIGURED",
+            "unresolved_imports_fail_closed": True,
+        }
+    )
+    write_json(paths["dependency_resolution"], dependency_resolution)
+    emit(
+        "target_resolve",
+        {
+            "configured": target_profile is not None,
+            "status": dependency_resolution["status"],
+        },
+    )
     emit("scan", {"cached": reuse_scan})
     if reuse_scan:
-        functions = list(read_jsonl(paths["functions"]))
+        if not paths["functions_index"].is_file():
+            build_jsonl_index(
+                paths["functions"], index_path=paths["functions_index"]
+            )
+        functions = IndexedJsonl.open(
+            paths["functions"],
+            index_path=paths["functions_index"],
+            verify_content=True,
+        )
         rejected_decode = list(read_jsonl(paths["rejected_decode"]))
     else:
-        functions, rejected_decode = scan_elf(options.input_elf)
-        write_jsonl(paths["functions"], functions)
+        functions, rejected_decode = scan_elf(
+            options.input_elf,
+            isa_state_evidence=mproj_isa_state,
+        )
+        functions.sort(key=lambda item: str(item["function_id"]))
+        write_indexed_jsonl(
+            paths["functions"],
+            functions,
+            index_path=paths["functions_index"],
+        )
         write_jsonl(paths["rejected_decode"], rejected_decode)
+    write_jsonl(
+        paths["entry_evidence"],
+        _entry_evidence_records(functions, rejected_decode),
+    )
+    executable_ownership = build_executable_ownership(
+        inventory, functions, rejected_decode
+    )
+    native_ownership_plan = plan_native_ownership_lowering(
+        executable_ownership, functions, inventory
+    )
+    write_json(paths["executable_ownership"], executable_ownership)
+    inventory["executable_ownership"] = {
+        "schema_version": executable_ownership["schema_version"],
+        "ledger_id": executable_ownership["ledger_id"],
+        "denominator": executable_ownership["denominator"],
+    }
 
     module_plan = plan_module_reconstruction(
-        options.input_elf, inventory, functions
+        options.input_elf,
+        inventory,
+        functions,
+        native_ownership_plan=native_ownership_plan,
     )
+    _apply_target_resolution(module_plan, dependency_resolution)
     write_json(paths["module_plan"], module_plan)
     inventory["eligibility"] = assess_module_eligibility(
-        inventory, functions, rejected_decode, module_plan
+        inventory,
+        functions,
+        rejected_decode,
+        module_plan,
+        executable_ownership,
+        native_ownership_plan,
     )
     write_json(paths["module_inventory"], inventory)
     emit(
@@ -192,97 +342,106 @@ def run_pipeline(
         },
     )
     module_blocked = not inventory["eligibility"]["can_translate"]
-    if module_blocked and not options.allow_partial:
-        failure = module_failure(inventory)
-        write_jsonl(paths["failures"], [failure])
-        configuration_digest = _configuration_digest(
-            options=options,
-            input_digest=input_digest,
-            state_key=state_key,
-            module_plan=module_plan,
-            frozen_layouts={},
-            manifests=[],
-        )
-        summary = _blocked_module_summary(
-            options=options,
-            paths=paths,
-            input_digest=input_digest,
-            configuration_digest=configuration_digest,
-            functions=functions,
-            rejected_decode=rejected_decode,
-            inventory=inventory,
-        )
-        compatibility = build_compatibility_report(
-            input_path=options.input_elf,
-            input_digest=input_digest,
-            output_path=None,
-            inventory=inventory,
-            functions=functions,
-            rejected_decode=rejected_decode,
-            failures=[failure],
-            layouts={},
-            module_plan=module_plan,
-            release_gates=summary["release_gates"],
-            loader={"status": "not_run"},
-            validation={"status": "not_run"},
-            application={"status": "not_run"},
-            reproducibility={"status": "not_run"},
-        )
-        write_json(paths["compatibility"], compatibility)
-        summary["compatibility"] = {
-            "status": compatibility["status"],
-            "release_ready": False,
-        }
-        emit("publish", {"status": summary["status"]})
-        stage_timings = timings.finish()
-        run_manifest = build_run_manifest(
-            input_path=options.input_elf,
-            input_sha256=input_digest,
-            output_path=None,
-            configuration_digest=configuration_digest,
-            config_path=options.config_path,
-            config_sha256=options.config_sha256,
-            config_overrides=options.config_overrides,
-            provider_identity=options.provider_identity,
-            target=options.target,
-            assembler_command=options.assembler_command,
-            linker_command=options.linker_command,
-            runner_commands=_runner_commands(options),
-            stage_timings=stage_timings,
-            status=summary["status"],
-            release_gates=summary["release_gates"],
-            artifact_paths=paths,
-        )
-        write_json(paths["run_manifest"], run_manifest)
-        summary["stage_timings"] = stage_timings
-        summary["run_manifest"] = {
-            "status": "published",
-            "armport_version": run_manifest["armport"]["version"],
-            "profile_sha256": options.config_sha256,
-        }
-        write_json(paths["summary"], summary)
-        write_json(
-            paths["state"],
-            {
-                "schema_version": 3,
-                "state_key": state_key,
-                "input_sha256": input_digest,
-                "summary": str(paths["summary"]),
-            },
-        )
-        (progress or (lambda _stage, _detail: None))("complete", summary)
-        return summary
-
-    emit("analyze", {"functions": len(functions)})
-    prototypes = load_prototypes(options.prototypes_path)
-    analyzed, context, candidates = analyze_functions(
-        functions,
-        prototypes=prototypes,
-        inventory=inventory,
-        max_instructions=options.max_instructions,
+    dependency_blocked = bool(
+        target_profile is not None
+        and dependency_resolution.get("status") != "resolved"
     )
+    if not isinstance(functions, IndexedJsonl):
+        # Scan necessarily discovers packets in memory. Once module admission
+        # has consumed that list, the immutable indexed artifact becomes the
+        # only packet source for every later stage.
+        functions = IndexedJsonl.open(
+            paths["functions"], index_path=paths["functions_index"]
+        )
+    shard_publications: list[Any] = []
+    scan_shards = publish_indexed_function_shards(
+        store=functions,
+        stage="scan",
+        root=paths["function_shard_root"],
+        input_identity=state_key,
+    )
+    shard_publications.append(scan_shards)
+    write_json(
+        paths["state"],
+        {
+            "schema_version": 6,
+            "state_key": state_key,
+            "input_sha256": input_digest,
+            "phase": "scan_complete",
+            "functions_index_id": functions.index_id,
+            "scan_shard_manifest_id": scan_shards.manifest["manifest_id"],
+        },
+    )
+    prototypes = load_prototypes(options.prototypes_path)
+    analysis_key = stable_digest(
+        {
+            "contract_version": ANALYSIS_CONTRACT_VERSION,
+            "functions_index_id": functions.index_id,
+            "inventory": inventory,
+            "prototypes": prototypes,
+            "max_instructions": options.max_instructions,
+        }
+    )
+    reuse_analysis = _analysis_checkpoint_reusable(
+        paths=paths,
+        analysis_key=analysis_key,
+        force=options.force,
+    )
+    emit(
+        "analyze",
+        {"functions": len(functions), "cached": reuse_analysis},
+    )
+    if reuse_analysis:
+        analyzed = IndexedJsonl.open(
+            paths["analyzed_functions"],
+            index_path=paths["analyzed_functions_index"],
+            verify_content=True,
+        )
+        context = read_json(paths["module_context"])
+        candidates = read_json(paths["layout_candidates"])
+    else:
+        analyzed_packets, context, candidates = analyze_functions(
+            functions,
+            prototypes=prototypes,
+            inventory=inventory,
+            max_instructions=options.max_instructions,
+        )
+        analyzed_packets.sort(key=lambda item: str(item["function_id"]))
+        write_indexed_jsonl(
+            paths["analyzed_functions"],
+            analyzed_packets,
+            index_path=paths["analyzed_functions_index"],
+        )
+        analyzed = IndexedJsonl.open(
+            paths["analyzed_functions"],
+            index_path=paths["analyzed_functions_index"],
+        )
+    analysis_shards = publish_indexed_function_shards(
+        store=analyzed,
+        stage="analysis",
+        root=paths["function_shard_root"],
+        input_identity=analysis_key,
+    )
+    shard_publications.append(analysis_shards)
     context["import_lowerings"] = module_plan.get("import_lowerings", {})
-    write_jsonl(paths["analyzed_functions"], analyzed)
+    context["native_ownership_plan"] = native_ownership_plan
+    context["target_profile"] = _target_profile_context(target_profile)
+    context["dependency_resolution"] = dependency_resolution
+    context.pop("mproj_evidence", None)
+    mproj_engine = None
+    if "mproj" in options.translation_route:
+        mproj_engine = prepare_mproj_bridge(
+            source_path=options.input_elf,
+            packets=analyzed,
+            cache_path=effective_mproj_cache,
+            pretranslator_path=None,
+            generated_cache_path=paths["mproj_generated_cache"],
+            report_path=paths["mproj_import"],
+            target_profile=target_profile,
+            producer_execution=mproj_execution,
+        )
+    if mproj_engine is not None:
+        context["mproj_evidence"] = mproj_engine.evidence()
     write_json(paths["module_context"], context)
     write_json(paths["layout_candidates"], candidates)
 
@@ -293,6 +452,17 @@ def run_pipeline(
             "module_context": context,
             "contract_version": 2,
         }
+    )
+    write_json(
+        paths["analysis_checkpoint"],
+        _analysis_checkpoint(
+            paths=paths,
+            analysis_key=analysis_key,
+            functions_index_id=functions.index_id,
+            analyzed_index_id=analyzed.index_id,
+            candidate_digest=candidate_digest,
+            context_digest=stable_digest(context),
+        ),
     )
     layouts_reusable = (
         not options.force
@@ -330,7 +500,10 @@ def run_pipeline(
     frozen["planning_digest"] = planning_digest
     write_json(paths["approved_layouts"], frozen)
 
-    emit("translate", {"jobs": options.jobs})
+    emit(
+        "translate",
+        {"jobs": options.jobs, "route": list(options.translation_route)},
+    )
     manifests, translation_failures = translate_functions(
         analyzed,
         provider=options.provider,
@@ -340,8 +513,12 @@ def run_pipeline(
         generated_dir=paths["generated"],
         manifest_dir=paths["manifests"],
         target_style=options.target_style,
+        target=options.target,
+        translation_route=options.translation_route,
         jobs=options.jobs,
         force=options.force,
+        artifact_dir=root,
+        engines={"mproj": mproj_engine} if mproj_engine is not None else None,
     )
 
     emit("verify", {"translations": len(manifests)})
@@ -362,6 +539,21 @@ def run_pipeline(
         frozen_layouts=frozen,
         provider=options.provider,
         object_report_dir=paths["object_reports"],
+    )
+    translation_shards = publish_translation_function_shards(
+        manifests=verified_manifests,
+        root=paths["function_shard_root"],
+        input_identity=str(read_json(paths["translation_plan"])["plan_digest"]),
+    )
+    shard_publications.append(translation_shards)
+    publish_function_shard_summary(
+        paths["function_shards"],
+        stages=[item.manifest for item in shard_publications],
+    )
+    translation_coverage, engine_summary = publish_translation_artifacts(
+        root,
+        packets=analyzed,
+        manifests=verified_manifests,
     )
 
     failures = [
@@ -385,10 +577,16 @@ def run_pipeline(
         module_plan=module_plan,
         frozen_layouts=frozen,
         manifests=verified_manifests,
+        target_profile=target_profile,
+        dependency_resolution=dependency_resolution,
     )
     link_succeeded = False
     audit_failed = False
-    can_link = not failures or options.allow_partial
+    # Translation admission is per function, but a shared object is admitted
+    # only when every function, module, and target dependency fact is complete.
+    # Diagnostic/partial modes therefore publish native objects, never a
+    # misleading partial shared library.
+    can_link = not failures and not module_blocked and not dependency_blocked
     if can_link:
         support_objects: list[Path] = []
         version_script: Path | None = None
@@ -421,7 +619,7 @@ def run_pipeline(
             target=options.target,
             sysroot=options.sysroot,
             allow_gnu_ld=options.allow_non_android_toolchain,
-            library_paths=options.library_paths,
+            library_paths=_link_library_paths(options, dependency_resolution),
             libraries=options.libraries,
             extra_arguments=options.linker_arguments,
             extra_objects=support_objects,
@@ -463,6 +661,10 @@ def run_pipeline(
                 expected_exports=module_plan.get("exports", []),
                 runner_command=options.loader_command,
                 timeout_seconds=options.loader_timeout,
+                target_profile=target_profile,
+                runtime_dependencies=dependency_resolution.get(
+                    "runtime_libraries", []
+                ),
             )
             write_json(paths["loader_validation"], loader_validation)
             if (
@@ -567,7 +769,9 @@ def run_pipeline(
                             target=options.target,
                             sysroot=options.sysroot,
                             allow_gnu_ld=options.allow_non_android_toolchain,
-                            library_paths=options.library_paths,
+                            library_paths=_link_library_paths(
+                                options, dependency_resolution
+                            ),
                             libraries=options.libraries,
                             extra_arguments=options.linker_arguments,
                             extra_objects=support_objects,
@@ -605,7 +809,14 @@ def run_pipeline(
     layout_outcomes = Counter(
         str(item.get("outcome")) for item in frozen.get("object_families", [])
     )
+    verified_function_ids = {
+        str(item["function_id"])
+        for item in verified_manifests
+        if item.get("status") == "verified"
+    }
     run_status = "linked" if linked_library else "incomplete"
+    if not linked_library and verified_function_ids:
+        run_status = "partial_translation"
     if audit_failed:
         run_status = "elf_audit_failed"
     if linked_library and had_prelink_failures:
@@ -630,11 +841,6 @@ def run_pipeline(
         run_status = "application_integration_failed"
     if reproducibility.get("status") == "failed":
         run_status = "reproducibility_failed"
-    verified_function_ids = {
-        str(item["function_id"])
-        for item in verified_manifests
-        if item.get("status") == "verified"
-    }
     object_verification = bool(verified_function_ids) and all(
         (report := paths["object_reports"] / f"{safe_name(function_id)}.json").is_file()
         and read_json(report).get("status") == "passed"
@@ -666,8 +872,30 @@ def run_pipeline(
         "reproducibility": reproducibility.get("status") == "passed",
         "compatibility_report": True,
         "release_profile": _release_profile_complete(options),
+        "target_dependency_resolution": bool(
+            target_profile is not None
+            and dependency_resolution.get("status") == "resolved"
+        ),
         "release_manifest": True,
     }
+    if run_status == "partial_translation":
+        write_json(
+            paths["partial_translation_report"],
+            _partial_translation_report(
+                input_path=options.input_elf,
+                input_digest=input_digest,
+                paths=paths,
+                functions=functions,
+                analyzed=analyzed,
+                rejected_decode=rejected_decode,
+                verified_manifests=verified_manifests,
+                engine_summary=engine_summary,
+                inventory=inventory,
+                module_plan=module_plan,
+                dependency_resolution=dependency_resolution,
+                release_gates=release_gates,
+            ),
+        )
     compatibility = build_compatibility_report(
         input_path=options.input_elf,
         input_digest=input_digest,
@@ -683,9 +911,29 @@ def run_pipeline(
         validation=validation,
         application=application_validation,
         reproducibility=reproducibility,
+        translation_coverage=translation_coverage,
+        engine_summary=engine_summary,
+        target_profile=target_profile,
     )
     write_json(paths["compatibility"], compatibility)
     stage_timings = timings.finish()
+    write_json(
+        paths["pipeline_scalability"],
+        _pipeline_scalability_report(
+            input_digest=input_digest,
+            paths=paths,
+            stage_timings=stage_timings,
+            workers=options.jobs,
+            scan_reused=reuse_scan,
+            analysis_reused=reuse_analysis,
+            layout_reused=layouts_reusable,
+            layout_candidate_count=len(candidates.get("object_candidates", [])),
+            candidate_digest=candidate_digest,
+            planning_digest=planning_digest,
+            engine_summary=engine_summary,
+            shard_publications=shard_publications,
+        ),
+    )
     run_manifest = build_run_manifest(
         input_path=options.input_elf,
         input_sha256=input_digest,
@@ -695,6 +943,7 @@ def run_pipeline(
         config_sha256=options.config_sha256,
         config_overrides=options.config_overrides,
         provider_identity=options.provider_identity,
+        translation_route=options.translation_route,
         target=options.target,
         assembler_command=options.assembler_command,
         linker_command=options.linker_command,
@@ -703,6 +952,8 @@ def run_pipeline(
         status=run_status,
         release_gates=release_gates,
         artifact_paths=paths,
+        target_profile=target_profile,
+        dependency_resolution=dependency_resolution,
     )
     write_json(paths["run_manifest"], run_manifest)
     summary = {
@@ -721,7 +972,7 @@ def run_pipeline(
             "layout_outcomes": dict(sorted(layout_outcomes.items())),
             "module_blockers": inventory["eligibility"]["counts"]["blockers"],
         },
-        "partial_output": bool(linked_library and had_prelink_failures),
+        "partial_output": bool(not linked_library and verified_function_ids),
         "pre_release": bool(
             not options.allow_partial and all(release_gates.values())
         ),
@@ -733,6 +984,12 @@ def run_pipeline(
             "import_lowerings": len(
                 module_plan.get("import_lowering_records", [])
             ),
+        },
+        "target_profile": _target_profile_context(target_profile),
+        "dependency_resolution": {
+            "status": dependency_resolution.get("status"),
+            "resolution_id": dependency_resolution.get("resolution_id"),
+            "counts": dependency_resolution.get("counts", {}),
         },
         "elf_audit": {
             "status": elf_audit.get("status"),
@@ -754,6 +1011,7 @@ def run_pipeline(
             "status": compatibility["status"],
             "release_ready": compatibility["release_ready"],
         },
+        "translation": engine_summary,
         "stage_timings": stage_timings,
         "run_manifest": {
             "status": "published",
@@ -766,14 +1024,353 @@ def run_pipeline(
     write_json(
         paths["state"],
         {
-            "schema_version": 3,
+            "schema_version": 6,
             "state_key": state_key,
             "input_sha256": input_digest,
+            "phase": "complete",
             "summary": str(paths["summary"]),
         },
     )
     (progress or (lambda _stage, _detail: None))("complete", summary)
     return summary
+
+
+def _entry_evidence_records(
+    functions: Any,
+    rejected_decode: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Publish one canonical entry-proof record for every decoded candidate."""
+
+    records: dict[str, dict[str, Any]] = {}
+    for function in functions:
+        evidence = function.get("extraction_evidence", {})
+        function_id = str(function["function_id"])
+        body = {
+            "schema_version": 6,
+            "function_id": function_id,
+            "symbol": function.get("symbol"),
+            "status": "accepted",
+            "section": function.get("section"),
+            "identity": evidence.get("identity", {}),
+            "boundary": evidence.get("boundary", {}),
+            "entry_mode": evidence.get("entry_mode", "unknown"),
+            "entry_mode_proof": evidence.get("entry_mode_proof"),
+            "decoder_contract": evidence.get("decoder_contract"),
+            "ownership": evidence.get("ownership"),
+        }
+        records[function_id] = {**body, "entry_id": stable_digest(body)}
+    for rejection in rejected_decode:
+        evidence = rejection.get("entry_evidence")
+        function_id = rejection.get("function_id")
+        if not isinstance(evidence, dict) or not isinstance(function_id, str):
+            continue
+        existing = records.get(function_id)
+        if existing is not None and existing.get("status") == "accepted":
+            continue
+        reasons = sorted(
+            {
+                *(existing.get("reasons", []) if existing else []),
+                str(rejection.get("reason", "unsupported decode")),
+            }
+        )
+        body = {
+            "schema_version": 6,
+            "function_id": function_id,
+            "symbol": rejection.get("symbol"),
+            "status": "rejected",
+            "identity": evidence.get("identity", {}),
+            "boundary": evidence.get("boundary", {}),
+            "entry_mode": evidence.get("entry_mode", "unknown"),
+            "entry_mode_proof": evidence.get("entry_mode_proof"),
+            "decoder_contract": evidence.get("decoder_contract"),
+            "ownership": evidence.get("ownership"),
+            "reasons": reasons,
+        }
+        records[function_id] = {**body, "entry_id": stable_digest(body)}
+    return [records[key] for key in sorted(records)]
+
+
+def _partial_translation_report(
+    *,
+    input_path: Path,
+    input_digest: str,
+    paths: dict[str, Path],
+    functions: list[dict[str, Any]],
+    analyzed: list[dict[str, Any]],
+    rejected_decode: list[dict[str, Any]],
+    verified_manifests: list[dict[str, Any]],
+    engine_summary: dict[str, Any],
+    inventory: dict[str, Any],
+    module_plan: dict[str, Any],
+    dependency_resolution: dict[str, Any],
+    release_gates: dict[str, bool],
+) -> dict[str, Any]:
+    """Describe useful native work without representing it as a library."""
+
+    verified = [
+        item for item in verified_manifests if item.get("status") == "verified"
+    ]
+    manifest_statuses = Counter(
+        str(item.get("status")) for item in verified_manifests
+    )
+    assemblies = sorted(
+        str(path.resolve())
+        for path in paths["generated"].rglob("*")
+        if path.is_file() and path.suffix.lower() == ".s"
+    )
+    objects = sorted(
+        str(path.resolve())
+        for path in paths["objects"].rglob("*.o")
+        if path.is_file()
+    )
+    translation_counts = engine_summary.get("counts", {})
+    return {
+        "schema_version": 1,
+        "status": "partial_translation",
+        "input": {"path": str(input_path.resolve()), "sha256": input_digest},
+        "translation_admission": {
+            "status": "completed",
+            "functions_extracted": len(functions),
+            "functions_analyzed": len(analyzed),
+            "functions_verified": len(verified),
+            "decode_rejections": len(rejected_decode),
+            "manifest_statuses": dict(sorted(manifest_statuses.items())),
+            "source_instructions": int(
+                translation_counts.get("source_instructions", 0)
+            ),
+            "verified_source_instructions": int(
+                translation_counts.get("verified_source_instructions", 0)
+            ),
+        },
+        "complete_module_link_admission": {
+            "status": "blocked",
+            "module_status": module_plan.get("status"),
+            "module_blockers": inventory["eligibility"].get("blockers", []),
+            "target_dependencies": {
+                "status": dependency_resolution.get("status"),
+                "counts": dependency_resolution.get("counts", {}),
+            },
+        },
+        "release_admission": {
+            "status": "blocked",
+            "pre_release": False,
+            "apk_eligible": False,
+            "gates": release_gates,
+        },
+        "outputs": {
+            "assemblies": assemblies,
+            "objects": objects,
+            "manifests": str(paths["manifests"].resolve()),
+            "translation_coverage": str(paths["translation_coverage"].resolve()),
+            "shared_library": None,
+            "apk": None,
+        },
+    }
+
+
+def _analysis_checkpoint(
+    *,
+    paths: dict[str, Path],
+    analysis_key: str,
+    functions_index_id: str,
+    analyzed_index_id: str,
+    candidate_digest: str,
+    context_digest: str,
+) -> dict[str, Any]:
+    body = {
+        "schema_version": 1,
+        "analysis_key": analysis_key,
+        "functions_index_id": functions_index_id,
+        "analyzed_index_id": analyzed_index_id,
+        "candidate_digest": candidate_digest,
+        "context_digest": context_digest,
+        "artifacts": {
+            name: {
+                "bytes": paths[name].stat().st_size,
+                "sha256": sha256_file(paths[name]),
+            }
+            for name in (
+                "analyzed_functions",
+                "analyzed_functions_index",
+                "module_context",
+                "layout_candidates",
+            )
+        },
+    }
+    return {**body, "checkpoint_id": stable_digest(body)}
+
+
+def _analysis_checkpoint_reusable(
+    *, paths: dict[str, Path], analysis_key: str, force: bool
+) -> bool:
+    if force or not paths["analysis_checkpoint"].is_file():
+        return False
+    required = (
+        "analyzed_functions",
+        "analyzed_functions_index",
+        "module_context",
+        "layout_candidates",
+    )
+    if any(not paths[name].is_file() for name in required):
+        return False
+    try:
+        checkpoint = read_json(paths["analysis_checkpoint"])
+        body = {
+            key: value
+            for key, value in checkpoint.items()
+            if key != "checkpoint_id"
+        }
+        if (
+            checkpoint.get("schema_version") != 1
+            or checkpoint.get("analysis_key") != analysis_key
+            or checkpoint.get("checkpoint_id") != stable_digest(body)
+        ):
+            return False
+        artifacts = checkpoint.get("artifacts", {})
+        for name in required:
+            identity = artifacts.get(name, {})
+            if (
+                identity.get("bytes") != paths[name].stat().st_size
+                or identity.get("sha256") != sha256_file(paths[name])
+            ):
+                return False
+        store = IndexedJsonl.open(
+            paths["analyzed_functions"],
+            index_path=paths["analyzed_functions_index"],
+        )
+        return store.index_id == checkpoint.get("analyzed_index_id")
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _pipeline_scalability_report(
+    *,
+    input_digest: str,
+    paths: dict[str, Path],
+    stage_timings: list[dict[str, Any]],
+    workers: int,
+    scan_reused: bool,
+    analysis_reused: bool,
+    layout_reused: bool,
+    layout_candidate_count: int,
+    candidate_digest: str,
+    planning_digest: str,
+    engine_summary: dict[str, Any],
+    shard_publications: list[Any],
+) -> dict[str, Any]:
+    """Publish resource and determinism evidence for one complete pipeline run."""
+
+    packet_stores: dict[str, Any] = {}
+    for name, source_key, index_key in (
+        ("extracted", "functions", "functions_index"),
+        ("analyzed", "analyzed_functions", "analyzed_functions_index"),
+    ):
+        index = read_json(paths[index_key])
+        source = index.get("source", {})
+        packet_stores[name] = {
+            "path": str(paths[source_key].resolve()),
+            "index_path": str(paths[index_key].resolve()),
+            "index_id": index.get("index_id"),
+            "packet_count": len(index.get("records", [])),
+            "bytes": source.get("bytes"),
+            "sha256": source.get("sha256"),
+            "access": "lazy_indexed_jsonl",
+        }
+
+    semantic_artifacts: dict[str, Any] = {}
+    for name in (
+        "module_context",
+        "layout_candidates",
+        "approved_layouts",
+        "translation_plan",
+        "translation_coverage",
+        "engine_summary",
+    ):
+        path = paths[name]
+        if path.is_file():
+            semantic_artifacts[name] = {
+                "bytes": path.stat().st_size,
+                "sha256": sha256_file(path),
+            }
+
+    cache_hits = sum(
+        int(values.get("cache_hits", 0))
+        for values in engine_summary.get("session", {}).get("engines", {}).values()
+        if isinstance(values, dict)
+    )
+    peak_values = [
+        int(item["process_peak_rss_bytes"])
+        for item in stage_timings
+        if isinstance(item.get("process_peak_rss_bytes"), int)
+    ]
+    body = {
+        "schema_version": 1,
+        "input_sha256": input_digest,
+        "execution": {
+            "workers": workers,
+            "packet_window_per_parallel_stage": max(workers * 2, 1),
+            "stage_count": len(stage_timings),
+        },
+        "resources": {
+            "measurement_scope": "host_process_lifetime_high_watermark",
+            "process_peak_rss_bytes": max(peak_values, default=None),
+            "cpu_duration_ms": round(
+                sum(float(item.get("cpu_duration_ms", 0.0)) for item in stage_timings),
+                3,
+            ),
+            "wall_duration_ms": round(
+                sum(float(item.get("duration_ms", 0.0)) for item in stage_timings),
+                3,
+            ),
+        },
+        "stages": stage_timings,
+        "packet_stores": packet_stores,
+        "cache_reuse": {
+            "scan_reused": scan_reused,
+            "scan_packets_reused": (
+                packet_stores["extracted"]["packet_count"] if scan_reused else 0
+            ),
+            "analysis_reused": analysis_reused,
+            "analysis_packets_reused": (
+                packet_stores["analyzed"]["packet_count"]
+                if analysis_reused
+                else 0
+            ),
+            "layout_reused": layout_reused,
+            "layout_candidates_reused": (
+                layout_candidate_count if layout_reused else 0
+            ),
+            "translation_cache_hits": cache_hits,
+            "function_shards": {
+                item.manifest["stage"]: {
+                    "reused": item.reused_shards,
+                    "rebuilt": item.rebuilt_shards,
+                }
+                for item in shard_publications
+            },
+        },
+        "function_shards": {
+            "policy": "sha256_function_id_mod_16_v1",
+            "shard_count": 16,
+            "worker_count_is_not_identity_input": True,
+            "stages": {
+                item.manifest["stage"]: {
+                    "manifest_id": item.manifest["manifest_id"],
+                    "record_count": item.manifest["record_count"],
+                    "canonical_record_digest": item.manifest[
+                        "canonical_record_digest"
+                    ],
+                }
+                for item in shard_publications
+            },
+        },
+        "semantic_digests": {
+            "layout_candidates": candidate_digest,
+            "layout_planning": planning_digest,
+            "artifacts": semantic_artifacts,
+        },
+    }
+    return {**body, "report_id": stable_digest(body)}
 
 
 def _blocked_module_summary(
@@ -785,6 +1382,7 @@ def _blocked_module_summary(
     functions: list[dict[str, Any]],
     rejected_decode: list[dict[str, Any]],
     inventory: dict[str, Any],
+    dependency_resolution: dict[str, Any],
 ) -> dict[str, Any]:
     """Build the normal summary shape without invoking analysis or the model."""
 
@@ -819,9 +1417,25 @@ def _blocked_module_summary(
             "reproducibility": False,
             "compatibility_report": True,
             "release_profile": _release_profile_complete(options),
+            "target_dependency_resolution": (
+                dependency_resolution.get("status") == "resolved"
+            ),
             "release_manifest": True,
         },
         "module_eligibility": inventory["eligibility"],
+        "target_profile": (
+            {
+                "path": str(options.target_profile_path.resolve()),
+                "configured": True,
+            }
+            if options.target_profile_path
+            else {"configured": False}
+        ),
+        "dependency_resolution": {
+            "status": dependency_resolution.get("status"),
+            "resolution_id": dependency_resolution.get("resolution_id"),
+            "counts": dependency_resolution.get("counts", {}),
+        },
         "validation": {"status": "not_run"},
         "application_validation": {"status": "not_run"},
         "reproducibility": {"status": "not_run"},
@@ -858,6 +1472,8 @@ def _configuration_digest(
     module_plan: dict[str, Any],
     frozen_layouts: dict[str, Any],
     manifests: list[dict[str, Any]],
+    target_profile: dict[str, Any] | None,
+    dependency_resolution: dict[str, Any],
 ) -> str:
     """Hash effective release inputs without recording command-line secrets."""
 
@@ -867,6 +1483,11 @@ def _configuration_digest(
             "scan_state": state_key,
             "target": options.target,
             "target_style": options.target_style,
+            "translation_route": options.translation_route,
+            "mproj_cache_sha256": _optional_file_digest(options.mproj_cache),
+            "mproj_pretranslator_sha256": _optional_file_digest(
+                options.mproj_pretranslator
+            ),
             "jobs": options.jobs,
             "max_instructions": options.max_instructions,
             "android_toolchain": not options.allow_non_android_toolchain,
@@ -894,6 +1515,11 @@ def _configuration_digest(
             ),
             "provider": options.provider_identity,
             "profile_sha256": options.config_sha256,
+            "target_profile": _target_profile_context(target_profile),
+            "target_reference_sha256": _optional_file_digest(
+                options.target_reference_elf
+            ),
+            "dependency_resolution": dependency_resolution,
             "loader_timeout": options.loader_timeout,
             "validation_timeout": options.validation_timeout,
             "application_timeout": options.application_timeout,
@@ -935,3 +1561,77 @@ def _release_profile_complete(options: RunOptions) -> bool:
         and options.config_sha256
         and not options.config_overrides
     )
+
+
+def _apply_target_resolution(
+    module_plan: dict[str, Any], resolution: dict[str, Any]
+) -> None:
+    """Bind module metadata and engine import names to one resolved profile."""
+
+    if resolution.get("status") == "not_configured":
+        return
+    module_plan["dependency_resolution_id"] = resolution.get("resolution_id")
+    dynamic = module_plan.setdefault("dynamic", {})
+    dynamic["source_needed"] = list(dynamic.get("needed", []))
+    if resolution.get("status") != "resolved":
+        module_plan["status"] = "unsupported"
+        module_plan.setdefault("diagnostics", []).append(
+            {
+                "code": "TARGET_DEPENDENCY_RESOLUTION_FAILED",
+                "message": (
+                    "the selected target profile leaves a dependency, runtime "
+                    "counterpart, symbol, or calling contract unresolved"
+                ),
+                "resolution_id": resolution.get("resolution_id"),
+                "counts": resolution.get("counts", {}),
+            }
+        )
+        return
+
+    dynamic["needed"] = list(resolution.get("direct_target_sonames", []))
+    profile_lowerings = target_profile_import_lowerings(resolution)
+    lowerings = module_plan.setdefault("import_lowerings", {})
+    lowerings.update(profile_lowerings)
+    allowed = set(module_plan.get("allowed_imports", []))
+    allowed.update(
+        str(item.get("target_symbol"))
+        for item in resolution.get("symbols", [])
+        if item.get("status") in {"resolved", "adapter"}
+        and item.get("target_symbol")
+    )
+    module_plan["allowed_imports"] = sorted(allowed)
+    module_plan["target_profile_import_lowerings"] = profile_lowerings
+
+
+def _target_profile_context(
+    profile: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if profile is None:
+        return {"configured": False}
+    return {
+        "configured": True,
+        "name": profile["name"],
+        "profile_id": profile["profile_id"],
+        "profile_sha256": profile["profile_sha256"],
+        "source_abi": profile["source_abi"],
+        "target_abi": profile["target_abi"],
+        "android_api_level": profile["android_api_level"],
+        "validation_identity": profile["device_runtime_validation_identity"],
+    }
+
+
+def _link_library_paths(
+    options: RunOptions, resolution: dict[str, Any]
+) -> list[Path]:
+    values = [
+        *(Path(item) for item in resolution.get("selected_library_roots", [])),
+        *options.library_paths,
+    ]
+    result: list[Path] = []
+    seen: set[Path] = set()
+    for value in values:
+        resolved = value.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            result.append(resolved)
+    return result

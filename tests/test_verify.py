@@ -82,6 +82,34 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(report["calls"], ["helper"])
         self.assertEqual(diagnostics, [])
 
+    def test_object_inspector_rejects_misaligned_aarch64_symbol(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "misaligned.S"
+            output = root / "misaligned.o"
+            source.write_text(
+                (
+                    ".text\n.byte 0, 0\n.global foo\n.type foo, %function\nfoo:\n"
+                    "    ret\n.size foo, .-foo\n"
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["aarch64-linux-gnu-as", "-o", output, source],
+                check=True,
+                capture_output=True,
+            )
+
+            report, diagnostics = inspect_function_object(
+                output, symbol="foo", source_calls=[]
+            )
+
+        self.assertEqual(report["status"], "failed")
+        self.assertIn(
+            "object_instruction_boundary_invalid",
+            {item.code for item in diagnostics},
+        )
+
     def test_object_inspector_rejects_path_dependent_stack_state(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

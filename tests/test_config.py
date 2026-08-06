@@ -34,6 +34,8 @@ class ReleaseConfigTests(unittest.TestCase):
                     {
                         "schema_version": 1,
                         "output_dir": "../out",
+                        "target_profile": "target.json",
+                        "target_reference_elf": "../reference.so",
                         "provider": {
                             "kind": "http",
                             "url": "https://model.invalid/translate",
@@ -61,6 +63,14 @@ class ReleaseConfigTests(unittest.TestCase):
             self.assertEqual(
                 loaded.settings["prototypes"],
                 (root / "prototypes.json").resolve(),
+            )
+            self.assertEqual(
+                loaded.settings["target_profile"],
+                (profile.parent / "target.json").resolve(),
+            )
+            self.assertEqual(
+                loaded.settings["target_reference_elf"],
+                (root / "reference.so").resolve(),
             )
             self.assertEqual(
                 loaded.settings["validation_suite"],
@@ -95,6 +105,14 @@ class ReleaseConfigTests(unittest.TestCase):
         )
         self.assertEqual(_material_config_overrides(arguments), ["jobs"])
 
+        reference_arguments = build_parser().parse_args(
+            ["run", "input.so", "--target-reference-elf", "target.so"]
+        )
+        self.assertEqual(
+            _material_config_overrides(reference_arguments),
+            ["target_reference_elf"],
+        )
+
     def test_config_only_cli_run_publishes_hash_bound_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -102,6 +120,28 @@ class ReleaseConfigTests(unittest.TestCase):
             profile = root / "release.json"
             output = root / "out"
             write_arm_elf(source)
+            target_profile = root / "target.json"
+            target_profile.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "name": "empty-fixture-api-21",
+                        "source_abi": "armeabi-v7a",
+                        "target_abi": "arm64-v8a",
+                        "android_api_level": 21,
+                        "ndk_sysroot_identity": {"name": "fixture"},
+                        "link_time_library_roots": [],
+                        "runtime_library_roots": [],
+                        "soname_aliases": {},
+                        "symbol_aliases": {},
+                        "approved_adapter_shims": {},
+                        "device_runtime_validation_identity": {
+                            "name": "fixture"
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
             provider = (
                 Path(__file__).parent / "fixtures" / "add_one_provider.py"
             ).resolve()
@@ -111,6 +151,7 @@ class ReleaseConfigTests(unittest.TestCase):
                     {
                         "schema_version": 1,
                         "output_dir": "out",
+                        "target_profile": "target.json",
                         "provider": {
                             "kind": "command",
                             "command": provider_command,
@@ -155,6 +196,9 @@ class ReleaseConfigTests(unittest.TestCase):
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(summary["status"], "linked")
             self.assertTrue(summary["release_gates"]["release_profile"])
+            self.assertTrue(
+                summary["release_gates"]["target_dependency_resolution"]
+            )
             self.assertTrue(summary["release_gates"]["release_manifest"])
             self.assertFalse(summary["pre_release"])
             self.assertEqual(
@@ -168,6 +212,15 @@ class ReleaseConfigTests(unittest.TestCase):
             self.assertEqual(
                 manifest["configuration"]["material_cli_overrides"], []
             )
+            self.assertEqual(
+                manifest["configuration"]["target_profile"]["sha256"],
+                sha256_file(target_profile),
+            )
+            self.assertEqual(
+                manifest["configuration"]["dependency_resolution_id"],
+                summary["dependency_resolution"]["resolution_id"],
+            )
+            self.assertTrue((output / "dependency-resolution.json").is_file())
             self.assertGreater(manifest["total_duration_ms"], 0)
             self.assertTrue(manifest["stage_timings"])
             self.assertIn("version", manifest["tools"]["assembler"])

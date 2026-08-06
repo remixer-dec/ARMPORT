@@ -15,15 +15,29 @@ from typing import Any, Callable
 from . import __version__
 from .io import sha256_file, stable_digest
 
+try:
+    import resource
+except ImportError:  # pragma: no cover - resource is present on supported hosts
+    resource = None  # type: ignore[assignment]
+
 Progress = Callable[[str, dict[str, Any]], None]
 
 CONTRACT_VERSIONS = {
+    "apk_plan": 1,
+    "apk_report": 1,
     "application_runner": 1,
+    "compatibility_report": 2,
+    "compatibility_corpus": 1,
     "function_packet": 1,
+    "function_shards": 1,
     "layout_planner": 2,
     "loader_runner": 1,
+    "project_job": 1,
+    "project_service": 3,
     "translation": 2,
-    "translation_cache": 4,
+    "translation_cache": 5,
+    "translation_engine": 1,
+    "translation_artifacts": 1,
     "validation_runner": 2,
 }
 
@@ -34,13 +48,13 @@ class StageRecorder:
     def __init__(self, progress: Progress | None = None):
         self._progress = progress or (lambda _stage, _detail: None)
         self._origin = time.perf_counter_ns()
-        self._current: tuple[str, int] | None = None
+        self._current: tuple[str, int, int] | None = None
         self._records: list[dict[str, Any]] = []
 
     def emit(self, stage: str, detail: dict[str, Any]) -> None:
         now = time.perf_counter_ns()
         self._close(now)
-        self._current = (stage, now)
+        self._current = (stage, now, _process_cpu_ns())
         self._progress(stage, detail)
 
     def finish(self) -> list[dict[str, Any]]:
@@ -50,15 +64,43 @@ class StageRecorder:
     def _close(self, now: int) -> None:
         if self._current is None:
             return
-        name, started = self._current
+        name, started, cpu_started = self._current
         self._records.append(
             {
                 "stage": name,
                 "started_ms": _milliseconds(started - self._origin),
                 "duration_ms": _milliseconds(now - started),
+                "cpu_duration_ms": _milliseconds(
+                    max(_process_cpu_ns() - cpu_started, 0)
+                ),
+                "process_peak_rss_bytes": _process_peak_rss_bytes(),
             }
         )
         self._current = None
+
+
+def _process_cpu_ns() -> int:
+    if resource is None:
+        return time.process_time_ns()
+    own = resource.getrusage(resource.RUSAGE_SELF)
+    children = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return int(
+        (
+            own.ru_utime
+            + own.ru_stime
+            + children.ru_utime
+            + children.ru_stime
+        )
+        * 1_000_000_000
+    )
+
+
+def _process_peak_rss_bytes() -> int | None:
+    if resource is None:
+        return None
+    value = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    # Linux and the BSDs report KiB; macOS reports bytes.
+    return value if platform.system() == "Darwin" else value * 1024
 
 
 def build_run_manifest(
@@ -71,6 +113,7 @@ def build_run_manifest(
     config_sha256: str | None,
     config_overrides: list[str],
     provider_identity: dict[str, Any],
+    translation_route: list[str],
     target: str,
     assembler_command: str | None,
     linker_command: str | None,
@@ -79,6 +122,8 @@ def build_run_manifest(
     status: str,
     release_gates: dict[str, bool],
     artifact_paths: dict[str, Path],
+    target_profile: dict[str, Any] | None = None,
+    dependency_resolution: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a secret-safe, hash-bound record of one pipeline run."""
 
@@ -113,7 +158,22 @@ def build_run_manifest(
             "material_cli_overrides": sorted(config_overrides),
             "effective_digest": configuration_digest,
             "provider": dict(provider_identity),
+            "translation_route": list(translation_route),
             "target": target,
+            "target_profile": (
+                {
+                    "name": target_profile.get("name"),
+                    "id": target_profile.get("profile_id"),
+                    "sha256": target_profile.get("profile_sha256"),
+                }
+                if target_profile
+                else None
+            ),
+            "dependency_resolution_id": (
+                dependency_resolution.get("resolution_id")
+                if dependency_resolution
+                else None
+            ),
         },
         "runtime": {
             "python": platform.python_version(),

@@ -14,18 +14,24 @@ CONFIG_SCHEMA_VERSION = 1
 _ROOT_KEYS = {
     "schema_version",
     "output_dir",
+    "target_profile",
+    "target_reference_elf",
     "provider",
     "analysis",
     "translation",
     "toolchain",
     "validation",
     "release",
+    "apk",
 }
 _SECTION_KEYS = {
     "analysis": {"prototypes", "max_instructions"},
     "translation": {
         "layouts",
         "target_style",
+        "route",
+        "mproj_cache",
+        "mproj_pretranslator",
         "jobs",
         "allow_partial",
         "force",
@@ -42,6 +48,18 @@ _SECTION_KEYS = {
     },
     "validation": {"loader", "differential", "application"},
     "release": {"reproducibility_runs"},
+    "apk": {
+        "keystore",
+        "key_alias",
+        "keystore_password_env",
+        "key_password_env",
+        "private_key",
+        "certificate",
+        "allow_unsigned",
+        "validation_command",
+        "validation_timeout",
+        "preserve_existing_arm64",
+    },
 }
 _RUNNER_KEYS = {"command", "timeout"}
 _SUITE_RUNNER_KEYS = {"suite", "command", "timeout"}
@@ -72,6 +90,16 @@ def load_run_config(path: Path) -> LoadedRunConfig:
     if "output_dir" in value:
         settings["output_dir"] = _path(
             value["output_dir"], base, "config.output_dir"
+        )
+    if "target_profile" in value:
+        settings["target_profile"] = _path(
+            value["target_profile"], base, "config.target_profile"
+        )
+    if "target_reference_elf" in value:
+        settings["target_reference_elf"] = _path(
+            value["target_reference_elf"],
+            base,
+            "config.target_reference_elf",
         )
 
     for section_name in _SECTION_KEYS:
@@ -106,6 +134,19 @@ def load_run_config(path: Path) -> LoadedRunConfig:
                 "or unknown_production"
             )
         settings["target_style"] = style
+    if "route" in translation:
+        settings["translation_route"] = _translation_route(
+            translation["route"], "config.translation.route"
+        )
+    for key in ("mproj_cache", "mproj_pretranslator"):
+        if key in translation:
+            settings[key] = _path(
+                translation[key], base, f"config.translation.{key}"
+            )
+    if "mproj_cache" in translation and "mproj_pretranslator" in translation:
+        raise InputError(
+            "config.translation must choose mproj_cache or mproj_pretranslator, not both"
+        )
     if "jobs" in translation:
         settings["jobs"] = _positive_int(
             translation["jobs"], "config.translation.jobs"
@@ -189,6 +230,32 @@ def load_run_config(path: Path) -> LoadedRunConfig:
                 "config.release.reproducibility_runs must be at least 2"
             )
         settings["reproducibility_runs"] = runs
+
+    apk = value.get("apk", {})
+    for key in ("keystore", "private_key", "certificate"):
+        if key in apk:
+            settings[f"apk_{key}"] = _path(
+                apk[key], base, f"config.apk.{key}"
+            )
+    for key in (
+        "key_alias",
+        "keystore_password_env",
+        "key_password_env",
+        "validation_command",
+    ):
+        if key in apk:
+            settings[f"apk_{key}"] = _string(
+                apk[key], f"config.apk.{key}"
+            )
+    if "validation_timeout" in apk:
+        settings["apk_validation_timeout"] = _positive_int(
+            apk["validation_timeout"], "config.apk.validation_timeout"
+        )
+    for key in ("allow_unsigned", "preserve_existing_arm64"):
+        if key in apk:
+            settings[f"apk_{key}"] = _boolean(
+                apk[key], f"config.apk.{key}"
+            )
 
     provider = _provider(value.get("provider"), base)
     return LoadedRunConfig(
@@ -280,6 +347,18 @@ def _boolean(value: Any, location: str) -> bool:
     if not isinstance(value, bool):
         raise InputError(f"{location} must be a boolean")
     return value
+
+
+def _translation_route(value: Any, location: str) -> list[str]:
+    route = [
+        _string(item, f"{location}[{index}]")
+        for index, item in enumerate(_list(value, location))
+    ]
+    if not route:
+        raise InputError(f"{location} must contain at least one engine")
+    if len(route) != len(set(route)):
+        raise InputError(f"{location} cannot contain duplicate engines")
+    return route
 
 
 def _path(value: Any, base: Path, location: str) -> Path:

@@ -18,6 +18,8 @@ def run_loader_validation(
     expected_exports: list[str],
     runner_command: str | None,
     timeout_seconds: int = 120,
+    target_profile: dict[str, Any] | None = None,
+    runtime_dependencies: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if not runner_command:
         return {"schema_version": 1, "status": "not_configured"}
@@ -32,6 +34,26 @@ def run_loader_validation(
         "library_sha256": library_digest,
         "architecture": "aarch64",
         "expected_exports": sorted(set(expected_exports)),
+        "target_profile": (
+            {
+                "name": target_profile.get("name"),
+                "id": target_profile.get("profile_id"),
+                "android_api_level": target_profile.get("android_api_level"),
+                "validation_identity": target_profile.get(
+                    "device_runtime_validation_identity"
+                ),
+            }
+            if target_profile
+            else None
+        ),
+        "runtime_dependencies": [
+            {
+                "soname": item.get("soname") or Path(item["path"]).name,
+                "path": item["path"],
+                "sha256": item["sha256"],
+            }
+            for item in (runtime_dependencies or [])
+        ],
         "response_schema": {
             "status": "ok",
             "loaded": True,
@@ -92,6 +114,16 @@ def run_loader_validation(
         and isinstance(evidence.get("runtime"), str)
         and evidence["runtime"]
     )
+    if target_profile:
+        expected_dependencies = {
+            str(item.get("soname") or Path(item["path"]).name): str(item["sha256"])
+            for item in (runtime_dependencies or [])
+        }
+        evidence_complete = bool(
+            evidence_complete
+            and evidence.get("target_profile_id") == target_profile.get("profile_id")
+            and evidence.get("dependency_sha256") == expected_dependencies
+        )
     result["execution_evidence_complete"] = evidence_complete
     if isinstance(evidence, dict):
         result["evidence"] = evidence
