@@ -1,9 +1,12 @@
 # ARMport
 
-ARMport is a strict orchestration harness for learned ARMv7-to-AArch64 native
-recompilation. It treats the model as a whole-function compiler, while keeping
-ELF decoding, shared layout decisions, assembly checks, retry policy, and linking
-deterministic.
+> Prefer the short, friendly tour? Start with
+> [README.lite.md](README.lite.md).
+
+ARMport is a strict orchestration harness for ARMv7-to-AArch64 native
+recompilation. It can try exact deterministic rules before its whole-function
+model translator, while keeping ELF decoding, shared layout decisions, assembly
+checks, retry policy, and linking deterministic.
 
 The primary interface runs the complete pipeline:
 
@@ -13,7 +16,7 @@ ARMv7 ELF
   -> evidence-backed recursive extraction
   -> deterministic lane classification
   -> automatic shared layout planning
-  -> whole-function model translation
+  -> ordered rule and/or whole-function model translation
   -> assembly plus object-level CFG/ABI/relocation checks
   -> at most one repair
   -> deterministic supported module-state reconstruction
@@ -76,6 +79,90 @@ armport run libfoo.so \
 unchanged translations, invokes layout planning only when needed, gives a failed
 translation one constrained repair, and links only accepted functions.
 
+The default route remains `llm`. A mixed route can use rules, the normal model,
+and the focused edge solver in order:
+
+```sh
+armport run libfoo.so --translation-route rules --output-dir out/rules
+armport run libfoo.so \
+  --translation-route rules,llm,edge \
+  --provider-command "python3 model_adapter.py" \
+  --output-dir out/mixed
+```
+
+The current rules cover register moves, 32-bit constants, arithmetic,
+multiply/divide, bit operations and fields, compare/test, local branches,
+ordinary returns, and simple loads/stores through an unchanged prototype-proven
+pointer, narrow balanced frames and direct calls, relocation-backed globals,
+and several compiler helpers. Unproven stack data, ARM predication, and
+uncertain widths decline with a reason code.
+
+Run [`tools/rule_coverage.py`](tools/rule_coverage.py) against files or
+directories to measure whole-function and instruction coverage. Measurements
+checkpoint atomically per input and reuse only an exact source/engine/limit/
+assembler identity; use `--force` to discard those checkpoints.
+
+Milestone N adds two corpus-facing reports. A corpus
+manifest declares labels,
+local-use provenance, redistribution-review policy, and known corpus gaps;
+`tools/corpus_audit.py` validates both ELF architectures and binds every member
+by hash. `compatibility-report.json` schema 2 now stores instruction-family and
+engine attribution, exact failure-reason groups, source ABI, target profile,
+and the highest validation level reached. Aggregate any set of ordinary run
+directories without creating a second state database:
+
+```sh
+python3 tools/corpus_audit.py MANIFEST.json \
+  --output corpus-audit.json
+python3 tools/compatibility_corpus.py out/corpus-runs \
+  --output compatibility-corpus.json
+```
+
+The aggregate report compares time, provider-reported cost, output size,
+verified attribution, and behavior/application outcomes only for runs with the
+same input hash and target-profile identity. It also reports the measured
+rules/LLM/edge mix against 70/29/1; missing cost remains missing and rejection
+counts never stand in for behavior evidence.
+
+Start the completed localhost dashboard with:
+
+```sh
+armport ui
+```
+
+The server binds only to loopback and defaults to `./armport-workspace`, with
+managed `inputs/`, `configs/`, `runs/`, and `keys/` directories. The browser
+uploads APK/SO inputs and JSON configs; run destinations are allocated
+automatically. A rules-only local analysis profile is seeded as the initial
+config and can be replaced by an uploaded release profile. The service reconstructs state directly from existing run
+directories, supports event replay through `Last-Event-ID`, and exposes only
+contained, allowlisted artifacts. Its Vue 3 runtime is vendored locally.
+Start/resume/cancel controls construct fixed commands. The dashboard highlights exact problematic instruction spans, decline
+codes, attempts, stage progress, attribution, dependencies, and release gates.
+
+Translate all missing ARM64 native libraries in an APK and rebuild it with:
+
+```sh
+python3 -m pip install -e '.[apk]'
+armport apk app.apk --config armport-release.json -o app-arm64.apk \
+  --keystore release.jks --key-alias release --ks-pass-env APK_KEYSTORE_PASS
+```
+
+The same signing and device-runner settings can be stored under the release
+config's `apk` object. This is the normal path for localhost dashboard jobs;
+the config records only password environment-variable names, never values.
+When no identity is configured, the managed workspace uses a hash-verified
+copy of AOSP's public `testkey.pk8` and `testkey.x509.pem`. That identity is for
+development installs only and is excluded from the release-ready gate.
+
+Androguard adds package/manifest/SDK/certificate metadata. Android SDK
+`zipalign` and `apksigner` are discovered automatically. Existing valid ARM64
+peers are preserved; missing peers must pass the ordinary per-library release
+pipeline. The APK is then rebuilt, aligned, signed, signature-verified, and
+re-inventoried. `--allow-unsigned` is diagnostic-only. APK release readiness
+also requires a configured device validation runner with complete install and
+launch evidence.
+
 For a release-candidate run, put the complete operational setup in one strict
 profile and invoke only the input plus that profile:
 
@@ -84,7 +171,9 @@ armport run libfoo.so --config armport-release.json
 ```
 
 A release config uses schema
-version 1. Profile paths are resolved relative to the profile file; command
+version 1 and selects a separate strict
+target profile. Profile paths
+are resolved relative to the profile file; command
 strings are passed through unchanged. Unknown fields and wrong types are
 rejected, and HTTP provider credentials are represented only by an
 environment-variable name. Explicit CLI values still override a profile for
@@ -96,7 +185,10 @@ Useful production options:
 
 ```text
 --prototypes prototypes.json
+--target-profile target-profile.json
+--target-reference-elf paired-arm64-v8a/libfoo.so
 --target-style debug|speed|size|unknown_production
+--translation-route rules,llm,edge
 --jobs N
 --layouts reviewed_layouts.json
 --sysroot /path/to/android/sysroot
@@ -116,8 +208,8 @@ exists for diagnostics; its output is explicitly marked partial and should not
 be shipped. A diagnostic link reports `partial_linked`, never normal `linked`
 or pre-release status.
 
-`summary.json` reports thirteen release gates separately, including object
-verification, module reconstruction, post-link ELF audit, loader,
+`summary.json` reports fourteen release gates separately, including target
+dependency resolution, object verification, module reconstruction, post-link ELF audit, loader,
 Android-toolchain, behavioral and application validation, reproducibility,
 compatibility reporting, the release profile, and the release manifest.
 `pre_release` becomes true only when every gate passes on a complete,
@@ -129,6 +221,38 @@ state, constructors, TLS, ARM attributes, JNI evidence, and unwind/exception
 dependencies. If required module state cannot be reconstructed, a normal run
 stops with `unsupported_module` and stable, evidence-bearing blockers. This
 prevents a function-only library from being mistaken for a port.
+
+When a target profile is selected, ARMport builds `dependency-resolution.json`
+before translation. It resolves direct and transitive SONAMEs through explicit
+Android runtime roots and the selected NDK API directory, rejects every
+non-AArch64 candidate, checks imported symbols and reviewed calling contracts,
+and feeds only the selected link roots to the linker. Missing, ambiguous, or
+wrong-contract dependencies block linking even in a diagnostic partial run.
+SONAME/symbol aliases and adapter approvals are recorded as reproducibility
+inputs rather than applied implicitly.
+
+When a paired AArch64 build of the input consumer is available,
+`--target-reference-elf` adds a hash-bound corroboration audit. The report
+compares source/target `DT_NEEDED` entries and undefined symbols and annotates
+each dependency mapping. For the included graphics pairs this confirms
+`libEGL.so -> libEGL.so`: both ABIs retain the same SONAME. The paired app
+library is evidence only and is never accepted as the EGL provider; a real
+AArch64 NDK link stub and selected runtime `libEGL.so` are still required.
+
+The resolver has explicit contracts for stable Android NDK shared libraries,
+including Bionic (`libc`, `libm`, `libdl`), logging, zlib, `libandroid`, bitmap
+access, EGL, GLES 1/2/3, OpenSL ES, OpenMAX AL, media, Vulkan, camera, AAudio,
+native window, sync, neural networks, and Binder NDK. Each dependency records
+its family, linker name, minimum library API, and compatibility with the target
+profile. A library that is newer than the profile fails with
+`TARGET_NDK_LIBRARY_UNAVAILABLE_AT_API` even if a misplaced candidate exists.
+The minimum applies to the library itself; exact symbol availability is still
+proved from the selected API-specific NDK stub.
+
+The paired SDL 1.2 fixture exercises this with real imports: ARMv7 and AArch64
+both retain `libGLESv1_CM.so`, and all 30 observed `gl*` imports resolve only to
+the selected AArch64 GLES 1 provider. Constructed fixtures additionally verify
+EGL, GLES 2, and GLES 3 symbol providers and API-level failure behavior.
 
 When a function-test runner is available, differential validation is part of
 the same automatic run:
@@ -168,7 +292,9 @@ export, and hash-bound AArch64 execution evidence. ARMport writes
 `--loader-command` configures a separate real loader gate. The runner receives
 one `load_library` JSON request and must confirm `loaded: true`, constructor
 completion, resolution of every expected export, and execution evidence bound
-to the requested AArch64 library hash. Static ELF shape is never treated as
+to the requested AArch64 library hash. With a target profile, that evidence
+also names the exact profile ID and every selected runtime dependency hash.
+Static ELF shape is never treated as
 proof that Android's loader accepted the module.
 
 In the Milestone D exit gate, a source-free
@@ -338,10 +464,15 @@ functions.jsonl
 rejected_decode.jsonl
 module_inventory.json
 module_plan.json
+dependency-resolution.json
 analyzed_functions.jsonl
 module_context.json
 layout_candidates.json
 approved_layouts.json
+translation-plan.json
+translation-coverage.jsonl
+translation-events.jsonl
+engine-summary.json
 generated/*.S
 manifests/*.json
 objects/*.o
@@ -393,9 +524,9 @@ The scanner rejects rather than guesses when:
 - code and literal interpretations overlap;
 - a computed branch or jump table remains unresolved.
 
-The stored corpus regression records two identical
-scans of the supplied ARMv7 samples. Evidence-backed recovery accepts 777
-functions: 182 named functions and 595 exact hidden functions, compared with
+The historical corpus regression records two
+identical scans of the original five ARMv7 samples. Evidence-backed recovery
+accepts 777 functions: 182 named functions and 595 exact hidden functions, compared with
 the previous 73-function strict-linear baseline. The larger rejection count is
 not directly comparable to the old 145 symbol failures because `.ARM.exidx`
 now exposes more than a thousand additional candidates; entries with unknown
@@ -436,7 +567,7 @@ formal equivalence proof.
 ## Development
 
 ```sh
-PYTHONPATH=src python3 -m unittest discover -v
+python3 tools/run_tests.py
 ```
 
 The tests include constructed ARM ELFs for literal pools, proven linker
