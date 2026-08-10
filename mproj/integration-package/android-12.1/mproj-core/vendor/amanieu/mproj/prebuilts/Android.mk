@@ -1,0 +1,21 @@
+LOCAL_PATH := $(call my-dir)
+
+include $(CLEAR_VARS)
+LOCAL_MODULE_OWNER := amanieu
+LOCAL_SRC_FILES := mproj_translator
+LOCAL_MODULE := mproj_translator
+LOCAL_MODULE_CLASS := EXECUTABLES
+LOCAL_MODULE_TAGS := optional
+LOCAL_STRIP_MODULE := true
+LOCAL_NOTICE_FILE := $(LOCAL_PATH)/../NOTICE.txt $(LOCAL_PATH)/../THIRD_PARTY.html
+include $(BUILD_PREBUILT)
+
+include $(CLEAR_VARS)
+LOCAL_MODULE_OWNER := amanieu
+LOCAL_SRC_FILES := mproj_pretranslator.arm64
+LOCAL_MODULE := mproj_pretranslator
+LOCAL_MODULE_CLASS := EXECUTABLES
+LOCAL_MODULE_TAGS := optional
+LOCAL_STRIP_MODULE := true
+LOCAL_NOTICE_FILE := $(LOCAL_PATH)/../NOTICE.txt $(LOCAL_PATH)/../THIRD_PARTY.html
+include $(BUILD_PREBUILT)

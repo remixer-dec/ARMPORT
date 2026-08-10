@@ -1,0 +1,22 @@
+From 4a23e57202dbc6c86f1066284c6768e42cdf2c9e Mon Sep 17 00:00:00 2001
+From: Amanieu d'Antras <amanieu@gmail.com>
+Date: Mon, 6 Jun 2022 15:48:59 +0100
+Subject: [PATCH] mproj: Set permissions for /dev/mproj32
+
+---
+ conf/ueventd.gs101.rc | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/conf/ueventd.gs101.rc b/conf/ueventd.gs101.rc
+index 2f03009..2ea4d6e 100644
+--- a/conf/ueventd.gs101.rc
++++ b/conf/ueventd.gs101.rc
+@@ -213,3 +213,5 @@
+ # Raw HID devices
+ /dev/hidraw*                           0660   system     system
+ 
++# Mproj 32-bit kernel support
++/dev/mproj32                0666   system     system
+-- 
+2.37.3
+

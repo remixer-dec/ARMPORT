@@ -1,0 +1,22 @@
+From 305e121509b2f9600fa60d76eb0db779f7701b1b Mon Sep 17 00:00:00 2001
+From: Amanieu d'Antras <amanieu@gmail.com>
+Date: Fri, 20 Oct 2023 19:27:05 +0100
+Subject: [PATCH] mproj: Set permissions for /dev/mproj32
+
+---
+ conf/ueventd.gs101.rc | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/conf/ueventd.gs101.rc b/conf/ueventd.gs101.rc
+index 5ed8fca1..b680962c 100644
+--- a/conf/ueventd.gs101.rc
++++ b/conf/ueventd.gs101.rc
+@@ -220,3 +220,5 @@
+ /sys/devices/platform/11110000.usb/11110000.dwc3/xhci-hcd-exynos.4.auto/usb2/2-1/*/*/leds/* brightness 0664 system system
+ /sys/devices/platform/11110000.usb/11110000.dwc3/xhci-hcd-exynos.4.auto/usb2/2-1/*/*/leds/* multi_intensity 0664 system system
+ 
++# Mproj 32-bit kernel support
++/dev/mproj32                0666   system     system
+-- 
+2.42.0
+

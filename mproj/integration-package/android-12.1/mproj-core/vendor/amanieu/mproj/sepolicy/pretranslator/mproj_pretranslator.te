@@ -1,0 +1,21 @@
+type mproj_pretranslator, domain, coredomain;
+type mproj_pretranslator_exec, system_file_type, exec_type, file_type;
+
+# When invoked from installd, we use a special sandbox domain
+domain_auto_trans(installd, mproj_pretranslator_exec, mproj_pretranslator)
+allow mproj_pretranslator installd:fd use;
+allow mproj_pretranslator { apk_tmp_file apk_private_tmp_file }:file { r_file_perms write };
+allow mproj_pretranslator { apk_data_file apk_private_data_file }:file { r_file_perms write };
+allow mproj_pretranslator { apk_tmp_file apk_private_tmp_file }:dir r_dir_perms;
+allow mproj_pretranslator { apk_data_file apk_private_data_file }:dir r_dir_perms;
+allow installd { apk_tmp_file apk_private_tmp_file }:file create_file_perms;
+allow installd { apk_data_file apk_private_data_file }:file create_file_perms;
+
+# Currently disabled due to neverallow sepolicy rules
+#allow mproj_pretranslator dalvikcache_data_file:file { r_file_perms write };
+#allow mproj_pretranslator dalvikcache_data_file:dir r_dir_perms;
+
+# Access to properties which control pre-translation behavior
+get_prop(system_server, mproj_prop)
+get_prop(mproj_pretranslator, mproj_prop)
+get_prop(installd, mproj_prop)

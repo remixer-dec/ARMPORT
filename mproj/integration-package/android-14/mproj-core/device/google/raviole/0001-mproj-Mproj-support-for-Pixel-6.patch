@@ -1,0 +1,22 @@
+From 62b501e3dbb9447059a73ed6dcc953a7d316f42f Mon Sep 17 00:00:00 2001
+From: Amanieu d'Antras <amanieu@gmail.com>
+Date: Fri, 20 Oct 2023 19:26:31 +0100
+Subject: [PATCH] mproj: Mproj support for Pixel 6
+
+---
+ aosp_oriole.mk | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/aosp_oriole.mk b/aosp_oriole.mk
+index 113f679..5b408f9 100644
+--- a/aosp_oriole.mk
++++ b/aosp_oriole.mk
+@@ -24,3 +24,5 @@ PRODUCT_BRAND := Android
+ PRODUCT_MANUFACTURER := Google
+ 
+ PRODUCT_PACKAGES += com.android.vndk.current.on_vendor
++
++include $(wildcard vendor/amanieu/mproj/mproj.mk)
+-- 
+2.42.0
+

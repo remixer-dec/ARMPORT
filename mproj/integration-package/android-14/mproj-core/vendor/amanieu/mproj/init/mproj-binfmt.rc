@@ -1,0 +1,9 @@
+on early-init
+    mount binfmt_misc none /proc/sys/fs/binfmt_misc
+    write /proc/sys/fs/binfmt_misc/register ":mproj_translator:M::\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00:\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\xfe\xff\xff\xff:/system_ext/bin/mproj_translator:POCF"
+
+on property:mproj.enabled=1
+    write /proc/sys/fs/binfmt_misc/mproj_translator 1
+
+on property:mproj.enabled=0
+    write /proc/sys/fs/binfmt_misc/mproj_translator 0

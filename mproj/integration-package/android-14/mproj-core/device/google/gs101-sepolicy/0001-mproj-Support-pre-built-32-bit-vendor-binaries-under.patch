@@ -1,0 +1,24 @@
+From b8c2d6eb4d5615a950130afb9a27c5f1030a6f3b Mon Sep 17 00:00:00 2001
+From: Amanieu d'Antras <amanieu@gmail.com>
+Date: Fri, 20 Oct 2023 20:49:54 +0100
+Subject: [PATCH 1/2] mproj: Support pre-built 32-bit vendor binaries under
+ Mproj
+
+---
+ whitechapel/vendor/google/mproj.te | 4 ++++
+ 1 file changed, 4 insertions(+)
+ create mode 100644 whitechapel/vendor/google/mproj.te
+
+diff --git a/whitechapel/vendor/google/mproj.te b/whitechapel/vendor/google/mproj.te
+new file mode 100644
+index 0000000..e8bccbf
+--- /dev/null
++++ b/whitechapel/vendor/google/mproj.te
+@@ -0,0 +1,4 @@
++# Ideally these would be built as 64-bit processes, but these currently come as
++# 32-bit binaries in the pre-built vendor partition.
++mproj_translated(hal_cas_default, tmpfs)
++mproj_translated(mediacodec, tmpfs)
+-- 
+2.42.0
+

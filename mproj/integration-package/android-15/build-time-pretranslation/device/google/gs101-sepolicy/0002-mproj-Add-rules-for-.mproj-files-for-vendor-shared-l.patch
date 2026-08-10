@@ -1,0 +1,39 @@
+From 1c03e61534b07427087beadd68ecf522ca2bd45e Mon Sep 17 00:00:00 2001
+From: Amanieu d'Antras <amanieu@gmail.com>
+Date: Fri, 20 Oct 2023 20:57:39 +0100
+Subject: [PATCH 2/2] mproj: Add rules for .mproj files for vendor shared
+ libraries
+
+---
+ whitechapel/vendor/google/file_contexts | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/whitechapel/vendor/google/file_contexts b/whitechapel/vendor/google/file_contexts
+index 3ee97ff..6bad6f0 100644
+--- a/whitechapel/vendor/google/file_contexts
++++ b/whitechapel/vendor/google/file_contexts
+@@ -377,3 +377,21 @@
+ /vendor/lib64/android\.frameworks\.stats-V1-ndk\.so u:object_r:same_process_hal_file:s0
+ /vendor/lib64/vendor-pixelatoms-cpp\.so u:object_r:same_process_hal_file:s0
+ /vendor/lib64/libprotobuf-cpp-lite-(\d+\.){2,3}so u:object_r:same_process_hal_file:s0
++
++# .mproj files for shared libraries used in translated processes
++/(vendor|system/vendor)/lib(64)?/libion_exynos\.so\.mproj              u:object_r:same_process_hal_file:s0
++/(vendor|system/vendor)/lib(64)?/libOpenCL\.so\.mproj                  u:object_r:same_process_hal_file:s0
++/(vendor|system/vendor)/lib(64)?/libOpenCL-pixel\.so\.mproj            u:object_r:same_process_hal_file:s0
++/(vendor|system/vendor)/lib(64)?/libgpudataproducer\.so\.mproj         u:object_r:same_process_hal_file:s0
++/(vendor|system/vendor)/lib(64)?/hw/mapper\.pixel\.so\.mproj           u:object_r:same_process_hal_file:s0
++/vendor/lib(64)?/lib_aion_buffer\.so\.mproj                            u:object_r:same_process_hal_file:s0
++/vendor/lib(64)?/libGralloc4Wrapper\.so\.mproj                         u:object_r:same_process_hal_file:s0
++/vendor/lib(64)?/pixel-power-ext-V1-ndk\.so\.mproj                     u:object_r:same_process_hal_file:s0
++/vendor/lib(64)?/libion_google\.so\.mproj                              u:object_r:same_process_hal_file:s0
++/vendor/lib(64)?/libdrm\.so\.mproj                                     u:object_r:same_process_hal_file:s0
++/vendor/lib(64)?/hw/gralloc\.gs101\.so\.mproj                          u:object_r:same_process_hal_file:s0
++/vendor/lib(64)?/hw/vulkan\.mali\.so\.mproj                            u:object_r:same_process_hal_file:s0
++/vendor/lib(64)?/arm\.graphics-V1-ndk\.so\.mproj                       u:object_r:same_process_hal_file:s0
++/vendor/lib64/android\.frameworks\.stats-V1-ndk\.so\.mproj             u:object_r:same_process_hal_file:s0
++/vendor/lib64/vendor-pixelatoms-cpp\.so\.mproj                         u:object_r:same_process_hal_file:s0
++/vendor/lib64/libprotobuf-cpp-lite-(\d+\.){2,3}so\.mproj               u:object_r:same_process_hal_file:s0
+-- 
+2.46.2
+

@@ -1,0 +1,109 @@
+#!/bin/bash
+
+set -e
+
+MPROJ_TRANSLATOR=/usr/local/bin/mproj_translator
+MPROJ_PRETRANSLATOR=/usr/local/bin/mproj_pretranslator
+
+# Utility functions
+
+check_root() {
+  if [ $(id -u) -ne 0 ]; then
+    echo "This script must be run as root"
+    exit 1
+  fi
+}
+
+check_arg_count() {
+  if [ $1 -ne $2 ]; then
+    echo "Wrong parameter count (excepted $2, got $1)"
+    usage
+    exit 1
+  fi
+}
+
+check_binfmt() {
+  if [ ! -f /proc/sys/fs/binfmt_misc/mproj_translator ]; then
+    echo "Mproj has not been set up in binfmt_misc"
+    exit 1
+  fi
+}
+
+do_status() {
+  check_binfmt
+  head -n1 /proc/sys/fs/binfmt_misc/mproj_translator
+}
+
+do_enable() {
+  check_root
+  check_binfmt
+  echo 1 > /proc/sys/fs/binfmt_misc/mproj_translator
+}
+
+do_disable() {
+  check_root
+  check_binfmt
+  echo 0 > /proc/sys/fs/binfmt_misc/mproj_translator
+}
+
+do_pretranslate() {
+  if [ -h "$1" ]; then
+    echo "Pre-translation does not work on symbolic links, specify the target file instead."
+    exit 1
+  fi
+  "${MPROJ_PRETRANSLATOR}" --input-file-name "$1" --output-file-name "$1".mproj
+}
+
+do_pretranslate_dir() {
+  find "$1" -type f ! -name \*.mproj -printf '-i\0%p\0-o\0%p.mproj\0' | xargs -0 -P `nproc` -n 4 "${MPROJ_PRETRANSLATOR}" || true
+  find "$1" -type f -name '*.mproj' -exec sh -c '
+    set -e
+    for file do
+      if [ ! -f ${file%.mproj} ]; then
+        echo "Deleting stale pre-translated cache $file"
+        rm $file
+      fi
+    done
+  ' sh {} + || true
+}
+
+usage() {
+  echo "$(basename $0) <COMMAND>"
+  echo -e "\nCOMMAND:"
+  echo -e '\tstatus\t\tShows whether the Mproj translator is enabled'
+  echo -e '\tenable\t\tEnables the Mproj translator'
+  echo -e '\tdisable\t\tDisables the Mproj translator'
+  echo -e '\tpretranslate <FILE>\t\tGenerates a pre-translated cache for the given file'
+  echo -e '\tpretranslate_dir <PATH>\t\tPre-translates all executable files in the given directory'
+}
+
+case $1 in
+  "status")
+    check_arg_count $# 1
+    do_status
+    ;;
+  "enable")
+    check_arg_count $# 1
+    do_enable
+    ;;
+  "disable")
+    check_arg_count $# 1
+    do_disable
+    ;;
+  "pretranslate")
+    check_arg_count $# 2
+    do_pretranslate $2
+    ;;
+  "pretranslate_dir")
+    check_arg_count $# 2
+    do_pretranslate_dir $2
+    ;;
+  "help" | "--help" | "-h" | "")
+    usage
+    ;;
+  *)
+    echo "$(basename $0): unknown option '$@'"
+    usage
+    exit 1
+    ;;
+esac

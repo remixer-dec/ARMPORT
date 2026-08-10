@@ -1,0 +1,338 @@
+From f43478a8d06b71a8303edd35bd499480f83044a3 Mon Sep 17 00:00:00 2001
+From: Amanieu d'Antras <amanieu@gmail.com>
+Date: Fri, 20 Oct 2023 19:23:28 +0100
+Subject: [PATCH] mproj: Add Mproj pre-translation support to installd
+
+---
+ cmds/installd/InstalldNativeService.cpp       |   8 +
+ cmds/installd/InstalldNativeService.h         |   2 +
+ .../installd/binder/android/os/IInstalld.aidl |   2 +
+ cmds/installd/dexopt.cpp                      | 242 ++++++++++++++++++
+ cmds/installd/dexopt.h                        |   2 +
+ 5 files changed, 256 insertions(+)
+
+diff --git a/cmds/installd/InstalldNativeService.cpp b/cmds/installd/InstalldNativeService.cpp
+index 4486bd6d3e..5a7507ed0a 100644
+--- a/cmds/installd/InstalldNativeService.cpp
++++ b/cmds/installd/InstalldNativeService.cpp
+@@ -3314,6 +3314,14 @@ binder::Status InstalldNativeService::controlDexOptBlocking(bool block) {
+     return ok();
+ }
+ 
++binder::Status InstalldNativeService::mprojPretranslate(const std::string& path, int32_t uid, bool bootComplete, bool isApk) {
++    ENFORCE_UID(AID_SYSTEM);
++    std::lock_guard<std::recursive_mutex> lock(mLock);
++
++    int res = android::installd::mproj_pretranslate(path.c_str(), uid, bootComplete, isApk, false);
++    return res ? error(res, "Failed to pre-translate for mproj") : ok();
++}
++
+ binder::Status InstalldNativeService::linkNativeLibraryDirectory(
+         const std::optional<std::string>& uuid, const std::string& packageName,
+         const std::string& nativeLibPath32, int32_t userId) {
+diff --git a/cmds/installd/InstalldNativeService.h b/cmds/installd/InstalldNativeService.h
+index b13d6d7580..9eb989a831 100644
+--- a/cmds/installd/InstalldNativeService.h
++++ b/cmds/installd/InstalldNativeService.h
+@@ -145,6 +145,8 @@ public:
+ 
+     binder::Status controlDexOptBlocking(bool block);
+ 
++    binder::Status mprojPretranslate(const std::string& path, int32_t uid, bool bootComplete, bool isApk);
++
+     binder::Status rmdex(const std::string& codePath, const std::string& instructionSet);
+ 
+     binder::Status mergeProfiles(int32_t uid, const std::string& packageName,
+diff --git a/cmds/installd/binder/android/os/IInstalld.aidl b/cmds/installd/binder/android/os/IInstalld.aidl
+index 8a2f113bde..554ba5c1d2 100644
+--- a/cmds/installd/binder/android/os/IInstalld.aidl
++++ b/cmds/installd/binder/android/os/IInstalld.aidl
+@@ -71,6 +71,8 @@ interface IInstalld {
+     // Blocking also invloves cancelling the currently running dexopt.
+     void controlDexOptBlocking(boolean block);
+ 
++    void mprojPretranslate(@utf8InCpp String path, int uid, boolean bootComplete, boolean isApk);
++
+     void rmdex(@utf8InCpp String codePath, @utf8InCpp String instructionSet);
+ 
+     int mergeProfiles(int uid, @utf8InCpp String packageName, @utf8InCpp String profileName);
+diff --git a/cmds/installd/dexopt.cpp b/cmds/installd/dexopt.cpp
+index 1693ed5297..147e176209 100644
+--- a/cmds/installd/dexopt.cpp
++++ b/cmds/installd/dexopt.cpp
+@@ -2046,10 +2046,249 @@ int dexopt(const char* dex_path, uid_t uid, const char* pkgname, const char* ins
+     out_vdex.RemoveBackupFile();
+     out_image.RemoveBackupFile();
+ 
++    if (!strcmp(instruction_set, "arm") && property_get_bool("mproj.pretrans.odex", false)) {
++        mproj_pretranslate(out_oat.path().c_str(), uid, boot_complete, false, true);
++    }
++
+     *completed = true;
+     return 0;
+ }
+ 
++int mproj_pretranslate(const char* path, uid_t uid, bool boot_complete, bool is_apk, bool is_oat) {
++    if (dexopt_status_->is_dexopt_blocked())
++        return 0;
++
++    // Open the input file.
++    unique_fd input_fd(open(path, O_RDONLY, 0));
++    if (input_fd.get() < 0) {
++        ALOGE("installd cannot open '%s' for input during mproj pretranslation\n", path);
++        return -1;
++    }
++
++    // Open any existing mproj file for the signature check. We need to do this
++    // before opening the output file since that will delete the existing file.
++    std::string output_path(path);
++    output_path += ".mproj";
++    if (!is_oat) {
++        unique_fd prev_output_fd(open(output_path.c_str(), O_RDONLY, 0));
++
++        // Check if we can re-use the existing Mproj file
++        if (prev_output_fd.get() != -1) {
++            bool cancelled = false;
++            pid_t pid = dexopt_status_->check_cancellation_and_fork(&cancelled);
++            if (cancelled)
++                return 0;
++
++            static const char* MPROJ_PRETRANSLATOR_BIN = "/system/bin/mproj_pretranslator";
++            std::string input_arg = "--input-fd=" + std::to_string(input_fd.get());
++            std::string output_arg = "--output-fd=" + std::to_string(prev_output_fd.get());
++            std::string input_path_arg = "--input-file-name=" + std::string(path);
++            std::string output_path_arg = "--output-file-name=" + output_path;
++            std::vector<const char*> args;
++            args.push_back(MPROJ_PRETRANSLATOR_BIN);
++            args.push_back("--check-signature");
++            if (is_apk)
++                args.push_back("--apk");
++            args.push_back(input_arg.c_str());
++            args.push_back(output_arg.c_str());
++            args.push_back(input_path_arg.c_str());
++            args.push_back(output_path_arg.c_str());
++            args.push_back(NULL);
++
++            LOG(VERBOSE) << "Running " << MPROJ_PRETRANSLATOR_BIN << " --check-signature in="
++                         << path << " out=" << output_path;
++
++            if (pid == 0) {
++                // Need to set schedpolicy before dropping privileges
++                // for cgroup migration. See details at b/175178520.
++                SetDex2OatScheduling(boot_complete);
++
++                /* child -- drop privileges before continuing */
++                drop_capabilities(uid);
++
++                if (flock(prev_output_fd.get(), LOCK_EX | LOCK_NB) != 0) {
++                    ALOGE("flock(%s) failed: %s\n", output_path.c_str(), strerror(errno));
++                    _exit(67);
++                }
++
++                execv(MPROJ_PRETRANSLATOR_BIN, (char * const *)args.data());
++                ALOGE("execv(%s) failed: %s\n", MPROJ_PRETRANSLATOR_BIN, strerror(errno));
++                _exit(68);
++            } else {
++                int res = wait_child_with_timeout(pid, kShortTimeoutMs);
++                if (res == 0) {
++                    // Signature check passed, output file is up-to-date
++                    LOG(VERBOSE) << "Mproj: --- SKIP '" << path << "' (signature check passed) ---";
++                    return 0;
++                }
++            }
++        }
++    }
++
++    // Create the output file.
++    RestorableFile out_mproj = RestorableFile::CreateWritableFile(output_path, /*permissions*/ 0644);
++    if (out_mproj.fd() < 0) {
++        PLOG(ERROR) << "installd cannot open output during mproj pre-translation: " << output_path;
++        return -1;
++    }
++
++    // Copy the ownership & permissions from the input file
++    struct stat buf;
++    if (fstat(input_fd.get(), &buf) != 0) {
++        ALOGE("installd cannot fstat '%s' during mproj pre-translation\n", path);
++        return -1;
++    }
++    if (fchmod(out_mproj.fd(), buf.st_mode) != 0) {
++        ALOGE("installd cannot fchmod '%s' during mproj pre-translation\n", output_path.c_str());
++        return -1;
++    }
++    if (fchown(out_mproj.fd(), buf.st_uid, buf.st_gid) != 0) {
++        ALOGE("installd cannot fchown '%s' during mproj pre-translation\n", output_path.c_str());
++        return -1;
++    }
++
++    // If this is an OAT file, use oatdump to get ELF symbols for it
++    RestorableFile symbol_fd;
++    if (is_oat) {
++        std::string symbol_path(path);
++        symbol_path += ".sym";
++        symbol_fd = RestorableFile::CreateWritableFile(symbol_path, /*permissions*/0600);
++        if (fchown(symbol_fd.fd(), uid, uid) != 0) {
++            ALOGE("installd cannot fchown '%s' during mproj pre-translation\n", symbol_path.c_str());
++            return -1;
++        }
++
++        LOG(VERBOSE) << "MprojSym: --- BEGIN '" << path << "' ---";
++
++        bool cancelled = false;
++        pid_t pid = dexopt_status_->check_cancellation_and_fork(&cancelled);
++        if (cancelled)
++            return 0;
++
++        // We need to pass the full input path to oatdump so that it can
++        // find the corresponding .vdex file.
++        static const char* OATDUMP_BIN = "/apex/com.android.art/bin/oatdump";
++        std::string input_arg = "--symbolize=" + std::string(path);
++        std::string output_arg = "--output=/proc/self/fd/" + std::to_string(symbol_fd.fd());
++        std::vector<const char*> args;
++        args.push_back(OATDUMP_BIN);
++        args.push_back(input_arg.c_str());
++        args.push_back(output_arg.c_str());
++        args.push_back(NULL);
++
++        LOG(VERBOSE) << "Running " << OATDUMP_BIN << " in=" << input_arg << " out="
++                        << output_arg;
++
++        if (pid == 0) {
++            /* child -- drop privileges before continuing */
++            drop_capabilities(uid);
++
++            SetDex2OatScheduling(boot_complete);
++            if (flock(symbol_fd.fd(), LOCK_EX | LOCK_NB) != 0) {
++                ALOGE("flock(%s) failed: %s\n", symbol_path.c_str(), strerror(errno));
++                _exit(67);
++            }
++
++            execv(OATDUMP_BIN, (char * const *)args.data());
++            ALOGE("execv(%s) failed: %s\n", OATDUMP_BIN, strerror(errno));
++            _exit(68);
++        } else {
++            int res = wait_child_with_timeout(pid, kShortTimeoutMs);
++            bool cancelled = dexopt_status_->check_if_killed_and_remove_dexopt_pid(pid);
++            if (res == 0) {
++                LOG(VERBOSE) << "MprojSym: --- END '" << path << "' (success) ---";
++            } else {
++                if ((WTERMSIG(res) == SIGKILL) && cancelled) {
++                    LOG(VERBOSE) << "MprojSym: --- END '" << path << "' --- cancelled";
++                    return 0;
++                }
++                LOG(VERBOSE) << "MprojSym: --- END '" << path << "' --- status=0x"
++                            << std::hex << std::setw(4) << res << ", process failed";
++                return res;
++            }
++        }
++    }
++
++    LOG(VERBOSE) << "Mproj: --- BEGIN '" << path << "' ---";
++
++    static const char* MPROJ_PRETRANSLATOR_BIN = "/system_ext/bin/mproj_pretranslator";
++    std::string input_arg = "--input-fd=" + std::to_string(input_fd.get());
++    std::string output_arg = "--output-fd=" + std::to_string(out_mproj.fd());
++    std::string input_path_arg = "--input-file-name=" + std::string(path);
++    std::string symbol_path_arg = "--extra-symbols=/proc/self/fd/" + std::to_string(symbol_fd.fd());
++    std::string output_path_arg = "--output-file-name=" + output_path;
++    std::vector<const char*> args;
++    args.push_back(MPROJ_PRETRANSLATOR_BIN);
++    if (is_oat)
++        args.push_back("--force");
++    if (is_apk)
++        args.push_back("--apk");
++    args.push_back(input_arg.c_str());
++    args.push_back(output_arg.c_str());
++    args.push_back(input_path_arg.c_str());
++    if (is_oat)
++        args.push_back(symbol_path_arg.c_str());
++    args.push_back(output_path_arg.c_str());
++    args.push_back(NULL);
++
++    LOG(VERBOSE) << "Running " << MPROJ_PRETRANSLATOR_BIN << " in=" << path << " out="
++                    << output_path;
++
++    pid_t pid = fork();
++    if (pid == 0) {
++        /* child -- drop privileges before continuing */
++        drop_capabilities(uid);
++
++        SetDex2OatScheduling(boot_complete);
++        if (flock(out_mproj.fd(), LOCK_EX | LOCK_NB) != 0) {
++            ALOGE("flock(%s) failed: %s\n", output_path.c_str(), strerror(errno));
++            _exit(67);
++        }
++
++        execv(MPROJ_PRETRANSLATOR_BIN, (char * const *)args.data());
++        ALOGE("execv(%s) failed: %s\n", MPROJ_PRETRANSLATOR_BIN, strerror(errno));
++        _exit(68);
++    } else {
++        int res = wait_child_with_timeout(pid, kLongTimeoutMs);
++        bool cancelled = dexopt_status_->check_if_killed_and_remove_dexopt_pid(pid);
++        if (res == 0) {
++            LOG(VERBOSE) << "Mproj: --- END '" << path << "' (success) ---";
++        } else {
++            if ((WTERMSIG(res) == SIGKILL) && cancelled) {
++                LOG(VERBOSE) << "Mproj: --- END '" << path << "' --- cancelled";
++                return 0;
++            }
++            LOG(VERBOSE) << "Mproj: --- END '" << path << "' --- status=0x"
++                        << std::hex << std::setw(4) << res << ", process failed";
++            return res;
++        }
++    }
++
++    // We've been successful, commit work files.
++    // If committing (=renaming tmp to regular) fails, try to restore backup files.
++    // If restoring fails as well, as a last resort, remove all files.
++    if (!out_mproj.CreateBackupFile()) {
++        // Renaming failure can mean that the original file may not be accessible from installd.
++        LOG(ERROR) << "Cannot create backup file from existing file, file in wrong state?"
++                   << ", out_mproj:" << out_mproj.path();
++        out_mproj.ResetAndRemoveAllFiles();
++        return -1;
++    }
++    if (!out_mproj.CommitWorkFile()) {
++        LOG(ERROR) << "Cannot commit, out_mproj:" << out_mproj.path();
++        if (!out_mproj.RestoreBackupFile()) {
++            LOG(ERROR) << "Cannot cancel commit, out_mproj:" << out_mproj.path();
++            // Restoring failed.
++            out_mproj.ResetAndRemoveAllFiles();
++        }
++        return -1;
++    }
++    // Now remove remaining backup files.
++    out_mproj.RemoveBackupFile();
++
++    return 0;
++}
++
+ // Try to remove the given directory. Log an error if the directory exists
+ // and is empty but could not be removed.
+ static bool rmdir_if_empty(const char* dir) {
+@@ -2464,6 +2703,9 @@ int64_t delete_odex(const char* apk_path, const char* instruction_set, const cha
+     // Derive and delete the vdex file.
+     int64_t return_value_vdex = unlink_and_check(create_vdex_filename(out_path).c_str());
+ 
++    // Delete the mproj file. We ignore any errors here.
++    unlink_and_check((std::string(out_path) + ".mproj").c_str());
++
+     // Report result
+     if (return_value_oat == -1
+             || return_value_art == -1
+diff --git a/cmds/installd/dexopt.h b/cmds/installd/dexopt.h
+index df02588a22..b1f82321e3 100644
+--- a/cmds/installd/dexopt.h
++++ b/cmds/installd/dexopt.h
+@@ -161,6 +161,8 @@ UniqueFile maybe_open_reference_profile(const std::string& pkgname, const std::s
+                                         const char* profile_name, bool profile_guided,
+                                         bool is_public, int uid, bool is_secondary_dex);
+ 
++int mproj_pretranslate(const char* path, uid_t uid, bool boot_complete, bool is_apk, bool is_oat);
++
+ }  // namespace installd
+ }  // namespace android
+ 
+-- 
+2.46.2
+

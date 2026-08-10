@@ -1,0 +1,44 @@
+From 00f92a6ba31fc921db635b0953d3cc0554e90d17 Mon Sep 17 00:00:00 2001
+From: Amanieu d'Antras <amanieu@gmail.com>
+Date: Mon, 25 Apr 2022 19:15:16 +0100
+Subject: [PATCH] mproj: Prefer 64-bit mediaserver and drmserver
+
+Previously these would be built as 32-bit binaries even on mixed
+32/64-bit devices.
+
+Change-Id: Iec3c8fd3b2ab709891f832f4ebe555c1fc2a2657
+---
+ drm/drmserver/Android.bp     | 3 ++-
+ media/mediaserver/Android.bp | 2 +-
+ 2 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drm/drmserver/Android.bp b/drm/drmserver/Android.bp
+index df3a6a218b..f5d111de18 100644
+--- a/drm/drmserver/Android.bp
++++ b/drm/drmserver/Android.bp
+@@ -59,7 +59,8 @@ cc_binary {
+         "-Werror",
+     ],
+ 
+-    compile_multilib: "prefer32",
++    // Build as 64-bit on mixed 32/64 devices.
++    //compile_multilib: "prefer32",
+ 
+     init_rc: ["drmserver.rc"],
+ }
+diff --git a/media/mediaserver/Android.bp b/media/mediaserver/Android.bp
+index e25658f599..a810197384 100644
+--- a/media/mediaserver/Android.bp
++++ b/media/mediaserver/Android.bp
+@@ -58,7 +58,7 @@ cc_binary {
+     // TO ENABLE 64-BIT MEDIASERVER ON MIXED 32/64-BIT DEVICES, COMMENT
+     // OUT THE FOLLOWING LINE:
+     // ****************************************************************
+-    compile_multilib: "prefer32",
++    //compile_multilib: "prefer32",
+ 
+     init_rc: ["mediaserver.rc"],
+ 
+-- 
+2.36.1
+

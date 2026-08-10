@@ -1,0 +1,142 @@
+From 61334a764653a520446a14d4966df52d1933c1e5 Mon Sep 17 00:00:00 2001
+From: Amanieu d'Antras <amanieu@gmail.com>
+Date: Fri, 20 Oct 2023 19:23:49 +0100
+Subject: [PATCH] mproj: Add support for Mproj pre-translation of installed
+ apps
+
+---
+ .../com/android/server/pm/DexOptHelper.java   |  1 +
+ .../server/pm/InstallPackageHelper.java       |  7 +++
+ .../java/com/android/server/pm/Installer.java | 10 ++++
+ .../server/pm/PackageManagerService.java      | 59 +++++++++++++++++++
+ 4 files changed, 77 insertions(+)
+
+diff --git a/services/core/java/com/android/server/pm/DexOptHelper.java b/services/core/java/com/android/server/pm/DexOptHelper.java
+index 7be4707f1109..cb60911e36ed 100644
+--- a/services/core/java/com/android/server/pm/DexOptHelper.java
++++ b/services/core/java/com/android/server/pm/DexOptHelper.java
+@@ -248,6 +248,7 @@ public final class DexOptHelper {
+             DexoptParams params = options.convertToDexoptParams(extraFlags);
+             DexoptResult result =
+                     getArtManagerLocal().dexoptPackage(snapshot, options.getPackageName(), params);
++            mPm.mprojPretranslatePkg(oap, ops, options.isBootComplete());
+             return convertToDexOptResult(result);
+         }
+     }
+diff --git a/services/core/java/com/android/server/pm/InstallPackageHelper.java b/services/core/java/com/android/server/pm/InstallPackageHelper.java
+index 68eeb36a1f32..584d92d36cdb 100644
+--- a/services/core/java/com/android/server/pm/InstallPackageHelper.java
++++ b/services/core/java/com/android/server/pm/InstallPackageHelper.java
+@@ -2636,6 +2636,13 @@ final class InstallPackageHelper {
+                     DexoptResult dexOptResult = DexOptHelper.dexoptPackageUsingArtService(
+                             installRequest, dexoptOptions);
+                     installRequest.onDexoptFinished(dexOptResult);
++
++                    // Perform Mproj pre-translation after native libraries have been
++                    // extracted from the apk.
++                    if (SystemProperties.getBoolean("mproj.pretrans_on_install", false)) {
++                        mPm.mprojPretranslatePkg(pkg, realPkgSetting, true);
++                    }
++                    
+                     Trace.traceEnd(TRACE_TAG_PACKAGE_MANAGER);
+                 } finally {
+                     installLock.lock();
+diff --git a/services/core/java/com/android/server/pm/Installer.java b/services/core/java/com/android/server/pm/Installer.java
+index 6d79139ad7a5..c75b647d16cc 100644
+--- a/services/core/java/com/android/server/pm/Installer.java
++++ b/services/core/java/com/android/server/pm/Installer.java
+@@ -602,6 +602,16 @@ public class Installer extends SystemService {
+         throw new LegacyDexoptDisabledException();
+     }
+ 
++    public void mprojPretranslate(String path, int uid, boolean bootComplete, boolean isApk)
++            throws InstallerException {
++        if (!checkBeforeRemote()) return;
++        try {
++            mInstalld.mprojPretranslate(path, uid, bootComplete, isApk);
++        } catch (Exception e) {
++            throw InstallerException.from(e);
++        }
++    }
++
+     /**
+      * Remove a directory belonging to a package.
+      */
+diff --git a/services/core/java/com/android/server/pm/PackageManagerService.java b/services/core/java/com/android/server/pm/PackageManagerService.java
+index e5905666e640..d1575f192e0d 100644
+--- a/services/core/java/com/android/server/pm/PackageManagerService.java
++++ b/services/core/java/com/android/server/pm/PackageManagerService.java
+@@ -266,6 +266,7 @@ import java.io.ByteArrayInputStream;
+ import java.io.ByteArrayOutputStream;
+ import java.io.File;
+ import java.io.FileDescriptor;
++import java.io.FilenameFilter;
+ import java.io.FileNotFoundException;
+ import java.io.IOException;
+ import java.io.InputStream;
+@@ -8293,4 +8294,62 @@ public class PackageManagerService implements PackageSender, TestUtilityService
+     public Context getContext() {
+         return mContext;
+     }
++    
++    private void mprojPretranslateFile(String path, int uid, boolean bootComplete, boolean isApk) {
++        try {
++            mInstaller.mprojPretranslate(path, uid, bootComplete, isApk);
++        } catch (Throwable e) {
++            e.printStackTrace();
++        }
++    }
++
++    public void mprojPretranslatePkg(AndroidPackage pkg, @NonNull PackageState pkgState,
++            boolean bootComplete) {
++        // We only support pre-translating packages in the data partition.
++        if (!AndroidPackageUtils.canHaveOatDir(pkgState, pkg))
++            return;
++
++        final int sharedGid = UserHandle.getSharedAppGid(pkg.getUid());
++
++        // Pre-translate .so files which are embedded in apk files. These are
++        // page-aligned and uncompressed, which allows them to be mmap'ed
++        // directly without extracting them.
++        if (SystemProperties.getBoolean("mproj.pretrans.apk", false)) {
++            for (String apk : AndroidPackageUtils.getAllCodePathsExcludingResourceOnly(pkg)) {
++                mprojPretranslateFile(apk, sharedGid, bootComplete, true);
++            }
++        } else {
++            Slog.i(TAG, "mproj: skipping APK pre-translation for " + pkg.getPackageName());
++        }
++
++        // Pre-translate .so files which are extracted from apk files.
++        if (SystemProperties.getBoolean("mproj.pretrans.lib", false)) {
++            String libDir = null;
++            String primaryCpuAbi = pkgState.getPrimaryCpuAbi();
++            String secondaryCpuAbi = pkgState.getSecondaryCpuAbi();
++            if (primaryCpuAbi != null
++                    && VMRuntime.getInstructionSet(primaryCpuAbi) != null
++                    && VMRuntime.getInstructionSet(primaryCpuAbi).equals("arm")) {
++                libDir = pkg.getNativeLibraryDir();
++            } else if (secondaryCpuAbi != null
++                    && VMRuntime.getInstructionSet(secondaryCpuAbi) != null
++                    && VMRuntime.getInstructionSet(secondaryCpuAbi).equals("arm")) {
++                libDir = pkg.getSecondaryNativeLibraryDir();
++            }
++            if (libDir != null) {
++                File f = new File(libDir);
++                if (f.exists() && f.isDirectory()) {
++                    for (File lib : f.listFiles(new FilenameFilter() {
++                            public boolean accept(File dir, String name) {
++                                return name.endsWith(".so");
++                            }
++                        })) {
++                        mprojPretranslateFile(lib.getAbsolutePath(), sharedGid, bootComplete, false);
++                    }
++                }
++            }
++        } else {
++            Slog.i(TAG, "mproj: skipping shared library pre-translation for " + pkg.getPackageName());
++        }
++    }
+ }
+-- 
+2.46.2
+

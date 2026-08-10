@@ -1,0 +1,24 @@
+From 2ec36a7b18a4f122f6133f06af12bedbeb1bc556 Mon Sep 17 00:00:00 2001
+From: Amanieu d'Antras <amanieu@gmail.com>
+Date: Fri, 20 Oct 2023 19:22:17 +0100
+Subject: [PATCH] mproj: Properly label .mproj files generated inside APEXes
+
+---
+ apex/com.android.runtime-file_contexts | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/apex/com.android.runtime-file_contexts b/apex/com.android.runtime-file_contexts
+index d090d5004..78dc48214 100644
+--- a/apex/com.android.runtime-file_contexts
++++ b/apex/com.android.runtime-file_contexts
+@@ -6,3 +6,7 @@
+ /bin/linker(64)?         u:object_r:system_linker_exec:s0
+ /bin/linkerconfig        u:object_r:linkerconfig_exec:s0
+ /lib(64)?(/.*)?          u:object_r:system_lib_file:s0
++
++# Treat .mproj files as system libraries
++/bin/crash_dump(32|64)\.mproj   u:object_r:system_lib_file:s0
++/bin/linker(64)?\.mproj         u:object_r:system_lib_file:s0
+-- 
+2.42.0
+

@@ -1,0 +1,22 @@
+# binfmt_misc mount for init
+allow init proc:dir { mounton };
+allow init binfmt_miscfs:file rw_file_perms;
+
+# 32-bit zygote
+mproj_translated(zygote, zygote_tmpfs)
+
+# 32-bit app zygote
+mproj_translated(app_zygote, app_zygote_tmpfs)
+
+# 32-bit webview zygote
+mproj_translated(webview_zygote, webview_zygote_tmpfs)
+
+# 32-bit apps
+mproj_translated(appdomain, appdomain_tmpfs)
+
+# 32-bit crash dump handler
+mproj_translated(crash_dump, tmpfs)
+
+# 32-bit boringssl self-test
+mproj_translated(boringssl_self_test, tmpfs)
+mproj_translated(vendor_boringssl_self_test, tmpfs)

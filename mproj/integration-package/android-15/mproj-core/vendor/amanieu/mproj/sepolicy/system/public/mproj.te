@@ -1,0 +1,5 @@
+# Mproj-related properties
+system_public_prop(mproj_prop)
+
+# /dev/mproj32 kernel module
+type mproj32_device, dev_type, mlstrustedobject;

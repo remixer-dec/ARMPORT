@@ -1,0 +1,23 @@
+From cbe38bcf831c965d9ca1c6f506d1ebecd80a689b Mon Sep 17 00:00:00 2001
+From: Amanieu d'Antras <amanieu@gmail.com>
+Date: Wed, 18 Sep 2024 22:56:06 +0100
+Subject: [PATCH] mproj: Set permissions for /dev/mproj32
+
+---
+ conf/ueventd.gs101.rc | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/conf/ueventd.gs101.rc b/conf/ueventd.gs101.rc
+index 0aa517cb..43e2ba97 100644
+--- a/conf/ueventd.gs101.rc
++++ b/conf/ueventd.gs101.rc
+@@ -243,3 +243,6 @@
+ /sys/devices/platform/11110000.usb dwc3_exynos_otg_id                                    664 root system
+ /sys/devices/platform/11110000.usb usb_data_enabled                                      664 root system
+ /sys/devices/platform/google,pogo move_data_to_usb                                       664 root system
++
++# Mproj 32-bit kernel support
++/dev/mproj32                0666   system     system
+-- 
+2.46.2
+
