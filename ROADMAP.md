@@ -861,7 +861,7 @@ Work:
   otherwise route it through a declared translator or emulator fallback and
   cache the resulting target under the same identity policy. Never jump to an
   unvalidated cache address.
-- [ ] Add boundary-state differential testing: run the original ARM block in an
+- [x] Add boundary-state differential testing: run the original ARM block in an
   ARM emulator and the cached AArch64 fragment in an AArch64 emulator from the
   same guest registers, flags, and bounded memory, then compare architecturally
   observable state at every matched exit. Use generated states, recorded traces,
@@ -886,6 +886,42 @@ Initial runtime slice recorded 2026-08-09:
 - A replayable differential case/comparison contract and negative mutation
   test exist. Both emulator runners, generated-state campaigns, trace replay,
   and path exploration remain open; no fragment is promoted to E3 yet.
+
+Identity-bound E3 checkpoint recorded 2026-08-11:
+
+- Real ARM32 and cached AArch64 Unicorn runners now compare exact matched exits
+  under replayable generated states. Boundary projection owns integer NZCV,
+  path-aware FPSCR.NZCV, FPCR/FPSR, and live vector state without record-specific
+  exceptions. Decoded protection-transition scenarios exercise exact fault
+  sites and restore permissions between cases.
+- All 68 prior promotions were re-established under the frozen v6 suite. The
+  three projection canaries pass 135/135, FMOD 11,765 visits all nine fault
+  sites, and MBExp 486 visits all six while remaining lower tier for unvisited
+  static paths.
+- Identity-compatible merged evidence promotes 48 FMOD and 67 MBExp records.
+  E3 is 3,557 / 44,191 (8.049150%) and 59,089 / 521,461 (11.331432%), or
+  62,646 / 565,652 combined (11.075007%). E2 is 100%; E4 remains unclaimed.
+- Six original/replay pairs, 66 artifacts, deterministic coverage regeneration,
+  and 44,793 indexed campaign records validate. The largest next strata are
+  runtime-private entry state and typed runtime/dynamic exits; those remain in
+  the unchecked runtime-contract and Android work rather than being weakened.
+
+NS3 expansion checkpoint recorded 2026-08-11:
+
+- Runtime RAS and typed boundary contracts, exact marginal selection,
+  progress/ETA reporting, engine-reuse cleanup, directed path states, and
+  writable-ELF global initialization are implemented. Ordinary-250 v8 evidence
+  is byte-identical and raises the exact planning result to 100,093 / 565,652
+  E3 PCs (17.695155%).
+- Latest lower-tier v12/v8 replay promotes 69/69 MBExp and 53/54 FMOD records.
+  The only residual is FMOD 11,532's genuine CPSR carry-semantics disagreement;
+  no missing lower-tier paths remain. Typed helper/RAS/prefix canaries are
+  preserved as measured blockers, not ignored.
+- The 100,093 result remains a planning checkpoint until ordinary/Future
+  evidence is migrated to v12 and the final identity-compatible merge and full
+  publication gates pass. The next architecture phase targets verification
+  units, independent paired exits, directed state synthesis, runtime ABI
+  contracts, and general semantic repair to cross 50% exact E3.
 
 Done when the paired APK reaches at least 95% executable source-instruction
 coverage through the Mproj-backed path, every remaining instruction has an
