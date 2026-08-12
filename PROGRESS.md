@@ -1,5 +1,303 @@
 # ARMport progress
 
+## 2026-08-12 — NS4 v6 CFG/memory publication
+
+Published the first fail-closed acyclic-CFG and per-event memory-contract
+expansion under the existing v5 execution backend identity
+(`dd54288644a6e8cc16032e8530f8813fd73e7704bb8058a9f61ee8569c99fda0`).
+The builder now admits only forward, acyclic direct branches whose complete
+source/cache paths are reachable and exit-postdominated, requires both sides'
+path outcomes, and runs deterministic adaptive path recipes until the declared
+outcomes are observed.  Calls, indirect control flow, loops, and ambiguous
+targets still fail closed.  Memory contract v3 binds each ordered event to its
+actual source PC, cache instruction, decoded fault/restart identity, adjustment
+register/offset, and event ordinal.  Later events in an interval are admitted
+only when that exact pairing is unique.
+
+| Library | Promoted units | Exact promoted source PCs | Execution errors |
+| --- | ---: | ---: | ---: |
+| `libfmodex.so` | 3,947 / 4,026 | 6,111 / 44,191 (13.828608%) | 1 |
+| `libMBExpMobile.so` | 71,011 / 73,274 | 116,498 / 521,461 (22.340693%) | 198 |
+| Combined | **74,958 / 77,300 (96.970246%)** | **122,609 / 565,652 (21.675695%)** | **199** |
+
+This is a 7,359-PC exact gain over v5: +574 FMOD and +6,785 MBExp.  The
+remaining gap to the NS4 50% gate is 160,217 PCs.  The residual units are 639
+with no passing witness and 1,703 with incomplete obligations.  Explicit
+infrastructure errors remain 168 fault-address projections, 30 bounded-stack
+materializations, and one FMOD fault-address projection; they remain local to
+their affected obligations.
+
+All four priority shards replayed in reverse through the content-addressed
+execution cache with 24/24 byte-identical ranked artifacts.  Canonical merge
+against the already-verified v5 reverse baseline then produced 10/10
+byte-identical official artifacts.  The combined determinism record covers 34
+artifacts across six pairs and has ID
+`4e1bd7b6359c35e367b0162e6cf9edc2af625cdd25a0f9c469ee91bd4f8c4b9a`.
+Coverage summary ID:
+`e5a04516b512146d33b32d57ad0057af35bc7f4eb05fa361d8cbf6a8512a85bf`.
+
+Backend-identity reuse was audited rather than assumed.  No v5 unit declares a
+path outcome, so new source branch tracing is unreachable for preserved
+evidence.  Across all 63,028 v5 memory events, exact cache-offset lookup selects
+the same decoded metadata event and source restart PC as the previous guest-PC
+lookup (zero mismatches).  Thus the changed behavior is isolated by new v6 unit
+identities, while unchanged v5 executions remain cache-valid.
+
+Official artifacts are under
+`armport-workspace/runs/ns4-e3-units-v6-20260812/`.  The next coverage work is
+the largest remaining general memory-contract family, followed by contextual
+endpoint/ownership resolution and wider source CFG support for calls, returns,
+and loops.
+
+## 2026-08-12 — NS4 v5 official E3 publication
+
+Completed the 72,870-unit v5 campaign under one backend identity
+(`dd54288644a6e8cc16032e8530f8813fd73e7704bb8058a9f61ee8569c99fda0`),
+then replayed every shard in reverse order through the content-addressed
+execution cache. All 108 shard pairs are byte-identical across executions,
+errors, witnesses, mutation proofs, evidence, and reports. Independently
+canonicalized forward/reverse merged artifacts are also byte-identical. The
+determinism ID is
+`238cf5ae932289c97ca98afbf5b28a4fafd12b9214ce31ff3d82a918086a4de5`.
+
+| Library | Promoted units | Exact promoted source PCs | Execution errors |
+| --- | ---: | ---: | ---: |
+| `libfmodex.so` | 3,640 / 3,705 | 5,537 / 44,191 (12.529701%) | 1 |
+| `libMBExpMobile.so` | 67,238 / 69,165 | 109,713 / 521,461 (21.039541%) | 194 |
+| Combined | **70,878 / 72,870 (97.266365%)** | **115,250 / 565,652 (20.374718%)** | **195** |
+
+This is an exact same-identity E3 union: overlapping units count once, no v20
+evidence is mixed in, and E4/device compatibility is not claimed. It adds
+63,317 exact PCs over v20's 51,933-PC result and realizes 96.969% of the
+118,852-PC v5 static ceiling. The remaining 1,992 units are 632 with no passing
+witness and 1,360 with incomplete obligations. Explicit infrastructure errors
+are 165 fault-address projections and 30 bounded-stack materializations; these
+fail closed and account for only a small part of the next coverage gap.
+
+The persistent execution cache contains roughly 199,000 deterministic
+unit/obligation results (about 1.6 GiB). Compact pre-sharded inputs avoid
+rescanning the 850 MiB unit/anchor corpus for every logical shard. Reverse
+replay still performs cache decompression, state/proof reconstruction,
+canonical sorting, and deterministic gzip output, so worker count controls CPU
+load even when Unicorn has no cache misses. The interrupted replay resumed only
+its missing shards at three workers.
+
+Published artifacts are retained under
+`armport-workspace/runs/ns4-e3-units-v5-20260812/`, including
+`exact-e3-coverage-summary.json`, `determinism-forward-reverse.json`, both
+merged campaigns, per-library coverage/frequency reports, ownership-join
+caches, and compact shard inputs. Coverage summary ID:
+`595238849ae4c41f82f0f90030155439feddcd9d81aec2095d15eed2c5a10b11`.
+
+The next large gain cannot come from polishing the 1,992 residual units: their
+entire static loss is only 3,602 PCs. The MBExp builder frontier is instead
+43,621 source-CFG intervals, 23,299 unsupported memory-contract intervals,
+18,895 endpoint ambiguities, 9,781 ownership ambiguities, 5,618 memory-pairing
+ambiguities, and 2,567 cache-CFG intervals.
+
+A read-only source-corpus classification confirms that source CFG is a real
+architectural family, not a mnemonic corner case. Across context-expanded
+ownership candidates there are 77,891 unique source control/PC-writing
+instructions. The dominant shapes are direct calls (`bl`), conditional
+branches (`beq`, `bne`, `blt`, `bge`, `bhi`, and related conditions), direct
+branches, indirect calls (`blx`), returns (`pop {...,pc}`), and `bx` exits.
+Therefore the next implementation must build exact ARM basic blocks and
+path/exit obligations from decoded targets and fallthrough edges; simply
+allowlisting these opcodes as linear would incorrectly credit instructions on
+untaken paths.
+
+NS4 remains 167,576 exact PCs short of its 282,826-PC (50%) gate.
+
+## 2026-08-12 — NS4 E3.G dependency cache and v5 coverage expansion
+
+Implemented the first four post-v20 leverage items without weakening any E3
+admission rule or adding library/fragment-specific behavior:
+
+- Added a sharding-safe, content-addressed execution cache keyed by exact unit,
+  execution-core component, repair family/plan, differential contract,
+  obligation, generated recipe/seed, and runner limits. Entries carry their own
+  stable identity and complete canonical execution/witness/mutation records;
+  corrupt or stale hits fail closed. The backend core identity is now separate
+  from optional NZCV repair identities, so a repair-version change invalidates
+  only units which install that repair. Campaign closure and evidence are still
+  assembled and validated on every run.
+- Added lazy-greedy unit scheduling by exact marginal uncovered source PCs per
+  estimated minute. An inverted PC index updates only overlapping candidates,
+  avoiding repeated all-unit rescans. `mproj_unit_execute.py --priority-plan`
+  consumes the deterministic plan directly.
+- Added contextual source-owner proof. Ambiguous instruction candidates are
+  admitted only when the intersection over the complete metadata interval,
+  both endpoint keys, binding/ISA identity, current graph record/source span,
+  and graph-edge identity leaves exactly one owner.
+- Added ordered multi-event memory contracts. Scalar byte/half/word accesses,
+  `LDRD`/`STRD`, `LDM`/`STM`, AArch64 `LDP`/`STP`, writeback, event order, and
+  per-event fault ordinals are identity-bound. Compound faults use independently
+  denied pages and exact semantic addresses; atomics, vector shapes, conflicting
+  address equations, and nonmatching event sequences remain rejected.
+- Replaced the builder's per-function full fragment/Future scans with sorted
+  range indexes and binary slicing.
+
+Real-corpus v5 construction (static candidates, **not yet E3 promotions**):
+
+| Library | v20/v4 units | v5 candidate units | v20/v4 unit PCs | v5 candidate PCs | Context-resolved units | Multi-event units |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `libfmodex.so` | 2,377 | 3,705 | 3,488 | 5,643 | 570 | 35 |
+| `libMBExpMobile.so` | 30,860 | 69,165 | 48,924 | 113,209 | 30,841 | 936 |
+| Combined | 33,237 | **72,870** | 52,412 | **118,852 / 565,652 (21.011505%)** | **31,411** | **971** |
+
+Against the clean v20 promoted-PC set, marginal scheduling finds 2,161 new
+FMOD PCs and 64,758 new MBExp PCs: **66,919 exact candidate PCs**. If all v5
+candidates promote, the unit-only ceiling becomes 118,852 PCs; this does not
+change the current official same-identity v20 result of 51,933 PCs until v5 is
+executed. The new execution-core backend ID is
+`09718867bc7a40c3982bba79092260091824e17eedcae9d3eaca3599242c8509`;
+v20 evidence cannot be relabeled or mixed with it.
+
+The cache cold/warm canary executed three real FMOD units (16 obligations):
+the cold pass recorded 0 hits / 16 misses / 16 writes; reverse-order warm replay
+recorded 16 hits / 0 misses / 0 writes and emitted byte-identical execution,
+witness, mutation, evidence, and report artifacts. All 40 Milestone R tests,
+`compileall`, and `git diff --check` pass.
+
+The next fail-closed MBExp interval frontier after contextual ownership is
+43,621 source-CFG, 23,299 unsupported memory-contract, 18,895 endpoint, 9,781
+remaining ownership, 5,618 memory-pairing, and 2,567 cache-CFG rejections.
+These are pipeline interval counts: downstream counts rose because tens of
+thousands of intervals now pass the former ownership gate, not because earlier
+families regressed. Next: run the priority-ordered v5 canary/family shards with
+the execution cache, repair only common failures, then perform the cold full
+and reverse publication campaigns before returning to the remaining NS4 plan.
+
+## 2026-08-12 — NS4 full v20 forward campaign
+
+The complete 33,237-unit corpus was executed and merged under one finalized
+v20 backend identity (`f1541d917e4cd34aa9fa540c60bf782544936ee7b4465196152b4f121ab9bc50`).
+The merge preserved the shard-local result exactly:
+
+| Library | Promoted units | Exact promoted source PCs | Execution errors |
+| --- | ---: | ---: | ---: |
+| `libfmodex.so` | 2,374 / 2,377 | 3,482 / 44,191 (7.879432%) | 0 |
+| `libMBExpMobile.so` | 30,650 / 30,860 | 48,451 / 521,461 (9.291395%) | 0 |
+| Combined | **33,024 / 33,237 (99.359148%)** | **51,933 / 565,652 (9.181087%)** | **0** |
+
+The 213 residual units comprise 170 obligation-incomplete units and 43 units
+with no passing witness. Exact unit-PC coverage is +1,407 over the prior v16
+unit-only result of 50,526 PCs. It must not be combined with the older
+100,093-PC planning union because that evidence has a different backend
+identity. The NS4 50% mission threshold is 282,826 PCs, leaving 230,893 exact
+PCs to gain from new unit construction and evidence. Reverse-order replay and
+the final coverage JSON publication remain pending after the session break.
+
+Next E3.G optimization: add a validated content-addressed execution store. Its
+key will bind `unit_id`, backend and differential-contract IDs, campaign
+version, obligation/recipe ID, and runner limits. The executor will stream
+validated cache hits into the canonical spool and invoke Unicorn only for
+misses; campaign assembly will still recompute dependency closure and proof
+identity. This makes unchanged reruns approach validation/merge cost without
+reusing results across any semantic, artifact, recipe, or limit change.
+
+## 2026-08-12 — NS4 v19 lower-tier repair checkpoint
+
+The executable, identity-bound NZCV sidecar, directed bounded-stack state, and
+semantic fault-address projection were exercised against all 827 units that
+failed the earlier v16 campaign. The v19 lower-tier run recovered **618 / 827**
+units: **612 / 819 MBExp** and **6 / 8 FMOD**, with **zero execution or
+infrastructure errors**. In particular, the former 22 stack-materialization
+failures are closed rather than skipped. Combining this diagnostic with the
+preserved v16 promotion count projects **33,028 / 33,237 units (99.371%)**.
+This is not an official E3 coverage claim because v16 and v19 evidence cannot
+be mixed; a complete same-identity v19 campaign is still required.
+
+The remaining 209 lower-tier units do not share one quick compatibility fix:
+
+| Failure family | MBExp | FMOD | Total | Required general work |
+| --- | ---: | ---: | ---: | --- |
+| Guest GPR disagreement | 161 | 1 | 162 | Executable guest-register reconstruction from the cache binding/spill dataflow at each cutpoint |
+| CPSR/NZCV disagreement | 43 | 1 | 44 | Broader ARM flag micro-IR/postludes for unsupported partial and multi-writer chains |
+| FPSCR disagreement | 3 | 0 | 3 | Exact VFP operation and FPSCR exception/rounding projection |
+
+The split is exact at unit granularity. Of the 207 MBExp residuals, 163 have at
+least one passing witness but incomplete obligations and 44 have no passing
+witness; FMOD has two incomplete units. A complete quick NZCV fix could recover
+at most 44 units and move 618 only to 662. Reaching 820+ requires at least 202
+of the 209 residuals, so it necessarily includes the 162-unit GPR family plus
+almost all flag/FP families. Treating cache-clobbered registers as dead,
+projecting them away, or copying source results into the cache observation
+would violate NS4's independent-execution rules. This work is therefore
+deferred to the general E3.C/E3.F semantic dataflow and repair architecture,
+not implemented as a corpus- or unit-specific exception.
+
+Next: run the full 33,237-unit campaign under the single finalized v20 backend identity,
+repeat it in reverse order, publish byte-identity/determinism results and exact
+source-PC coverage, then direct the next large coverage slice at the rejected
+memory/control intervals rather than further polishing this small residual.
+
+## 2026-08-11 — Milestone R NS3 runtime-boundary and path expansion
+
+NS3 produced a deterministic planning result of **100,093 / 565,652 exact E3
+PCs (17.695155%)**: 4,861 FMOD and 95,232 MBExp. This is not yet a final v12
+publication because ordinary-250 and Future evidence still need migration to
+the latest identity.
+
+- Added exact marginal-mass selection, phased progress/ETA reporting, bounded
+  two-entry runtime RAS state, typed Future/runtime-prefix/declared-helper
+  boundaries, path-aware entry-anchor recovery, reusable-engine cleanup, and
+  sparse writable-ELF global initialization.
+- Ordinary-250 original/replay evidence is byte-identical under v8 and promotes
+  186/250 FMOD plus 227/250 MBExp, producing the 100,093-PC planning result.
+- Final lower-tier v12/v8 replay closes every path-generation gap: MBExp is
+  69/69 with 4,356/4,356 cases passing; FMOD is 53/54, with only record 11,532's
+  12 genuine CPSR carry-semantics disagreements remaining.
+- Four v12 lower-tier campaign directories validate across 62,382 indexed
+  records; all 28 Milestone R tests, compilation, and `git diff --check` pass.
+- Helper, RAS, and runtime-prefix canaries remain deterministic but
+  blocker-dominated, so they were preserved instead of scaled or filtered.
+
+The next step is the NS4 architectural leap: sound subfragment verification,
+independent paired exits, directed state synthesis, and unified typed runtime
+contracts, targeting at least 50% exact E3 coverage.
+
+## 2026-08-11 — Milestone R identity-bound E3 projection and campaigns
+
+Completed the planned v3 E3 contract and its final v6 evidence regeneration:
+
+- Added exact boundary projection for integer NZCV, path-aware FPSCR.NZCV,
+  FPCR/FPSR, and live vector state. Added identity-bound decoded fault
+  scenarios, deterministic state materialization, marginal unique-source
+  selection, and a lightweight fault reachability probe. No record-specific
+  projection exception is present.
+- Re-established all 68 previous promotions under the frozen v6 fault suite.
+  The MBExp projection trio passes 135/135; FMOD 11,765 passes 54/54 and visits
+  all nine decoded sites; MBExp 486 passes 51/51 and honestly remains E2 only
+  because required static path outcomes are unvisited.
+- Final merged v6 campaigns promote 48/54 FMOD and 67/69 MBExp records. Exact
+  E3 unique-source coverage is 3,557 / 44,191 (8.049150%) for FMOD and
+  59,089 / 521,461 (11.331432%) for MBExp: 62,646 / 565,652 combined
+  (11.075007%). E2 remains 565,652 / 565,652. The exact E3 gap is 503,006
+  instructions, or 474,724 to the 95% target. E4 remains unclaimed.
+- Six final/replay campaign pairs are byte-identical across all 66 retained
+  artifacts. Formal validation recomputed 44,793 indexed record identities
+  across 14 campaign/merge directories. Coverage and frequency regeneration
+  is also byte-identical.
+- Published a corpus-backed Phase 1 report over all 667 FMOD and 2,456 MBExp
+  binding profiles. It proves the projection behavior through real v6
+  campaigns while keeping all four trailing binding words explicitly unknown
+  and unused.
+- Final verification passes: 25/25 focused Milestone R tests, 241/241 total
+  Python tests, dashboard browser-state tests, `compileall`, report identity
+  recomputation, and `git diff --check`.
+
+Retained reports:
+
+- `reports/milestone-r-e2-e3-coverage-v3-20260811.json`
+- `reports/milestone-r-e3-v3-determinism-20260811.json`
+- `reports/milestone-r-e3-v3-artifact-validation-20260811.json`
+- `reports/milestone-r-phase1-binding-semantics-20260811.json`
+
+The next compatibility leap should target runtime-private entry state and typed
+runtime/dynamic exits, which dominate the remaining record reasons, rather
+than spending another session polishing already proven projection semantics.
+
 ## 2026-08-09 — Milestone Q graph coverage and Milestone R runtime foundation
 
 Implemented the first generic Mproj-backed compatibility path after Milestone
