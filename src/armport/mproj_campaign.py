@@ -5,28 +5,40 @@ from __future__ import annotations
 import hashlib
 import gc
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
 from .io import stable_digest
+from .mproj_block_anchors import MprojBlockAnchor
 from .mproj_bridge import MprojCacheError
 from .mproj_differential import (
     MprojDifferentialCase,
     MprojDifferentialHarness,
     MprojDifferentialObservation,
+    MprojDifferentialResult,
     minimize_mproj_differential_failure,
     observation_from_emulator_run,
+)
+from .mproj_exit_automaton import (
+    MprojPairedExitAutomaton,
+    MprojPairedExitResult,
 )
 from .mproj_dispatcher import MprojDispatchKey, MprojDispatchTarget, MprojIsaState
 from .mproj_emulator import (
     GUEST_DATA_BASE,
     GUEST_REGION_SIZE,
     GUEST_STACK_BASE,
+    NATIVE_RAS_MAX_ENTRIES,
     MprojConcreteMemoryRegion,
     MprojConcreteState,
     MprojEmulatorRun,
     MprojUnicornBoundaryRunner,
+)
+from .mproj_fault_scenarios import (
+    MprojFaultScenario,
+    build_mproj_fault_scenarios,
+    mproj_fault_scenario_suite_id,
 )
 from .mproj_runtime_state import (
     MprojBoundaryState,
@@ -36,10 +48,13 @@ from .mproj_runtime_state import (
     MprojRuntimeStateContract,
     MprojThreadState,
 )
+from .mproj_verification_ir import MprojVerificationUnit
 
 MPROJ_CAMPAIGN_SCHEMA_VERSION = 1
-MPROJ_CAMPAIGN_VERSION = "generated-path-differential-v2"
-MPROJ_CAMPAIGN_MERGE_VERSION = "generated-path-differential-merge-v2"
+MPROJ_CAMPAIGN_VERSION = "generated-path-differential-v12-unit-semantic-faults"
+MPROJ_CAMPAIGN_MERGE_VERSION = (
+    "generated-path-differential-merge-v12-unit-semantic-faults"
+)
 
 _SCALAR_PATTERNS = {
     "zero",
@@ -49,6 +64,19 @@ _SCALAR_PATTERNS = {
     "lane",
     "reverse_lane",
     "guest_data_pointers",
+    "branch_2",
+    "branch_5",
+    "branch_8",
+    "branch_9",
+    "branch_10",
+    "branch_15",
+    "branch_16",
+    "branch_31",
+    "packed_sum_17_selector_1",
+    "packed_high_16_selector_1",
+    "packed_high_16_selector_5",
+    "packed_15_2_selector_5",
+    "bounded_table_base",
 }
 _POINTER_PATTERNS = {
     "none",
@@ -65,12 +93,25 @@ _VECTOR_PATTERNS = {
     "denormal",
     "lane",
     "random",
+    "finite_branch_threshold",
 }
-_MEMORY_PATTERNS = {"zero", "ones", "incrementing", "random"}
+_MEMORY_PATTERNS = {
+    "zero",
+    "ones",
+    "incrementing",
+    "random",
+    "byte_8",
+    "byte_9",
+    "byte_10",
+    "byte_9_split_word_1",
+}
+_ELF_MEMORY_PATTERNS = {"original", "bss_pointer_roots_to_guest_data"}
 _COMPARABLE_CACHE_EXITS = {
     MprojExitReason.FRAGMENT_EXIT,
     MprojExitReason.RETURN,
     MprojExitReason.FAULT_RESTART,
+    MprojExitReason.FUTURE,
+    MprojExitReason.RUNTIME_HELPER,
 }
 _MUTATION_EXPECTATIONS = {
     "register": "MPROJ_DIFF_GPR_R0",
@@ -91,6 +132,7 @@ class MprojGeneratedStateRecipe:
     fpscr: int
     vector_pattern: str
     memory_pattern: str
+    elf_memory_pattern: str = "original"
 
     def __post_init__(self) -> None:
         if self.ordinal < 0 or self.seed < 0 or not self.family:
@@ -105,6 +147,8 @@ class MprojGeneratedStateRecipe:
             raise MprojCacheError("MPROJ_CAMPAIGN_RECIPE: unknown vector pattern")
         if self.memory_pattern not in _MEMORY_PATTERNS:
             raise MprojCacheError("MPROJ_CAMPAIGN_RECIPE: unknown memory pattern")
+        if self.elf_memory_pattern not in _ELF_MEMORY_PATTERNS:
+            raise MprojCacheError("MPROJ_CAMPAIGN_RECIPE: unknown ELF memory pattern")
 
     @property
     def recipe_id(self) -> str:
@@ -125,6 +169,7 @@ class MprojGeneratedStateRecipe:
             "fpscr": f"0x{self.fpscr:08x}",
             "vector_pattern": self.vector_pattern,
             "memory_pattern": self.memory_pattern,
+            "elf_memory_pattern": self.elf_memory_pattern,
         }
 
 
@@ -135,6 +180,203 @@ class MprojDifferentialCampaign:
     results: tuple[dict[str, Any], ...]
     promotions: tuple[dict[str, Any], ...]
     report: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class MprojVerificationUnitCaseExecution:
+    unit_id: str
+    automaton_id: str
+    state_obligation_id: str | None
+    fault_obligation_id: str | None
+    recipe_id: str | None
+    case: MprojDifferentialCase
+    cache_run: MprojEmulatorRun
+    source_run: MprojEmulatorRun
+    cache_observation: MprojDifferentialObservation
+    source_observation: MprojDifferentialObservation
+    paired_exit_result: MprojPairedExitResult
+    differential_result: MprojDifferentialResult
+
+    def as_record(self) -> dict[str, Any]:
+        body = {
+            "schema_version": MPROJ_CAMPAIGN_SCHEMA_VERSION,
+            "campaign_version": MPROJ_CAMPAIGN_VERSION,
+            "unit_id": self.unit_id,
+            "automaton_id": self.automaton_id,
+            "state_obligation_id": self.state_obligation_id,
+            "fault_obligation_id": self.fault_obligation_id,
+            "recipe_id": self.recipe_id,
+            "case_id": self.case.case_id,
+            "cache_run_id": self.cache_run.run_id,
+            "source_run_id": self.source_run.run_id,
+            "cache_observation_id": self.cache_observation.observation_id,
+            "source_observation_id": self.source_observation.observation_id,
+            "paired_exit_result_id": self.paired_exit_result.result_id,
+            "differential_result_id": self.differential_result.result_id,
+            "status": "passed" if self.differential_result.passed else "failed",
+        }
+        return {**body, "execution_id": stable_digest(body)}
+
+
+def run_mproj_verification_unit_case(
+    *,
+    runner: MprojUnicornBoundaryRunner,
+    unit: MprojVerificationUnit,
+    state: MprojConcreteState,
+    deterministic_seed: int,
+    entry_anchor: MprojBlockAnchor | None = None,
+    state_obligation_id: str | None = None,
+    fault_obligation_id: str | None = None,
+    recipe_id: str | None = None,
+    fault_scenario: MprojFaultScenario | None = None,
+    instruction_limit: int = 10_000,
+) -> MprojVerificationUnitCaseExecution:
+    """Execute one unit witness through independent cache/source exits."""
+
+    unit.validate_identity()
+    if (
+        state_obligation_id is not None and fault_obligation_id is not None
+    ) or (
+        (state_obligation_id is not None or fault_obligation_id is not None)
+        and recipe_id is None
+    ):
+        raise MprojCacheError(
+            "MPROJ_UNIT_CASE: state obligation and recipe must be paired"
+        )
+    if recipe_id is not None:
+        _sha256("state recipe", str(recipe_id))
+    if state_obligation_id is not None:
+        _sha256("state obligation", state_obligation_id)
+        _sha256("state recipe", str(recipe_id))
+        if state_obligation_id not in {
+            str(item["obligation_id"])
+            for item in unit.required_state_obligations
+        }:
+            raise MprojCacheError("MPROJ_UNIT_CASE: state obligation is undeclared")
+    if fault_obligation_id is not None:
+        _sha256("fault obligation", fault_obligation_id)
+        if fault_obligation_id not in unit.required_fault_ids:
+            raise MprojCacheError("MPROJ_UNIT_CASE: fault obligation is undeclared")
+        if fault_scenario is None or fault_scenario.fault_id != fault_obligation_id:
+            raise MprojCacheError("MPROJ_UNIT_CASE: fault scenario is missing")
+    elif fault_scenario is not None:
+        raise MprojCacheError("MPROJ_UNIT_CASE: unexpected fault scenario")
+    entry_keys = {item.key for item in unit.entry_cutpoints}
+    if len(entry_keys) != 1 or state.boundary.key not in entry_keys:
+        raise MprojCacheError("MPROJ_UNIT_CASE: state does not match unit entry")
+    if (
+        unit.cache_sha256 != runner.cache.sha256
+        or unit.source_sha256 != runner.source_sha256
+        or unit.runtime_sha256 != runner.runtime_sha256
+    ):
+        raise MprojCacheError("MPROJ_UNIT_CASE: unit artifacts are stale")
+    anchor_ids = {item.entry_anchor_id for item in unit.entry_cutpoints}
+    if anchor_ids == {None}:
+        if entry_anchor is not None:
+            raise MprojCacheError("MPROJ_UNIT_CASE: unexpected entry anchor")
+        target = runner.dispatcher.require(state.boundary.key)
+    else:
+        if (
+            len(anchor_ids) != 1
+            or None in anchor_ids
+            or entry_anchor is None
+            or entry_anchor.anchor_id not in anchor_ids
+        ):
+            raise MprojCacheError("MPROJ_UNIT_CASE: internal entry anchor is missing")
+        target = next(
+            (
+                runner.dispatcher.require(key)
+                for key in runner.dispatcher.fragment_keys
+                if runner.dispatcher.require(key).fragment_index
+                == unit.owner_fragment_index
+            ),
+            None,
+        )
+        if target is None:
+            raise MprojCacheError("MPROJ_UNIT_CASE: unit owner is not active")
+    if target.fragment_index != unit.owner_fragment_index:
+        raise MprojCacheError("MPROJ_UNIT_CASE: unit owner differs from dispatcher")
+    automaton = MprojPairedExitAutomaton(unit)
+    harness = MprojDifferentialHarness(MprojRuntimeStateContract(runner.dispatcher))
+    source_end = max(
+        item.guest_pc + item.size for item in unit.source_instructions
+    )
+    case = harness.make_case(
+        target=target,
+        initial_state=state.boundary,
+        source_end_guest_pc=source_end,
+        deterministic_seed=deterministic_seed,
+        entry_contract_id=(entry_anchor.anchor_id if entry_anchor is not None else None),
+        expected_exit_reasons=tuple(
+            value for value in MprojExitReason if value is not MprojExitReason.PROCESS_EXIT
+        ),
+    )
+    cache_run = runner.run_cache(
+        target=target,
+        state=state,
+        paired_exit_automaton=automaton,
+        entry_anchor=entry_anchor,
+        fault_scenario=fault_scenario,
+        instruction_limit=instruction_limit,
+    )
+    if isinstance(cache_run, bool):  # pragma: no cover - probe-only return is disabled
+        raise MprojCacheError("MPROJ_UNIT_CASE: cache execution returned a probe")
+    source_run = runner.run_arm(
+        target=target,
+        state=state,
+        paired_exit_automaton=automaton,
+        entry_anchor=entry_anchor,
+        fault_scenario=fault_scenario,
+        instruction_limit=instruction_limit,
+    )
+    paired_result = automaton.compare(
+        cache_token=automaton.token_from_id(
+            str(cache_run.typed_exit["paired_exit_token_id"])
+        ),
+        source_token=automaton.token_from_id(
+            str(source_run.typed_exit["paired_exit_token_id"])
+        ),
+    )
+    if paired_result.matched:
+        source_run = runner.project_independently_paired_source_run(
+            target=target,
+            initial=state,
+            cache_run=cache_run,
+            source_run=source_run,
+            paired_exit_result=paired_result,
+        )
+    cache_observation = observation_from_emulator_run(
+        case=case,
+        run=cache_run,
+        source_sha256=runner.source_sha256,
+        cache_sha256=runner.cache.sha256,
+    )
+    source_observation = observation_from_emulator_run(
+        case=case,
+        run=source_run,
+        source_sha256=runner.source_sha256,
+        cache_sha256=runner.cache.sha256,
+    )
+    result = harness.compare(
+        case=case,
+        source=source_observation,
+        cache=cache_observation,
+        paired_exit_result=paired_result,
+    )
+    return MprojVerificationUnitCaseExecution(
+        unit_id=unit.unit_id,
+        automaton_id=automaton.automaton_id,
+        state_obligation_id=state_obligation_id,
+        fault_obligation_id=fault_obligation_id,
+        recipe_id=recipe_id,
+        case=case,
+        cache_run=cache_run,
+        source_run=source_run,
+        cache_observation=cache_observation,
+        source_observation=source_observation,
+        paired_exit_result=paired_result,
+        differential_result=result,
+    )
 
 
 def merge_mproj_differential_campaigns(
@@ -159,10 +401,15 @@ def merge_mproj_differential_campaigns(
                 "source_sha256",
                 "runtime_sha256",
                 "backend_id",
+                "boundary_projection_manifest_id",
                 "closure_id",
                 "master_seed",
                 "recipe_ids_digest",
                 "selected_decision_ids_digest",
+                "selection_manifest_id",
+                "fault_scenario_suite_id",
+                "required_fault_scenario_ids_digest",
+                "fault_scenario_planning_failures",
                 "instruction_limit",
             )
         }
@@ -183,6 +430,8 @@ def merge_mproj_differential_campaigns(
                 "source_sha256",
                 "runtime_sha256",
                 "backend_id",
+                "boundary_projection_manifest_id",
+                "fault_scenario_suite_id",
                 "closure_id",
                 "master_seed",
                 "instruction_limit",
@@ -288,6 +537,26 @@ def generate_mproj_state_recipes(
         specifications.append(
             (f"scalar:{pattern}", pattern, "none", 0, 0, "zero", "incrementing")
         )
+    # Small comparison boundaries occur frequently in translated switch,
+    # loop, and clamp paths.  Uniform values make every guest GPR take each
+    # boundary without adding record-specific register guesses.
+    for value in (2, 5, 8, 9, 10, 15, 16, 31):
+        pattern = f"branch_{value}"
+        specifications.append(
+            (f"path:{pattern}", pattern, "none", 0, 0, "lane", "incrementing")
+        )
+    # Pairwise register images cover common packed-u16 arithmetic followed by
+    # a small selector.  The four values straddle sum/high-half comparisons
+    # without making the campaign depend on a particular fragment index.
+    for pattern in (
+        "packed_sum_17_selector_1",
+        "packed_high_16_selector_1",
+        "packed_high_16_selector_5",
+        "packed_15_2_selector_5",
+    ):
+        specifications.append(
+            (f"path:{pattern}", pattern, "none", 0, 0, "lane", "incrementing")
+        )
     for pattern in (
         "guest_data_aligned",
         "guest_data_misaligned",
@@ -326,6 +595,51 @@ def generate_mproj_state_recipes(
         specifications.append(
             (f"vector:{pattern}", "lane", "none", 0, 0, pattern, "incrementing")
         )
+    specifications.append(
+        (
+            "path:finite_branch_threshold",
+            "lane",
+            "none",
+            0,
+            0,
+            "finite_branch_threshold",
+            "incrementing",
+        )
+    )
+    specifications.append(
+        (
+            "path:finite_branch_threshold_zero",
+            "zero",
+            "none",
+            0,
+            0,
+            "finite_branch_threshold",
+            "incrementing",
+        )
+    )
+    for value in (8, 9, 10):
+        specifications.append(
+            (
+                f"path:bounded_table_byte_{value}",
+                "bounded_table_base",
+                "none",
+                0,
+                0,
+                "lane",
+                f"byte_{value}",
+            )
+        )
+    specifications.append(
+        (
+            "path:writable_global_object",
+            "bounded_table_base",
+            "none",
+            0,
+            0,
+            "lane",
+            "byte_9_split_word_1",
+        )
+    )
     for pattern in ("zero", "ones", "incrementing", "random"):
         specifications.append(
             (f"memory:{pattern}", "lane", "none", 0, 0, "lane", pattern)
@@ -341,6 +655,11 @@ def generate_mproj_state_recipes(
             fpscr=fpscr,
             vector_pattern=vector,
             memory_pattern=memory,
+            elf_memory_pattern=(
+                "bss_pointer_roots_to_guest_data"
+                if memory == "byte_9_split_word_1"
+                else "original"
+            ),
         )
         for ordinal, (
             family,
@@ -370,6 +689,7 @@ def mproj_state_recipe_from_record(
             fpscr=_integer(record["fpscr"]),
             vector_pattern=str(record["vector_pattern"]),
             memory_pattern=str(record["memory_pattern"]),
+            elf_memory_pattern=str(record["elf_memory_pattern"]),
         )
     except (KeyError, TypeError, ValueError) as error:
         raise MprojCacheError("MPROJ_CAMPAIGN_RECIPE: invalid record") from error
@@ -435,6 +755,271 @@ def materialize_mproj_generated_state(
     return MprojConcreteState(boundary, vector_image, memory)
 
 
+def _materialize_campaign_state(
+    *,
+    runner: MprojUnicornBoundaryRunner,
+    key: MprojDispatchKey,
+    recipe: MprojGeneratedStateRecipe,
+) -> MprojConcreteState:
+    state = materialize_mproj_generated_state(key=key, recipe=recipe)
+    return runner.materialize_writable_elf_state(
+        state, pattern=recipe.elf_memory_pattern
+    )
+
+
+def _materialize_fault_scenario_state(
+    *,
+    key: MprojDispatchKey,
+    recipe: MprojGeneratedStateRecipe,
+    scenario: MprojFaultScenario,
+    runner: MprojUnicornBoundaryRunner | None = None,
+) -> MprojConcreteState:
+    state = (
+        materialize_mproj_generated_state(key=key, recipe=recipe)
+        if runner is None
+        else _materialize_campaign_state(runner=runner, key=key, recipe=recipe)
+    )
+    return _materialize_fault_scenario_from_base(state=state, scenario=scenario)
+
+
+def _fault_materialization_registers(
+    state: MprojConcreteState, scenario: MprojFaultScenario
+) -> tuple[int, ...]:
+    registers = list(state.boundary.gpr_r0_r14)
+    if scenario.materialization_mode == "uniform_bounded":
+        for index in range(13):
+            registers[index] = GUEST_DATA_BASE + 0x100 + index * 4
+    elif scenario.materialization_mode == "single_bounded_pointer":
+        for index in range(13):
+            registers[index] = 0
+        assert scenario.materialization_pointer_register is not None
+        registers[scenario.materialization_pointer_register] = (
+            scenario.materialization_register_value
+        )
+    elif scenario.materialization_mode == "single_scalar":
+        for index in range(13):
+            registers[index] = 0
+        assert scenario.materialization_pointer_register is not None
+        registers[scenario.materialization_pointer_register] = (
+            scenario.materialization_register_value
+        )
+    elif scenario.materialization_mode == "generated":
+        pass
+    else:  # pragma: no cover - validated by MprojFaultScenario
+        raise MprojCacheError(
+            "MPROJ_FAULT_SCENARIO_MATERIALIZATION: unknown mode"
+        )
+    return tuple(registers)
+
+
+def _materialize_fault_scenario_from_base(
+    *, state: MprojConcreteState, scenario: MprojFaultScenario
+) -> MprojConcreteState:
+    registers = _fault_materialization_registers(state, scenario)
+    memory = tuple(
+        replace(
+            region,
+            data=(
+                scenario.materialization_memory_word.to_bytes(4, "little")
+                * (len(region.data) // 4)
+                + scenario.materialization_memory_word.to_bytes(4, "little")[
+                    : len(region.data) % 4
+                ]
+            ),
+        )
+        if region.name == "guest_data"
+        else region
+        for region in state.memory
+    )
+    return replace(
+        state,
+        boundary=replace(
+            state.boundary,
+            gpr_r0_r14=registers,
+            memory=tuple(
+                item.state_record()
+                for item in sorted(memory, key=lambda value: value.start)
+            ),
+        ),
+        memory=memory,
+    )
+
+
+def _fault_materialization_candidates(
+    scenario: MprojFaultScenario,
+    *,
+    recipe_id: str,
+    words: tuple[int, ...],
+) -> Iterable[MprojFaultScenario]:
+    for word in words:
+        yield scenario.with_materialization(
+            mode="generated",
+            pointer_register=None,
+            register_value=0,
+            memory_word=word,
+            recipe_id=recipe_id,
+        )
+    for word in words:
+        yield scenario.with_materialization(
+            mode="uniform_bounded",
+            pointer_register=None,
+            register_value=0,
+            memory_word=word,
+            recipe_id=recipe_id,
+        )
+    for register in range(13):
+        for word in words:
+            yield scenario.with_materialization(
+                mode="single_bounded_pointer",
+                pointer_register=register,
+                register_value=GUEST_DATA_BASE + 0x100,
+                memory_word=word,
+                recipe_id=recipe_id,
+            )
+
+
+def _fault_scalar_materialization_candidates(
+    scenario: MprojFaultScenario,
+    *,
+    recipe_id: str,
+) -> Iterable[MprojFaultScenario]:
+    values = tuple(
+        value
+        for shift in range(32)
+        for value in (
+            (1 << shift) & 0xFFFF_FFFF,
+            (-(1 << shift)) & 0xFFFF_FFFF,
+        )
+    )
+    # Callee-saved r4 is the most common surviving arithmetic base after the
+    # generated bounded-pointer profiles have failed.  This is only ordering;
+    # every general-purpose guest register remains in the bounded search.
+    for register in (4, 0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12):
+        for value in values:
+            yield scenario.with_materialization(
+                mode="single_scalar",
+                pointer_register=register,
+                register_value=value,
+                memory_word=0,
+                recipe_id=recipe_id,
+            )
+
+
+def _select_fault_scenario_materialization(
+    *,
+    runner: MprojUnicornBoundaryRunner,
+    target: MprojDispatchTarget,
+    key: MprojDispatchKey,
+    recipes: tuple[MprojGeneratedStateRecipe, ...],
+    scenario: MprojFaultScenario,
+    instruction_limit: int,
+    ras_depth: int = 0,
+) -> MprojFaultScenario:
+    if not recipes:
+        raise MprojCacheError("MPROJ_FAULT_SCENARIO_RECIPE: state suite is empty")
+    probe_limit = 2_048
+    probes = 0
+    all_words = (0, 1, 9, 10, 0xFFFF_FFFF, GUEST_DATA_BASE + 0x100)
+    def try_candidates(
+        base_recipe: MprojGeneratedStateRecipe,
+        candidates: Iterable[MprojFaultScenario],
+    ) -> MprojFaultScenario | None:
+        nonlocal probes
+        recipe = replace(
+            base_recipe,
+            seed=scenario.deterministic_seed,
+            family=f"fault:{scenario.fault_id}",
+        )
+        base_state = _materialize_campaign_state(
+            runner=runner, key=key, recipe=recipe
+        )
+        if ras_depth:
+            base_state = runner.materialize_ras_state(base_state, depth=ras_depth)
+        memory_templates: dict[int, MprojConcreteState] = {}
+        for candidate in candidates:
+            if probes >= probe_limit:
+                return None
+            probes += 1
+            template = memory_templates.get(candidate.materialization_memory_word)
+            if template is None:
+                template = _materialize_fault_scenario_from_base(
+                    state=base_state, scenario=candidate
+                )
+                memory_templates[candidate.materialization_memory_word] = template
+            state = replace(
+                template,
+                boundary=replace(
+                    template.boundary,
+                    gpr_r0_r14=_fault_materialization_registers(
+                        base_state, candidate
+                    ),
+                ),
+            )
+            reached = runner.probe_cache_fault_scenario(
+                target=target,
+                state=state,
+                instruction_limit=instruction_limit,
+                fault_scenario=candidate,
+            )
+            if reached:
+                return candidate
+        return None
+
+    first_recipe = recipes[0]
+    selected = try_candidates(
+        first_recipe,
+        _fault_materialization_candidates(
+            scenario,
+            recipe_id=first_recipe.recipe_id,
+            words=all_words,
+        ),
+    )
+    if selected is not None:
+        return selected
+    for base_recipe in recipes[1:]:
+        selected = try_candidates(
+            base_recipe,
+            _fault_materialization_candidates(
+                scenario,
+                recipe_id=base_recipe.recipe_id,
+                words=(0,),
+            ),
+        )
+        if selected is not None:
+            return selected
+    # Scalar fallback often exists to steer arithmetic fed by live vector
+    # state.  Try vector-bearing recipes before redundant all-zero vector
+    # recipes, while retaining every recipe in deterministic order.
+    scalar_recipes = sorted(
+        recipes, key=lambda item: item.vector_pattern == "zero"
+    )
+    for base_recipe in scalar_recipes:
+        selected = try_candidates(
+            base_recipe,
+            _fault_scalar_materialization_candidates(
+                scenario, recipe_id=base_recipe.recipe_id
+            ),
+        )
+        if selected is not None:
+            return selected
+    for base_recipe in recipes[1:]:
+        selected = try_candidates(
+            base_recipe,
+            _fault_materialization_candidates(
+                scenario,
+                recipe_id=base_recipe.recipe_id,
+                words=all_words[1:],
+            ),
+        )
+        if selected is not None:
+            return selected
+    raise MprojCacheError(
+        "MPROJ_FAULT_SCENARIO_UNREACHABLE: no bounded materialization reached "
+        f"cache instruction {scenario.cache_instruction_offset} after "
+        f"{probes} probes"
+    )
+
+
 def run_mproj_differential_campaign(
     *,
     runner: MprojUnicornBoundaryRunner,
@@ -444,6 +1029,8 @@ def run_mproj_differential_campaign(
     recipes: Iterable[MprojGeneratedStateRecipe] | None = None,
     fragment_indices: Iterable[int] | None = None,
     instruction_limit: int = 1_000,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    selection_manifest_id: str | None = None,
 ) -> MprojDifferentialCampaign:
     """Run cache first, replay ARM to its boundary, and decide complete E3."""
 
@@ -486,6 +1073,95 @@ def run_mproj_differential_campaign(
             "MPROJ_CAMPAIGN_SELECTION: fragment lacks a closure decision"
         )
     selected = [by_index[index] for index in selected_indices]
+    effective_selection_manifest_id = selection_manifest_id or stable_digest(
+        {
+            "kind": "explicit_or_all_promoted_indices",
+            "record_indices": selected_indices,
+            "decision_ids": [item["decision_id"] for item in selected],
+        }
+    )
+    planning_next_percent = 10
+
+    def emit_planning_progress(
+        *, completed: int, record_index: int | None = None
+    ) -> None:
+        nonlocal planning_next_percent
+        if progress_callback is None:
+            return
+        total = len(selected)
+        if completed:
+            reached = 100 if not total else completed * 100 // total
+            if reached < planning_next_percent:
+                return
+            while planning_next_percent <= reached:
+                planning_next_percent += 10
+        progress_callback(
+            {
+                "schema_version": MPROJ_CAMPAIGN_SCHEMA_VERSION,
+                "campaign_id": None,
+                "phase": "planning_fault_scenarios",
+                "completed_fragment_records": completed,
+                "total_fragment_records": total,
+                "actual_percent": (
+                    100.0 if not total else round(completed * 100 / total, 6)
+                ),
+                "last_record_index": record_index,
+                "cases": 0,
+                "observations": 0,
+                "results": 0,
+                "case_status_counts": {},
+            }
+        )
+
+    emit_planning_progress(completed=0)
+    fault_scenarios_by_index: dict[int, tuple[MprojFaultScenario, ...]] = {}
+    fault_planning_failures: dict[int, str] = {}
+    for planned, decision in enumerate(selected, 1):
+        index = int(decision["record_index"])
+        required_faults = _required_fault_outcomes(decision)
+        typed_boundary_requirements = _typed_boundary_requirements(decision)
+        if not required_faults:
+            fault_scenarios_by_index[index] = ()
+            emit_planning_progress(completed=planned, record_index=index)
+            continue
+        fragment = runner.cache.fragments[index]
+        scenarios = build_mproj_fault_scenarios(
+            fragment_index=index,
+            decision_id=str(decision["decision_id"]),
+            key=_key_from_record(decision["key"]),
+            metadata=fragment.metadata,
+            events=runner._fragment_metadata_events(index),
+            required_faults=required_faults,
+            access_classes=runner.fault_access_classes(index),
+            master_seed=master_seed,
+        )
+        key = _key_from_record(decision["key"])
+        target = runner.dispatcher.require(key)
+        try:
+            ras_required = _decision_requires_ras(decision)
+            fault_scenarios_by_index[index] = tuple(
+                _select_fault_scenario_materialization(
+                    runner=runner,
+                    target=target,
+                    key=key,
+                    recipes=recipe_values,
+                    scenario=scenario,
+                    instruction_limit=instruction_limit,
+                    ras_depth=NATIVE_RAS_MAX_ENTRIES if ras_required else 0,
+                )
+                for scenario in scenarios
+            )
+        except MprojCacheError as error:
+            if not str(error).startswith("MPROJ_FAULT_SCENARIO_UNREACHABLE:"):
+                raise
+            fault_scenarios_by_index[index] = ()
+            fault_planning_failures[index] = str(error)
+        emit_planning_progress(completed=planned, record_index=index)
+    all_fault_scenarios = tuple(
+        scenario
+        for index in selected_indices
+        for scenario in fault_scenarios_by_index.get(index, ())
+    )
     campaign_body = {
         "schema_version": MPROJ_CAMPAIGN_SCHEMA_VERSION,
         "campaign_version": MPROJ_CAMPAIGN_VERSION,
@@ -493,12 +1169,28 @@ def run_mproj_differential_campaign(
         "source_sha256": runner.source_sha256,
         "runtime_sha256": runner.runtime_sha256,
         "backend_id": runner.backend_id,
+        "boundary_projection_manifest_id": runner.projection_manifest_id,
         "closure_id": static_closure_report["closure_id"],
         "master_seed": master_seed,
         "recipe_ids_digest": stable_digest(recipe_ids),
         "selected_decision_ids_digest": stable_digest(
             [item["decision_id"] for item in selected]
         ),
+        "selection_manifest_id": effective_selection_manifest_id,
+        "fault_scenario_suite_id": mproj_fault_scenario_suite_id(
+            all_fault_scenarios
+        ),
+        "required_fault_scenario_ids_digest": stable_digest(
+            [item.scenario_id for item in all_fault_scenarios]
+        ),
+        "fault_scenario_planning_failures": [
+            {
+                "record_index": index,
+                "decision_id": by_index[index]["decision_id"],
+                "reason": reason,
+            }
+            for index, reason in sorted(fault_planning_failures.items())
+        ],
         "instruction_limit": instruction_limit,
     }
     campaign_id = stable_digest(campaign_body)
@@ -511,11 +1203,54 @@ def run_mproj_differential_campaign(
     passing: dict[int, list[dict[str, Any]]] = {
         index: [] for index in selected_indices
     }
+    passing_fault_scenarios: dict[int, set[str]] = {
+        index: set() for index in selected_indices
+    }
 
-    for decision in selected:
+    next_progress_percent = 10
+
+    def emit_progress(
+        *, completed: int, phase: str, record_index: int | None = None
+    ) -> None:
+        nonlocal next_progress_percent
+        if progress_callback is None:
+            return
+        total = len(selected)
+        if phase == "running" and completed:
+            reached = 100 if not total else completed * 100 // total
+            if reached < next_progress_percent:
+                return
+            while next_progress_percent <= reached:
+                next_progress_percent += 10
+        progress_callback(
+            {
+                "schema_version": MPROJ_CAMPAIGN_SCHEMA_VERSION,
+                "campaign_id": campaign_id,
+                "phase": phase,
+                "completed_fragment_records": completed,
+                "total_fragment_records": total,
+                "actual_percent": (
+                    100.0 if not total else round(completed * 100 / total, 6)
+                ),
+                "last_record_index": record_index,
+                "cases": len(case_records),
+                "observations": len(observation_records),
+                "results": len(result_records),
+                "case_status_counts": dict(sorted(case_statuses.items())),
+            }
+        )
+
+    emit_progress(completed=0, phase="running")
+
+    for completed, decision in enumerate(selected, 1):
         fragment_index = int(decision["record_index"])
         eligible, eligibility_reason = _campaign_eligibility(decision)
         if not eligible:
+            emit_progress(
+                completed=completed,
+                phase="running",
+                record_index=fragment_index,
+            )
             continue
         key = _key_from_record(decision["key"])
         target = runner.dispatcher.require(key)
@@ -533,7 +1268,13 @@ def run_mproj_differential_campaign(
         }
         required_faults = _required_fault_outcomes(decision)
         for recipe in recipe_values:
-            state = materialize_mproj_generated_state(key=key, recipe=recipe)
+            state = _materialize_campaign_state(
+                runner=runner, key=key, recipe=recipe
+            )
+            if _decision_requires_ras(decision):
+                state = runner.materialize_ras_state(
+                    state, depth=recipe.ordinal % (NATIVE_RAS_MAX_ENTRIES + 1)
+                )
             case = harness.make_case(
                 target=target,
                 initial_state=state.boundary,
@@ -559,6 +1300,7 @@ def run_mproj_differential_campaign(
                     target=target,
                     state=state,
                     instruction_limit=instruction_limit,
+                    typed_boundary_requirements=typed_boundary_requirements,
                 )
                 cache_observation = observation_from_emulator_run(
                     case=case,
@@ -574,7 +1316,7 @@ def run_mproj_differential_campaign(
                         run=cache_run,
                     )
                 )
-                if cache_run.exit_reason not in _COMPARABLE_CACHE_EXITS:
+                if not _cache_exit_is_comparable(cache_run):
                     reason = _excluded_cache_exit_reason(cache_run)
                     result_records.append(
                         _noncomparison_result(
@@ -590,7 +1332,12 @@ def run_mproj_differential_campaign(
                     continue
                 stop_pcs = (
                     frozenset({cache_run.next_key.guest_pc})
-                    if cache_run.exit_reason is MprojExitReason.FRAGMENT_EXIT
+                    if cache_run.exit_reason
+                    in {
+                        MprojExitReason.FRAGMENT_EXIT,
+                        MprojExitReason.FUTURE,
+                        MprojExitReason.RUNTIME_HELPER,
+                    }
                     and cache_run.next_key is not None
                     else frozenset()
                 )
@@ -602,6 +1349,12 @@ def run_mproj_differential_campaign(
                         cache_run.next_key.bindings_index
                         if cache_run.next_key is not None
                         else key.bindings_index
+                    ),
+                    boundary_projection=cache_run.boundary_projection,
+                    typed_boundary=(
+                        cache_run.typed_exit
+                        if cache_run.typed_exit.get("boundary_id") is not None
+                        else None
                     ),
                     instruction_limit=instruction_limit,
                 )
@@ -692,11 +1445,163 @@ def run_mproj_differential_campaign(
                     )
                 )
                 case_statuses["error"] += 1
-            finally:
-                # Unicorn hook callbacks form short-lived reference cycles
-                # with each engine.  Collect between cases so corpus shards do
-                # not retain one full ELF mapping per generated recipe.
-                gc.collect()
+        for scenario in fault_scenarios_by_index.get(fragment_index, ()):
+            base_recipe = next(
+                item
+                for item in recipe_values
+                if item.recipe_id == scenario.materialization_recipe_id
+            )
+            recipe = replace(
+                base_recipe,
+                ordinal=len(recipe_values),
+                seed=scenario.deterministic_seed,
+                family=f"fault:{scenario.fault_id}",
+            )
+            state = _materialize_fault_scenario_state(
+                key=key,
+                recipe=recipe,
+                scenario=scenario,
+                runner=runner,
+            )
+            if _decision_requires_ras(decision):
+                state = runner.materialize_ras_state(
+                    state, depth=NATIVE_RAS_MAX_ENTRIES
+                )
+            case = harness.make_case(
+                target=target,
+                initial_state=state.boundary,
+                source_end_guest_pc=key.guest_pc
+                + (4 if key.isa_state is MprojIsaState.ARM else 2),
+                deterministic_seed=scenario.deterministic_seed,
+                expected_exit_reasons=(MprojExitReason.FAULT_RESTART,),
+            )
+            case_record = _campaign_case_record(
+                campaign_id=campaign_id,
+                decision=decision,
+                recipe=recipe,
+                state=state,
+                case=case,
+                fault_scenario=scenario,
+            )
+            case_records.append(case_record)
+            try:
+                cache_run = runner.run_cache(
+                    target=target,
+                    state=state,
+                    instruction_limit=instruction_limit,
+                    fault_scenario=scenario,
+                )
+                source_run = runner.run_arm(
+                    target=target,
+                    state=state,
+                    exit_bindings_index=(
+                        cache_run.next_key.bindings_index
+                        if cache_run.next_key is not None
+                        else key.bindings_index
+                    ),
+                    instruction_limit=instruction_limit,
+                    boundary_projection=cache_run.boundary_projection,
+                    fault_scenario=scenario,
+                )
+                cache_observation = observation_from_emulator_run(
+                    case=case,
+                    run=cache_run,
+                    source_sha256=runner.source_sha256,
+                    cache_sha256=runner.cache.sha256,
+                )
+                source_observation = observation_from_emulator_run(
+                    case=case,
+                    run=source_run,
+                    source_sha256=runner.source_sha256,
+                    cache_sha256=runner.cache.sha256,
+                )
+                for observation, run in (
+                    (cache_observation, cache_run),
+                    (source_observation, source_run),
+                ):
+                    observation_records.append(
+                        _campaign_observation_record(
+                            campaign_id=campaign_id,
+                            campaign_case_id=case_record["campaign_case_id"],
+                            observation=observation,
+                            run=run,
+                        )
+                    )
+                result = harness.compare(
+                    case=case,
+                    source=source_observation,
+                    cache=cache_observation,
+                )
+                covered_faults = sorted(
+                    _observed_fault_ids(
+                        cache_run=cache_run,
+                        requirements=required_faults,
+                    )
+                )
+                result_records.append(
+                    _comparison_result_record(
+                        campaign_id=campaign_id,
+                        campaign_case_id=case_record["campaign_case_id"],
+                        recipe_id=recipe.recipe_id,
+                        result=result.as_record(),
+                        source_run=source_run,
+                        cache_run=cache_run,
+                        covered_outcomes=[],
+                        covered_exits=[],
+                        covered_faults=covered_faults,
+                        minimization=(
+                            None
+                            if result.passed
+                            else minimize_mproj_differential_failure(
+                                result=result,
+                                source=source_observation,
+                                cache=cache_observation,
+                            )
+                        ),
+                    )
+                )
+                case_statuses["passed" if result.passed else "failed"] += 1
+                if result.passed and scenario.fault_id in covered_faults:
+                    passing_fault_scenarios[fragment_index].add(
+                        scenario.scenario_id
+                    )
+                    passing[fragment_index].append(
+                        {
+                            "recipe_id": None,
+                            "covered_outcomes": [],
+                            "covered_exits": [],
+                            "covered_faults": covered_faults,
+                            "case": case,
+                            "source": source_observation,
+                            "cache": cache_observation,
+                            "result_id": result.result_id,
+                        }
+                    )
+            except MprojCacheError as error:
+                result_records.append(
+                    _execution_error_result(
+                        campaign_id=campaign_id,
+                        campaign_case_id=case_record["campaign_case_id"],
+                        case=case,
+                        error=error,
+                    )
+                )
+                case_statuses["error"] += 1
+        # Hook callbacks are removed by each runner invocation.  A collection
+        # per fragment releases any remaining callback cycles without scanning
+        # the corpus-scale closure object after every generated recipe.
+        gc.collect()
+        emit_progress(
+            completed=completed,
+            phase="running",
+            record_index=fragment_index,
+        )
+
+    emit_progress(
+        completed=len(selected),
+        phase="finalizing",
+        record_index=(selected_indices[-1] if selected_indices else None),
+    )
 
     mutation_proofs: dict[tuple[str, int], dict[str, Any]] = {}
     preliminary: dict[int, bool] = {}
@@ -717,7 +1622,11 @@ def run_mproj_differential_campaign(
             )
         }
         required_faults = set(_required_fault_outcomes(decision))
-        passed_recipes = {str(item["recipe_id"]) for item in evidence}
+        passed_recipes = {
+            str(item["recipe_id"])
+            for item in evidence
+            if item["recipe_id"] is not None
+        }
         visited_outcomes = {
             value for item in evidence for value in item["covered_outcomes"]
         }
@@ -729,10 +1638,16 @@ def run_mproj_differential_campaign(
         }
         complete = (
             eligible
+            and index not in fault_planning_failures
             and passed_recipes == set(recipe_ids)
             and required_outcomes <= visited_outcomes
             and required_exits <= visited_exits
             and required_faults <= visited_faults
+            and passing_fault_scenarios[index]
+            == {
+                item.scenario_id
+                for item in fault_scenarios_by_index.get(index, ())
+            }
         )
         preliminary[index] = complete
         if complete and evidence:
@@ -753,7 +1668,11 @@ def run_mproj_differential_campaign(
         key = _key_from_record(decision["key"])
         stratum = (key.isa_state.value, key.bindings_index)
         evidence = passing[index]
-        passed_recipes = {str(item["recipe_id"]) for item in evidence}
+        passed_recipes = {
+            str(item["recipe_id"])
+            for item in evidence
+            if item["recipe_id"] is not None
+        }
         visited_outcomes = {
             value for item in evidence for value in item["covered_outcomes"]
         }
@@ -776,12 +1695,19 @@ def run_mproj_differential_campaign(
             )
         }
         required_faults = set(_required_fault_outcomes(decision))
+        required_fault_scenario_ids = {
+            item.scenario_id
+            for item in fault_scenarios_by_index.get(index, ())
+        }
+        passed_fault_scenario_ids = passing_fault_scenarios[index]
         eligible, eligibility_reason = _campaign_eligibility(decision)
         proof = mutation_proofs.get(stratum)
         mutation_complete = bool(proof and proof["all_mutations_detected"])
         promoted = preliminary[index] and mutation_complete
         if promoted:
             reason = "MPROJ_E3_ALL_GENERATED_STATES_PATHS_AND_MUTATIONS_PASS"
+        elif index in fault_planning_failures:
+            reason = "MPROJ_E3_FAULT_SCENARIO_UNMATERIALIZED"
         elif not eligible:
             reason = eligibility_reason
         elif passed_recipes != set(recipe_ids):
@@ -792,6 +1718,8 @@ def run_mproj_differential_campaign(
             reason = "MPROJ_E3_REQUIRED_EXIT_UNVISITED"
         elif not required_faults <= visited_faults:
             reason = "MPROJ_E3_REQUIRED_FAULT_OUTCOME_UNVISITED"
+        elif required_fault_scenario_ids != passed_fault_scenario_ids:
+            reason = "MPROJ_E3_REQUIRED_FAULT_SCENARIO_INCOMPLETE"
         else:
             reason = "MPROJ_E3_COMPARATOR_MUTATION_PROOF_INCOMPLETE"
         body = {
@@ -807,6 +1735,10 @@ def run_mproj_differential_campaign(
             "source_sha256": runner.source_sha256,
             "runtime_sha256": runner.runtime_sha256,
             "backend_id": runner.backend_id,
+            "boundary_projection_manifest_id": runner.projection_manifest_id,
+            "fault_scenario_suite_id": campaign_body[
+                "fault_scenario_suite_id"
+            ],
             "evidence_tier": (
                 "E3" if promoted else str(decision["evidence_tier"])
             ),
@@ -823,6 +1755,12 @@ def run_mproj_differential_campaign(
             "required_fault_ids": sorted(required_faults),
             "visited_fault_ids": sorted(visited_faults),
             "unvisited_fault_ids": sorted(required_faults - visited_faults),
+            "required_fault_scenario_ids": sorted(required_fault_scenario_ids),
+            "passing_fault_scenario_ids": sorted(passed_fault_scenario_ids),
+            "unvisited_fault_scenario_ids": sorted(
+                required_fault_scenario_ids - passed_fault_scenario_ids
+            ),
+            "fault_scenario_planning_failure": fault_planning_failures.get(index),
             "mutation_proof": proof,
         }
         promotion_records.append({**body, "promotion_id": stable_digest(body)})
@@ -843,6 +1781,7 @@ def run_mproj_differential_campaign(
         "e3_fragment_records": e3_records,
         "lower_tier_fragment_records": len(selected) - e3_records,
         "recipes": len(recipe_values),
+        "fault_scenarios": len(all_fault_scenarios),
         "recipe_families": dict(
             sorted(Counter(item.family.split(":", 1)[0] for item in recipe_values).items())
         ),
@@ -943,7 +1882,6 @@ def _campaign_eligibility(decision: dict[str, Any]) -> tuple[bool, str]:
         return False, "MPROJ_E3_FAULT_RESTART_REPLAY_UNAVAILABLE"
     entry_sources = set((dependencies.get("entry_register_sources") or {}).values())
     unsupported_sources = entry_sources & {
-        "runtime_ras",
         "thread_tls_context",
         "bounded_native_context",
         "undeclared",
@@ -953,7 +1891,6 @@ def _campaign_eligibility(decision: dict[str, Any]) -> tuple[bool, str]:
     memory_classes = set((memory.get("classes") or {}).keys())
     if memory_classes & {
         "bounded_native_context",
-        "bounded_ras",
         "bounded_thread_tls_context",
         "unclassified",
     }:
@@ -965,11 +1902,25 @@ def _campaign_eligibility(decision: dict[str, Any]) -> tuple[bool, str]:
     supported_targets = {
         "validated_fragment_entry",
         "runtime_native_return_boundary",
+        "validated_future_entry",
+        "validated_runtime_prefix_boundary",
+        "declared_cache_runtime_helper",
     }
     target_kinds = {str(item.get("target_kind")) for item in required_exits}
     if not target_kinds <= supported_targets:
         return False, "MPROJ_E3_TYPED_RUNTIME_OR_DYNAMIC_EXIT_DEFERRED"
     return True, "MPROJ_E3_CAMPAIGN_ELIGIBLE"
+
+
+def _decision_requires_ras(decision: dict[str, Any]) -> bool:
+    dependencies = decision.get("dependencies") or {}
+    entry_sources = set(
+        (dependencies.get("entry_register_sources") or {}).values()
+    )
+    memory_classes = set(
+        ((dependencies.get("memory_effects") or {}).get("classes") or {}).keys()
+    )
+    return "runtime_ras" in entry_sources or "bounded_ras" in memory_classes
 
 
 def _campaign_case_record(
@@ -979,6 +1930,7 @@ def _campaign_case_record(
     recipe: MprojGeneratedStateRecipe,
     state: MprojConcreteState,
     case: MprojDifferentialCase,
+    fault_scenario: MprojFaultScenario | None = None,
 ) -> dict[str, Any]:
     body = {
         "schema_version": MPROJ_CAMPAIGN_SCHEMA_VERSION,
@@ -987,6 +1939,9 @@ def _campaign_case_record(
         "record_index": decision["record_index"],
         "decision_id": decision["decision_id"],
         "recipe": recipe.as_record(),
+        "fault_scenario": (
+            fault_scenario.as_record() if fault_scenario is not None else None
+        ),
         "initial_concrete_state_id": state.concrete_state_id,
         "differential_case": case.as_record(),
     }
@@ -1126,6 +2081,36 @@ def _excluded_cache_exit_reason(run: MprojEmulatorRun) -> str:
     }.get(run.exit_reason, "MPROJ_E3_UNSUPPORTED_TYPED_EXIT")
 
 
+def _cache_exit_is_comparable(run: MprojEmulatorRun) -> bool:
+    if run.exit_reason not in _COMPARABLE_CACHE_EXITS:
+        return False
+    if run.exit_reason in {MprojExitReason.FUTURE, MprojExitReason.RUNTIME_HELPER}:
+        return run.typed_exit.get("boundary_id") is not None
+    return True
+
+
+def _typed_boundary_requirements(
+    decision: dict[str, Any],
+) -> tuple[dict[str, Any], ...]:
+    cfg = ((decision.get("dependencies") or {}).get("cfg") or {})
+    edges = {
+        str(item.get("edge_id")): item for item in cfg.get("edges") or ()
+    }
+    result = []
+    for required in cfg.get("required_exits") or ():
+        if required.get("target_kind") not in {
+            "validated_future_entry",
+            "validated_runtime_prefix_boundary",
+            "declared_cache_runtime_helper",
+        }:
+            continue
+        edge = edges.get(str(required.get("edge_id")))
+        if edge is None:
+            raise MprojCacheError("MPROJ_TYPED_BOUNDARY: required edge is missing")
+        result.append({**edge, **required})
+    return tuple(result)
+
+
 def _observed_exit_ids(
     *, cache_run: MprojEmulatorRun, requirements: Iterable[dict[str, Any]]
 ) -> set[str]:
@@ -1140,6 +2125,16 @@ def _observed_exit_ids(
         ) or (
             cache_run.exit_reason is MprojExitReason.RETURN
             and kind == "runtime_native_return_boundary"
+        ) or (
+            kind
+            in {
+                "validated_future_entry",
+                "validated_runtime_prefix_boundary",
+                "declared_cache_runtime_helper",
+            }
+            and cache_run.typed_exit.get("boundary_id") is not None
+            and cache_run.typed_exit.get("edge_id") == item.get("edge_id")
+            and cache_run.typed_exit.get("exit_kind") == kind
         ):
             observed.add(str(item["exit_id"]))
     return observed
@@ -1265,6 +2260,23 @@ def _scalar_registers(pattern: str) -> list[int]:
         return [((15 - index) * 0x1111_1111) & 0xFFFF_FFFF for index in range(15)]
     if pattern == "guest_data_pointers":
         return [GUEST_DATA_BASE + 0x100 + index * 0x400 for index in range(15)]
+    if pattern.startswith("branch_"):
+        value = int(pattern.removeprefix("branch_"))
+        return [value] * 15
+    packed_pairs = {
+        "packed_sum_17_selector_1": (0x0000_0011, 1),
+        "packed_high_16_selector_1": (0x0010_0000, 1),
+        "packed_high_16_selector_5": (0x0010_0000, 5),
+        "packed_15_2_selector_5": (0x000F_0002, 5),
+    }
+    if pattern in packed_pairs:
+        registers = [0] * 15
+        registers[2], registers[3] = packed_pairs[pattern]
+        return registers
+    if pattern == "bounded_table_base":
+        registers = [0] * 15
+        registers[2] = GUEST_DATA_BASE
+        return registers
     return [((index + 1) * 0x1111_1111) & 0xFFFF_FFFF for index in range(15)]
 
 
@@ -1274,6 +2286,10 @@ def _vector_image(recipe: MprojGeneratedStateRecipe) -> bytes:
         return bytes(256)
     if pattern == "lane":
         return bytes(range(256))
+    if pattern == "finite_branch_threshold":
+        # 744.0f crosses common x/24 -> integer clamp boundaries while
+        # remaining finite and exactly representable in both ISAs.
+        return (0x443A_0000).to_bytes(4, "little") * 64
     lanes: list[int]
     if pattern == "signed_zero":
         lanes = [0x0000_0000, 0x8000_0000]
@@ -1297,6 +2313,13 @@ def _memory_image(recipe: MprojGeneratedStateRecipe, label: str) -> bytes:
     if pattern == "incrementing":
         shift = 0 if label == "guest_data" else 97
         return bytes((index + shift) & 0xFF for index in range(GUEST_REGION_SIZE))
+    if pattern.startswith("byte_"):
+        if pattern == "byte_9_split_word_1":
+            split = GUEST_REGION_SIZE // 2
+            return b"\x09" * split + (1).to_bytes(4, "little") * (
+                (GUEST_REGION_SIZE - split) // 4
+            )
+        return bytes([int(pattern.removeprefix("byte_"))]) * GUEST_REGION_SIZE
     salt = 0x4441_5441 if label == "guest_data" else 0x5354_4143_4B
     return _xorshift_bytes(recipe.seed ^ salt, GUEST_REGION_SIZE)
 
@@ -1334,3 +2357,14 @@ def _integer(value: Any) -> int:
     if isinstance(value, int):
         return value
     return int(str(value), 0)
+
+
+def _sha256(name: str, value: str) -> None:
+    if len(value) != 64:
+        raise MprojCacheError(f"MPROJ_CAMPAIGN_IDENTITY: invalid {name} digest")
+    try:
+        int(value, 16)
+    except ValueError as error:
+        raise MprojCacheError(
+            f"MPROJ_CAMPAIGN_IDENTITY: invalid {name} digest"
+        ) from error

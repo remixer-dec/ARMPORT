@@ -11,8 +11,8 @@ from typing import Any
 from .io import sha256_file, stable_digest
 from .mproj_bridge import MprojCache, MprojCacheError, _validate_cache_source_identity
 
-MPROJ_FAULT_METADATA_SCHEMA_VERSION = 1
-MPROJ_FAULT_METADATA_BACKEND_VERSION = "mx64-v15-metadata-decode-v1"
+MPROJ_FAULT_METADATA_SCHEMA_VERSION = 2
+MPROJ_FAULT_METADATA_BACKEND_VERSION = "mx64-v15-metadata-decode-v2-return-state"
 _EMPTY_SLOT = 0xFFFF_FFFF
 
 
@@ -30,6 +30,13 @@ class MprojDecodedMetadataEvent:
     instruction_state_bit: int = 0
     instruction_state_code: int = 0
     instruction_state_aux: int = 0
+    return_state: bytes = b""
+
+    def __post_init__(self) -> None:
+        if len(self.return_state) != 34:
+            raise MprojCacheError(
+                "MPROJ_FAULT_METADATA_RETURN_STATE: event snapshot must be 34 bytes"
+            )
 
     def as_record(self) -> dict[str, Any]:
         return {
@@ -45,6 +52,8 @@ class MprojDecodedMetadataEvent:
             "instruction_state_bit": self.instruction_state_bit,
             "instruction_state_code": self.instruction_state_code,
             "instruction_state_aux": self.instruction_state_aux,
+            "return_state_hex": self.return_state.hex(),
+            "return_state_sha256": hashlib.sha256(self.return_state).hexdigest(),
         }
 
 
@@ -138,7 +147,11 @@ def decode_mproj_metadata_stream(
             )
             events.append(
                 MprojDecodedMetadataEvent(
-                    "return_target", encoded_offset, cache_offset, guest_pc
+                    "return_target",
+                    encoded_offset,
+                    cache_offset,
+                    guest_pc,
+                    return_state=bytes(return_state),
                 )
             )
             continue
@@ -156,6 +169,7 @@ def decode_mproj_metadata_stream(
                     guest_pc,
                     restart_sequence_length=(opcode & 0xF) * 4,
                     is_ras_pop=bool(opcode & 0x10),
+                    return_state=bytes(return_state),
                 )
             )
             continue
@@ -199,6 +213,7 @@ def decode_mproj_metadata_stream(
                 instruction_state_bit=instruction_state_bit,
                 instruction_state_code=state_code,
                 instruction_state_aux=state_aux,
+                return_state=bytes(return_state),
             )
         )
 

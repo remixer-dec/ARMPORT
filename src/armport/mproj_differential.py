@@ -24,11 +24,12 @@ from .mproj_runtime_state import (
     MprojThreadState,
 )
 
-MPROJ_DIFFERENTIAL_SCHEMA_VERSION = 1
-MPROJ_DIFFERENTIAL_CONTRACT_VERSION = "matched-boundary-state-v1"
+MPROJ_DIFFERENTIAL_SCHEMA_VERSION = 2
+MPROJ_DIFFERENTIAL_CONTRACT_VERSION = "matched-independent-exit-boundary-state-v5-internal-entry"
 
 if TYPE_CHECKING:
     from .mproj_emulator import MprojEmulatorRun
+    from .mproj_exit_automaton import MprojPairedExitResult
 
 
 class MprojDifferentialArchitecture(str, Enum):
@@ -44,6 +45,7 @@ class MprojDifferentialCase:
     source_end_guest_pc: int
     deterministic_seed: int
     expected_exit_reasons: tuple[MprojExitReason, ...]
+    entry_contract_id: str | None
     case_id: str
 
     def as_record(self) -> dict[str, Any]:
@@ -61,6 +63,7 @@ class MprojDifferentialCase:
             "expected_exit_reasons": [
                 value.value for value in self.expected_exit_reasons
             ],
+            "entry_contract_id": self.entry_contract_id,
             "case_id": self.case_id,
         }
 
@@ -78,8 +81,12 @@ class MprojDifferentialObservation:
     executed: bool
     exit_reason: MprojExitReason
     next_key: MprojDispatchKey | None
+    boundary_projection_id: str
     exit_state: MprojBoundaryState
     trace_sha256: str
+    fault: dict[str, Any] | None
+    paired_exit_automaton_id: str | None = None
+    paired_exit_token_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.case_id or not self.backend_name:
@@ -94,8 +101,18 @@ class MprojDifferentialObservation:
             ("initial state", self.initial_state_id),
             ("target validation", self.target_validation_id),
             ("trace", self.trace_sha256),
+            ("boundary projection", self.boundary_projection_id),
         ):
             _sha256(name, value)
+        if (self.paired_exit_automaton_id is None) != (
+            self.paired_exit_token_id is None
+        ):
+            raise MprojDispatchError(
+                "MPROJ_DIFF_EXIT: automaton and token identities must be paired"
+            )
+        if self.paired_exit_automaton_id is not None:
+            _sha256("paired exit automaton", self.paired_exit_automaton_id)
+            _sha256("paired exit token", str(self.paired_exit_token_id))
         if self.exit_reason is not MprojExitReason.PROCESS_EXIT and self.next_key is None:
             raise MprojDispatchError(
                 "MPROJ_DIFF_EXIT: continuing observation needs a next key"
@@ -132,8 +149,12 @@ class MprojDifferentialObservation:
             "executed": self.executed,
             "exit_reason": self.exit_reason.value,
             "next_key": self.next_key.as_record() if self.next_key else None,
+            "boundary_projection_id": self.boundary_projection_id,
             "exit_state": self.exit_state.as_record(),
             "trace_sha256": self.trace_sha256,
+            "fault": self.fault,
+            "paired_exit_automaton_id": self.paired_exit_automaton_id,
+            "paired_exit_token_id": self.paired_exit_token_id,
         }
 
 
@@ -159,6 +180,7 @@ class MprojDifferentialResult:
     source_observation_id: str
     cache_observation_id: str
     mismatches: tuple[MprojDifferentialMismatch, ...]
+    paired_exit_result_id: str | None
     result_id: str
 
     @property
@@ -173,6 +195,7 @@ class MprojDifferentialResult:
             "source_observation_id": self.source_observation_id,
             "cache_observation_id": self.cache_observation_id,
             "mismatches": [item.as_record() for item in self.mismatches],
+            "paired_exit_result_id": self.paired_exit_result_id,
             "case_evidence_tier": "E3" if self.passed else "E1",
             "fragment_promoted": False,
             "fragment_promotion_reason": (
@@ -208,8 +231,16 @@ class MprojDifferentialHarness:
         source_end_guest_pc: int,
         deterministic_seed: int,
         expected_exit_reasons: tuple[MprojExitReason, ...],
+        entry_contract_id: str | None = None,
     ) -> MprojDifferentialCase:
-        self.state_contract.enter(target=target, state=initial_state)
+        if entry_contract_id is None:
+            self.state_contract.enter(target=target, state=initial_state)
+        else:
+            _sha256("entry contract", entry_contract_id)
+            if self.state_contract.dispatcher.require(target.key) != target:
+                raise MprojDispatchError(
+                    "MPROJ_DIFF_ENTRY: internal owner target is stale"
+                )
         if source_end_guest_pc <= initial_state.key.guest_pc:
             raise MprojDispatchError("MPROJ_DIFF_SPAN: source span is empty")
         if source_end_guest_pc > 0x1_0000_0000:
@@ -239,6 +270,7 @@ class MprojDifferentialHarness:
             "expected_exit_reasons": [
                 value.value for value in expected_exit_reasons
             ],
+            "entry_contract_id": entry_contract_id,
         }
         return MprojDifferentialCase(
             contract_id=self.contract_id,
@@ -247,6 +279,7 @@ class MprojDifferentialHarness:
             source_end_guest_pc=source_end_guest_pc,
             deterministic_seed=deterministic_seed,
             expected_exit_reasons=expected_exit_reasons,
+            entry_contract_id=entry_contract_id,
             case_id=stable_digest(body),
         )
 
@@ -256,6 +289,7 @@ class MprojDifferentialHarness:
         case: MprojDifferentialCase,
         source: MprojDifferentialObservation,
         cache: MprojDifferentialObservation,
+        paired_exit_result: "MprojPairedExitResult | None" = None,
     ) -> MprojDifferentialResult:
         self._validate_case(case)
         self._validate_observation(
@@ -265,6 +299,38 @@ class MprojDifferentialHarness:
             case, cache, architecture=MprojDifferentialArchitecture.AARCH64_CACHE
         )
         mismatches: list[MprojDifferentialMismatch] = []
+        tokenized = source.paired_exit_token_id is not None or (
+            cache.paired_exit_token_id is not None
+        )
+        if tokenized:
+            if paired_exit_result is None:
+                raise MprojDispatchError(
+                    "MPROJ_DIFF_EXIT: paired token comparison result is required"
+                )
+            if (
+                source.paired_exit_automaton_id
+                != cache.paired_exit_automaton_id
+                or paired_exit_result.automaton_id
+                != source.paired_exit_automaton_id
+                or paired_exit_result.source_token_id
+                != source.paired_exit_token_id
+                or paired_exit_result.cache_token_id != cache.paired_exit_token_id
+            ):
+                raise MprojDispatchError(
+                    "MPROJ_DIFF_EXIT: paired token evidence is stale"
+                )
+            for mismatch in paired_exit_result.mismatches:
+                _append_mismatch(
+                    mismatches,
+                    str(mismatch["code"]),
+                    str(mismatch["path"]),
+                    mismatch.get("source_value"),
+                    mismatch.get("cache_value"),
+                )
+        elif paired_exit_result is not None:
+            raise MprojDispatchError(
+                "MPROJ_DIFF_EXIT: token comparison lacks tokenized observations"
+            )
         _difference(
             mismatches,
             "MPROJ_DIFF_EXECUTION",
@@ -294,6 +360,20 @@ class MprojDifferentialHarness:
             source.next_key.as_record() if source.next_key else None,
             cache.next_key.as_record() if cache.next_key else None,
         )
+        _difference(
+            mismatches,
+            "MPROJ_DIFF_BOUNDARY_PROJECTION",
+            "exit.boundary_projection_id",
+            source.boundary_projection_id,
+            cache.boundary_projection_id,
+        )
+        _difference(
+            mismatches,
+            "MPROJ_DIFF_FAULT",
+            "exit.fault",
+            source.fault,
+            cache.fault,
+        )
         _compare_boundary_states(mismatches, source.exit_state, cache.exit_state)
         identity = {
             "schema_version": MPROJ_DIFFERENTIAL_SCHEMA_VERSION,
@@ -302,12 +382,18 @@ class MprojDifferentialHarness:
             "source_observation_id": source.observation_id,
             "cache_observation_id": cache.observation_id,
             "mismatches": [item.as_record() for item in mismatches],
+            "paired_exit_result_id": (
+                paired_exit_result.result_id if paired_exit_result is not None else None
+            ),
         }
         return MprojDifferentialResult(
             case_id=case.case_id,
             source_observation_id=source.observation_id,
             cache_observation_id=cache.observation_id,
             mismatches=tuple(mismatches),
+            paired_exit_result_id=(
+                paired_exit_result.result_id if paired_exit_result is not None else None
+            ),
             result_id=stable_digest(identity),
         )
 
@@ -345,6 +431,7 @@ class MprojDifferentialHarness:
             source_end_guest_pc=case.source_end_guest_pc,
             deterministic_seed=case.deterministic_seed,
             expected_exit_reasons=case.expected_exit_reasons,
+            entry_contract_id=case.entry_contract_id,
         )
         if rebuilt.case_id != case.case_id:
             raise MprojDispatchError("MPROJ_DIFF_CASE: case identity is invalid")
@@ -393,6 +480,10 @@ def observation_from_emulator_run(
 ) -> MprojDifferentialObservation:
     """Bind a concrete Unicorn run to the replayable comparison contract."""
 
+    # Import lazily to avoid a module cycle while keeping the human-readable
+    # backend name coupled to the same version that determines run.backend_id.
+    from .mproj_emulator import MPROJ_EMULATOR_BACKEND_VERSION
+
     if run.architecture == MprojDifferentialArchitecture.ARM32_SOURCE.value:
         architecture = MprojDifferentialArchitecture.ARM32_SOURCE
         artifact_sha256 = source_sha256
@@ -411,7 +502,7 @@ def observation_from_emulator_run(
         case_id=case.case_id,
         architecture=architecture,
         artifact_sha256=artifact_sha256,
-        backend_name="unicorn-boundary-v2",
+        backend_name=MPROJ_EMULATOR_BACKEND_VERSION,
         backend_sha256=run.backend_id,
         deterministic_seed=case.deterministic_seed,
         initial_state_id=case.initial_state.state_id,
@@ -419,8 +510,14 @@ def observation_from_emulator_run(
         executed=run.executed,
         exit_reason=run.exit_reason,
         next_key=run.next_key,
+        boundary_projection_id=run.boundary_projection.projection_id,
         exit_state=run.final_state.boundary,
         trace_sha256=run.trace_sha256,
+        fault=run.fault,
+        paired_exit_automaton_id=run.typed_exit.get(
+            "paired_exit_automaton_id"
+        ),
+        paired_exit_token_id=run.typed_exit.get("paired_exit_token_id"),
     )
 
 
@@ -638,6 +735,8 @@ def boundary_state_from_record(record: dict[str, Any]) -> MprojBoundaryState:
                     guest_pc=_key_from_record(value["key"]).guest_pc,
                     isa_state=_key_from_record(value["key"]).isa_state,
                     bindings_index=_key_from_record(value["key"]).bindings_index,
+                    target_code_offset=_integer(value["target_code_offset"]),
+                    target_code_sha256=str(value["target_code_sha256"]),
                     target_validation_id=str(value["target_validation_id"]),
                 )
                 for value in record["ras"]

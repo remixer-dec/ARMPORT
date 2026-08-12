@@ -6,8 +6,19 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
-from armport.io import sha256_file, stable_digest
+from armport.io import (
+    CanonicalJsonlSpool,
+    read_jsonl,
+    sha256_file,
+    stable_digest,
+    write_gzip_jsonl,
+)
+from armport.mproj_block_anchors import (
+    MPROJ_BLOCK_ANCHOR_LIVE_STATE,
+    MprojBlockAnchor,
+)
 from armport.extract import scan_elf
 from armport.mproj_bridge import (
     MprojBindingProfile,
@@ -27,12 +38,18 @@ from armport.mproj_bindings import (
 )
 from armport.mproj_campaign import (
     MprojGeneratedStateRecipe,
+    _key_from_record,
+    _materialize_fault_scenario_state,
+    _required_fault_outcomes,
+    _select_fault_scenario_materialization,
     generate_mproj_state_recipes,
     mproj_state_recipe_from_record,
     materialize_mproj_generated_state,
     merge_mproj_differential_campaigns,
     run_mproj_differential_campaign,
+    run_mproj_verification_unit_case,
 )
+from armport.mproj_fault_scenarios import build_mproj_fault_scenarios
 from armport.mproj_dispatcher import (
     MprojDispatchError,
     MprojDispatchKey,
@@ -57,11 +74,45 @@ from armport.mproj_emulator import (
     MprojConcreteState,
     MprojUnicornBoundaryRunner,
 )
+from armport.mproj_execution_cache import MprojExecutionCache
+from armport.mproj_exit_automaton import MprojPairedExitAutomaton
 from armport.mproj_fragment_ir import (
     build_mproj_fragment_graph,
     measure_mproj_source_coverage,
 )
+from armport.mproj_verification_ir import (
+    MprojCutpoint,
+    MprojCutpointKind,
+    MprojCutpointSide,
+    MprojPairedExit,
+    MprojSourceInstruction,
+    MprojVerificationUnit,
+    MprojVerificationUnitEvidence,
+    mproj_verification_unit_manifest,
+    validate_mproj_verification_unit_evidence,
+)
+from armport.mproj_verification_builder import (
+    MprojVerificationUnitRejection,
+    _cache_control_flow_region,
+    _ordered_memory_access_contracts,
+    _paired_fault_metadata,
+    _single_memory_access_contract,
+    _source_control_flow_region,
+    build_mproj_verification_units,
+    validate_mproj_verification_unit_construction,
+)
+from armport.mproj_unit_campaign import (
+    MprojVerificationUnitMutationProof,
+    MprojVerificationUnitWitness,
+    _materialize_bounded_stack_state,
+    aggregate_mproj_verification_unit_campaign,
+    assemble_mproj_verification_unit_campaign,
+    execute_mproj_verification_unit_campaign,
+    mproj_verification_unit_execution_record,
+    validate_mproj_verification_unit_campaign,
+)
 from armport.mproj_fault_metadata import (
+    MprojDecodedMetadataEvent,
     analyze_mproj_fault_metadata,
     decode_mproj_metadata_stream,
 )
@@ -80,6 +131,18 @@ from armport.mproj_runtime_state import (
     MprojRuntimeStateContract,
     MprojThreadState,
 )
+from armport.mproj_selection import greedy_marginal_selection
+from armport.mproj_selection import (
+    _decision_stratum_components,
+    _normalize_selection_stratum,
+)
+from armport.mproj_unit_sharding import plan_mproj_unit_shards
+from armport.mproj_unit_prioritization import prioritize_mproj_verification_units
+from armport.mproj_semantic_repair import (
+    build_mproj_executable_nzcv_repair,
+    plan_mproj_nzcv_repair,
+)
+from tools.mproj_differential_campaign import _timed_progress_update
 from .helpers import write_arm_elf
 from .test_milestone_k import _write_portable_cache
 
@@ -153,7 +216,1217 @@ def _cache() -> MprojCache:
     )
 
 
+_UNIT_LIVE_STATE = (
+    "r0-r14",
+    "cpsr",
+    "fpscr",
+    "vector_image",
+    "guest_stack",
+    "bounded_memory",
+    "thread_state",
+)
+
+
+def _proof(**values):
+    return {**values, "proof_digest": stable_digest(values)}
+
+
+def _verification_unit(
+    *,
+    source_pc: int,
+    cache_start: int,
+    exit_pc: int,
+    successor_unit_ids=(),
+    paired_exit_count: int = 1,
+    cache_sha256: str = "a" * 64,
+    source_sha256: str = "b" * 64,
+    runtime_sha256: str = "c" * 64,
+    owner_record_id: str = "d" * 64,
+    owner_fragment_index: int = 0,
+    exit_bindings_index: int = 0,
+    cache_size: int = 4,
+    cache_exit_offset: int | None = None,
+) -> MprojVerificationUnit:
+    entry_key = MprojDispatchKey(source_pc, MprojIsaState.ARM, 0)
+    entry_cutpoints = tuple(
+        MprojCutpoint.create(
+            side=side,
+            kind=MprojCutpointKind.UNIT_ENTRY,
+            key=entry_key,
+            live_state=_UNIT_LIVE_STATE,
+            cache_code_offset=(
+                cache_start if side is MprojCutpointSide.CACHE else None
+            ),
+        )
+        for side in (MprojCutpointSide.CACHE, MprojCutpointSide.SOURCE)
+    )
+    paired_exits = []
+    for ordinal in range(paired_exit_count):
+        edge_id = stable_digest({"edge": cache_start, "ordinal": ordinal})
+        exit_key = MprojDispatchKey(
+            exit_pc + ordinal * 4,
+            MprojIsaState.ARM,
+            exit_bindings_index,
+        )
+        cache_cutpoint = MprojCutpoint.create(
+            side=MprojCutpointSide.CACHE,
+            kind=MprojCutpointKind.FRAGMENT_EXIT,
+            key=exit_key,
+            live_state=_UNIT_LIVE_STATE,
+            edge_id=edge_id,
+            cache_code_offset=(
+                cache_start + cache_size
+                if cache_exit_offset is None
+                else cache_exit_offset
+            ),
+        )
+        source_cutpoint = MprojCutpoint.create(
+            side=MprojCutpointSide.SOURCE,
+            kind=MprojCutpointKind.FRAGMENT_EXIT,
+            key=exit_key,
+            live_state=_UNIT_LIVE_STATE,
+            edge_id=edge_id,
+        )
+        paired_exits.append(
+            MprojPairedExit.create(
+                exit_kind=MprojCutpointKind.FRAGMENT_EXIT,
+                cache_cutpoint=cache_cutpoint,
+                source_cutpoints=(source_cutpoint,),
+                successor_unit_ids=successor_unit_ids if ordinal == 0 else (),
+            )
+        )
+    return MprojVerificationUnit.create(
+        cache_sha256=cache_sha256,
+        source_sha256=source_sha256,
+        runtime_sha256=runtime_sha256,
+        binding_profile_id="e" * 64,
+        owner_record_id=owner_record_id,
+        owner_fragment_index=owner_fragment_index,
+        cache_start=cache_start,
+        cache_end=cache_start + cache_size,
+        source_instructions=(
+            MprojSourceInstruction(source_pc, MprojIsaState.ARM, 4),
+        ),
+        entry_cutpoints=entry_cutpoints,
+        paired_exits=paired_exits,
+        live_in=_UNIT_LIVE_STATE,
+        normalized_effects=({"kind": "fixture_effect", "ordinal": cache_start},),
+        dominance_proof=_proof(
+            entry_dominates_all_source_pcs=True,
+            exits_postdominate_credited_paths=True,
+            sibling_units_disjoint_by_predicate=True,
+            method="fixture_cfg",
+        ),
+        pairing_proof=_proof(
+            method="guest_pc_metadata_and_normalized_effects",
+            candidate_pairs=1,
+            address_proximity_only=False,
+        ),
+    )
+
+
+def _unit_evidence(unit: MprojVerificationUnit, *, promoted: bool = True):
+    mutations = {
+        name: stable_digest({"mutation": name, "unit": unit.unit_id})
+        for name in (
+            "cutpoint",
+            "source_pc_set",
+            "live_in",
+            "dominance",
+            "comparator",
+        )
+    }
+    return MprojVerificationUnitEvidence.create(
+        campaign_id="f" * 64,
+        backend_id="9" * 64,
+        differential_contract_id="8" * 64,
+        exit_automaton_id=MprojPairedExitAutomaton(unit).automaton_id,
+        unit_id=unit.unit_id,
+        passing_witness_ids=(stable_digest({"witness": unit.unit_id}),),
+        satisfied_obligation_ids=unit.required_obligation_ids,
+        negative_mutation_ids=mutations,
+        claimed_promoted=promoted,
+    )
+
+
 class MilestoneRTests(unittest.TestCase):
+    def test_metadata_anchor_materializes_internal_unit_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "internal.o"
+            cache_path = root / "internal.mproj"
+            write_arm_elf(source)
+            _write_portable_cache(cache_path, source)
+            parsed = parse_mproj_cache(cache_path)
+            raw_profile = bytearray(48)
+            raw_profile[32:36] = (1).to_bytes(4, "little")
+            add = bytes.fromhex("00040011")
+            branch = bytes.fromhex("01000014")
+            native_return = bytes.fromhex("c0035fd6")
+            first = replace(
+                parsed.fragments[0],
+                bindings_index=0,
+                code_offset_instructions=1,
+                metadata_owner_index=0,
+                metadata=b"\0",
+                code=add + add + branch,
+            )
+            second = replace(
+                parsed.fragments[0],
+                guest_id=4,
+                bindings_index=1,
+                code_offset_instructions=4,
+                code=native_return,
+            )
+            image = bytes(4) + first.code + second.code
+            cache = replace(
+                parsed,
+                fragment_hash_slots=(0, 1),
+                fragments=(first, second),
+                binding_profiles=(
+                    MprojBindingProfile(bytes(raw_profile)),
+                    MprojBindingProfile(bytes(raw_profile)),
+                ),
+                code_size=len(image),
+                code_image_size=len(image),
+                code=image,
+                code_image=image,
+            )
+            runner = MprojUnicornBoundaryRunner(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+            )
+            owner_record_id = "d" * 64
+            anchor = MprojBlockAnchor.create(
+                cache_sha256=cache.sha256,
+                source_sha256=runner.source_sha256,
+                runtime_sha256=runner.runtime_sha256,
+                owner_record_id=owner_record_id,
+                owner_fragment_index=0,
+                key=MprojDispatchKey(0, MprojIsaState.ARM, 0),
+                cache_code_offset=8,
+                cache_instruction_sha256=hashlib.sha256(add).hexdigest(),
+                metadata_owner_fragment_index=int(first.metadata_owner_index),
+                metadata_sha256=hashlib.sha256(first.metadata).hexdigest(),
+                metadata_event_id=stable_digest({"synthetic_metadata_event": 8}),
+                metadata_event_kind="return_target",
+                metadata_return_state=bytes(raw_profile[:34]),
+                entry_binding_profile=bytes(raw_profile),
+                guest_pc_bookkeeping=runner._entry_pc_bookkeeping(0),
+            )
+            entry_key = anchor.key
+            entries = tuple(
+                MprojCutpoint.create(
+                    side=side,
+                    kind=MprojCutpointKind.UNIT_ENTRY,
+                    key=entry_key,
+                    live_state=MPROJ_BLOCK_ANCHOR_LIVE_STATE,
+                    entry_anchor_id=anchor.anchor_id,
+                    cache_code_offset=8 if side is MprojCutpointSide.CACHE else None,
+                )
+                for side in (MprojCutpointSide.CACHE, MprojCutpointSide.SOURCE)
+            )
+            exit_key = MprojDispatchKey(4, MprojIsaState.ARM, 1)
+            edge_id = stable_digest({"internal_exit": 16})
+            cache_exit = MprojCutpoint.create(
+                side=MprojCutpointSide.CACHE,
+                kind=MprojCutpointKind.FRAGMENT_EXIT,
+                key=exit_key,
+                live_state=MPROJ_BLOCK_ANCHOR_LIVE_STATE,
+                edge_id=edge_id,
+                cache_code_offset=16,
+            )
+            source_exit = MprojCutpoint.create(
+                side=MprojCutpointSide.SOURCE,
+                kind=MprojCutpointKind.FRAGMENT_EXIT,
+                key=exit_key,
+                live_state=MPROJ_BLOCK_ANCHOR_LIVE_STATE,
+                edge_id=edge_id,
+            )
+            unit = MprojVerificationUnit.create(
+                cache_sha256=cache.sha256,
+                source_sha256=runner.source_sha256,
+                runtime_sha256=runner.runtime_sha256,
+                binding_profile_id=anchor.binding_profile_id,
+                owner_record_id=owner_record_id,
+                owner_fragment_index=0,
+                cache_start=8,
+                cache_end=16,
+                source_instructions=(
+                    MprojSourceInstruction(0, MprojIsaState.ARM, 4),
+                ),
+                entry_cutpoints=entries,
+                paired_exits=(
+                    MprojPairedExit.create(
+                        exit_kind=MprojCutpointKind.FRAGMENT_EXIT,
+                        cache_cutpoint=cache_exit,
+                        source_cutpoints=(source_exit,),
+                    ),
+                ),
+                live_in=MPROJ_BLOCK_ANCHOR_LIVE_STATE,
+                dominance_proof=_proof(
+                    entry_dominates_all_source_pcs=True,
+                    exits_postdominate_credited_paths=True,
+                    sibling_units_disjoint_by_predicate=True,
+                    method="fixture_internal_cfg",
+                ),
+                pairing_proof=_proof(
+                    method="guest_pc_metadata_and_normalized_effects",
+                    candidate_pairs=1,
+                    address_proximity_only=False,
+                ),
+            )
+            execution = run_mproj_verification_unit_case(
+                runner=runner,
+                unit=unit,
+                entry_anchor=anchor,
+                state=self._concrete_state(entry_key, r0=41, guest_lr=0x2000),
+                deterministic_seed=83,
+            )
+
+        self.assertTrue(execution.differential_result.passed)
+        self.assertEqual(execution.cache_run.trace[0], 4)
+        self.assertEqual(MprojBlockAnchor.from_record(anchor.as_record()), anchor)
+        stale_anchor = anchor.as_record()
+        stale_anchor["cache_code_offset"] = 12
+        with self.assertRaisesRegex(MprojCacheError, "anchor record is stale"):
+            MprojBlockAnchor.from_record(stale_anchor)
+        with self.assertRaisesRegex(MprojCacheError, "anchor is missing"):
+            run_mproj_verification_unit_case(
+                runner=runner,
+                unit=unit,
+                state=self._concrete_state(entry_key, r0=41, guest_lr=0x2000),
+                deterministic_seed=83,
+            )
+
+    def test_verification_unit_identity_obligations_and_overlap_union(self) -> None:
+        first = _verification_unit(source_pc=0x1000, cache_start=0, exit_pc=0x1004)
+        overlapping = _verification_unit(
+            source_pc=0x1000, cache_start=4, exit_pc=0x1008
+        )
+        manifest = mproj_verification_unit_manifest((first, overlapping))
+        promoted = validate_mproj_verification_unit_evidence(
+            units=(first, overlapping),
+            evidence=(_unit_evidence(first), _unit_evidence(overlapping)),
+        )
+
+        self.assertEqual(manifest["units"], 2)
+        self.assertEqual(manifest["unique_source_instructions"], 1)
+        self.assertEqual(set(promoted), {first.unit_id, overlapping.unit_id})
+        self.assertEqual(MprojVerificationUnit.from_record(first.as_record()), first)
+        first_evidence = _unit_evidence(first)
+        self.assertEqual(
+            MprojVerificationUnitEvidence.from_record(first_evidence.as_record()),
+            first_evidence,
+        )
+        mutated_records = []
+        cutpoint_mutation = first.as_record()
+        cutpoint_mutation["entry_cutpoints"][0]["cutpoint_id"] = "0" * 64
+        mutated_records.append(cutpoint_mutation)
+        source_mutation = first.as_record()
+        source_mutation["source_instructions"][0]["guest_pc"] = "0x1004"
+        mutated_records.append(source_mutation)
+        live_in_mutation = first.as_record()
+        live_in_mutation["live_in"].append("opaque_private_state")
+        mutated_records.append(live_in_mutation)
+        dominance_mutation = first.as_record()
+        dominance_mutation["dominance_proof"][
+            "sibling_units_disjoint_by_predicate"
+        ] = False
+        mutated_records.append(dominance_mutation)
+        for record in mutated_records:
+            with self.assertRaises(MprojCacheError):
+                MprojVerificationUnit.from_record(record)
+        mutated = replace(
+            first,
+            source_instructions=(
+                MprojSourceInstruction(0x1004, MprojIsaState.ARM, 4),
+            ),
+        )
+        with self.assertRaisesRegex(MprojCacheError, "UNIT_IDENTITY"):
+            mutated.validate_identity()
+
+        incomplete = MprojVerificationUnitEvidence.create(
+            campaign_id="f" * 64,
+            backend_id="9" * 64,
+            differential_contract_id="8" * 64,
+            exit_automaton_id=MprojPairedExitAutomaton(first).automaton_id,
+            unit_id=first.unit_id,
+            passing_witness_ids=("1" * 64,),
+            satisfied_obligation_ids=first.required_obligation_ids[:-1],
+            negative_mutation_ids=_unit_evidence(first).negative_mutation_ids,
+            claimed_promoted=True,
+        )
+        with self.assertRaisesRegex(MprojCacheError, "incomplete proof"):
+            validate_mproj_verification_unit_evidence(
+                units=(first,), evidence=(incomplete,)
+            )
+
+    def test_verification_unit_failed_predecessor_blocks_only_dependent_unit(self) -> None:
+        successor = _verification_unit(
+            source_pc=0x1004, cache_start=4, exit_pc=0x1008
+        )
+        predecessor = _verification_unit(
+            source_pc=0x1000,
+            cache_start=0,
+            exit_pc=0x1004,
+            successor_unit_ids=(successor.unit_id,),
+        )
+        promoted = validate_mproj_verification_unit_evidence(
+            units=(predecessor, successor),
+            evidence=(_unit_evidence(predecessor), _unit_evidence(successor, promoted=False)),
+        )
+        self.assertEqual(set(promoted), {predecessor.unit_id})
+
+        with self.assertRaisesRegex(MprojCacheError, "incomplete proof"):
+            validate_mproj_verification_unit_evidence(
+                units=(predecessor, successor),
+                evidence=(
+                    _unit_evidence(predecessor, promoted=False),
+                    _unit_evidence(successor),
+                ),
+            )
+
+    def test_verification_unit_builder_emits_only_exact_linear_fragment(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "cross.o"
+            cache_path = root / "cross.mproj"
+            write_arm_elf(source)
+            _write_portable_cache(cache_path, source)
+            parsed = parse_mproj_cache(cache_path)
+            raw_profile = bytearray(48)
+            raw_profile[32:36] = (1).to_bytes(4, "little")
+            profiles = (
+                MprojBindingProfile(bytes(raw_profile)),
+                MprojBindingProfile(bytes(raw_profile)),
+            )
+            add_and_branch = bytes.fromhex("0004001101000014")
+            native_return = bytes.fromhex("c0035fd6")
+            first = replace(
+                parsed.fragments[0],
+                bindings_index=0,
+                code_offset_instructions=1,
+                code=add_and_branch,
+            )
+            second = replace(
+                parsed.fragments[0],
+                guest_id=4,
+                bindings_index=1,
+                prefix_len_instructions=0,
+                code_offset_instructions=3,
+                code=native_return,
+            )
+            image = bytes(4) + add_and_branch + native_return
+            cache = replace(
+                parsed,
+                fragment_hash_slots=(0, 1),
+                fragments=(first, second),
+                futures=(),
+                binding_profiles=profiles,
+                code_size=len(image),
+                code_image_size=len(image),
+                code=image,
+                code_image=image,
+            )
+            graph = build_mproj_fragment_graph(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+                baseline_id="d" * 64,
+            )
+            graph_records = tuple(item.as_record() for item in graph.records)
+            closure = analyze_mproj_static_closure(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+                graph_report=graph.report,
+                graph_records=graph_records,
+            )
+            closure_records = tuple(
+                item.as_record() for item in closure.decisions
+            )
+            packets, rejected = scan_elf(source)
+            construction = build_mproj_verification_units(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+                graph_report=graph.report,
+                graph_records=graph_records,
+                static_closure_report=closure.report,
+                static_closure_records=closure_records,
+                packets=packets,
+            )
+            repeated = build_mproj_verification_units(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+                graph_report=graph.report,
+                graph_records=graph_records,
+                static_closure_report=closure.report,
+                static_closure_records=closure_records,
+                packets=packets,
+            )
+            stale_report = {
+                **closure.report,
+                "backend_version": "capstone-cfg-dataflow-exit-identity-v1",
+            }
+            stale_report["closure_id"] = stable_digest(
+                {
+                    key: value
+                    for key, value in stale_report.items()
+                    if key != "closure_id"
+                }
+            )
+            with self.assertRaisesRegex(MprojCacheError, "artifact identity"):
+                build_mproj_verification_units(
+                    cache=cache,
+                    source_path=source,
+                    runtime_sha256="c" * 64,
+                    graph_report=graph.report,
+                    graph_records=graph_records,
+                    static_closure_report=stale_report,
+                    static_closure_records=closure_records,
+                    packets=packets,
+                )
+            unit = construction.units[0]
+            runner = MprojUnicornBoundaryRunner(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+            )
+            execution = run_mproj_verification_unit_case(
+                runner=runner,
+                unit=unit,
+                state=self._concrete_state(
+                    MprojDispatchKey(0, MprojIsaState.ARM, 0),
+                    r0=41,
+                    guest_lr=0x2000,
+                ),
+                deterministic_seed=73,
+            )
+            unit_campaign = aggregate_mproj_verification_unit_campaign(
+                runner=runner,
+                units=(unit,),
+                executions=(execution,),
+            )
+            unvisited_path_id = stable_digest(
+                {"unit": unit.unit_id, "outcome": "unvisited_sibling"}
+            )
+            path_incomplete_unit = MprojVerificationUnit.create(
+                cache_sha256=unit.cache_sha256,
+                source_sha256=unit.source_sha256,
+                runtime_sha256=unit.runtime_sha256,
+                binding_profile_id=unit.binding_profile_id,
+                owner_record_id=unit.owner_record_id,
+                owner_fragment_index=unit.owner_fragment_index,
+                cache_start=unit.cache_start,
+                cache_end=unit.cache_end,
+                source_instructions=unit.source_instructions,
+                entry_cutpoints=unit.entry_cutpoints,
+                paired_exits=unit.paired_exits,
+                live_in=unit.live_in,
+                normalized_effects=unit.normalized_effects,
+                memory_accesses=unit.memory_accesses,
+                required_path_outcome_ids=(unvisited_path_id,),
+                required_fault_ids=unit.required_fault_ids,
+                entry_dependency_unit_ids=unit.entry_dependency_unit_ids,
+                dominance_proof=unit.dominance_proof,
+                pairing_proof=unit.pairing_proof,
+                opaque_dependencies=unit.opaque_dependencies,
+            )
+            path_incomplete_execution = run_mproj_verification_unit_case(
+                runner=runner,
+                unit=path_incomplete_unit,
+                state=self._concrete_state(
+                    MprojDispatchKey(0, MprojIsaState.ARM, 0),
+                    r0=41,
+                    guest_lr=0x2000,
+                ),
+                deterministic_seed=79,
+            )
+            path_incomplete_campaign = (
+                aggregate_mproj_verification_unit_campaign(
+                    runner=runner,
+                    units=(path_incomplete_unit,),
+                    executions=(path_incomplete_execution,),
+                )
+            )
+            anchored_first = replace(
+                first,
+                metadata_owner_index=0,
+                metadata=bytes((1, 0x81, 0x84, 0)),
+            )
+            anchored_cache = replace(
+                cache,
+                fragments=(anchored_first, second),
+            )
+            anchored_graph = build_mproj_fragment_graph(
+                cache=anchored_cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+                baseline_id="d" * 64,
+            )
+            anchored_graph_records = tuple(
+                item.as_record() for item in anchored_graph.records
+            )
+            anchored_closure = analyze_mproj_static_closure(
+                cache=anchored_cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+                graph_report=anchored_graph.report,
+                graph_records=anchored_graph_records,
+            )
+            anchored_construction = build_mproj_verification_units(
+                cache=anchored_cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+                graph_report=anchored_graph.report,
+                graph_records=anchored_graph_records,
+                static_closure_report=anchored_closure.report,
+                static_closure_records=tuple(
+                    item.as_record() for item in anchored_closure.decisions
+                ),
+                packets=packets,
+            )
+            metadata_unit = next(
+                item
+                for item in anchored_construction.units
+                if item.owner_fragment_index == 0
+            )
+            anchored_runner = MprojUnicornBoundaryRunner(
+                cache=anchored_cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+            )
+            metadata_execution = run_mproj_verification_unit_case(
+                runner=anchored_runner,
+                unit=metadata_unit,
+                state=self._concrete_state(
+                    MprojDispatchKey(0, MprojIsaState.ARM, 0),
+                    r0=41,
+                    guest_lr=0x2000,
+                ),
+                deterministic_seed=89,
+            )
+            complete_metadata_campaign = execute_mproj_verification_unit_campaign(
+                runner=MprojUnicornBoundaryRunner(
+                    cache=anchored_cache,
+                    source_path=source,
+                    runtime_sha256="c" * 64,
+                ),
+                units=(metadata_unit,),
+                anchors=anchored_construction.anchors,
+                master_seed=89,
+            )
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(construction.report, repeated.report)
+        self.assertTrue(construction.report["all_active_fragments_accounted"])
+        self.assertFalse(construction.report["policy"]["dynamic_evidence_claimed"])
+        self.assertEqual(len(construction.units), 1)
+        self.assertEqual(len(construction.rejections), 1)
+        self.assertEqual(
+            construction.rejections[0].reason_code,
+            "MPROJ_UNIT_BUILD_SOURCE_OWNERSHIP_AMBIGUOUS",
+        )
+        self.assertEqual(unit.owner_fragment_index, 0)
+        self.assertEqual(
+            [item.identity for item in unit.source_instructions],
+            [(0, "arm", 4)],
+        )
+        self.assertEqual(unit.cache_start, 4)
+        self.assertEqual(unit.cache_end, 12)
+        self.assertEqual(
+            unit.paired_exits[0].cache_cutpoint.cache_code_offset, 12
+        )
+        self.assertEqual(
+            unit.paired_exits[0].source_cutpoints[0].key,
+            MprojDispatchKey(4, MprojIsaState.ARM, 1),
+        )
+        self.assertEqual(MprojVerificationUnit.from_record(unit.as_record()), unit)
+        self.assertEqual(
+            MprojVerificationUnitRejection.from_record(
+                construction.rejections[0].as_record()
+            ),
+            construction.rejections[0],
+        )
+        validate_mproj_verification_unit_construction(
+            report=construction.report,
+            units=(item.as_record() for item in construction.units),
+            rejections=(
+                item.as_record() for item in construction.rejections
+            ),
+        )
+        stale_construction_report = {
+            **construction.report,
+            "constructed_units": 2,
+        }
+        stale_construction_report["construction_id"] = stable_digest(
+            {
+                key: value
+                for key, value in stale_construction_report.items()
+                if key != "construction_id"
+            }
+        )
+        with self.assertRaisesRegex(MprojCacheError, "accounting differs"):
+            validate_mproj_verification_unit_construction(
+                report=stale_construction_report,
+                units=construction.units,
+                rejections=construction.rejections,
+            )
+        self.assertTrue(execution.differential_result.passed)
+        self.assertEqual(unit_campaign.report["status"], "partial")
+        self.assertEqual(
+            unit_campaign.report["promotion_reason_counts"],
+            {"MPROJ_UNIT_OBLIGATION_INCOMPLETE": 1},
+        )
+        self.assertEqual(
+            anchored_construction.report["constructed_metadata_units"], 1
+        )
+        self.assertEqual(len(anchored_construction.anchors), 1)
+        self.assertEqual(metadata_unit.cache_start, 4)
+        self.assertEqual(metadata_unit.cache_end, 8)
+        self.assertEqual(
+            [item.identity for item in metadata_unit.source_instructions],
+            [(0, "arm", 4)],
+        )
+        self.assertTrue(metadata_execution.differential_result.passed)
+        self.assertEqual(complete_metadata_campaign.report["status"], "complete")
+        self.assertEqual(complete_metadata_campaign.report["promoted_units"], 1)
+        validate_mproj_verification_unit_construction(
+            report=anchored_construction.report,
+            units=(item.as_record() for item in anchored_construction.units),
+            rejections=(
+                item.as_record() for item in anchored_construction.rejections
+            ),
+            anchors=(item.as_record() for item in anchored_construction.anchors),
+        )
+        self.assertEqual(complete_metadata_campaign.report["promoted_units"], 1)
+        self.assertTrue(complete_metadata_campaign.evidence[0].claimed_promoted)
+        self.assertEqual(
+            set(unit_campaign.mutation_proofs[0].mutation_ids),
+            {
+                "cutpoint",
+                "source_pc_set",
+                "live_in",
+                "dominance",
+                "comparator",
+            },
+        )
+        self.assertEqual(
+            MprojVerificationUnitWitness.from_record(
+                unit_campaign.witnesses[0].as_record()
+            ),
+            unit_campaign.witnesses[0],
+        )
+        self.assertEqual(
+            MprojVerificationUnitMutationProof.from_record(
+                unit_campaign.mutation_proofs[0].as_record()
+            ),
+            unit_campaign.mutation_proofs[0],
+        )
+        validate_mproj_verification_unit_campaign(
+            report=unit_campaign.report,
+            units=(unit.as_record(),),
+            witnesses=(item.as_record() for item in unit_campaign.witnesses),
+            mutation_proofs=(
+                item.as_record() for item in unit_campaign.mutation_proofs
+            ),
+            evidence=(item.as_record() for item in unit_campaign.evidence),
+        )
+        empty_campaign = assemble_mproj_verification_unit_campaign(
+            units=(unit,),
+            witnesses=(),
+            mutation_proofs=(),
+            cache_sha256=unit.cache_sha256,
+            source_sha256=unit.source_sha256,
+            runtime_sha256=unit.runtime_sha256,
+            backend_id=unit_campaign.report["backend_id"],
+            differential_contract_id=unit_campaign.report[
+                "differential_contract_id"
+            ],
+        )
+        self.assertEqual(empty_campaign.report["status"], "partial")
+        self.assertFalse(empty_campaign.evidence[0].claimed_promoted)
+        self.assertEqual(
+            empty_campaign.report["promotion_records"][0]["reason_code"],
+            "MPROJ_UNIT_NO_PASSING_WITNESS",
+        )
+        self.assertTrue(
+            path_incomplete_campaign.witnesses[0].passed
+        )
+        self.assertTrue(
+            path_incomplete_campaign.mutation_proofs[0].all_mutations_detected
+        )
+        self.assertFalse(
+            path_incomplete_campaign.evidence[0].claimed_promoted
+        )
+        self.assertEqual(
+            path_incomplete_campaign.report["promotion_records"][0][
+                "reason_code"
+            ],
+            "MPROJ_UNIT_OBLIGATION_INCOMPLETE",
+        )
+
+    def test_verification_unit_single_memory_fault_executes_both_boundaries(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "memory.o"
+            cache_path = root / "memory.mproj"
+            # add r0, r0, #1; ldr r0, [r1]; bx lr
+            write_arm_elf(
+                source,
+                text=bytes.fromhex("010080e2000091e51eff2fe1"),
+            )
+            _write_portable_cache(cache_path, source)
+            parsed = parse_mproj_cache(cache_path)
+            raw_profile = bytearray(48)
+            raw_profile[32:36] = (1).to_bytes(4, "little")
+            # add w0, w0, #1; ldr w0, [x1]; ret
+            code = bytes.fromhex("00040011200040b9c0035fd6")
+            fragment = replace(
+                parsed.fragments[0],
+                bindings_index=0,
+                code_offset_instructions=1,
+                metadata_owner_index=0,
+                # Fault anchor at cache +4 / guest +4, then a return-target
+                # endpoint at cache +8 / guest +8.
+                # The r1/-4 adjustment describes native state accumulated
+                # before a whole-fragment fault.  Direct entry at this unit
+                # starts from architectural registers, so it must not be
+                # applied again when projecting the unit fault boundary.
+                metadata=bytes.fromhex("61fcc0818401818400"),
+                code=code,
+            )
+            code_image = bytes(4) + code
+            cache = replace(
+                parsed,
+                fragment_hash_slots=(0,),
+                fragments=(fragment,),
+                futures=(),
+                binding_profiles=(MprojBindingProfile(bytes(raw_profile)),),
+                code_size=len(code_image),
+                code_image_size=len(code_image),
+                code=code_image,
+                code_image=code_image,
+            )
+            graph = build_mproj_fragment_graph(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+                baseline_id="d" * 64,
+            )
+            graph_records = tuple(item.as_record() for item in graph.records)
+            closure = analyze_mproj_static_closure(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+                graph_report=graph.report,
+                graph_records=graph_records,
+            )
+            packets, rejected = scan_elf(source)
+            construction = build_mproj_verification_units(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+                graph_report=graph.report,
+                graph_records=graph_records,
+                static_closure_report=closure.report,
+                static_closure_records=tuple(
+                    item.as_record() for item in closure.decisions
+                ),
+                packets=packets,
+            )
+            memory_unit = next(
+                item for item in construction.units if item.memory_accesses
+            )
+            automaton = MprojPairedExitAutomaton(memory_unit)
+            campaign = execute_mproj_verification_unit_campaign(
+                runner=MprojUnicornBoundaryRunner(
+                    cache=cache,
+                    source_path=source,
+                    runtime_sha256="c" * 64,
+                ),
+                units=construction.units,
+                anchors=construction.anchors,
+                master_seed=89,
+            )
+            replay = execute_mproj_verification_unit_campaign(
+                runner=MprojUnicornBoundaryRunner(
+                    cache=cache,
+                    source_path=source,
+                    runtime_sha256="c" * 64,
+                ),
+                units=reversed(construction.units),
+                anchors=reversed(construction.anchors),
+                master_seed=89,
+            )
+            cache_directory = root / "execution-cache"
+            first_cache = MprojExecutionCache(cache_directory)
+            first_records = []
+            cached_first = execute_mproj_verification_unit_campaign(
+                runner=MprojUnicornBoundaryRunner(
+                    cache=cache,
+                    source_path=source,
+                    runtime_sha256="c" * 64,
+                ),
+                units=construction.units,
+                anchors=construction.anchors,
+                master_seed=89,
+                retain_executions=False,
+                execution_sink=lambda item: first_records.append(
+                    dict(item)
+                    if isinstance(item, dict)
+                    else mproj_verification_unit_execution_record(item)
+                ),
+                execution_cache=first_cache,
+            )
+            second_cache = MprojExecutionCache(cache_directory)
+            second_records = []
+            cached_second = execute_mproj_verification_unit_campaign(
+                runner=MprojUnicornBoundaryRunner(
+                    cache=cache,
+                    source_path=source,
+                    runtime_sha256="c" * 64,
+                ),
+                units=reversed(construction.units),
+                anchors=reversed(construction.anchors),
+                master_seed=89,
+                retain_executions=False,
+                execution_sink=lambda item: second_records.append(
+                    dict(item)
+                    if isinstance(item, dict)
+                    else mproj_verification_unit_execution_record(item)
+                ),
+                execution_cache=second_cache,
+            )
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(memory_unit.cache_start, 8)
+        self.assertEqual(memory_unit.cache_end, 12)
+        self.assertEqual(memory_unit.memory_accesses[0]["access_class"], "read")
+        self.assertEqual(memory_unit.memory_accesses[0]["access_size"], 4)
+        self.assertEqual(len(memory_unit.required_fault_ids), 1)
+        self.assertEqual(
+            {item.exit_kind for item in memory_unit.paired_exits},
+            {MprojCutpointKind.UNIT_SUCCESSOR, MprojCutpointKind.FAULT_RESTART},
+        )
+        self.assertNotIn(memory_unit.cache_start, automaton.cache_stop_code_offsets)
+        self.assertNotIn(
+            memory_unit.source_instructions[0].guest_pc,
+            automaton.source_stop_guest_pcs,
+        )
+        memory_executions = tuple(
+            item for item in campaign.executions if item.unit_id == memory_unit.unit_id
+        )
+        self.assertTrue(memory_executions)
+        self.assertTrue(all(item.cache_run.executed for item in memory_executions))
+        self.assertTrue(all(item.source_run.executed for item in memory_executions))
+        self.assertTrue(
+            all(item.differential_result.passed for item in memory_executions)
+        )
+        self.assertEqual(
+            sum(item.fault_obligation_id is not None for item in memory_executions),
+            1,
+        )
+        self.assertEqual(campaign.report["status"], "complete")
+        self.assertEqual(replay.report, campaign.report)
+        self.assertEqual(
+            [item.as_record() for item in replay.executions],
+            [item.as_record() for item in campaign.executions],
+        )
+        self.assertEqual(replay.witnesses, campaign.witnesses)
+        self.assertEqual(replay.mutation_proofs, campaign.mutation_proofs)
+        self.assertEqual(replay.evidence, campaign.evidence)
+        self.assertEqual(cached_first.report, cached_second.report)
+        self.assertEqual(
+            sorted(first_records, key=lambda item: item["execution_id"]),
+            sorted(second_records, key=lambda item: item["execution_id"]),
+        )
+        self.assertGreater(first_cache.summary()["writes"], 0)
+        self.assertEqual(
+            second_cache.summary()["hits"],
+            len(second_records),
+        )
+        self.assertTrue(
+            construction.report["policy"][
+                "single_event_memory_fault_contract_admitted"
+            ]
+        )
+        source_effect = {
+            "mnemonic": "ldr",
+            "operands": ({"type": "memory"},),
+            "writeback": False,
+        }
+        self.assertIsNone(
+            _single_memory_access_contract(
+                cache_code=bytes.fromhex("40044029"),  # ldp w0, w1, [x2]
+                cache_start=8,
+                source_effect=source_effect,
+            )
+        )
+
+    def test_acyclic_direct_cfg_requires_every_source_and_cache_path(self) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(pc, MprojIsaState.ARM, 4)
+            for pc in (0x1000, 0x1004, 0x1008)
+        )
+        effects = (
+            {
+                "mnemonic": "beq",
+                "register_writes": ["pc"],
+                "control_flow": {
+                    "kind": "conditional_direct_branch",
+                    "mnemonic": "beq",
+                    "target_guest_pc": 0x1008,
+                },
+            },
+            {"mnemonic": "add", "register_writes": ["r0"]},
+            {"mnemonic": "add", "register_writes": ["r1"]},
+        )
+        source_cfg = _source_control_flow_region(
+            instructions=instructions,
+            effects=effects,
+            exit_guest_pc=0x100C,
+        )
+        cache_cfg = _cache_control_flow_region(
+            # b.eq +8; add w0,w0,#1; add w1,w1,#1
+            cache_code=bytes.fromhex("400000540004001121040011"),
+            cache_start=0,
+            cache_end=12,
+        )
+        self.assertIsNotNone(source_cfg)
+        self.assertIsNotNone(cache_cfg)
+        self.assertFalse(source_cfg["linear"])
+        self.assertFalse(cache_cfg["linear"])
+        self.assertEqual(len(source_cfg["required_path_outcome_ids"]), 2)
+        self.assertEqual(len(cache_cfg["required_path_outcome_ids"]), 2)
+
+        cyclic_effects = (
+            {
+                **effects[0],
+                "control_flow": {
+                    **effects[0]["control_flow"],
+                    "target_guest_pc": 0x1000,
+                },
+            },
+            *effects[1:],
+        )
+        self.assertIsNone(
+            _source_control_flow_region(
+                instructions=instructions,
+                effects=cyclic_effects,
+                exit_guest_pc=0x100C,
+            )
+        )
+
+    def test_ordered_memory_pair_contract_and_marginal_pc_priority(self) -> None:
+        source_effect = {
+            "side": "arm32_source",
+            "guest_pc": "0x1000",
+            "isa_state": "arm",
+            "size": 4,
+            "mnemonic": "ldrd",
+            "register_reads": ["r2"],
+            "register_writes": ["r0", "r1"],
+            "operands": [
+                {"type": "register", "name": "r0"},
+                {"type": "register", "name": "r1"},
+                {
+                    "type": "memory",
+                    "base": "r2",
+                    "index": None,
+                    "displacement": 0,
+                    "scale": 1,
+                    "shift_type": 0,
+                    "shift_value": 0,
+                },
+            ],
+            "writeback": False,
+        }
+        source_effect["effect_id"] = stable_digest(source_effect)
+        contracts = _ordered_memory_access_contracts(
+            cache_code=bytes.fromhex("40044029"),  # ldp w0, w1, [x2]
+            cache_start=8,
+            source_effects=(source_effect,),
+        )
+        self.assertEqual(len(contracts), 2)
+        self.assertEqual(
+            [item["source_event_subordinal"] for item in contracts],
+            [0, 1],
+        )
+        self.assertEqual(
+            [item["cache_event_subordinal"] for item in contracts],
+            [0, 1],
+        )
+        fault_event = MprojDecodedMetadataEvent(
+            kind="fault_point",
+            encoded_offset=0,
+            cache_instruction_offset=8,
+            guest_pc=0x1000,
+            adjust_register=2,
+            adjust_offset=-8,
+            return_state=bytes(34),
+        )
+        fault_metadata = _paired_fault_metadata(
+            contracts=contracts,
+            metadata_events=(fault_event,),
+            metadata_sha256="a" * 64,
+        )
+        self.assertEqual(len(fault_metadata), 2)
+        self.assertEqual(
+            {item["fault_adjust_register"] for item in fault_metadata}, {2}
+        )
+        self.assertEqual(
+            {item["fault_adjust_offset"] for item in fault_metadata}, {-8}
+        )
+
+        first = _verification_unit(source_pc=0x1000, cache_start=0, exit_pc=0x1004)
+        second = _verification_unit(
+            source_pc=0x2000,
+            cache_start=4,
+            exit_pc=0x2004,
+            owner_fragment_index=1,
+            owner_record_id="1" * 64,
+        )
+        plan = prioritize_mproj_verification_units(
+            units=(second, first),
+            covered_source_instructions=first.source_instructions,
+        )
+        self.assertEqual(plan["selected_units"], 1)
+        self.assertEqual(plan["selections"][0]["unit_id"], second.unit_id)
+        self.assertEqual(plan["cumulative_marginal_unique_pcs"], 1)
+
+    def test_paired_exit_automaton_preserves_independent_exit_disagreement(self) -> None:
+        unit = _verification_unit(
+            source_pc=0x1000,
+            cache_start=0,
+            exit_pc=0x1004,
+            paired_exit_count=2,
+        )
+        automaton = MprojPairedExitAutomaton(unit)
+        first, second = unit.paired_exits
+        cache_token = automaton.capture_cache(
+            next_key=first.cache_cutpoint.key,
+            exit_reason=MprojExitReason.FRAGMENT_EXIT,
+            typed_exit={"edge_id": first.cache_cutpoint.edge_id},
+        )
+        source_token = automaton.capture_source(
+            next_key=second.source_cutpoints[0].key,
+            exit_reason=MprojExitReason.FRAGMENT_EXIT,
+            typed_exit={"edge_id": second.source_cutpoints[0].edge_id},
+        )
+        disagreement = automaton.compare(
+            cache_token=cache_token, source_token=source_token
+        )
+        matched = automaton.compare(
+            cache_token=cache_token,
+            source_token=automaton.capture_source(
+                next_key=first.source_cutpoints[0].key,
+                exit_reason=MprojExitReason.FRAGMENT_EXIT,
+                typed_exit={"edge_id": first.source_cutpoints[0].edge_id},
+            ),
+        )
+
+        self.assertFalse(disagreement.matched)
+        self.assertEqual(
+            [item["code"] for item in disagreement.mismatches],
+            ["MPROJ_DIFF_EXIT", "MPROJ_DIFF_NEXT_KEY"],
+        )
+        self.assertTrue(matched.matched)
+
+    def test_verification_unit_unvisited_sibling_exit_cannot_promote(self) -> None:
+        unit = _verification_unit(
+            source_pc=0x1000,
+            cache_start=0,
+            exit_pc=0x1004,
+            paired_exit_count=2,
+        )
+        evidence = MprojVerificationUnitEvidence.create(
+            campaign_id="f" * 64,
+            backend_id="9" * 64,
+            differential_contract_id="8" * 64,
+            exit_automaton_id=MprojPairedExitAutomaton(unit).automaton_id,
+            unit_id=unit.unit_id,
+            passing_witness_ids=("1" * 64,),
+            satisfied_obligation_ids=(unit.paired_exits[0].paired_exit_id,),
+            negative_mutation_ids=_unit_evidence(unit).negative_mutation_ids,
+            claimed_promoted=True,
+        )
+        with self.assertRaisesRegex(MprojCacheError, "incomplete proof"):
+            validate_mproj_verification_unit_evidence(
+                units=(unit,), evidence=(evidence,)
+            )
+
+    def test_marginal_selector_counts_overlap_once_and_is_deterministic(self) -> None:
+        instruction_sets = {
+            7: {(0x1000, "arm", 4), (0x1004, "arm", 4), (0x1008, "arm", 4)},
+            8: {(0x1000, "arm", 4), (0x1004, "arm", 4), (0x2000, "arm", 4)},
+            9: {(0x3000, "arm", 4), (0x3004, "arm", 4)},
+        }
+        features = {
+            7: {"bindings_index": 1, "behavior_strata": 0},
+            8: {"bindings_index": 1, "behavior_strata": 0},
+            9: {"bindings_index": 2, "behavior_strata": 1},
+        }
+        first = greedy_marginal_selection(
+            instruction_sets=instruction_sets,
+            feature_records=features,
+            requested_fragment_count=3,
+        )
+        second = greedy_marginal_selection(
+            instruction_sets=instruction_sets,
+            feature_records=features,
+            requested_fragment_count=3,
+        )
+        self.assertEqual(first, second)
+        self.assertEqual([item["record_index"] for item in first], [7, 9, 8])
+        self.assertEqual(
+            [item["marginal_unique_instruction_mass"] for item in first],
+            [3, 2, 1],
+        )
+        self.assertEqual(first[-1]["cumulative_marginal_instructions"], 6)
+
+    def test_marginal_selector_prior_coverage_changes_order(self) -> None:
+        instruction_sets = {
+            1: {(0x1000, "arm", 4), (0x1004, "arm", 4)},
+            2: {(0x2000, "arm", 4)},
+        }
+        selected = greedy_marginal_selection(
+            instruction_sets=instruction_sets,
+            initially_covered={(0x1000, "arm", 4), (0x1004, "arm", 4)},
+            requested_fragment_count=1,
+        )
+        self.assertEqual(selected[0]["record_index"], 2)
+
+    def test_exact_runtime_boundary_strata_are_composable(self) -> None:
+        decision = {
+            "dependencies": {
+                "entry_register_sources": {"x29": "runtime_ras"},
+                "memory_effects": {"classes": {"bounded_ras": 1}},
+                "cfg": {
+                    "required_exits": [
+                        {"target_kind": "validated_future_entry"},
+                        {"target_kind": "validated_fragment_entry"},
+                    ]
+                },
+            }
+        }
+        expected = frozenset({"runtime_ras", "validated_future_entry"})
+        self.assertEqual(_decision_stratum_components(decision), expected)
+        self.assertEqual(
+            _normalize_selection_stratum(
+                "runtime_ras_only+validated_future_entry"
+            ),
+            expected,
+        )
+        with self.assertRaisesRegex(MprojCacheError, "unknown exact component"):
+            _normalize_selection_stratum("runtime_ras+unknown_helper")
+
     @staticmethod
     def _boundary_state(*, r0: int = 0) -> MprojBoundaryState:
         key = MprojDispatchKey(0x1000, MprojIsaState.ARM, 0)
@@ -518,8 +1791,10 @@ class MilestoneRTests(unittest.TestCase):
                 executed=True,
                 exit_reason=MprojExitReason.RETURN,
                 next_key=exit_state.key,
+                boundary_projection_id="5" * 64,
                 exit_state=exit_state,
                 trace_sha256="4" * 64,
+                fault=None,
             )
 
         source = observation(MprojDifferentialArchitecture.ARM32_SOURCE, state)
@@ -609,8 +1884,12 @@ class MilestoneRTests(unittest.TestCase):
                     guest_lr=int(scenario["guest_lr"]),
                 )
                 target = runner.dispatcher.require(key)
-                source_run = runner.run_arm(target=target, state=state)
                 cache_run = runner.run_cache(target=target, state=state)
+                source_run = runner.run_arm(
+                    target=target,
+                    state=state,
+                    boundary_projection=cache_run.boundary_projection,
+                )
                 harness = MprojDifferentialHarness(
                     MprojRuntimeStateContract(runner.dispatcher)
                 )
@@ -715,6 +1994,7 @@ class MilestoneRTests(unittest.TestCase):
                 runtime_sha256="c" * 64,
             )
 
+            progress = []
             first = run_mproj_differential_campaign(
                 runner=runner,
                 static_closure_report=closure.report,
@@ -723,6 +2003,7 @@ class MilestoneRTests(unittest.TestCase):
                 ),
                 master_seed=77,
                 recipes=recipes,
+                progress_callback=progress.append,
             )
             second = run_mproj_differential_campaign(
                 runner=runner,
@@ -785,6 +2066,38 @@ class MilestoneRTests(unittest.TestCase):
                     e3_campaign_report=stale_report,
                     e3_promotion_records=first.promotions,
                 )
+            stale_planning_body = {
+                **{
+                    key: value
+                    for key, value in first.report.items()
+                    if key != "report_id"
+                },
+                "fault_scenario_planning_failures": [
+                    {
+                        "record_index": 0,
+                        "decision_id": "0" * 64,
+                        "reason": "mutated planning result",
+                    }
+                ],
+            }
+            stale_planning_report = {
+                **stale_planning_body,
+                "report_id": stable_digest(stale_planning_body),
+            }
+            with self.assertRaisesRegex(MprojCacheError, "campaign contract"):
+                measure_mproj_source_coverage(
+                    cache=cache,
+                    source_path=source,
+                    graph_report=graph.report,
+                    graph_records=(item.as_record() for item in graph.records),
+                    packets=packets,
+                    static_closure_report=closure.report,
+                    static_closure_records=(
+                        item.as_record() for item in closure.decisions
+                    ),
+                    e3_campaign_report=stale_planning_report,
+                    e3_promotion_records=first.promotions,
+                )
 
         promotion = first.promotions[0]
         self.assertTrue(promotion["promoted"])
@@ -808,6 +2121,11 @@ class MilestoneRTests(unittest.TestCase):
             "MPROJ_E3_REQUIRED_PATH_OUTCOME_UNVISITED",
         )
         self.assertEqual(first.report, second.report)
+        self.assertEqual(progress[0]["actual_percent"], 0.0)
+        self.assertEqual(progress[0]["phase"], "planning_fault_scenarios")
+        self.assertEqual(progress[-1]["actual_percent"], 100.0)
+        self.assertEqual(progress[-1]["phase"], "finalizing")
+        self.assertEqual(progress[-1]["completed_fragment_records"], 1)
         self.assertEqual(first.cases, second.cases)
         self.assertEqual(first.observations, second.observations)
         self.assertEqual(first.results, second.results)
@@ -832,6 +2150,137 @@ class MilestoneRTests(unittest.TestCase):
             _VECTOR_PATTERNS_FOR_TEST
             <= {item.vector_pattern for item in generated}
         )
+        self.assertEqual(len(generated), 63)
+        by_family = {item.family: item for item in generated}
+        packed = materialize_mproj_generated_state(
+            key=MprojDispatchKey(0, MprojIsaState.ARM, 0),
+            recipe=by_family["path:packed_high_16_selector_5"],
+        )
+        self.assertEqual(packed.boundary.gpr_r0_r14[2:4], (0x0010_0000, 5))
+        memory = materialize_mproj_generated_state(
+            key=MprojDispatchKey(0, MprojIsaState.ARM, 0),
+            recipe=by_family["path:bounded_table_byte_9"],
+        )
+        self.assertEqual(memory.boundary.gpr_r0_r14[1:3], (0, GUEST_DATA_BASE))
+        self.assertEqual(memory.memory[0].data[:4], b"\x09" * 4)
+        writable = materialize_mproj_generated_state(
+            key=MprojDispatchKey(0, MprojIsaState.ARM, 0),
+            recipe=by_family["path:writable_global_object"],
+        )
+        self.assertEqual(
+            by_family["path:writable_global_object"].elf_memory_pattern,
+            "bss_pointer_roots_to_guest_data",
+        )
+        self.assertEqual(writable.memory[0].data[0x0BC8], 9)
+        self.assertEqual(
+            writable.memory[0].data[0xC288:0xC28C],
+            (1).to_bytes(4, "little"),
+        )
+
+    def test_campaign_progress_emits_every_ten_percent_checkpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "progress.o"
+            cache_path = root / "progress.mproj"
+            write_arm_elf(source)
+            _write_portable_cache(cache_path, source)
+            parsed = parse_mproj_cache(cache_path)
+            raw_profile = bytearray(48)
+            raw_profile[32:36] = (1).to_bytes(4, "little")
+            native_return = bytes.fromhex("c0035fd6")
+            fragments = tuple(
+                replace(
+                    parsed.fragments[0],
+                    bindings_index=index,
+                    code_offset_instructions=index + 1,
+                    code=native_return,
+                )
+                for index in range(10)
+            )
+            image = bytes(4) + native_return * len(fragments)
+            cache = replace(
+                parsed,
+                fragment_hash_slots=tuple(range(len(fragments))),
+                fragments=fragments,
+                futures=(),
+                binding_profiles=tuple(
+                    MprojBindingProfile(bytes(raw_profile))
+                    for _ in fragments
+                ),
+                code_size=len(image),
+                code_image_size=len(image),
+                code=image,
+                code_image=image,
+            )
+            graph = build_mproj_fragment_graph(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+                baseline_id="d" * 64,
+            )
+            closure = analyze_mproj_static_closure(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+                graph_report=graph.report,
+                graph_records=(item.as_record() for item in graph.records),
+            )
+            runner = MprojUnicornBoundaryRunner(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+            )
+            progress = []
+
+            run_mproj_differential_campaign(
+                runner=runner,
+                static_closure_report=closure.report,
+                static_closure_records=(
+                    item.as_record() for item in closure.decisions
+                ),
+                master_seed=99,
+                recipes=generate_mproj_state_recipes(99)[:1],
+                fragment_indices=range(10),
+                progress_callback=progress.append,
+            )
+
+        running = [
+            update["actual_percent"]
+            for update in progress
+            if update["phase"] == "running"
+        ]
+        self.assertEqual(running, [float(value) for value in range(0, 101, 10)])
+        self.assertEqual(progress[-1]["phase"], "finalizing")
+        self.assertEqual(progress[-1]["actual_percent"], 100.0)
+        self.assertEqual(progress[-1]["completed_fragment_records"], 10)
+
+        timed = _timed_progress_update(
+            {
+                "phase": "running",
+                "completed_fragment_records": 2,
+                "total_fragment_records": 10,
+                "actual_percent": 20.0,
+            },
+            elapsed_seconds=104.0,
+            phase_elapsed_seconds=4.0,
+            phase_start_completed=0,
+        )
+        self.assertEqual(timed["elapsed_seconds"], 104.0)
+        self.assertEqual(timed["phase_elapsed_seconds"], 4.0)
+        self.assertEqual(timed["fragments_per_second"], 0.5)
+        self.assertEqual(timed["estimated_remaining_seconds"], 16.0)
+        complete = _timed_progress_update(
+            {
+                "phase": "complete",
+                "completed_fragment_records": 10,
+                "total_fragment_records": 10,
+                "actual_percent": 100.0,
+            },
+            elapsed_seconds=5.0,
+            phase_elapsed_seconds=5.0,
+            phase_start_completed=0,
+        )
+        self.assertEqual(complete["estimated_remaining_seconds"], 0.0)
 
     def test_unicorn_cross_fragment_alternate_binding_and_typed_exits(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -884,6 +2333,90 @@ class MilestoneRTests(unittest.TestCase):
             state = self._concrete_state(key, r0=41, guest_lr=0x2000)
             target = runner.dispatcher.require(key)
             cache_run = runner.run_cache(target=target, state=state)
+            unit = _verification_unit(
+                source_pc=0,
+                cache_start=first_fragment.code_offset_instructions * 4,
+                exit_pc=4,
+                cache_sha256=runner.cache.sha256,
+                source_sha256=runner.source_sha256,
+                runtime_sha256=runner.runtime_sha256,
+                owner_fragment_index=0,
+                exit_bindings_index=1,
+                cache_size=len(first_fragment.code),
+                cache_exit_offset=(
+                    second_fragment.code_offset_instructions * 4
+                ),
+            )
+            exit_automaton = MprojPairedExitAutomaton(unit)
+            unit_execution = run_mproj_verification_unit_case(
+                runner=runner,
+                unit=unit,
+                state=state,
+                deterministic_seed=71,
+            )
+            automaton_cache_run = runner.run_cache(
+                target=target,
+                state=state,
+                paired_exit_automaton=exit_automaton,
+            )
+            automaton_source_run = runner.run_arm(
+                target=target,
+                state=state,
+                paired_exit_automaton=exit_automaton,
+            )
+            paired_exit_result = exit_automaton.compare(
+                cache_token=exit_automaton.token_from_id(
+                    automaton_cache_run.typed_exit["paired_exit_token_id"]
+                ),
+                source_token=exit_automaton.token_from_id(
+                    automaton_source_run.typed_exit["paired_exit_token_id"]
+                ),
+            )
+            projected_automaton_source_run = (
+                runner.project_independently_paired_source_run(
+                    target=target,
+                    initial=state,
+                    cache_run=automaton_cache_run,
+                    source_run=automaton_source_run,
+                    paired_exit_result=paired_exit_result,
+                )
+            )
+            automaton_harness = MprojDifferentialHarness(
+                MprojRuntimeStateContract(runner.dispatcher)
+            )
+            automaton_case = automaton_harness.make_case(
+                target=target,
+                initial_state=state.boundary,
+                source_end_guest_pc=4,
+                deterministic_seed=71,
+                expected_exit_reasons=(MprojExitReason.FRAGMENT_EXIT,),
+            )
+            automaton_result = automaton_harness.compare(
+                case=automaton_case,
+                source=observation_from_emulator_run(
+                    case=automaton_case,
+                    run=projected_automaton_source_run,
+                    source_sha256=runner.source_sha256,
+                    cache_sha256=runner.cache.sha256,
+                ),
+                cache=observation_from_emulator_run(
+                    case=automaton_case,
+                    run=automaton_cache_run,
+                    source_sha256=runner.source_sha256,
+                    cache_sha256=runner.cache.sha256,
+                ),
+                paired_exit_result=paired_exit_result,
+            )
+            stale_projection_run = runner.run_arm(
+                target=target,
+                state=state,
+                stop_guest_pcs=frozenset({4}),
+                exit_bindings_index=1,
+                boundary_projection=replace(
+                    cache_run.boundary_projection,
+                    next_key=key,
+                ),
+            )
             source_run = runner.run_arm(
                 target=target,
                 state=state,
@@ -897,11 +2430,19 @@ class MilestoneRTests(unittest.TestCase):
                 exit_bindings_index=1,
             )
 
+            future_fragment_code = bytes.fromhex(
+                "000400118f00805201000014"
+            )
+            future_image = bytes(4) + future_fragment_code + native_return
             future_cache = replace(
                 cache,
                 fragment_hash_slots=(0,),
-                fragments=(first_fragment,),
-                futures=(MprojFuture(4, 1, 3),),
+                fragments=(replace(first_fragment, code=future_fragment_code),),
+                futures=(MprojFuture(4, 1, 4),),
+                code_size=len(future_image),
+                code_image_size=len(future_image),
+                code=future_image,
+                code_image=future_image,
             )
             future_runner = MprojUnicornBoundaryRunner(
                 cache=future_cache,
@@ -910,6 +2451,26 @@ class MilestoneRTests(unittest.TestCase):
             )
             future_run = future_runner.run_cache(
                 target=future_runner.dispatcher.require(key), state=state
+            )
+            future_requirement = {
+                "edge_id": "e" * 64,
+                "instruction_offset": 8,
+                "target_code_offset": 16,
+                "target_code_sha256": hashlib.sha256(native_return).hexdigest(),
+                "target_future_index": 0,
+                "target_kind": "validated_future_entry",
+            }
+            typed_future_run = future_runner.run_cache(
+                target=future_runner.dispatcher.require(key),
+                state=state,
+                typed_boundary_requirements=(future_requirement,),
+            )
+            typed_future_source = future_runner.run_arm(
+                target=future_runner.dispatcher.require(key),
+                state=state,
+                stop_guest_pcs=frozenset({4}),
+                exit_bindings_index=1,
+                typed_boundary=typed_future_run.typed_exit,
             )
             future_manifest = future_runner.future_resolver_manifest()
             future_key = MprojDispatchKey(4, MprojIsaState.ARM, 1)
@@ -958,8 +2519,75 @@ class MilestoneRTests(unittest.TestCase):
             runtime_run = runtime_runner.run_cache(
                 target=runtime_runner.dispatcher.require(key), state=state
             )
+            runtime_requirement = {
+                "edge_id": "f" * 64,
+                "instruction_offset": 0,
+                "target_code_offset": 0,
+                "target_code_sha256": hashlib.sha256(bytes(4)).hexdigest(),
+                "target_kind": "validated_runtime_prefix_boundary",
+            }
+            typed_runtime_run = runtime_runner.run_cache(
+                target=runtime_runner.dispatcher.require(key),
+                state=state,
+                typed_boundary_requirements=(runtime_requirement,),
+            )
+            with self.assertRaisesRegex(MprojCacheError, "target code differs"):
+                runtime_runner.run_cache(
+                    target=runtime_runner.dispatcher.require(key),
+                    state=state,
+                    typed_boundary_requirements=(
+                        {**runtime_requirement, "target_code_sha256": "0" * 64},
+                    ),
+                )
+
+            helper_branch = bytes.fromhex("01000014")
+            helper_entry = bytes.fromhex("1f2003d5")
+            helper_image = bytes(4) + helper_branch + helper_entry
+            helper_cache = replace(
+                parsed,
+                fragments=(replace(first_fragment, code=helper_branch),),
+                fragment_hash_slots=(0,),
+                futures=(),
+                binding_profiles=(profiles[0],),
+                code_size=len(helper_image),
+                code_image_size=len(helper_image),
+                code=helper_image,
+                code_image=helper_image,
+            )
+            helper_runner = MprojUnicornBoundaryRunner(
+                cache=helper_cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+            )
+            helper_requirement = {
+                "edge_id": "a" * 64,
+                "instruction_offset": 0,
+                "target_code_offset": 8,
+                "target_code_sha256": hashlib.sha256(helper_entry).hexdigest(),
+                "target_kind": "declared_cache_runtime_helper",
+            }
+            typed_helper_run = helper_runner.run_cache(
+                target=helper_runner.dispatcher.require(key),
+                state=state,
+                typed_boundary_requirements=(helper_requirement,),
+            )
+            typed_helper_source = helper_runner.run_arm(
+                target=helper_runner.dispatcher.require(key),
+                state=state,
+                stop_guest_pcs=frozenset({0}),
+                exit_bindings_index=0,
+                boundary_projection=typed_helper_run.boundary_projection,
+                typed_boundary=typed_helper_run.typed_exit,
+            )
 
         self.assertEqual(cache_run.exit_reason, MprojExitReason.FRAGMENT_EXIT)
+        self.assertTrue(paired_exit_result.matched)
+        self.assertTrue(automaton_result.passed)
+        self.assertTrue(unit_execution.differential_result.passed)
+        self.assertEqual(unit_execution.as_record()["status"], "passed")
+        self.assertTrue(
+            stale_projection_run.typed_exit["independent_source_projection"]
+        )
         self.assertEqual(cache_run.next_key, MprojDispatchKey(4, MprojIsaState.ARM, 1))
         self.assertEqual(cache_run.final_state.boundary, source_run.final_state.boundary)
         self.assertEqual(cache_run.final_state.boundary.gpr_r0_r14[0], 42)
@@ -979,8 +2607,127 @@ class MilestoneRTests(unittest.TestCase):
         self.assertEqual(fallback_target.execution_kind, MprojExecutionKind.EMULATOR)
         self.assertEqual(fallback_run.exit_reason, MprojExitReason.RETURN)
         self.assertEqual(future_closure.report["e2_records"], 2)
+        self.assertEqual(
+            typed_future_run.typed_exit["exit_kind"],
+            "validated_future_entry",
+        )
+        self.assertEqual(typed_future_source.exit_reason, MprojExitReason.FUTURE)
+        self.assertEqual(
+            typed_future_source.typed_exit["boundary_id"],
+            typed_future_run.typed_exit["boundary_id"],
+        )
         self.assertEqual(runtime_run.exit_reason, MprojExitReason.RUNTIME_HELPER)
         self.assertEqual(runtime_run.typed_exit["kind"], "hash_bound_runtime_boundary")
+        self.assertEqual(
+            typed_runtime_run.typed_exit["exit_kind"],
+            "validated_runtime_prefix_boundary",
+        )
+        self.assertEqual(
+            typed_helper_run.typed_exit["exit_kind"],
+            "declared_cache_runtime_helper",
+        )
+        self.assertEqual(
+            typed_helper_run.typed_exit["validation_kind"],
+            "exact_hash_bound_helper_entry",
+        )
+        self.assertEqual(
+            typed_helper_source.typed_exit["boundary_id"],
+            typed_helper_run.typed_exit["boundary_id"],
+        )
+
+    def test_unicorn_bounded_runtime_ras_materialization_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "ras.o"
+            cache_path = root / "ras.mproj"
+            write_arm_elf(source)
+            _write_portable_cache(cache_path, source)
+            parsed = parse_mproj_cache(cache_path)
+            raw_profile = bytearray(48)
+            raw_profile[32:36] = (1).to_bytes(4, "little")
+            push_code = bytes.fromhex("ae7b81a8c0035fd6")
+            push_image = bytes(4) + push_code
+            push_cache = replace(
+                parsed,
+                fragments=(replace(parsed.fragments[0], code=push_code),),
+                binding_profiles=(MprojBindingProfile(bytes(raw_profile)),),
+                code_size=len(push_image),
+                code_image_size=len(push_image),
+                code=push_image,
+                code_image=push_image,
+            )
+            push_runner = MprojUnicornBoundaryRunner(
+                cache=push_cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+            )
+            key = MprojDispatchKey(0, MprojIsaState.ARM, 0)
+            target = push_runner.dispatcher.require(key)
+            base = self._concrete_state(key, r0=0, guest_lr=0x2000)
+            empty = push_runner.materialize_ras_state(base, depth=0)
+            one = push_runner.materialize_ras_state(base, depth=1)
+            two = push_runner.materialize_ras_state(base, depth=2)
+            empty_run = push_runner.run_cache(target=target, state=empty)
+            one_run = push_runner.run_cache(target=target, state=one)
+            repeated_empty = push_runner.run_cache(target=target, state=empty)
+            overflow = push_runner.run_cache(target=target, state=two)
+
+            pop_code = bytes.fromhex("b07bffa9c0035fd6")
+            pop_image = bytes(4) + pop_code
+            pop_cache = replace(
+                parsed,
+                fragments=(replace(parsed.fragments[0], code=pop_code),),
+                binding_profiles=(MprojBindingProfile(bytes(raw_profile)),),
+                code_size=len(pop_image),
+                code_image_size=len(pop_image),
+                code=pop_image,
+                code_image=pop_image,
+            )
+            pop_runner = MprojUnicornBoundaryRunner(
+                cache=pop_cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+            )
+            pop_target = pop_runner.dispatcher.require(key)
+            pop_entry = pop_runner.make_ras_entry(
+                pop_target, target_code_offset=8
+            )
+            pop_one = replace(
+                base,
+                boundary=replace(base.boundary, ras=(pop_entry,)),
+            )
+            pop_two = replace(
+                base,
+                boundary=replace(base.boundary, ras=(pop_entry, pop_entry)),
+            )
+            underflow = pop_runner.run_cache(target=pop_target, state=base)
+            pop_one_run = pop_runner.run_cache(
+                target=pop_target, state=pop_one, instruction_limit=1
+            )
+            pop_two_run = pop_runner.run_cache(
+                target=pop_target, state=pop_two, instruction_limit=1
+            )
+            stale = replace(pop_entry, target_validation_id="0" * 64)
+            with self.assertRaisesRegex(MprojCacheError, "entry identity is stale"):
+                pop_runner.run_cache(
+                    target=pop_target,
+                    state=replace(
+                        base,
+                        boundary=replace(base.boundary, ras=(stale,)),
+                    ),
+                )
+
+        self.assertEqual(empty_run.typed_exit["ras_entry_depth"], 0)
+        self.assertEqual(empty_run.typed_exit["ras_exit_depth"], 1)
+        self.assertEqual(one_run.typed_exit["ras_exit_depth"], 2)
+        self.assertEqual(empty_run.run_id, repeated_empty.run_id)
+        self.assertEqual(overflow.exit_reason, MprojExitReason.BOUNDED_FAULT)
+        self.assertEqual(
+            overflow.typed_exit["kind"], "bounded_ras_access_rejected"
+        )
+        self.assertEqual(underflow.exit_reason, MprojExitReason.BOUNDED_FAULT)
+        self.assertEqual(pop_one_run.typed_exit["ras_exit_depth"], 0)
+        self.assertEqual(pop_two_run.typed_exit["ras_exit_depth"], 1)
 
     def test_unicorn_guest_memory_nzcv_and_fpscr_round_trip(self) -> None:
         source_code = bytes.fromhex("001080e5000051e31eff2fe1")
@@ -1018,6 +2765,18 @@ class MilestoneRTests(unittest.TestCase):
             target = runner.dispatcher.require(key)
             source_run = runner.run_arm(target=target, state=state)
             cache_run = runner.run_cache(target=target, state=state)
+            second_registers = list(base.boundary.gpr_r0_r14)
+            second_registers[0] = GUEST_STACK_BASE + 0x40
+            second_registers[1] = 0xAABB_CCDD
+            second_state = replace(
+                base,
+                boundary=replace(
+                    base.boundary,
+                    gpr_r0_r14=tuple(second_registers),
+                ),
+            )
+            second_source_run = runner.run_arm(target=target, state=second_state)
+            second_cache_run = runner.run_cache(target=target, state=second_state)
 
         self.assertEqual(source_run.final_state.boundary, cache_run.final_state.boundary)
         self.assertEqual(
@@ -1029,6 +2788,38 @@ class MilestoneRTests(unittest.TestCase):
             bytes.fromhex("78563412"),
         )
         self.assertTrue(source_run.final_state.boundary.cpsr & (1 << 29))
+        self.assertEqual(
+            second_source_run.final_state.boundary,
+            second_cache_run.final_state.boundary,
+        )
+        self.assertEqual(
+            second_source_run.final_state.memory[0].data[0x40:0x44],
+            bytes(4),
+        )
+        self.assertEqual(
+            second_cache_run.final_state.memory[0].data[0x40:0x44],
+            bytes(4),
+        )
+        self.assertEqual(
+            second_source_run.final_state.memory[1].data[0x40:0x44],
+            bytes.fromhex("ddccbbaa"),
+        )
+        self.assertEqual(
+            second_cache_run.final_state.memory[1].data[0x40:0x44],
+            bytes.fromhex("ddccbbaa"),
+        )
+        empty_data_digest = hashlib.sha256(bytes(0x1000)).hexdigest()
+        for run in (second_source_run, second_cache_run):
+            before = {
+                item["name"]: item["sha256"]
+                for item in run.writable_region_digests_before
+            }
+            after = {
+                item["name"]: item["sha256"]
+                for item in run.writable_region_digests_after
+            }
+            self.assertEqual(before["guest_data"], empty_data_digest)
+            self.assertEqual(after["guest_data"], empty_data_digest)
 
     def test_real_unicorn_vfp_and_metadata_pc_anchor_materialization(self) -> None:
         if not all(path.is_file() for path in (*REAL_CACHES, *REAL_SOURCES, RUNTIME)):
@@ -1039,6 +2830,12 @@ class MilestoneRTests(unittest.TestCase):
             # call materializes guest LR from w28; persistent return-target
             # metadata proves that the required entry anchor is 0x78800.
             (0, 5_839, 0x78800),
+            # This sibling materializes LR through a MOV-immediate followed by
+            # ADD w14,w28,w14.  The affine anchor must compose both operands.
+            (0, 10_386, 0x78800),
+            # This MBExp child inherits the exact two-instruction w28 anchor
+            # materialized by metadata-owner fragment 485.
+            (1, 486, 0x1E5000),
             # This MBExp alternate-binding fragment is a VFP literal result.
             # It proves ARM VFP is enabled in the source Unicorn instance.
             (1, 30_148, None),
@@ -1072,6 +2869,50 @@ class MilestoneRTests(unittest.TestCase):
                     runner._entry_pc_bookkeeping(fragment_index),
                     expected_anchor,
                 )
+
+    def test_real_unicorn_writable_global_path_state(self) -> None:
+        if not all(path.is_file() for path in (REAL_CACHES[1], REAL_SOURCES[1], RUNTIME)):
+            self.skipTest("retained MBExp Mproj corpus is unavailable")
+        cache = parse_mproj_cache(REAL_CACHES[1])
+        runner = MprojUnicornBoundaryRunner(
+            cache=cache,
+            source_path=REAL_SOURCES[1],
+            runtime_sha256=sha256_file(RUNTIME),
+        )
+        fragment_index = 486
+        fragment = cache.fragments[fragment_index]
+        key = MprojDispatchKey.from_guest_id(
+            fragment.guest_id, fragment.bindings_index
+        )
+        recipe = next(
+            item
+            for item in generate_mproj_state_recipes(0x4D414E474F)
+            if item.family == "path:writable_global_object"
+        )
+        state = runner.materialize_writable_elf_state(
+            materialize_mproj_generated_state(key=key, recipe=recipe),
+            pattern=recipe.elf_memory_pattern,
+        )
+        patches = {item.address: item.data for item in state.elf_memory_patches}
+        self.assertEqual(patches[0x7B9440], GUEST_DATA_BASE.to_bytes(4, "little"))
+        target = runner.dispatcher.require(key)
+        cache_run = runner.run_cache(target=target, state=state)
+        self.assertIn(
+            (100, "fallthrough"),
+            {
+                (item["instruction_offset"], item["outcome"])
+                for item in cache_run.branch_trace
+                if item.get("outcome") is not None
+            },
+        )
+        source_run = runner.run_arm(
+            target=target,
+            state=state,
+            stop_guest_pcs=frozenset({cache_run.next_key.guest_pc}),
+            exit_bindings_index=cache_run.next_key.bindings_index,
+            boundary_projection=cache_run.boundary_projection,
+        )
+        self.assertEqual(source_run.final_state, cache_run.final_state)
 
     def test_real_unicorn_decoded_fault_restart_parity(self) -> None:
         if not all(path.is_file() for path in (REAL_CACHES[0], REAL_SOURCES[0], RUNTIME)):
@@ -1111,6 +2952,150 @@ class MilestoneRTests(unittest.TestCase):
                 "fault_restart_metadata_replay"
             ]
         )
+
+    def test_real_targeted_fault_sites_are_order_independent_and_restore_pages(
+        self,
+    ) -> None:
+        closure_records = (
+            PROJECT_ROOT
+            / "armport-workspace/runs/milestone-r-e3-20260810/"
+            "libMBExpMobile.so/closure-v2.jsonl"
+        )
+        if not all(
+            path.is_file()
+            for path in (REAL_CACHES[1], REAL_SOURCES[1], RUNTIME, closure_records)
+        ):
+            self.skipTest("retained MBExp fault corpus is unavailable")
+        cache = parse_mproj_cache(REAL_CACHES[1])
+        runner = MprojUnicornBoundaryRunner(
+            cache=cache,
+            source_path=REAL_SOURCES[1],
+            runtime_sha256=sha256_file(RUNTIME),
+        )
+        fragment_index = 486
+        decision = next(
+            item
+            for item in read_jsonl(closure_records)
+            if item.get("record_index") == fragment_index
+        )
+        key = _key_from_record(decision["key"])
+        fragment = cache.fragments[fragment_index]
+        target = runner.dispatcher.require(key)
+        base_recipe = generate_mproj_state_recipes(0x4D414E474F)[0]
+        scenarios = build_mproj_fault_scenarios(
+            fragment_index=fragment_index,
+            decision_id=decision["decision_id"],
+            key=key,
+            metadata=fragment.metadata,
+            events=runner._fragment_metadata_events(fragment_index),
+            required_faults=_required_fault_outcomes(decision),
+            access_classes=runner.fault_access_classes(fragment_index),
+            master_seed=0x4D414E474F,
+        )
+        scenarios = tuple(
+            _select_fault_scenario_materialization(
+                runner=runner,
+                target=target,
+                key=key,
+                recipes=generate_mproj_state_recipes(0x4D414E474F),
+                scenario=scenario,
+                instruction_limit=1_000,
+            )
+            for scenario in scenarios
+        )
+
+        ordinary_state = materialize_mproj_generated_state(
+            key=key, recipe=base_recipe
+        )
+        normal_before = runner.run_cache(target=target, state=ordinary_state)
+
+        def execute(scenario):
+            recipe = replace(
+                base_recipe,
+                seed=scenario.deterministic_seed,
+                family=f"fault:{scenario.fault_id}",
+            )
+            state = _materialize_fault_scenario_state(
+                key=key, recipe=recipe, scenario=scenario
+            )
+            cache_run = runner.run_cache(
+                target=target, state=state, fault_scenario=scenario
+            )
+            self.assertTrue(
+                runner.probe_cache_fault_scenario(
+                    target=target,
+                    state=state,
+                    fault_scenario=scenario,
+                )
+            )
+            source_run = runner.run_arm(
+                target=target,
+                state=state,
+                exit_bindings_index=cache_run.next_key.bindings_index,
+                boundary_projection=cache_run.boundary_projection,
+                fault_scenario=scenario,
+            )
+            self.assertEqual(cache_run.exit_reason, MprojExitReason.FAULT_RESTART)
+            self.assertEqual(source_run.exit_reason, MprojExitReason.FAULT_RESTART)
+            self.assertEqual(cache_run.fault, source_run.fault)
+            self.assertEqual(cache_run.final_state, source_run.final_state)
+            return cache_run, source_run
+
+        forward = {item.scenario_id: execute(item) for item in scenarios}
+        reverse = {
+            item.scenario_id: execute(item) for item in reversed(scenarios)
+        }
+        self.assertEqual(
+            {
+                key: (cache_run.run_id, source_run.run_id)
+                for key, (cache_run, source_run) in forward.items()
+            },
+            {
+                key: (cache_run.run_id, source_run.run_id)
+                for key, (cache_run, source_run) in reverse.items()
+            },
+        )
+
+        first, second = scenarios[:2]
+        first_address = int(forward[first.scenario_id][0].fault["address"], 0)
+        second_address = int(forward[second.scenario_id][0].fault["address"], 0)
+        self.assertNotEqual(
+            first.cache_instruction_offset, second.cache_instruction_offset
+        )
+        self.assertEqual(first_address & -0x1000, second_address & -0x1000)
+
+        normal_after = runner.run_cache(target=target, state=ordinary_state)
+        self.assertEqual(normal_before.run_id, normal_after.run_id)
+        self.assertEqual(normal_before.final_state, normal_after.final_state)
+
+        state = _materialize_fault_scenario_state(
+            key=key,
+            recipe=replace(
+                base_recipe,
+                seed=first.deterministic_seed,
+                family=f"fault:{first.fault_id}",
+            ),
+            scenario=first,
+        )
+        mutations = (
+            replace(first, guest_pc=first.guest_pc + 4),
+            replace(first, denial_mode="deny_write_at_target_page"),
+            replace(first, adjust_offset=first.adjust_offset + 4),
+            replace(
+                first,
+                restart_sequence_length=first.restart_sequence_length + 1,
+            ),
+        )
+        for mutation in mutations:
+            with self.subTest(mutation=mutation):
+                with self.assertRaisesRegex(
+                    MprojCacheError, "MPROJ_FAULT_SCENARIO_IDENTITY"
+                ):
+                    runner.run_cache(
+                        target=target,
+                        state=state,
+                        fault_scenario=mutation,
+                    )
 
     def test_fragment_ir_accounts_for_fragments_futures_and_backend_gaps(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1172,6 +3157,8 @@ class MilestoneRTests(unittest.TestCase):
                 runtime_sha256="c" * 64,
                 baseline_id="d" * 64,
             )
+            packet_digest = stable_digest(packets)
+            ownership_cache = root / "ownership.jsonl.gz"
 
             report, frequencies = measure_mproj_source_coverage(
                 cache=cache,
@@ -1179,9 +3166,42 @@ class MilestoneRTests(unittest.TestCase):
                 graph_report=graph.report,
                 graph_records=(item.as_record() for item in graph.records),
                 packets=packets,
+                packet_corpus_sha256=packet_digest,
+                ownership_cache_path=ownership_cache,
+            )
+            cached_report, cached_frequencies = measure_mproj_source_coverage(
+                cache=cache,
+                source_path=source,
+                graph_report=graph.report,
+                graph_records=(item.as_record() for item in graph.records),
+                packets=packets,
+                packet_corpus_sha256=packet_digest,
+                ownership_cache_path=ownership_cache,
+            )
+            fragment = cache.fragments[0]
+            unit = _verification_unit(
+                source_pc=fragment.guest_address,
+                cache_start=fragment.code_offset_instructions * 4,
+                exit_pc=fragment.guest_address + 4,
+                cache_sha256=cache.sha256,
+                source_sha256=sha256_file(source),
+                owner_record_id=graph.records[0].record_id,
+            )
+            unit_report, _ = measure_mproj_source_coverage(
+                cache=cache,
+                source_path=source,
+                graph_report=graph.report,
+                graph_records=(item.as_record() for item in graph.records),
+                packets=packets,
+                packet_corpus_sha256=packet_digest,
+                ownership_cache_path=ownership_cache,
+                verification_units=(unit,),
+                verification_unit_evidence=(_unit_evidence(unit),),
             )
 
         self.assertEqual(rejected, [])
+        self.assertEqual(cached_report, report)
+        self.assertEqual(cached_frequencies, frequencies)
         self.assertEqual(report["denominator"]["instructions"], 2)
         self.assertEqual(report["executable"]["instructions"], 2)
         self.assertEqual(report["status"], "target_met_at_e1")
@@ -1189,6 +3209,263 @@ class MilestoneRTests(unittest.TestCase):
         self.assertTrue(report["accounting_complete"])
         self.assertEqual(len(frequencies), 1)
         self.assertEqual(frequencies[0]["static_source_instruction_mass"], 2)
+        self.assertEqual(unit_report["verification_units"]["promoted"], 1)
+        self.assertEqual(
+            unit_report["certainty_cumulative"]["E3_or_stronger_instructions"],
+            1,
+        )
+
+    def test_external_execution_sort_and_memory_shard_plan_are_deterministic(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            records = [
+                {"execution_id": f"{value:064x}", "nested": {"value": value}}
+                for value in (7, 1, 9, 3, 2)
+            ]
+            expected = root / "expected.jsonl.gz"
+            actual = root / "actual.jsonl.gz"
+            ordered = sorted(records, key=lambda item: item["execution_id"])
+            write_gzip_jsonl(expected, ordered)
+            with CanonicalJsonlSpool(
+                directory=root,
+                record_key="execution_id",
+                chunk_records=2,
+            ) as spool:
+                for record in records:
+                    spool.add(record)
+                summary = spool.write(actual)
+            plan = plan_mproj_unit_shards(
+                ((record["execution_id"], index + 1) for index, record in enumerate(records)),
+                available_memory_mib=12_000,
+                cpu_count=10,
+                runner_rss_mib=1_100,
+                reserve_percent=30,
+                target_obligations_per_shard=3,
+            )
+            actual_bytes = actual.read_bytes()
+            expected_bytes = expected.read_bytes()
+
+        self.assertEqual(actual_bytes, expected_bytes)
+        self.assertEqual(summary["stable_digest"], stable_digest(ordered))
+        self.assertEqual(summary["records"], len(records))
+        self.assertEqual(plan["recommended_workers"], 5)
+        self.assertTrue(plan["worker_count_is_not_identity_input"])
+        self.assertEqual(sum(item["units"] for item in plan["shards"]), 5)
+
+    def test_nzcv_repair_matches_semantics_and_rejects_near_misses(self) -> None:
+        neutral = SimpleNamespace(
+            unit_id="1" * 64,
+            normalized_effects=(
+                {"side": "arm32_source", "mnemonic": "smlabb", "effect_id": "2" * 64},
+            ),
+        )
+        movs = SimpleNamespace(
+            unit_id="3" * 64,
+            normalized_effects=(
+                {
+                    "side": "arm32_source",
+                    "mnemonic": "movs",
+                    "effect_id": "4" * 64,
+                    "isa_state": "thumb",
+                    "size": 2,
+                    "operands": (
+                        {"type": "register", "name": "r2"},
+                        {"type": "immediate", "value": 0},
+                    ),
+                },
+            ),
+        )
+        near_miss = SimpleNamespace(
+            unit_id="5" * 64,
+            normalized_effects=(
+                {
+                    **movs.normalized_effects[0],
+                    "operands": (
+                        {"type": "register", "name": "r2"},
+                        {
+                            "type": "register",
+                            "name": "r3",
+                            "shift": {"type": "lsl", "value": 1},
+                        },
+                    ),
+                },
+            ),
+        )
+        consumed_before_boundary = SimpleNamespace(
+            unit_id="6" * 64,
+            normalized_effects=(
+                {
+                    "side": "arm32_source",
+                    "mnemonic": "adds",
+                    "effect_id": "7" * 64,
+                    "operands": (
+                        {"type": "register", "name": "r0"},
+                        {"type": "register", "name": "r0"},
+                        {"type": "immediate", "value": 1},
+                    ),
+                    "register_writes": ("r0",),
+                },
+                {
+                    "side": "arm32_source",
+                    "mnemonic": "movne",
+                    "effect_id": "8" * 64,
+                    "operands": (
+                        {"type": "register", "name": "r1"},
+                        {"type": "register", "name": "r2"},
+                    ),
+                    "register_writes": ("r1",),
+                },
+            ),
+        )
+        neutral_plan = plan_mproj_nzcv_repair(neutral)
+        movs_plan = plan_mproj_nzcv_repair(movs)
+        registers = (0, 0, 0, *([0] * 12))
+
+        self.assertIsNotNone(neutral_plan)
+        self.assertEqual(
+            neutral_plan.apply(
+                initial_cpsr=0xB0000010,
+                cache_cpsr=0x40000010,
+                final_gprs=registers,
+            ),
+            0xB0000010,
+        )
+        self.assertIsNotNone(movs_plan)
+        self.assertEqual(
+            movs_plan.apply(
+                initial_cpsr=0x30000010,
+                cache_cpsr=0x00000010,
+                final_gprs=registers,
+            ),
+            0x70000010,
+        )
+        self.assertIsNone(plan_mproj_nzcv_repair(near_miss))
+        self.assertIsNone(plan_mproj_nzcv_repair(consumed_before_boundary))
+
+    def test_executable_nzcv_chain_sidecar_matches_reference_semantics(self) -> None:
+        import unicorn
+        from unicorn import arm64_const
+
+        effects = (
+            {
+                "side": "arm32_source",
+                "mnemonic": "movs",
+                "effect_id": "6" * 64,
+                "isa_state": "thumb",
+                "size": 2,
+                "operands": (
+                    {"type": "register", "name": "r3"},
+                    {"type": "immediate", "value": 0x80},
+                ),
+            },
+            {
+                "side": "arm32_source",
+                "mnemonic": "lsls",
+                "effect_id": "7" * 64,
+                "isa_state": "thumb",
+                "size": 2,
+                "operands": (
+                    {"type": "register", "name": "r3"},
+                    {"type": "register", "name": "r3"},
+                    {"type": "immediate", "value": 2},
+                ),
+            },
+            {
+                "side": "arm32_source",
+                "mnemonic": "movs",
+                "effect_id": "8" * 64,
+                "isa_state": "thumb",
+                "size": 2,
+                "operands": (
+                    {"type": "register", "name": "r2"},
+                    {"type": "immediate", "value": 0},
+                ),
+            },
+        )
+        unit = SimpleNamespace(unit_id="9" * 64, normalized_effects=effects)
+        prelude = 0x10_0000
+        postlude = prelude + 0x1000
+        done = prelude + 0x2000
+        state_address = 0x20_0000
+        original_entry = 0x30_0000
+        artifact = build_mproj_executable_nzcv_repair(
+            unit=unit,
+            original_cache_bytes=bytes.fromhex("1f2003d5"),
+            prelude_address=prelude,
+            postlude_address=postlude,
+            state_address=state_address,
+            original_entry_address=original_entry,
+        )
+        self.assertIsNotNone(artifact)
+        engine = unicorn.Uc(unicorn.UC_ARCH_ARM64, unicorn.UC_MODE_ARM)
+        for address in (prelude, state_address, original_entry):
+            engine.mem_map(address, 0x1000, unicorn.UC_PROT_ALL)
+        engine.mem_map(postlude, 0x2000, unicorn.UC_PROT_ALL)
+        engine.mem_write(postlude, artifact.postlude_bytes)
+        engine.mem_write(original_entry, bytes.fromhex("1f2003d5"))
+        initial = 0x3000_0000
+        engine.mem_write(state_address, initial.to_bytes(8, "little"))
+        engine.reg_write(arm64_const.UC_ARM64_REG_NZCV, initial)
+        self.assertEqual(
+            int.from_bytes(engine.mem_read(state_address, 8), "little")
+            & 0xF000_0000,
+            initial,
+        )
+        engine.reg_write(arm64_const.UC_ARM64_REG_NZCV, 0xA000_0000)
+        engine.reg_write(arm64_const.UC_ARM64_REG_X19, done)
+        engine.emu_start(postlude, done, count=artifact.instruction_count + 1)
+        expected = artifact.plan.apply(
+            initial_cpsr=initial,
+            cache_cpsr=0x10,
+            final_gprs=(0,) * 15,
+        )
+        self.assertEqual(
+            engine.reg_read(arm64_const.UC_ARM64_REG_NZCV) & 0xF000_0000,
+            expected & 0xF000_0000,
+        )
+        record = artifact.as_record()
+        self.assertEqual(record["original_cache_bytes"], "1f2003d5")
+        self.assertNotEqual(record["rewritten_bytes"], record["original_cache_bytes"])
+
+    def test_unit_derived_stack_state_bounds_dynamic_and_large_adjustments(self) -> None:
+        recipe = next(
+            item
+            for item in generate_mproj_state_recipes(master_seed=0x4E5334)
+            if item.family == "scalar:guest_data_pointers"
+        )
+        key = MprojDispatchKey(0x1000, MprojIsaState.ARM, 0)
+        state = materialize_mproj_generated_state(key=key, recipe=recipe)
+        unit = SimpleNamespace(
+            normalized_effects=(
+                {
+                    "side": "arm32_source",
+                    "mnemonic": "sub",
+                    "operands": (
+                        {"type": "register", "name": "sp"},
+                        {"type": "register", "name": "sp"},
+                        {"type": "register", "name": "r3"},
+                    ),
+                },
+                {
+                    "side": "arm32_source",
+                    "mnemonic": "add",
+                    "operands": (
+                        {"type": "register", "name": "sp"},
+                        {"type": "register", "name": "sp"},
+                        {"type": "immediate", "value": 32768},
+                    ),
+                },
+            )
+        )
+        bounded = _materialize_bounded_stack_state(state=state, unit=unit)
+        pointer = bounded.boundary.guest_stack.pointer
+        self.assertEqual(bounded.boundary.gpr_r0_r14[3], 1)
+        self.assertEqual(bounded.boundary.gpr_r0_r14[13], pointer)
+        self.assertGreaterEqual(pointer - 1, GUEST_STACK_BASE)
+        self.assertLessEqual(
+            pointer - 1 + 32768,
+            GUEST_STACK_BASE + GUEST_REGION_SIZE,
+        )
 
     def test_static_closure_promotes_unique_overlapping_source_mass(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

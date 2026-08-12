@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import heapq
 import json
 import os
 import re
+import shutil
 import tempfile
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -29,7 +32,12 @@ def write_json(path: Path, value: Any) -> None:
 
 
 def read_jsonl(path: Path) -> Iterator[dict[str, Any]]:
-    with path.open("r", encoding="utf-8") as handle:
+    opener = gzip.open if path.suffix == ".gz" else Path.open
+    if path.suffix == ".gz":
+        handle_context = opener(path, "rt", encoding="utf-8")
+    else:
+        handle_context = opener(path, "r", encoding="utf-8")
+    with handle_context as handle:
         for line_number, line in enumerate(handle, 1):
             if not line.strip():
                 continue
@@ -59,6 +67,145 @@ def write_jsonl(path: Path, values: Iterable[dict[str, Any]]) -> None:
         except FileNotFoundError:
             pass
         raise
+
+
+def write_gzip_jsonl(path: Path, values: Iterable[dict[str, Any]]) -> None:
+    """Atomically stream canonical JSONL into a reproducible gzip member."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            with gzip.GzipFile(
+                filename="",
+                mode="wb",
+                compresslevel=9,
+                fileobj=handle,
+                mtime=0,
+            ) as compressed:
+                for value in values:
+                    compressed.write(_jsonl_record(value))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+class CanonicalJsonlSpool:
+    """Bounded-memory external sorter for deterministic JSONL artifacts.
+
+    Records are sorted in fixed-size chunks and merged by a stable scalar key.
+    The final writer is the same canonical JSONL/gzip writer used by the
+    in-memory path, so changing execution order or chunk size cannot change
+    artifact bytes.
+    """
+
+    def __init__(
+        self,
+        *,
+        directory: Path,
+        record_key: str,
+        chunk_records: int = 256,
+    ) -> None:
+        if chunk_records <= 0:
+            raise ValueError("chunk_records must be positive")
+        directory.mkdir(parents=True, exist_ok=True)
+        self.record_key = record_key
+        self.chunk_records = chunk_records
+        self._root = Path(tempfile.mkdtemp(prefix=".jsonl-spool-", dir=directory))
+        self._buffer: list[dict[str, Any]] = []
+        self._chunks: list[Path] = []
+        self._closed = False
+
+    def add(self, value: dict[str, Any]) -> None:
+        if self._closed:
+            raise RuntimeError("JSONL spool is closed")
+        if value.get(self.record_key) is None:
+            raise ValueError(f"record is missing {self.record_key!r}")
+        self._buffer.append(value)
+        if len(self._buffer) >= self.chunk_records:
+            self._flush_chunk()
+
+    def write(self, path: Path) -> dict[str, Any]:
+        """Publish sorted records and return count plus the stable list digest."""
+
+        if self._closed:
+            raise RuntimeError("JSONL spool is closed")
+        self._flush_chunk()
+        digest = hashlib.sha256()
+        digest.update(b"[")
+        count = 0
+
+        def values() -> Iterator[dict[str, Any]]:
+            nonlocal count
+            previous: str | None = None
+            for value in self._merged_values():
+                key = str(value[self.record_key])
+                if key == previous:
+                    raise ValueError(f"duplicate external-sort key {key!r}")
+                previous = key
+                if count:
+                    digest.update(b",")
+                digest.update(_canonical_json(value))
+                count += 1
+                yield value
+
+        if path.suffix == ".gz":
+            write_gzip_jsonl(path, values())
+        else:
+            write_jsonl(path, values())
+        digest.update(b"]")
+        return {"records": count, "stable_digest": digest.hexdigest()}
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            shutil.rmtree(self._root, ignore_errors=True)
+
+    def __enter__(self) -> "CanonicalJsonlSpool":
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        self.close()
+
+    def _flush_chunk(self) -> None:
+        if not self._buffer:
+            return
+        values = sorted(self._buffer, key=lambda item: str(item[self.record_key]))
+        path = self._root / f"chunk-{len(self._chunks):08d}.jsonl"
+        write_jsonl(path, values)
+        self._chunks.append(path)
+        self._buffer.clear()
+
+    def _merged_values(self) -> Iterator[dict[str, Any]]:
+        iterators = [read_jsonl(path) for path in self._chunks]
+        heap: list[tuple[str, int, dict[str, Any]]] = []
+        for ordinal, iterator in enumerate(iterators):
+            try:
+                value = next(iterator)
+            except StopIteration:
+                continue
+            heapq.heappush(
+                heap, (str(value[self.record_key]), ordinal, value)
+            )
+        while heap:
+            _, ordinal, value = heapq.heappop(heap)
+            yield value
+            try:
+                following = next(iterators[ordinal])
+            except StopIteration:
+                continue
+            heapq.heappush(
+                heap,
+                (str(following[self.record_key]), ordinal, following),
+            )
 
 
 def write_indexed_jsonl(
@@ -352,19 +499,19 @@ def sha256_file(path: Path) -> str:
 
 
 def stable_digest(value: Any) -> str:
-    encoded = json.dumps(
+    return hashlib.sha256(_canonical_json(value)).hexdigest()
+
+
+def _canonical_json(value: Any) -> bytes:
+    return json.dumps(
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _jsonl_record(value: dict[str, Any]) -> bytes:
     if not isinstance(value, dict):
         raise ValueError("JSONL values must be objects")
-    return (
-        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        + "\n"
-    ).encode("utf-8")
+    return _canonical_json(value) + b"\n"
 
 
 def _jsonl_key(value: dict[str, Any], record_key: str, path: Path) -> str:

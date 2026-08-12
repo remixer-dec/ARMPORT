@@ -16,7 +16,7 @@ from .mproj_dispatcher import (
 )
 
 MPROJ_RUNTIME_STATE_SCHEMA_VERSION = 1
-MPROJ_RUNTIME_STATE_CONTRACT_VERSION = "boundary-state-v1"
+MPROJ_RUNTIME_STATE_CONTRACT_VERSION = "boundary-state-v2-ras"
 
 
 class MprojExitReason(str, Enum):
@@ -33,6 +33,57 @@ class MprojExitReason(str, Enum):
     BOUNDED_FAULT = "bounded_fault"
     INSTRUCTION_LIMIT = "instruction_limit"
     PROCESS_EXIT = "process_exit"
+
+
+@dataclass(frozen=True, slots=True)
+class MprojTypedBoundary:
+    """One exact cache-selected stop edge, without executing its callee."""
+
+    exit_kind: str
+    edge_id: str
+    instruction_code_offset: int
+    target_code_offset: int
+    key: MprojDispatchKey
+    target_identity: str
+    stop_rule: str
+    validation_kind: str
+    boundary_id: str
+
+    def __post_init__(self) -> None:
+        if self.exit_kind not in {
+            "validated_future_entry",
+            "validated_runtime_prefix_boundary",
+            "declared_indirect_resolver",
+            "declared_cache_runtime_helper",
+        }:
+            raise MprojDispatchError("MPROJ_TYPED_BOUNDARY: unknown exit kind")
+        _sha256("typed boundary edge", self.edge_id)
+        _sha256("typed boundary target", self.target_identity)
+        _sha256("typed boundary", self.boundary_id)
+        if (
+            self.instruction_code_offset < 0
+            or self.instruction_code_offset % 4
+            or self.target_code_offset < 0
+            or self.target_code_offset % 4
+        ):
+            raise MprojDispatchError("MPROJ_TYPED_BOUNDARY: invalid cache edge")
+        if not self.stop_rule or not self.validation_kind:
+            raise MprojDispatchError("MPROJ_TYPED_BOUNDARY: incomplete contract")
+
+    def as_record(self) -> dict[str, Any]:
+        return {
+            "schema_version": MPROJ_RUNTIME_STATE_SCHEMA_VERSION,
+            "boundary_version": "typed-runtime-boundary-v1",
+            "exit_kind": self.exit_kind,
+            "edge_id": self.edge_id,
+            "instruction_code_offset": self.instruction_code_offset,
+            "target_code_offset": self.target_code_offset,
+            "key": self.key.as_record(),
+            "target_identity": self.target_identity,
+            "stop_rule": self.stop_rule,
+            "validation_kind": self.validation_kind,
+            "boundary_id": self.boundary_id,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,10 +113,15 @@ class MprojRasEntry:
     guest_pc: int
     isa_state: MprojIsaState
     bindings_index: int
+    target_code_offset: int
+    target_code_sha256: str
     target_validation_id: str
 
     def __post_init__(self) -> None:
         MprojDispatchKey(self.guest_pc, self.isa_state, self.bindings_index)
+        if self.target_code_offset < 0 or self.target_code_offset % 4:
+            raise MprojDispatchError("MPROJ_STATE_RAS: invalid native target offset")
+        _sha256("RAS target code", self.target_code_sha256)
         _sha256("RAS target", self.target_validation_id)
 
     def as_record(self) -> dict[str, Any]:
@@ -73,6 +129,8 @@ class MprojRasEntry:
             "key": MprojDispatchKey(
                 self.guest_pc, self.isa_state, self.bindings_index
             ).as_record(),
+            "target_code_offset": self.target_code_offset,
+            "target_code_sha256": self.target_code_sha256,
             "target_validation_id": self.target_validation_id,
         }
 
@@ -196,6 +254,8 @@ class MprojBoundaryState:
         for left, right in zip(ordered, ordered[1:]):
             if left.start + left.size > right.start:
                 raise MprojDispatchError("MPROJ_STATE_MEMORY: regions overlap")
+        if len(self.ras) > 2:
+            raise MprojDispatchError("MPROJ_STATE_RAS: bounded RAS exceeds two entries")
 
     @property
     def state_id(self) -> str:

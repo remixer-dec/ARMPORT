@@ -10,14 +10,27 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from .io import sha256_file, stable_digest
+from .io import (
+    read_json,
+    read_jsonl,
+    sha256_file,
+    stable_digest,
+    write_gzip_jsonl,
+    write_json,
+)
 from .mproj_bridge import (
     MprojCache,
     MprojCacheError,
     _source_instruction_mappings,
     _validate_cache_source_identity,
 )
-from .mproj_dispatcher import MprojDispatchKey
+from .mproj_dispatcher import MprojDispatchKey, MprojIsaState
+from .mproj_verification_ir import (
+    MprojVerificationUnit,
+    MprojVerificationUnitEvidence,
+    mproj_verification_unit_manifest,
+    validate_mproj_verification_unit_evidence,
+)
 
 MPROJ_FRAGMENT_IR_SCHEMA_VERSION = 1
 MPROJ_A64_SEMANTICS_BACKEND_VERSION = "capstone-structural-v1"
@@ -572,6 +585,11 @@ def measure_mproj_source_coverage(
     static_closure_records: Iterable[dict[str, Any]] = (),
     e3_campaign_report: dict[str, Any] | None = None,
     e3_promotion_records: Iterable[dict[str, Any]] = (),
+    verification_units: Iterable[MprojVerificationUnit | dict[str, Any]] = (),
+    verification_unit_evidence: Iterable[
+        MprojVerificationUnitEvidence | dict[str, Any]
+    ] = (),
+    ownership_cache_path: Path | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Join normalized records to unique planned source-instruction mass."""
 
@@ -588,6 +606,10 @@ def measure_mproj_source_coverage(
         raise MprojCacheError("MPROJ_FRAGMENT_IR_COVERAGE: graph identity is invalid")
     if packet_corpus_sha256 is not None:
         _sha256("packet corpus", packet_corpus_sha256)
+    elif ownership_cache_path is not None:
+        raise MprojCacheError(
+            "MPROJ_COVERAGE_OWNERSHIP_CACHE: packet corpus digest is required"
+        )
     graph_by_fragment: dict[int, dict[str, Any]] = {}
     graph_by_future: dict[int, dict[str, Any]] = {}
     graph_order: list[tuple[str, int, str]] = []
@@ -639,6 +661,55 @@ def measure_mproj_source_coverage(
         report=e3_campaign_report,
         records=e3_promotion_records,
     )
+    unit_values = tuple(
+        item
+        if isinstance(item, MprojVerificationUnit)
+        else MprojVerificationUnit.from_record(item)
+        for item in verification_units
+    )
+    unit_evidence_values = tuple(
+        item
+        if isinstance(item, MprojVerificationUnitEvidence)
+        else MprojVerificationUnitEvidence.from_record(item)
+        for item in verification_unit_evidence
+    )
+    unit_manifest = mproj_verification_unit_manifest(unit_values)
+    promoted_units = validate_mproj_verification_unit_evidence(
+        units=unit_values,
+        evidence=unit_evidence_values,
+    )
+    if (
+        unit_evidence_values
+        and e3_campaign_report is not None
+        and e3_campaign_report.get("backend_id")
+        != unit_evidence_values[0].backend_id
+    ):
+        raise MprojCacheError(
+            "MPROJ_FRAGMENT_IR_COVERAGE: fragment and unit backends differ"
+        )
+    valid_owner_ids = {
+        value[2] for value in graph_order if value[0] == MprojIrRecordKind.FRAGMENT.value
+    }
+    for unit in unit_values:
+        owner_fragment = cache.fragments[unit.owner_fragment_index]
+        owner_cache_start = owner_fragment.code_offset_instructions * 4
+        if (
+            unit.cache_sha256 != cache.sha256
+            or unit.source_sha256 != sha256_file(source)
+            or unit.owner_record_id not in valid_owner_ids
+            or graph_by_fragment.get(unit.owner_fragment_index, {}).get("record_id")
+            != unit.owner_record_id
+            or not owner_cache_start <= unit.cache_start < unit.cache_end
+            <= owner_cache_start + len(owner_fragment.code)
+        ):
+            raise MprojCacheError(
+                "MPROJ_FRAGMENT_IR_COVERAGE: verification unit is stale"
+            )
+    promoted_unit_instruction_keys = {
+        instruction.identity
+        for unit in promoted_units.values()
+        for instruction in unit.source_instructions
+    }
 
     try:
         from elftools.elf.elffile import ELFFile
@@ -651,116 +722,74 @@ def measure_mproj_source_coverage(
             for index, section in enumerate(elf.iter_sections())
         }
 
-    fragment_markers = sorted(
-        (cache.fragments[index].guest_address, index) for index in active_indices
+    ownership_identity = {
+        "schema_version": 1,
+        "cache_sha256": cache.sha256,
+        "source_sha256": sha256_file(source),
+        "graph_id": graph_report["graph_id"],
+        "packet_corpus_sha256": packet_corpus_sha256,
+    }
+    ownership_join = _coverage_ownership_join(
+        cache=cache,
+        packets=packets,
+        sections=sections,
+        active_indices=active_indices,
+        identity=ownership_identity,
+        cache_path=ownership_cache_path,
     )
-    fragment_addresses = [item[0] for item in fragment_markers]
-    future_markers = sorted(
-        (item.guest_address, index) for index, item in enumerate(cache.futures)
-    )
-    future_addresses = [item[0] for item in future_markers]
     fragment_mass: dict[int, set[tuple[int, str, int]]] = {}
     future_mass: dict[int, set[tuple[int, str, int]]] = {}
     instruction_status: dict[tuple[int, str, int], int] = {}
     instruction_tier: dict[tuple[int, str, int], int] = {}
-
-    for packet in packets:
-        boundary = (packet.get("extraction_evidence") or {}).get("boundary") or {}
-        try:
-            section_index = int(boundary["section_index"])
-            section_offset = int(boundary["section_offset"])
-            size = int(boundary.get("size", packet["code_size"]))
-            section_address, section_size = sections[section_index]
-        except (KeyError, TypeError, ValueError) as error:
-            raise MprojCacheError(
-                "MPROJ_FRAGMENT_IR_COVERAGE: packet has no exact source range"
-            ) from error
-        if section_offset < 0 or size <= 0 or section_offset + size > section_size:
-            raise MprojCacheError(
-                "MPROJ_FRAGMENT_IR_COVERAGE: packet source range is invalid"
-            )
-        start = section_address + section_offset
-        end = start + size
-        fragment_left = bisect_left(fragment_addresses, start)
-        fragment_right = bisect_left(fragment_addresses, end)
-        future_left = bisect_left(future_addresses, start)
-        future_right = bisect_left(future_addresses, end)
-        fragment_matches = [
-            (index, cache.fragments[index])
-            for _, index in fragment_markers[fragment_left:fragment_right]
-        ]
-        future_matches = [
-            (index, cache.futures[index])
-            for _, index in future_markers[future_left:future_right]
-        ]
-        mappings = _source_instruction_mappings(
-            cache=cache,
-            packet=packet,
-            function_start=start,
-            fragments=fragment_matches,
-            futures=future_matches,
+    for item in ownership_join:
+        instruction_key = (
+            int(item["guest_pc"]), str(item["isa_state"]), int(item["size"])
         )
-        future_by_binding: dict[int, list[tuple[int, int]]] = {}
-        for index, future in future_matches:
-            future_by_binding.setdefault(future.bindings_index, []).append(
-                (future.guest_address, index)
+        status = int(item["status"])
+        tier = 0
+        for fragment_index in item["fragment_indices"]:
+            fragment_index = int(fragment_index)
+            fragment_mass.setdefault(fragment_index, set()).add(instruction_key)
+            record = graph_by_fragment[fragment_index]
+            if (
+                record["tier"] != "E0"
+                and record["path"] == "pinned_runtime_assisted_cache"
+            ):
+                status |= 1
+                candidate_tier = 1
+            else:
+                status |= 2
+                candidate_tier = 0
+            tier = max(
+                tier,
+                candidate_tier,
+                static_tiers.get(str(record["record_id"]), 0),
+                e3_tiers.get(str(record["record_id"]), 0),
             )
-        source_isa = str(packet.get("source_isa", "unknown"))
-        for mapping in mappings:
-            address = start + int(mapping["source_offset"])
-            instruction_key = (
-                address,
-                source_isa,
-                int(mapping.get("source_size", 0)),
+        for future_index in item["future_indices"]:
+            future_index = int(future_index)
+            future_mass.setdefault(future_index, set()).add(instruction_key)
+            record = graph_by_future[future_index]
+            tier = max(
+                tier,
+                static_tiers.get(str(record["record_id"]), 0),
+                e3_tiers.get(str(record["record_id"]), 0),
             )
-            status = instruction_status.get(instruction_key, 0)
-            tier = instruction_tier.get(instruction_key, 0)
-            candidates = mapping.get("cache_candidates") or []
-            if candidates:
-                for candidate in candidates:
-                    fragment_index = int(candidate["fragment_index"])
-                    fragment_mass.setdefault(fragment_index, set()).add(
-                        instruction_key
-                    )
-                    record = graph_by_fragment[fragment_index]
-                    if record["tier"] != "E0" and record["path"] == (
-                        "pinned_runtime_assisted_cache"
-                    ):
-                        status |= 1
-                        candidate_tier = 1
-                    else:
-                        status |= 2
-                        candidate_tier = 0
-                    candidate_tier = max(
-                        candidate_tier,
-                        static_tiers.get(str(record["record_id"]), 0),
-                        e3_tiers.get(str(record["record_id"]), 0),
-                    )
-                    tier = max(tier, candidate_tier)
-            future_bindings = [
-                int(value) for value in mapping.get("future_bindings_skipped", [])
-            ]
-            for binding in future_bindings:
-                markers = future_by_binding.get(binding, [])
-                eligible = [
-                    item
-                    for item in markers
-                    if item[0] < address + max(instruction_key[2], 1)
-                ]
-                if eligible:
-                    future_index = max(eligible)[1]
-                    future_mass.setdefault(future_index, set()).add(instruction_key)
-                    future_record = graph_by_future[future_index]
-                    tier = max(
-                        tier,
-                        static_tiers.get(str(future_record["record_id"]), 0),
-                        e3_tiers.get(str(future_record["record_id"]), 0),
-                    )
-                status |= 4
-            if not candidates and not future_bindings:
-                status |= 8
-            instruction_status[instruction_key] = status
-            instruction_tier[instruction_key] = tier
+        if instruction_key in promoted_unit_instruction_keys:
+            tier = max(tier, 3)
+        instruction_status[instruction_key] = status
+        instruction_tier[instruction_key] = tier
+
+    if not promoted_unit_instruction_keys <= set(instruction_status):
+        raise MprojCacheError(
+            "MPROJ_FRAGMENT_IR_COVERAGE: unit source PC is outside denominator"
+        )
+    for unit in promoted_units.values():
+        attributed = fragment_mass.get(unit.owner_fragment_index, set())
+        if not {item.identity for item in unit.source_instructions} <= attributed:
+            raise MprojCacheError(
+                "MPROJ_FRAGMENT_IR_COVERAGE: unit source ownership is ambiguous"
+            )
 
     gap_counts = {
         "MPROJ_E0_FRAGMENT_PATH": 0,
@@ -828,6 +857,14 @@ def measure_mproj_source_coverage(
         "cache_sha256": cache.sha256,
         "source_sha256": sha256_file(source),
         "packet_corpus_sha256": packet_corpus_sha256,
+        "verification_unit_manifest_id": unit_manifest["manifest_id"],
+        "verification_units": {
+            "defined": len(unit_values),
+            "promoted": len(promoted_units),
+            "exact_promoted_source_instructions": len(
+                promoted_unit_instruction_keys
+            ),
+        },
         "denominator": {
             "kind": "unique_planned_source_instruction_boundaries",
             "instructions": denominator,
@@ -896,9 +933,189 @@ def measure_mproj_source_coverage(
             "e0_records_counted": False,
             "popularity_changes_correctness": False,
             "e3_requires_complete_campaign_promotion": True,
+            "e3_unit_requires_complete_identity_bound_evidence": True,
+            "whole_fragment_and_unit_overlap_counted_once": True,
         },
     }
     return {**body, "coverage_id": stable_digest(body)}, frequency_records
+
+
+def _coverage_ownership_join(
+    *,
+    cache: MprojCache,
+    packets: Iterable[dict[str, Any]],
+    sections: dict[int, tuple[int, int]],
+    active_indices: list[int],
+    identity: dict[str, Any],
+    cache_path: Path | None,
+) -> Iterable[dict[str, Any]]:
+    """Build or reuse the immutable source-PC/cache ownership join."""
+
+    manifest_path = (
+        cache_path.with_suffix(cache_path.suffix + ".manifest.json")
+        if cache_path is not None
+        else None
+    )
+    if (
+        cache_path is not None
+        and cache_path.is_file()
+        and manifest_path is not None
+        and manifest_path.is_file()
+    ):
+        manifest = read_json(manifest_path)
+        body = {key: value for key, value in manifest.items() if key != "manifest_id"}
+        if (
+            manifest.get("manifest_id") != stable_digest(body)
+            or manifest.get("identity") != identity
+            or int(manifest.get("bytes", -1)) != cache_path.stat().st_size
+            or manifest.get("sha256") != sha256_file(cache_path)
+        ):
+            raise MprojCacheError(
+                "MPROJ_COVERAGE_OWNERSHIP_CACHE: identity or content differs"
+            )
+        return _validated_ownership_cache_records(cache_path, manifest)
+
+    fragment_markers = sorted(
+        (cache.fragments[index].guest_address, index) for index in active_indices
+    )
+    fragment_addresses = [item[0] for item in fragment_markers]
+    future_markers = sorted(
+        (item.guest_address, index) for index, item in enumerate(cache.futures)
+    )
+    future_addresses = [item[0] for item in future_markers]
+    joined: dict[tuple[int, str, int], dict[str, Any]] = {}
+    for packet in packets:
+        boundary = (packet.get("extraction_evidence") or {}).get("boundary") or {}
+        try:
+            section_index = int(boundary["section_index"])
+            section_offset = int(boundary["section_offset"])
+            size = int(boundary.get("size", packet["code_size"]))
+            section_address, section_size = sections[section_index]
+        except (KeyError, TypeError, ValueError) as error:
+            raise MprojCacheError(
+                "MPROJ_FRAGMENT_IR_COVERAGE: packet has no exact source range"
+            ) from error
+        if section_offset < 0 or size <= 0 or section_offset + size > section_size:
+            raise MprojCacheError(
+                "MPROJ_FRAGMENT_IR_COVERAGE: packet source range is invalid"
+            )
+        start = section_address + section_offset
+        end = start + size
+        fragment_matches = [
+            (index, cache.fragments[index])
+            for _, index in fragment_markers[
+                bisect_left(fragment_addresses, start):bisect_left(
+                    fragment_addresses, end
+                )
+            ]
+        ]
+        future_matches = [
+            (index, cache.futures[index])
+            for _, index in future_markers[
+                bisect_left(future_addresses, start):bisect_left(
+                    future_addresses, end
+                )
+            ]
+        ]
+        mappings = _source_instruction_mappings(
+            cache=cache,
+            packet=packet,
+            function_start=start,
+            fragments=fragment_matches,
+            futures=future_matches,
+        )
+        future_by_binding: dict[int, list[tuple[int, int]]] = {}
+        for index, future in future_matches:
+            future_by_binding.setdefault(future.bindings_index, []).append(
+                (future.guest_address, index)
+            )
+        source_isa = (
+            MprojIsaState.THUMB.value
+            if str(packet.get("source_isa", "")).startswith("thumb")
+            else MprojIsaState.ARM.value
+        )
+        for mapping in mappings:
+            address = start + int(mapping["source_offset"])
+            key = (address, source_isa, int(mapping.get("source_size", 0)))
+            item = joined.setdefault(
+                key,
+                {"status": 0, "fragment_indices": set(), "future_indices": set()},
+            )
+            candidates = mapping.get("cache_candidates") or []
+            item["fragment_indices"].update(
+                int(candidate["fragment_index"]) for candidate in candidates
+            )
+            future_bindings = [
+                int(value) for value in mapping.get("future_bindings_skipped", [])
+            ]
+            for binding in future_bindings:
+                eligible = [
+                    marker
+                    for marker in future_by_binding.get(binding, ())
+                    if marker[0] < address + max(key[2], 1)
+                ]
+                if eligible:
+                    item["future_indices"].add(max(eligible)[1])
+                item["status"] |= 4
+            if not candidates and not future_bindings:
+                item["status"] |= 8
+
+    records = []
+    record_ids = []
+    for (guest_pc, isa_state, size), item in sorted(joined.items()):
+        body = {
+            "guest_pc": guest_pc,
+            "isa_state": isa_state,
+            "size": size,
+            "status": int(item["status"]),
+            "fragment_indices": sorted(item["fragment_indices"]),
+            "future_indices": sorted(item["future_indices"]),
+        }
+        record = {**body, "record_id": stable_digest(body)}
+        records.append(record)
+        record_ids.append(record["record_id"])
+    if cache_path is None:
+        return records
+    write_gzip_jsonl(cache_path, records)
+    manifest_body = {
+        "schema_version": 1,
+        "cache_version": "source-pc-ownership-join-v1",
+        "identity": identity,
+        "records": len(records),
+        "record_ids_digest": stable_digest(record_ids),
+        "bytes": cache_path.stat().st_size,
+        "sha256": sha256_file(cache_path),
+    }
+    if manifest_path is None:  # pragma: no cover - cache_path establishes it
+        raise AssertionError("ownership cache manifest path is unavailable")
+    write_json(
+        manifest_path,
+        {**manifest_body, "manifest_id": stable_digest(manifest_body)},
+    )
+    return records
+
+
+def _validated_ownership_cache_records(
+    path: Path, manifest: dict[str, Any]
+) -> Iterable[dict[str, Any]]:
+    record_ids: list[str] = []
+    count = 0
+    for record in read_jsonl(path):
+        body = {key: value for key, value in record.items() if key != "record_id"}
+        if record.get("record_id") != stable_digest(body):
+            raise MprojCacheError(
+                "MPROJ_COVERAGE_OWNERSHIP_CACHE: record identity differs"
+            )
+        count += 1
+        record_ids.append(str(record["record_id"]))
+        yield record
+    if (
+        count != int(manifest.get("records", -1))
+        or stable_digest(record_ids) != manifest.get("record_ids_digest")
+    ):
+        raise MprojCacheError(
+            "MPROJ_COVERAGE_OWNERSHIP_CACHE: record accounting differs"
+        )
 
 
 def _validated_static_closure_tiers(
@@ -1016,10 +1233,20 @@ def _validated_e3_campaign_tiers(
         != static_closure_report.get("runtime_sha256")
     ):
         raise MprojCacheError("MPROJ_FRAGMENT_IR_COVERAGE: E3 campaign is stale")
-    if report.get("campaign_version") == "generated-path-differential-merge-v2":
-        campaign_identity = {
-            key: report.get(key)
-            for key in (
+    if report.get("campaign_version") in {
+        "generated-path-differential-merge-v2",
+        "generated-path-differential-merge-v3",
+        "generated-path-differential-merge-v4",
+        "generated-path-differential-merge-v5",
+        "generated-path-differential-merge-v6",
+        "generated-path-differential-merge-v7",
+        "generated-path-differential-merge-v8",
+        "generated-path-differential-merge-v9",
+        "generated-path-differential-merge-v10-internal-entry-anchors",
+        "generated-path-differential-merge-v11-relevant-unit-states",
+        "generated-path-differential-merge-v12-unit-semantic-faults",
+    }:
+        identity_fields = [
                 "schema_version",
                 "cache_sha256",
                 "source_sha256",
@@ -1031,7 +1258,23 @@ def _validated_e3_campaign_tiers(
                 "campaign_version",
                 "shard_campaign_ids_digest",
                 "shard_campaigns",
-            )
+        ]
+        if report.get("campaign_version") in {
+            "generated-path-differential-merge-v3",
+            "generated-path-differential-merge-v4",
+            "generated-path-differential-merge-v5",
+            "generated-path-differential-merge-v6",
+            "generated-path-differential-merge-v7",
+            "generated-path-differential-merge-v8",
+            "generated-path-differential-merge-v9",
+            "generated-path-differential-merge-v10-internal-entry-anchors",
+            "generated-path-differential-merge-v11-relevant-unit-states",
+            "generated-path-differential-merge-v12-unit-semantic-faults",
+        }:
+            identity_fields.insert(5, "boundary_projection_manifest_id")
+            identity_fields.insert(6, "fault_scenario_suite_id")
+        campaign_identity = {
+            key: report.get(key) for key in identity_fields
         }
         shard_ids = report.get("shard_campaign_ids") or []
         if (
@@ -1044,9 +1287,7 @@ def _validated_e3_campaign_tiers(
                 "MPROJ_FRAGMENT_IR_COVERAGE: E3 shard identities differ"
             )
     else:
-        campaign_identity = {
-            key: report.get(key)
-            for key in (
+        identity_fields = [
                 "schema_version",
                 "campaign_version",
                 "cache_sha256",
@@ -1057,8 +1298,38 @@ def _validated_e3_campaign_tiers(
                 "master_seed",
                 "recipe_ids_digest",
                 "selected_decision_ids_digest",
+                "selection_manifest_id",
                 "instruction_limit",
-            )
+        ]
+        if report.get("campaign_version") in {
+            "generated-path-differential-v3",
+            "generated-path-differential-v4",
+            "generated-path-differential-v5",
+            "generated-path-differential-v6",
+            "generated-path-differential-v7",
+            "generated-path-differential-v8",
+            "generated-path-differential-v9",
+            "generated-path-differential-v10-internal-entry-anchors",
+            "generated-path-differential-v11-relevant-unit-states",
+            "generated-path-differential-v12-unit-semantic-faults",
+        }:
+            identity_fields.insert(6, "boundary_projection_manifest_id")
+            identity_fields.insert(7, "fault_scenario_suite_id")
+            identity_fields.insert(-1, "required_fault_scenario_ids_digest")
+        if report.get("campaign_version") in {
+            "generated-path-differential-v4",
+            "generated-path-differential-v5",
+            "generated-path-differential-v6",
+            "generated-path-differential-v7",
+            "generated-path-differential-v8",
+            "generated-path-differential-v9",
+            "generated-path-differential-v10-internal-entry-anchors",
+            "generated-path-differential-v11-relevant-unit-states",
+            "generated-path-differential-v12-unit-semantic-faults",
+        }:
+            identity_fields.insert(-1, "fault_scenario_planning_failures")
+        campaign_identity = {
+            key: report.get(key) for key in identity_fields
         }
     if report.get("campaign_id") != stable_digest(campaign_identity):
         raise MprojCacheError(
@@ -1093,11 +1364,23 @@ def _validated_e3_campaign_tiers(
             or record.get("source_sha256") != source_sha256
             or record.get("runtime_sha256") != report.get("runtime_sha256")
             or record.get("backend_id") != report.get("backend_id")
+            or record.get("boundary_projection_manifest_id")
+            != report.get("boundary_projection_manifest_id")
         ):
             raise MprojCacheError(
                 "MPROJ_FRAGMENT_IR_COVERAGE: E3 promotion is stale or duplicate"
             )
-        if report.get("campaign_version") == "generated-path-differential-merge-v2":
+        if report.get("campaign_version") in {
+            "generated-path-differential-merge-v2",
+            "generated-path-differential-merge-v3",
+            "generated-path-differential-merge-v4",
+            "generated-path-differential-merge-v5",
+            "generated-path-differential-merge-v6",
+            "generated-path-differential-merge-v7",
+            "generated-path-differential-merge-v8",
+            "generated-path-differential-merge-v9",
+            "generated-path-differential-merge-v10-internal-entry-anchors",
+        }:
             if record.get("shard_campaign_id") not in (
                 report.get("shard_campaign_ids") or []
             ):
@@ -1128,6 +1411,7 @@ def _validated_e3_campaign_tiers(
                 or record.get("unvisited_outcome_ids")
                 or record.get("unvisited_exit_ids")
                 or record.get("unvisited_fault_ids")
+                or record.get("unvisited_fault_scenario_ids")
                 or not mutation.get("all_mutations_detected")
             ):
                 raise MprojCacheError(

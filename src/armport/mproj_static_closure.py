@@ -21,9 +21,13 @@ from .mproj_bridge import (
     _validate_cache_source_identity,
 )
 from .mproj_dispatcher import MprojDispatchKey
+from .mproj_fault_metadata import (
+    MPROJ_FAULT_METADATA_BACKEND_VERSION,
+    MPROJ_FAULT_METADATA_SCHEMA_VERSION,
+)
 
 MPROJ_STATIC_CLOSURE_SCHEMA_VERSION = 1
-MPROJ_STATIC_CLOSURE_BACKEND_VERSION = "capstone-cfg-dataflow-v1"
+MPROJ_STATIC_CLOSURE_BACKEND_VERSION = "capstone-cfg-dataflow-exit-identity-v3-metadata-state"
 _EMPTY_SLOT = 0xFFFF_FFFF
 
 
@@ -631,6 +635,10 @@ def _required_fragment_exits(edges: list[dict[str, Any]]) -> list[dict[str, Any]
             "target_kind": target_kind,
             "target_code_offset": edge.get("target_code_offset"),
             "resolver_path": edge.get("resolver_path"),
+            "target_fragment_indices": edge.get("target_fragment_indices", []),
+            "target_future_index": edge.get("target_future_index"),
+            "target_binding_indices": edge.get("target_binding_indices", []),
+            "target_code_sha256": edge.get("target_code_sha256"),
         }
         exit_id = stable_digest(body)
         if exit_id not in seen:
@@ -993,8 +1001,8 @@ def _validate_fault_metadata_records(
         ):
             raise MprojCacheError("MPROJ_E2_FAULT_METADATA: record is stale")
         if (
-            record.get("schema_version") != 1
-            or record.get("backend_version") != "mx64-v15-metadata-decode-v1"
+            record.get("schema_version") != MPROJ_FAULT_METADATA_SCHEMA_VERSION
+            or record.get("backend_version") != MPROJ_FAULT_METADATA_BACKEND_VERSION
         ):
             raise MprojCacheError("MPROJ_E2_FAULT_METADATA: decoder is unsupported")
         digest = str(record.get("metadata_sha256", ""))
