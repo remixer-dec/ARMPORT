@@ -1,5 +1,100 @@
 # ARMport progress
 
+## 2026-08-13 — NS4 v7 exact memory-contract publication
+
+Published the fail-closed v7 general memory-contract expansion.  The final
+post-ASR-tightening corpus contains 4,656 FMOD and 93,955 MBExp units.  Their
+static source-PC union is 171,963 / 565,652 (30.400847%); this is an execution
+ceiling, not an E3 claim.  Compared with v6, v7 defines 679 new FMOD identities
+and 20,972 new MBExp identities while retiring 49 and 291 identities whose
+descriptors changed.
+
+The same-backend official merge promotes 4,419 / 4,656 FMOD units and 88,431 /
+93,955 MBExp units.  Exact promoted coverage is 6,953 / 44,191 FMOD PCs and
+152,529 / 521,461 MBExp PCs: **159,482 / 565,652 (28.194367%) combined**.
+This is a gain of **36,873 exact PCs** over v6 and leaves 123,344 PCs to the
+NS4 50% gate.  Coverage summary ID is
+`c53f8fb21f7f66d6049c1ed0892340b4b4ddb9d5afd8364a18120118ab6efe66`.
+Promotion remains fail closed: FMOD has 38 no-witness and 199 incomplete
+units; MBExp has 1,249 no-witness and 4,275 incomplete units.
+Explicit infrastructure errors are one FMOD fault-address projection plus 227
+MBExp fault-address projections, 178 multi-address state conflicts, and 31
+bounded-stack materializations.
+
+Execution was restricted to new unit IDs.  The first MBExp launch exposed
+that retained proof state grows beyond the sharding planner's 1.1-GiB RSS
+estimate, so concurrency was reduced from six to three before memory pressure
+became unsafe.  The three interrupted shards resumed through the
+content-addressed cache; their successful obligations were not recomputed.
+The reverse pass had zero successful-result cache misses.  Failing obligations
+remain deliberately uncached and therefore appear as small miss counts without
+writes.
+
+Reverse replay also found a general cold/warm ordering defect: cold execution
+retained the last passing mutation proof while cache replay retained the
+lexicographically first.  Both paths now choose the canonical minimum witness.
+All **42 artifacts across seven forward/reverse pairs are byte-identical**;
+determinism ID is
+`7b5f8a52d1cf65540eb368a40f4be28562315da9cdcee459fe82030c6f3ff43c`.
+The consolidated Milestone R suite passes 42 tests with five expected skips.
+
+V7 completes the width, scalar/vector memory, PC-literal, native-stack
+separation, metadata-PC event grouping, cached delta execution, and exact
+publication slice.  NS4 itself is not complete because the 50% gate remains
+open.  The next high-leverage work is the 2,233 guest-PC-set mismatch family,
+the 1,015 event-count mismatch family, then source CFG, endpoint/ownership,
+atomic/exclusive, and typed helper/runtime contracts.
+
+## 2026-08-12 — NS4 v7 general memory-contract checkpoint
+
+Completed a broad, fail-closed memory-contract expansion after the v6 commit.
+The builder now reports rejected memory intervals by stable semantic family,
+unique source-PC mass, source/cache mnemonic distribution, and address-base
+distribution.  This exposed and fixed the largest correctness bug: AArch64
+`LDRB/STRB` and `LDRH/STRH` widths had been inferred from their `W` register
+rather than the opcode.  ARM conditional suffixes, signed narrow loads, and
+all four LDM/STM addressing modes are normalized without library-specific
+rules.
+
+The next family adds exact scalar FP and NEON memory contracts (`VLDR/VSTR`,
+`VLD1/VST1`, and AArch64 `S/D/Q` or arrangement widths), architectural
+ARM/Thumb PC-relative literal addresses, metadata-guest-PC event grouping, and
+separation of AArch64 native-stack spill traffic from guest memory (`x13`
+remains guest SP).  Immutable source literal reads compiled into immediates are
+admitted without inventing cache faults.  Unsupported ASR/LSR/ROR indexed
+addresses, exclusives/atomics, ambiguous event sets, and multi-register VFP
+forms still fail closed.
+
+The last fully measured static build, before the final unsupported-shift
+tightening, produced:
+
+| Library | v6 units | v7 candidate units | Candidate unit PCs | Marginal unit PCs |
+| --- | ---: | ---: | ---: | ---: |
+| `libfmodex.so` | 4,026 | 4,656 | 7,340 | +1,131 |
+| `libMBExpMobile.so` | 73,274 | 93,999 | 164,752 | +44,932 |
+| Combined | 77,300 | **98,655** | **172,092 / 565,652 (30.423653%)** | **+46,063** |
+
+These are static candidates, not promoted E3.  The final fail-closed shift
+tightening removes at least the nine ASR-indexed canary units and requires one
+fresh construction before publication.  Official E3 therefore remains the v6
+**122,609 / 565,652 (21.675695%)** result.
+
+A stratified new-unit canary exercised 512 units.  FMOD promoted 112/128
+(87.5%) with zero execution errors.  MBExp promoted 274/384 (71.4%); its 233
+per-obligation errors were concentrated in 13 units: nine unsupported shifted
+addresses (now rejected statically), three conflicting multi-address state
+systems, and one cache/source address disagreement.  The remaining lower-tier
+units were ordinary no-witness or incomplete-obligation outcomes.  The cache
+retained 4,018 successful new obligation results.
+
+One consolidated validation passed 42 Milestone R tests with five expected
+skips, `compileall`, and `git diff --check`.  Next: rebuild the tightened v7
+set, prioritize new units by uncovered PCs and observed family promotion rate,
+execute only cache misses with memory-aware shards, reverse replay, and publish
+same-identity exact coverage.  After that, resume the 2,233 guest-PC-set and
+1,015 event-count mismatch families, then source CFG and endpoint/ownership
+work.
+
 ## 2026-08-12 — NS4 v6 CFG/memory publication
 
 Published the first fail-closed acyclic-CFG and per-event memory-contract
