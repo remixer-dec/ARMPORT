@@ -3604,6 +3604,13 @@ def _unit_source_fault_address(
         raise MprojCacheError(
             "MPROJ_FAULT_SCENARIO_ADDRESS: paired source address is missing"
         )
+    absolute = address.get("absolute")
+    if absolute is not None:
+        if not isinstance(absolute, int) or not 0 <= absolute <= 0xFFFF_FFFF:
+            raise MprojCacheError(
+                "MPROJ_FAULT_SCENARIO_ADDRESS: paired absolute address is invalid"
+            )
+        return absolute
     base = _arm_gpr_index(str(address.get("base", "")))
     index_name = address.get("index")
     index = _arm_gpr_index(str(index_name)) if index_name is not None else None

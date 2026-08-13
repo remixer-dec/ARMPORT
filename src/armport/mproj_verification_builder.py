@@ -56,8 +56,8 @@ from .mproj_verification_ir import (
 )
 
 
-MPROJ_VERIFICATION_BUILDER_SCHEMA_VERSION = 4
-MPROJ_VERIFICATION_BUILDER_VERSION = "paired-metadata-acyclic-direct-cfg-v6"
+MPROJ_VERIFICATION_BUILDER_SCHEMA_VERSION = 5
+MPROJ_VERIFICATION_BUILDER_VERSION = "paired-metadata-acyclic-direct-cfg-v7"
 _EMPTY_SLOT = 0xFFFF_FFFF
 _LIVE_BOUNDARY_STATE = (
     "bounded_memory",
@@ -233,6 +233,12 @@ def build_mproj_verification_units(
     used_anchors: dict[str, MprojBlockAnchor] = {}
     rejections: list[MprojVerificationUnitRejection] = []
     metadata_interval_rejections: Counter[str] = Counter()
+    metadata_memory_rejection_intervals: Counter[str] = Counter()
+    metadata_memory_rejection_pcs: defaultdict[str, set[int]] = defaultdict(set)
+    metadata_memory_source_mnemonics: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    metadata_memory_cache_mnemonics: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    metadata_memory_source_bases: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    metadata_memory_cache_bases: defaultdict[str, Counter[str]] = defaultdict(Counter)
     metadata_anchor_count = 0
     fragments_with_metadata_anchors = 0
     active = sorted(
@@ -253,7 +259,12 @@ def build_mproj_verification_units(
         )
         metadata_anchor_count += len(anchors)
         fragments_with_metadata_anchors += bool(anchors)
-        metadata_units, metadata_reasons, metadata_used_anchors = (
+        (
+            metadata_units,
+            metadata_reasons,
+            metadata_used_anchors,
+            metadata_memory_rejections,
+        ) = (
             _build_metadata_linear_units(
                 cache=cache,
                 source_sha256=source_sha256,
@@ -269,6 +280,18 @@ def build_mproj_verification_units(
             )
         )
         metadata_interval_rejections.update(metadata_reasons)
+        for profile in metadata_memory_rejections:
+            family = str(profile["family"])
+            metadata_memory_rejection_intervals[family] += 1
+            metadata_memory_rejection_pcs[family].update(profile["source_pcs"])
+            metadata_memory_source_mnemonics[family].update(
+                profile["source_mnemonics"]
+            )
+            metadata_memory_cache_mnemonics[family].update(
+                profile["cache_mnemonics"]
+            )
+            metadata_memory_source_bases[family].update(profile["source_bases"])
+            metadata_memory_cache_bases[family].update(profile["cache_bases"])
         if metadata_units:
             units.extend(metadata_units)
             used_anchors.update(
@@ -349,6 +372,29 @@ def build_mproj_verification_units(
         "metadata_interval_rejection_counts": dict(
             sorted(metadata_interval_rejections.items())
         ),
+        "metadata_memory_rejection_profiles": [
+            {
+                "family": family,
+                "intervals": metadata_memory_rejection_intervals[family],
+                "unique_source_pcs": len(metadata_memory_rejection_pcs[family]),
+                "source_pcs_digest": stable_digest(
+                    sorted(metadata_memory_rejection_pcs[family])
+                ),
+                "source_mnemonic_counts": dict(
+                    sorted(metadata_memory_source_mnemonics[family].items())
+                ),
+                "cache_mnemonic_counts": dict(
+                    sorted(metadata_memory_cache_mnemonics[family].items())
+                ),
+                "source_base_counts": dict(
+                    sorted(metadata_memory_source_bases[family].items())
+                ),
+                "cache_base_counts": dict(
+                    sorted(metadata_memory_cache_bases[family].items())
+                ),
+            }
+            for family in sorted(metadata_memory_rejection_intervals)
+        ],
         "all_active_fragments_accounted": accounted_fragments == active,
         "accounted_fragment_indices_digest": stable_digest(accounted_fragments),
         "unit_manifest_id": manifest["manifest_id"],
@@ -489,6 +535,7 @@ def _build_metadata_linear_units(
     tuple[MprojVerificationUnit, ...],
     Counter[str],
     tuple[MprojBlockAnchor, ...],
+    tuple[dict[str, Any], ...],
 ]:
     """Build independently materializable straight-line anchor-to-anchor units.
 
@@ -501,10 +548,11 @@ def _build_metadata_linear_units(
     """
 
     reasons: Counter[str] = Counter()
+    memory_rejections: list[dict[str, Any]] = []
     if not anchors or not source_instructions or len(source_instructions) != len(
         source_effects
     ):
-        return (), reasons, ()
+        return (), reasons, (), ()
     fragment_index = int(graph_record["record_index"])
     fragment = cache.fragments[fragment_index]
     fragment_start = fragment.code_offset_instructions * 4
@@ -514,7 +562,7 @@ def _build_metadata_linear_units(
         fragment.guest_id, fragment.bindings_index
     ):
         reasons["MPROJ_UNIT_BUILD_METADATA_FRAGMENT_ENTRY_AMBIGUOUS"] += 1
-        return (), reasons, ()
+        return (), reasons, (), ()
 
     anchors_by_offset: dict[int, list[MprojBlockAnchor]] = defaultdict(list)
     for anchor in anchors:
@@ -539,7 +587,7 @@ def _build_metadata_linear_units(
         if len(values) == 1
     }
     if not exact_anchors:
-        return (), reasons, ()
+        return (), reasons, (), ()
 
     instruction_effects = {
         instruction.identity: effect
@@ -659,17 +707,22 @@ def _build_metadata_linear_units(
             reasons["MPROJ_UNIT_BUILD_METADATA_CACHE_CFG_NOT_LINEAR"] += 1
             continue
         memory = cache_semantics["memory"]
-        cache_has_memory = any(
+        raw_cache_has_memory = any(
             int(memory[name]) for name in ("read", "write", "unknown")
         )
-        memory_contracts = (
-            _ordered_memory_access_contracts(
+        memory_contracts, memory_rejection_family = (
+            _analyze_ordered_memory_access_contracts(
                 cache_code=cache_code,
                 cache_start=cache_start,
                 source_effects=source_memory_effects,
+                metadata_events=metadata_events,
             )
-            if cache_has_memory and source_memory_effects
-            else ()
+            if raw_cache_has_memory or source_memory_effects
+            else ((), None)
+        )
+        cache_has_memory = bool(
+            raw_cache_has_memory
+            and memory_rejection_family != "cache_private_memory_only"
         )
         legacy_memory_contract = bool(
             memory_contracts
@@ -698,8 +751,26 @@ def _build_metadata_linear_units(
             or not legacy_memory_contract and not fault_metadata
         ):
             reasons["MPROJ_UNIT_BUILD_METADATA_MEMORY_CONTRACT_REQUIRED"] += 1
+            memory_rejections.append(
+                _memory_contract_rejection_profile(
+                    family=(
+                        memory_rejection_family
+                        if not memory_contracts
+                        else "fault_metadata_unpaired"
+                    ),
+                    selected=selected,
+                    source_effects=source_memory_effects,
+                    cache_code=cache_code,
+                    cache_start=cache_start,
+                )
+            )
             continue
-        if source_memory_effects and not cache_has_memory:
+        immutable_source_literals = bool(
+            source_memory_effects
+            and not cache_has_memory
+            and _source_memory_is_immutable_literal_only(source_memory_effects)
+        )
+        if source_memory_effects and not cache_has_memory and not immutable_source_literals:
             reasons["MPROJ_UNIT_BUILD_METADATA_MEMORY_PAIRING_AMBIGUOUS"] += 1
             continue
         memory_accesses: tuple[dict[str, Any], ...] = ()
@@ -969,7 +1040,12 @@ def _build_metadata_linear_units(
         if start_anchor is not None:
             used[start_anchor.anchor_id] = start_anchor
 
-    return tuple(units), reasons, tuple(used.values())
+    return (
+        tuple(units),
+        reasons,
+        tuple(used.values()),
+        tuple(memory_rejections),
+    )
 
 
 def _construction_rejection(
@@ -1832,8 +1908,12 @@ def _single_memory_access_contract(
 
 
 def _is_source_memory_effect(effect: Mapping[str, Any]) -> bool:
-    mnemonic = str(effect.get("mnemonic", "")).lower()
-    return mnemonic.startswith(("ldr", "str", "ldm", "stm")) or mnemonic in {
+    mnemonic = _normalized_arm_memory_mnemonic(
+        str(effect.get("mnemonic", "")).lower()
+    )
+    return mnemonic.startswith(
+        ("ldr", "str", "ldm", "stm", "vldr", "vstr", "vld1.", "vst1.")
+    ) or mnemonic in {
         "push",
         "pop",
     }
@@ -1853,13 +1933,35 @@ def _ordered_memory_access_contracts(
     address remain rejected.
     """
 
+    contracts, _ = _analyze_ordered_memory_access_contracts(
+        cache_code=cache_code,
+        cache_start=cache_start,
+        source_effects=source_effects,
+    )
+    return contracts
+
+
+def _analyze_ordered_memory_access_contracts(
+    *,
+    cache_code: bytes,
+    cache_start: int,
+    source_effects: tuple[Mapping[str, Any], ...],
+    metadata_events: tuple[Any, ...] | None = None,
+) -> tuple[tuple[dict[str, Any], ...], str | None]:
+    """Return an exact contract or one stable, broadly actionable family.
+
+    The family is diagnostic only: it never relaxes admission.  Keeping the
+    classification beside the pairing algorithm prevents a reporting tool
+    from drifting away from the actual fail-closed decision.
+    """
+
     import capstone
 
     source_events: list[dict[str, Any]] = []
     for effect in source_effects:
         values = _source_memory_events(effect)
         if not values:
-            return ()
+            return (), "source_event_shape_unsupported"
         source_events.extend(values)
 
     decoder = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
@@ -1867,23 +1969,170 @@ def _ordered_memory_access_contracts(
     decoder.skipdata = False
     instructions = tuple(decoder.disasm(cache_code, cache_start))
     cache_events: list[dict[str, Any]] = []
+    private_cache_events = 0
     for instruction in instructions:
         if any(operand.type == capstone.CS_OP_MEM for operand in instruction.operands):
             values = _cache_memory_events(instruction)
             if not values:
-                return ()
-            cache_events.extend(values)
-    if len(source_events) != len(cache_events) or not source_events:
-        return ()
+                mnemonic = instruction.mnemonic.lower()
+                if mnemonic.startswith(
+                    ("ldxr", "ldaxr", "ldxp", "ldaxp", "stxr", "stlxr", "stxp", "stlxp", "cas", "swp")
+                ):
+                    family = "cache_atomic_or_exclusive"
+                elif any(
+                    instruction.reg_name(operand.reg).lower().startswith(
+                        ("b", "h", "s", "d", "q", "v")
+                    )
+                    for operand in instruction.operands
+                    if operand.type == capstone.CS_OP_REG
+                ):
+                    family = "cache_vector_or_fp"
+                else:
+                    family = "cache_event_shape_unsupported"
+                return (), family
+            for value in values:
+                if value.get("cache_base") == "sp":
+                    private_cache_events += 1
+                else:
+                    cache_events.append(value)
+    if not source_events and not cache_events and private_cache_events:
+        return (), "cache_private_memory_only"
+    if not source_events and cache_events:
+        return (), "cache_memory_without_source_event"
+    if source_events and not cache_events:
+        return (), "source_memory_without_cache_event"
+    if source_events and cache_events and metadata_events is not None:
+        return _pair_memory_events_by_fault_metadata(
+            source_events=source_events,
+            cache_events=cache_events,
+            metadata_events=metadata_events,
+        )
+    if len(source_events) != len(cache_events):
+        return (), "event_count_mismatch"
     result = []
     for source, cached in zip(source_events, cache_events):
-        if (source["access_class"], source["access_size"]) != (
-            cached["access_class"],
-            cached["access_size"],
-        ):
-            return ()
-        result.append({**source, **cached})
-    return tuple(result)
+        if source["access_class"] != cached["access_class"]:
+            return (), "event_access_class_mismatch"
+        if source["access_size"] != cached["access_size"]:
+            return (), "event_width_mismatch"
+        result.append(
+            {
+                **source,
+                **{key: value for key, value in cached.items() if key != "cache_base"},
+            }
+        )
+    return tuple(result), None
+
+
+def _pair_memory_events_by_fault_metadata(
+    *,
+    source_events: list[dict[str, Any]],
+    cache_events: list[dict[str, Any]],
+    metadata_events: tuple[Any, ...],
+) -> tuple[tuple[dict[str, Any], ...], str | None]:
+    """Pair events inside each exact metadata-declared source instruction."""
+
+    guest_pcs_by_offset: defaultdict[int, set[int]] = defaultdict(set)
+    for event in metadata_events:
+        if event.kind == "fault_point":
+            guest_pcs_by_offset[int(event.cache_instruction_offset)].add(
+                int(event.guest_pc) & ~1
+            )
+    source_by_pc: defaultdict[int, list[dict[str, Any]]] = defaultdict(list)
+    source_pc_order: list[int] = []
+    for event in source_events:
+        pc = event.get("source_guest_pc")
+        if not isinstance(pc, int):
+            return (), "source_event_pc_missing"
+        if pc not in source_by_pc:
+            source_pc_order.append(pc)
+        source_by_pc[pc].append(event)
+    cache_by_pc: defaultdict[int, list[dict[str, Any]]] = defaultdict(list)
+    for event in cache_events:
+        pcs = guest_pcs_by_offset.get(int(event["cache_instruction_offset"]), set())
+        if len(pcs) != 1:
+            return (), "cache_event_fault_metadata_ambiguous"
+        cache_by_pc[next(iter(pcs))].append(event)
+    if set(source_by_pc) != set(cache_by_pc):
+        return (), "event_guest_pc_set_mismatch"
+    result: list[dict[str, Any]] = []
+    for pc in source_pc_order:
+        sources = source_by_pc[pc]
+        cached = cache_by_pc[pc]
+        if len(sources) != len(cached):
+            return (), "event_count_mismatch"
+        for source, cache_event in zip(sources, cached, strict=True):
+            if source["access_class"] != cache_event["access_class"]:
+                return (), "event_access_class_mismatch"
+            if source["access_size"] != cache_event["access_size"]:
+                return (), "event_width_mismatch"
+            result.append(
+                {
+                    **source,
+                    **{
+                        key: value
+                        for key, value in cache_event.items()
+                        if key != "cache_base"
+                    },
+                }
+            )
+    return tuple(result), None
+
+
+def _source_memory_is_immutable_literal_only(
+    effects: tuple[Mapping[str, Any], ...],
+) -> bool:
+    events = [event for effect in effects for event in _source_memory_events(effect)]
+    return bool(events) and all(
+        event["access_class"] == "read"
+        and isinstance(event.get("source_address"), Mapping)
+        and isinstance(event["source_address"].get("absolute"), int)
+        for event in events
+    )
+
+
+def _memory_contract_rejection_profile(
+    *,
+    family: str | None,
+    selected: tuple[MprojSourceInstruction, ...],
+    source_effects: tuple[Mapping[str, Any], ...],
+    cache_code: bytes,
+    cache_start: int,
+) -> dict[str, Any]:
+    """Describe rejected intervals without retaining their large PC sets."""
+
+    import capstone
+
+    decoder = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
+    decoder.detail = True
+    decoder.skipdata = False
+    instructions = tuple(decoder.disasm(cache_code, cache_start))
+    return {
+        "family": family or "unclassified",
+        "source_pcs": tuple(item.guest_pc for item in selected),
+        "source_mnemonics": tuple(
+            str(effect.get("mnemonic", "unknown")).lower()
+            for effect in source_effects
+        ),
+        "source_bases": tuple(
+            str(operand.get("base") or "none").lower()
+            for effect in source_effects
+            for operand in effect.get("operands", ())
+            if isinstance(operand, Mapping) and operand.get("type") == "memory"
+        ),
+        "cache_mnemonics": tuple(
+            instruction.mnemonic.lower()
+            for instruction in instructions
+        ),
+        "cache_bases": tuple(
+            instruction.reg_name(operand.mem.base).lower()
+            if operand.mem.base
+            else "none"
+            for instruction in instructions
+            for operand in instruction.operands
+            if operand.type == capstone.CS_OP_MEM
+        ),
+    }
 
 
 def _paired_fault_metadata(
@@ -1938,7 +2187,8 @@ def _paired_fault_metadata(
 
 
 def _source_memory_events(effect: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
-    mnemonic = str(effect.get("mnemonic", "")).lower()
+    encoded_mnemonic = str(effect.get("mnemonic", "")).lower()
+    mnemonic = _normalized_arm_memory_mnemonic(encoded_mnemonic)
     operands = tuple(effect.get("operands", ()))
     memory = next(
         (
@@ -1950,21 +2200,55 @@ def _source_memory_events(effect: Mapping[str, Any]) -> tuple[dict[str, Any], ..
     )
     access_class = (
         "read"
-        if mnemonic.startswith("ldr") or mnemonic in {"ldm", "ldmia", "pop"}
+        if mnemonic.startswith(("ldr", "ldm", "vldr", "vld1."))
+        or mnemonic == "pop"
         else "write"
-        if mnemonic.startswith("str") or mnemonic in {"stm", "stmia", "push"}
+        if mnemonic.startswith(("str", "stm", "vstr", "vst1."))
+        or mnemonic == "push"
         else None
     )
     if access_class is None:
         return ()
-    widths = {"ldrb": 1, "strb": 1, "ldrh": 2, "strh": 2}
-    size = widths.get(mnemonic, 4)
+    scalar_size = (
+        1
+        if mnemonic in {"ldrb", "ldrsb", "strb"}
+        else 2
+        if mnemonic in {"ldrh", "ldrsh", "strh"}
+        else 4
+    )
     register_operands = [
         item
         for item in operands
         if isinstance(item, Mapping) and item.get("type") == "register"
     ]
-    if mnemonic in {"ldm", "ldmia", "stm", "stmia", "push", "pop"}:
+    if mnemonic.startswith(("vldr", "vstr", "vld1.", "vst1.")):
+        if memory is None:
+            return ()
+        base = str(memory.get("base") or "").lower()
+        index_name = memory.get("index")
+        index = str(index_name).lower() if index_name is not None else None
+        transferred = register_operands
+        if not transferred or index is not None:
+            return ()
+        names = [str(item.get("name", "")).lower() for item in transferred]
+        if mnemonic.startswith(("vldr", "vstr")):
+            if len(names) != 1 or not names[0].startswith(("s", "d")):
+                return ()
+            size = 4 if names[0].startswith("s") else 8
+        else:
+            if any(not name.startswith(("d", "q")) for name in names):
+                return ()
+            size = sum(8 if name.startswith("d") else 16 for name in names)
+        address = _source_scalar_address(
+            effect=effect,
+            base=base,
+            index=None,
+            memory=memory,
+        )
+        if address is None:
+            return ()
+        addresses = [address]
+    elif mnemonic.startswith(("ldm", "stm")) or mnemonic in {"push", "pop"}:
         if mnemonic in {"push", "pop"}:
             base = "sp"
             transferred = register_operands
@@ -1975,41 +2259,60 @@ def _source_memory_events(effect: Mapping[str, Any]) -> tuple[dict[str, Any], ..
             transferred = register_operands[1:]
         if base not in {"sp", "r13"} and _guest_gpr_index(base) is None:
             return ()
-        displacement = -4 * len(transferred) if mnemonic == "push" else 0
+        mode = (
+            "db"
+            if mnemonic == "push"
+            else "ia"
+            if mnemonic == "pop" or mnemonic in {"ldm", "stm"}
+            else mnemonic[3:]
+        )
+        if mode not in {"ia", "ib", "da", "db"} or not transferred:
+            return ()
+        displacement = {
+            "ia": 0,
+            "ib": 4,
+            "da": -4 * (len(transferred) - 1),
+            "db": -4 * len(transferred),
+        }[mode]
         addresses = [
             {"base": base, "index": None, "displacement": displacement + 4 * index,
              "scale": 1, "shift_type": 0, "shift_value": 0}
             for index in range(len(transferred))
         ]
+        size = 4
     else:
         if memory is None:
             return ()
         base = str(memory.get("base") or "").lower()
         index_name = memory.get("index")
         index = str(index_name).lower() if index_name is not None else None
-        if (
-            (base not in {"sp", "r13"} and _guest_gpr_index(base) is None)
-            or (index is not None and _guest_gpr_index(index) is None)
-            or index == base
-        ):
+        address = _source_scalar_address(
+            effect=effect,
+            base=base,
+            index=index,
+            memory=memory,
+        )
+        if address is None:
             return ()
         count = 2 if mnemonic in {"ldrd", "strd"} else 1
         addresses = [
-            {
-                "base": base,
-                "index": index,
-                "displacement": int(memory.get("displacement", 0)) + size * ordinal,
-                "scale": int(memory.get("scale", 1)),
-                "shift_type": int(memory.get("shift_type", 0)),
-                "shift_value": int(memory.get("shift_value", 0)),
-            }
+            (
+                {"absolute": int(address["absolute"]) + scalar_size * ordinal}
+                if "absolute" in address
+                else {
+                    **address,
+                    "displacement": int(address.get("displacement", 0))
+                    + scalar_size * ordinal,
+                }
+            )
             for ordinal in range(count)
         ]
+        size = scalar_size
     return tuple(
         {
             "access_class": access_class,
             "access_size": size,
-            "source_mnemonic": mnemonic,
+            "source_mnemonic": encoded_mnemonic,
             "source_address": address,
             "source_writeback": bool(effect.get("writeback")),
             "source_effect_id": str(effect["effect_id"]),
@@ -2037,25 +2340,127 @@ def _cache_memory_events(instruction: Any) -> tuple[dict[str, Any], ...]:
     registers = [item for item in instruction.operands if item.type == capstone.CS_OP_REG]
     if access_class is None or len(memory) != 1 or not registers:
         return ()
+    vector_structure = mnemonic in {"ld1", "st1"}
     pair = mnemonic.startswith(("ldp", "stp", "ldnp", "stnp"))
-    transferred = registers[:2] if pair else registers[:1]
+    transferred = registers if vector_structure else registers[:2] if pair else registers[:1]
     if pair and len(transferred) != 2:
         return ()
     names = [instruction.reg_name(item.reg).lower() for item in transferred]
-    if any(not name.startswith(("w", "x")) for name in names):
+    memory_base = (
+        instruction.reg_name(memory[0].mem.base).lower()
+        if memory[0].mem.base
+        else "none"
+    )
+    if vector_structure:
+        if any(not name.startswith("v") for name in names):
+            return ()
+        import re
+
+        arrangements = re.findall(r"v\d+\.(\d+)([bhsd])", instruction.op_str.lower())
+        lane_width = {"b": 1, "h": 2, "s": 4, "d": 8}
+        if len(arrangements) != len(names):
+            return ()
+        sizes = [int(lanes) * lane_width[kind] for lanes, kind in arrangements]
+    elif any(not name.startswith(("w", "x", "s", "d", "q")) for name in names):
         return ()
-    sizes = [8 if name.startswith("x") else 4 for name in names]
+    elif mnemonic.startswith(("ldrb", "ldurb", "ldrsb", "ldursb", "strb", "sturb")):
+        sizes = [1] * len(names)
+    elif mnemonic.startswith(("ldrh", "ldurh", "ldrsh", "ldursh", "strh", "sturh")):
+        sizes = [2] * len(names)
+    elif mnemonic.startswith(("ldrsw", "ldursw")):
+        sizes = [4] * len(names)
+    else:
+        sizes = [
+            8 if name.startswith(("x", "d")) else 16 if name.startswith("q") else 4
+            for name in names
+        ]
+    if vector_structure:
+        sizes = [sum(sizes)]
     return tuple(
         {
             "cache_instruction_offset": int(instruction.address),
             "cache_mnemonic": mnemonic,
             "cache_writeback": bool(getattr(instruction, "writeback", False)),
+            "cache_base": memory_base,
             "cache_event_subordinal": ordinal,
             "access_class": access_class,
             "access_size": size,
         }
         for ordinal, size in enumerate(sizes)
     )
+
+
+def _normalized_arm_memory_mnemonic(mnemonic: str) -> str:
+    """Remove only ARM condition suffixes, preserving addressing modes."""
+
+    conditions = {
+        "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc",
+        "hi", "ls", "ge", "lt", "gt", "le", "al",
+    }
+    bases = (
+        "ldrsb", "ldrsh", "ldrb", "ldrh", "ldrd", "ldr",
+        "strb", "strh", "strd", "str",
+        "ldmia", "ldmib", "ldmda", "ldmdb", "ldm",
+        "stmia", "stmib", "stmda", "stmdb", "stm",
+        "vldr", "vstr", "vld1.8", "vld1.16", "vld1.32", "vld1.64",
+        "vst1.8", "vst1.16", "vst1.32", "vst1.64",
+        "push", "pop",
+    )
+    for base in bases:
+        if mnemonic == base or (
+            mnemonic.startswith(base) and mnemonic[len(base):] in conditions
+        ):
+            return base
+    return mnemonic
+
+
+def _source_scalar_address(
+    *,
+    effect: Mapping[str, Any],
+    base: str,
+    index: str | None,
+    memory: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Normalize one exact ARM effective-address equation.
+
+    ARM/Thumb PC-relative literal bases are architectural constants at a
+    decoded instruction and therefore do not depend on generated live state.
+    """
+
+    displacement = int(memory.get("displacement", 0))
+    shift_value = int(memory.get("shift_value", 0))
+    shift_type = int(memory.get("shift_type", 0))
+    # The current execution address projector implements immediate LSL only.
+    # Other ARM shifts must remain outside the unit pool until that projector's
+    # backend identity is deliberately advanced.
+    if index is not None and shift_value and shift_type != 2:
+        return None
+    if base == "pc":
+        if index is not None:
+            return None
+        guest_pc = effect.get("guest_pc")
+        isa_state = effect.get("isa_state")
+        if guest_pc is None or isa_state not in {"arm", "thumb"}:
+            return None
+        pc = int(str(guest_pc), 0)
+        architectural_pc = pc + 8 if isa_state == "arm" else (pc + 4) & ~3
+        return {
+            "absolute": (architectural_pc + displacement) & 0xFFFF_FFFF,
+        }
+    if (
+        (base not in {"sp", "r13"} and _guest_gpr_index(base) is None)
+        or (index is not None and _guest_gpr_index(index) is None)
+        or index == base
+    ):
+        return None
+    return {
+        "base": base,
+        "index": index,
+        "displacement": displacement,
+        "scale": int(memory.get("scale", 1)),
+        "shift_type": shift_type,
+        "shift_value": shift_value,
+    }
 
 
 def _guest_gpr_index(name: str) -> int | None:

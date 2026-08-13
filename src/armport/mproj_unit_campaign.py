@@ -444,7 +444,9 @@ def execute_mproj_verification_unit_campaign(
                 mutation_proof=(proof.as_record() if proof is not None else None),
             )
             if proof is not None:
-                streamed_cached_proofs[unit.unit_id] = (witness, proof)
+                prior = streamed_cached_proofs.get(unit.unit_id)
+                if prior is None or witness.witness_id < prior[0].witness_id:
+                    streamed_cached_proofs[unit.unit_id] = (witness, proof)
 
     def accept_cached(record: Mapping[str, Any]) -> None:
         witness = MprojVerificationUnitWitness.from_record(record["witness"])

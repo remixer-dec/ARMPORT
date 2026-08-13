@@ -93,11 +93,13 @@ from armport.mproj_verification_ir import (
 )
 from armport.mproj_verification_builder import (
     MprojVerificationUnitRejection,
+    _analyze_ordered_memory_access_contracts,
     _cache_control_flow_region,
     _ordered_memory_access_contracts,
     _paired_fault_metadata,
     _single_memory_access_contract,
     _source_control_flow_region,
+    _source_memory_is_immutable_literal_only,
     build_mproj_verification_units,
     validate_mproj_verification_unit_construction,
 )
@@ -1300,6 +1302,99 @@ class MilestoneRTests(unittest.TestCase):
         self.assertEqual(plan["selected_units"], 1)
         self.assertEqual(plan["selections"][0]["unit_id"], second.unit_id)
         self.assertEqual(plan["cumulative_marginal_unique_pcs"], 1)
+
+    def test_memory_contract_width_vector_literal_and_metadata_pairing(self) -> None:
+        def effect(
+            mnemonic: str,
+            register: str,
+            *,
+            base: str = "r1",
+            displacement: int = 0,
+        ) -> dict[str, object]:
+            body: dict[str, object] = {
+                "side": "arm32_source",
+                "guest_pc": "0x1000",
+                "isa_state": "arm",
+                "size": 4,
+                "mnemonic": mnemonic,
+                "register_reads": [base],
+                "register_writes": [register],
+                "operands": [
+                    {"type": "register", "name": register},
+                    {
+                        "type": "memory",
+                        "base": base,
+                        "index": None,
+                        "displacement": displacement,
+                        "scale": 1,
+                        "shift_type": 0,
+                        "shift_value": 0,
+                    },
+                ],
+                "writeback": False,
+            }
+            return {**body, "effect_id": stable_digest(body)}
+
+        byte_contract = _ordered_memory_access_contracts(
+            cache_code=bytes.fromhex("20004039"),  # ldrb w0, [x1]
+            cache_start=0,
+            source_effects=(effect("ldrb", "r0"),),
+        )
+        self.assertEqual(byte_contract[0]["access_size"], 1)
+
+        shifted = effect("ldrb", "r0")
+        shifted["operands"][1].update(
+            index="r2", shift_type=1, shift_value=3
+        )
+        shifted["effect_id"] = stable_digest(
+            {key: value for key, value in shifted.items() if key != "effect_id"}
+        )
+        self.assertEqual(
+            _ordered_memory_access_contracts(
+                cache_code=bytes.fromhex("20004039"),
+                cache_start=0,
+                source_effects=(shifted,),
+            ),
+            (),
+        )
+
+        vector_contract = _ordered_memory_access_contracts(
+            cache_code=bytes.fromhex("2078004c"),  # st1 {v0.4s}, [x1]
+            cache_start=0,
+            source_effects=(effect("vst1.32", "q0"),),
+        )
+        self.assertEqual(vector_contract[0]["access_size"], 16)
+
+        literal = effect("vldr", "s0", base="pc", displacement=4)
+        literal_contract = _ordered_memory_access_contracts(
+            cache_code=bytes.fromhex("200040bd"),  # ldr s0, [x1]
+            cache_start=0,
+            source_effects=(literal,),
+        )
+        self.assertEqual(
+            literal_contract[0]["source_address"], {"absolute": 0x100C}
+        )
+        self.assertTrue(_source_memory_is_immutable_literal_only((literal,)))
+
+        fault_event = MprojDecodedMetadataEvent(
+            kind="fault_point",
+            encoded_offset=0,
+            cache_instruction_offset=4,
+            guest_pc=0x1000,
+            adjust_register=1,
+            adjust_offset=0,
+            return_state=bytes(34),
+        )
+        contracts, reason = _analyze_ordered_memory_access_contracts(
+            # native-stack load; then the metadata-bound guest byte load
+            cache_code=bytes.fromhex("e00340b920004039"),
+            cache_start=0,
+            source_effects=(effect("ldrb", "r0"),),
+            metadata_events=(fault_event,),
+        )
+        self.assertIsNone(reason)
+        self.assertEqual(len(contracts), 1)
+        self.assertEqual(contracts[0]["cache_instruction_offset"], 4)
 
     def test_paired_exit_automaton_preserves_independent_exit_disagreement(self) -> None:
         unit = _verification_unit(
