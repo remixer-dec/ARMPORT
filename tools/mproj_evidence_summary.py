@@ -55,6 +55,7 @@ def _library_summary(values: list[str]) -> dict[str, Any]:
     if len(promotion_by_record) != len(promotions):
         raise MprojCacheError("MPROJ_EVIDENCE_SUMMARY: duplicate promotion")
     reason_counts: Counter[str] = Counter()
+    reason_static_candidate_mass: Counter[str] = Counter()
     binding_records: Counter[int] = Counter()
     e3_binding_records: Counter[int] = Counter()
     unresolved = []
@@ -77,6 +78,7 @@ def _library_summary(values: list[str]) -> dict[str, Any]:
                 else eligibility_reason
             )
         reason_counts[reason] += 1
+        reason_static_candidate_mass[reason] += mass.get(("fragment", index), 0)
         if promotion is None or not promotion["promoted"]:
             unresolved.append(
                 {
@@ -136,6 +138,13 @@ def _library_summary(values: list[str]) -> dict[str, Any]:
             "unvisited": required_faults - visited_faults,
         },
         "e3_record_reason_counts": dict(sorted(reason_counts.items())),
+        # These are exact sums of per-record candidate mass.  Source spans may
+        # overlap between records, so they are deliberately not described as
+        # unique instruction coverage; the unique remaining mass is the
+        # coverage denominator minus E3 above.
+        "e3_record_reason_static_candidate_instruction_mass": dict(
+            sorted(reason_static_candidate_mass.items())
+        ),
         "binding_prevalence": {
             "fragment_records_by_binding": {
                 str(key): value for key, value in sorted(binding_records.items())

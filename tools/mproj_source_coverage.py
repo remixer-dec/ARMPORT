@@ -25,6 +25,13 @@ def main() -> int:
     parser.add_argument("--static-closure-records", type=Path)
     parser.add_argument("--e3-campaign-report", type=Path)
     parser.add_argument("--e3-promotion-records", type=Path)
+    parser.add_argument("--verification-units", type=Path)
+    parser.add_argument("--verification-unit-evidence", type=Path)
+    parser.add_argument(
+        "--ownership-cache",
+        type=Path,
+        help="content-addressed gzip cache for the immutable source-PC join",
+    )
     args = parser.parse_args()
 
     report, frequencies = measure_mproj_source_coverage(
@@ -54,6 +61,17 @@ def main() -> int:
             if args.e3_promotion_records is not None
             else ()
         ),
+        verification_units=(
+            read_jsonl(args.verification_units)
+            if args.verification_units is not None
+            else ()
+        ),
+        verification_unit_evidence=(
+            read_jsonl(args.verification_unit_evidence)
+            if args.verification_unit_evidence is not None
+            else ()
+        ),
+        ownership_cache_path=args.ownership_cache,
     )
     write_jsonl(args.frequency_records, frequencies)
     write_json(args.report, report)
@@ -65,6 +83,7 @@ def main() -> int:
                 "executable": report["executable"],
                 "target": report["target"],
                 "gap_counts": report["gap_counts"],
+                "verification_units": report["verification_units"],
             }
         )
     )
