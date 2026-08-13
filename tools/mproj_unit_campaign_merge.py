@@ -38,6 +38,14 @@ def main() -> int:
     parser.add_argument("--witnesses", type=Path, action="append", required=True)
     parser.add_argument("--mutation-proofs", type=Path, action="append", required=True)
     parser.add_argument("--execution-errors", type=Path, action="append", default=[])
+    parser.add_argument(
+        "--ignore-stale-unit-records",
+        action="store_true",
+        help=(
+            "discard input witnesses, proofs, and errors for unit IDs absent "
+            "from the current manifest; surviving records remain fully validated"
+        ),
+    )
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--merged-witnesses", type=Path, required=True)
     parser.add_argument("--merged-mutation-proofs", type=Path, required=True)
@@ -51,15 +59,39 @@ def main() -> int:
         runtime_sha256=sha256_file(args.runtime),
     )
     harness = MprojDifferentialHarness(MprojRuntimeStateContract(runner.dispatcher))
-    witnesses = _deduplicate_identity_records((
-        item for path in args.witnesses for item in read_jsonl(path)
-    ), "witness_id")
-    mutation_proofs = _deduplicate_identity_records((
-        item for path in args.mutation_proofs for item in read_jsonl(path)
-    ), "proof_id")
-    errors = _deduplicate_identity_records((
-        item for path in args.execution_errors for item in read_jsonl(path)
-    ), "error_id")
+    current_unit_ids = (
+        {
+            str(item.get("unit_id", ""))
+            for item in read_jsonl(args.units)
+        }
+        if args.ignore_stale_unit_records
+        else None
+    )
+
+    def current(records):
+        for item in records:
+            if (
+                current_unit_ids is None
+                or str(item.get("unit_id", "")) in current_unit_ids
+            ):
+                yield item
+
+    witnesses = _deduplicate_identity_records(
+        current(item for path in args.witnesses for item in read_jsonl(path)),
+        "witness_id",
+    )
+    mutation_proofs = _deduplicate_identity_records(
+        current(
+            item for path in args.mutation_proofs for item in read_jsonl(path)
+        ),
+        "proof_id",
+    )
+    errors = _deduplicate_identity_records(
+        current(
+            item for path in args.execution_errors for item in read_jsonl(path)
+        ),
+        "error_id",
+    )
     campaign = assemble_mproj_verification_unit_campaign(
         units=read_jsonl(args.units),
         witnesses=witnesses,
