@@ -11,7 +11,7 @@ from .mproj_bridge import MprojCacheError
 from .mproj_dispatcher import MprojDispatchKey
 
 MPROJ_BOUNDARY_PROJECTION_SCHEMA_VERSION = 1
-MPROJ_BOUNDARY_PROJECTION_VERSION = "executed-boundary-projection-v5-executable-nzcv-sidecar"
+MPROJ_BOUNDARY_PROJECTION_VERSION = "executed-boundary-projection-v6-isolated-fp-nzcv"
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,7 +132,7 @@ def boundary_projection_manifest() -> dict[str, Any]:
         "schema_version": MPROJ_BOUNDARY_PROJECTION_SCHEMA_VERSION,
         "projection_version": MPROJ_BOUNDARY_PROJECTION_VERSION,
         "integer_nzcv": "aarch64_pstate_or_hash_bound_arm32_semantic_repair",
-        "fpscr_nzcv": "last_executed_fcmp_or_preserved_input",
+        "fpscr_nzcv": "last_executed_fcmp_or_preserved_input_with_guest_pstate_restore",
         "fpcr_fpsr": "architectural_control_and_sticky_status_merge",
         "vector_state": "executed_canonical_spills_plus_dirty_exit_bindings",
         "unknown_binding_words_remain_opaque": True,

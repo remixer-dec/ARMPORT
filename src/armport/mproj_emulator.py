@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -60,7 +61,9 @@ MPROJ_EMULATOR_SCHEMA_VERSION = 1
 # Repair plans are hash-bound to each run and to the execution-cache key.  Keeping
 # the identities separate lets an NZCV-only repair change invalidate NZCV users
 # without needlessly invalidating units which never install that sidecar.
-MPROJ_EMULATOR_BACKEND_VERSION = "unicorn-boundary-core-v2-ordinal-faults"
+MPROJ_EMULATOR_BACKEND_VERSION = (
+    "unicorn-boundary-core-v6-fault-predicate-literal"
+)
 MPROJ_RAS_CONTRACT_VERSION = "native-ras-16-byte-upward-v1"
 PAGE_SIZE = 0x1000
 GUEST_DATA_BASE = 0x3000_0000
@@ -385,6 +388,13 @@ class MprojUnicornBoundaryRunner:
                 "executable_hash_bound_nzcv_sidecars": True,
                 "cache_derived_semantic_fault_address": True,
                 "unit_derived_bounded_stack_state": True,
+                "typed_exclusive_monitor_success_failure": True,
+                "atomic_read_modify_write_projection": True,
+                "fault_clears_exclusive_monitor": True,
+                "edge_aware_same_key_exit_selection": True,
+                "typed_fault_restart_projection": True,
+                "predicated_memory_taken_suppressed_tracing": True,
+                "source_cache_fault_address_precheck": True,
                 "signal_frame_materialization": False,
             },
         }
@@ -697,6 +707,7 @@ class MprojUnicornBoundaryRunner:
         exit_bindings_index: int | None = None,
         boundary_projection: MprojBoundaryProjection | None = None,
         fault_scenario: MprojFaultScenario | None = None,
+        exclusive_monitor_outcome: str = "natural",
         typed_boundary: dict[str, Any] | None = None,
         paired_exit_automaton: "MprojPairedExitAutomaton | None" = None,
         entry_anchor: "MprojBlockAnchor | None" = None,
@@ -707,6 +718,8 @@ class MprojUnicornBoundaryRunner:
         from unicorn import arm_const
 
         self._validate_entry(target, state, entry_anchor=entry_anchor)
+        if exclusive_monitor_outcome not in {"natural", "success", "failure"}:
+            raise MprojCacheError("MPROJ_EMULATOR_EXCLUSIVE: invalid outcome")
         if fault_scenario is not None:
             fault_scenario.validate_identity()
         if instruction_limit <= 0:
@@ -812,6 +825,7 @@ class MprojUnicornBoundaryRunner:
 
         trace: list[int] = []
         branches: list[dict[str, Any]] = []
+        observed_predicated_memory: set[str] = set()
         event: dict[str, Any] = {}
         start_pc = state.boundary.key.guest_pc
         previous: list[tuple[int, int]] = []
@@ -866,13 +880,43 @@ class MprojUnicornBoundaryRunner:
         def code_hook(uc: Any, address: int, size: int, _: Any) -> None:
             nonlocal semantic_fault_address
             canonical = address & ~1
+            if paired_exit_automaton is not None:
+                for access_descriptor in paired_exit_automaton.unit.memory_accesses:
+                    if (
+                        str(access_descriptor.get("source_condition", "al")) != "al"
+                        and int(str(access_descriptor["source_guest_pc"]), 0) == canonical
+                    ):
+                        effect_id = str(access_descriptor["source_effect_id"])
+                        if effect_id not in observed_predicated_memory:
+                            cpsr = int(uc.reg_read(arm_const.UC_ARM_REG_CPSR))
+                            condition = str(access_descriptor["source_condition"])
+                            from .mproj_memory_events import arm_condition_holds
+
+                            branches.append(
+                                _predicated_memory_trace_record(
+                                    access_descriptor,
+                                    taken=arm_condition_holds(
+                                        condition, (cpsr >> 28) & 0xF
+                                    ),
+                                    architecture="arm32_source",
+                                )
+                            )
+                            observed_predicated_memory.add(effect_id)
             resolve_pending_source_branch(canonical)
             # A cache fragment may perform only a binding transition and hand
             # control back at the same architectural guest PC.  In that case
             # the source-side comparison boundary is before the first guest
             # instruction, so requiring a non-empty trace would incorrectly
             # execute beyond the matched boundary.
-            if canonical in stop_guest_pcs:
+            if canonical in stop_guest_pcs and (
+                not (
+                    paired_exit_automaton is not None
+                    and paired_exit_automaton.unit.pairing_proof.get(
+                        "loop_backedge"
+                    )
+                )
+                or trace
+            ):
                 independent_token = (
                     paired_exit_automaton.source_token_at(
                         guest_pc=canonical,
@@ -880,6 +924,14 @@ class MprojUnicornBoundaryRunner:
                             MprojIsaState.THUMB
                             if uc.reg_read(arm_const.UC_ARM_REG_CPSR) & (1 << 5)
                             else MprojIsaState.ARM
+                        ),
+                        observed_edge_id=next(
+                            (
+                                str(item["outcome_id"])
+                                for item in reversed(branches)
+                                if item.get("outcome_id") is not None
+                            ),
+                            None,
                         ),
                     )
                     if paired_exit_automaton is not None
@@ -958,6 +1010,22 @@ class MprojUnicornBoundaryRunner:
                     if paired_exit_automaton is not None
                     else _arm_memory_effective_address(uc, canonical, size)
                 )
+                if paired_exit_automaton is not None:
+                    descriptor = next(
+                        item
+                        for item in paired_exit_automaton.unit.memory_accesses
+                        if str(item.get("fault_id")) == fault_scenario.fault_id
+                    )
+                    decoded_address = _arm_memory_effective_address(
+                        uc, canonical, size
+                    ) + int(descriptor.get("source_event_subordinal", 0)) * int(
+                        descriptor.get("access_size", 0)
+                    )
+                    decoded_address &= 0xFFFF_FFFF
+                    if decoded_address != fault_address:
+                        raise MprojCacheError(
+                            "MPROJ_FAULT_SCENARIO_ADDRESS: source effective address differs from paired semantic access"
+                        )
                 page = fault_address & -PAGE_SIZE
                 semantic_fault_address = fault_address
                 uc.mem_protect(
@@ -976,6 +1044,28 @@ class MprojUnicornBoundaryRunner:
                 )
             trace.append(canonical - start_pc)
             previous[:] = [(canonical, size)]
+            if (
+                exclusive_monitor_outcome == "failure"
+                and paired_exit_automaton is not None
+            ):
+                access = next(
+                    (
+                        item
+                        for item in paired_exit_automaton.unit.memory_accesses
+                        if item.get("semantic_kind") == "exclusive-write"
+                        and int(str(item.get("source_guest_pc")), 0) == canonical
+                    ),
+                    None,
+                )
+                status = (
+                    str(access.get("source_status_result_register") or "").lower()
+                    if access is not None
+                    else ""
+                )
+                if status.startswith("r") and status[1:].isdigit():
+                    register = getattr(arm_const, f"UC_ARM_REG_R{int(status[1:])}")
+                    uc.reg_write(register, 1)
+                    uc.reg_write(arm_const.UC_ARM_REG_PC, canonical + size)
             if source_path_tracking:
                 decoded = next(
                     source_decoder.disasm(
@@ -1045,6 +1135,27 @@ class MprojUnicornBoundaryRunner:
                         "guest_pc": f"0x{metadata_event.guest_pc:x}",
                         "cache_instruction_offset": (
                             metadata_event.cache_instruction_offset
+                        ),
+                        **(
+                            {"exclusive_monitor_state": "cleared"}
+                            if paired_exit_automaton is not None
+                            and fault_scenario is not None
+                            and _unit_fault_is_atomic(
+                                paired_exit_automaton.unit,
+                                fault_scenario.fault_id,
+                            )
+                            else {}
+                        ),
+                        **(
+                            {
+                                "fault_projection": _typed_unit_fault_projection(
+                                    paired_exit_automaton.unit,
+                                    fault_scenario.fault_id,
+                                )
+                            }
+                            if paired_exit_automaton is not None
+                            and fault_scenario is not None
+                            else {}
                         ),
                     },
                     _fault_restart=self._fault_restart_state(
@@ -1229,6 +1340,7 @@ class MprojUnicornBoundaryRunner:
         state: MprojConcreteState,
         instruction_limit: int = 10_000,
         fault_scenario: MprojFaultScenario | None = None,
+        exclusive_monitor_outcome: str = "natural",
         typed_boundary_requirements: tuple[dict[str, Any], ...] = (),
         paired_exit_automaton: "MprojPairedExitAutomaton | None" = None,
         entry_anchor: "MprojBlockAnchor | None" = None,
@@ -1239,6 +1351,8 @@ class MprojUnicornBoundaryRunner:
         from unicorn import arm64_const
 
         self._validate_entry(target, state, entry_anchor=entry_anchor)
+        if exclusive_monitor_outcome not in {"natural", "success", "failure"}:
+            raise MprojCacheError("MPROJ_EMULATOR_EXCLUSIVE: invalid outcome")
         if _reachability_probe and fault_scenario is None:
             raise MprojCacheError(
                 "MPROJ_FAULT_SCENARIO_PROBE: fault scenario required"
@@ -1463,9 +1577,12 @@ class MprojUnicornBoundaryRunner:
                 )
         trace: list[int] = []
         branches: list[dict[str, Any]] = []
+        suppressed_predicated_cache_effects: set[str] = set()
         event: dict[str, Any] = {}
         pending_branch: list[dict[str, Any]] = []
-        pending_flag_write: list[dict[str, Any]] = []
+        pending_flag_write: list[tuple[dict[str, Any], int]] = []
+        pending_guest_nzcv_restore: tuple[int, int, int] | None = None
+        active_fp_compare: tuple[int, int, int] | None = None
         flag_provenance: list[dict[str, Any]] = []
         fp_compare_nzcv: list[int] = []
         canonical_vector_writes: list[tuple[int, int]] = []
@@ -1483,14 +1600,84 @@ class MprojUnicornBoundaryRunner:
         repair_in_progress = False
         repair_executed = False
 
-        def resolve_pending_flag(uc: Any) -> None:
+        def restore_guest_nzcv(uc: Any) -> None:
+            nonlocal pending_guest_nzcv_restore
+            if pending_guest_nzcv_restore is None:
+                return
+            guest_nzcv, compare_offset, transfer_offset = pending_guest_nzcv_restore
+            uc.reg_write(arm64_const.UC_ARM64_REG_NZCV, guest_nzcv)
+            flag_provenance.append(
+                {
+                    "kind": "cache_fp_nzcv_restored",
+                    "instruction_offset": compare_offset,
+                    "transfer_instruction_offset": transfer_offset,
+                }
+            )
+            pending_guest_nzcv_restore = None
+
+        def resolve_pending_flag(
+            uc: Any, *, next_instruction: Any | None = None
+        ) -> None:
+            nonlocal active_fp_compare, pending_guest_nzcv_restore
             if not pending_flag_write:
                 return
-            item = pending_flag_write.pop()
+            item, guest_nzcv = pending_flag_write.pop()
             nzcv = int(uc.reg_read(arm64_const.UC_ARM64_REG_NZCV)) & 0xF000_0000
-            flag_provenance.append(item)
             if item["kind"] == "fp_compare":
-                fp_compare_nzcv.append(nzcv)
+                if _is_nzcv_read_to_x21(next_instruction):
+                    flag_provenance.append(item)
+                    fp_compare_nzcv.append(nzcv)
+                    pending_guest_nzcv_restore = (
+                        guest_nzcv,
+                        int(item["instruction_offset"]),
+                        int(next_instruction.address) - start_offset,
+                    )
+                elif next_instruction is None:
+                    uc.reg_write(arm64_const.UC_ARM64_REG_NZCV, guest_nzcv)
+                    flag_provenance.append(
+                        {
+                            "kind": "cache_temporary_fp_compare",
+                            "instruction_offset": item["instruction_offset"],
+                        }
+                    )
+                else:
+                    active_fp_compare = (
+                        guest_nzcv,
+                        nzcv,
+                        int(item["instruction_offset"]),
+                    )
+
+        def resolve_active_fp_compare(
+            uc: Any, *, next_instruction: Any | None
+        ) -> None:
+            """Keep compare flags live for FCSEL/branches until publication."""
+
+            nonlocal active_fp_compare, pending_guest_nzcv_restore
+            if active_fp_compare is None:
+                return
+            guest_nzcv, fp_nzcv, compare_offset = active_fp_compare
+            if _is_nzcv_read_to_x21(next_instruction):
+                flag_provenance.append(
+                    {"kind": "fp_compare", "instruction_offset": compare_offset}
+                )
+                fp_compare_nzcv.append(fp_nzcv)
+                pending_guest_nzcv_restore = (
+                    guest_nzcv,
+                    compare_offset,
+                    int(next_instruction.address) - start_offset,
+                )
+                active_fp_compare = None
+            elif next_instruction is None or _instruction_writes_nzcv(
+                next_instruction
+            ):
+                uc.reg_write(arm64_const.UC_ARM64_REG_NZCV, guest_nzcv)
+                flag_provenance.append(
+                    {
+                        "kind": "cache_temporary_fp_compare",
+                        "instruction_offset": compare_offset,
+                    }
+                )
+                active_fp_compare = None
 
         def resolve_pending(
             target_code_offset: int | None, target_kind: str
@@ -1552,7 +1739,41 @@ class MprojUnicornBoundaryRunner:
                 if address == NATIVE_REPAIR_DONE:
                     uc.emu_stop()
                 return
-            resolve_pending_flag(uc)
+            # FCMP/FCMPE uses PSTATE as a translator temporary.  Let a directly
+            # following `mrs x21, nzcv` publish that result to the FPSCR shadow,
+            # then restore the guest integer flags before any later cache
+            # instruction or boundary can observe the temporary value.
+            restore_guest_nzcv(uc)
+            candidate_offset = address - CACHE_BASE
+            declared_boundary = (
+                paired_exit_automaton is not None
+                and candidate_offset
+                in paired_exit_automaton.cache_stop_code_offsets
+                and (
+                    not paired_exit_automaton.unit.pairing_proof.get(
+                        "loop_backedge"
+                    )
+                    or trace
+                )
+            )
+            next_instruction = (
+                decoded.get(candidate_offset)
+                if not declared_boundary
+                and start_offset <= candidate_offset < end_offset
+                and (
+                    paired_exit_automaton is None
+                    or paired_exit_automaton.unit.cache_start
+                    <= candidate_offset
+                    < paired_exit_automaton.unit.cache_end
+                )
+                else None
+            )
+            if pending_flag_write:
+                resolve_pending_flag(uc, next_instruction=next_instruction)
+            else:
+                resolve_active_fp_compare(
+                    uc, next_instruction=next_instruction
+                )
             ras_pointer = int(uc.reg_read(arm64_const.UC_ARM64_REG_X29))
             if not NATIVE_RAS_BASE <= ras_pointer <= NATIVE_RAS_LIMIT:
                 event.update(
@@ -1593,6 +1814,12 @@ class MprojUnicornBoundaryRunner:
             if (
                 paired_exit_automaton is not None
                 and offset in paired_exit_automaton.cache_stop_code_offsets
+                and (
+                    not paired_exit_automaton.unit.pairing_proof.get(
+                        "loop_backedge"
+                    )
+                    or trace
+                )
             ):
                 resolve_pending(offset, "declared_unit_boundary")
                 if nzcv_repair is not None and not repair_in_progress:
@@ -1605,7 +1832,17 @@ class MprojUnicornBoundaryRunner:
                 if repair_in_progress:
                     repair_in_progress = False
                     repair_executed = True
-                token = paired_exit_automaton.cache_token_at_code_offset(offset)
+                token = paired_exit_automaton.cache_token_at_code_offset(
+                    offset,
+                    observed_edge_id=next(
+                        (
+                            str(item["outcome_id"])
+                            for item in reversed(branches)
+                            if item.get("outcome_id") is not None
+                        ),
+                        None,
+                    ),
+                )
                 event.update(
                     reason=_exit_reason_for_cutpoint(token.kind),
                     guest_id=token.key.guest_id,
@@ -1647,6 +1884,32 @@ class MprojUnicornBoundaryRunner:
                 )
                 uc.emu_stop()
                 return
+            if paired_exit_automaton is not None:
+                predicated_access = next(
+                    (
+                        item
+                        for item in paired_exit_automaton.unit.memory_accesses
+                        if int(item.get("cache_instruction_offset", -1)) == offset
+                        and str(item.get("source_condition", "al")) != "al"
+                    ),
+                    None,
+                )
+                if predicated_access is not None:
+                    from .mproj_memory_events import arm_condition_holds
+
+                    condition = str(predicated_access["source_condition"])
+                    guest_taken = arm_condition_holds(
+                        condition, (state.boundary.cpsr >> 28) & 0xF
+                    )
+                    if not guest_taken:
+                        trace.append(offset - start_offset)
+                        suppressed_predicated_cache_effects.add(
+                            str(predicated_access["source_effect_id"])
+                        )
+                        uc.reg_write(
+                            arm64_const.UC_ARM64_REG_PC, address + instruction.size
+                        )
+                        return
             ras_access = _native_ras_access(instruction, uc)
             if ras_access is not None:
                 ras_address, ras_size, supported = ras_access
@@ -1747,11 +2010,55 @@ class MprojUnicornBoundaryRunner:
             if _reachability_probe:
                 return
             mnemonic = instruction.mnemonic.lower()
+            if (
+                fault_scenario is None
+                and paired_exit_automaton is not None
+                and any(
+                    item.get("semantic_kind") == "atomic-rmw"
+                    and int(item.get("cache_instruction_offset", -1)) == offset
+                    for item in paired_exit_automaton.unit.memory_accesses
+                )
+                and _emulate_a64_atomic_rmw(uc, instruction)
+            ):
+                return
+            if (
+                exclusive_monitor_outcome == "failure"
+                and paired_exit_automaton is not None
+            ):
+                access = next(
+                    (
+                        item
+                        for item in paired_exit_automaton.unit.memory_accesses
+                        if item.get("semantic_kind") == "exclusive-write"
+                        and int(item.get("cache_instruction_offset", -1)) == offset
+                    ),
+                    None,
+                )
+                status = (
+                    str(access.get("cache_status_result_register") or "").lower()
+                    if access is not None
+                    else ""
+                )
+                if status.startswith(("w", "x")) and status[1:].isdigit():
+                    width = "W" if status.startswith("w") else "X"
+                    register = getattr(
+                        arm64_const,
+                        f"UC_ARM64_REG_{width}{int(status[1:])}",
+                    )
+                    uc.reg_write(register, 1)
+                    uc.reg_write(arm64_const.UC_ARM64_REG_PC, address + size)
             if mnemonic in {"fcmp", "fcmpe"}:
                 pending_flag_write.append(
-                    {"kind": "fp_compare", "instruction_offset": offset - start_offset}
+                    (
+                        {
+                            "kind": "fp_compare",
+                            "instruction_offset": offset - start_offset,
+                        },
+                        int(uc.reg_read(arm64_const.UC_ARM64_REG_NZCV))
+                        & 0xF000_0000,
+                    )
                 )
-            elif mnemonic == "mrs" and instruction.op_str.replace(" ", "").lower().startswith("x21,nzcv"):
+            elif _is_nzcv_read_to_x21(instruction):
                 flag_provenance.append(
                     {"kind": "nzcv_read_x21", "instruction_offset": offset - start_offset}
                 )
@@ -1816,6 +2123,27 @@ class MprojUnicornBoundaryRunner:
                         ),
                         "guest_pc": f"0x{guest_id:x}",
                         "cache_instruction_offset": cache_offset,
+                        **(
+                            {"exclusive_monitor_state": "cleared"}
+                            if paired_exit_automaton is not None
+                            and fault_scenario is not None
+                            and _unit_fault_is_atomic(
+                                paired_exit_automaton.unit,
+                                fault_scenario.fault_id,
+                            )
+                            else {}
+                        ),
+                        **(
+                            {
+                                "fault_projection": _typed_unit_fault_projection(
+                                    paired_exit_automaton.unit,
+                                    fault_scenario.fault_id,
+                                )
+                            }
+                            if paired_exit_automaton is not None
+                            and fault_scenario is not None
+                            else {}
+                        ),
                     },
                     _fault_restart=self._fault_restart_state(
                         target.fragment_index, metadata_event
@@ -1954,6 +2282,30 @@ class MprojUnicornBoundaryRunner:
                 target_binding=state.boundary.key.bindings_index,
                 typed_exit={"kind": "instruction_limit"},
             )
+        if paired_exit_automaton is not None:
+            emitted_predicates: set[str] = set()
+            executed_offsets = {
+                start_offset + int(relative) for relative in trace
+            }
+            for access_descriptor in paired_exit_automaton.unit.memory_accesses:
+                if str(access_descriptor.get("source_condition", "al")) == "al":
+                    continue
+                effect_id = str(access_descriptor["source_effect_id"])
+                if effect_id in emitted_predicates:
+                    continue
+                branches.append(
+                    _predicated_memory_trace_record(
+                        access_descriptor,
+                        taken=(
+                            int(access_descriptor["cache_instruction_offset"])
+                            in executed_offsets
+                            and effect_id
+                            not in suppressed_predicated_cache_effects
+                        ),
+                        architecture="aarch64_cache",
+                    )
+                )
+                emitted_predicates.add(effect_id)
         final_ras_pointer = int(engine.reg_read(arm64_const.UC_ARM64_REG_X29))
         if (
             NATIVE_RAS_BASE <= final_ras_pointer <= NATIVE_RAS_LIMIT
@@ -1977,6 +2329,8 @@ class MprojUnicornBoundaryRunner:
             )
             return reached
         resolve_pending_flag(engine)
+        resolve_active_fp_compare(engine, next_instruction=None)
+        restore_guest_nzcv(engine)
         next_key = self._next_key(
             int(event["guest_id"]), int(event["target_binding"])
         )
@@ -3261,6 +3615,28 @@ def _typed_kind_for_cutpoint(kind: Any) -> str:
     }.get(value, value)
 
 
+def _is_nzcv_read_to_x21(instruction: Any | None) -> bool:
+    """Recognize the translator's FPSCR.NZCV publication instruction."""
+
+    return bool(
+        instruction is not None
+        and instruction.mnemonic.lower() == "mrs"
+        and instruction.op_str.replace(" ", "").lower() == "x21,nzcv"
+    )
+
+
+def _instruction_writes_nzcv(instruction: Any) -> bool:
+    """Return whether one decoded A64 instruction replaces PSTATE.NZCV."""
+
+    mnemonic = instruction.mnemonic.lower()
+    operands = instruction.op_str.replace(" ", "").lower()
+    return bool(
+        getattr(instruction, "update_flags", False)
+        or mnemonic in {"ccmn", "ccmp", "cmn", "cmp", "fcmp", "fcmpe", "tst"}
+        or (mnemonic == "msr" and operands.startswith("nzcv,"))
+    )
+
+
 def _exit_reason_for_cutpoint(kind: Any) -> MprojExitReason:
     value = str(getattr(kind, "value", kind))
     if value == "pre_helper" or value == "runtime_prefix":
@@ -3604,6 +3980,19 @@ def _unit_source_fault_address(
         raise MprojCacheError(
             "MPROJ_FAULT_SCENARIO_ADDRESS: paired source address is missing"
         )
+    entry_equation = access.get("source_entry_address_equation")
+    if isinstance(entry_equation, Mapping):
+        value = int(entry_equation.get("constant", 0))
+        for name, coefficient in (
+            entry_equation.get("coefficients") or {}
+        ).items():
+            index = _arm_gpr_index(str(name))
+            if index is None:
+                raise MprojCacheError(
+                    "MPROJ_FAULT_SCENARIO_ADDRESS: entry equation register is unsupported"
+                )
+            value += state.boundary.gpr_r0_r14[index] * int(coefficient)
+        return value & 0xFFFF_FFFF
     absolute = address.get("absolute")
     if absolute is not None:
         if not isinstance(absolute, int) or not 0 <= absolute <= 0xFFFF_FFFF:
@@ -3632,6 +4021,150 @@ def _unit_source_fault_address(
             indexed <<= shift
         value += indexed
     return value & 0xFFFF_FFFF
+
+
+def _unit_fault_is_atomic(unit: Any, fault_id: str) -> bool:
+    """Return whether a declared fault clears architectural exclusivity."""
+
+    return any(
+        str(item.get("fault_id")) == fault_id
+        and str(item.get("semantic_kind", "ordinary"))
+        in {"exclusive-read", "exclusive-write", "atomic-rmw"}
+        for item in unit.memory_accesses
+    )
+
+
+def _typed_unit_fault_projection(unit: Any, fault_id: str) -> dict[str, Any]:
+    """Project restart, earlier events, writeback, and monitor as one result."""
+
+    selected = next(
+        (
+            item
+            for item in unit.memory_accesses
+            if str(item.get("fault_id")) == fault_id
+        ),
+        None,
+    )
+    if selected is None:
+        raise MprojCacheError("MPROJ_FAULT_PROJECTION: selected event is missing")
+    ordinal = int(selected.get("access_event_ordinal", -1))
+    earlier = tuple(
+        str(item["access_id"])
+        for item in unit.memory_accesses
+        if int(item.get("access_event_ordinal", -1)) < ordinal
+    )
+    body = {
+        "projection_version": "typed-fault-restart-v1",
+        "fault_id": fault_id,
+        "selected_event_ordinal": ordinal,
+        "restart_guest_pc": str(selected["source_guest_pc"]),
+        "restart_sequence_length": int(
+            selected.get("fault_restart_sequence_length", 0)
+        ),
+        "earlier_legal_event_ids": list(earlier),
+        "memory_effect_policy": "preserve_completed_events_only",
+        "writeback_policy": (
+            "architectural_partial_completion"
+            if selected.get("source_writeback")
+            else "none"
+        ),
+        "exclusive_monitor_state": (
+            "cleared"
+            if str(selected.get("semantic_kind", "ordinary"))
+            in {"exclusive-read", "exclusive-write", "atomic-rmw"}
+            else "unchanged"
+        ),
+    }
+    return {**body, "projection_id": stable_digest(body)}
+
+
+def _predicated_memory_trace_record(
+    access: Mapping[str, Any], *, taken: bool, architecture: str
+) -> dict[str, Any]:
+    desired = "taken" if taken else "not_taken"
+    outcome = next(
+        (
+            item
+            for item in access.get("predicate_outcomes", ())
+            if str(item.get("outcome")) == desired
+        ),
+        None,
+    )
+    if outcome is None:
+        raise MprojCacheError("MPROJ_MEMORY_PREDICATE: outcome contract is missing")
+    return {
+        "kind": "predicated_memory_outcome",
+        "architecture": architecture,
+        "source_guest_pc": str(access["source_guest_pc"]),
+        "cache_instruction_offset": int(access["cache_instruction_offset"]),
+        "condition": str(access["source_condition"]),
+        "outcome": desired,
+        "outcome_id": str(outcome["outcome_id"]),
+    }
+
+
+def _emulate_a64_atomic_rmw(engine: Any, instruction: Any) -> bool:
+    """Execute the admitted A64 CAS/SWP subset when Unicorn lacks LSE.
+
+    The verification builder has already paired this instruction with one
+    typed ARM atomic-RMW event.  This helper implements only the architectural
+    scalar register forms decoded by that contract; vector, pair, malformed,
+    or writeback forms remain unsupported and execute fail-closed in Unicorn.
+    """
+
+    import capstone
+    from unicorn import arm64_const
+
+    mnemonic = instruction.mnemonic.lower()
+    if not mnemonic.startswith(("cas", "swp")):
+        return False
+    registers = [
+        operand
+        for operand in instruction.operands
+        if operand.type == capstone.CS_OP_REG
+    ]
+    memory = [
+        operand
+        for operand in instruction.operands
+        if operand.type == capstone.CS_OP_MEM
+    ]
+    if len(registers) != 2 or len(memory) != 1 or getattr(instruction, "writeback", False):
+        return False
+    names = [instruction.reg_name(item.reg).lower() for item in registers]
+    if any(not name.startswith(("w", "x")) or not name[1:].isdigit() for name in names):
+        return False
+    width = (
+        1
+        if mnemonic.endswith("b")
+        else 2
+        if mnemonic.endswith("h")
+        else 8
+        if names[0].startswith("x")
+        else 4
+    )
+    if any(name.startswith("x") != (width == 8) for name in names):
+        return False
+
+    def register_id(name: str) -> int:
+        prefix = "X" if name.startswith("x") else "W"
+        return getattr(arm64_const, f"UC_ARM64_REG_{prefix}{int(name[1:])}")
+
+    address = _arm64_memory_effective_address(engine, instruction)
+    old = int.from_bytes(bytes(engine.mem_read(address, width)), "little")
+    first = int(engine.reg_read(register_id(names[0]))) & ((1 << (width * 8)) - 1)
+    second = int(engine.reg_read(register_id(names[1]))) & ((1 << (width * 8)) - 1)
+    if mnemonic.startswith("swp"):
+        engine.mem_write(address, first.to_bytes(width, "little"))
+        engine.reg_write(register_id(names[1]), old)
+    else:
+        if old == first:
+            engine.mem_write(address, second.to_bytes(width, "little"))
+        engine.reg_write(register_id(names[0]), old)
+    engine.reg_write(
+        arm64_const.UC_ARM64_REG_PC,
+        CACHE_BASE + instruction.address + instruction.size,
+    )
+    return True
 
 
 def _materialize_cache_access_live_in(

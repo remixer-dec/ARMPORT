@@ -133,7 +133,12 @@ class CanonicalJsonlSpool:
         if len(self._buffer) >= self.chunk_records:
             self._flush_chunk()
 
-    def write(self, path: Path) -> dict[str, Any]:
+    def write(
+        self,
+        path: Path,
+        *,
+        deduplicate_identical: bool = False,
+    ) -> dict[str, Any]:
         """Publish sorted records and return count plus the stable list digest."""
 
         if self._closed:
@@ -146,11 +151,15 @@ class CanonicalJsonlSpool:
         def values() -> Iterator[dict[str, Any]]:
             nonlocal count
             previous: str | None = None
+            previous_value: dict[str, Any] | None = None
             for value in self._merged_values():
                 key = str(value[self.record_key])
                 if key == previous:
+                    if deduplicate_identical and value == previous_value:
+                        continue
                     raise ValueError(f"duplicate external-sort key {key!r}")
                 previous = key
+                previous_value = value
                 if count:
                     digest.update(b",")
                 digest.update(_canonical_json(value))

@@ -19,7 +19,7 @@ from .mproj_verification_ir import (
 
 
 MPROJ_EXIT_AUTOMATON_SCHEMA_VERSION = 1
-MPROJ_EXIT_AUTOMATON_VERSION = "independent-paired-exit-v1"
+MPROJ_EXIT_AUTOMATON_VERSION = "independent-edge-aware-paired-exit-v2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,13 +123,20 @@ class MprojPairedExitAutomaton:
             and paired.exit_kind is not MprojCutpointKind.FAULT_RESTART
         )
 
-    def cache_token_at_code_offset(self, code_offset: int) -> MprojExitToken:
+    def cache_token_at_code_offset(
+        self, code_offset: int, *, observed_edge_id: str | None = None
+    ) -> MprojExitToken:
         candidates = [
             self._token_for_cutpoint(paired.cache_cutpoint)
             for paired in self.unit.paired_exits
             if paired.cache_cutpoint.cache_code_offset == code_offset
             and paired.exit_kind is not MprojCutpointKind.FAULT_RESTART
         ]
+        edge_candidates = [
+            item for item in candidates if item.edge_id == observed_edge_id
+        ]
+        if edge_candidates:
+            candidates = edge_candidates
         unique = {item.token_id: item for item in candidates}
         if len(unique) != 1:
             raise MprojCacheError(
@@ -138,7 +145,11 @@ class MprojPairedExitAutomaton:
         return next(iter(unique.values()))
 
     def source_token_at(
-        self, *, guest_pc: int, isa_state: MprojIsaState
+        self,
+        *,
+        guest_pc: int,
+        isa_state: MprojIsaState,
+        observed_edge_id: str | None = None,
     ) -> MprojExitToken:
         candidates = [
             token
@@ -148,6 +159,11 @@ class MprojPairedExitAutomaton:
             and token.key.guest_pc == guest_pc
             and token.key.isa_state is isa_state
         ]
+        edge_candidates = [
+            item for item in candidates if item.edge_id == observed_edge_id
+        ]
+        if edge_candidates:
+            candidates = edge_candidates
         unique = {item.token_id: item for item in candidates}
         if len(unique) != 1:
             raise MprojCacheError(

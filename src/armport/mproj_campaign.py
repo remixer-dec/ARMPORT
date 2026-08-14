@@ -229,11 +229,14 @@ def run_mproj_verification_unit_case(
     fault_obligation_id: str | None = None,
     recipe_id: str | None = None,
     fault_scenario: MprojFaultScenario | None = None,
+    exclusive_monitor_outcome: str = "natural",
     instruction_limit: int = 10_000,
 ) -> MprojVerificationUnitCaseExecution:
     """Execute one unit witness through independent cache/source exits."""
 
     unit.validate_identity()
+    if exclusive_monitor_outcome not in {"natural", "success", "failure"}:
+        raise MprojCacheError("MPROJ_UNIT_CASE: invalid exclusive monitor outcome")
     if (
         state_obligation_id is not None and fault_obligation_id is not None
     ) or (
@@ -317,6 +320,7 @@ def run_mproj_verification_unit_case(
         paired_exit_automaton=automaton,
         entry_anchor=entry_anchor,
         fault_scenario=fault_scenario,
+        exclusive_monitor_outcome=exclusive_monitor_outcome,
         instruction_limit=instruction_limit,
     )
     if isinstance(cache_run, bool):  # pragma: no cover - probe-only return is disabled
@@ -327,7 +331,14 @@ def run_mproj_verification_unit_case(
         paired_exit_automaton=automaton,
         entry_anchor=entry_anchor,
         fault_scenario=fault_scenario,
+        exclusive_monitor_outcome=exclusive_monitor_outcome,
         instruction_limit=instruction_limit,
+    )
+    _validate_exclusive_monitor_observation(
+        unit=unit,
+        cache_run=cache_run,
+        source_run=source_run,
+        requested_outcome=exclusive_monitor_outcome,
     )
     paired_result = automaton.compare(
         cache_token=automaton.token_from_id(
@@ -377,6 +388,45 @@ def run_mproj_verification_unit_case(
         paired_exit_result=paired_result,
         differential_result=result,
     )
+
+
+def _validate_exclusive_monitor_observation(
+    *,
+    unit: MprojVerificationUnit,
+    cache_run: MprojEmulatorRun,
+    source_run: MprojEmulatorRun,
+    requested_outcome: str,
+) -> None:
+    """Require monitor recipes to observe the requested architectural status."""
+
+    if requested_outcome == "natural":
+        return
+    expected = 0 if requested_outcome == "success" else 1
+    registers = {
+        str(item.get("source_status_result_register") or "").lower()
+        for item in unit.memory_accesses
+        if item.get("semantic_kind") == "exclusive-write"
+    }
+    if not registers:
+        raise MprojCacheError(
+            "MPROJ_UNIT_CASE_EXCLUSIVE: monitor recipe has no status register"
+        )
+    for name in registers:
+        if not name.startswith("r") or not name[1:].isdigit():
+            raise MprojCacheError(
+                "MPROJ_UNIT_CASE_EXCLUSIVE: status register is not architectural"
+            )
+        index = int(name[1:])
+        if not 0 <= index < 15:
+            raise MprojCacheError(
+                "MPROJ_UNIT_CASE_EXCLUSIVE: status register is outside r0-r14"
+            )
+        source_value = source_run.final_state.boundary.gpr_r0_r14[index]
+        cache_value = cache_run.final_state.boundary.gpr_r0_r14[index]
+        if source_value != expected or cache_value != expected:
+            raise MprojCacheError(
+                "MPROJ_UNIT_CASE_EXCLUSIVE: requested monitor outcome was not observed"
+            )
 
 
 def merge_mproj_differential_campaigns(
@@ -643,6 +693,14 @@ def generate_mproj_state_recipes(
     for pattern in ("zero", "ones", "incrementing", "random"):
         specifications.append(
             (f"memory:{pattern}", "lane", "none", 0, 0, "lane", pattern)
+        )
+    for family in (
+        "atomic:monitor_success",
+        "atomic:monitor_failure",
+        "atomic:rmw",
+    ):
+        specifications.append(
+            (family, "lane", "none", 0, 0, "lane", "incrementing")
         )
     return tuple(
         MprojGeneratedStateRecipe(
