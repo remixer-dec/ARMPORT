@@ -12,7 +12,9 @@ from .mproj_dispatcher import MprojDispatchKey
 from .mproj_fault_metadata import MprojDecodedMetadataEvent
 
 MPROJ_FAULT_SCENARIO_SCHEMA_VERSION = 1
-MPROJ_FAULT_SCENARIO_SUITE_VERSION = "decoded-site-protection-transition-v6"
+MPROJ_FAULT_SCENARIO_SUITE_VERSION = (
+    "decoded-site-protection-transition-v8-ordered-event"
+)
 
 
 @dataclass(frozen=True, slots=True)

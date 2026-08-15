@@ -10,7 +10,7 @@ from .mproj_verification_ir import MprojVerificationUnit
 
 
 MPROJ_SEMANTIC_REPAIR_SCHEMA_VERSION = 1
-MPROJ_SEMANTIC_REPAIR_VERSION = "arm32-nzcv-executable-sidecar-v5"
+MPROJ_SEMANTIC_REPAIR_VERSION = "arm32-nzcv-executable-sidecar-v6-compare-chains"
 
 _FLAG_NEUTRAL = frozenset({
     "adc", "add", "addhs", "and", "asr", "bfc", "bfi", "bic", "dmb",
@@ -68,6 +68,8 @@ class MprojNzcvRepairPlan:
                 "adds": "ARM32 32-bit addition NZCV",
                 "subs": "ARM32 32-bit subtraction NZCV with C meaning no borrow",
                 "rsbs": "ARM32 reverse subtraction NZCV with C meaning no borrow",
+                "cmn": "ARM32 32-bit comparison addition NZCV",
+                "cmp": "ARM32 32-bit comparison subtraction NZCV with C meaning no borrow",
                 "logical": "ARM32 logical result writes N/Z, derives C from shifter carry, and preserves V",
                 "lsls": "ARM32 logical shift left writes N/Z/C and preserves V",
             }[self.family],
@@ -89,6 +91,25 @@ class MprojNzcvRepairPlan:
                 | self.constant_nzcv
             ) & 0xF000_0000
         else:
+            if self.family in {"cmn", "cmp"}:
+                left = _operand_value(self.left_operand, final_gprs)
+                right = _operand_value(self.right_operand, final_gprs)
+                if left is None or right is None:
+                    return cache_cpsr
+                if self.family == "cmn":
+                    result = (left + right) & 0xFFFF_FFFF
+                    carry = int(left + right > 0xFFFF_FFFF)
+                    overflow = int(
+                        bool((~(left ^ right) & (left ^ result)) & 0x8000_0000)
+                    )
+                else:
+                    result = (left - right) & 0xFFFF_FFFF
+                    carry = int(left >= right)
+                    overflow = int(
+                        bool(((left ^ right) & (left ^ result)) & 0x8000_0000)
+                    )
+                nzcv = _nz(result) | (carry << 29) | (overflow << 28)
+                return (cache_cpsr & ~0xF000_0000) | nzcv
             if self.family == "logical" and self.destination_register is None:
                 left = _operand_value(self.left_operand, final_gprs)
                 right = _operand_value(self.right_operand, final_gprs)
@@ -181,6 +202,28 @@ def plan_mproj_nzcv_repair(
         return None
     destination = _register_index(operands[0].get("name")) if operands else None
     trailing_writes = _register_writes(effects[index + 1:])
+    if mnemonic in {"cmn", "cmp"} and len(operands) == 2:
+        left = dict(operands[0])
+        right = dict(operands[1])
+        left_register = (
+            _register_index(left.get("name"))
+            if left.get("type") == "register"
+            else None
+        )
+        right_register = (
+            _register_index(right.get("name"))
+            if right.get("type") == "register"
+            else None
+        )
+        if (
+            left.get("type") == "register"
+            and left_register is not None
+            and right.get("type") in {"register", "immediate"}
+            and not (right.get("type") == "register" and right_register is None)
+            and left_register not in trailing_writes
+            and right_register not in trailing_writes
+        ):
+            return _plan(unit, mnemonic, effect, None, left, right, 0, 0)
     if mnemonic == "movs" and (
         effect.get("isa_state") == "thumb"
         and int(effect.get("size", 0)) == 2
@@ -498,6 +541,18 @@ def _executable_postlude(plan: MprojNzcvRepairPlan, state_address: int) -> bytes
         else:
             words.append(_add_sub_register(16, 17, destination, subtract=True))
             words.append(_add_sub_register(31, 17, 16, subtract=True, set_flags=True))
+    elif plan.family in {"cmn", "cmp"}:
+        words.extend(_load_operand(16, plan.left_operand))
+        words.extend(_load_operand(17, plan.right_operand))
+        words.append(
+            _add_sub_register(
+                31,
+                16,
+                17,
+                subtract=plan.family == "cmp",
+                set_flags=True,
+            )
+        )
     elif plan.family in {"movs_immediate", "logical", "lsls"}:
         if plan.destination_register is not None:
             result_register = plan.destination_register
