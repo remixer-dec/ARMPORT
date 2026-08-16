@@ -28,17 +28,26 @@ from .mproj_execution_cache import (
 )
 from .mproj_exit_automaton import MprojPairedExitAutomaton
 from .mproj_fault_scenarios import MprojFaultScenario
+from .mproj_cfg import (
+    MprojDirectedPathRecipe,
+    build_directed_path_recipes,
+    is_conditional_direct_instruction,
+)
+from .mproj_memory_events import arm_condition_holds
 from .mproj_runtime_state import MprojRuntimeStateContract
 from .mproj_verification_ir import (
     MprojVerificationUnit,
     MprojVerificationUnitEvidence,
+    mproj_cache_path_outcome,
     mproj_verification_unit_manifest,
     validate_mproj_verification_unit_evidence,
 )
 
 
 MPROJ_UNIT_CAMPAIGN_SCHEMA_VERSION = 4
-MPROJ_UNIT_CAMPAIGN_VERSION = "verification-unit-obligation-campaign-v5-directed-stack"
+MPROJ_UNIT_CAMPAIGN_VERSION = (
+    "verification-unit-obligation-campaign-v7-directed-fault-predicate"
+)
 _MUTATION_CLASSES = (
     "cutpoint",
     "source_pc_set",
@@ -577,6 +586,13 @@ def execute_mproj_verification_unit_campaign(
                     entry_anchor=entry_anchor,
                     state_obligation_id=str(obligation["obligation_id"]),
                     recipe_id=recipe.recipe_id,
+                    exclusive_monitor_outcome=(
+                        "failure"
+                        if family == "atomic:monitor_failure"
+                        else "success"
+                        if family == "atomic:monitor_success"
+                        else "natural"
+                    ),
                     instruction_limit=instruction_limit,
                 )
             except Exception as error:  # fail one obligation closed, not the shard
@@ -589,28 +605,39 @@ def execute_mproj_verification_unit_campaign(
             else:
                 accept_execution(execution, cache_key)
         required_paths = set(unit.required_path_outcome_ids)
-        path_recipes = (
-            item
-            for item in recipes
-            if item.family.startswith(("path:", "nzcv:"))
-            and item.recipe_id not in executed_recipe_ids[unit.unit_id]
+        cfg_recipes, cfg_rejections = build_directed_path_recipes(
+            source_instructions=unit.source_instructions,
+            effects=unit.normalized_effects,
         )
-        for recipe in path_recipes:
-            if required_paths <= observed_path_by_unit[unit.unit_id]:
-                break
-            executed_recipe_ids[unit.unit_id].add(recipe.recipe_id)
-            exploration_id = min(
-                required_paths - observed_path_by_unit[unit.unit_id]
-            )
+        cache_recipes = _retarget_source_predicates_to_cache_edges(
+            runner=runner,
+            unit=unit,
+            source_recipes=cfg_recipes,
+        )
+        directed_recipes = (
+            *cfg_recipes,
+            *cache_recipes,
+            *_predicated_memory_path_recipes(unit.memory_accesses),
+        )
+        for directed in directed_recipes:
+            exploration_id = directed.target_outcome_id
+            if exploration_id not in required_paths or exploration_id in observed_path_by_unit[unit.unit_id]:
+                continue
+            executed_recipe_ids[unit.unit_id].add(directed.recipe_id)
+            base_recipe = recipes_by_family["scalar:lane"]
             try:
                 state = _materialize_unit_campaign_state(
                     runner=runner,
                     unit=unit,
                     entry_key=entry_key,
-                    recipe=recipe,
+                    recipe=base_recipe,
+                )
+                state = _materialize_directed_path_state(
+                    state=state,
+                    recipe=directed,
                 )
             except Exception as error:
-                record_error(unit, exploration_id, recipe.recipe_id, error)
+                record_error(unit, exploration_id, directed.recipe_id, error)
                 continue
             cache_key = (
                 MprojExecutionCacheKey.create(
@@ -618,8 +645,8 @@ def execute_mproj_verification_unit_campaign(
                     backend_manifest=runner.backend,
                     differential_contract_id=harness.contract_id,
                     obligation_id=exploration_id,
-                    recipe_id=recipe.recipe_id,
-                    deterministic_seed=recipe.seed,
+                    recipe_id=directed.recipe_id,
+                    deterministic_seed=int(directed.recipe_id[:16], 16),
                     runner_limits={"instruction_limit": instruction_limit},
                 )
                 if execution_cache is not None
@@ -638,15 +665,44 @@ def execute_mproj_verification_unit_campaign(
                     runner=runner,
                     unit=unit,
                     state=state,
-                    deterministic_seed=recipe.seed,
+                    deterministic_seed=int(directed.recipe_id[:16], 16),
                     entry_anchor=entry_anchor,
-                    recipe_id=recipe.recipe_id,
+                    recipe_id=directed.recipe_id,
                     instruction_limit=instruction_limit,
                 )
             except Exception as error:
-                record_error(unit, exploration_id, recipe.recipe_id, error)
+                record_error(unit, exploration_id, directed.recipe_id, error)
             else:
                 accept_execution(execution, cache_key)
+        directed_ids = {item.target_outcome_id for item in directed_recipes}
+        rejected_ids = {
+            str(item["outcome_id"])
+            for item in cfg_rejections
+            if item.get("outcome_id") is not None
+        }
+        for exploration_id in sorted(
+            required_paths - observed_path_by_unit[unit.unit_id]
+        ):
+            reason = (
+                "MPROJ_CFG_EDGE_NOT_REACHED_BY_DIRECTED_RECIPE"
+                if exploration_id in directed_ids
+                else "MPROJ_CFG_EXPRESSION_UNSUPPORTED"
+                if exploration_id in rejected_ids
+                else "MPROJ_CFG_EDGE_PAIR_REMAINS_UNOBSERVED"
+            )
+            recipe_id = stable_digest(
+                {
+                    "unit_id": unit.unit_id,
+                    "outcome_id": exploration_id,
+                    "reason": reason,
+                }
+            )
+            record_error(
+                unit,
+                exploration_id,
+                recipe_id,
+                MprojCacheError(f"{reason}: required edge was not observed"),
+            )
         for access in unit.memory_accesses:
             fault_id = str(access["fault_id"])
             recipe = recipes_by_family["scalar:guest_data_pointers"]
@@ -896,13 +952,137 @@ def _materialize_unit_campaign_state(
     state = runner.materialize_writable_elf_state(
         state, pattern=recipe.elf_memory_pattern
     )
+    state = _materialize_bounded_stack_state(state=state, unit=unit)
     if unit.memory_accesses:
         state = _materialize_memory_access_state(
             state=state,
             accesses=unit.memory_accesses,
             focus_fault_id=focus_fault_id,
         )
-    return _materialize_bounded_stack_state(state=state, unit=unit)
+    return state
+
+
+def _predicated_memory_path_recipes(
+    accesses: Iterable[Mapping[str, Any]],
+) -> tuple[MprojDirectedPathRecipe, ...]:
+    result: dict[str, MprojDirectedPathRecipe] = {}
+    for access in accesses:
+        condition = str(access.get("source_condition", "al"))
+        if condition == "al":
+            continue
+        for outcome in access.get("predicate_outcomes", ()):
+            desired = str(outcome.get("outcome"))
+            desired_taken = desired == "taken"
+            nzcv = next(
+                value
+                for value in range(16)
+                if arm_condition_holds(condition, value) == desired_taken
+            )
+            recipe = MprojDirectedPathRecipe.create(
+                target_outcome_id=str(outcome["outcome_id"]),
+                branch_guest_pc=int(str(access["source_guest_pc"]), 0),
+                desired_outcome=("taken" if desired_taken else "fallthrough"),
+                gpr_overrides={},
+                nzcv_override=nzcv,
+                derivation="saved_guest_nzcv_predicated_memory",
+            )
+            result[recipe.target_outcome_id] = recipe
+    return tuple(result[key] for key in sorted(result))
+
+
+def _retarget_source_predicates_to_cache_edges(
+    *,
+    runner: MprojUnicornBoundaryRunner,
+    unit: MprojVerificationUnit,
+    source_recipes: tuple[MprojDirectedPathRecipe, ...],
+) -> tuple[MprojDirectedPathRecipe, ...]:
+    """Pair source predicate states with decoded cache edge identities in order."""
+
+    import capstone
+
+    fragment = runner.cache.fragments[unit.owner_fragment_index]
+    fragment_start = fragment.code_offset_instructions * 4
+    fragment_end = fragment_start + len(fragment.code)
+    code = runner.cache.code_image[unit.cache_start : unit.cache_end]
+    decoder = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
+    decoder.detail = True
+    cache_pairs: list[tuple[str, str]] = []
+    for instruction in decoder.disasm(code, unit.cache_start):
+        if not is_conditional_direct_instruction(instruction):
+            continue
+        targets = [
+            int(operand.imm)
+            for operand in instruction.operands
+            if operand.type == capstone.CS_OP_IMM
+        ]
+        if len(targets) != 1:
+            continue
+        pair = []
+        for outcome, destination in (
+            ("fallthrough", int(instruction.address + instruction.size)),
+            ("taken", targets[0]),
+        ):
+            pair.append(
+                str(
+                    mproj_cache_path_outcome(
+                        instruction_offset=int(instruction.address) - fragment_start,
+                        outcome=outcome,
+                        target_code_offset=destination,
+                        target_scope=(
+                            "local"
+                            if fragment_start <= destination < fragment_end
+                            else "boundary"
+                        ),
+                    )["outcome_id"]
+                )
+            )
+        cache_pairs.append((pair[0], pair[1]))
+    source_pairs = [
+        (source_recipes[index], source_recipes[index + 1])
+        for index in range(0, len(source_recipes) - 1, 2)
+        if source_recipes[index].branch_guest_pc
+        == source_recipes[index + 1].branch_guest_pc
+    ]
+    result = []
+    for source_pair, cache_pair in zip(source_pairs, cache_pairs):
+        for recipe, target_id in zip(source_pair, cache_pair, strict=True):
+            result.append(
+                MprojDirectedPathRecipe.create(
+                    target_outcome_id=target_id,
+                    branch_guest_pc=recipe.branch_guest_pc,
+                    desired_outcome=recipe.desired_outcome,
+                    gpr_overrides=dict(recipe.gpr_overrides),
+                    nzcv_override=recipe.nzcv_override,
+                    fpscr_nzcv_override=recipe.fpscr_nzcv_override,
+                    derivation=f"{recipe.derivation}:paired_cache_edge",
+                )
+            )
+    return tuple(result)
+
+
+def _materialize_directed_path_state(
+    *,
+    state: MprojConcreteState,
+    recipe: MprojDirectedPathRecipe,
+) -> MprojConcreteState:
+    registers = list(state.boundary.gpr_r0_r14)
+    for index, value in recipe.gpr_overrides:
+        registers[index] = value
+    cpsr = state.boundary.cpsr
+    if recipe.nzcv_override is not None:
+        cpsr = (cpsr & ~0xF000_0000) | (recipe.nzcv_override << 28)
+    fpscr = state.boundary.fpscr
+    if recipe.fpscr_nzcv_override is not None:
+        fpscr = (fpscr & ~0xF000_0000) | (recipe.fpscr_nzcv_override << 28)
+    return replace(
+        state,
+        boundary=replace(
+            state.boundary,
+            gpr_r0_r14=tuple(registers),
+            cpsr=cpsr,
+            fpscr=fpscr,
+        ),
+    )
 
 
 def _materialize_single_memory_access_state(
@@ -936,24 +1116,13 @@ def _materialize_memory_access_state(
     if focus_fault_id is not None and focused is None:
         raise MprojCacheError("MPROJ_UNIT_MEMORY_STATE: fault access is missing")
     registers = list(state.boundary.gpr_r0_r14)
-    equations: dict[int, int] = {}
-    focus_address = None
-    if focused is not None:
-        focused_base = str(focused["source_address"].get("base", "")).lower()
-        focus_region = (
-            state.boundary.guest_stack.lower_bound + 0x2000
-            if focused_base in {"sp", "r13"}
-            else GUEST_DATA_BASE
-        )
-        # Put the selected event itself at the next page boundary.  Earlier
-        # events in the same compound instruction remain on the preceding
-        # page, so Unicorn faults on exactly the requested ordinal.
-        focus_address = focus_region + 0x1000
+    equations: list[tuple[Mapping[str, Any], dict[int, int], int]] = []
     for access in values:
         if access.get("access_engine_version") not in {
             "paired-single-event-directed-v1",
             "paired-ordered-events-v2",
             "paired-ordered-events-v3-per-event-restart",
+            "typed-atomic-ordered-events-v4",
         }:
             raise MprojCacheError(
                 "MPROJ_UNIT_MEMORY_STATE: unsupported access descriptor"
@@ -963,67 +1132,192 @@ def _materialize_memory_access_state(
             raise MprojCacheError(
                 "MPROJ_UNIT_MEMORY_STATE: source address is missing"
             )
-        base_name = str(address.get("base", "")).lower()
-        base_index = 13 if base_name in {"sp", "r13"} else _guest_gpr_index(base_name)
-        index_name = address.get("index")
-        index_index = (
-            _guest_gpr_index(str(index_name)) if index_name is not None else None
-        )
-        if base_index is None or (index_name is not None and index_index is None) or index_index == base_index:
-            raise MprojCacheError(
-                "MPROJ_UNIT_MEMORY_STATE: address expression is unsupported"
-            )
-        displacement = int(address.get("displacement", 0))
-        if base_index == 13 and not (
-            focused is not None
-            and base_name == str(focused["source_address"].get("base", "")).lower()
-        ):
-            base_value = state.boundary.guest_stack.pointer
+        entry_equation = access.get("source_entry_address_equation")
+        if isinstance(entry_equation, Mapping):
+            coefficients = {}
+            for name, coefficient in (
+                entry_equation.get("coefficients") or {}
+            ).items():
+                index = 13 if str(name).lower() in {"sp", "r13"} else _guest_gpr_index(str(name))
+                if index is None:
+                    raise MprojCacheError(
+                        "MPROJ_UNIT_MEMORY_STATE: entry address register is unsupported"
+                    )
+                coefficients[index] = coefficients.get(index, 0) + int(coefficient)
+            displacement = int(entry_equation.get("constant", 0))
         else:
-            target = (
-            focus_address
-            if focused is not None
-            and base_name == str(focused["source_address"].get("base", "")).lower()
-            else GUEST_DATA_BASE + 0x800
+            base_name = str(address.get("base", "")).lower()
+            base_index = 13 if base_name in {"sp", "r13"} else _guest_gpr_index(base_name)
+            index_name = address.get("index")
+            index_index = (
+                _guest_gpr_index(str(index_name)) if index_name is not None else None
             )
-            if focused is not None and base_name == str(focused["source_address"].get("base", "")).lower():
-                target -= int(focused["source_address"].get("displacement", 0))
-                base_value = target
+            if base_index is None or (index_name is not None and index_index is None) or index_index == base_index:
+                raise MprojCacheError(
+                    "MPROJ_UNIT_MEMORY_STATE: address expression is unsupported"
+                )
+            coefficients = {base_index: 1}
+            if index_index is not None:
+                shift = int(address.get("shift_value", 0))
+                shift_type = int(address.get("shift_type", 0))
+                if shift and shift_type not in {0, 2}:
+                    raise MprojCacheError(
+                        "MPROJ_UNIT_MEMORY_STATE: source address shift is unsupported"
+                    )
+                coefficients[index_index] = coefficients.get(index_index, 0) + (
+                    int(address.get("scale", 1)) << shift
+                )
+            displacement = int(address.get("displacement", 0))
+        if not coefficients:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: dynamic address has no entry registers"
+            )
+        equations.append((access, coefficients, displacement))
+
+    assigned: dict[int, int] = {}
+    focus_ordinal = int(focused.get("access_event_ordinal", 0)) if focused else None
+    ordered = sorted(
+        equations,
+        key=lambda item: (
+            item[0] is not focused,
+            int(item[0].get("access_event_ordinal", 0)),
+        ),
+    )
+    for access, coefficients, displacement in ordered:
+        ordinal = int(access.get("access_event_ordinal", 0))
+        stack_based = 13 in coefficients
+        region_start = (
+            state.boundary.guest_stack.lower_bound
+            if stack_based
+            else GUEST_DATA_BASE
+        )
+        target = region_start + 0x800 + ordinal * 0x20
+        if focused is not None:
+            if access is focused:
+                target = region_start + 0x1000
+            elif ordinal < int(focus_ordinal):
+                target = region_start + 0x800 + ordinal * 0x20
             else:
-                base_value = target - displacement
-        if not 0 <= base_value < 0x1_0000_0000:
+                target = region_start + 0x1200 + ordinal * 0x20
+        current = displacement + sum(
+            coefficient * assigned.get(index, 0)
+            for index, coefficient in coefficients.items()
+        )
+        free = [index for index in coefficients if index not in assigned]
+        pivot = next(
+            (index for index in free if coefficients[index] == 1),
+            free[0] if free else None,
+        )
+        if pivot is not None:
+            coefficient = coefficients[pivot]
+            delta = target - current
+            if delta % coefficient:
+                target += coefficient - (delta % coefficient)
+                delta = target - current
+            assigned[pivot] = (delta // coefficient) & 0xFFFF_FFFF
+            current = target
+        if not 0 <= current < 0x1_0000_0000:
             raise MprojCacheError(
                 "MPROJ_UNIT_MEMORY_STATE: solved address is outside ARM32"
             )
-        previous = equations.setdefault(base_index, base_value)
-        if previous != base_value and focused is None:
-            # Multiple distinct accesses through one base retain their natural
-            # displacement relation; the first equation defines that base.
-            base_value = previous
-        elif previous != base_value:
+        if not _address_is_in_declared_guest_memory(state, current, int(access["access_size"])):
             raise MprojCacheError(
-                "MPROJ_UNIT_MEMORY_STATE: conflicting focused address equations"
+                "MPROJ_UNIT_MEMORY_STATE: joint address equations are unbounded"
             )
-        if index_index is not None:
-            existing = equations.setdefault(index_index, 0)
-            if existing != 0:
+
+    for index, value in assigned.items():
+        registers[index] = value & 0xFFFF_FFFF
+    for access in values:
+        solved_address = _evaluate_access_address(access, registers)
+        if not _address_is_in_declared_guest_memory(
+            state, solved_address, int(access["access_size"])
+        ):
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: joint solution changed an earlier address out of bounds"
+            )
+    if focused is not None:
+        expected = _evaluate_access_address(focused, registers)
+        if expected & 0xFFF:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: selected fault ordinal is not page-bound"
+            )
+        for access in values:
+            if int(access.get("access_event_ordinal", 0)) >= int(focus_ordinal):
+                continue
+            earlier = _evaluate_access_address(access, registers)
+            if earlier & -0x1000 == expected & -0x1000:
                 raise MprojCacheError(
-                    "MPROJ_UNIT_MEMORY_STATE: conflicting index equation"
+                    "MPROJ_UNIT_MEMORY_STATE: earlier event shares denied page"
                 )
-    for index, value in equations.items():
-        registers[index] = value
     return replace(
         state,
         boundary=replace(
             state.boundary,
             gpr_r0_r14=tuple(registers),
             guest_stack=(
-                replace(state.boundary.guest_stack, pointer=equations[13])
-                if 13 in equations
+                replace(state.boundary.guest_stack, pointer=assigned[13])
+                if 13 in assigned
                 else state.boundary.guest_stack
+            ),
+            cpsr=_cpsr_for_focused_memory_predicate(
+                state.boundary.cpsr, focused
             ),
         ),
     )
+
+
+def _evaluate_access_address(
+    access: Mapping[str, Any], registers: list[int] | tuple[int, ...]
+) -> int:
+    entry = access.get("source_entry_address_equation")
+    if isinstance(entry, Mapping):
+        value = int(entry.get("constant", 0))
+        for name, coefficient in (entry.get("coefficients") or {}).items():
+            normalized = str(name).lower()
+            index = 13 if normalized in {"sp", "r13"} else _guest_gpr_index(normalized)
+            if index is None:
+                raise MprojCacheError(
+                    "MPROJ_UNIT_MEMORY_STATE: entry address register is unsupported"
+                )
+            value += registers[index] * int(coefficient)
+        return value & 0xFFFF_FFFF
+    address = access["source_address"]
+    base_name = str(address.get("base", "")).lower()
+    base = 13 if base_name in {"sp", "r13"} else _guest_gpr_index(base_name)
+    if base is None:
+        raise MprojCacheError("MPROJ_UNIT_MEMORY_STATE: source base is unsupported")
+    value = registers[base] + int(address.get("displacement", 0))
+    if address.get("index") is not None:
+        index = _guest_gpr_index(str(address["index"]))
+        if index is None:
+            raise MprojCacheError("MPROJ_UNIT_MEMORY_STATE: source index is unsupported")
+        value += (
+            registers[index]
+            * int(address.get("scale", 1))
+            * (1 << int(address.get("shift_value", 0)))
+        )
+    return value & 0xFFFF_FFFF
+
+
+def _address_is_in_declared_guest_memory(
+    state: MprojConcreteState, address: int, width: int
+) -> bool:
+    return any(
+        region.start <= address and address + width <= region.start + len(region.data)
+        for region in state.memory
+    )
+
+
+def _cpsr_for_focused_memory_predicate(
+    cpsr: int, focused: Mapping[str, Any] | None
+) -> int:
+    if focused is None:
+        return cpsr
+    condition = str(focused.get("source_condition", "al"))
+    if condition == "al":
+        return cpsr
+    nzcv = next(value for value in range(16) if arm_condition_holds(condition, value))
+    return (cpsr & ~0xF000_0000) | (nzcv << 28)
 
 
 def _materialize_bounded_stack_state(
@@ -1391,6 +1685,9 @@ def assemble_mproj_verification_unit_campaign(
             "all_five_negative_mutations_required": True,
             "opaque_dependencies_promotable": False,
             "predecessor_dependency_closure_required": True,
+            "cfg_paths_use_decoded_directed_recipes": True,
+            "unsupported_cfg_expressions_reported_not_randomly_searched": True,
+            "fault_event_ordinals_jointly_materialized": True,
         },
     }
     return MprojVerificationUnitCampaign(
@@ -1567,16 +1864,27 @@ def _observed_obligations(
     if execution.paired_exit_result.matched and paired is not None:
         observed.add(paired)
     required_paths = set(unit.required_path_outcome_ids)
+    predicate_ids = {
+        str(outcome["outcome_id"])
+        for access in unit.memory_accesses
+        for outcome in access.get("predicate_outcomes", ())
+    }
+    source_paths = {
+        str(item["outcome_id"])
+        for item in execution.source_run.branch_trace
+        if item.get("outcome_id") is not None
+    }
+    cache_paths = {
+        str(item["outcome_id"])
+        for item in execution.cache_run.branch_trace
+        if item.get("outcome_id") is not None
+    }
     observed.update(
         required_paths
-        & {
-            str(item["outcome_id"])
-            for item in (
-                *execution.source_run.branch_trace,
-                *execution.cache_run.branch_trace,
-            )
-            if item.get("outcome_id") is not None
-        }
+        & (
+            ((source_paths | cache_paths) - predicate_ids)
+            | (source_paths & cache_paths & predicate_ids)
+        )
     )
     required_faults = set(unit.required_fault_ids)
     fault_candidates: set[str] = set()

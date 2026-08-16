@@ -21,7 +21,9 @@ from .mproj_dispatcher import MprojDispatchKey, MprojIsaState
 
 
 MPROJ_VERIFICATION_IR_SCHEMA_VERSION = 4
-MPROJ_VERIFICATION_IR_VERSION = "paired-basic-block-unit-v4-relevant-state-obligations"
+MPROJ_VERIFICATION_IR_VERSION = (
+    "paired-cfg-unit-v6-literal-predicate-fault-obligations"
+)
 MPROJ_UNIT_EVIDENCE_VERSION = "complete-unit-obligations-v1"
 
 
@@ -951,6 +953,7 @@ def _validate_pairing_proof(value: dict[str, Any]) -> None:
             "exact_metadata_endpoints_unique_source_ownership",
             "exact_metadata_endpoints_contextual_unique_source_ownership",
             "exact_metadata_endpoints_contextual_unique_source_ownership_cfg",
+            "paired_cfg_identity_effect_and_endpoint_contracts_v2",
         }
         or int(value.get("candidate_pairs", 0)) != 1
         or value.get("address_proximity_only") is not False
