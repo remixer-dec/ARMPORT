@@ -24,6 +24,20 @@ MERGED_ARTIFACTS = tuple(
 )
 
 
+def _matching_artifact_paths(
+    first: Path, replay: Path, name: str
+) -> tuple[Path, Path, str] | None:
+    """Resolve one logical artifact in canonical plain or gzip form."""
+
+    candidates = (name,) if name.endswith(".gz") else (name, f"{name}.gz")
+    for candidate in candidates:
+        first_path = first / candidate
+        replay_path = replay / candidate
+        if first_path.is_file() and replay_path.is_file():
+            return first_path, replay_path, candidate
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -56,19 +70,19 @@ def main() -> int:
         replay = Path(replay_value)
         artifacts = []
         for name in artifact_names:
-            first_path = first / name
-            replay_path = replay / name
-            if not first_path.is_file() or not replay_path.is_file():
+            resolved = _matching_artifact_paths(first, replay, name)
+            if resolved is None:
                 raise MprojCacheError(
                     f"MPROJ_UNIT_DETERMINISM: {label} lacks {name}"
                 )
+            first_path, replay_path, resolved_name = resolved
             first_hash = sha256_file(first_path)
             replay_hash = sha256_file(replay_path)
             if first_hash != replay_hash:
                 raise MprojCacheError(
-                    f"MPROJ_UNIT_DETERMINISM: {label} differs at {name}"
+                    f"MPROJ_UNIT_DETERMINISM: {label} differs at {resolved_name}"
                 )
-            artifacts.append({"name": name, "sha256": first_hash})
+            artifacts.append({"name": resolved_name, "sha256": first_hash})
         body = {
             "label": label,
             "artifacts": artifacts,

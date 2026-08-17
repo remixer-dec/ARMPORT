@@ -7,26 +7,43 @@ import argparse
 import json
 from pathlib import Path
 
-from armport.io import read_jsonl, sha256_file, write_json, write_jsonl
+from armport.io import (
+    CanonicalJsonlSpool,
+    read_jsonl,
+    sha256_file,
+    write_json,
+)
 from armport.mproj_bridge import parse_mproj_cache
 from armport.mproj_differential import MprojDifferentialHarness
 from armport.mproj_emulator import MprojUnicornBoundaryRunner
 from armport.mproj_runtime_state import MprojRuntimeStateContract
-from armport.mproj_unit_campaign import assemble_mproj_verification_unit_campaign
+from armport.mproj_unit_campaign_stream import (
+    assemble_mproj_verification_unit_campaign_streaming,
+)
 
 
-def _deduplicate_identity_records(records, identity_field):
-    """Collapse byte-equivalent cache replays while rejecting ID conflicts."""
+def _merge_records(
+    *,
+    paths: list[Path],
+    output: Path,
+    identity_field: str,
+    current_unit_ids: set[str] | None,
+) -> dict[str, object]:
+    """Externally sort and deduplicate shard records with bounded memory."""
 
-    values = {}
-    for record in records:
-        identity = str(record.get(identity_field, ""))
-        previous = values.setdefault(identity, record)
-        if previous != record:
-            raise ValueError(
-                f"conflicting {identity_field} record: {identity}"
-            )
-    return tuple(values[key] for key in sorted(values))
+    with CanonicalJsonlSpool(
+        directory=output.parent,
+        record_key=identity_field,
+        chunk_records=4096,
+    ) as spool:
+        for path in paths:
+            for item in read_jsonl(path):
+                if (
+                    current_unit_ids is None
+                    or str(item.get("unit_id", "")) in current_unit_ids
+                ):
+                    spool.add(item)
+        return spool.write(output, deduplicate_identical=True)
 
 
 def main() -> int:
@@ -68,61 +85,51 @@ def main() -> int:
         else None
     )
 
-    def current(records):
-        for item in records:
-            if (
-                current_unit_ids is None
-                or str(item.get("unit_id", "")) in current_unit_ids
-            ):
-                yield item
-
-    witnesses = _deduplicate_identity_records(
-        current(item for path in args.witnesses for item in read_jsonl(path)),
-        "witness_id",
+    _merge_records(
+        paths=args.witnesses,
+        output=args.merged_witnesses,
+        identity_field="witness_id",
+        current_unit_ids=current_unit_ids,
     )
-    mutation_proofs = _deduplicate_identity_records(
-        current(
-            item for path in args.mutation_proofs for item in read_jsonl(path)
-        ),
-        "proof_id",
+    # A valid campaign has at most one mutation proof per unit.  Sorting on the
+    # unit key therefore also preserves the legacy (unit_id, proof_id) order.
+    _merge_records(
+        paths=args.mutation_proofs,
+        output=args.merged_mutation_proofs,
+        identity_field="unit_id",
+        current_unit_ids=current_unit_ids,
     )
-    errors = _deduplicate_identity_records(
-        current(
-            item for path in args.execution_errors for item in read_jsonl(path)
-        ),
-        "error_id",
+    _merge_records(
+        paths=args.execution_errors,
+        output=args.merged_execution_errors,
+        identity_field="error_id",
+        current_unit_ids=current_unit_ids,
     )
-    campaign = assemble_mproj_verification_unit_campaign(
+    report = assemble_mproj_verification_unit_campaign_streaming(
         units=read_jsonl(args.units),
-        witnesses=witnesses,
-        mutation_proofs=mutation_proofs,
-        execution_errors=errors,
+        witnesses=read_jsonl(args.merged_witnesses),
+        mutation_proofs=read_jsonl(args.merged_mutation_proofs),
+        execution_errors=read_jsonl(args.merged_execution_errors),
+        evidence_path=args.evidence,
         cache_sha256=runner.cache.sha256,
         source_sha256=runner.source_sha256,
         runtime_sha256=runner.runtime_sha256,
         backend_id=runner.backend_id,
         differential_contract_id=harness.contract_id,
     )
-    write_jsonl(args.merged_witnesses, (item.as_record() for item in campaign.witnesses))
-    write_jsonl(
-        args.merged_mutation_proofs,
-        (item.as_record() for item in campaign.mutation_proofs),
-    )
-    write_jsonl(args.merged_execution_errors, campaign.execution_errors)
-    write_jsonl(args.evidence, (item.as_record() for item in campaign.evidence))
-    write_json(args.report, campaign.report)
+    write_json(args.report, report)
     print(
         json.dumps(
             {
-                "campaign_id": campaign.report["campaign_id"],
-                "status": campaign.report["status"],
-                "units": campaign.report["units"],
-                "promoted_units": campaign.report["promoted_units"],
-                "execution_errors": campaign.report["execution_errors"],
-                "execution_error_counts": campaign.report[
+                "campaign_id": report["campaign_id"],
+                "status": report["status"],
+                "units": report["units"],
+                "promoted_units": report["promoted_units"],
+                "execution_errors": report["execution_errors"],
+                "execution_error_counts": report[
                     "execution_error_counts"
                 ],
-                "promotion_reason_counts": campaign.report[
+                "promotion_reason_counts": report[
                     "promotion_reason_counts"
                 ],
             }

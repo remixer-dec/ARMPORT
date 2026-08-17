@@ -85,11 +85,7 @@ def main() -> int:
         memory_only=args.memory_only,
         unit_limit=args.unit_limit,
         unit_ids=(
-            frozenset(
-                line.strip()
-                for line in args.unit_id_file.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            )
+            _read_unit_ids(args.unit_id_file)
             if args.unit_id_file is not None
             else None
         ),
@@ -211,6 +207,25 @@ def _select_units(
     if reverse:
         values.reverse()
     return tuple(values)
+
+
+def _read_unit_ids(path: Path) -> frozenset[str]:
+    """Accept compact plain IDs or canonical {"unit_id": ...} JSONL."""
+
+    values: set[str] = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        unit_id = (
+            str(json.loads(line)["unit_id"])
+            if line.startswith("{")
+            else line
+        )
+        if len(unit_id) != 64:
+            raise ValueError("unit ID file contains an invalid identity")
+        values.add(unit_id)
+    return frozenset(values)
 
 
 if __name__ == "__main__":

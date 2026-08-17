@@ -7,7 +7,14 @@ import argparse
 import json
 from pathlib import Path
 
-from armport.io import read_json, read_jsonl, sha256_file, write_json, write_jsonl
+from armport.io import (
+    read_json,
+    read_jsonl,
+    sha256_file,
+    write_gzip_jsonl,
+    write_json,
+    write_jsonl,
+)
 from armport.mproj_bridge import parse_mproj_cache
 from armport.mproj_verification_builder import build_mproj_verification_units
 
@@ -26,6 +33,7 @@ def main() -> int:
     parser.add_argument("--anchors", type=Path, required=True)
     parser.add_argument("--rejections", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--ownership-cache", type=Path)
     args = parser.parse_args()
 
     construction = build_mproj_verification_units(
@@ -38,10 +46,14 @@ def main() -> int:
         static_closure_records=read_jsonl(args.static_closure_records),
         packets=read_jsonl(args.packets),
         packet_corpus_sha256=sha256_file(args.packets),
+        ownership_cache_path=args.ownership_cache,
     )
-    write_jsonl(args.units, (item.as_record() for item in construction.units))
-    write_jsonl(args.anchors, (item.as_record() for item in construction.anchors))
-    write_jsonl(
+    writer = write_gzip_jsonl if args.units.suffix == ".gz" else write_jsonl
+    writer(args.units, (item.as_record() for item in construction.units))
+    writer = write_gzip_jsonl if args.anchors.suffix == ".gz" else write_jsonl
+    writer(args.anchors, (item.as_record() for item in construction.anchors))
+    writer = write_gzip_jsonl if args.rejections.suffix == ".gz" else write_jsonl
+    writer(
         args.rejections,
         (item.as_record() for item in construction.rejections),
     )
