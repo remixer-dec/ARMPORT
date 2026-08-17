@@ -1,5 +1,192 @@
 # ARMport progress
 
+## 2026-08-14 — NS4 post-V10 promotion-blocker implementation
+
+Implemented the five highest-volume V10 promotion-blocker families.  Guest
+CPSR/NZCV is now kept separate from FPSCR.NZCV and cache-temporary PSTATE
+flags.  The remaining work adds typed immutable PC-relative literal/address
+contracts with explicit ARM PC+8 and aligned Thumb PC+4 semantics; a joint
+ordered-event fault-address solver with typed restart, writeback, memory, and
+monitor projection; decoded directed CFG recipes that back-solve supported
+branch predicates; and distinct taken/not-taken predicated-memory outcomes
+evaluated from saved guest NZCV.  A suppressed predicated cache operation now
+performs no access, fault, writeback, or destination modification.
+
+Retained-cache representative canaries promote 1/1 for the previously
+incomplete multi-branch CFG unit, 1/1 for the former typed-atomic memory-state
+failure, and 1/1 for the LDREQ predication unit.  The LDREQ canary has six
+passing witnesses, zero failed witnesses, and zero execution errors.  The full
+Python suite passes 285 tests with five expected skips; `py_compile` and
+`git diff --check` also pass.
+
+This is implementation and canary evidence, not a new corpus publication.
+The official V10 promotion result therefore remains **98,276 / 104,729
+(93.838383%)** until the changed builder/backend contract identities receive a
+fresh full construction, campaign, deterministic replay, and promotion merge.
+No revised aggregate promotion rate is claimed yet.
+
+## 2026-08-14 — NS4 V10 atomic/runtime publication
+
+Published V10 under the new execution backend identity
+`d82b9365bd72300fb7095677a14d056281adcaf56686b655adf6d70cf08d40f4`.
+The release freezes typed ordered-memory events, exclusive-monitor and atomic
+RMW semantics, fault/restart projection, executable runtime contracts, and
+edge-aware exit handling in one backend transition.  Construction remains
+fail closed: unsupported memory, runtime, ownership, and CFG shapes stay in the
+exact frontier instead of receiving inferred credit.
+
+The final corpus contains 4,976 FMOD and 99,753 MBExp units.  Their static
+source-PC union is 190,794 / 565,652 (33.729926%); this is an execution ceiling,
+not promoted coverage.  The same-identity full campaign promotes 4,681 FMOD
+and 93,595 MBExp units, or 98,276 / 104,729 (93.838383%) combined.  The
+remaining 1,357 units have no passing witness and 5,096 have incomplete
+obligations.  The 758 explicit localized execution errors comprise 50 exit
+automaton, 470 fault-address, 31 bounded-stack, and 207 multi-address memory
+state failures; none receives E3 credit.
+
+Official exact coverage is 7,495 / 44,191 FMOD PCs (16.960467%) plus 167,857 /
+521,461 MBExp PCs (32.189751%): **175,352 / 565,652 (30.999979%) combined**.
+This is +4,469 PCs over V9 and leaves 107,474 PCs to NS4's 50% gate.  It has
+completed 75,259 / 182,733 (41.185227%) of the required gain from NS4's
+100,093-PC baseline to that gate.  Coverage summary ID is
+`032cec40a59b661dc8a0112f6be077a652b0f49fa8390d36bc4fa8058e1c9e2a`.
+
+All 12 FMOD and 179 MBExp shards replayed in reverse through the V10 execution
+cache.  Canonical forward and reverse witnesses, mutation proofs, errors,
+evidence, and reports are byte-identical for both libraries; determinism ID is
+`31d64737df985f666a98f99b48faadbdac4bab996fc9144f6746358bb3c90e75`.
+The official coverage reports and frequency records were generated a second
+time through the immutable source-PC ownership caches and are also
+byte-identical.  The coverage checker now recognizes the already hash-bound
+contextual-owner and paired-CFG proof forms, while continuing to reject an
+unknown method, stale digest, wrong owner/record, invalid span, or malformed
+proof identity.
+
+The consolidated Milestone R checkpoint passes 60 tests with five expected
+skips; `compileall` and `git diff --check` pass.  Official artifacts are under
+`armport-workspace/runs/ns4-e3-units-v10-20260813/`; immutable coverage joins
+are under `armport-workspace/cache/ns4-v10-coverage-ownership/`.  Reverse shard
+scratch and duplicate encoded reverse merges were deleted after determinism
+passed; this deletion is not trash-recoverable.  Canonical forward/reverse
+merges, determinism, units, frontier, official coverage, and the execution
+cache remain retained.
+
+If work resumes, first add one small append-only content dependency manifest:
+stable typed nodes plus explicit dependency IDs, conservative descendant
+invalidation, and immutable cache namespaces.  Move the execution-cache lookup
+ahead of guest-state materialization and use packed indexed cache segments.
+Then V11 can remain builder-only, preserve unchanged V10 unit IDs/evidence, and
+target residual subfragments before the remaining CFG, ownership, memory, and
+runtime frontier.  A backend/runtime semantic change must still create a new
+namespace and rerun its affected descendants; old evidence must never be
+relabelled.
+
+## 2026-08-13 — NS4 v9 contextual ownership/CFG foundation publication
+
+Published the builder-only V9 slice without changing the execution backend
+identity (`dd54288644a6e8cc16032e8530f8813fd73e7704bb8058a9f61ee8569c99fda0`).
+CFG construction, Mproj source ownership, exact frontier accounting, and typed
+runtime endpoint contracts now live in dedicated modules.  The source
+ownership join has indexed guest-key, span, graph-edge, binding, and endpoint
+lookups; interval resolution applies deterministic candidate elimination and
+admits exactly one survivor, never a score or nearest-address choice.  Its
+immutable join is cached by cache/source/graph/packet/closure identity (113 MiB
+compressed for MBExp), so unchanged builds no longer repeat the 521k-PC packet
+join.
+
+The generalized CFG layer represents conditional edges, calls, unique returns,
+finite indirect exits, and backedges.  Backedges split at independently
+materializable headers; missing headers and opaque/ambiguous targets remain
+explicit rejections.  Calls can use hash-bound PRE_HELPER contracts already
+implemented by the V8 runner.  The corpus helper canary resolved one such cache
+endpoint, but its ARM target lacked an independently declared executable source
+boundary, so it correctly remained rejected.  Same-key multiple-edge stopping,
+atomic semantics, helper emulation, and guessed return keys were not admitted.
+
+Every V8 identity was preserved.  FMOD remains 4,789 units / 7,677 static PCs.
+MBExp gains 355 units and 772 static PCs, reaching 97,558 units / 177,405 PCs.
+The combined static ceiling is **185,082 / 565,652 (32.720%)**, with no retired
+unit or source PC.  Only the 355 new MBExp IDs executed: 354 promoted, one
+four-PC unit had no passing witness, and all 2,501 successful obligation results
+were cached.  Reverse replay had 2,501 hits, zero misses, and all six artifacts
+were byte-identical (determinism ID
+`b33379c333e906c25472555ae1e22826212292268768cedb3ac88f0e4323ed08`).
+
+The stale-filtered same-backend merge promotes 4,526 / 4,789 FMOD units and
+91,721 / 97,558 MBExp units.  Exact coverage is 7,257 / 44,191 FMOD PCs plus
+163,626 / 521,461 MBExp PCs: **170,883 / 565,652 (30.209917%) combined**.
+This is +768 exact PCs over V8 and leaves 111,943 PCs to the 50% gate.  Residual
+units are 1,293 no-witness and 4,807 incomplete; the preserved explicit error
+set remains 470 fault-address, 185 multi-address-state, and 31 bounded-stack
+failures.  Coverage summary ID is
+`25f3830bd79463306c96e503514658f9ae7f64ebc196919c9e715579a905b4e4`.
+Artifacts are under `armport-workspace/runs/ns4-e3-units-v9-20260813/`.
+
+## 2026-08-13 — NS4 v8 repeated-anchor exact-memory publication
+
+Published V8 under the unchanged execution backend identity
+`dd54288644a6e8cc16032e8530f8813fd73e7704bb8058a9f61ee8569c99fda0`.
+The builder now groups consecutive native fault anchors carrying the same
+complete guest key (PC, ISA state, and binding identity) into one exact unit
+interval while retaining every anchor as per-event fault/restart metadata.
+This fixes the general LDM/STM lowering shape where several AArch64 memory
+events implement one ARM instruction; no library address, record identity, or
+opcode-specific admission exception was added.  V8 also admits mixed immutable
+PC-relative literals and dynamic memory only when the dynamic events retain
+exact metadata peers, and coalesces scalar source events into a wider native
+event only when class, source instruction, order, address equation, and total
+byte interval are identical.
+
+The final static corpus contains 4,789 FMOD and 97,203 MBExp units.  Its exact
+source-PC ceiling is 7,677 FMOD plus 176,633 MBExp PCs: **184,310 / 565,652
+(32.583638%)**.  Relative to V7 this is +3,381 net units and +12,347 net PCs.
+V8 defines 8,203 new unit identities and retires 4,822 changed identities; the
+single retired static PC is not silently retained.  Both the former
+guest-PC-set mismatch family and the 1,051-interval event-count mismatch
+family are absent from the final residual memory profiles.
+
+Only the 8,203 new identities were executed.  The official stale-filtered
+same-identity merge promotes 4,526 / 4,789 FMOD units and 91,367 / 97,203
+MBExp units.  Exact promoted coverage is 7,257 / 44,191 FMOD PCs and 162,858 /
+521,461 MBExp PCs: **170,115 / 565,652 (30.074145%) combined**.  This is a
+gain of **10,633 exact PCs** over V7 and realizes 92.298% of V8's static
+ceiling.  The gap to NS4's 50% gate is now 112,711 PCs.  V8 crosses the E3.2
+30% coverage gate by 419 PCs; it has reached 60.148% of the 50% numerator and
+38.319% of the required gain from NS4's 100,093-PC planning baseline.
+
+Promotion remains fail closed.  The combined residual is 1,292 units with no
+passing witness and 4,807 with incomplete obligations.  There are 686 explicit
+localized infrastructure errors: 470 fault-address projections, 185
+multi-address state conflicts, and 31 bounded-stack materializations.  The
+new multi-event fault obligations account for the increase; they do not grant
+credit to affected units.
+
+Forward execution wrote successful obligation results to the content-addressed
+cache.  Reverse-order replay hit all 24,999 successful delta results and
+recomputed only deliberately uncached failures.  All **28 artifacts across
+five delta and full-corpus forward/reverse pairs are byte-identical**;
+determinism ID is
+`992c6483fa8c4b416bcdbecafd56046092837867d1387dea73ce01873df9ed64`.
+Coverage summary ID is
+`feec249cd5f3d25451a51e641f498c4e31e51da02af47fd83e9ef5460b86acf5`.
+The immutable ownership joins were materialized beside the V8 publication for
+faster unchanged coverage reruns.  The consolidated Milestone R suite passes
+43 tests with five expected skips; `compileall` and `git diff --check` pass.
+
+Official artifacts are under
+`armport-workspace/runs/ns4-e3-units-v8-20260813/`.  The obsolete V5 run was
+deleted after confirming V7 and the separate execution cache superseded it;
+the deletion is not trash-recoverable.  V7 remains retained as the preserved
+evidence base for this publication.
+
+NS4 is not complete.  E3.A/B and E3.G are operational for the currently
+supported exact regions, while E3.C/D/E/F remain partial.  Next, rank and
+implement the remaining general families by exact uncovered-PC yield: source
+CFGs (calls, returns, loops, and indirect exits), contextual endpoint and
+ownership ambiguity, atomic/exclusive and remaining typed memory events, then
+typed helper/context/resolver contracts.  Reuse V8 evidence and execute only
+new identities after each coherent architectural slice.
+
 ## 2026-08-13 — NS4 v7 exact memory-contract publication
 
 Published the fail-closed v7 general memory-contract expansion.  The final
