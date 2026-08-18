@@ -6,6 +6,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from .contracts import COMPATIBILITY_REPORT_SCHEMA_VERSION
 from .io import sha256_file
 
 SUPPORTED_FEATURES = [
@@ -78,7 +79,7 @@ def build_compatibility_report(
         output_present=bool(output_path and output_path.is_file()),
     )
     return {
-        "schema_version": 2,
+        "schema_version": COMPATIBILITY_REPORT_SCHEMA_VERSION,
         "status": "published",
         "input": {
             "path": str(input_path),

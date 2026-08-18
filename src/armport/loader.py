@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .contracts import LOADER_RUNNER_CONTRACT_VERSION
 from .errors import InputError
 from .io import sha256_file
 
@@ -28,7 +29,7 @@ def run_loader_validation(
         raise InputError("loader runner command is empty")
     library_digest = sha256_file(library)
     request = {
-        "contract_version": 1,
+        "contract_version": LOADER_RUNNER_CONTRACT_VERSION,
         "task": "load_library",
         "library": str(library),
         "library_sha256": library_digest,

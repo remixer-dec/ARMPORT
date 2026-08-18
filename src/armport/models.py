@@ -9,7 +9,9 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Literal
 
-SCHEMA_VERSION = 1
+from .contracts import FUNCTION_PACKET_SCHEMA_VERSION
+
+SCHEMA_VERSION = FUNCTION_PACKET_SCHEMA_VERSION
 
 SourceISA = Literal["arm", "thumb1", "thumb2"]
 Lane = Literal["direct", "context_sensitive", "unsupported"]

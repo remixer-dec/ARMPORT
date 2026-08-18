@@ -6,9 +6,10 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable
 
+from .contracts import COMPATIBILITY_CORPUS_SCHEMA_VERSION
 from .io import read_json, sha256_file, stable_digest
 
-CORPUS_REPORT_SCHEMA_VERSION = 1
+CORPUS_REPORT_SCHEMA_VERSION = COMPATIBILITY_CORPUS_SCHEMA_VERSION
 METHOD_MIX_TARGET = {"rules": 70.0, "llm": 29.0, "edge": 1.0}
 
 

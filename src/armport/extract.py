@@ -4136,7 +4136,9 @@ def _instruction_details(
                 "base": base,
                 "index": index,
                 "displacement": int(operand.mem.disp),
-                "scale": int(getattr(operand.mem, "scale", 1)),
+                "scale": (
+                    -1 if bool(getattr(operand, "subtracted", False)) else 1
+                ) * int(getattr(operand.mem, "scale", 1) or 1),
                 "shift_type": shift_type,
                 "shift_value": shift_value,
             }

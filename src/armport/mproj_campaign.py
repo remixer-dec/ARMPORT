@@ -51,9 +51,9 @@ from .mproj_runtime_state import (
 from .mproj_verification_ir import MprojVerificationUnit
 
 MPROJ_CAMPAIGN_SCHEMA_VERSION = 1
-MPROJ_CAMPAIGN_VERSION = "generated-path-differential-v12-unit-semantic-faults"
+MPROJ_CAMPAIGN_VERSION = "generated-path-differential-v13-state-bound-return"
 MPROJ_CAMPAIGN_MERGE_VERSION = (
-    "generated-path-differential-merge-v12-unit-semantic-faults"
+    "generated-path-differential-merge-v13-state-bound-return"
 )
 
 _SCALAR_PATTERNS = {
@@ -334,6 +334,12 @@ def run_mproj_verification_unit_case(
         exclusive_monitor_outcome=exclusive_monitor_outcome,
         instruction_limit=instruction_limit,
     )
+    _validate_fault_observation(
+        unit=unit,
+        fault_obligation_id=fault_obligation_id,
+        cache_run=cache_run,
+        source_run=source_run,
+    )
     _validate_exclusive_monitor_observation(
         unit=unit,
         cache_run=cache_run,
@@ -388,6 +394,78 @@ def run_mproj_verification_unit_case(
         paired_exit_result=paired_result,
         differential_result=result,
     )
+
+
+def _validate_fault_observation(
+    *,
+    unit: MprojVerificationUnit,
+    fault_obligation_id: str | None,
+    cache_run: MprojEmulatorRun,
+    source_run: MprojEmulatorRun,
+) -> None:
+    """Never label a normal execution as satisfying a focused fault."""
+
+    if fault_obligation_id is None:
+        return
+    expected_ordinal = next(
+        (
+            int(item.get("access_event_ordinal", -1))
+            for item in unit.memory_accesses
+            if str(item.get("fault_id")) == fault_obligation_id
+        ),
+        -1,
+    )
+    for side, run in (("cache", cache_run), ("source", source_run)):
+        if (
+            run.exit_reason is not MprojExitReason.FAULT_RESTART
+            or run.fault is None
+            or str(run.typed_exit.get("edge_id")) != fault_obligation_id
+        ):
+            observed_edge = str(run.typed_exit.get("edge_id"))
+            observed_ordinal = next(
+                (
+                    int(item.get("access_event_ordinal", -1))
+                    for item in unit.memory_accesses
+                    if str(item.get("fault_id")) == observed_edge
+                ),
+                -1,
+            )
+            if observed_ordinal < 0:
+                observed_offset = run.typed_exit.get("cache_instruction_offset")
+                observed_guest_pc = run.typed_exit.get("guest_pc")
+                fallback = {
+                    int(item.get("access_event_ordinal", -1))
+                    for item in unit.memory_accesses
+                    if (
+                        observed_offset is not None
+                        and int(item.get("cache_instruction_offset", -1))
+                        == int(observed_offset)
+                    )
+                    or (
+                        observed_guest_pc is not None
+                        and int(str(item.get("source_guest_pc")), 0)
+                        == int(str(observed_guest_pc), 0)
+                    )
+                }
+                if len(fallback) == 1:
+                    observed_ordinal = next(iter(fallback))
+            projection = run.typed_exit.get("paired_access_live_in") or {}
+            raise MprojCacheError(
+                "MPROJ_UNIT_CASE_FAULT: requested restart edge was not observed "
+                f"side={side} exit={run.exit_reason.value} "
+                f"fault={run.fault is not None} "
+                "edge_match="
+                f"{observed_edge == fault_obligation_id} "
+                f"expected_access={expected_ordinal} "
+                f"observed_access={observed_ordinal} "
+                f"address={run.fault.get('address') if run.fault else None} "
+                f"emulator={run.typed_exit.get('emulator_fault_address')} "
+                f"decoded={run.typed_exit.get('decoded_fault_address')} "
+                "projection_offset="
+                f"{projection.get('cache_instruction_offset')} "
+                f"semantic={projection.get('semantic_address')} "
+                f"materialized={projection.get('materialized_value')}"
+            )
 
 
 def _validate_exclusive_monitor_observation(
@@ -587,6 +665,18 @@ def generate_mproj_state_recipes(
         specifications.append(
             (f"scalar:{pattern}", pattern, "none", 0, 0, "zero", "incrementing")
         )
+    for path in ("cached", "uncached"):
+        specifications.append(
+            (
+                f"runtime_resolver:{path}",
+                "guest_data_pointers",
+                "none",
+                0,
+                0,
+                "zero",
+                "incrementing",
+            )
+        )
     # Small comparison boundaries occur frequently in translated switch,
     # loop, and clamp paths.  Uniform values make every guest GPR take each
     # boundary without adding record-specific register guesses.
@@ -701,6 +791,20 @@ def generate_mproj_state_recipes(
     ):
         specifications.append(
             (family, "lane", "none", 0, 0, "lane", "incrementing")
+        )
+    for family in ("cpsr_q:clear", "cpsr_q:set"):
+        specifications.append(
+            (family, "lane", "none", 0, 0, "lane", "incrementing")
+        )
+    for family in ("runtime_ras:empty", "runtime_ras:nonempty"):
+        specifications.append(
+            (family, "lane", "none", 0, 0, "lane", "incrementing")
+        )
+    # Append new families so existing recipe ordinals and cache keys remain
+    # unchanged.
+    for ge in (0x0, 0x5, 0xA, 0xF):
+        specifications.append(
+            (f"cpsr_ge:{ge:x}", "lane", "none", 0, 0, "lane", "incrementing")
         )
     return tuple(
         MprojGeneratedStateRecipe(

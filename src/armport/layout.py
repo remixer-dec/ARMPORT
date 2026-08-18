@@ -6,6 +6,7 @@ from collections import defaultdict
 from copy import deepcopy
 from typing import Any
 
+from .contracts import LAYOUT_PLANNER_CONTRACT_VERSION
 from .errors import ProviderError
 from .models import SCHEMA_VERSION
 from .provider import ModelProvider
@@ -73,7 +74,7 @@ def plan_layouts(
         if item["function_id"] in relevant_ids
     ]
     request = {
-        "contract_version": 2,
+        "contract_version": LAYOUT_PLANNER_CONTRACT_VERSION,
         "task": "plan_layouts",
         "instructions": [
             "Infer only module-consistent ARMv7-to-AArch64 layout facts.",

@@ -16,12 +16,11 @@ from typing import Any
 from elftools.elf.elffile import ELFFile
 
 from .config import load_run_config
+from .contracts import APK_PLAN_SCHEMA_VERSION, APK_REPORT_SCHEMA_VERSION
 from .errors import InputError, ToolchainError
 from .io import read_json, sha256_file, stable_digest, write_json
 from .release import command_identity
 
-APK_REPORT_SCHEMA_VERSION = 2
-APK_PLAN_SCHEMA_VERSION = 1
 _MAX_ENTRIES = 100_000
 _MAX_UNCOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
 _MAX_COMPRESSION_RATIO = 500

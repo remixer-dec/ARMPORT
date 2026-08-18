@@ -32,11 +32,18 @@ def write_json(path: Path, value: Any) -> None:
 
 
 def read_jsonl(path: Path) -> Iterator[dict[str, Any]]:
-    opener = gzip.open if path.suffix == ".gz" else Path.open
-    if path.suffix == ".gz":
-        handle_context = opener(path, "rt", encoding="utf-8")
-    else:
-        handle_context = opener(path, "r", encoding="utf-8")
+    # Content-addressed caches are sometimes deliberately stored at an opaque
+    # extensionless path.  Their writer still emits a reproducible gzip member,
+    # so relying on the filename alone makes the first build succeed and the
+    # next cache load fail as UTF-8.  Honor the conventional suffix, but also
+    # recognize the gzip magic bytes for opaque cache names.
+    with path.open("rb") as probe:
+        compressed = path.suffix == ".gz" or probe.read(2) == b"\x1f\x8b"
+    handle_context = (
+        gzip.open(path, "rt", encoding="utf-8")
+        if compressed
+        else path.open("r", encoding="utf-8")
+    )
     with handle_context as handle:
         for line_number, line in enumerate(handle, 1):
             if not line.strip():

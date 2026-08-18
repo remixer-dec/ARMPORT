@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .contracts import APPLICATION_RUNNER_CONTRACT_VERSION
 from .errors import InputError
 from .io import read_json, sha256_file
 
@@ -62,7 +63,7 @@ def run_application_integration(
         raise InputError("application runner command is empty")
     library_digest = sha256_file(library)
     request = {
-        "contract_version": 1,
+        "contract_version": APPLICATION_RUNNER_CONTRACT_VERSION,
         "task": "run_application",
         "library": str(library),
         "library_sha256": library_digest,

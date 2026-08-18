@@ -11,7 +11,7 @@ from .mproj_bridge import MprojCacheError
 from .mproj_dispatcher import MprojDispatchKey
 
 MPROJ_BOUNDARY_PROJECTION_SCHEMA_VERSION = 1
-MPROJ_BOUNDARY_PROJECTION_VERSION = "executed-boundary-projection-v6-isolated-fp-nzcv"
+MPROJ_BOUNDARY_PROJECTION_VERSION = "executed-boundary-projection-v8-unit-vector-provenance"
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,12 +78,17 @@ def build_mproj_boundary_projection(
     next_key: MprojDispatchKey,
     canonical_spill_ranges: Iterable[tuple[int, int]],
     flag_provenance: Iterable[dict[str, Any]],
+    dirty_resident_ranges: Iterable[tuple[int, int]] | None = None,
 ) -> MprojBoundaryProjection:
     spills = _normalize_ranges(canonical_spill_ranges)
     dirty = _normalize_ranges(
-        (binding.guest_byte_offset, binding.byte_size)
-        for binding in exit_profile.vector_bindings
-        if binding.dirty
+        dirty_resident_ranges
+        if dirty_resident_ranges is not None
+        else (
+            (binding.guest_byte_offset, binding.byte_size)
+            for binding in exit_profile.vector_bindings
+            if binding.dirty
+        )
     )
     live = _normalize_ranges((*spills, *dirty))
     provenance = tuple(dict(item) for item in flag_provenance)
@@ -95,7 +100,10 @@ def build_mproj_boundary_projection(
     integer_owner = (
         "arm32_executable_semantic_repair"
         if any(
-            item.get("kind") == "arm32_nzcv_executable_repair"
+            item.get("kind") in {
+                "arm32_nzcv_executable_repair",
+                "arm32_integer_flag_step_executable_repair",
+            }
             for item in provenance
         )
         else "pstate"
