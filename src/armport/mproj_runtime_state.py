@@ -97,7 +97,9 @@ class MprojGuestStack:
             _u32("guest stack", value)
         if not self.lower_bound <= self.pointer <= self.upper_bound:
             raise MprojDispatchError(
-                "MPROJ_STATE_STACK: stack pointer is outside its bounded mapping"
+                "MPROJ_STATE_STACK: stack pointer is outside its bounded mapping "
+                f"pointer=0x{self.pointer:x} "
+                f"bounds=0x{self.lower_bound:x}-0x{self.upper_bound:x}"
             )
 
     def as_record(self) -> dict[str, Any]:

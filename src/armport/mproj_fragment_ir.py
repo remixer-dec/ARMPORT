@@ -1499,6 +1499,7 @@ def _validated_e3_campaign_tiers(
         "generated-path-differential-merge-v10-internal-entry-anchors",
         "generated-path-differential-merge-v11-relevant-unit-states",
         "generated-path-differential-merge-v12-unit-semantic-faults",
+        "generated-path-differential-merge-v13-state-bound-return",
     }:
         identity_fields = [
                 "schema_version",
@@ -1524,6 +1525,7 @@ def _validated_e3_campaign_tiers(
             "generated-path-differential-merge-v10-internal-entry-anchors",
             "generated-path-differential-merge-v11-relevant-unit-states",
             "generated-path-differential-merge-v12-unit-semantic-faults",
+            "generated-path-differential-merge-v13-state-bound-return",
         }:
             identity_fields.insert(5, "boundary_projection_manifest_id")
             identity_fields.insert(6, "fault_scenario_suite_id")
@@ -1566,6 +1568,7 @@ def _validated_e3_campaign_tiers(
             "generated-path-differential-v10-internal-entry-anchors",
             "generated-path-differential-v11-relevant-unit-states",
             "generated-path-differential-v12-unit-semantic-faults",
+            "generated-path-differential-v13-state-bound-return",
         }:
             identity_fields.insert(6, "boundary_projection_manifest_id")
             identity_fields.insert(7, "fault_scenario_suite_id")
@@ -1580,6 +1583,7 @@ def _validated_e3_campaign_tiers(
             "generated-path-differential-v10-internal-entry-anchors",
             "generated-path-differential-v11-relevant-unit-states",
             "generated-path-differential-v12-unit-semantic-faults",
+            "generated-path-differential-v13-state-bound-return",
         }:
             identity_fields.insert(-1, "fault_scenario_planning_failures")
         campaign_identity = {
@@ -1634,6 +1638,9 @@ def _validated_e3_campaign_tiers(
             "generated-path-differential-merge-v8",
             "generated-path-differential-merge-v9",
             "generated-path-differential-merge-v10-internal-entry-anchors",
+            "generated-path-differential-merge-v11-relevant-unit-states",
+            "generated-path-differential-merge-v12-unit-semantic-faults",
+            "generated-path-differential-merge-v13-state-bound-return",
         }:
             if record.get("shard_campaign_id") not in (
                 report.get("shard_campaign_ids") or []

@@ -13,7 +13,7 @@ from .mproj_fault_metadata import MprojDecodedMetadataEvent
 
 MPROJ_FAULT_SCENARIO_SCHEMA_VERSION = 1
 MPROJ_FAULT_SCENARIO_SUITE_VERSION = (
-    "decoded-site-protection-transition-v8-ordered-event"
+    "decoded-site-exact-access-v9-ordered-event"
 )
 
 
@@ -48,9 +48,9 @@ class MprojFaultScenario:
                 "MPROJ_FAULT_SCENARIO_IDENTITY: scenario identity is stale"
             )
         expected_denial = {
-            "read": "deny_read_at_target_page",
-            "write": "deny_write_at_target_page",
-            "read_write": "deny_read_write_at_target_page",
+            "read": "deny_read_at_exact_access",
+            "write": "deny_write_at_exact_access",
+            "read_write": "deny_read_write_at_exact_access",
         }.get(self.access_class)
         if expected_denial != self.denial_mode:
             raise MprojCacheError(
@@ -69,7 +69,7 @@ class MprojFaultScenario:
             "cache_instruction_offset": self.cache_instruction_offset,
             "access_class": self.access_class,
             "denial_mode": self.denial_mode,
-            "protection_transition": "immediately_before_exact_decoded_instruction",
+            "protection_transition": "intercept_exact_semantic_access",
             "adjust_register": self.adjust_register,
             "adjust_offset": self.adjust_offset,
             "restart_sequence_length": self.restart_sequence_length,
@@ -195,9 +195,9 @@ def build_mproj_fault_scenarios(
                 "MPROJ_FAULT_SCENARIO_ACCESS: decoded access class is missing"
             )
         denial_mode = {
-            "read": "deny_read_at_target_page",
-            "write": "deny_write_at_target_page",
-            "read_write": "deny_read_write_at_target_page",
+            "read": "deny_read_at_exact_access",
+            "write": "deny_write_at_exact_access",
+            "read_write": "deny_read_write_at_exact_access",
         }[access_class]
         restart_length = next(
             (
@@ -230,7 +230,7 @@ def build_mproj_fault_scenarios(
             "cache_instruction_offset": event.cache_instruction_offset,
             "access_class": access_class,
             "denial_mode": denial_mode,
-            "protection_transition": "immediately_before_exact_decoded_instruction",
+            "protection_transition": "intercept_exact_semantic_access",
             "adjust_register": event.adjust_register,
             "adjust_offset": event.adjust_offset,
             "restart_sequence_length": restart_length,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from .io import stable_digest
@@ -10,14 +11,17 @@ from .mproj_verification_ir import MprojVerificationUnit
 
 
 MPROJ_SEMANTIC_REPAIR_SCHEMA_VERSION = 1
-MPROJ_SEMANTIC_REPAIR_VERSION = "arm32-nzcv-executable-sidecar-v6-compare-chains"
+MPROJ_SEMANTIC_REPAIR_VERSION = (
+    "arm32-nzcv-executable-sidecar-v11-register-shifts"
+)
 
 _FLAG_NEUTRAL = frozenset({
     "adc", "add", "addhs", "and", "asr", "bfc", "bfi", "bic", "dmb",
-    "eor", "ldr", "lsl", "lsr", "mla", "mls", "mov", "moveq", "movge",
+    "bl", "blx", "eor", "ldr", "ldrb", "ldrh", "lsl", "lsr", "mla", "mls",
+    "mov", "moveq", "movge",
     "movhi", "movhs", "movlo", "movls", "movlt", "movne", "movt", "movw", "rsbmi",
     "mul", "mvn", "orr", "rsb", "sbc", "sbfx", "smlabb", "smmul",
-    "smulbb", "smull", "str", "sub", "sxth", "ubfx", "uxtab", "uxtb",
+    "smulbb", "smull", "str", "strb", "strh", "sub", "sxth", "ubfx", "uxtab", "uxtb",
     "uxth", "umull", "vadd.f32", "vadd.f64", "vcmpe.f32", "vcvt.f32.f64",
     "vcvt.f32.s32", "vcvt.f32.u32", "vcvt.s32.f32", "vdiv.f32", "vmov",
     "vmov.f32", "vmov.f64", "vmov.i32", "vmul.f32", "vneg.f32",
@@ -66,11 +70,13 @@ class MprojNzcvRepairPlan:
                 "constant_chain": "Thumb immediate MOVS/LSLS chain has statically exact N/Z/C and preserves only the recorded input flags",
                 "movs_immediate": "Thumb MOVS immediate writes N/Z and preserves C/V",
                 "adds": "ARM32 32-bit addition NZCV",
+                "adds_then_movs_immediate": "ARM32 addition C/V followed by constant Thumb MOVS N/Z",
                 "subs": "ARM32 32-bit subtraction NZCV with C meaning no borrow",
                 "rsbs": "ARM32 reverse subtraction NZCV with C meaning no borrow",
                 "cmn": "ARM32 32-bit comparison addition NZCV",
                 "cmp": "ARM32 32-bit comparison subtraction NZCV with C meaning no borrow",
                 "logical": "ARM32 logical result writes N/Z, derives C from shifter carry, and preserves V",
+                "cache_logical_preserve_v": "the executed AArch64 logical writer supplies exact N/Z/C while input CPSR supplies preserved V",
                 "lsls": "ARM32 logical shift left writes N/Z/C and preserves V",
             }[self.family],
             "near_miss_policy": "unsupported mnemonic, shift, alias, or operand shape is not repaired",
@@ -90,7 +96,29 @@ class MprojNzcvRepairPlan:
                 (initial_cpsr & self.preserved_initial_mask)
                 | self.constant_nzcv
             ) & 0xF000_0000
+        elif self.family == "cache_logical_preserve_v":
+            nzcv = (cache_cpsr & 0xE000_0000) | (
+                initial_cpsr & 0x1000_0000
+            )
         else:
+            if self.family == "adds_then_movs_immediate":
+                if self.destination_register is None:
+                    return cache_cpsr
+                result = final_gprs[self.destination_register] & 0xFFFF_FFFF
+                right = _operand_value(self.right_operand, final_gprs)
+                if right is None:
+                    return cache_cpsr
+                left = (result - right) & 0xFFFF_FFFF
+                carry = int(left + right > 0xFFFF_FFFF)
+                overflow = int(
+                    bool((~(left ^ right) & (left ^ result)) & 0x8000_0000)
+                )
+                nzcv = (
+                    self.constant_nzcv
+                    | (carry << 29)
+                    | (overflow << 28)
+                )
+                return (cache_cpsr & ~0xF000_0000) | nzcv
             if self.family in {"cmn", "cmp"}:
                 left = _operand_value(self.left_operand, final_gprs)
                 right = _operand_value(self.right_operand, final_gprs)
@@ -161,15 +189,34 @@ class MprojNzcvRepairPlan:
 
 def plan_mproj_nzcv_repair(
     unit: MprojVerificationUnit,
+    *,
+    source_effects: Iterable[Mapping[str, Any]] | None = None,
 ) -> MprojNzcvRepairPlan | None:
     """Return a general semantic plan only for completely understood shapes."""
 
     effects = tuple(
-        item for item in unit.normalized_effects if item.get("side") == "arm32_source"
+        dict(item)
+        for item in (
+            unit.normalized_effects if source_effects is None else source_effects
+        )
+        if item.get("side") == "arm32_source"
     )
     mnemonics = tuple(str(item.get("mnemonic", "")).lower() for item in effects)
     if effects and all(mnemonic in _FLAG_NEUTRAL for mnemonic in mnemonics):
         return _plan(unit, "preserve", None, None, None, None, 0xF000_0000, 0)
+    movs_chain = _movs_immediate_only_chain(effects)
+    if movs_chain is not None:
+        effect, constant = movs_chain
+        return _plan(
+            unit,
+            "constant_chain",
+            effect,
+            None,
+            None,
+            None,
+            0x3000_0000,
+            constant,
+        )
     constant_chain = _constant_thumb_flag_chain(effects)
     if constant_chain is not None:
         effect, preserved, constant = constant_chain
@@ -183,20 +230,44 @@ def plan_mproj_nzcv_repair(
             preserved,
             constant,
         )
+    arithmetic_chain = _arithmetic_then_movs_immediate(effects)
+    if arithmetic_chain is not None:
+        effect, destination, right, constant = arithmetic_chain
+        return _plan(
+            unit,
+            "adds_then_movs_immediate",
+            effect,
+            destination,
+            None,
+            right,
+            0,
+            constant,
+        )
     writer_indices = [
         index for index, mnemonic in enumerate(mnemonics) if mnemonic in _FLAG_WRITERS
     ]
     if not writer_indices:
         return None
     index = writer_indices[-1]
+    effect = effects[index]
+    mnemonic = mnemonics[index]
+    dependent_tail = tuple(
+        value
+        for value in mnemonics[index + 1:]
+        if value in _FLAG_DEPENDENT
+    )
     if any(mnemonic not in _FLAG_NEUTRAL for mnemonic in mnemonics[index + 1:]):
         return None
-    if any(mnemonic in _FLAG_DEPENDENT for mnemonic in mnemonics[index + 1:]):
+    if dependent_tail and not (
+        mnemonic == "tst"
+        and all(
+            value in {"moveq", "movne", "movhi", "movhs", "movlo", "movls"}
+            for value in dependent_tail
+        )
+    ):
         # A boundary postlude cannot repair a flag value after a later source
         # instruction has already consumed that value.
         return None
-    effect = effects[index]
-    mnemonic = mnemonics[index]
     operands = tuple(effect.get("operands") or ())
     if any(operand.get("shift") for operand in operands if isinstance(operand, dict)):
         return None
@@ -254,7 +325,11 @@ def plan_mproj_nzcv_repair(
     # Partial flag writers can use the input C/V only when no earlier source
     # instruction in the unit wrote flags.  Constant chains were handled by
     # the exact symbolic matcher above.
-    if len(writer_indices) != 1:
+    earlier_writers_preserve_v = (
+        mnemonic == "lsls"
+        and all(mnemonics[item] == "movs" for item in writer_indices[:-1])
+    )
+    if len(writer_indices) != 1 and not earlier_writers_preserve_v:
         return None
     if mnemonic in {"ands", "orrs", "tst"} and len(operands) in {2, 3}:
         right = dict(operands[-1])
@@ -280,18 +355,36 @@ def plan_mproj_nzcv_repair(
                 left = dict(operands[0])
                 left_register = _register_index(left.get("name"))
                 if (
-                    left_register is None
-                    or left_register in trailing_writes
-                    or right_register in trailing_writes
+                    left_register is not None
+                    and left_register not in trailing_writes
+                    and right_register not in trailing_writes
                 ):
-                    return None
-                return _plan(unit, "logical", effect, None, left, right, 0x3000_0000, 0)
+                    return _plan(
+                        unit, "logical", effect, None, left, right,
+                        0x3000_0000, 0,
+                    )
             if (
                 destination is not None
                 and destination not in trailing_writes
                 and right_register not in trailing_writes
             ):
                 return _plan(unit, "logical", effect, destination, None, right, 0x3000_0000, 0)
+        if (
+            mnemonic == "tst"
+            and right.get("type") == "immediate"
+            and int(right.get("value", 0)) > 0xFF
+            and not (int(right.get("value", 0)) & 0x8000_0000)
+        ):
+            return _plan(
+                unit,
+                "cache_logical_preserve_v",
+                effect,
+                None,
+                None,
+                right,
+                0x1000_0000,
+                0,
+            )
     if mnemonic == "lsls" and len(operands) == 3 and destination is not None:
         left = dict(operands[1])
         right = dict(operands[2])
@@ -399,11 +492,17 @@ def build_mproj_executable_nzcv_repair(
     postlude_address: int,
     state_address: int,
     original_entry_address: int,
+    source_effects: Iterable[Mapping[str, Any]] | None = None,
 ) -> MprojExecutableNzcvRepair | None:
     """Construct hash-bound executable bytes for one admitted repair plan."""
 
-    plan = plan_mproj_nzcv_repair(unit)
+    plan = plan_mproj_nzcv_repair(unit, source_effects=source_effects)
     if plan is None or not original_cache_bytes:
+        return None
+    if (
+        plan.family == "cache_logical_preserve_v"
+        and not _single_executed_cache_logical_writer(original_cache_bytes)
+    ):
         return None
     # The immutable slot is initialized from the common paired input before
     # either execution.  Keeping the prelude empty preserves all translator
@@ -433,6 +532,216 @@ def build_mproj_executable_nzcv_repair(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class MprojExecutableIntegerFlagStepRepair:
+    """One exact cache writer followed by executable ARM32 NZCV semantics."""
+
+    effect_id: str
+    mnemonic: str
+    original_cache_bytes: bytes
+    sidecar_address: int
+    state_address: int
+    sidecar_bytes: bytes
+    artifact_id: str
+
+    @property
+    def instruction_count(self) -> int:
+        return len(self.sidecar_bytes) // 4
+
+    def as_record(self) -> dict[str, Any]:
+        return {**self._identity_body(), "artifact_id": self.artifact_id}
+
+    def _identity_body(self) -> dict[str, Any]:
+        return {
+            "schema_version": MPROJ_SEMANTIC_REPAIR_SCHEMA_VERSION,
+            "repair_version": MPROJ_SEMANTIC_REPAIR_VERSION,
+            "effect_id": self.effect_id,
+            "mnemonic": self.mnemonic,
+            "original_cache_bytes": self.original_cache_bytes.hex(),
+            "rewritten_bytes": (
+                self.original_cache_bytes + self.sidecar_bytes
+            ).hex(),
+            "segments": {
+                "original_cache_execution": "in_place",
+                "sidecar_address": f"0x{self.sidecar_address:x}",
+                "state_address": f"0x{self.state_address:x}",
+            },
+            "source_semantics_justification": (
+                "the sidecar executes the paired ARM32 writer's NZCV rules "
+                "from its captured cache operands and preceding guest NZCV"
+            ),
+            "relocation_safety": {
+                "original_cache_bytes_relocated": False,
+                "sidecar_addresses_hash_bound": True,
+            },
+            "live_register_safety": {
+                "guest_x0_x15_preserved": True,
+                "wrapper_restores_scratch_x16_x20": True,
+                "link_x30_and_sp_preserved": True,
+            },
+            "execution_policy": (
+                "the immutable AArch64 sidecar runs immediately after its "
+                "exact paired cache instruction"
+            ),
+        }
+
+
+def build_mproj_executable_integer_flag_step_repair(
+    *,
+    effect: Mapping[str, Any],
+    original_cache_bytes: bytes,
+    sidecar_address: int,
+    state_address: int,
+) -> MprojExecutableIntegerFlagStepRepair | None:
+    """Build an executable repair for one exactly paired ARM32 flag writer."""
+
+    if not original_cache_bytes:
+        return None
+    operands = tuple(
+        dict(item) for item in effect.get("operands", ())
+        if isinstance(item, Mapping)
+    )
+    if not operands or any(
+        operand.get("shift")
+        or int(operand.get("shift_type") or 0)
+        or operand.get("shift_value") is not None
+        or operand.get("shift_register") is not None
+        for operand in operands
+    ):
+        return None
+    mnemonic = str(effect.get("mnemonic", "")).lower()
+    sidecar = _executable_integer_flag_step(
+        mnemonic=mnemonic,
+        operands=operands,
+        state_address=state_address,
+    )
+    if sidecar is None:
+        return None
+    provisional = MprojExecutableIntegerFlagStepRepair(
+        effect_id=str(effect.get("effect_id", "")),
+        mnemonic=mnemonic,
+        original_cache_bytes=bytes(original_cache_bytes),
+        sidecar_address=sidecar_address,
+        state_address=state_address,
+        sidecar_bytes=sidecar,
+        artifact_id="0" * 64,
+    )
+    return MprojExecutableIntegerFlagStepRepair(
+        effect_id=provisional.effect_id,
+        mnemonic=provisional.mnemonic,
+        original_cache_bytes=provisional.original_cache_bytes,
+        sidecar_address=provisional.sidecar_address,
+        state_address=provisional.state_address,
+        sidecar_bytes=provisional.sidecar_bytes,
+        artifact_id=stable_digest(provisional._identity_body()),
+    )
+
+
+def _single_executed_cache_logical_writer(code: bytes) -> bool:
+    """Require one AArch64 logical NZCV owner for the partial repair."""
+
+    try:
+        import capstone
+    except ImportError:
+        return False
+    decoder = capstone.Cs(
+        capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+    )
+    decoder.detail = True
+    writers = tuple(
+        instruction
+        for instruction in decoder.disasm(code, 0)
+        if instruction.update_flags
+    )
+    return len(writers) == 1 and writers[0].mnemonic.lower() in {"tst", "ands"}
+
+
+def _arithmetic_then_movs_immediate(
+    effects: tuple[dict[str, Any], ...],
+) -> tuple[dict[str, Any], int, dict[str, Any], int] | None:
+    """Bind final MOVS N/Z to C/V from the preceding full flag writer."""
+
+    writer_indices = [
+        index
+        for index, effect in enumerate(effects)
+        if str(effect.get("mnemonic", "")).lower() in _FLAG_WRITERS
+    ]
+    if len(writer_indices) < 2:
+        return None
+    arithmetic_index, movs_index = writer_indices[-2:]
+    arithmetic = effects[arithmetic_index]
+    movs = effects[movs_index]
+    if (
+        str(arithmetic.get("mnemonic", "")).lower() != "adds"
+        or str(movs.get("mnemonic", "")).lower() != "movs"
+        or any(
+            str(effect.get("mnemonic", "")).lower() not in _FLAG_NEUTRAL
+            for effect in effects[movs_index + 1:]
+        )
+    ):
+        return None
+    arithmetic_operands = tuple(arithmetic.get("operands") or ())
+    movs_operands = tuple(movs.get("operands") or ())
+    if len(arithmetic_operands) not in {2, 3} or len(movs_operands) != 2:
+        return None
+    destination = _register_index(arithmetic_operands[0].get("name"))
+    right = dict(arithmetic_operands[-1])
+    right_register = (
+        _register_index(right.get("name"))
+        if right.get("type") == "register"
+        else None
+    )
+    value = int(movs_operands[1].get("value", -1))
+    trailing_writes = _register_writes(effects[arithmetic_index + 1:])
+    if (
+        destination is None
+        or destination in trailing_writes
+        or right.get("type") not in {"register", "immediate"}
+        or (right.get("type") == "register" and right_register is None)
+        or right_register in trailing_writes
+        or movs.get("isa_state") != "thumb"
+        or int(movs.get("size", 0)) != 2
+        or movs_operands[1].get("type") != "immediate"
+        or not 0 <= value <= 0xFF
+    ):
+        return None
+    return arithmetic, destination, right, _nz(value)
+
+
+def _movs_immediate_only_chain(
+    effects: tuple[dict[str, Any], ...],
+) -> tuple[dict[str, Any], int] | None:
+    """Resolve N/Z when every flag writer is a Thumb MOVS immediate."""
+
+    writers = tuple(
+        effect
+        for effect in effects
+        if str(effect.get("mnemonic", "")).lower() in _FLAG_WRITERS
+    )
+    if not writers:
+        return None
+    for effect in writers:
+        operands = tuple(effect.get("operands") or ())
+        if (
+            str(effect.get("mnemonic", "")).lower() != "movs"
+            or effect.get("isa_state") != "thumb"
+            or int(effect.get("size", 0)) != 2
+            or len(operands) != 2
+            or operands[1].get("type") != "immediate"
+            or not 0 <= int(operands[1].get("value", -1)) <= 0xFF
+        ):
+            return None
+    if any(
+        str(effect.get("mnemonic", "")).lower()
+        not in (_FLAG_NEUTRAL | {"movs"})
+        for effect in effects
+    ):
+        return None
+    final = writers[-1]
+    value = int(tuple(final.get("operands") or ())[1]["value"])
+    return final, _nz(value)
+
+
 def _constant_thumb_flag_chain(
     effects: tuple[dict[str, Any], ...],
 ) -> tuple[dict[str, Any], int, int] | None:
@@ -451,11 +760,10 @@ def _constant_thumb_flag_chain(
         if mnemonic in _FLAG_NEUTRAL:
             if last_writer is not None and mnemonic in _FLAG_DEPENDENT:
                 return None
-            if last_writer is not None and any(
-                str(candidate.get("mnemonic", "")).lower() in _FLAG_WRITERS
-                for candidate in effects[effect_index + 1:]
-            ):
-                return None
+            for register in effect.get("register_writes", ()):
+                index = _register_index(str(register))
+                if index is not None:
+                    constants.pop(index, None)
             continue
         if (
             mnemonic == "movs"
@@ -528,6 +836,22 @@ def _executable_postlude(plan: MprojNzcvRepairPlan, state_address: int) -> bytes
             words.extend(_mov_imm64(17, plan.constant_nzcv))
             words.append(_logical_register("orr", 16, 16, 17, is_64=True))
         words.append(0xD51B4210)
+    elif plan.family == "adds_then_movs_immediate":
+        assert plan.destination_register is not None
+        words.extend(_load_operand(17, plan.right_operand))
+        words.append(
+            _add_sub_register(
+                16, plan.destination_register, 17, subtract=True
+            )
+        )
+        words.append(_add_sub_register(31, 16, 17, set_flags=True))
+        words.append(0xD53B4210)  # mrs x16, nzcv
+        words.extend(_mov_imm64(17, 0x3000_0000))
+        words.append(_logical_register("and", 16, 16, 17, is_64=True))
+        if plan.constant_nzcv:
+            words.extend(_mov_imm64(17, plan.constant_nzcv))
+            words.append(_logical_register("orr", 16, 16, 17, is_64=True))
+        words.append(0xD51B4210)  # msr nzcv, x16
     elif plan.family in {"adds", "subs", "rsbs"}:
         assert plan.destination_register is not None
         words.extend(_load_operand(17, plan.right_operand))
@@ -553,6 +877,19 @@ def _executable_postlude(plan: MprojNzcvRepairPlan, state_address: int) -> bytes
                 set_flags=True,
             )
         )
+    elif plan.family == "cache_logical_preserve_v":
+        words.append(0xD53B4210)  # mrs x16, nzcv
+        words.extend(_mov_imm64(17, 0xE000_0000))
+        words.append(_logical_register("and", 16, 16, 17, is_64=True))
+        words.extend(
+            _load_initial_nzcv(
+                state_address, destination=17, address_register=18
+            )
+        )
+        words.extend(_mov_imm64(18, 0x1000_0000))
+        words.append(_logical_register("and", 17, 17, 18, is_64=True))
+        words.append(_logical_register("orr", 16, 16, 17, is_64=True))
+        words.append(0xD51B4210)  # msr nzcv, x16
     elif plan.family in {"movs_immediate", "logical", "lsls"}:
         if plan.destination_register is not None:
             result_register = plan.destination_register
@@ -597,6 +934,236 @@ def _executable_postlude(plan: MprojNzcvRepairPlan, state_address: int) -> bytes
     return _words(words)
 
 
+def _executable_integer_flag_step(
+    *,
+    mnemonic: str,
+    operands: tuple[dict[str, Any], ...],
+    state_address: int,
+) -> bytes | None:
+    """Emit AArch64 for one ARM32 NZCV writer.
+
+    State slots contain preceding NZCV at offset 0 and normalized operand
+    values at offsets 8, 16, and 24. x19 is the wrapper-provided return target.
+    """
+
+    supported = {
+        "adcs", "adds", "ands", "asrs", "bics", "cmn", "cmp", "eors",
+        "lsls", "lsrs", "movs", "mvns", "orrs", "rors", "rrxs", "rsbs",
+        "rscs", "sbcs", "subs", "teq", "tst",
+    }
+    if mnemonic not in supported or len(operands) not in {2, 3}:
+        return None
+    words = [
+        *_mov_imm64(20, state_address),
+        _load_unsigned(16, 20, 0, is_64=True),
+    ]
+
+    def load(register: int, operand_index: int) -> None:
+        words.append(
+            _load_unsigned(register, 20, 8 * (operand_index + 1), is_64=False)
+        )
+
+    def finish_partial(*, preserve: int, carry_source: tuple[int, int] | None = None) -> None:
+        # The preceding ANDS supplies N/Z. ARM logical and shift writers take
+        # C from the declared owner and preserve V.
+        words.append(0xD53B4200 | 18)  # mrs x18, nzcv
+        words.extend(_mov_imm64(20, 0xC000_0000))
+        words.append(_logical_register("and", 18, 18, 20, is_64=True))
+        if preserve:
+            words.extend(_mov_imm64(20, preserve))
+            words.append(_logical_register("and", 16, 16, 20, is_64=True))
+            words.append(_logical_register("orr", 18, 18, 16, is_64=True))
+        if carry_source is not None:
+            register, bit = carry_source
+            words.append(_ubfx32(17, register, bit, 1))
+            words.append(_lsl64(17, 17, 29))
+            words.append(_logical_register("orr", 18, 18, 17, is_64=True))
+        words.append(0xD51B4200 | 18)  # msr nzcv, x18
+
+    if mnemonic in {"adds", "adcs", "cmn", "subs", "rsbs", "rscs", "sbcs", "cmp"}:
+        if mnemonic in {"cmn", "cmp"}:
+            load(17, 0)
+            load(18, 1)
+        elif len(operands) == 2:
+            load(17, 0)
+            load(18, 1)
+        else:
+            load(17, 1)
+            load(18, 2)
+        if mnemonic in {"adcs", "rscs", "sbcs"}:
+            words.append(0xD51B4200 | 16)  # msr nzcv, x16
+        subtract = mnemonic in {"subs", "rsbs", "rscs", "sbcs", "cmp"}
+        reverse = mnemonic in {"rsbs", "rscs"}
+        left, right = (18, 17) if reverse else (17, 18)
+        if mnemonic in {"adcs", "rscs", "sbcs"}:
+            base = 0x3A000000 if not subtract else 0x7A000000
+            words.append(base | (right << 16) | (left << 5) | 31)
+        else:
+            words.append(
+                _add_sub_register(
+                    31, left, right, subtract=subtract, set_flags=True
+                )
+            )
+    elif mnemonic == "movs":
+        load(17, 1)
+        words.append(_logical_register("ands", 31, 17, 17, is_64=False))
+        finish_partial(preserve=0x3000_0000)
+    elif mnemonic in {"ands", "bics", "eors", "mvns", "orrs", "teq", "tst"}:
+        if mnemonic in {"teq", "tst"}:
+            load(17, 0)
+            load(18, 1)
+        elif mnemonic == "mvns":
+            load(18, 1)
+            words.append(_logical_register("orn", 17, 31, 18, is_64=False))
+        elif len(operands) == 2:
+            load(17, 0)
+            load(18, 1)
+        else:
+            load(17, 1)
+            load(18, 2)
+        if mnemonic in {"ands", "tst"}:
+            words.append(_logical_register("and", 17, 17, 18, is_64=False))
+        elif mnemonic == "bics":
+            words.append(_logical_register("bic", 17, 17, 18, is_64=False))
+        elif mnemonic in {"eors", "teq"}:
+            words.append(_logical_register("eor", 17, 17, 18, is_64=False))
+        elif mnemonic == "orrs":
+            words.append(_logical_register("orr", 17, 17, 18, is_64=False))
+        words.append(_logical_register("ands", 31, 17, 17, is_64=False))
+        finish_partial(preserve=0x3000_0000)
+    elif mnemonic in {"lsls", "lsrs", "asrs", "rors"}:
+        amount_operand = operands[-1]
+        source_index = 0 if len(operands) == 2 else 1
+        load(17, source_index)
+        if amount_operand.get("type") == "immediate":
+            amount = int(amount_operand.get("value", 0))
+            if amount == 0:
+                words.append(_logical_register("ands", 31, 17, 17, is_64=False))
+                finish_partial(preserve=0x3000_0000)
+            else:
+                carry_bit: int
+                if mnemonic == "lsls":
+                    if amount > 32:
+                        words.extend(_mov_imm64(18, 0))
+                        carry_bit = -1
+                    else:
+                        words.append(_lsl32(18, 17, amount) if amount < 32 else 0x2A1F03F2)
+                        carry_bit = 32 - amount
+                elif mnemonic == "lsrs":
+                    if amount > 32:
+                        words.extend(_mov_imm64(18, 0))
+                        carry_bit = -1
+                    else:
+                        words.append(_lsr32(18, 17, amount) if amount < 32 else 0x2A1F03F2)
+                        carry_bit = amount - 1
+                elif mnemonic == "asrs":
+                    words.append(_asr32(18, 17, min(amount, 31)))
+                    carry_bit = min(amount, 32) - 1
+                else:
+                    rotation = amount & 31
+                    words.append(
+                        _ror32(18, 17, rotation)
+                        if rotation
+                        else 0x2A0003F2 | (17 << 16)
+                    )
+                    carry_bit = (rotation - 1) if rotation else 31
+                words.append(_logical_register("ands", 31, 18, 18, is_64=False))
+                finish_partial(
+                    preserve=0x1000_0000,
+                    carry_source=(17, carry_bit) if carry_bit >= 0 else None,
+                )
+        elif amount_operand.get("type") == "register":
+            load(18, len(operands) - 1)
+            _emit_register_shift_step(
+                words=words,
+                mnemonic=mnemonic,
+                finish_partial=finish_partial,
+            )
+        else:
+            return None
+    else:  # rrxs
+        load(17, 1)
+        words.append(_lsr32(18, 17, 1))
+        words.append(_ubfx64(20, 16, 29, 1))
+        words.append(_lsl64(20, 20, 31))
+        words.append(_logical_register("orr", 18, 18, 20, is_64=False))
+        words.append(_logical_register("ands", 31, 18, 18, is_64=False))
+        finish_partial(preserve=0x1000_0000, carry_source=(17, 0))
+    words.append(0xD61F0000 | (19 << 5))  # br x19
+    return _words(words)
+
+
+def _emit_register_shift_step(
+    *,
+    words: list[int],
+    mnemonic: str,
+    finish_partial: Any,
+) -> None:
+    """Emit register-controlled ARM32 shift result and NZCV ownership."""
+
+    # ARM32 register shifts use only the low byte of the count. The caller has
+    # loaded the source into W17, the count into W18, and prior NZCV into X16.
+    words.append(_ubfx32(18, 18, 0, 8))
+    zero_branch = len(words)
+    words.append(0)  # cbz w18, zero_count
+    greater_branch: int | None = None
+    boundary_branch: int | None = None
+
+    if mnemonic == "lsls":
+        words.append(_compare_immediate32(18, 32))
+        greater_branch = len(words)
+        words.append(0)  # b.hi above_32
+        words.append(_variable_shift("lsl", 18, 17, 18, is_64=True))
+        words.append(_ubfx64(17, 18, 32, 1))
+    elif mnemonic == "lsrs":
+        words.append(_compare_immediate32(18, 32))
+        greater_branch = len(words)
+        words.append(0)  # b.hi above_32
+        words.append(_add_sub_immediate32(20, 18, 1, subtract=True))
+        words.append(_variable_shift("lsr", 18, 17, 18, is_64=True))
+        words.append(_variable_shift("lsr", 17, 17, 20, is_64=False))
+        words.append(_ubfx32(17, 17, 0, 1))
+    elif mnemonic == "asrs":
+        words.append(_compare_immediate32(18, 32))
+        boundary_branch = len(words)
+        words.append(0)  # b.hs at_least_32
+        words.append(_add_sub_immediate32(20, 18, 1, subtract=True))
+        words.append(_variable_shift("asr", 18, 17, 18, is_64=False))
+        words.append(_variable_shift("asr", 17, 17, 20, is_64=False))
+        words.append(_ubfx32(17, 17, 0, 1))
+    else:
+        words.append(_variable_shift("ror", 18, 17, 18, is_64=False))
+        words.append(_ubfx32(17, 18, 31, 1))
+
+    nonzero_finish_branch = len(words)
+    words.append(0)  # b nonzero_finish
+
+    if greater_branch is not None:
+        above_32 = len(words)
+        _patch_conditional_branch(words, greater_branch, above_32, condition=8)
+        words.append(0x2A1F03F2)  # mov w18, wzr
+        words.append(0x2A1F03F1)  # mov w17, wzr
+    elif boundary_branch is not None:
+        at_least_32 = len(words)
+        _patch_conditional_branch(words, boundary_branch, at_least_32, condition=2)
+        words.append(_asr32(18, 17, 31))
+        words.append(_ubfx32(17, 17, 31, 1))
+
+    nonzero_finish = len(words)
+    _patch_unconditional_branch(words, nonzero_finish_branch, nonzero_finish)
+    words.append(_logical_register("ands", 31, 18, 18, is_64=False))
+    finish_partial(preserve=0x1000_0000, carry_source=(17, 0))
+    done_branch = len(words)
+    words.append(0)  # b done
+
+    zero_count = len(words)
+    _patch_compare_and_branch_zero(words, zero_branch, zero_count, register=18)
+    words.append(0x2A1103F2)  # mov w18, w17
+    words.append(_logical_register("ands", 31, 18, 18, is_64=False))
+    finish_partial(preserve=0x3000_0000)
+    _patch_unconditional_branch(words, done_branch, len(words))
+
+
 def _load_initial_nzcv(
     state_address: int, *, destination: int, address_register: int
 ) -> list[int]:
@@ -604,6 +1171,14 @@ def _load_initial_nzcv(
         *_mov_imm64(address_register, state_address),
         0xF9400000 | (address_register << 5) | destination,
     ]
+
+
+def _load_unsigned(destination: int, base: int, offset: int, *, is_64: bool) -> int:
+    scale = 8 if is_64 else 4
+    if offset % scale or not 0 <= offset // scale < 4096:
+        raise ValueError("AArch64 load offset is not encodable")
+    opcode = 0xF9400000 if is_64 else 0xB9400000
+    return opcode | ((offset // scale) << 10) | (base << 5) | destination
 
 
 def _load_operand(destination: int, operand: dict[str, Any] | None) -> list[int]:
@@ -636,6 +1211,12 @@ def _logical_register(
         ("and", True): 0x8A000000,
         ("orr", False): 0x2A000000,
         ("orr", True): 0xAA000000,
+        ("eor", False): 0x4A000000,
+        ("eor", True): 0xCA000000,
+        ("bic", False): 0x0A200000,
+        ("bic", True): 0x8A200000,
+        ("orn", False): 0x2A200000,
+        ("orn", True): 0xAA200000,
         ("ands", False): 0x6A000000,
         ("ands", True): 0xEA000000,
     }[(operation, is_64)]
@@ -658,12 +1239,114 @@ def _add_sub_register(
     return base | (right << 16) | (left << 5) | destination
 
 
+def _add_sub_immediate32(
+    destination: int,
+    source: int,
+    immediate: int,
+    *,
+    subtract: bool = False,
+    set_flags: bool = False,
+) -> int:
+    if not 0 <= immediate < 4096:
+        raise ValueError("AArch64 add/sub immediate is not encodable")
+    base = 0x11000000
+    if subtract:
+        base |= 0x4000_0000
+    if set_flags:
+        base |= 0x2000_0000
+    return base | (immediate << 10) | (source << 5) | destination
+
+
+def _compare_immediate32(source: int, immediate: int) -> int:
+    return _add_sub_immediate32(
+        31, source, immediate, subtract=True, set_flags=True
+    )
+
+
+def _variable_shift(
+    operation: str,
+    destination: int,
+    source: int,
+    amount: int,
+    *,
+    is_64: bool,
+) -> int:
+    base = {
+        ("lsl", False): 0x1AC02000,
+        ("lsl", True): 0x9AC02000,
+        ("lsr", False): 0x1AC02400,
+        ("lsr", True): 0x9AC02400,
+        ("asr", False): 0x1AC02800,
+        ("asr", True): 0x9AC02800,
+        ("ror", False): 0x1AC02C00,
+        ("ror", True): 0x9AC02C00,
+    }[(operation, is_64)]
+    return base | (amount << 16) | (source << 5) | destination
+
+
+def _branch_displacement(source_index: int, target_index: int, bits: int) -> int:
+    displacement = target_index - source_index
+    lower = -(1 << (bits - 1))
+    upper = 1 << (bits - 1)
+    if not lower <= displacement < upper:
+        raise ValueError("AArch64 sidecar branch is out of range")
+    return displacement & ((1 << bits) - 1)
+
+
+def _patch_conditional_branch(
+    words: list[int], source_index: int, target_index: int, *, condition: int
+) -> None:
+    words[source_index] = (
+        0x54000000
+        | (_branch_displacement(source_index, target_index, 19) << 5)
+        | condition
+    )
+
+
+def _patch_compare_and_branch_zero(
+    words: list[int], source_index: int, target_index: int, *, register: int
+) -> None:
+    words[source_index] = (
+        0x34000000
+        | (_branch_displacement(source_index, target_index, 19) << 5)
+        | register
+    )
+
+
+def _patch_unconditional_branch(
+    words: list[int], source_index: int, target_index: int
+) -> None:
+    words[source_index] = 0x14000000 | _branch_displacement(
+        source_index, target_index, 26
+    )
+
+
 def _ubfx32(destination: int, source: int, lsb: int, width: int) -> int:
     return 0x53000000 | (lsb << 16) | ((lsb + width - 1) << 10) | (source << 5) | destination
 
 
 def _lsl64(destination: int, source: int, shift: int) -> int:
     return 0xD3400000 | ((64 - shift) << 16) | ((63 - shift) << 10) | (source << 5) | destination
+
+
+def _lsl32(destination: int, source: int, shift: int) -> int:
+    return 0x53000000 | ((32 - shift) << 16) | ((31 - shift) << 10) | (source << 5) | destination
+
+
+def _lsr32(destination: int, source: int, shift: int) -> int:
+    return 0x53000000 | (shift << 16) | (31 << 10) | (source << 5) | destination
+
+
+def _asr32(destination: int, source: int, shift: int) -> int:
+    return 0x13000000 | (shift << 16) | (31 << 10) | (source << 5) | destination
+
+
+def _ror32(destination: int, source: int, shift: int) -> int:
+    return 0x13800000 | (source << 16) | (shift << 10) | (source << 5) | destination
+
+
+def _ubfx64(destination: int, source: int, lsb: int, width: int) -> int:
+    return 0xD3400000 | (lsb << 16) | ((lsb + width - 1) << 10) | (source << 5) | destination
 
 
 def _words(values: list[int]) -> bytes:

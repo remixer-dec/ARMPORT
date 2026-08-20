@@ -10,19 +10,648 @@ from typing import Any
 
 from .io import stable_digest
 from .mproj_bridge import MprojCacheError
+from .mproj_address_equations import source_entry_address_equation
+from .mproj_cfg import MPROJ_DIRECTED_RECIPE_VERSION, build_directed_path_recipes
+from .mproj_flag_ownership import (
+    MPROJ_FP_FLAG_OWNERSHIP_VERSION,
+    MPROJ_PATHWISE_FP_FLAG_OWNERSHIP_VERSION,
+    source_fp_compare_transfer_plan,
+)
 from .mproj_semantic_repair import plan_mproj_nzcv_repair
 from .mproj_verification_ir import MprojSourceInstruction, MprojVerificationUnit
 
 
-MPROJ_UNIT_PRIORITY_SCHEMA_VERSION = 1
-MPROJ_UNIT_PRIORITY_VERSION = "exact-marginal-pcs-per-estimated-minute-v1"
+MPROJ_UNIT_PRIORITY_SCHEMA_VERSION = 2
+MPROJ_UNIT_PRIORITY_VERSION = (
+    "exact-eligible-marginal-pcs-per-estimated-minute-v2"
+)
+MPROJ_UNIT_ADMISSION_SCHEMA_VERSION = 1
+MPROJ_UNIT_ADMISSION_VERSION = "single-fp-transfer-quality-cohort-v1"
+MPROJ_UNIT_PATHWISE_ADMISSION_VERSION = "pathwise-fp-transfer-quality-cohort-v1"
+MPROJ_UNIT_GPR_LOAD_BRANCH_ADMISSION_VERSION = (
+    "pathwise-gpr-load-branch-quality-cohort-v1"
+)
+MPROJ_UNIT_PREFIX_LOAD_BRANCH_ADMISSION_VERSION = (
+    "prefix-load-branch-quality-cohort-v1"
+)
+MPROJ_UNIT_PRE_HELPER_ADMISSION_VERSION = (
+    "exact-pre-helper-subfragment-quality-cohort-v1"
+)
+MPROJ_UNIT_PRE_HELPER_LEVEL1_ADMISSION_VERSION = (
+    "exact-pre-helper-level1-affine-single-access-quality-cohort-v1"
+)
 InstructionKey = tuple[int, str, int]
+
+
+def validate_mproj_unit_priority_plan(plan: Mapping[str, Any]) -> None:
+    """Reject a mutated or internally inconsistent execution plan."""
+
+    body = dict(plan)
+    priority_plan_id = str(body.pop("priority_plan_id", ""))
+    if not priority_plan_id or stable_digest(body) != priority_plan_id:
+        raise MprojCacheError("MPROJ_UNIT_PRIORITY: plan identity is stale")
+    selected_ids = tuple(
+        str(item.get("unit_id", "")) for item in plan.get("selections", ())
+    )
+    if (
+        len(set(selected_ids)) != len(selected_ids)
+        or len(selected_ids) != int(plan.get("selected_units", -1))
+        or stable_digest(list(selected_ids)) != plan.get("selected_unit_ids_digest")
+    ):
+        raise MprojCacheError("MPROJ_UNIT_PRIORITY: selection identity is stale")
+
+
+def admit_mproj_single_fp_transfer_units(
+    *,
+    units: Iterable[MprojVerificationUnit],
+    candidate_priority_plan: Mapping[str, Any],
+    max_source_effects: int = 8,
+) -> dict[str, Any]:
+    """Bind the exact V9 single-FP-transfer quality cohort to its inputs."""
+
+    return _admit_mproj_fp_transfer_units(
+        units=units,
+        candidate_priority_plan=candidate_priority_plan,
+        max_source_effects=max_source_effects,
+        transfer_selection="source_ordinal",
+        conditional_direct_branch_allowed=False,
+    )
+
+
+def admit_mproj_pathwise_fp_transfer_units(
+    *,
+    units: Iterable[MprojVerificationUnit],
+    candidate_priority_plan: Mapping[str, Any],
+    max_source_effects: int = 12,
+) -> dict[str, Any]:
+    """Bind paired compare/VMRS units using the last executed cache compare."""
+
+    return _admit_mproj_fp_transfer_units(
+        units=units,
+        candidate_priority_plan=candidate_priority_plan,
+        max_source_effects=max_source_effects,
+        transfer_selection="last_executed",
+        conditional_direct_branch_allowed=True,
+    )
+
+
+def admit_mproj_gpr_load_branch_units(
+    *,
+    units: Iterable[MprojVerificationUnit],
+    candidate_priority_plan: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Bind the repeated two-branch scalar-load template before execution."""
+
+    validate_mproj_unit_priority_plan(candidate_priority_plan)
+    candidate_ids = tuple(
+        str(item.get("unit_id", ""))
+        for item in candidate_priority_plan.get("selections", ())
+    )
+    candidate_id_set = set(candidate_ids)
+    if (
+        len(candidate_id_set) != len(candidate_ids)
+        or stable_digest(list(candidate_ids))
+        != candidate_priority_plan.get("selected_unit_ids_digest")
+    ):
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: candidate selection is stale")
+    all_unit_ids: list[str] = []
+    seen_unit_ids: set[str] = set()
+    by_id: dict[str, MprojVerificationUnit] = {}
+    for unit in units:
+        unit.validate_identity()
+        if unit.unit_id in seen_unit_ids:
+            raise MprojCacheError("MPROJ_UNIT_ADMISSION: duplicate unit")
+        seen_unit_ids.add(unit.unit_id)
+        all_unit_ids.append(unit.unit_id)
+        if unit.unit_id in candidate_id_set:
+            by_id[unit.unit_id] = unit
+    manifest_digest = stable_digest(sorted(all_unit_ids))
+    if candidate_priority_plan.get("unit_ids_digest") != manifest_digest:
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: unit manifest identity differs")
+    if any(unit_id not in by_id for unit_id in candidate_ids):
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: candidate unit is unknown")
+
+    required_mnemonics = (
+        "movw", "cmp", "bhi", "add", "ldr", "cmp", "beq",
+    )
+    selections: list[dict[str, Any]] = []
+    rejection_counts: dict[str, int] = defaultdict(int)
+    for unit_id in candidate_ids:
+        unit = by_id[unit_id]
+        source_effects = tuple(
+            item
+            for item in unit.normalized_effects
+            if item.get("side") == "arm32_source"
+        )
+        if (
+            unit.pairing_proof.get("method")
+            != "paired_cfg_identity_effect_and_endpoint_contracts_v2"
+        ):
+            rejection_counts["pairing_method"] += 1
+            continue
+        if unit.opaque_dependencies:
+            rejection_counts["opaque_dependency"] += 1
+            continue
+        if tuple(
+            str(item.get("mnemonic", "")).lower() for item in source_effects
+        ) != required_mnemonics:
+            rejection_counts["normalized_template"] += 1
+            continue
+        if len(unit.memory_accesses) != 1:
+            rejection_counts["single_memory_access"] += 1
+            continue
+        recipes, rejections = build_directed_path_recipes(
+            source_instructions=unit.source_instructions,
+            effects=unit.normalized_effects,
+        )
+        if rejections:
+            rejection_counts["directed_recipe_incomplete"] += 1
+            continue
+        if not any(
+            item.derivation.startswith("backward_cmp_live_inputs")
+            and item.guest_data_u32_overrides
+            for item in recipes
+        ):
+            rejection_counts["gpr_load_recipe_missing"] += 1
+            continue
+        selections.append(
+            {
+                "ordinal": len(selections),
+                "unit_id": unit.unit_id,
+                "owner_fragment_index": unit.owner_fragment_index,
+                "source_effects": len(source_effects),
+                "directed_recipes": len(recipes),
+                "memory_accesses": len(unit.memory_accesses),
+            }
+        )
+    body = {
+        "schema_version": MPROJ_UNIT_ADMISSION_SCHEMA_VERSION,
+        "priority_version": MPROJ_UNIT_GPR_LOAD_BRANCH_ADMISSION_VERSION,
+        "plan_kind": "predeclared_quality_admission_cohort",
+        "unit_ids_digest": manifest_digest,
+        "candidate_priority_plan_id": str(
+            candidate_priority_plan["priority_plan_id"]
+        ),
+        "candidate_selected_unit_ids_digest": stable_digest(list(candidate_ids)),
+        "candidate_units": len(candidate_ids),
+        "selected_units": len(selections),
+        "selected_unit_ids_digest": stable_digest(
+            [item["unit_id"] for item in selections]
+        ),
+        "policy": {
+            "pairing_method": "paired_cfg_identity_effect_and_endpoint_contracts_v2",
+            "normalized_source_mnemonics": list(required_mnemonics),
+            "directed_recipe_version": MPROJ_DIRECTED_RECIPE_VERSION,
+            "exactly_one_memory_access": True,
+            "opaque_dependencies_allowed": False,
+            "minimum_promotion_percent": 97,
+            "post_execution_failure_filtering_allowed": False,
+        },
+        "rejection_counts": dict(sorted(rejection_counts.items())),
+        "selections": selections,
+    }
+    return {**body, "priority_plan_id": stable_digest(body)}
+
+
+def admit_mproj_prefix_load_branch_units(
+    *,
+    units: Iterable[MprojVerificationUnit],
+    candidate_priority_plan: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Bind the complete repeated prefix-constrained scalar-load cohort."""
+
+    validate_mproj_unit_priority_plan(candidate_priority_plan)
+    candidate_ids = tuple(
+        str(item.get("unit_id", ""))
+        for item in candidate_priority_plan.get("selections", ())
+    )
+    candidate_id_set = set(candidate_ids)
+    if (
+        len(candidate_id_set) != len(candidate_ids)
+        or stable_digest(list(candidate_ids))
+        != candidate_priority_plan.get("selected_unit_ids_digest")
+    ):
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: candidate selection is stale")
+    all_unit_ids: list[str] = []
+    seen_unit_ids: set[str] = set()
+    by_id: dict[str, MprojVerificationUnit] = {}
+    for unit in units:
+        unit.validate_identity()
+        if unit.unit_id in seen_unit_ids:
+            raise MprojCacheError("MPROJ_UNIT_ADMISSION: duplicate unit")
+        seen_unit_ids.add(unit.unit_id)
+        all_unit_ids.append(unit.unit_id)
+        if unit.unit_id in candidate_id_set:
+            by_id[unit.unit_id] = unit
+    manifest_digest = stable_digest(sorted(all_unit_ids))
+    if candidate_priority_plan.get("unit_ids_digest") != manifest_digest:
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: unit manifest identity differs")
+    if any(unit_id not in by_id for unit_id in candidate_ids):
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: candidate unit is unknown")
+
+    required_mnemonics = ("cmp", "beq", "ldr", "cmp", "bls")
+    selections: list[dict[str, Any]] = []
+    selected_source_instructions: set[InstructionKey] = set()
+    rejection_counts: dict[str, int] = defaultdict(int)
+    for unit_id in candidate_ids:
+        unit = by_id[unit_id]
+        source_effects = tuple(
+            item
+            for item in unit.normalized_effects
+            if item.get("side") == "arm32_source"
+        )
+        if (
+            unit.pairing_proof.get("method")
+            != "paired_cfg_identity_effect_and_endpoint_contracts_v2"
+        ):
+            rejection_counts["pairing_method"] += 1
+            continue
+        if unit.opaque_dependencies:
+            rejection_counts["opaque_dependency"] += 1
+            continue
+        if tuple(
+            str(item.get("mnemonic", "")).lower() for item in source_effects
+        ) != required_mnemonics:
+            rejection_counts["normalized_template"] += 1
+            continue
+        if len(unit.memory_accesses) != 1:
+            rejection_counts["single_memory_access"] += 1
+            continue
+        recipes, rejections = build_directed_path_recipes(
+            source_instructions=unit.source_instructions,
+            effects=unit.normalized_effects,
+        )
+        if rejections or len(recipes) != 4:
+            rejection_counts["directed_recipe_incomplete"] += 1
+            continue
+        prefix_recipes = tuple(
+            item
+            for item in recipes
+            if item.derivation.endswith(":with_1_prefix_edges")
+        )
+        if len(prefix_recipes) != 2 or not any(
+            item.guest_data_u32_overrides for item in prefix_recipes
+        ):
+            rejection_counts["prefix_load_recipe_missing"] += 1
+            continue
+        selections.append(
+            {
+                "ordinal": len(selections),
+                "unit_id": unit.unit_id,
+                "owner_fragment_index": unit.owner_fragment_index,
+                "source_effects": len(source_effects),
+                "directed_recipes": len(recipes),
+                "memory_accesses": len(unit.memory_accesses),
+            }
+        )
+        selected_source_instructions.update(
+            (item.guest_pc, item.isa_state.value, item.size)
+            for item in unit.source_instructions
+        )
+    source_instruction_keys = sorted(selected_source_instructions)
+    body = {
+        "schema_version": MPROJ_UNIT_ADMISSION_SCHEMA_VERSION,
+        "priority_version": MPROJ_UNIT_PREFIX_LOAD_BRANCH_ADMISSION_VERSION,
+        "plan_kind": "predeclared_quality_admission_cohort",
+        "unit_ids_digest": manifest_digest,
+        "candidate_priority_plan_id": str(
+            candidate_priority_plan["priority_plan_id"]
+        ),
+        "candidate_selected_unit_ids_digest": stable_digest(list(candidate_ids)),
+        "candidate_units": len(candidate_ids),
+        "selected_units": len(selections),
+        "selected_unit_ids_digest": stable_digest(
+            [item["unit_id"] for item in selections]
+        ),
+        "predeclared_e2_source_pcs": len(source_instruction_keys),
+        "predeclared_e2_source_instructions_digest": stable_digest(
+            source_instruction_keys
+        ),
+        "policy": {
+            "pairing_method": "paired_cfg_identity_effect_and_endpoint_contracts_v2",
+            "normalized_source_mnemonics": list(required_mnemonics),
+            "directed_recipe_version": MPROJ_DIRECTED_RECIPE_VERSION,
+            "required_source_directed_recipes_per_unit": 4,
+            "required_cache_retargeted_recipes_per_unit": 4,
+            "exactly_one_memory_access": True,
+            "opaque_dependencies_allowed": False,
+            "promotion_denominator": "exact_predeclared_e2_source_pc_union",
+            "minimum_promotion_percent": 97,
+            "post_execution_failure_filtering_allowed": False,
+        },
+        "rejection_counts": dict(sorted(rejection_counts.items())),
+        "selections": selections,
+    }
+    return {**body, "priority_plan_id": stable_digest(body)}
+
+
+def admit_mproj_pre_helper_units(
+    *,
+    units: Iterable[MprojVerificationUnit],
+    candidate_priority_plan: Mapping[str, Any],
+    level1: bool = False,
+) -> dict[str, Any]:
+    """Bind every marginal exact pre-helper region before execution."""
+
+    validate_mproj_unit_priority_plan(candidate_priority_plan)
+    candidate_ids = tuple(
+        str(item.get("unit_id", ""))
+        for item in candidate_priority_plan.get("selections", ())
+    )
+    if (
+        len(set(candidate_ids)) != len(candidate_ids)
+        or stable_digest(list(candidate_ids))
+        != candidate_priority_plan.get("selected_unit_ids_digest")
+    ):
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: candidate selection is stale")
+    candidate_id_set = set(candidate_ids)
+    all_unit_ids: list[str] = []
+    seen_unit_ids: set[str] = set()
+    by_id: dict[str, MprojVerificationUnit] = {}
+    for unit in units:
+        unit.validate_identity()
+        if unit.unit_id in seen_unit_ids:
+            raise MprojCacheError("MPROJ_UNIT_ADMISSION: duplicate unit")
+        seen_unit_ids.add(unit.unit_id)
+        all_unit_ids.append(unit.unit_id)
+        if unit.unit_id in candidate_id_set:
+            by_id[unit.unit_id] = unit
+    manifest_digest = stable_digest(sorted(all_unit_ids))
+    if candidate_priority_plan.get("unit_ids_digest") != manifest_digest:
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: unit manifest identity differs")
+    if any(unit_id not in by_id for unit_id in candidate_ids):
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: candidate unit is unknown")
+
+    allowed_attribution = {
+        "entry_to_exact_helper_call_v2_declared_early_exits",
+        "anchored_entry_to_exact_helper_call_v1",
+    }
+    selections: list[dict[str, Any]] = []
+    selected_source_instructions: set[InstructionKey] = set()
+    rejection_counts: dict[str, int] = defaultdict(int)
+    for unit_id in candidate_ids:
+        unit = by_id[unit_id]
+        source_effects = tuple(
+            item
+            for item in unit.normalized_effects
+            if item.get("side") == "arm32_source"
+        )
+        if (
+            unit.pairing_proof.get("method")
+            != "paired_cfg_identity_effect_and_endpoint_contracts_v2"
+        ):
+            rejection_counts["pairing_method"] += 1
+            continue
+        attribution = str(
+            unit.pairing_proof.get("subfragment_attribution", "")
+        )
+        if attribution not in allowed_attribution:
+            rejection_counts["subfragment_attribution"] += 1
+            continue
+        if level1 and attribution != "entry_to_exact_helper_call_v2_declared_early_exits":
+            rejection_counts["level1_fragment_entry_required"] += 1
+            continue
+        if level1 and any(_effect_is_predicated(item) for item in source_effects):
+            rejection_counts["level1_predicated_effect"] += 1
+            continue
+        if level1 and len(unit.memory_accesses) > 1:
+            rejection_counts["level1_multiple_memory_accesses"] += 1
+            continue
+        if level1 and any(
+            source_entry_address_equation(
+                effects=source_effects,
+                source_effect_id=str(access.get("source_effect_id", "")),
+                address=access.get("source_address") or {},
+            )
+            is None
+            for access in unit.memory_accesses
+        ):
+            rejection_counts["level1_non_affine_memory_access"] += 1
+            continue
+        helper_exits = tuple(
+            item
+            for item in unit.paired_exits
+            if item.exit_kind.value == "pre_helper"
+        )
+        if len(helper_exits) != 1:
+            rejection_counts["unique_pre_helper_exit"] += 1
+            continue
+        if unit.opaque_dependencies:
+            rejection_counts["opaque_dependency"] += 1
+            continue
+        recipes, recipe_rejections = build_directed_path_recipes(
+            source_instructions=unit.source_instructions,
+            effects=unit.normalized_effects,
+        )
+        if recipe_rejections:
+            rejection_counts["directed_recipe_incomplete"] += 1
+            continue
+        selections.append(
+            {
+                "ordinal": len(selections),
+                "unit_id": unit.unit_id,
+                "owner_fragment_index": unit.owner_fragment_index,
+                "source_effects": len(source_effects),
+                "source_directed_recipes": len(recipes),
+                "memory_accesses": len(unit.memory_accesses),
+                "subfragment_attribution": attribution,
+            }
+        )
+        selected_source_instructions.update(
+            item.identity for item in unit.source_instructions
+        )
+    source_instruction_keys = sorted(selected_source_instructions)
+    body = {
+        "schema_version": MPROJ_UNIT_ADMISSION_SCHEMA_VERSION,
+        "priority_version": (
+            MPROJ_UNIT_PRE_HELPER_LEVEL1_ADMISSION_VERSION
+            if level1
+            else MPROJ_UNIT_PRE_HELPER_ADMISSION_VERSION
+        ),
+        "plan_kind": "predeclared_quality_admission_cohort",
+        "unit_ids_digest": manifest_digest,
+        "candidate_priority_plan_id": str(
+            candidate_priority_plan["priority_plan_id"]
+        ),
+        "candidate_selected_unit_ids_digest": stable_digest(list(candidate_ids)),
+        "candidate_units": len(candidate_ids),
+        "selected_units": len(selections),
+        "selected_unit_ids_digest": stable_digest(
+            [item["unit_id"] for item in selections]
+        ),
+        "predeclared_e2_source_pcs": len(source_instruction_keys),
+        "predeclared_e2_source_instructions_digest": stable_digest(
+            source_instruction_keys
+        ),
+        "policy": {
+            "pairing_method": "paired_cfg_identity_effect_and_endpoint_contracts_v2",
+            "subfragment_attribution": sorted(allowed_attribution),
+            "level1_fragment_entry_only": level1,
+            "level1_predicated_effects_allowed": not level1,
+            "level1_maximum_memory_accesses": 1 if level1 else None,
+            "level1_memory_address_projection": (
+                "exact_affine_entry_equation" if level1 else None
+            ),
+            "exactly_one_pre_helper_exit": True,
+            "helper_behavior_claimed": False,
+            "directed_recipe_version": MPROJ_DIRECTED_RECIPE_VERSION,
+            "opaque_dependencies_allowed": False,
+            "promotion_denominator": "exact_predeclared_e2_source_pc_union",
+            "minimum_promotion_percent": 97,
+            "post_execution_failure_filtering_allowed": False,
+        },
+        "rejection_counts": dict(sorted(rejection_counts.items())),
+        "selections": selections,
+    }
+    return {**body, "priority_plan_id": stable_digest(body)}
+
+
+def _effect_is_predicated(effect: Mapping[str, Any]) -> bool:
+    mnemonic = str(effect.get("mnemonic", "")).lower()
+    conditions = {
+        "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl",
+        "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le",
+    }
+    return (
+        len(mnemonic) > 2
+        and not mnemonic.startswith("b")
+        and mnemonic[-2:] in conditions
+    )
+
+
+def _admit_mproj_fp_transfer_units(
+    *,
+    units: Iterable[MprojVerificationUnit],
+    candidate_priority_plan: Mapping[str, Any],
+    max_source_effects: int,
+    transfer_selection: str,
+    conditional_direct_branch_allowed: bool,
+) -> dict[str, Any]:
+    """Stream one manifest into an exact FP-transfer admission plan."""
+
+    if max_source_effects <= 0:
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: effect limit must be positive")
+    try:
+        validate_mproj_unit_priority_plan(candidate_priority_plan)
+    except MprojCacheError as exc:
+        raise MprojCacheError(
+            "MPROJ_UNIT_ADMISSION: priority plan identity is stale"
+        ) from exc
+    priority_plan_id = str(candidate_priority_plan["priority_plan_id"])
+    candidate_ids = tuple(
+        str(item.get("unit_id", ""))
+        for item in candidate_priority_plan.get("selections", ())
+    )
+    if (
+        len(set(candidate_ids)) != len(candidate_ids)
+        or stable_digest(list(candidate_ids))
+        != candidate_priority_plan.get("selected_unit_ids_digest")
+    ):
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: candidate selection is stale")
+    candidate_id_set = set(candidate_ids)
+    all_unit_ids: list[str] = []
+    seen_unit_ids: set[str] = set()
+    by_id: dict[str, MprojVerificationUnit] = {}
+    for unit in units:
+        unit.validate_identity()
+        if unit.unit_id in seen_unit_ids:
+            raise MprojCacheError("MPROJ_UNIT_ADMISSION: duplicate unit")
+        seen_unit_ids.add(unit.unit_id)
+        all_unit_ids.append(unit.unit_id)
+        if unit.unit_id in candidate_id_set:
+            by_id[unit.unit_id] = unit
+    manifest_digest = stable_digest(sorted(all_unit_ids))
+    if candidate_priority_plan.get("unit_ids_digest") != manifest_digest:
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: unit manifest identity differs")
+    if any(unit_id not in by_id for unit_id in candidate_ids):
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: candidate unit is unknown")
+
+    selections: list[dict[str, Any]] = []
+    rejection_counts: dict[str, int] = defaultdict(int)
+    for unit_id in candidate_ids:
+        unit = by_id[unit_id]
+        source_effects = tuple(
+            item
+            for item in unit.normalized_effects
+            if item.get("side") == "arm32_source"
+        )
+        if (
+            unit.pairing_proof.get("method")
+            != "paired_cfg_identity_effect_and_endpoint_contracts_v2"
+        ):
+            rejection_counts["pairing_method"] += 1
+            continue
+        transfer_plan = source_fp_compare_transfer_plan(unit.normalized_effects)
+        if transfer_plan is None or transfer_plan.selection != transfer_selection:
+            rejection_counts[f"{transfer_selection}_fp_transfer"] += 1
+            continue
+        has_conditional_direct_branch = any(
+            (item.get("control_flow") or {}).get("kind")
+            == "conditional_direct_branch"
+            for item in source_effects
+        )
+        if not conditional_direct_branch_allowed and has_conditional_direct_branch:
+            rejection_counts["conditional_direct_branch"] += 1
+            continue
+        if len(source_effects) > max_source_effects:
+            rejection_counts["source_effect_limit"] += 1
+            continue
+        selections.append(
+            {
+                "ordinal": len(selections),
+                "unit_id": unit.unit_id,
+                "owner_fragment_index": unit.owner_fragment_index,
+                "source_effects": len(source_effects),
+                "source_fp_compare_count": transfer_plan.source_compare_count,
+                "source_fp_compare_ordinal": transfer_plan.source_compare_ordinal,
+                "transfer_selection": transfer_plan.selection,
+            }
+        )
+    pathwise = transfer_selection == "last_executed"
+    body = {
+        "schema_version": MPROJ_UNIT_ADMISSION_SCHEMA_VERSION,
+        "priority_version": (
+            MPROJ_UNIT_PATHWISE_ADMISSION_VERSION
+            if pathwise
+            else MPROJ_UNIT_ADMISSION_VERSION
+        ),
+        "plan_kind": "predeclared_quality_admission_cohort",
+        "unit_ids_digest": manifest_digest,
+        "candidate_priority_plan_id": priority_plan_id,
+        "candidate_selected_unit_ids_digest": stable_digest(list(candidate_ids)),
+        "candidate_units": len(candidate_ids),
+        "selected_units": len(selections),
+        "selected_unit_ids_digest": stable_digest(
+            [item["unit_id"] for item in selections]
+        ),
+        "policy": {
+            "pairing_method": "paired_cfg_identity_effect_and_endpoint_contracts_v2",
+            "fp_flag_ownership_version": (
+                MPROJ_PATHWISE_FP_FLAG_OWNERSHIP_VERSION
+                if pathwise
+                else MPROJ_FP_FLAG_OWNERSHIP_VERSION
+            ),
+            "transfer_selection": transfer_selection,
+            "every_source_fp_compare_immediately_transferred_by_vmrs": pathwise,
+            "other_guest_nzcv_writers_allowed": not pathwise,
+            "conditional_direct_branch_allowed": conditional_direct_branch_allowed,
+            "max_arm32_source_effects": max_source_effects,
+            "minimum_promotion_percent": 97,
+            "post_execution_failure_filtering_allowed": False,
+        },
+        "rejection_counts": dict(sorted(rejection_counts.items())),
+        "selections": selections,
+    }
+    return {**body, "priority_plan_id": stable_digest(body)}
 
 
 def prioritize_mproj_verification_units(
     *,
     units: Iterable[MprojVerificationUnit],
     covered_source_instructions: Iterable[MprojSourceInstruction | InstructionKey] = (),
+    eligible_source_instructions: (
+        Iterable[MprojSourceInstruction | InstructionKey] | None
+    ) = None,
     estimated_milliseconds_per_obligation: Mapping[str, int] | None = None,
     unit_limit: int | None = None,
 ) -> dict[str, Any]:
@@ -36,6 +665,11 @@ def prioritize_mproj_verification_units(
     values = tuple(sorted(units, key=lambda item: item.unit_id))
     units_by_id = {item.unit_id: item for item in values}
     initial_values = tuple(covered_source_instructions)
+    eligible_values = (
+        None
+        if eligible_source_instructions is None
+        else tuple(eligible_source_instructions)
+    )
     if len({item.unit_id for item in values}) != len(values):
         raise MprojCacheError("MPROJ_UNIT_PRIORITY: duplicate unit")
     if unit_limit is not None and unit_limit <= 0:
@@ -57,10 +691,22 @@ def prioritize_mproj_verification_units(
         item.identity if isinstance(item, MprojSourceInstruction) else tuple(item)
         for item in initial_values
     }
-    remaining = {
-        unit.unit_id: {item.identity for item in unit.source_instructions} - covered
-        for unit in values
-    }
+    eligible = (
+        None
+        if eligible_values is None
+        else {
+            item.identity
+            if isinstance(item, MprojSourceInstruction)
+            else tuple(item)
+            for item in eligible_values
+        }
+    )
+    remaining: dict[str, set[InstructionKey]] = {}
+    for unit in values:
+        source_keys = {item.identity for item in unit.source_instructions}
+        if eligible is not None:
+            source_keys.intersection_update(eligible)
+        remaining[unit.unit_id] = source_keys - covered
     by_pc: dict[InstructionKey, set[str]] = defaultdict(set)
     for unit_id, pcs in remaining.items():
         for pc in pcs:
@@ -126,6 +772,12 @@ def prioritize_mproj_verification_units(
         "priority_version": MPROJ_UNIT_PRIORITY_VERSION,
         "unit_ids_digest": stable_digest([item.unit_id for item in values]),
         "initially_covered_instructions_digest": "",
+        "eligible_source_instructions_digest": (
+            "unrestricted" if eligible is None else stable_digest(sorted(eligible))
+        ),
+        "eligible_source_instructions": (
+            None if eligible is None else len(eligible)
+        ),
         "timing_model_ms": dict(sorted(timings.items())),
         "candidate_units": len(values),
         "selected_units": len(selected),

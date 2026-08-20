@@ -158,6 +158,8 @@ def analyze_ordered_memory_access_contracts(
     source_effects: tuple[Mapping[str, Any], ...],
     metadata_events: tuple[Any, ...] | None = None,
     allow_atomic: bool = False,
+    private_cache_bases: frozenset[str] = frozenset({"sp"}),
+    included_cache_instruction_offsets: frozenset[int] | None = None,
 ) -> tuple[tuple[dict[str, Any], ...], str | None]:
     """Return exact ordinary contracts and classify typed atomic frontiers."""
 
@@ -182,7 +184,25 @@ def analyze_ordered_memory_access_contracts(
     cache_events: list[dict[str, Any]] = []
     private_cache_events = 0
     for instruction in decoder.disasm(cache_code, cache_start):
-        if not any(operand.type == capstone.CS_OP_MEM for operand in instruction.operands):
+        if (
+            included_cache_instruction_offsets is not None
+            and int(instruction.address) not in included_cache_instruction_offsets
+        ):
+            continue
+        memory_operands = tuple(
+            operand
+            for operand in instruction.operands
+            if operand.type == capstone.CS_OP_MEM
+        )
+        if not memory_operands:
+            continue
+        memory_bases = {
+            instruction.reg_name(operand.mem.base).lower()
+            for operand in memory_operands
+            if operand.mem.base
+        }
+        if memory_bases and memory_bases <= private_cache_bases:
+            private_cache_events += 1
             continue
         values = cache_memory_events(instruction)
         if not values:
@@ -201,7 +221,7 @@ def analyze_ordered_memory_access_contracts(
         ):
             return (), "cache_atomic_or_exclusive"
         for value in values:
-            if value.get("cache_base") == "sp":
+            if value.get("cache_base") in private_cache_bases:
                 private_cache_events += 1
             else:
                 cache_events.append(value)

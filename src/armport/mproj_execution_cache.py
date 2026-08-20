@@ -20,7 +20,7 @@ from .mproj_verification_ir import MprojVerificationUnit
 
 
 MPROJ_EXECUTION_CACHE_SCHEMA_VERSION = 1
-MPROJ_EXECUTION_CACHE_VERSION = "unit-obligation-content-addressed-gzip-v2"
+MPROJ_EXECUTION_CACHE_VERSION = "unit-obligation-content-addressed-gzip-v3-directed-faults"
 
 
 @dataclass(frozen=True, slots=True)

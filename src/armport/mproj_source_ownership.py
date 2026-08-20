@@ -22,7 +22,9 @@ from .mproj_verification_ir import MprojSourceInstruction
 
 
 MPROJ_SOURCE_OWNERSHIP_SCHEMA_VERSION = 1
-MPROJ_SOURCE_OWNERSHIP_VERSION = "indexed-contextual-owner-v3-graph-span-fallback"
+MPROJ_SOURCE_OWNERSHIP_VERSION = (
+    "indexed-contextual-owner-v6-packet-subfragment-candidate-union"
+)
 _EMPTY_SLOT = 0xFFFF_FFFF
 
 
@@ -136,6 +138,7 @@ class MprojSourceOwnershipIndex:
             tuple[int, MprojIsaState, int], tuple[int, ...]
         ] | None = None,
         identity: Mapping[str, Any] | None = None,
+        include_raw_elf_fallback: bool = True,
     ) -> "MprojSourceOwnershipIndex":
         ranges = _packet_ranges(source_path, list(packets))
         active = sorted(
@@ -333,6 +336,318 @@ class MprojSourceOwnershipIndex:
                             (previous_effect, effect),
                             key=lambda item: item["effect_id"],
                         )
+
+        # Recover packet-known instructions for graph owners which received no
+        # direct mapping.  A graph span can begin before a recovered function
+        # packet yet contain exact packet-known subfragments later in the
+        # range.  Keeping those instructions on the graph owner lets metadata
+        # anchors form sound interior units without inventing an entry for the
+        # unowned prefix.
+        fallback_candidates_by_owner_instruction: dict[
+            tuple[int, tuple[int, str, int]], tuple[int, ...]
+        ] = {}
+        packet_values_by_isa: dict[
+            MprojIsaState,
+            list[tuple[int, MprojSourceInstruction, Mapping[str, Any]]],
+        ] = {state: [] for state in MprojIsaState}
+        if graph_by_fragment:
+            import capstone
+
+            for packet in packets:
+                packet_start, _, _ = ranges[str(packet["function_id"])]
+                isa_state = (
+                    MprojIsaState.THUMB
+                    if str(packet.get("source_isa", "")).startswith("thumb")
+                    else MprojIsaState.ARM
+                )
+                for raw in packet.get("instructions", ()):
+                    instruction = MprojSourceInstruction(
+                        packet_start + int(raw["offset"]),
+                        isa_state,
+                        int(raw["size"]),
+                    )
+                    packet_values_by_isa[isa_state].append(
+                        (instruction.guest_pc, instruction, raw)
+                    )
+            for values in packet_values_by_isa.values():
+                values.sort(key=lambda item: item[0])
+            packet_pcs_by_isa = {
+                state: tuple(item[0] for item in values)
+                for state, values in packet_values_by_isa.items()
+            }
+
+            packet_fallback_by_owner: dict[
+                int,
+                tuple[tuple[MprojSourceInstruction, Mapping[str, Any]], ...],
+            ] = {}
+            fallback_owners_by_instruction: dict[
+                tuple[int, str, int], set[int]
+            ] = {}
+            for owner, record in sorted(graph_by_fragment.items()):
+                if owner in instructions_by_owner:
+                    continue
+                owner_key = _record_key(record)
+                try:
+                    span = record["source_span"]
+                    span_start = int(str(span["start_guest_pc"]), 0)
+                    span_end = int(str(span["end_guest_pc_exclusive"]), 0)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if (
+                    owner_key is None
+                    or owner_key.guest_pc != span_start
+                    or not 0 <= span_start < span_end <= 0x1_0000_0000
+                ):
+                    continue
+                values = packet_values_by_isa[owner_key.isa_state]
+                pcs = packet_pcs_by_isa[owner_key.isa_state]
+                left = bisect_left(pcs, span_start)
+                right = bisect_left(pcs, span_end, lo=left)
+                selected = tuple(
+                    (instruction, raw)
+                    for _, instruction, raw in values[left:right]
+                )
+                if not selected:
+                    continue
+                packet_fallback_by_owner[owner] = selected
+                for instruction, _ in selected:
+                    fallback_owners_by_instruction.setdefault(
+                        instruction.identity, set()
+                    ).add(owner)
+            packet_effect_cache: dict[
+                tuple[int, str, int], dict[str, Any]
+            ] = {}
+            for owner, values in packet_fallback_by_owner.items():
+                for instruction, raw in values:
+                    key = instruction.identity
+                    candidates = candidate_owners.setdefault(key, set())
+                    candidates.update(fallback_owners_by_instruction[key])
+                    effect = packet_effect_cache.get(key)
+                    if effect is None:
+                        effect_body = {
+                            "side": "arm32_source",
+                            "guest_pc": f"0x{instruction.guest_pc:x}",
+                            "isa_state": instruction.isa_state.value,
+                            "size": instruction.size,
+                            "mnemonic": str(raw.get("mnemonic", "")).lower(),
+                            "register_reads": sorted(
+                                str(value)
+                                for value in raw.get("registers_read", ())
+                            ),
+                            "register_writes": sorted(
+                                str(value)
+                                for value in raw.get("registers_written", ())
+                            ),
+                            "operands": copy.deepcopy(
+                                list(raw.get("operands", ()))
+                            ),
+                            "writeback": bool(raw.get("writeback")),
+                        }
+                        if "pc" in effect_body["register_writes"]:
+                            control = control_cache.get(key)
+                            if control is None:
+                                decoder = control_decoders.get(
+                                    instruction.isa_state
+                                )
+                                if decoder is None:
+                                    decoder = capstone.Cs(
+                                        capstone.CS_ARCH_ARM,
+                                        (
+                                            capstone.CS_MODE_THUMB
+                                            if instruction.isa_state
+                                            is MprojIsaState.THUMB
+                                            else capstone.CS_MODE_ARM
+                                        )
+                                        | capstone.CS_MODE_LITTLE_ENDIAN,
+                                    )
+                                    decoder.detail = True
+                                    control_decoders[
+                                        instruction.isa_state
+                                    ] = decoder
+                                control = source_control_descriptor(
+                                    regions=source_regions,
+                                    guest_pc=instruction.guest_pc,
+                                    isa_state=instruction.isa_state,
+                                    size=instruction.size,
+                                    decoder=decoder,
+                                )
+                                control_cache[key] = control
+                            effect_body["control_flow"] = control
+                        effect = {
+                            **effect_body,
+                            "effect_id": stable_digest(effect_body),
+                        }
+                        packet_effect_cache[key] = effect
+                    instructions_by_owner.setdefault(owner, {})[key] = instruction
+                    effects_by_owner.setdefault(owner, {})[key] = effect
+                    fallback_candidates_by_owner_instruction[(owner, key)] = (
+                        tuple(sorted(candidates))
+                    )
+                    boundaries.add((instruction.guest_pc, instruction.isa_state))
+                    boundaries.add(
+                        (
+                            instruction.guest_pc + instruction.size,
+                            instruction.isa_state,
+                        )
+                    )
+
+        # Some retained Mproj fragments cover executable source ranges which
+        # are absent from function packets (for example cold/internal ranges
+        # with no recovered function entry).  The graph already binds those
+        # fragments to exact source spans, so decode the immutable ELF bytes
+        # directly rather than treating the source instructions as missing.
+        #
+        # This fallback is deliberately additive and non-invasive: a span is
+        # considered only for an owner with no packet-derived instructions,
+        # and it is rejected if any decoded instruction already has direct
+        # packet ownership.  Thus existing direct ownership proofs and unit
+        # identities remain unchanged.  Overlapping fallback spans retain all
+        # candidates and are resolved (or rejected as ambiguous) by the same
+        # exact contextual proof below.
+        fallback_by_owner: dict[
+            int,
+            tuple[
+                tuple[MprojSourceInstruction, dict[str, Any]], ...
+            ],
+        ] = {}
+        if graph_by_fragment and include_raw_elf_fallback:
+            import capstone
+            from capstone import arm_const
+
+            from .extract import _instruction_details
+
+            fallback_decoders: dict[MprojIsaState, Any] = {}
+            for owner, record in sorted(graph_by_fragment.items()):
+                if owner in instructions_by_owner:
+                    continue
+                owner_key = _record_key(record)
+                try:
+                    span = record["source_span"]
+                    span_start = int(str(span["start_guest_pc"]), 0)
+                    span_end = int(str(span["end_guest_pc_exclusive"]), 0)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if (
+                    owner_key is None
+                    or owner_key.guest_pc != span_start
+                    or not 0 <= span_start < span_end <= 0x1_0000_0000
+                ):
+                    continue
+                region = next(
+                    (
+                        item
+                        for item in source_regions
+                        if int(item.start) <= span_start
+                        and span_end <= int(item.start) + len(item.data)
+                    ),
+                    None,
+                )
+                if region is None:
+                    continue
+                decoder = fallback_decoders.get(owner_key.isa_state)
+                if decoder is None:
+                    decoder = capstone.Cs(
+                        capstone.CS_ARCH_ARM,
+                        (
+                            capstone.CS_MODE_THUMB
+                            if owner_key.isa_state is MprojIsaState.THUMB
+                            else capstone.CS_MODE_ARM
+                        )
+                        | capstone.CS_MODE_LITTLE_ENDIAN,
+                    )
+                    decoder.detail = True
+                    decoder.skipdata = False
+                    fallback_decoders[owner_key.isa_state] = decoder
+                offset = span_start - int(region.start)
+                decoded = tuple(
+                    decoder.disasm(
+                        region.data[offset : offset + span_end - span_start],
+                        span_start,
+                    )
+                )
+                cursor = span_start
+                values: list[tuple[MprojSourceInstruction, dict[str, Any]]] = []
+                try:
+                    for decoded_instruction in decoded:
+                        if int(decoded_instruction.address) != cursor:
+                            values = []
+                            break
+                        raw, _, _ = _instruction_details(
+                            instruction=decoded_instruction,
+                            function_start=span_start,
+                            relocation=None,
+                            direct_label=None,
+                            arm_const=arm_const,
+                        )
+                        instruction = MprojSourceInstruction(
+                            int(decoded_instruction.address),
+                            owner_key.isa_state,
+                            int(decoded_instruction.size),
+                        )
+                        effect_body = {
+                            "side": "arm32_source",
+                            "guest_pc": f"0x{instruction.guest_pc:x}",
+                            "isa_state": owner_key.isa_state.value,
+                            "size": instruction.size,
+                            "mnemonic": str(raw.get("mnemonic", "")).lower(),
+                            "register_reads": sorted(
+                                str(value)
+                                for value in raw.get("registers_read", ())
+                            ),
+                            "register_writes": sorted(
+                                str(value)
+                                for value in raw.get("registers_written", ())
+                            ),
+                            "operands": copy.deepcopy(
+                                list(raw.get("operands", ()))
+                            ),
+                            "writeback": bool(raw.get("writeback")),
+                        }
+                        if "pc" in effect_body["register_writes"]:
+                            effect_body["control_flow"] = (
+                                source_control_descriptor(
+                                    regions=source_regions,
+                                    guest_pc=instruction.guest_pc,
+                                    isa_state=owner_key.isa_state,
+                                    size=instruction.size,
+                                    decoder=decoder,
+                                )
+                            )
+                        values.append(
+                            (
+                                instruction,
+                                {
+                                    **effect_body,
+                                    "effect_id": stable_digest(effect_body),
+                                },
+                            )
+                        )
+                        cursor += instruction.size
+                except (AttributeError, TypeError, ValueError, capstone.CsError):
+                    values = []
+                if (
+                    not values
+                    or cursor != span_end
+                    or any(
+                        instruction.identity in candidate_owners
+                        for instruction, _ in values
+                    )
+                ):
+                    continue
+                fallback_by_owner[owner] = tuple(values)
+
+        for owner, values in fallback_by_owner.items():
+            for instruction, _ in values:
+                candidate_owners.setdefault(instruction.identity, set()).add(owner)
+        for owner, values in fallback_by_owner.items():
+            for instruction, effect in values:
+                key = instruction.identity
+                instructions_by_owner.setdefault(owner, {})[key] = instruction
+                effects_by_owner.setdefault(owner, {})[key] = effect
+                boundaries.add((instruction.guest_pc, instruction.isa_state))
+                boundaries.add(
+                    (instruction.guest_pc + instruction.size, instruction.isa_state)
+                )
         instruction_result = {
             owner: tuple(value[key] for key in sorted(value))
             for owner, value in instructions_by_owner.items()
@@ -341,7 +656,11 @@ class MprojSourceOwnershipIndex:
         for owner, values in effects_by_owner.items():
             result: list[dict[str, Any]] = []
             for key in sorted(values):
-                candidates = sorted(candidate_owners.get(key, ()))
+                candidates = list(
+                    fallback_candidates_by_owner_instruction.get(
+                        (owner, key), tuple(sorted(candidate_owners.get(key, ())))
+                    )
+                )
                 body = {
                     field: copy.deepcopy(item)
                     for field, item in values[key].items()
@@ -379,12 +698,16 @@ class MprojSourceOwnershipIndex:
                         successors[index].add(target_index)
                         predecessors.setdefault(target_index, set()).add(index)
         guest_candidates: dict[tuple[int, MprojIsaState], set[int]] = {}
-        for key, values in candidate_owners.items():
-            if not values:
-                continue
-            guest_candidates.setdefault(
-                (key[0], MprojIsaState(key[1])), set()
-            ).update(values)
+        for owner, owner_effects in effect_result.items():
+            for effect in owner_effects:
+                guest_pc = int(str(effect["guest_pc"]), 0)
+                isa_state = MprojIsaState(str(effect["isa_state"]))
+                guest_candidates.setdefault((guest_pc, isa_state), set()).update(
+                    int(value)
+                    for value in effect.get(
+                        "cache_candidate_fragment_indices", (owner,)
+                    )
+                )
         identity_body = {
             "schema_version": MPROJ_SOURCE_OWNERSHIP_SCHEMA_VERSION,
             "ownership_version": MPROJ_SOURCE_OWNERSHIP_VERSION,
@@ -496,6 +819,117 @@ class MprojSourceOwnershipIndex:
         ):
             raise MprojCacheError("MPROJ_SOURCE_OWNERSHIP_CACHE: content differs")
         return value
+
+    @classmethod
+    def load_filtered_cache(
+        cls,
+        path: Path,
+        *,
+        cache: MprojCache,
+        graph_records: tuple[dict[str, Any], ...],
+        graph_record_ids_digest: str,
+        input_identity: Mapping[str, Any],
+        owner_fragment_indices: frozenset[int],
+    ) -> "MprojSourceOwnershipIndex":
+        """Validate the complete cache while retaining only selected owners.
+
+        The full candidate and boundary indexes are streamed and contribute to
+        the original index identity.  Large per-owner effect arrays are kept
+        only for the requested construction scope.
+        """
+
+        manifest = read_json(Path(str(path) + ".manifest.json"))
+        if (
+            manifest.get("schema_version") != MPROJ_SOURCE_OWNERSHIP_SCHEMA_VERSION
+            or manifest.get("ownership_version") != MPROJ_SOURCE_OWNERSHIP_VERSION
+            or manifest.get("cache_sha256") != cache.sha256
+            or manifest.get("input_identity") != dict(input_identity)
+            or len(graph_record_ids_digest) != 64
+        ):
+            raise MprojCacheError("MPROJ_SOURCE_OWNERSHIP_CACHE: identity differs")
+        selected_instructions: dict[int, tuple[MprojSourceInstruction, ...]] = {}
+        selected_effects: dict[int, tuple[dict[str, Any], ...]] = {}
+        boundaries: set[tuple[int, MprojIsaState]] = set()
+        guest_candidates: dict[tuple[int, MprojIsaState], set[int]] = {}
+        seen_owners: set[int] = set()
+        for record in read_jsonl(path):
+            owner = int(record["owner_fragment_index"])
+            if owner in seen_owners:
+                raise MprojCacheError("MPROJ_SOURCE_OWNERSHIP_CACHE: duplicate owner")
+            seen_owners.add(owner)
+            raw_instructions = tuple(record.get("instructions", ()))
+            raw_effects = tuple(record.get("effects", ()))
+            if len(raw_instructions) != len(raw_effects):
+                raise MprojCacheError(
+                    "MPROJ_SOURCE_OWNERSHIP_CACHE: owner shapes differ"
+                )
+            retained: list[MprojSourceInstruction] = []
+            for raw_instruction, effect in zip(
+                raw_instructions, raw_effects, strict=True
+            ):
+                instruction = MprojSourceInstruction.from_record(raw_instruction)
+                boundaries.add((instruction.guest_pc, instruction.isa_state))
+                boundaries.add(
+                    (instruction.guest_pc + instruction.size, instruction.isa_state)
+                )
+                guest_candidates.setdefault(
+                    (instruction.guest_pc, instruction.isa_state), set()
+                ).update(
+                    int(value)
+                    for value in effect.get("cache_candidate_fragment_indices", ())
+                )
+                if owner in owner_fragment_indices:
+                    retained.append(instruction)
+            if owner in owner_fragment_indices:
+                selected_instructions[owner] = tuple(retained)
+                selected_effects[owner] = tuple(
+                    copy.deepcopy(dict(item)) for item in raw_effects
+                )
+        identity_body = {
+            "schema_version": MPROJ_SOURCE_OWNERSHIP_SCHEMA_VERSION,
+            "ownership_version": MPROJ_SOURCE_OWNERSHIP_VERSION,
+            "cache_sha256": cache.sha256,
+            "input_identity": copy.deepcopy(dict(input_identity)),
+            "candidate_digest": stable_digest(
+                [
+                    [pc, isa.value, sorted(values)]
+                    for (pc, isa), values in sorted(
+                        guest_candidates.items(),
+                        key=lambda item: (item[0][0], item[0][1].value),
+                    )
+                ]
+            ),
+            "graph_record_ids_digest": graph_record_ids_digest,
+        }
+        index_id = stable_digest(identity_body)
+        if (
+            manifest.get("owners") != len(seen_owners)
+            or manifest.get("index_id") != index_id
+        ):
+            raise MprojCacheError("MPROJ_SOURCE_OWNERSHIP_CACHE: content differs")
+        partial = _assemble_loaded_index(
+            cache=cache,
+            instructions=selected_instructions,
+            effects=selected_effects,
+            graph_records=graph_records,
+            identity=input_identity,
+        )
+        return cls(
+            selected_instructions,
+            selected_effects,
+            frozenset(boundaries),
+            {
+                key: tuple(sorted(value))
+                for key, value in guest_candidates.items()
+            },
+            partial.fragment_spans,
+            partial.graph_by_fragment,
+            partial.graph_by_dispatch_key,
+            partial.predecessor_fragments,
+            partial.successor_fragments,
+            partial.metadata_endpoint_candidates,
+            index_id,
+        )
 
     def resolve_interval(
         self,

@@ -19,7 +19,7 @@ from .mproj_verification_ir import (
 
 
 MPROJ_EXIT_AUTOMATON_SCHEMA_VERSION = 1
-MPROJ_EXIT_AUTOMATON_VERSION = "independent-edge-aware-paired-exit-v2"
+MPROJ_EXIT_AUTOMATON_VERSION = "independent-edge-aware-paired-exit-v3-endpoint-path"
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +137,14 @@ class MprojPairedExitAutomaton:
         ]
         if edge_candidates:
             candidates = edge_candidates
+        elif observed_edge_id in self.unit.required_path_outcome_ids:
+            endpoint_candidates = [
+                item
+                for item in candidates
+                if item.edge_id not in self.unit.required_path_outcome_ids
+            ]
+            if len({item.token_id for item in endpoint_candidates}) == 1:
+                candidates = endpoint_candidates
         unique = {item.token_id: item for item in candidates}
         if len(unique) != 1:
             raise MprojCacheError(
@@ -164,6 +172,14 @@ class MprojPairedExitAutomaton:
         ]
         if edge_candidates:
             candidates = edge_candidates
+        elif observed_edge_id in self.unit.required_path_outcome_ids:
+            endpoint_candidates = [
+                item
+                for item in candidates
+                if item.edge_id not in self.unit.required_path_outcome_ids
+            ]
+            if len({item.token_id for item in endpoint_candidates}) == 1:
+                candidates = endpoint_candidates
         unique = {item.token_id: item for item in candidates}
         if len(unique) != 1:
             raise MprojCacheError(
@@ -283,8 +299,20 @@ class MprojPairedExitAutomaton:
             and (edge_id is None or item.edge_id == edge_id)
         ]
         if len(candidates) != 1:
+            key_candidates = [
+                item
+                for item in self._tokens.values()
+                if item.side is side and item.key == next_key
+            ]
+            kind_candidates = [
+                item for item in key_candidates if item.kind is kind
+            ]
             raise MprojCacheError(
-                "MPROJ_EXIT_AUTOMATON: observed boundary is undeclared or ambiguous"
+                "MPROJ_EXIT_AUTOMATON: observed boundary is undeclared or ambiguous "
+                f"side={side.value} exit={exit_reason.value} kind={kind.value} "
+                f"key_candidates={len(key_candidates)} "
+                f"kind_candidates={len(kind_candidates)} "
+                f"edge_candidates={len(candidates)}"
             )
         return candidates[0]
 
@@ -371,6 +399,8 @@ def _kind_for_exit(
         return MprojCutpointKind.FUTURE_ENTRY
     if value == "validated_runtime_prefix_boundary":
         return MprojCutpointKind.RUNTIME_PREFIX
+    if value == "declared_indirect_resolver":
+        return MprojCutpointKind.INDIRECT_RESOLVER
     if value in {"decoded_guest_fault_boundary", "decoded_cache_fault_boundary"}:
         return MprojCutpointKind.FAULT_RESTART
     if exit_reason is MprojExitReason.SYSCALL:

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import copy
+import gc
+import hashlib
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
 from .io import stable_digest
+from .mproj_address_equations import source_entry_address_equation
 from .mproj_block_anchors import MprojBlockAnchor
 from .mproj_bridge import MprojCacheError
 from .mproj_campaign import (
@@ -21,7 +24,15 @@ from .mproj_differential import (
     MprojDifferentialArchitecture,
     MprojDifferentialHarness,
 )
-from .mproj_emulator import GUEST_DATA_BASE, MprojConcreteState, MprojUnicornBoundaryRunner
+from .mproj_emulator import (
+    GUEST_DATA_BASE,
+    PAGE_SIZE,
+    MprojConcreteMemoryRegion,
+    MprojConcreteState,
+    MprojUnicornBoundaryRunner,
+    mproj_cpsr_with_ge,
+    mproj_cpsr_with_q,
+)
 from .mproj_execution_cache import (
     MprojExecutionCache,
     MprojExecutionCacheKey,
@@ -30,15 +41,19 @@ from .mproj_exit_automaton import MprojPairedExitAutomaton
 from .mproj_fault_scenarios import MprojFaultScenario
 from .mproj_cfg import (
     MprojDirectedPathRecipe,
+    build_cache_cfg_region,
     build_directed_path_recipes,
-    is_conditional_direct_instruction,
+    build_source_cfg_region,
+    pair_cfg_edge_identities,
 )
 from .mproj_memory_events import arm_condition_holds
-from .mproj_runtime_state import MprojRuntimeStateContract
+from .mproj_runtime_state import MprojExitReason, MprojRuntimeStateContract
 from .mproj_verification_ir import (
+    MprojCutpointKind,
     MprojVerificationUnit,
     MprojVerificationUnitEvidence,
     mproj_cache_path_outcome,
+    mproj_source_path_outcome,
     mproj_verification_unit_manifest,
     validate_mproj_verification_unit_evidence,
 )
@@ -46,7 +61,7 @@ from .mproj_verification_ir import (
 
 MPROJ_UNIT_CAMPAIGN_SCHEMA_VERSION = 4
 MPROJ_UNIT_CAMPAIGN_VERSION = (
-    "verification-unit-obligation-campaign-v7-directed-fault-predicate"
+    "verification-unit-obligation-campaign-v29-backedge-fault-address"
 )
 _MUTATION_CLASSES = (
     "cutpoint",
@@ -578,7 +593,7 @@ def execute_mproj_verification_unit_campaign(
                 accept_cached(cached)
                 continue
             try:
-                execution = run_mproj_verification_unit_case(
+                execution = _run_unit_case_with_runtime_memory(
                     runner=runner,
                     unit=unit,
                     state=state,
@@ -661,7 +676,7 @@ def execute_mproj_verification_unit_campaign(
                 accept_cached(cached)
                 continue
             try:
-                execution = run_mproj_verification_unit_case(
+                execution = _run_unit_case_with_runtime_memory(
                     runner=runner,
                     unit=unit,
                     state=state,
@@ -706,6 +721,26 @@ def execute_mproj_verification_unit_campaign(
         for access in unit.memory_accesses:
             fault_id = str(access["fault_id"])
             recipe = recipes_by_family["scalar:guest_data_pointers"]
+            reachability_recipe = _fault_reachability_recipe(
+                access=access,
+                source_effects=unit.normalized_effects,
+                directed_recipes=cfg_recipes,
+            )
+            fault_recipe_id = stable_digest(
+                {
+                    "version": "directed-fault-reachability-v2-affine-addresses",
+                    "unit_id": unit.unit_id,
+                    "fault_id": fault_id,
+                    "base_recipe_id": recipe.recipe_id,
+                    "directed_recipe_id": (
+                        reachability_recipe.recipe_id
+                        if reachability_recipe is not None
+                        else None
+                    ),
+                }
+            )
+            fault_seed = int(fault_recipe_id[:16], 16)
+            executed_recipe_ids[unit.unit_id].add(fault_recipe_id)
             try:
                 state = _materialize_unit_campaign_state(
                     runner=runner,
@@ -714,8 +749,37 @@ def execute_mproj_verification_unit_campaign(
                     recipe=recipe,
                     focus_fault_id=fault_id,
                 )
+                if reachability_recipe is not None:
+                    state = _materialize_directed_fault_state(
+                        state=state,
+                        recipe=reachability_recipe,
+                        accesses=unit.memory_accesses,
+                        source_effects=(
+                            unit.normalized_effects
+                            if _unit_allows_recovered_entry_equations(unit)
+                            or all(
+                                _source_access_has_linear_entry_prefix(unit, item)
+                                for item in unit.memory_accesses
+                            )
+                            else ()
+                        ),
+                        focus_fault_id=fault_id,
+                    )
+                    if isinstance(
+                        unit.pairing_proof.get("state_bound_resolver"), Mapping
+                    ):
+                        state = _materialize_finite_resolver_state(
+                            unit=unit,
+                            state=state,
+                            cached=state.runtime_resolver_cached is not False,
+                            focus_fault_id=fault_id,
+                        )
+                    state = _materialize_bounded_stack_state(
+                        state=state,
+                        unit=unit,
+                    )
             except Exception as error:
-                record_error(unit, fault_id, recipe.recipe_id, error)
+                record_error(unit, fault_id, fault_recipe_id, error)
                 continue
             access_class = str(access["access_class"])
             scenario = MprojFaultScenario(
@@ -727,9 +791,9 @@ def execute_mproj_verification_unit_campaign(
                 cache_instruction_offset=int(access["cache_instruction_offset"]),
                 access_class=access_class,
                 denial_mode={
-                    "read": "deny_read_at_target_page",
-                    "write": "deny_write_at_target_page",
-                    "read_write": "deny_read_write_at_target_page",
+                    "read": "deny_read_at_exact_access",
+                    "write": "deny_write_at_exact_access",
+                    "read_write": "deny_read_write_at_exact_access",
                 }[access_class],
                 adjust_register=(
                     int(access["fault_adjust_register"])
@@ -741,8 +805,8 @@ def execute_mproj_verification_unit_campaign(
                     access.get("fault_restart_sequence_length", 0)
                 ),
                 metadata_sha256=str(access["metadata_sha256"]),
-                deterministic_seed=recipe.seed,
-                materialization_recipe_id=recipe.recipe_id,
+                deterministic_seed=fault_seed,
+                materialization_recipe_id=fault_recipe_id,
                 materialization_mode="generated",
                 materialization_pointer_register=None,
                 materialization_register_value=0,
@@ -758,8 +822,8 @@ def execute_mproj_verification_unit_campaign(
                     backend_manifest=runner.backend,
                     differential_contract_id=harness.contract_id,
                     obligation_id=fault_id,
-                    recipe_id=recipe.recipe_id,
-                    deterministic_seed=recipe.seed,
+                    recipe_id=fault_recipe_id,
+                    deterministic_seed=fault_seed,
                     runner_limits={"instruction_limit": instruction_limit},
                 )
                 if execution_cache is not None
@@ -770,21 +834,35 @@ def execute_mproj_verification_unit_campaign(
                 accept_cached(cached)
                 continue
             try:
+                state = _prepare_focused_fault_runtime_memory(
+                    runner=runner,
+                    unit=unit,
+                    state=state,
+                    deterministic_seed=fault_seed,
+                    entry_anchor=entry_anchor,
+                    recipe_id=fault_recipe_id,
+                    instruction_limit=instruction_limit,
+                )
                 execution = run_mproj_verification_unit_case(
                     runner=runner,
                     unit=unit,
                     state=state,
-                    deterministic_seed=recipe.seed,
+                    deterministic_seed=fault_seed,
                     entry_anchor=entry_anchor,
                     fault_obligation_id=fault_id,
-                    recipe_id=recipe.recipe_id,
+                    recipe_id=fault_recipe_id,
                     fault_scenario=scenario,
                     instruction_limit=instruction_limit,
                 )
             except Exception as error:
-                record_error(unit, fault_id, recipe.recipe_id, error)
+                record_error(unit, fault_id, fault_recipe_id, error)
             else:
                 accept_execution(execution, cache_key)
+        # Unicorn engines discarded after a concrete-layout change retain
+        # reference cycles until Python collects them.  Collect once after the
+        # complete unit instead of once per obligation so memory stays bounded
+        # without making every focused access pay for a full collection.
+        gc.collect()
     if not retain_executions:
         proofs = []
         for unit in unit_values:
@@ -949,17 +1027,412 @@ def _materialize_unit_campaign_state(
     """Materialize one obligation while letting the caller fail one unit closed."""
 
     state = materialize_mproj_generated_state(key=entry_key, recipe=recipe)
+    if recipe.family in {"cpsr_q:clear", "cpsr_q:set"}:
+        state = replace(
+            state,
+            boundary=replace(
+                state.boundary,
+                cpsr=mproj_cpsr_with_q(
+                    state.boundary.cpsr,
+                    set_q=recipe.family == "cpsr_q:set",
+                ),
+            ),
+        )
+    if recipe.family.startswith("cpsr_ge:"):
+        state = replace(
+            state,
+            boundary=replace(
+                state.boundary,
+                cpsr=mproj_cpsr_with_ge(
+                    state.boundary.cpsr,
+                    int(recipe.family.rsplit(":", 1)[1], 16),
+                ),
+            ),
+        )
     state = runner.materialize_writable_elf_state(
         state, pattern=recipe.elf_memory_pattern
     )
-    state = _materialize_bounded_stack_state(state=state, unit=unit)
     if unit.memory_accesses:
+        legacy_accesses = tuple(
+            (
+                corrected
+                if isinstance(
+                    access.get("source_entry_address_equation"), Mapping
+                )
+                else {
+                    key: value
+                    for key, value in corrected.items()
+                    if key != "source_entry_address_equation"
+                }
+            )
+            for access in unit.memory_accesses
+            for corrected in (
+                runner.corrected_source_access(unit, access),
+            )
+        )
+        corrected_effects = runner.corrected_source_effects(unit)
         state = _materialize_memory_access_state(
             state=state,
-            accesses=unit.memory_accesses,
+            accesses=legacy_accesses,
             focus_fault_id=focus_fault_id,
         )
+        recovered_accesses = tuple(
+            value
+            for access in unit.memory_accesses
+            for value in (
+                _access_with_entry_address_equation(
+                    runner.corrected_source_access(unit, access),
+                    effects=corrected_effects,
+                ),
+            )
+            if not isinstance(
+                access.get("source_entry_address_equation"), Mapping
+            )
+            and isinstance(
+                value.get("source_entry_address_equation"), Mapping
+            )
+            and (
+                _unit_allows_recovered_entry_equations(unit)
+                or _recovered_loop_entry_equation_is_proven(
+                    unit, value["source_entry_address_equation"]
+                )
+            )
+        )
+        if recovered_accesses:
+            state = _materialize_recovered_entry_access_state(
+                state=state,
+                legacy_accesses=legacy_accesses,
+                recovered_accesses=recovered_accesses,
+            )
+    if recipe.family in {"runtime_ras:empty", "runtime_ras:nonempty"}:
+        state = _materialize_state_bound_return_state(
+            runner=runner,
+            unit=unit,
+            state=state,
+            ras_nonempty=recipe.family == "runtime_ras:nonempty",
+        )
+    if isinstance(unit.pairing_proof.get("state_bound_resolver"), Mapping):
+        state = _materialize_finite_resolver_state(
+            unit=unit,
+            state=state,
+            cached=recipe.family != "runtime_resolver:uncached",
+            focus_fault_id=focus_fault_id,
+        )
+    # Memory and resolver planning may rewrite scalar recipes after their
+    # first materialization. Apply the bounded dynamic-stack constraints to
+    # that final entry-register image so an earlier planner cannot restore an
+    # extreme value that feeds an SP adjustment.
+    state = _materialize_bounded_stack_state(state=state, unit=unit)
     return state
+
+
+def _materialize_finite_resolver_state(
+    *,
+    unit: MprojVerificationUnit,
+    state: MprojConcreteState,
+    cached: bool,
+    focus_fault_id: str | None = None,
+) -> MprojConcreteState:
+    """Build a bounded source pointer chain ending in one exact dispatch key."""
+
+    relation = unit.pairing_proof.get("state_bound_resolver")
+    try:
+        selected = relation["selected_key"]
+        encoded_target = int(str(selected["guest_id"]), 0)
+    except (KeyError, TypeError, ValueError):
+        raise MprojCacheError("MPROJ_RESOLVER_STATE: selected key is invalid")
+    normalized_effects = tuple(unit.normalized_effects)
+    effects = tuple(
+        item
+        for item in normalized_effects
+        if item.get("side") == "arm32_source"
+    )
+    indirect_index = next(
+        (
+            index
+            for index, effect in enumerate(effects)
+            if (effect.get("control_flow") or {}).get("kind")
+            in {"indirect_branch", "indirect_call"}
+        ),
+        None,
+    )
+    if indirect_index is None:
+        raise MprojCacheError("MPROJ_RESOLVER_STATE: source indirect transfer is missing")
+    target_register = next(
+        (
+            str(item["name"]).lower()
+            for item in effects[indirect_index].get("operands", ())
+            if item.get("type") == "register" and str(item.get("name", "")).lower() != "pc"
+        ),
+        None,
+    )
+    if _guest_gpr_index(target_register or "") is None:
+        raise MprojCacheError("MPROJ_RESOLVER_STATE: target register is unsupported")
+
+    registers = list(state.boundary.gpr_r0_r14)
+    memory = list(state.memory)
+    focused_access = next(
+        (
+            item
+            for item in unit.memory_accesses
+            if item.get("fault_id") == focus_fault_id
+        ),
+        None,
+    )
+    if focus_fault_id is not None and focused_access is None:
+        raise MprojCacheError("MPROJ_RESOLVER_STATE: fault access is missing")
+    accesses_by_effect = {
+        str(item.get("source_effect_id")): item
+        for item in unit.memory_accesses
+    }
+    load_steps: list[
+        tuple[int, Mapping[str, Any], Mapping[str, Any], str, int]
+    ] = []
+    for index, effect in enumerate(effects[:indirect_index]):
+        if str(effect.get("mnemonic", "")).lower() not in {"ldr", "ldrt"}:
+            continue
+        operands = tuple(effect.get("operands", ()))
+        destination = next(
+            (str(item["name"]).lower() for item in operands if item.get("type") == "register"),
+            None,
+        )
+        address = next(
+            (item for item in operands if item.get("type") == "memory"),
+            None,
+        )
+        destination_index = _guest_gpr_index(destination or "")
+        base_index = _guest_gpr_index(str((address or {}).get("base", "")))
+        if (
+            destination_index is None
+            or base_index is None
+            or address is None
+            or address.get("index") is not None
+            or int(effect.get("size", 0)) != 4
+        ):
+            raise MprojCacheError("MPROJ_RESOLVER_STATE: source load chain is unsupported")
+        access = accesses_by_effect.get(str(effect.get("effect_id")))
+        if access is None:
+            raise MprojCacheError("MPROJ_RESOLVER_STATE: load access is missing")
+        load_steps.append(
+            (index, effect, access, destination, destination_index)
+        )
+
+    for ordinal, (index, effect, access, destination, destination_index) in enumerate(
+        load_steps
+    ):
+        address = next(
+            item for item in effect.get("operands", ()) if item.get("type") == "memory"
+        )
+        load_address = _evaluate_access_address(access, registers)
+        later_values = {
+            (
+                _evaluate_access_address(later_access, registers)
+                - int(later_address.get("displacement", 0))
+            )
+            & 0xFFFF_FFFF
+            for _, later_effect, later_access, _, _ in load_steps[ordinal + 1:]
+            for later_address in (
+                next(
+                    item
+                    for item in later_effect.get("operands", ())
+                    if item.get("type") == "memory"
+                ),
+            )
+            if any(
+                item.get("type") == "memory"
+                and str(item.get("base", "")).lower() == destination
+                for item in later_effect.get("operands", ())
+            )
+        }
+        if len(later_values) > 1:
+            raise MprojCacheError("MPROJ_RESOLVER_STATE: load chain forks")
+        value = (
+            next(iter(later_values))
+            if later_values
+            else encoded_target
+            if destination == target_register
+            else 0
+        )
+        matches = tuple(
+            region_index
+            for region_index, region in enumerate(memory)
+            if region.start <= load_address
+            and load_address + 4 <= region.start + len(region.data)
+        )
+        if len(matches) != 1:
+            raise MprojCacheError("MPROJ_RESOLVER_STATE: source object is unbounded")
+        region_index = matches[0]
+        region = memory[region_index]
+        data = bytearray(region.data)
+        offset = load_address - region.start
+        data[offset:offset + 4] = int(value).to_bytes(4, "little")
+        memory[region_index] = replace(region, data=bytes(data))
+
+    return replace(
+        state,
+        runtime_resolver_cached=cached,
+        memory=tuple(memory),
+        boundary=replace(
+            state.boundary,
+            memory=tuple(item.state_record() for item in memory),
+        ),
+    )
+
+
+def _materialize_state_bound_return_state(
+    *,
+    runner: MprojUnicornBoundaryRunner,
+    unit: MprojVerificationUnit,
+    state: MprojConcreteState,
+    ras_nonempty: bool,
+) -> MprojConcreteState:
+    """Bind ARM's return operand and Mproj's private RAS to the same key."""
+
+    return_exits = tuple(
+        item
+        for item in unit.paired_exits
+        if item.exit_kind
+        in {MprojCutpointKind.NATIVE_RETURN, MprojCutpointKind.RUNTIME_PREFIX}
+    )
+    keys = {item.cache_cutpoint.key for item in return_exits}
+    if (
+        len(return_exits) != 2
+        or {item.exit_kind for item in return_exits}
+        != {MprojCutpointKind.NATIVE_RETURN, MprojCutpointKind.RUNTIME_PREFIX}
+        or len(keys) != 1
+    ):
+        raise MprojCacheError(
+            "MPROJ_UNIT_RETURN_STATE: exact hit/miss return pair is required"
+        )
+    selected_key = next(iter(keys))
+    state = runner.materialize_ras_state(
+        state,
+        depth=1 if ras_nonempty else 0,
+        selected_key=selected_key if ras_nonempty else None,
+    )
+    encoded_pc = selected_key.guest_pc | int(
+        selected_key.isa_state.value == "thumb"
+    )
+    effects = tuple(
+        item
+        for item in unit.normalized_effects
+        if item.get("side") == "arm32_source"
+    )
+    returns = tuple(
+        (index, item)
+        for index, item in enumerate(effects)
+        if (item.get("control_flow") or {}).get("kind") == "indirect_return"
+    )
+    if len(returns) != 1 or returns[0][0] != len(effects) - 1:
+        raise MprojCacheError(
+            "MPROJ_UNIT_RETURN_STATE: one final architectural return is required"
+        )
+    final = returns[0][1]
+    mnemonic = str(final.get("mnemonic", "")).lower()
+    registers = list(state.boundary.gpr_r0_r14)
+    if mnemonic == "bx":
+        operands = tuple(final.get("operands") or ())
+        if len(operands) != 1 or str(operands[0].get("name", "")).lower() not in {
+            "lr",
+            "r14",
+        }:
+            raise MprojCacheError(
+                "MPROJ_UNIT_RETURN_STATE: bx return must use guest LR"
+            )
+        registers[14] = encoded_pc
+        return replace(
+            state,
+            boundary=replace(state.boundary, gpr_r0_r14=tuple(registers)),
+        )
+    if mnemonic != "pop":
+        raise MprojCacheError(
+            "MPROJ_UNIT_RETURN_STATE: unsupported architectural return form"
+        )
+    sp_delta = _deterministic_guest_sp_delta(effects[:-1])
+    operands = tuple(final.get("operands") or ())
+    transferred = tuple(
+        str(item.get("name", "")).lower()
+        for item in operands
+        if isinstance(item, Mapping) and item.get("type") == "register"
+    )
+    if transferred.count("pc") != 1:
+        raise MprojCacheError(
+            "MPROJ_UNIT_RETURN_STATE: pop must contain one PC slot"
+        )
+    address = registers[13] + sp_delta + transferred.index("pc") * 4
+    memory = list(state.memory)
+    matches = tuple(
+        index
+        for index, region in enumerate(memory)
+        if region.name == "guest_stack"
+        and region.start <= address
+        and address + 4 <= region.start + len(region.data)
+    )
+    if len(matches) != 1 or address % 4:
+        raise MprojCacheError(
+            "MPROJ_UNIT_RETURN_STATE: return slot is outside bounded guest stack"
+        )
+    index = matches[0]
+    region = memory[index]
+    data = bytearray(region.data)
+    offset = address - region.start
+    data[offset:offset + 4] = encoded_pc.to_bytes(4, "little")
+    memory[index] = replace(region, data=bytes(data))
+    return replace(
+        state,
+        memory=tuple(memory),
+        boundary=replace(
+            state.boundary,
+            gpr_r0_r14=tuple(registers),
+            memory=tuple(item.state_record() for item in memory),
+        ),
+    )
+
+
+def _deterministic_guest_sp_delta(
+    effects: Iterable[Mapping[str, Any]],
+) -> int:
+    """Solve only statically sized SP updates preceding a return."""
+
+    delta = 0
+    for effect in effects:
+        writes = {str(item).lower() for item in effect.get("register_writes", ())}
+        if not writes & {"sp", "r13"}:
+            continue
+        mnemonic = str(effect.get("mnemonic", "")).lower()
+        operands = tuple(effect.get("operands") or ())
+        if mnemonic in {"add", "sub"} and len(operands) >= 3:
+            destination, source, amount = operands[:3]
+            if (
+                str(destination.get("name", "")).lower() not in {"sp", "r13"}
+                or str(source.get("name", "")).lower() not in {"sp", "r13"}
+                or amount.get("type") != "immediate"
+            ):
+                raise MprojCacheError(
+                    "MPROJ_UNIT_RETURN_STATE: dynamic SP update is unsupported"
+                )
+            value = int(amount["value"])
+            delta += value if mnemonic == "add" else -value
+            continue
+        if mnemonic in {"push", "pop", "vpush", "vpop"}:
+            widths = []
+            for operand in operands:
+                if not isinstance(operand, Mapping) or operand.get("type") != "register":
+                    continue
+                name = str(operand.get("name", "")).lower()
+                widths.append(
+                    16 if name.startswith("q") else 8 if name.startswith("d") else 4
+                )
+            if not widths:
+                raise MprojCacheError(
+                    "MPROJ_UNIT_RETURN_STATE: empty stack transfer is unsupported"
+                )
+            delta += sum(widths) * (1 if mnemonic.endswith("pop") else -1)
+            continue
+        raise MprojCacheError(
+            "MPROJ_UNIT_RETURN_STATE: SP update is not statically solvable"
+        )
+    return delta
 
 
 def _predicated_memory_path_recipes(
@@ -983,6 +1456,8 @@ def _predicated_memory_path_recipes(
                 branch_guest_pc=int(str(access["source_guest_pc"]), 0),
                 desired_outcome=("taken" if desired_taken else "fallthrough"),
                 gpr_overrides={},
+                vector_u32_overrides={},
+                guest_data_u32_overrides={},
                 nzcv_override=nzcv,
                 derivation="saved_guest_nzcv_predicated_memory",
             )
@@ -996,68 +1471,103 @@ def _retarget_source_predicates_to_cache_edges(
     unit: MprojVerificationUnit,
     source_recipes: tuple[MprojDirectedPathRecipe, ...],
 ) -> tuple[MprojDirectedPathRecipe, ...]:
-    """Pair source predicate states with decoded cache edge identities in order."""
-
-    import capstone
+    """Retarget source recipes through the unit's admitted paired CFG proof."""
 
     fragment = runner.cache.fragments[unit.owner_fragment_index]
+    source_effects = tuple(
+        item for item in unit.normalized_effects if item.get("side") == "arm32_source"
+    )
+    source_entry = next(
+        item
+        for item in unit.entry_cutpoints
+        if item.side.value == "arm32_source"
+    )
+    source_boundaries = {
+        cutpoint.key.guest_pc
+        for paired in unit.paired_exits
+        if paired.exit_kind.value != "fault_restart"
+        for cutpoint in paired.source_cutpoints
+    }
+    cache_boundaries = {
+        paired.cache_cutpoint.cache_code_offset
+        for paired in unit.paired_exits
+        if paired.exit_kind.value != "fault_restart"
+        and paired.cache_cutpoint.cache_code_offset is not None
+    }
     fragment_start = fragment.code_offset_instructions * 4
-    fragment_end = fragment_start + len(fragment.code)
-    code = runner.cache.code_image[unit.cache_start : unit.cache_end]
-    decoder = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
-    decoder.detail = True
-    cache_pairs: list[tuple[str, str]] = []
-    for instruction in decoder.disasm(code, unit.cache_start):
-        if not is_conditional_direct_instruction(instruction):
-            continue
-        targets = [
-            int(operand.imm)
-            for operand in instruction.operands
-            if operand.type == capstone.CS_OP_IMM
-        ]
-        if len(targets) != 1:
-            continue
-        pair = []
-        for outcome, destination in (
-            ("fallthrough", int(instruction.address + instruction.size)),
-            ("taken", targets[0]),
+    source_region, _ = build_source_cfg_region(
+        instructions=unit.source_instructions,
+        effects=source_effects,
+        entry_guest_pc=source_entry.key.guest_pc,
+        materialized_boundaries=(source_entry.key.guest_pc,),
+        declared_exit_guest_pcs=source_boundaries,
+    )
+    cache_region, _ = build_cache_cfg_region(
+        cache_code=fragment.code[
+            unit.cache_start - fragment_start:unit.cache_end - fragment_start
+        ],
+        cache_start=unit.cache_start,
+        entry_code_offset=unit.cache_start,
+        materialized_boundaries=(unit.cache_start,),
+        declared_exit_code_offsets=cache_boundaries,
+    )
+    if (
+        source_region is None
+        or cache_region is None
+        or source_region.region_id != unit.dominance_proof.get("source_region_id")
+        or cache_region.region_id != unit.dominance_proof.get("cache_region_id")
+    ):
+        return ()
+    edge_pairs = pair_cfg_edge_identities(
+        source_region=source_region, cache_region=cache_region
+    )
+    if edge_pairs is None:
+        return ()
+    source_edges = {item.edge_id: item for item in source_region.edges}
+    cache_edges = {item.edge_id: item for item in cache_region.edges}
+    target_map: dict[str, str] = {}
+    for source_edge_id, cache_edge_id in edge_pairs:
+        source_edge = source_edges[source_edge_id]
+        cache_edge = cache_edges[cache_edge_id]
+        if (
+            source_edge.outcome is None
+            or source_edge.destination is None
+            or cache_edge.outcome is None
+            or cache_edge.destination is None
         ):
-            pair.append(
-                str(
-                    mproj_cache_path_outcome(
-                        instruction_offset=int(instruction.address) - fragment_start,
-                        outcome=outcome,
-                        target_code_offset=destination,
-                        target_scope=(
-                            "local"
-                            if fragment_start <= destination < fragment_end
-                            else "boundary"
-                        ),
-                    )["outcome_id"]
-                )
-            )
-        cache_pairs.append((pair[0], pair[1]))
-    source_pairs = [
-        (source_recipes[index], source_recipes[index + 1])
-        for index in range(0, len(source_recipes) - 1, 2)
-        if source_recipes[index].branch_guest_pc
-        == source_recipes[index + 1].branch_guest_pc
-    ]
-    result = []
-    for source_pair, cache_pair in zip(source_pairs, cache_pairs):
-        for recipe, target_id in zip(source_pair, cache_pair, strict=True):
-            result.append(
-                MprojDirectedPathRecipe.create(
-                    target_outcome_id=target_id,
-                    branch_guest_pc=recipe.branch_guest_pc,
-                    desired_outcome=recipe.desired_outcome,
-                    gpr_overrides=dict(recipe.gpr_overrides),
-                    nzcv_override=recipe.nzcv_override,
-                    fpscr_nzcv_override=recipe.fpscr_nzcv_override,
-                    derivation=f"{recipe.derivation}:paired_cache_edge",
-                )
-            )
-    return tuple(result)
+            continue
+        source_outcome_id = str(
+            mproj_source_path_outcome(
+                instruction_guest_pc=source_edge.origin,
+                outcome=source_edge.outcome,
+                target_guest_pc=source_edge.destination,
+                target_scope=source_edge.target_scope,
+            )["outcome_id"]
+        )
+        target_map[source_outcome_id] = str(
+            mproj_cache_path_outcome(
+                instruction_offset=cache_edge.origin - unit.cache_start,
+                outcome=cache_edge.outcome,
+                target_code_offset=cache_edge.destination,
+                target_scope=cache_edge.target_scope,
+            )["outcome_id"]
+        )
+    return tuple(
+        MprojDirectedPathRecipe.create(
+            target_outcome_id=target_map[recipe.target_outcome_id],
+            branch_guest_pc=recipe.branch_guest_pc,
+            desired_outcome=recipe.desired_outcome,
+            gpr_overrides=dict(recipe.gpr_overrides),
+            vector_u32_overrides=dict(recipe.vector_u32_overrides),
+            guest_data_u32_overrides=dict(recipe.guest_data_u32_overrides),
+            guest_stack_u32_overrides=dict(recipe.guest_stack_u32_overrides),
+            nzcv_override=recipe.nzcv_override,
+            fpscr_nzcv_override=recipe.fpscr_nzcv_override,
+            derivation=f"{recipe.derivation}:paired_cfg_edge_identity",
+        )
+        for recipe in source_recipes
+        if recipe.target_outcome_id in target_map
+    )
 
 
 def _materialize_directed_path_state(
@@ -1068,6 +1578,54 @@ def _materialize_directed_path_state(
     registers = list(state.boundary.gpr_r0_r14)
     for index, value in recipe.gpr_overrides:
         registers[index] = value
+    vector_image = bytearray(state.vector_image)
+    for index, value in recipe.vector_u32_overrides:
+        vector_image[index * 4:(index + 1) * 4] = value.to_bytes(4, "little")
+    memory = list(state.memory)
+    if recipe.guest_data_u32_overrides:
+        guest_data_index = next(
+            (
+                index
+                for index, region in enumerate(memory)
+                if region.name == "guest_data" and region.start == GUEST_DATA_BASE
+            ),
+            None,
+        )
+        if guest_data_index is None:
+            raise MprojCacheError(
+                "MPROJ_CFG_RECIPE: canonical guest-data region is missing"
+            )
+        region = memory[guest_data_index]
+        data = bytearray(region.data)
+        for offset, value in recipe.guest_data_u32_overrides:
+            if offset < 0 or offset + 4 > len(data):
+                raise MprojCacheError(
+                    "MPROJ_CFG_RECIPE: guest-data override is outside the region"
+                )
+            data[offset:offset + 4] = value.to_bytes(4, "little")
+        memory[guest_data_index] = replace(region, data=bytes(data))
+    if recipe.guest_stack_u32_overrides:
+        guest_stack_index = next(
+            (
+                index
+                for index, region in enumerate(memory)
+                if region.name == "guest_stack"
+            ),
+            None,
+        )
+        if guest_stack_index is None:
+            raise MprojCacheError(
+                "MPROJ_CFG_RECIPE: canonical guest-stack region is missing"
+            )
+        region = memory[guest_stack_index]
+        data = bytearray(region.data)
+        for offset, value in recipe.guest_stack_u32_overrides:
+            if offset < 0 or offset + 4 > len(data):
+                raise MprojCacheError(
+                    "MPROJ_CFG_RECIPE: guest-stack override is outside the region"
+                )
+            data[offset:offset + 4] = value.to_bytes(4, "little")
+        memory[guest_stack_index] = replace(region, data=bytes(data))
     cpsr = state.boundary.cpsr
     if recipe.nzcv_override is not None:
         cpsr = (cpsr & ~0xF000_0000) | (recipe.nzcv_override << 28)
@@ -1076,11 +1634,377 @@ def _materialize_directed_path_state(
         fpscr = (fpscr & ~0xF000_0000) | (recipe.fpscr_nzcv_override << 28)
     return replace(
         state,
+        vector_image=bytes(vector_image),
+        memory=tuple(memory),
         boundary=replace(
             state.boundary,
             gpr_r0_r14=tuple(registers),
             cpsr=cpsr,
             fpscr=fpscr,
+            vector_registers_sha256=hashlib.sha256(vector_image).hexdigest(),
+            memory=tuple(item.state_record() for item in memory),
+        ),
+    )
+
+
+def _fault_reachability_recipe(
+    *,
+    access: Mapping[str, Any],
+    source_effects: Iterable[Mapping[str, Any]],
+    directed_recipes: Iterable[MprojDirectedPathRecipe],
+) -> MprojDirectedPathRecipe | None:
+    """Select the joint fallthrough witness which reaches one later access."""
+
+    access_guest_pc = int(str(access["source_guest_pc"]), 0)
+    skipping_branches: set[int] = set()
+    for effect in source_effects:
+        flow = effect.get("control_flow")
+        if not isinstance(flow, Mapping):
+            continue
+        if str(flow.get("kind")) != "conditional_direct_branch":
+            continue
+        branch_guest_pc = int(str(effect["guest_pc"]), 0)
+        target_guest_pc = int(str(flow["target_guest_pc"]), 0)
+        if branch_guest_pc < access_guest_pc < target_guest_pc:
+            skipping_branches.add(branch_guest_pc)
+    if not skipping_branches:
+        return None
+    branch_guest_pc = max(skipping_branches)
+    candidates = [
+        recipe
+        for recipe in directed_recipes
+        if recipe.branch_guest_pc == branch_guest_pc
+        and recipe.desired_outcome == "fallthrough"
+    ]
+    if len(candidates) != 1:
+        raise MprojCacheError(
+            "MPROJ_UNIT_FAULT_REACHABILITY: exact fallthrough recipe is missing"
+        )
+    return candidates[0]
+
+
+def _materialize_directed_fault_state(
+    *,
+    state: MprojConcreteState,
+    recipe: MprojDirectedPathRecipe,
+    accesses: Iterable[Mapping[str, Any]],
+    source_effects: Iterable[Mapping[str, Any]] = (),
+    focus_fault_id: str,
+) -> MprojConcreteState:
+    """Combine a path witness with a page-bound focused fault address.
+
+    The path solver may place an earlier VLDR value at an address derived from
+    a temporary base-register override.  The fault solver must replace that
+    base to page-align the selected later access.  Re-home each such value at
+    the address produced by the final joint address solution so the branch
+    witness and fault constraint remain true simultaneously.
+    """
+
+    effects = tuple(source_effects)
+    values = tuple(
+        _access_with_entry_address_equation(access, effects=effects)
+        for access in accesses
+    )
+    directed = _materialize_directed_path_state(state=state, recipe=recipe)
+    patch_values = {
+        GUEST_DATA_BASE + offset: value
+        for offset, value in recipe.guest_data_u32_overrides
+    }
+    old_addresses = {
+        str(access["fault_id"]): _evaluate_access_address(
+            (
+                {
+                    key: value
+                    for key, value in access.items()
+                    if key != "source_entry_address_equation"
+                }
+                if (access.get("source_entry_address_equation") or {}).get(
+                    "load_coefficients"
+                )
+                else access
+            ),
+            directed.boundary.gpr_r0_r14,
+        )
+        for access in values
+    }
+    focused = _materialize_memory_access_state(
+        state=directed,
+        accesses=values,
+        focus_fault_id=focus_fault_id,
+    )
+    focused_load_values = _plan_entry_load_values(
+        accesses=values,
+        registers=focused.boundary.gpr_r0_r14,
+    )
+    relocated: dict[int, int] = {}
+    for access in values:
+        value = patch_values.get(old_addresses[str(access["fault_id"])])
+        if value is None:
+            continue
+        address = _evaluate_access_address(
+            access,
+            focused.boundary.gpr_r0_r14,
+            focused_load_values,
+        )
+        old = relocated.setdefault(address, value)
+        if old != value:
+            raise MprojCacheError(
+                "MPROJ_UNIT_FAULT_REACHABILITY: relocated values conflict"
+            )
+    if not relocated:
+        return focused
+    memory = list(focused.memory)
+    for address, value in sorted(relocated.items()):
+        candidates = [
+            (index, region)
+            for index, region in enumerate(memory)
+            if "w" in region.permissions
+            and region.start <= address
+            and address + 4 <= region.start + len(region.data)
+        ]
+        if len(candidates) != 1:
+            raise MprojCacheError(
+                "MPROJ_UNIT_FAULT_REACHABILITY: relocated value is unbounded"
+            )
+        index, region = candidates[0]
+        offset = address - region.start
+        data = bytearray(region.data)
+        data[offset:offset + 4] = value.to_bytes(4, "little")
+        memory[index] = replace(region, data=bytes(data))
+    return replace(
+        focused,
+        memory=tuple(memory),
+        boundary=replace(
+            focused.boundary,
+            memory=tuple(item.state_record() for item in memory),
+        ),
+    )
+
+
+def _access_with_entry_address_equation(
+    access: Mapping[str, Any],
+    *,
+    effects: tuple[Mapping[str, Any], ...],
+) -> dict[str, Any]:
+    """Recover an affine entry equation when a legacy record supports one."""
+
+    value = copy.deepcopy(dict(access))
+    if isinstance(value.get("source_entry_address_equation"), Mapping) or not effects:
+        return value
+    equation = source_entry_address_equation(
+        effects=effects,
+        source_effect_id=str(value.get("source_effect_id", "")),
+        address=value.get("source_address") or {},
+    )
+    if equation is None:
+        # Legacy units admitted event-time address expressions before entry
+        # equations were persisted. A base loaded earlier in the unit is not
+        # affine in entry GPRs, but the existing bounded event-time solver and
+        # preliminary paired execution still validate its realized address.
+        return value
+    value["source_entry_address_equation"] = equation
+    return value
+
+
+def _unit_allows_recovered_entry_equations(
+    unit: MprojVerificationUnit,
+) -> bool:
+    return not unit.pairing_proof.get("loop_backedge")
+
+
+def _recovered_loop_entry_equation_is_proven(
+    unit: MprojVerificationUnit,
+    equation: Mapping[str, Any],
+) -> bool:
+    """Admit only invariant register or bounded one-load loop equations."""
+
+    def registers_are_invariant(value: Mapping[str, Any]) -> bool:
+        used = {
+            _guest_gpr_index(str(name).partition("&")[0])
+            for name in (value.get("coefficients") or {})
+        }
+        written = {
+            _guest_gpr_index(str(name))
+            for effect in unit.normalized_effects
+            if effect.get("side") == "arm32_source"
+            for name in effect.get("register_writes") or ()
+        }
+        return None not in used and not (used & written)
+
+    if (
+        equation.get("register_materializations")
+        or not registers_are_invariant(equation)
+    ):
+        return False
+    dependencies = tuple(equation.get("load_materializations") or ())
+    if not dependencies:
+        return not equation.get("load_coefficients")
+    if (
+        len(dependencies) != 1
+        or equation.get("load_value_model") != "per-load-ssa-v1"
+        or not isinstance(dependencies[0], Mapping)
+    ):
+        return False
+    ordinal = int(dependencies[0].get("ordinal", -1))
+    if ordinal < 0 or {
+        int(value) for value in (equation.get("load_coefficients") or {})
+    } - {ordinal}:
+        return False
+    address_equation = dependencies[0].get("address_equation")
+    return (
+        isinstance(address_equation, Mapping)
+        and not address_equation.get("load_coefficients")
+        and not address_equation.get("load_materializations")
+        and not address_equation.get("register_materializations")
+        and registers_are_invariant(address_equation)
+    )
+
+
+def _source_access_has_linear_entry_prefix(
+    unit: MprojVerificationUnit,
+    access: Mapping[str, Any],
+) -> bool:
+    """Admit an equation only before the first in-unit control transfer."""
+
+    source_effect_id = str(access.get("source_effect_id", ""))
+    prefix: list[Mapping[str, Any]] = []
+    found = False
+    for effect in unit.normalized_effects:
+        if effect.get("side") != "arm32_source":
+            continue
+        if str(effect.get("effect_id", "")) == source_effect_id:
+            found = True
+            break
+        prefix.append(effect)
+    return found and not any(effect.get("control_flow") for effect in prefix)
+
+
+def _run_unit_case_with_runtime_memory(
+    *,
+    runner: MprojUnicornBoundaryRunner,
+    unit: MprojVerificationUnit,
+    state: MprojConcreteState,
+    **case_arguments: Any,
+) -> MprojVerificationUnitCaseExecution:
+    """Materialize matching source/cache fault pages before evidence capture."""
+
+    attempts = max(1, len(unit.memory_accesses) + 1)
+    for _ in range(attempts):
+        execution = run_mproj_verification_unit_case(
+            runner=runner,
+            unit=unit,
+            state=state,
+            **case_arguments,
+        )
+        expanded = _materialize_matching_runtime_fault_page(state, execution)
+        if expanded is None:
+            return execution
+        state = expanded
+    raise MprojCacheError(
+        "MPROJ_UNIT_MEMORY_STATE: runtime memory materialization did not converge"
+    )
+
+
+def _prepare_focused_fault_runtime_memory(
+    *,
+    runner: MprojUnicornBoundaryRunner,
+    unit: MprojVerificationUnit,
+    state: MprojConcreteState,
+    deterministic_seed: int,
+    entry_anchor: MprojBlockAnchor | None,
+    recipe_id: str,
+    instruction_limit: int,
+) -> MprojConcreteState:
+    """Map matching earlier fault pages before selecting a later access.
+
+    A focused fault labels only the selected access.  Running it against an
+    unmapped earlier access would attach that label to the earlier restart.
+    First execute the ordinary paired unit from the same immutable state and
+    add only pages whose source and cache faults match exactly.  The focused
+    execution then starts again from the fully prepared state.
+    """
+
+    attempts = max(1, len(unit.memory_accesses) * 2 + 1)
+    for _ in range(attempts):
+        execution = run_mproj_verification_unit_case(
+            runner=runner,
+            unit=unit,
+            state=state,
+            deterministic_seed=deterministic_seed,
+            entry_anchor=entry_anchor,
+            recipe_id=recipe_id,
+            instruction_limit=instruction_limit,
+        )
+        expanded = _materialize_matching_runtime_fault_page(state, execution)
+        if expanded is None:
+            # This execution only discovers prerequisite runtime pages.  The
+            # focused execution below is the evidence-bearing comparator and
+            # must decide whether source and cache behavior actually match.
+            return state
+        state = expanded
+    raise MprojCacheError(
+        "MPROJ_UNIT_MEMORY_STATE: focused fault preparation did not converge"
+    )
+
+
+def _materialize_matching_runtime_fault_page(
+    state: MprojConcreteState,
+    execution: MprojVerificationUnitCaseExecution,
+) -> MprojConcreteState | None:
+    requested = []
+    for run in (execution.source_run, execution.cache_run):
+        if run.exit_reason is not MprojExitReason.FAULT_RESTART or run.fault is None:
+            continue
+        raw_address = run.fault.get("address")
+        width = int(run.fault.get("size", 1))
+        if raw_address is None or width <= 0:
+            continue
+        address = int(str(raw_address), 0)
+        start = address & ~(PAGE_SIZE - 1)
+        end = (address + width + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+        if start < 0 or end > 0x1_0000_0000:
+            return None
+        requested.append((start, end))
+    if not requested:
+        return None
+    merged = []
+    for start, end in sorted(set(requested)):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    memory = list(state.memory)
+    added = False
+    for start, end in merged:
+        if any(
+            region.start <= start and end <= region.start + len(region.data)
+            for region in memory
+        ):
+            continue
+        if any(
+            start < region.start + len(region.data) and region.start < end
+            for region in memory
+        ):
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: runtime page overlaps declared memory"
+            )
+        memory.append(
+            MprojConcreteMemoryRegion(
+                name=f"guest_runtime_page_{start:08x}",
+                start=start,
+                data=bytes(end - start),
+            )
+        )
+        added = True
+    if not added:
+        return None
+    memory = tuple(sorted(memory, key=lambda item: item.start))
+    return replace(
+        state,
+        memory=memory,
+        boundary=replace(
+            state.boundary,
+            memory=tuple(item.state_record() for item in memory),
         ),
     )
 
@@ -1117,6 +2041,8 @@ def _materialize_memory_access_state(
         raise MprojCacheError("MPROJ_UNIT_MEMORY_STATE: fault access is missing")
     registers = list(state.boundary.gpr_r0_r14)
     equations: list[tuple[Mapping[str, Any], dict[int, int], int]] = []
+    register_materializations: dict[int, Mapping[str, Any]] = {}
+    masked_registers: set[int] = set()
     for access in values:
         if access.get("access_engine_version") not in {
             "paired-single-event-directed-v1",
@@ -1134,15 +2060,47 @@ def _materialize_memory_access_state(
             )
         entry_equation = access.get("source_entry_address_equation")
         if isinstance(entry_equation, Mapping):
+            for materialization in (
+                entry_equation.get("register_materializations") or ()
+            ):
+                if not isinstance(materialization, Mapping):
+                    raise MprojCacheError(
+                        "MPROJ_UNIT_MEMORY_STATE: register materialization is invalid"
+                    )
+                ordinal = int(materialization.get("ordinal", -1))
+                prior = register_materializations.get(ordinal)
+                if prior is not None and prior != materialization:
+                    raise MprojCacheError(
+                        "MPROJ_UNIT_MEMORY_STATE: register materializations conflict"
+                    )
+                register_materializations[ordinal] = materialization
+        if (
+            isinstance(entry_equation, Mapping)
+            and not entry_equation.get("load_coefficients")
+        ):
             coefficients = {}
             for name, coefficient in (
                 entry_equation.get("coefficients") or {}
             ).items():
-                index = 13 if str(name).lower() in {"sp", "r13"} else _guest_gpr_index(str(name))
+                register_name, separator, mask_text = str(name).lower().partition("&")
+                index = 13 if register_name in {"sp", "r13"} else _guest_gpr_index(register_name)
                 if index is None:
                     raise MprojCacheError(
-                        "MPROJ_UNIT_MEMORY_STATE: entry address register is unsupported"
+                        "MPROJ_UNIT_MEMORY_STATE: entry address register is unsupported "
+                        f"register={register_name}"
                     )
+                if separator:
+                    try:
+                        mask = int(mask_text, 0)
+                    except ValueError as error:
+                        raise MprojCacheError(
+                            "MPROJ_UNIT_MEMORY_STATE: entry address mask is invalid"
+                        ) from error
+                    if mask != 0xFFFF:
+                        raise MprojCacheError(
+                            "MPROJ_UNIT_MEMORY_STATE: entry address mask is unsupported"
+                        )
+                    masked_registers.add(index)
                 coefficients[index] = coefficients.get(index, 0) + int(coefficient)
             displacement = int(entry_equation.get("constant", 0))
         else:
@@ -1168,18 +2126,41 @@ def _materialize_memory_access_state(
                     int(address.get("scale", 1)) << shift
                 )
             displacement = int(address.get("displacement", 0))
-        if not coefficients:
-            raise MprojCacheError(
-                "MPROJ_UNIT_MEMORY_STATE: dynamic address has no entry registers"
-            )
         equations.append((access, coefficients, displacement))
 
     assigned: dict[int, int] = {}
-    focus_ordinal = int(focused.get("access_event_ordinal", 0)) if focused else None
+    fixed_registers: set[int] = set()
+    for ordinal, materialization in sorted(register_materializations.items()):
+        if ordinal < 0 or materialization.get("reason") not in {
+            "mla_zero_multiplicand",
+            "shift_zero_source",
+        }:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: register materialization is unsupported"
+            )
+        register = _guest_gpr_index(str(materialization.get("register", "")))
+        value = int(materialization.get("value", -1))
+        if register is None or value != 0:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: register materialization is invalid"
+            )
+        prior = assigned.setdefault(register, value)
+        if prior != value:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: register materialization values conflict"
+            )
+        fixed_registers.add(register)
+    for register in sorted(masked_registers):
+        prior = assigned.setdefault(register, 0)
+        if prior != 0:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: masked register values conflict"
+            )
+        fixed_registers.add(register)
     ordered = sorted(
         equations,
         key=lambda item: (
-            item[0] is not focused,
+            len(item[1]),
             int(item[0].get("access_event_ordinal", 0)),
         ),
     )
@@ -1191,24 +2172,29 @@ def _materialize_memory_access_state(
             if stack_based
             else GUEST_DATA_BASE
         )
-        target = region_start + 0x800 + ordinal * 0x20
-        if focused is not None:
-            if access is focused:
-                target = region_start + 0x1000
-            elif ordinal < int(focus_ordinal):
-                target = region_start + 0x800 + ordinal * 0x20
-            else:
-                target = region_start + 0x1200 + ordinal * 0x20
-        current = displacement + sum(
-            coefficient * assigned.get(index, 0)
-            for index, coefficient in coefficients.items()
-        )
+        target = region_start + 0x8000 + ordinal * 0x20
         free = [index for index in coefficients if index not in assigned]
         pivot = next(
             (index for index in free if coefficients[index] == 1),
             free[0] if free else None,
         )
         if pivot is not None:
+            # Every variable used while solving an exact event equation must
+            # receive a concrete value.  Leaving a non-pivot variable absent
+            # from ``assigned`` made the equation treat it as zero here while
+            # the final state retained the generic recipe's value.  A later
+            # validation then observed a different, often unbounded address.
+            # Pin the remaining free variables to zero before solving the
+            # pivot; subsequent equations may only assign variables which
+            # cannot retroactively change this event.
+            for index in free:
+                if index != pivot:
+                    assigned[index] = 0
+            current = displacement + sum(
+                coefficient * assigned[index]
+                for index, coefficient in coefficients.items()
+                if index != pivot
+            )
             coefficient = coefficients[pivot]
             delta = target - current
             if delta % coefficient:
@@ -1216,19 +2202,45 @@ def _materialize_memory_access_state(
                 delta = target - current
             assigned[pivot] = (delta // coefficient) & 0xFFFF_FFFF
             current = target
-        if not 0 <= current < 0x1_0000_0000:
+        else:
+            current = displacement + sum(
+                coefficient * assigned[index]
+                for index, coefficient in coefficients.items()
+            )
+        # ARM32 address arithmetic wraps modulo 2^32.  Shared-register affine
+        # equations can therefore have an integer sum above 2^32 while their
+        # architectural address remains valid and bounded.  Validate the
+        # wrapped access range instead of rejecting the unbounded integer sum.
+        current &= 0xFFFF_FFFF
+        if current + int(access["access_size"]) > 0x1_0000_0000:
             raise MprojCacheError(
                 "MPROJ_UNIT_MEMORY_STATE: solved address is outside ARM32"
             )
-        if not _address_is_in_declared_guest_memory(state, current, int(access["access_size"])):
-            raise MprojCacheError(
-                "MPROJ_UNIT_MEMORY_STATE: joint address equations are unbounded"
-            )
-
     for index, value in assigned.items():
         registers[index] = value & 0xFFFF_FFFF
+    load_values = _plan_entry_load_values(
+        accesses=values,
+        registers=registers,
+        memory=state.memory,
+    )
+    state = _materialize_solved_access_pages(
+        state,
+        (
+            (
+                _evaluate_access_address(access, registers, load_values),
+                int(access["access_size"]),
+            )
+            for access in values
+        ),
+    )
+    state = _materialize_entry_load_dependencies(
+        state=state,
+        accesses=values,
+        registers=registers,
+        load_values=load_values,
+    )
     for access in values:
-        solved_address = _evaluate_access_address(access, registers)
+        solved_address = _evaluate_access_address(access, registers, load_values)
         if not _address_is_in_declared_guest_memory(
             state, solved_address, int(access["access_size"])
         ):
@@ -1236,29 +2248,62 @@ def _materialize_memory_access_state(
                 "MPROJ_UNIT_MEMORY_STATE: joint solution changed an earlier address out of bounds"
             )
     if focused is not None:
-        expected = _evaluate_access_address(focused, registers)
-        if expected & 0xFFF:
+        expected = _evaluate_access_address(focused, registers, load_values)
+        if not _address_is_in_declared_guest_memory(
+            state, expected, int(focused["access_size"])
+        ):
             raise MprojCacheError(
-                "MPROJ_UNIT_MEMORY_STATE: selected fault ordinal is not page-bound"
+                "MPROJ_UNIT_MEMORY_STATE: selected fault access is unbounded"
             )
-        for access in values:
-            if int(access.get("access_event_ordinal", 0)) >= int(focus_ordinal):
-                continue
-            earlier = _evaluate_access_address(access, registers)
-            if earlier & -0x1000 == expected & -0x1000:
-                raise MprojCacheError(
-                    "MPROJ_UNIT_MEMORY_STATE: earlier event shares denied page"
-                )
+    guest_stack = state.boundary.guest_stack
+    memory = state.memory
+    if 13 in assigned and not (
+        guest_stack.lower_bound <= assigned[13] <= guest_stack.upper_bound
+    ):
+        matches = [
+            (index, region)
+            for index, region in enumerate(memory)
+            if region.name == "guest_stack"
+        ]
+        if len(matches) != 1:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: bounded guest stack region is missing"
+            )
+        index, region = matches[0]
+        start = min(region.start, assigned[13] & ~(PAGE_SIZE - 1))
+        end = max(
+            region.start + len(region.data),
+            (assigned[13] + PAGE_SIZE) & ~(PAGE_SIZE - 1),
+        )
+        expanded = replace(
+            region,
+            start=start,
+            data=(
+                bytes(region.start - start)
+                + region.data
+                + bytes(end - region.start - len(region.data))
+            ),
+        )
+        memory_values = list(memory)
+        memory_values[index] = expanded
+        memory = tuple(memory_values)
+        guest_stack = replace(
+            guest_stack,
+            lower_bound=start,
+            upper_bound=end,
+        )
     return replace(
         state,
+        memory=memory,
         boundary=replace(
             state.boundary,
             gpr_r0_r14=tuple(registers),
             guest_stack=(
-                replace(state.boundary.guest_stack, pointer=assigned[13])
+                replace(guest_stack, pointer=assigned[13])
                 if 13 in assigned
-                else state.boundary.guest_stack
+                else guest_stack
             ),
+            memory=tuple(item.state_record() for item in memory),
             cpsr=_cpsr_for_focused_memory_predicate(
                 state.boundary.cpsr, focused
             ),
@@ -1266,21 +2311,160 @@ def _materialize_memory_access_state(
     )
 
 
+def _materialize_solved_access_pages(
+    state: MprojConcreteState,
+    accesses: Iterable[tuple[int, int]],
+) -> MprojConcreteState:
+    """Add deterministic bounded pages for solved architectural accesses."""
+
+    memory = list(state.memory)
+    for address, width in accesses:
+        if width <= 0 or address < 0 or address + width > 0x1_0000_0000:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: solved address is outside ARM32"
+            )
+        if any(
+            region.start <= address
+            and address + width <= region.start + len(region.data)
+            for region in memory
+        ):
+            continue
+        start = address & ~(PAGE_SIZE - 1)
+        end = (address + width + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+        overlaps = [
+            (index, region)
+            for index, region in enumerate(memory)
+            if start < region.start + len(region.data) and region.start < end
+        ]
+        if len(overlaps) > 1:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: solved page crosses memory regions"
+            )
+        if overlaps:
+            index, region = overlaps[0]
+            expanded_start = min(start, region.start)
+            expanded_end = max(end, region.start + len(region.data))
+            memory[index] = replace(
+                region,
+                start=expanded_start,
+                data=(
+                    bytes(region.start - expanded_start)
+                    + region.data
+                    + bytes(expanded_end - region.start - len(region.data))
+                ),
+            )
+        else:
+            memory.append(
+                MprojConcreteMemoryRegion(
+                    name=f"guest_solved_page_{start:08x}",
+                    start=start,
+                    data=bytes(end - start),
+                )
+            )
+        memory.sort(key=lambda item: item.start)
+    values = tuple(memory)
+    return replace(
+        state,
+        memory=values,
+        boundary=replace(
+            state.boundary,
+            memory=tuple(item.state_record() for item in values),
+        ),
+    )
+
+
+def _materialize_recovered_entry_access_state(
+    *,
+    state: MprojConcreteState,
+    legacy_accesses: tuple[Mapping[str, Any], ...],
+    recovered_accesses: tuple[Mapping[str, Any], ...],
+) -> MprojConcreteState:
+    """Add derived memory state without replacing the legacy GPR solution."""
+
+    registers = list(state.boundary.gpr_r0_r14)
+    applicable: list[Mapping[str, Any]] = []
+    for access in recovered_accesses:
+        equation = access.get("source_entry_address_equation")
+        if not isinstance(equation, Mapping):
+            continue
+        supported = True
+        for item in equation.get("register_materializations") or ():
+            if not isinstance(item, Mapping):
+                raise MprojCacheError(
+                    "MPROJ_UNIT_MEMORY_STATE: register materialization is invalid"
+                )
+            reason = str(item.get("reason", ""))
+            register_name = str(item.get("register", ""))
+            register = _guest_gpr_index(register_name)
+            value = int(item.get("value", -1))
+            if (
+                reason not in {"mla_zero_multiplicand", "shift_zero_source"}
+                or register is None
+                or register == 13
+                or value != 0
+            ):
+                raise MprojCacheError(
+                    "MPROJ_UNIT_MEMORY_STATE: register materialization is unsupported"
+                )
+            if registers[register] != value:
+                supported = False
+                break
+        if supported:
+            applicable.append(access)
+    if not applicable:
+        return state
+
+    load_values = _plan_entry_load_values(
+        accesses=applicable,
+        registers=registers,
+        memory=state.memory,
+    )
+    dependency_pages = []
+    for dependency in _collect_entry_load_dependencies(
+        applicable
+    ).values():
+        equation = dependency.get("address_equation")
+        width = int(dependency.get("width", 0))
+        if not isinstance(equation, Mapping) or width <= 0:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: load dependency is invalid"
+            )
+        dependency_pages.append(
+            (
+                _evaluate_entry_address_equation(
+                    equation, registers, load_values
+                ),
+                width,
+            )
+        )
+    access_pages = [
+        (
+            _evaluate_access_address(access, registers, load_values),
+            int(access["access_size"]),
+        )
+        for access in (*legacy_accesses, *applicable)
+    ]
+    state = _materialize_solved_access_pages(
+        state,
+        (*dependency_pages, *access_pages),
+    )
+    state = _materialize_entry_load_dependencies(
+        state=state,
+        accesses=applicable,
+        registers=registers,
+        load_values=load_values,
+    )
+    return state
+
+
 def _evaluate_access_address(
-    access: Mapping[str, Any], registers: list[int] | tuple[int, ...]
+    access: Mapping[str, Any],
+    registers: list[int] | tuple[int, ...],
+    load_values: Mapping[int, int] | None = None,
 ) -> int:
     entry = access.get("source_entry_address_equation")
     if isinstance(entry, Mapping):
-        value = int(entry.get("constant", 0))
-        for name, coefficient in (entry.get("coefficients") or {}).items():
-            normalized = str(name).lower()
-            index = 13 if normalized in {"sp", "r13"} else _guest_gpr_index(normalized)
-            if index is None:
-                raise MprojCacheError(
-                    "MPROJ_UNIT_MEMORY_STATE: entry address register is unsupported"
-                )
-            value += registers[index] * int(coefficient)
-        return value & 0xFFFF_FFFF
+        return _evaluate_entry_address_equation(entry, registers, load_values)
     address = access["source_address"]
     base_name = str(address.get("base", "")).lower()
     base = 13 if base_name in {"sp", "r13"} else _guest_gpr_index(base_name)
@@ -1297,6 +2481,233 @@ def _evaluate_access_address(
             * (1 << int(address.get("shift_value", 0)))
         )
     return value & 0xFFFF_FFFF
+
+
+def _evaluate_entry_address_equation(
+    equation: Mapping[str, Any],
+    registers: list[int] | tuple[int, ...],
+    load_values: Mapping[int, int] | None = None,
+) -> int:
+    """Evaluate one affine equation against the generated ARM entry GPRs."""
+
+    value = int(equation.get("constant", 0))
+    for name, coefficient in (equation.get("coefficients") or {}).items():
+        normalized, separator, mask_text = str(name).lower().partition("&")
+        index = (
+            13
+            if normalized in {"sp", "r13"}
+            else _guest_gpr_index(normalized)
+        )
+        if index is None:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: entry address register is unsupported "
+                f"register={normalized}"
+            )
+        register_value = registers[index]
+        if separator:
+            try:
+                mask = int(mask_text, 0)
+            except ValueError as error:
+                raise MprojCacheError(
+                    "MPROJ_UNIT_MEMORY_STATE: entry address mask is invalid"
+                ) from error
+            if mask != 0xFFFF:
+                raise MprojCacheError(
+                    "MPROJ_UNIT_MEMORY_STATE: entry address mask is unsupported"
+                )
+            register_value &= mask
+        value += register_value * int(coefficient)
+    for ordinal, coefficient in (equation.get("load_coefficients") or {}).items():
+        key = int(ordinal)
+        if load_values is None or key not in load_values:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: load SSA value is unavailable"
+            )
+        value += int(load_values[key]) * int(coefficient)
+    return value & 0xFFFF_FFFF
+
+
+def _materialize_entry_load_dependencies(
+    *,
+    state: MprojConcreteState,
+    accesses: Iterable[Mapping[str, Any]],
+    registers: list[int] | tuple[int, ...],
+    load_values: Mapping[int, int],
+) -> MprojConcreteState:
+    """Bind each pointer-producing LDR word to its own SSA value."""
+
+    dependencies = _collect_entry_load_dependencies(accesses)
+    if not dependencies:
+        return state
+
+    memory = list(state.memory)
+    byte_values: dict[int, int] = {}
+    for ordinal, dependency in sorted(dependencies.items()):
+        if ordinal < 0 or int(dependency.get("width", 0)) != 4:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: load dependency width is unsupported"
+            )
+        address_equation = dependency.get("address_equation")
+        if not isinstance(address_equation, Mapping) or ordinal not in load_values:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: load dependency SSA value is unavailable"
+            )
+        address = _evaluate_entry_address_equation(
+            address_equation,
+            registers,
+            load_values,
+        )
+        matches = [
+            index
+            for index, region in enumerate(memory)
+            if region.start <= address
+            and address + 4 <= region.start + len(region.data)
+        ]
+        if len(matches) != 1:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: load dependency is unbounded"
+        )
+        encoded = (int(load_values[ordinal]) & 0xFFFF_FFFF).to_bytes(4, "little")
+        for offset, byte in enumerate(encoded):
+            prior = byte_values.get(address + offset)
+            if prior is not None and prior != byte:
+                raise MprojCacheError(
+                    "MPROJ_UNIT_MEMORY_STATE: load dependency bytes conflict"
+                )
+            byte_values[address + offset] = byte
+        region_index = matches[0]
+        region = memory[region_index]
+        offset = address - region.start
+        if region.data[offset:offset + 4] == encoded:
+            continue
+        if "w" not in region.permissions:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: load dependency target is read-only"
+            )
+        data = bytearray(region.data)
+        data[offset:offset + 4] = encoded
+        memory[region_index] = replace(region, data=bytes(data))
+    values = tuple(memory)
+    return replace(
+        state,
+        memory=values,
+        boundary=replace(
+            state.boundary,
+            memory=tuple(item.state_record() for item in values),
+        ),
+    )
+
+
+def _collect_entry_load_dependencies(
+    accesses: Iterable[Mapping[str, Any]],
+) -> dict[int, Mapping[str, Any]]:
+    dependencies: dict[int, Mapping[str, Any]] = {}
+    for access in accesses:
+        equation = access.get("source_entry_address_equation")
+        if not isinstance(equation, Mapping):
+            continue
+        for dependency in equation.get("load_materializations") or ():
+            if not isinstance(dependency, Mapping):
+                raise MprojCacheError(
+                    "MPROJ_UNIT_MEMORY_STATE: load dependency is invalid"
+                )
+            ordinal = int(dependency.get("ordinal", -1))
+            prior = dependencies.get(ordinal)
+            if prior is not None and prior != dependency:
+                raise MprojCacheError(
+                    "MPROJ_UNIT_MEMORY_STATE: load dependencies conflict"
+                )
+            dependencies[ordinal] = dependency
+    return dependencies
+
+
+def _plan_entry_load_values(
+    *,
+    accesses: Iterable[Mapping[str, Any]],
+    registers: list[int] | tuple[int, ...],
+    memory: Iterable[MprojConcreteMemoryRegion] = (),
+) -> dict[int, int]:
+    """Solve dynamic load values without changing architectural entry GPRs."""
+
+    values = tuple(accesses)
+    dependencies = _collect_entry_load_dependencies(values)
+    if not dependencies:
+        return {}
+    ssa_ordinals = {
+        int(ordinal)
+        for access in values
+        for equation in (
+            access.get("source_entry_address_equation"),
+        )
+        if isinstance(equation, Mapping)
+        for ordinal in (equation.get("load_coefficients") or {})
+    }
+    ssa_ordinals.update(
+        int(ordinal)
+        for dependency in dependencies.values()
+        for equation in (dependency.get("address_equation"),)
+        if isinstance(equation, Mapping)
+        for ordinal in (equation.get("load_coefficients") or {})
+    )
+    if any(
+        isinstance(access.get("source_entry_address_equation"), Mapping)
+        and access["source_entry_address_equation"].get("load_value_model")
+        == "per-load-ssa-v1"
+        for access in values
+    ):
+        ssa_ordinals.update(dependencies)
+    regions = tuple(memory)
+    planned: dict[int, int] = {}
+    aliases: dict[int, int] = {}
+    for ordinal, dependency in sorted(dependencies.items()):
+        address_equation = dependency.get("address_equation")
+        if not isinstance(address_equation, Mapping):
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: load dependency is invalid"
+            )
+        referenced = {
+            int(value)
+            for value in (address_equation.get("load_coefficients") or {})
+        }
+        if any(value >= ordinal for value in referenced):
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: load SSA dependency is not ordered"
+            )
+        address = _evaluate_entry_address_equation(
+            address_equation, registers, planned
+        )
+        matches = tuple(
+            region
+            for region in regions
+            if region.start <= address
+            and address + 4 <= region.start + len(region.data)
+        )
+        if len(matches) > 1:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: load SSA source is ambiguous"
+            )
+        if matches and ordinal in ssa_ordinals:
+            region = matches[0]
+            offset = address - region.start
+            value = int.from_bytes(region.data[offset:offset + 4], "little")
+        else:
+            destination = _guest_gpr_index(
+                str(dependency.get("destination_register", ""))
+            )
+            value = registers[destination] if destination is not None else 0
+        prior = aliases.setdefault(address, value)
+        if matches and ordinal in ssa_ordinals and prior != value:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: aliased load differs from existing memory"
+            )
+        planned[ordinal] = prior
+    for access in values:
+        address = _evaluate_access_address(access, registers, planned)
+        if address + int(access.get("access_size", 0)) > 0x1_0000_0000:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: load-derived access wraps ARM32"
+            )
+    return planned
 
 
 def _address_is_in_declared_guest_memory(
@@ -1348,8 +2759,17 @@ def _materialize_bounded_stack_state(
         if index in seen:
             return
         dependencies = definitions.get(index)
-        if dependencies and dependencies != (index,):
+        if dependencies:
+            # Read-modify-write forms such as `rsb r3, r10, r3` retain the
+            # entry value of their destination as a real leaf.  Treat that
+            # self-edge as an input instead of dropping it as a dependency
+            # cycle, then constrain the other transitive leaves as usual.
+            if index in dependencies:
+                registers[index] = 1
+                constrained.add(index)
             for dependency in dependencies:
+                if dependency == index:
+                    continue
                 constrain_leaves(dependency, seen | {index})
             return
         # A small nonzero value exercises the stack adjustment without letting
@@ -1387,7 +2807,29 @@ def _materialize_bounded_stack_state(
                 positive_immediate_adjustment += max(
                     0, int(operands[2]["value"])
                 )
-        destination = _guest_gpr_index(destination_name)
+        # Stores, comparisons, and control-flow instructions do not define
+        # their first register operand. Treating `str r3, [...]` as a write
+        # to r3 erases the dependency chain used by a later dynamic SP update.
+        defines_first_register = not (
+            mnemonic.startswith(("str", "stm", "push"))
+            or mnemonic in {
+                "b",
+                "bl",
+                "blx",
+                "bx",
+                "cbz",
+                "cbnz",
+                "cmp",
+                "cmn",
+                "tst",
+                "teq",
+            }
+        )
+        destination = (
+            _guest_gpr_index(destination_name)
+            if defines_first_register
+            else None
+        )
         if destination is not None:
             raw_inputs = tuple(
                 index
@@ -1434,10 +2876,12 @@ def _guest_gpr_index(name: str) -> int | None:
         "sl": "r10",
         "fp": "r11",
         "ip": "r12",
+        "sp": "r13",
+        "lr": "r14",
     }.get(name.lower(), name.lower())
     if normalized.startswith("r") and normalized[1:].isdigit():
         index = int(normalized[1:])
-        if 0 <= index <= 12:
+        if 0 <= index <= 14:
             return index
     return None
 

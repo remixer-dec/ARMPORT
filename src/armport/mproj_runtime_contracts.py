@@ -16,7 +16,9 @@ from .mproj_verification_ir import MprojCutpointKind
 
 
 MPROJ_RUNTIME_CONTRACT_SCHEMA_VERSION = 1
-MPROJ_RUNTIME_CONTRACT_VERSION = "typed-hash-bound-runtime-contract-v3-literals"
+MPROJ_RUNTIME_CONTRACT_VERSION = (
+    "typed-hash-bound-runtime-contract-v6-state-bound-return"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +129,6 @@ class MprojImmutableLiteralContract:
             "contract_id": self.contract_id,
         }
 
-
 @dataclass(frozen=True, slots=True)
 class MprojRuntimeSlotContract:
     runtime_sha256: str
@@ -180,11 +181,131 @@ class MprojRuntimeSlotContract:
 
 
 @dataclass(frozen=True, slots=True)
+class MprojRuntimeRegisterContract:
+    """Bind one private cache register to an architectural state component."""
+
+    cache_sha256: str
+    runtime_sha256: str
+    owner_fragment_index: int
+    register_name: str
+    semantic_source: str
+    materialization: str
+    dematerialization: str
+    use_chain_digest: str
+    instruction_offsets: tuple[int, ...]
+    contract_id: str
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        cache_sha256: str,
+        runtime_sha256: str,
+        owner_fragment_index: int,
+        register_name: str,
+        semantic_source: str,
+        materialization: str,
+        dematerialization: str,
+        use_chain_digest: str,
+        instruction_offsets: Iterable[int],
+    ) -> "MprojRuntimeRegisterContract":
+        offsets = tuple(sorted(set(int(value) for value in instruction_offsets)))
+        if (
+            len(cache_sha256) != 64
+            or len(runtime_sha256) != 64
+            or len(use_chain_digest) != 64
+            or owner_fragment_index < 0
+            or register_name != "x19"
+            or semantic_source != "guest_cpsr_q_sticky"
+            or materialization != "cpsr_q_to_boolean"
+            or dematerialization != "boolean_to_cpsr_q"
+            or not offsets
+            or any(value < 0 or value % 4 for value in offsets)
+        ):
+            raise MprojCacheError(
+                "MPROJ_RUNTIME_REGISTER_CONTRACT: invalid semantic register"
+            )
+        body = {
+            "schema_version": MPROJ_RUNTIME_CONTRACT_SCHEMA_VERSION,
+            "contract_version": MPROJ_RUNTIME_CONTRACT_VERSION,
+            "kind": "runtime_register_semantic_projection",
+            "cache_sha256": cache_sha256,
+            "runtime_sha256": runtime_sha256,
+            "owner_fragment_index": owner_fragment_index,
+            "register_name": register_name,
+            "semantic_source": semantic_source,
+            "materialization": materialization,
+            "dematerialization": dematerialization,
+            "use_chain_digest": use_chain_digest,
+            "instruction_offsets": list(offsets),
+        }
+        return cls(
+            cache_sha256,
+            runtime_sha256,
+            owner_fragment_index,
+            register_name,
+            semantic_source,
+            materialization,
+            dematerialization,
+            use_chain_digest,
+            offsets,
+            stable_digest(body),
+        )
+
+    def as_record(self) -> dict[str, Any]:
+        return {
+            "side": "architectural_contract",
+            "schema_version": MPROJ_RUNTIME_CONTRACT_SCHEMA_VERSION,
+            "contract_version": MPROJ_RUNTIME_CONTRACT_VERSION,
+            "kind": "runtime_register_semantic_projection",
+            "cache_sha256": self.cache_sha256,
+            "runtime_sha256": self.runtime_sha256,
+            "owner_fragment_index": self.owner_fragment_index,
+            "register_name": self.register_name,
+            "semantic_source": self.semantic_source,
+            "materialization": self.materialization,
+            "dematerialization": self.dematerialization,
+            "use_chain_digest": self.use_chain_digest,
+            "instruction_offsets": list(self.instruction_offsets),
+            "contract_id": self.contract_id,
+        }
+
+    @classmethod
+    def from_record(
+        cls, record: Mapping[str, Any]
+    ) -> "MprojRuntimeRegisterContract":
+        try:
+            value = cls.create(
+                cache_sha256=str(record["cache_sha256"]),
+                runtime_sha256=str(record["runtime_sha256"]),
+                owner_fragment_index=int(record["owner_fragment_index"]),
+                register_name=str(record["register_name"]),
+                semantic_source=str(record["semantic_source"]),
+                materialization=str(record["materialization"]),
+                dematerialization=str(record["dematerialization"]),
+                use_chain_digest=str(record["use_chain_digest"]),
+                instruction_offsets=record["instruction_offsets"],
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise MprojCacheError(
+                "MPROJ_RUNTIME_REGISTER_CONTRACT: invalid record"
+            ) from error
+        if value.as_record() != dict(record):
+            raise MprojCacheError(
+                "MPROJ_RUNTIME_REGISTER_CONTRACT: record identity is stale"
+            )
+        return value
+
+
+@dataclass(frozen=True, slots=True)
 class MprojHelperEntryContract:
     edge_id: str
     key: MprojDispatchKey
     target_code_offset: int
     target_code_sha256: str
+    source_control_effect_id: str
+    source_exit_set_digest: str
+    pairing_rule: str
     side_effect_free_before_entry: bool
     stop_rule: str
     contract_id: str
@@ -200,7 +321,16 @@ class MprojHelperEntryContract:
         key: MprojDispatchKey,
         target_code_offset: int,
         target_code_sha256: str,
+        source_control_effect_id: str,
+        source_exit_set_digest: str,
     ) -> "MprojHelperEntryContract":
+        if (
+            len(source_control_effect_id) != 64
+            or len(source_exit_set_digest) != 64
+        ):
+            raise MprojCacheError(
+                "MPROJ_HELPER_CONTRACT: source pairing identity is invalid"
+            )
         body = {
             "schema_version": MPROJ_RUNTIME_CONTRACT_SCHEMA_VERSION,
             "contract_version": MPROJ_RUNTIME_CONTRACT_VERSION,
@@ -211,6 +341,9 @@ class MprojHelperEntryContract:
             "key": key.as_record(),
             "target_code_offset": target_code_offset,
             "target_code_sha256": target_code_sha256,
+            "source_control_effect_id": source_control_effect_id,
+            "source_exit_set_digest": source_exit_set_digest,
+            "pairing_rule": "unique_declared_helper_edge_and_unique_source_direct_call",
             "side_effect_free_before_entry": True,
             "stop_rule": "after_decoded_edge_before_target_instruction",
         }
@@ -219,6 +352,9 @@ class MprojHelperEntryContract:
             key,
             target_code_offset,
             target_code_sha256,
+            source_control_effect_id,
+            source_exit_set_digest,
+            "unique_declared_helper_edge_and_unique_source_direct_call",
             True,
             "after_decoded_edge_before_target_instruction",
             stable_digest(body),
@@ -336,6 +472,9 @@ class MprojRuntimeContractRegistry:
     native_returns_by_edge: dict[str, MprojExitContract]
     resolver_contracts_by_edge: dict[str, MprojResolverContract]
     slot_contracts_by_id: dict[str, MprojRuntimeSlotContract]
+    register_contracts_by_fragment: dict[
+        int, tuple[MprojRuntimeRegisterContract, ...]
+    ]
     registry_id: str
 
     @classmethod
@@ -347,6 +486,7 @@ class MprojRuntimeContractRegistry:
         runtime_sha256: str,
         decisions_by_fragment: Mapping[int, Mapping[str, Any]],
         source_effects_by_fragment: Mapping[int, tuple[dict[str, Any], ...]],
+        source_boundaries: frozenset[tuple[int, MprojIsaState]] = frozenset(),
     ) -> "MprojRuntimeContractRegistry":
         """Build only explicitly declared, uniquely keyed runtime contracts."""
 
@@ -354,6 +494,7 @@ class MprojRuntimeContractRegistry:
         native_returns: dict[str, MprojExitContract] = {}
         resolvers: dict[str, MprojResolverContract] = {}
         slots: dict[str, MprojRuntimeSlotContract] = {}
+        registers: dict[int, tuple[MprojRuntimeRegisterContract, ...]] = {}
         for fragment_index, decision in decisions_by_fragment.items():
             effects = source_effects_by_fragment.get(fragment_index, ())
             if not effects:
@@ -367,10 +508,150 @@ class MprojRuntimeContractRegistry:
                 )
             )
             entry_record = decision.get("key") or {}
+            helper_exits = tuple(
+                item
+                for item in exits
+                if item.get("target_kind") == "declared_cache_runtime_helper"
+            )
+            source_direct_calls = tuple(
+                item
+                for item in control_effects
+                if (item.get("control_flow") or {}).get("kind") == "direct_call"
+                and isinstance(
+                    (item.get("control_flow") or {}).get("target_guest_pc"), int
+                )
+            )
+            source_returns = tuple(
+                item
+                for item in control_effects
+                if (item.get("control_flow") or {}).get("kind")
+                == "indirect_return"
+            )
+            state_bound_return_key = (
+                _canonical_state_bound_return_key(cache, entry_record)
+                if len(source_returns) == 1
+                else None
+            )
+            source_indirects = tuple(
+                item
+                for item in control_effects
+                if (item.get("control_flow") or {}).get("kind")
+                in {"indirect_branch", "indirect_call"}
+            )
+            finite_resolver_key = (
+                _canonical_finite_resolver_key(
+                    cache,
+                    entry_record,
+                    source_boundaries=source_boundaries,
+                )
+                if source_indirects
+                else None
+            )
+            has_indirect_resolver_exit = any(
+                item.get("target_kind") == "declared_indirect_resolver"
+                for item in exits
+            )
+            has_native_return_exit = any(
+                item.get("target_kind") == "runtime_native_return_boundary"
+                for item in exits
+            )
+            exit_set_digest = stable_digest(list(exits))
             for required_exit in exits:
                 target_kind = str(required_exit.get("target_kind", ""))
+                edge_id = str(required_exit.get("edge_id", ""))
+                if len(edge_id) != 64:
+                    continue
+                if target_kind == "runtime_native_return_boundary":
+                    keys = required_exit.get("architectural_return_keys") or ()
+                    try:
+                        key = (
+                            _dispatch_key_from_record(keys[0])
+                            if len(keys) == 1
+                            else state_bound_return_key
+                        )
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if key is None:
+                        continue
+                    target = _cache_target_for_key(cache, key)
+                    if target is None:
+                        continue
+                    target_offset, target_hash = target
+                    native_returns[edge_id] = MprojExitContract.create(
+                        cutpoint_kind=MprojCutpointKind.NATIVE_RETURN,
+                        key=key,
+                        edge_id=edge_id,
+                        target_kind=target_kind,
+                        target_code_offset=target_offset,
+                        target_code_sha256=target_hash,
+                        stop_rule=(
+                            "at_state_bound_architectural_ras_return_target"
+                            if not keys
+                            else "at_unique_architectural_ras_return_boundary"
+                        ),
+                        source_sha256=source_sha256,
+                        cache_sha256=cache.sha256,
+                        runtime_sha256=runtime_sha256,
+                    )
+                    continue
+                if target_kind == "validated_runtime_prefix_boundary":
+                    try:
+                        target_keys = tuple(
+                            _dispatch_key_from_record(item)
+                            for item in required_exit.get("finite_target_keys", ())
+                        )
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if (
+                        not target_keys
+                        and has_native_return_exit
+                        and state_bound_return_key is not None
+                    ):
+                        target_keys = (state_bound_return_key,)
+                    if (
+                        not target_keys
+                        and has_indirect_resolver_exit
+                        and finite_resolver_key is not None
+                    ):
+                        target_keys = (finite_resolver_key,)
+                    if not target_keys:
+                        continue
+                    resolvers[edge_id] = MprojResolverContract.create(
+                        edge_id=edge_id,
+                        source_origin=int(required_exit.get("source_origin", 0)),
+                        target_keys=target_keys,
+                        resolver_path=(
+                            "state_bound_return_target_v1"
+                            if has_native_return_exit
+                            and not required_exit.get("finite_target_keys")
+                            else "finite_cached_resolver_miss_v1"
+                            if has_indirect_resolver_exit
+                            and not required_exit.get("finite_target_keys")
+                            else str(
+                                required_exit.get(
+                                    "resolver_path", "declared_finite_set"
+                                )
+                            )
+                        ),
+                    )
+                    continue
+                if target_kind == "declared_indirect_resolver":
+                    if finite_resolver_key is None:
+                        continue
+                    try:
+                        source_origin = int(
+                            str(source_indirects[0]["guest_pc"]), 0
+                        )
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    resolvers[edge_id] = MprojResolverContract.create(
+                        edge_id=edge_id,
+                        source_origin=source_origin,
+                        target_keys=(finite_resolver_key,),
+                        resolver_path="finite_cached_resolver_hit_v1",
+                    )
+                    continue
                 try:
-                    edge_id = str(required_exit["edge_id"])
                     target_offset = int(required_exit["target_code_offset"])
                     target_hash = str(required_exit["target_code_sha256"])
                 except (KeyError, TypeError, ValueError):
@@ -378,11 +659,18 @@ class MprojRuntimeContractRegistry:
                 if len(edge_id) != 64 or len(target_hash) != 64:
                     continue
                 if target_kind == "declared_cache_runtime_helper":
-                    if len(exits) != 1 or len(control_effects) != 1:
+                    if len(helper_exits) != 1 or len(source_direct_calls) != 1:
                         continue
-                    control = control_effects[0].get("control_flow") or {}
+                    source_control = source_direct_calls[0]
+                    control = source_control.get("control_flow") or {}
                     target_pc = control.get("target_guest_pc")
-                    if control.get("kind") != "direct_call" or not isinstance(target_pc, int):
+                    source_control_effect_id = str(
+                        source_control.get("effect_id", "")
+                    )
+                    if (
+                        not isinstance(target_pc, int)
+                        or len(source_control_effect_id) != 64
+                    ):
                         continue
                     try:
                         key = MprojDispatchKey(
@@ -400,42 +688,8 @@ class MprojRuntimeContractRegistry:
                         key=key,
                         target_code_offset=target_offset,
                         target_code_sha256=target_hash,
-                    )
-                elif target_kind == "runtime_native_return_boundary":
-                    keys = required_exit.get("architectural_return_keys") or ()
-                    if len(keys) != 1:
-                        continue
-                    try:
-                        key = _dispatch_key_from_record(keys[0])
-                    except (KeyError, TypeError, ValueError):
-                        continue
-                    native_returns[edge_id] = MprojExitContract.create(
-                        cutpoint_kind=MprojCutpointKind.NATIVE_RETURN,
-                        key=key,
-                        edge_id=edge_id,
-                        target_kind=target_kind,
-                        target_code_offset=target_offset,
-                        target_code_sha256=target_hash,
-                        stop_rule="at_unique_architectural_ras_return_boundary",
-                        source_sha256=source_sha256,
-                        cache_sha256=cache.sha256,
-                        runtime_sha256=runtime_sha256,
-                    )
-                elif target_kind == "validated_runtime_prefix_boundary":
-                    try:
-                        target_keys = tuple(
-                            _dispatch_key_from_record(item)
-                            for item in required_exit.get("finite_target_keys", ())
-                        )
-                    except (KeyError, TypeError, ValueError):
-                        continue
-                    if not target_keys:
-                        continue
-                    resolvers[edge_id] = MprojResolverContract.create(
-                        edge_id=edge_id,
-                        source_origin=int(required_exit.get("source_origin", 0)),
-                        target_keys=target_keys,
-                        resolver_path=str(required_exit.get("resolver_path", "declared_finite_set")),
+                        source_control_effect_id=source_control_effect_id,
+                        source_exit_set_digest=exit_set_digest,
                     )
             for raw_slot in (
                 (decision.get("dependencies") or {}).get(
@@ -461,6 +715,15 @@ class MprojRuntimeContractRegistry:
                 except (KeyError, TypeError, ValueError):
                     continue
                 slots[slot.contract_id] = slot
+            register_contract = _guest_q_register_contract(
+                cache=cache,
+                runtime_sha256=runtime_sha256,
+                fragment_index=fragment_index,
+                decision=decision,
+                source_effects=effects,
+            )
+            if register_contract is not None:
+                registers[fragment_index] = (register_contract,)
         body = {
             "schema_version": MPROJ_RUNTIME_CONTRACT_SCHEMA_VERSION,
             "contract_version": MPROJ_RUNTIME_CONTRACT_VERSION,
@@ -471,6 +734,11 @@ class MprojRuntimeContractRegistry:
             "native_return_contract_ids": sorted(item.contract_id for item in native_returns.values()),
             "resolver_contract_ids": sorted(item.contract_id for item in resolvers.values()),
             "slot_contract_ids": sorted(slots),
+            "register_contract_ids": sorted(
+                item.contract_id
+                for values in registers.values()
+                for item in values
+            ),
         }
         return cls(
             cache.sha256,
@@ -480,8 +748,156 @@ class MprojRuntimeContractRegistry:
             native_returns,
             resolvers,
             slots,
+            registers,
             stable_digest(body),
         )
+
+
+def _canonical_state_bound_return_key(
+    cache: MprojCache, entry_record: Mapping[str, Any]
+) -> MprojDispatchKey | None:
+    """Choose one stable cached return target in the current binding profile."""
+
+    try:
+        entry = _dispatch_key_from_record(entry_record)
+    except (KeyError, TypeError, ValueError):
+        return None
+    candidates = sorted(
+        {
+            MprojDispatchKey.from_guest_id(
+                fragment.guest_id, fragment.bindings_index
+            )
+            for fragment in cache.fragments
+            if fragment.bindings_index == entry.bindings_index
+        },
+        key=lambda item: (item.guest_pc, item.isa_state.value),
+    )
+    return next((item for item in candidates if item != entry), None)
+
+
+def _canonical_finite_resolver_key(
+    cache: MprojCache,
+    entry_record: Mapping[str, Any],
+    *,
+    source_boundaries: frozenset[tuple[int, MprojIsaState]],
+) -> MprojDispatchKey | None:
+    """Choose one exact cached target that is also executable ARM source."""
+
+    try:
+        entry = _dispatch_key_from_record(entry_record)
+    except (KeyError, TypeError, ValueError):
+        return None
+    candidates = sorted(
+        {
+            MprojDispatchKey.from_guest_id(
+                fragment.guest_id, fragment.bindings_index
+            )
+            for fragment in cache.fragments
+            if fragment.bindings_index == entry.bindings_index
+        },
+        key=lambda item: (item.guest_pc, item.isa_state.value),
+    )
+    return next(
+        (
+            item
+            for item in candidates
+            if item != entry
+            and (
+                not source_boundaries
+                or (item.guest_pc, item.isa_state) in source_boundaries
+            )
+        ),
+        None,
+    )
+
+
+def _cache_target_for_key(
+    cache: MprojCache, key: MprojDispatchKey
+) -> tuple[int, str] | None:
+    matches = tuple(
+        fragment
+        for fragment in cache.fragments
+        if MprojDispatchKey.from_guest_id(
+            fragment.guest_id, fragment.bindings_index
+        )
+        == key
+    )
+    if len(matches) != 1 or len(matches[0].code) < 4:
+        return None
+    fragment = matches[0]
+    return (
+        fragment.code_offset_instructions * 4,
+        hashlib.sha256(fragment.code[:4]).hexdigest(),
+    )
+
+
+def _guest_q_register_contract(
+    *,
+    cache: MprojCache,
+    runtime_sha256: str,
+    fragment_index: int,
+    decision: Mapping[str, Any],
+    source_effects: Iterable[Mapping[str, Any]],
+) -> MprojRuntimeRegisterContract | None:
+    """Recognize Mproj's exact sticky ARM CPSR.Q accumulator use-chain."""
+
+    entry_sources = (
+        (decision.get("dependencies") or {}).get("entry_register_sources") or {}
+    )
+    if entry_sources.get("x19") != "bounded_native_context":
+        return None
+    fragments = getattr(cache, "fragments", ())
+    if not 0 <= fragment_index < len(fragments):
+        return None
+
+    import capstone
+
+    fragment = fragments[fragment_index]
+    fragment_start = int(fragment.code_offset_instructions) * 4
+    decoder = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
+    decoder.detail = True
+    instructions = tuple(decoder.disasm(fragment.code, fragment_start))
+    use_chain: list[dict[str, Any]] = []
+    for ordinal, instruction in enumerate(instructions):
+        try:
+            reads, writes = instruction.regs_access()
+            register_names = {
+                instruction.reg_name(value) for value in (*reads, *writes)
+            }
+        except (AttributeError, capstone.CsError):
+            return None
+        if not register_names & {"w19", "x19"}:
+            continue
+        if ordinal == 0 or bytes(instruction.bytes) != bytes.fromhex("73769f1a"):
+            return None
+        producer = instructions[ordinal - 1]
+        if producer.mnemonic.lower() != "adds":
+            return None
+        use_chain.append(
+            {
+                "instruction_offset": int(instruction.address),
+                "instruction_bytes": bytes(instruction.bytes).hex(),
+                "producer_offset": int(producer.address),
+                "producer_bytes": bytes(producer.bytes).hex(),
+                "operation": "sticky_set_on_signed_overflow",
+            }
+        )
+    if not use_chain or not any(
+        str(effect.get("mnemonic", "")).lower().startswith("smlabb")
+        for effect in source_effects
+    ):
+        return None
+    return MprojRuntimeRegisterContract.create(
+        cache_sha256=cache.sha256,
+        runtime_sha256=runtime_sha256,
+        owner_fragment_index=fragment_index,
+        register_name="x19",
+        semantic_source="guest_cpsr_q_sticky",
+        materialization="cpsr_q_to_boolean",
+        dematerialization="boolean_to_cpsr_q",
+        use_chain_digest=stable_digest(use_chain),
+        instruction_offsets=(item["instruction_offset"] for item in use_chain),
+    )
 
 
 def build_mproj_exit_contract(
@@ -499,7 +915,32 @@ def build_mproj_exit_contract(
     target_kind = str(required_exit.get("target_kind", ""))
     edge_id = str(required_exit.get("edge_id", ""))
     target_offset = required_exit.get("target_code_offset")
-    if len(edge_id) != 64 or not isinstance(target_offset, int):
+    if len(edge_id) != 64:
+        return None
+    if target_kind == "runtime_native_return_boundary":
+        return runtime_contract_registry.native_returns_by_edge.get(edge_id)
+    if target_kind == "declared_indirect_resolver":
+        resolver = runtime_contract_registry.resolver_contracts_by_edge.get(edge_id)
+        if resolver is None or len(resolver.target_keys) != 1:
+            return None
+        key = resolver.target_keys[0]
+        target = _cache_target_for_key(cache, key)
+        if target is None:
+            return None
+        target_offset, target_hash = target
+        return MprojExitContract.create(
+            cutpoint_kind=MprojCutpointKind.INDIRECT_RESOLVER,
+            key=key,
+            edge_id=edge_id,
+            target_kind=target_kind,
+            target_code_offset=target_offset,
+            target_code_sha256=target_hash,
+            stop_rule="before_exact_finite_cached_dispatch_target",
+            source_sha256=runtime_contract_registry.source_sha256,
+            cache_sha256=runtime_contract_registry.cache_sha256,
+            runtime_sha256=runtime_contract_registry.runtime_sha256,
+        )
+    if not isinstance(target_offset, int):
         return None
     key: MprojDispatchKey | None = None
     kind: MprojCutpointKind | None = None
@@ -548,8 +989,6 @@ def build_mproj_exit_contract(
         kind = MprojCutpointKind.PRE_HELPER
         target_hash = helper.target_code_sha256
         stop_rule = helper.stop_rule
-    elif target_kind == "runtime_native_return_boundary":
-        return runtime_contract_registry.native_returns_by_edge.get(edge_id)
     elif target_kind == "validated_runtime_prefix_boundary":
         resolver = runtime_contract_registry.resolver_contracts_by_edge.get(edge_id)
         if resolver is None:
@@ -569,7 +1008,11 @@ def build_mproj_exit_contract(
             return None
         key = selected
         kind = MprojCutpointKind.RUNTIME_PREFIX
-        stop_rule = "after_decoded_edge_before_target_instruction"
+        stop_rule = (
+            resolver.resolver_path
+            if resolver.resolver_path == "state_bound_return_target_v1"
+            else "after_decoded_edge_before_target_instruction"
+        )
     if key is None or kind is None or len(target_hash) != 64:
         return None
     return MprojExitContract.create(
