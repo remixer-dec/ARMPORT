@@ -7,10 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from .contracts import FUNCTION_SHARD_SCHEMA_VERSION
 from .io import IndexedJsonl, read_json, stable_digest, write_json
 
-
-FUNCTION_SHARD_SCHEMA_VERSION = 1
 FUNCTION_SHARD_COUNT = 16
 FUNCTION_SHARD_POLICY = "sha256_function_id_mod_16_v1"
 

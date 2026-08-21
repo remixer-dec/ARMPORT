@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 import os
 import platform
@@ -9,10 +10,12 @@ import shlex
 import shutil
 import subprocess
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__
+from .contracts import artifact_contract_versions
 from .io import sha256_file, stable_digest
 
 try:
@@ -22,24 +25,49 @@ except ImportError:  # pragma: no cover - resource is present on supported hosts
 
 Progress = Callable[[str, dict[str, Any]], None]
 
-CONTRACT_VERSIONS = {
-    "apk_plan": 1,
-    "apk_report": 1,
-    "application_runner": 1,
-    "compatibility_report": 2,
-    "compatibility_corpus": 1,
-    "function_packet": 1,
-    "function_shards": 1,
-    "layout_planner": 2,
-    "loader_runner": 1,
-    "project_job": 1,
-    "project_service": 3,
-    "translation": 2,
-    "translation_cache": 5,
-    "translation_engine": 1,
-    "translation_artifacts": 1,
-    "validation_runner": 2,
-}
+CONTRACT_VERSIONS = artifact_contract_versions()
+
+
+def build_runtime_identity() -> dict[str, Any]:
+    """Identify the code and decoder environment that creates cached artifacts."""
+
+    source = _package_source_identity()
+    body = {
+        "schema_version": 1,
+        "armport_version": __version__,
+        "contract_versions": CONTRACT_VERSIONS,
+        "python": {
+            "version": platform.python_version(),
+            "implementation": platform.python_implementation(),
+        },
+        "dependencies": {
+            name: _distribution_version(name)
+            for name in ("capstone", "pyelftools", "unicorn")
+        },
+        "source": source,
+    }
+    return {**body, "identity_id": stable_digest(body)}
+
+
+@lru_cache(maxsize=1)
+def _package_source_identity() -> dict[str, Any]:
+    root = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    count = 0
+    total = 0
+    for path in sorted(
+        root.rglob("*.py"),
+        key=lambda item: item.relative_to(root).as_posix(),
+    ):
+        relative = path.relative_to(root).as_posix().encode("utf-8")
+        content = path.read_bytes()
+        digest.update(len(relative).to_bytes(4, "big"))
+        digest.update(relative)
+        digest.update(len(content).to_bytes(8, "big"))
+        digest.update(content)
+        count += 1
+        total += len(content)
+    return {"files": count, "bytes": total, "sha256": digest.hexdigest()}
 
 
 class StageRecorder:
@@ -122,6 +150,7 @@ def build_run_manifest(
     status: str,
     release_gates: dict[str, bool],
     artifact_paths: dict[str, Path],
+    runtime_identity: dict[str, Any],
     target_profile: dict[str, Any] | None = None,
     dependency_resolution: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -176,13 +205,11 @@ def build_run_manifest(
             ),
         },
         "runtime": {
+            "identity": runtime_identity,
             "python": platform.python_version(),
             "implementation": platform.python_implementation(),
             "platform": platform.platform(),
-            "dependencies": {
-                name: _distribution_version(name)
-                for name in ("capstone", "pyelftools")
-            },
+            "dependencies": runtime_identity["dependencies"],
         },
         "tools": {
             "assembler": command_identity(assembler_command, fallback_clang=True),

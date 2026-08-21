@@ -11,10 +11,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .contracts import TRANSLATION_ARTIFACT_SCHEMA_VERSION
 from .io import read_json, read_jsonl, stable_digest, write_json, write_jsonl
 from .translation_engine import ENGINE_CONTRACT_VERSION
-
-TRANSLATION_ARTIFACT_SCHEMA_VERSION = 1
 
 
 class TranslationEventLog:

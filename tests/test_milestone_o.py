@@ -9,6 +9,7 @@ import unittest
 import urllib.request
 from pathlib import Path
 from urllib.parse import quote
+from unittest.mock import patch
 
 from armport.io import write_json, write_jsonl
 from armport.project_jobs import ProjectJobController, _child_environment
@@ -80,6 +81,36 @@ class MilestoneOTests(unittest.TestCase):
         self.assertEqual(problems["items"][0]["reason_codes"], ["RULE_MEMORY_BASE_UNPROVEN"])
         self.assertTrue(all(item["problem"] for item in detail["packet"]["instructions"]))
         self.assertEqual(detail["packet"]["instructions"][0]["coverage"]["status"], "uncovered")
+
+    def test_workspace_caches_run_discovery_and_refreshes_event_offsets(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run = root / "runs" / "one"
+            run.mkdir(parents=True)
+            events = run / "translation-events.jsonl"
+            write_json(run / "summary.json", {"status": "incomplete"})
+            write_jsonl(
+                events,
+                [
+                    {"event_id": 1, "type": "started"},
+                    {"event_id": 2, "type": "progress"},
+                ],
+            )
+            workspace = ProjectWorkspace(root)
+
+            with patch("armport.project_service.os.walk", wraps=os.walk) as walk:
+                first = workspace.workspace_snapshot()
+                second = workspace.workspace_snapshot()
+            run_id = first["runs"][0]["run_id"]
+            initial = workspace.events(run_id, after=1)
+            with events.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"event_id": 3, "type": "completed"}) + "\n")
+            appended = workspace.events(run_id, after=2)
+
+        self.assertEqual(walk.call_count, 1)
+        self.assertEqual(first["runs"], second["runs"])
+        self.assertEqual([item["event_id"] for item in initial["events"]], [2])
+        self.assertEqual([item["event_id"] for item in appended["events"]], [3])
 
     def test_job_progress_is_artifact_backed_and_resume_rechecks_hash(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

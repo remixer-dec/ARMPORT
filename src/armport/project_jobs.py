@@ -13,9 +13,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TextIO
 
+from .contracts import PROJECT_JOB_SCHEMA_VERSION
 from .io import read_json, read_jsonl, sha256_file, stable_digest, write_json
 
-JOB_SCHEMA_VERSION = 1
+JOB_SCHEMA_VERSION = PROJECT_JOB_SCHEMA_VERSION
 JOB_EVENT_SCHEMA_VERSION = 1
 JOB_FILENAME = "armport-job.json"
 JOB_EVENTS_FILENAME = "project-events.jsonl"

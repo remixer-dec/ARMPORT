@@ -809,6 +809,39 @@ def validate_mproj_verification_unit_evidence(
     return promoted
 
 
+def measure_mproj_verification_unit_exact_pc_gate(
+    *,
+    units: Iterable[MprojVerificationUnit],
+    evidence: Iterable[MprojVerificationUnitEvidence],
+) -> dict[str, int | float]:
+    """Measure promotion from validated claimed evidence, never record presence."""
+
+    unit_values = tuple(units)
+    evidence_values = tuple(evidence)
+    promoted = validate_mproj_verification_unit_evidence(
+        units=unit_values,
+        evidence=evidence_values,
+    )
+    denominator = {
+        instruction.identity
+        for unit in unit_values
+        for instruction in unit.source_instructions
+    }
+    numerator = {
+        instruction.identity
+        for unit in promoted.values()
+        for instruction in unit.source_instructions
+    }
+    percent = len(numerator) * 100 / len(denominator) if denominator else 100.0
+    return {
+        "units": len(unit_values),
+        "promoted_units": len(promoted),
+        "exact_pcs": len(denominator),
+        "promoted_exact_pcs": len(numerator),
+        "forward_percent": round(percent, 6),
+    }
+
+
 def mproj_verification_unit_manifest(
     units: Iterable[MprojVerificationUnit],
 ) -> dict[str, Any]:

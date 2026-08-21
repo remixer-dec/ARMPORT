@@ -9,6 +9,10 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
+from .contracts import (
+    TRANSLATION_CACHE_CONTRACT_VERSION,
+    TRANSLATION_CONTRACT_VERSION,
+)
 from .edge_engine import EdgeTranslationEngine
 from .errors import InputError, ProviderError
 from .io import read_json, safe_name, stable_digest, write_json
@@ -122,7 +126,7 @@ class LlmTranslationEngine(TranslationEngine):
         if assembly_errors:
             repair_attempts = 1
             repair_request = {
-                "contract_version": 2,
+                "contract_version": TRANSLATION_CONTRACT_VERSION,
                 "task": "repair_translation",
                 "instructions": [
                     "Repair the assembly policy defects without changing behavior.",
@@ -399,7 +403,7 @@ def build_translation_request(
         ]
     )
     return {
-        "contract_version": 2,
+        "contract_version": TRANSLATION_CONTRACT_VERSION,
         "task": "translate_region" if is_region else "translate_function",
         "instructions": [
             *task_instructions,
@@ -592,7 +596,7 @@ def _translate_one(
             "target": target,
             "translation_route": route,
             "engines": engine_identities,
-            "cache_contract_version": 6,
+            "cache_contract_version": TRANSLATION_CACHE_CONTRACT_VERSION,
         }
     )
     outcome: dict[str, Any] = {

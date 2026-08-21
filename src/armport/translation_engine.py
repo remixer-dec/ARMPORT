@@ -7,9 +7,10 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from .abi import IMPORT_LOWERINGS
+from .contracts import TRANSLATION_ENGINE_CONTRACT_VERSION
 from .io import stable_digest
 
-ENGINE_CONTRACT_VERSION = 2
+ENGINE_CONTRACT_VERSION = TRANSLATION_ENGINE_CONTRACT_VERSION
 FUNCTION_PLAN_SCHEMA_VERSION = 2
 LLM_ENGINE_VERSION = "region-contract-2-v2"
 

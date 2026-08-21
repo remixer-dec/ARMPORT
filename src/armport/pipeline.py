@@ -53,7 +53,7 @@ from .ownership import (
     plan_native_ownership_lowering,
 )
 from .provider import ModelProvider
-from .release import StageRecorder, build_run_manifest
+from .release import StageRecorder, build_run_manifest, build_runtime_identity
 from .reproduce import compare_relinked_outputs, reproducibility_failure
 from .sharding import (
     publish_function_shard_summary,
@@ -135,6 +135,7 @@ def run_pipeline(
     emit = timings.emit
     root = options.output_dir
     root.mkdir(parents=True, exist_ok=True)
+    runtime_identity = build_runtime_identity()
     paths = {
         "functions": root / "functions.jsonl",
         "functions_index": root / "functions.index.json",
@@ -218,6 +219,7 @@ def run_pipeline(
             "input": input_digest,
             "input_path": str(options.input_elf.resolve()),
             "schema": 20,
+            "runtime_identity_id": runtime_identity["identity_id"],
             "mproj_isa_state_evidence_id": (
                 mproj_isa_state.get("evidence_id") if mproj_isa_state else None
             ),
@@ -376,6 +378,7 @@ def run_pipeline(
     analysis_key = stable_digest(
         {
             "contract_version": ANALYSIS_CONTRACT_VERSION,
+            "runtime_identity_id": runtime_identity["identity_id"],
             "functions_index_id": functions.index_id,
             "inventory": inventory,
             "prototypes": prototypes,
@@ -952,6 +955,7 @@ def run_pipeline(
         status=run_status,
         release_gates=release_gates,
         artifact_paths=paths,
+        runtime_identity=runtime_identity,
         target_profile=target_profile,
         dependency_resolution=dependency_resolution,
     )

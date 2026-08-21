@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .contracts import VALIDATION_RUNNER_CONTRACT_VERSION
 from .errors import InputError, ToolchainError
 from .io import read_json, sha256_file
 
@@ -168,7 +169,7 @@ def run_validation_suite(
 
     failed = sum(item["status"] == "failed" for item in results)
     return {
-        "schema_version": 2,
+        "schema_version": VALIDATION_RUNNER_CONTRACT_VERSION,
         "status": "passed" if failed == 0 else "failed",
         "suite": str(suite_path),
         "suite_id": str(suite.get("suite_id", suite_path.stem)),
@@ -226,7 +227,7 @@ def _invoke_runner(
     timeout_seconds: int,
 ) -> dict[str, Any]:
     request = {
-        "contract_version": 2,
+        "contract_version": VALIDATION_RUNNER_CONTRACT_VERSION,
         "task": "run_exported_path",
         "library": str(library),
         "library_sha256": library_digest,
@@ -339,7 +340,7 @@ def _failed(
     reason: str, *, suite_path: Path, results: list[dict[str, Any]]
 ) -> dict[str, Any]:
     return {
-        "schema_version": 2,
+        "schema_version": VALIDATION_RUNNER_CONTRACT_VERSION,
         "status": "failed",
         "suite": str(suite_path),
         "cases": len(results),

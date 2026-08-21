@@ -9,8 +9,11 @@ import mimetypes
 import os
 import re
 import socket
+import threading
 import time
+from bisect import bisect_right
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,6 +21,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import urlopen
 
+from .contracts import PROJECT_SERVICE_SCHEMA_VERSION
 from .io import read_json, read_jsonl, sha256_file, stable_digest, write_json
 from .project_jobs import (
     JOB_EVENTS_FILENAME,
@@ -27,7 +31,6 @@ from .project_jobs import (
 )
 
 PROJECT_API_VERSION = 1
-PROJECT_SERVICE_SCHEMA_VERSION = 3
 WORKSPACE_DIRECTORIES = ("inputs", "configs", "runs", "keys")
 _INPUT_UPLOAD_SUFFIXES = {".apk", ".so"}
 _CONFIG_UPLOAD_SUFFIXES = {".json"}
@@ -55,6 +58,17 @@ _RUN_MARKERS = (
     JOB_FILENAME,
     JOB_EVENTS_FILENAME,
 )
+_RUN_SCAN_PRUNE_DIRECTORIES = {
+    "cache",
+    "configs",
+    "function-shards",
+    "generated",
+    "inputs",
+    "keys",
+    "manifests",
+    "object-reports",
+    "objects",
+}
 _SNAPSHOT_ARTIFACTS = {
     "summary": "summary.json",
     "state": "run-state.json",
@@ -93,6 +107,33 @@ _SECRET_PARTS = (
     "secret",
     "token",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _EventPosition:
+    event_id: int
+    offset: int
+    length: int
+
+
+@dataclass(slots=True)
+class _EventIndex:
+    device: int
+    inode: int
+    indexed_bytes: int
+    modified_ns: int
+    positions: list[_EventPosition]
+    event_ids: list[int]
+
+
+@dataclass(frozen=True, slots=True)
+class _RunFunctionData:
+    signature: tuple[Any, ...]
+    packets: tuple[dict[str, Any], ...]
+    packets_by_id: dict[str, dict[str, Any]]
+    manifests: dict[str, dict[str, Any]]
+    coverage_by_function: dict[str, list[dict[str, Any]]]
+    failures_by_function: dict[str, list[dict[str, Any]]]
 
 
 def initialize_project_workspace(
@@ -254,6 +295,29 @@ class ProjectWorkspace:
             raise ValueError(f"UI workspace is not a directory: {root}")
         self.root = resolved
         self.jobs = jobs
+        self._cache_lock = threading.RLock()
+        self._run_directory_cache: tuple[Path, ...] | None = None
+        self._function_data_cache: dict[Path, _RunFunctionData] = {}
+        self._event_index_cache: dict[Path, _EventIndex] = {}
+
+    def register_run(self, path: Path) -> None:
+        """Add one newly allocated run without rescanning the workspace."""
+
+        resolved = path.resolve()
+        try:
+            resolved.relative_to(self.root)
+        except ValueError as error:
+            raise ValueError("run path is outside the workspace") from error
+        with self._cache_lock:
+            existing = set(self._run_directories())
+            existing.add(resolved)
+            self._run_directory_cache = tuple(
+                sorted(existing, key=lambda item: str(item.relative_to(self.root)))
+            )
+
+    def invalidate_run_catalog(self) -> None:
+        with self._cache_lock:
+            self._run_directory_cache = None
 
     def workspace_snapshot(self) -> dict[str, Any]:
         runs = [self._run_record(path) for path in self._run_directories()]
@@ -325,12 +389,11 @@ class ProjectWorkspace:
             for name, filename in _SNAPSHOT_ARTIFACTS.items()
             if (path / filename).is_file()
         }
-        events = self.events(run_id, after=0, limit=1_000_000)
         return {
             "schema_version": PROJECT_SERVICE_SCHEMA_VERSION,
             "run": self._run_record(path),
             "artifacts": artifacts,
-            "event_cursor": events["last_event_id"],
+            "event_cursor": self._last_event_id(path),
             "available_artifacts": self.available_artifacts(run_id),
         }
 
@@ -345,31 +408,15 @@ class ProjectWorkspace:
         query: str | None = None,
     ) -> dict[str, Any]:
         path = self._resolve_run(run_id)
-        packets_path = (
-            path / "analyzed_functions.jsonl"
-            if (path / "analyzed_functions.jsonl").is_file()
-            else path / "functions.jsonl"
-        )
-        packets = list(read_jsonl(packets_path)) if packets_path.is_file() else []
-        manifests = {
-            str(item.get("function_id")): item
-            for item in _read_json_directory(path / "manifests")
-            if item.get("function_id")
-        }
-        coverage_by_function: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        coverage_path = path / "translation-coverage.jsonl"
-        if coverage_path.is_file():
-            for item in read_jsonl(coverage_path):
-                coverage_by_function[str(item.get("function_id"))].append(item)
-        failures_by_function = _failures_by_function(path)
+        data = self._function_data(path)
         rows = [
             _function_row(
                 packet,
-                manifests,
-                coverage_by_function,
-                failures_by_function,
+                data.manifests,
+                data.coverage_by_function,
+                data.failures_by_function,
             )
-            for packet in packets
+            for packet in data.packets
         ]
         if status:
             rows = [item for item in rows if item["status"] == status]
@@ -400,34 +447,12 @@ class ProjectWorkspace:
 
     def function_detail(self, run_id: str, function_id: str) -> dict[str, Any]:
         path = self._resolve_run(run_id)
-        packet = _find_jsonl_record(
-            (
-                path / "analyzed_functions.jsonl"
-                if (path / "analyzed_functions.jsonl").is_file()
-                else path / "functions.jsonl"
-            ),
-            "function_id",
-            function_id,
-        )
+        data = self._function_data(path)
+        packet = data.packets_by_id.get(function_id)
         if packet is None:
             raise KeyError(function_id)
-        manifest = next(
-            (
-                item
-                for item in _read_json_directory(path / "manifests")
-                if item.get("function_id") == function_id
-            ),
-            None,
-        )
-        coverage = [
-            item
-            for item in (
-                read_jsonl(path / "translation-coverage.jsonl")
-                if (path / "translation-coverage.jsonl").is_file()
-                else []
-            )
-            if item.get("function_id") == function_id
-        ]
+        manifest = data.manifests.get(function_id)
+        coverage = data.coverage_by_function.get(function_id, [])
         problems = _function_problem_blocks(packet, manifest, coverage)
         coverage_by_offset = {
             int(item["source_offset"]): item
@@ -465,29 +490,14 @@ class ProjectWorkspace:
         reason: str | None = None,
     ) -> dict[str, Any]:
         path = self._resolve_run(run_id)
-        packets_path = (
-            path / "analyzed_functions.jsonl"
-            if (path / "analyzed_functions.jsonl").is_file()
-            else path / "functions.jsonl"
-        )
-        packets = list(read_jsonl(packets_path)) if packets_path.is_file() else []
-        manifests = {
-            str(item.get("function_id")): item
-            for item in _read_json_directory(path / "manifests")
-            if item.get("function_id")
-        }
-        coverage_by_function: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        coverage_path = path / "translation-coverage.jsonl"
-        if coverage_path.is_file():
-            for item in read_jsonl(coverage_path):
-                coverage_by_function[str(item.get("function_id"))].append(item)
+        data = self._function_data(path)
         blocks = [
             block
-            for packet in packets
+            for packet in data.packets
             for block in _function_problem_blocks(
                 packet,
-                manifests.get(str(packet.get("function_id"))),
-                coverage_by_function.get(str(packet.get("function_id")), []),
+                data.manifests.get(str(packet.get("function_id"))),
+                data.coverage_by_function.get(str(packet.get("function_id")), []),
             )
         ]
         for rejected in (
@@ -560,15 +570,9 @@ class ProjectWorkspace:
             else run_path / "translation-events.jsonl"
         )
         bounded_limit = min(max(limit, 1), 5000)
-        records: list[dict[str, Any]] = []
-        if path.is_file():
-            for item in read_jsonl(path):
-                event_id = item.get("event_id")
-                if not isinstance(event_id, int) or event_id <= after:
-                    continue
-                records.append(item)
-                if len(records) >= bounded_limit:
-                    break
+        records = self._indexed_events(path, after=max(after, 0), limit=bounded_limit)
+        if any(item.get("type") == "job_completed" for item in records):
+            self.invalidate_run_catalog()
         last = max(
             (int(item["event_id"]) for item in records),
             default=max(after, 0),
@@ -668,18 +672,25 @@ class ProjectWorkspace:
         return self._resolve_run(run_id)
 
     def _run_directories(self) -> list[Path]:
-        found: set[Path] = set()
-        for marker in _RUN_MARKERS:
-            for candidate in self.root.rglob(marker):
-                if any(part.startswith(".") for part in candidate.relative_to(self.root).parts):
-                    continue
-                parent = candidate.parent.resolve()
-                try:
-                    parent.relative_to(self.root)
-                except ValueError:
-                    continue
-                found.add(parent)
-        return sorted(found, key=lambda item: str(item.relative_to(self.root)))
+        with self._cache_lock:
+            if self._run_directory_cache is not None:
+                return list(self._run_directory_cache)
+            found: set[Path] = set()
+            marker_names = set(_RUN_MARKERS)
+            for current, directories, files in os.walk(self.root):
+                current_path = Path(current)
+                directories[:] = [
+                    name
+                    for name in directories
+                    if not name.startswith(".")
+                    and name not in _RUN_SCAN_PRUNE_DIRECTORIES
+                ]
+                if marker_names.intersection(files):
+                    found.add(current_path.resolve())
+            self._run_directory_cache = tuple(
+                sorted(found, key=lambda item: str(item.relative_to(self.root)))
+            )
+            return list(self._run_directory_cache)
 
     def _resolve_run(self, run_id: str) -> Path:
         for path in self._run_directories():
@@ -708,10 +719,7 @@ class ProjectWorkspace:
             event_path = path / JOB_EVENTS_FILENAME
         last_event = 0
         if event_path.is_file():
-            for event in read_jsonl(event_path):
-                value = event.get("event_id")
-                if isinstance(value, int):
-                    last_event = max(last_event, value)
+            last_event = self._last_event_id(path)
         project_id = _project_id(relative)
         resume = (
             self.jobs.resume_eligibility(path)
@@ -784,6 +792,130 @@ class ProjectWorkspace:
 
     def _safe_json(self, path: Path) -> dict[str, Any]:
         return self._sanitize(read_json(path))
+
+    def _function_data(self, path: Path) -> _RunFunctionData:
+        packets_path = (
+            path / "analyzed_functions.jsonl"
+            if (path / "analyzed_functions.jsonl").is_file()
+            else path / "functions.jsonl"
+        )
+        signature = (
+            _path_identity(packets_path),
+            _path_identity(path / "manifests"),
+            _path_identity(path / "translation-coverage.jsonl"),
+            _path_identity(path / "failures.jsonl"),
+            _path_identity(path / "rejected_decode.jsonl"),
+        )
+        with self._cache_lock:
+            cached = self._function_data_cache.get(path)
+            if cached is not None and cached.signature == signature:
+                return cached
+            packets = (
+                tuple(read_jsonl(packets_path)) if packets_path.is_file() else ()
+            )
+            packets_by_id = {
+                str(item.get("function_id")): item
+                for item in packets
+                if item.get("function_id") is not None
+            }
+            manifests = {
+                str(item.get("function_id")): item
+                for item in _read_json_directory(path / "manifests")
+                if item.get("function_id")
+            }
+            coverage_by_function: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            coverage_path = path / "translation-coverage.jsonl"
+            if coverage_path.is_file():
+                for item in read_jsonl(coverage_path):
+                    coverage_by_function[str(item.get("function_id"))].append(item)
+            value = _RunFunctionData(
+                signature=signature,
+                packets=packets,
+                packets_by_id=packets_by_id,
+                manifests=manifests,
+                coverage_by_function=dict(coverage_by_function),
+                failures_by_function=_failures_by_function(path),
+            )
+            self._function_data_cache[path] = value
+            return value
+
+    def _last_event_id(self, run_path: Path) -> int:
+        project_events = run_path / JOB_EVENTS_FILENAME
+        path = (
+            project_events
+            if project_events.is_file()
+            else run_path / "translation-events.jsonl"
+        )
+        if not path.is_file():
+            return 0
+        with self._cache_lock:
+            index = self._refresh_event_index(path)
+            return index.event_ids[-1] if index.event_ids else 0
+
+    def _indexed_events(
+        self, path: Path, *, after: int, limit: int
+    ) -> list[dict[str, Any]]:
+        if not path.is_file():
+            return []
+        with self._cache_lock:
+            index = self._refresh_event_index(path)
+            start = bisect_right(index.event_ids, after)
+            positions = tuple(index.positions[start : start + limit])
+        records: list[dict[str, Any]] = []
+        with path.open("rb") as handle:
+            for position in positions:
+                handle.seek(position.offset)
+                value = json.loads(handle.read(position.length))
+                if isinstance(value, dict):
+                    records.append(value)
+        return records
+
+    def _refresh_event_index(self, path: Path) -> _EventIndex:
+        stat = path.stat()
+        index = self._event_index_cache.get(path)
+        replaced = bool(
+            index is None
+            or index.device != stat.st_dev
+            or index.inode != stat.st_ino
+            or stat.st_size < index.indexed_bytes
+            or (
+                stat.st_size == index.indexed_bytes
+                and stat.st_mtime_ns != index.modified_ns
+            )
+        )
+        if replaced:
+            index = _EventIndex(
+                device=stat.st_dev,
+                inode=stat.st_ino,
+                indexed_bytes=0,
+                modified_ns=stat.st_mtime_ns,
+                positions=[],
+                event_ids=[],
+            )
+            self._event_index_cache[path] = index
+        if stat.st_size == index.indexed_bytes:
+            index.modified_ns = stat.st_mtime_ns
+            return index
+        with path.open("rb") as handle:
+            handle.seek(index.indexed_bytes)
+            while handle.tell() < stat.st_size:
+                offset = handle.tell()
+                encoded = handle.readline(stat.st_size - offset)
+                if not encoded or not encoded.endswith(b"\n"):
+                    break
+                index.indexed_bytes = handle.tell()
+                if not encoded.strip():
+                    continue
+                value = json.loads(encoded)
+                event_id = value.get("event_id") if isinstance(value, dict) else None
+                if not isinstance(event_id, int):
+                    continue
+                if index.event_ids and event_id <= index.event_ids[-1]:
+                    raise ValueError(f"{path} event IDs must increase")
+                index.positions.append(_EventPosition(event_id, offset, len(encoded)))
+                index.event_ids.append(event_id)
+        index.modified_ns = stat.st_mtime_ns
+        return index
 
     def _sanitize(self, value: Any) -> Any:
         return _sanitize_for_browser(value, self.root)
@@ -863,6 +995,12 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
                     output_path=_body_text(body, "output", required=False),
                     config_path=_body_text(body, "config", required=False),
                 )
+                launch = job.get("launch") if isinstance(job, dict) else None
+                output = launch.get("output") if isinstance(launch, dict) else None
+                if isinstance(output, str):
+                    self.server.workspace.register_run(
+                        self.server.workspace.root / output
+                    )
                 self._json(job, status=HTTPStatus.ACCEPTED)
                 return
             parts = [unquote(item) for item in parsed.path.split("/") if item]
@@ -1315,6 +1453,14 @@ def _read_json_directory(path: Path) -> list[dict[str, Any]]:
     if not path.is_dir():
         return []
     return [read_json(candidate) for candidate in sorted(path.glob("*.json"))]
+
+
+def _path_identity(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
 
 
 def _find_jsonl_record(

@@ -261,6 +261,40 @@ class PipelineTests(unittest.TestCase):
                 "second_arm64.so"
             ))
 
+    def test_scan_cache_does_not_cross_runtime_identities(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "input.o"
+            output = root / "out"
+            write_arm_elf(source)
+            common = {
+                "input_elf": source,
+                "output_dir": output,
+                "provider": _AddOneProvider(),
+                "assembler_command": "aarch64-linux-gnu-as",
+                "linker_command": "aarch64-linux-gnu-ld",
+                "allow_non_android_toolchain": True,
+            }
+            identities = [
+                {"identity_id": value, "dependencies": {}}
+                for value in ("a" * 64, "b" * 64)
+            ]
+
+            with patch(
+                "armport.pipeline.build_runtime_identity", side_effect=identities
+            ):
+                run_pipeline(RunOptions(**common))
+                events: list[tuple[str, dict[str, Any]]] = []
+                run_pipeline(
+                    RunOptions(**common),
+                    progress=lambda stage, detail: events.append((stage, detail)),
+                )
+
+            scan = next(detail for stage, detail in events if stage == "scan")
+            analyze = next(detail for stage, detail in events if stage == "analyze")
+            self.assertFalse(scan["cached"])
+            self.assertFalse(analyze["cached"])
+
     def test_one_command_pipeline_scans_translates_verifies_and_links(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
