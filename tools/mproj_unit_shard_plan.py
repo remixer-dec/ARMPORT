@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from pathlib import Path
 
@@ -18,7 +17,7 @@ def main() -> int:
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--available-memory-mib", type=int)
     parser.add_argument("--cpu-count", type=int, default=os.cpu_count() or 1)
-    parser.add_argument("--runner-rss-mib", type=int, default=1100)
+    parser.add_argument("--runner-rss-mib", type=int, default=6500)
     parser.add_argument("--reserve-percent", type=int, default=30)
     parser.add_argument("--target-obligations-per-shard", type=int, default=2000)
     args = parser.parse_args()
@@ -41,25 +40,36 @@ def main() -> int:
         target_obligations_per_shard=args.target_obligations_per_shard,
     )
     write_json(args.report, report)
-    print(json.dumps({
-        key: report[key]
-        for key in (
-            "plan_id",
-            "recommended_workers",
-            "logical_shard_count",
-            "units",
-            "obligations",
-            "memory_headroom_mib",
-        )
-    }))
+    print(
+        f"workers {report['recommended_workers']}; "
+        f"shards {report['logical_shard_count']}; "
+        f"units {report['units']}; "
+        f"obligations {report['obligations']}; "
+        f"memory headroom {report['memory_headroom_mib']} MiB"
+    )
     return 0
 
 
 def _available_memory_mib() -> int:
+    limits = []
     for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
         if line.startswith("MemAvailable:"):
-            return int(line.split()[1]) // 1024
-    raise RuntimeError("MemAvailable is unavailable")
+            limits.append(int(line.split()[1]) // 1024)
+            break
+    cgroup_limit = Path("/sys/fs/cgroup/memory.max")
+    cgroup_current = Path("/sys/fs/cgroup/memory.current")
+    if cgroup_limit.is_file() and cgroup_current.is_file():
+        limit = cgroup_limit.read_text(encoding="utf-8").strip()
+        if limit != "max":
+            available = max(
+                0,
+                int(limit)
+                - int(cgroup_current.read_text(encoding="utf-8").strip()),
+            )
+            limits.append(available // (1024 * 1024))
+    if not limits:
+        raise RuntimeError("available memory is unavailable")
+    return min(limits)
 
 
 if __name__ == "__main__":

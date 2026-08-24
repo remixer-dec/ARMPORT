@@ -23,6 +23,7 @@ from armport.mproj_unit_campaign import (
     execute_mproj_verification_unit_campaign,
     mproj_verification_unit_execution_record,
 )
+from armport.mproj_unit_prioritization import validate_mproj_unit_priority_plan
 from armport.mproj_verification_ir import MprojVerificationUnit
 
 
@@ -78,6 +79,11 @@ def main() -> int:
         source_path=args.source,
         runtime_sha256=sha256_file(args.runtime),
     )
+    priority_plan = (
+        read_json(args.priority_plan) if args.priority_plan is not None else None
+    )
+    if priority_plan is not None:
+        validate_mproj_unit_priority_plan(priority_plan)
     units = _select_units(
         read_jsonl(args.units),
         shard_count=args.shard_count,
@@ -92,9 +98,9 @@ def main() -> int:
         priority_unit_ids=(
             tuple(
                 str(item["unit_id"])
-                for item in read_json(args.priority_plan).get("selections", ())
+                for item in priority_plan.get("selections", ())
             )
-            if args.priority_plan is not None
+            if priority_plan is not None
             else None
         ),
         reverse=args.reverse,
