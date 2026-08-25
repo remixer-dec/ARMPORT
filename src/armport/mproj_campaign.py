@@ -314,17 +314,6 @@ def run_mproj_verification_unit_case(
             value for value in MprojExitReason if value is not MprojExitReason.PROCESS_EXIT
         ),
     )
-    cache_run = runner.run_cache(
-        target=target,
-        state=state,
-        paired_exit_automaton=automaton,
-        entry_anchor=entry_anchor,
-        fault_scenario=fault_scenario,
-        exclusive_monitor_outcome=exclusive_monitor_outcome,
-        instruction_limit=instruction_limit,
-    )
-    if isinstance(cache_run, bool):  # pragma: no cover - probe-only return is disabled
-        raise MprojCacheError("MPROJ_UNIT_CASE: cache execution returned a probe")
     source_run = runner.run_arm(
         target=target,
         state=state,
@@ -334,6 +323,23 @@ def run_mproj_verification_unit_case(
         exclusive_monitor_outcome=exclusive_monitor_outcome,
         instruction_limit=instruction_limit,
     )
+    source_fault_address = None
+    if fault_scenario is not None:
+        source_fault = source_run.fault
+        if isinstance(source_fault, dict) and source_fault.get("address") is not None:
+            source_fault_address = int(str(source_fault["address"]), 0)
+    cache_run = runner.run_cache(
+        target=target,
+        state=state,
+        paired_exit_automaton=automaton,
+        entry_anchor=entry_anchor,
+        fault_scenario=fault_scenario,
+        semantic_fault_address_override=source_fault_address,
+        exclusive_monitor_outcome=exclusive_monitor_outcome,
+        instruction_limit=instruction_limit,
+    )
+    if isinstance(cache_run, bool):  # pragma: no cover - probe-only return is disabled
+        raise MprojCacheError("MPROJ_UNIT_CASE: cache execution returned a probe")
     _validate_fault_observation(
         unit=unit,
         fault_obligation_id=fault_obligation_id,
@@ -355,6 +361,14 @@ def run_mproj_verification_unit_case(
         ),
     )
     if paired_result.matched:
+        cache_run = runner.project_reordered_fault_memory_run(
+            target=target,
+            initial=state,
+            unit=unit,
+            cache_run=cache_run,
+            source_run=source_run,
+            fault_id=fault_obligation_id,
+        ) if fault_obligation_id is not None else cache_run
         source_run = runner.project_independently_paired_source_run(
             target=target,
             initial=state,

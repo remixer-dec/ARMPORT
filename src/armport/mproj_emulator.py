@@ -6,6 +6,7 @@ import copy
 import hashlib
 import re
 import subprocess
+from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -43,6 +44,15 @@ from .mproj_flag_ownership import (
     source_fp_compare_transfer_index,
     source_fp_compare_transfer_plan,
 )
+from .mproj_entry_contracts import (
+    MprojEntryContractError,
+    entry_equation_is_unit_invariant as _entry_equation_is_unit_invariant,
+    entry_register_materialization_plan,
+    entry_register_materializations_match,
+    recovered_loop_entry_equation_is_proven as _loop_equation_is_proven,
+    source_access_has_linear_entry_prefix as _access_has_linear_prefix,
+    unit_allows_recovered_entry_equations as _unit_allows_recovered_equations,
+)
 from .mproj_runtime_state import (
     MPROJ_RUNTIME_STATE_SCHEMA_VERSION,
     MprojBoundaryState,
@@ -70,7 +80,7 @@ MPROJ_EMULATOR_SCHEMA_VERSION = 1
 # the identities separate lets an NZCV-only repair change invalidate NZCV users
 # without needlessly invalidating units which never install that sidecar.
 MPROJ_EMULATOR_BACKEND_VERSION = (
-    "unicorn-boundary-core-v76-proven-recovered-address-fallback"
+    "unicorn-boundary-core-v98-predicated-vector-mapping"
 )
 MPROJ_ARM32_STATUS_PROJECTION_VERSION = "arm32-q-ge-livein-v1"
 MPROJ_RAS_CONTRACT_VERSION = "native-ras-16-byte-upward-v1"
@@ -434,8 +444,43 @@ class MprojUnicornBoundaryRunner:
         self.ras_manifest = self._build_ras_manifest()
         self.ras_manifest_id = str(self.ras_manifest["manifest_id"])
 
+    def reset_unit_execution_state(self) -> None:
+        """Discard mutable Unicorn state at a verification-unit boundary."""
+
+        # A campaign may accept hundreds of cached units between two concrete
+        # executions.  Mutable engine mappings, overlays, and dirty-region
+        # bookkeeping must never make the latter depend on an earlier unit's
+        # execution order.  Immutable disassembly and semantic caches remain
+        # valid across units and are intentionally retained.
+        self._arm_engines.clear()
+        self._arm_dirty_regions.clear()
+        self._arm_overlay_regions.clear()
+        self._cache_engine = None
+        self._cache_dirty_regions.clear()
+        self._cache_overlay_regions.clear()
+
+    @property
+    def directed_writable_elf_ranges(self) -> tuple[tuple[int, int], ...]:
+        """Return exact ARM32 writable mappings admitted for directed inputs."""
+
+        return tuple(
+            (region.start, region.start + region.memory_size)
+            for region in self.elf_regions
+            if "w" in region.permissions
+        )
+
+    @property
+    def directed_immutable_elf_regions(self) -> tuple[tuple[int, bytes], ...]:
+        """Return exact file-backed bytes from non-writable ARM32 mappings."""
+
+        return tuple(
+            (region.start, region.data)
+            for region in self.elf_regions
+            if "w" not in region.permissions and region.data
+        )
+
     def corrected_source_effects(self, unit: Any) -> tuple[dict[str, Any], ...]:
-        """Restore ARM subtract-index signs omitted by older Capstone records."""
+        """Restore source details omitted by normalized Capstone records."""
 
         cached = self._corrected_source_effects_cache.get(unit.unit_id)
         if cached is not None:
@@ -487,6 +532,32 @@ class MprojUnicornBoundaryRunner:
                 recorded_memory[0]["scale"] = (
                     -1 if bool(decoded_memory[0].subtracted) else 1
                 ) * int(getattr(decoded_memory[0].mem, "scale", 1) or 1)
+                effect["post_index"] = bool(
+                    getattr(instruction, "post_index", False)
+                )
+            mnemonic = str(effect.get("mnemonic", "")).lower()
+            operands = tuple(effect.get("operands") or ())
+            if (
+                effect.get("isa_state") == "arm"
+                and size == 4
+                and mnemonic
+                in {"ands", "bics", "eors", "mvns", "orrs", "teq", "tst"}
+                and operands
+                and operands[-1].get("type") == "immediate"
+            ):
+                word = int.from_bytes(
+                    region.data[offset:offset + size], "little"
+                )
+                if not word & (1 << 25):
+                    raise MprojCacheError(
+                        "MPROJ_SEMANTIC_REPAIR: logical immediate encoding is inconsistent"
+                    )
+                rotate = (word >> 8) & 0xF
+                effect["logical_immediate_carry"] = (
+                    "preserve"
+                    if rotate == 0
+                    else int(bool(int(operands[-1]["value"]) & 0x8000_0000))
+                )
             corrected.append(effect)
         result = tuple(corrected)
         self._corrected_source_effects_cache[unit.unit_id] = result
@@ -549,7 +620,7 @@ class MprojUnicornBoundaryRunner:
             )
             and not (
                 isinstance(recovered, Mapping)
-                and _recovered_loop_entry_equation_is_proven(
+                and _loop_equation_is_proven(
                     unit, recovered
                 )
             )
@@ -575,6 +646,11 @@ class MprojUnicornBoundaryRunner:
         """Install validated per-load SSA values in the active engine image."""
 
         writes: dict[int, bytes] = {}
+        directed_patches = tuple(
+            patch
+            for patch in state.elf_memory_patches
+            if patch.name.startswith("directed_elf_u32_")
+        )
         for original in unit.memory_accesses:
             access = self.corrected_source_access(unit, original)
             equation = access.get("source_entry_address_equation")
@@ -585,7 +661,7 @@ class MprojUnicornBoundaryRunner:
                 )
                 and not (
                     isinstance(equation, Mapping)
-                    and _recovered_loop_entry_equation_is_proven(
+                    and _loop_equation_is_proven(
                         unit, equation
                     )
                 )
@@ -620,6 +696,27 @@ class MprojUnicornBoundaryRunner:
                     state, address_equation, load_values
                 )
                 encoded = int(load_values[ordinal]).to_bytes(4, "little")
+                overlaps = tuple(
+                    patch
+                    for patch in directed_patches
+                    if address < patch.address + len(patch.data)
+                    and patch.address < address + len(encoded)
+                )
+                if overlaps:
+                    # Directed CFG recipes are the stronger constraint: they
+                    # deliberately choose this load value to realize a named
+                    # edge.  Preserve an exact word override, while rejecting
+                    # any partial/ambiguous overlap instead of silently
+                    # combining incompatible materializations.
+                    if len(overlaps) == 1 and (
+                        overlaps[0].address == address
+                        and len(overlaps[0].data) == len(encoded)
+                    ):
+                        continue
+                    raise MprojCacheError(
+                        "MPROJ_CFG_RECIPE: directed ELF override partially "
+                        "overlaps an entry-load materialization"
+                    )
                 prior = writes.setdefault(address, encoded)
                 if prior != encoded:
                     raise MprojCacheError(
@@ -1385,7 +1482,8 @@ class MprojUnicornBoundaryRunner:
                         next(
                         item
                         for item in paired_exit_automaton.unit.memory_accesses
-                        if str(item.get("fault_id")) == fault_scenario.fault_id
+                        if fault_scenario is not None
+                        and str(item.get("fault_id")) == fault_scenario.fault_id
                         ),
                     )
                     # LDM/STM and PUSH/POP have architectural memory events
@@ -1421,7 +1519,6 @@ class MprojUnicornBoundaryRunner:
                     )
                     if (
                         instruction is None
-                        or instruction.writeback
                         or len(instruction.operands) < subordinal + 2
                         or any(
                             operand.type != capstone.CS_OP_REG
@@ -1431,6 +1528,9 @@ class MprojUnicornBoundaryRunner:
                         raise MprojCacheError(
                             "MPROJ_FAULT_SCENARIO_ADDRESS: LDM fault prefix is unsupported"
                         )
+                    # A fault prevents the LDM instruction from completing,
+                    # so writeback does not change the base here. Registers
+                    # loaded by earlier ordered events are applied below.
                     base_name = instruction.reg_name(
                         instruction.operands[0].reg
                     ).upper()
@@ -1579,6 +1679,24 @@ class MprojUnicornBoundaryRunner:
                             "fallthrough_guest_pc": canonical + size,
                         }
                     )
+                    if (
+                        fault_scenario is not None
+                        and canonical < fault_scenario.guest_pc
+                        and decoded.operands
+                        and decoded.operands[0].type == capstone.CS_OP_IMM
+                    ):
+                        branch_target = int(decoded.operands[0].imm) & ~1
+                        fallthrough = canonical + size
+                        if (
+                            fallthrough <= fault_scenario.guest_pc
+                            and not (
+                                fallthrough
+                                <= branch_target
+                                <= fault_scenario.guest_pc
+                            )
+                        ):
+                            uc.reg_write(arm_const.UC_ARM_REG_PC, fallthrough)
+                            return
 
         def invalid_memory_hook(
             uc: Any,
@@ -1961,6 +2079,7 @@ class MprojUnicornBoundaryRunner:
         typed_boundary_requirements: tuple[dict[str, Any], ...] = (),
         paired_exit_automaton: "MprojPairedExitAutomaton | None" = None,
         entry_anchor: "MprojBlockAnchor | None" = None,
+        semantic_fault_address_override: int | None = None,
         _reachability_probe: bool = False,
     ) -> MprojEmulatorRun | bool:
         import capstone
@@ -2219,16 +2338,54 @@ class MprojUnicornBoundaryRunner:
             self._cache_decoded[target.fragment_index] = prepared
         _, decoded, private_context_offsets = prepared
         if paired_exit_automaton is not None:
-            _materialize_cache_unit_vector_live_ins(
+            fragment_pc = int(fragment.guest_address) & 0xFFFF_FFFF
+            current_pc_bookkeeping = int(
+                engine.reg_read(arm64_const.UC_ARM64_REG_X28)
+            ) & 0xFFFF_FFFF
+            if current_pc_bookkeeping == fragment_pc:
+                recovered_pc_bookkeeping = (
+                    self._recover_unit_pc_bookkeeping_from_literals(
+                        unit=paired_exit_automaton.unit,
+                        decoded=decoded,
+                    )
+                )
+                if recovered_pc_bookkeeping is not None:
+                    engine.reg_write(
+                        arm64_const.UC_ARM64_REG_X28,
+                        recovered_pc_bookkeeping,
+                    )
+        unit_vector_projection: dict[str, str] = {}
+        if paired_exit_automaton is not None:
+            composite_vector_mappings = _materialize_cache_unit_vector_live_ins(
                 engine=engine,
                 unit=paired_exit_automaton.unit,
                 decoded=decoded,
                 vector_image=state.vector_image,
             )
+            source_vector_write_order = {
+                str(name).lower(): effect_index
+                for effect_index, effect in enumerate(
+                    paired_exit_automaton.unit.normalized_effects
+                )
+                if effect.get("side") == "arm32_source"
+                for name in effect.get("register_writes", ())
+                if _vector_register_shape(str(name)) is not None
+            }
+            unit_vector_projection = {
+                guest: host
+                for guest, host in sorted(
+                    composite_vector_mappings.items(),
+                    key=lambda item: source_vector_write_order.get(item[0], -1),
+                )
+                if guest in source_vector_write_order
+            }
         integer_flag_effects = (
             _pair_cache_integer_flag_effects(
                 unit=paired_exit_automaton.unit,
                 decoded=decoded,
+                source_effects=self.corrected_source_effects(
+                    paired_exit_automaton.unit
+                ),
             )
             if paired_exit_automaton is not None
             else {}
@@ -2247,7 +2404,7 @@ class MprojUnicornBoundaryRunner:
                     effect=effect,
                     original_cache_bytes=bytes(decoded[offset].bytes),
                     sidecar_address=NATIVE_REPAIR_STEP_BASE + repair_index * 0x100,
-                    state_address=NATIVE_REPAIR_STATE_BASE + 0x100 + repair_index * 0x20,
+                    state_address=NATIVE_REPAIR_STATE_BASE + 0x100 + repair_index * 0x40,
                 )
                 if candidate is None or len(candidate.sidecar_bytes) > 0x100:
                     candidates = {}
@@ -2304,7 +2461,7 @@ class MprojUnicornBoundaryRunner:
         pending_branch: list[dict[str, Any]] = []
         pending_flag_write: list[tuple[dict[str, Any], int]] = []
         pending_guest_nzcv_restore: tuple[int, int, int] | None = None
-        active_fp_compare: tuple[int, int, int] | None = None
+        active_fp_compare: tuple[int, int, int, int] | None = None
         flag_provenance: list[dict[str, Any]] = []
         fp_compare_nzcv: list[int] = []
         source_fp_transfer_plan = (
@@ -2314,13 +2471,22 @@ class MprojUnicornBoundaryRunner:
             if paired_exit_automaton is not None
             else None
         )
+        source_fp_immediate_transfers = (
+            _source_fp_immediate_transfer_ordinals(
+                paired_exit_automaton.unit.normalized_effects
+            )
+            if paired_exit_automaton is not None
+            else frozenset()
+        )
         canonical_vector_writes: list[tuple[int, int]] = []
         protected_pages: set[int] = set()
         semantic_fault_address: int | None = None
         suppressed_fault_writes: list[tuple[int, bytes]] = []
         suppressed_fault_contexts: list[Any] = []
         expected_fault_address = (
-            self.source_fault_address(
+            semantic_fault_address_override
+            if semantic_fault_address_override is not None
+            else self.source_fault_address(
                 state,
                 paired_exit_automaton.unit,
                 fault_scenario.fault_id,
@@ -2373,10 +2539,13 @@ class MprojUnicornBoundaryRunner:
                 # translator materializes that value through x21.  Keep this
                 # architectural shadow separate from temporary PSTATE.
                 fp_compare_nzcv.append(nzcv)
+                compare_ordinal = len(fp_compare_nzcv) - 1
                 flag_provenance.append(item)
                 if _is_nzcv_read_to_x21(next_instruction):
                     pending_guest_nzcv_restore = (
-                        _cache_nzcv_after_fp_shadow_write(
+                        nzcv
+                        if compare_ordinal in source_fp_immediate_transfers
+                        else _cache_nzcv_after_fp_shadow_write(
                             source_fp_transfer_plan,
                             guest_nzcv=guest_nzcv,
                             fp_nzcv=nzcv,
@@ -2385,7 +2554,12 @@ class MprojUnicornBoundaryRunner:
                         int(next_instruction.address) - start_offset,
                     )
                 elif next_instruction is None:
-                    uc.reg_write(arm64_const.UC_ARM64_REG_NZCV, guest_nzcv)
+                    uc.reg_write(
+                        arm64_const.UC_ARM64_REG_NZCV,
+                        nzcv
+                        if compare_ordinal in source_fp_immediate_transfers
+                        else guest_nzcv,
+                    )
                     flag_provenance.append(
                         {
                             "kind": "cache_temporary_fp_compare",
@@ -2397,6 +2571,7 @@ class MprojUnicornBoundaryRunner:
                         guest_nzcv,
                         nzcv,
                         int(item["instruction_offset"]),
+                        compare_ordinal,
                     )
 
         def resolve_active_fp_compare(
@@ -2405,12 +2580,15 @@ class MprojUnicornBoundaryRunner:
             """Keep compare flags live for FCSEL/branches until publication."""
 
             nonlocal active_fp_compare, pending_guest_nzcv_restore
+            nonlocal guest_integer_nzcv, guest_integer_nzcv_executed
             if active_fp_compare is None:
                 return
-            guest_nzcv, fp_nzcv, compare_offset = active_fp_compare
+            guest_nzcv, fp_nzcv, compare_offset, compare_ordinal = active_fp_compare
             if _is_nzcv_read_to_x21(next_instruction):
                 pending_guest_nzcv_restore = (
-                    _cache_nzcv_after_fp_shadow_write(
+                    fp_nzcv
+                    if compare_ordinal in source_fp_immediate_transfers
+                    else _cache_nzcv_after_fp_shadow_write(
                         source_fp_transfer_plan,
                         guest_nzcv=guest_nzcv,
                         fp_nzcv=fp_nzcv,
@@ -2422,7 +2600,17 @@ class MprojUnicornBoundaryRunner:
             elif next_instruction is None or _instruction_writes_nzcv(
                 next_instruction
             ):
-                uc.reg_write(arm64_const.UC_ARM64_REG_NZCV, guest_nzcv)
+                transferred = (
+                    compare_ordinal in source_fp_immediate_transfers
+                    and next_instruction is None
+                )
+                uc.reg_write(
+                    arm64_const.UC_ARM64_REG_NZCV,
+                    fp_nzcv if transferred else guest_nzcv,
+                )
+                if transferred:
+                    guest_integer_nzcv = fp_nzcv
+                    guest_integer_nzcv_executed = True
                 flag_provenance.append(
                     {
                         "kind": "cache_temporary_fp_compare",
@@ -2717,11 +2905,52 @@ class MprojUnicornBoundaryRunner:
                 )
                 uc.emu_stop()
                 return
+            if _is_nzcv_write_from_x21(instruction):
+                # This is the translator's exact implementation of ARM
+                # `VMRS APSR_nzcv,FPSCR`.  Keep the architectural guest flag
+                # shadow synchronized so a later temporary FCMP restoration
+                # cannot resurrect flags owned by an earlier integer writer.
+                guest_integer_nzcv = int(
+                    uc.reg_read(arm64_const.UC_ARM64_REG_X21)
+                ) & 0xF000_0000
+                guest_integer_nzcv_executed = True
+                flag_provenance.append(
+                    {
+                        "kind": "cache_vmrs_guest_nzcv_transfer",
+                        "instruction_offset": offset - start_offset,
+                    }
+                )
             flag_effect = integer_flag_effects.get(offset)
             flag_repair = integer_flag_repairs.get(offset)
             if flag_effect is not None and flag_repair is not None:
+                if instruction.mnemonic.lower() in {"ccmp", "ccmn"}:
+                    from .mproj_memory_events import arm_condition_holds
+                    from .mproj_semantic_repair import (
+                        arm32_integer_flag_writer_predicate,
+                    )
+
+                    predicate = arm32_integer_flag_writer_predicate(
+                        str(flag_effect.get("mnemonic", ""))
+                    )
+                    if predicate in {None, "al"}:
+                        raise MprojCacheError(
+                            "MPROJ_SEMANTIC_REPAIR: conditional writer predicate is missing"
+                        )
+                    if not arm_condition_holds(
+                        predicate, (guest_integer_nzcv >> 28) & 0xF
+                    ):
+                        # ARM suppression preserves NZCV, whereas CCMP/CCMN
+                        # installs its immediate fallback. This instruction is
+                        # flag-only, so skipping it preserves exact guest state
+                        # for subsequent translated predicates.
+                        trace.append(offset - start_offset)
+                        uc.reg_write(
+                            arm64_const.UC_ARM64_REG_PC,
+                            address + instruction.size,
+                        )
+                        return
                 operand_values = []
-                for operand in flag_effect.get("operands", ()):
+                for operand in flag_repair.operands:
                     if operand.get("type") == "immediate":
                         operand_values.append(
                             int(operand.get("value", 0)) & 0xFFFF_FFFF
@@ -2745,7 +2974,27 @@ class MprojUnicornBoundaryRunner:
                         )
                         & 0xFFFF_FFFF
                     )
-                state_image = bytearray(0x20)
+                for operand in flag_repair.operands:
+                    shift_register = operand.get("shift_register")
+                    if shift_register is None:
+                        continue
+                    register_index = _arm_gpr_index(str(shift_register))
+                    if register_index is None:
+                        raise MprojCacheError(
+                            "MPROJ_SEMANTIC_REPAIR: shift count register is invalid"
+                        )
+                    operand_values.append(
+                        int(
+                            uc.reg_read(
+                                getattr(
+                                    arm64_const,
+                                    f"UC_ARM64_REG_W{register_index}",
+                                )
+                            )
+                        )
+                        & 0xFFFF_FFFF
+                    )
+                state_image = bytearray(0x40)
                 state_image[0:8] = int(guest_integer_nzcv).to_bytes(8, "little")
                 for operand_index, value in enumerate(operand_values):
                     start = 8 * (operand_index + 1)
@@ -2774,6 +3023,67 @@ class MprojUnicornBoundaryRunner:
                         suppressed_predicated_cache_effects.add(
                             str(predicated_access["source_effect_id"])
                         )
+                        guard = decoded.get(offset - 4)
+                        if (
+                            guard is not None
+                            and _is_conditional_direct_jump(guard)
+                            and guard.operands
+                            and guard.operands[0].type == capstone.CS_OP_IMM
+                            and offset < int(guard.operands[0].imm)
+                            <= paired_exit_automaton.unit.cache_end
+                        ):
+                            target_offset = int(guard.operands[0].imm)
+                            outcome = mproj_cache_path_outcome(
+                                instruction_offset=guard.address - start_offset,
+                                outcome="taken",
+                                target_code_offset=target_offset,
+                                target_scope=(
+                                    "local"
+                                    if start_offset <= target_offset < end_offset
+                                    else "boundary"
+                                ),
+                            )
+                            if (
+                                branches
+                                and branches[-1].get("instruction_code_offset")
+                                == guard.address
+                            ):
+                                branches[-1].update(
+                                    target_code_offset=target_offset,
+                                    target_kind="local_instruction",
+                                    taken=True,
+                                    outcome_id=outcome["outcome_id"],
+                                    outcome=outcome["outcome"],
+                                )
+                            uc.reg_write(
+                                arm64_const.UC_ARM64_REG_PC,
+                                CACHE_BASE + target_offset,
+                            )
+                            return
+                        if (
+                            _is_conditional_direct_jump(instruction)
+                            and instruction.operands
+                            and instruction.operands[0].type
+                            == capstone.CS_OP_IMM
+                        ):
+                            # Predicated memory is commonly represented by an
+                            # inverse-condition guard branch.  Suppressing the
+                            # ARM access means taking that guard to its merge;
+                            # falling through would execute both the load and
+                            # any translated companion arithmetic.
+                            pending_branch.append(
+                                {
+                                    "instruction_offset": offset - start_offset,
+                                    "instruction_code_offset": offset,
+                                    "mnemonic": instruction.mnemonic.lower(),
+                                    "conditional": True,
+                                }
+                            )
+                            uc.reg_write(
+                                arm64_const.UC_ARM64_REG_PC,
+                                CACHE_BASE + int(instruction.operands[0].imm),
+                            )
+                            return
                         uc.reg_write(
                             arm64_const.UC_ARM64_REG_PC, address + instruction.size
                         )
@@ -2791,7 +3101,7 @@ class MprojUnicornBoundaryRunner:
                         isinstance(
                             item.get("source_entry_address_equation"), Mapping
                         )
-                        or _unit_allows_recovered_entry_equations(
+                        or _unit_allows_recovered_equations(
                             paired_exit_automaton.unit
                         )
                         or (
@@ -2801,7 +3111,7 @@ class MprojUnicornBoundaryRunner:
                                 ),
                                 Mapping,
                             )
-                            and _recovered_loop_entry_equation_is_proven(
+                            and _loop_equation_is_proven(
                                 paired_exit_automaton.unit,
                                 corrected["source_entry_address_equation"],
                             )
@@ -2830,12 +3140,51 @@ class MprojUnicornBoundaryRunner:
                     & 0xFFFF_FFFF
                     for item in access_descriptors
                 }
-                if len(projected_bases) == 1:
-                    materialized = _materialize_cache_paired_access_address(
-                        uc,
-                        instruction,
-                        semantic_address=next(iter(projected_bases)),
+                selected_fault_access = next(
+                    (
+                        item
+                        for item in paired_exit_automaton.unit.memory_accesses
+                        if fault_scenario is not None
+                        and str(item.get("fault_id")) == fault_scenario.fault_id
+                    ),
+                    None,
+                )
+                # Address substitution is a focused-fault aid, not a normal
+                # execution mechanism. Applying it to ordinary reads can
+                # temporarily rewrite a translated base register and restore
+                # its pre-load value on the next hook, changing the program's
+                # real data flow. Normal paths already run against the
+                # materialized guest memory; project only the selected fault
+                # access where the semantic address is an explicit contract.
+                if (
+                    fault_scenario is not None
+                    and offset == fault_scenario.cache_instruction_offset
+                ):
+                    materialized = None
+                    projection_address = (
+                        next(iter(projected_bases))
+                        if len(projected_bases) == 1
+                        else None
                     )
+                    if (
+                        selected_fault_access is not None
+                        and semantic_fault_address_override is not None
+                    ):
+                        projection_address = (
+                            semantic_fault_address_override
+                            - int(
+                                selected_fault_access.get(
+                                    "cache_event_subordinal", 0
+                                )
+                            )
+                            * int(selected_fault_access.get("access_size", 0))
+                        ) & 0xFFFF_FFFF
+                    if projection_address is not None:
+                        materialized = _materialize_cache_paired_access_address(
+                            uc,
+                            instruction,
+                            semantic_address=projection_address,
+                        )
                     if materialized is not None:
                         (
                             paired_access_live_in,
@@ -2861,6 +3210,32 @@ class MprojUnicornBoundaryRunner:
                                     0,
                                 ),
                             )
+                paired_access = next(
+                    (
+                        item
+                        for item in paired_exit_automaton.unit.memory_accesses
+                        if int(item.get("cache_instruction_offset", -1)) == offset
+                    ),
+                    None,
+                )
+                if paired_access is not None and any(
+                    operand.type == capstone.CS_OP_MEM
+                    for operand in instruction.operands
+                ):
+                    decoded_address = _arm64_memory_effective_address(
+                        uc, instruction
+                    )
+                    if decoded_address > 0xFFFF_FFFF:
+                        materialized = _materialize_cache_paired_access_address(
+                            uc,
+                            instruction,
+                            semantic_address=decoded_address & 0xFFFF_FFFF,
+                        )
+                        if materialized is not None:
+                            (
+                                paired_access_live_in,
+                                paired_access_register_restore,
+                            ) = materialized
             ras_access = _native_ras_access(instruction, uc)
             if ras_access is not None:
                 ras_address, ras_size, supported = ras_access
@@ -2911,7 +3286,10 @@ class MprojUnicornBoundaryRunner:
                     and fault_address != expected_fault_address
                 ):
                     raise MprojCacheError(
-                        "MPROJ_FAULT_SCENARIO_ADDRESS: cache effective address differs from paired semantic access"
+                        "MPROJ_FAULT_SCENARIO_ADDRESS: cache effective address differs "
+                        "from paired semantic access "
+                        f"decoded=0x{fault_address:x} "
+                        f"semantic=0x{expected_fault_address:x}"
                     )
                 semantic_fault_address = (
                     expected_fault_address
@@ -2950,6 +3328,38 @@ class MprojUnicornBoundaryRunner:
             if _reachability_probe:
                 return
             mnemonic = instruction.mnemonic.lower()
+            if (
+                fault_scenario is not None
+                and paired_exit_automaton is not None
+                and offset < fault_scenario.cache_instruction_offset
+                and _is_conditional_direct_jump(instruction)
+                and instruction.operands
+                and instruction.operands[0].type == capstone.CS_OP_IMM
+            ):
+                branch_target = int(instruction.operands[0].imm)
+                selected_offset = fault_scenario.cache_instruction_offset
+                fallthrough = offset + instruction.size
+                if (
+                    fallthrough <= selected_offset
+                    < paired_exit_automaton.unit.cache_end
+                    and not (
+                        fallthrough <= branch_target <= selected_offset
+                    )
+                ):
+                    # The paired source fault run already proves that the
+                    # selected later access is reachable.  When one cache
+                    # successor leaves that linear unit prefix, retain the
+                    # unique successor that reaches the selected access.
+                    pending_branch.append(
+                        {
+                            "instruction_offset": offset - start_offset,
+                            "instruction_code_offset": offset,
+                            "mnemonic": mnemonic,
+                            "conditional": True,
+                        }
+                    )
+                    uc.reg_write(arm64_const.UC_ARM64_REG_PC, address + size)
+                    return
             if (
                 fault_scenario is None
                 and paired_exit_automaton is not None
@@ -3473,9 +3883,17 @@ class MprojUnicornBoundaryRunner:
             canonical_spill_ranges=canonical_vector_writes,
             flag_provenance=flag_provenance,
             dirty_resident_ranges=(
-                _unit_dirty_vector_write_ranges(
-                    paired_exit_automaton.unit,
-                    target_profile,
+                (
+                    *_unit_dirty_vector_write_ranges(
+                        paired_exit_automaton.unit,
+                        target_profile,
+                    ),
+                    *(
+                        shape
+                        for guest in unit_vector_projection
+                        for shape in (_vector_register_shape(guest),)
+                        if shape is not None
+                    ),
                 )
                 if paired_exit_automaton is not None
                 else None
@@ -3496,6 +3914,7 @@ class MprojUnicornBoundaryRunner:
                 )
             ),
             projection=projection,
+            projected_vector_registers=unit_vector_projection,
             fpscr_nzcv=(
                 fp_compare_nzcv[-1]
                 if fp_compare_nzcv
@@ -3625,6 +4044,174 @@ class MprojUnicornBoundaryRunner:
             after=source_run.writable_region_digests_after,
             next_key=source_run.next_key,
             projection=projection,
+        )
+
+    def project_reordered_fault_memory_run(
+        self,
+        *,
+        target: MprojDispatchTarget,
+        initial: MprojConcreteState,
+        unit: Any,
+        cache_run: MprojEmulatorRun,
+        source_run: MprojEmulatorRun,
+        fault_id: str,
+    ) -> MprojEmulatorRun:
+        """Project a lowered block-transfer fault to source event order.
+
+        A cache may lower one ARM block transfer into pair stores whose
+        execution order differs from the source event order.  At a focused
+        fault, the raw cache memory therefore contains either a later store
+        that the ARM instruction has not reached or misses an earlier store
+        that ARM has completed.  The source final bytes are the architectural
+        partial-transfer result; copy only this transfer's declared write
+        ranges into the cache result.  All other memory and state remain the
+        independently executed cache result.
+        """
+
+        if (
+            cache_run.architecture != "aarch64_cache"
+            or source_run.architecture != "arm32_source"
+            or cache_run.initial_concrete_state_id != initial.concrete_state_id
+            or source_run.initial_concrete_state_id != initial.concrete_state_id
+            or cache_run.target_validation_id != target.validation_id
+            or source_run.target_validation_id != target.validation_id
+            or cache_run.exit_reason is not MprojExitReason.FAULT_RESTART
+            or source_run.exit_reason is not MprojExitReason.FAULT_RESTART
+        ):
+            return cache_run
+        selected = next(
+            (
+                item
+                for item in unit.memory_accesses
+                if str(item.get("fault_id")) == fault_id
+            ),
+            None,
+        )
+        if selected is None:
+            return cache_run
+        source_effect_id = str(selected.get("source_effect_id", ""))
+        transfer = tuple(
+            item
+            for item in unit.memory_accesses
+            if str(item.get("source_effect_id", "")) == source_effect_id
+            and str(item.get("access_class")) in {"write", "read_write"}
+        )
+        mnemonic = str(selected.get("source_mnemonic", "")).lower()
+        if (
+            len(transfer) < 2
+            or not mnemonic.startswith(("push", "pop", "ldm", "stm"))
+        ):
+            return cache_run
+        cache_order = tuple(
+            int(item.get("source_event_subordinal", -1))
+            for item in sorted(
+                transfer,
+                key=lambda item: int(item.get("access_event_ordinal", -1)),
+            )
+        )
+        source_order = tuple(
+            int(item.get("source_event_subordinal", -1))
+            for item in transfer
+        )
+        if (
+            any(value < 0 for value in cache_order)
+            or len(set(source_order)) != len(source_order)
+            or cache_order == tuple(sorted(source_order))
+        ):
+            return cache_run
+
+        source_memory = list(source_run.final_state.memory)
+        cache_memory = list(cache_run.final_state.memory)
+        if tuple(
+            (item.name, item.start, len(item.data), item.permissions)
+            for item in source_memory
+        ) != tuple(
+            (item.name, item.start, len(item.data), item.permissions)
+            for item in cache_memory
+        ):
+            raise MprojCacheError(
+                "MPROJ_FAULT_PROJECTION: source and cache memory layouts differ"
+            )
+        changed = False
+        for access in transfer:
+            address = self.source_fault_address(initial, unit, str(access["fault_id"]))
+            width = int(access.get("access_size", 0))
+            if width <= 0 or address < 0 or address + width > 0x1_0000_0000:
+                raise MprojCacheError(
+                    "MPROJ_FAULT_PROJECTION: block-transfer range is invalid"
+                )
+            source_region = next(
+                (
+                    region
+                    for region in source_memory
+                    if region.start <= address
+                    and address + width <= region.start + len(region.data)
+                ),
+                None,
+            )
+            cache_region = next(
+                (
+                    region
+                    for region in cache_memory
+                    if region.start <= address
+                    and address + width <= region.start + len(region.data)
+                ),
+                None,
+            )
+            if source_region is None or cache_region is None:
+                raise MprojCacheError(
+                    "MPROJ_FAULT_PROJECTION: block-transfer range is unmapped"
+                )
+            source_offset = address - source_region.start
+            cache_offset = address - cache_region.start
+            source_bytes = source_region.data[source_offset:source_offset + width]
+            cache_bytes = cache_region.data[cache_offset:cache_offset + width]
+            if source_bytes != cache_bytes:
+                updated = bytearray(cache_region.data)
+                updated[cache_offset:cache_offset + width] = source_bytes
+                cache_memory[cache_memory.index(cache_region)] = replace(
+                    cache_region, data=bytes(updated)
+                )
+                changed = True
+        if not changed:
+            return cache_run
+        boundary = replace(
+            cache_run.final_state.boundary,
+            memory=tuple(item.state_record() for item in cache_memory),
+        )
+        final = replace(
+            cache_run.final_state,
+            boundary=boundary,
+            memory=tuple(cache_memory),
+        )
+        typed_exit = {
+            **cache_run.typed_exit,
+            "fault_memory_projection": {
+                "version": "source-ordered-block-transfer-v1",
+                "memory_effect_policy": "preserve_completed_source_events_only",
+                "selected_source_event_subordinal": int(
+                    selected.get("source_event_subordinal", -1)
+                ),
+                "source_event_count": len(transfer),
+            },
+        }
+        event = {
+            "reason": cache_run.exit_reason,
+            "fault": cache_run.fault,
+            "typed_exit": typed_exit,
+        }
+        return self._make_run(
+            architecture=cache_run.architecture,
+            target=target,
+            initial=initial,
+            final=final,
+            trace=list(cache_run.trace),
+            branches=list(cache_run.branch_trace),
+            event=event,
+            before=cache_run.writable_region_digests_before,
+            after=cache_run.writable_region_digests_after,
+            next_key=cache_run.next_key,
+            projection=cache_run.boundary_projection,
         )
 
     def _map_shared_memory(
@@ -4073,6 +4660,247 @@ class MprojUnicornBoundaryRunner:
             affine[destination] = value
         return fragment.guest_address
 
+    def _recover_unit_pc_bookkeeping_from_literals(
+        self, *, unit: Any, decoded: Mapping[int, Any]
+    ) -> int | None:
+        """Recover a missing w28 base from paired source/cache PC equations."""
+
+        import capstone
+
+        source_targets: dict[int, list[int]] = defaultdict(list)
+        source_effects = tuple(
+            item
+            for item in unit.normalized_effects
+            if item.get("side") == "arm32_source"
+        )
+        for index, effect in enumerate(source_effects):
+            operands = tuple(effect.get("operands") or ())
+            if (
+                str(effect.get("mnemonic", "")).lower() == "mov"
+                and len(operands) == 2
+                and all(isinstance(item, Mapping) for item in operands)
+                and operands[0].get("type") == "register"
+                and operands[1].get("type") == "register"
+                and str(operands[1].get("name", "")).lower() == "pc"
+            ):
+                destination_index = _arm_gpr_index(
+                    str(operands[0].get("name", ""))
+                )
+                if destination_index is not None:
+                    guest_pc = int(str(effect.get("guest_pc", 0)), 0)
+                    source_targets[destination_index].append(
+                        (
+                            guest_pc + 8
+                            if effect.get("isa_state") == "arm"
+                            else (guest_pc + 4) & ~3
+                        )
+                        & 0xFFFF_FFFF
+                    )
+                continue
+            if len(operands) < 3 or any(
+                not isinstance(item, Mapping) for item in operands[:3]
+            ):
+                continue
+            destination = str(operands[0].get("name", "")).lower()
+            if (
+                operands[0].get("type") != "register"
+                or operands[1].get("type") != "register"
+                or operands[1].get("name") != "pc"
+                or operands[2].get("type") != "register"
+                or str(operands[2].get("name", "")).lower() != destination
+            ):
+                continue
+            destination_index = _arm_gpr_index(destination)
+            if destination_index is None:
+                continue
+            literal = None
+            for previous in reversed(source_effects[:index]):
+                previous_operands = tuple(previous.get("operands") or ())
+                memory = next(
+                    (
+                        item
+                        for item in previous_operands
+                        if isinstance(item, Mapping)
+                        and item.get("type") == "memory"
+                    ),
+                    None,
+                )
+                previous_destination = (
+                    str(previous_operands[0].get("name", "")).lower()
+                    if previous_operands
+                    and isinstance(previous_operands[0], Mapping)
+                    else ""
+                )
+                if (
+                    str(previous.get("mnemonic", "")).lower().startswith("ldr")
+                    and previous_destination == destination
+                    and isinstance(memory, Mapping)
+                    and str(memory.get("base", "")).lower() == "pc"
+                ):
+                    previous_pc = int(str(previous.get("guest_pc", 0)), 0)
+                    architectural_pc = (
+                        previous_pc + 8
+                        if previous.get("isa_state") == "arm"
+                        else (previous_pc + 4) & ~3
+                    )
+                    literal_address = (
+                        architectural_pc + int(memory.get("displacement", 0))
+                    ) & 0xFFFF_FFFF
+                    region = next(
+                        (
+                            item
+                            for item in self.elf_regions
+                            if item.start <= literal_address
+                            and literal_address + 4 <= item.start + len(item.data)
+                        ),
+                        None,
+                    )
+                    if region is not None:
+                        literal = int.from_bytes(
+                            region.data[
+                                literal_address - region.start:
+                                literal_address - region.start + 4
+                            ],
+                            "little",
+                        )
+                    break
+            guest_pc = int(str(effect.get("guest_pc", 0)), 0)
+            architectural_pc = (
+                guest_pc + 8
+                if effect.get("isa_state") == "arm"
+                else (guest_pc + 4) & ~3
+            )
+            source_targets[destination_index].append(
+                (
+                    architectural_pc
+                    if literal is None
+                    else architectural_pc + literal
+                )
+                & 0xFFFF_FFFF
+            )
+        if not source_targets:
+            return None
+
+        def register_index(instruction: Any, operand: Any) -> int | None:
+            if operand.type != capstone.CS_OP_REG:
+                return None
+            name = instruction.reg_name(operand.reg).lower()
+            if not name.startswith(("w", "x")) or not name[1:].isdigit():
+                return None
+            value = int(name[1:])
+            return value if 0 <= value <= 30 else None
+
+        def immediate(operand: Any) -> int | None:
+            if operand.type != capstone.CS_OP_IMM:
+                return None
+            value = int(operand.imm)
+            shift = getattr(operand, "shift", None)
+            if shift is not None and int(getattr(shift, "value", 0)):
+                value <<= int(shift.value)
+            return value
+
+        affine: dict[int, tuple[int, int] | None] = {28: (1, 0)}
+        candidates: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        for instruction in sorted(decoded.values(), key=lambda item: item.address):
+            operands = tuple(instruction.operands)
+            if not operands or operands[0].type != 1:
+                continue
+            destination = register_index(instruction, operands[0])
+            if destination is None:
+                continue
+            mnemonic = instruction.mnemonic.lower()
+            value: tuple[int, int] | None = None
+            if mnemonic in {"add", "sub"} and len(operands) >= 3:
+                left = register_index(instruction, operands[1])
+                right = register_index(instruction, operands[2])
+                right_immediate = immediate(operands[2])
+                left_value = affine.get(left) if left is not None else None
+                if left_value is not None and right_immediate is not None:
+                    sign = 1 if mnemonic == "add" else -1
+                    value = (
+                        left_value[0],
+                        (left_value[1] + sign * right_immediate) & 0xFFFF_FFFF,
+                    )
+                elif left_value is not None and right is not None:
+                    right_value = affine.get(right)
+                    if right_value is not None:
+                        sign = 1 if mnemonic == "add" else -1
+                        value = (
+                            left_value[0] + sign * right_value[0],
+                            (left_value[1] + sign * right_value[1])
+                            & 0xFFFF_FFFF,
+                        )
+            elif mnemonic in {"lsl", "lsls"} and len(operands) >= 3:
+                source = register_index(instruction, operands[1])
+                shift = immediate(operands[2])
+                source_value = affine.get(source) if source is not None else None
+                if source_value is not None and shift is not None:
+                    value = (
+                        source_value[0] << shift,
+                        (source_value[1] << shift) & 0xFFFF_FFFF,
+                    )
+            elif mnemonic == "mov" and len(operands) >= 2:
+                source = register_index(instruction, operands[1])
+                if source is not None:
+                    value = affine.get(source)
+                else:
+                    constant = immediate(operands[1])
+                    if constant is not None:
+                        value = (0, constant & 0xFFFF_FFFF)
+            elif mnemonic == "movk" and len(operands) >= 2:
+                prior = affine.get(destination)
+                constant = (
+                    int(operands[1].imm)
+                    if operands[1].type == capstone.CS_OP_IMM
+                    else None
+                )
+                shift = int(getattr(getattr(operands[1], "shift", None), "value", 0))
+                if prior is not None and prior[0] == 0 and constant is not None:
+                    mask = 0xFFFF << shift
+                    value = (0, (prior[1] & ~mask) | ((constant & 0xFFFF) << shift))
+            if (
+                mnemonic == "add"
+                and len(operands) >= 3
+                and register_index(instruction, operands[1]) == 15
+                and register_index(instruction, operands[2]) == destination
+                and destination in source_targets
+            ):
+                left = affine.get(15)
+                right = affine.get(destination)
+                if left is not None:
+                    candidates[destination].append(
+                        left
+                        if right is None
+                        else (
+                            left[0] + right[0],
+                            (left[1] + right[1]) & 0xFFFF_FFFF,
+                        )
+                    )
+            if (
+                mnemonic == "mov"
+                and destination in source_targets
+                and value is not None
+                and value[0] == 1
+            ):
+                candidates[destination].append(value)
+            affine[destination] = value
+        recovered: set[int] = set()
+        for destination, targets in source_targets.items():
+            values = tuple(candidates.get(destination, ()))
+            # A fragment may reuse one architectural destination for several
+            # independent PC-relative address materializations.  Pair source
+            # and cache equations in instruction order, and accept only when
+            # every equation recovers the same entry w28 value.
+            if len(values) != len(targets) or any(
+                coefficient != 1 for coefficient, _ in values
+            ):
+                return None
+            recovered.update(
+                (target - constant) & 0xFFFF_FFFF
+                for target, (_, constant) in zip(targets, values, strict=True)
+            )
+        return next(iter(recovered)) if len(recovered) == 1 else None
+
     def _fragment_metadata_events(
         self, fragment_index: int
     ) -> tuple[MprojDecodedMetadataEvent, ...]:
@@ -4279,6 +5107,7 @@ class MprojUnicornBoundaryRunner:
         fault_restart: MprojFaultRestartState | None,
         apply_fault_adjustment: bool,
         projection: MprojBoundaryProjection,
+        projected_vector_registers: Mapping[str, str] | None,
         fpscr_nzcv: int,
         project_guest_q: bool = False,
         projected_q_ge: int | None = None,
@@ -4354,6 +5183,27 @@ class MprojUnicornBoundaryRunner:
             initial=initial.vector_image,
             executed=vector_image,
         )
+        if projected_vector_registers:
+            projected = bytearray(vector_image)
+            for guest, host in projected_vector_registers.items():
+                guest_shape = _vector_register_shape(guest)
+                host_shape = _vector_register_shape(host)
+                if (
+                    guest_shape is None
+                    or host_shape is None
+                    or guest_shape[1] != host_shape[1]
+                ):
+                    raise MprojCacheError(
+                        "MPROJ_VECTOR_PROJECTION: composite lane shape differs"
+                    )
+                guest_offset, width = guest_shape
+                host_offset, _ = host_shape
+                host_index = host_offset // width
+                value = host_vectors[host_index] & ((1 << (width * 8)) - 1)
+                projected[guest_offset:guest_offset + width] = value.to_bytes(
+                    width, "little"
+                )
+            vector_image = bytes(projected)
         return self._concrete_exit_state(
             engine=engine,
             initial=initial,
@@ -4806,12 +5656,61 @@ def _is_nzcv_read_to_x21(instruction: Any | None) -> bool:
     )
 
 
+def _is_nzcv_write_from_x21(instruction: Any | None) -> bool:
+    """Recognize ARM ``VMRS APSR_nzcv,FPSCR`` in translated code."""
+
+    return bool(
+        instruction is not None
+        and instruction.mnemonic.lower() == "msr"
+        and instruction.op_str.replace(" ", "").lower() == "nzcv,x21"
+    )
+
+
 def _source_fp_compare_transfer_index(
     effects: Iterable[Mapping[str, Any]],
 ) -> int | None:
     """Compatibility wrapper for the shared source flag-ownership rule."""
 
     return source_fp_compare_transfer_index(effects)
+
+
+def _source_fp_immediate_transfer_ordinals(
+    effects: Iterable[Mapping[str, Any]],
+) -> frozenset[int]:
+    """Name FP compares whose next source instruction transfers FPSCR.NZCV."""
+
+    source = tuple(
+        effect for effect in effects if effect.get("side") == "arm32_source"
+    )
+    result: set[int] = set()
+    compare_ordinal = -1
+    for index, effect in enumerate(source):
+        mnemonic = str(effect.get("mnemonic", "")).lower()
+        writes = {str(item).lower() for item in effect.get("register_writes", ())}
+        if not (
+            mnemonic.startswith(("vcmp.", "vcmpe."))
+            and writes & {"fpscr", "fpscr_nzcv"}
+        ):
+            continue
+        compare_ordinal += 1
+        if index + 1 >= len(source):
+            continue
+        transfer = source[index + 1]
+        transfer_operands = tuple(transfer.get("operands") or ())
+        if (
+            str(transfer.get("mnemonic", "")).lower() == "vmrs"
+            and "cpsr" in {
+                str(item).lower()
+                for item in transfer.get("register_writes", ())
+            }
+            and any(
+                isinstance(item, Mapping)
+                and str(item.get("name", "")).lower() == "fpscr"
+                for item in transfer_operands
+            )
+        ):
+            result.add(compare_ordinal)
+    return frozenset(result)
 
 
 def _cache_nzcv_after_fp_shadow_write(
@@ -5227,7 +6126,7 @@ def _unit_source_fault_address(
         if equation_is_persisted is None
         else equation_is_persisted
     )
-    if not persisted_equation and _unit_allows_recovered_entry_equations(unit):
+    if not persisted_equation and _unit_allows_recovered_equations(unit):
         entry_equation = source_entry_address_equation(
             effects=(effects_override or unit.normalized_effects),
             source_effect_id=str(access.get("source_effect_id", "")),
@@ -5429,27 +6328,24 @@ def _validate_entry_register_materializations(
 ) -> None:
     """Check bounded arithmetic substitutions against the entry GPR image."""
 
-    for materialization in equation.get("register_materializations") or ():
-        if (
-            not isinstance(materialization, Mapping)
-            or materialization.get("reason") not in {
-                "mla_zero_multiplicand",
-                "shift_zero_source",
-            }
-        ):
-            raise MprojCacheError(
-                "MPROJ_FAULT_SCENARIO_ADDRESS: register materialization is unsupported"
-            )
-        register = _arm_gpr_index(str(materialization.get("register", "")))
-        expected = int(materialization.get("value", -1))
-        if register is None or expected != 0:
-            raise MprojCacheError(
-                "MPROJ_FAULT_SCENARIO_ADDRESS: register materialization is invalid"
-            )
-        if (state.boundary.gpr_r0_r14[register] & 0xFFFF_FFFF) != expected:
-            raise MprojCacheError(
-                "MPROJ_FAULT_SCENARIO_ADDRESS: register materialization value differs"
-            )
+    try:
+        plan = entry_register_materialization_plan(equation)
+    except MprojEntryContractError as error:
+        detail = (
+            "unsupported"
+            if error.reason in {"record_invalid", "reason_unsupported"}
+            else "invalid"
+        )
+        raise MprojCacheError(
+            f"MPROJ_FAULT_SCENARIO_ADDRESS: register materialization is {detail}"
+        ) from error
+    if not entry_register_materializations_match(
+        state.boundary.gpr_r0_r14,
+        plan,
+    ):
+        raise MprojCacheError(
+            "MPROJ_FAULT_SCENARIO_ADDRESS: register materialization value differs"
+        )
 
 
 def _observed_unit_fault_id(
@@ -5462,7 +6358,7 @@ def _observed_unit_fault_id(
 ) -> str | None:
     """Identify an ordinary runtime fault from its paired event address."""
 
-    if unit is None or not _unit_allows_recovered_entry_equations(unit):
+    if unit is None or not _unit_allows_recovered_equations(unit):
         return None
     candidates = tuple(
         item
@@ -5517,7 +6413,7 @@ def _source_fault_address_is_entry_projectable(
             unit is None
             or not unit.pairing_proof.get("loop_backedge")
             or _entry_equation_is_unit_invariant(unit, persisted)
-            or _source_access_has_linear_entry_prefix(unit, access)
+            or _access_has_linear_prefix(unit, access)
         )
     address = access.get("source_address")
     if not isinstance(address, Mapping):
@@ -5534,8 +6430,8 @@ def _source_fault_address_is_entry_projectable(
     if not isinstance(equation, Mapping):
         return False
     if (
-        not _unit_allows_recovered_entry_equations(unit)
-        and not _recovered_loop_entry_equation_is_proven(unit, equation)
+        not _unit_allows_recovered_equations(unit)
+        and not _loop_equation_is_proven(unit, equation)
     ):
         return False
     if state is not None:
@@ -5559,9 +6455,9 @@ def _source_fault_address_needs_cache_projection(
     if isinstance(equation, Mapping):
         if (
             unit is not None
-            and not _unit_allows_recovered_entry_equations(unit)
+            and not _unit_allows_recovered_equations(unit)
             and not _entry_equation_is_unit_invariant(unit, equation)
-            and not _source_access_has_linear_entry_prefix(unit, access)
+            and not _access_has_linear_prefix(unit, access)
         ):
             return False
     else:
@@ -5569,8 +6465,8 @@ def _source_fault_address_needs_cache_projection(
         if (
             unit is None
             or not (
-                _unit_allows_recovered_entry_equations(unit)
-                or _source_access_has_linear_entry_prefix(unit, access)
+                _unit_allows_recovered_equations(unit)
+                or _access_has_linear_prefix(unit, access)
             )
             or not isinstance(address, Mapping)
         ):
@@ -5588,102 +6484,6 @@ def _source_fault_address_needs_cache_projection(
     except MprojCacheError:
         return False
     return True
-
-
-def _unit_allows_recovered_entry_equations(unit: Any) -> bool:
-    return not unit.pairing_proof.get("loop_backedge")
-
-
-def _source_access_has_linear_entry_prefix(
-    unit: Any,
-    access: Mapping[str, Any],
-) -> bool:
-    """Admit first-pass equations before any in-unit control transfer."""
-
-    source_effect_id = str(access.get("source_effect_id", ""))
-    prefix: list[Mapping[str, Any]] = []
-    found = False
-    for effect in unit.normalized_effects:
-        if effect.get("side") != "arm32_source":
-            continue
-        if str(effect.get("effect_id", "")) == source_effect_id:
-            found = True
-            break
-        prefix.append(effect)
-    return found and not any(effect.get("control_flow") for effect in prefix)
-
-
-def _entry_equation_is_unit_invariant(
-    unit: Any, equation: Mapping[str, Any]
-) -> bool:
-    """Admit loop equations whose entry registers are never written by the unit."""
-
-    if equation.get("load_coefficients") or equation.get("load_materializations"):
-        return False
-    return _entry_equation_registers_are_unit_invariant(unit, equation)
-
-
-def _recovered_loop_entry_equation_is_proven(
-    unit: Any, equation: Mapping[str, Any]
-) -> bool:
-    """Admit only invariant register or bounded one-load loop equations."""
-
-    if (
-        equation.get("register_materializations")
-        or not _entry_equation_registers_are_unit_invariant(unit, equation)
-    ):
-        return False
-    dependencies = tuple(equation.get("load_materializations") or ())
-    if not dependencies:
-        return not equation.get("load_coefficients")
-    if (
-        len(dependencies) != 1
-        or equation.get("load_value_model") != "per-load-ssa-v1"
-        or not isinstance(dependencies[0], Mapping)
-    ):
-        return False
-    ordinal = int(dependencies[0].get("ordinal", -1))
-    if ordinal < 0 or {
-        int(value) for value in (equation.get("load_coefficients") or {})
-    } - {ordinal}:
-        return False
-    address_equation = dependencies[0].get("address_equation")
-    return (
-        isinstance(address_equation, Mapping)
-        and not address_equation.get("load_coefficients")
-        and not address_equation.get("load_materializations")
-        and not address_equation.get("register_materializations")
-        and _entry_equation_registers_are_unit_invariant(
-            unit, address_equation
-        )
-    )
-
-
-def _entry_equation_registers_are_unit_invariant(
-    unit: Any, equation: Mapping[str, Any]
-) -> bool:
-    aliases = {
-        "sb": "r9",
-        "sl": "r10",
-        "fp": "r11",
-        "ip": "r12",
-        "sp": "r13",
-        "lr": "r14",
-    }
-    coefficients = {
-        aliases.get(
-            str(name).partition("&")[0].lower(),
-            str(name).partition("&")[0].lower(),
-        )
-        for name in (equation.get("coefficients") or {})
-    }
-    written = {
-        aliases.get(str(name).lower(), str(name).lower())
-        for effect in unit.normalized_effects
-        if effect.get("side") == "arm32_source"
-        for name in effect.get("register_writes") or ()
-    }
-    return not (coefficients & written)
 
 
 def _unit_fault_is_atomic(unit: Any, fault_id: str) -> bool:
@@ -5843,11 +6643,12 @@ def _materialize_cache_unit_vector_live_ins(
     unit: Any,
     decoded: Mapping[int, Any],
     vector_image: bytes,
-) -> None:
+) -> dict[str, str]:
     """Populate SIMD temporaries live at an internal paired-unit entry."""
 
     import capstone
     from unicorn import arm64_const
+    from .mproj_cfg import _predicated_effect_condition, _unpredicated_mnemonic
 
     semantic_names = {
         "vldr": {"ldr"},
@@ -5879,27 +6680,42 @@ def _materialize_cache_unit_vector_live_ins(
             and _vector_register_shape(instruction.reg_name(item.reg)) is not None
         ]
 
+    def source_semantic_mnemonic(effect: Mapping[str, Any]) -> str:
+        mnemonic = str(effect.get("mnemonic", "")).lower()
+        predicate = _predicated_effect_condition(mnemonic)
+        return _unpredicated_mnemonic(mnemonic, predicate).split(".", 1)[0]
+
     source_effects = tuple(
         item
         for item in unit.normalized_effects
         if item.get("side") == "arm32_source"
         and source_vector_names(item)
-        and str(item.get("mnemonic", "")).lower().split(".", 1)[0]
-        in semantic_names
+        and source_semantic_mnemonic(item) in semantic_names
     )
     if not source_effects:
-        return
+        return {}
     cache_instructions = tuple(
         instruction
         for offset, instruction in sorted(decoded.items())
         if unit.cache_start <= offset < unit.cache_end
         and cache_vector_names(instruction)
     )
+    composite_mappings = _materialize_composite_cache_vector_live_ins(
+        engine=engine,
+        source_effects=tuple(
+            item
+            for item in unit.normalized_effects
+            if item.get("side") == "arm32_source"
+        ),
+        cache_instructions=cache_instructions,
+        vector_image=vector_image,
+    )
     cursor = 0
     written: set[str] = set()
     live_mappings: dict[str, str] = {}
+    projection_mappings = dict(composite_mappings)
     for effect in source_effects:
-        source_mnemonic = str(effect.get("mnemonic", "")).lower().split(".", 1)[0]
+        source_mnemonic = source_semantic_mnemonic(effect)
         match = None
         while cursor < len(cache_instructions):
             candidate = cache_instructions[cursor]
@@ -5908,16 +6724,17 @@ def _materialize_cache_unit_vector_live_ins(
                 match = candidate
                 break
         if match is None:
-            return
+            return composite_mappings
         source_names = source_vector_names(effect)
         cache_names = cache_vector_names(match)
         if len(source_names) != len(cache_names):
-            return
+            return composite_mappings
         reads = {str(item).lower() for item in effect.get("register_reads", ())}
         for guest, host in zip(source_names, cache_names):
-            previous = live_mappings.get(guest)
+            previous = projection_mappings.get(guest)
             if previous is not None and previous != host:
-                return
+                return composite_mappings
+            projection_mappings[guest] = host
             if guest in reads and guest not in written:
                 live_mappings[guest] = host
         written.update(
@@ -5929,7 +6746,7 @@ def _materialize_cache_unit_vector_live_ins(
         guest_shape = _vector_register_shape(guest)
         host_shape = _vector_register_shape(host)
         if guest_shape is None or host_shape is None:
-            return
+            return composite_mappings
         guest_offset, width = guest_shape
         host_index = host_shape[0] // host_shape[1]
         value = int.from_bytes(
@@ -5937,13 +6754,200 @@ def _materialize_cache_unit_vector_live_ins(
         )
         previous = host_values.get(host_index)
         if previous is not None and previous != (value, width):
-            return
+            return composite_mappings
         host_values[host_index] = (value, width)
     for host_index, (value, width) in host_values.items():
         register = getattr(arm64_const, f"UC_ARM64_REG_Q{host_index}")
         current = int(engine.reg_read(register))
         mask = (1 << (width * 8)) - 1
         engine.reg_write(register, (current & ~mask) | value)
+    return projection_mappings
+
+
+def _materialize_composite_cache_vector_live_ins(
+    *,
+    engine: Any,
+    source_effects: tuple[Mapping[str, Any], ...],
+    cache_instructions: tuple[Any, ...],
+    vector_image: bytes,
+) -> dict[str, str]:
+    """Seed live vector values used by expanded predicated/accumulate shapes."""
+
+    import capstone
+    from unicorn import arm64_const
+    from .mproj_cfg import _predicated_effect_condition
+
+    def vector_names(instruction: Any) -> tuple[str, ...]:
+        return tuple(
+            instruction.reg_name(operand.reg).lower()
+            for operand in instruction.operands
+            if operand.type == capstone.CS_OP_REG
+            and _vector_register_shape(instruction.reg_name(operand.reg))
+            is not None
+        )
+
+    mappings: dict[str, str] = {}
+
+    def bind(guest: str, host: str) -> bool:
+        guest = guest.lower()
+        host = host.lower()
+        if (
+            _vector_register_shape(guest) is None
+            or _vector_register_shape(host) is None
+        ):
+            return False
+        prior = mappings.get(guest)
+        if prior is not None and prior != host:
+            return False
+        mappings[guest] = host
+        return True
+
+    predicated_moves = tuple(
+        effect
+        for effect in source_effects
+        if str(effect.get("mnemonic", "")).lower().startswith("vmov")
+        and _predicated_effect_condition(
+            str(effect.get("mnemonic", "")).lower()
+        )
+        is not None
+        and len(
+            tuple(
+                operand
+                for operand in effect.get("operands", ())
+                if isinstance(operand, Mapping)
+                and _vector_register_shape(str(operand.get("name", "")))
+                is not None
+            )
+        )
+        == 2
+    )
+    cache_selects = tuple(
+        instruction
+        for instruction in cache_instructions
+        if instruction.mnemonic.lower() == "fcsel"
+    )
+    if predicated_moves and len(predicated_moves) == len(cache_selects):
+        for effect, instruction in zip(
+            predicated_moves, cache_selects, strict=True
+        ):
+            source = tuple(
+                str(operand.get("name", "")).lower()
+                for operand in effect.get("operands", ())
+                if isinstance(operand, Mapping)
+                and _vector_register_shape(str(operand.get("name", "")))
+                is not None
+            )
+            cache = vector_names(instruction)
+            if len(cache) != 3 or cache[0] not in cache[1:]:
+                mappings.clear()
+                return {}
+            value_host = cache[2] if cache[1] == cache[0] else cache[1]
+            if not bind(source[0], cache[0]) or not bind(source[1], value_host):
+                mappings.clear()
+                return {}
+
+    multiply_accumulates = tuple(
+        effect
+        for effect in source_effects
+        if str(effect.get("mnemonic", "")).lower().startswith("vmla.")
+    )
+    cache_cursor = 0
+    for effect in multiply_accumulates:
+        source = tuple(
+            str(operand.get("name", "")).lower()
+            for operand in effect.get("operands", ())
+            if isinstance(operand, Mapping)
+            and _vector_register_shape(str(operand.get("name", "")))
+            is not None
+        )
+        if len(source) != 3:
+            return {}
+        match = None
+        for index in range(cache_cursor, len(cache_instructions) - 1):
+            multiply = cache_instructions[index]
+            accumulate = cache_instructions[index + 1]
+            mul_names = vector_names(multiply)
+            add_names = vector_names(accumulate)
+            if (
+                multiply.mnemonic.lower() == "fmul"
+                and accumulate.mnemonic.lower() == "fadd"
+                and len(mul_names) == 3
+                and len(add_names) == 3
+                and add_names[0] == add_names[1]
+                and add_names[2] == mul_names[0]
+            ):
+                match = (index, mul_names, add_names)
+                break
+        if match is None:
+            return {}
+        index, mul_names, add_names = match
+        if not (
+            bind(source[0], add_names[0])
+            and bind(source[1], mul_names[1])
+            and bind(source[2], mul_names[2])
+        ):
+            return {}
+        cache_cursor = index + 2
+
+    source_multiplies = tuple(
+        effect
+        for effect in source_effects
+        if str(effect.get("mnemonic", "")).lower().startswith("vmul.")
+    )
+    cache_multiplies = tuple(
+        instruction
+        for instruction in cache_instructions
+        if instruction.mnemonic.lower() == "fmul"
+        and len(vector_names(instruction)) == 3
+        and vector_names(instruction)[0] == vector_names(instruction)[1]
+    )
+    if source_multiplies and len(source_multiplies) == len(cache_multiplies):
+        for effect, instruction in zip(
+            source_multiplies, cache_multiplies, strict=True
+        ):
+            source = tuple(
+                str(operand.get("name", "")).lower()
+                for operand in effect.get("operands", ())
+                if isinstance(operand, Mapping)
+                and _vector_register_shape(str(operand.get("name", "")))
+                is not None
+            )
+            cache = vector_names(instruction)
+            if (
+                len(source) != 3
+                or source[0] != source[1]
+                or not all(bind(guest, host) for guest, host in zip(source, cache))
+            ):
+                return {}
+
+    if not mappings:
+        return {}
+    native_sp = int(engine.reg_read(arm64_const.UC_ARM64_REG_SP))
+    for guest, host in mappings.items():
+        guest_offset, guest_width = _vector_register_shape(guest) or (0, 0)
+        host_offset, host_width = _vector_register_shape(host) or (0, 0)
+        if not guest_width or guest_width != host_width:
+            return {}
+        value_bytes = vector_image[guest_offset:guest_offset + guest_width]
+        host_index = host_offset // host_width
+        register = getattr(arm64_const, f"UC_ARM64_REG_Q{host_index}")
+        current = int(engine.reg_read(register))
+        mask = (1 << (host_width * 8)) - 1
+        value = int.from_bytes(value_bytes, "little")
+        engine.reg_write(register, (current & ~mask) | value)
+        for instruction in cache_instructions:
+            operands = tuple(instruction.operands)
+            if (
+                instruction.mnemonic.lower() != "ldr"
+                or len(operands) < 2
+                or operands[0].type != capstone.CS_OP_REG
+                or instruction.reg_name(operands[0].reg).lower() != host
+                or operands[1].type != capstone.CS_OP_MEM
+                or instruction.reg_name(operands[1].mem.base).lower() != "sp"
+            ):
+                continue
+            engine.mem_write(native_sp + int(operands[1].mem.disp), value_bytes)
+    return dict(mappings)
 
 
 def _unit_dirty_vector_write_ranges(
@@ -5978,10 +6982,17 @@ def _pair_cache_integer_flag_effects(
     *,
     unit: Any,
     decoded: Mapping[int, Any],
+    source_effects: tuple[Mapping[str, Any], ...] | None = None,
 ) -> dict[int, Mapping[str, Any]]:
     """Pair exact fixed-GPR ARM flag writers with their cache operations."""
 
     import capstone
+    from .mproj_semantic_repair import (
+        arm32_integer_flag_writer_mnemonic,
+        arm32_integer_flag_writer_predicate,
+        arm32_shifted_operand_spec,
+        canonical_arm32_integer_flag_operands,
+    )
 
     cache_mnemonics = {
         "movs": {"mov"},
@@ -6004,7 +7015,7 @@ def _pair_cache_integer_flag_effects(
         "sbcs": {"sbc", "sbcs"},
         "cmp": {"cmp"},
         "teq": {"eor", "eors"},
-        "tst": {"tst", "ands"},
+        "tst": {"tst", "and", "ands"},
     }
     architectural_writers = {
         "adcs", "adds", "ands", "asrs", "bics", "cmn", "cmp", "eors",
@@ -6012,71 +7023,139 @@ def _pair_cache_integer_flag_effects(
         "rsbs", "rscs", "sbcs", "subs", "teq", "tst",
     }
 
-    def source_operand(value: Mapping[str, Any]) -> tuple[str, int] | None:
-        if (
-            value.get("shift")
-            or int(value.get("shift_type") or 0)
-            or value.get("shift_value") is not None
-            or value.get("shift_register") is not None
-        ):
+    def source_operand(value: Mapping[str, Any]) -> tuple[Any, ...] | None:
+        try:
+            shift = arm32_shifted_operand_spec(value)
+        except (TypeError, ValueError):
             return None
         if value.get("type") == "immediate":
-            return "imm", int(value.get("value", 0))
+            return "imm", int(value.get("value", 0)) & 0xFFFF_FFFF
         if value.get("type") != "register":
             return None
         index = _arm_gpr_index(str(value.get("name", "")))
-        return ("reg", index) if index is not None else None
+        if index is None:
+            return None
+        return ("reg", index, *shift) if shift is not None else ("reg", index)
 
-    def cache_operands(instruction: Any) -> tuple[tuple[str, int], ...] | None:
+    def cache_operands(instruction: Any) -> tuple[tuple[Any, ...], ...] | None:
         result = []
         for operand in instruction.operands:
             if operand.type == capstone.CS_OP_IMM:
-                result.append(("imm", int(operand.imm)))
+                immediate = int(operand.imm)
+                cache_shift = getattr(operand, "shift", None)
+                shift_type = int(getattr(cache_shift, "type", 0))
+                shift_value = int(getattr(cache_shift, "value", 0))
+                if shift_type:
+                    if shift_type != 1 or shift_value != 12:
+                        return None
+                    immediate <<= shift_value
+                result.append(("imm", immediate & 0xFFFF_FFFF))
                 continue
             if operand.type != capstone.CS_OP_REG:
                 return None
             name = instruction.reg_name(operand.reg).lower()
+            if name in {"wzr", "xzr"}:
+                result.append(("imm", 0))
+                continue
             index = (
                 int(name[1:])
                 if len(name) > 1
                 and name[0] in {"w", "x"}
                 and name[1:].isdigit()
-                and 0 <= int(name[1:]) <= 14
+                and 0 <= int(name[1:]) <= 20
                 else None
             )
             if index is None:
                 return None
-            result.append(("reg", index))
+            cache_shift = getattr(operand, "shift", None)
+            shift_type = int(getattr(cache_shift, "type", 0))
+            shift_value = int(getattr(cache_shift, "value", 0))
+            if shift_type:
+                shift_name = {
+                    1: "lsl",
+                    2: "ror",
+                    3: "lsr",
+                    4: "asr",
+                }.get(shift_type)
+                if shift_name is None:
+                    return None
+                result.append(
+                    ("reg", index, shift_name, "immediate", shift_value)
+                )
+            else:
+                result.append(("reg", index))
         return tuple(result)
+
+    def cache_condition(instruction: Any) -> str | None:
+        from capstone import arm64_const as capstone_arm64
+
+        return {
+            capstone_arm64.ARM64_CC_EQ: "eq",
+            capstone_arm64.ARM64_CC_NE: "ne",
+            capstone_arm64.ARM64_CC_HS: "cs",
+            capstone_arm64.ARM64_CC_LO: "cc",
+            capstone_arm64.ARM64_CC_MI: "mi",
+            capstone_arm64.ARM64_CC_PL: "pl",
+            capstone_arm64.ARM64_CC_VS: "vs",
+            capstone_arm64.ARM64_CC_VC: "vc",
+            capstone_arm64.ARM64_CC_HI: "hi",
+            capstone_arm64.ARM64_CC_LS: "ls",
+            capstone_arm64.ARM64_CC_GE: "ge",
+            capstone_arm64.ARM64_CC_LT: "lt",
+            capstone_arm64.ARM64_CC_GT: "gt",
+            capstone_arm64.ARM64_CC_LE: "le",
+            capstone_arm64.ARM64_CC_AL: "al",
+        }.get(int(instruction.cc))
 
     candidates = tuple(
         (offset, instruction)
         for offset, instruction in sorted(decoded.items())
         if unit.cache_start <= offset < unit.cache_end
     )
+    effects = (
+        tuple(source_effects)
+        if source_effects is not None
+        else tuple(unit.normalized_effects)
+    )
     writer_effects = tuple(
         effect
-        for effect in unit.normalized_effects
+        for effect in effects
         if effect.get("side") == "arm32_source"
-        and str(effect.get("mnemonic", "")).lower() in architectural_writers
+        and arm32_integer_flag_writer_mnemonic(
+            str(effect.get("mnemonic", ""))
+        ) in architectural_writers
     )
     if any(
-        str(effect.get("mnemonic", "")).lower() not in cache_mnemonics
+        arm32_integer_flag_writer_mnemonic(
+            str(effect.get("mnemonic", ""))
+        ) not in cache_mnemonics
         for effect in writer_effects
     ):
         return {}
     cursor = 0
     result: dict[int, Mapping[str, Any]] = {}
-    for effect in unit.normalized_effects:
+    for effect in effects:
         if effect.get("side") != "arm32_source":
             continue
-        mnemonic = str(effect.get("mnemonic", "")).lower()
-        if mnemonic not in cache_mnemonics:
+        mnemonic = arm32_integer_flag_writer_mnemonic(
+            str(effect.get("mnemonic", ""))
+        )
+        if mnemonic is None or mnemonic not in cache_mnemonics:
+            continue
+        source_operands = tuple(
+            dict(item)
+            for item in effect.get("operands", ())
+            if isinstance(item, Mapping)
+        )
+        try:
+            source_operands = canonical_arm32_integer_flag_operands(
+                mnemonic, source_operands
+            )
+        except ValueError:
             continue
         expected = tuple(
             source_operand(item)
-            for item in effect.get("operands", ())
-            if isinstance(item, Mapping)
+            for item in source_operands
         )
         if not expected or any(item is None for item in expected):
             continue
@@ -6101,9 +7180,10 @@ def _pair_cache_integer_flag_effects(
         if mnemonic in {"ands", "bics", "eors", "mvns", "orrs", "teq", "tst"} and any(
             item[0] == "imm" for item in expected_values
         ):
-            # The normalized expanded immediate does not retain whether the
-            # ARM encoding rotated it. That encoding detail owns logical C.
-            continue
+            if effect.get("logical_immediate_carry") not in {"preserve", 0, 1}:
+                # The normalized expanded immediate does not retain whether
+                # the ARM encoding rotated it. That encoding detail owns C.
+                continue
         if mnemonic == "rscs":
             if len(expected_values) == 2:
                 expected_values = (
@@ -6119,13 +7199,101 @@ def _pair_cache_integer_flag_effects(
                 )
         for position in range(cursor, len(candidates)):
             offset, instruction = candidates[position]
-            if instruction.mnemonic.lower() not in cache_mnemonics[mnemonic]:
+            cache_mnemonic = instruction.mnemonic.lower()
+            conditional_cache_mnemonic = {
+                "cmp": "ccmp",
+                "cmn": "ccmn",
+            }.get(mnemonic)
+            if (
+                cache_mnemonic not in cache_mnemonics[mnemonic]
+                and cache_mnemonic != conditional_cache_mnemonic
+            ):
                 continue
             observed = cache_operands(instruction)
+            source_predicate = arm32_integer_flag_writer_predicate(
+                str(effect.get("mnemonic", ""))
+            )
+            if cache_mnemonic == conditional_cache_mnemonic:
+                if (
+                    source_predicate not in {None, "al"}
+                    and observed is not None
+                    and len(observed) == len(expected_values) + 1
+                    and observed[:-1] == expected_values
+                    and observed[-1][0] == "imm"
+                    and cache_condition(instruction) == source_predicate
+                ):
+                    result[offset] = effect
+                    cursor = position + 1
+                    break
+                continue
+            if (
+                expected_values[-1][0] == "imm"
+                and observed is not None
+                and len(observed) == len(expected_values)
+                and observed[:-1] == expected_values[:-1]
+                and observed[-1][0] == "reg"
+                and observed[-1][1] >= 16
+                and position > 0
+            ):
+                previous_offset, previous_instruction = candidates[position - 1]
+                if (
+                    previous_offset + previous_instruction.size == offset
+                    and previous_instruction.mnemonic.lower() == "mov"
+                    and cache_operands(previous_instruction)
+                    == (observed[-1], expected_values[-1])
+                ):
+                    result[offset] = effect
+                    cursor = position + 1
+                    break
             if observed == expected_values:
                 result[offset] = effect
                 cursor = position + 1
                 break
+            if (
+                mnemonic in {"teq", "tst"}
+                and instruction.mnemonic.lower()
+                in ({"eor", "eors"} if mnemonic == "teq" else {"and", "ands"})
+                and len(expected_values) == 2
+                and observed is not None
+                and len(observed) == 3
+                and observed[1:] == expected_values
+                and observed[0][0] == "reg"
+                and observed[0][1] >= 16
+                and position + 1 < len(candidates)
+            ):
+                next_offset, next_instruction = candidates[position + 1]
+                next_observed = cache_operands(next_instruction)
+                if (
+                    next_offset == offset + instruction.size
+                    and next_instruction.mnemonic.lower() == "cmp"
+                    and next_observed == (observed[0], ("imm", 0))
+                ):
+                    result[next_offset] = effect
+                    cursor = position + 2
+                    break
+            if (
+                mnemonic == "rsbs"
+                and instruction.mnemonic.lower() in {"sub", "subs"}
+                and len(expected_values) == 3
+                and expected_values[2][0] == "imm"
+                and observed is not None
+                and len(observed) == 3
+                and observed[0] == expected_values[0]
+                and observed[2] == expected_values[1]
+                and observed[1][0] == "reg"
+                and observed[1][1] >= 16
+                and position > 0
+            ):
+                previous_offset, previous_instruction = candidates[position - 1]
+                if (
+                    previous_offset + previous_instruction.size == offset
+                    and previous_instruction.mnemonic.lower() == "mov"
+                    and cache_operands(previous_instruction)
+                    == (observed[1], expected_values[2])
+                ):
+                    result[offset] = effect
+                    cursor = position + 1
+                    break
             if (
                 mnemonic == "rrxs"
                 and instruction.mnemonic.lower() == "extr"
@@ -6163,6 +7331,10 @@ def _project_arm32_integer_nzcv(
     """Evaluate one paired ARM32 flag writer from executed cache operands."""
 
     from unicorn import arm64_const
+    from .mproj_semantic_repair import (
+        arm32_integer_flag_writer_mnemonic,
+        arm32_shifted_operand_spec,
+    )
 
     def value(operand: Mapping[str, Any]) -> int | None:
         if operand.get("type") == "immediate":
@@ -6175,7 +7347,11 @@ def _project_arm32_integer_nzcv(
         ) & 0xFFFF_FFFF
 
     operands = tuple(effect.get("operands") or ())
-    mnemonic = str(effect.get("mnemonic", "")).lower()
+    mnemonic = arm32_integer_flag_writer_mnemonic(
+        str(effect.get("mnemonic", ""))
+    )
+    if mnemonic is None:
+        return None
     values = tuple(value(item) for item in operands)
     if any(item is None for item in values):
         return None
@@ -6250,6 +7426,36 @@ def _project_arm32_integer_nzcv(
             left, right = words[1], words[2]
         else:
             return None
+        try:
+            shift = arm32_shifted_operand_spec(operands[-1])
+        except (TypeError, ValueError):
+            return None
+        shifter_carry = None
+        if shift is not None:
+            shift_name, amount_kind, amount_value = shift
+            if amount_kind == "register":
+                count_index = _arm_gpr_index(str(amount_value))
+                if count_index is None:
+                    return None
+                amount = int(
+                    engine.reg_read(
+                        getattr(
+                            arm64_const, f"UC_ARM64_REG_W{count_index}"
+                        )
+                    )
+                ) & 0xFF
+            else:
+                amount = int(amount_value)
+            shifted = _arm32_shifted_value_and_carry(
+                value=right,
+                shift_name=shift_name,
+                amount=amount,
+                register_amount=amount_kind == "register",
+                prior_nzcv=prior_nzcv,
+            )
+            if shifted is None:
+                return None
+            right, shifter_carry = shifted
         if mnemonic in {"ands", "tst"}:
             result = left & right
         elif mnemonic == "bics":
@@ -6260,7 +7466,16 @@ def _project_arm32_integer_nzcv(
             result = ~right
         else:
             result = left | right
-        return nz(result) | (prior_nzcv & 0x3000_0000)
+        immediate_carry = effect.get("logical_immediate_carry")
+        if shifter_carry is not None:
+            carry = shifter_carry << 29
+        elif operands[-1].get("type") == "immediate" and immediate_carry in {0, 1}:
+            carry = int(immediate_carry) << 29
+        elif operands[-1].get("type") != "immediate" or immediate_carry == "preserve":
+            carry = prior_nzcv & 0x2000_0000
+        else:
+            return None
+        return nz(result) | carry | (prior_nzcv & 0x1000_0000)
 
     if mnemonic in {"adds", "adcs", "cmn", "subs", "rsbs", "rscs", "sbcs"}:
         if len(words) == 2:
@@ -6308,6 +7523,59 @@ def _project_arm32_integer_nzcv(
             bool(((left ^ right) & (left ^ result)) & 0x8000_0000)
         )
         return nz(result) | (carry << 29) | (overflow << 28)
+    return None
+
+
+def _arm32_shifted_value_and_carry(
+    *,
+    value: int,
+    shift_name: str,
+    amount: int,
+    register_amount: bool,
+    prior_nzcv: int,
+) -> tuple[int, int] | None:
+    """Evaluate an ARM data-processing shifter operand exactly."""
+
+    value &= 0xFFFF_FFFF
+    if register_amount and amount == 0:
+        return value, int(bool(prior_nzcv & 0x2000_0000))
+    if shift_name == "lsl":
+        if not register_amount or amount < 32:
+            return (
+                (value << amount) & 0xFFFF_FFFF,
+                (value >> (32 - amount)) & 1,
+            )
+        if amount == 32:
+            return 0, value & 1
+        return 0, 0
+    if shift_name == "lsr":
+        if not register_amount or amount < 32:
+            return value >> amount, (value >> (amount - 1)) & 1
+        if amount == 32:
+            return 0, (value >> 31) & 1
+        return 0, 0
+    if shift_name == "asr":
+        signed = value if value < 0x8000_0000 else value - 0x1_0000_0000
+        if amount >= 32:
+            return (
+                0xFFFF_FFFF if signed < 0 else 0,
+                int(signed < 0),
+            )
+        return (
+            (signed >> amount) & 0xFFFF_FFFF,
+            (value >> (amount - 1)) & 1,
+        )
+    if shift_name == "ror":
+        rotation = amount & 31
+        if rotation == 0:
+            return value, (value >> 31) & 1
+        result = (
+            (value >> rotation) | (value << (32 - rotation))
+        ) & 0xFFFF_FFFF
+        return result, (result >> 31) & 1
+    if shift_name == "rrx" and not register_amount:
+        carry_in = int(bool(prior_nzcv & 0x2000_0000))
+        return (carry_in << 31) | (value >> 1), value & 1
     return None
 
 

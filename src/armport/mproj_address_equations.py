@@ -231,7 +231,7 @@ def source_entry_address_equation(
             return public_equation(result)
         mnemonic = str(effect.get("mnemonic", "")).lower()
         operands = tuple(effect.get("operands") or ())
-        writes_memory = mnemonic.startswith(
+        writes_memory = mnemonic == "push" or mnemonic.startswith(
             ("str", "stm", "vstr", "vstm", "swp", "strex")
         )
         if writes_memory:
@@ -260,10 +260,12 @@ def source_entry_address_equation(
                 and str(operands[0].get("name", "")).lower().startswith("d")
                 else 0
             )
-            if mnemonic.startswith("stm") and operands:
+            if (mnemonic.startswith("stm") or mnemonic == "push") and operands:
                 base_operand = operands[0]
                 base_name = (
-                    canonical(str(base_operand.get("name", "")))
+                    "r13"
+                    if mnemonic == "push"
+                    else canonical(str(base_operand.get("name", "")))
                     if isinstance(base_operand, Mapping)
                     and base_operand.get("type") == "register"
                     else ""
@@ -271,11 +273,13 @@ def source_entry_address_equation(
                 base_expression = expressions.get(base_name)
                 transfer_count = sum(
                     1
-                    for operand in operands[1:]
+                    for operand in (
+                        operands if mnemonic == "push" else operands[1:]
+                    )
                     if isinstance(operand, Mapping)
                     and operand.get("type") == "register"
                 )
-                mode = mnemonic[3:5]
+                mode = "db" if mnemonic == "push" else mnemonic[3:5]
                 first_offset = (
                     4
                     if mode == "ib"
@@ -323,6 +327,57 @@ def source_entry_address_equation(
             and canonical(str(operands[0].get("name", ""))) in writes
             else None
         )
+        if (
+            mnemonic in {"push", "pop"}
+            or bool(effect.get("writeback"))
+            and mnemonic.startswith(("stm", "ldm"))
+        ):
+            base_name = (
+                "r13"
+                if mnemonic in {"push", "pop"}
+                else canonical(str(operands[0].get("name", "")))
+                if operands
+                and isinstance(operands[0], Mapping)
+                and operands[0].get("type") == "register"
+                else ""
+            )
+            transfer_operands = (
+                operands
+                if mnemonic in {"push", "pop"}
+                else operands[1:]
+            )
+            transfer_count = sum(
+                1
+                for operand in transfer_operands
+                if isinstance(operand, Mapping)
+                and operand.get("type") == "register"
+            )
+            base_expression = expressions.get(base_name)
+            if not base_name or transfer_count <= 0 or base_expression is None:
+                if base_name in expressions:
+                    expressions[base_name] = None
+            else:
+                mode = (
+                    "db"
+                    if mnemonic == "push"
+                    else "ia"
+                    if mnemonic == "pop"
+                    else mnemonic[3:5]
+                )
+                delta = 4 * transfer_count
+                if mode in {"da", "db"}:
+                    delta = -delta
+                expressions[base_name] = (
+                    dict(base_expression[0]),
+                    dict(base_expression[1]),
+                    base_expression[2] + delta,
+                    base_expression[3],
+                    base_expression[4],
+                )
+            for register in writes:
+                if register in expressions and register != base_name:
+                    expressions[register] = None
+            continue
         if destination is None or destination not in expressions:
             for register in writes:
                 if register in expressions:
