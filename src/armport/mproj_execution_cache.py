@@ -14,6 +14,7 @@ from .io import stable_digest
 from .mproj_bridge import MprojCacheError
 from .mproj_semantic_repair import (
     MPROJ_SEMANTIC_REPAIR_VERSION,
+    mproj_unit_may_use_integer_flag_step_repair,
     plan_mproj_nzcv_repair,
 )
 from .mproj_verification_ir import MprojVerificationUnit
@@ -56,14 +57,25 @@ class MprojExecutionCacheKey:
         }
         backend_component_id = stable_digest(core)
         plan = plan_mproj_nzcv_repair(unit)
+        integer_steps = mproj_unit_may_use_integer_flag_step_repair(unit)
         repair_family = plan.family if plan is not None else "none"
+        if integer_steps:
+            repair_family = (
+                f"{repair_family}+integer_flag_steps"
+                if repair_family != "none"
+                else "integer_flag_steps"
+            )
         repair_body = {
             "repair_version": (
-                MPROJ_SEMANTIC_REPAIR_VERSION if plan is not None else None
+                MPROJ_SEMANTIC_REPAIR_VERSION
+                if plan is not None or integer_steps
+                else None
             ),
             "repair_family": repair_family,
             "repair_plan_id": plan.plan_id if plan is not None else None,
         }
+        if integer_steps:
+            repair_body["integer_flag_steps"] = True
         repair_component_id = stable_digest(repair_body)
         limits = dict(sorted((str(key), int(value)) for key, value in runner_limits.items()))
         if deterministic_seed < 0 or any(value <= 0 for value in limits.values()):

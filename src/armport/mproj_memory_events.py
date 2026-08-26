@@ -519,6 +519,9 @@ def cache_memory_events(instruction: Any) -> tuple[dict[str, Any], ...]:
 def _pair_or_coalesce_memory_events(
     sources: list[dict[str, Any]], cached: list[dict[str, Any]]
 ) -> list[tuple[dict[str, Any], dict[str, Any]]] | None:
+    reordered = _pair_memory_events_by_relative_address(sources, cached)
+    if reordered is not None:
+        return reordered
     result: list[tuple[dict[str, Any], dict[str, Any]]] = []
     source_index = 0
     for cache_event in cached:
@@ -546,6 +549,102 @@ def _pair_or_coalesce_memory_events(
             return None
         result.append(({**group[0], "access_size": cache_size, "source_event_count": len(group)}, cache_event))
     return result if source_index == len(sources) else None
+
+
+def _pair_memory_events_by_relative_address(
+    sources: list[dict[str, Any]], cached: list[dict[str, Any]]
+) -> list[tuple[dict[str, Any], dict[str, Any]]] | None:
+    """Pair equal-width accesses when cache execution order differs.
+
+    ARM block transfers may be lowered to multiple A64 pair instructions in an
+    order that is different from the source transfer's architectural address
+    order.  A unique relative-address match is sufficient to recover the
+    pairing, but indexed, absolute, coalesced, and ambiguous shapes must remain
+    on the ordinary ordered path.
+    """
+
+    if not sources or len(sources) != len(cached):
+        return None
+    source_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+    cache_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for source in sources:
+        key = _relative_memory_event_key(source, source_side=True)
+        if key is None or key in source_by_key:
+            return None
+        source_by_key[key] = source
+    for cache in cached:
+        key = _relative_memory_event_key(cache, source_side=False)
+        if key is None or key in cache_by_key:
+            return None
+        cache_by_key[key] = cache
+    if set(source_by_key) != set(cache_by_key):
+        return None
+    return [
+        ({**source_by_key[key], "source_event_count": 1}, cache)
+        for cache in cached
+        for key in (_relative_memory_event_key(cache, source_side=False),)
+        if key is not None
+    ]
+
+
+def _relative_memory_event_key(
+    event: Mapping[str, Any], *, source_side: bool
+) -> tuple[Any, ...] | None:
+    """Return a conservative effective-address key for one scalar event."""
+
+    if source_side:
+        address = event.get("source_address")
+        if not isinstance(address, Mapping) or "absolute" in address:
+            return None
+        base = _memory_register_identity(address.get("base"))
+        index = address.get("index")
+        if base is None or index is not None:
+            return None
+        if (
+            int(address.get("scale", 1)) != 1
+            or int(address.get("shift_type", 0)) != 0
+            or int(address.get("shift_value", 0)) != 0
+        ):
+            return None
+        displacement = int(address.get("displacement", 0))
+    else:
+        base = _memory_register_identity(event.get("cache_base"))
+        if base is None or event.get("cache_index") is not None:
+            return None
+        width = int(event.get("access_size", 0))
+        if width <= 0:
+            return None
+        displacement = int(event.get("cache_displacement", 0)) + (
+            int(event.get("cache_event_subordinal", 0)) * width
+        )
+    status_result = event.get(
+        "status_result_register" if source_side else "status_result_register"
+    )
+    return (
+        base,
+        displacement,
+        int(event.get("access_size", 0)),
+        event.get("access_class"),
+        event.get("semantic_kind", "ordinary"),
+        event.get("memory_ordering", "relaxed"),
+        event.get("exclusive_monitor_identity"),
+        status_result is not None,
+    )
+
+
+def _memory_register_identity(value: Any) -> int | None:
+    """Normalize ARM32/A64 GPR spellings used by relative memory events."""
+
+    if value is None:
+        return None
+    name = str(value).lower()
+    aliases = {"sp": 13, "r13": 13, "x13": 13, "w13": 13}
+    if name in aliases:
+        return aliases[name]
+    if len(name) > 1 and name[0] in {"r", "x", "w"} and name[1:].isdigit():
+        register = int(name[1:])
+        return register if 0 <= register <= 12 else None
+    return {"sb": 9, "sl": 10, "fp": 11, "ip": 12}.get(name)
 
 
 def _source_events_are_contiguous(events: list[dict[str, Any]]) -> bool:

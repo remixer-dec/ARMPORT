@@ -12,7 +12,7 @@ from .mproj_verification_ir import MprojVerificationUnit
 
 MPROJ_SEMANTIC_REPAIR_SCHEMA_VERSION = 1
 MPROJ_SEMANTIC_REPAIR_VERSION = (
-    "arm32-nzcv-executable-sidecar-v11-register-shifts"
+    "arm32-nzcv-executable-sidecar-v21-dynamic-pc-bookkeeping"
 )
 
 _FLAG_NEUTRAL = frozenset({
@@ -538,6 +538,8 @@ class MprojExecutableIntegerFlagStepRepair:
 
     effect_id: str
     mnemonic: str
+    operands: tuple[dict[str, Any], ...]
+    immediate_carry: str | int | None
     original_cache_bytes: bytes
     sidecar_address: int
     state_address: int
@@ -557,6 +559,8 @@ class MprojExecutableIntegerFlagStepRepair:
             "repair_version": MPROJ_SEMANTIC_REPAIR_VERSION,
             "effect_id": self.effect_id,
             "mnemonic": self.mnemonic,
+            "operands": self.operands,
+            "immediate_carry": self.immediate_carry,
             "original_cache_bytes": self.original_cache_bytes.hex(),
             "rewritten_bytes": (
                 self.original_cache_bytes + self.sidecar_bytes
@@ -586,6 +590,236 @@ class MprojExecutableIntegerFlagStepRepair:
         }
 
 
+_LOGICAL_FLAG_WRITERS = frozenset({
+    "ands", "bics", "eors", "mvns", "orrs", "teq", "tst",
+})
+_ARITHMETIC_FLAG_WRITERS = frozenset({
+    "adcs", "adds", "cmn", "cmp", "rsbs", "rscs", "sbcs", "subs",
+})
+_IMMEDIATE_SHIFT_TYPES = {
+    1: "asr",
+    2: "lsl",
+    3: "lsr",
+    4: "ror",
+    5: "rrx",
+}
+_REGISTER_SHIFT_TYPES = {
+    6: "asr",
+    7: "lsl",
+    8: "lsr",
+    9: "ror",
+}
+_EXECUTABLE_INTEGER_FLAG_WRITERS = frozenset({
+    "adcs", "adds", "ands", "asrs", "bics", "cmn", "cmp", "eors",
+    "lsls", "lsrs", "movs", "mvns", "orrs", "rors", "rrxs", "rsbs",
+    "rscs", "sbcs", "subs", "teq", "tst",
+})
+_ARM_CONDITION_SUFFIXES = frozenset({
+    "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc",
+    "hi", "ls", "ge", "lt", "gt", "le",
+})
+
+
+def arm32_integer_flag_writer_mnemonic(mnemonic: str) -> str | None:
+    """Return the executable flag operation behind an ARM predicate.
+
+    Predication controls whether a writer executes; it does not change the
+    writer's arithmetic.  Restrict suffix stripping to the closed set of
+    executable integer flag writers so ordinary mnemonics ending in condition
+    letters cannot be misclassified.
+    """
+
+    value = str(mnemonic).lower()
+    if value in _EXECUTABLE_INTEGER_FLAG_WRITERS:
+        return value
+    stem, separator, qualifier = value.partition(".")
+    if len(stem) <= 2 or stem[-2:] not in _ARM_CONDITION_SUFFIXES:
+        return None
+    operation = stem[:-2] + (separator + qualifier if separator else "")
+    return operation if operation in _EXECUTABLE_INTEGER_FLAG_WRITERS else None
+
+
+def arm32_integer_flag_writer_predicate(mnemonic: str) -> str | None:
+    """Return ``al`` or the canonical predicate for a supported writer."""
+
+    value = str(mnemonic).lower()
+    operation = arm32_integer_flag_writer_mnemonic(value)
+    if operation is None:
+        return None
+    if value == operation:
+        return "al"
+    condition = value.partition(".")[0][-2:]
+    return {"hs": "cs", "lo": "cc"}.get(condition, condition)
+
+
+def arm32_shifted_operand_spec(
+    operand: Mapping[str, Any],
+) -> tuple[str, str, int | str] | None:
+    """Return one canonical ARM32 shifter specification or fail closed.
+
+    A return value of ``None`` means that the operand is unshifted. Invalid
+    partial or noncanonical shift metadata raises ``ValueError`` so callers do
+    not accidentally interpret a malformed shifted operand as unshifted.
+    """
+
+    if operand.get("shift"):
+        raise ValueError("legacy shifted operand metadata is unsupported")
+    shift_type = int(operand.get("shift_type") or 0)
+    shift_value = operand.get("shift_value")
+    shift_register = operand.get("shift_register")
+    if not shift_type and shift_value is None and shift_register is None:
+        return None
+    if operand.get("type") != "register":
+        raise ValueError("only ARM register operands can carry a shift")
+    if shift_type in _REGISTER_SHIFT_TYPES:
+        if shift_value is not None or not isinstance(shift_register, str):
+            raise ValueError("register shift metadata is incomplete")
+        if _register_index(shift_register) is None:
+            raise ValueError("register shift count is not an ARM32 GPR")
+        return _REGISTER_SHIFT_TYPES[shift_type], "register", shift_register.lower()
+    name = _IMMEDIATE_SHIFT_TYPES.get(shift_type)
+    if name is None or shift_register is not None or not isinstance(shift_value, int):
+        raise ValueError("immediate shift metadata is incomplete")
+    if name == "rrx":
+        if shift_value != 0:
+            raise ValueError("RRX has no immediate count")
+    elif name == "lsl":
+        if not 1 <= shift_value <= 31:
+            raise ValueError("LSL immediate count is noncanonical")
+    elif name in {"lsr", "asr"}:
+        if not 1 <= shift_value <= 32:
+            raise ValueError(f"{name.upper()} immediate count is noncanonical")
+    elif not 1 <= shift_value <= 31:
+        raise ValueError("ROR immediate count is noncanonical")
+    return name, "immediate", shift_value
+
+
+def _integer_flag_operands_are_supported(
+    mnemonic: str, operands: tuple[dict[str, Any], ...]
+) -> bool:
+    try:
+        operands = canonical_arm32_integer_flag_operands(mnemonic, operands)
+    except ValueError:
+        return False
+    if len(operands) not in {2, 3}:
+        return False
+    shifts: list[tuple[int, tuple[str, str, int | str]]] = []
+    try:
+        for index, operand in enumerate(operands):
+            shift = arm32_shifted_operand_spec(operand)
+            if shift is not None:
+                shifts.append((index, shift))
+    except (TypeError, ValueError):
+        return False
+    if not shifts:
+        return True
+    return (
+        mnemonic in (_LOGICAL_FLAG_WRITERS | _ARITHMETIC_FLAG_WRITERS)
+        and len(shifts) == 1
+        and shifts[0][0] == len(operands) - 1
+    )
+
+
+def canonical_arm32_integer_flag_operands(
+    mnemonic: str, operands: tuple[dict[str, Any], ...]
+) -> tuple[dict[str, Any], ...]:
+    """Expand Capstone's two-operand shifted aliases for flag sidecars."""
+
+    if mnemonic not in {"asrs", "lsls", "lsrs", "rors"} or len(operands) != 2:
+        return operands
+    shift = arm32_shifted_operand_spec(operands[1])
+    if shift is None:
+        return operands
+    if shift[0] != mnemonic[:-1]:
+        raise ValueError("shift alias and mnemonic disagree")
+    source = {
+        key: value
+        for key, value in operands[1].items()
+        if key not in {"shift", "shift_type", "shift_value", "shift_register"}
+    }
+    amount = (
+        {"type": "immediate", "value": int(shift[2])}
+        if shift[1] == "immediate"
+        else {"type": "register", "name": str(shift[2])}
+    )
+    return dict(operands[0]), source, amount
+
+
+def mproj_unit_may_use_integer_flag_step_repair(unit: Any) -> bool:
+    """Conservatively bind unit-result identities to per-writer repairs."""
+
+    writers = tuple(
+        effect
+        for effect in unit.normalized_effects
+        if effect.get("side") == "arm32_source"
+        and arm32_integer_flag_writer_mnemonic(
+            str(effect.get("mnemonic", ""))
+        ) is not None
+    )
+    return bool(writers) and all(
+        arm32_integer_flag_writer_mnemonic(
+            str(effect.get("mnemonic", ""))
+        ) is not None
+        and _integer_flag_operands_are_supported(
+            str(
+                arm32_integer_flag_writer_mnemonic(
+                    str(effect.get("mnemonic", ""))
+                )
+            ),
+            tuple(
+                dict(item)
+                for item in effect.get("operands", ())
+                if isinstance(item, Mapping)
+            ),
+        )
+        for effect in writers
+    )
+
+
+def mproj_semantic_repair_manifest(unit: Any) -> dict[str, Any]:
+    """Return the narrow repair identity that can affect one unit."""
+
+    boundary = plan_mproj_nzcv_repair(unit)
+    integer_steps = mproj_unit_may_use_integer_flag_step_repair(unit)
+    vector_live_ins = any(
+        effect.get("side") == "arm32_source"
+        and (
+            str(effect.get("mnemonic", "")).lower().startswith("vmla.")
+            or (
+                str(effect.get("mnemonic", "")).lower().startswith("vmov")
+                and str(effect.get("mnemonic", "")).lower()
+                not in {"vmov", "vmov.f32", "vmov.f64", "vmov.i32"}
+            )
+        )
+        for effect in unit.normalized_effects
+    )
+    pc_bookkeeping = any(
+        effect.get("side") == "arm32_source"
+        and any(
+            isinstance(operand, Mapping)
+            and operand.get("type") == "register"
+            and str(operand.get("name", "")).lower() == "pc"
+            for operand in effect.get("operands", ())
+        )
+        for effect in unit.normalized_effects
+    )
+    result = {
+        "version": (
+            MPROJ_SEMANTIC_REPAIR_VERSION
+            if boundary is not None or integer_steps or vector_live_ins or pc_bookkeeping
+            else None
+        ),
+        "plan_id": boundary.plan_id if boundary is not None else None,
+    }
+    if integer_steps:
+        result["integer_flag_steps"] = True
+    if vector_live_ins:
+        result["composite_vector_live_ins"] = True
+    if pc_bookkeeping:
+        result["direct_pc_bookkeeping"] = True
+    return result
+
+
 def build_mproj_executable_integer_flag_step_repair(
     *,
     effect: Mapping[str, Any],
@@ -601,25 +835,40 @@ def build_mproj_executable_integer_flag_step_repair(
         dict(item) for item in effect.get("operands", ())
         if isinstance(item, Mapping)
     )
-    if not operands or any(
-        operand.get("shift")
-        or int(operand.get("shift_type") or 0)
-        or operand.get("shift_value") is not None
-        or operand.get("shift_register") is not None
-        for operand in operands
+    mnemonic = arm32_integer_flag_writer_mnemonic(
+        str(effect.get("mnemonic", ""))
+    )
+    if mnemonic is None:
+        return None
+    try:
+        operands = canonical_arm32_integer_flag_operands(mnemonic, operands)
+    except ValueError:
+        return None
+    if not operands or not _integer_flag_operands_are_supported(
+        mnemonic, operands
     ):
         return None
-    mnemonic = str(effect.get("mnemonic", "")).lower()
+    immediate_carry: str | int | None = None
+    if (
+        mnemonic in _LOGICAL_FLAG_WRITERS
+        and operands[-1].get("type") == "immediate"
+    ):
+        immediate_carry = effect.get("logical_immediate_carry")
+        if immediate_carry not in {"preserve", 0, 1}:
+            return None
     sidecar = _executable_integer_flag_step(
         mnemonic=mnemonic,
         operands=operands,
         state_address=state_address,
+        immediate_carry=immediate_carry,
     )
     if sidecar is None:
         return None
     provisional = MprojExecutableIntegerFlagStepRepair(
         effect_id=str(effect.get("effect_id", "")),
         mnemonic=mnemonic,
+        operands=operands,
+        immediate_carry=immediate_carry,
         original_cache_bytes=bytes(original_cache_bytes),
         sidecar_address=sidecar_address,
         state_address=state_address,
@@ -629,6 +878,8 @@ def build_mproj_executable_integer_flag_step_repair(
     return MprojExecutableIntegerFlagStepRepair(
         effect_id=provisional.effect_id,
         mnemonic=provisional.mnemonic,
+        operands=provisional.operands,
+        immediate_carry=provisional.immediate_carry,
         original_cache_bytes=provisional.original_cache_bytes,
         sidecar_address=provisional.sidecar_address,
         state_address=provisional.state_address,
@@ -939,6 +1190,7 @@ def _executable_integer_flag_step(
     mnemonic: str,
     operands: tuple[dict[str, Any], ...],
     state_address: int,
+    immediate_carry: str | int | None,
 ) -> bytes | None:
     """Emit AArch64 for one ARM32 NZCV writer.
 
@@ -946,12 +1198,7 @@ def _executable_integer_flag_step(
     values at offsets 8, 16, and 24. x19 is the wrapper-provided return target.
     """
 
-    supported = {
-        "adcs", "adds", "ands", "asrs", "bics", "cmn", "cmp", "eors",
-        "lsls", "lsrs", "movs", "mvns", "orrs", "rors", "rrxs", "rsbs",
-        "rscs", "sbcs", "subs", "teq", "tst",
-    }
-    if mnemonic not in supported or len(operands) not in {2, 3}:
+    if mnemonic not in _EXECUTABLE_INTEGER_FLAG_WRITERS or len(operands) not in {2, 3}:
         return None
     words = [
         *_mov_imm64(20, state_address),
@@ -967,6 +1214,10 @@ def _executable_integer_flag_step(
         # The preceding ANDS supplies N/Z. ARM logical and shift writers take
         # C from the declared owner and preserve V.
         words.append(0xD53B4200 | 18)  # mrs x18, nzcv
+        if carry_source is not None:
+            register, bit = carry_source
+            words.append(_ubfx32(17, register, bit, 1))
+            words.append(_lsl64(17, 17, 29))
         words.extend(_mov_imm64(20, 0xC000_0000))
         words.append(_logical_register("and", 18, 18, 20, is_64=True))
         if preserve:
@@ -974,63 +1225,133 @@ def _executable_integer_flag_step(
             words.append(_logical_register("and", 16, 16, 20, is_64=True))
             words.append(_logical_register("orr", 18, 18, 16, is_64=True))
         if carry_source is not None:
-            register, bit = carry_source
-            words.append(_ubfx32(17, register, bit, 1))
-            words.append(_lsl64(17, 17, 29))
             words.append(_logical_register("orr", 18, 18, 17, is_64=True))
         words.append(0xD51B4200 | 18)  # msr nzcv, x18
 
     if mnemonic in {"adds", "adcs", "cmn", "subs", "rsbs", "rscs", "sbcs", "cmp"}:
-        if mnemonic in {"cmn", "cmp"}:
-            load(17, 0)
-            load(18, 1)
-        elif len(operands) == 2:
-            load(17, 0)
-            load(18, 1)
-        else:
-            load(17, 1)
-            load(18, 2)
-        if mnemonic in {"adcs", "rscs", "sbcs"}:
-            words.append(0xD51B4200 | 16)  # msr nzcv, x16
-        subtract = mnemonic in {"subs", "rsbs", "rscs", "sbcs", "cmp"}
-        reverse = mnemonic in {"rsbs", "rscs"}
-        left, right = (18, 17) if reverse else (17, 18)
-        if mnemonic in {"adcs", "rscs", "sbcs"}:
-            base = 0x3A000000 if not subtract else 0x7A000000
-            words.append(base | (right << 16) | (left << 5) | 31)
-        else:
+        left_index = (
+            0 if mnemonic in {"cmn", "cmp"} or len(operands) == 2 else 1
+        )
+        right_index = len(operands) - 1
+        shift = arm32_shifted_operand_spec(operands[right_index])
+
+        def finish_arithmetic() -> None:
+            words.extend(_mov_imm64(20, state_address))
             words.append(
-                _add_sub_register(
-                    31, left, right, subtract=subtract, set_flags=True
+                _load_unsigned(
+                    17, 20, 8 * (left_index + 1), is_64=False
                 )
+            )
+            if mnemonic in {"adcs", "rscs", "sbcs"}:
+                words.append(0xD51B4200 | 16)  # msr nzcv, x16
+            subtract = mnemonic in {"subs", "rsbs", "rscs", "sbcs", "cmp"}
+            reverse = mnemonic in {"rsbs", "rscs"}
+            left, right = (18, 17) if reverse else (17, 18)
+            if mnemonic in {"adcs", "rscs", "sbcs"}:
+                base = 0x3A000000 if not subtract else 0x7A000000
+                words.append(base | (right << 16) | (left << 5) | 31)
+            else:
+                words.append(
+                    _add_sub_register(
+                        31, left, right, subtract=subtract, set_flags=True
+                    )
+                )
+
+        if shift is None:
+            load(18, right_index)
+            finish_arithmetic()
+        elif shift[1] == "immediate":
+            load(18, right_index)
+            _emit_immediate_shifted_operand(
+                words=words,
+                shift_name=shift[0],
+                amount=int(shift[2]),
+            )
+            finish_arithmetic()
+        else:
+            load(17, right_index)
+            load(18, len(operands))
+            _emit_register_shift_step(
+                words=words,
+                mnemonic=f"{shift[0]}s",
+                finish_zero=finish_arithmetic,
+                finish_nonzero=finish_arithmetic,
             )
     elif mnemonic == "movs":
         load(17, 1)
         words.append(_logical_register("ands", 31, 17, 17, is_64=False))
         finish_partial(preserve=0x3000_0000)
     elif mnemonic in {"ands", "bics", "eors", "mvns", "orrs", "teq", "tst"}:
-        if mnemonic in {"teq", "tst"}:
-            load(17, 0)
-            load(18, 1)
-        elif mnemonic == "mvns":
-            load(18, 1)
-            words.append(_logical_register("orn", 17, 31, 18, is_64=False))
-        elif len(operands) == 2:
-            load(17, 0)
-            load(18, 1)
+        right_index = len(operands) - 1
+        shift = arm32_shifted_operand_spec(operands[right_index])
+
+        def finish_logical(
+            *, preserve: int, carry_source: tuple[int, int] | None = None
+        ) -> None:
+            if mnemonic == "mvns":
+                words.append(
+                    _logical_register("orn", 18, 31, 18, is_64=False)
+                )
+            else:
+                left_index = (
+                    0 if mnemonic in {"teq", "tst"} or len(operands) == 2 else 1
+                )
+                words.extend(_mov_imm64(20, state_address))
+                words.append(
+                    _load_unsigned(
+                        20, 20, 8 * (left_index + 1), is_64=False
+                    )
+                )
+                operation = {
+                    "ands": "and",
+                    "bics": "bic",
+                    "eors": "eor",
+                    "orrs": "orr",
+                    "teq": "eor",
+                    "tst": "and",
+                }[mnemonic]
+                words.append(
+                    _logical_register(
+                        operation, 18, 20, 18, is_64=False
+                    )
+                )
+            words.append(
+                _logical_register("ands", 31, 18, 18, is_64=False)
+            )
+            finish_partial(preserve=preserve, carry_source=carry_source)
+
+        if shift is None:
+            load(18, right_index)
+            if operands[right_index].get("type") != "immediate" or immediate_carry == "preserve":
+                finish_logical(preserve=0x3000_0000)
+            elif immediate_carry in {0, 1}:
+                if immediate_carry:
+                    words.extend(_mov_imm64(17, 1))
+                finish_logical(
+                    preserve=0x1000_0000,
+                    carry_source=(17, 0) if immediate_carry else None,
+                )
+            else:  # pragma: no cover - constructor validates this ownership
+                raise ValueError("logical immediate carry owner is missing")
+        elif shift[1] == "immediate":
+            load(18, right_index)
+            _emit_immediate_shifted_operand(
+                words=words,
+                shift_name=shift[0],
+                amount=int(shift[2]),
+            )
+            finish_logical(preserve=0x1000_0000, carry_source=(17, 0))
         else:
-            load(17, 1)
-            load(18, 2)
-        if mnemonic in {"ands", "tst"}:
-            words.append(_logical_register("and", 17, 17, 18, is_64=False))
-        elif mnemonic == "bics":
-            words.append(_logical_register("bic", 17, 17, 18, is_64=False))
-        elif mnemonic in {"eors", "teq"}:
-            words.append(_logical_register("eor", 17, 17, 18, is_64=False))
-        elif mnemonic == "orrs":
-            words.append(_logical_register("orr", 17, 17, 18, is_64=False))
-        words.append(_logical_register("ands", 31, 17, 17, is_64=False))
-        finish_partial(preserve=0x3000_0000)
+            load(17, right_index)
+            load(18, len(operands))
+            _emit_register_shift_step(
+                words=words,
+                mnemonic=f"{shift[0]}s",
+                finish_zero=lambda: finish_logical(preserve=0x3000_0000),
+                finish_nonzero=lambda: finish_logical(
+                    preserve=0x1000_0000, carry_source=(17, 0)
+                ),
+            )
     elif mnemonic in {"lsls", "lsrs", "asrs", "rors"}:
         amount_operand = operands[-1]
         source_index = 0 if len(operands) == 2 else 1
@@ -1077,7 +1398,20 @@ def _executable_integer_flag_step(
             _emit_register_shift_step(
                 words=words,
                 mnemonic=mnemonic,
-                finish_partial=finish_partial,
+                finish_zero=lambda: (
+                    words.append(
+                        _logical_register("ands", 31, 18, 18, is_64=False)
+                    ),
+                    finish_partial(preserve=0x3000_0000),
+                ),
+                finish_nonzero=lambda: (
+                    words.append(
+                        _logical_register("ands", 31, 18, 18, is_64=False)
+                    ),
+                    finish_partial(
+                        preserve=0x1000_0000, carry_source=(17, 0)
+                    ),
+                ),
             )
         else:
             return None
@@ -1093,11 +1427,41 @@ def _executable_integer_flag_step(
     return _words(words)
 
 
+def _emit_immediate_shifted_operand(
+    *, words: list[int], shift_name: str, amount: int
+) -> None:
+    """Shift W18 and leave its ARM shifter carry in bit zero of W17."""
+
+    if shift_name == "lsl":
+        words.append(_ubfx32(17, 18, 32 - amount, 1))
+        words.append(_lsl32(18, 18, amount))
+    elif shift_name == "lsr":
+        words.append(_ubfx32(17, 18, amount - 1, 1))
+        words.append(
+            _lsr32(18, 18, amount) if amount < 32 else 0x2A1F03F2
+        )
+    elif shift_name == "asr":
+        words.append(_ubfx32(17, 18, amount - 1, 1))
+        words.append(_asr32(18, 18, min(amount, 31)))
+    elif shift_name == "ror":
+        words.append(_ror32(18, 18, amount))
+        words.append(_ubfx32(17, 18, 31, 1))
+    elif shift_name == "rrx":
+        words.append(_ubfx32(17, 18, 0, 1))
+        words.append(_lsr32(18, 18, 1))
+        words.append(_ubfx64(20, 16, 29, 1))
+        words.append(_lsl64(20, 20, 31))
+        words.append(_logical_register("orr", 18, 18, 20, is_64=False))
+    else:  # pragma: no cover - normalized matcher owns the closed set
+        raise ValueError("unsupported shifted logical operand")
+
+
 def _emit_register_shift_step(
     *,
     words: list[int],
     mnemonic: str,
-    finish_partial: Any,
+    finish_zero: Any,
+    finish_nonzero: Any,
 ) -> None:
     """Emit register-controlled ARM32 shift result and NZCV ownership."""
 
@@ -1151,16 +1515,14 @@ def _emit_register_shift_step(
 
     nonzero_finish = len(words)
     _patch_unconditional_branch(words, nonzero_finish_branch, nonzero_finish)
-    words.append(_logical_register("ands", 31, 18, 18, is_64=False))
-    finish_partial(preserve=0x1000_0000, carry_source=(17, 0))
+    finish_nonzero()
     done_branch = len(words)
     words.append(0)  # b done
 
     zero_count = len(words)
     _patch_compare_and_branch_zero(words, zero_branch, zero_count, register=18)
     words.append(0x2A1103F2)  # mov w18, w17
-    words.append(_logical_register("ands", 31, 18, 18, is_64=False))
-    finish_partial(preserve=0x3000_0000)
+    finish_zero()
     _patch_unconditional_branch(words, done_branch, len(words))
 
 
