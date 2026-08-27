@@ -103,6 +103,7 @@ from armport.mproj_cfg import (
     normalized_cfg_effect_digest,
     pair_cfg_regions,
     pair_state_bound_return_cfg_regions,
+    source_path_infeasibility_certificates,
     source_control_flow_region,
 )
 from armport.mproj_exit_automaton import MprojPairedExitAutomaton
@@ -165,6 +166,7 @@ from armport.mproj_unit_campaign_stream import (
     assemble_mproj_verification_unit_campaign_streaming,
 )
 from armport.mproj_memory_events import (
+    _pair_or_coalesce_memory_events,
     analyze_ordered_memory_access_contracts,
     arm_condition_holds,
     cache_memory_events,
@@ -1403,6 +1405,7 @@ class MilestoneRTests(unittest.TestCase):
         self.assertEqual(
             {item["fault_adjust_offset"] for item in fault_metadata}, {-8}
         )
+
         accesses = _typed_memory_access_descriptors(
             contracts=contracts,
             source_effects=(source_effect,),
@@ -1446,6 +1449,57 @@ class MilestoneRTests(unittest.TestCase):
         )
         self.assertEqual(
             eligible_plan["eligible_source_instructions"], 1
+        )
+
+    def test_memory_pairing_recovers_reordered_block_transfer_addresses(self) -> None:
+        def source_event(displacement: int, ordinal: int) -> dict[str, object]:
+            return {
+                "access_class": "write",
+                "access_size": 4,
+                "source_address": {
+                    "base": "sp",
+                    "index": None,
+                    "displacement": displacement,
+                    "scale": 1,
+                    "shift_type": 0,
+                    "shift_value": 0,
+                },
+                "source_writeback": True,
+                "source_effect_id": "push-effect",
+                "source_event_subordinal": ordinal,
+                "semantic_kind": "ordinary",
+                "memory_ordering": "relaxed",
+                "exclusive_monitor_identity": None,
+                "status_result_register": None,
+            }
+
+        def cache_event(displacement: int, ordinal: int) -> dict[str, object]:
+            return {
+                "access_class": "write",
+                "access_size": 4,
+                "cache_base": "x13",
+                "cache_index": None,
+                "cache_displacement": displacement,
+                "cache_event_subordinal": ordinal,
+                "semantic_kind": "ordinary",
+                "memory_ordering": "relaxed",
+                "exclusive_monitor_identity": None,
+                "status_result_register": None,
+            }
+
+        paired = _pair_or_coalesce_memory_events(
+            [source_event(-16 + 4 * ordinal, ordinal) for ordinal in range(4)],
+            [
+                cache_event(-8, 0),
+                cache_event(-8, 1),
+                cache_event(-16, 0),
+                cache_event(-16, 1),
+            ],
+        )
+        self.assertIsNotNone(paired)
+        self.assertEqual(
+            [source["source_event_subordinal"] for source, _ in paired or ()],
+            [2, 3, 0, 1],
         )
 
     def test_single_fp_transfer_admission_plan_is_identity_bound(self) -> None:
@@ -1853,6 +1907,579 @@ class MilestoneRTests(unittest.TestCase):
         self.assertEqual(dict(taken.gpr_overrides)[1], 5)
         self.assertEqual(taken.derivation, "backward_cmp_live_inputs")
 
+    def test_directed_cfg_recipe_backsolves_integer_flag_writers(self) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(0x1400 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(2)
+        )
+        cases = (
+            (
+                "orrs",
+                [
+                    {"type": "register", "name": "r0"},
+                    {"type": "register", "name": "r1"},
+                    {
+                        "type": "register",
+                        "name": "r2",
+                        "shift_type": 2,
+                        "shift_value": 31,
+                    },
+                ],
+            ),
+            (
+                "lsls",
+                [
+                    {"type": "register", "name": "r0"},
+                    {
+                        "type": "register",
+                        "name": "r1",
+                        "shift_type": 2,
+                        "shift_value": 9,
+                    },
+                ],
+            ),
+        )
+        for mnemonic, operands in cases:
+            with self.subTest(mnemonic=mnemonic):
+                effects = (
+                    {
+                        "side": "arm32_source",
+                        "mnemonic": mnemonic,
+                        "register_reads": ["r1", "r2"],
+                        "register_writes": ["r0"],
+                        "operands": operands,
+                    },
+                    {
+                        "side": "arm32_source",
+                        "mnemonic": "bne",
+                        "register_reads": ["cpsr"],
+                        "register_writes": ["pc"],
+                        "operands": [],
+                        "control_flow": {
+                            "kind": "conditional_direct_branch",
+                            "mnemonic": "bne",
+                            "target_guest_pc": 0x1410,
+                        },
+                    },
+                )
+                recipes, rejected = build_directed_path_recipes(
+                    source_instructions=instructions,
+                    effects=effects,
+                )
+                self.assertEqual(rejected, ())
+                self.assertEqual(
+                    {item.desired_outcome for item in recipes},
+                    {"taken", "fallthrough"},
+                )
+                self.assertTrue(
+                    all("exact_flag_inputs" in item.derivation for item in recipes)
+                )
+
+    def test_directed_cfg_recipe_backsolves_cmn_modular_zero(self) -> None:
+        def branch(start: int) -> dict[str, object]:
+            return {
+                "side": "arm32_source",
+                "mnemonic": "beq",
+                "register_reads": ["cpsr"],
+                "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch",
+                    "mnemonic": "beq",
+                    "target_guest_pc": start + 0x10,
+                },
+            }
+
+        for start, immediate in ((0x3F63C, 2), (0xC344C, 139)):
+            with self.subTest(immediate=immediate):
+                instructions = tuple(
+                    MprojSourceInstruction(
+                        start + ordinal * 4, MprojIsaState.ARM, 4
+                    )
+                    for ordinal in range(2)
+                )
+                effects = (
+                    {
+                        "side": "arm32_source",
+                        "mnemonic": "cmn",
+                        "register_reads": ["r0"],
+                        "register_writes": ["cpsr"],
+                        "operands": [
+                            {"type": "register", "name": "r0"},
+                            {"type": "immediate", "value": immediate},
+                        ],
+                    },
+                    branch(start),
+                )
+                recipes, rejected = build_directed_path_recipes(
+                    source_instructions=instructions,
+                    effects=effects,
+                )
+                self.assertEqual(rejected, ())
+                self.assertEqual(
+                    {item.desired_outcome for item in recipes},
+                    {"taken", "fallthrough"},
+                )
+                taken = next(
+                    item for item in recipes if item.desired_outcome == "taken"
+                )
+                self.assertEqual(
+                    dict(taken.gpr_overrides)[0],
+                    (-immediate) & 0xFFFF_FFFF,
+                )
+
+        prefixed_effects = (
+            {
+                "side": "arm32_source",
+                "mnemonic": "mov",
+                "register_reads": [],
+                "register_writes": ["r4"],
+                "operands": [
+                    {"type": "register", "name": "r4"},
+                    {"type": "immediate", "value": 7},
+                ],
+            },
+            {
+                "side": "arm32_source",
+                "mnemonic": "cmn",
+                "register_reads": ["r0"],
+                "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {"type": "immediate", "value": 17},
+                ],
+            },
+            branch(0x7004),
+        )
+        prefixed_recipes, prefixed_rejected = build_directed_path_recipes(
+            source_instructions=tuple(
+                MprojSourceInstruction(
+                    0x7000 + ordinal * 4, MprojIsaState.ARM, 4
+                )
+                for ordinal in range(3)
+            ),
+            effects=prefixed_effects,
+        )
+        self.assertEqual(prefixed_rejected, ())
+        prefixed_taken = next(
+            item for item in prefixed_recipes
+            if item.branch_guest_pc == 0x7008
+            and item.desired_outcome == "taken"
+        )
+        self.assertEqual(
+            dict(prefixed_taken.gpr_overrides)[0],
+            (-17) & 0xFFFF_FFFF,
+        )
+
+        near_miss_effects = (
+            {
+                "side": "arm32_source",
+                "mnemonic": "cmn",
+                "register_reads": ["r0"],
+                "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {
+                        "type": "immediate",
+                        "value": 2,
+                        "shift_type": 7,
+                        "shift_value": 1,
+                    },
+                ],
+            },
+            branch(0x3F63C),
+        )
+        near_miss, near_miss_rejected = build_directed_path_recipes(
+            source_instructions=(
+                MprojSourceInstruction(0x3F63C, MprojIsaState.ARM, 4),
+                MprojSourceInstruction(0x3F640, MprojIsaState.ARM, 4),
+            ),
+            effects=near_miss_effects,
+        )
+        self.assertEqual(near_miss, ())
+        self.assertEqual(len(near_miss_rejected), 2)
+
+    def test_directed_cfg_recipe_preserves_local_tst_for_predicated_moves(self) -> None:
+        effects = (
+            {
+                "side": "arm32_source",
+                "mnemonic": "tst",
+                "register_reads": ["r3"],
+                "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "immediate", "value": 2},
+                ],
+            },
+            {
+                "side": "arm32_source",
+                "mnemonic": "movne",
+                "register_reads": [],
+                "register_writes": ["r3"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "immediate", "value": 3},
+                ],
+            },
+            {
+                "side": "arm32_source",
+                "mnemonic": "moveq",
+                "register_reads": [],
+                "register_writes": ["r3"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "immediate", "value": 9},
+                ],
+            },
+            {
+                "side": "arm32_source",
+                "mnemonic": "cmp",
+                "register_reads": ["r3", "r0"],
+                "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "register", "name": "r0"},
+                ],
+            },
+            {
+                "side": "arm32_source",
+                "mnemonic": "movhs",
+                "register_reads": ["r0"],
+                "register_writes": ["r3"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "register", "name": "r0"},
+                ],
+            },
+        )
+        instructions = tuple(
+            MprojSourceInstruction(0x6200 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(len(effects))
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=effects,
+        )
+        self.assertEqual(rejected, ())
+        self.assertEqual(
+            {
+                (item.branch_guest_pc, item.desired_outcome)
+                for item in recipes
+            },
+            {
+                (0x6204, "fallthrough"), (0x6204, "taken"),
+                (0x6208, "fallthrough"), (0x6208, "taken"),
+                (0x6210, "fallthrough"), (0x6210, "taken"),
+            },
+        )
+
+        entry_v_effects = (
+            {
+                "side": "arm32_source", "mnemonic": "tst",
+                "register_reads": ["r2"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r2"},
+                    {"type": "immediate", "value": 1},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "movvs",
+                "register_reads": [], "register_writes": ["r1"],
+                "operands": [
+                    {"type": "register", "name": "r1"},
+                    {"type": "immediate", "value": 1},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["r1"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r1"},
+                    {"type": "immediate", "value": 1},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "beq",
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch",
+                    "mnemonic": "beq", "target_guest_pc": 0x6320,
+                },
+            },
+        )
+        _, entry_v_rejected = build_directed_path_recipes(
+            source_instructions=tuple(
+                MprojSourceInstruction(
+                    0x6300 + ordinal * 4, MprojIsaState.ARM, 4
+                )
+                for ordinal in range(len(entry_v_effects))
+            ),
+            effects=entry_v_effects,
+        )
+        self.assertTrue(
+            any(item["guest_pc"] == 0x630C for item in entry_v_rejected)
+        )
+
+        predicated_writer_effects = (
+            {
+                **entry_v_effects[0],
+                "mnemonic": "tstne",
+                "register_reads": ["cpsr", "r2"],
+            },
+            *entry_v_effects[1:],
+        )
+        _, predicated_writer_rejected = build_directed_path_recipes(
+            source_instructions=tuple(
+                MprojSourceInstruction(
+                    0x6300 + ordinal * 4, MprojIsaState.ARM, 4
+                )
+                for ordinal in range(len(predicated_writer_effects))
+            ),
+            effects=predicated_writer_effects,
+        )
+        self.assertTrue(
+            any(item["guest_pc"] == 0x630C for item in predicated_writer_rejected)
+        )
+
+    def test_directed_cfg_recipe_certifies_infeasible_sequential_branch_outcome(
+        self,
+    ) -> None:
+        def compare(immediate: int) -> dict[str, object]:
+            return {
+                "side": "arm32_source",
+                "mnemonic": "cmp",
+                "register_reads": ["r7"],
+                "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r7"},
+                    {"type": "immediate", "value": immediate},
+                ],
+            }
+
+        def branch(mnemonic: str, target: int) -> dict[str, object]:
+            return {
+                "side": "arm32_source",
+                "mnemonic": mnemonic,
+                "register_reads": ["cpsr"],
+                "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch",
+                    "mnemonic": mnemonic,
+                    "target_guest_pc": target,
+                },
+            }
+
+        instructions = tuple(
+            MprojSourceInstruction(0x8CDD8 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(3)
+        )
+        effects = (
+            compare(0),
+            branch("bhi", 0x8D228),
+            branch("beq", 0x8D258),
+        )
+        certificates = source_path_infeasibility_certificates(
+            instructions=instructions,
+            effects=effects,
+        )
+        self.assertEqual(len(certificates), 1)
+        self.assertEqual(
+            (certificates[0]["branch_guest_pc"], certificates[0]["outcome"]),
+            ("0x8cde0", "fallthrough"),
+        )
+        self.assertEqual(certificates[0]["reachable_nzcv"], [6])
+
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=effects,
+        )
+        self.assertEqual(rejected, ())
+        self.assertEqual(
+            {
+                (item.branch_guest_pc, item.desired_outcome)
+                for item in recipes
+            },
+            {
+                (0x8CDDC, "fallthrough"),
+                (0x8CDDC, "taken"),
+                (0x8CDE0, "taken"),
+            },
+        )
+
+        near_miss = (compare(1), effects[1], effects[2])
+        self.assertEqual(
+            source_path_infeasibility_certificates(
+                instructions=instructions,
+                effects=near_miss,
+            ),
+            (),
+        )
+        predicated_compare = (
+            {**compare(0), "mnemonic": "cmpne"},
+            effects[1],
+            effects[2],
+        )
+        self.assertEqual(
+            source_path_infeasibility_certificates(
+                instructions=instructions,
+                effects=predicated_compare,
+            ),
+            (),
+        )
+
+        interrupted_instructions = tuple(
+            MprojSourceInstruction(0x8CDD8 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(4)
+        )
+        unconditional = {
+            "side": "arm32_source",
+            "mnemonic": "b",
+            "register_reads": [],
+            "register_writes": [],
+            "operands": [],
+            "control_flow": {
+                "kind": "unconditional_direct_branch",
+                "target_guest_pc": 0x8D300,
+            },
+        }
+        self.assertEqual(
+            source_path_infeasibility_certificates(
+                instructions=interrupted_instructions,
+                effects=(compare(0), effects[1], unconditional, effects[2]),
+            ),
+            (),
+        )
+        self.assertEqual(
+            source_path_infeasibility_certificates(
+                instructions=interrupted_instructions,
+                effects=(
+                    *effects,
+                    {
+                        "side": "arm32_source",
+                        "mnemonic": "nop",
+                        "register_reads": [],
+                        "register_writes": [],
+                        "operands": [],
+                    },
+                ),
+            ),
+            (),
+        )
+
+    def test_directed_cfg_recipe_propagates_entry_nzcv_through_predicated_load(
+        self,
+    ) -> None:
+        def load(*, writeback: bool = False) -> dict[str, object]:
+            return {
+                "side": "arm32_source",
+                "mnemonic": "ldrbne",
+                "register_reads": ["sp"],
+                "register_writes": ["r3"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {
+                        "type": "memory",
+                        "base": "sp",
+                        "displacement": 748,
+                        "index": None,
+                        "scale": 1,
+                        "shift_type": 0,
+                        "shift_value": 0,
+                    },
+                ],
+                "writeback": writeback,
+            }
+
+        effects = (
+            load(),
+            {
+                "side": "arm32_source",
+                "mnemonic": "tst",
+                "register_reads": ["r3"],
+                "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "immediate", "value": 32},
+                ],
+            },
+            {
+                "side": "arm32_source",
+                "mnemonic": "moveq",
+                "register_reads": [],
+                "register_writes": ["r1"],
+                "operands": [
+                    {"type": "register", "name": "r1"},
+                    {"type": "immediate", "value": 1},
+                ],
+            },
+            {
+                "side": "arm32_source",
+                "mnemonic": "movne",
+                "register_reads": [],
+                "register_writes": ["r1"],
+                "operands": [
+                    {"type": "register", "name": "r1"},
+                    {"type": "immediate", "value": 2},
+                ],
+            },
+            {
+                "side": "arm32_source",
+                "mnemonic": "ands",
+                "register_reads": ["r3", "r7"],
+                "register_writes": ["r3", "cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "register", "name": "r7"},
+                    {"type": "immediate", "value": 6},
+                ],
+            },
+        )
+        instructions = tuple(
+            MprojSourceInstruction(0x6400 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(len(effects))
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=effects,
+        )
+        self.assertEqual(rejected, ())
+        by_outcome = {
+            (item.branch_guest_pc, item.desired_outcome): item
+            for item in recipes
+        }
+        self.assertEqual(
+            set(by_outcome),
+            {
+                (0x6400, "fallthrough"), (0x6400, "taken"),
+                (0x6408, "fallthrough"), (0x6408, "taken"),
+                (0x640C, "fallthrough"), (0x640C, "taken"),
+            },
+        )
+        stack_offset = 0x8000 + 748
+        loaded_values = {
+            key: dict(recipe.guest_stack_u32_overrides)[stack_offset]
+            for key, recipe in by_outcome.items()
+            if key[0] in {0x6408, 0x640C}
+        }
+        self.assertFalse(loaded_values[(0x6408, "taken")] & 32)
+        self.assertFalse(loaded_values[(0x640C, "fallthrough")] & 32)
+        self.assertTrue(loaded_values[(0x6408, "fallthrough")] & 32)
+        self.assertTrue(loaded_values[(0x640C, "taken")] & 32)
+
+        near_miss, near_miss_rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=(load(writeback=True), *effects[1:]),
+        )
+        self.assertFalse(
+            any(item.branch_guest_pc in {0x6408, 0x640C} for item in near_miss)
+        )
+        self.assertEqual(
+            {item["guest_pc"] for item in near_miss_rejected},
+            {0x6408, 0x640C},
+        )
+
     def test_directed_predicate_recipe_drives_vmrs_from_fpscr_nzcv(self) -> None:
         instructions = tuple(
             MprojSourceInstruction(pc, MprojIsaState.ARM, 4)
@@ -2075,6 +2702,1033 @@ class MilestoneRTests(unittest.TestCase):
             8,
         )
 
+    def test_directed_cfg_recipe_accounts_for_push_stack_prefix(self) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(0x1D00 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(4)
+        )
+        effects = (
+            {
+                "effect_id": "a" * 64,
+                "side": "arm32_source", "guest_pc": "0x1d00",
+                "isa_state": "arm", "mnemonic": "push",
+                "register_reads": ["sp", "r4", "r5"],
+                "register_writes": ["sp"],
+                "operands": [
+                    {"type": "register", "name": "r4"},
+                    {"type": "register", "name": "r5"},
+                ],
+                "writeback": True,
+            },
+            {
+                "effect_id": "b" * 64,
+                "side": "arm32_source", "guest_pc": "0x1d04",
+                "isa_state": "arm", "mnemonic": "ldr",
+                "register_reads": ["sp"], "register_writes": ["r0"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {
+                        "type": "memory", "base": "sp", "index": None,
+                        "displacement": 8, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+                "writeback": False,
+            },
+            {
+                "effect_id": "c" * 64,
+                "side": "arm32_source", "guest_pc": "0x1d08",
+                "isa_state": "arm", "mnemonic": "cmp",
+                "register_reads": ["r0"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {"type": "immediate", "value": 0},
+                ],
+                "flags": {"writes_nzcv": True},
+            },
+            {
+                "effect_id": "d" * 64,
+                "side": "arm32_source", "guest_pc": "0x1d0c",
+                "isa_state": "arm", "mnemonic": "beq",
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": "beq",
+                    "target_guest_pc": 0x1E00,
+                },
+            },
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=effects
+        )
+        self.assertEqual(rejected, ())
+        taken = next(item for item in recipes if item.desired_outcome == "taken")
+        self.assertEqual(dict(taken.guest_stack_u32_overrides), {0x8000: 0})
+
+    def test_directed_cfg_recipe_patches_exact_writable_elf_load(self) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(0x2400 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(5)
+        )
+        literal_effect_id = "a" * 64
+        effects = (
+            {
+                "side": "arm32_source", "effect_id": literal_effect_id,
+                "guest_pc": "0x2400", "isa_state": "arm", "mnemonic": "ldr",
+                "register_reads": ["pc"], "register_writes": ["r3"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {
+                        "type": "memory", "base": "pc", "index": None,
+                        "displacement": 0, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+            },
+            {
+                "side": "arm32_source", "guest_pc": "0x2404",
+                "isa_state": "arm", "mnemonic": "add",
+                "register_reads": ["pc", "r3"], "register_writes": ["r3"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "register", "name": "pc"},
+                    {"type": "register", "name": "r3"},
+                ],
+            },
+            {
+                "side": "arm32_source", "guest_pc": "0x2408",
+                "isa_state": "arm", "mnemonic": "ldr",
+                "register_reads": ["r3"], "register_writes": ["r0"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {
+                        "type": "memory", "base": "r3", "index": None,
+                        "displacement": 0, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+            },
+            {
+                "side": "arm32_source", "guest_pc": "0x240c",
+                "isa_state": "arm", "mnemonic": "cmp",
+                "register_reads": ["r0"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {"type": "immediate", "value": 8},
+                ],
+            },
+            {
+                "side": "arm32_source", "guest_pc": "0x2410",
+                "isa_state": "arm", "mnemonic": "beq",
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": "beq",
+                    "target_guest_pc": 0x2500,
+                },
+            },
+            {
+                "side": "architectural_contract",
+                "kind": "immutable_literal_address_materialization",
+                "materialization_kind": "literal_value",
+                "source_effect_id": literal_effect_id,
+                "literal_bytes": "f40f0000",
+            },
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=effects,
+            writable_elf_ranges=((0x3400, 0x3500),),
+        )
+        self.assertEqual(rejected, ())
+        taken = next(item for item in recipes if item.desired_outcome == "taken")
+        self.assertEqual(dict(taken.elf_memory_u32_overrides), {0x3400: 8})
+        state = materialize_mproj_generated_state(
+            key=MprojDispatchKey(0x2400, MprojIsaState.ARM, 0),
+            recipe=generate_mproj_state_recipes(0x4E5334)[0],
+        )
+        materialized = _materialize_directed_path_state(
+            state=state, recipe=taken
+        )
+        self.assertEqual(
+            {item.address: item.data for item in materialized.elf_memory_patches},
+            {0x3400: (8).to_bytes(4, "little")},
+        )
+        near_miss, near_miss_rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=effects,
+            writable_elf_ranges=((0x3500, 0x3600),),
+        )
+        self.assertEqual(near_miss, ())
+        self.assertEqual(len(near_miss_rejected), 2)
+
+    def test_directed_cfg_recipe_resolves_pc_relative_elf_chain(self) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(0x3000 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(5)
+        )
+        literal_value = 0x1FF4
+        effects = (
+            {
+                "side": "arm32_source", "guest_pc": "0x3000",
+                "isa_state": "arm", "mnemonic": "ldr",
+                "register_reads": ["pc"], "register_writes": ["r3"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {
+                        "type": "memory", "base": "pc", "index": None,
+                        "displacement": 0x100, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+                "writeback": False,
+            },
+            {
+                "side": "arm32_source", "guest_pc": "0x3004",
+                "isa_state": "arm", "mnemonic": "add",
+                "register_reads": ["pc", "r3"], "register_writes": ["r3"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "register", "name": "pc"},
+                    {"type": "register", "name": "r3"},
+                ],
+                "writeback": False,
+            },
+            {
+                "side": "arm32_source", "guest_pc": "0x3008",
+                "isa_state": "arm", "mnemonic": "ldr",
+                "register_reads": ["r3"], "register_writes": ["r0"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {
+                        "type": "memory", "base": "r3", "index": None,
+                        "displacement": 0, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+                "writeback": False,
+            },
+            {
+                "side": "arm32_source", "guest_pc": "0x300c",
+                "isa_state": "arm", "mnemonic": "cmp",
+                "register_reads": ["r0"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {"type": "immediate", "value": 8},
+                ],
+            },
+            {
+                "side": "arm32_source", "guest_pc": "0x3010",
+                "isa_state": "arm", "mnemonic": "beq",
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": "beq",
+                    "target_guest_pc": 0x3100,
+                },
+            },
+        )
+        immutable = ((0x3108, literal_value.to_bytes(4, "little")),)
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=effects,
+            writable_elf_ranges=((0x5000, 0x5100),),
+            immutable_elf_regions=immutable,
+        )
+        self.assertEqual(rejected, ())
+        self.assertEqual(
+            {
+                item.desired_outcome
+                for item in recipes
+                if item.branch_guest_pc == 0x3010
+            },
+            {"taken", "fallthrough"},
+        )
+        for item in recipes:
+            self.assertEqual(
+                dict(item.elf_memory_u32_overrides),
+                {0x5000: 8 if item.desired_outcome == "taken" else 7},
+            )
+
+        near_miss, near_miss_rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=effects,
+            writable_elf_ranges=((0x5004, 0x5100),),
+            immutable_elf_regions=immutable,
+        )
+        self.assertEqual(near_miss, ())
+        self.assertEqual(len(near_miss_rejected), 2)
+
+    def test_directed_cfg_recipe_handles_predicated_comparison_and_shared_index(self) -> None:
+        def load(destination: str, base: str) -> dict[str, object]:
+            return {
+                "side": "arm32_source", "mnemonic": "ldrb",
+                "register_reads": [base, "r3"],
+                "register_writes": [destination],
+                "operands": [
+                    {"type": "register", "name": destination},
+                    {
+                        "type": "memory", "base": base, "index": "r3",
+                        "displacement": 0, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+                "writeback": False,
+            }
+
+        instructions = tuple(
+            MprojSourceInstruction(0x3500 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(4)
+        )
+        effects = (
+            load("ip", "r0"),
+            load("r4", "r1"),
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["ip", "r4"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "ip"},
+                    {"type": "register", "name": "r4"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "bne",
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": "bne",
+                    "target_guest_pc": 0x3600,
+                },
+            },
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=effects
+        )
+        self.assertEqual(rejected, ())
+        branch_recipes = [
+            item for item in recipes if item.branch_guest_pc == 0x350C
+        ]
+        self.assertEqual(
+            {item.desired_outcome for item in branch_recipes},
+            {"taken", "fallthrough"},
+        )
+        self.assertTrue(all(len(item.guest_data_u32_overrides) == 2 for item in branch_recipes))
+        self.assertTrue(all(dict(item.gpr_overrides)[3] == 0 for item in branch_recipes))
+
+        predicated_instructions = tuple(
+            MprojSourceInstruction(0x3600 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(3)
+        )
+        predicated_effects = (
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["r3"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "immediate", "value": 32},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "cmpne",
+                "register_reads": ["r3"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "immediate", "value": 9},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "bne",
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": "bne",
+                    "target_guest_pc": 0x3700,
+                },
+            },
+        )
+        predicated_recipes, predicated_rejected = build_directed_path_recipes(
+            source_instructions=predicated_instructions,
+            effects=predicated_effects,
+        )
+        self.assertEqual(predicated_rejected, ())
+        self.assertEqual(
+            {
+                item.desired_outcome
+                for item in predicated_recipes
+                if item.branch_guest_pc == 0x3608
+            },
+            {"taken", "fallthrough"},
+        )
+
+        near_miss_effects = (
+            load("ip", "r0"),
+            {
+                "side": "arm32_source", "mnemonic": "ldr",
+                "register_reads": ["r3"], "register_writes": ["r6"],
+                "operands": [
+                    {"type": "register", "name": "r6"},
+                    {
+                        "type": "memory", "base": "r3", "index": None,
+                        "displacement": 0, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+                "writeback": False,
+            },
+            load("r4", "r1"),
+            effects[2],
+            effects[3],
+        )
+        near_miss, near_miss_rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=near_miss_effects
+        )
+        self.assertEqual(near_miss, ())
+        self.assertTrue(near_miss_rejected)
+
+    def test_directed_cfg_recipe_handles_narrow_sign_extension_boundaries(self) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(0x3800 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(5)
+        )
+        effects = (
+            {
+                "side": "arm32_source", "mnemonic": "add",
+                "register_reads": ["r3", "r0"], "register_writes": ["r3"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "register", "name": "r3"},
+                    {"type": "register", "name": "r0"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "uxth",
+                "register_reads": ["r3"], "register_writes": ["r0"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {"type": "register", "name": "r3"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "sxth",
+                "register_reads": ["r0"], "register_writes": ["ip"],
+                "operands": [
+                    {"type": "register", "name": "ip"},
+                    {"type": "register", "name": "r0"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["r3", "ip"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "register", "name": "ip"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "bne",
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": "bne",
+                    "target_guest_pc": 0x3900,
+                },
+            },
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=effects
+        )
+        self.assertEqual(rejected, ())
+        self.assertEqual(
+            {
+                item.desired_outcome
+                for item in recipes
+                if item.branch_guest_pc == 0x3810
+            },
+            {"taken", "fallthrough"},
+        )
+
+        near_miss_effects = (
+            *effects[:2],
+            {**effects[2], "mnemonic": "sxtw"},
+            *effects[3:],
+        )
+        near_miss, near_miss_rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=near_miss_effects
+        )
+        self.assertEqual(near_miss, ())
+        self.assertTrue(near_miss_rejected)
+
+    def test_directed_cfg_recipe_handles_multiword_carry_borrow_and_ldmib(self) -> None:
+        def branch_effect(mnemonic: str = "bne") -> dict[str, object]:
+            return {
+                "side": "arm32_source", "mnemonic": mnemonic,
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": mnemonic,
+                    "target_guest_pc": 0x3A00,
+                },
+            }
+
+        def recipes_for(effects: tuple[dict[str, object], ...], start: int) -> tuple:
+            instructions = tuple(
+                MprojSourceInstruction(start + ordinal * 4, MprojIsaState.ARM, 4)
+                for ordinal in range(len(effects))
+            )
+            return build_directed_path_recipes(
+                source_instructions=instructions, effects=effects
+            )
+
+        pair_load = {
+            "side": "arm32_source", "mnemonic": "ldrd",
+            "register_reads": ["sp"], "register_writes": ["r0", "r1"],
+            "operands": [
+                {"type": "register", "name": "r0"},
+                {"type": "register", "name": "r1"},
+                {
+                    "type": "memory", "base": "sp", "index": None,
+                    "displacement": 16, "scale": 1,
+                    "shift_type": 0, "shift_value": 0,
+                },
+            ],
+        }
+        carry_effects = (
+            pair_load,
+            {
+                "side": "arm32_source", "mnemonic": "adds",
+                "register_reads": ["r0", "r6"], "register_writes": ["r0"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {"type": "register", "name": "r0"},
+                    {"type": "register", "name": "r6"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "adc",
+                "register_reads": ["cpsr", "r1", "r7"],
+                "register_writes": ["cpsr", "r1"],
+                "operands": [
+                    {"type": "register", "name": "r1"},
+                    {"type": "register", "name": "r1"},
+                    {"type": "register", "name": "r7"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["r1", "r2"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r1"},
+                    {"type": "register", "name": "r2"},
+                ],
+            },
+            branch_effect(),
+        )
+        recipes, rejected = recipes_for(carry_effects, 0x3A20)
+        self.assertEqual(rejected, ())
+        self.assertEqual(
+            {item.desired_outcome for item in recipes if item.branch_guest_pc == 0x3A30},
+            {"taken", "fallthrough"},
+        )
+
+        borrow_effects = (
+            pair_load,
+            {
+                **carry_effects[1], "mnemonic": "subs",
+            },
+            {
+                **carry_effects[2], "mnemonic": "sbc",
+            },
+            carry_effects[3],
+            branch_effect(),
+        )
+        borrow_recipes, borrow_rejected = recipes_for(borrow_effects, 0x3C00)
+        self.assertEqual(borrow_rejected, ())
+        self.assertEqual(
+            {item.desired_outcome for item in borrow_recipes if item.branch_guest_pc == 0x3C10},
+            {"taken", "fallthrough"},
+        )
+
+        ldmib_effects = (
+            {
+                "side": "arm32_source", "mnemonic": "ldmib",
+                "register_reads": ["r5"], "register_writes": ["r1", "lr"],
+                "operands": [
+                    {"type": "register", "name": "r5"},
+                    {"type": "register", "name": "r1"},
+                    {"type": "register", "name": "lr"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "add",
+                "register_reads": ["r8", "lr"], "register_writes": ["r2"],
+                "operands": [
+                    {"type": "register", "name": "r2"},
+                    {"type": "register", "name": "r8"},
+                    {"type": "register", "name": "lr"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["r1", "r2"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r1"},
+                    {"type": "register", "name": "r2"},
+                ],
+            },
+            branch_effect(),
+        )
+        ldmib_recipes, ldmib_rejected = recipes_for(ldmib_effects, 0x3D00)
+        self.assertEqual(ldmib_rejected, ())
+        self.assertEqual(
+            {item.desired_outcome for item in ldmib_recipes if item.branch_guest_pc == 0x3D0C},
+            {"taken", "fallthrough"},
+        )
+
+        near_miss, near_miss_rejected = recipes_for(
+            ({**carry_effects[0]}, {**carry_effects[1], "mnemonic": "add"}, *carry_effects[2:]),
+            0x3E00,
+        )
+        self.assertEqual(near_miss, ())
+        self.assertTrue(near_miss_rejected)
+
+    def test_directed_cfg_recipe_handles_shifted_logical_flag_chains(self) -> None:
+        def instructions(start: int, count: int) -> tuple[MprojSourceInstruction, ...]:
+            return tuple(
+                MprojSourceInstruction(start + ordinal * 4, MprojIsaState.ARM, 4)
+                for ordinal in range(count)
+            )
+
+        def branch(mnemonic: str, target: int) -> dict[str, object]:
+            return {
+                "side": "arm32_source", "mnemonic": mnemonic,
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": mnemonic,
+                    "target_guest_pc": target,
+                },
+            }
+
+        shifted_effects = (
+            {
+                "side": "arm32_source", "mnemonic": "lsrs",
+                "register_reads": ["r1"], "register_writes": ["r2"],
+                "operands": [
+                    {"type": "register", "name": "r2"},
+                    {
+                        "type": "register", "name": "r1",
+                        "shift_type": 3, "shift_value": 8,
+                    },
+                ],
+            },
+            branch("beq", 0x4050),
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["r2"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r2"},
+                    {"type": "immediate", "value": 0x10000},
+                ],
+            },
+            branch("blo", 0x4060),
+        )
+        shifted_recipes, shifted_rejected = build_directed_path_recipes(
+            source_instructions=instructions(0x4000, len(shifted_effects)),
+            effects=shifted_effects,
+        )
+        self.assertEqual(shifted_rejected, ())
+        self.assertEqual(
+            {
+                (item.branch_guest_pc, item.desired_outcome)
+                for item in shifted_recipes
+            },
+            {
+                (0x4004, "taken"), (0x4004, "fallthrough"),
+                (0x400C, "taken"), (0x400C, "fallthrough"),
+            },
+        )
+
+        logical_effects = (
+            {
+                "side": "arm32_source", "mnemonic": "lsl",
+                "register_reads": ["r1"], "register_writes": ["ip"],
+                "operands": [
+                    {"type": "register", "name": "ip"},
+                    {
+                        "type": "register", "name": "r1",
+                        "shift_type": 2, "shift_value": 1,
+                    },
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "mvns",
+                "register_reads": ["ip"], "register_writes": ["ip"],
+                "operands": [
+                    {"type": "register", "name": "ip"},
+                    {
+                        "type": "register", "name": "ip",
+                        "shift_type": 1, "shift_value": 21,
+                    },
+                ],
+            },
+            branch("bne", 0x4120),
+            {
+                "side": "arm32_source", "mnemonic": "orrs",
+                "register_reads": ["r0", "r1"], "register_writes": ["ip"],
+                "operands": [
+                    {"type": "register", "name": "ip"},
+                    {"type": "register", "name": "r0"},
+                    {
+                        "type": "register", "name": "r1",
+                        "shift_type": 2, "shift_value": 12,
+                    },
+                ],
+            },
+            branch("bne", 0x4130),
+        )
+        logical_recipes, logical_rejected = build_directed_path_recipes(
+            source_instructions=instructions(0x4100, len(logical_effects)),
+            effects=logical_effects,
+        )
+        self.assertEqual(logical_rejected, ())
+        self.assertEqual(
+            {
+                (item.branch_guest_pc, item.desired_outcome)
+                for item in logical_recipes
+            },
+            {
+                (0x4108, "taken"), (0x4108, "fallthrough"),
+                (0x4110, "taken"), (0x4110, "fallthrough"),
+            },
+        )
+
+        near_miss_effects = (
+            logical_effects[0],
+            {
+                **logical_effects[1],
+                "operands": [
+                    logical_effects[1]["operands"][0],
+                    {**logical_effects[1]["operands"][1], "shift_type": 7},
+                ],
+            },
+            *logical_effects[2:],
+        )
+        near_miss, near_miss_rejected = build_directed_path_recipes(
+            source_instructions=instructions(0x4100, len(near_miss_effects)),
+            effects=near_miss_effects,
+        )
+        self.assertFalse(any(item.branch_guest_pc == 0x4108 for item in near_miss))
+        self.assertTrue(
+            any(
+                item.get("guest_pc") == 0x4108
+                or item.get("guest_pc") == "0x4108"
+                for item in near_miss_rejected
+            )
+        )
+
+    def test_directed_cfg_recipe_keeps_adjacent_narrow_loads_independent(self) -> None:
+        def branch(mnemonic: str, target: int) -> dict[str, object]:
+            return {
+                "side": "arm32_source", "mnemonic": mnemonic,
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": mnemonic,
+                    "target_guest_pc": target,
+                },
+            }
+
+        effects = (
+            {
+                "side": "arm32_source", "mnemonic": "ldrh",
+                "register_reads": ["ip", "r3"], "register_writes": ["r6"],
+                "operands": [
+                    {"type": "register", "name": "r6"},
+                    {
+                        "type": "memory", "base": "ip", "index": "r3",
+                        "displacement": 0, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "add",
+                "register_reads": ["ip", "r3"], "register_writes": ["r8"],
+                "operands": [
+                    {"type": "register", "name": "r8"},
+                    {"type": "register", "name": "ip"},
+                    {"type": "register", "name": "r3"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "add",
+                "register_reads": ["r0"], "register_writes": ["r0"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {"type": "register", "name": "r0"},
+                    {"type": "immediate", "value": 1},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["r6", "r1"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r6"},
+                    {"type": "register", "name": "r1"},
+                ],
+            },
+            branch("bgt", 0x5A894),
+            {
+                "side": "arm32_source", "mnemonic": "ldrh",
+                "register_reads": ["r8"], "register_writes": ["r6"],
+                "operands": [
+                    {"type": "register", "name": "r6"},
+                    {
+                        "type": "memory", "base": "r8", "index": None,
+                        "displacement": 2, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["r1", "r6"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r1"},
+                    {"type": "register", "name": "r6"},
+                ],
+            },
+            branch("ble", 0x5A8A0),
+        )
+        instructions = tuple(
+            MprojSourceInstruction(0x5A874 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(len(effects))
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=effects,
+        )
+        self.assertEqual(rejected, ())
+        self.assertEqual(
+            {
+                (item.branch_guest_pc, item.desired_outcome)
+                for item in recipes
+            },
+            {
+                (0x5A884, "taken"), (0x5A884, "fallthrough"),
+                (0x5A890, "taken"), (0x5A890, "fallthrough"),
+            },
+        )
+
+        near_miss_effects = (
+            *effects[:5],
+            {
+                **effects[5],
+                "operands": [
+                    effects[5]["operands"][0],
+                    {**effects[5]["operands"][1], "shift_type": 7},
+                ],
+            },
+            *effects[6:],
+        )
+        near_miss, near_miss_rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=near_miss_effects,
+        )
+        self.assertFalse(any(item.branch_guest_pc == 0x5A890 for item in near_miss))
+        self.assertTrue(
+            any(item.get("guest_pc") == 0x5A890 for item in near_miss_rejected)
+        )
+
+    def test_directed_cfg_recipe_merges_adjacent_narrow_prefix_bytes(self) -> None:
+        def branch(mnemonic: str, target: int) -> dict[str, object]:
+            return {
+                "side": "arm32_source", "mnemonic": mnemonic,
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": mnemonic,
+                    "target_guest_pc": target,
+                },
+            }
+
+        effects: list[dict[str, object]] = []
+        for displacement, mnemonic, target in (
+            (0, "ldrb", None), (0, "cmp", None), (0, "bne", 0x6010),
+            (1, "ldrb", None), (0, "cmp", None), (0, "beq", 0x6014),
+            (2, "ldrb", None), (0, "cmp", None), (0, "beq", 0x6018),
+        ):
+            if mnemonic == "ldrb":
+                effects.append(
+                    {
+                        "side": "arm32_source", "mnemonic": "ldrb",
+                        "register_reads": ["r0"], "register_writes": ["r3"],
+                        "operands": [
+                            {"type": "register", "name": "r3"},
+                            {
+                                "type": "memory", "base": "r0", "index": None,
+                                "displacement": displacement, "scale": 1,
+                                "shift_type": 0, "shift_value": 0,
+                            },
+                        ],
+                    }
+                )
+            elif mnemonic == "cmp":
+                effects.append(
+                    {
+                        "side": "arm32_source", "mnemonic": "cmp",
+                        "register_reads": ["r3"], "register_writes": ["cpsr"],
+                        "operands": [
+                            {"type": "register", "name": "r3"},
+                            {"type": "immediate", "value": 0},
+                        ],
+                    }
+                )
+            else:
+                effects.append(branch(mnemonic, int(target)))
+        instructions = tuple(
+            MprojSourceInstruction(0x6000 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(len(effects))
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=tuple(effects),
+        )
+        self.assertEqual(rejected, ())
+        self.assertEqual(
+            {
+                (item.branch_guest_pc, item.desired_outcome)
+                for item in recipes
+            },
+            {
+                (0x6008, "taken"), (0x6008, "fallthrough"),
+                (0x6014, "taken"), (0x6014, "fallthrough"),
+                (0x6020, "taken"), (0x6020, "fallthrough"),
+            },
+        )
+
+    def test_directed_cfg_recipe_patches_preindexed_writeback_ldr(self) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(0x1B80 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(3)
+        )
+        effects = (
+            {
+                "side": "arm32_source", "mnemonic": "ldr",
+                "register_reads": ["r7"], "register_writes": ["r4", "r7"],
+                "operands": [
+                    {"type": "register", "name": "r4"},
+                    {
+                        "type": "memory", "base": "r7", "index": None,
+                        "displacement": 44, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+                "writeback": True,
+                "post_index": False,
+            },
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["r4"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r4"},
+                    {"type": "immediate", "value": 8},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "beq",
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": "beq",
+                    "target_guest_pc": 0x1C80,
+                },
+            },
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=effects
+        )
+        self.assertEqual(rejected, ())
+        taken = next(item for item in recipes if item.desired_outcome == "taken")
+        base_offset = 8 * 0x1000
+        self.assertEqual(
+            dict(taken.gpr_overrides)[7],
+            GUEST_DATA_BASE + base_offset - 44,
+        )
+        self.assertEqual(
+            dict(taken.guest_data_u32_overrides)[base_offset],
+            8,
+        )
+
+    def test_directed_cfg_recipe_solves_writeback_load_base_alias(self) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(0x1BC0 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(3)
+        )
+        effects = (
+            {
+                "side": "arm32_source", "mnemonic": "ldr",
+                "register_reads": ["r5"], "register_writes": ["r4", "r5"],
+                "operands": [
+                    {"type": "register", "name": "r4"},
+                    {
+                        "type": "memory", "base": "r5", "index": None,
+                        "displacement": 44, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+                "writeback": True,
+                "post_index": False,
+            },
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["r4", "r5"],
+                "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r4"},
+                    {"type": "register", "name": "r5"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "beq",
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": "beq",
+                    "target_guest_pc": 0x1CC0,
+                },
+            },
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=effects
+        )
+        self.assertEqual(rejected, ())
+        self.assertEqual(len(recipes), 2)
+        taken = next(item for item in recipes if item.desired_outcome == "taken")
+        updated_base = (dict(taken.gpr_overrides)[5] + 44) & 0xFFFF_FFFF
+        load_offset = updated_base - GUEST_DATA_BASE
+        memory = dict(taken.guest_data_u32_overrides)
+        loaded = sum(
+            (
+                memory[(load_offset + ordinal) & ~3]
+                >> (((load_offset + ordinal) & 3) * 8)
+                & 0xFF
+            ) << (ordinal * 8)
+            for ordinal in range(4)
+        )
+        self.assertEqual(loaded, updated_base)
+
+        self_indexed_load = dict(effects[0])
+        self_indexed_operands = [dict(item) for item in effects[0]["operands"]]
+        self_indexed_operands[1]["index"] = "r5"
+        self_indexed_load["operands"] = self_indexed_operands
+        near_miss, near_miss_rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=(self_indexed_load, *effects[1:]),
+        )
+        self.assertLess(len(near_miss), 2)
+        self.assertTrue(near_miss_rejected)
+
     def test_directed_cfg_recipe_composes_ldr_address_with_prior_edge(self) -> None:
         instructions = tuple(
             MprojSourceInstruction(0x1C00 + ordinal * 4, MprojIsaState.ARM, 4)
@@ -2243,6 +3897,78 @@ class MilestoneRTests(unittest.TestCase):
             base_offset + 16, dict(final.guest_data_u32_overrides)
         )
 
+    def test_directed_cfg_recipe_separates_loaded_pointer_lifetimes(self) -> None:
+        mnemonics = (
+            "ldr", "ldr", "ands", "beq", "ldr", "cmp", "beq",
+            "ldr", "cmp", "beq", "ldr", "ands", "beq",
+        )
+        instructions = tuple(
+            MprojSourceInstruction(0x2200 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(len(mnemonics))
+        )
+        load = lambda base, displacement: {
+            "side": "arm32_source", "mnemonic": "ldr",
+            "register_reads": [base], "register_writes": ["r3"],
+            "operands": [
+                {"type": "register", "name": "r3"},
+                {
+                    "type": "memory", "base": base, "index": None,
+                    "displacement": displacement, "scale": 1,
+                    "shift_type": 0, "shift_value": 0,
+                },
+            ],
+            "writeback": False,
+        }
+        compare = {
+            "side": "arm32_source", "mnemonic": "cmp",
+            "register_reads": ["r3"], "register_writes": ["cpsr"],
+            "operands": [
+                {"type": "register", "name": "r3"},
+                {"type": "immediate", "value": 0},
+            ],
+            "flags": {"writes_nzcv": True},
+        }
+        ands = {
+            "side": "arm32_source", "mnemonic": "ands",
+            "register_reads": ["r3"], "register_writes": ["r3", "cpsr"],
+            "operands": [
+                {"type": "register", "name": "r3"},
+                {"type": "register", "name": "r3"},
+                {"type": "immediate", "value": 2},
+            ],
+            "flags": {"writes_nzcv": True},
+        }
+        def branch(ordinal: int) -> dict:
+            return {
+                "side": "arm32_source", "mnemonic": "beq",
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": "beq",
+                    "target_guest_pc": 0x2300 + ordinal * 4,
+                },
+            }
+        effects = (
+            load("r0", 92), load("r3", 276), ands, branch(0),
+            load("r0", 28), compare, branch(1), load("r0", 392),
+            compare, branch(2), load("r3", 276), ands, branch(3),
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=effects
+        )
+        self.assertEqual(rejected, ())
+        final = next(
+            item for item in recipes
+            if item.branch_guest_pc == 0x2230
+            and item.desired_outcome == "taken"
+        )
+        memory = dict(final.guest_data_u32_overrides)
+        first_pointer = memory[0x1000 + 92]
+        second_pointer = memory[0x1000 + 392]
+        self.assertNotEqual(first_pointer, second_pointer)
+        self.assertEqual(memory[first_pointer - GUEST_DATA_BASE + 276], 2)
+        self.assertEqual(memory[second_pointer - GUEST_DATA_BASE + 276], 0)
+
     def test_directed_cfg_recipe_jointly_solves_prior_fp_branches_and_vadd(self) -> None:
         mnemonics = (
             "vcmpe.f32", "vmrs", "ble", "vcmpe.f32", "vmrs", "bhi",
@@ -2301,6 +4027,201 @@ class MilestoneRTests(unittest.TestCase):
         final = [item for item in recipes if item.branch_guest_pc == 0x1C24]
         self.assertEqual({item.desired_outcome for item in final}, {"taken", "fallthrough"})
         self.assertTrue(all(item.derivation.startswith("forward_exact_f32") for item in final))
+
+    def test_directed_cfg_recipe_solves_f32_to_gpr_conversion_chain(self) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(0x2700 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(11)
+        )
+        effects = (
+            {
+                "side": "arm32_source", "mnemonic": "vcvt.f32.u32",
+                "register_reads": ["s13"], "register_writes": ["s15"],
+                "operands": [
+                    {"type": "register", "name": "s15"},
+                    {"type": "register", "name": "s13"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vmov",
+                "register_reads": ["r2"], "register_writes": ["s13"],
+                "operands": [
+                    {"type": "register", "name": "s13"},
+                    {"type": "register", "name": "r2"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vsub.f32",
+                "register_reads": ["s15", "s14"], "register_writes": ["s14"],
+                "operands": [
+                    {"type": "register", "name": "s14"},
+                    {"type": "register", "name": "s15"},
+                    {"type": "register", "name": "s14"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vcvt.f32.u32",
+                "register_reads": ["s13"], "register_writes": ["s15"],
+                "operands": [
+                    {"type": "register", "name": "s15"},
+                    {"type": "register", "name": "s13"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vdiv.f32",
+                "register_reads": ["s14", "s15"], "register_writes": ["s15"],
+                "operands": [
+                    {"type": "register", "name": "s15"},
+                    {"type": "register", "name": "s14"},
+                    {"type": "register", "name": "s15"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vmul.f32",
+                "register_reads": ["s15", "s16"], "register_writes": ["s15"],
+                "operands": [
+                    {"type": "register", "name": "s15"},
+                    {"type": "register", "name": "s15"},
+                    {"type": "register", "name": "s16"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vcvt.s32.f32",
+                "register_reads": ["s15"], "register_writes": ["s15"],
+                "operands": [
+                    {"type": "register", "name": "s15"},
+                    {"type": "register", "name": "s15"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vmov",
+                "register_reads": ["s15"], "register_writes": ["r3"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "register", "name": "s15"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["r3"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "immediate", "value": 0},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "movlt",
+                "register_reads": ["cpsr", "r7"], "register_writes": ["r3"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "register", "name": "r7"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "nop",
+                "register_reads": [], "register_writes": [], "operands": [],
+            },
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=effects
+        )
+        self.assertEqual(rejected, ())
+        final = [item for item in recipes if item.branch_guest_pc == 0x2724]
+        self.assertEqual(
+            {item.desired_outcome for item in final}, {"taken", "fallthrough"}
+        )
+        self.assertTrue(all(item.vector_u32_overrides for item in final))
+        self.assertTrue(all(dict(item.gpr_overrides).get(2) == 1 for item in final))
+
+        unsupported = list(effects)
+        unsupported[4] = {**unsupported[4], "mnemonic": "vrecpe.f32"}
+        _, unsupported_rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=unsupported
+        )
+        self.assertEqual(
+            [item["reason"] for item in unsupported_rejected],
+            ["comparison_expression_unsupported", "comparison_expression_unsupported"],
+        )
+
+        alias_clobber = {
+            "side": "arm32_source", "mnemonic": "veor",
+            "register_reads": ["d8"], "register_writes": ["d7"],
+            "operands": [
+                {"type": "register", "name": "d7"},
+                {"type": "register", "name": "d8"},
+                {"type": "register", "name": "d8"},
+            ],
+        }
+        aliased_effects = (*effects[:2], alias_clobber, *effects[2:])
+        aliased_instructions = tuple(
+            MprojSourceInstruction(0x2700 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(len(aliased_effects))
+        )
+        _, aliased_rejected = build_directed_path_recipes(
+            source_instructions=aliased_instructions, effects=aliased_effects
+        )
+        self.assertEqual(
+            [item["reason"] for item in aliased_rejected],
+            ["comparison_expression_unsupported", "comparison_expression_unsupported"],
+        )
+
+    def test_directed_cfg_recipe_preserves_suppressed_predicated_vmov_lane(self) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(0x2600 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(5)
+        )
+        effects = (
+            {
+                "side": "arm32_source", "mnemonic": "vmrs",
+                "register_reads": ["fpscr_nzcv"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "apsr_nzcv"},
+                    {"type": "register", "name": "fpscr"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vmovls.f32",
+                "register_reads": ["s9"], "register_writes": ["s15"],
+                "operands": [
+                    {"type": "register", "name": "s15"},
+                    {"type": "register", "name": "s9"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vcmpe.f32",
+                "register_reads": ["s14", "s15"],
+                "register_writes": ["fpscr_nzcv"],
+                "operands": [
+                    {"type": "register", "name": "s15"},
+                    {"type": "register", "name": "s14"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vmrs",
+                "register_reads": ["fpscr_nzcv"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "apsr_nzcv"},
+                    {"type": "register", "name": "fpscr"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vmovlt.f32",
+                "register_reads": ["s1"], "register_writes": ["s0"],
+                "operands": [
+                    {"type": "register", "name": "s0"},
+                    {"type": "register", "name": "s1"},
+                ],
+            },
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=effects
+        )
+        self.assertEqual(rejected, ())
+        final = [item for item in recipes if item.branch_guest_pc == 0x2610]
+        self.assertEqual(
+            {item.desired_outcome for item in final}, {"taken", "fallthrough"}
+        )
+        self.assertTrue(all(item.vector_u32_overrides for item in final))
 
     def test_directed_cfg_recipe_includes_prior_edge_reachability(self) -> None:
         instructions = tuple(
@@ -6765,6 +8686,61 @@ class MilestoneRTests(unittest.TestCase):
         )
         self.assertEqual(tuple(paired), (0x1000, 0x1004))
 
+        shifted_source = {
+            "side": "arm32_source",
+            "mnemonic": "orrs",
+            "operands": (
+                {"type": "register", "name": "r0"},
+                {"type": "register", "name": "r1"},
+                {
+                    "type": "register",
+                    "name": "r2",
+                    "shift_type": 2,
+                    "shift_value": 12,
+                },
+            ),
+        }
+        shifted_cache = SimpleNamespace(
+            mnemonic="orr",
+            operands=(
+                register(0),
+                register(1),
+                SimpleNamespace(
+                    type=capstone.CS_OP_REG,
+                    reg=2,
+                    shift=SimpleNamespace(type=1, value=12),
+                ),
+            ),
+            reg_name=lambda value: f"w{value}",
+        )
+        shifted_paired = _pair_cache_integer_flag_effects(
+            unit=SimpleNamespace(
+                cache_start=0x1100,
+                cache_end=0x1104,
+                normalized_effects=(shifted_source,),
+            ),
+            decoded={0x1100: shifted_cache},
+        )
+        self.assertEqual(tuple(shifted_paired), (0x1100,))
+        shifted_mismatch = {
+            **shifted_source,
+            "operands": (
+                *shifted_source["operands"][:-1],
+                {**shifted_source["operands"][-1], "shift_value": 11},
+            ),
+        }
+        self.assertEqual(
+            _pair_cache_integer_flag_effects(
+                unit=SimpleNamespace(
+                    cache_start=0x1100,
+                    cache_end=0x1104,
+                    normalized_effects=(shifted_mismatch,),
+                ),
+                decoded={0x1100: shifted_cache},
+            ),
+            {},
+        )
+
         engine = unicorn.Uc(unicorn.UC_ARCH_ARM64, unicorn.UC_MODE_ARM)
         engine.reg_write(arm64_const.UC_ARM64_REG_W6, 0x0180_0000)
         shifted = _project_arm32_integer_nzcv(
@@ -7151,7 +9127,7 @@ class MilestoneRTests(unittest.TestCase):
 
     def test_executable_integer_flag_steps_run_arm32_edge_semantics(self) -> None:
         import unicorn
-        from unicorn import arm64_const
+        from unicorn import arm64_const, arm_const
 
         code = 0x10_0000
         done = code + 0x1000
@@ -7199,7 +9175,7 @@ class MilestoneRTests(unittest.TestCase):
             engine.mem_map(code, 0x2000)
             engine.mem_map(state_address, 0x1000)
             engine.mem_write(code, artifact.sidecar_bytes)
-            image = bytearray(0x20)
+            image = bytearray(0x40)
             image[:8] = prior.to_bytes(8, "little")
             for operand_index, value in enumerate(values):
                 start = 8 * (operand_index + 1)
@@ -7220,13 +9196,12 @@ class MilestoneRTests(unittest.TestCase):
                 "effect_id": "near-miss",
                 "mnemonic": "orrs",
                 "operands": (
-                    {"type": "register", "name": "r0"},
                     {
-                        "type": "register",
-                        "name": "r1",
+                        "type": "register", "name": "r0",
                         "shift_type": 1,
                         "shift_value": 3,
                     },
+                    {"type": "register", "name": "r1"},
                 ),
             },
             original_cache_bytes=bytes.fromhex("1f2003d5"),
@@ -7234,6 +9209,231 @@ class MilestoneRTests(unittest.TestCase):
             state_address=state_address,
         )
         self.assertIsNone(rejected)
+
+        opcodes = {
+            "ands": 0,
+            "eors": 1,
+            "tst": 8,
+            "teq": 9,
+            "cmp": 10,
+            "orrs": 12,
+            "bics": 14,
+            "mvns": 15,
+        }
+        immediate_shift_bits = {1: 2, 2: 0, 3: 1, 4: 3, 5: 3}
+        register_shift_bits = {6: 2, 7: 0, 8: 1, 9: 3}
+
+        def arm_writer_bytes(
+            mnemonic: str,
+            operands: tuple[dict[str, object], ...],
+        ) -> bytes:
+            destination = int(str(operands[0]["name"])[1:])
+            right = operands[-1]
+            right_register = int(str(right["name"])[1:])
+            if mnemonic in {"tst", "teq", "cmp"}:
+                left = destination
+                destination = 0
+            elif mnemonic == "mvns":
+                left = 0
+            else:
+                left_operand = operands[0] if len(operands) == 2 else operands[1]
+                left = int(str(left_operand["name"])[1:])
+            shift_type = int(right["shift_type"])
+            if shift_type in register_shift_bits:
+                count = int(str(right["shift_register"])[1:])
+                operand2 = (
+                    (count << 8)
+                    | (register_shift_bits[shift_type] << 5)
+                    | (1 << 4)
+                    | right_register
+                )
+            else:
+                amount = int(right["shift_value"])
+                encoded_amount = (
+                    0 if shift_type in {1, 3, 5} and amount in {0, 32}
+                    else amount
+                )
+                operand2 = (
+                    (encoded_amount << 7)
+                    | (immediate_shift_bits[shift_type] << 5)
+                    | right_register
+                )
+            word = (
+                0xE000_0000
+                | (opcodes[mnemonic] << 21)
+                | (1 << 20)
+                | (left << 16)
+                | (destination << 12)
+                | operand2
+            )
+            return word.to_bytes(4, "little")
+
+        shifted_cases = (
+            ("ands", 2, 1, None, (0, 0xFFFF_FFFF, 0x8000_0000), 0x1000_0000),
+            ("bics", 3, 32, None, (0, 0xFFFF_FFFF, 0x8000_0000), 0x1000_0000),
+            ("eors", 1, 32, None, (0, 0, 0x8000_0000), 0x1000_0000),
+            ("orrs", 4, 1, None, (0, 0, 1), 0x1000_0000),
+            ("mvns", 5, 0, None, (0, 1), 0x3000_0000),
+            ("tst", 7, None, 0, (0xFFFF_FFFF, 1), 0x3000_0000),
+            ("teq", 8, None, 32, (0, 0x8000_0000), 0x1000_0000),
+            ("cmp", 3, 1, None, (0x7FFF_FFFF, 0xFFFF_FFFE), 0),
+            ("orrs", 6, None, 33, (0, 0, 0x8000_0000), 0x1000_0000),
+            ("orrs", 9, None, 256, (0, 0, 1), 0x3000_0000),
+        )
+        arm_code = 0x30_0000
+        for case_index, (
+            mnemonic,
+            shift_type,
+            shift_value,
+            register_count,
+            values,
+            prior,
+        ) in enumerate(shifted_cases):
+            with self.subTest(shifted_logical=mnemonic, count=register_count):
+                operands = tuple(
+                    {"type": "register", "name": f"r{operand_index}"}
+                    for operand_index in range(len(values))
+                )
+                shifted_right = {**operands[-1], "shift_type": shift_type}
+                if register_count is None:
+                    shifted_right["shift_value"] = shift_value
+                else:
+                    shifted_right["shift_register"] = "r3"
+                operands = (*operands[:-1], shifted_right)
+
+                arm = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_ARM)
+                arm.mem_map(arm_code, 0x1000)
+                arm.mem_write(arm_code, arm_writer_bytes(mnemonic, operands))
+                for operand_index, value in enumerate(values):
+                    arm.reg_write(
+                        getattr(
+                            arm_const,
+                            f"UC_ARM_REG_R{operand_index}",
+                        ),
+                        value,
+                    )
+                if register_count is not None:
+                    arm.reg_write(arm_const.UC_ARM_REG_R3, register_count)
+                arm.reg_write(arm_const.UC_ARM_REG_CPSR, prior | 0x10)
+                arm.emu_start(arm_code, arm_code + 4, count=1)
+                arm_nzcv = (
+                    arm.reg_read(arm_const.UC_ARM_REG_CPSR)
+                    & 0xF000_0000
+                )
+
+                artifact = build_mproj_executable_integer_flag_step_repair(
+                    effect={
+                        "effect_id": f"shifted-{case_index}",
+                        "mnemonic": mnemonic,
+                        "operands": operands,
+                    },
+                    original_cache_bytes=bytes.fromhex("1f2003d5"),
+                    sidecar_address=code,
+                    state_address=state_address,
+                )
+                self.assertIsNotNone(artifact)
+                self.assertLessEqual(len(artifact.sidecar_bytes), 0x100)
+                native = unicorn.Uc(
+                    unicorn.UC_ARCH_ARM64, unicorn.UC_MODE_ARM
+                )
+                native.mem_map(code, 0x2000)
+                native.mem_map(state_address, 0x1000)
+                native.mem_write(code, artifact.sidecar_bytes)
+                image = bytearray(0x40)
+                image[:8] = prior.to_bytes(8, "little")
+                for operand_index, value in enumerate(values):
+                    start = 8 * (operand_index + 1)
+                    image[start:start + 8] = value.to_bytes(8, "little")
+                if register_count is not None:
+                    start = 8 * (len(values) + 1)
+                    image[start:start + 8] = register_count.to_bytes(8, "little")
+                native.mem_write(state_address, bytes(image))
+                native.reg_write(arm64_const.UC_ARM64_REG_X19, done)
+                native.emu_start(
+                    code, done, count=artifact.instruction_count + 1
+                )
+                self.assertEqual(
+                    native.reg_read(arm64_const.UC_ARM64_REG_NZCV)
+                    & 0xF000_0000,
+                    arm_nzcv,
+                )
+
+        immediate_cases = (
+            ("tst", (0xFFFF_FFFF, 1), 0, 1, "preserve", 0x3000_0000),
+            ("ands", (0, 0xFFFF_FFFF, 0x8000_0000), 1, 2, 1, 0),
+        )
+        for case_index, (
+            mnemonic,
+            values,
+            rotate,
+            immediate_byte,
+            carry_owner,
+            prior,
+        ) in enumerate(immediate_cases):
+            with self.subTest(logical_immediate=mnemonic, rotate=rotate):
+                operands = tuple(
+                    {"type": "register", "name": f"r{operand_index}"}
+                    for operand_index in range(len(values) - 1)
+                ) + ({"type": "immediate", "value": values[-1]},)
+                destination = 0
+                left = 0 if mnemonic == "tst" else 1
+                word = (
+                    0xE000_0000
+                    | (1 << 25)
+                    | (opcodes[mnemonic] << 21)
+                    | (1 << 20)
+                    | (left << 16)
+                    | (destination << 12)
+                    | (rotate << 8)
+                    | immediate_byte
+                )
+                arm = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_ARM)
+                arm.mem_map(arm_code, 0x1000)
+                arm.mem_write(arm_code, word.to_bytes(4, "little"))
+                for operand_index, value in enumerate(values[:-1]):
+                    arm.reg_write(
+                        getattr(arm_const, f"UC_ARM_REG_R{operand_index}"),
+                        value,
+                    )
+                arm.reg_write(arm_const.UC_ARM_REG_CPSR, prior | 0x10)
+                arm.emu_start(arm_code, arm_code + 4, count=1)
+                arm_nzcv = (
+                    arm.reg_read(arm_const.UC_ARM_REG_CPSR) & 0xF000_0000
+                )
+
+                artifact = build_mproj_executable_integer_flag_step_repair(
+                    effect={
+                        "effect_id": f"immediate-{case_index}",
+                        "mnemonic": mnemonic,
+                        "operands": operands,
+                        "logical_immediate_carry": carry_owner,
+                    },
+                    original_cache_bytes=bytes.fromhex("1f2003d5"),
+                    sidecar_address=code,
+                    state_address=state_address,
+                )
+                self.assertIsNotNone(artifact)
+                native = unicorn.Uc(
+                    unicorn.UC_ARCH_ARM64, unicorn.UC_MODE_ARM
+                )
+                native.mem_map(code, 0x2000)
+                native.mem_map(state_address, 0x1000)
+                native.mem_write(code, artifact.sidecar_bytes)
+                image = bytearray(0x40)
+                image[:8] = prior.to_bytes(8, "little")
+                for operand_index, value in enumerate(values):
+                    start = 8 * (operand_index + 1)
+                    image[start:start + 8] = value.to_bytes(8, "little")
+                native.mem_write(state_address, bytes(image))
+                native.reg_write(arm64_const.UC_ARM64_REG_X19, done)
+                native.emu_start(
+                    code, done, count=artifact.instruction_count + 1
+                )
+                self.assertEqual(
+                    native.reg_read(arm64_const.UC_ARM64_REG_NZCV)
+                    & 0xF000_0000,
+                    arm_nzcv,
+                )
 
     def test_cache_paired_access_address_materializes_base_and_index(self) -> None:
         import capstone

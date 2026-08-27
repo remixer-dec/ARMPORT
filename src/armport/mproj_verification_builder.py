@@ -48,6 +48,7 @@ from .mproj_cfg import (
     pair_cfg_regions,
     pair_state_bound_resolver_cfg_regions,
     pair_state_bound_return_cfg_regions,
+    source_path_infeasibility_certificates,
 )
 from .mproj_fragment_ir import (
     MPROJ_A64_SEMANTICS_BACKEND_VERSION,
@@ -90,7 +91,8 @@ from .mproj_verification_ir import (
 
 MPROJ_VERIFICATION_BUILDER_SCHEMA_VERSION = 6
 MPROJ_VERIFICATION_BUILDER_VERSION = (
-    "paired-cfg-ordered-memory-fault-contracts-v26-entry-helper-prefix"
+    "paired-cfg-ordered-memory-fault-contracts-v27-entry-helper-prefix"
+    "-infeasible-path-certificates"
 )
 _EMPTY_SLOT = 0xFFFF_FFFF
 _LIVE_BOUNDARY_STATE = (
@@ -2897,6 +2899,43 @@ def _build_general_cfg_whole_fragment_unit(
         for item in cache_region.edges
         if item.outcome is not None and item.destination is not None
     }
+    source_infeasible_certificates = (
+        source_path_infeasibility_certificates(
+            instructions=source_instructions,
+            effects=source_effects,
+        )
+    )
+    source_infeasible_ids = {
+        str(item["outcome_id"])
+        for item in source_infeasible_certificates
+    }
+    cache_infeasible_ids: set[str] = set()
+    paired_infeasible_certificates: list[dict[str, Any]] = []
+    if source_infeasible_ids:
+        for source_edge_id, cache_edge_id in cfg_proof.edge_pairs:
+            source_outcome_id = source_path_by_edge.get(source_edge_id)
+            cache_outcome_id = cache_path_by_edge.get(cache_edge_id)
+            if source_outcome_id not in source_infeasible_ids:
+                continue
+            if cache_outcome_id is None:
+                return None
+            cache_infeasible_ids.add(cache_outcome_id)
+            certificate = next(
+                item
+                for item in source_infeasible_certificates
+                if str(item["outcome_id"]) == source_outcome_id
+            )
+            paired_infeasible_certificates.append(
+                {
+                    **copy.deepcopy(certificate),
+                    "cache_outcome_id": cache_outcome_id,
+                }
+            )
+        if len(paired_infeasible_certificates) != len(
+            source_infeasible_certificates
+        ):
+            return None
+    infeasible_paired_exit_count = 0
     for source_edge_id, cache_edge_id in cfg_proof.edge_pairs:
         source_edge = source_edges.get(source_edge_id)
         cache_edge = cache_edges.get(cache_edge_id)
@@ -2921,6 +2960,11 @@ def _build_general_cfg_whole_fragment_unit(
             source_edge_identity = source_path_by_edge[source_edge.edge_id]
         if cache_edge.edge_id in cache_path_by_edge:
             cache_edge_identity = cache_path_by_edge[cache_edge.edge_id]
+        if source_edge_identity in source_infeasible_ids:
+            if cache_edge_identity not in cache_infeasible_ids:
+                return None
+            infeasible_paired_exit_count += 1
+            continue
         cache_cutpoint = MprojCutpoint.create(
             side=MprojCutpointSide.CACHE,
             kind=contract.cutpoint_kind,
@@ -2971,7 +3015,7 @@ def _build_general_cfg_whole_fragment_unit(
         len(cache_region.exits)
         if state_bound_return or state_bound_resolver
         else len(source_region.exits)
-    )
+    ) - infeasible_paired_exit_count
     if len(paired_exits) != expected_paired_exit_count:
         return None
     for access in memory_accesses:
@@ -3059,6 +3103,14 @@ def _build_general_cfg_whole_fragment_unit(
             item.kind == "backedge" for item in source_region.exits
         ),
     }
+    if paired_infeasible_certificates:
+        pairing["infeasible_path_certificates"] = sorted(
+            paired_infeasible_certificates,
+            key=lambda item: (
+                str(item.get("branch_guest_pc", "")),
+                str(item.get("outcome", "")),
+            ),
+        )
     if attribution_method is not None:
         pairing["subfragment_attribution"] = attribution_method
     if state_bound_resolver:
@@ -3113,8 +3165,16 @@ def _build_general_cfg_whole_fragment_unit(
         ),
         memory_accesses=memory_accesses,
         required_path_outcome_ids=(
-            *source_path_by_edge.values(),
-            *cache_path_by_edge.values(),
+            *(
+                outcome_id
+                for outcome_id in source_path_by_edge.values()
+                if outcome_id not in source_infeasible_ids
+            ),
+            *(
+                outcome_id
+                for outcome_id in cache_path_by_edge.values()
+                if outcome_id not in cache_infeasible_ids
+            ),
             *predicated_memory_outcome_ids,
         ),
         required_fault_ids=required_fault_ids,
