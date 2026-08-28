@@ -1,5 +1,328 @@
 # ARMport progress
 
+## 2026-08-31: FMOD E3.F v98 cohort accepted
+
+The multi-session FMOD integer-flags repair campaign is complete. The final
+predeclared cohort contains 1,806 units and 7,199 raw source PCs. The requested
+historical static plan reported 6,427/6,427 marginal PCs from 1,701
+contributors, with 2,009/2,009 required anchors and no anchor conflicts. The
+v98 execution plans were regenerated under the current backend identity; old
+cache identities and frozen artifacts were not rewritten.
+
+### Translation and solver repairs
+
+The work closed the original 26-PC residual set and the additional failures
+exposed by fresh whole-cohort execution. General mechanisms were implemented
+instead of address-specific rules:
+
+- recursive directed assignments now preserve and conflict-check entry NZCV
+  constraints, including executed and suppressed predicated-load cases;
+- exact immediate-CMP domain certificates remove only data-infeasible
+  sequential branch outcomes from newly generated unit contracts;
+- a bounded binary32 evaluator handles the supported GPR/scalar-VFP conversion
+  and arithmetic chain while failing closed on unsupported, predicated,
+  non-finite, or overlapping-register cases;
+- CFG and semantic repair now cover predicated arithmetic producers and retain
+  dynamic PC bookkeeping across repaired effects;
+- vector destination projection normalizes ARM condition suffixes before
+  semantic matching, so instructions such as predicated `VLDR` and `VMOV` use
+  the ordinary vector mapping path;
+- each unit boundary resets mutable Unicorn engine, dirty-memory, and overlay
+  state while preserving immutable decode and semantic caches.
+
+The combined repaired selector passed 28/28 units and 291 obligation
+executions. The last fresh-run regression, owner 13651 at `0xaad14..0xaad28`,
+passed 1/1 unit and 13/13 executions after the predicated-vector normalization
+fix.
+
+### Cache and campaign integration repairs
+
+Two cache defects explained the earlier misleading promotion results. A
+compatible plan was being treated as a successful result even when its cached
+record was an incomplete historical failure, and a cache-backed forward pass
+was being compared directly with fresh reverse output despite retaining legacy
+execution identities. The integration now:
+
+- admits a cached result only when it has a passing witness, the exact required
+  obligation union, no opaque dependencies, and a complete mutation proof;
+- quarantines incomplete compatible entries and executes those units fresh
+  without rewriting the old cache entry;
+- supports an explicit campaign-level `--disable-unit-result-cache` option and
+  propagates it to every forward shard;
+- uses a fresh forward replay as the determinism reference whenever a normal
+  forward pass contains cache hits;
+- deterministically lets fresh validated campaign evidence supersede historical
+  evidence for the same unit during accepted-ledger assembly.
+
+`AUTO.md` records corresponding automation gates for production-shaped shard
+closure, order-invariance checks, physical cache-entry validation, incomplete
+cache quarantine, transient runner isolation, state-delta auditing, and fresh
+forward/reverse determinism.
+
+### Final execution and acceptance
+
+The final cohort is frozen under
+`armport-workspace/runs/ns4-e3-fmod-integer-flags-v35-frozen-20260831/`.
+The official cache-independent campaign under
+`armport-workspace/runs/ns4-e3-fmod-integer-flags-v35-campaign-20260831/`
+used seven shards and seven workers:
+
+- fresh forward: 1,806/1,806 units and 7,199/7,199 raw PCs (100%);
+- fresh reverse: 1,806/1,806 units and 7,199/7,199 raw PCs;
+- all per-shard forward/reverse artifacts were byte-identical;
+- canonical forward/reverse merged artifacts were byte-identical;
+- peak memory was approximately 0.27 GiB per shard.
+
+Acceptance also exposed a historical bookkeeping issue: the 6,427-PC static
+projection had used a combined-library covered set, allowing equal guest
+addresses from MBExpMobile to mask 105 FMOD PCs. Recomputing against the actual
+7,636-PC FMOD retained baseline gives 6,532 marginal PCs. This does not weaken
+the frozen or execution gates—the full 7,199-PC cohort was predeclared and
+passed both directions—but it corrects the final gain upward.
+
+Canonical accepted E3 coverage is now:
+
+| Library | Accepted PCs | Denominator | Coverage |
+| --- | ---: | ---: | ---: |
+| `libfmodex.so` | 14,168 | 44,191 | 32.060827% |
+| `libMBExpMobile.so` | 177,596 | 521,461 | 34.057389% |
+| Combined | 191,764 | 565,652 | 33.901409% |
+
+The FMOD ledger gained 6,532 exact PCs over its prior 7,636-PC baseline. The
+accepted ledger and exact E3 report are in the final campaign's
+`accepted-ledger/` directory. No additional campaign rerun is required.
+
+## 2026-08-30: recent FMOD E3.F campaign repair timeline
+
+This section records the work from the recent sessions leading into the
+currently running owner-16751 verification. Existing historical checkpoints
+below remain authoritative for earlier campaigns and accepted ledgers.
+
+### Baseline and campaign discipline
+
+- The FMOD E3.F integer-flags family was selected as one campaign family.
+- The frozen cohort contains 1,806 valid units and 7,199 raw exact PCs.
+- Static planning, including the accepted baseline, selected 1,701 units with
+  exactly 6,427 cumulative marginal PCs. This corrected an earlier 7,094-PC
+  calculation that accidentally omitted accepted baseline evidence.
+- State-delta auditing passed: 23/23 previously valid units stayed valid and
+  18/18 intended gains were retained. No full execution was started until the
+  exact static gate was satisfied.
+- The first full v16 forward campaign stopped at the forward gate: 1,738/1,806
+  units promoted, 6,282/7,199 raw exact PCs, 68 units failed, 964 witnesses
+  failed, 505 execution errors, 285 CFG-edge errors, 138 case-fault errors,
+  and 82 fault-address errors. Reverse replay and acceptance were correctly
+  not attempted after that failure.
+
+### Shared repairs already applied
+
+- Infeasible paired exits were removed and stack recipe relocation was made
+  consistent with the relocated SP.
+- Block-transfer pairing was reordered by actual event order.
+- Fault final-memory projection, PC-relative `w28` recovery, PUSH/POP and
+  writeback STM/LDM entry equations, exact stack-LDR equations, and
+  fail-closed prior-store forwarding were implemented.
+- A 41-owner fault-address rebuild removed all 82 fault-address errors; 32/41
+  owners passed immediately, followed by additional stack/prefix repairs for
+  owners 10111, 15590, 15594, and 15773. Owner 6182 then passed after the
+  prior-store forwarding fix.
+- PC-literal recovery was corrected to preserve ordered repeated materialized
+  targets instead of collapsing them by destination register. Under v81,
+  owners 9366 and 9411 promoted; owner 1384 remained incomplete.
+
+### v82-v84 focused repairs
+
+- v82 gave exact directed ELF word overrides precedence over generic entry-load
+  writes, with partial overlaps rejected fail-closed. This was a broad
+  materialization rule, not a PC-specific exception.
+- Owner 1384 still had two CFG misses. Targeted tracing showed that ordinary
+  cache reads were being temporarily projected to semantic fault addresses,
+  then restored to pre-load registers. That changed the translated data flow:
+  the source took the branch to `0x1723c`, while cache fell through to
+  `0x17234`.
+- v83 restricted cache address substitution to focused-fault runs. Owner 1384
+  still passed its ordinary paths, but the large owner-16751 fault run showed
+  that v83 projected every access in a focused run, not only the selected fault
+  access.
+- v84 now applies paired cache-address substitution only when the current
+  instruction is the requested fault instruction. This preserves prerequisite
+  pointer-chain execution while retaining exact selected-fault address
+  projection.
+- Owner 1384 was rebuilt and individually verified under v83: 1/1 constructed,
+  1/1 promoted, 19 executions, complete obligations, and no errors.
+
+### Current verification state
+
+- Owner 16751 was rebuilt under v83 and ran in isolation: construction passed,
+  all 22 ordinary/state witnesses passed, but 125 focused fault attempts still
+  failed because an early cache load was projected before the requested later
+  access. This directly motivated v84.
+- Owner 16751 was rebuilt under v84 with no construction rejections. Its
+  isolated execution completed with 147 executions, 0 promoted units, and an
+  obligation-incomplete result. The earlier broad-projection corruption is
+  gone, but 125 focused-fault cases still do not reach their requested restart
+  edge; this remains a distinct giant-owner fault-reachability problem.
+- The owner-16751 cache behavior was then narrowed correctly. The v88 result
+  had 146 passing witnesses and one failed dynamic fault at source PC
+  `0xcd218`; a full rerun was intentionally avoided. Under the v89 source-first
+  dynamic-address handoff, only that target obligation was recomputed in
+  isolation and passed in 16 seconds, with identical source/cache fault
+  addresses and no differential mismatch. The 146 unaffected cached
+  obligations were not invalidated or copied.
+- Existing v16 artifacts classify the untouched failures by shared reason
+  rather than by PC: CFG-only, case-fault/no-witness, incomplete-without-new
+  execution errors, and mixed CFG+case-fault groups. The remaining 27-unit
+  classification must use those artifacts first and must not trigger a broad
+  rerun before a shared fix is identified.
+
+### Exact allowlisted classification of the remaining 27
+
+- The static classifier was rerun with an explicit allowlist of the 27 known
+  failed owner-fragment indices, rather than the broader failed-witness
+  population. It selected exactly 27 units and no extras, covering 356 source
+  PCs.
+- Under the current v84 backend, all 27 units construct successfully with zero
+  directed-recipe rejections. Their static plans contain 206 directed recipes,
+  337 fault recipes, and 135 state recipes. This is a construction result only;
+  it does not claim runtime promotion.
+- The allowlisted owners are 1762, 3023, 3206, 3835, 4313, 5093, 6172, 6290,
+  6324, 6384, 6477, 6656, 7363, 8039, 9074, 9738, 9935, 13350, 13566,
+  14069, 14077, 14420, 14488, 15031, 15129, 15692, and 16711.
+- The old v16 runtime artifacts further reduce this class to 54 fault-address
+  records across those 27 owners and 27 unique source PCs (two obligations per
+  PC). No other old fault-address records occur in the allowlisted set. The
+  targeted v89 check for `0xcd218` passed; the remaining work is targeted
+  verification of this same shared contract, followed by the separate CFG
+  obligations.
+- A target-only sweep of those 54 old fault obligations completed without a
+  full-unit rerun, but none can be promoted from the stale records as-is. The
+  current representative failure at `0x1ad08` has matching fault access,
+  address, and size, but a source/cache fault-value mismatch. Therefore the old
+  `MPROJ_FAULT_SCENARIO_ADDRESS` label is not a reliable current diagnosis; the
+  next repair must classify fault-value projection separately before touching
+  the CFG class.
+- The apparent fault-value class was traced to stale v16 ordered-memory unit
+  contracts. For example, owner 1762 paired the source PUSH event at `sp-12`
+  with the cache store at `sp-4`; current relative-address pairing correctly
+  maps all three PUSH events to their translated stores. A current owner-1762
+  rebuild promoted 1/1 with complete obligations, nine executions, and no
+  errors.
+- The exact 27-owner cohort was rebuilt as
+  `ns4-e3-fmod-integer-flags-v30-remaining27-rebuild-20260831`: 27/27 units
+  constructed, 356 source PCs, and zero rejections. All 27 memory-event
+  contracts changed from stale cache-order pairing to source-address pairing.
+- Target-only verification of the two formerly failing fault obligations at
+  each owner passed 54/54 with zero mismatches or execution errors. Targeted
+  directed replay then observed all 180/180 required CFG outcomes using 72
+  passing executions, with zero failed witnesses or errors. Thus all 234 old
+  error obligations in this allowlist are cleared by current code without a
+  broad unit rerun.
+- During the scoped rebuild, the v13 unit-anchor path was briefly supplied as
+  a writable ownership-cache destination. It was immediately reconstructed
+  from unchanged identity-bound anchors and cache metadata. Validation
+  recovered all 5,797 declared anchors, matched the report's anchor-ID digest,
+  reproduced the original 915,511-byte canonical gzip, and removed the
+  accidental ownership-cache manifest.
+
+### Remaining gated work
+
+After owner 16751 and the remaining 27 are repaired, rebuild all changed units
+under one backend identity, run the state-delta audit, freeze the repaired
+cohort, and confirm exactly 6,427/6,427 static marginal PCs. Then run the
+representative 26-unit canary for 26/26 units and 273/273 raw PCs, followed by
+the admitted full campaign through reverse replay, deterministic merge, and
+acceptance. Only after acceptance should exact E3 coverage be regenerated for
+both `.so` files and their combined total. Stop at the first failed gate.
+
+## 2026-08-30: FMOD E3.F integer-flag static closure checkpoint
+
+The active E3.F family is the FMOD integer-flag campaign built from the frozen
+1,806-unit, 7,199-exact-PC v12 static manifest. The stored identity-validated
+priority plan fixes the marginal denominator at 6,427 exact PCs, so the 97%
+pre-execution threshold is 6,235 PCs. The original v2 admission admitted 1,562
+units with a 5,388-PC raw union and only 4,895 / 6,427 marginal PCs
+(76.163062%). Its 244 static rejections were 210 incomplete directed paths and
+34 non-control PC data-operand units. No full execution was authorized from
+that failed static gate.
+
+Several directed-state solver gaps were closed over the subsequent sessions:
+
+- cumulative reachability recipes now retain the latest complete merged state
+  instead of conflicting with older cumulative recipes, and bounded
+  alternative fallthrough prefixes can select different earlier compare
+  solutions;
+- compare solving exposes later constants, derived compare boundaries, shift
+  quanta, producer constants, and future bounded memory bases to earlier
+  choices;
+- integer and logical writers enumerate distinct producer solutions, including
+  predicated CMP/MOV chains, S-suffixed logical and shift producers, MLA/MUL
+  producers, shifted ORR/EOR byte assembly, and independent variants for two
+  flag-writer operands;
+- later live Boolean uses and later compares now influence prefix ordering,
+  avoiding the previous coupled-state starvation without unbounded search;
+- byte and halfword loads can materialize compatible adjacent values in the
+  word-granular guest-data image, while LDRD destinations retain their exact
+  per-word offsets;
+- dynamic LDR/VLDR addressing handles pre/post-index details, existing bounded
+  live-in bases, separate loaded-pointer lifetimes, and nested same-register
+  pointer chains without aliasing unrelated scalar loads;
+- constrained-value propagation now follows MOV, immediate ADD/SUB/RSB,
+  scalar loads, simple multiplication/accumulation, and values already fixed by
+  the active prefix;
+- VMRS ownership and VFP compare input solving now preserve a suppressed
+  predicated VMOV destination lane. Immutable literal records and architectural
+  ARM/Thumb PC reads are also available to the directed solver, but writable
+  ELF/GOT pointer chains remain intentionally fail-closed.
+
+The loaded-pointer lifetime repair replaced the collision-prone instruction
+index residue with the ordinal of an actual load-produced pointer lifetime.
+The concrete 13-PC unit at `0x1cacc` now allocates distinct nested targets and
+constructs 8 recipes with zero rejects. Existing live-in bases are reused only
+when no local writer starts a newer base lifetime; this closes the 11-PC
+MLA/load chain at `0x319a0` without confusing an entry `r2` value with a later
+loaded `r2` pointer.
+
+The most recent representative closure results are:
+
+| Source start | Exact PCs | Directed recipes | Rejects | Closed shape |
+| --- | ---: | ---: | ---: | --- |
+| `0x1cacc` | 13 | 8 | 0 | separate same-register nested-load lifetimes |
+| `0x31304` | 57 | 34 | 0 | VMRS/VFP chain with suppressed predicated VMOV lanes |
+| `0x319a0` | 11 | 6 | 0 | MLA-derived base plus a later nested pointer load |
+| `0x361d4` | 12 | 10 | 0 | predicated CMP writer with independently selected predicate state |
+| `0xb4d68` | 16 | 18 | 0 | carried Boolean values across predicated MOV and ANDS branches |
+
+The last complete corrected-source aggregate was taken before these final
+closures. It admitted 1,740 units with a 6,543-PC raw union and left 66 units
+rejected. The earlier uncorrected aggregate is not a campaign gate. A fresh
+identity-validated static aggregate and canonical marginal numerator have not
+yet been computed after the five closures above, so 97% is not claimed.
+
+The blanket non-control PC rule must not simply be removed. The frozen
+diagnostic found 34 such units: 27 were path-directed and cover 288 raw PCs;
+seven remained path-rejected, covering 258 PCs, including the 174-PC
+`0xccfd0` ELF/GOT chain. A narrower admission rule must require the existing
+immutable literal and architectural-PC contracts and must continue to reject
+unbound writable-ELF pointer chains.
+
+Focused validation currently passes 11 / 11 nearby Milestone R methods,
+covering integer flag writers, dynamic and pre-indexed LDR, composed and future
+load bases, separate pointer lifetimes, dynamic VLDR, VMRS/FPSCR predicates,
+joint FP paths, and suppressed predicated VMOV preservation. Python bytecode
+compilation also passes. No state-delta audit, canary execution, full campaign,
+reverse replay, deterministic merge, ledger acceptance, or coverage
+regeneration was run during this static-repair work.
+
+Resume this family by recomputing the corrected-source static cohort and its
+exact marginal union, then close residuals until at least 6,235 / 6,427 PCs are
+predeclared. Derive the narrower PC/literal rule before including any PC-data
+unit. Only after the static gate passes, run the required state-delta audit,
+representative canaries, `mproj_unit_campaign_run.py`, byte-identical reverse
+replay, deterministic merge, and `mproj_unit_campaign_accept.py`. Stop at the
+first failed gate. After this FMOD family is accepted, return to the E3.F order
+recorded in `CONTEXT.md` and `/tmp/NS4.md`; do not mix another campaign family
+into the same execution session.
+
 ## 2026-08-27: fixed 683-unit multi-memory cohort accepted at 100%
 
 Backend v76 preserves legacy state when a recovered address equation lacks
