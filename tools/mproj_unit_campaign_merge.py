@@ -121,7 +121,6 @@ def main() -> int:
     print(
         json.dumps(
             {
-                "campaign_id": report["campaign_id"],
                 "status": report["status"],
                 "units": report["units"],
                 "promoted_units": report["promoted_units"],

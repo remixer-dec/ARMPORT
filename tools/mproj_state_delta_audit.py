@@ -422,7 +422,7 @@ def main() -> int:
             "".join(f"{unit_id}\n" for unit_id in lower)
         )
         print(f"baseline_lower units={len(lower)}")
-    decision = "CANARY_REQUIRED" if invariants_hold else "BLOCKED"
+    decision = "READY" if invariants_hold else "BLOCKED"
     print(f"decision={decision}")
     return 0 if invariants_hold else 1
 

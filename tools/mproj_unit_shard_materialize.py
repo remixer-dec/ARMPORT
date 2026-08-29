@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import json
 import os
 import shutil
@@ -47,6 +48,29 @@ def _close_shards(raw, compressed) -> None:
         stream.close()
 
 
+class _CanonicalStringListDigest:
+    """Incrementally reproduce stable_digest(list[str]) in constant memory."""
+
+    def __init__(self) -> None:
+        self._digest = hashlib.sha256()
+        self._digest.update(b"[")
+        self._count = 0
+
+    def add(self, value: str) -> None:
+        if self._count:
+            self._digest.update(b",")
+        self._digest.update(
+            json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode(
+                "utf-8"
+            )
+        )
+        self._count += 1
+
+    def finish(self) -> str:
+        self._digest.update(b"]")
+        return self._digest.hexdigest()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("units", type=Path)
@@ -64,21 +88,23 @@ def main() -> int:
         tempfile.mkdtemp(prefix=f".{args.output.name}.", dir=args.output.parent)
     )
     counts = [0] * args.shard_count
-    unit_ids: list[list[str]] = [[] for _ in range(args.shard_count)]
+    unit_id_digests = [
+        _CanonicalStringListDigest() for _ in range(args.shard_count)
+    ]
     anchor_shards: dict[str, set[int]] = {}
     try:
         raw, streams = _open_shards(temporary, args.shard_count, "units.jsonl.gz")
         try:
-            for record in read_jsonl(args.units):
+            for ordinal, record in enumerate(read_jsonl(args.units)):
                 unit_id = str(record.get("unit_id", ""))
                 if len(unit_id) != 64:
                     raise MprojCacheError(
                         "MPROJ_UNIT_SHARD_MATERIALIZE: invalid unit ID"
                     )
-                shard = int(unit_id, 16) % args.shard_count
+                shard = ordinal % args.shard_count
                 streams[shard].write(_encoded(record))
                 counts[shard] += 1
-                unit_ids[shard].append(unit_id)
+                unit_id_digests[shard].add(unit_id)
                 for cutpoint in record.get("entry_cutpoints", ()):
                     anchor_id = cutpoint.get("entry_anchor_id")
                     if anchor_id is not None:
@@ -105,7 +131,7 @@ def main() -> int:
                 {
                     "shard_index": index,
                     "units": counts[index],
-                    "unit_ids_digest": stable_digest(unit_ids[index]),
+                    "unit_ids_digest": unit_id_digests[index].finish(),
                     "anchors": anchor_counts[index],
                     "units_sha256": sha256_file(shard_root / "units.jsonl.gz"),
                     "anchors_sha256": sha256_file(shard_root / "anchors.jsonl.gz"),
@@ -113,13 +139,13 @@ def main() -> int:
             )
         body = {
             "schema_version": 1,
-            "materializer_version": "unit-id-modulo-prefilter-gzip-v1",
+            "materializer_version": "balanced-ordinal-prefilter-gzip-v2",
             "source_units_sha256": sha256_file(args.units),
             "source_anchors_sha256": sha256_file(args.anchors),
             "shard_count": args.shard_count,
             "units": sum(counts),
             "anchors_referenced_with_shard_duplication": sum(anchor_counts),
-            "membership": "int(unit_id,16) modulo shard_count",
+            "membership": "canonical input ordinal modulo shard_count",
             "shards": shards,
         }
         write_json(temporary / "manifest.json", {**body, "manifest_id": stable_digest(body)})

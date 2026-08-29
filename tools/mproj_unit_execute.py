@@ -12,6 +12,7 @@ from armport.io import (
     read_json,
     read_jsonl,
     sha256_file,
+    stable_digest,
     write_json,
     write_jsonl,
 )
@@ -22,6 +23,10 @@ from armport.mproj_execution_cache import MprojExecutionCache
 from armport.mproj_unit_campaign import (
     execute_mproj_verification_unit_campaign,
     mproj_verification_unit_execution_record,
+)
+from armport.mproj_unit_result_cache import (
+    DEFAULT_MPROJ_UNIT_RESULT_CACHE,
+    MprojUnitResultCache,
 )
 from armport.mproj_unit_prioritization import validate_mproj_unit_priority_plan
 from armport.mproj_verification_ir import MprojVerificationUnit
@@ -56,6 +61,26 @@ def main() -> int:
         type=Path,
         help="content-addressed unit-obligation result directory",
     )
+    parser.add_argument(
+        "--unit-result-cache",
+        type=Path,
+        help="compact forward-only cache keyed by the complete unit plan",
+    )
+    parser.add_argument(
+        "--unit-result-cache-baseline-plans",
+        type=Path,
+        help="frozen compact plans allowed for validated in-place compatibility reads",
+    )
+    parser.add_argument(
+        "--disable-unit-result-cache",
+        action="store_true",
+        help="force fresh forward execution even in identity artifact mode",
+    )
+    parser.add_argument(
+        "--execution-artifact-mode",
+        choices=("full", "identity"),
+        default="full",
+    )
     parser.add_argument("--executions", type=Path, required=True)
     parser.add_argument("--errors", type=Path, required=True)
     parser.add_argument("--witnesses", type=Path, required=True)
@@ -63,6 +88,18 @@ def main() -> int:
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
+    if (
+        args.unit_result_cache is None
+        and not args.reverse
+        and args.execution_artifact_mode == "identity"
+        and not args.disable_unit_result_cache
+    ):
+        args.unit_result_cache = DEFAULT_MPROJ_UNIT_RESULT_CACHE
+    if args.disable_unit_result_cache and (
+        args.unit_result_cache is not None
+        or args.unit_result_cache_baseline_plans is not None
+    ):
+        parser.error("disabled unit-result cache cannot have cache inputs")
     if (args.shard_count is None) != (args.shard_index is None):
         parser.error("--shard-count and --shard-index must be supplied together")
     if args.shard_count is not None and (
@@ -73,6 +110,18 @@ def main() -> int:
         parser.error("invalid shard index/count")
     if args.unit_limit is not None and args.unit_limit <= 0:
         parser.error("--unit-limit must be positive")
+    if args.unit_result_cache is not None and args.reverse:
+        parser.error("reverse execution cannot read the unit-result cache")
+    if (
+        args.unit_result_cache_baseline_plans is not None
+        and args.unit_result_cache is None
+    ):
+        parser.error("baseline plans require --unit-result-cache")
+    if (
+        args.unit_result_cache is not None
+        and args.execution_artifact_mode != "identity"
+    ):
+        parser.error("--unit-result-cache requires forward identity mode")
 
     runner = MprojUnicornBoundaryRunner(
         cache=parse_mproj_cache(args.cache),
@@ -125,6 +174,18 @@ def main() -> int:
             if args.execution_cache is not None
             else None
         )
+        unit_result_cache = (
+            MprojUnitResultCache(
+                args.unit_result_cache,
+                compatible_plans=(
+                    read_jsonl(args.unit_result_cache_baseline_plans)
+                    if args.unit_result_cache_baseline_plans is not None
+                    else ()
+                ),
+            )
+            if args.unit_result_cache is not None
+            else None
+        )
         campaign = execute_mproj_verification_unit_campaign(
             runner=runner,
             units=units,
@@ -132,12 +193,15 @@ def main() -> int:
             master_seed=args.master_seed,
             instruction_limit=args.instruction_limit,
             execution_sink=lambda item: execution_spool.add(
-                dict(item)
-                if isinstance(item, dict)
-                else mproj_verification_unit_execution_record(item)
+                _execution_artifact_record(
+                    item,
+                    mode=args.execution_artifact_mode,
+                )
             ),
             retain_executions=False,
             execution_cache=execution_cache,
+            unit_result_cache=unit_result_cache,
+            execution_artifact_mode=args.execution_artifact_mode,
         )
         execution_summary = execution_spool.write(args.executions)
     write_jsonl(args.errors, campaign.execution_errors)
@@ -147,15 +211,27 @@ def main() -> int:
         (item.as_record() for item in campaign.mutation_proofs),
     )
     write_jsonl(args.evidence, (item.as_record() for item in campaign.evidence))
-    write_json(args.report, campaign.report)
+    report_body = {
+        key: value
+        for key, value in campaign.report.items()
+        if key != "report_id"
+    }
+    report_body["execution_artifact_mode"] = args.execution_artifact_mode
+    write_json(
+        args.report,
+        {**report_body, "report_id": stable_digest(report_body)},
+    )
+    if unit_result_cache is not None:
+        write_json(
+            args.report.parent / "unit-cache-summary.json",
+            unit_result_cache.summary(),
+        )
     print(
         json.dumps(
             {
-                "campaign_id": campaign.report["campaign_id"],
                 "status": campaign.report["status"],
                 "units": campaign.report["units"],
                 "executions": execution_summary["records"],
-                "execution_records_digest": execution_summary["stable_digest"],
                 "promoted_units": campaign.report["promoted_units"],
                 "promotion_reason_counts": campaign.report[
                     "promotion_reason_counts"
@@ -163,10 +239,26 @@ def main() -> int:
                 "execution_cache": (
                     execution_cache.summary() if execution_cache is not None else None
                 ),
+                "unit_result_cache": (
+                    unit_result_cache.summary()
+                    if unit_result_cache is not None
+                    else None
+                ),
             }
         )
     )
     return 0
+
+
+def _execution_artifact_record(item, *, mode: str) -> dict[str, object]:
+    if mode == "full":
+        return (
+            dict(item)
+            if isinstance(item, dict)
+            else mproj_verification_unit_execution_record(item)
+        )
+    record = dict(item) if isinstance(item, dict) else item.as_record()
+    return {"execution_id": str(record["execution_id"])}
 
 
 def _select_units(
@@ -182,7 +274,7 @@ def _select_units(
 ):
     """Select a stable, identity-derived unit subset for one runner process."""
 
-    selected = []
+    selected: list[MprojVerificationUnit] = []
     for record in records:
         unit_id = str(record.get("unit_id", ""))
         if unit_ids is not None and unit_id not in unit_ids:
@@ -194,7 +286,7 @@ def _select_units(
             and int(unit_id, 16) % shard_count != shard_index
         ):
             continue
-        selected.append(record)
+        selected.append(MprojVerificationUnit.from_record(record))
     priority = (
         {unit_id: ordinal for ordinal, unit_id in enumerate(priority_unit_ids)}
         if priority_unit_ids is not None
@@ -203,16 +295,15 @@ def _select_units(
     if priority is not None:
         if len(priority) != len(priority_unit_ids):
             raise ValueError("priority plan contains duplicate unit IDs")
-        selected = [item for item in selected if str(item.get("unit_id")) in priority]
-        selected.sort(key=lambda item: priority[str(item.get("unit_id"))])
+        selected = [item for item in selected if item.unit_id in priority]
+        selected.sort(key=lambda item: priority[item.unit_id])
     else:
-        selected.sort(key=lambda item: str(item.get("unit_id", "")))
+        selected.sort(key=lambda item: item.unit_id)
     if unit_limit is not None:
         selected = selected[:unit_limit]
-    values = [MprojVerificationUnit.from_record(item) for item in selected]
     if reverse:
-        values.reverse()
-    return tuple(values)
+        selected.reverse()
+    return tuple(selected)
 
 
 def _read_unit_ids(path: Path) -> frozenset[str]:

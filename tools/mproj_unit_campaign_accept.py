@@ -125,7 +125,9 @@ def main() -> int:
         chunk_records=4096,
     ) as evidence_spool:
         for record in read_jsonl(args.prior_evidence):
-            MprojVerificationUnitEvidence.from_record(record)
+            prior_item = MprojVerificationUnitEvidence.from_record(record)
+            if prior_item.unit_id in promoted:
+                continue
             evidence_spool.add(record)
         for item in campaign_evidence:
             if item.unit_id in promoted:
