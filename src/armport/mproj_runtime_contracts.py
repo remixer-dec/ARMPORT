@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,34 @@ MPROJ_RUNTIME_CONTRACT_SCHEMA_VERSION = 1
 MPROJ_RUNTIME_CONTRACT_VERSION = (
     "typed-hash-bound-runtime-contract-v6-state-bound-return"
 )
+_RUNTIME_CONTEXT_BASE_ROLES = {
+    "x20": "x20_context",
+    "x24": "x24_context",
+    "x25": "x25_context",
+    "x26": "x26_context",
+    "x27": "x27_context",
+}
+_RUNTIME_CONTEXT_ROLE_OFFSETS = {
+    "x20_context": 0,
+    "x24_context": 0x1000,
+    "x25_context": 0x2000,
+    "x26_context": 0x3000,
+    "x27_context": 0x4000,
+}
+_RUNTIME_CONTEXT_IMAGE_SIZE = 0x1_0000
+_RUNTIME_SLOT_SEMANTIC_SOURCES = {
+    "guest_gpr",
+    "guest_flags",
+    "guest_fpscr",
+    "vector_spill",
+    "guest_pc",
+    "stack_tls",
+    "dispatch_key",
+    "native_return_sentinel",
+    "ras_pointer_or_entry",
+    "helper_scratch",
+    "opaque_runtime_token",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +65,7 @@ class MprojImmutableLiteralContract:
     materialization_kind: str
     addend: int
     resulting_guest_value: int
+    contract_version: str
     contract_id: str
 
     @classmethod
@@ -103,6 +132,7 @@ class MprojImmutableLiteralContract:
             materialization_kind,
             addend,
             resulting_guest_value,
+            MPROJ_RUNTIME_CONTRACT_VERSION,
             stable_digest(body),
         )
 
@@ -110,7 +140,7 @@ class MprojImmutableLiteralContract:
         return {
             "side": "architectural_contract",
             "schema_version": MPROJ_RUNTIME_CONTRACT_SCHEMA_VERSION,
-            "contract_version": MPROJ_RUNTIME_CONTRACT_VERSION,
+            "contract_version": self.contract_version,
             "kind": "immutable_literal_address_materialization",
             "source_sha256": self.source_sha256,
             "source_effect_id": self.source_effect_id,
@@ -128,6 +158,57 @@ class MprojImmutableLiteralContract:
             "resulting_guest_value": f"0x{self.resulting_guest_value:x}",
             "contract_id": self.contract_id,
         }
+
+    @classmethod
+    def from_record(
+        cls, record: Mapping[str, Any]
+    ) -> "MprojImmutableLiteralContract":
+        try:
+            current = cls.create(
+                source_sha256=str(record["source_sha256"]),
+                source_effect_id=str(record["source_effect_id"]),
+                guest_pc=int(str(record["guest_pc"]), 0),
+                isa_state=str(record["isa_state"]),
+                architectural_pc=int(str(record["architectural_pc"]), 0),
+                literal_address=int(str(record["literal_address"]), 0),
+                literal_bytes=bytes.fromhex(str(record["literal_bytes"])),
+                relocation_interpretation=record["relocation_interpretation"],
+                destination_register=str(record["destination_register"]),
+                materialization_kind=str(record["materialization_kind"]),
+                addend=int(record["addend"]),
+                resulting_guest_value=int(
+                    str(record["resulting_guest_value"]), 0
+                ),
+            )
+            contract_version = str(record["contract_version"])
+            if contract_version not in {
+                "typed-hash-bound-runtime-contract-v3-literals",
+                MPROJ_RUNTIME_CONTRACT_VERSION,
+            }:
+                raise ValueError("unsupported immutable-literal contract version")
+            value = replace(
+                current,
+                contract_version=contract_version,
+                contract_id=str(record["contract_id"]),
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise MprojCacheError(
+                "MPROJ_LITERAL_CONTRACT: invalid record"
+            ) from error
+        canonical = value.as_record()
+        identity_body = {
+            key: item
+            for key, item in canonical.items()
+            if key not in {"side", "contract_id"}
+        }
+        if (
+            stable_digest(identity_body) != value.contract_id
+            or canonical != dict(record)
+        ):
+            raise MprojCacheError(
+                "MPROJ_LITERAL_CONTRACT: record identity is stale"
+            )
+        return value
 
 @dataclass(frozen=True, slots=True)
 class MprojRuntimeSlotContract:
@@ -154,6 +235,17 @@ class MprojRuntimeSlotContract:
         use_chain_digest: str,
         effects: Iterable[str],
     ) -> "MprojRuntimeSlotContract":
+        if (
+            len(runtime_sha256) != 64
+            or any(value not in "0123456789abcdef" for value in runtime_sha256)
+            or base_register_role not in _RUNTIME_CONTEXT_BASE_ROLES.values()
+            or width not in {1, 2, 4, 8, 16}
+            or access_class not in {"read", "write", "read_write"}
+            or semantic_source not in _RUNTIME_SLOT_SEMANTIC_SOURCES
+            or len(use_chain_digest) != 64
+            or any(value not in "0123456789abcdef" for value in use_chain_digest)
+        ):
+            raise MprojCacheError("MPROJ_RUNTIME_SLOT_CONTRACT: invalid slot")
         effect_values = tuple(sorted(set(str(value) for value in effects)))
         body = {
             "schema_version": MPROJ_RUNTIME_CONTRACT_SCHEMA_VERSION,
@@ -178,6 +270,383 @@ class MprojRuntimeSlotContract:
             effect_values,
             stable_digest(body),
         )
+
+    def as_record(
+        self, *, cache_instruction_offsets: Iterable[int] = ()
+    ) -> dict[str, Any]:
+        offsets = tuple(sorted(set(int(value) for value in cache_instruction_offsets)))
+        if any(value < 0 or value % 4 for value in offsets):
+            raise MprojCacheError(
+                "MPROJ_RUNTIME_SLOT_CONTRACT: invalid cache instruction offset"
+            )
+        return {
+            "side": "architectural_contract",
+            "schema_version": MPROJ_RUNTIME_CONTRACT_SCHEMA_VERSION,
+            "contract_version": MPROJ_RUNTIME_CONTRACT_VERSION,
+            "kind": "runtime_context_slot",
+            "runtime_sha256": self.runtime_sha256,
+            "base_register_role": self.base_register_role,
+            "offset": self.offset,
+            "width": self.width,
+            "access_class": self.access_class,
+            "semantic_source": self.semantic_source,
+            "use_chain_digest": self.use_chain_digest,
+            "effects": list(self.effects),
+            "cache_instruction_offsets": list(offsets),
+            "contract_id": self.contract_id,
+        }
+
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> "MprojRuntimeSlotContract":
+        try:
+            value = cls.create(
+                runtime_sha256=str(record["runtime_sha256"]),
+                base_register_role=str(record["base_register_role"]),
+                offset=int(record["offset"]),
+                width=int(record["width"]),
+                access_class=str(record["access_class"]),
+                semantic_source=str(record["semantic_source"]),
+                use_chain_digest=str(record["use_chain_digest"]),
+                effects=record.get("effects", ()),
+            )
+            offsets = tuple(
+                int(item) for item in record.get("cache_instruction_offsets", ())
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise MprojCacheError(
+                "MPROJ_RUNTIME_SLOT_CONTRACT: invalid record"
+            ) from error
+        if (
+            record.get("schema_version") != MPROJ_RUNTIME_CONTRACT_SCHEMA_VERSION
+            or record.get("contract_version") != MPROJ_RUNTIME_CONTRACT_VERSION
+            or record.get("kind") != "runtime_context_slot"
+            or record.get("contract_id") != value.contract_id
+            or any(item < 0 or item % 4 for item in offsets)
+            or tuple(sorted(set(offsets))) != offsets
+        ):
+            raise MprojCacheError(
+                "MPROJ_RUNTIME_SLOT_CONTRACT_IDENTITY: stale or invalid record"
+            )
+        return value
+
+
+def build_mproj_readonly_runtime_slot_records(
+    *,
+    cache: MprojCache,
+    fragment_index: int,
+    runtime_sha256: str,
+    cache_start: int,
+    cache_end: int,
+) -> tuple[dict[str, Any], ...]:
+    """Recover exact direct context loads as opaque-token slot contracts.
+
+    This first slot level admits no writes, indexing, writeback, atomics, or
+    inferred architectural meaning.  The translated instruction itself is
+    the complete use chain for the opaque token; later architectural behavior
+    remains subject to ordinary differential comparison.
+    """
+
+    import capstone
+
+    from .mproj_memory_events import cache_memory_events
+
+    if not 0 <= fragment_index < len(cache.fragments):
+        raise MprojCacheError("MPROJ_RUNTIME_SLOT_RECOVERY: fragment is invalid")
+    fragment = cache.fragments[fragment_index]
+    fragment_start = fragment.code_offset_instructions * 4
+    fragment_end = fragment_start + len(fragment.code)
+    if (
+        cache_start < fragment_start
+        or cache_end > fragment_end
+        or cache_end <= cache_start
+        or cache_start % 4
+        or cache_end % 4
+    ):
+        raise MprojCacheError("MPROJ_RUNTIME_SLOT_RECOVERY: range is invalid")
+    decoder = capstone.Cs(
+        capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+    )
+    decoder.detail = True
+    result: list[dict[str, Any]] = []
+    instructions = tuple(decoder.disasm(fragment.code, fragment_start))
+    # Slot and scratch-token recovery currently proves only a single basic
+    # block. Reject branches, including backedges, before authorizing any load:
+    # a later backedge can change even a load preceding the branch.
+    if any(
+        _runtime_slot_control_flow(instruction)
+        for instruction in instructions
+        if cache_start <= int(instruction.address) < cache_end
+    ):
+        return ()
+    base_adjustments = _runtime_slot_context_base_adjustments(
+        instructions=instructions,
+        cache_start=cache_start,
+        cache_end=cache_end,
+    )
+    for instruction_index, instruction in enumerate(instructions):
+        instruction_offset = int(instruction.address)
+        if not cache_start <= instruction_offset < cache_end:
+            continue
+        events = cache_memory_events(instruction)
+        if not events:
+            continue
+        memory_events = tuple(
+            event
+            for event in events
+            if str(event.get("cache_base")) in _RUNTIME_CONTEXT_BASE_ROLES
+        )
+        if len(memory_events) != len(events):
+            continue
+        destinations = _runtime_slot_load_destinations(instruction)
+        writeback_delta = _runtime_slot_writeback_delta(
+            instruction=instruction,
+            events=memory_events,
+            destinations=destinations,
+        )
+        if (
+            any(event.get("access_class") != "read" for event in memory_events)
+            or any(event.get("cache_index") is not None for event in memory_events)
+            or any(event.get("semantic_kind") != "ordinary" for event in memory_events)
+            or writeback_delta is None
+        ):
+            continue
+        if (
+            len(destinations) != len(memory_events)
+            or any(
+                _runtime_slot_register(name) not in {"x16", "x17"}
+                for name in destinations
+            )
+        ):
+            continue
+        relative_offset = instruction_offset - fragment_start
+        suboffset = 0
+        for event, destination in zip(memory_events, destinations):
+            width = int(event["access_size"])
+            base = str(event["cache_base"])
+            role = _RUNTIME_CONTEXT_BASE_ROLES[base]
+            entry_base_adjustment = base_adjustments[instruction_offset][role]
+            if entry_base_adjustment is None:
+                suboffset += width
+                continue
+            slot_offset = (
+                entry_base_adjustment
+                + int(event["cache_displacement"])
+                + suboffset
+            )
+            materialized_offset = _RUNTIME_CONTEXT_ROLE_OFFSETS[role] + slot_offset
+            if (
+                materialized_offset < 0
+                or materialized_offset + width > _RUNTIME_CONTEXT_IMAGE_SIZE
+            ):
+                suboffset += width
+                continue
+            use_chain = {
+                "version": "direct-readonly-opaque-runtime-slot-v1",
+                "cache_sha256": cache.sha256,
+                "fragment_index": fragment_index,
+                "instruction_offset": relative_offset,
+                "instruction_bytes": bytes(instruction.bytes).hex(),
+                "event_subordinal": int(event["cache_event_subordinal"]),
+                "destination_register": destination,
+                "entry_base_adjustment": entry_base_adjustment,
+                "consumers": _runtime_slot_use_chain(
+                    instructions=instructions,
+                    producer_index=instruction_index,
+                    register=destination,
+                    fragment_start=fragment_start,
+                    cache_end=cache_end,
+                ),
+            }
+            contract = MprojRuntimeSlotContract.create(
+                runtime_sha256=runtime_sha256,
+                base_register_role=role,
+                offset=slot_offset,
+                width=width,
+                access_class="read",
+                semantic_source="opaque_runtime_token",
+                use_chain_digest=stable_digest(use_chain),
+                effects=(
+                    f"private_scratch_write:{destination}",
+                    *(
+                        (f"private_base_writeback:{base}:+{writeback_delta}",)
+                        if writeback_delta
+                        else ()
+                    ),
+                ),
+            )
+            result.append(
+                contract.as_record(
+                    cache_instruction_offsets=(instruction_offset,)
+                )
+            )
+            suboffset += width
+    return tuple(result)
+
+
+def _runtime_slot_load_destinations(instruction: Any) -> tuple[str, ...]:
+    """Return explicit load destinations, excluding the memory base/index."""
+
+    import capstone
+
+    names = []
+    for operand in instruction.operands:
+        if operand.type == capstone.CS_OP_MEM:
+            break
+        if operand.type != capstone.CS_OP_REG:
+            continue
+        name = instruction.reg_name(operand.reg).lower()
+        if name:
+            names.append(name)
+    return tuple(names)
+
+
+def _runtime_slot_writeback_delta(
+    *,
+    instruction: Any,
+    events: tuple[dict[str, Any], ...],
+    destinations: tuple[str, ...],
+) -> int | None:
+    """Admit no writeback except the pinned x24 pair-load cursor step."""
+
+    import capstone
+
+    if not any(bool(event.get("cache_writeback")) for event in events):
+        return 0
+    if (
+        instruction.mnemonic.lower() != "ldp"
+        or tuple(_runtime_slot_register(item) for item in destinations)
+        != ("x16", "x17")
+        or len(events) != 2
+        or any(event.get("cache_base") != "x24" for event in events)
+        or tuple(int(event.get("access_size", 0)) for event in events) != (4, 4)
+    ):
+        return None
+    immediates = tuple(
+        int(operand.imm)
+        for operand in instruction.operands
+        if operand.type == capstone.CS_OP_IMM
+    )
+    return 8 if immediates == (8,) else None
+
+
+def _runtime_slot_control_flow(instruction: Any) -> bool:
+    return any(
+        instruction.group_name(group) in {"jump", "call", "ret", "return", "int"}
+        for group in instruction.groups
+    )
+
+
+def _runtime_slot_context_base_adjustments(
+    *,
+    instructions: tuple[Any, ...],
+    cache_start: int,
+    cache_end: int,
+) -> dict[int, dict[str, int | None]]:
+    """Track exact private-base cursor state and poison unknown writes."""
+
+    import capstone
+
+    from .mproj_memory_events import cache_memory_events
+
+    adjustments: dict[str, int | None] = {
+        role: 0 for role in _RUNTIME_CONTEXT_BASE_ROLES.values()
+    }
+    result: dict[int, dict[str, int | None]] = {}
+    for instruction in instructions:
+        address = int(instruction.address)
+        if not cache_start <= address < cache_end:
+            continue
+        result[address] = dict(adjustments)
+        events = cache_memory_events(instruction)
+        destinations = _runtime_slot_load_destinations(instruction)
+        writeback_delta = _runtime_slot_writeback_delta(
+            instruction=instruction,
+            events=events,
+            destinations=destinations,
+        ) if events else 0
+        try:
+            _, raw_writes = instruction.regs_access()
+        except (AttributeError, capstone.CsError):
+            raw_writes = ()
+            adjustments = {role: None for role in adjustments}
+        written_bases = {
+            _runtime_slot_register(instruction.reg_name(value))
+            for value in raw_writes
+            if _runtime_slot_register(instruction.reg_name(value))
+            in _RUNTIME_CONTEXT_BASE_ROLES
+        }
+        event_bases = {str(event.get("cache_base")) for event in events}
+        for base in written_bases:
+            role = _RUNTIME_CONTEXT_BASE_ROLES[base]
+            if (
+                writeback_delta
+                and writeback_delta > 0
+                and event_bases == {base}
+                and adjustments[role] is not None
+            ):
+                adjustments[role] += writeback_delta
+            else:
+                adjustments[role] = None
+    return result
+
+
+def _runtime_slot_use_chain(
+    *,
+    instructions: tuple[Any, ...],
+    producer_index: int,
+    register: str,
+    fragment_start: int,
+    cache_end: int,
+) -> list[dict[str, Any]]:
+    """Bind scratch consumers through the first overwrite or unit boundary."""
+
+    import capstone
+
+    target = _runtime_slot_register(register)
+    consumers: list[dict[str, Any]] = []
+    for instruction in instructions[producer_index + 1:]:
+        address = int(instruction.address)
+        if address >= cache_end:
+            break
+        if _runtime_slot_control_flow(instruction):
+            raise MprojCacheError(
+                "MPROJ_RUNTIME_SLOT_RECOVERY: control flow in scratch use chain"
+            )
+        try:
+            raw_reads, raw_writes = instruction.regs_access()
+        except (AttributeError, capstone.CsError):
+            raise MprojCacheError(
+                "MPROJ_RUNTIME_SLOT_RECOVERY: use chain is unavailable"
+            )
+        reads = {
+            _runtime_slot_register(instruction.reg_name(value))
+            for value in raw_reads
+        }
+        writes = {
+            _runtime_slot_register(instruction.reg_name(value))
+            for value in raw_writes
+        }
+        if target in reads or target in writes:
+            consumers.append(
+                {
+                    "instruction_offset": address - fragment_start,
+                    "instruction_bytes": bytes(instruction.bytes).hex(),
+                    "reads_token": target in reads,
+                    "overwrites_token": target in writes,
+                }
+            )
+        if target in writes:
+            break
+    return consumers
+
+
+def _runtime_slot_register(name: str) -> str:
+    """Normalize W/X aliases for private scratch use-chain tracking."""
+
+    value = str(name).lower()
+    if len(value) >= 2 and value[0] in {"w", "x"} and value[1:].isdigit():
+        return f"x{int(value[1:])}"
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -712,7 +1181,7 @@ class MprojRuntimeContractRegistry:
                         use_chain_digest=str(raw_slot["use_chain_digest"]),
                         effects=raw_slot.get("effects", ()),
                     )
-                except (KeyError, TypeError, ValueError):
+                except (KeyError, TypeError, ValueError, MprojCacheError):
                     continue
                 slots[slot.contract_id] = slot
             register_contract = _guest_q_register_contract(
@@ -854,9 +1323,79 @@ def _guest_q_register_contract(
 
     fragment = fragments[fragment_index]
     fragment_start = int(fragment.code_offset_instructions) * 4
+    fragment_end = fragment_start + len(fragment.code)
+    return _guest_q_register_contract_for_range(
+        cache=cache,
+        runtime_sha256=runtime_sha256,
+        fragment_index=fragment_index,
+        source_effects=source_effects,
+        cache_start=fragment_start,
+        cache_end=fragment_end,
+    )
+
+
+def build_mproj_unit_guest_q_register_contract(
+    *, cache: MprojCache, runtime_sha256: str, unit: Any
+) -> MprojRuntimeRegisterContract | None:
+    """Recover one exact sticky-Q contract for a legacy unit slice."""
+
+    if (
+        getattr(unit, "cache_sha256", None) != cache.sha256
+        or getattr(unit, "runtime_sha256", None) != runtime_sha256
+    ):
+        raise MprojCacheError(
+            "MPROJ_RUNTIME_REGISTER_CONTRACT: unit recovery identity differs"
+        )
+    fragment_index = int(getattr(unit, "owner_fragment_index", -1))
+    fragments = getattr(cache, "fragments", ())
+    if not 0 <= fragment_index < len(fragments):
+        return None
+    fragment = fragments[fragment_index]
+    fragment_start = int(fragment.code_offset_instructions) * 4
+    fragment_end = fragment_start + len(fragment.code)
+    cache_start = int(getattr(unit, "cache_start", -1))
+    cache_end = int(getattr(unit, "cache_end", -1))
+    if not fragment_start <= cache_start < cache_end <= fragment_end:
+        return None
+    return _guest_q_register_contract_for_range(
+        cache=cache,
+        runtime_sha256=runtime_sha256,
+        fragment_index=fragment_index,
+        source_effects=(
+            item
+            for item in getattr(unit, "normalized_effects", ())
+            if item.get("side") == "arm32_source"
+        ),
+        cache_start=cache_start,
+        cache_end=cache_end,
+        require_exact_source_count=True,
+    )
+
+
+def _guest_q_register_contract_for_range(
+    *,
+    cache: MprojCache,
+    runtime_sha256: str,
+    fragment_index: int,
+    source_effects: Iterable[Mapping[str, Any]],
+    cache_start: int,
+    cache_end: int,
+    require_exact_source_count: bool = False,
+) -> MprojRuntimeRegisterContract | None:
+    """Recognize only complete SMLABB sticky-Q chains in one cache range."""
+
+    import capstone
+
+    fragment = cache.fragments[fragment_index]
+    fragment_start = int(fragment.code_offset_instructions) * 4
     decoder = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
     decoder.detail = True
-    instructions = tuple(decoder.disasm(fragment.code, fragment_start))
+    instructions = tuple(decoder.disasm(
+        fragment.code[cache_start - fragment_start:cache_end - fragment_start],
+        cache_start,
+    ))
+    if len(instructions) * 4 != cache_end - cache_start:
+        return None
     use_chain: list[dict[str, Any]] = []
     for ordinal, instruction in enumerate(instructions):
         try:
@@ -882,9 +1421,14 @@ def _guest_q_register_contract(
                 "operation": "sticky_set_on_signed_overflow",
             }
         )
-    if not use_chain or not any(
+    source_smlabb_count = sum(
         str(effect.get("mnemonic", "")).lower().startswith("smlabb")
         for effect in source_effects
+    )
+    if (
+        not use_chain
+        or not source_smlabb_count
+        or (require_exact_source_count and len(use_chain) != source_smlabb_count)
     ):
         return None
     return MprojRuntimeRegisterContract.create(

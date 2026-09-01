@@ -12,6 +12,40 @@
       .slice(-Math.max(1, Number(limit) || 80));
   }
 
+  function createEventBatcher(onFlush, options) {
+    if (typeof onFlush !== "function") throw new TypeError("onFlush must be a function");
+    const settings = options || {};
+    const delay = Math.max(0, Number(settings.delay) || 0);
+    const schedule = settings.schedule || ((callback, wait) => setTimeout(callback, wait));
+    const cancel = settings.cancel || ((timer) => clearTimeout(timer));
+    let pending = [];
+    let timer = null;
+    let disposed = false;
+
+    function flush() {
+      timer = null;
+      if (disposed || !pending.length) return;
+      const events = pending;
+      pending = [];
+      onFlush(events);
+    }
+
+    function push(event) {
+      if (disposed) return;
+      pending.push(event);
+      if (timer === null) timer = schedule(flush, delay);
+    }
+
+    function dispose() {
+      disposed = true;
+      pending = [];
+      if (timer !== null) cancel(timer);
+      timer = null;
+    }
+
+    return Object.freeze({ dispose, flush, push });
+  }
+
   function eventStreamUrl(runId, cursor) {
     return `/api/v1/runs/${encodeURIComponent(runId)}/events/stream?after=${Math.max(0, Number(cursor) || 0)}`;
   }
@@ -34,6 +68,7 @@
   }
 
   scope.ARMportUI = Object.freeze({
+    createEventBatcher,
     eventStreamUrl,
     instructionState,
     mergeEvents,

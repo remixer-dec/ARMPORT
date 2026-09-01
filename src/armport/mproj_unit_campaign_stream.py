@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .io import stable_digest, write_jsonl
+from .io import CanonicalJsonlSpool, read_jsonl, stable_digest, write_jsonl
 from .mproj_bridge import MprojCacheError
 from .mproj_exit_automaton import MprojPairedExitAutomaton
 from .mproj_unit_campaign import (
@@ -40,6 +40,68 @@ class _UnitState:
     dependencies: frozenset[str]
     automaton_id: str
     paired_exit_ids: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class MprojStreamingCampaignResult:
+    """Published canonical files, with no retained execution or witness graph."""
+
+    witnesses_path: Path
+    mutation_proofs_path: Path
+    errors_path: Path
+    evidence_path: Path
+    report: dict[str, Any]
+
+
+def execute_mproj_verification_unit_campaign_streaming(
+    *, runner, units, anchors, witnesses_path: Path,
+    mutation_proofs_path: Path, errors_path: Path, evidence_path: Path,
+    chunk_records: int = 256, **kwargs,
+) -> MprojStreamingCampaignResult:
+    """Retain at most one unit's proof data before canonical disk assembly.
+
+    Static unit indexes remain proportional to the declared cohort. Execution
+    records go to the caller's sink; changing chunk size changes no identities.
+    """
+    from contextlib import ExitStack
+    from .mproj_unit_campaign import _execute_mproj_verification_unit_campaign
+    from .mproj_differential import MprojDifferentialHarness
+    from .mproj_runtime_state import MprojRuntimeStateContract
+
+    unit_values = tuple(units)
+    paths = tuple(Path(path) for path in (witnesses_path, mutation_proofs_path, errors_path, evidence_path))
+    if len({path.resolve() for path in paths}) != len(paths):
+        raise ValueError("streaming artifact paths must be distinct")
+    witnesses_path, mutation_proofs_path, errors_path, evidence_path = paths
+    with ExitStack() as stack:
+        spools = [stack.enter_context(CanonicalJsonlSpool(
+            directory=path.parent, record_key=key, chunk_records=chunk_records,
+        )) for path, key in zip(paths, ("witness_id", "unit_id", "error_id"))]
+
+        def sink(witnesses, proofs, errors):
+            for spool, values in zip(spools, (witnesses, proofs, errors)):
+                for value in values:
+                    spool.add(value.as_record() if hasattr(value, "as_record") else dict(value))
+
+        _execute_mproj_verification_unit_campaign(
+            runner=runner, units=unit_values, anchors=anchors,
+            retain_executions=False, _result_sink=sink, **kwargs,
+        )
+        with runner.measurements.phase("merge"):
+            for spool, path in zip(spools, paths):
+                spool.write(path)
+            report = assemble_mproj_verification_unit_campaign_streaming(
+                units=(unit.as_record() for unit in unit_values),
+                witnesses=read_jsonl(witnesses_path),
+                mutation_proofs=read_jsonl(mutation_proofs_path),
+                execution_errors=read_jsonl(errors_path), evidence_path=evidence_path,
+                cache_sha256=runner.cache.sha256, source_sha256=runner.source_sha256,
+                runtime_sha256=runner.runtime_sha256, backend_id=runner.backend_id,
+                differential_contract_id=MprojDifferentialHarness(
+                    MprojRuntimeStateContract(runner.dispatcher)
+                ).contract_id,
+            )
+    return MprojStreamingCampaignResult(*paths, report)
 
 
 def assemble_mproj_verification_unit_campaign_streaming(

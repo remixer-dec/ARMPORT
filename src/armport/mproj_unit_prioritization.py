@@ -17,6 +17,11 @@ from .mproj_flag_ownership import (
     MPROJ_PATHWISE_FP_FLAG_OWNERSHIP_VERSION,
     source_fp_compare_transfer_plan,
 )
+from .mproj_fp_semantics import (
+    mproj_fp_semantics_version,
+    mproj_fp_unit_source_opcodes,
+    mproj_unit_has_future_exit,
+)
 from .mproj_semantic_repair import plan_mproj_nzcv_repair
 from .mproj_verification_ir import MprojSourceInstruction, MprojVerificationUnit
 
@@ -28,6 +33,9 @@ MPROJ_UNIT_PRIORITY_VERSION = (
 MPROJ_UNIT_ADMISSION_SCHEMA_VERSION = 1
 MPROJ_UNIT_ADMISSION_VERSION = "single-fp-transfer-quality-cohort-v1"
 MPROJ_UNIT_PATHWISE_ADMISSION_VERSION = "pathwise-fp-transfer-quality-cohort-v1"
+MPROJ_UNIT_FP_SEMANTICS_ADMISSION_VERSION = (
+    "vfp-neon-operand-and-lowering-quality-cohort-v2"
+)
 MPROJ_UNIT_GPR_LOAD_BRANCH_ADMISSION_VERSION = (
     "pathwise-gpr-load-branch-quality-cohort-v1"
 )
@@ -93,6 +101,134 @@ def admit_mproj_pathwise_fp_transfer_units(
         transfer_selection="last_executed",
         conditional_direct_branch_allowed=True,
     )
+
+
+def admit_mproj_fp_semantics_units(
+    *,
+    units: Iterable[MprojVerificationUnit],
+    candidate_priority_plan: Mapping[str, Any],
+    allow_future_exits: bool = False,
+    cache: Any | None = None,
+) -> dict[str, Any]:
+    """Freeze the complete supported VFP/NEON source family before execution."""
+
+    try:
+        validate_mproj_unit_priority_plan(candidate_priority_plan)
+    except MprojCacheError as exc:
+        raise MprojCacheError(
+            "MPROJ_UNIT_ADMISSION: priority plan identity is stale"
+        ) from exc
+    candidate_ids = tuple(
+        str(item.get("unit_id", ""))
+        for item in candidate_priority_plan.get("selections", ())
+    )
+    if (
+        len(set(candidate_ids)) != len(candidate_ids)
+        or stable_digest(list(candidate_ids))
+        != candidate_priority_plan.get("selected_unit_ids_digest")
+    ):
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: candidate selection is stale")
+    candidate_id_set = set(candidate_ids)
+    all_unit_ids: list[str] = []
+    seen_unit_ids: set[str] = set()
+    by_id: dict[str, MprojVerificationUnit] = {}
+    for unit in units:
+        unit.validate_identity()
+        if unit.unit_id in seen_unit_ids:
+            raise MprojCacheError("MPROJ_UNIT_ADMISSION: duplicate unit")
+        seen_unit_ids.add(unit.unit_id)
+        all_unit_ids.append(unit.unit_id)
+        if unit.unit_id in candidate_id_set:
+            by_id[unit.unit_id] = unit
+    manifest_digest = stable_digest(sorted(all_unit_ids))
+    if candidate_priority_plan.get("unit_ids_digest") != manifest_digest:
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: unit manifest identity differs")
+    if any(unit_id not in by_id for unit_id in candidate_ids):
+        raise MprojCacheError("MPROJ_UNIT_ADMISSION: candidate unit is unknown")
+
+    from .mproj_emulator import validate_mproj_fp_unit_execution_shape
+    from .mproj_fp_semantics import validate_mproj_fp_source_shapes
+
+    selections: list[dict[str, Any]] = []
+    rejection_counts: dict[str, int] = defaultdict(int)
+    source_instruction_keys: set[InstructionKey] = set()
+    family_counts: dict[str, int] = defaultdict(int)
+    for unit_id in candidate_ids:
+        unit = by_id[unit_id]
+        opcodes = mproj_fp_unit_source_opcodes(unit.normalized_effects)
+        if opcodes is None:
+            rejection_counts["unsupported_vfp_neon_opcode"] += 1
+            continue
+        if not opcodes:
+            rejection_counts["no_vfp_neon_opcode"] += 1
+            continue
+        if mproj_unit_has_future_exit(unit) and not allow_future_exits:
+            rejection_counts["future_exit"] += 1
+            continue
+        try:
+            validate_mproj_fp_source_shapes(unit.normalized_effects)
+        except MprojCacheError:
+            rejection_counts["unsupported_fp_source_shape"] += 1
+            continue
+        if cache is None:
+            rejection_counts["missing_fp_lowering_contract"] += 1
+            continue
+        try:
+            validate_mproj_fp_unit_execution_shape(
+                unit=unit,
+                cache=cache,
+            )
+        except MprojCacheError:
+            rejection_counts["unsupported_fp_lowering_shape"] += 1
+            continue
+        families = tuple(sorted({opcode.family for opcode in opcodes}))
+        for family in families:
+            family_counts[family] += 1
+        source_instruction_keys.update(
+            instruction.identity for instruction in unit.source_instructions
+        )
+        selections.append(
+            {
+                "ordinal": len(selections),
+                "unit_id": unit.unit_id,
+                "owner_fragment_index": unit.owner_fragment_index,
+                "source_effects": sum(
+                    effect.get("side") == "arm32_source"
+                    for effect in unit.normalized_effects
+                ),
+                "fp_opcode_count": len(opcodes),
+                "fp_families": list(families),
+            }
+        )
+    canonical_source = sorted(source_instruction_keys)
+    body = {
+        "schema_version": MPROJ_UNIT_ADMISSION_SCHEMA_VERSION,
+        "priority_version": MPROJ_UNIT_FP_SEMANTICS_ADMISSION_VERSION,
+        "plan_kind": "predeclared_quality_admission_cohort",
+        "unit_ids_digest": manifest_digest,
+        "candidate_priority_plan_id": candidate_priority_plan["priority_plan_id"],
+        "candidate_selected_unit_ids_digest": stable_digest(list(candidate_ids)),
+        "candidate_units": len(candidate_ids),
+        "selected_units": len(selections),
+        "selected_unit_ids_digest": stable_digest(
+            [item["unit_id"] for item in selections]
+        ),
+        "predeclared_e2_source_pcs": len(canonical_source),
+        "predeclared_e2_source_instructions_digest": stable_digest(canonical_source),
+        "policy": {
+            "fp_semantics_version": mproj_fp_semantics_version(
+                effect for unit in by_id.values() for effect in unit.normalized_effects
+            ),
+            "future_exits_allowed": allow_future_exits,
+            "supported_families": sorted(family_counts),
+            "minimum_promotion_percent": 97,
+            "post_execution_failure_filtering_allowed": False,
+        },
+        "fp_family_unit_counts": dict(sorted(family_counts.items())),
+        "rejection_counts": dict(sorted(rejection_counts.items())),
+        "selections": selections,
+    }
+    return {**body, "priority_plan_id": stable_digest(body)}
 
 
 def admit_mproj_gpr_load_branch_units(
@@ -654,6 +790,7 @@ def prioritize_mproj_verification_units(
     ) = None,
     estimated_milliseconds_per_obligation: Mapping[str, int] | None = None,
     unit_limit: int | None = None,
+    include_zero_marginal: bool = False,
 ) -> dict[str, Any]:
     """Return a deterministic lazy-greedy marginal-PC execution schedule.
 
@@ -735,7 +872,7 @@ def prioritize_mproj_verification_units(
         if unit_id in selected_ids or stamp != generation[unit_id]:
             continue
         marginal_pcs = sorted(remaining[unit_id])
-        if not marginal_pcs:
+        if not marginal_pcs and not include_zero_marginal:
             break
         selected_ids.add(unit_id)
         cumulative += len(marginal_pcs)
@@ -785,6 +922,8 @@ def prioritize_mproj_verification_units(
         "cumulative_marginal_unique_pcs": cumulative,
         "selections": selected,
     }
+    if include_zero_marginal:
+        body["include_zero_marginal_units"] = True
     # Bind the actual initial set, rather than the mutated working coverage.
     initial_keys = sorted({
         item.identity if isinstance(item, MprojSourceInstruction) else tuple(item)

@@ -1,43 +1,54 @@
 "use strict";
 
-const { createApp, ref, computed, watch, onMounted, onUnmounted } = Vue;
+const { createApp, ref, shallowRef, computed, watch, onMounted, onUnmounted } = Vue;
 const uiCore = ARMportUI;
 
 createApp({
   setup() {
-    const workspace = ref(null);
+    // API documents are immutable snapshots. Deep proxies add substantial setup and
+    // dependency-tracking cost without providing useful reactivity here.
+    const workspace = shallowRef(null);
     const selectedRunId = ref("");
-    const runSnapshot = ref(null);
-    const functions = ref([]);
+    const runSnapshot = shallowRef(null);
+    const functions = shallowRef([]);
     const functionsTotal = ref(0);
     const functionQuery = ref("");
     const functionStatus = ref("");
     const functionEngine = ref("");
     const selectedFunctionId = ref("");
-    const functionDetail = ref(null);
-    const dependencyDocument = ref(null);
-    const problems = ref([]);
+    const functionDetail = shallowRef(null);
+    const dependencyDocument = shallowRef(null);
+    const problems = shallowRef([]);
     const problemsTotal = ref(0);
-    const problemReasons = ref({});
+    const problemReasons = shallowRef({});
     const problemQuery = ref("");
     const problemReason = ref("");
     const selectedProblemId = ref("");
-    const recentEvents = ref([]);
+    const recentEvents = shallowRef([]);
     const lastEventId = ref(0);
     const streamConnected = ref(false);
     const showLaunch = ref(false);
     const launchForm = ref({ config: "" });
-    const inputFile = ref(null);
-    const configFile = ref(null);
+    const inputFile = shallowRef(null);
+    const configFile = shallowRef(null);
     const inputDragActive = ref(false);
     const configDragActive = ref(false);
     const busy = ref(false);
     const error = ref("");
     const notice = ref("");
     let stream = null;
+    let eventBatcher = null;
     let filterTimer = null;
     let problemTimer = null;
     let refreshTimer = null;
+    let runLoadEpoch = 0;
+    let workspaceRequestId = 0;
+    let functionRequestId = 0;
+    let problemRequestId = 0;
+    let detailRequestId = 0;
+    let refreshCollections = false;
+    let streamRefreshInFlight = false;
+    let streamRefreshQueued = false;
 
     const pipelineStages = [
       { key: "inventory", label: "inventory" },
@@ -148,23 +159,35 @@ createApp({
     }
 
     async function loadWorkspace() {
+      const requestId = ++workspaceRequestId;
       try {
-        workspace.value = await fetchJson("/api/v1/workspace");
+        const nextWorkspace = await fetchJson("/api/v1/workspace");
+        if (requestId !== workspaceRequestId) return;
+        workspace.value = nextWorkspace;
         if (!availableConfigs.value.includes(launchForm.value.config)) {
           launchForm.value.config = availableConfigs.value[0] || "";
         }
         if (!runs.value.some((run) => run.run_id === selectedRunId.value)) {
           selectedRunId.value = uiCore.restoreRunId(window.localStorage, runs.value);
         }
-      } catch (reason) { showError(reason); }
+      } catch (reason) {
+        if (requestId === workspaceRequestId) showError(reason);
+      }
     }
 
     async function loadRun(runId) {
+      const epoch = ++runLoadEpoch;
       closeStream();
       functionDetail.value = null;
       selectedFunctionId.value = "";
       selectedProblemId.value = "";
-      if (typeof runId !== "string" || !runId) return;
+      if (typeof runId !== "string" || !runId) {
+        runSnapshot.value = null;
+        dependencyDocument.value = null;
+        functions.value = [];
+        problems.value = [];
+        return;
+      }
       try {
         window.localStorage.setItem("armport.selectedRun", runId);
         const [snapshot, dependency, eventPage] = await Promise.all([
@@ -172,47 +195,65 @@ createApp({
           fetchJson(`/api/v1/runs/${encodeURIComponent(runId)}/dependencies`),
           fetchJson(`/api/v1/runs/${encodeURIComponent(runId)}/events?after=0&limit=500`),
         ]);
+        if (epoch !== runLoadEpoch || selectedRunId.value !== runId) return;
         runSnapshot.value = snapshot;
         dependencyDocument.value = dependency;
         recentEvents.value = uiCore.mergeEvents([], eventPage.events, 120);
         lastEventId.value = eventPage.last_event_id;
-        await Promise.all([loadFunctions(), loadProblems()]);
-        openStream(runId);
-      } catch (reason) { showError(reason); }
+        await Promise.all([loadFunctions(runId, epoch), loadProblems(runId, epoch)]);
+        if (epoch === runLoadEpoch && selectedRunId.value === runId) openStream(runId, epoch);
+      } catch (reason) {
+        if (epoch === runLoadEpoch) showError(reason);
+      }
     }
 
-    async function loadFunctions() {
-      if (!selectedRunId.value) return;
+    async function loadFunctions(runId = selectedRunId.value, epoch = runLoadEpoch) {
+      if (!runId) return;
+      const requestId = ++functionRequestId;
       const params = new URLSearchParams({ limit: "500" });
       if (functionQuery.value) params.set("query", functionQuery.value);
       if (functionStatus.value) params.set("status", functionStatus.value);
       if (functionEngine.value) params.set("engine", functionEngine.value);
       try {
-        const page = await fetchJson(`/api/v1/runs/${encodeURIComponent(selectedRunId.value)}/functions?${params}`);
+        const page = await fetchJson(`/api/v1/runs/${encodeURIComponent(runId)}/functions?${params}`);
+        if (requestId !== functionRequestId || epoch !== runLoadEpoch || selectedRunId.value !== runId) return;
         functions.value = page.items;
         functionsTotal.value = page.total;
-      } catch (reason) { showError(reason); }
+      } catch (reason) {
+        if (requestId === functionRequestId && epoch === runLoadEpoch) showError(reason);
+      }
     }
 
-    async function loadProblems() {
-      if (!selectedRunId.value) return;
+    async function loadProblems(runId = selectedRunId.value, epoch = runLoadEpoch) {
+      if (!runId) return;
+      const requestId = ++problemRequestId;
       const params = new URLSearchParams({ limit: "500" });
       if (problemQuery.value) params.set("query", problemQuery.value);
       if (problemReason.value) params.set("reason", problemReason.value);
       try {
-        const page = await fetchJson(`/api/v1/runs/${encodeURIComponent(selectedRunId.value)}/problems?${params}`);
+        const page = await fetchJson(`/api/v1/runs/${encodeURIComponent(runId)}/problems?${params}`);
+        if (requestId !== problemRequestId || epoch !== runLoadEpoch || selectedRunId.value !== runId) return;
         problems.value = page.items;
         problemsTotal.value = page.total;
         problemReasons.value = page.reason_counts;
         if (!problems.value.some((item) => item.block_id === selectedProblemId.value)) selectedProblemId.value = problems.value[0]?.block_id || "";
-      } catch (reason) { showError(reason); }
+      } catch (reason) {
+        if (requestId === problemRequestId && epoch === runLoadEpoch) showError(reason);
+      }
     }
 
     async function selectFunction(functionId) {
       selectedFunctionId.value = functionId;
+      const runId = selectedRunId.value;
+      const epoch = runLoadEpoch;
+      const requestId = ++detailRequestId;
       try {
-        functionDetail.value = await fetchJson(`/api/v1/runs/${encodeURIComponent(selectedRunId.value)}/function?function_id=${encodeURIComponent(functionId)}`);
-      } catch (reason) { showError(reason); }
+        const detail = await fetchJson(`/api/v1/runs/${encodeURIComponent(runId)}/function?function_id=${encodeURIComponent(functionId)}`);
+        if (requestId !== detailRequestId || epoch !== runLoadEpoch || selectedFunctionId.value !== functionId) return;
+        functionDetail.value = detail;
+      } catch (reason) {
+        if (requestId === detailRequestId && epoch === runLoadEpoch) showError(reason);
+      }
     }
 
     async function selectProblem(problem) {
@@ -220,26 +261,77 @@ createApp({
       if (problem.function_id) await selectFunction(problem.function_id);
     }
 
-    function openStream(runId) {
-      stream = new EventSource(uiCore.eventStreamUrl(runId, lastEventId.value));
-      stream.onopen = () => { streamConnected.value = true; };
-      stream.onerror = () => { streamConnected.value = false; };
-      stream.onmessage = (message) => {
-        const event = JSON.parse(message.data);
-        lastEventId.value = Math.max(lastEventId.value, Number(event.event_id || 0));
-        recentEvents.value = uiCore.mergeEvents(recentEvents.value, [event], 120);
-        window.clearTimeout(refreshTimer);
-        refreshTimer = window.setTimeout(async () => {
-          await loadWorkspace();
-          if (event.type === "job_completed" || event.type === "function_translation_completed") await Promise.all([loadFunctions(), loadProblems()]);
-        }, 220);
+    function openStream(runId, epoch) {
+      closeStream();
+      const source = new EventSource(uiCore.eventStreamUrl(runId, lastEventId.value));
+      stream = source;
+      eventBatcher = uiCore.createEventBatcher((events) => {
+        if (stream !== source || epoch !== runLoadEpoch || selectedRunId.value !== runId) return;
+        const cursor = events.reduce((latest, event) => Math.max(latest, Number(event.event_id || 0)), lastEventId.value);
+        lastEventId.value = cursor;
+        recentEvents.value = uiCore.mergeEvents(recentEvents.value, events, 120);
+        const reloadCollections = events.some((event) => event.type === "job_completed" || event.type === "function_translation_completed");
+        scheduleStreamRefresh(runId, epoch, reloadCollections);
+      }, { delay: 80 });
+      source.onopen = () => {
+        if (stream === source) streamConnected.value = true;
+      };
+      source.onerror = () => {
+        if (stream === source) streamConnected.value = false;
+      };
+      source.onmessage = (message) => {
+        if (stream !== source || epoch !== runLoadEpoch || selectedRunId.value !== runId) return;
+        try { eventBatcher.push(JSON.parse(message.data)); }
+        catch (reason) { showError(reason); }
       };
     }
 
+    function scheduleStreamRefresh(runId, epoch, reloadCollections = false) {
+      refreshCollections ||= reloadCollections;
+      if (refreshTimer !== null) return;
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = null;
+        refreshFromStream(runId, epoch);
+      }, 220);
+    }
+
+    async function refreshFromStream(runId, epoch) {
+      if (epoch !== runLoadEpoch || selectedRunId.value !== runId) return;
+      if (streamRefreshInFlight) {
+        streamRefreshQueued = true;
+        return;
+      }
+      streamRefreshInFlight = true;
+      const reloadCollections = refreshCollections;
+      refreshCollections = false;
+      try {
+        await loadWorkspace();
+        if (epoch !== runLoadEpoch || selectedRunId.value !== runId) return;
+        if (reloadCollections) await Promise.all([loadFunctions(runId, epoch), loadProblems(runId, epoch)]);
+      } finally {
+        streamRefreshInFlight = false;
+        if (streamRefreshQueued) {
+          streamRefreshQueued = false;
+          scheduleStreamRefresh(selectedRunId.value, runLoadEpoch);
+        }
+      }
+    }
+
     function closeStream() {
-      if (stream) stream.close();
+      if (eventBatcher) eventBatcher.dispose();
+      eventBatcher = null;
+      if (stream) {
+        stream.onopen = null;
+        stream.onerror = null;
+        stream.onmessage = null;
+        stream.close();
+      }
       stream = null;
       streamConnected.value = false;
+      window.clearTimeout(refreshTimer);
+      refreshTimer = null;
+      refreshCollections = false;
+      streamRefreshQueued = false;
     }
 
     async function startJob() {
@@ -337,7 +429,6 @@ createApp({
       return item ? formatDuration(item.duration_ms) : "";
     }
 
-    const shortHash = (value) => value ? `${String(value).slice(0, 12)}…` : "no input hash";
     const humanize = (value) => String(value || "").replaceAll("_", " ").replaceAll("-", " ");
     const hex = (value) => `+0x${Number(value || 0).toString(16).padStart(4, "0")}`;
     const operandText = (instruction) => instruction.operands_text || instruction.op_str || "";
@@ -362,6 +453,7 @@ createApp({
     });
     onMounted(loadWorkspace);
     onUnmounted(() => {
+      runLoadEpoch += 1;
       closeStream();
       window.clearTimeout(filterTimer);
       window.clearTimeout(problemTimer);
@@ -381,7 +473,7 @@ createApp({
       functionCounts, completionPercent, currentStageLabel, topProblemReason,
       engineNames, activeJob, selectFunction, selectProblem, startJob,
       chooseInputFile, chooseConfigFile, dropInputFile, dropConfigFile, resumeRun,
-      cancelJob, effectiveStatus, stageClass, stageDuration, shortHash, humanize,
+      cancelJob, effectiveStatus, stageClass, stageDuration, humanize,
       hex, operandText, instructionClass, offsetRange, formatBytes,
     };
   },

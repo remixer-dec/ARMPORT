@@ -8,11 +8,22 @@ from typing import Any
 
 from .io import stable_digest
 from .mproj_verification_ir import MprojVerificationUnit
+from .mproj_flag_ownership import (
+    MPROJ_FP_FLAG_OWNERSHIP_VERSION,
+    MPROJ_PATHWISE_FP_FLAG_OWNERSHIP_VERSION,
+    source_fp_compare_transfer_plan,
+    source_fp_immediate_transfer_ordinals,
+)
+from .mproj_fp_semantics import (
+    classify_mproj_fp_source_mnemonic,
+    mproj_fp_semantics_version,
+    mproj_fp_unit_source_opcodes,
+)
 
 
 MPROJ_SEMANTIC_REPAIR_SCHEMA_VERSION = 1
 MPROJ_SEMANTIC_REPAIR_VERSION = (
-    "arm32-nzcv-executable-sidecar-v21-dynamic-pc-bookkeeping"
+    "arm32-semantic-feature-manifest-v22-complete-impact-tags"
 )
 
 _FLAG_NEUTRAL = frozenset({
@@ -25,7 +36,8 @@ _FLAG_NEUTRAL = frozenset({
     "uxth", "umull", "vadd.f32", "vadd.f64", "vcmpe.f32", "vcvt.f32.f64",
     "vcvt.f32.s32", "vcvt.f32.u32", "vcvt.s32.f32", "vdiv.f32", "vmov",
     "vmov.f32", "vmov.f64", "vmov.i32", "vmul.f32", "vneg.f32",
-    "vsub.f32",
+    "vsub.f32", "vabs.f64", "vneg.f64", "vnmul.f64", "vsqrt.f32",
+    "vcmp.f64", "vcmpe.f64",
 })
 _FLAG_WRITERS = frozenset({
     "adcs", "adds", "ands", "asrs", "bics", "cmn", "cmp", "eors",
@@ -36,6 +48,21 @@ _FLAG_DEPENDENT = frozenset({
     "adc", "moveq", "movge", "movhi", "movhs", "movlo", "movls",
     "movlt", "movne", "rsbmi", "sbc",
 })
+
+
+def _is_flag_neutral_mnemonic(mnemonic: str) -> bool:
+    """Recognize source operations that cannot modify ARM CPSR.NZCV.
+
+    The FP semantic boundary owns the supported VFP/NEON vocabulary,
+    including conditioned spellings.  Those operations use FPSCR for FP
+    status; only VMRS publishes FP flags to CPSR.
+    """
+
+    value = str(mnemonic).lower()
+    if value in _FLAG_NEUTRAL:
+        return True
+    fp_opcode = classify_mproj_fp_source_mnemonic(value)
+    return fp_opcode is not None and fp_opcode.base != "vmrs"
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,7 +229,7 @@ def plan_mproj_nzcv_repair(
         if item.get("side") == "arm32_source"
     )
     mnemonics = tuple(str(item.get("mnemonic", "")).lower() for item in effects)
-    if effects and all(mnemonic in _FLAG_NEUTRAL for mnemonic in mnemonics):
+    if effects and all(_is_flag_neutral_mnemonic(mnemonic) for mnemonic in mnemonics):
         return _plan(unit, "preserve", None, None, None, None, 0xF000_0000, 0)
     movs_chain = _movs_immediate_only_chain(effects)
     if movs_chain is not None:
@@ -256,7 +283,8 @@ def plan_mproj_nzcv_repair(
         for value in mnemonics[index + 1:]
         if value in _FLAG_DEPENDENT
     )
-    if any(mnemonic not in _FLAG_NEUTRAL for mnemonic in mnemonics[index + 1:]):
+    if any(not _is_flag_neutral_mnemonic(mnemonic)
+           for mnemonic in mnemonics[index + 1:]):
         return None
     if dependent_tail and not (
         mnemonic == "tst"
@@ -803,14 +831,75 @@ def mproj_semantic_repair_manifest(unit: Any) -> dict[str, Any]:
         )
         for effect in unit.normalized_effects
     )
+    source_effects = tuple(
+        effect
+        for effect in unit.normalized_effects
+        if effect.get("side") == "arm32_source"
+    )
+    cache_effects = tuple(
+        effect
+        for effect in unit.normalized_effects
+        if effect.get("side") != "arm32_source"
+    )
+    cache_mnemonics = tuple(
+        str(effect.get("mnemonic", "")).lower() for effect in cache_effects
+    )
+    features: set[str] = set()
+    if integer_steps:
+        features.add("integer_flag_writer")
+    if any(
+        arm32_integer_flag_writer_predicate(
+            str(effect.get("mnemonic", ""))
+        )
+        not in {None, "al"}
+        for effect in source_effects
+    ):
+        features.add("predicated_integer_flag_writer")
+    if any(name.startswith(("ccmp", "ccmn")) for name in cache_mnemonics):
+        features.add("translated_conditional_compare")
+    fp_transfer_plan = source_fp_compare_transfer_plan(source_effects)
+    fp_opcodes = mproj_fp_unit_source_opcodes(source_effects)
+    if fp_opcodes:
+        features.add("source_fp_semantics")
+    if fp_transfer_plan is not None:
+        features.add("source_vmrs_ownership")
+    if source_fp_immediate_transfer_ordinals(source_effects):
+        features.add("adjacent_vcmp_vmrs_transfer")
+    if vector_live_ins:
+        features.add("composite_vector_live_in")
+    vector_names = {
+        name
+        for effect in unit.normalized_effects
+        for operand in effect.get("operands", ())
+        if isinstance(operand, Mapping)
+        for name in (str(operand.get("name", "")).lower(),)
+        if len(name) > 1 and name[0] in "sdqv" and name[1:].isdigit()
+    }
+    if len(vector_names) > 1:
+        features.add("overlapping_vector_projection")
+    if pc_bookkeeping:
+        features.add("direct_pc_bookkeeping")
     result = {
         "version": (
             MPROJ_SEMANTIC_REPAIR_VERSION
-            if boundary is not None or integer_steps or vector_live_ins or pc_bookkeeping
+            if boundary is not None or features
             else None
         ),
         "plan_id": boundary.plan_id if boundary is not None else None,
     }
+    if features:
+        result["semantic_features"] = sorted(features)
+    if fp_transfer_plan is not None:
+        result["fp_flag_ownership_version"] = (
+            MPROJ_PATHWISE_FP_FLAG_OWNERSHIP_VERSION
+            if fp_transfer_plan.selection == "last_executed"
+            else MPROJ_FP_FLAG_OWNERSHIP_VERSION
+        )
+    if fp_opcodes:
+        result["fp_semantics_version"] = mproj_fp_semantics_version(source_effects)
+        result["fp_semantic_families"] = sorted(
+            {opcode.family for opcode in fp_opcodes}
+        )
     if integer_steps:
         result["integer_flag_steps"] = True
     if vector_live_ins:
@@ -926,7 +1015,9 @@ def _arithmetic_then_movs_immediate(
         str(arithmetic.get("mnemonic", "")).lower() != "adds"
         or str(movs.get("mnemonic", "")).lower() != "movs"
         or any(
-            str(effect.get("mnemonic", "")).lower() not in _FLAG_NEUTRAL
+            not _is_flag_neutral_mnemonic(
+                str(effect.get("mnemonic", "")).lower()
+            )
             for effect in effects[movs_index + 1:]
         )
     ):
@@ -983,8 +1074,10 @@ def _movs_immediate_only_chain(
         ):
             return None
     if any(
-        str(effect.get("mnemonic", "")).lower()
-        not in (_FLAG_NEUTRAL | {"movs"})
+        str(effect.get("mnemonic", "")).lower() != "movs"
+        and not _is_flag_neutral_mnemonic(
+            str(effect.get("mnemonic", "")).lower()
+        )
         for effect in effects
     ):
         return None
@@ -1008,7 +1101,7 @@ def _constant_thumb_flag_chain(
     for effect_index, effect in enumerate(effects):
         mnemonic = str(effect.get("mnemonic", "")).lower()
         operands = tuple(effect.get("operands") or ())
-        if mnemonic in _FLAG_NEUTRAL:
+        if _is_flag_neutral_mnemonic(mnemonic):
             if last_writer is not None and mnemonic in _FLAG_DEPENDENT:
                 return None
             for register in effect.get("register_writes", ()):

@@ -51,7 +51,10 @@ from armport.mproj_campaign import (
     run_mproj_verification_unit_case,
     _validate_fault_observation,
 )
-from armport.mproj_fault_scenarios import build_mproj_fault_scenarios
+from armport.mproj_fault_scenarios import (
+    MprojFaultScenario,
+    build_mproj_fault_scenarios,
+)
 from armport.mproj_dispatcher import (
     MprojDispatchError,
     MprojDispatchKey,
@@ -69,6 +72,7 @@ from armport.mproj_differential import (
     observation_from_emulator_run,
 )
 from armport.mproj_address_equations import source_entry_address_equation
+from armport.mproj_memory_events import predicated_memory_outcomes
 from armport.mproj_emulator import (
     GUEST_DATA_BASE,
     GUEST_REGION_SIZE,
@@ -80,23 +84,37 @@ from armport.mproj_emulator import (
     _cache_nzcv_after_fp_shadow_write,
     _load_elf_regions,
     _materialize_cache_paired_access_address,
+    _materialize_cache_unit_vector_live_ins,
     _pair_cache_integer_flag_effects,
     _project_arm32_integer_nzcv,
     _project_arm32_q_ge_unit,
     _project_arm32_sel_unit,
     _paired_fault_adjustment_required,
     _guest_q_contract_for_unit,
+    _readonly_runtime_slot_offsets_for_unit,
     _source_fault_has_explicit_memory_operand,
+    _source_predicated_effects_by_pc,
+    _source_predicated_instruction_trace_record,
     _source_fp_compare_transfer_index,
+    _unpaired_trailing_gpr_definition,
     _validate_entry_load_materializations,
     _validate_entry_register_materializations,
+    _validate_fp_transfer_cache_shape,
     mproj_cpsr_with_ge,
     mproj_cpsr_with_q,
 )
-from armport.mproj_flag_ownership import source_fp_compare_transfer_plan
-from armport.mproj_execution_cache import MprojExecutionCache
+from armport.mproj_flag_ownership import (
+    MPROJ_FP_FLAG_OWNERSHIP_VERSION,
+    source_fp_compare_transfer_plan,
+)
+from armport.mproj_fp_semantics import normalize_mproj_fp_mnemonic
+from armport.mproj_execution_cache import (
+    MprojExecutionCache,
+    MprojExecutionCacheKey,
+)
 from armport.mproj_cfg import (
     MprojDirectedPathRecipe,
+    _register_is_scalar_f32_integer_result,
     build_directed_path_recipes,
     build_cache_cfg_region,
     build_source_cfg_region,
@@ -121,6 +139,7 @@ from armport.mproj_verification_ir import (
     MprojVerificationUnitEvidence,
     mproj_verification_unit_manifest,
     measure_mproj_verification_unit_exact_pc_gate,
+    validate_mproj_accepted_verification_unit_evidence,
     validate_mproj_verification_unit_evidence,
 )
 from armport.mproj_verification_builder import (
@@ -146,6 +165,7 @@ from armport.mproj_verification_builder import (
 from armport.mproj_unit_campaign import (
     MprojVerificationUnitMutationProof,
     MprojVerificationUnitWitness,
+    _directed_loaded_compare_accepts_value,
     _fault_reachability_recipe,
     _materialize_bounded_stack_state,
     _materialize_directed_fault_state,
@@ -154,7 +174,9 @@ from armport.mproj_unit_campaign import (
     _materialize_matching_runtime_fault_page,
     _materialize_state_bound_return_state,
     _materialize_unit_campaign_state,
+    _plan_entry_load_values,
     _deterministic_guest_sp_delta,
+    _retarget_predicated_source_to_cache_branch,
     aggregate_mproj_verification_unit_campaign,
     assemble_mproj_verification_unit_campaign,
     execute_mproj_verification_unit_campaign,
@@ -185,10 +207,13 @@ from armport.mproj_source_ownership import (
 )
 from armport.mproj_runtime_contracts import (
     build_immutable_literal_contracts,
+    MprojImmutableLiteralContract,
     MprojHelperEntryContract,
     MprojRuntimeContractRegistry,
     MprojRuntimeRegisterContract,
+    MprojRuntimeSlotContract,
     build_mproj_exit_contract,
+    build_mproj_readonly_runtime_slot_records,
 )
 from armport.mproj_runtime import (
     ORACLE_STDOUT,
@@ -211,6 +236,7 @@ from armport.mproj_selection import (
 )
 from armport.mproj_unit_sharding import plan_mproj_unit_shards
 from armport.mproj_unit_prioritization import (
+    admit_mproj_fp_semantics_units,
     admit_mproj_pathwise_fp_transfer_units,
     admit_mproj_pre_helper_units,
     admit_mproj_single_fp_transfer_units,
@@ -219,6 +245,7 @@ from armport.mproj_unit_prioritization import (
 from armport.mproj_semantic_repair import (
     build_mproj_executable_integer_flag_step_repair,
     build_mproj_executable_nzcv_repair,
+    mproj_semantic_repair_manifest,
     plan_mproj_nzcv_repair,
 )
 from tools.mproj_differential_campaign import _timed_progress_update
@@ -327,6 +354,8 @@ def _verification_unit(
     cache_exit_offset: int | None = None,
     normalized_effects=None,
     pairing_method: str = "guest_pc_metadata_and_normalized_effects",
+    exit_kind: MprojCutpointKind = MprojCutpointKind.FRAGMENT_EXIT,
+    memory_accesses=(),
 ) -> MprojVerificationUnit:
     entry_key = MprojDispatchKey(source_pc, MprojIsaState.ARM, 0)
     entry_cutpoints = tuple(
@@ -351,7 +380,7 @@ def _verification_unit(
         )
         cache_cutpoint = MprojCutpoint.create(
             side=MprojCutpointSide.CACHE,
-            kind=MprojCutpointKind.FRAGMENT_EXIT,
+            kind=exit_kind,
             key=exit_key,
             live_state=_UNIT_LIVE_STATE,
             edge_id=edge_id,
@@ -363,17 +392,46 @@ def _verification_unit(
         )
         source_cutpoint = MprojCutpoint.create(
             side=MprojCutpointSide.SOURCE,
-            kind=MprojCutpointKind.FRAGMENT_EXIT,
+            kind=exit_kind,
             key=exit_key,
             live_state=_UNIT_LIVE_STATE,
             edge_id=edge_id,
         )
         paired_exits.append(
             MprojPairedExit.create(
-                exit_kind=MprojCutpointKind.FRAGMENT_EXIT,
+                exit_kind=exit_kind,
                 cache_cutpoint=cache_cutpoint,
                 source_cutpoints=(source_cutpoint,),
                 successor_unit_ids=successor_unit_ids if ordinal == 0 else (),
+            )
+        )
+    for access in memory_accesses:
+        fault_id = str(access["fault_id"])
+        fault_key = MprojDispatchKey(
+            int(str(access["source_guest_pc"]), 0),
+            MprojIsaState.ARM,
+            0,
+        )
+        fault_cache = MprojCutpoint.create(
+            side=MprojCutpointSide.CACHE,
+            kind=MprojCutpointKind.FAULT_RESTART,
+            key=fault_key,
+            live_state=_UNIT_LIVE_STATE,
+            edge_id=fault_id,
+            cache_code_offset=int(access["cache_instruction_offset"]),
+        )
+        fault_source = MprojCutpoint.create(
+            side=MprojCutpointSide.SOURCE,
+            kind=MprojCutpointKind.FAULT_RESTART,
+            key=fault_key,
+            live_state=_UNIT_LIVE_STATE,
+            edge_id=fault_id,
+        )
+        paired_exits.append(
+            MprojPairedExit.create(
+                exit_kind=MprojCutpointKind.FAULT_RESTART,
+                cache_cutpoint=fault_cache,
+                source_cutpoints=(fault_source,),
             )
         )
     return MprojVerificationUnit.create(
@@ -395,6 +453,10 @@ def _verification_unit(
             ({"kind": "fixture_effect", "ordinal": cache_start},)
             if normalized_effects is None
             else normalized_effects
+        ),
+        memory_accesses=memory_accesses,
+        required_fault_ids=tuple(
+            str(access["fault_id"]) for access in memory_accesses
         ),
         dominance_proof=_proof(
             entry_dominates_all_source_pcs=True,
@@ -646,6 +708,51 @@ class MilestoneRTests(unittest.TestCase):
         with self.assertRaisesRegex(MprojCacheError, "incomplete proof"):
             validate_mproj_verification_unit_evidence(
                 units=(first,), evidence=(incomplete,)
+            )
+
+    def test_accepted_evidence_allows_valid_independent_campaigns(self) -> None:
+        first = _verification_unit(source_pc=0x1000, cache_start=0, exit_pc=0x1004)
+        second = _verification_unit(source_pc=0x1004, cache_start=4, exit_pc=0x1008)
+        first_evidence = _unit_evidence(first)
+        ordinary_second = _unit_evidence(second)
+        second_evidence = MprojVerificationUnitEvidence.create(
+            campaign_id="e" * 64,
+            backend_id="7" * 64,
+            differential_contract_id="6" * 64,
+            exit_automaton_id=ordinary_second.exit_automaton_id,
+            unit_id=ordinary_second.unit_id,
+            passing_witness_ids=ordinary_second.passing_witness_ids,
+            satisfied_obligation_ids=ordinary_second.satisfied_obligation_ids,
+            negative_mutation_ids=ordinary_second.negative_mutation_ids,
+            claimed_promoted=True,
+        )
+
+        with self.assertRaisesRegex(MprojCacheError, "mixed evidence identities"):
+            validate_mproj_verification_unit_evidence(
+                units=(first, second),
+                evidence=(first_evidence, second_evidence),
+            )
+        promoted = validate_mproj_accepted_verification_unit_evidence(
+            units=(first, second),
+            evidence=(first_evidence, second_evidence),
+        )
+        self.assertEqual(set(promoted), {first.unit_id, second.unit_id})
+
+        stale = MprojVerificationUnitEvidence.create(
+            campaign_id=second_evidence.campaign_id,
+            backend_id=second_evidence.backend_id,
+            differential_contract_id=second_evidence.differential_contract_id,
+            exit_automaton_id="0" * 64,
+            unit_id=second_evidence.unit_id,
+            passing_witness_ids=second_evidence.passing_witness_ids,
+            satisfied_obligation_ids=second_evidence.satisfied_obligation_ids,
+            negative_mutation_ids=second_evidence.negative_mutation_ids,
+            claimed_promoted=True,
+        )
+        with self.assertRaisesRegex(MprojCacheError, "exit automaton identity is stale"):
+            validate_mproj_accepted_verification_unit_evidence(
+                units=(first, second),
+                evidence=(first_evidence, stale),
             )
 
     def test_verification_unit_failed_predecessor_blocks_only_dependent_unit(self) -> None:
@@ -1511,8 +1618,12 @@ class MilestoneRTests(unittest.TestCase):
         transfer = {
             "side": "arm32_source",
             "mnemonic": "vmrs",
+            "register_reads": ["fpscr_nzcv"],
             "register_writes": ["cpsr"],
-            "operands": [{"type": "register", "name": "fpscr"}],
+            "operands": [
+                {"type": "register", "name": "apsr_nzcv"},
+                {"type": "register", "name": "fpscr"},
+            ],
         }
         cache = {"side": "aarch64_cache"}
         admitted = _verification_unit(
@@ -1567,8 +1678,12 @@ class MilestoneRTests(unittest.TestCase):
         transfer = {
             "side": "arm32_source",
             "mnemonic": "vmrs",
+            "register_reads": ["fpscr_nzcv"],
             "register_writes": ["cpsr"],
-            "operands": [{"type": "register", "name": "fpscr"}],
+            "operands": [
+                {"type": "register", "name": "apsr_nzcv"},
+                {"type": "register", "name": "fpscr"},
+            ],
         }
         branch = {
             "side": "arm32_source",
@@ -1594,6 +1709,3207 @@ class MilestoneRTests(unittest.TestCase):
             plan["selections"][0]["transfer_selection"], "last_executed"
         )
         self.assertEqual(plan["policy"]["minimum_promotion_percent"], 97)
+
+    def test_fp_semantics_admission_normalizes_the_observed_opcode_table(self) -> None:
+        observed = (
+            "vadd.f32", "vadd.f64", "vsub.f32", "vsub.f64",
+            "vmul.f32", "vmul.f64", "vnmul.f32", "vdiv.f32",
+            "vdiv.f64", "vabs.f32", "vneg.f32", "vsqrt.f64",
+            "vmla.f32", "vmls.f32", "vnmla.f32", "vnmls.f32",
+            "vcmp.f32", "vcmpe.f32", "vmrs", "vcvt.f32.f64",
+            "vcvt.f64.f32", "vcvt.f32.s32", "vcvt.f32.u32",
+            "vcvt.f64.s32", "vcvt.s32.f32", "vcvt.s32.f64",
+            "vcvt.u32.f32", "vcvt.u32.f64", "vmov", "vmov.f32",
+            "vmov.f64", "vmov.i32", "vmov.32", "vdup.32", "vldr",
+            "vstr", "vld1.8", "vld1.32", "vld1.64", "vst1.8",
+            "vst1.32", "vst1.64",
+        )
+        conditions = ("eq", "ne", "hs", "lo", "mi", "pl", "hi", "ls",
+                      "ge", "lt", "gt", "le")
+
+        def conditioned(mnemonic: str, condition: str) -> str:
+            stem, separator, suffix = mnemonic.partition(".")
+            return f"{stem}{condition}{separator}{suffix}"
+
+        effects = []
+        for mnemonic in observed:
+            for condition in (None, *conditions):
+                rendered = mnemonic if condition is None else conditioned(
+                    mnemonic, condition
+                )
+                base, parsed_condition, type_suffix = (
+                    normalize_mproj_fp_mnemonic(rendered)
+                )
+                self.assertEqual(parsed_condition, condition, rendered)
+                self.assertEqual(base, mnemonic.partition(".")[0], rendered)
+                self.assertEqual(
+                    type_suffix, mnemonic.partition(".")[2] or None, rendered
+                )
+                effect = {"side": "arm32_source", "mnemonic": rendered}
+                if base == "vmrs":
+                    effect.update({
+                        "register_reads": ["fpscr_nzcv"],
+                        "register_writes": ["cpsr"],
+                        "operands": [
+                            {"type": "register", "name": "apsr_nzcv"},
+                            {"type": "register", "name": "fpscr"},
+                        ],
+                    })
+                effects.append(effect)
+        unit = _verification_unit(
+            source_pc=0x3000,
+            cache_start=0,
+            exit_pc=0x3004,
+            normalized_effects=tuple(effects),
+        )
+        candidate = prioritize_mproj_verification_units(units=(unit,))
+        plan = admit_mproj_fp_semantics_units(
+            units=(unit,), candidate_priority_plan=candidate
+        )
+        # Mnemonic normalization is not executable-shape admission. These
+        # synthetic effects have no operand or lowering contracts.
+        self.assertEqual(plan["selected_units"], 0)
+
+    def test_fp_semantics_admission_rejects_near_misses_and_futures(self) -> None:
+        vmrs = {
+            "side": "arm32_source",
+            "mnemonic": "vmrs",
+            "register_reads": ["fpscr"],
+            "register_writes": ["r0"],
+            "operands": [
+                {"type": "register", "name": "r0"},
+                {"type": "register", "name": "fpscr"},
+            ],
+        }
+        cases = (
+            ("vfoo.f32", False),
+            ("vadd.f16", False),
+            ("vcvt.f64.u64", False),
+            (vmrs, False),
+            ("vadd.f32", True),
+        )
+        units = tuple(
+            _verification_unit(
+                source_pc=0x4000 + ordinal * 0x10,
+                cache_start=ordinal * 4,
+                exit_pc=0x4004 + ordinal * 0x10,
+                owner_fragment_index=ordinal,
+                owner_record_id=f"{ordinal + 1:x}" * 64,
+                normalized_effects=(
+                    item if isinstance(item, dict) else {
+                        "side": "arm32_source", "mnemonic": item
+                    },
+                ),
+                exit_kind=(
+                    MprojCutpointKind.FUTURE_ENTRY
+                    if future else MprojCutpointKind.FRAGMENT_EXIT
+                ),
+            )
+            for ordinal, (item, future) in enumerate(cases)
+        )
+        candidate = prioritize_mproj_verification_units(units=units)
+        plan = admit_mproj_fp_semantics_units(
+            units=units, candidate_priority_plan=candidate
+        )
+        self.assertEqual(plan["selected_units"], 0)
+        self.assertEqual(
+            plan["rejection_counts"],
+            {"future_exit": 1, "unsupported_vfp_neon_opcode": 4},
+        )
+
+    def test_neon_structure_mapping_uses_exact_host_byte_slices(self) -> None:
+        import capstone
+
+        decoder = capstone.Cs(
+            capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+        )
+        decoder.detail = True
+
+        class Engine:
+            def __init__(self) -> None:
+                self.registers = {}
+
+            def reg_read(self, register: int) -> int:
+                return self.registers.get(register, 0)
+
+            def reg_write(self, register: int, value: int) -> None:
+                self.registers[register] = value
+
+            def mem_write(self, address: int, value: bytes) -> None:
+                raise AssertionError((address, value))
+
+        vector = bytes(range(256))
+        cases = (
+            ("vld1.64", ("d16",), bytes.fromhex("107c400c")),
+            ("vld1.64", ("d16", "d17"), bytes.fromhex("107c404c")),
+            ("vst1.64", ("d16",), bytes.fromhex("107c000c")),
+            ("vst1.64", ("d16", "d17"), bytes.fromhex("107c004c")),
+        )
+        for mnemonic, registers, code in cases:
+            with self.subTest(mnemonic=mnemonic, registers=registers):
+                effect = {
+                    "side": "arm32_source",
+                    "mnemonic": mnemonic,
+                    "register_reads": (
+                        list(registers) if mnemonic == "vst1.64" else []
+                    ),
+                    "register_writes": (
+                        list(registers) if mnemonic == "vld1.64" else []
+                    ),
+                    "operands": [
+                        *(
+                            {"type": "register", "name": register}
+                            for register in registers
+                        ),
+                        {"type": "memory", "base": "r0"},
+                    ],
+                }
+                decoded = {
+                    instruction.address: instruction
+                    for instruction in decoder.disasm(code, 0)
+                }
+                mappings = _materialize_cache_unit_vector_live_ins(
+                    engine=Engine(),
+                    unit=SimpleNamespace(
+                        cache_start=0,
+                        cache_end=4,
+                        normalized_effects=(effect,),
+                    ),
+                    decoded=decoded,
+                    vector_image=vector,
+                )
+                self.assertEqual(set(mappings), set(registers))
+                self.assertEqual(
+                    [mappings[name].host_register for name in registers],
+                    [16] * len(registers),
+                )
+                self.assertEqual(
+                    [mappings[name].byte_offset for name in registers],
+                    [0, 8][:len(registers)],
+                )
+                self.assertEqual(
+                    [mappings[name].width for name in registers],
+                    [8] * len(registers),
+                )
+
+    def test_neon_structure_mapping_rejects_a_list_wider_than_host_view(self) -> None:
+        import capstone
+
+        decoder = capstone.Cs(
+            capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+        )
+        decoder.detail = True
+        decoded = {
+            instruction.address: instruction
+            for instruction in decoder.disasm(
+                bytes.fromhex("107c404c"), 0  # ld1 {v16.2d}, [x0]
+            )
+        }
+        registers = ("d16", "d17", "d18")
+        effect = {
+            "side": "arm32_source",
+            "mnemonic": "vld1.64",
+            "register_writes": list(registers),
+            "operands": [
+                *(
+                    {"type": "register", "name": register}
+                    for register in registers
+                ),
+                {"type": "memory", "base": "r0"},
+            ],
+        }
+        engine = SimpleNamespace(
+            reg_read=lambda register: 0,
+            reg_write=lambda register, value: None,
+            mem_write=lambda address, value: None,
+        )
+        with self.assertRaisesRegex(
+            MprojCacheError, "structure slices overlap or exceed view"
+        ):
+            _materialize_cache_unit_vector_live_ins(
+                engine=engine,
+                unit=SimpleNamespace(
+                    cache_start=0,
+                    cache_end=4,
+                    normalized_effects=(effect,),
+                ),
+                decoded=decoded,
+                vector_image=bytes(256),
+            )
+
+        overlapping_effects = tuple(
+            {
+                "side": "arm32_source",
+                "mnemonic": "vst1.64",
+                "register_reads": [register],
+                "operands": [
+                    {"type": "register", "name": register},
+                    {"type": "memory", "base": "r0"},
+                ],
+            }
+            for register in ("d16", "d17")
+        )
+        overlapping_cache = {
+            instruction.address: instruction
+            for instruction in decoder.disasm(
+                bytes.fromhex("107c000c107c000c"), 0
+            )
+        }
+        with self.assertRaisesRegex(
+            MprojCacheError, "structure slices overlap or exceed view"
+        ):
+            _materialize_cache_unit_vector_live_ins(
+                engine=engine,
+                unit=SimpleNamespace(
+                    cache_start=0,
+                    cache_end=8,
+                    normalized_effects=overlapping_effects,
+                ),
+                decoded=overlapping_cache,
+                vector_image=bytes(256),
+            )
+
+        with self.assertRaisesRegex(
+            MprojCacheError, "structure register view is unsupported"
+        ):
+            _materialize_cache_unit_vector_live_ins(
+                engine=engine,
+                unit=SimpleNamespace(
+                    cache_start=0,
+                    cache_end=4,
+                    normalized_effects=({
+                        "side": "arm32_source",
+                        "mnemonic": "vld1.64",
+                        "register_writes": ["v16"],
+                        "operands": [
+                            {"type": "register", "name": "v16"},
+                            {"type": "memory", "base": "r0"},
+                        ],
+                    },),
+                ),
+                decoded=decoded,
+                vector_image=bytes(256),
+            )
+
+    def test_vmov_lane_requires_matching_earlier_packed_slice(self) -> None:
+        import capstone
+
+        decoder = capstone.Cs(
+            capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+        )
+        decoder.detail = True
+        load = {
+            "side": "arm32_source",
+            "mnemonic": "vld1.32",
+            "register_reads": ["r3"],
+            "register_writes": ["d18", "d19"],
+            "operands": [
+                {"type": "register", "name": "d18"},
+                {"type": "register", "name": "d19"},
+                {"type": "memory", "base": "r3"},
+            ],
+        }
+        lane = {
+            "side": "arm32_source",
+            "mnemonic": "vmov.32",
+            "register_reads": ["d19"],
+            "register_writes": ["r0"],
+            "operands": [
+                {"type": "register", "name": "r0"},
+                {"type": "register", "name": "d19"},
+            ],
+        }
+        engine = SimpleNamespace(
+            reg_read=lambda register: 0,
+            reg_write=lambda register, value: None,
+            mem_write=lambda address, value: None,
+        )
+
+        def decoded(code: bytes) -> dict[int, object]:
+            return {
+                instruction.address: instruction
+                for instruction in decoder.disasm(code, 0)
+            }
+
+        mappings = _materialize_cache_unit_vector_live_ins(
+            engine=engine,
+            unit=SimpleNamespace(
+                cache_start=0,
+                cache_end=8,
+                normalized_effects=(load, lane),
+            ),
+            # ld1 {v18.4s},[x3]; mov w0,v18.s[3]
+            decoded=decoded(bytes.fromhex("7278404c403e1c0e")),
+            vector_image=bytes(256),
+        )
+        self.assertEqual(mappings["d19"].byte_offset, 8)
+
+        with self.assertRaisesRegex(
+            MprojCacheError, "VMOV.32 lane provenance is missing"
+        ):
+            _materialize_cache_unit_vector_live_ins(
+                engine=engine,
+                unit=SimpleNamespace(
+                    cache_start=0,
+                    cache_end=4,
+                    normalized_effects=(lane,),
+                ),
+                decoded=decoded(bytes.fromhex("403e1c0e")),
+                vector_image=bytes(256),
+            )
+        with self.assertRaisesRegex(
+            MprojCacheError, "VMOV.32 lane provenance is missing"
+        ):
+            _materialize_cache_unit_vector_live_ins(
+                engine=engine,
+                unit=SimpleNamespace(
+                    cache_start=0,
+                    cache_end=8,
+                    normalized_effects=(load, lane),
+                ),
+                # The cache lane belongs to low d18, not source d19.
+                decoded=decoded(bytes.fromhex("7278404c403e0c0e")),
+                vector_image=bytes(256),
+            )
+
+    def test_expanded_accumulates_map_ssa_live_ins_and_reject_near_misses(
+        self,
+    ) -> None:
+        import capstone
+        from unicorn import arm64_const
+
+        decoder = capstone.Cs(
+            capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+        )
+        decoder.detail = True
+
+        class Engine:
+            def __init__(self) -> None:
+                self.registers = {}
+
+            def reg_read(self, register: int) -> int:
+                return self.registers.get(register, 0)
+
+            def reg_write(self, register: int, value: int) -> None:
+                self.registers[register] = value
+
+            def mem_write(self, address: int, value: bytes) -> None:
+                raise AssertionError((address, value))
+
+        sequences = {
+            "vmla.f32": bytes.fromhex("c008271ec42a201e"),
+            "vmls.f32": bytes.fromhex("c088271ec42a201e"),
+            "vnmla.f32": bytes.fromhex("c042211ec188271e0428211e"),
+            "vnmls.f32": bytes.fromhex("c042211ec108271e0428211e"),
+        }
+        vector = bytearray(256)
+        for register, value in ((8, 0x11111111), (12, 0x22222222), (14, 0x33333333)):
+            vector[register * 4:register * 4 + 4] = value.to_bytes(4, "little")
+
+        def effect(mnemonic: str, operands: tuple[str, str, str]) -> dict:
+            return {
+                "side": "arm32_source",
+                "mnemonic": mnemonic,
+                "register_reads": list(operands),
+                "register_writes": [operands[0]],
+                "operands": [
+                    {"type": "register", "name": name} for name in operands
+                ],
+            }
+
+        def decoded(code: bytes) -> dict[int, object]:
+            return {
+                instruction.address: instruction
+                for instruction in decoder.disasm(code, 0)
+            }
+
+        for mnemonic, code in sequences.items():
+            for operands in (
+                ("s8", "s12", "s14"),
+                ("s8", "s8", "s14"),
+                ("s8", "s12", "s8"),
+            ):
+                with self.subTest(mnemonic=mnemonic, operands=operands):
+                    engine = Engine()
+                    mappings = _materialize_cache_unit_vector_live_ins(
+                        engine=engine,
+                        unit=SimpleNamespace(
+                            cache_start=0,
+                            cache_end=len(code),
+                            normalized_effects=(effect(mnemonic, operands),),
+                        ),
+                        decoded=decoded(code),
+                        vector_image=bytes(vector),
+                    )
+                    self.assertEqual(mappings["s8"].host_name, "s4")
+                    self.assertEqual(
+                        engine.registers[arm64_const.UC_ARM64_REG_Q22]
+                        & 0xFFFF_FFFF,
+                        0x11111111,
+                    )
+
+        folded_move = {
+            "side": "arm32_source",
+            "mnemonic": "vmov.f32",
+            "register_reads": ["s15"],
+            "register_writes": ["s13"],
+            "operands": [
+                {"type": "register", "name": "s13"},
+                {"type": "register", "name": "s15"},
+            ],
+        }
+        integer_bookkeeping = {
+            "side": "arm32_source",
+            "mnemonic": "add",
+            "register_reads": ["r1", "r10"],
+            "register_writes": ["r10"],
+            "operands": [],
+        }
+        folded = _materialize_cache_unit_vector_live_ins(
+            engine=Engine(),
+            unit=SimpleNamespace(
+                cache_start=0,
+                cache_end=len(sequences["vnmls.f32"]),
+                normalized_effects=(
+                    folded_move,
+                    integer_bookkeeping,
+                    effect("vnmls.f32", ("s13", "s11", "s14")),
+                ),
+            ),
+            decoded=decoded(sequences["vnmls.f32"]),
+            vector_image=bytes(vector),
+        )
+        self.assertEqual(folded["s13"].host_name, "s4")
+
+        # The expanded sequence is owned by VMLA as a whole.  Its temporary
+        # FMUL must not be reused as the match for a following scalar VMUL.
+        following_scalar = effect("vmul.f32", ("s9", "s9", "s16"))
+        expanded_then_scalar_code = (
+            sequences["vmla.f32"] + bytes.fromhex("940a281e")
+        )
+        expanded_then_scalar = _materialize_cache_unit_vector_live_ins(
+            engine=Engine(),
+            unit=SimpleNamespace(
+                cache_start=0,
+                cache_end=len(expanded_then_scalar_code),
+                normalized_effects=(
+                    effect("vmla.f32", ("s8", "s12", "s14")),
+                    following_scalar,
+                ),
+            ),
+            decoded=decoded(expanded_then_scalar_code),
+            vector_image=bytes(vector),
+        )
+        self.assertEqual(expanded_then_scalar["s9"].host_name, "s20")
+
+        vector_barrier = {
+            "side": "arm32_source",
+            "mnemonic": "vabs.f32",
+            "register_reads": ["s15"],
+            "register_writes": ["s15"],
+            "operands": [
+                {"type": "register", "name": "s15"},
+                {"type": "register", "name": "s15"},
+            ],
+        }
+        with self.assertRaisesRegex(MprojCacheError, "FP instruction differs"):
+            _materialize_cache_unit_vector_live_ins(
+                engine=Engine(),
+                unit=SimpleNamespace(
+                    cache_start=0,
+                    cache_end=len(sequences["vnmls.f32"]),
+                    normalized_effects=(
+                        folded_move,
+                        vector_barrier,
+                        effect("vnmls.f32", ("s13", "s11", "s14")),
+                    ),
+                ),
+                decoded=decoded(sequences["vnmls.f32"]),
+                vector_image=bytes(vector),
+            )
+
+        near_misses = {
+            "vmla.f32": bytes.fromhex("c42a201ec008271e"),
+            "vmls.f32": sequences["vmla.f32"],
+            "vnmla.f32": bytes.fromhex("c188271ec042211e0428211e"),
+            "vnmls.f32": bytes.fromhex("c042211ec188271e0428211e"),
+        }
+        for mnemonic, code in near_misses.items():
+            with self.subTest(near_miss=mnemonic):
+                with self.assertRaisesRegex(
+                    MprojCacheError, "expanded accumulate sequence differs"
+                ):
+                    _materialize_cache_unit_vector_live_ins(
+                        engine=Engine(),
+                        unit=SimpleNamespace(
+                            cache_start=0,
+                            cache_end=len(code),
+                            normalized_effects=(
+                                effect(mnemonic, ("s8", "s12", "s14")),
+                            ),
+                        ),
+                        decoded=decoded(code),
+                        vector_image=bytes(vector),
+                    )
+        with self.assertRaisesRegex(
+            MprojCacheError, "expanded accumulate sequence differs"
+        ):
+            _materialize_cache_unit_vector_live_ins(
+                engine=Engine(),
+                unit=SimpleNamespace(
+                    cache_start=0,
+                    cache_end=4,
+                    normalized_effects=(
+                        effect("vmla.f32", ("s8", "s12", "s14")),
+                    ),
+                ),
+                decoded=decoded(bytes.fromhex("c458071f")),  # fused FMADD
+                vector_image=bytes(vector),
+            )
+
+    def test_scalar_fp_mapping_covers_exact_precision_and_ssa_aliases(self) -> None:
+        import capstone
+        from unicorn import arm64_const
+
+        decoder = capstone.Cs(
+            capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+        )
+        decoder.detail = True
+
+        class Engine:
+            def __init__(self) -> None:
+                self.registers = {}
+
+            def reg_read(self, register: int) -> int:
+                return self.registers.get(register, 0)
+
+            def reg_write(self, register: int, value: int) -> None:
+                self.registers[register] = value
+
+            def mem_write(self, address: int, value: bytes) -> None:
+                raise AssertionError((address, value))
+
+        cases = (
+            ("vadd.f32", "c42a201e", ("s8", "s8", "s14"), 4),
+            ("vsub.f32", "c43a201e", ("s8", "s8", "s14"), 4),
+            ("vmul.f32", "c40a201e", ("s8", "s8", "s14"), 4),
+            ("vnmul.f32", "c48a201e", ("s8", "s8", "s14"), 4),
+            ("vdiv.f32", "c41a201e", ("s8", "s8", "s14"), 4),
+            ("vabs.f32", "c4c2201e", ("s8", "s8"), 4),
+            ("vneg.f32", "c442211e", ("s8", "s8"), 4),
+            ("vadd.f64", "c42a601e", ("d8", "d8", "d14"), 8),
+            ("vsub.f64", "c43a601e", ("d8", "d8", "d14"), 8),
+            ("vmul.f64", "c40a601e", ("d8", "d8", "d14"), 8),
+            ("vdiv.f64", "c41a601e", ("d8", "d8", "d14"), 8),
+            ("vsqrt.f64", "c4c2611e", ("d8", "d8"), 8),
+        )
+        vector = bytearray(256)
+        vector[8 * 4:8 * 4 + 4] = (0x11223344).to_bytes(4, "little")
+        vector[8 * 8:8 * 8 + 8] = (0x1122334455667788).to_bytes(8, "little")
+
+        def decoded(code: bytes) -> dict[int, object]:
+            return {
+                instruction.address: instruction
+                for instruction in decoder.disasm(code, 0)
+            }
+
+        for mnemonic, code_hex, operands, width in cases:
+            with self.subTest(mnemonic=mnemonic):
+                effect = {
+                    "side": "arm32_source",
+                    "mnemonic": mnemonic,
+                    "register_reads": list(operands[1:]),
+                    "register_writes": [operands[0]],
+                    "operands": [
+                        {"type": "register", "name": name}
+                        for name in operands
+                    ],
+                }
+                engine = Engine()
+                mappings = _materialize_cache_unit_vector_live_ins(
+                    engine=engine,
+                    unit=SimpleNamespace(
+                        cache_start=0,
+                        cache_end=4,
+                        normalized_effects=(effect,),
+                    ),
+                    decoded=decoded(bytes.fromhex(code_hex)),
+                    vector_image=bytes(vector),
+                )
+                self.assertEqual(mappings[operands[0]].host_register, 4)
+                expected = int.from_bytes(
+                    vector[
+                        int(operands[0][1:]) * width:
+                        int(operands[0][1:]) * width + width
+                    ],
+                    "little",
+                )
+                self.assertEqual(
+                    engine.registers[arm64_const.UC_ARM64_REG_Q22]
+                    & ((1 << (width * 8)) - 1),
+                    expected,
+                )
+
+        def scalar_effect(
+            mnemonic: str, destination: str, *sources: str
+        ) -> dict[str, object]:
+            return {
+                "side": "arm32_source",
+                "mnemonic": mnemonic,
+                "register_reads": list(sources),
+                "register_writes": [destination],
+                "operands": [
+                    {"type": "register", "name": name}
+                    for name in (destination, *sources)
+                ],
+            }
+
+        redefined = _materialize_cache_unit_vector_live_ins(
+            engine=Engine(),
+            unit=SimpleNamespace(
+                cache_start=0,
+                cache_end=8,
+                normalized_effects=(
+                    scalar_effect("vmul.f32", "s9", "s9", "s8"),
+                    scalar_effect("vmul.f32", "s9", "s9", "s17"),
+                ),
+            ),
+            decoded=decoded(bytes.fromhex("940a281e890a311e")),
+            vector_image=bytes(vector),
+        )
+        self.assertEqual(redefined["s9"].host_name, "s9")
+
+        with self.assertRaisesRegex(
+            MprojCacheError, "scalar FP output conflicts"
+        ):
+            _materialize_cache_unit_vector_live_ins(
+                engine=Engine(),
+                unit=SimpleNamespace(
+                    cache_start=0,
+                    cache_end=8,
+                    normalized_effects=(
+                        scalar_effect("vabs.f32", "s8", "s10"),
+                        scalar_effect("vabs.f32", "s9", "s11"),
+                    ),
+                ),
+                decoded=decoded(bytes.fromhex("c4c2201ec4c2201e")),
+                vector_image=bytes(vector),
+            )
+
+        bad_precision = {
+            "side": "arm32_source",
+            "mnemonic": "vadd.f32",
+            "register_reads": ["d8", "d14"],
+            "register_writes": ["d8"],
+            "operands": [
+                {"type": "register", "name": name}
+                for name in ("d8", "d8", "d14")
+            ],
+        }
+        with self.assertRaisesRegex(
+            MprojCacheError, "unsupported source operands or predication"
+        ):
+            _materialize_cache_unit_vector_live_ins(
+                engine=Engine(),
+                unit=SimpleNamespace(
+                    cache_start=0,
+                    cache_end=4,
+                    normalized_effects=(bad_precision,),
+                ),
+                decoded=decoded(bytes.fromhex("c42a601e")),
+                vector_image=bytes(vector),
+            )
+
+    def test_conversion_mapping_covers_direct_bridged_and_folded_shapes(
+        self,
+    ) -> None:
+        import capstone
+        from unicorn import arm64_const
+
+        decoder = capstone.Cs(
+            capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+        )
+        decoder.detail = True
+
+        class Engine:
+            def __init__(self) -> None:
+                self.registers = {}
+
+            def reg_read(self, register: int) -> int:
+                return self.registers.get(register, 0)
+
+            def reg_write(self, register: int, value: int) -> None:
+                self.registers[register] = value
+
+            def mem_write(self, address: int, value: bytes) -> None:
+                raise AssertionError((address, value))
+
+        def decoded(code: bytes) -> dict[int, object]:
+            return {
+                instruction.address: instruction
+                for instruction in decoder.disasm(code, 0)
+            }
+
+        def conversion(
+            mnemonic: str, destination: str, source: str
+        ) -> dict[str, object]:
+            return {
+                "side": "arm32_source",
+                "mnemonic": mnemonic,
+                "register_reads": [source],
+                "register_writes": [destination],
+                "operands": [
+                    {"type": "register", "name": destination},
+                    {"type": "register", "name": source},
+                ],
+            }
+
+        cases = (
+            ("vcvt.f32.f64", "s8", "d10", "c442621e", 8),
+            ("vcvt.f64.f32", "d8", "s14", "c4c2221e", 4),
+            ("vcvt.f32.s32", "s8", "s14", "c4da215e", 4),
+            ("vcvt.f32.u32", "s8", "s14", "c4da217e", 4),
+            (
+                "vcvt.f64.s32",
+                "d8",
+                "s14",
+                "d002261e0402621e",
+                4,
+            ),
+            ("vcvt.s32.f32", "s8", "s14", "c4baa15e", 4),
+            ("vcvt.u32.f32", "s8", "s14", "c4baa17e", 4),
+            (
+                "vcvt.s32.f64",
+                "s8",
+                "d10",
+                "d002781e0402271e",
+                8,
+            ),
+            (
+                "vcvt.u32.f64",
+                "s8",
+                "d10",
+                "d002791e0402271e",
+                8,
+            ),
+        )
+        vector = bytearray(256)
+        vector[14 * 4:14 * 4 + 4] = (0x11223344).to_bytes(4, "little")
+        vector[10 * 8:10 * 8 + 8] = (
+            0x1122334455667788
+        ).to_bytes(8, "little")
+        for mnemonic, destination, source, code_hex, source_width in cases:
+            with self.subTest(mnemonic=mnemonic):
+                engine = Engine()
+                code = bytes.fromhex(code_hex)
+                mappings = _materialize_cache_unit_vector_live_ins(
+                    engine=engine,
+                    unit=SimpleNamespace(
+                        cache_start=0,
+                        cache_end=len(code),
+                        normalized_effects=(
+                            conversion(mnemonic, destination, source),
+                        ),
+                    ),
+                    decoded=decoded(code),
+                    vector_image=bytes(vector),
+                )
+                self.assertEqual(mappings[destination].host_register, 4)
+                source_offset = int(source[1:]) * source_width
+                source_value = int.from_bytes(
+                    vector[source_offset:source_offset + source_width],
+                    "little",
+                )
+                self.assertEqual(
+                    engine.registers[arm64_const.UC_ARM64_REG_Q22]
+                    & ((1 << (source_width * 8)) - 1),
+                    source_value,
+                )
+
+        move_into_scalar = {
+            "side": "arm32_source",
+            "mnemonic": "vmov",
+            "register_reads": ["r3"],
+            "register_writes": ["s14"],
+            "operands": [
+                {"type": "register", "name": "s14"},
+                {"type": "register", "name": "r3"},
+            ],
+        }
+        folded_input_code = bytes.fromhex("6400221e")  # scvtf s4,w3
+        folded_input = _materialize_cache_unit_vector_live_ins(
+            engine=Engine(),
+            unit=SimpleNamespace(
+                cache_start=0,
+                cache_end=len(folded_input_code),
+                normalized_effects=(
+                    move_into_scalar,
+                    conversion("vcvt.f32.s32", "s8", "s14"),
+                ),
+            ),
+            decoded=decoded(folded_input_code),
+            vector_image=bytes(vector),
+        )
+        self.assertEqual(folded_input["s8"].host_name, "s4")
+
+        move_from_scalar = {
+            "side": "arm32_source",
+            "mnemonic": "vmov",
+            "register_reads": ["s8"],
+            "register_writes": ["r0"],
+            "operands": [
+                {"type": "register", "name": "r0"},
+                {"type": "register", "name": "s8"},
+            ],
+        }
+        folded_output_code = bytes.fromhex("c002381e")  # fcvtzs w0,s22
+        folded_output_engine = Engine()
+        folded_output = _materialize_cache_unit_vector_live_ins(
+            engine=folded_output_engine,
+            unit=SimpleNamespace(
+                cache_start=0,
+                cache_end=len(folded_output_code),
+                normalized_effects=(
+                    conversion("vcvt.s32.f32", "s8", "s14"),
+                    move_from_scalar,
+                ),
+            ),
+            decoded=decoded(folded_output_code),
+            vector_image=bytes(vector),
+        )
+        self.assertNotIn("s8", folded_output)
+        self.assertEqual(
+            folded_output_engine.registers[arm64_const.UC_ARM64_REG_Q22]
+            & 0xFFFF_FFFF,
+            0x11223344,
+        )
+
+        near_misses = (
+            (
+                conversion("vcvt.f32.u32", "s8", "s14"),
+                bytes.fromhex("c4da215e"),
+                "conversion precision or operands differ",
+            ),
+            (
+                conversion("vcvt.f64.s32", "d8", "s14"),
+                bytes.fromhex("0402621e"),
+                "conversion input bridge is missing",
+            ),
+            (
+                conversion("vcvt.s32.f64", "s8", "d10"),
+                bytes.fromhex("d002781e"),
+                "conversion output bridge is missing",
+            ),
+        )
+        for effect, code, reason in near_misses:
+            with self.subTest(near_miss=reason):
+                with self.assertRaisesRegex(MprojCacheError, reason):
+                    _materialize_cache_unit_vector_live_ins(
+                        engine=Engine(),
+                        unit=SimpleNamespace(
+                            cache_start=0,
+                            cache_end=len(code),
+                            normalized_effects=(effect,),
+                        ),
+                        decoded=decoded(code),
+                        vector_image=bytes(vector),
+                    )
+
+    def test_vmov_mapping_covers_views_immediates_splits_and_predicates(
+        self,
+    ) -> None:
+        import capstone
+        from unicorn import arm64_const
+
+        decoder = capstone.Cs(
+            capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+        )
+        decoder.detail = True
+
+        class Engine:
+            def __init__(self) -> None:
+                self.registers = {}
+
+            def reg_read(self, register: int) -> int:
+                return self.registers.get(register, 0)
+
+            def reg_write(self, register: int, value: int) -> None:
+                self.registers[register] = value
+
+            def mem_write(self, address: int, value: bytes) -> None:
+                raise AssertionError((address, value))
+
+        def decoded(code: bytes) -> dict[int, object]:
+            return {
+                instruction.address: instruction
+                for instruction in decoder.disasm(code, 0)
+            }
+
+        def effect(
+            mnemonic: str,
+            operands: tuple[tuple[str, object], ...],
+            reads: tuple[str, ...],
+            writes: tuple[str, ...],
+        ) -> dict[str, object]:
+            return {
+                "side": "arm32_source",
+                "mnemonic": mnemonic,
+                "register_reads": list(reads),
+                "register_writes": list(writes),
+                "operands": [
+                    {"type": kind, "name" if kind == "register" else "value": value}
+                    for kind, value in operands
+                ],
+            }
+
+        register = lambda name: ("register", name)
+        floating = lambda value: ("floating_point", value)
+        immediate = lambda value: ("immediate", value)
+        cases = (
+            (
+                effect(
+                    "vmov.f32",
+                    (register("s8"), register("s14")),
+                    ("s14",),
+                    ("s8",),
+                ),
+                "c442201e",
+                "s8",
+                4,
+                22,
+            ),
+            (
+                effect(
+                    "vmov.f64",
+                    (register("d8"), register("d10")),
+                    ("d10",),
+                    ("d8",),
+                ),
+                "c442601e",
+                "d8",
+                8,
+                22,
+            ),
+            (
+                effect("vmov.f32", (register("s8"), floating(1.0)), (), ("s8",)),
+                "04102e1e",
+                "s8",
+                4,
+                None,
+            ),
+            (
+                effect("vmov.f64", (register("d8"), floating(2.0)), (), ("d8",)),
+                "0410601e",
+                "d8",
+                8,
+                None,
+            ),
+            (
+                effect("vmov.i32", (register("d8"), immediate(0)), (), ("d8",)),
+                "0404000f",
+                "d8",
+                8,
+                None,
+            ),
+            (
+                effect("vmov.i32", (register("q8"), immediate(0)), (), ("q8",)),
+                "0404004f",
+                "q8",
+                16,
+                None,
+            ),
+            (
+                effect("vmov", (register("s8"), register("r7")), ("r7",), ("s8",)),
+                "e400271e",
+                "s8",
+                4,
+                None,
+            ),
+            (
+                effect("vmov", (register("r7"), register("s14")), ("s14",), ("r7",)),
+                "c702261e",
+                None,
+                4,
+                22,
+            ),
+            (
+                effect(
+                    "vmov",
+                    (register("d8"), register("r0"), register("r1")),
+                    ("r0", "r1"),
+                    ("d8",),
+                ),
+                "108001aa0402679e",
+                "d8",
+                8,
+                None,
+            ),
+            (
+                effect(
+                    "vmov",
+                    (register("r0"), register("r1"), register("d10")),
+                    ("d10",),
+                    ("r0", "r1"),
+                ),
+                "c002261ec13e0c0e",
+                None,
+                8,
+                22,
+            ),
+            (
+                effect(
+                    "vmovge.f32",
+                    (register("s8"), register("s14")),
+                    ("s14",),
+                    ("s8",),
+                ),
+                "c4ae241e",
+                "s8",
+                4,
+                22,
+            ),
+            (
+                effect(
+                    "vmovge.f32",
+                    (register("s8"), register("s14")),
+                    ("s14",),
+                    ("s8",),
+                ),
+                "84bc361e",
+                "s8",
+                4,
+                22,
+            ),
+        )
+        vector = bytearray(256)
+        vector[8 * 4:8 * 4 + 4] = (0x88776655).to_bytes(4, "little")
+        vector[14 * 4:14 * 4 + 4] = (0x11223344).to_bytes(4, "little")
+        vector[10 * 8:10 * 8 + 8] = (
+            0x1122334455667788
+        ).to_bytes(8, "little")
+        for source_effect, code_hex, output, width, live_host in cases:
+            with self.subTest(mnemonic=source_effect["mnemonic"], code=code_hex):
+                engine = Engine()
+                code = bytes.fromhex(code_hex)
+                mappings = _materialize_cache_unit_vector_live_ins(
+                    engine=engine,
+                    unit=SimpleNamespace(
+                        cache_start=0,
+                        cache_end=len(code),
+                        normalized_effects=(source_effect,),
+                    ),
+                    decoded=decoded(code),
+                    vector_image=bytes(vector),
+                )
+                if output is not None:
+                    self.assertEqual(mappings[output].host_register, 4)
+                    self.assertEqual(mappings[output].width, width)
+                if live_host is not None:
+                    self.assertIn(
+                        getattr(arm64_const, f"UC_ARM64_REG_Q{live_host}"),
+                        engine.registers,
+                    )
+
+        redefinitions = (
+            effect(
+                "vmov.f32",
+                (register("s8"), register("s10")),
+                ("s10",),
+                ("s8",),
+            ),
+            effect(
+                "vmov.f32",
+                (register("s8"), register("s12")),
+                ("s12",),
+                ("s8",),
+            ),
+        )
+        redefinition_code = bytes.fromhex("8442201ec542201e")
+        redefined = _materialize_cache_unit_vector_live_ins(
+            engine=Engine(),
+            unit=SimpleNamespace(
+                cache_start=0,
+                cache_end=len(redefinition_code),
+                normalized_effects=redefinitions,
+            ),
+            decoded=decoded(redefinition_code),
+            vector_image=bytes(vector),
+        )
+        self.assertEqual(redefined["s8"].host_name, "s5")
+
+        near_misses = (
+            (
+                effect(
+                    "vmov.f32",
+                    (register("s8"), register("s14")),
+                    ("s14",),
+                    ("s8",),
+                ),
+                "c442601e",
+                "VMOV precision differs",
+            ),
+            (
+                effect(
+                    "vmovge.f32",
+                    (register("s8"), register("s14")),
+                    ("s14",),
+                    ("s8",),
+                ),
+                "c4bc241e",
+                "predicated VMOV condition differs",
+            ),
+            (
+                effect(
+                    "vmov",
+                    (register("r0"), register("r1"), register("d10")),
+                    ("d10",),
+                    ("r0", "r1"),
+                ),
+                "c702261ec83e040e",
+                "split 64-bit VMOV differs",
+            ),
+            (
+                effect("vmov.i32", (register("d8"), immediate(0)), (), ("d8",)),
+                "0404004f",
+                "immediate VMOV differs",
+            ),
+            (
+                effect(
+                    "vmov",
+                    (register("d8"), register("r0"), register("r1")),
+                    ("r0", "r1"),
+                    ("d8",),
+                ),
+                "100002aa0402679e",
+                "joined 64-bit VMOV differs",
+            ),
+        )
+        for source_effect, code_hex, reason in near_misses:
+            with self.subTest(near_miss=reason):
+                code = bytes.fromhex(code_hex)
+                with self.assertRaisesRegex(MprojCacheError, reason):
+                    _materialize_cache_unit_vector_live_ins(
+                        engine=Engine(),
+                        unit=SimpleNamespace(
+                            cache_start=0,
+                            cache_end=len(code),
+                            normalized_effects=(source_effect,),
+                        ),
+                        decoded=decoded(code),
+                        vector_image=bytes(vector),
+                    )
+
+    def test_conversion_edge_domain_executes_arm32_against_aarch64(self) -> None:
+        def effect(
+            mnemonic: str, destination: str, source: str
+        ) -> dict[str, object]:
+            return {
+                "side": "arm32_source",
+                "mnemonic": mnemonic,
+                "register_reads": [source],
+                "register_writes": [destination],
+                "operands": [
+                    {"type": "register", "name": destination},
+                    {"type": "register", "name": source},
+                ],
+            }
+
+        f32_domain = (
+            ("zero", 0x0000_0000),
+            ("signed_zero", 0x8000_0000),
+            ("fractional", 0x3FC0_0000),
+            ("negative_fractional", 0xBFC0_0000),
+            ("finite_extreme", 0x7F7F_FFFF),
+            ("infinity", 0x7F80_0000),
+            ("quiet_nan", 0x7FC1_2345),
+            ("signaling_nan", 0x7F80_0001),
+        )
+        f64_domain = (
+            ("zero", 0x0000_0000_0000_0000),
+            ("signed_zero", 0x8000_0000_0000_0000),
+            ("fractional", 0x3FF8_0000_0000_0000),
+            ("negative_fractional", 0xBFF8_0000_0000_0000),
+            ("finite_extreme", 0x7FEF_FFFF_FFFF_FFFF),
+            ("infinity", 0x7FF0_0000_0000_0000),
+            ("quiet_nan", 0x7FF8_0000_0000_1234),
+            ("signaling_nan", 0x7FF0_0000_0000_0001),
+        )
+        signed_domain = (
+            ("zero", 0),
+            ("signed_min", 0x8000_0000),
+            ("signed_max", 0x7FFF_FFFF),
+        )
+        unsigned_domain = (
+            ("zero", 0),
+            ("unsigned_max", 0xFFFF_FFFF),
+        )
+        cases = (
+            (
+                "vcvt.f32.f64", "s8", "d10", "ca4bb7ee",
+                "c442621e", f64_domain,
+            ),
+            (
+                "vcvt.f64.f32", "d8", "s14", "c78ab7ee",
+                "c4c2221e", f32_domain,
+            ),
+            (
+                "vcvt.f32.s32", "s8", "s14", "c74ab8ee",
+                "c4da215e", signed_domain,
+            ),
+            (
+                "vcvt.f32.u32", "s8", "s14", "474ab8ee",
+                "c4da217e", unsigned_domain,
+            ),
+            (
+                "vcvt.f64.s32", "d8", "s14", "c78bb8ee",
+                "d002261e0402621e", signed_domain,
+            ),
+            (
+                "vcvt.s32.f32", "s8", "s14", "c74abdee",
+                "c4baa15e", f32_domain,
+            ),
+            (
+                "vcvt.s32.f64", "s8", "d10", "ca4bbdee",
+                "d002781e0402271e", f64_domain,
+            ),
+            (
+                "vcvt.u32.f32", "s8", "s14", "c74abcee",
+                "c4baa17e", f32_domain,
+            ),
+            (
+                "vcvt.u32.f64", "s8", "d10", "ca4bbcee",
+                "d002791e0402271e", f64_domain,
+            ),
+        )
+        for mnemonic, destination, source, arm, native, domain in cases:
+            source_width = 8 if source.startswith("d") else 4
+            source_offset = int(source[1:]) * source_width
+            destination_width = 8 if destination.startswith("d") else 4
+            destination_offset = int(destination[1:]) * destination_width
+            for label, value in domain:
+                with self.subTest(mnemonic=mnemonic, domain=label):
+                    vector = bytearray(256)
+                    vector[
+                        source_offset:source_offset + source_width
+                    ] = int(value).to_bytes(source_width, "little")
+                    vector[
+                        destination_offset:destination_offset + destination_width
+                    ] = bytes([0xA5]) * destination_width
+                    source_state, cache_state = self._run_synthetic_fp_unit(
+                        source_code=bytes.fromhex(arm + "1eff2fe1"),
+                        cache_code=bytes.fromhex(native + "c0035fd6"),
+                        effects=(effect(mnemonic, destination, source),),
+                        vector_image=bytes(vector),
+                    )
+                    self.assertEqual(source_state.boundary, cache_state.boundary)
+                    self.assertEqual(source_state.vector_image, cache_state.vector_image)
+
+    def test_move_shapes_execute_arm32_against_aarch64(self) -> None:
+        def effect(
+            mnemonic: str,
+            operands: tuple[tuple[str, object], ...],
+            reads: tuple[str, ...],
+            writes: tuple[str, ...],
+        ) -> dict[str, object]:
+            return {
+                "side": "arm32_source",
+                "mnemonic": mnemonic,
+                "register_reads": list(reads),
+                "register_writes": list(writes),
+                "operands": [
+                    {
+                        "type": kind,
+                        "name" if kind == "register" else "value": value,
+                    }
+                    for kind, value in operands
+                ],
+            }
+
+        register = lambda name: ("register", name)
+        floating = lambda value: ("floating_point", value)
+        immediate = lambda value: ("immediate", value)
+
+        cases = (
+            (
+                "register_f32",
+                "474ab0ee", "c442201e",
+                effect(
+                    "vmov.f32",
+                    (register("s8"), register("s14")),
+                    ("s14",), ("s8",),
+                ),
+                {"s14": 0x7FC1_2345, "s8": 0xA5A5_A5A5}, {}, 0x10,
+            ),
+            (
+                "register_f64",
+                "4a8bb0ee", "c442601e",
+                effect(
+                    "vmov.f64",
+                    (register("d8"), register("d10")),
+                    ("d10",), ("d8",),
+                ),
+                {"d10": 0x8000_0000_0000_0000, "d8": 0xA5A5_A5A5_A5A5_A5A5},
+                {}, 0x10,
+            ),
+            (
+                "immediate_f32",
+                "004ab7ee", "04102e1e",
+                effect(
+                    "vmov.f32", (register("s8"), floating(1.0)), (), ("s8",)
+                ),
+                {"s8": 0xA5A5_A5A5}, {}, 0x10,
+            ),
+            (
+                "immediate_f64",
+                "008bb0ee", "0410601e",
+                effect(
+                    "vmov.f64", (register("d8"), floating(2.0)), (), ("d8",)
+                ),
+                {"d8": 0xA5A5_A5A5_A5A5_A5A5}, {}, 0x10,
+            ),
+            (
+                "immediate_i32_d",
+                "108080f2", "04e4002f",
+                effect(
+                    "vmov.i32", (register("d8"), immediate(0)), (), ("d8",)
+                ),
+                {"d8": 0xA5A5_A5A5_A5A5_A5A5}, {}, 0x10,
+            ),
+            (
+                "immediate_i32_q",
+                "5000c0f2", "04e4006f",
+                effect(
+                    "vmov.i32", (register("q8"), immediate(0)), (), ("q8",)
+                ),
+                {
+                    "q8": 0xA5A5_A5A5_A5A5_A5A5_A5A5_A5A5_A5A5_A5A5,
+                },
+                {}, 0x10,
+            ),
+            (
+                "gpr_to_s",
+                "107a04ee", "e400271e",
+                effect(
+                    "vmov", (register("s8"), register("r7")),
+                    ("r7",), ("s8",),
+                ),
+                {"s8": 0xA5A5_A5A5}, {7: 0x7F80_0001}, 0x10,
+            ),
+            (
+                "s_to_gpr",
+                "107a17ee", "c702261e",
+                effect(
+                    "vmov", (register("r7"), register("s14")),
+                    ("s14",), ("r7",),
+                ),
+                {"s14": 0x8000_0000}, {7: 0xA5A5_A5A5}, 0x10,
+            ),
+            (
+                "two_gprs_to_d",
+                "180b41ec", "108001aa0402679e",
+                effect(
+                    "vmov",
+                    (register("d8"), register("r0"), register("r1")),
+                    ("r0", "r1"), ("d8",),
+                ),
+                {"d8": 0xA5A5_A5A5_A5A5_A5A5},
+                {0: 0x0123_4567, 1: 0x89AB_CDEF}, 0x10,
+            ),
+            (
+                "d_to_two_gprs",
+                "1a0b51ec", "c002261ec13e0c0e",
+                effect(
+                    "vmov",
+                    (register("r0"), register("r1"), register("d10")),
+                    ("d10",), ("r0", "r1"),
+                ),
+                {"d10": 0x89AB_CDEF_0123_4567},
+                {0: 0xA5A5_A5A5, 1: 0x5A5A_5A5A}, 0x10,
+            ),
+            (
+                "vdup_d",
+                "100b88ee", "040c040e",
+                effect(
+                    "vdup.32", (register("d8"), register("r0")),
+                    ("r0",), ("d8",),
+                ),
+                {"d8": 0xA5A5_A5A5_A5A5_A5A5}, {0: 0x8123_4567}, 0x10,
+            ),
+            (
+                "vdup_q",
+                "900ba0ee", "040c044e",
+                effect(
+                    "vdup.32", (register("q8"), register("r0")),
+                    ("r0",), ("q8",),
+                ),
+                {
+                    "q8": 0xA5A5_A5A5_A5A5_A5A5_A5A5_A5A5_A5A5_A5A5,
+                },
+                {0: 0x8123_4567}, 0x10,
+            ),
+            (
+                "predicated_taken",
+                "474ab0ae", "c4ae241e",
+                effect(
+                    "vmovge.f32",
+                    (register("s8"), register("s14")),
+                    ("s14",), ("s8",),
+                ),
+                {"s8": 0x3F80_0000, "s14": 0xC020_0000}, {}, 0x10,
+            ),
+            (
+                "predicated_suppressed",
+                "474ab0ae", "c4ae241e",
+                effect(
+                    "vmovge.f32",
+                    (register("s8"), register("s14")),
+                    ("s14",), ("s8",),
+                ),
+                {"s8": 0x3F80_0000, "s14": 0xC020_0000}, {}, 0x8000_0010,
+            ),
+        )
+        for label, arm, native, source_effect, vector_values, gprs, cpsr in cases:
+            with self.subTest(shape=label):
+                vector = bytearray(256)
+                for name, value in vector_values.items():
+                    width = {"s": 4, "d": 8, "q": 16}[name[0]]
+                    offset = int(name[1:]) * width
+                    vector[offset:offset + width] = int(value).to_bytes(
+                        width, "little"
+                    )
+                source_state, cache_state = self._run_synthetic_fp_unit(
+                    source_code=bytes.fromhex(arm + "1eff2fe1"),
+                    cache_code=bytes.fromhex(native + "c0035fd6"),
+                    effects=(source_effect,),
+                    vector_image=bytes(vector),
+                    gprs=gprs,
+                    cpsr=cpsr,
+                )
+                self.assertEqual(source_state.boundary, cache_state.boundary)
+                self.assertEqual(source_state.vector_image, cache_state.vector_image)
+
+        structure = {
+            "side": "arm32_source",
+            "mnemonic": "vld1.32",
+            "register_reads": ["r2"],
+            "register_writes": ["d16", "d17"],
+            "operands": [
+                {"type": "register", "name": "d16"},
+                {"type": "register", "name": "d17"},
+                {"type": "memory", "base": "r2"},
+            ],
+        }
+        lane_move = effect(
+            "vmov.32",
+            (register("r0"), register("d17")),
+            ("d17",), ("r0",),
+        )
+        payload = bytes.fromhex("00112233445566778899aabbccddeeff")
+        source_state, cache_state = self._run_synthetic_fp_unit(
+            source_code=bytes.fromhex("8f0a62f4900b11ee1eff2fe1"),
+            cache_code=bytes.fromhex("5078404c003e140ec0035fd6"),
+            effects=(structure, lane_move),
+            gprs={2: GUEST_DATA_BASE + 0x80},
+            guest_data_patches=((0x80, payload),),
+        )
+        self.assertEqual(source_state.boundary, cache_state.boundary)
+        self.assertEqual(source_state.vector_image, cache_state.vector_image)
+        self.assertEqual(source_state.boundary.gpr_r0_r14[0], 0xBBAA_9988)
+
+        wrong_gpr_effect = effect(
+            "vmov", (register("s8"), register("r7")),
+            ("r7",), ("s8",),
+        )
+        with self.assertRaisesRegex(MprojCacheError, "GPR-to-scalar VMOV differs"):
+            self._run_synthetic_fp_unit(
+                source_code=bytes.fromhex("107a04ee1eff2fe1"),
+                cache_code=bytes.fromhex("c400271ec0035fd6"),
+                effects=(wrong_gpr_effect,),
+                gprs={7: 0x1234_5678},
+            )
+        vdup_d = effect(
+            "vdup.32", (register("d8"), register("r0")),
+            ("r0",), ("d8",),
+        )
+        for label, native in (
+            ("wrong_gpr", "240c040e"),
+            ("wrong_width", "040c044e"),
+        ):
+            with self.subTest(near_miss=label):
+                with self.assertRaisesRegex(
+                    MprojCacheError, "VDUP.32 operands differ"
+                ):
+                    self._run_synthetic_fp_unit(
+                        source_code=bytes.fromhex("100b88ee1eff2fe1"),
+                        cache_code=bytes.fromhex(native + "c0035fd6"),
+                        effects=(vdup_d,),
+                        gprs={0: 0x1234_5678},
+                    )
+
+    def test_fp_extended_precisions_execute_and_preserve_architectural_state(self) -> None:
+        # Destination and source allocations deliberately differ across ISAs.
+        cases = (
+            ("vabs.f64", "ca8bb0ee", "c4c2601e", ("d8", "d10"), 8),
+            ("vneg.f64", "4a8bb1ee", "c442611e", ("d8", "d10"), 8),
+            ("vnmul.f64", "4c8b2aee", "c48a771e", ("d8", "d10", "d12"), 8),
+            ("vsqrt.f32", "c74ab1ee", "c4c2211e", ("s8", "s14"), 4),
+        )
+        for mnemonic, arm, native, names, width in cases:
+            edges = ((0x80000000, 0x40800000, 0xBF800000, 0x7F800000,
+                      0x7FC01234, 0x7F800001, 1) if width == 4 else
+                     (0x8000000000000000, 0x4010000000000000, 0xBFF0000000000000,
+                      0x7FF0000000000000, 0x7FF8000000001234, 0x7FF0000000000001, 1))
+            effect = {
+                "side": "arm32_source", "mnemonic": mnemonic,
+                "register_reads": names[1:], "register_writes": names[:1],
+                "operands": [{"type": "register", "name": name} for name in names],
+            }
+            for bits in edges:
+                with self.subTest(mnemonic=mnemonic, edge=edges.index(bits)):
+                    image = bytearray(bytes(range(256)))
+                    start = int(names[1][1:]) * width
+                    image[start:start + width] = bits.to_bytes(width, "little")
+                    if len(names) == 3:
+                        image[96:104] = (0x4000000000000000).to_bytes(8, "little")
+                    source, cache = self._run_synthetic_fp_unit(
+                        source_code=bytes.fromhex(arm + "1eff2fe1"),
+                        cache_code=bytes.fromhex(native + "c0035fd6"),
+                        effects=(effect,), vector_image=bytes(image),
+                        cpsr=0xA0000010, fpscr=0x50000002,
+                        validate_admission=True,
+                    )
+                    self.assertEqual(source.boundary, cache.boundary)
+                    self.assertEqual(source.vector_image, cache.vector_image)
+                    self.assertEqual(source.boundary.cpsr, 0xA0000010)
+                    self.assertEqual(source.boundary.fpscr & 0xF0000002, 0x50000002)
+                    destination = int(names[0][1:]) * width
+                    result = int.from_bytes(source.vector_image[destination:destination + width], "little")
+                    if mnemonic in {"vabs.f64", "vneg.f64"}:
+                        expected = (bits & 0x7FFFFFFFFFFFFFFF if mnemonic == "vabs.f64"
+                                    else bits ^ 0x8000000000000000)
+                        self.assertEqual(result, expected)
+                        self.assertEqual(source.boundary.fpscr, 0x50000002)
+                    if bits == edges[1]:
+                        self.assertEqual(result, {
+                            "vabs.f64": 0x4010000000000000,
+                            "vneg.f64": 0xC010000000000000,
+                            "vnmul.f64": 0xC020000000000000,
+                            "vsqrt.f32": 0x40000000,
+                        }[mnemonic])
+
+    def test_fp_extended_precision_rounding_and_controls(self) -> None:
+        def run(mnemonic, arm, native, names, values, fpscr):
+            width = 4 if mnemonic.endswith(".f32") else 8
+            vector = bytearray(256)
+            for name, value in zip(names[1:], values, strict=True):
+                offset = int(name[1:]) * width
+                vector[offset:offset + width] = value.to_bytes(width, "little")
+            effect = {
+                "side": "arm32_source", "mnemonic": mnemonic,
+                "register_reads": names[1:], "register_writes": names[:1],
+                "operands": [{"type": "register", "name": name} for name in names],
+            }
+            source, cache = self._run_synthetic_fp_unit(
+                source_code=bytes.fromhex(arm + "1eff2fe1"),
+                cache_code=bytes.fromhex(native + "c0035fd6"),
+                effects=(effect,), vector_image=bytes(vector), fpscr=fpscr,
+            )
+            self.assertEqual(source.boundary, cache.boundary)
+            self.assertEqual(source.vector_image, cache.vector_image)
+            self.assertEqual(source.boundary.fpscr & 0x03C00000, fpscr & 0x03C00000)
+            start = int(names[0][1:]) * width
+            return int.from_bytes(source.vector_image[start:start + width], "little"), source.boundary.fpscr
+
+        for mode in range(4):
+            with self.subTest(rounding=mode):
+                bits, status = run("vsqrt.f32", "c74ab1ee", "c4c2211e", ("s8", "s14"),
+                                   (0x40000000,), mode << 22)
+                self.assertEqual(bits, 0x3FB504F4 if mode == 1 else 0x3FB504F3)
+                self.assertTrue(status & (1 << 4))
+                _, status = run("vnmul.f64", "4c8b2aee", "c48a771e", ("d8", "d10", "d12"),
+                                (0x3FF0000000000001, 0x3FF0000000000001), mode << 22)
+                self.assertTrue(status & (1 << 4))
+        for mnemonic, arm, native, names, nan, zero in (
+            ("vsqrt.f32", "c74ab1ee", "c4c2211e", ("s8", "s14"), (0x7FC01234,), (1,)),
+            ("vnmul.f64", "4c8b2aee", "c48a771e", ("d8", "d10", "d12"),
+             (0x7FF8000000001234, 0x3FF0000000000000), (1, 0x3FF0000000000000)),
+        ):
+            with self.subTest(mnemonic=mnemonic, control="DN"):
+                _, status = run(mnemonic, arm, native, names, nan, (1 << 25) | 1)
+                self.assertTrue(status & 1)  # Preexisting IOC stays sticky.
+            with self.subTest(mnemonic=mnemonic, control="FZ"):
+                _, status = run(mnemonic, arm, native, names, zero, 1 << 24)
+                self.assertTrue(status & (1 << 7))
+
+    def test_fp_compare_f64_register_zero_signaling_and_transfer(self) -> None:
+        transfer = {
+            "side": "arm32_source", "mnemonic": "vmrs",
+            "register_reads": ["fpscr_nzcv"], "register_writes": ["cpsr"],
+            "operands": [{"type": "register", "name": name}
+                         for name in ("apsr_nzcv", "fpscr")],
+        }
+        edges = ((0, 6, False), (0x8000000000000000, 6, False),
+                 (0x3FF0000000000000, 2, False), (0xBFF0000000000000, 8, False),
+                 (0x7FF0000000000000, 2, False),
+                 (0x7FF8000000001234, 3, False), (0x7FF0000000000001, 3, True))
+        for signaling in (False, True):
+            for zero in (False, True):
+                mnemonic = "vcmpe.f64" if signaling else "vcmp.f64"
+                arm = ("c0abb5ee" if signaling else "40abb5ee") if zero else (
+                    "ccabb4ee" if signaling else "4cabb4ee")
+                native = ("d822601e" if signaling else "c822601e") if zero else (
+                    "d022771e" if signaling else "c022771e")
+                effect = {
+                    "side": "arm32_source", "mnemonic": mnemonic,
+                    "register_reads": ["d10"] if zero else ["d10", "d12"],
+                    "register_writes": ["fpscr_nzcv"],
+                    "operands": [{"type": "register", "name": "d10"},
+                                 {"type": "floating_point", "value": 0.0} if zero else
+                                 {"type": "register", "name": "d12"}],
+                }
+                for bits, nzcv, snan in edges:
+                    with self.subTest(mnemonic=mnemonic, zero=zero, outcome=nzcv, snan=snan):
+                        vector = bytearray(256)
+                        vector[80:88] = bits.to_bytes(8, "little")
+                        # Both folded VMRS and independent FPSCR ownership.
+                        for vmrs in (False, True):
+                            source, cache = self._run_synthetic_fp_unit(
+                                source_code=bytes.fromhex(arm + ("10faf1ee" if vmrs else "") + "1eff2fe1"),
+                                cache_code=bytes.fromhex(native + "c0035fd6"),
+                                effects=(effect, transfer) if vmrs else (effect,),
+                                vector_image=bytes(vector), cpsr=0xA0000010, fpscr=2,
+                                validate_admission=True,
+                            )
+                            self.assertEqual(source.boundary, cache.boundary)
+                            self.assertEqual(source.vector_image, cache.vector_image)
+                            self.assertEqual(source.boundary.fpscr, (nzcv << 28) | 2 | int(snan or (signaling and nzcv == 3)))
+                            self.assertEqual(source.boundary.cpsr >> 28, nzcv if vmrs else 0xA)
+
+    def test_fp_extended_precision_boundaries_and_f64_directed_inputs(self) -> None:
+        import capstone
+        import math
+        import struct
+        from armport.mproj_cfg import _solve_f64_compare_input
+        from armport.mproj_fp_semantics import (
+            MPROJ_FP_SEMANTICS_VERSION, MPROJ_FP_EXTENDED_PRECISIONS_VERSION,
+            classify_mproj_fp_source_mnemonic, mproj_fp_semantics_version,
+            validate_mproj_fp_source_shapes,
+        )
+
+        def effect(mnemonic, names, *, compare=False):
+            return {"side": "arm32_source", "mnemonic": mnemonic,
+                    "register_reads": names if compare else names[1:],
+                    "register_writes": ["fpscr_nzcv"] if compare else names[:1],
+                    "operands": [{"type": "register", "name": name} for name in names]}
+
+        decoder = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
+        decoder.detail = True
+        for mnemonic, names in (
+            ("vabs.f64", ("d8", "d10")), ("vneg.f64", ("d8", "d10")),
+            ("vnmul.f64", ("d8", "d10", "d12")), ("vsqrt.f32", ("s8", "s14")),
+            ("vcmp.f64", ("d10", "d12")), ("vcmpe.f64", ("d10", "d12")),
+        ):
+            compare = mnemonic.startswith("vcmp")
+            item = effect(mnemonic, names, compare=compare)
+            validate_mproj_fp_source_shapes((item,))
+            self.assertEqual(mproj_fp_semantics_version((item,)), MPROJ_FP_EXTENDED_PRECISIONS_VERSION)
+            self.assertIsNotNone(classify_mproj_fp_source_mnemonic(mnemonic))
+            for bad in (
+                {**item, "mnemonic": mnemonic.replace(".", "ne.", 1)},
+                effect(mnemonic, tuple(("s" if n[0] == "d" else "d") + n[1:] for n in names), compare=compare),
+                {**item, "operands": item["operands"][:-1]},
+            ):
+                with self.assertRaises(MprojCacheError):
+                    validate_mproj_fp_source_shapes((bad,))
+        self.assertEqual(mproj_fp_semantics_version((effect("vabs.f32", ("s8", "s10")),)), MPROJ_FP_SEMANTICS_VERSION)
+        for mnemonic in ("vabs.f16", "vneg.f16", "vnmul.f16", "vsqrt.f16", "vcmp.f16", "vcmpe.f16"):
+            self.assertIsNone(classify_mproj_fp_source_mnemonic(mnemonic))
+
+        compare = effect("vcmpe.f64", ("d10", "d12"), compare=True)
+        unit = SimpleNamespace(cache_start=0, cache_end=4, normalized_effects=(compare,))
+        for code in ("c022771e", "d022371e", "d822601e"):
+            decoded = {i.address: i for i in decoder.disasm(bytes.fromhex(code), 0)}
+            with self.assertRaises(MprojCacheError):
+                # Wrong signaling/width, or register replaced with zero.
+                _validate_fp_transfer_cache_shape(unit, decoded, None)
+                _materialize_cache_unit_vector_live_ins(engine=None, unit=unit, decoded=decoded, vector_image=bytes(256))
+
+        for left, right in ((0, 3), (17, 31)):
+            compare = effect("vcmp.f64", (f"d{left}", f"d{right}"), compare=True)
+            # Exact sign producers generalize independently of the D allocation.
+            prefix = (effect("vneg.f64", (f"d{left}", f"d{left}")),)
+            for condition in ("eq", "gt", "lt", "vs"):
+                for taken in (False, True):
+                    solved = _solve_f64_compare_input(effects=(*prefix, compare), compare_index=1,
+                        condition=condition, desired_taken=taken)
+                    self.assertIsNotNone(solved)
+                    self.assertEqual(set(solved), {2 * left, 2 * left + 1, 2 * right, 2 * right + 1})
+                    def value(index):
+                        bits = solved[2 * index] | (solved[2 * index + 1] << 32)
+                        return struct.unpack("<d", bits.to_bytes(8, "little"))[0]
+                    a, b = -value(left), value(right)
+                    holds = {"eq": a == b, "gt": a > b, "lt": a < b or math.isnan(a) or math.isnan(b),
+                             "vs": math.isnan(a) or math.isnan(b)}[condition]
+                    self.assertEqual(holds, taken)
+            for clobber in (f"s{left * 2 + 1}", f"d{left}", f"q{left // 2}"):
+                bad = effect("vldr", (clobber,))
+                self.assertIsNone(_solve_f64_compare_input(effects=(bad, compare), compare_index=1,
+                    condition="gt", desired_taken=True))
+        compare = effect("vcmp.f64", ("d0", "d1"), compare=True)
+        self.assertIsNone(_solve_f64_compare_input(effects=(compare,), compare_index=0,
+            condition="gt", desired_taken=True, initial_vector_overrides={0: 0, 1: 0, 2: 0, 3: 0}))
+        self.assertIsNone(_solve_f64_compare_input(effects=(compare,), compare_index=0,
+            condition="gt", desired_taken=True, initial_vector_overrides={0: 1, 1: 0, 2: 0, 3: 0}))
+        transfer = {"side": "arm32_source", "mnemonic": "vmrs",
+                    "register_reads": ["fpscr_nzcv"], "register_writes": ["cpsr"],
+                    "operands": [{"type": "register", "name": name} for name in ("apsr_nzcv", "fpscr")]}
+        branch = {"side": "arm32_source", "mnemonic": "bgt",
+                  "register_reads": ["cpsr"], "register_writes": ["pc"], "operands": [],
+                  "control_flow": {"kind": "conditional_direct_branch", "mnemonic": "bgt", "target_guest_pc": 0x1900}}
+        for zero in (False, True):
+            item = compare if not zero else {**compare, "register_reads": ["d0"],
+                "operands": [compare["operands"][0], {"type": "immediate", "value": 0}]}
+            recipes, rejected = build_directed_path_recipes(
+                source_instructions=tuple(MprojSourceInstruction(0x1800 + i * 4, MprojIsaState.ARM, 4) for i in range(3)),
+                effects=(item, transfer, branch),
+            )
+            self.assertEqual(rejected, ())
+            self.assertEqual({r.desired_outcome for r in recipes}, {"taken", "fallthrough"})
+            self.assertTrue(all(r.derivation == "backward_exact_f64_compare_inputs" for r in recipes))
+
+    def test_fpscr_exception_stickiness_controls_and_edges_match(self) -> None:
+        def binary_effect(mnemonic: str) -> dict[str, object]:
+            precision = mnemonic.rpartition(".")[2]
+            destination, left, right = (
+                ("d8", "d10", "d12")
+                if precision == "f64"
+                else ("s8", "s14", "s16")
+            )
+            return {
+                "side": "arm32_source",
+                "mnemonic": mnemonic,
+                "register_reads": [left, right],
+                "register_writes": [destination],
+                "operands": [
+                    {"type": "register", "name": destination},
+                    {"type": "register", "name": left},
+                    {"type": "register", "name": right},
+                ],
+            }
+
+        def unary_effect(mnemonic: str) -> dict[str, object]:
+            return {
+                "side": "arm32_source",
+                "mnemonic": mnemonic,
+                "register_reads": ["d10"],
+                "register_writes": ["d8"],
+                "operands": [
+                    {"type": "register", "name": "d8"},
+                    {"type": "register", "name": "d10"},
+                ],
+            }
+
+        def run_binary(
+            mnemonic: str,
+            arm: str,
+            native: str,
+            left: int,
+            right: int,
+            *,
+            fpscr: int = 0,
+            cpsr: int = 0x10,
+        ) -> MprojConcreteState:
+            width = 8 if mnemonic.endswith(".f64") else 4
+            left_index, right_index = ((10, 12) if width == 8 else (14, 16))
+            vector = bytearray(256)
+            vector[left_index * width:(left_index + 1) * width] = left.to_bytes(
+                width, "little"
+            )
+            vector[right_index * width:(right_index + 1) * width] = right.to_bytes(
+                width, "little"
+            )
+            source_state, cache_state = self._run_synthetic_fp_unit(
+                source_code=bytes.fromhex(arm + "1eff2fe1"),
+                cache_code=bytes.fromhex(native + "c0035fd6"),
+                effects=(binary_effect(mnemonic),),
+                vector_image=bytes(vector),
+                fpscr=fpscr,
+                cpsr=cpsr,
+            )
+            self.assertEqual(source_state.boundary, cache_state.boundary)
+            self.assertEqual(source_state.vector_image, cache_state.vector_image)
+            return source_state
+
+        def run_sqrt(value: int, *, fpscr: int = 0) -> MprojConcreteState:
+            vector = bytearray(256)
+            vector[80:88] = value.to_bytes(8, "little")
+            source_state, cache_state = self._run_synthetic_fp_unit(
+                source_code=bytes.fromhex("ca8bb1ee1eff2fe1"),
+                cache_code=bytes.fromhex("c4c2611ec0035fd6"),
+                effects=(unary_effect("vsqrt.f64"),),
+                vector_image=bytes(vector),
+                fpscr=fpscr,
+            )
+            self.assertEqual(source_state.boundary, cache_state.boundary)
+            self.assertEqual(source_state.vector_image, cache_state.vector_image)
+            return source_state
+
+        status_cases = (
+            (
+                "invalid_sqrt", run_sqrt,
+                (0xBFF0_0000_0000_0000,), {}, 1 << 0,
+            ),
+            (
+                "divide_by_zero", run_binary,
+                ("vdiv.f32", "084a87ee", "c41a371e", 0x3F80_0000, 0),
+                {}, 1 << 1,
+            ),
+            (
+                "overflow", run_binary,
+                (
+                    "vmul.f32", "084a27ee", "c40a371e",
+                    0x7F7F_FFFF, 0x4000_0000,
+                ),
+                {}, (1 << 2) | (1 << 4),
+            ),
+            (
+                "underflow", run_binary,
+                (
+                    "vmul.f32", "084a27ee", "c40a371e",
+                    0x0080_0000, 0x3DCC_CCCD,
+                ),
+                {}, (1 << 3) | (1 << 4),
+            ),
+            (
+                "input_denormal", run_binary,
+                ("vadd.f32", "084a37ee", "c42a371e", 1, 0),
+                {"fpscr": 1 << 24}, (1 << 7),
+            ),
+        )
+        for label, operation, arguments, keywords, expected in status_cases:
+            with self.subTest(status=label):
+                result = operation(*arguments, **keywords)
+                self.assertEqual(result.boundary.fpscr & expected, expected)
+
+        sqrt_edges = (
+            ("positive_infinity", 0x7FF0_0000_0000_0000, 0),
+            ("negative_zero", 0x8000_0000_0000_0000, 0),
+            ("quiet_nan", 0x7FF8_0000_0000_1234, 0),
+            ("signaling_nan", 0x7FF0_0000_0000_0001, 1),
+        )
+        for label, value, expected_ioc in sqrt_edges:
+            with self.subTest(sqrt_edge=label):
+                result = run_sqrt(value)
+                self.assertEqual(result.boundary.fpscr & 1, expected_ioc)
+                if label == "negative_zero":
+                    self.assertEqual(
+                        int.from_bytes(result.vector_image[64:72], "little"),
+                        0x8000_0000_0000_0000,
+                    )
+
+        status_bits = (1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 7)
+        for bit in status_bits:
+            with self.subTest(sticky=bit, operation="exact"):
+                exact = run_binary(
+                    "vadd.f32", "084a37ee", "c42a371e",
+                    0x3F80_0000, 0x3F80_0000, fpscr=bit,
+                )
+                self.assertEqual(exact.boundary.fpscr & bit, bit)
+            with self.subTest(sticky=bit, operation="exceptional"):
+                exceptional = run_binary(
+                    "vdiv.f32", "084a87ee", "c41a371e",
+                    0x3F80_0000, 0, fpscr=bit,
+                )
+                self.assertEqual(
+                    exceptional.boundary.fpscr & (bit | (1 << 1)),
+                    bit | (1 << 1),
+                )
+
+        control_mask = 0b111 << 24
+        exact_controls = run_binary(
+            "vadd.f32", "084a37ee", "c42a371e",
+            0x3F80_0000, 0x3F80_0000, fpscr=control_mask,
+        )
+        self.assertEqual(exact_controls.boundary.fpscr & control_mask, control_mask)
+        default_nan = run_binary(
+            "vadd.f32", "084a37ee", "c42a371e",
+            0x7FC1_2345, 0x3F80_0000, fpscr=1 << 25,
+        )
+        self.assertEqual(
+            int.from_bytes(default_nan.vector_image[32:36], "little"),
+            0x7FC0_0000,
+        )
+        separated = run_binary(
+            "vadd.f32", "084a37ee", "c42a371e",
+            0x3F80_0000, 0x3F80_0000,
+            fpscr=0x5000_0000,
+            cpsr=0xA000_0010,
+        )
+        self.assertEqual(separated.boundary.cpsr & 0xF000_0000, 0xA000_0000)
+        self.assertEqual(separated.boundary.fpscr & 0xF000_0000, 0x5000_0000)
+        f64 = run_binary(
+            "vadd.f64", "0c8b3aee", "c42a771e",
+            0x3FF8_0000_0000_0000,
+            0xBFE0_0000_0000_0000,
+        )
+        self.assertEqual(
+            int.from_bytes(f64.vector_image[64:72], "little"),
+            0x3FF0_0000_0000_0000,
+        )
+
+    def test_fpscr_rounding_modes_apply_to_arithmetic_and_conversion(self) -> None:
+        add_effect = {
+            "side": "arm32_source",
+            "mnemonic": "vadd.f32",
+            "register_reads": ["s14", "s16"],
+            "register_writes": ["s8"],
+            "operands": [
+                {"type": "register", "name": "s8"},
+                {"type": "register", "name": "s14"},
+                {"type": "register", "name": "s16"},
+            ],
+        }
+        conversion_effect = {
+            "side": "arm32_source",
+            "mnemonic": "vcvt.f32.s32",
+            "register_reads": ["s14"],
+            "register_writes": ["s8"],
+            "operands": [
+                {"type": "register", "name": "s8"},
+                {"type": "register", "name": "s14"},
+            ],
+        }
+        expected_add = (
+            0x3F80_0000,
+            0x3F80_0001,
+            0x3F80_0000,
+            0x3F80_0000,
+        )
+        expected_conversion = (
+            0x4F00_0000,
+            0x4F00_0000,
+            0x4EFF_FFFF,
+            0x4EFF_FFFF,
+        )
+        for mode in range(4):
+            with self.subTest(rounding_mode=mode, operation="arithmetic"):
+                vector = bytearray(256)
+                vector[56:60] = (0x3F80_0000).to_bytes(4, "little")
+                vector[64:68] = (0x3380_0000).to_bytes(4, "little")
+                source, cache = self._run_synthetic_fp_unit(
+                    source_code=bytes.fromhex("084a37ee1eff2fe1"),
+                    cache_code=bytes.fromhex("c42a371ec0035fd6"),
+                    effects=(add_effect,),
+                    vector_image=bytes(vector),
+                    fpscr=mode << 22,
+                )
+                self.assertEqual(source.boundary, cache.boundary)
+                self.assertEqual(source.vector_image, cache.vector_image)
+                self.assertEqual(
+                    int.from_bytes(source.vector_image[32:36], "little"),
+                    expected_add[mode],
+                )
+            with self.subTest(rounding_mode=mode, operation="conversion"):
+                vector = bytearray(256)
+                vector[56:60] = (0x7FFF_FFFF).to_bytes(4, "little")
+                source, cache = self._run_synthetic_fp_unit(
+                    source_code=bytes.fromhex("c74ab8ee1eff2fe1"),
+                    cache_code=bytes.fromhex("c4da215ec0035fd6"),
+                    effects=(conversion_effect,),
+                    vector_image=bytes(vector),
+                    fpscr=mode << 22,
+                )
+                self.assertEqual(source.boundary, cache.boundary)
+                self.assertEqual(source.vector_image, cache.vector_image)
+                self.assertEqual(
+                    int.from_bytes(source.vector_image[32:36], "little"),
+                    expected_conversion[mode],
+                )
+                self.assertTrue(source.boundary.fpscr & (1 << 4))
+
+    def test_expanded_accumulates_execute_arm32_against_aarch64(self) -> None:
+        def effect(
+            mnemonic: str,
+            destination: str = "s8",
+            left: str = "s14",
+            right: str = "s16",
+        ) -> dict[str, object]:
+            return {
+                "side": "arm32_source",
+                "mnemonic": mnemonic,
+                "register_reads": [destination, left, right],
+                "register_writes": [destination],
+                "operands": [
+                    {"type": "register", "name": name}
+                    for name in (destination, left, right)
+                ],
+            }
+
+        cases = (
+            (
+                "vmla.f32", "084a07ee",
+                "d80a371e842a381e", "s14", "s16",
+            ),
+            (
+                "vmls.f32", "484a07ee",
+                "d88a371e842a381e", "s14", "s16",
+            ),
+            (
+                "vnmla.f32", "484a17ee",
+                "9842211ec48a371e042b241e", "s14", "s16",
+            ),
+            (
+                "vnmls.f32", "084a17ee",
+                "9842211ec40a371e042b241e", "s14", "s16",
+            ),
+        )
+        for mnemonic, arm, native, left, right in cases:
+            with self.subTest(mnemonic=mnemonic):
+                vector = bytearray(256)
+                vector[32:36] = (0x3FC0_0000).to_bytes(4, "little")
+                vector[56:60] = (0x4000_0000).to_bytes(4, "little")
+                vector[64:68] = (0x4040_0000).to_bytes(4, "little")
+                source, cache = self._run_synthetic_fp_unit(
+                    source_code=bytes.fromhex(arm + "1eff2fe1"),
+                    cache_code=bytes.fromhex(native + "c0035fd6"),
+                    effects=(effect(mnemonic, left=left, right=right),),
+                    vector_image=bytes(vector),
+                )
+                self.assertEqual(source.boundary, cache.boundary)
+                self.assertEqual(source.vector_image, cache.vector_image)
+
+    def test_f64_accumulates_execute_rounding_and_exception_edges(self) -> None:
+        cases = (
+            ("vmla.f64", "0c8b0aee", "d80a771e842a781e", 0x401E000000000000),
+            ("vmls.f64", "4c8b0aee", "d88a771e842a781e", 0xC012000000000000),
+            ("vnmla.f64", "4c8b1aee", "9842611ec48a771e042b641e", 0xC01E000000000000),
+            ("vnmls.f64", "0c8b1aee", "9842611ec40a771e042b641e", 0x4012000000000000),
+        )
+        one = 0x3FF0000000000000
+        scenarios = [
+            ("finite", (0x3FF8000000000000, 0x4000000000000000, 0x4008000000000000), 0),
+            ("signed_zero", (0x8000000000000000, 0, one), 0),
+            ("invalid_product", (one, 0, 0x7FF0000000000000), 0),
+            ("qnan_priority", (0x7FF8000000001234, 0x7FF8000000005678, one), 0),
+            ("snan", (one, 0x7FF0000000000001, one), 0),
+            ("default_nan", (0x7FF8000000001234, one, one), 1 << 25),
+            ("subnormal", (0, 1, one), 0),
+            ("flush_to_zero", (0, 1, one), 1 << 24),
+            ("underflow", (0, 0x0010000000000000, 0x3CA0000000000000), 0),
+            ("overflow", (0, 0x7FEFFFFFFFFFFFFF, 0x4000000000000000), 0),
+        ]
+        # Product rounds to 1 before cancellation (a fused operation differs).
+        scenarios.extend(
+            (f"rounding_{mode}", (one, one + 1, one - 2), mode << 22)
+            for mode in range(4)
+        )
+        for mnemonic, arm, native, finite_expected in cases:
+            effect = {
+                "side": "arm32_source", "mnemonic": mnemonic,
+                "register_reads": ["d8", "d10", "d12"], "register_writes": ["d8"],
+                "operands": [{"type": "register", "name": n} for n in ("d8", "d10", "d12")],
+            }
+            for label, values, controls in scenarios:
+                with self.subTest(mnemonic=mnemonic, case=label):
+                    if label.startswith("rounding") and mnemonic in {"vmla.f64", "vnmla.f64"}:
+                        values = (values[0] | (1 << 63), *values[1:])
+                    vector = bytearray(bytes(range(256)))
+                    for register, value in zip((8, 10, 12), values, strict=True):
+                        vector[register * 8:register * 8 + 8] = value.to_bytes(8, "little")
+                    source, cache = self._run_synthetic_fp_unit(
+                        source_code=bytes.fromhex(arm + "1eff2fe1"),
+                        cache_code=bytes.fromhex(native + "c0035fd6"),
+                        effects=(effect,), vector_image=bytes(vector),
+                        cpsr=0xA0000010, fpscr=controls | 0x50000002,
+                        validate_admission=True,
+                    )
+                    self.assertEqual(source.boundary, cache.boundary)
+                    self.assertEqual(source.vector_image, cache.vector_image)
+                    self.assertEqual(source.boundary.cpsr, 0xA0000010)
+                    self.assertEqual(source.boundary.fpscr & 0xF3C00002, controls | 0x50000002)
+                    result = int.from_bytes(source.vector_image[64:72], "little")
+                    if label == "finite":
+                        self.assertEqual(result, finite_expected)
+                    elif label == "rounding_0":
+                        self.assertEqual(result, 0)
+                        self.assertTrue(source.boundary.fpscr & (1 << 4))
+                    elif label in {"invalid_product", "snan"}:
+                        self.assertTrue(source.boundary.fpscr & 1)
+                    elif label == "flush_to_zero":
+                        self.assertTrue(source.boundary.fpscr & (1 << 7))
+
+    def test_f64_accumulates_mapping_boundary_aliases_and_identity_scope(self) -> None:
+        import capstone
+        from armport.mproj_fp_semantics import (
+            MPROJ_FP_SEMANTICS_VERSION, MPROJ_FP_EXTENDED_PRECISIONS_VERSION,
+            MPROJ_FP_F64_ACCUMULATES_VERSION, mproj_fp_semantics_version,
+        )
+
+        decoder = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
+        decoder.detail = True
+
+        def effect(mnemonic, names):
+            return {"side": "arm32_source", "mnemonic": mnemonic,
+                    "register_reads": names, "register_writes": names[:1],
+                    "operands": [{"type": "register", "name": n} for n in names]}
+
+        def mapping(item, code):
+            return _materialize_cache_unit_vector_live_ins(
+                engine=None,
+                unit=SimpleNamespace(cache_start=0, cache_end=len(code), normalized_effects=(item,)),
+                decoded={i.address: i for i in decoder.disasm(code, 0)},
+                vector_image=bytes(range(256)),
+            )
+
+        for base, native in (
+            ("vmla", "d80a771e842a781e"), ("vmls", "d88a771e842a781e"),
+            ("vnmla", "9842611ec48a771e042b641e"),
+            ("vnmls", "9842611ec40a771e042b641e"),
+        ):
+            code = bytes.fromhex(native)
+            for names in (("d8", "d10", "d12"), ("d31", "d18", "d23"),
+                          ("d8", "d8", "d12"), ("d8", "d10", "d8"),
+                          ("d8", "d10", "d10"), ("d8", "d8", "d8")):
+                with self.subTest(base=base, names=names):
+                    item = effect(base + ".f64", names)
+                    self.assertEqual(mapping(item, code)[names[0]].host_name, "d4")
+            item = effect(base + ".f64", ("d8", "d10", "d12"))
+            extended = effect("vabs.f64", ("d8", "d10"))
+            self.assertEqual(mproj_fp_semantics_version((extended,)), MPROJ_FP_EXTENDED_PRECISIONS_VERSION)
+            for effects in ((item, extended), (extended, item)):
+                self.assertEqual(mproj_fp_semantics_version(iter(effects)), MPROJ_FP_F64_ACCUMULATES_VERSION)
+            self.assertEqual(mproj_fp_semantics_version((effect(base + ".f32", ("s8", "s10", "s12")),)), MPROJ_FP_SEMANTICS_VERSION)
+            for bad in (
+                effect(base + "ne.f64", ("d8", "d10", "d12")),
+                effect(base + ".f16", ("s8", "s10", "s12")),
+                effect(base + ".f64", ("d8", "s10", "d12")),
+                effect(base + ".f64", ("d8", "d10")),
+                {**item, "operands": [dict(o, vector_index=0) for o in item["operands"]]},
+            ):
+                with self.subTest(base=base, boundary="source"):
+                    with self.assertRaisesRegex(MprojCacheError, "MPROJ_FP_SHAPE"):
+                        mapping(bad, code)
+            # Fused operations, wrong width/sign, reversed order, and a
+            # temporary clobbering a still-live input must all fail closed.
+            wrong_sign = bytearray(code)
+            multiply_offset = 4 if base.startswith("vn") else 0
+            wrong_sign[multiply_offset + 1] ^= 0x80
+            clobbered = bytearray(code)
+            # The second operation reads the temporary before its intended use:
+            # FN* reads the negated destination, or FADD reads the product twice.
+            clobbered[4:8] = (
+                (int.from_bytes(code[4:8], "little") & ~(31 << 5)) | (24 << 5)
+            ).to_bytes(4, "little")
+            wrong_width = b"".join(
+                (int.from_bytes(code[i:i + 4], "little") & ~(1 << 22)).to_bytes(4, "little")
+                for i in range(0, len(code), 4)
+            )
+            for bad_code in (bytes.fromhex("c458471f"), wrong_width, bytes(wrong_sign),
+                             code[4:] + code[:4], bytes(clobbered)):
+                with self.subTest(base=base, boundary="lowering"):
+                    with self.assertRaisesRegex(MprojCacheError, "expanded accumulate sequence differs"):
+                        mapping(item, bad_code)
+
+    def test_fp_memory_success_writeback_and_predication_match(self) -> None:
+        def scalar_effect(
+            mnemonic: str, register: str, *, load: bool
+        ) -> dict[str, object]:
+            return {
+                "side": "arm32_source",
+                "mnemonic": mnemonic,
+                "register_reads": ["r1", *(() if load else (register,))],
+                "register_writes": [register] if load else [],
+                "operands": [
+                    {"type": "register", "name": register},
+                    {
+                        "type": "memory", "base": "r1", "index": None,
+                        "displacement": 0, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+                "writeback": False,
+            }
+
+        scalar_cases = (
+            ("vldr", "s8", True, "004a91ed", "240040bd", 4, 0x80),
+            ("vstr", "s8", False, "004a81ed", "240000bd", 4, 0x80),
+            ("vldr", "s8", True, "004a91ed", "240040bc", 4, 0x88),
+            ("vstr", "s8", False, "004a81ed", "240000bc", 4, 0x88),
+            # Four-byte alignment is admitted for the ARM D-register transfer;
+            # this address deliberately is not eight-byte aligned.
+            ("vldr", "d8", True, "008b91ed", "240040fd", 8, 0x84),
+            ("vstr", "d8", False, "008b81ed", "240000fd", 8, 0x84),
+            ("vldr", "d8", True, "008b91ed", "240040fc", 8, 0x8C),
+            ("vstr", "d8", False, "008b81ed", "240000fc", 8, 0x8C),
+        )
+        for mnemonic, register, load, arm, native, width, offset in scalar_cases:
+            with self.subTest(mnemonic=mnemonic, register=register):
+                payload = bytes(range(0x31, 0x31 + width))
+                vector = bytearray(256)
+                vector_offset = int(register[1:]) * width
+                if not load:
+                    vector[vector_offset:vector_offset + width] = payload
+                source, cache = self._run_synthetic_fp_unit(
+                    source_code=bytes.fromhex(arm + "1eff2fe1"),
+                    cache_code=bytes.fromhex(native + "c0035fd6"),
+                    effects=(scalar_effect(mnemonic, register, load=load),),
+                    vector_image=bytes(vector),
+                    gprs={1: GUEST_DATA_BASE + offset},
+                    guest_data_patches=(
+                        ((offset, payload),) if load else ()
+                    ),
+                )
+                self.assertEqual(source.boundary, cache.boundary)
+                self.assertEqual(source.vector_image, cache.vector_image)
+                self.assertEqual(source.memory, cache.memory)
+                if load:
+                    self.assertEqual(
+                        source.vector_image[vector_offset:vector_offset + width],
+                        payload,
+                    )
+                else:
+                    self.assertEqual(
+                        source.memory[0].data[offset:offset + width], payload
+                    )
+
+        with self.assertRaisesRegex(MprojCacheError, "MPROJ_VECTOR_MAPPING"):
+            self._run_synthetic_fp_unit(
+                source_code=bytes.fromhex("004a91ed1eff2fe1"),
+                # LDUR Q4,[X1] is not a scalar-S lowering.
+                cache_code=bytes.fromhex("2400c03cc0035fd6"),
+                effects=(scalar_effect("vldr", "s8", load=True),),
+                vector_image=bytes(256),
+                gprs={1: GUEST_DATA_BASE + 0x80},
+                guest_data_patches=((0x80, bytes(16)),),
+            )
+
+        def structure_effect(
+            mnemonic: str,
+            registers: tuple[str, ...],
+            *,
+            load: bool,
+            writeback: bool,
+        ) -> dict[str, object]:
+            return {
+                "side": "arm32_source",
+                "mnemonic": mnemonic,
+                "register_reads": ["r2", *(() if load else registers)],
+                "register_writes": [*registers, *(("r2",) if writeback else ())]
+                if load
+                else (["r2"] if writeback else []),
+                "operands": [
+                    *(
+                        {"type": "register", "name": register}
+                        for register in registers
+                    ),
+                    {
+                        "type": "memory", "base": "r2", "index": None,
+                        "displacement": 0, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+                "writeback": writeback,
+            }
+
+        structure_cases = (
+            (
+                "one_d_load", "vld1.8", ("d16",), True, False,
+                "0f0762f4", "5070400c", 8,
+            ),
+            (
+                "one_d_store", "vst1.8", ("d16",), False, False,
+                "0f0742f4", "5070000c", 8,
+            ),
+            (
+                "two_d_load", "vld1.32", ("d16", "d17"), True, False,
+                "8f0a62f4", "5078404c", 16,
+            ),
+            (
+                "two_d_store", "vst1.32", ("d16", "d17"), False, False,
+                "8f0a42f4", "5078004c", 16,
+            ),
+            (
+                "writeback_load", "vld1.64", ("d16", "d17"), True, True,
+                "cd0a62f4", "507cdf4c", 16,
+            ),
+            (
+                "writeback_store", "vst1.64", ("d16", "d17"), False, True,
+                "cd0a42f4", "507c9f4c", 16,
+            ),
+        )
+        for label, mnemonic, registers, load, writeback, arm, native, width in (
+            structure_cases
+        ):
+            with self.subTest(structure=label):
+                offset = 0xA0
+                payload = bytes(range(0x41, 0x41 + width))
+                vector = bytearray(256)
+                if not load:
+                    vector[128:128 + width] = payload
+                source, cache = self._run_synthetic_fp_unit(
+                    source_code=bytes.fromhex(arm + "1eff2fe1"),
+                    cache_code=bytes.fromhex(native + "c0035fd6"),
+                    effects=(
+                        structure_effect(
+                            mnemonic,
+                            registers,
+                            load=load,
+                            writeback=writeback,
+                        ),
+                    ),
+                    vector_image=bytes(vector),
+                    gprs={2: GUEST_DATA_BASE + offset},
+                    guest_data_patches=(
+                        ((offset, payload),) if load else ()
+                    ),
+                )
+                self.assertEqual(source.boundary, cache.boundary)
+                self.assertEqual(source.vector_image, cache.vector_image)
+                self.assertEqual(source.memory, cache.memory)
+                self.assertEqual(
+                    source.boundary.gpr_r0_r14[2],
+                    GUEST_DATA_BASE + offset + (width if writeback else 0),
+                )
+
+        for load, arm, native in (
+            (True, "004a910d", "41000054240040bd"),
+            (False, "004a810d", "41000054240000bd"),
+        ):
+            source_effect = scalar_effect(
+                "vldreq" if load else "vstreq", "s8", load=load
+            )
+            for taken in (True, False):
+                with self.subTest(
+                    predicate="taken" if taken else "suppressed", load=load
+                ):
+                    offset = 0xC0
+                    payload = bytes.fromhex("67452381")
+                    vector = bytearray(256)
+                    vector[32:36] = (
+                        bytes.fromhex("a5a5a5a5") if load else payload
+                    )
+                    address = (
+                        GUEST_DATA_BASE + offset if taken else 0xDEAD_0000
+                    )
+                    source, cache = self._run_synthetic_fp_unit(
+                        source_code=bytes.fromhex(arm + "1eff2fe1"),
+                        cache_code=bytes.fromhex(native + "c0035fd6"),
+                        effects=(source_effect,),
+                        vector_image=bytes(vector),
+                        gprs={1: address},
+                        cpsr=0x4000_0010 if taken else 0x10,
+                        guest_data_patches=(
+                            ((offset, payload),) if load and taken else ()
+                        ),
+                    )
+                    self.assertEqual(source.boundary, cache.boundary)
+                    self.assertEqual(source.vector_image, cache.vector_image)
+                    self.assertEqual(source.memory, cache.memory)
+                    if not taken:
+                        self.assertEqual(source.vector_image[32:36], vector[32:36])
+                        self.assertEqual(source.boundary.fpscr, 0)
+
+    def test_fp_canonical_vector_stack_and_folded_literal_contracts(self) -> None:
+        def register(name: str) -> dict[str, object]:
+            return {"type": "register", "name": name}
+
+        def arithmetic(
+            mnemonic: str, destination: str, left: str, right: str
+        ) -> dict[str, object]:
+            return {
+                "side": "arm32_source", "guest_pc": "0x0",
+                "isa_state": "arm", "size": 4, "mnemonic": mnemonic,
+                "register_reads": [left, right],
+                "register_writes": [destination],
+                "operands": [register(destination), register(left), register(right)],
+            }
+
+        cases = (
+            (
+                "scaled_s", bytes.fromhex("064a35ee1eff2fe1"),
+                bytes.fromhex("eb3300bde92b40bd20292b1ec0035fd6"),
+                arithmetic("vadd.f32", "s8", "s10", "s12"),
+            ),
+            (
+                "unscaled_d", bytes.fromhex("0c8b3aee1eff2fe1"),
+                bytes.fromhex("ea0306fce90345fc20296a1ec0035fd6"),
+                arithmetic("vadd.f64", "d8", "d10", "d12"),
+            ),
+            (
+                "q_alias", bytes.fromhex("484ab0ee1eff2fe1"),
+                bytes.fromhex("ea17803de913c03d2041201ec0035fd6"),
+                {
+                    "side": "arm32_source", "guest_pc": "0x0",
+                    "isa_state": "arm", "size": 4, "mnemonic": "vmov.f32",
+                    "register_reads": ["s16"], "register_writes": ["s8"],
+                    "operands": [register("s8"), register("s16")],
+                },
+            ),
+        )
+        image = bytes((index * 37 + 11) & 0xff for index in range(256))
+        for label, arm, native, effect in cases:
+            with self.subTest(label=label):
+                source, cache = self._run_synthetic_fp_unit(
+                    source_code=arm, cache_code=native, effects=(effect,),
+                    vector_image=image, validate_admission=True,
+                )
+                self.assertEqual(source.boundary, cache.boundary)
+                self.assertEqual(source.vector_image, cache.vector_image)
+
+        literal_body = {
+            "side": "arm32_source", "guest_pc": "0x0", "isa_state": "arm",
+            "size": 4, "mnemonic": "vldr", "register_reads": ["pc"],
+            "register_writes": ["s8"],
+            "operands": [
+                register("s8"),
+                {"type": "memory", "base": "pc", "index": None,
+                 "displacement": 0, "scale": 1,
+                 "shift_type": 0, "shift_value": 0},
+            ],
+            "writeback": False,
+        }
+        literal = {**literal_body, "effect_id": stable_digest(literal_body)}
+        source, cache = self._run_synthetic_fp_unit(
+            source_code=bytes.fromhex("004a9fed1eff2fe100000000"),
+            source_exit_pc=12,
+            cache_code=bytes.fromhex("e003271ec0035fd6"),
+            effects=(literal,), attach_literal_contracts=True,
+        )
+        self.assertEqual(source.vector_image, cache.vector_image)
+
+        near_misses = (
+            bytes.fromhex("293840bd20292b1ec0035fd6"),  # non-SP load
+            bytes.fromhex("e953407d20292b1ec0035fd6"),  # H-width load
+            bytes.fromhex("20292b1ee02700bdc0035fd6"),  # wrong store provenance
+            bytes.fromhex("20292b1e4128231ec0035fd6"),  # trailing arithmetic
+        )
+        s_effect = arithmetic("vadd.f32", "s8", "s10", "s12")
+        for native in near_misses:
+            with self.subTest(near_miss=native[:4].hex()):
+                with self.assertRaisesRegex(MprojCacheError, "MPROJ_VECTOR_MAPPING"):
+                    self._run_synthetic_fp_unit(
+                        source_code=bytes.fromhex("064a35ee1eff2fe1"),
+                        cache_code=native, effects=(s_effect,), vector_image=image,
+                    )
+
+        for attach in (False,):
+            with self.assertRaisesRegex(MprojCacheError, "MPROJ_VECTOR_MAPPING"):
+                self._run_synthetic_fp_unit(
+                    source_code=bytes.fromhex("004a9fed1eff2fe100000000"),
+                    source_exit_pc=12,
+                    cache_code=bytes.fromhex("e003271ec0035fd6"),
+                    effects=(literal,), attach_literal_contracts=attach,
+                )
+
+        contract = MprojImmutableLiteralContract.create(
+            source_sha256="a" * 64, source_effect_id="b" * 64,
+            guest_pc=0, isa_state="arm", architectural_pc=8,
+            literal_address=8, literal_bytes=bytes(4),
+            relocation_interpretation={"type": "none", "symbol": None,
+                                       "symbol_value": None, "addend": None,
+                                       "section": None},
+            destination_register="s8", materialization_kind="literal_value",
+            addend=0, resulting_guest_value=0,
+        )
+        legacy = contract.as_record()
+        legacy["contract_version"] = "typed-hash-bound-runtime-contract-v3-literals"
+        legacy["contract_id"] = stable_digest({
+            key: value for key, value in legacy.items()
+            if key not in {"side", "contract_id"}
+        })
+        self.assertEqual(
+            MprojImmutableLiteralContract.from_record(legacy).as_record(), legacy
+        )
+        stale = dict(legacy, resulting_guest_value="0x1")
+        with self.assertRaisesRegex(MprojCacheError, "identity is stale"):
+            MprojImmutableLiteralContract.from_record(stale)
+
+    def test_fp_vector_projection_preserves_definitions_skipped_by_integer_branch(self) -> None:
+        register = lambda name: {"type": "register", "name": name}
+        effects = (
+            {"side": "arm32_source", "mnemonic": "cmp",
+             "register_reads": ["r0"], "register_writes": ["cpsr"],
+             "operands": [register("r0"), {"type": "immediate", "value": 0}]},
+            {"side": "arm32_source", "mnemonic": "beq",
+             "register_reads": ["cpsr"], "register_writes": ["pc"],
+             "operands": [], "control_flow": {"kind": "conditional_direct_branch"}},
+            {"side": "arm32_source", "mnemonic": "vmov.f32",
+             "register_reads": [], "register_writes": ["s0"],
+             "operands": [register("s0"), {"type": "floating_point", "value": 0.5}]},
+        )
+        initial = bytes(range(256))
+        for value in (0, 1):
+            with self.subTest(branch_input=value):
+                source, cache = self._run_synthetic_fp_unit(
+                    source_code=bytes.fromhex("000050e30000000a000ab6ee1eff2fe1"),
+                    cache_code=bytes.fromhex("1f0000714000005410102c1ec0035fd6"),
+                    effects=effects, vector_image=initial, gprs={0: value},
+                )
+                self.assertEqual(source.vector_image, cache.vector_image)
+                self.assertEqual(cache.vector_image[:4],
+                                 initial[:4] if value == 0 else bytes.fromhex("0000003f"))
+                self.assertEqual(cache.vector_image[4:], initial[4:])
+
+        # An earlier definition in a different cache register must survive
+        # when the later write is skipped, including after scratch allocation.
+        first = {**effects[2], "operands": [register("s0"),
+                                          {"type": "floating_point", "value": 1.0}]}
+        for value in (0, 1):
+            with self.subTest(redefinition_input=value):
+                source, cache = self._run_synthetic_fp_unit(
+                    source_code=bytes.fromhex("000ab7ee000050e30000000a000ab6ee1eff2fe1"),
+                    cache_code=bytes.fromhex("11102e1e1f0000714000005410102c1ec0035fd6"),
+                    effects=(first, *effects), vector_image=initial, gprs={0: value},
+                )
+                self.assertEqual(source.vector_image, cache.vector_image)
+                self.assertEqual(cache.vector_image[:4],
+                                 bytes.fromhex("0000803f") if value == 0 else bytes.fromhex("0000003f"))
+        with self.assertRaisesRegex(MprojCacheError, "MPROJ_VECTOR_MAPPING"):
+            self._run_synthetic_fp_unit(
+                source_code=bytes.fromhex("000050e30000000a000ab6ee1eff2fe1"),
+                cache_code=bytes.fromhex("1f0000714000005410106c1ec0035fd6"),
+                effects=effects, vector_image=initial, gprs={0: 0},
+            )
+
+    def test_fp_compare_transfer_drives_predicated_memory_guard(self) -> None:
+        compare = {
+            "side": "arm32_source",
+            "guest_pc": "0x0",
+            "isa_state": "arm",
+            "size": 4,
+            "mnemonic": "vcmpe.f32",
+            "register_reads": ["s0", "s1"],
+            "register_writes": ["fpscr_nzcv"],
+            "operands": [
+                {"type": "register", "name": "s0"},
+                {"type": "register", "name": "s1"},
+            ],
+        }
+        transfer = {
+            "side": "arm32_source",
+            "guest_pc": "0x4",
+            "isa_state": "arm",
+            "size": 4,
+            "mnemonic": "vmrs",
+            "register_reads": ["fpscr_nzcv"],
+            "register_writes": ["cpsr"],
+            "operands": [
+                {"type": "register", "name": "apsr_nzcv"},
+                {"type": "register", "name": "fpscr"},
+            ],
+        }
+        binding_raw = bytearray(48)
+        binding_raw[0] = 0x20
+        binding_raw[1] = 0x21
+        binding_raw[4] = 0xA8
+        binding_raw[32:36] = (1).to_bytes(4, "little")
+        offset = 0xC0
+        payload = bytes.fromhex("67452381")
+
+        for label, arm_companion, cache_companion, companion_effect in (
+            (
+                "add",
+                "01208202",
+                "42040011",
+                {
+                    "mnemonic": "addeq",
+                    "register_reads": ["r2"],
+                    "register_writes": ["r2"],
+                    "operands": [
+                        {"type": "register", "name": "r2"},
+                        {"type": "register", "name": "r2"},
+                        {"type": "immediate", "value": 1},
+                    ],
+                },
+            ),
+            (
+                "mov",
+                "0220a001",
+                "e203022a",
+                {
+                    "mnemonic": "moveq",
+                    "register_reads": ["r2"],
+                    "register_writes": ["r2"],
+                    "operands": [
+                        {"type": "register", "name": "r2"},
+                        {"type": "register", "name": "r2"},
+                    ],
+                },
+            ),
+        ):
+            companion = {
+                "side": "arm32_source",
+                "guest_pc": "0x8",
+                "isa_state": "arm",
+                "size": 4,
+                **companion_effect,
+            }
+            companion["effect_id"] = stable_digest(companion)
+            memory_body = {
+                "side": "arm32_source",
+                "guest_pc": "0xc",
+                "isa_state": "arm",
+                "size": 4,
+                "mnemonic": "vldreq",
+                "register_reads": ["r1", "cpsr"],
+                "register_writes": ["s8"],
+                "operands": [
+                    {"type": "register", "name": "s8"},
+                    {
+                        "type": "memory",
+                        "base": "r1",
+                        "index": None,
+                        "displacement": 0,
+                        "scale": 1,
+                        "shift_type": 0,
+                        "shift_value": 0,
+                    },
+                ],
+                "writeback": False,
+            }
+            memory_effect = {
+                **memory_body,
+                "effect_id": stable_digest(memory_body),
+            }
+            predicate_outcomes = predicated_memory_outcomes(
+                effect_id=memory_effect["effect_id"],
+                condition="eq",
+            )
+            access = {
+                "source_effect_id": memory_effect["effect_id"],
+                "source_guest_pc": "0xc",
+                "cache_instruction_offset": 16,
+                "source_event_subordinal": 0,
+                "source_event_count": 1,
+                "cache_event_subordinal": 0,
+                "source_condition": "eq",
+                "predicate_outcomes": predicate_outcomes,
+                "access_size": 4,
+                "access_class": "read",
+                "fault_granularity": None,
+                "fault_id": stable_digest(
+                    {"kind": "guarded-read", "companion": label}
+                ),
+            }
+
+            for taken in (True, False):
+                with self.subTest(companion=label, taken=taken):
+                    vector = bytearray(256)
+                    vector[0:4] = (0x3F800000).to_bytes(4, "little")
+                    vector[4:8] = (
+                        0x3F800000 if taken else 0x40000000
+                    ).to_bytes(4, "little")
+                    vector[32:36] = bytes.fromhex("a5a5a5a5")
+                    address = (
+                        GUEST_DATA_BASE + offset if taken else 0xDEAD_0000
+                    )
+                    source, cache = self._run_synthetic_fp_unit(
+                        source_code=bytes.fromhex(
+                            "e00ab4ee10faf1ee"
+                            + arm_companion
+                            + "004a910d1eff2fe1"
+                        ),
+                        cache_code=bytes.fromhex(
+                            "1020211e"
+                            + "61000054"
+                            + cache_companion
+                            + "240040bdc0035fd6"
+                        ),
+                        effects=(compare, transfer, companion, memory_effect),
+                        memory_accesses=(access,),
+                        binding_profile_raw=bytes(binding_raw),
+                        vector_image=bytes(vector),
+                        gprs={1: address, 2: 0},
+                        guest_data_patches=(
+                            ((offset, payload),) if taken else ()
+                        ),
+                        validate_admission=True,
+                    )
+                    self.assertEqual(source.boundary, cache.boundary)
+                    self.assertEqual(source.vector_image, cache.vector_image)
+                    self.assertEqual(source.memory, cache.memory)
+                    self.assertEqual(
+                        source.vector_image[32:36],
+                        payload if taken else bytes.fromhex("a5a5a5a5"),
+                    )
+                    self.assertEqual(
+                        source.boundary.gpr_r0_r14[2],
+                        1 if label == "add" and taken else 0,
+                    )
+
+        near_misses = (
+            ("condition", "01208212", "42040011", "addne", 1, False),
+            ("flags", "01209202", "42040031", "addseq", 1, True),
+            ("operand", "02208202", "42040011", "addeq", 2, False),
+        )
+        vector = bytearray(256)
+        vector[0:8] = (0x3F800000).to_bytes(4, "little") * 2
+        for label, arm_code, cache_code, mnemonic, immediate, writes_flags in near_misses:
+            bad_companion = {
+                "side": "arm32_source",
+                "guest_pc": "0x8",
+                "isa_state": "arm",
+                "size": 4,
+                "mnemonic": mnemonic,
+                "register_reads": ["r2"],
+                "register_writes": ["r2"],
+                "flags": {"writes_nzcv": writes_flags},
+                "operands": [
+                    {"type": "register", "name": "r2"},
+                    {"type": "register", "name": "r2"},
+                    {"type": "immediate", "value": immediate},
+                ],
+            }
+            bad_companion["effect_id"] = stable_digest(bad_companion)
+            with self.subTest(near_miss=label):
+                with self.assertRaisesRegex(
+                    MprojCacheError,
+                    "MPROJ_MEMORY_PREDICATE: native guard is not proved",
+                ):
+                    self._run_synthetic_fp_unit(
+                        source_code=bytes.fromhex(
+                            "e00ab4ee10faf1ee" + arm_code
+                            + "004a910d1eff2fe1"
+                        ),
+                        cache_code=bytes.fromhex(
+                            "1020211e61000054" + cache_code
+                            + "240040bdc0035fd6"
+                        ),
+                        effects=(
+                            compare,
+                            transfer,
+                            bad_companion,
+                            memory_effect,
+                        ),
+                        memory_accesses=(access,),
+                        binding_profile_raw=bytes(binding_raw),
+                        vector_image=bytes(vector),
+                        gprs={1: GUEST_DATA_BASE + offset, 2: 0},
+                        guest_data_patches=((offset, payload),),
+                    )
+
+    def test_neon_multi_register_fault_restart_preserves_partial_completion(
+        self,
+    ) -> None:
+        cases = (
+            (
+                "load",
+                "vld1.64",
+                bytes.fromhex("cd0a62f4"),
+                bytes.fromhex("507cdf4c"),
+                True,
+            ),
+            (
+                "store",
+                "vst1.64",
+                bytes.fromhex("cd0a42f4"),
+                bytes.fromhex("507c9f4c"),
+                False,
+            ),
+        )
+        for label, mnemonic, arm_memory, cache_memory, load in cases:
+            with self.subTest(access=label):
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    source = root / f"neon-{label}-fault.o"
+                    cache_path = root / f"neon-{label}-fault.mproj"
+                    write_arm_elf(
+                        source,
+                        text=arm_memory + bytes.fromhex("1eff2fe1"),
+                    )
+                    _write_portable_cache(cache_path, source)
+                    parsed = parse_mproj_cache(cache_path)
+                    raw_profile = bytearray(48)
+                    raw_profile[32:36] = (1).to_bytes(4, "little")
+                    code = cache_memory + bytes.fromhex("c0035fd6")
+                    fragment = replace(
+                        parsed.fragments[0],
+                        bindings_index=0,
+                        code_offset_instructions=1,
+                        metadata_owner_index=0,
+                        metadata=bytes.fromhex("c0808001818400"),
+                        code=code,
+                    )
+                    code_image = bytes(4) + code
+                    cache = replace(
+                        parsed,
+                        fragment_hash_slots=(0,),
+                        fragments=(fragment,),
+                        futures=(),
+                        binding_profiles=(
+                            MprojBindingProfile(bytes(raw_profile)),
+                        ),
+                        code_size=len(code_image),
+                        code_image_size=len(code_image),
+                        code=code_image,
+                        code_image=code_image,
+                    )
+                    runner = MprojUnicornBoundaryRunner(
+                        cache=cache,
+                        source_path=source,
+                        runtime_sha256="c" * 64,
+                    )
+                    effect_body = {
+                        "side": "arm32_source",
+                        "guest_pc": "0x0",
+                        "isa_state": "arm",
+                        "size": 4,
+                        "mnemonic": mnemonic,
+                        "register_reads": [
+                            "r2",
+                            *(() if load else ("d16", "d17")),
+                        ],
+                        "register_writes": [
+                            *(("d16", "d17") if load else ()),
+                            "r2",
+                        ],
+                        "operands": [
+                            {"type": "register", "name": "d16"},
+                            {"type": "register", "name": "d17"},
+                            {
+                                "type": "memory",
+                                "base": "r2",
+                                "index": None,
+                                "displacement": 0,
+                                "scale": 1,
+                                "shift_type": 0,
+                                "shift_value": 0,
+                            },
+                        ],
+                        "writeback": True,
+                    }
+                    effect = {
+                        **effect_body,
+                        "effect_id": stable_digest(effect_body),
+                    }
+                    metadata_events = runner._fragment_metadata_events(0)
+                    contracts, reason = _analyze_ordered_memory_access_contracts(
+                        cache_code=cache_memory,
+                        cache_start=4,
+                        source_effects=(effect,),
+                        metadata_events=metadata_events,
+                    )
+                    self.assertIsNone(reason)
+                    self.assertEqual(
+                        [item["access_size"] for item in contracts],
+                        [8, 8],
+                    )
+                    accesses = _typed_memory_access_descriptors(
+                        contracts=contracts,
+                        source_effects=(effect,),
+                        metadata_events=metadata_events,
+                        metadata_sha256=hashlib.sha256(
+                            fragment.metadata
+                        ).hexdigest(),
+                        cache_semantics_digest=stable_digest(
+                            {"code": cache_memory.hex()}
+                        ),
+                    )
+                    self.assertIsNotNone(accesses)
+                    unit = _verification_unit(
+                        source_pc=0,
+                        cache_start=4,
+                        exit_pc=4,
+                        cache_sha256=cache.sha256,
+                        source_sha256=runner.source_sha256,
+                        cache_size=4,
+                        cache_exit_offset=8,
+                        normalized_effects=(effect,),
+                        memory_accesses=accesses,
+                    )
+                    self.assertEqual(len(unit.required_fault_ids), 2)
+
+                    key = MprojDispatchKey(0, MprojIsaState.ARM, 0)
+                    state = self._concrete_state(key, r0=0, guest_lr=4)
+                    base = GUEST_DATA_BASE + 0x100
+                    registers = list(state.boundary.gpr_r0_r14)
+                    registers[2] = base
+                    vector = bytearray([0xA5] * 256)
+                    payload = bytes(range(0x31, 0x41))
+                    memory = list(state.memory)
+                    data = bytearray(memory[0].data)
+                    data[0x100:0x110] = payload if load else bytes([0xCC] * 16)
+                    if not load:
+                        vector[128:144] = payload
+                    memory[0] = replace(memory[0], data=bytes(data))
+                    state = replace(
+                        state,
+                        boundary=replace(
+                            state.boundary,
+                            gpr_r0_r14=tuple(registers),
+                            vector_registers_sha256=hashlib.sha256(
+                                vector
+                            ).hexdigest(),
+                            memory=tuple(
+                                item.state_record() for item in memory
+                            ),
+                        ),
+                        vector_image=bytes(vector),
+                        memory=tuple(memory),
+                    )
+
+                    executions = []
+                    for access in accesses:
+                        candidate = MprojFaultScenario(
+                            fragment_index=0,
+                            decision_id=unit.owner_record_id,
+                            key=key,
+                            fault_id=str(access["fault_id"]),
+                            guest_pc=0,
+                            cache_instruction_offset=4,
+                            access_class=str(access["access_class"]),
+                            denial_mode=(
+                                "deny_read_at_exact_access"
+                                if load
+                                else "deny_write_at_exact_access"
+                            ),
+                            adjust_register=None,
+                            adjust_offset=0,
+                            restart_sequence_length=0,
+                            metadata_sha256=str(access["metadata_sha256"]),
+                            deterministic_seed=7,
+                            materialization_recipe_id="1" * 64,
+                            materialization_mode="generated",
+                            materialization_pointer_register=None,
+                            materialization_register_value=0,
+                            materialization_memory_word=0,
+                            scenario_id="0" * 64,
+                        )
+                        scenario = replace(
+                            candidate,
+                            scenario_id=stable_digest(
+                                candidate._identity_body()
+                            ),
+                        )
+                        executions.append(
+                            run_mproj_verification_unit_case(
+                                runner=runner,
+                                unit=unit,
+                                state=state,
+                                deterministic_seed=7,
+                                fault_obligation_id=str(access["fault_id"]),
+                                recipe_id="1" * 64,
+                                fault_scenario=scenario,
+                            )
+                        )
+
+                self.assertTrue(
+                    all(
+                        execution.differential_result.passed
+                        for execution in executions
+                    )
+                )
+                self.assertEqual(
+                    [
+                        int(execution.source_run.fault["address"], 0)
+                        for execution in executions
+                    ],
+                    [base, base + 8],
+                )
+                for execution in executions:
+                    self.assertEqual(
+                        execution.source_run.final_state.boundary.fault_restart,
+                        execution.cache_run.final_state.boundary.fault_restart,
+                    )
+                    self.assertEqual(
+                        execution.source_run.final_state.boundary.gpr_r0_r14[2],
+                        base,
+                    )
+                    self.assertEqual(
+                        execution.cache_run.final_state.boundary.gpr_r0_r14[2],
+                        base,
+                    )
+
+                first, second = executions
+                if load:
+                    self.assertEqual(
+                        first.source_run.final_state.vector_image[128:144],
+                        bytes([0xA5] * 16),
+                    )
+                    self.assertEqual(
+                        second.source_run.final_state.vector_image[128:144],
+                        payload[:8] + bytes([0xA5] * 8),
+                    )
+                else:
+                    first_data = first.source_run.final_state.memory[0].data
+                    second_data = second.source_run.final_state.memory[0].data
+                    self.assertEqual(
+                        first_data[0x100:0x110], bytes([0xCC] * 16)
+                    )
+                    self.assertEqual(
+                        second_data[0x100:0x110],
+                        payload[:8] + bytes([0xCC] * 8),
+                    )
+
+    def test_neon_memory_event_admission_rejects_near_misses(self) -> None:
+        def effect(
+            registers: tuple[str, ...],
+            *,
+            memories: tuple[dict[str, object], ...] | None = None,
+        ) -> dict[str, object]:
+            memory_operands = memories or ({
+                "type": "memory",
+                "base": "r2",
+                "index": None,
+                "displacement": 0,
+                "scale": 1,
+                "shift_type": 0,
+                "shift_value": 0,
+            },)
+            body = {
+                "side": "arm32_source",
+                "guest_pc": "0x1000",
+                "isa_state": "arm",
+                "size": 4,
+                "mnemonic": "vld1.64",
+                "register_reads": ["r2"],
+                "register_writes": list(registers),
+                "operands": [
+                    *(
+                        {"type": "register", "name": register}
+                        for register in registers
+                    ),
+                    *memory_operands,
+                ],
+                "writeback": False,
+            }
+            return {**body, "effect_id": stable_digest(body)}
+
+        indexed = {
+            "type": "memory",
+            "base": "r2",
+            "index": "r3",
+            "displacement": 0,
+            "scale": 1,
+            "shift_type": 0,
+            "shift_value": 0,
+        }
+        plain = {**indexed, "index": None}
+        near_misses = (
+            effect(("d16", "d18")),
+            effect(("d16", "d17", "d18")),
+            effect(("d16", "d17"), memories=(indexed,)),
+            effect(("d16", "d17"), memories=(plain, plain)),
+        )
+        for candidate in near_misses:
+            with self.subTest(operands=candidate["operands"]):
+                self.assertEqual(source_memory_events(candidate), ())
+
+        one_d = effect(("d16",))
+        for label, code in (
+            ("width_mismatch", bytes.fromhex("500040bd")),
+            ("event_count_mismatch", bytes.fromhex("507c404c")),
+        ):
+            with self.subTest(pairing=label):
+                contracts, reason = _analyze_ordered_memory_access_contracts(
+                    cache_code=code,
+                    cache_start=0,
+                    source_effects=(one_d,),
+                )
+                self.assertEqual(contracts, ())
+                self.assertEqual(reason, "event_count_mismatch")
+
+    def test_scalar_vldr_fault_restart_executes_both_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "vldr-fault.o"
+            cache_path = root / "vldr-fault.mproj"
+            # add r0,r0,#1; vldr s8,[r1]; bx lr
+            write_arm_elf(
+                source,
+                text=bytes.fromhex("010080e2004a91ed1eff2fe1"),
+            )
+            _write_portable_cache(cache_path, source)
+            parsed = parse_mproj_cache(cache_path)
+            raw_profile = bytearray(48)
+            raw_profile[32:36] = (1).to_bytes(4, "little")
+            code = bytes.fromhex("00040011240040bdc0035fd6")
+            fragment = replace(
+                parsed.fragments[0],
+                bindings_index=0,
+                code_offset_instructions=1,
+                metadata_owner_index=0,
+                metadata=bytes.fromhex("61fcc0818401818400"),
+                code=code,
+            )
+            code_image = bytes(4) + code
+            cache = replace(
+                parsed,
+                fragment_hash_slots=(0,),
+                fragments=(fragment,),
+                futures=(),
+                binding_profiles=(MprojBindingProfile(bytes(raw_profile)),),
+                code_size=len(code_image),
+                code_image_size=len(code_image),
+                code=code_image,
+                code_image=code_image,
+            )
+            graph = build_mproj_fragment_graph(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+                baseline_id="d" * 64,
+            )
+            graph_records = tuple(item.as_record() for item in graph.records)
+            closure = analyze_mproj_static_closure(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+                graph_report=graph.report,
+                graph_records=graph_records,
+            )
+            packets, rejected = scan_elf(source)
+            construction = build_mproj_verification_units(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+                graph_report=graph.report,
+                graph_records=graph_records,
+                static_closure_report=closure.report,
+                static_closure_records=tuple(
+                    item.as_record() for item in closure.decisions
+                ),
+                packets=packets,
+            )
+            memory_unit = next(
+                unit
+                for unit in construction.units
+                if any(
+                    str(effect.get("mnemonic", "")).lower().startswith("vldr")
+                    for effect in unit.normalized_effects
+                )
+            )
+            campaign = execute_mproj_verification_unit_campaign(
+                runner=MprojUnicornBoundaryRunner(
+                    cache=cache,
+                    source_path=source,
+                    runtime_sha256="c" * 64,
+                ),
+                units=construction.units,
+                anchors=construction.anchors,
+                master_seed=0x46505F4D454D,
+            )
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(memory_unit.memory_accesses), 1)
+        self.assertEqual(memory_unit.memory_accesses[0]["access_size"], 4)
+        self.assertEqual(memory_unit.memory_accesses[0]["access_class"], "read")
+        executions = tuple(
+            item
+            for item in campaign.executions
+            if item.unit_id == memory_unit.unit_id
+        )
+        self.assertTrue(executions)
+        self.assertTrue(all(item.differential_result.passed for item in executions))
+        fault = next(item for item in executions if item.fault_obligation_id)
+        self.assertEqual(
+            fault.source_run.fault["address"],
+            fault.cache_run.fault["address"],
+        )
+        self.assertEqual(
+            fault.source_run.final_state.boundary.fault_restart,
+            fault.cache_run.final_state.boundary.fault_restart,
+        )
 
     def test_memory_contract_width_vector_literal_and_metadata_pairing(self) -> None:
         def effect(
@@ -1655,7 +4971,17 @@ class MilestoneRTests(unittest.TestCase):
             cache_start=0,
             source_effects=(effect("vst1.32", "q0"),),
         )
-        self.assertEqual(vector_contract[0]["access_size"], 16)
+        self.assertEqual(
+            [item["access_size"] for item in vector_contract], [8, 8]
+        )
+        self.assertEqual(
+            [item["source_event_subordinal"] for item in vector_contract],
+            [0, 1],
+        )
+        self.assertEqual(
+            [item["cache_event_subordinal"] for item in vector_contract],
+            [0, 1],
+        )
 
         literal = effect("vldr", "s0", base="pc", displacement=4)
         literal_contract = _ordered_memory_access_contracts(
@@ -1855,6 +5181,185 @@ class MilestoneRTests(unittest.TestCase):
             {"nzcv:0", "nzcv:7"}
             <= {item["recipe_family"] for item in obligations}
         )
+
+    def test_source_predicated_instruction_trace_names_exact_outcome(self) -> None:
+        effect = {
+            "effect_id": "a" * 64,
+            "side": "arm32_source",
+            "guest_pc": "0x1000",
+            "mnemonic": "movgt",
+        }
+        executed = _source_predicated_instruction_trace_record(effect, cpsr=0)
+        suppressed = _source_predicated_instruction_trace_record(
+            effect, cpsr=0b0100 << 28
+        )
+        self.assertEqual(executed["kind"], "source_predicated_instruction")
+        self.assertEqual(executed["condition"], "gt")
+        self.assertEqual(executed["outcome"], "executed")
+        self.assertEqual(suppressed["outcome"], "suppressed")
+        self.assertNotEqual(executed["outcome_id"], suppressed["outcome_id"])
+
+        fp_effect = {
+            **effect,
+            "effect_id": "b" * 64,
+            "guest_pc": "0x1004",
+            "mnemonic": "vmovge.f32",
+        }
+        self.assertEqual(
+            _source_predicated_instruction_trace_record(fp_effect, cpsr=0)[
+                "outcome"
+            ],
+            "executed",
+        )
+        for near_miss in ("orrs", "bgt"):
+            self.assertIsNone(
+                _source_predicated_instruction_trace_record(
+                    {**effect, "mnemonic": near_miss}, cpsr=0
+                )
+            )
+
+        aligned = SimpleNamespace(
+            source_instructions=(
+                MprojSourceInstruction(0x2000, MprojIsaState.ARM, 4),
+                MprojSourceInstruction(0x2004, MprojIsaState.ARM, 4),
+            ),
+            normalized_effects=(
+                {
+                    "side": "arm32_source",
+                    "mnemonic": "movgt",
+                    "size": 4,
+                    "isa_state": "arm",
+                },
+                {
+                    "side": "arm32_source",
+                    "mnemonic": "vmovle.f32",
+                    "size": 4,
+                    "isa_state": "arm",
+                },
+                {"side": "aarch64_cache", "mnemonic": "fmov"},
+            ),
+        )
+        self.assertEqual(
+            tuple(_source_predicated_effects_by_pc(aligned)),
+            (0x2000, 0x2004),
+        )
+        for near_miss in (
+            SimpleNamespace(
+                source_instructions=aligned.source_instructions[:1],
+                normalized_effects=aligned.normalized_effects,
+            ),
+            SimpleNamespace(
+                source_instructions=aligned.source_instructions,
+                normalized_effects=(
+                    {**aligned.normalized_effects[0], "guest_pc": "0x2004"},
+                    aligned.normalized_effects[1],
+                ),
+            ),
+        ):
+            with self.assertRaisesRegex(MprojCacheError, "alignment"):
+                _source_predicated_effects_by_pc(near_miss)
+
+    def test_directed_memory_planner_honors_fixed_recipe_registers(self) -> None:
+        base_recipe = generate_mproj_state_recipes(0x4E5334)[0]
+        load_address = {
+            "coefficients": {"r1": 1},
+            "constant": 568,
+        }
+        load = {
+            "access_engine_version": "paired-ordered-events-v3-per-event-restart",
+            "access_event_ordinal": 0,
+            "access_size": 4,
+            "source_address": {
+                "base": "r1", "index": None, "displacement": 568,
+                "scale": 1, "shift_type": 0, "shift_value": 0,
+            },
+            "source_entry_address_equation": load_address,
+            "fault_id": "a" * 64,
+            "source_condition": "al",
+        }
+        derived = {
+            **load,
+            "access_event_ordinal": 1,
+            "access_size": 16,
+            "source_address": {
+                "base": "r3", "index": None, "displacement": 0,
+                "scale": 1, "shift_type": 0, "shift_value": 0,
+            },
+            "source_entry_address_equation": {
+                "coefficients": {"r2": 32},
+                "constant": 0,
+                "load_coefficients": {"0": 1},
+                "load_materializations": [{
+                    "ordinal": 0,
+                    "destination_register": "r2",
+                    "width": 4,
+                    "address_equation": load_address,
+                }],
+                "load_value_model": "per-load-ssa-v1",
+            },
+            "fault_id": "b" * 64,
+        }
+
+        class Runner:
+            elf_regions = ()
+
+            @staticmethod
+            def materialize_writable_elf_state(state, *, pattern):
+                return state
+
+            @staticmethod
+            def prepared_source_accesses(_unit):
+                return (load, derived)
+
+        fixed = {1: GUEST_DATA_BASE + 0xEC8, 2: 0}
+        state = _materialize_unit_campaign_state(
+            runner=Runner(),
+            unit=SimpleNamespace(
+                memory_accesses=(load, derived),
+                normalized_effects=(),
+                pairing_proof={},
+            ),
+            entry_key=MprojDispatchKey(0x1000, MprojIsaState.ARM, 0),
+            recipe=base_recipe,
+            fixed_gpr_overrides=fixed,
+        )
+        self.assertEqual(state.boundary.gpr_r0_r14[1], fixed[1])
+        self.assertEqual(state.boundary.gpr_r0_r14[2], fixed[2])
+        guest_data = next(item for item in state.memory if item.name == "guest_data")
+        offset = fixed[1] + 568 - guest_data.start
+        loaded = int.from_bytes(guest_data.data[offset:offset + 4], "little")
+        derived_address = (fixed[2] * 32 + loaded) & 0xFFFF_FFFF
+        self.assertTrue(
+            any(
+                item.start <= derived_address
+                and derived_address + 16 <= item.start + len(item.data)
+                for item in state.memory
+            )
+        )
+
+        conflicting = {
+            **load,
+            "source_entry_address_equation": {
+                **load_address,
+                "register_materializations": [{
+                    "ordinal": 0,
+                    "register": "r1",
+                    "value": 0,
+                    "reason": "shift_zero_source",
+                }],
+            },
+        }
+        with self.assertRaisesRegex(
+            MprojCacheError, "register materialization values conflict"
+        ):
+            _materialize_memory_access_state(
+                state=materialize_mproj_generated_state(
+                    key=MprojDispatchKey(0x1000, MprojIsaState.ARM, 0),
+                    recipe=base_recipe,
+                ),
+                accesses=(conflicting,),
+                fixed_gpr_overrides=fixed,
+            )
 
     def test_directed_cfg_recipe_backsolves_cmp_live_register(self) -> None:
         instructions = tuple(
@@ -2208,7 +5713,7 @@ class MilestoneRTests(unittest.TestCase):
                 },
             },
         )
-        _, entry_v_rejected = build_directed_path_recipes(
+        entry_v_recipes, entry_v_rejected = build_directed_path_recipes(
             source_instructions=tuple(
                 MprojSourceInstruction(
                     0x6300 + ordinal * 4, MprojIsaState.ARM, 4
@@ -2217,8 +5722,14 @@ class MilestoneRTests(unittest.TestCase):
             ),
             effects=entry_v_effects,
         )
-        self.assertTrue(
-            any(item["guest_pc"] == 0x630C for item in entry_v_rejected)
+        self.assertEqual(entry_v_rejected, ())
+        self.assertEqual(
+            {
+                (item.desired_outcome, item.nzcv_override)
+                for item in entry_v_recipes
+                if item.branch_guest_pc == 0x630C
+            },
+            {("fallthrough", 0), ("taken", 1)},
         )
 
         predicated_writer_effects = (
@@ -2240,6 +5751,146 @@ class MilestoneRTests(unittest.TestCase):
         )
         self.assertTrue(
             any(item["guest_pc"] == 0x630C for item in predicated_writer_rejected)
+        )
+
+    def test_predicate_cache_retarget_matches_exact_compare_guards(self) -> None:
+        def recipe(pc: int, outcome: str, tag: str) -> MprojDirectedPathRecipe:
+            return MprojDirectedPathRecipe.create(
+                target_outcome_id=tag * 64,
+                branch_guest_pc=pc,
+                desired_outcome=outcome,
+                gpr_overrides={},
+                vector_u32_overrides={},
+                guest_data_u32_overrides={},
+                nzcv_override=None,
+                derivation="test_compare_guard",
+            )
+
+        def edges(origin: int, condition: str) -> tuple[SimpleNamespace, ...]:
+            return (
+                SimpleNamespace(
+                    origin=origin,
+                    outcome="fallthrough",
+                    destination=origin + 4,
+                    condition=condition,
+                ),
+                SimpleNamespace(
+                    origin=origin,
+                    outcome="taken",
+                    destination=origin + 8,
+                    condition=condition,
+                ),
+            )
+
+        source_effects = (
+            {
+                "side": "arm32_source", "guest_pc": "0x2000",
+                "mnemonic": "cmp", "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r1"},
+                    {"type": "register", "name": "r3"},
+                ],
+            },
+            {
+                "side": "arm32_source", "guest_pc": "0x2004",
+                "mnemonic": "movgt",
+            },
+            {
+                "side": "arm32_source", "guest_pc": "0x2008",
+                "mnemonic": "cmp", "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r1"},
+                    {"type": "immediate", "value": 10},
+                ],
+            },
+            {
+                "side": "arm32_source", "guest_pc": "0x200c",
+                "mnemonic": "movgt",
+            },
+        )
+        source_recipes = tuple(
+            recipe(pc, outcome, tag)
+            for pc, base in ((0x2004, "a"), (0x200C, "c"))
+            for outcome, tag in (("fallthrough", base), ("taken", chr(ord(base) + 1)))
+        )
+        cache_edges = edges(0x1004, "b.le")
+        result = _retarget_predicated_source_to_cache_branch(
+            unit=SimpleNamespace(),
+            source_effects=source_effects,
+            source_recipes=source_recipes,
+            cache_region=SimpleNamespace(edges=cache_edges),
+            cache_code=bytes.fromhex("3f2800714d0000541f2003d5"),
+            cache_start=0x1000,
+            cache_instruction_base=0x1000,
+            cache_scope_end=0x1100,
+        )
+        self.assertEqual(
+            {(item.branch_guest_pc, item.desired_outcome) for item in result},
+            {(0x200C, "taken"), (0x200C, "fallthrough")},
+        )
+        self.assertTrue(
+            all(
+                item.derivation.endswith(
+                    ":predicated_source_cache_branch_exact_compare"
+                )
+                for item in result
+            )
+        )
+
+        unsupported = _retarget_predicated_source_to_cache_branch(
+            unit=SimpleNamespace(),
+            source_effects=source_effects,
+            source_recipes=source_recipes,
+            cache_region=SimpleNamespace(edges=cache_edges),
+            cache_code=bytes.fromhex("5f2800714d0000541f2003d5"),
+            cache_start=0x1000,
+            cache_instruction_base=0x1000,
+            cache_scope_end=0x1100,
+        )
+        self.assertEqual(unsupported, ())
+
+        shared_effects = (
+            {
+                "side": "arm32_source", "guest_pc": "0x3000",
+                "mnemonic": "cmp", "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r3"},
+                    {"type": "immediate", "value": 255},
+                ],
+            },
+            {
+                "side": "arm32_source", "guest_pc": "0x3004",
+                "mnemonic": "movhs",
+            },
+            {
+                "side": "arm32_source", "guest_pc": "0x3008",
+                "mnemonic": "movths",
+            },
+        )
+        shared_recipes = tuple(
+            recipe(pc, outcome, tag)
+            for pc, base in ((0x3004, "e"), (0x3008, "g"))
+            for outcome, tag in (("fallthrough", base), ("taken", chr(ord(base) + 1)))
+        )
+        shared_edges = (*edges(0x4004, "b.lo"), *edges(0x4010, "b.lo"))
+        shared = _retarget_predicated_source_to_cache_branch(
+            unit=SimpleNamespace(),
+            source_effects=shared_effects,
+            source_recipes=shared_recipes,
+            cache_region=SimpleNamespace(edges=shared_edges),
+            cache_code=bytes.fromhex(
+                "7ffc037143000054e21f805203e09f52430000541f2003d5"
+            ),
+            cache_start=0x4000,
+            cache_instruction_base=0x4000,
+            cache_scope_end=0x4100,
+        )
+        self.assertEqual(
+            {(item.branch_guest_pc, item.desired_outcome) for item in shared},
+            {
+                (0x3004, "taken"), (0x3004, "fallthrough"),
+                (0x3008, "taken"), (0x3008, "fallthrough"),
+            },
         )
 
     def test_directed_cfg_recipe_certifies_infeasible_sequential_branch_outcome(
@@ -2648,6 +6299,293 @@ class MilestoneRTests(unittest.TestCase):
             materialized.boundary.memory,
             tuple(item.state_record() for item in materialized.memory),
         )
+
+    def test_directed_cfg_recipe_uses_immutable_f32_vldr_literal(self) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(0x1A80 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(8)
+        )
+        literal_effect_id = "1" * 64
+        source_effects = (
+            {
+                "side": "arm32_source", "mnemonic": "ldr",
+                "register_reads": ["sl"], "register_writes": ["r0"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {
+                        "type": "memory", "base": "sl", "index": None,
+                        "displacement": 532, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+                "writeback": False,
+            },
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["r0"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {"type": "immediate", "value": 124},
+                ],
+                "flags": {"writes_nzcv": True},
+            },
+            {
+                "side": "arm32_source", "mnemonic": "bne",
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": "bne",
+                    "target_guest_pc": 0x1B40,
+                },
+            },
+            {
+                "side": "arm32_source", "effect_id": literal_effect_id,
+                "mnemonic": "vldr",
+                "register_reads": ["pc"], "register_writes": ["s0"],
+                "operands": [
+                    {"type": "register", "name": "s0"},
+                    {
+                        "type": "memory", "base": "pc", "index": None,
+                        "displacement": 32, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+                "writeback": False,
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vldr",
+                "register_reads": ["sl"], "register_writes": ["s2"],
+                "operands": [
+                    {"type": "register", "name": "s2"},
+                    {
+                        "type": "memory", "base": "sl", "index": None,
+                        "displacement": 544, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+                "writeback": False,
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vcmpe.f32",
+                "register_reads": ["s0", "s2"],
+                "register_writes": ["fpscr_nzcv"],
+                "operands": [
+                    {"type": "register", "name": "s0"},
+                    {"type": "register", "name": "s2"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vmrs",
+                "register_reads": ["fpscr_nzcv"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "apsr_nzcv"},
+                    {"type": "register", "name": "fpscr"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "bgt",
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": "bgt",
+                    "target_guest_pc": 0x1B80,
+                },
+            },
+        )
+        literal_contract = {
+            "side": "architectural_contract",
+            "kind": "immutable_literal_address_materialization",
+            "materialization_kind": "literal_value",
+            "source_effect_id": literal_effect_id,
+            "literal_bytes": "a4707d3f",
+        }
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=(*source_effects, literal_contract),
+        )
+        self.assertEqual(rejected, ())
+        fp_branch_pc = 0x1A9C
+        fp_recipes = [item for item in recipes if item.branch_guest_pc == fp_branch_pc]
+        self.assertEqual(
+            {item.desired_outcome for item in fp_recipes},
+            {"taken", "fallthrough"},
+        )
+        self.assertTrue(
+            all(
+                item.derivation.startswith("backward_vcmpe_exact_f32_inputs")
+                for item in fp_recipes
+            )
+        )
+        prior_fallthrough = next(
+            item
+            for item in recipes
+            if item.branch_guest_pc == 0x1A88
+            and item.desired_outcome == "fallthrough"
+        )
+        shared_base = dict(prior_fallthrough.gpr_overrides)[10]
+        self.assertTrue(
+            all(0 not in dict(item.vector_u32_overrides) for item in fp_recipes)
+        )
+        self.assertTrue(
+            all(dict(item.gpr_overrides)[10] == shared_base for item in fp_recipes)
+        )
+        dynamic_offset = shared_base - GUEST_DATA_BASE + 544
+        self.assertTrue(
+            all(
+                dynamic_offset in dict(item.guest_data_u32_overrides)
+                for item in fp_recipes
+            )
+        )
+
+        unsupported_contract = {
+            **literal_contract,
+            "materialization_kind": "literal_address",
+        }
+        unsupported_recipes, unsupported_rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=(*source_effects, unsupported_contract),
+        )
+        self.assertFalse(
+            any(item.branch_guest_pc == fp_branch_pc for item in unsupported_recipes)
+        )
+        self.assertEqual(len(unsupported_rejected), 2)
+
+    def test_f32_path_solver_brackets_immutable_literal_threshold(self) -> None:
+        import struct
+
+        instructions = tuple(
+            MprojSourceInstruction(0x1C00 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(4)
+        )
+        literal_effect_id = "2" * 64
+        effects = (
+            {
+                "side": "arm32_source",
+                "effect_id": literal_effect_id,
+                "mnemonic": "vldr",
+                "register_reads": ["pc"],
+                "register_writes": ["s2"],
+                "operands": [
+                    {"type": "register", "name": "s2"},
+                    {
+                        "type": "memory",
+                        "base": "pc",
+                        "index": None,
+                        "displacement": 92,
+                        "scale": 1,
+                        "shift_type": 0,
+                        "shift_value": 0,
+                    },
+                ],
+            },
+            {
+                "side": "arm32_source",
+                "mnemonic": "vcmpe.f32",
+                "register_reads": ["s0", "s2"],
+                "register_writes": ["fpscr_nzcv"],
+                "operands": [
+                    {"type": "register", "name": "s0"},
+                    {"type": "register", "name": "s2"},
+                ],
+            },
+            {
+                "side": "arm32_source",
+                "mnemonic": "vmrs",
+                "register_reads": ["fpscr_nzcv"],
+                "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "apsr_nzcv"},
+                    {"type": "register", "name": "fpscr"},
+                ],
+            },
+            {
+                "side": "arm32_source",
+                "mnemonic": "bgt",
+                "register_reads": ["cpsr"],
+                "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch",
+                    "mnemonic": "bgt",
+                    "target_guest_pc": 0x1D00,
+                },
+            },
+        )
+        literal_contract = {
+            "side": "architectural_contract",
+            "kind": "immutable_literal_address_materialization",
+            "materialization_kind": "literal_value",
+            "source_effect_id": literal_effect_id,
+            "literal_bytes": "00005c42",
+        }
+
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=(*effects, literal_contract),
+        )
+
+        self.assertEqual(rejected, ())
+        self.assertEqual(
+            {item.desired_outcome for item in recipes},
+            {"taken", "fallthrough"},
+        )
+        taken = next(item for item in recipes if item.desired_outcome == "taken")
+        self.assertEqual(dict(taken.vector_u32_overrides)[0], 0x425C_0001)
+
+        # An independent integer guard forces the backward FP solver while
+        # retaining the state needed to reach the later comparison.
+        prefix = (
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["r1"], "register_writes": ["cpsr"],
+                "operands": [{"type": "register", "name": "r1"},
+                             {"type": "immediate", "value": 74}],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "bne",
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {"kind": "conditional_direct_branch",
+                                 "mnemonic": "bne", "target_guest_pc": 0x1E00},
+            },
+        )
+        guarded_instructions = tuple(
+            MprojSourceInstruction(0x1BF8 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(6)
+        )
+        for threshold in (55.0, 137.5, -55.0):
+            with self.subTest(threshold=threshold):
+                contract = {**literal_contract,
+                            "literal_bytes": struct.pack("<f", threshold).hex()}
+                guarded, failures = build_directed_path_recipes(
+                    source_instructions=guarded_instructions,
+                    effects=(*prefix, *effects, contract),
+                )
+                self.assertEqual(failures, ())
+                self.assertEqual(len(guarded), 4)
+                taken = next(item for item in guarded
+                             if item.branch_guest_pc == 0x1C0C
+                             and item.desired_outcome == "taken")
+                self.assertEqual(dict(taken.gpr_overrides)[1], 74)
+                value = struct.unpack("<f", dict(taken.vector_u32_overrides)[0].to_bytes(4, "little"))[0]
+                self.assertGreater(value, threshold)
+        guarded, failures = build_directed_path_recipes(
+            source_instructions=guarded_instructions,
+            effects=(*prefix, *effects,
+                     {**literal_contract, "materialization_kind": "literal_address"}),
+        )
+        self.assertEqual(len(failures), 2)
+        self.assertTrue(all(item.branch_guest_pc == 0x1BFC for item in guarded))
+
+        unsupported_recipes, unsupported_rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=(
+                *effects,
+                {**literal_contract, "materialization_kind": "literal_address"},
+            ),
+        )
+        self.assertEqual(unsupported_recipes, ())
+        self.assertEqual(len(unsupported_rejected), 2)
 
     def test_directed_cfg_recipe_patches_dynamic_ldr_for_compare(self) -> None:
         instructions = tuple(
@@ -3897,6 +7835,100 @@ class MilestoneRTests(unittest.TestCase):
             base_offset + 16, dict(final.guest_data_u32_overrides)
         )
 
+    def test_directed_cfg_recipe_reuses_indexed_narrow_load_across_edges(self) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(0x3200 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(6)
+        )
+        load = {
+            "side": "arm32_source", "mnemonic": "ldrh",
+            "register_reads": ["r0", "r8"], "register_writes": ["r0"],
+            "operands": [
+                {"type": "register", "name": "r0"},
+                {
+                    "type": "memory", "base": "r0", "index": "r8",
+                    "displacement": 0, "scale": 1,
+                    "shift_type": 0, "shift_value": 0,
+                },
+            ],
+            "writeback": False,
+        }
+        effects = (
+            {
+                "side": "arm32_source", "mnemonic": "movw",
+                "register_reads": [], "register_writes": ["r8"],
+                "operands": [
+                    {"type": "register", "name": "r8"},
+                    {"type": "immediate", "value": 0x120},
+                ],
+            },
+            load,
+            {
+                "side": "arm32_source", "mnemonic": "tst",
+                "register_reads": ["r0"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {"type": "immediate", "value": 0xFF},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "beq",
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": "beq",
+                    "target_guest_pc": 0x3300,
+                },
+            },
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["r0"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {"type": "immediate", "value": 0xFF},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "bhi",
+                "register_reads": ["cpsr"], "register_writes": ["pc"],
+                "operands": [],
+                "control_flow": {
+                    "kind": "conditional_direct_branch", "mnemonic": "bhi",
+                    "target_guest_pc": 0x3400,
+                },
+            },
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=effects
+        )
+        self.assertEqual(rejected, ())
+        self.assertEqual(
+            {
+                item.desired_outcome
+                for item in recipes
+                if item.branch_guest_pc == 0x3214
+            },
+            {"taken", "fallthrough"},
+        )
+
+        malformed_load = {
+            **load,
+            "operands": [
+                load["operands"][0],
+                {**load["operands"][1], "shift_type": 7},
+            ],
+        }
+        near_miss, near_miss_rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=(effects[0], malformed_load, *effects[2:]),
+        )
+        self.assertFalse(
+            any(item.branch_guest_pc == 0x3214 for item in near_miss)
+        )
+        self.assertTrue(
+            any(item.get("guest_pc") == 0x3214 for item in near_miss_rejected)
+        )
+
     def test_directed_cfg_recipe_separates_loaded_pointer_lifetimes(self) -> None:
         mnemonics = (
             "ldr", "ldr", "ands", "beq", "ldr", "cmp", "beq",
@@ -4165,6 +8197,112 @@ class MilestoneRTests(unittest.TestCase):
             ["comparison_expression_unsupported", "comparison_expression_unsupported"],
         )
 
+    def test_directed_cfg_recipe_solves_signed_gpr_to_f32_conversion(self) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(0x27C0 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(7)
+        )
+        effects = (
+            {
+                "side": "arm32_source", "mnemonic": "add",
+                "register_reads": ["r1", "r2"], "register_writes": ["r4"],
+                "operands": [
+                    {"type": "register", "name": "r4"},
+                    {"type": "register", "name": "r1"},
+                    {"type": "register", "name": "r2"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "add",
+                "register_reads": ["r4"], "register_writes": ["r4"],
+                "operands": [
+                    {"type": "register", "name": "r4"},
+                    {"type": "register", "name": "r4"},
+                    {"type": "immediate", "value": 7},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vmov",
+                "register_reads": ["r4"], "register_writes": ["s5"],
+                "operands": [
+                    {"type": "register", "name": "s5"},
+                    {"type": "register", "name": "r4"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vcvt.f32.s32",
+                "register_reads": ["s5"], "register_writes": ["s6"],
+                "operands": [
+                    {"type": "register", "name": "s6"},
+                    {"type": "register", "name": "s5"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vcmpe.f32",
+                "register_reads": ["s6"], "register_writes": ["fpscr_nzcv"],
+                "operands": [
+                    {"type": "register", "name": "s6"},
+                    {"type": "floating_point", "value": 0.0},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vmrs",
+                "register_reads": ["fpscr_nzcv"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "apsr_nzcv"},
+                    {"type": "register", "name": "fpscr"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vstrgt",
+                "register_reads": ["cpsr", "s6", "r8"], "register_writes": [],
+                "operands": [
+                    {"type": "register", "name": "s6"},
+                    {
+                        "type": "memory", "base": "r8", "index": None,
+                        "displacement": 0, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+                "writeback": False,
+            },
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=effects
+        )
+        self.assertEqual(rejected, ())
+        final = [item for item in recipes if item.branch_guest_pc == 0x27D8]
+        self.assertEqual(
+            {item.desired_outcome for item in final}, {"taken", "fallthrough"}
+        )
+        for recipe in final:
+            gpr = dict(recipe.gpr_overrides)
+            raw = (gpr[1] + gpr[2] + 7) & 0xFFFF_FFFF
+            signed = raw if raw < 0x8000_0000 else raw - 0x1_0000_0000
+            self.assertEqual(signed > 0, recipe.desired_outcome == "taken")
+            self.assertNotIn(5, dict(recipe.vector_u32_overrides))
+            self.assertNotIn(6, dict(recipe.vector_u32_overrides))
+
+        malformed = list(effects)
+        malformed[2] = {**malformed[2], "register_reads": ["r3"]}
+        malformed_recipes, malformed_rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=tuple(malformed)
+        )
+        self.assertFalse(
+            any(item.branch_guest_pc == 0x27D8 for item in malformed_recipes)
+        )
+        self.assertEqual(len(malformed_rejected), 2)
+
+        predicated = list(effects)
+        predicated[3] = {**predicated[3], "mnemonic": "vcvtne.f32.s32"}
+        predicated_recipes, predicated_rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=tuple(predicated)
+        )
+        self.assertFalse(
+            any(item.branch_guest_pc == 0x27D8 for item in predicated_recipes)
+        )
+        self.assertEqual(len(predicated_rejected), 2)
+
     def test_directed_cfg_recipe_preserves_suppressed_predicated_vmov_lane(self) -> None:
         instructions = tuple(
             MprojSourceInstruction(0x2600 + ordinal * 4, MprojIsaState.ARM, 4)
@@ -4222,6 +8360,229 @@ class MilestoneRTests(unittest.TestCase):
             {item.desired_outcome for item in final}, {"taken", "fallthrough"}
         )
         self.assertTrue(all(item.vector_u32_overrides for item in final))
+
+    def test_directed_cfg_recipe_keeps_loaded_vldr_bases_and_values_distinct(
+        self,
+    ) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(0x2A00 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(9)
+        )
+        effects = (
+            {
+                "side": "arm32_source", "mnemonic": "ldr",
+                "register_reads": ["r0"], "register_writes": ["r1"],
+                "operands": [
+                    {"type": "register", "name": "r1"},
+                    {"type": "memory", "base": "r0", "index": None,
+                     "displacement": 0, "scale": 1,
+                     "shift_type": 0, "shift_value": 0},
+                ],
+                "writeback": False,
+            },
+            {
+                "side": "arm32_source", "mnemonic": "add",
+                "register_reads": ["r1"], "register_writes": ["r2"],
+                "operands": [
+                    {"type": "register", "name": "r2"},
+                    {"type": "register", "name": "r1"},
+                    {"type": "immediate", "value": 64},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vldr",
+                "register_reads": ["r2"], "register_writes": ["s2"],
+                "operands": [
+                    {"type": "register", "name": "s2"},
+                    {"type": "memory", "base": "r2", "index": None,
+                     "displacement": 0, "scale": 1,
+                     "shift_type": 0, "shift_value": 0},
+                ],
+                "writeback": False,
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vcvt.f32.s32",
+                "register_reads": ["s2"], "register_writes": ["s2"],
+                "operands": [
+                    {"type": "register", "name": "s2"},
+                    {"type": "register", "name": "s2"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "add",
+                "register_reads": ["r1"], "register_writes": ["r2"],
+                "operands": [
+                    {"type": "register", "name": "r2"},
+                    {"type": "register", "name": "r1"},
+                    {"type": "immediate", "value": 128},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vldr",
+                "register_reads": ["r2"], "register_writes": ["s4"],
+                "operands": [
+                    {"type": "register", "name": "s4"},
+                    {"type": "memory", "base": "r2", "index": None,
+                     "displacement": 0, "scale": 1,
+                     "shift_type": 0, "shift_value": 0},
+                ],
+                "writeback": False,
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vcmpe.f32",
+                "register_reads": ["s2", "s4"],
+                "register_writes": ["fpscr_nzcv"],
+                "operands": [
+                    {"type": "register", "name": "s2"},
+                    {"type": "register", "name": "s4"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vmrs",
+                "register_reads": ["fpscr_nzcv"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "apsr_nzcv"},
+                    {"type": "register", "name": "fpscr"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vmovmi.f32",
+                "register_reads": ["s4"], "register_writes": ["s2"],
+                "operands": [
+                    {"type": "register", "name": "s2"},
+                    {"type": "register", "name": "s4"},
+                ],
+            },
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=effects
+        )
+        self.assertEqual(rejected, ())
+        self.assertEqual(
+            {item.desired_outcome for item in recipes},
+            {"taken", "fallthrough"},
+        )
+        self.assertTrue(
+            all(len(item.guest_data_u32_overrides) == 3 for item in recipes)
+        )
+
+        indexed = list(effects)
+        indexed_address = dict(indexed[5]["operands"][1])
+        indexed_address["index"] = "r3"
+        indexed[5] = {
+            **indexed[5],
+            "register_reads": ["r2", "r3"],
+            "operands": [indexed[5]["operands"][0], indexed_address],
+        }
+        near_miss, near_miss_rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=tuple(indexed)
+        )
+        self.assertEqual(near_miss, ())
+        self.assertEqual(len(near_miss_rejected), 2)
+
+    def test_directed_cfg_recipe_jointly_solves_fp_selected_orrs_inputs(
+        self,
+    ) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(0x2B00 + ordinal * 4, MprojIsaState.ARM, 4)
+            for ordinal in range(12)
+        )
+        effects = (
+            {
+                "side": "arm32_source", "mnemonic": "vldr",
+                "register_reads": ["r8"], "register_writes": ["s0"],
+                "operands": [
+                    {"type": "register", "name": "s0"},
+                    {"type": "memory", "base": "r8", "index": None,
+                     "displacement": 0, "scale": 1,
+                     "shift_type": 0, "shift_value": 0},
+                ],
+                "writeback": False,
+            },
+            {"side": "arm32_source", "mnemonic": "mov",
+             "register_reads": [], "register_writes": ["r0"],
+             "operands": [{"type": "register", "name": "r0"},
+                          {"type": "immediate", "value": 0}]},
+            {
+                "side": "arm32_source", "guest_pc": "0x2b08",
+                "isa_state": "arm", "mnemonic": "vldr",
+                "register_reads": ["pc"], "register_writes": ["s4"],
+                "operands": [
+                    {"type": "register", "name": "s4"},
+                    {"type": "memory", "base": "pc", "index": None,
+                     "displacement": 0x100, "scale": 1,
+                     "shift_type": 0, "shift_value": 0},
+                ],
+                "writeback": False,
+            },
+            {"side": "arm32_source", "mnemonic": "mov",
+             "register_reads": [], "register_writes": ["r1"],
+             "operands": [{"type": "register", "name": "r1"},
+                          {"type": "immediate", "value": 0}]},
+            {"side": "arm32_source", "mnemonic": "vcmpe.f32",
+             "register_reads": ["s0", "s4"],
+             "register_writes": ["fpscr_nzcv"],
+             "operands": [{"type": "register", "name": "s0"},
+                          {"type": "register", "name": "s4"}]},
+            {"side": "arm32_source", "mnemonic": "vmrs",
+             "register_reads": ["fpscr_nzcv"], "register_writes": ["cpsr"],
+             "operands": [{"type": "register", "name": "apsr_nzcv"},
+                          {"type": "register", "name": "fpscr"}]},
+            {"side": "arm32_source", "mnemonic": "vcmpe.f32",
+             "register_reads": ["s0"], "register_writes": ["fpscr_nzcv"],
+             "operands": [{"type": "register", "name": "s0"},
+                          {"type": "immediate", "value": 0}]},
+            {"side": "arm32_source", "mnemonic": "movmi",
+             "register_reads": [], "register_writes": ["r0"],
+             "operands": [{"type": "register", "name": "r0"},
+                          {"type": "immediate", "value": 1}]},
+            {"side": "arm32_source", "mnemonic": "vmrs",
+             "register_reads": ["fpscr_nzcv"], "register_writes": ["cpsr"],
+             "operands": [{"type": "register", "name": "apsr_nzcv"},
+                          {"type": "register", "name": "fpscr"}]},
+            {"side": "arm32_source", "mnemonic": "movmi",
+             "register_reads": [], "register_writes": ["r1"],
+             "operands": [{"type": "register", "name": "r1"},
+                          {"type": "immediate", "value": 1}]},
+            {"side": "arm32_source", "mnemonic": "orrs",
+             "register_reads": ["r0", "r1"],
+             "register_writes": ["r0", "cpsr"],
+             "operands": [{"type": "register", "name": "r0"},
+                          {"type": "register", "name": "r1"},
+                          {"type": "register", "name": "r0"}]},
+            {"side": "arm32_source", "mnemonic": "vmovne.f32",
+             "register_reads": ["s2"], "register_writes": ["s0"],
+             "operands": [{"type": "register", "name": "s0"},
+                          {"type": "register", "name": "s2"}]},
+        )
+        literal_address = 0x2B08 + 8 + 0x100
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=effects,
+            immutable_elf_regions=(
+                (literal_address, (0xC2C8_0000).to_bytes(4, "little")),
+            ),
+        )
+        self.assertEqual(rejected, ())
+        final = [item for item in recipes if item.branch_guest_pc == 0x2B2C]
+        self.assertEqual(
+            {item.desired_outcome for item in final},
+            {"taken", "fallthrough"},
+        )
+
+        unsupported = list(effects)
+        unsupported[10] = {**unsupported[10], "mnemonic": "orns"}
+        near_miss, near_miss_rejected = build_directed_path_recipes(
+            source_instructions=instructions,
+            effects=tuple(unsupported),
+            immutable_elf_regions=(
+                (literal_address, (0xC2C8_0000).to_bytes(4, "little")),
+            ),
+        )
+        self.assertFalse(
+            any(item.branch_guest_pc == 0x2B2C for item in near_miss)
+        )
+        self.assertEqual(len(near_miss_rejected), 2)
 
     def test_directed_cfg_recipe_includes_prior_edge_reachability(self) -> None:
         instructions = tuple(
@@ -4447,6 +8808,83 @@ class MilestoneRTests(unittest.TestCase):
             tuple(item.state_record() for item in combined.memory),
         )
 
+    def test_directed_fault_loaded_compare_replacement_preserves_named_edge(
+        self,
+    ) -> None:
+        branch_guest_pc = 0x1A08
+        effects = (
+            {
+                "side": "arm32_source",
+                "guest_pc": "0x1a00",
+                "mnemonic": "ldr",
+                "register_writes": ["r1"],
+            },
+            {
+                "side": "arm32_source",
+                "guest_pc": "0x1a04",
+                "mnemonic": "cmp",
+                "operands": [
+                    {"type": "register", "name": "r1"},
+                    {"type": "immediate", "value": 0},
+                ],
+            },
+            {
+                "side": "arm32_source",
+                "guest_pc": hex(branch_guest_pc),
+                "mnemonic": "beq",
+                "control_flow": {
+                    "kind": "conditional_direct_branch",
+                    "mnemonic": "beq",
+                    "target_guest_pc": 0x1A20,
+                },
+            },
+        )
+        fallthrough = MprojDirectedPathRecipe.create(
+            target_outcome_id="d" * 64,
+            branch_guest_pc=branch_guest_pc,
+            desired_outcome="fallthrough",
+            gpr_overrides={},
+            vector_u32_overrides={},
+            guest_data_u32_overrides={},
+            nzcv_override=None,
+            derivation="test_loaded_compare",
+        )
+        self.assertTrue(
+            _directed_loaded_compare_accepts_value(
+                recipe=fallthrough,
+                effects=effects,
+                destination_register="r1",
+                value=1,
+            )
+        )
+        self.assertFalse(
+            _directed_loaded_compare_accepts_value(
+                recipe=fallthrough,
+                effects=effects,
+                destination_register="r1",
+                value=0,
+            )
+        )
+        register_compare = (
+            effects[0],
+            {
+                **effects[1],
+                "operands": [
+                    {"type": "register", "name": "r1"},
+                    {"type": "register", "name": "r2"},
+                ],
+            },
+            effects[2],
+        )
+        self.assertFalse(
+            _directed_loaded_compare_accepts_value(
+                recipe=fallthrough,
+                effects=register_compare,
+                destination_register="r1",
+                value=1,
+            )
+        )
+
     def test_runtime_fault_pages_materialize_both_paired_addresses(self) -> None:
         state = materialize_mproj_generated_state(
             key=MprojDispatchKey(0x1A00, MprojIsaState.ARM, 0),
@@ -4486,6 +8924,11 @@ class MilestoneRTests(unittest.TestCase):
 
     def test_focused_fault_label_requires_observed_restart_edge(self) -> None:
         fault_id = "d" * 64
+        unit = _verification_unit(
+            source_pc=0x1000,
+            cache_start=0x2000,
+            exit_pc=0x1004,
+        )
         normal = SimpleNamespace(
             exit_reason=MprojExitReason.FRAGMENT_EXIT,
             fault=None,
@@ -4495,6 +8938,7 @@ class MilestoneRTests(unittest.TestCase):
             MprojCacheError, "MPROJ_UNIT_CASE_FAULT"
         ):
             _validate_fault_observation(
+                unit=unit,
                 fault_obligation_id=fault_id,
                 cache_run=normal,
                 source_run=normal,
@@ -4505,6 +8949,7 @@ class MilestoneRTests(unittest.TestCase):
             typed_exit={"edge_id": fault_id},
         )
         _validate_fault_observation(
+            unit=unit,
             fault_obligation_id=fault_id,
             cache_run=restarted,
             source_run=restarted,
@@ -4673,7 +9118,9 @@ class MilestoneRTests(unittest.TestCase):
                 **common,
                 "access_event_ordinal": 1,
                 "source_entry_address_equation": {
-                    "coefficients": {"r1": 1}, "constant": 0,
+                    "coefficients": {}, "constant": 0,
+                    "load_coefficients": {"0": 1},
+                    "load_value_model": "per-load-ssa-v1",
                     "load_materializations": dependencies,
                 },
                 "fault_id": "9" * 64,
@@ -4682,7 +9129,9 @@ class MilestoneRTests(unittest.TestCase):
                 **common,
                 "access_event_ordinal": 2,
                 "source_entry_address_equation": {
-                    "coefficients": {"r2": 1}, "constant": 0,
+                    "coefficients": {}, "constant": 0,
+                    "load_coefficients": {"1": 1},
+                    "load_value_model": "per-load-ssa-v1",
                     "load_materializations": dependencies,
                 },
                 "fault_id": "a" * 64,
@@ -4693,7 +9142,15 @@ class MilestoneRTests(unittest.TestCase):
             accesses=accesses,
         )
         registers = solved.boundary.gpr_r0_r14
-        self.assertEqual(registers[1], registers[2])
+        planned = _plan_entry_load_values(
+            accesses=accesses,
+            registers=registers,
+            memory=solved.memory,
+        )
+        self.assertEqual(planned[0], planned[1])
+        self.assertEqual(
+            registers[1:3], state.boundary.gpr_r0_r14[1:3]
+        )
         load_address = registers[0]
         region = next(
             item
@@ -4704,7 +9161,7 @@ class MilestoneRTests(unittest.TestCase):
         offset = load_address - region.start
         self.assertEqual(
             int.from_bytes(region.data[offset:offset + 4], "little"),
-            registers[1],
+            planned[0],
         )
 
     def test_joint_fault_solver_accepts_wrapped_shared_register_equation(self) -> None:
@@ -5001,8 +9458,10 @@ class MilestoneRTests(unittest.TestCase):
         self.assertEqual(
             equation,
             {
-                "coefficients": {"r2": 1},
+                "coefficients": {},
                 "constant": 12,
+                "load_coefficients": {"0": 1},
+                "load_value_model": "per-load-ssa-v1",
                 "load_materializations": [
                     {
                         "ordinal": 0,
@@ -5012,6 +9471,7 @@ class MilestoneRTests(unittest.TestCase):
                             "coefficients": {"r0": 1},
                             "constant": 0,
                         },
+                        "prior_write_count": 0,
                     }
                 ],
             },
@@ -5057,13 +9517,15 @@ class MilestoneRTests(unittest.TestCase):
             and load_address + 4 <= item.start + len(item.data)
         )
         offset = load_address - region.start
-        self.assertEqual(
-            int.from_bytes(region.data[offset:offset + 4], "little"),
-            registers[2],
+        observed = int.from_bytes(
+            region.data[offset:offset + 4], "little"
         )
-        _validate_entry_load_materializations(solved, equation)
+        self.assertEqual(
+            _validate_entry_load_materializations(solved, equation),
+            {0: observed},
+        )
         damaged = bytearray(region.data)
-        damaged[offset:offset + 4] = (registers[2] ^ 1).to_bytes(4, "little")
+        damaged[offset:offset + 4] = (observed ^ 1).to_bytes(4, "little")
         damaged_memory = tuple(
             replace(item, data=bytes(damaged)) if item is region else item
             for item in solved.memory
@@ -5076,10 +9538,133 @@ class MilestoneRTests(unittest.TestCase):
                 memory=tuple(item.state_record() for item in damaged_memory),
             ),
         )
-        with self.assertRaisesRegex(
-            MprojCacheError, "load dependency value differs"
-        ):
-            _validate_entry_load_materializations(damaged_state, equation)
+        self.assertEqual(
+            _validate_entry_load_materializations(damaged_state, equation),
+            {0: observed ^ 1},
+        )
+
+    def test_immutable_elf_load_ssa_recovers_real_bytes_and_rejects_ambiguous_overlap(
+        self,
+    ) -> None:
+        literal_address = 0x20
+        text = bytearray(0x1000)
+        text[0:4] = bytes.fromhex("1eff2fe1")
+        text[literal_address:literal_address + 4] = literal_address.to_bytes(
+            4, "little"
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "immutable-load-load.o"
+            cache_path = root / "immutable-load.mproj"
+            write_arm_elf(source, text=bytes(text))
+            _write_portable_cache(cache_path, source)
+            parsed = parse_mproj_cache(cache_path)
+            raw_profile = bytearray(48)
+            raw_profile[32:36] = (1).to_bytes(4, "little")
+            cache = replace(
+                parsed,
+                binding_profiles=(MprojBindingProfile(bytes(raw_profile)),),
+            )
+            runner = MprojUnicornBoundaryRunner(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+            )
+            access = {
+                "access_engine_version": (
+                    "paired-ordered-events-v3-per-event-restart"
+                ),
+                "access_event_ordinal": 1,
+                "access_size": 4,
+                "source_condition": "al",
+                "source_address": {
+                    "base": "r2",
+                    "index": None,
+                    "displacement": 12,
+                    "scale": 1,
+                    "shift_type": 0,
+                    "shift_value": 0,
+                },
+                "source_entry_address_equation": {
+                    "coefficients": {},
+                    "constant": 12,
+                    "load_coefficients": {"0": 1},
+                    "load_value_model": "per-load-ssa-v1",
+                    "load_materializations": [
+                        {
+                            "ordinal": 0,
+                            "destination_register": "r2",
+                            "width": 4,
+                            "address_equation": {
+                                "coefficients": {"r0": 1},
+                                "constant": 0,
+                            },
+                            "prior_write_count": 0,
+                        }
+                    ],
+                },
+                "fault_id": "1" * 64,
+            }
+            state = self._concrete_state(
+                MprojDispatchKey(0, MprojIsaState.ARM, 0),
+                r0=literal_address,
+                guest_lr=4,
+            )
+            registers = list(state.boundary.gpr_r0_r14)
+            immutable = tuple(
+                region
+                for region in runner.elf_regions
+                if "w" not in region.permissions
+            )
+            planned = _plan_entry_load_values(
+                accesses=(access,),
+                registers=registers,
+                memory=state.memory,
+                immutable_memory=immutable,
+            )
+            self.assertEqual(planned, {0: literal_address})
+            self.assertEqual(registers[0], literal_address)
+
+            solved = _materialize_memory_access_state(
+                state=state,
+                accesses=(access,),
+                elf_regions=runner.elf_regions,
+            )
+            self.assertEqual(
+                solved.boundary.gpr_r0_r14[0], literal_address
+            )
+            equation = access["source_entry_address_equation"]
+            self.assertEqual(
+                _validate_entry_load_materializations(solved, equation),
+                {0: literal_address},
+            )
+            region = next(
+                item
+                for item in solved.memory
+                if item.start <= literal_address
+                < item.start + len(item.data)
+            )
+            offset = literal_address - region.start
+            self.assertNotIn("w", region.permissions)
+            self.assertEqual(
+                region.data[offset:offset + 4],
+                literal_address.to_bytes(4, "little"),
+            )
+            self.assertEqual(
+                solved.boundary.memory,
+                tuple(item.state_record() for item in solved.memory),
+            )
+
+            with self.assertRaisesRegex(
+                MprojCacheError, "load SSA source is ambiguous"
+            ):
+                _plan_entry_load_values(
+                    accesses=(access,),
+                    registers=registers,
+                    memory=state.memory,
+                    immutable_memory=immutable + (immutable[0],),
+                )
 
     def test_shared_address_equation_handles_thumb_load_and_writeback_base(self) -> None:
         thumb_load = {
@@ -5117,8 +9702,10 @@ class MilestoneRTests(unittest.TestCase):
             source_effect_id=thumb_target["effect_id"],
             address={"base": "r2", "index": None, "displacement": 4},
         )
-        self.assertEqual(thumb_equation["coefficients"], {"r2": 1})
+        self.assertEqual(thumb_equation["coefficients"], {})
         self.assertEqual(thumb_equation["constant"], 4)
+        self.assertEqual(thumb_equation["load_coefficients"], {"0": 1})
+        self.assertEqual(thumb_equation["load_value_model"], "per-load-ssa-v1")
         self.assertEqual(len(thumb_equation["load_materializations"]), 1)
 
         writeback_load = {
@@ -5398,6 +9985,177 @@ class MilestoneRTests(unittest.TestCase):
         self.assertEqual(
             equation,
             {"coefficients": {"r4": 1, "r6": 8}, "constant": 2000},
+        )
+
+    def test_fault_address_equation_proves_predicated_zero_shifted_orr(self) -> None:
+        def effect(
+            tag: str,
+            pc: int,
+            mnemonic: str,
+            *,
+            reads: list[str] | None = None,
+            writes: list[str] | None = None,
+            operands: list[dict[str, object]] | None = None,
+        ) -> dict[str, object]:
+            return {
+                "effect_id": tag * 64,
+                "side": "arm32_source",
+                "guest_pc": f"0x{pc:x}",
+                "isa_state": "arm",
+                "size": 4,
+                "mnemonic": mnemonic,
+                "register_reads": reads or [],
+                "register_writes": writes or [],
+                "operands": operands or [],
+            }
+
+        vmrs = effect(
+            "a", 0x7000, "vmrs",
+            reads=["fpscr_nzcv"], writes=["cpsr"],
+        )
+        selector = effect(
+            "b", 0x7004, "movgt", writes=["r6"],
+            operands=[
+                {"type": "register", "name": "r6"},
+                {"type": "immediate", "value": 1},
+            ],
+        )
+        combine = effect(
+            "c", 0x7008, "orr", reads=["r1", "r6"], writes=["r0"],
+            operands=[
+                {"type": "register", "name": "r0"},
+                {"type": "register", "name": "r1"},
+                {
+                    "type": "register", "name": "r6",
+                    "shift_type": 2, "shift_value": 2,
+                },
+            ],
+        )
+        target = effect("d", 0x700C, "ldr", reads=["r0"], writes=["r2"])
+        equation = source_entry_address_equation(
+            effects=(vmrs, selector, combine, target),
+            source_effect_id=target["effect_id"],
+            address={"base": "r0", "index": None, "displacement": 0},
+        )
+        self.assertEqual(
+            equation,
+            {
+                "coefficients": {"r1": 1},
+                "constant": 0,
+                "register_materializations": [{
+                    "ordinal": 0, "register": "r6", "value": 0,
+                    "reason": "predicated_move_fallthrough",
+                }],
+                "state_materializations": [{
+                    "ordinal": 0, "kind": "fpscr_nzcv", "value": 1,
+                    "reason": "predicated_move_fallthrough",
+                }],
+            },
+        )
+        state = materialize_mproj_generated_state(
+            key=MprojDispatchKey(0x7000, MprojIsaState.ARM, 0),
+            recipe=generate_mproj_state_recipes(0x4E5334)[0],
+        )
+        access = {
+            "access_engine_version": "paired-ordered-events-v3-per-event-restart",
+            "access_event_ordinal": 0,
+            "access_size": 4,
+            "source_address": {"base": "r0", "displacement": 0},
+            "source_entry_address_equation": equation,
+            "fault_id": "e" * 64,
+            "source_condition": "al",
+        }
+        solved = _materialize_memory_access_state(state=state, accesses=(access,))
+        self.assertEqual(solved.boundary.gpr_r0_r14[6], 0)
+        self.assertEqual((solved.boundary.fpscr >> 28) & 0xF, 1)
+        _validate_entry_register_materializations(solved, equation)
+
+        compare = effect(
+            "1", 0x7100, "vcmpe.f32",
+            reads=["s4", "s6"], writes=["fpscr_nzcv"],
+            operands=[
+                {"type": "register", "name": "s4"},
+                {"type": "register", "name": "s6"},
+            ],
+        )
+        clear = effect(
+            "2", 0x7104, "mov", writes=["r0"],
+            operands=[
+                {"type": "register", "name": "r0"},
+                {"type": "immediate", "value": 0},
+            ],
+        )
+        local_vmrs = effect(
+            "3", 0x7108, "vmrs", reads=["fpscr_nzcv"], writes=["cpsr"]
+        )
+        local_selector = effect(
+            "4", 0x710C, "movpl", writes=["r0"],
+            operands=[
+                {"type": "register", "name": "r0"},
+                {"type": "immediate", "value": 1},
+            ],
+        )
+        local_combine = {
+            **combine,
+            "effect_id": "5" * 64,
+            "guest_pc": "0x7110",
+            "register_reads": ["r7", "r0"],
+            "register_writes": ["r2"],
+            "operands": [
+                {"type": "register", "name": "r2"},
+                {"type": "register", "name": "r7"},
+                {
+                    "type": "register", "name": "r0",
+                    "shift_type": 2, "shift_value": 2,
+                },
+            ],
+        }
+        local_target = effect("6", 0x7114, "ldr", reads=["r2"], writes=["r3"])
+        local_effects = (
+            compare, clear, local_vmrs, local_selector, local_combine, local_target
+        )
+        local_equation = source_entry_address_equation(
+            effects=local_effects,
+            source_effect_id=local_target["effect_id"],
+            address={"base": "r2", "index": None, "displacement": 0},
+        )
+        self.assertEqual(local_equation["coefficients"], {"r7": 1})
+        self.assertEqual(
+            [(item["index"], item["value"]) for item in local_equation["state_materializations"]],
+            [(4, 0), (6, 0x3F80_0000)],
+        )
+        local_access = {
+            **access,
+            "source_address": {"base": "r2", "displacement": 0},
+            "source_entry_address_equation": local_equation,
+        }
+        local_solved = _materialize_memory_access_state(
+            state=state, accesses=(local_access,)
+        )
+        self.assertEqual(
+            int.from_bytes(local_solved.vector_image[16:20], "little"), 0
+        )
+        self.assertEqual(
+            int.from_bytes(local_solved.vector_image[24:28], "little"),
+            0x3F80_0000,
+        )
+        _validate_entry_register_materializations(local_solved, local_equation)
+
+        unsupported_orns = {**combine, "mnemonic": "orns"}
+        self.assertIsNone(
+            source_entry_address_equation(
+                effects=(vmrs, selector, unsupported_orns, target),
+                source_effect_id=target["effect_id"],
+                address={"base": "r0", "index": None, "displacement": 0},
+            )
+        )
+        clobber = effect("7", 0x70FC, "vmov", writes=["d2"])
+        self.assertIsNone(
+            source_entry_address_equation(
+                effects=(clobber, *local_effects),
+                source_effect_id=local_target["effect_id"],
+                address={"base": "r2", "index": None, "displacement": 0},
+            )
         )
 
     def test_typed_exclusive_memory_requires_atomic_activation(self) -> None:
@@ -6044,6 +10802,85 @@ class MilestoneRTests(unittest.TestCase):
             automaton.compare(cache_token=cache, source_token=source).matched
         )
 
+        traced_predicate_id = stable_digest({"traced_predicate": 0})
+        with self.assertRaisesRegex(MprojCacheError, "ambiguous"):
+            automaton.source_token_at(
+                guest_pc=key.guest_pc,
+                isa_state=key.isa_state,
+                observed_edge_id=traced_predicate_id,
+            )
+        traced_source = automaton.source_token_at(
+            guest_pc=key.guest_pc,
+            isa_state=key.isa_state,
+            observed_edge_id=traced_predicate_id,
+            observed_edge_is_local_trace=True,
+        )
+        self.assertEqual(traced_source.edge_id, endpoint_id)
+
+    def test_directed_cfg_prefers_exact_zero_through_f32_integer_result(self) -> None:
+        mnemonics = (
+            "vmov", "vcvt.f32.u32", "vmov.f32", "vdiv.f32", "vmul.f32",
+            "vmov.f32", "vmul.f32", "vcvt.u32.f32", "vmov", "cmp", "movlo",
+        )
+        instructions = tuple(
+            MprojSourceInstruction(0x2740 + index * 4, MprojIsaState.ARM, 4)
+            for index in range(len(mnemonics))
+        )
+        reg = lambda name: {"type": "register", "name": name}
+        effects = (
+            {"side": "arm32_source", "mnemonic": "vmov",
+             "register_reads": ["r0"], "register_writes": ["s0"],
+             "operands": [reg("s0"), reg("r0")]},
+            {"side": "arm32_source", "mnemonic": "vcvt.f32.u32",
+             "register_reads": ["s0"], "register_writes": ["s0"],
+             "operands": [reg("s0"), reg("s0")]},
+            {"side": "arm32_source", "mnemonic": "vmov.f32",
+             "register_reads": [], "register_writes": ["s2"],
+             "operands": [reg("s2"), {"type": "floating_point", "value": 255.0}]},
+            {"side": "arm32_source", "mnemonic": "vdiv.f32",
+             "register_reads": ["s0", "s2"], "register_writes": ["s0"],
+             "operands": [reg("s0"), reg("s0"), reg("s2")]},
+            {"side": "arm32_source", "mnemonic": "vmul.f32",
+             "register_reads": ["s0"], "register_writes": ["s0"],
+             "operands": [reg("s0"), reg("s0"), reg("s0")]},
+            {"side": "arm32_source", "mnemonic": "vmov.f32",
+             "register_reads": [], "register_writes": ["s2"],
+             "operands": [reg("s2"), {"type": "floating_point", "value": 256.0}]},
+            {"side": "arm32_source", "mnemonic": "vmul.f32",
+             "register_reads": ["s0", "s2"], "register_writes": ["s0"],
+             "operands": [reg("s0"), reg("s0"), reg("s2")]},
+            {"side": "arm32_source", "mnemonic": "vcvt.u32.f32",
+             "register_reads": ["s0"], "register_writes": ["s0"],
+             "operands": [reg("s0"), reg("s0")]},
+            {"side": "arm32_source", "mnemonic": "vmov",
+             "register_reads": ["s0"], "register_writes": ["r1"],
+             "operands": [reg("r1"), reg("s0")]},
+            {"side": "arm32_source", "mnemonic": "cmp",
+             "register_reads": ["r1"], "register_writes": ["cpsr"],
+             "operands": [reg("r1"), {"type": "immediate", "value": 255}]},
+            {"side": "arm32_source", "mnemonic": "movlo",
+             "register_reads": ["cpsr"], "register_writes": ["r2"],
+             "operands": [reg("r2"), {"type": "immediate", "value": 1}]},
+        )
+        self.assertTrue(
+            _register_is_scalar_f32_integer_result(effects, 9, "r1")
+        )
+        near_miss = list(effects)
+        near_miss[7] = {**near_miss[7], "mnemonic": "vcvt.f32.u32"}
+        self.assertFalse(
+            _register_is_scalar_f32_integer_result(tuple(near_miss), 9, "r1")
+        )
+
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=effects
+        )
+        self.assertEqual(rejected, ())
+        taken = next(
+            item for item in recipes
+            if item.branch_guest_pc == 0x2768 and item.desired_outcome == "taken"
+        )
+        self.assertEqual(dict(taken.gpr_overrides)[0], 0)
+
     def test_verification_unit_unvisited_sibling_exit_cannot_promote(self) -> None:
         unit = _verification_unit(
             source_pc=0x1000,
@@ -6183,6 +11020,125 @@ class MilestoneRTests(unittest.TestCase):
             thread=MprojThreadState("unicorn-test", 0, 0, 0),
         )
         return MprojConcreteState(boundary, vector_image, memory)
+
+    def _run_synthetic_fp_unit(
+        self,
+        *,
+        source_code: bytes,
+        cache_code: bytes,
+        effects: tuple[dict[str, object], ...],
+        memory_accesses: tuple[dict[str, object], ...] = (),
+        binding_profile_raw: bytes | None = None,
+        vector_image: bytes | None = None,
+        gprs: dict[int, int] | None = None,
+        cpsr: int = 0x10,
+        fpscr: int = 0,
+        guest_data_patches: tuple[tuple[int, bytes], ...] = (),
+        validate_admission: bool = False,
+        source_exit_pc: int | None = None,
+        attach_literal_contracts: bool = False,
+    ) -> tuple[MprojConcreteState, MprojConcreteState]:
+        """Execute one synthetic ARM/V8 FP unit through the real runners."""
+
+        source_exit_pc = len(source_code) if source_exit_pc is None else source_exit_pc
+        if bytes.fromhex("1eff2fe1") not in source_code[:source_exit_pc]:
+            raise AssertionError("synthetic ARM unit must exit through BX LR")
+        if not cache_code.endswith(bytes.fromhex("c0035fd6")):
+            raise AssertionError("synthetic cache unit must end in RET")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "fp-unit.o"
+            cache_path = root / "fp-unit.mproj"
+            write_arm_elf(source, text=source_code)
+            _write_portable_cache(cache_path, source, native_code=cache_code)
+            cache = parse_mproj_cache(cache_path)
+            raw = bytearray(48)
+            raw[32:36] = (1).to_bytes(4, "little")
+            if binding_profile_raw is not None:
+                raw[:] = binding_profile_raw
+            cache = replace(
+                cache,
+                fragments=(replace(cache.fragments[0], code=cache_code),),
+                binding_profiles=(MprojBindingProfile(bytes(raw)),),
+            )
+            runner = MprojUnicornBoundaryRunner(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+            )
+            unit_effects = effects
+            if attach_literal_contracts:
+                unit_effects = (
+                    *effects,
+                    *(
+                        contract.as_record()
+                        for contract in build_immutable_literal_contracts(
+                            source_path=source,
+                            source_sha256=runner.source_sha256,
+                            effects=effects,
+                        )
+                    ),
+                )
+            unit = _verification_unit(
+                source_pc=0,
+                cache_start=4,
+                exit_pc=source_exit_pc,
+                cache_sha256=cache.sha256,
+                source_sha256=runner.source_sha256,
+                cache_size=len(cache_code) - 4,
+                cache_exit_offset=len(cache_code),
+                normalized_effects=unit_effects,
+                memory_accesses=memory_accesses,
+            )
+            automaton = MprojPairedExitAutomaton(unit)
+            if validate_admission:
+                admission = admit_mproj_fp_semantics_units(
+                    units=(unit,),
+                    candidate_priority_plan=prioritize_mproj_verification_units(units=(unit,)),
+                    cache=cache,
+                )
+                self.assertEqual(admission["rejection_counts"], {})
+                self.assertEqual(admission["selected_units"], 1)
+            key = MprojDispatchKey(0, MprojIsaState.ARM, 0)
+            state = self._concrete_state(
+                key, r0=(gprs or {}).get(0, 0), guest_lr=len(source_code)
+            )
+            registers = list(state.boundary.gpr_r0_r14)
+            for index, value in (gprs or {}).items():
+                registers[index] = value & 0xFFFF_FFFF
+            image = bytes(256) if vector_image is None else vector_image
+            memory = list(state.memory)
+            if guest_data_patches:
+                data = bytearray(memory[0].data)
+                for offset, value in guest_data_patches:
+                    data[offset:offset + len(value)] = value
+                memory[0] = replace(memory[0], data=bytes(data))
+            boundary = replace(
+                state.boundary,
+                gpr_r0_r14=tuple(registers),
+                cpsr=cpsr,
+                fpscr=fpscr,
+                vector_registers_sha256=hashlib.sha256(image).hexdigest(),
+                memory=tuple(item.state_record() for item in memory),
+            )
+            state = replace(
+                state,
+                boundary=boundary,
+                vector_image=image,
+                memory=tuple(memory),
+            )
+            target = runner.dispatcher.require(key)
+            source_run = runner.run_arm(
+                target=target,
+                state=state,
+                paired_exit_automaton=automaton,
+            )
+            cache_run = runner.run_cache(
+                target=target,
+                state=state,
+                paired_exit_automaton=automaton,
+            )
+        return source_run.final_state, cache_run.final_state
 
     def test_dispatch_key_keeps_pc_state_and_binding_independent(self) -> None:
         dispatcher = MprojDispatcher(
@@ -6850,13 +11806,13 @@ class MilestoneRTests(unittest.TestCase):
         with self.assertRaisesRegex(MprojCacheError, "stale"):
             mproj_state_recipe_from_record(stale)
         generated = generate_mproj_state_recipes(9)
+        by_family = {item.family: item for item in generated}
         self.assertEqual({item.nzcv for item in generated}, set(range(16)))
         self.assertTrue(
             _VECTOR_PATTERNS_FOR_TEST
             <= {item.vector_pattern for item in generated}
         )
-        self.assertEqual(len(generated), 72)
-        by_family = {item.family: item for item in generated}
+        self.assertEqual(len(generated), len(by_family))
         self.assertTrue(
             {
                 "atomic:monitor_success",
@@ -7751,7 +12707,7 @@ class MilestoneRTests(unittest.TestCase):
         # fcmp d0,d0; nop; ret.  There is no materialized x21 publication or
         # PSTATE restore: the unit's exact source effects prove that VMRS made
         # this one compare the final guest CPSR writer.
-        cache_code = bytes.fromhex("0020601e1f2003d5c0035fd6")
+        cache_code = bytes.fromhex("1020601e1f2003d5c0035fd6")
         effects = (
             {
                 "side": "arm32_source",
@@ -7825,9 +12781,311 @@ class MilestoneRTests(unittest.TestCase):
             [
                 "fp_compare",
                 "cache_temporary_fp_compare",
-                "cache_fp_nzcv_transferred_to_guest",
+                "cache_executed_guest_nzcv_projection",
             ],
         )
+
+    def test_final_vmrs_transfer_wins_over_earlier_integer_flag_repair(self) -> None:
+        # cmp w0,#0; fcmp d0,d0; nop; ret.  The source's final VMRS owns
+        # boundary NZCV even though an earlier integer writer used a sidecar.
+        cache_code = bytes.fromhex(
+            "1f0000711020601e1f2003d5c0035fd6"
+        )
+        effects = (
+            {
+                "side": "arm32_source",
+                "guest_pc": "0x0",
+                "isa_state": "arm",
+                "size": 4,
+                "effect_id": "1" * 64,
+                "mnemonic": "cmp",
+                "register_reads": ["r0"],
+                "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {"type": "immediate", "value": 0},
+                ],
+            },
+            {
+                "side": "arm32_source",
+                "guest_pc": "0x4",
+                "isa_state": "arm",
+                "size": 4,
+                "mnemonic": "vcmpe.f64",
+                "register_reads": ["d0"],
+                "register_writes": ["fpscr_nzcv"],
+                "operands": [
+                    {"type": "register", "name": "d0"},
+                    {"type": "register", "name": "d0"},
+                ],
+            },
+            {
+                "side": "arm32_source",
+                "guest_pc": "0x8",
+                "isa_state": "arm",
+                "size": 4,
+                "mnemonic": "vmrs",
+                "register_reads": ["fpscr_nzcv"],
+                "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "apsr_nzcv"},
+                    {"type": "register", "name": "fpscr"},
+                ],
+            },
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "integer-then-fp.o"
+            cache_path = root / "integer-then-fp.mproj"
+            write_arm_elf(source, text=bytes.fromhex("1eff2fe1"))
+            _write_portable_cache(cache_path, source, native_code=cache_code)
+            cache = parse_mproj_cache(cache_path)
+            raw = bytearray(48)
+            raw[32:36] = (1).to_bytes(4, "little")
+            cache = replace(
+                cache,
+                fragments=(replace(cache.fragments[0], code=cache_code),),
+                binding_profiles=(MprojBindingProfile(bytes(raw)),),
+            )
+            runner = MprojUnicornBoundaryRunner(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+            )
+            unit = _verification_unit(
+                source_pc=0,
+                cache_start=4,
+                exit_pc=4,
+                cache_sha256=cache.sha256,
+                source_sha256=runner.source_sha256,
+                cache_size=12,
+                cache_exit_offset=16,
+                normalized_effects=effects,
+            )
+            key = MprojDispatchKey(0, MprojIsaState.ARM, 0)
+            state = self._concrete_state(key, r0=1, guest_lr=4)
+            run = runner.run_cache(
+                target=runner.dispatcher.require(key),
+                state=state,
+                paired_exit_automaton=MprojPairedExitAutomaton(unit),
+            )
+
+        self.assertEqual(run.final_state.boundary.cpsr, 0x6000_0010)
+        provenance = tuple(
+            item["kind"] for item in run.boundary_projection.flag_provenance
+        )
+        self.assertIn("arm32_integer_flag_step_executable_repair", provenance)
+        self.assertEqual(provenance[-1], "cache_executed_guest_nzcv_projection")
+        self.assertNotIn(
+            "cache_executed_arm32_integer_nzcv_projection", provenance
+        )
+
+    def test_vcmpe_vmrs_nan_unordered_and_cumulative_status_match(self) -> None:
+        # ARM: vcmpe.f32 s0,s1; vmrs APSR_nzcv,FPSCR; bx lr.
+        source_code = bytes.fromhex("e00ab4ee10faf1ee1eff2fe1")
+        # AArch64: fcmpe s0,s1; ret.  VMRS is folded into the unit contract.
+        cache_code = bytes.fromhex("1020211ec0035fd6")
+        effects = (
+            {
+                "side": "arm32_source",
+                "mnemonic": "vcmpe.f32",
+                "register_reads": ["s0", "s1"],
+                "register_writes": ["fpscr_nzcv"],
+                "operands": [
+                    {"type": "register", "name": "s0"},
+                    {"type": "register", "name": "s1"},
+                ],
+            },
+            {
+                "side": "arm32_source",
+                "mnemonic": "vmrs",
+                "register_reads": ["fpscr_nzcv"],
+                "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "apsr_nzcv"},
+                    {"type": "register", "name": "fpscr"},
+                ],
+            },
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "nan-compare.o"
+            cache_path = root / "nan-compare.mproj"
+            write_arm_elf(source, text=source_code)
+            _write_portable_cache(cache_path, source, native_code=cache_code)
+            cache = parse_mproj_cache(cache_path)
+            raw = bytearray(48)
+            raw[0] = 0x20  # host s0 owns guest s0
+            raw[1] = 0x21  # host s1 owns guest s1
+            raw[32:36] = (1).to_bytes(4, "little")
+            cache = replace(
+                cache,
+                fragments=(replace(cache.fragments[0], code=cache_code),),
+                binding_profiles=(MprojBindingProfile(bytes(raw)),),
+            )
+            runner = MprojUnicornBoundaryRunner(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+            )
+            unit = _verification_unit(
+                source_pc=0,
+                cache_start=4,
+                exit_pc=12,
+                cache_sha256=cache.sha256,
+                source_sha256=runner.source_sha256,
+                cache_size=4,
+                cache_exit_offset=8,
+                normalized_effects=effects,
+            )
+            automaton = MprojPairedExitAutomaton(unit)
+            key = MprojDispatchKey(0, MprojIsaState.ARM, 0)
+            cases = (
+                ("finite_equal", 0x3F80_0000, 0x3F80_0000, 0, 0x6000_0000, 0),
+                ("quiet_nan", 0x7FC0_0000, 0x3F80_0000, 0, 0x3000_0000, 1),
+                ("signaling_nan", 0x7F80_0001, 0x3F80_0000, 0, 0x3000_0000, 1),
+                ("sticky_ioc", 0x3F80_0000, 0x3F80_0000, 1, 0x6000_0000, 1),
+            )
+            runs = []
+            for name, left, right, initial_ioc, expected_nzcv, expected_ioc in cases:
+                vector = bytearray(256)
+                vector[0:4] = left.to_bytes(4, "little")
+                vector[4:8] = right.to_bytes(4, "little")
+                base = self._concrete_state(key, r0=0, guest_lr=12)
+                state = replace(
+                    base,
+                    boundary=replace(
+                        base.boundary,
+                        fpscr=initial_ioc,
+                        vector_registers_sha256=hashlib.sha256(vector).hexdigest(),
+                    ),
+                    vector_image=bytes(vector),
+                )
+                source_run = runner.run_arm(
+                    target=runner.dispatcher.require(key),
+                    state=state,
+                    paired_exit_automaton=automaton,
+                )
+                cache_run = runner.run_cache(
+                    target=runner.dispatcher.require(key),
+                    state=state,
+                    paired_exit_automaton=automaton,
+                )
+                runs.append(
+                    (
+                        name,
+                        source_run.final_state.boundary,
+                        cache_run.final_state.boundary,
+                        expected_nzcv,
+                        expected_ioc,
+                    )
+                )
+
+        for name, source_boundary, cache_boundary, expected_nzcv, expected_ioc in runs:
+            with self.subTest(name=name):
+                self.assertEqual(source_boundary, cache_boundary)
+                self.assertEqual(source_boundary.cpsr & 0xF000_0000, expected_nzcv)
+                self.assertEqual(source_boundary.fpscr & 0xF000_0000, expected_nzcv)
+                self.assertEqual(source_boundary.fpscr & 1, expected_ioc)
+
+    def test_vfp_rounding_denormal_and_default_nan_match_fpcr_fpsr(self) -> None:
+        # ARM: vadd.f32 s0,s0,s1; bx lr. AArch64: fadd s0,s0,s1; ret.
+        source_code = bytes.fromhex("200a30ee1eff2fe1")
+        cache_code = bytes.fromhex("0028211ec0035fd6")
+        effects = (
+            {
+                "side": "arm32_source",
+                "mnemonic": "vadd.f32",
+                "register_reads": ["s0", "s1"],
+                "register_writes": ["s0"],
+                "operands": [
+                    {"type": "register", "name": "s0"},
+                    {"type": "register", "name": "s0"},
+                    {"type": "register", "name": "s1"},
+                ],
+            },
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "fp-controls.o"
+            cache_path = root / "fp-controls.mproj"
+            write_arm_elf(source, text=source_code)
+            _write_portable_cache(cache_path, source, native_code=cache_code)
+            cache = parse_mproj_cache(cache_path)
+            raw = bytearray(48)
+            raw[0] = 0xA0  # dirty host s0 owns guest s0
+            raw[1] = 0x21  # clean host s1 owns guest s1
+            raw[32:36] = (1).to_bytes(4, "little")
+            cache = replace(
+                cache,
+                fragments=(replace(cache.fragments[0], code=cache_code),),
+                binding_profiles=(MprojBindingProfile(bytes(raw)),),
+            )
+            runner = MprojUnicornBoundaryRunner(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+            )
+            unit = _verification_unit(
+                source_pc=0,
+                cache_start=4,
+                exit_pc=8,
+                cache_sha256=cache.sha256,
+                source_sha256=runner.source_sha256,
+                cache_size=4,
+                cache_exit_offset=8,
+                normalized_effects=effects,
+            )
+            automaton = MprojPairedExitAutomaton(unit)
+            key = MprojDispatchKey(0, MprojIsaState.ARM, 0)
+            cases = (
+                ("nearest", 0, 0x3F80_0000, 0x3380_0000, 0x3F80_0000),
+                ("plus_inf", 1 << 22, 0x3F80_0000, 0x3380_0000, 0x3F80_0001),
+                ("minus_inf", 2 << 22, 0x3F80_0000, 0x3380_0000, 0x3F80_0000),
+                ("toward_zero", 3 << 22, 0x3F80_0000, 0x3380_0000, 0x3F80_0000),
+                ("default_nan", 1 << 25, 0x7FC1_2345, 0x3F80_0000, 0x7FC0_0000),
+                ("flush_to_zero", 1 << 24, 0x0000_0001, 0, 0),
+                ("preserve_denormal", 0, 0x0000_0001, 0, 0x0000_0001),
+            )
+            runs = []
+            for name, fpscr, left, right, expected in cases:
+                vector = bytearray(256)
+                vector[0:4] = left.to_bytes(4, "little")
+                vector[4:8] = right.to_bytes(4, "little")
+                base = self._concrete_state(key, r0=0, guest_lr=8)
+                state = replace(
+                    base,
+                    boundary=replace(
+                        base.boundary,
+                        fpscr=fpscr,
+                        vector_registers_sha256=hashlib.sha256(vector).hexdigest(),
+                    ),
+                    vector_image=bytes(vector),
+                )
+                source_run = runner.run_arm(
+                    target=runner.dispatcher.require(key),
+                    state=state,
+                    paired_exit_automaton=automaton,
+                )
+                cache_run = runner.run_cache(
+                    target=runner.dispatcher.require(key),
+                    state=state,
+                    paired_exit_automaton=automaton,
+                )
+                runs.append((name, source_run.final_state, cache_run.final_state, expected))
+
+        for name, source_state, cache_state, expected in runs:
+            with self.subTest(name=name):
+                self.assertEqual(source_state.boundary, cache_state.boundary)
+                self.assertEqual(source_state.vector_image, cache_state.vector_image)
+                self.assertEqual(
+                    int.from_bytes(source_state.vector_image[0:4], "little"),
+                    expected,
+                )
+                if name in {"nearest", "plus_inf", "minus_inf", "toward_zero"}:
+                    self.assertTrue(source_state.boundary.fpscr & (1 << 4))
+                if name == "flush_to_zero":
+                    self.assertTrue(source_state.boundary.fpscr & (1 << 7))
 
     def test_source_fp_compare_transfer_tracks_final_cpsr_writer(self) -> None:
         compare = {
@@ -7839,6 +13097,7 @@ class MilestoneRTests(unittest.TestCase):
         transfer = {
             "side": "arm32_source",
             "mnemonic": "vmrs",
+            "register_reads": ["fpscr_nzcv"],
             "register_writes": ["cpsr"],
             "operands": [
                 {"type": "register", "name": "apsr_nzcv"},
@@ -7847,6 +13106,14 @@ class MilestoneRTests(unittest.TestCase):
         }
         self.assertEqual(
             _source_fp_compare_transfer_index((compare, transfer)), 0
+        )
+        neutral = {
+            "side": "arm32_source",
+            "mnemonic": "mov",
+            "register_writes": ["r0"],
+        }
+        self.assertIsNone(
+            _source_fp_compare_transfer_index((compare, neutral, transfer))
         )
         self.assertIsNone(_source_fp_compare_transfer_index((compare,)))
         self.assertIsNone(
@@ -7863,6 +13130,85 @@ class MilestoneRTests(unittest.TestCase):
                 )
             )
         )
+        fpscr_clobber = {
+            "side": "arm32_source",
+            "mnemonic": "vmsr",
+            "register_reads": ["r0"],
+            "register_writes": ["fpscr_nzcv"],
+            "operands": [
+                {"type": "register", "name": "fpscr"},
+                {"type": "register", "name": "r0"},
+            ],
+        }
+        self.assertIsNone(
+            source_fp_compare_transfer_plan(
+                (compare, fpscr_clobber, transfer)
+            )
+        )
+        imprecise_transfer = {
+            **transfer,
+            "register_reads": [],
+            "operands": [{"type": "register", "name": "fpscr"}],
+        }
+        self.assertIsNone(
+            source_fp_compare_transfer_plan((compare, imprecise_transfer))
+        )
+
+        adjacent_manifest = mproj_semantic_repair_manifest(
+            SimpleNamespace(
+                unit_id="1" * 64,
+                normalized_effects=(compare, transfer),
+            )
+        )
+        self.assertEqual(
+            adjacent_manifest["fp_flag_ownership_version"],
+            MPROJ_FP_FLAG_OWNERSHIP_VERSION,
+        )
+        self.assertIn(
+            "adjacent_vcmp_vmrs_transfer",
+            adjacent_manifest["semantic_features"],
+        )
+        clobbered_manifest = mproj_semantic_repair_manifest(
+            SimpleNamespace(
+                unit_id="2" * 64,
+                normalized_effects=(compare, fpscr_clobber, transfer),
+            )
+        )
+        self.assertNotIn(
+            "source_vmrs_ownership",
+            clobbered_manifest.get("semantic_features", ()),
+        )
+
+        import capstone
+
+        decoder = capstone.Cs(
+            capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+        )
+        decoder.detail = True
+
+        def decoded(code: bytes) -> dict[int, object]:
+            return {item.address: item for item in decoder.disasm(code, 4)}
+
+        exact_plan = source_fp_compare_transfer_plan((compare, transfer))
+        self.assertIsNotNone(exact_plan)
+        shape_unit = SimpleNamespace(
+            cache_start=4,
+            cache_end=8,
+            normalized_effects=(compare, transfer),
+        )
+        _validate_fp_transfer_cache_shape(
+            shape_unit,
+            decoded(bytes.fromhex("1020211e")),  # fcmpe s0,s1
+            exact_plan,
+        )
+        with self.assertRaisesRegex(
+            MprojCacheError, "compare signaling or precision differs"
+        ):
+            _validate_fp_transfer_cache_shape(
+                shape_unit,
+                decoded(bytes.fromhex("0020211e")),  # fcmp s0,s1
+                exact_plan,
+            )
 
     def test_pathwise_fp_compare_transfer_uses_last_executed_pair(self) -> None:
         compare = {
@@ -7873,8 +13219,12 @@ class MilestoneRTests(unittest.TestCase):
         transfer = {
             "side": "arm32_source",
             "mnemonic": "vmrs",
+            "register_reads": ["fpscr_nzcv"],
             "register_writes": ["cpsr"],
-            "operands": [{"type": "register", "name": "fpscr"}],
+            "operands": [
+                {"type": "register", "name": "apsr_nzcv"},
+                {"type": "register", "name": "fpscr"},
+            ],
         }
         branch = {
             "side": "arm32_source",
@@ -7907,6 +13257,67 @@ class MilestoneRTests(unittest.TestCase):
                     transfer,
                 )
             )
+        )
+
+    def test_fp_ownership_has_a_dependency_scoped_execution_cache_key(self) -> None:
+        neutral = _verification_unit(
+            source_pc=0x1000,
+            cache_start=0,
+            exit_pc=0x1004,
+        )
+        compare = {
+            "side": "arm32_source",
+            "mnemonic": "vcmpe.f32",
+            "register_writes": ["fpscr_nzcv"],
+        }
+        transfer = {
+            "side": "arm32_source",
+            "mnemonic": "vmrs",
+            "register_reads": ["fpscr_nzcv"],
+            "register_writes": ["cpsr"],
+            "operands": [
+                {"type": "register", "name": "apsr_nzcv"},
+                {"type": "register", "name": "fpscr"},
+            ],
+        }
+        fp_unit = _verification_unit(
+            source_pc=0x2000,
+            cache_start=4,
+            exit_pc=0x2004,
+            normalized_effects=(compare, transfer),
+        )
+
+        def key(unit: MprojVerificationUnit) -> MprojExecutionCacheKey:
+            return MprojExecutionCacheKey.create(
+                unit=unit,
+                backend_manifest={"backend": "fixture", "backend_id": "f" * 64},
+                differential_contract_id="e" * 64,
+                obligation_id="d" * 64,
+                recipe_id="c" * 64,
+                deterministic_seed=1,
+                runner_limits={"instruction_limit": 1},
+            )
+
+        neutral_key = key(neutral)
+        fp_key = key(fp_unit)
+        self.assertEqual(neutral_key.repair_family, "none")
+        self.assertEqual(
+            neutral_key.repair_component_id,
+            stable_digest(
+                {
+                    "repair_version": None,
+                    "repair_family": "none",
+                    "repair_plan_id": None,
+                }
+            ),
+        )
+        self.assertEqual(
+            fp_key.repair_family,
+            "fp_flag_transfer_source_ordinal+fp_semantics",
+        )
+        self.assertNotEqual(
+            fp_key.repair_component_id,
+            neutral_key.repair_component_id,
         )
 
     def test_vmrs_owned_fp_flags_remain_live_for_cache_branch(self) -> None:
@@ -7995,6 +13406,93 @@ class MilestoneRTests(unittest.TestCase):
         self.assertTrue({"nzcv:0", "nzcv:f"} <= fp_families)
         self.assertIn("guest_cpsr_nzcv_live", integer_classes)
         self.assertNotIn("cache_temporary_nzcv_noninterference", integer_classes)
+
+    def test_verification_unit_pc_equation_and_completion_suffix_fail_closed(self) -> None:
+        import capstone
+
+        decoder = capstone.Cs(
+            capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+        )
+        decoder.detail = True
+
+        pc_code = bytes.fromhex("8fc31f51ef714551e201040b")
+        pc_decoded = {
+            instruction.address: instruction
+            for instruction in decoder.disasm(pc_code, 0)
+        }
+        pc_effect = {
+            "side": "arm32_source",
+            "guest_pc": "0x88808",
+            "isa_state": "arm",
+            "mnemonic": "add",
+            "operands": [
+                {"type": "register", "name": "r2"},
+                {"type": "register", "name": "pc"},
+                {"type": "register", "name": "r4"},
+            ],
+        }
+        unit = SimpleNamespace(
+            cache_start=0,
+            cache_end=len(pc_code),
+            normalized_effects=(pc_effect,),
+        )
+        runner = object.__new__(MprojUnicornBoundaryRunner)
+        runner.elf_regions = ()
+        expected = (0x88810 + 0x7F0 + (0x15C << 12)) & 0xFFFF_FFFF
+        self.assertEqual(
+            runner._recover_unit_pc_bookkeeping_from_literals(
+                unit=unit, decoded=pc_decoded
+            ),
+            expected,
+        )
+
+        wrong_addend = bytes.fromhex("8fc31f51ef714551e201030b")
+        self.assertIsNone(
+            runner._recover_unit_pc_bookkeeping_from_literals(
+                unit=unit,
+                decoded={
+                    instruction.address: instruction
+                    for instruction in decoder.disasm(wrong_addend, 0)
+                },
+            )
+        )
+
+        completion_code = bytes.fromhex("c000000b21a01411")
+        completion_decoded = {
+            instruction.address: instruction
+            for instruction in decoder.disasm(completion_code, 0)
+        }
+        completion_effect = {
+            "side": "arm32_source",
+            "mnemonic": "add",
+            "register_writes": ["r0"],
+            "operands": [
+                {"type": "register", "name": "r0"},
+                {"type": "register", "name": "r6"},
+                {"type": "register", "name": "r0"},
+            ],
+        }
+        completion_unit = SimpleNamespace(
+            cache_start=0,
+            cache_end=len(completion_code),
+            normalized_effects=(completion_effect,),
+        )
+        self.assertEqual(
+            _unpaired_trailing_gpr_definition(
+                unit=completion_unit, decoded=completion_decoded
+            ),
+            (4, 1),
+        )
+        flag_writing_suffix = bytes.fromhex("c000000b21a01431")
+        self.assertIsNone(
+            _unpaired_trailing_gpr_definition(
+                unit=completion_unit,
+                decoded={
+                    instruction.address: instruction
+                    for instruction in decoder.disasm(flag_writing_suffix, 0)
+                },
+            )
+        )
 
     def test_real_unicorn_vfp_and_metadata_pc_anchor_materialization(self) -> None:
         if not all(path.is_file() for path in (*REAL_CACHES, *REAL_SOURCES, RUNTIME)):
@@ -8515,7 +14013,16 @@ class MilestoneRTests(unittest.TestCase):
         neutral = SimpleNamespace(
             unit_id="1" * 64,
             normalized_effects=(
+                {"side": "arm32_source", "mnemonic": "vldr", "effect_id": "0" * 64},
+                {"side": "arm32_source", "mnemonic": "vld1.32", "effect_id": "1" * 64},
                 {"side": "arm32_source", "mnemonic": "smlabb", "effect_id": "2" * 64},
+            ),
+        )
+        vmrs = SimpleNamespace(
+            unit_id="f" * 64,
+            normalized_effects=(
+                {"side": "arm32_source", "mnemonic": "vmrs", "effect_id": "e" * 64},
+                {"side": "arm32_source", "mnemonic": "smlabb", "effect_id": "d" * 64},
             ),
         )
         movs = SimpleNamespace(
@@ -8607,6 +14114,7 @@ class MilestoneRTests(unittest.TestCase):
         registers = (0, 0, 0, *([0] * 12))
 
         self.assertIsNotNone(neutral_plan)
+        self.assertIsNone(plan_mproj_nzcv_repair(vmrs))
         self.assertEqual(
             neutral_plan.apply(
                 initial_cpsr=0xB0000010,
@@ -10403,6 +15911,221 @@ class MilestoneRTests(unittest.TestCase):
                 index.effects_by_owner[0][0]["guest_pc"], "0x0"
             )
 
+    def test_runtime_slot_contract_recovers_exact_read_and_rejects_near_misses(
+        self,
+    ) -> None:
+        cache = SimpleNamespace(
+            sha256="a" * 64,
+            fragments=(
+                SimpleNamespace(
+                    code_offset_instructions=0,
+                    # ldr x16, [x20, #8]
+                    code=bytes.fromhex("900640f9"),
+                ),
+            ),
+        )
+        records = build_mproj_readonly_runtime_slot_records(
+            cache=cache,
+            fragment_index=0,
+            runtime_sha256="c" * 64,
+            cache_start=0,
+            cache_end=4,
+        )
+        self.assertEqual(len(records), 1)
+        contract = MprojRuntimeSlotContract.from_record(records[0])
+        self.assertEqual(contract.base_register_role, "x20_context")
+        self.assertEqual(contract.offset, 8)
+        self.assertEqual(contract.width, 8)
+        self.assertEqual(contract.access_class, "read")
+        self.assertEqual(contract.semantic_source, "opaque_runtime_token")
+        self.assertEqual(records[0]["cache_instruction_offsets"], [0])
+
+        unit = _verification_unit(
+            source_pc=0x1000,
+            cache_start=0,
+            exit_pc=0x1004,
+            normalized_effects=records,
+        )
+        self.assertEqual(
+            _readonly_runtime_slot_offsets_for_unit(unit, cache),
+            frozenset({0}),
+        )
+
+        generalized = SimpleNamespace(
+            sha256="a" * 64,
+            fragments=(
+                SimpleNamespace(
+                    code_offset_instructions=0,
+                    # ldr x17, [x24, #16]
+                    code=bytes.fromhex("110b40f9"),
+                ),
+            ),
+        )
+        generalized_records = build_mproj_readonly_runtime_slot_records(
+            cache=generalized,
+            fragment_index=0,
+            runtime_sha256="c" * 64,
+            cache_start=0,
+            cache_end=4,
+        )
+        generalized_contract = MprojRuntimeSlotContract.from_record(
+            generalized_records[0]
+        )
+        self.assertEqual(
+            (generalized_contract.base_register_role, generalized_contract.offset),
+            ("x24_context", 16),
+        )
+
+        cursor_cache = SimpleNamespace(
+            sha256="a" * 64,
+            fragments=(
+                SimpleNamespace(
+                    code_offset_instructions=0,
+                    # ldp w16, w17, [x24], #8
+                    code=bytes.fromhex("1047c128"),
+                ),
+            ),
+        )
+        cursor_records = build_mproj_readonly_runtime_slot_records(
+            cache=cursor_cache,
+            fragment_index=0,
+            runtime_sha256="c" * 64,
+            cache_start=0,
+            cache_end=4,
+        )
+        self.assertEqual(
+            [(item["offset"], item["width"]) for item in cursor_records],
+            [(0, 4), (4, 4)],
+        )
+        self.assertTrue(
+            all(
+                "private_base_writeback:x24:+8" in item["effects"]
+                for item in cursor_records
+            )
+        )
+        repeated_cursor_cache = SimpleNamespace(
+            sha256="a" * 64,
+            fragments=(
+                SimpleNamespace(
+                    code_offset_instructions=0,
+                    code=bytes.fromhex("1047c1281047c128"),
+                ),
+            ),
+        )
+        repeated_cursor_records = build_mproj_readonly_runtime_slot_records(
+            cache=repeated_cursor_cache,
+            fragment_index=0,
+            runtime_sha256="c" * 64,
+            cache_start=0,
+            cache_end=8,
+        )
+        self.assertEqual(
+            [item["offset"] for item in repeated_cursor_records],
+            [0, 4, 8, 12],
+        )
+
+        consumer_cache = SimpleNamespace(
+            sha256="a" * 64,
+            fragments=(
+                SimpleNamespace(
+                    code_offset_instructions=0,
+                    # ldr x16, [x20, #8]; add x16, x16, #1
+                    code=bytes.fromhex("900640f910060091"),
+                ),
+            ),
+        )
+        consumer_record = build_mproj_readonly_runtime_slot_records(
+            cache=consumer_cache,
+            fragment_index=0,
+            runtime_sha256="c" * 64,
+            cache_start=0,
+            cache_end=8,
+        )[0]
+        self.assertNotEqual(
+            consumer_record["use_chain_digest"], records[0]["use_chain_digest"]
+        )
+
+        for code in (
+            bytes.fromhex("900600f9"),  # str x16, [x20, #8]
+            bytes.fromhex("f00640f9"),  # ldr x16, [x23, #8]
+            bytes.fromhex("800640f9"),  # ldr x0, [x20, #8]
+            bytes.fromhex("1047c228"),  # unsupported x24 cursor step of 16
+        ):
+            near_miss = SimpleNamespace(
+                sha256="a" * 64,
+                fragments=(
+                    SimpleNamespace(code_offset_instructions=0, code=code),
+                ),
+            )
+            self.assertEqual(
+                build_mproj_readonly_runtime_slot_records(
+                    cache=near_miss,
+                    fragment_index=0,
+                    runtime_sha256="c" * 64,
+                    cache_start=0,
+                    cache_end=4,
+                ),
+                (),
+            )
+
+    def test_runtime_slot_contract_gates_exact_cache_execution(self) -> None:
+        native_code = bytes.fromhex("900640f9c0035fd6")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "runtime-slot.o"
+            cache_path = root / "runtime-slot.mproj"
+            write_arm_elf(source)
+            _write_portable_cache(cache_path, source, native_code=native_code)
+            cache = parse_mproj_cache(cache_path)
+            raw_profile = bytearray(48)
+            raw_profile[32:36] = (1).to_bytes(4, "little")
+            cache = replace(
+                cache,
+                fragments=(replace(cache.fragments[0], code=native_code),),
+                binding_profiles=(MprojBindingProfile(bytes(raw_profile)),),
+            )
+            runner = MprojUnicornBoundaryRunner(
+                cache=cache,
+                source_path=source,
+                runtime_sha256="c" * 64,
+            )
+            fragment = cache.fragments[0]
+            cache_start = fragment.code_offset_instructions * 4
+            records = build_mproj_readonly_runtime_slot_records(
+                cache=cache,
+                fragment_index=0,
+                runtime_sha256="c" * 64,
+                cache_start=cache_start,
+                cache_end=cache_start + 4,
+            )
+            contracted = _verification_unit(
+                source_pc=0,
+                cache_start=cache_start,
+                exit_pc=4,
+                cache_sha256=cache.sha256,
+                source_sha256=runner.source_sha256,
+                cache_size=4,
+                cache_exit_offset=cache_start + 4,
+                normalized_effects=records,
+            )
+            key = MprojDispatchKey(0, MprojIsaState.ARM, 0)
+            state = self._concrete_state(key, r0=0, guest_lr=4)
+            plain_run = runner.run_cache(
+                target=runner.dispatcher.require(key),
+                state=state,
+            )
+            contracted_run = runner.run_cache(
+                target=runner.dispatcher.require(key),
+                state=state,
+                paired_exit_automaton=MprojPairedExitAutomaton(contracted),
+            )
+
+        self.assertEqual(plain_run.exit_reason, MprojExitReason.RUNTIME_HELPER)
+        self.assertEqual(
+            contracted_run.exit_reason, MprojExitReason.FRAGMENT_EXIT
+        )
+        self.assertEqual(contracted_run.instruction_count, 1)
+
     def test_guest_q_register_contract_is_exact_and_fail_closed(self) -> None:
         cache_sha256 = "a" * 64
         runtime_sha256 = "c" * 64
@@ -10461,6 +16184,37 @@ class MilestoneRTests(unittest.TestCase):
             .register_contracts_by_fragment,
             {},
         )
+
+        legacy_cache = SimpleNamespace(
+            sha256=cache_sha256,
+            fragments=(SimpleNamespace(
+                code_offset_instructions=1,
+                code=bytes.fromhex("0000002b73769f1a"),
+            ),),
+        )
+        legacy_unit = SimpleNamespace(
+            cache_sha256=cache_sha256,
+            runtime_sha256=runtime_sha256,
+            owner_fragment_index=0,
+            cache_start=4,
+            cache_end=12,
+            normalized_effects=(
+                {"side": "arm32_source", "mnemonic": "smlabb"},
+            ),
+        )
+        recovered = _guest_q_contract_for_unit(legacy_unit, cache=legacy_cache)
+        self.assertIsNotNone(recovered)
+        self.assertEqual(recovered.instruction_offsets, (8,))
+        self.assertIsNone(_guest_q_contract_for_unit(
+            SimpleNamespace(**{
+                **vars(legacy_unit),
+                "normalized_effects": (
+                {"side": "arm32_source", "mnemonic": "smlabb"},
+                {"side": "arm32_source", "mnemonic": "smlabb"},
+                ),
+            }),
+            cache=legacy_cache,
+        ))
 
     def test_guest_q_recipe_materialization_and_unit_contract_validation(self) -> None:
         recipes = {

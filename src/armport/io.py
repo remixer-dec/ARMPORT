@@ -5,15 +5,17 @@ from __future__ import annotations
 import gzip
 import hashlib
 import heapq
+import io
 import json
 import os
 import re
 import shutil
 import tempfile
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
+from .mproj_unicorn_resources import _measured
 
 
 JSONL_INDEX_SCHEMA_VERSION = 1
@@ -31,69 +33,75 @@ def write_json(path: Path, value: Any) -> None:
     _atomic_text(path, json.dumps(value, indent=2, sort_keys=True) + "\n")
 
 
-def read_jsonl(path: Path) -> Iterator[dict[str, Any]]:
+def read_jsonl(
+    path: Path,
+    *,
+    progress_callback: Callable[[int, int], None] | None = None,
+) -> Iterator[dict[str, Any]]:
     # Content-addressed caches are sometimes deliberately stored at an opaque
     # extensionless path.  Their writer still emits a reproducible gzip member,
     # so relying on the filename alone makes the first build succeed and the
     # next cache load fail as UTF-8.  Honor the conventional suffix, but also
     # recognize the gzip magic bytes for opaque cache names.
-    with path.open("rb") as probe:
-        compressed = path.suffix == ".gz" or probe.read(2) == b"\x1f\x8b"
-    handle_context = (
-        gzip.open(path, "rt", encoding="utf-8")
-        if compressed
-        else path.open("r", encoding="utf-8")
-    )
-    with handle_context as handle:
-        for line_number, line in enumerate(handle, 1):
-            if not line.strip():
-                continue
-            value = json.loads(line)
-            if not isinstance(value, dict):
-                raise ValueError(f"{path}:{line_number} is not a JSON object")
-            yield value
+    with path.open("rb") as raw:
+        total_bytes = os.fstat(raw.fileno()).st_size
+        compressed = path.suffix == ".gz" or raw.read(2) == b"\x1f\x8b"
+        raw.seek(0)
+        if progress_callback is not None:
+            progress_callback(0, total_bytes)
+        stream = gzip.GzipFile(fileobj=raw, mode="rb") if compressed else raw
+        with io.TextIOWrapper(stream, encoding="utf-8") as handle:
+            for line_number, line in enumerate(handle, 1):
+                if not line.strip():
+                    continue
+                value = json.loads(line)
+                if not isinstance(value, dict):
+                    raise ValueError(f"{path}:{line_number} is not a JSON object")
+                yield value
+                if progress_callback is not None:
+                    # Read-ahead can reach EOF before the final record is
+                    # processed. Reserve completion for iterator exhaustion.
+                    progress_callback(min(raw.tell(), max(0, total_bytes - 1)), total_bytes)
+            if progress_callback is not None:
+                progress_callback(total_bytes, total_bytes)
 
 
 def write_jsonl(path: Path, values: Iterable[dict[str, Any]]) -> None:
     """Atomically stream canonical JSONL without materializing the corpus."""
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-    )
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            for value in values:
-                handle.write(_jsonl_record(value))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        try:
-            os.unlink(temporary)
-        except FileNotFoundError:
-            pass
-        raise
+    _write_serialized_jsonl(path, (_jsonl_record(value) for value in values), compressed=False)
 
 
 def write_gzip_jsonl(path: Path, values: Iterable[dict[str, Any]]) -> None:
     """Atomically stream canonical JSONL into a reproducible gzip member."""
 
+    _write_serialized_jsonl(path, (_jsonl_record(value) for value in values), compressed=True)
+
+
+def _write_serialized_jsonl(
+    path: Path, lines: Iterable[bytes], *, compressed: bool
+) -> None:
+    """Publish already canonical lines using the existing atomic protocol."""
+
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
     )
     try:
         with os.fdopen(descriptor, "wb") as handle:
-            with gzip.GzipFile(
-                filename="",
-                mode="wb",
-                compresslevel=9,
-                fileobj=handle,
-                mtime=0,
-            ) as compressed:
-                for value in values:
-                    compressed.write(_jsonl_record(value))
+            if compressed:
+                with gzip.GzipFile(
+                    filename="",
+                    mode="wb",
+                    compresslevel=9,
+                    fileobj=handle,
+                    mtime=0,
+                ) as stream:
+                    for line in lines:
+                        stream.write(line)
+            else:
+                for line in lines:
+                    handle.write(line)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
@@ -155,7 +163,7 @@ class CanonicalJsonlSpool:
         digest.update(b"[")
         count = 0
 
-        def values() -> Iterator[dict[str, Any]]:
+        def lines() -> Iterator[bytes]:
             nonlocal count
             previous: str | None = None
             previous_value: dict[str, Any] | None = None
@@ -169,14 +177,12 @@ class CanonicalJsonlSpool:
                 previous_value = value
                 if count:
                     digest.update(b",")
-                digest.update(_canonical_json(value))
+                canonical = _canonical_json(value)
+                digest.update(canonical)
                 count += 1
-                yield value
+                yield canonical + b"\n"
 
-        if path.suffix == ".gz":
-            write_gzip_jsonl(path, values())
-        else:
-            write_jsonl(path, values())
+        _write_serialized_jsonl(path, lines(), compressed=path.suffix == ".gz")
         digest.update(b"]")
         return {"records": count, "stable_digest": digest.hexdigest()}
 
@@ -514,10 +520,12 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+@_measured("identity")
 def stable_digest(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value)).hexdigest()
 
 
+@_measured("serialization", byte_result=True)
 def _canonical_json(value: Any) -> bytes:
     return json.dumps(
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=True

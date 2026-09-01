@@ -6,11 +6,14 @@ import copy
 import gzip
 import json
 import os
+import tempfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .io import stable_digest
+from .mproj_unicorn_resources import _measured
 
 
 MPROJ_UNIT_RESULT_CACHE_SCHEMA_VERSION = 2
@@ -52,28 +55,48 @@ class MprojUnitResultCache:
         self.root = root.resolve() / MPROJ_UNIT_RESULT_CACHE_VERSION
         self.hits = 0
         self.compatibility_hits = 0
+        self.artifact_rebind_hits = 0
+        self.recovery_hits = 0
         self.misses = 0
         self.rejected = 0
         self.writes = 0
+        self.write_failures = 0
+        self._repair_keys: set[MprojUnitResultCacheKey] = set()
+        self._recovery_index: dict[MprojUnitResultCacheKey, tuple[Path, ...]] = {}
+        self._has_recovery = (self.root / "recovered").is_dir()
         self._compatible_plans = _compatible_plan_records(compatible_plans)
 
-    def load(self, key: MprojUnitResultCacheKey) -> dict[str, Any] | None:
-        path = self._path(key)
+    def _read_record(self, key: MprojUnitResultCacheKey, path: Path) -> dict[str, Any] | None:
         try:
             record = json.loads(gzip.decompress(path.read_bytes()).decode("utf-8"))
+            if not isinstance(record, dict):
+                raise ValueError("cache record must be an object")
+            body = {name: value for name, value in record.items() if name != "entry_id"}
+            if not self._valid_record(record, body=body, key=key):
+                raise ValueError("cache record differs")
         except FileNotFoundError:
-            self.misses += 1
             return None
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        except (OSError, EOFError, zlib.error, UnicodeError, ValueError, TypeError):
             self.rejected += 1
             return None
-        body = {name: value for name, value in record.items() if name != "entry_id"}
-        if not self._valid_record(record, body=body, key=key):
-            self.rejected += 1
+        return record
+
+    @_measured("unit_cache_read")
+    def load(self, key: MprojUnitResultCacheKey) -> dict[str, Any] | None:
+        rejected_before = self.rejected
+        record = self._read_record(key, self._path(key))
+        if record is None:
+            if self.rejected == rejected_before:
+                self.misses += 1
+            else:
+                self._repair_keys.add(key)
             return None
         self.hits += 1
-        return copy.deepcopy(record)
+        # Parsing creates a fresh object graph for this call. Validation keeps
+        # no aliases to it, so ownership can pass directly to the caller.
+        return record
 
+    @_measured("compatible_unit_cache_read")
     def load_compatible(
         self,
         key: MprojUnitResultCacheKey,
@@ -89,21 +112,14 @@ class MprojUnitResultCache:
         if compatible["source_guest_pcs"] != current_pcs:
             self.rejected += 1
             return None
+        if compatible["plan_id"] == key.plan_id:
+            return None
         legacy_key = MprojUnitResultCacheKey(
             unit_id=key.unit_id,
             plan_id=compatible["plan_id"],
         )
-        path = self._path(legacy_key)
-        try:
-            record = json.loads(gzip.decompress(path.read_bytes()).decode("utf-8"))
-        except FileNotFoundError:
-            return None
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            self.rejected += 1
-            return None
-        body = {name: value for name, value in record.items() if name != "entry_id"}
-        if not self._valid_record(record, body=body, key=legacy_key):
-            self.rejected += 1
+        record = self._read_record(legacy_key, self._path(legacy_key))
+        if record is None:
             return None
         if self.misses <= 0:
             raise RuntimeError(
@@ -112,8 +128,56 @@ class MprojUnitResultCache:
         self.misses -= 1
         self.hits += 1
         self.compatibility_hits += 1
-        return copy.deepcopy(record)
+        return record
 
+    def candidates(
+        self, key: MprojUnitResultCacheKey, *, source_guest_pcs: Iterable[int],
+        allow_compatible: bool = True,
+    ) -> Iterable[tuple[dict[str, Any], str]]:
+        """Yield exact, recovered, then explicitly allowed historical results.
+
+        The consumer must validate each candidate before emitting evidence and
+        call reject_loaded before requesting another. Good primary hits take
+        one read; recovery directories are indexed only for missed/rejected keys.
+        """
+
+        rejected_before = self.rejected
+        record = self.load(key)
+        exact_miss = record is None and self.rejected == rejected_before
+        if record is not None:
+            yield record, "exact"
+            if key not in self._repair_keys:
+                return
+        if self._has_recovery:
+            if key not in self._recovery_index:
+                try:
+                    self._recovery_index[key] = tuple(sorted(
+                        self._recovery_directory(key).glob("*.json.gz")
+                    ))
+                except OSError:
+                    self.rejected += 1
+                    self._recovery_index[key] = ()
+            for path in self._recovery_index[key]:
+                record = self._read_record(key, path)
+                if record is None:
+                    continue
+                if path.name.split(".", 1)[0] != record["entry_id"]:
+                    self.rejected += 1
+                    continue
+                if exact_miss:
+                    self.misses -= 1
+                    exact_miss = False
+                self.hits += 1
+                self.recovery_hits += 1
+                yield record, "recovered"
+        # An invalid exact result must be reexecuted under the current plan;
+        # historical compatibility is never a fallback around that rejection.
+        if allow_compatible and exact_miss and self.rejected == rejected_before:
+            record = self.load_compatible(key, source_guest_pcs=source_guest_pcs)
+            if record is not None:
+                yield record, "compatible"
+
+    @_measured("unit_cache_write")
     def store(
         self,
         key: MprojUnitResultCacheKey,
@@ -154,50 +218,89 @@ class MprojUnitResultCache:
         record = {**body, "entry_id": stable_digest(body)}
         if not self._valid_record(record, body=body, key=key):
             raise ValueError("MPROJ_UNIT_RESULT_CACHE_WRITE: invalid result")
-        path = self._path(key)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        recovering = key in self._repair_keys
+        path = (
+            self._recovery_directory(key) / f"{record['entry_id']}.json.gz"
+            if recovering else self._path(key)
+        )
         data = gzip.compress(
             (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode(),
             compresslevel=6,
             mtime=0,
         )
         published = False
+        temporary = None
         try:
-            with temporary.open("xb") as stream:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            descriptor, name = tempfile.mkstemp(prefix=".unit-result-", suffix=".tmp", dir=path.parent)
+            temporary = Path(name)
+            with os.fdopen(descriptor, "wb") as stream:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
+            if recovering:
+                # A previously repaired copy may itself have been damaged.
+                # Append atomically with the existing entry identity plus a
+                # unique filename; never overwrite any retained bytes.
+                path = path.with_name(f"{record['entry_id']}.{temporary.stem.lstrip('.')}.json.gz")
             try:
                 os.link(temporary, path)
                 published = True
             except FileExistsError:
                 pass
+        except OSError:
+            # Evidence is already computed. An optional cache write must not
+            # discard that work; cache-replay gates still require real reads.
+            self.write_failures += 1
         finally:
-            if temporary.exists():
-                temporary.unlink()
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    self.write_failures += 1
         self.writes += int(published)
+        if recovering and published:
+            self._has_recovery = True
+            self._recovery_index.pop(key, None)
         return record
 
     def summary(self) -> dict[str, int]:
         return {
             "hits": self.hits,
             "compatibility_hits": self.compatibility_hits,
+            "artifact_rebind_hits": self.artifact_rebind_hits,
+            "recovery_hits": self.recovery_hits,
             "misses": self.misses,
             "rejected_entries": self.rejected,
             "writes": self.writes,
+            "write_failures": self.write_failures,
         }
 
-    def reject_loaded(self) -> None:
+    def reject_loaded(
+        self, *, key: MprojUnitResultCacheKey | None = None,
+        compatible: bool = False, recovered: bool = False,
+    ) -> None:
         """Convert a structurally valid hit into a semantic rejection."""
 
-        if self.hits <= 0:
+        if (
+            self.hits <= 0 or (compatible and self.compatibility_hits <= 0)
+            or (recovered and self.recovery_hits <= 0)
+        ):
             raise RuntimeError("MPROJ_UNIT_RESULT_CACHE: no loaded hit to reject")
         self.hits -= 1
+        self.compatibility_hits -= int(compatible)
+        self.recovery_hits -= int(recovered)
         self.rejected += 1
+        if key is not None and not compatible:
+            self._repair_keys.add(key)
 
     def _path(self, key: MprojUnitResultCacheKey) -> Path:
         return self.root / key.plan_id[:2] / f"{key.plan_id}.json.gz"
+
+    def _recovery_directory(self, key: MprojUnitResultCacheKey) -> Path:
+        # Reuse the existing entry identity. Original records, keys, schema,
+        # and namespace stay intact; only freshly validated replacements append.
+        return self.root / "recovered" / key.plan_id[:2] / key.plan_id
 
     @staticmethod
     def _valid_record(
@@ -218,8 +321,8 @@ class MprojUnitResultCache:
             and record.get("key") == key.as_record()
             and record.get("entry_id") == stable_digest(body)
             and isinstance(execution_ids, list)
-            and execution_ids == sorted(execution_ids)
             and all(isinstance(value, str) and len(value) == 64 for value in execution_ids)
+            and execution_ids == sorted(execution_ids)
             and len(set(execution_ids)) == len(execution_ids)
             and isinstance(witnesses, list)
             and all(isinstance(value, dict) for value in witnesses)

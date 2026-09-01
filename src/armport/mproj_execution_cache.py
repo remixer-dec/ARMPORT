@@ -11,7 +11,17 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .io import stable_digest
+from .mproj_unicorn_resources import _measured
 from .mproj_bridge import MprojCacheError
+from .mproj_flag_ownership import (
+    MPROJ_FP_FLAG_OWNERSHIP_VERSION,
+    MPROJ_PATHWISE_FP_FLAG_OWNERSHIP_VERSION,
+    source_fp_compare_transfer_plan,
+)
+from .mproj_fp_semantics import (
+    mproj_fp_semantics_version,
+    mproj_fp_unit_source_opcodes,
+)
 from .mproj_semantic_repair import (
     MPROJ_SEMANTIC_REPAIR_VERSION,
     mproj_unit_may_use_integer_flag_step_repair,
@@ -22,6 +32,7 @@ from .mproj_verification_ir import MprojVerificationUnit
 
 MPROJ_EXECUTION_CACHE_SCHEMA_VERSION = 1
 MPROJ_EXECUTION_CACHE_VERSION = "unit-obligation-content-addressed-gzip-v3-directed-faults"
+MPROJ_MEMORY_PREDICATE_GUARD_VERSION = "native-inverse-guard-v2-companions"
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,12 +69,37 @@ class MprojExecutionCacheKey:
         backend_component_id = stable_digest(core)
         plan = plan_mproj_nzcv_repair(unit)
         integer_steps = mproj_unit_may_use_integer_flag_step_repair(unit)
+        fp_transfer = source_fp_compare_transfer_plan(unit.normalized_effects)
+        fp_opcodes = mproj_fp_unit_source_opcodes(unit.normalized_effects)
+        memory_predicate_guard = any(
+            str(access.get("source_condition", "al")) != "al"
+            for access in unit.memory_accesses
+        )
         repair_family = plan.family if plan is not None else "none"
         if integer_steps:
             repair_family = (
                 f"{repair_family}+integer_flag_steps"
                 if repair_family != "none"
                 else "integer_flag_steps"
+            )
+        if fp_transfer is not None:
+            fp_family = f"fp_flag_transfer_{fp_transfer.selection}"
+            repair_family = (
+                f"{repair_family}+{fp_family}"
+                if repair_family != "none"
+                else fp_family
+            )
+        if fp_opcodes:
+            repair_family = (
+                f"{repair_family}+fp_semantics"
+                if repair_family != "none"
+                else "fp_semantics"
+            )
+        if memory_predicate_guard:
+            repair_family = (
+                f"{repair_family}+memory_predicate_guard"
+                if repair_family != "none"
+                else "memory_predicate_guard"
             )
         repair_body = {
             "repair_version": (
@@ -76,6 +112,26 @@ class MprojExecutionCacheKey:
         }
         if integer_steps:
             repair_body["integer_flag_steps"] = True
+        if fp_transfer is not None:
+            repair_body["fp_flag_transfer"] = {
+                "ownership_version": (
+                    MPROJ_PATHWISE_FP_FLAG_OWNERSHIP_VERSION
+                    if fp_transfer.selection == "last_executed"
+                    else MPROJ_FP_FLAG_OWNERSHIP_VERSION
+                ),
+                "selection": fp_transfer.selection,
+                "source_compare_count": fp_transfer.source_compare_count,
+                "source_compare_ordinal": fp_transfer.source_compare_ordinal,
+            }
+        if fp_opcodes:
+            repair_body["fp_semantics"] = {
+                "version": mproj_fp_semantics_version(unit.normalized_effects),
+                "families": sorted({opcode.family for opcode in fp_opcodes}),
+            }
+        if memory_predicate_guard:
+            repair_body["memory_predicate_guard"] = (
+                MPROJ_MEMORY_PREDICATE_GUARD_VERSION
+            )
         repair_component_id = stable_digest(repair_body)
         limits = dict(sorted((str(key), int(value)) for key, value in runner_limits.items()))
         if deterministic_seed < 0 or any(value <= 0 for value in limits.values()):
@@ -134,6 +190,7 @@ class MprojExecutionCache:
         self.misses = 0
         self.writes = 0
 
+    @_measured("execution_cache_read")
     def load(self, key: MprojExecutionCacheKey) -> dict[str, Any] | None:
         path = self._path(key.cache_key)
         try:
@@ -156,6 +213,7 @@ class MprojExecutionCache:
         self.hits += 1
         return copy.deepcopy(record)
 
+    @_measured("execution_cache_write")
     def store(
         self,
         key: MprojExecutionCacheKey,

@@ -14,7 +14,7 @@ from .mproj_bridge import MprojCacheError
 
 MPROJ_MEMORY_EVENT_SCHEMA_VERSION = 1
 MPROJ_MEMORY_EVENT_CONTRACT_VERSION = (
-    "typed-ordered-memory-v3-predicated-outcomes"
+    "typed-ordered-memory-v4-proven-neon-fault-chunks"
 )
 
 
@@ -293,10 +293,12 @@ def source_memory_events(effect: Mapping[str, Any]) -> tuple[dict[str, Any], ...
     mnemonic = _normalized_arm_memory_mnemonic(encoded)
     condition = arm_condition_from_mnemonic(encoded, mnemonic)
     operands = tuple(effect.get("operands", ()))
-    memory = next(
-        (item for item in operands if isinstance(item, Mapping) and item.get("type") == "memory"),
-        None,
+    memories = tuple(
+        item
+        for item in operands
+        if isinstance(item, Mapping) and item.get("type") == "memory"
     )
+    memory = memories[0] if len(memories) == 1 else None
     exclusive_read = mnemonic.startswith(("ldrex", "ldaex"))
     exclusive_write = mnemonic.startswith(("strex", "stlex"))
     atomic_rmw = mnemonic.startswith("swp")
@@ -329,7 +331,7 @@ def source_memory_events(effect: Mapping[str, Any]) -> tuple[dict[str, Any], ...
         )
         if address is None:
             return ()
-        addresses, size = [address], scalar_size
+        addresses, sizes = [address], [scalar_size]
     elif mnemonic.startswith(("vldr", "vstr", "vld1.", "vst1.")):
         if memory is None or not registers or memory.get("index") is not None:
             return ()
@@ -337,11 +339,12 @@ def source_memory_events(effect: Mapping[str, Any]) -> tuple[dict[str, Any], ...
         if mnemonic.startswith(("vldr", "vstr")):
             if len(names) != 1 or not names[0].startswith(("s", "d")):
                 return ()
-            size = 4 if names[0].startswith("s") else 8
+            sizes = [4 if names[0].startswith("s") else 8]
         else:
-            if any(not name.startswith(("d", "q")) for name in names):
+            d_registers = _source_neon_structure_d_registers(names)
+            if d_registers is None:
                 return ()
-            size = sum(8 if name.startswith("d") else 16 for name in names)
+            sizes = [8] * len(d_registers)
         address = _source_scalar_address(
             effect=effect,
             base=str(memory.get("base") or "").lower(),
@@ -350,7 +353,18 @@ def source_memory_events(effect: Mapping[str, Any]) -> tuple[dict[str, Any], ...
         )
         if address is None:
             return ()
-        addresses = [address]
+        addresses = [
+            (
+                {"absolute": int(address["absolute"]) + 8 * ordinal}
+                if "absolute" in address
+                else {
+                    **address,
+                    "displacement": int(address.get("displacement", 0))
+                    + 8 * ordinal,
+                }
+            )
+            for ordinal in range(len(sizes))
+        ]
     elif mnemonic.startswith(("ldm", "stm")) or mnemonic in {"push", "pop"}:
         if mnemonic in {"push", "pop"}:
             base, transferred = "sp", registers
@@ -369,7 +383,7 @@ def source_memory_events(effect: Mapping[str, Any]) -> tuple[dict[str, Any], ...
             {"base": base, "index": None, "displacement": displacement + 4 * ordinal, "scale": 1, "shift_type": 0, "shift_value": 0}
             for ordinal in range(len(transferred))
         ]
-        size = 4
+        sizes = [4] * len(addresses)
     else:
         if memory is None:
             return ()
@@ -386,7 +400,7 @@ def source_memory_events(effect: Mapping[str, Any]) -> tuple[dict[str, Any], ...
             ({"absolute": int(address["absolute"]) + scalar_size * ordinal} if "absolute" in address else {**address, "displacement": int(address.get("displacement", 0)) + scalar_size * ordinal})
             for ordinal in range(count)
         ]
-        size = scalar_size
+        sizes = [scalar_size] * len(addresses)
     semantic_kind = (
         "exclusive-read"
         if exclusive_read
@@ -425,6 +439,11 @@ def source_memory_events(effect: Mapping[str, Any]) -> tuple[dict[str, Any], ...
             "exclusive_monitor_identity": "guest-exclusive-monitor" if exclusive_read or exclusive_write else None,
             "status_result_register": status_register,
             "source_condition": condition,
+            "fault_granularity": (
+                "ordered-d-register-8-byte-v1"
+                if mnemonic.startswith(("vld1.", "vst1."))
+                else None
+            ),
             "predicate_outcomes": (
                 predicated_memory_outcomes(
                     effect_id=str(effect["effect_id"]),
@@ -434,8 +453,30 @@ def source_memory_events(effect: Mapping[str, Any]) -> tuple[dict[str, Any], ...
                 else ()
             ),
         }
-        for ordinal, address in enumerate(addresses)
+        for ordinal, (address, size) in enumerate(zip(addresses, sizes, strict=True))
     )
+
+
+def _source_neon_structure_d_registers(
+    names: list[str],
+) -> tuple[int, ...] | None:
+    """Return one or two contiguous D-register lanes for a VLD1/VST1 list."""
+
+    lanes: list[int] = []
+    for name in names:
+        if len(name) < 2 or not name[1:].isdigit():
+            return None
+        index = int(name[1:])
+        if name.startswith("d") and 0 <= index < 32:
+            lanes.append(index)
+        elif name.startswith("q") and 0 <= index < 16:
+            lanes.extend((index * 2, index * 2 + 1))
+        else:
+            return None
+    if len(lanes) not in {1, 2}:
+        return None
+    first = lanes[0]
+    return tuple(lanes) if lanes == list(range(first, first + len(lanes))) else None
 
 
 def cache_memory_events(instruction: Any) -> tuple[dict[str, Any], ...]:
@@ -485,7 +526,16 @@ def cache_memory_events(instruction: Any) -> tuple[dict[str, Any], ...]:
         widths = {"b": 1, "h": 2, "s": 4, "d": 8}
         if len(arrangements) != len(names):
             return ()
-        sizes = [sum(int(lanes) * widths[kind] for lanes, kind in arrangements)]
+        register_sizes = tuple(
+            int(lane_count) * widths[kind]
+            for lane_count, kind in arrangements
+        )
+        if any(size not in {8, 16} for size in register_sizes):
+            return ()
+        total_size = sum(register_sizes)
+        if total_size not in {8, 16}:
+            return ()
+        sizes = [8] * (total_size // 8)
     elif any(not name.startswith(("w", "x", "s", "d", "q")) for name in names):
         return ()
     elif mnemonic.startswith(("ldrb", "ldurb", "ldrsb", "ldursb", "strb", "sturb")) or mnemonic.endswith("b") and semantic_kind != "ordinary":
@@ -511,6 +561,9 @@ def cache_memory_events(instruction: Any) -> tuple[dict[str, Any], ...]:
             "memory_ordering": ordering,
             "exclusive_monitor_identity": "guest-exclusive-monitor" if semantic_kind.startswith("exclusive") else None,
             "status_result_register": status_register,
+            "fault_granularity": (
+                "ordered-d-register-8-byte-v1" if vector_structure else None
+            ),
         }
         for ordinal, size in enumerate(sizes)
     )
@@ -537,6 +590,10 @@ def _pair_or_coalesce_memory_events(
             if source.get("memory_ordering", "relaxed") != cache_event.get("memory_ordering", "relaxed"):
                 return None
             if source.get("exclusive_monitor_identity") != cache_event.get("exclusive_monitor_identity"):
+                return None
+            if source.get("fault_granularity") != cache_event.get(
+                "fault_granularity"
+            ):
                 return None
             source_result = source.get("status_result_register")
             cache_result = cache_event.get("status_result_register")
@@ -629,6 +686,7 @@ def _relative_memory_event_key(
         event.get("memory_ordering", "relaxed"),
         event.get("exclusive_monitor_identity"),
         status_result is not None,
+        event.get("fault_granularity"),
     )
 
 

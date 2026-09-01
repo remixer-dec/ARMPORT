@@ -6,10 +6,12 @@ import hashlib
 import gc
 from collections import Counter
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import Any
 
 from .io import stable_digest
+from .mproj_unicorn_resources import _measured
 from .mproj_block_anchors import MprojBlockAnchor
 from .mproj_bridge import MprojCacheError
 from .mproj_differential import (
@@ -196,8 +198,9 @@ class MprojVerificationUnitCaseExecution:
     source_observation: MprojDifferentialObservation
     paired_exit_result: MprojPairedExitResult
     differential_result: MprojDifferentialResult
+    _record_items: tuple[tuple[str, Any], ...] = field(init=False, repr=False, compare=False)
 
-    def as_record(self) -> dict[str, Any]:
+    def __post_init__(self) -> None:
         body = {
             "schema_version": MPROJ_CAMPAIGN_SCHEMA_VERSION,
             "campaign_version": MPROJ_CAMPAIGN_VERSION,
@@ -215,9 +218,46 @@ class MprojVerificationUnitCaseExecution:
             "differential_result_id": self.differential_result.result_id,
             "status": "passed" if self.differential_result.passed else "failed",
         }
-        return {**body, "execution_id": stable_digest(body)}
+        object.__setattr__(self, "_record_items", tuple(
+            {**body, "execution_id": stable_digest(body)}.items()
+        ))
+
+    def as_record(self) -> dict[str, Any]:
+        return dict(self._record_items)
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedUnit:
+    unit: MprojVerificationUnit
+    automaton: MprojPairedExitAutomaton
+    harness: MprojDifferentialHarness
+    source_end: int
+    entry_keys: frozenset[MprojDispatchKey]
+    state_obligation_ids: frozenset[str]
+
+
+@_measured("unit_preparation")
+def _prepare_unit(
+    runner: MprojUnicornBoundaryRunner,
+    unit: MprojVerificationUnit,
+    harness: MprojDifferentialHarness,
+) -> MprojVerificationUnit:
+    from .mproj_prepared import _snapshot
+
+    snapshot = _snapshot(unit)
+    # Validate the owned copy, including nested contracts, before reuse.
+    automaton = MprojPairedExitAutomaton(snapshot)
+    prepared = _PreparedUnit(
+        snapshot, automaton, harness,
+        max(item.guest_pc + item.size for item in snapshot.source_instructions),
+        frozenset(item.key for item in snapshot.entry_cutpoints),
+        frozenset(str(item["obligation_id"]) for item in snapshot.required_state_obligations),
+    )
+    runner._prepared_campaign_unit = prepared
+    return snapshot
+
+
+@_measured("paired_execution")
 def run_mproj_verification_unit_case(
     *,
     runner: MprojUnicornBoundaryRunner,
@@ -234,7 +274,10 @@ def run_mproj_verification_unit_case(
 ) -> MprojVerificationUnitCaseExecution:
     """Execute one unit witness through independent cache/source exits."""
 
-    unit.validate_identity()
+    prepared = getattr(runner, "_prepared_campaign_unit", None)
+    if prepared is None or prepared.unit is not unit:
+        unit.validate_identity()
+        prepared = None
     if exclusive_monitor_outcome not in {"natural", "success", "failure"}:
         raise MprojCacheError("MPROJ_UNIT_CASE: invalid exclusive monitor outcome")
     if (
@@ -251,10 +294,11 @@ def run_mproj_verification_unit_case(
     if state_obligation_id is not None:
         _sha256("state obligation", state_obligation_id)
         _sha256("state recipe", str(recipe_id))
-        if state_obligation_id not in {
+        declared_state_ids = prepared.state_obligation_ids if prepared else {
             str(item["obligation_id"])
             for item in unit.required_state_obligations
-        }:
+        }
+        if state_obligation_id not in declared_state_ids:
             raise MprojCacheError("MPROJ_UNIT_CASE: state obligation is undeclared")
     if fault_obligation_id is not None:
         _sha256("fault obligation", fault_obligation_id)
@@ -264,7 +308,7 @@ def run_mproj_verification_unit_case(
             raise MprojCacheError("MPROJ_UNIT_CASE: fault scenario is missing")
     elif fault_scenario is not None:
         raise MprojCacheError("MPROJ_UNIT_CASE: unexpected fault scenario")
-    entry_keys = {item.key for item in unit.entry_cutpoints}
+    entry_keys = prepared.entry_keys if prepared else {item.key for item in unit.entry_cutpoints}
     if len(entry_keys) != 1 or state.boundary.key not in entry_keys:
         raise MprojCacheError("MPROJ_UNIT_CASE: state does not match unit entry")
     if (
@@ -286,22 +330,16 @@ def run_mproj_verification_unit_case(
             or entry_anchor.anchor_id not in anchor_ids
         ):
             raise MprojCacheError("MPROJ_UNIT_CASE: internal entry anchor is missing")
-        target = next(
-            (
-                runner.dispatcher.require(key)
-                for key in runner.dispatcher.fragment_keys
-                if runner.dispatcher.require(key).fragment_index
-                == unit.owner_fragment_index
-            ),
-            None,
-        )
+        target = runner._fragment_owner_targets.get(unit.owner_fragment_index)
         if target is None:
             raise MprojCacheError("MPROJ_UNIT_CASE: unit owner is not active")
     if target.fragment_index != unit.owner_fragment_index:
         raise MprojCacheError("MPROJ_UNIT_CASE: unit owner differs from dispatcher")
-    automaton = MprojPairedExitAutomaton(unit)
-    harness = MprojDifferentialHarness(MprojRuntimeStateContract(runner.dispatcher))
-    source_end = max(
+    automaton = prepared.automaton if prepared else MprojPairedExitAutomaton(unit)
+    harness = prepared.harness if prepared else MprojDifferentialHarness(
+        MprojRuntimeStateContract(runner.dispatcher)
+    )
+    source_end = prepared.source_end if prepared else max(
         item.guest_pc + item.size for item in unit.source_instructions
     )
     case = harness.make_case(
@@ -881,6 +919,12 @@ def materialize_mproj_generated_state(
     *, key: MprojDispatchKey, recipe: MprojGeneratedStateRecipe
 ) -> MprojConcreteState:
     """Replay a recipe into exact guest registers, vector bytes, and memory."""
+    return _materialize_mproj_generated_state(key=key, recipe=recipe)
+
+
+def _materialize_mproj_generated_state(
+    *, key, recipe, state_factory=MprojConcreteState,
+):
 
     vector_image = _vector_image(recipe)
     data = _memory_image(recipe, "guest_data")
@@ -928,7 +972,7 @@ def materialize_mproj_generated_state(
             signal_mask=0,
         ),
     )
-    return MprojConcreteState(boundary, vector_image, memory)
+    return state_factory(boundary, vector_image, memory)
 
 
 def _materialize_campaign_state(
@@ -2482,22 +2526,33 @@ def _vector_image(recipe: MprojGeneratedStateRecipe) -> bytes:
 
 def _memory_image(recipe: MprojGeneratedStateRecipe, label: str) -> bytes:
     pattern = recipe.memory_pattern
+    # Only random images consume the recipe seed. Entries own immutable bytes;
+    # materializers apply writes to their own buffers. At 64 KiB this is 8 MiB.
+    seed = recipe.seed if pattern == "random" else 0
+    return _recipe_memory_image(pattern, GUEST_REGION_SIZE, label, seed)
+
+
+@lru_cache(maxsize=128)
+@_measured("generated_memory", byte_result=True)
+def _recipe_memory_image(pattern: str, size: int, label: str, seed: int) -> bytes:
     if pattern == "zero":
-        return bytes(GUEST_REGION_SIZE)
+        return bytes(size)
     if pattern == "ones":
-        return b"\xff" * GUEST_REGION_SIZE
+        return b"\xff" * size
     if pattern == "incrementing":
         shift = 0 if label == "guest_data" else 97
-        return bytes((index + shift) & 0xFF for index in range(GUEST_REGION_SIZE))
+        tile = bytes((index + shift) & 0xFF for index in range(256))
+        repeats, tail = divmod(size, 256)
+        return tile * repeats + tile[:tail]
     if pattern.startswith("byte_"):
         if pattern == "byte_9_split_word_1":
-            split = GUEST_REGION_SIZE // 2
+            split = size // 2
             return b"\x09" * split + (1).to_bytes(4, "little") * (
-                (GUEST_REGION_SIZE - split) // 4
+                (size - split) // 4
             )
-        return bytes([int(pattern.removeprefix("byte_"))]) * GUEST_REGION_SIZE
+        return bytes([int(pattern.removeprefix("byte_"))]) * size
     salt = 0x4441_5441 if label == "guest_data" else 0x5354_4143_4B
-    return _xorshift_bytes(recipe.seed ^ salt, GUEST_REGION_SIZE)
+    return _xorshift_bytes(seed ^ salt, size)
 
 
 def _xorshift_bytes(seed: int, size: int) -> bytes:

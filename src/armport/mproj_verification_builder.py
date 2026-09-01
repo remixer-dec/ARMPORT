@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .mproj_address_equations import source_entry_address_equation
 from .io import sha256_file, stable_digest
 from .mproj_block_anchors import (
     MPROJ_BLOCK_ANCHOR_LIVE_STATE,
@@ -69,6 +70,7 @@ from .mproj_runtime_contracts import (
     MprojRuntimeContractRegistry,
     build_immutable_literal_contracts,
     build_mproj_exit_contract,
+    build_mproj_readonly_runtime_slot_records,
 )
 from .mproj_memory_events import (
     _analyze_ordered_memory_access_contracts,
@@ -1613,6 +1615,13 @@ def _build_metadata_linear_units(
             "register_writes": cache_semantics["register_writes"],
             "flags": cache_semantics["flags"],
         }
+        runtime_slot_records = build_mproj_readonly_runtime_slot_records(
+            cache=cache,
+            fragment_index=fragment_index,
+            runtime_sha256=runtime_sha256,
+            cache_start=cache_start,
+            cache_end=cache_end,
+        )
         unit = MprojVerificationUnit.create(
             cache_sha256=cache.sha256,
             source_sha256=source_sha256,
@@ -1634,6 +1643,7 @@ def _build_metadata_linear_units(
                 *concrete_source_effects,
                 *(item.as_record() for item in literal_contracts),
                 *(item.as_record() for item in unit_runtime_register_contracts),
+                *runtime_slot_records,
                 cache_effect,
             ),
             memory_accesses=memory_accesses,
@@ -3082,6 +3092,13 @@ def _build_general_cfg_whole_fragment_unit(
         "register_writes": graph_record["aarch64_semantics"]["register_writes"],
         "flags": graph_record["aarch64_semantics"]["flags"],
     }
+    runtime_slot_records = build_mproj_readonly_runtime_slot_records(
+        cache=cache,
+        fragment_index=fragment_index,
+        runtime_sha256=runtime_sha256,
+        cache_start=cache_start,
+        cache_end=cache_end,
+    )
     dominance = {
         "entry_dominates_all_source_pcs": True,
         "exits_postdominate_credited_paths": True,
@@ -3161,6 +3178,7 @@ def _build_general_cfg_whole_fragment_unit(
             *source_effects,
             *(item.as_record() for item in literal_contracts),
             *(item.as_record() for item in runtime_register_contracts),
+            *runtime_slot_records,
             cache_effect,
         ),
         memory_accesses=memory_accesses,
@@ -3459,6 +3477,13 @@ def _build_linear_whole_fragment_unit(
         "register_writes": graph_record["aarch64_semantics"]["register_writes"],
         "flags": graph_record["aarch64_semantics"]["flags"],
     }
+    runtime_slot_records = build_mproj_readonly_runtime_slot_records(
+        cache=cache,
+        fragment_index=fragment_index,
+        runtime_sha256=runtime_sha256,
+        cache_start=cache_start,
+        cache_end=cache_end,
+    )
     return MprojVerificationUnit.create(
         cache_sha256=cache.sha256,
         source_sha256=source_sha256,
@@ -3477,6 +3502,7 @@ def _build_linear_whole_fragment_unit(
         normalized_effects=(
             *source_effects,
             *(item.as_record() for item in runtime_register_contracts),
+            *runtime_slot_records,
             cache_effect,
         ),
         required_state_obligations=_relevant_state_obligations(
@@ -4979,128 +5005,11 @@ def _source_entry_address_equation(
     address: Mapping[str, Any],
 ) -> dict[str, Any] | None:
     """Rewrite an event-time address as an affine entry-state equation."""
-
-    if "absolute" in address:
-        return {"coefficients": {}, "constant": int(address["absolute"])}
-    expressions: dict[str, tuple[dict[str, int], int] | None] = {
-        f"r{index}": ({f"r{index}": 1}, 0) for index in range(15)
-    }
-    aliases = {
-        "sb": "r9", "sl": "r10", "fp": "r11", "ip": "r12",
-        "sp": "r13", "lr": "r14",
-    }
-
-    def canonical(name: str) -> str:
-        return aliases.get(name.lower(), name.lower())
-
-    def combine(
-        left: tuple[dict[str, int], int],
-        right: tuple[dict[str, int], int],
-        sign: int,
-    ) -> tuple[dict[str, int], int]:
-        coefficients = dict(left[0])
-        for register, coefficient in right[0].items():
-            coefficients[register] = coefficients.get(register, 0) + sign * coefficient
-        return (
-            {key: value for key, value in coefficients.items() if value},
-            left[1] + sign * right[1],
-        )
-
-    for effect in effects:
-        if str(effect.get("effect_id")) == source_effect_id:
-            base = expressions.get(canonical(str(address.get("base", ""))))
-            if base is None:
-                return None
-            result = (
-                dict(base[0]),
-                base[1] + int(address.get("displacement", 0)),
-            )
-            if address.get("index") is not None:
-                index = expressions.get(canonical(str(address["index"])))
-                if index is None:
-                    return None
-                multiplier = int(address.get("scale", 1)) << int(
-                    address.get("shift_value", 0)
-                )
-                result = combine(
-                    result,
-                    (
-                        {
-                            key: value * multiplier
-                            for key, value in index[0].items()
-                        },
-                        index[1] * multiplier,
-                    ),
-                    1,
-                )
-            return {
-                "coefficients": dict(sorted(result[0].items())),
-                "constant": result[1],
-            }
-        writes = [canonical(str(item)) for item in effect.get("register_writes", ())]
-        operands = tuple(effect.get("operands") or ())
-        writes = [canonical(str(item)) for item in effect.get("register_writes", ())]
-        destination = (
-            canonical(str(operands[0].get("name", "")))
-            if operands
-            and isinstance(operands[0], Mapping)
-            and operands[0].get("type") == "register"
-            and canonical(str(operands[0].get("name", ""))) in writes
-            else None
-        )
-        if destination is None or destination not in expressions:
-            for register in writes:
-                if register in expressions:
-                    expressions[register] = None
-            continue
-        mnemonic = str(effect.get("mnemonic", "")).lower()
-        resolved: tuple[dict[str, int], int] | None = None
-        if mnemonic.startswith("mov") and len(operands) >= 2:
-            source = operands[1]
-            if source.get("type") == "register":
-                resolved = expressions.get(canonical(str(source.get("name", ""))))
-            elif source.get("type") == "immediate":
-                resolved = ({}, int(source.get("value", 0)))
-        elif mnemonic.startswith(("add", "sub")) and len(operands) >= 3:
-            left_operand, right_operand = operands[1], operands[2]
-            left = (
-                expressions.get(canonical(str(left_operand.get("name", ""))))
-                if left_operand.get("type") == "register"
-                else ({}, int(left_operand.get("value", 0)))
-                if left_operand.get("type") == "immediate"
-                else None
-            )
-            right = (
-                expressions.get(canonical(str(right_operand.get("name", ""))))
-                if right_operand.get("type") == "register"
-                else ({}, int(right_operand.get("value", 0)))
-                if right_operand.get("type") == "immediate"
-                else None
-            )
-            if left is not None and right is not None:
-                shift_value = int(right_operand.get("shift_value", 0))
-                shift_type = int(right_operand.get("shift_type", 0))
-                if shift_value and shift_type != 2:
-                    expressions[destination] = None
-                    continue
-                if shift_value:
-                    right = (
-                        {
-                            key: value << shift_value
-                            for key, value in right[0].items()
-                        },
-                        right[1] << shift_value,
-                    )
-                resolved = combine(
-                    left,
-                    right,
-                    -1 if mnemonic.startswith("sub") else 1,
-                )
-        expressions[destination] = resolved
-        for register in writes:
-            if register in expressions and register != destination:
-                expressions[register] = None
-    return None
+    return source_entry_address_equation(
+        effects=effects,
+        source_effect_id=source_effect_id,
+        address=address,
+    )
 
 
 def _guest_gpr_index(name: str) -> int | None:

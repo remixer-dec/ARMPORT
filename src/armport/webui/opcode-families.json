@@ -1,0 +1,24 @@
+{
+  "families": [
+    "adc", "add", "adr", "and", "asr", "b", "bfc", "bfi", "bic", "bkpt",
+    "bl", "blx", "bx", "cbnz", "cbz", "clz", "cmn", "cmp", "cps", "dmb",
+    "dsb", "eor", "it", "lda", "ldrex", "ldm", "ldmia", "ldmdb", "ldr",
+    "ldrb", "ldrd", "ldrh", "ldrsb", "ldrsh", "lsl", "lsr", "mla", "mls",
+    "mov", "mcr", "mcrr", "mrc", "mrrc", "movt", "movw", "mul", "mvn", "nop",
+    "orr", "pkh", "pop", "push", "qadd", "qadd16", "qadd8", "qasx", "qdadd",
+    "qdsub", "qsub", "qsub16", "qsub8", "rev", "rev16", "revsh", "rfe", "ror",
+    "rsb", "rsc", "sbc", "sbfx", "sev", "smc", "smlad", "smlal", "smlabb",
+    "smull", "smuad", "ssat", "stc", "stm", "stmia", "str", "strb", "strd",
+    "strh", "sub", "svc", "swp", "sxtab", "sxtah", "sxtb", "sxth", "teq", "tst",
+    "uadd8", "ubfx", "udf", "uhadd8", "umaal", "umlal", "umull", "uqadd8", "uqsub8",
+    "usat", "uxtab", "uxtah", "uxtb", "uxth", "wfe", "wfi", "yield", "vadd", "vabs",
+    "vbic", "vceq", "vcge", "vcgt", "vcle", "vclt", "vcmp", "vcmpe", "vcvt", "vdiv", "vdup",
+    "veor", "vext", "vldr", "vldmia", "vmla", "vmls", "vmov", "vmrs", "vmul", "vneg",
+    "vnmla", "vnmls", "vorr", "vpop", "vpush", "vsqrt", "vsub", "vstr", "vtrn", "vuzp",
+    "vzip"
+  ],
+  "conditions": ["eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al"],
+  "flag_setting_families": ["adc", "add", "and", "asr", "bic", "eor", "lsl", "lsr", "mla", "mov", "mul", "mvn", "orr", "ror", "rsb", "rsc", "sbc", "smlal", "smull", "sub", "umlal", "umull"],
+  "width_qualifiers": ["w", "n"],
+  "type_qualifiers": ["8", "16", "32", "64", "f16", "f32", "f64", "s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "p8", "p64"]
+}

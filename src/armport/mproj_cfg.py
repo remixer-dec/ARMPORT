@@ -1710,6 +1710,9 @@ def build_directed_path_recipes(
     }
     reachability_prefix: list[MprojDirectedPathRecipe] = []
     reachability_branch_indices: list[int] = []
+    alternative_prefix_cache: dict[
+        tuple[int, ...], tuple[tuple[MprojDirectedPathRecipe, ...], ...]
+    ] = {}
     for branch_index, (instruction, effect) in enumerate(
         zip(instructions, values, strict=True)
     ):
@@ -1765,6 +1768,7 @@ def build_directed_path_recipes(
                     instructions=instructions,
                     effects=values,
                     branch_indices=tuple(reachability_branch_indices),
+                    _cache=alternative_prefix_cache,
                 ):
                     for solution_ordinal in range(16):
                         solved = _solve_branch_input(
@@ -1916,10 +1920,29 @@ def _alternative_reachability_prefixes(
     instructions: tuple[MprojSourceInstruction, ...],
     effects: tuple[dict[str, Any], ...],
     branch_indices: tuple[int, ...],
+    _cache: dict[
+        tuple[int, ...], tuple[tuple[MprojDirectedPathRecipe, ...], ...]
+    ] | None = None,
 ) -> tuple[tuple[MprojDirectedPathRecipe, ...], ...]:
     """Enumerate bounded exact states that reach each prior direct branch."""
 
-    prefixes: list[tuple[MprojDirectedPathRecipe, ...]] = [()]
+    cache = _cache if _cache is not None else {}
+    cached = cache.get(branch_indices)
+    if cached is not None:
+        return cached
+    if not branch_indices:
+        return ((),)
+    prefixes = list(
+        _alternative_reachability_prefixes(
+            instructions=instructions,
+            effects=effects,
+            branch_indices=branch_indices[:-1],
+            _cache=cache,
+        )
+    )
+    if not prefixes:
+        cache[branch_indices] = ()
+        return ()
     solution_limit = (
         32
         if any(
@@ -1929,7 +1952,7 @@ def _alternative_reachability_prefixes(
         )
         else 32
     )
-    for branch_index in branch_indices:
+    for branch_index in branch_indices[-1:]:
         instruction = instructions[branch_index]
         effect = effects[branch_index]
         control = effect.get("control_flow") or {}
@@ -1938,6 +1961,7 @@ def _alternative_reachability_prefixes(
         ).lower()
         condition = _arm_branch_condition(mnemonic)
         if condition is None:
+            cache[branch_indices] = ()
             return ()
         destination = instruction.guest_pc + instruction.size
         outcome = mproj_source_path_outcome(
@@ -2024,7 +2048,9 @@ def _alternative_reachability_prefixes(
         prefixes = expanded
         if not prefixes:
             return ()
-    return tuple(prefixes)
+    result = tuple(prefixes)
+    cache[branch_indices] = result
+    return result
 
 
 def _merge_directed_recipe_inputs(
@@ -2399,10 +2425,15 @@ def _predicated_effect_outcome(
     condition: str,
     outcome: str,
 ) -> dict[str, Any]:
+    semantic_effect = {
+        key: value
+        for key, value in effect.items()
+        if not str(key).startswith("directed_")
+    }
     body = {
         "cfg_version": MPROJ_CFG_VERSION,
         "kind": "source_predicated_instruction",
-        "effect_id": str(effect.get("effect_id") or stable_digest(dict(effect))),
+        "effect_id": str(effect.get("effect_id") or stable_digest(semantic_effect)),
         "guest_pc": f"0x{guest_pc:x}",
         "condition": condition,
         "outcome": outcome,
@@ -2611,11 +2642,37 @@ def _solve_branch_input(
             None,
         )
         if fpscr_writer_index is not None:
+            if str(effects[fpscr_writer_index].get("mnemonic", "")).lower() in {
+                "vcmp.f64", "vcmpe.f64"
+            }:
+                vector_constraints = dict(initial_vector_overrides or {})
+                for recipe in reachability_prefix:
+                    for index, value in recipe.vector_u32_overrides:
+                        if vector_constraints.setdefault(index, value) != value:
+                            return None
+                solved = _solve_f64_compare_input(
+                    effects=effects,
+                    compare_index=fpscr_writer_index,
+                    condition=condition,
+                    desired_taken=desired_taken,
+                    initial_vector_overrides=vector_constraints,
+                )
+                if solved is None:
+                    return None
+                return (
+                    dict(initial_gpr_overrides or {}), solved,
+                    dict(initial_memory_overrides or {}), None, None,
+                    "backward_exact_f64_compare_inputs",
+                )
             fp_path_solved = _solve_f32_path_input(
                 effects=effects,
                 branch_index=branch_index,
                 condition=condition,
                 desired_taken=desired_taken,
+                solution_ordinal=solution_ordinal,
+                initial_gpr_overrides=initial_gpr_overrides,
+                initial_vector_overrides=initial_vector_overrides,
+                initial_memory_overrides=initial_memory_overrides,
             )
             if fp_path_solved is not None:
                 gpr, vector, memory = fp_path_solved
@@ -2968,8 +3025,25 @@ def _solve_branch_input(
         # Immediate comparisons need the exact threshold neighbourhood first.
         # Applying the register-pair spread rank here changes which bounded
         # alternatives survive later prefix merging without adding diversity.
+        # A scalar FP-to-integer result has one stronger witness preference:
+        # zero is an exact fixed point across FP rounding modes and conversion
+        # boundaries.  Prefer it when it satisfies the requested predicate;
+        # a threshold-adjacent inverse can otherwise land on the other side
+        # after the preceding rounded FP data flow is replayed.
+        stable_zero = bool(
+            left_register is not None
+            and _register_is_scalar_f32_integer_result(
+                effects, writer_index, left_register
+            )
+            and arm_condition_holds(
+                condition,
+                _nzcv_for_compare(operation, 0, right_immediate or 0),
+            )
+            == desired_taken
+        )
         pairs.sort(
             key=lambda pair: (
+                stable_zero and pair[0] != 0,
                 pair[0] != preferred_register_values[left_register]
                 if left_register in preferred_register_values
                 else False,
@@ -3277,6 +3351,18 @@ def _solve_integer_flag_writer_input(
                 effects, writer_index, register
             )
         )
+        future_comparison = _future_register_comparison_preferred_value(
+            effects, writer_index, register
+        )
+        if future_comparison is not None:
+            # A later threshold can follow a logical mask on the same live
+            # value.  Keep a small neighbourhood so the alternative-prefix
+            # search can cross the threshold without landing only on a masked
+            # zero (for example TST #0xff followed by CMP #0xff).
+            boundary.update(
+                (future_comparison + delta) & 0xFFFF_FFFF
+                for delta in range(-4, 5)
+            )
 
     def values(index: int | None) -> tuple[int, ...]:
         if index is None:
@@ -3783,14 +3869,64 @@ def _arm_shift_value_and_carry(
     return None
 
 
+def _f32_threshold_candidate_bits(bits: int) -> tuple[int, ...]:
+    """Return the exact F32 value and its finite ordering neighbors."""
+
+    bits &= 0xFFFF_FFFF
+    exponent = bits & 0x7F80_0000
+    fraction = bits & 0x007F_FFFF
+    if exponent == 0x7F80_0000 and fraction:
+        return (bits,)
+    if bits in {0x0000_0000, 0x8000_0000}:
+        return (0x8000_0001, bits, 0x0000_0001)
+    if bits == 0x7F80_0000:
+        return (0x7F7F_FFFF, bits)
+    if bits == 0xFF80_0000:
+        return (bits, 0xFF7F_FFFF)
+    return (
+        (bits + 1) & 0xFFFF_FFFF,
+        bits,
+        (bits - 1) & 0xFFFF_FFFF,
+    ) if bits & 0x8000_0000 else (
+        bits - 1,
+        bits,
+        bits + 1,
+    )
+
+
 def _solve_f32_path_input(
     *,
     effects: tuple[dict[str, Any], ...],
     branch_index: int,
     condition: str,
     desired_taken: bool,
+    solution_ordinal: int = 0,
+    initial_gpr_overrides: Mapping[int, int] | None = None,
+    initial_vector_overrides: Mapping[int, int] | None = None,
+    initial_memory_overrides: Mapping[int, int] | None = None,
 ) -> tuple[dict[int, int], dict[int, int], dict[int, int]] | None:
     """Enumerate a small exact F32 entry domain for the whole path prefix."""
+
+    supported_vector_operations = {
+        "vldr", "vmov.f32", "vadd.f32", "vsub.f32", "vmul.f32",
+        "vdiv.f32", "vnmul.f32", "vabs.f32", "vneg.f32",
+        "vcmp.f32", "vcmpe.f32",
+    }
+    for effect in effects[:branch_index + 1]:
+        mnemonic = str(effect.get("mnemonic", "")).lower()
+        predicate = _predicated_effect_condition(mnemonic)
+        operation = _unpredicated_mnemonic(mnemonic, predicate)
+        if operation in supported_vector_operations:
+            continue
+        if any(
+            _f32_effect_writes_lane(effect, lane)
+            for lane in range(64)
+        ):
+            # The bounded interpreter must never carry a stale scalar lane
+            # through an unmodelled conversion, packed operation, or aliasing
+            # D/Q write.  Let the exact backward solver handle its supported
+            # producer graph; otherwise fail closed.
+            return None
 
     written_lanes: set[int] = set()
     entry_lanes: list[int] = []
@@ -3812,8 +3948,22 @@ def _solve_f32_path_input(
         mnemonic = str(effect.get("mnemonic", "")).lower()
         destination = _arm_s_register_index(_operand_register(operands, 0) or "")
         if mnemonic == "vldr" and destination is not None:
+            immutable_literal = effect.get("directed_immutable_literal_value")
             address = operands[1] if len(operands) > 1 else None
             if (
+                not isinstance(immutable_literal, int)
+                and isinstance(address, Mapping)
+                and address.get("type") == "memory"
+                and str(address.get("base", "")).lower() == "pc"
+            ):
+                immutable_literal = _immutable_elf_load_value(
+                    writer=effect, address=address, width=4
+                )
+            if isinstance(immutable_literal, int):
+                for encoded in _f32_threshold_candidate_bits(immutable_literal):
+                    if encoded not in candidate_bits:
+                        candidate_bits.append(encoded)
+            elif (
                 isinstance(address, Mapping)
                 and address.get("type") == "memory"
                 and _arm_gpr_index(str(address.get("base", ""))) is not None
@@ -3824,30 +3974,110 @@ def _solve_f32_path_input(
             encoded = _f32_bits(immediate) if immediate is not None else None
             if encoded is not None and encoded not in candidate_bits:
                 candidate_bits.append(encoded)
-        for name in effect.get("register_writes") or ():
-            lane = _arm_s_register_index(str(name))
-            if lane is not None:
+        for lane in range(64):
+            if _f32_effect_writes_lane(effect, lane):
                 written_lanes.add(lane)
     variables = [*(('lane', lane) for lane in entry_lanes), *(('load', index) for index in dynamic_loads)]
     if len(variables) > 7:
         return None
+    remaining_solution = solution_ordinal
+    seen_solutions: set[
+        tuple[
+            tuple[tuple[int, int], ...],
+            tuple[tuple[int, int], ...],
+            tuple[tuple[int, int], ...],
+        ]
+    ] = set()
     for values in product(candidate_bits, repeat=len(variables)):
         assignment = dict(zip(variables, values, strict=True))
+        if any(
+            ("lane", lane) in assignment
+            and assignment[("lane", lane)] != int(value) & 0xFFFF_FFFF
+            for lane, value in (initial_vector_overrides or {}).items()
+        ):
+            continue
         lanes = {
             int(key): int(value)
             for (kind, key), value in assignment.items()
             if kind == "lane"
         }
+        gprs: dict[int, int | None] = {}
         fp_nzcv: int | None = None
         guest_nzcv: int | None = None
         valid = True
         for index, effect in enumerate(effects[:branch_index + 1]):
             mnemonic = str(effect.get("mnemonic", "")).lower()
+            predicated_condition = _predicated_effect_condition(mnemonic)
+            direct_condition = _arm_branch_condition(mnemonic)
+            decision_condition = direct_condition or predicated_condition
+            if decision_condition is not None:
+                if guest_nzcv is None:
+                    valid = False
+                    break
+                holds = _condition_holds(decision_condition, guest_nzcv)
+                if index == branch_index and holds != desired_taken:
+                    valid = False
+                    break
+                if index != branch_index and direct_condition is not None and holds:
+                    # A taken earlier branch leaves the linear path prefix.
+                    valid = False
+                    break
+                if predicated_condition is not None and not holds:
+                    continue
+            operation = _unpredicated_mnemonic(mnemonic, predicated_condition)
             operands = tuple(effect.get("operands") or ())
             destination = _arm_s_register_index(_operand_register(operands, 0) or "")
-            if mnemonic == "vldr" and destination is not None:
-                lanes[destination] = assignment.get(("load", index))
-            elif mnemonic == "vmov.f32" and destination is not None:
+            gpr_destination = _arm_gpr_index(
+                _operand_register(operands, 0) or ""
+            )
+            if operation == "mov" and gpr_destination is not None:
+                immediate = _operand_immediate(operands, 1)
+                source = _arm_gpr_index(
+                    _operand_register(operands, 1) or ""
+                )
+                gprs[gpr_destination] = (
+                    immediate & 0xFFFF_FFFF
+                    if immediate is not None
+                    else gprs.get(source) if source is not None else None
+                )
+            elif operation == "orrs" and gpr_destination is not None:
+                left = _arm_gpr_index(
+                    _operand_register(operands, 1) or ""
+                )
+                right = _arm_gpr_index(
+                    _operand_register(operands, 2) or ""
+                )
+                left_value = gprs.get(left) if left is not None else None
+                right_value = gprs.get(right) if right is not None else None
+                if left_value is None or right_value is None:
+                    valid = False
+                    break
+                result = (left_value | right_value) & 0xFFFF_FFFF
+                gprs[gpr_destination] = result
+                preserved_cv = 0 if guest_nzcv is None else guest_nzcv & 0b0011
+                guest_nzcv = (
+                    (0b1000 if result & 0x8000_0000 else 0)
+                    | (0b0100 if result == 0 else 0)
+                    | preserved_cv
+                )
+            elif operation == "vldr" and destination is not None:
+                immutable_literal = effect.get("directed_immutable_literal_value")
+                address = operands[1] if len(operands) > 1 else None
+                if (
+                    not isinstance(immutable_literal, int)
+                    and isinstance(address, Mapping)
+                    and address.get("type") == "memory"
+                    and str(address.get("base", "")).lower() == "pc"
+                ):
+                    immutable_literal = _immutable_elf_load_value(
+                        writer=effect, address=address, width=4
+                    )
+                lanes[destination] = (
+                    immutable_literal & 0xFFFF_FFFF
+                    if isinstance(immutable_literal, int)
+                    else assignment.get(("load", index))
+                )
+            elif operation == "vmov.f32" and destination is not None:
                 immediate = _operand_floating_point(operands, 1)
                 source = _arm_s_register_index(_operand_register(operands, 1) or "")
                 lanes[destination] = (
@@ -3855,17 +4085,43 @@ def _solve_f32_path_input(
                     if immediate is not None
                     else lanes.get(source) if source is not None else None
                 )
-            elif mnemonic in {"vadd.f32", "vsub.f32"} and destination is not None:
+            elif operation in {
+                "vadd.f32", "vsub.f32", "vmul.f32", "vdiv.f32"
+            } and destination is not None:
                 left = _arm_s_register_index(_operand_register(operands, 1) or "")
                 right = _arm_s_register_index(_operand_register(operands, 2) or "")
                 left_value = lanes.get(left) if left is not None else None
                 right_value = lanes.get(right) if right is not None else None
                 lanes[destination] = (
-                    _f32_arithmetic_bits(mnemonic, left_value, right_value)
+                    _f32_arithmetic_bits(operation, left_value, right_value)
                     if left_value is not None and right_value is not None
                     else None
                 )
-            elif mnemonic in {"vcmp.f32", "vcmpe.f32"}:
+            elif operation == "vnmul.f32" and destination is not None:
+                left = _arm_s_register_index(_operand_register(operands, 1) or "")
+                right = _arm_s_register_index(_operand_register(operands, 2) or "")
+                product_bits = (
+                    _f32_arithmetic_bits("vmul.f32", lanes[left], lanes[right])
+                    if left is not None and right is not None
+                    and lanes.get(left) is not None and lanes.get(right) is not None
+                    else None
+                )
+                lanes[destination] = (
+                    product_bits ^ 0x8000_0000
+                    if product_bits is not None
+                    else None
+                )
+            elif operation in {"vabs.f32", "vneg.f32"} and destination is not None:
+                source = _arm_s_register_index(_operand_register(operands, 1) or "")
+                source_value = lanes.get(source) if source is not None else None
+                lanes[destination] = (
+                    source_value & 0x7FFF_FFFF
+                    if source_value is not None and operation == "vabs.f32"
+                    else source_value ^ 0x8000_0000
+                    if source_value is not None
+                    else None
+                )
+            elif operation in {"vcmp.f32", "vcmpe.f32"}:
                 left = _arm_s_register_index(_operand_register(operands, 0) or "")
                 left_value = lanes.get(left) if left is not None else None
                 right_lane = _arm_s_register_index(_operand_register(operands, 1) or "")
@@ -3878,25 +4134,14 @@ def _solve_f32_path_input(
                 fp_nzcv = _f32_compare_nzcv(left_value, right_value)
             elif mnemonic == "vmrs":
                 guest_nzcv = fp_nzcv
-            direct_condition = _arm_branch_condition(mnemonic)
-            predicated_condition = _predicated_effect_condition(mnemonic)
-            decision_condition = direct_condition or predicated_condition
-            if decision_condition is None:
-                continue
-            expected = desired_taken if index == branch_index else False
-            if (
-                guest_nzcv is None
-                or _condition_holds(decision_condition, guest_nzcv) != expected
-            ):
-                valid = False
-                break
         if not valid:
             continue
-        vector_overrides = {
+        vector_overrides = dict(initial_vector_overrides or {})
+        vector_overrides.update({
             lane: assignment[("lane", lane)] for lane in entry_lanes
-        }
-        gpr_overrides: dict[int, int] = {}
-        memory_overrides: dict[int, int] = {}
+        })
+        gpr_overrides = dict(initial_gpr_overrides or {})
+        memory_overrides = dict(initial_memory_overrides or {})
         for load_index in dynamic_loads:
             writer = effects[load_index]
             if not _assign_f32_vldr_value(
@@ -3911,6 +4156,17 @@ def _solve_f32_path_input(
                 valid = False
                 break
         if valid:
+            solution_key = (
+                tuple(sorted(gpr_overrides.items())),
+                tuple(sorted(vector_overrides.items())),
+                tuple(sorted(memory_overrides.items())),
+            )
+            if solution_key in seen_solutions:
+                continue
+            seen_solutions.add(solution_key)
+            if remaining_solution:
+                remaining_solution -= 1
+                continue
             return gpr_overrides, vector_overrides, memory_overrides
     return None
 
@@ -3931,6 +4187,110 @@ def _f32_compare_nzcv(left: int | None, right: int | None) -> int | None:
     if left_value == right_value:
         return 0x6
     return 0x8 if left_value < right_value else 0x2
+
+
+def _solve_f64_compare_input(
+    *,
+    effects: tuple[dict[str, Any], ...],
+    compare_index: int,
+    condition: str,
+    desired_taken: bool,
+    initial_vector_overrides: Mapping[int, int] | None = None,
+) -> dict[int, int] | None:
+    """Solve F64 compares through exact moves/sign operations or D live-ins.
+
+    Recipe vectors remain u32 lanes: each D register owns two consecutive
+    lanes, including D16-D31. Loads, arithmetic, predication and partial S/Q
+    definitions are deliberately unsupported producers here.
+    """
+    from .mproj_fp_semantics import validate_mproj_fp_source_shapes
+    from .mproj_bridge import MprojCacheError
+
+    effect = effects[compare_index]
+    if str(effect.get("mnemonic", "")).lower() not in {"vcmp.f64", "vcmpe.f64"}:
+        return None
+    try:
+        validate_mproj_fp_source_shapes((effect,))
+    except MprojCacheError:
+        return None
+    entries: set[int] = set()
+
+    def expression(operand: Mapping[str, Any], before: int) -> tuple | None:
+        if not isinstance(operand, Mapping) or operand.get("vector_index", -1) not in {None, -1}:
+            return None
+        if operand.get("type") in {"immediate", "floating_point"}:
+            try:
+                return ("constant", int.from_bytes(struct.pack("<d", float(operand["value"])), "little"))
+            except (KeyError, TypeError, ValueError, OverflowError, struct.error):
+                return None
+        name = str(operand.get("name", "")).lower()
+        if operand.get("type") != "register" or not (
+            name.startswith("d") and name[1:].isdigit() and 0 <= int(name[1:]) < 32
+        ):
+            return None
+        index = int(name[1:])
+        writer_index = next((i for i in range(before - 1, -1, -1)
+                             if any(_f32_effect_writes_lane(effects[i], lane)
+                                    for lane in (index * 2, index * 2 + 1))), None)
+        if writer_index is None:
+            entries.add(index)
+            return ("entry", index)
+        writer = effects[writer_index]
+        operands = tuple(writer.get("operands") or ())
+        operation = str(writer.get("mnemonic", "")).lower()
+        if (operation not in {"vmov.f64", "vabs.f64", "vneg.f64"}
+                or len(operands) != 2 or _operand_register(operands, 0) != name):
+            return None
+        try:
+            validate_mproj_fp_source_shapes((writer,))
+        except MprojCacheError:
+            return None
+        child = expression(operands[1], writer_index)
+        return (operation, child) if child is not None else None
+
+    trees = tuple(expression(operand, compare_index) for operand in effect["operands"])
+    if any(tree is None for tree in trees):
+        return None
+
+    def evaluate(tree: tuple, values: Mapping[int, int]) -> int:
+        operation, argument = tree
+        if operation == "constant":
+            return argument
+        if operation == "entry":
+            return values[argument]
+        value = evaluate(argument, values)
+        if operation == "vabs.f64":
+            return value & 0x7FFF_FFFF_FFFF_FFFF
+        if operation == "vneg.f64":
+            return value ^ 0x8000_0000_0000_0000
+        return value
+
+    indexes = sorted(entries)
+    candidates = (0, 0x3FF0_0000_0000_0000, 0xBFF0_0000_0000_0000,
+                  0x7FF8_0000_0000_0001)
+    for values in product(candidates, repeat=len(indexes)):
+        assignment = dict(zip(indexes, values, strict=True))
+        overrides = dict(initial_vector_overrides or {})
+        for index, bits in assignment.items():
+            for half in range(2):
+                lane = index * 2 + half
+                # Keep existing constraints, including either half of a D.
+                overrides.setdefault(lane, (bits >> (half * 32)) & 0xFFFF_FFFF)
+            assignment[index] = overrides[index * 2] | (overrides[index * 2 + 1] << 32)
+        bits = tuple(evaluate(tree, assignment) for tree in trees)
+        # Entry constraints may create denormals even though the candidate
+        # domain does not. Their comparison depends on FPSCR.FZ, which this
+        # solver does not bind. Refuse such a recipe rather than guessing FZ.
+        if any(value & 0x7FF0_0000_0000_0000 == 0
+               and value & 0x000F_FFFF_FFFF_FFFF for value in bits):
+            continue
+        left, right = (struct.unpack("<d", value.to_bytes(8, "little"))[0]
+                       for value in bits)
+        nzcv = (0x3 if math.isnan(left) or math.isnan(right) else
+                0x6 if left == right else 0x8 if left < right else 0x2)
+        if _condition_holds(condition, nzcv) == desired_taken:
+            return overrides
+    return None
 
 
 def _solve_f32_compare_input(
@@ -3982,15 +4342,35 @@ def _solve_f32_compare_input(
         (0xBF80_0000, -1.0),
         (0x7FC0_0001, None),
     ]
+    for lane in lanes:
+        encoded = _constant_f32_lane_bits(
+            effects, compare_index, lane, set()
+        )
+        if encoded is None:
+            continue
+        for candidate in _f32_threshold_candidate_bits(encoded):
+            if all(bits != candidate for bits, _ in candidates):
+                numeric = _f32_value(candidate)
+                candidates.append(
+                    (candidate, None if math.isnan(numeric) else numeric)
+                )
     for prior in effects[:compare_index]:
-        if str(prior.get("mnemonic", "")).lower() != "vmov.f32":
-            continue
-        immediate = _operand_floating_point(tuple(prior.get("operands") or ()), 1)
-        if immediate is None:
-            continue
-        encoded = _f32_bits(immediate)
-        if encoded is not None and all(bits != encoded for bits, _ in candidates):
-            candidates.append((encoded, _f32_value(encoded)))
+        mnemonic = str(prior.get("mnemonic", "")).lower()
+        immutable_literal = prior.get("directed_immutable_literal_value")
+        if mnemonic == "vldr" and isinstance(immutable_literal, int):
+            encoded = immutable_literal & 0xFFFF_FFFF
+        elif mnemonic == "vmov.f32":
+            immediate = _operand_floating_point(
+                tuple(prior.get("operands") or ()), 1
+            )
+            encoded = _f32_bits(immediate) if immediate is not None else None
+        else:
+            encoded = None
+        if encoded is not None:
+            for candidate in _f32_threshold_candidate_bits(encoded):
+                if all(bits != candidate for bits, _ in candidates):
+                    numeric = _f32_value(candidate)
+                    candidates.append((candidate, None if math.isnan(numeric) else numeric))
     for values in product(candidates, repeat=len(lanes)):
         assignment = {
             lane: value for lane, (value, _) in zip(lanes, values, strict=True)
@@ -4054,7 +4434,7 @@ def _assign_f32_lane_value(
         (
             index
             for index in range(before - 1, -1, -1)
-            if _effect_writes_register(effects[index], register)
+            if _f32_effect_writes_lane(effects[index], lane)
         ),
         None,
     )
@@ -4111,40 +4491,420 @@ def _assign_f32_lane_value(
             memory_overrides=memory_overrides,
             seen=next_seen,
         )
-    if mnemonic not in {"vadd.f32", "vsub.f32"}:
-        return False
-    left_lane = _arm_s_register_index(_operand_register(operands, 1) or "")
-    right_lane = _arm_s_register_index(_operand_register(operands, 2) or "")
-    if left_lane is None or right_lane is None:
-        return False
-    candidates = [0x0000_0000, 0x3F80_0000, 0xBF80_0000, value & 0xFFFF_FFFF]
-    pairs = list(product(candidates, repeat=2))
-    for left, right in pairs:
-        if _f32_arithmetic_bits(mnemonic, left, right) != (value & 0xFFFF_FFFF):
-            continue
+    if mnemonic == "vmov":
+        source = _operand_register(operands, 1)
+        source_index = _arm_gpr_index(source or "")
+        if (
+            source_index is None
+            or {str(item).lower() for item in writer.get("register_reads", ())}
+            != {str(source).lower()}
+            or {str(item).lower() for item in writer.get("register_writes", ())}
+            != {register}
+        ):
+            return False
+        candidate_gpr = dict(gpr_overrides)
+        candidate_memory = dict(memory_overrides)
+        if not _assign_register_value(
+            effects,
+            writer_index,
+            str(source),
+            value,
+            candidate_gpr,
+            set(),
+            candidate_memory,
+        ):
+            return False
+        gpr_overrides.clear()
+        gpr_overrides.update(candidate_gpr)
+        memory_overrides.clear()
+        memory_overrides.update(candidate_memory)
+        return True
+    if mnemonic in {"vcvt.f32.s32", "vcvt.f32.u32"}:
+        source = _operand_register(operands, 1)
+        source_lane = _arm_s_register_index(source or "")
+        if (
+            source_lane is None
+            or {str(item).lower() for item in writer.get("register_reads", ())}
+            != {str(source).lower()}
+            or {str(item).lower() for item in writer.get("register_writes", ())}
+            != {register}
+        ):
+            return False
+        target_bits = value & 0xFFFF_FFFF
+        numeric = _f32_value(target_bits)
+        if not math.isfinite(numeric) or numeric != math.trunc(numeric):
+            return False
+        integer = int(numeric)
+        lower, upper = (
+            (-0x8000_0000, 0x7FFF_FFFF)
+            if mnemonic == "vcvt.f32.s32"
+            else (0, 0xFFFF_FFFF)
+        )
+        if not lower <= integer <= upper or _f32_bits(float(integer)) != target_bits:
+            return False
         candidate_gpr = dict(gpr_overrides)
         candidate_vector = dict(vector_overrides)
         candidate_memory = dict(memory_overrides)
         if not _assign_f32_lane_value(
             effects=effects,
             before=writer_index,
-            lane=left_lane,
-            value=left,
+            lane=source_lane,
+            value=integer & 0xFFFF_FFFF,
             gpr_overrides=candidate_gpr,
             vector_overrides=candidate_vector,
             memory_overrides=candidate_memory,
             seen=next_seen,
         ):
-            continue
-        if not _assign_f32_lane_value(
+            return False
+        gpr_overrides.clear()
+        gpr_overrides.update(candidate_gpr)
+        vector_overrides.clear()
+        vector_overrides.update(candidate_vector)
+        memory_overrides.clear()
+        memory_overrides.update(candidate_memory)
+        return True
+    if mnemonic in {"vcvt.u32.f32", "vcvt.s32.f32"}:
+        source_lane = _arm_s_register_index(_operand_register(operands, 1) or "")
+        if source_lane is None:
+            return False
+        integer = value & 0xFFFF_FFFF
+        if mnemonic == "vcvt.s32.f32" and integer & 0x8000_0000:
+            integer -= 0x1_0000_0000
+        encoded = _f32_bits(float(integer))
+        if encoded is None:
+            return False
+        numeric = _f32_value(encoded)
+        converted = math.trunc(numeric)
+        if mnemonic == "vcvt.u32.f32":
+            if not 0 <= converted <= 0xFFFF_FFFF or converted != value:
+                return False
+        elif converted & 0xFFFF_FFFF != value & 0xFFFF_FFFF:
+            return False
+        return _assign_f32_lane_value(
             effects=effects,
             before=writer_index,
-            lane=right_lane,
-            value=right,
-            gpr_overrides=candidate_gpr,
-            vector_overrides=candidate_vector,
-            memory_overrides=candidate_memory,
+            lane=source_lane,
+            value=encoded,
+            gpr_overrides=gpr_overrides,
+            vector_overrides=vector_overrides,
+            memory_overrides=memory_overrides,
             seen=next_seen,
+        )
+    if mnemonic in {"vcvt.u32.f64", "vcvt.s32.f64"}:
+        source_name = (_operand_register(operands, 1) or "").lower()
+        if not (
+            source_name.startswith("d")
+            and source_name[1:].isdigit()
+            and 0 <= int(source_name[1:]) < 32
+        ):
+            return False
+        integer = value & 0xFFFF_FFFF
+        if mnemonic == "vcvt.s32.f64" and integer & 0x8000_0000:
+            integer -= 0x1_0000_0000
+        return _assign_f64_register_value(
+            effects=effects,
+            before=writer_index,
+            register_index=int(source_name[1:]),
+            value=int.from_bytes(struct.pack("<d", float(integer)), "little"),
+            gpr_overrides=gpr_overrides,
+            vector_overrides=vector_overrides,
+            memory_overrides=memory_overrides,
+            seen=set(),
+        )
+    if mnemonic in {"vabs.f32", "vneg.f32"}:
+        source_lane = _arm_s_register_index(_operand_register(operands, 1) or "")
+        if source_lane is None:
+            return False
+        candidates = (
+            (value & 0x7FFF_FFFF, (value & 0x7FFF_FFFF) | 0x8000_0000)
+            if mnemonic == "vabs.f32"
+            else ((value ^ 0x8000_0000) & 0xFFFF_FFFF,)
+        )
+        return any(
+            _assign_f32_lane_value(
+                effects=effects, before=writer_index, lane=source_lane,
+                value=candidate, gpr_overrides=gpr_overrides,
+                vector_overrides=vector_overrides,
+                memory_overrides=memory_overrides, seen=next_seen,
+            )
+            for candidate in candidates
+        )
+    arithmetic = (
+        "vmul.f32" if mnemonic == "vnmul.f32" else mnemonic
+    )
+    if arithmetic not in {"vadd.f32", "vsub.f32", "vmul.f32", "vdiv.f32"}:
+        return False
+    left_lane = _arm_s_register_index(_operand_register(operands, 1) or "")
+    right_lane = _arm_s_register_index(_operand_register(operands, 2) or "")
+    if left_lane is None or right_lane is None:
+        return False
+    target = (
+        (value ^ 0x8000_0000) & 0xFFFF_FFFF
+        if mnemonic == "vnmul.f32"
+        else value & 0xFFFF_FFFF
+    )
+    candidates = [0x0000_0000, 0x3F80_0000, 0xBF80_0000, target]
+    left_constant = _constant_f32_lane_bits(
+        effects, writer_index, left_lane, set()
+    )
+    right_constant = _constant_f32_lane_bits(
+        effects, writer_index, right_lane, set()
+    )
+    for constant in (left_constant, right_constant):
+        if constant is not None and constant not in candidates:
+            candidates.append(constant)
+    target_numeric = _f32_value(target)
+    if arithmetic == "vmul.f32" and target_numeric == 0.0:
+        single_constraints = []
+        if right_constant is not None and math.isfinite(_f32_value(right_constant)):
+            single_constraints.append(left_lane)
+        if left_constant is not None and math.isfinite(_f32_value(left_constant)):
+            single_constraints.append(right_lane)
+        for constrained_lane in single_constraints:
+            candidate_gpr = dict(gpr_overrides)
+            candidate_vector = dict(vector_overrides)
+            candidate_memory = dict(memory_overrides)
+            if _assign_f32_lane_value(
+                effects=effects, before=writer_index, lane=constrained_lane,
+                value=0, gpr_overrides=candidate_gpr,
+                vector_overrides=candidate_vector,
+                memory_overrides=candidate_memory, seen=next_seen,
+            ):
+                gpr_overrides.clear()
+                gpr_overrides.update(candidate_gpr)
+                vector_overrides.clear()
+                vector_overrides.update(candidate_vector)
+                memory_overrides.clear()
+                memory_overrides.update(candidate_memory)
+                return True
+    if math.isfinite(target_numeric):
+        fixed_solutions: list[float] = []
+        if right_constant is not None:
+            right_numeric = _f32_value(right_constant)
+            if math.isfinite(right_numeric):
+                if arithmetic == "vadd.f32":
+                    fixed_solutions.append(target_numeric - right_numeric)
+                elif arithmetic == "vsub.f32":
+                    fixed_solutions.append(target_numeric + right_numeric)
+                elif arithmetic == "vmul.f32" and right_numeric != 0.0:
+                    fixed_solutions.append(target_numeric / right_numeric)
+                elif arithmetic == "vdiv.f32":
+                    fixed_solutions.append(target_numeric * right_numeric)
+        if left_constant is not None:
+            left_numeric = _f32_value(left_constant)
+            if math.isfinite(left_numeric):
+                if arithmetic == "vadd.f32":
+                    fixed_solutions.append(target_numeric - left_numeric)
+                elif arithmetic == "vsub.f32":
+                    fixed_solutions.append(left_numeric - target_numeric)
+                elif arithmetic == "vmul.f32" and left_numeric != 0.0:
+                    fixed_solutions.append(target_numeric / left_numeric)
+                elif arithmetic == "vdiv.f32" and target_numeric != 0.0:
+                    fixed_solutions.append(left_numeric / target_numeric)
+        for numeric in fixed_solutions:
+            encoded = _f32_bits(numeric)
+            if encoded is not None and encoded not in candidates:
+                candidates.append(encoded)
+    pairs = list(product(candidates, repeat=2))
+    for left, right in pairs:
+        if _f32_arithmetic_bits(arithmetic, left, right) != target:
+            continue
+        orders = (
+            (((left_lane, left), (right_lane, right)),
+             ((right_lane, right), (left_lane, left)))
+            if left_lane != right_lane
+            else (((left_lane, left),),)
+        )
+        for order in orders:
+            candidate_gpr = dict(gpr_overrides)
+            candidate_vector = dict(vector_overrides)
+            candidate_memory = dict(memory_overrides)
+            if not all(
+                _assign_f32_lane_value(
+                    effects=effects,
+                    before=writer_index,
+                    lane=source_lane,
+                    value=source_value,
+                    gpr_overrides=candidate_gpr,
+                    vector_overrides=candidate_vector,
+                    memory_overrides=candidate_memory,
+                    seen=next_seen,
+                )
+                for source_lane, source_value in order
+            ):
+                continue
+            gpr_overrides.clear()
+            gpr_overrides.update(candidate_gpr)
+            vector_overrides.clear()
+            vector_overrides.update(candidate_vector)
+            memory_overrides.clear()
+            memory_overrides.update(candidate_memory)
+            return True
+    return False
+
+
+def _constant_f32_lane_bits(
+    effects: tuple[dict[str, Any], ...],
+    before: int,
+    lane: int,
+    seen: set[tuple[int, int]],
+) -> int | None:
+    """Return a locally proved constant scalar lane without guessing state."""
+
+    marker = (before, lane)
+    if marker in seen:
+        return None
+    writer_index = next(
+        (
+            index
+            for index in range(before - 1, -1, -1)
+            if _f32_effect_writes_lane(effects[index], lane)
+        ),
+        None,
+    )
+    if writer_index is None:
+        return None
+    writer = effects[writer_index]
+    mnemonic = str(writer.get("mnemonic", "")).lower()
+    if _predicated_effect_condition(mnemonic) is not None:
+        return None
+    operands = tuple(writer.get("operands") or ())
+    if mnemonic == "vldr":
+        value = writer.get("directed_immutable_literal_value")
+        if isinstance(value, int):
+            return int(value) & 0xFFFF_FFFF
+        address = operands[1] if len(operands) > 1 else None
+        if isinstance(address, Mapping) and address.get("type") == "memory":
+            immutable = _immutable_elf_load_value(
+                writer=writer, address=address, width=4
+            )
+            return (
+                immutable & 0xFFFF_FFFF
+                if immutable is not None
+                else None
+            )
+        return None
+    if mnemonic == "vmov.f32":
+        immediate = _operand_floating_point(operands, 1)
+        if immediate is not None:
+            return _f32_bits(immediate)
+        source = _arm_s_register_index(_operand_register(operands, 1) or "")
+        return (
+            _constant_f32_lane_bits(
+                effects, writer_index, source, seen | {marker}
+            )
+            if source is not None
+            else None
+        )
+    if mnemonic in {"vabs.f32", "vneg.f32"}:
+        source = _arm_s_register_index(_operand_register(operands, 1) or "")
+        value = (
+            _constant_f32_lane_bits(
+                effects, writer_index, source, seen | {marker}
+            )
+            if source is not None
+            else None
+        )
+        if value is None:
+            return None
+        return (
+            value & 0x7FFF_FFFF
+            if mnemonic == "vabs.f32"
+            else value ^ 0x8000_0000
+        )
+    return None
+
+
+def _assign_f64_register_value(
+    *,
+    effects: tuple[dict[str, Any], ...],
+    before: int,
+    register_index: int,
+    value: int,
+    gpr_overrides: dict[int, int],
+    vector_overrides: dict[int, int],
+    memory_overrides: dict[int, int],
+    seen: set[tuple[int, int]],
+) -> bool:
+    """Back-solve exact D-register addition and F32 conversion producers."""
+
+    marker = (before, register_index)
+    if marker in seen:
+        return False
+    register = f"d{register_index}"
+    lanes = (register_index * 2, register_index * 2 + 1)
+    writer_index = next(
+        (
+            index
+            for index in range(before - 1, -1, -1)
+            if any(_f32_effect_writes_lane(effects[index], lane) for lane in lanes)
+        ),
+        None,
+    )
+    if writer_index is None:
+        candidate = dict(vector_overrides)
+        for half, lane in enumerate(lanes):
+            part = (value >> (half * 32)) & 0xFFFF_FFFF
+            if lane in candidate and candidate[lane] != part:
+                return False
+            candidate[lane] = part
+        vector_overrides.clear()
+        vector_overrides.update(candidate)
+        return True
+    writer = effects[writer_index]
+    mnemonic = str(writer.get("mnemonic", "")).lower()
+    if _predicated_effect_condition(mnemonic) is not None:
+        return False
+    operands = tuple(writer.get("operands") or ())
+    if (_operand_register(operands, 0) or "").lower() != register:
+        return False
+    next_seen = seen | {marker}
+    if mnemonic == "vcvt.f64.f32":
+        source_lane = _arm_s_register_index(_operand_register(operands, 1) or "")
+        if source_lane is None:
+            return False
+        numeric = struct.unpack("<d", value.to_bytes(8, "little"))[0]
+        encoded = _f32_bits(numeric)
+        if encoded is None:
+            return False
+        if float(_f32_value(encoded)) != numeric:
+            return False
+        return _assign_f32_lane_value(
+            effects=effects,
+            before=writer_index,
+            lane=source_lane,
+            value=encoded,
+            gpr_overrides=gpr_overrides,
+            vector_overrides=vector_overrides,
+            memory_overrides=memory_overrides,
+            seen=set(),
+        )
+    if mnemonic != "vadd.f64":
+        return False
+    sources = tuple((_operand_register(operands, index) or "").lower() for index in (1, 2))
+    if any(
+        not name.startswith("d") or not name[1:].isdigit()
+        or not 0 <= int(name[1:]) < 32
+        for name in sources
+    ):
+        return False
+    zero = 0
+    for left_value, right_value in ((value, zero), (zero, value)):
+        candidate_gpr = dict(gpr_overrides)
+        candidate_vector = dict(vector_overrides)
+        candidate_memory = dict(memory_overrides)
+        if not _assign_f64_register_value(
+            effects=effects, before=writer_index,
+            register_index=int(sources[0][1:]), value=left_value,
+            gpr_overrides=candidate_gpr, vector_overrides=candidate_vector,
+            memory_overrides=candidate_memory, seen=next_seen,
+        ):
+            continue
+        if not _assign_f64_register_value(
+            effects=effects, before=writer_index,
+            register_index=int(sources[1][1:]), value=right_value,
+            gpr_overrides=candidate_gpr, vector_overrides=candidate_vector,
+            memory_overrides=candidate_memory, seen=next_seen,
         ):
             continue
         gpr_overrides.clear()
@@ -4169,6 +4929,9 @@ def _assign_f32_vldr_value(
 ) -> bool:
     """Place one dynamic scalar VLDR input in bounded guest data."""
 
+    immutable_literal = writer.get("directed_immutable_literal_value")
+    if isinstance(immutable_literal, int):
+        return (immutable_literal & 0xFFFF_FFFF) == (value & 0xFFFF_FFFF)
     if len(operands) < 2 or not isinstance(operands[1], Mapping):
         return False
     address = operands[1]
@@ -4184,6 +4947,16 @@ def _assign_f32_vldr_value(
     base_name = str(address.get("base", "")).lower()
     base_index = _arm_gpr_index(base_name)
     displacement = int(address.get("displacement", 0))
+    if base_name == "pc":
+        immutable = _immutable_elf_load_value(
+            writer=writer,
+            address=address,
+            width=4,
+        )
+        return (
+            immutable is not None
+            and immutable & 0xFFFF_FFFF == value & 0xFFFF_FFFF
+        )
     if base_name == "sp":
         offset = 0x8000 + displacement
         tagged_offset = _DIRECTED_GUEST_STACK_TAG + offset
@@ -4195,36 +4968,118 @@ def _assign_f32_vldr_value(
             return False
         prior = memory_overrides.setdefault(tagged_offset, value & 0xFFFF_FFFF)
         return prior == (value & 0xFFFF_FFFF)
-    if base_index is None or not _directed_vldr_base_is_bounded(effects, base_index):
+    if base_index is None:
         return False
-    offset = _DIRECTED_VLDR_BASE_OFFSET + displacement
-    if offset < 0 or offset + 4 > _DIRECTED_GUEST_DATA_SIZE or offset % 4:
-        return False
-    base_value = _DIRECTED_GUEST_DATA_BASE + _DIRECTED_VLDR_BASE_OFFSET
-    candidate_gpr = dict(gpr_overrides)
-    if not _assign_register_value(
-        effects,
-        writer_index,
-        base_name,
-        base_value,
-        candidate_gpr,
-        set(),
-    ):
-        return False
-    prior = memory_overrides.setdefault(offset, value & 0xFFFF_FFFF)
-    if prior != (value & 0xFFFF_FFFF):
-        return False
-    gpr_overrides.clear()
-    gpr_overrides.update(candidate_gpr)
-    return True
+    exact_base = _constrained_register_value(
+        effects, writer_index, base_name, gpr_overrides, memory_overrides
+    )
+    exact_address = (
+        (exact_base + displacement) & 0xFFFF_FFFF
+        if exact_base is not None
+        else None
+    )
+    if exact_address is not None:
+        immutable = next(
+            (
+                data[exact_address - int(start):exact_address - int(start) + 4]
+                for start, data in (writer.get("directed_immutable_elf_regions") or ())
+                if int(start) <= exact_address
+                and exact_address + 4 <= int(start) + len(data)
+            ),
+            None,
+        )
+        if immutable is not None:
+            return int.from_bytes(immutable, "little") == (value & 0xFFFF_FFFF)
+        if any(
+            int(start) <= exact_address
+            and exact_address + 4 <= int(end)
+            for start, end in (writer.get("directed_writable_elf_ranges") or ())
+        ):
+            tagged = _DIRECTED_ELF_MEMORY_TAG + exact_address
+            prior = memory_overrides.setdefault(tagged, value & 0xFFFF_FFFF)
+            return prior == (value & 0xFFFF_FFFF)
+    existing_base = gpr_overrides.get(base_index)
+    base_candidates = (
+        (int(existing_base) & 0xFFFF_FFFF,)
+        if existing_base is not None
+        else tuple(dict.fromkeys(
+            ([exact_base] if exact_base is not None else [])
+            + [
+                _DIRECTED_GUEST_DATA_BASE
+                + _DIRECTED_VLDR_BASE_OFFSET
+                + ((writer_index + slot) % 16) * 0x400
+                for slot in range(16)
+            ]
+            + [
+                _DIRECTED_GUEST_DATA_BASE
+                + _DIRECTED_VLDR_BASE_OFFSET
+                + sign * delta
+                for delta in range(4, 0x404, 4)
+                for sign in (1, -1)
+            ]
+        ))
+    )
+    for base_value in base_candidates:
+        if not _directed_vldr_base_is_bounded(
+            effects, base_index, base_value=base_value, before=writer_index
+        ):
+            continue
+        offset = base_value - _DIRECTED_GUEST_DATA_BASE + displacement
+        if offset < 0 or offset + 4 > _DIRECTED_GUEST_DATA_SIZE or offset % 4:
+            continue
+        prior = memory_overrides.get(offset)
+        if prior is not None and prior != (value & 0xFFFF_FFFF):
+            continue
+        candidate_gpr = dict(gpr_overrides)
+        candidate_memory = dict(memory_overrides)
+        if not _assign_register_value(
+            effects,
+            writer_index,
+            base_name,
+            base_value,
+            candidate_gpr,
+            set(),
+            candidate_memory,
+        ):
+            continue
+        prior = candidate_memory.get(offset)
+        if prior is not None and prior != (value & 0xFFFF_FFFF):
+            continue
+        candidate_memory[offset] = value & 0xFFFF_FFFF
+        gpr_overrides.clear()
+        gpr_overrides.update(candidate_gpr)
+        memory_overrides.clear()
+        memory_overrides.update(candidate_memory)
+        return True
+    return False
 
 
 def _directed_vldr_base_is_bounded(
-    effects: tuple[dict[str, Any], ...], base_index: int
+    effects: tuple[dict[str, Any], ...], base_index: int, *,
+    base_value: int | None = None,
+    before: int | None = None,
 ) -> bool:
     """Ensure every use of a retargeted memory base stays in guest data."""
 
-    for effect in effects:
+    register = f"r{base_index}"
+    target = len(effects) if before is None else before
+    prior_writer = next(
+        (
+            index
+            for index in range(target - 1, -1, -1)
+            if _effect_writes_register(effects[index], register)
+        ),
+        None,
+    )
+    next_writer = next(
+        (
+            index
+            for index in range(target + 1, len(effects))
+            if _effect_writes_register(effects[index], register)
+        ),
+        len(effects),
+    )
+    for effect in effects[(prior_writer + 1 if prior_writer is not None else 0):next_writer]:
         for operand in effect.get("operands") or ():
             if not isinstance(operand, Mapping) or operand.get("type") != "memory":
                 continue
@@ -4238,9 +5093,12 @@ def _directed_vldr_base_is_bounded(
                 or bool(effect.get("writeback"))
             ):
                 return False
-            offset = _DIRECTED_VLDR_BASE_OFFSET + int(
-                operand.get("displacement", 0)
+            base_offset = (
+                _DIRECTED_VLDR_BASE_OFFSET
+                if base_value is None
+                else base_value - _DIRECTED_GUEST_DATA_BASE
             )
+            offset = base_offset + int(operand.get("displacement", 0))
             if offset < 0 or offset + 4 > _DIRECTED_GUEST_DATA_SIZE:
                 return False
     return True
@@ -4352,6 +5210,40 @@ def _f32_writer_index(
         ),
         None,
     )
+
+
+def _register_is_scalar_f32_integer_result(
+    effects: tuple[dict[str, Any], ...], before: int, register: str
+) -> bool:
+    """Whether a GPR is copied directly from a scalar FP-to-int conversion."""
+
+    writer_index = next(
+        (
+            index
+            for index in range(before - 1, -1, -1)
+            if _effect_writes_register(effects[index], register)
+        ),
+        None,
+    )
+    if writer_index is None:
+        return False
+    writer = effects[writer_index]
+    operands = tuple(writer.get("operands") or ())
+    if (
+        str(writer.get("mnemonic", "")).lower() != "vmov"
+        or _predicated_effect_condition(str(writer.get("mnemonic", "")).lower())
+        is not None
+    ):
+        return False
+    source_lane = _arm_s_register_index(_operand_register(operands, 1) or "")
+    if source_lane is None:
+        return False
+    lane_writer_index = _f32_writer_index(
+        effects, ("s", source_lane), writer_index
+    )
+    return lane_writer_index is not None and str(
+        effects[lane_writer_index].get("mnemonic", "")
+    ).lower() in {"vcvt.u32.f32", "vcvt.s32.f32"}
 
 
 def _f32_dependency_entry_keys(
@@ -4639,6 +5531,30 @@ def _assign_f32_integer_path_value(
         or source[0] != "s"
     ):
         return False
+    def backsolve_lane() -> bool:
+        candidate_gpr = dict(gpr_overrides)
+        candidate_vector = dict(input_constraints.vector_u32_overrides)
+        candidate_memory = dict(memory_overrides)
+        if not _assign_f32_lane_value(
+            effects=effects,
+            before=writer_index,
+            lane=source[1],
+            value=value & 0xFFFF_FFFF,
+            gpr_overrides=candidate_gpr,
+            vector_overrides=candidate_vector,
+            memory_overrides=candidate_memory,
+            seen=set(),
+        ):
+            return False
+        gpr_overrides.clear()
+        gpr_overrides.update(candidate_gpr)
+        memory_overrides.clear()
+        memory_overrides.update(candidate_memory)
+        input_constraints.gpr_overrides = gpr_overrides
+        input_constraints.vector_u32_overrides.clear()
+        input_constraints.vector_u32_overrides.update(candidate_vector)
+        input_constraints.memory_overrides = memory_overrides
+        return True
     if any(
         name in {"fpscr", "fpscr_nzcv"}
         for effect in effects[:writer_index]
@@ -4647,12 +5563,12 @@ def _assign_f32_integer_path_value(
             *(str(item).lower() for item in effect.get("register_writes", ())),
         )
     ):
-        return False
+        return backsolve_lane()
     entry_keys = _f32_dependency_entry_keys(
         effects, source, writer_index, set()
     )
     if entry_keys is None or len(entry_keys) > 5:
-        return False
+        return backsolve_lane()
     base_gpr = dict(input_constraints.gpr_overrides)
     base_vector = dict(input_constraints.vector_u32_overrides)
     base_memory = dict(memory_overrides)
@@ -4712,7 +5628,7 @@ def _assign_f32_integer_path_value(
             input_constraints.vector_u32_overrides.update(candidate_vector)
             input_constraints.memory_overrides = memory_overrides
             return True
-    return False
+    return backsolve_lane()
 
 
 def _effect_writes_flags(effect: Mapping[str, Any]) -> bool:
@@ -5242,6 +6158,103 @@ def _assign_register_value(
                 value,
                 candidate_overrides,
                 seen if executed else seen | {(before, register)},
+                candidate_memory,
+                solution_ordinal=solution_ordinal,
+                input_constraints=candidate_constraints,
+            ):
+                continue
+            solved = _solve_branch_input(
+                effects=effects,
+                branch_index=writer_index,
+                mnemonic=f"b{predicate}",
+                condition=predicate,
+                desired_taken=executed,
+                solution_ordinal=solution_ordinal,
+                initial_gpr_overrides=candidate_overrides,
+                initial_vector_overrides=candidate_vector,
+                initial_memory_overrides=candidate_memory,
+                initial_nzcv=candidate_constraints.nzcv_override,
+                initial_fpscr_nzcv=candidate_constraints.fpscr_nzcv_override,
+            )
+            if solved is None:
+                continue
+            (
+                solved_gpr,
+                solved_vector,
+                solved_memory,
+                solved_nzcv,
+                solved_fpscr,
+                _,
+            ) = solved
+            if not candidate_constraints.merge(
+                gpr_overrides=solved_gpr,
+                vector_u32_overrides=solved_vector,
+                memory_overrides=solved_memory,
+                nzcv_override=solved_nzcv,
+                fpscr_nzcv_override=solved_fpscr,
+            ):
+                continue
+            overrides.clear()
+            overrides.update(candidate_constraints.gpr_overrides)
+            memory_overrides.clear()
+            memory_overrides.update(candidate_constraints.memory_overrides)
+            input_constraints.gpr_overrides = overrides
+            input_constraints.vector_u32_overrides.clear()
+            input_constraints.vector_u32_overrides.update(
+                candidate_constraints.vector_u32_overrides
+            )
+            input_constraints.memory_overrides = memory_overrides
+            input_constraints.nzcv_override = candidate_constraints.nzcv_override
+            input_constraints.fpscr_nzcv_override = (
+                candidate_constraints.fpscr_nzcv_override
+            )
+            return True
+        return False
+    if (
+        predicate is not None
+        and inner_mnemonic == "mov"
+        and input_constraints is not None
+        and memory_overrides is not None
+    ):
+        # Preserve the predicate's flag constraint alongside the value path.
+        # A conditional move has two exact producers: its source/immediate
+        # when executed and the preceding destination value when suppressed.
+        immediate = _operand_immediate(operands, 1)
+        source = _operand_register(operands, 1)
+        for executed in (True, False):
+            candidate_overrides = dict(overrides)
+            candidate_vector = dict(input_constraints.vector_u32_overrides)
+            candidate_memory = dict(memory_overrides)
+            candidate_constraints = _DirectedInputConstraints(
+                gpr_overrides=candidate_overrides,
+                vector_u32_overrides=candidate_vector,
+                memory_overrides=candidate_memory,
+                nzcv_override=input_constraints.nzcv_override,
+                fpscr_nzcv_override=input_constraints.fpscr_nzcv_override,
+            )
+            if executed:
+                if immediate is not None:
+                    if immediate & 0xFFFF_FFFF != value & 0xFFFF_FFFF:
+                        continue
+                elif source is None or not _assign_register_value(
+                    effects,
+                    writer_index,
+                    source,
+                    value,
+                    candidate_overrides,
+                    seen | {(before, register)},
+                    candidate_memory,
+                    solution_ordinal=solution_ordinal,
+                    input_constraints=candidate_constraints,
+                ):
+                    continue
+            elif not _assign_register_value(
+                effects,
+                writer_index,
+                register,
+                value,
+                candidate_overrides,
+                seen | {(before, register)},
                 candidate_memory,
                 solution_ordinal=solution_ordinal,
                 input_constraints=candidate_constraints,
@@ -5948,6 +6961,7 @@ def _assign_gpr_load_value(
             and not equation.get("load_coefficients")
             and not equation.get("load_materializations")
             and not equation.get("register_materializations")
+            and not equation.get("state_materializations")
         ):
             entry_displacement = int(equation.get("constant", 0))
             forwarded = _assign_prior_store_forwarded_load(
@@ -6148,6 +7162,7 @@ def _assign_gpr_load_value(
                 base_index=base_index,
                 base_value=exact_base,
                 index_index=index_index,
+                index_contribution=index_contribution,
                 before=writer_index,
                 gpr_overrides=gpr_overrides,
                 memory_overrides=memory_overrides,
@@ -6382,6 +7397,7 @@ def _assign_prior_store_forwarded_load(
             or equation.get("load_coefficients")
             or equation.get("load_materializations")
             or equation.get("register_materializations")
+            or equation.get("state_materializations")
         ):
             continue
         store_start = int(equation.get("constant", 0))

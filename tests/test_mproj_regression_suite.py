@@ -240,9 +240,14 @@ class MprojRegressionSuiteTests(unittest.TestCase):
                 output=root / "run",
                 shard_count=2,
                 workers=1,
+                instruction_limit=12_345,
             )
 
             def fake_run(command, *, log, stderr):
+                self.assertEqual(
+                    command[command.index("--instruction-limit") + 1],
+                    str(args.instruction_limit),
+                )
                 output = Path(command[command.index("--output") + 1])
                 ordinal = int(output.name.rsplit("-", 1)[1])
                 cohort = cohorts[ordinal]
@@ -312,9 +317,14 @@ class MprojRegressionSuiteTests(unittest.TestCase):
                 output=root / "run",
                 shard_count=2,
                 workers=1,
+                instruction_limit=321,
             )
 
             def fail_run(command, *, log, stderr):
+                self.assertEqual(
+                    command[command.index("--instruction-limit") + 1],
+                    str(args.instruction_limit),
+                )
                 output = Path(command[command.index("--output") + 1])
                 merged = output / "forward" / "merged"
                 merged.mkdir(parents=True)

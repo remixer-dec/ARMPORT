@@ -7,6 +7,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from .io import stable_digest
+from .mproj_unicorn_resources import _measured
 from .mproj_dispatcher import (
     MprojDispatchError,
     MprojDispatchKey,
@@ -283,6 +284,7 @@ class MprojDifferentialHarness:
             case_id=stable_digest(body),
         )
 
+    @_measured("comparison")
     def compare(
         self,
         *,

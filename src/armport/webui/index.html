@@ -15,6 +15,7 @@
             <h1>ARMport <span>Workspace</span></h1>
           </div>
           <div class="header-actions">
+            <a class="quiet header-link" href="/opcode-coverage.html">Opcode coverage</a>
             <button class="quiet" @click="showLaunch = true">＋ Upload APK / SO</button>
             <div class="run-picker">
               <label for="run">Run</label>
@@ -54,7 +55,6 @@
               <div class="status-block">
                 <span class="status" :data-status="effectiveStatus(selectedRun)">{{ effectiveStatus(selectedRun) }}</span>
                 <strong>{{ targetName }}</strong>
-                <small>{{ shortHash(selectedRun.input_sha256) }}</small>
               </div>
             </div>
           </section>

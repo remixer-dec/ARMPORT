@@ -54,8 +54,7 @@ button { color: inherit; }
   justify-content: space-between;
   gap: 24px;
   border-bottom: 1px solid var(--line);
-  background: rgba(8, 11, 16, .84);
-  backdrop-filter: blur(18px);
+  background: rgba(8, 11, 16, .97);
   position: sticky;
   top: 0;
   z-index: 20;
@@ -74,6 +73,9 @@ select, input {
 }
 select:focus, input:focus { border-color: rgba(81, 167, 255, .65); box-shadow: 0 0 0 3px rgba(81, 167, 255, .1); }
 button { border: 1px solid var(--line); border-radius: 8px; background: #151c27; padding: 9px 12px; cursor: pointer; }
+a { color: inherit; }
+.header-link { padding: 9px 12px; border: 1px solid transparent; border-radius: 8px; text-decoration: none; }
+.header-link:hover { border-color: rgba(81, 167, 255, .5); background: #192332; }
 button:hover:not(:disabled) { border-color: rgba(81, 167, 255, .5); background: #192332; }
 button:disabled { cursor: not-allowed; opacity: .42; }
 button.primary { background: rgba(72, 215, 207, .13); border-color: rgba(72, 215, 207, .32); color: #baf8f2; }
@@ -85,6 +87,7 @@ button.quiet { background: transparent; }
 .live.connected i { background: var(--lime); box-shadow: 0 0 10px var(--lime); }
 
 .shell { width: min(1720px, calc(100% - 40px)); margin: 20px auto 70px; display: grid; gap: 16px; }
+.shell > section { content-visibility: auto; contain-intrinsic-size: auto 600px; }
 .run-identity { padding: 18px 22px; display: flex; justify-content: space-between; align-items: center; }
 .run-identity h2 { margin: 5px 0 2px; font-size: 1.25rem; }
 .run-identity .muted { margin: 0; font-size: .72rem; }
@@ -150,6 +153,8 @@ button.quiet { background: transparent; }
 .filters { padding: 0 20px 13px; display: grid; gap: 8px; }
 .problem-filters { grid-template-columns: minmax(170px, 1fr) minmax(170px, .8fr); }
 .problem-list { overflow-y: auto; padding: 0 9px 12px; }
+.problem-list, .function-list, .mini-code, .code-list, .dependency-list, .event-list, .artifact-list { contain: layout paint; }
+.problem-list > button, .function-list > button, .code-list > div { content-visibility: auto; contain-intrinsic-size: auto 46px; }
 .problem-list button { width: 100%; padding: 12px; border: 0; border-left: 3px solid var(--pink); border-radius: 0; border-top: 1px solid rgba(255, 255, 255, .045); background: transparent; display: flex; justify-content: space-between; text-align: left; }
 .problem-list button.severity-warning { border-left-color: var(--amber); }
 .problem-list button.severity-blocker { border-left-color: var(--violet); }

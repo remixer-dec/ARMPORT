@@ -124,7 +124,11 @@ class MprojPairedExitAutomaton:
         )
 
     def cache_token_at_code_offset(
-        self, code_offset: int, *, observed_edge_id: str | None = None
+        self,
+        code_offset: int,
+        *,
+        observed_edge_id: str | None = None,
+        observed_edge_is_local_trace: bool = False,
     ) -> MprojExitToken:
         candidates = [
             self._token_for_cutpoint(paired.cache_cutpoint)
@@ -137,7 +141,9 @@ class MprojPairedExitAutomaton:
         ]
         if edge_candidates:
             candidates = edge_candidates
-        elif observed_edge_id in self.unit.required_path_outcome_ids:
+        elif observed_edge_id in self.unit.required_path_outcome_ids or (
+            observed_edge_id is not None and observed_edge_is_local_trace
+        ):
             endpoint_candidates = [
                 item
                 for item in candidates
@@ -158,6 +164,7 @@ class MprojPairedExitAutomaton:
         guest_pc: int,
         isa_state: MprojIsaState,
         observed_edge_id: str | None = None,
+        observed_edge_is_local_trace: bool = False,
     ) -> MprojExitToken:
         candidates = [
             token
@@ -172,7 +179,9 @@ class MprojPairedExitAutomaton:
         ]
         if edge_candidates:
             candidates = edge_candidates
-        elif observed_edge_id in self.unit.required_path_outcome_ids:
+        elif observed_edge_id in self.unit.required_path_outcome_ids or (
+            observed_edge_id is not None and observed_edge_is_local_trace
+        ):
             endpoint_candidates = [
                 item
                 for item in candidates

@@ -82,6 +82,44 @@ class MilestoneOTests(unittest.TestCase):
         self.assertTrue(all(item["problem"] for item in detail["packet"]["instructions"]))
         self.assertEqual(detail["packet"]["instructions"][0]["coverage"]["status"], "uncovered")
 
+    def test_workspace_aggregates_opcode_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run = root / "runs" / "covered"
+            run.mkdir(parents=True)
+            function_id = "sample.so:covered"
+            write_jsonl(
+                run / "analyzed_functions.jsonl",
+                [
+                    {
+                        "function_id": function_id,
+                        "symbol": "covered",
+                        "instructions": [
+                            {"offset": 0, "size": 2, "mnemonic": "add"},
+                            {"offset": 2, "size": 2, "mnemonic": "add"},
+                            {"offset": 4, "size": 2, "mnemonic": "bx"},
+                        ],
+                    }
+                ],
+            )
+            write_jsonl(
+                run / "translation-coverage.jsonl",
+                [
+                    {"function_id": function_id, "source_offset": 0, "status": "verified"},
+                    {"function_id": function_id, "source_offset": 2, "status": "uncovered"},
+                    {"function_id": function_id, "source_offset": 4, "status": "verified"},
+                ],
+            )
+            write_json(run / "summary.json", {"status": "complete"})
+            workspace = ProjectWorkspace(root)
+            run_id = workspace.workspace_snapshot()["runs"][0]["run_id"]
+            result = workspace.opcode_coverage(run_id)
+
+        rows = {item["opcode"]: item for item in result["items"]}
+        self.assertEqual(rows["add"]["instructions"], 2)
+        self.assertEqual(rows["add"]["covered"], 1)
+        self.assertEqual(rows["bx"]["coverage_percent"], 100)
+
     def test_workspace_caches_run_discovery_and_refreshes_event_offsets(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

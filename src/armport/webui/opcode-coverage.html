@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="dark">
+    <title>ARMport Opcode Coverage</title>
+    <link rel="stylesheet" href="/styles.css">
+    <link rel="stylesheet" href="/opcode-coverage.css">
+  </head>
+  <body class="opcode-page">
+    <main class="opcode-shell">
+      <header class="opcode-header">
+        <div>
+          <p class="eyebrow">ARMv7 source instructions</p>
+          <h1>Opcode coverage</h1>
+          <p class="muted">Green means every observed instance of the opcode has translated coverage.</p>
+        </div>
+        <div class="opcode-nav">
+          <label for="run-select">Run</label>
+          <select id="run-select" aria-label="Select run"></select>
+          <a class="quiet header-link" href="/">Dashboard</a>
+        </div>
+      </header>
+
+      <section class="opcode-summary panel" aria-live="polite">
+        <div><span>Opcodes listed</span><strong id="opcode-count">—</strong></div>
+        <div><span>Covered instructions</span><strong id="instruction-count">—</strong></div>
+        <div><span>Overall coverage</span><strong id="coverage-percent">—</strong></div>
+      </section>
+
+      <section class="panel opcode-card">
+        <div class="opcode-toolbar">
+          <div>
+            <p class="kicker">Instruction families</p>
+            <h2>ARM opcode inventory</h2>
+          </div>
+          <input id="opcode-filter" type="search" placeholder="Filter opcodes" aria-label="Filter opcodes">
+        </div>
+        <label class="coverage-file">Static coverage file <input id="coverage-file" type="file" accept=".jsonl,.json,application/json"></label>
+        <div id="message" class="opcode-message">Loading coverage…</div>
+        <div class="opcode-table-wrap">
+          <table>
+            <thead>
+              <tr><th>Opcode</th><th>Instances</th><th>Covered</th><th>Coverage</th><th>Status</th></tr>
+            </thead>
+            <tbody id="opcode-rows"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+    <script src="/opcode-families.js"></script>
+    <script src="/opcode-coverage.js"></script>
+  </body>
+</html>

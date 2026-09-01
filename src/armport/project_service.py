@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import urlopen
 
 from .contracts import PROJECT_SERVICE_SCHEMA_VERSION
+from .opcode_families import arm_mnemonic_family
 from .io import read_json, read_jsonl, sha256_file, stable_digest, write_json
 from .project_jobs import (
     JOB_EVENTS_FILENAME,
@@ -442,6 +443,66 @@ class ProjectWorkspace:
                 "limit": bounded_limit,
                 "total": len(rows),
                 "items": selected,
+            }
+        )
+
+    def opcode_coverage(self, run_id: str, *, query: str | None = None) -> dict[str, Any]:
+        """Aggregate source instruction coverage by semantic ARM family."""
+
+        path = self._resolve_run(run_id)
+        data = self._function_data(path)
+        aggregate: dict[str, dict[str, int]] = {}
+        for packet in data.packets:
+            function_id = str(packet.get("function_id"))
+            coverage_by_offset = {
+                int(item["source_offset"]): item
+                for item in data.coverage_by_function.get(function_id, [])
+                if isinstance(item.get("source_offset"), int)
+            }
+            for instruction in packet.get("instructions", []):
+                mnemonic = arm_mnemonic_family(instruction.get("mnemonic"))
+                if not mnemonic:
+                    continue
+                row = aggregate.setdefault(
+                    mnemonic,
+                    {"instructions": 0, "verified": 0, "translated": 0},
+                )
+                row["instructions"] += 1
+                coverage = coverage_by_offset.get(instruction.get("offset"), {})
+                status = coverage.get("status")
+                if status == "verified":
+                    row["verified"] += 1
+                elif status == "translated":
+                    row["translated"] += 1
+
+        rows = []
+        for opcode, counts in aggregate.items():
+            if query and query.casefold() not in opcode.casefold():
+                continue
+            covered = counts["verified"] + counts["translated"]
+            rows.append(
+                {
+                    "opcode": opcode,
+                    "instructions": counts["instructions"],
+                    "covered": covered,
+                    "verified": counts["verified"],
+                    "translated": counts["translated"],
+                    "coverage_percent": (
+                        100 * covered / counts["instructions"]
+                        if counts["instructions"]
+                        else 0
+                    ),
+                }
+            )
+        rows.sort(key=lambda item: str(item["opcode"]))
+        return self._sanitize(
+            {
+                "schema_version": PROJECT_SERVICE_SCHEMA_VERSION,
+                "run_id": run_id,
+                "total_opcodes": len(rows),
+                "total_instructions": sum(item["instructions"] for item in rows),
+                "covered_instructions": sum(item["covered"] for item in rows),
+                "items": rows,
             }
         )
 
@@ -1055,6 +1116,14 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
                     limit=_query_int(query, "limit", 100),
                     status=_query_text(query, "status"),
                     engine=_query_text(query, "engine"),
+                    query=_query_text(query, "query"),
+                )
+            )
+            return
+        if resource == "opcode-coverage" and len(parts) == 5:
+            self._json(
+                workspace.opcode_coverage(
+                    run_id,
                     query=_query_text(query, "query"),
                 )
             )

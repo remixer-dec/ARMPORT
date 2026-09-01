@@ -10,7 +10,8 @@ passing fragment is never sufficient to manufacture a unit.
 from __future__ import annotations
 
 import copy
-from collections.abc import Iterable, Mapping
+import heapq
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -25,6 +26,19 @@ MPROJ_VERIFICATION_IR_VERSION = (
     "paired-cfg-unit-v6-literal-predicate-fault-obligations"
 )
 MPROJ_UNIT_EVIDENCE_VERSION = "complete-unit-obligations-v1"
+
+
+def require_mproj_source_boundary(
+    units: Iterable["MprojVerificationUnit"], *, source_sha256: str
+) -> None:
+    """Check source ownership before combining exact PCs from separate ledgers.
+
+    Historical cache and runtime revisions are deliberately independent of this
+    source boundary; their evidence remains validated against their own units.
+    """
+    for unit in units:
+        if unit.source_sha256 != source_sha256:
+            raise MprojCacheError("MPROJ_SOURCE_BOUNDARY: incompatible source artifact")
 
 
 def mproj_cache_path_outcome(
@@ -732,19 +746,61 @@ def validate_mproj_verification_unit_evidence(
 ) -> dict[str, MprojVerificationUnit]:
     """Return promoted units after checking obligations and dependencies."""
 
+    return _validate_mproj_verification_unit_evidence(
+        units=units,
+        evidence=evidence,
+        require_single_campaign_contract=True,
+    )
+
+
+def validate_mproj_accepted_verification_unit_evidence(
+    *,
+    units: Iterable[MprojVerificationUnit],
+    evidence: Iterable[MprojVerificationUnitEvidence],
+    progress_callback: Callable[[str, int, int], None] | None = None,
+) -> dict[str, MprojVerificationUnit]:
+    """Validate a cumulative ledger containing independently accepted campaigns."""
+
+    return _validate_mproj_verification_unit_evidence(
+        units=units,
+        evidence=evidence,
+        require_single_campaign_contract=False,
+        progress_callback=progress_callback,
+    )
+
+
+def _validate_mproj_verification_unit_evidence(
+    *,
+    units: Iterable[MprojVerificationUnit],
+    evidence: Iterable[MprojVerificationUnitEvidence],
+    require_single_campaign_contract: bool,
+    progress_callback: Callable[[str, int, int], None] | None = None,
+) -> dict[str, MprojVerificationUnit]:
+    """Validate exact evidence under either a campaign or accepted-ledger scope."""
+
     unit_values = tuple(units)
     by_id = {item.unit_id: item for item in unit_values}
     if len(by_id) != len(unit_values):
         raise MprojCacheError("MPROJ_UNIT_SET: duplicate unit identity")
-    for unit in unit_values:
+    if progress_callback is not None:
+        progress_callback("validate-unit-identities", 0, len(unit_values))
+    for completed, unit in enumerate(unit_values, 1):
         unit.validate_identity()
+        if progress_callback is not None:
+            progress_callback("validate-unit-identities", completed, len(unit_values))
+    if unit_values:
+        require_mproj_source_boundary(
+            unit_values, source_sha256=unit_values[0].source_sha256
+        )
     evidence_values = tuple(evidence)
     evidence_by_unit = {item.unit_id: item for item in evidence_values}
     if len(evidence_by_unit) != len(evidence_values):
         raise MprojCacheError("MPROJ_UNIT_EVIDENCE: duplicate unit evidence")
     if not set(evidence_by_unit) <= set(by_id):
         raise MprojCacheError("MPROJ_UNIT_EVIDENCE: evidence names an unknown unit")
-    for item in evidence_values:
+    if progress_callback is not None:
+        progress_callback("validate-evidence", 0, len(evidence_values))
+    for completed, item in enumerate(evidence_values, 1):
         item.validate_identity()
         from .mproj_exit_automaton import MprojPairedExitAutomaton
 
@@ -754,58 +810,76 @@ def validate_mproj_verification_unit_evidence(
             raise MprojCacheError(
                 "MPROJ_UNIT_EVIDENCE: exit automaton identity is stale"
             )
-    if len({
+        if progress_callback is not None:
+            progress_callback("validate-evidence", completed, len(evidence_values))
+    if require_single_campaign_contract and len({
         (item.campaign_id, item.backend_id, item.differential_contract_id)
         for item in evidence_values
     }) > 1:
         raise MprojCacheError("MPROJ_UNIT_EVIDENCE: mixed evidence identities")
 
     promoted: dict[str, MprojVerificationUnit] = {}
+    if progress_callback is not None:
+        progress_callback("index-dependencies", 0, len(unit_values))
     inferred_predecessors: dict[str, set[str]] = {unit_id: set() for unit_id in by_id}
-    for predecessor in unit_values:
+    for completed, predecessor in enumerate(unit_values, 1):
         for paired in predecessor.paired_exits:
             for successor_id in paired.successor_unit_ids:
                 inferred_predecessors[successor_id].add(predecessor.unit_id)
-    pending = set(evidence_by_unit)
-    while pending:
-        changed = False
-        for unit_id in sorted(tuple(pending)):
-            unit = by_id[unit_id]
-            item = evidence_by_unit[unit_id]
-            required_dependencies = (
-                set(unit.entry_dependency_unit_ids)
-                | inferred_predecessors[unit_id]
+        if progress_callback is not None:
+            progress_callback("index-dependencies", completed, len(unit_values))
+    dependencies = {
+        unit_id: set(by_id[unit_id].entry_dependency_unit_ids)
+        | inferred_predecessors[unit_id]
+        for unit_id in evidence_by_unit
+    }
+    dependents: dict[str, list[str]] = {unit_id: [] for unit_id in evidence_by_unit}
+    indegree = dict.fromkeys(evidence_by_unit, 0)
+    for unit_id, required in dependencies.items():
+        for dependency in required:
+            if dependency in evidence_by_unit:
+                dependents[dependency].append(unit_id)
+                indegree[unit_id] += 1
+    # Preserve the old sorted-pass evaluation order (including the first
+    # failure), without rescanning blocked units or copying promoted IDs.
+    # A newly ready lower ID would have been visited on the next sorted pass.
+    ready = [(0, unit_id) for unit_id, count in indegree.items() if count == 0]
+    heapq.heapify(ready)
+    required_mutations = {
+        "cutpoint", "source_pc_set", "live_in", "dominance", "comparator"
+    }
+    visited = 0
+    if progress_callback is not None:
+        progress_callback("validate-promotion", 0, len(evidence_values))
+    while ready:
+        pass_number, unit_id = heapq.heappop(ready)
+        unit = by_id[unit_id]
+        item = evidence_by_unit[unit_id]
+        valid = (
+            item.claimed_promoted
+            and not unit.opaque_dependencies
+            and bool(item.passing_witness_ids)
+            and set(item.satisfied_obligation_ids) == set(unit.required_obligation_ids)
+            and required_mutations <= set(item.negative_mutation_ids)
+            and all(dependency in promoted for dependency in dependencies[unit_id])
+        )
+        if item.claimed_promoted and not valid:
+            raise MprojCacheError(
+                "MPROJ_UNIT_PROMOTION: claimed E3 unit has incomplete proof"
             )
-            missing_dependencies = required_dependencies - set(promoted)
-            dependencies_still_pending = missing_dependencies & pending
-            if dependencies_still_pending:
-                continue
-            required_mutations = {
-                "cutpoint",
-                "source_pc_set",
-                "live_in",
-                "dominance",
-                "comparator",
-            }
-            valid = (
-                item.claimed_promoted
-                and not unit.opaque_dependencies
-                and bool(item.passing_witness_ids)
-                and set(item.satisfied_obligation_ids)
-                == set(unit.required_obligation_ids)
-                and required_mutations <= set(item.negative_mutation_ids)
-                and not missing_dependencies
-            )
-            if item.claimed_promoted and not valid:
-                raise MprojCacheError(
-                    "MPROJ_UNIT_PROMOTION: claimed E3 unit has incomplete proof"
+        if valid:
+            promoted[unit_id] = unit
+        visited += 1
+        if progress_callback is not None:
+            progress_callback("validate-promotion", visited, len(evidence_values))
+        for dependent in dependents[unit_id]:
+            indegree[dependent] -= 1
+            if indegree[dependent] == 0:
+                heapq.heappush(
+                    ready, (pass_number + int(dependent < unit_id), dependent)
                 )
-            if valid:
-                promoted[unit_id] = unit
-            pending.remove(unit_id)
-            changed = True
-        if not changed:
-            raise MprojCacheError("MPROJ_UNIT_DEPENDENCY: unit dependency cycle")
+    if visited != len(evidence_by_unit):
+        raise MprojCacheError("MPROJ_UNIT_DEPENDENCY: unit dependency cycle")
     return promoted
 
 

@@ -5,19 +5,28 @@ from __future__ import annotations
 import copy
 import gc
 import hashlib
+import multiprocessing
+import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from .io import stable_digest
+from .mproj_unicorn_resources import _campaign_resources, _measured
 from .mproj_address_equations import source_entry_address_equation
 from .mproj_block_anchors import MprojBlockAnchor
-from .mproj_bridge import MprojCacheError
+from .mproj_bridge import MprojCacheError, parse_mproj_cache
 from .mproj_campaign import (
     MprojVerificationUnitCaseExecution,
+    MprojGeneratedStateRecipe,
+    _prepare_unit,
+    _PreparedUnit,
     generate_mproj_state_recipes,
     materialize_mproj_generated_state,
+    _materialize_mproj_generated_state,
     run_mproj_verification_unit_case,
 )
 from .mproj_differential import (
@@ -31,6 +40,7 @@ from .mproj_emulator import (
     MprojConcreteMemoryRegion,
     MprojConcreteMemoryPatch,
     MprojConcreteState,
+    _MprojConcreteStateDraft,
     MprojUnicornBoundaryRunner,
     mproj_cpsr_with_ge,
     mproj_cpsr_with_q,
@@ -39,6 +49,8 @@ from .mproj_entry_contracts import (
     MprojEntryContractError,
     entry_register_materialization_plan,
     entry_register_materializations_match,
+    entry_state_materialization_plan,
+    entry_state_materializations_match,
     recovered_loop_entry_equation_is_proven as _loop_equation_is_proven,
     source_access_has_linear_entry_prefix as _access_has_linear_prefix,
     unit_allows_recovered_entry_equations as _unit_allows_recovered_equations,
@@ -56,6 +68,7 @@ from .mproj_fault_scenarios import MprojFaultScenario
 from .mproj_cfg import (
     MprojDirectedPathRecipe,
     _arm_branch_condition,
+    _nzcv_for_compare,
     _predicated_effect_condition,
     build_cache_cfg_region,
     build_directed_path_recipes,
@@ -89,12 +102,15 @@ MPROJ_UNIT_EXECUTION_PLAN_VERSION = "complete-unit-execution-plan-v1"
 MPROJ_UNIT_EXECUTION_COMPONENT_VERSIONS = {
     "core": "unit-execution-core-v3-complete-cache-admission",
     "state": "state-materialization-v1",
-    "cfg": "directed-cfg-v8-predicated-arithmetic-producers",
+    "cfg": "directed-cfg-v9-exact-predicate-cache-guards",
     "memory": "memory-materialization-v1",
-    "fault": "fault-execution-v3-predicated-selected-access",
+    "fault": "fault-execution-v4-joint-loaded-compare-address",
     "resolver": "resolver-materialization-v1",
     "mutation": "negative-mutation-v1",
 }
+_MPROJ_CFG_LEGACY_COMPONENT_VERSION = (
+    "directed-cfg-v8-predicated-arithmetic-producers"
+)
 _MUTATION_CLASSES = (
     "cutpoint",
     "source_pc_set",
@@ -131,6 +147,22 @@ class MprojVerificationUnitWitness:
         execution: MprojVerificationUnitCaseExecution,
     ) -> "MprojVerificationUnitWitness":
         _validate_execution(unit=unit, execution=execution)
+        return cls._from_checked_execution(unit=unit, execution=execution)
+
+    @classmethod
+    def _from_prepared_execution(
+        cls, *, prepared: _PreparedUnit, execution: MprojVerificationUnitCaseExecution
+    ) -> "MprojVerificationUnitWitness":
+        _validate_execution_against_automaton(
+            unit=prepared.unit, execution=execution,
+            automaton_id=prepared.automaton.automaton_id,
+        )
+        return cls._from_checked_execution(unit=prepared.unit, execution=execution)
+
+    @classmethod
+    def _from_checked_execution(
+        cls, *, unit: MprojVerificationUnit, execution: MprojVerificationUnitCaseExecution
+    ) -> "MprojVerificationUnitWitness":
         observed = _observed_obligations(unit=unit, execution=execution)
         passed = bool(
             execution.differential_result.passed
@@ -412,10 +444,73 @@ def build_mproj_verification_unit_execution_plan(
 ) -> dict[str, Any]:
     """Describe every candidate execution for one unit without executing it."""
 
+    plan, _ = _prepare_unit_execution_plan(
+        runner=runner, unit=unit, anchor=anchor,
+        differential_contract_id=differential_contract_id,
+        master_seed=master_seed, instruction_limit=instruction_limit,
+        artifact_mode=artifact_mode,
+        recipes=generate_mproj_state_recipes(master_seed=master_seed),
+    )
+    return plan
+
+
+@dataclass(frozen=True, slots=True)
+class _PreparedUnitAnalysis:
+    source_recipes: tuple[MprojDirectedPathRecipe, ...]
+    rejections: tuple[dict[str, Any], ...]
+    directed_recipes: tuple[MprojDirectedPathRecipe, ...]
+
+
+def _prepare_unit_analysis(
+    *, runner: MprojUnicornBoundaryRunner, unit: MprojVerificationUnit
+) -> _PreparedUnitAnalysis:
+    """Build the shared immutable recipe analysis used by plans and execution."""
+
+    with runner.measurements.phase("directed_recipe_solving"):
+        source_recipes, rejections = build_directed_path_recipes(
+            source_instructions=unit.source_instructions,
+            effects=runner.corrected_source_effects(unit),
+            writable_elf_ranges=runner.directed_writable_elf_ranges,
+            immutable_elf_regions=runner.directed_immutable_elf_regions,
+        )
+    with runner.measurements.phase("directed_recipe_retargeting"):
+        cache_recipes = _retarget_source_predicates_to_cache_edges(
+            runner=runner,
+            unit=unit,
+            source_recipes=source_recipes,
+        )
+    with runner.measurements.phase("predicated_recipe_construction"):
+        predicated_recipes = _predicated_memory_path_recipes(
+            unit.memory_accesses
+        )
+    return _PreparedUnitAnalysis(
+        source_recipes=source_recipes,
+        rejections=rejections,
+        directed_recipes=(
+            *source_recipes,
+            *cache_recipes,
+            *predicated_recipes,
+        ),
+    )
+
+
+@_measured("execution_planning")
+def _prepare_unit_execution_plan(
+    *,
+    runner: MprojUnicornBoundaryRunner,
+    unit: MprojVerificationUnit,
+    anchor: MprojBlockAnchor | None,
+    differential_contract_id: str,
+    master_seed: int,
+    instruction_limit: int,
+    artifact_mode: str,
+    recipes: tuple[MprojGeneratedStateRecipe, ...],
+) -> tuple[dict[str, Any], _PreparedUnitAnalysis]:
+    """Describe every candidate execution for one unit without executing it."""
+
     unit.validate_identity()
     if artifact_mode != "identity" or instruction_limit <= 0:
         raise MprojCacheError("MPROJ_UNIT_EXECUTION_PLAN: invalid runner inputs")
-    recipes = generate_mproj_state_recipes(master_seed=master_seed)
     recipes_by_family = {item.family: item for item in recipes}
     state_recipes = []
     for obligation in unit.required_state_obligations:
@@ -431,21 +526,10 @@ def build_mproj_verification_unit_execution_plan(
                 "seed": recipe.seed,
             }
         )
-    source_recipes, rejections = build_directed_path_recipes(
-        source_instructions=unit.source_instructions,
-        effects=runner.corrected_source_effects(unit),
-        writable_elf_ranges=runner.directed_writable_elf_ranges,
-        immutable_elf_regions=runner.directed_immutable_elf_regions,
-    )
-    directed_recipes = (
-        *source_recipes,
-        *_retarget_source_predicates_to_cache_edges(
-            runner=runner,
-            unit=unit,
-            source_recipes=source_recipes,
-        ),
-        *_predicated_memory_path_recipes(unit.memory_accesses),
-    )
+    analysis = _prepare_unit_analysis(runner=runner, unit=unit)
+    source_recipes = analysis.source_recipes
+    rejections = analysis.rejections
+    directed_recipes = analysis.directed_recipes
     fault_recipes = []
     for access in unit.memory_accesses:
         fault_id = str(access["fault_id"])
@@ -495,7 +579,17 @@ def build_mproj_verification_unit_execution_plan(
         "instruction_limit": instruction_limit,
         "artifact_mode": artifact_mode,
         "execution_components": {
-            name: MPROJ_UNIT_EXECUTION_COMPONENT_VERSIONS[name]
+            name: (
+                MPROJ_UNIT_EXECUTION_COMPONENT_VERSIONS[name]
+                if name != "cfg"
+                or any(
+                    item.derivation.endswith(
+                        ":predicated_source_cache_branch_exact_compare"
+                    )
+                    for item in directed_recipes
+                )
+                else _MPROJ_CFG_LEGACY_COMPONENT_VERSION
+            )
             for name in sorted(component_names)
         },
         "state_recipes": state_recipes,
@@ -518,10 +612,460 @@ def build_mproj_verification_unit_execution_plan(
         "repair": repair,
         "required_obligation_ids": list(unit.required_obligation_ids),
     }
-    return {**body, "plan_id": stable_digest(body)}
+    return {**body, "plan_id": stable_digest(body)}, analysis
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectedPreflightInputs:
+    anchors_by_id: Mapping[str, MprojBlockAnchor]
+    base_recipe: MprojGeneratedStateRecipe
+    instruction_limit: int
+
+
+def _prepare_directed_preflight_inputs(
+    *,
+    anchors: Iterable[MprojBlockAnchor],
+    master_seed: int,
+    instruction_limit: int,
+) -> _DirectedPreflightInputs:
+    """Validate and index call-scoped inputs once, not once per worker task."""
+
+    if instruction_limit <= 0:
+        raise MprojCacheError("MPROJ_DIRECTED_SOURCE_PREFLIGHT: invalid limit")
+    anchor_values = tuple(anchors)
+    anchors_by_id = {item.anchor_id: item for item in anchor_values}
+    if len(anchors_by_id) != len(anchor_values):
+        raise MprojCacheError("MPROJ_DIRECTED_SOURCE_PREFLIGHT: duplicate anchor")
+    recipes_by_family = {
+        item.family: item
+        for item in generate_mproj_state_recipes(master_seed=master_seed)
+    }
+    base_recipe = recipes_by_family.get("scalar:lane")
+    if base_recipe is None:
+        raise MprojCacheError(
+            "MPROJ_DIRECTED_SOURCE_PREFLIGHT: base state recipe is unavailable"
+        )
+    return _DirectedPreflightInputs(anchors_by_id, base_recipe, instruction_limit)
+
+
+def preflight_mproj_directed_source_recipes(
+    *,
+    runner: MprojUnicornBoundaryRunner,
+    units: Iterable[MprojVerificationUnit],
+    anchors: Iterable[MprojBlockAnchor],
+    master_seed: int,
+    instruction_limit: int = 10_000,
+    progress_callback: Callable[[int, int, int, int], None] | None = None,
+) -> dict[str, Any]:
+    """Execute every generated recipe on ARM32 and require its named edge."""
+
+    inputs = _prepare_directed_preflight_inputs(
+        anchors=anchors, master_seed=master_seed, instruction_limit=instruction_limit,
+    )
+    return _preflight_directed_source_recipes(
+        runner=runner, units=units, inputs=inputs, progress_callback=progress_callback,
+    )
+
+
+def _preflight_directed_source_recipes(
+    *,
+    runner: MprojUnicornBoundaryRunner,
+    units: Iterable[MprojVerificationUnit],
+    inputs: _DirectedPreflightInputs,
+    progress_callback: Callable[[int, int, int, int], None] | None = None,
+) -> dict[str, Any]:
+    anchors_by_id = inputs.anchors_by_id
+    base_recipe = inputs.base_recipe
+    instruction_limit = inputs.instruction_limit
+    generated_count = 0
+    executed_count = 0
+    reached_count = 0
+    reason_counts: Counter[str] = Counter()
+    failure_samples: list[dict[str, Any]] = []
+    pending: list[tuple[MprojVerificationUnit, tuple[MprojDirectedPathRecipe, ...]]] = []
+    for unit in units:
+        unit.validate_identity()
+        generated, rejected = build_directed_path_recipes(
+            source_instructions=unit.source_instructions,
+            effects=runner.corrected_source_effects(unit),
+            writable_elf_ranges=runner.directed_writable_elf_ranges,
+            immutable_elf_regions=runner.directed_immutable_elf_regions,
+        )
+        generated_count += len(generated)
+        for rejection in rejected:
+            reason = str(
+                rejection.get("reason_code")
+                or rejection.get("reason")
+                or "DIRECTED_RECIPE_REJECTED"
+            )
+            reason_counts[f"RECIPE_REJECTED_{reason.upper()}"] += 1
+        if generated:
+            pending.append((unit, generated))
+    if progress_callback is not None:
+        progress_callback(0, generated_count, reached_count, sum(reason_counts.values()))
+    processed_count = 0
+    reported = 0
+
+    def report_progress(*, force: bool = False) -> None:
+        nonlocal reported
+        if progress_callback is not None and (
+            force or processed_count - reported >= 8
+        ):
+            progress_callback(
+                processed_count,
+                generated_count,
+                reached_count,
+                sum(reason_counts.values()),
+            )
+            reported = processed_count
+
+    for unit, generated in pending:
+        runner.reset_unit_execution_state()
+        entry_key = unit.entry_cutpoints[0].key
+        entry_anchor_ids = {
+            item.entry_anchor_id
+            for item in unit.entry_cutpoints
+            if item.entry_anchor_id is not None
+        }
+        if len(entry_anchor_ids) > 1:
+            reason_counts["AMBIGUOUS_ENTRY_ANCHOR"] += 1
+            processed_count += len(generated)
+            report_progress()
+            continue
+        entry_anchor = (
+            anchors_by_id.get(next(iter(entry_anchor_ids)))
+            if entry_anchor_ids
+            else None
+        )
+        if entry_anchor_ids and entry_anchor is None:
+            reason_counts["ENTRY_ANCHOR_MISSING"] += 1
+            processed_count += len(generated)
+            report_progress()
+            continue
+        if entry_anchor is None:
+            target = runner.dispatcher.require(entry_key)
+        else:
+            target = runner._fragment_owner_targets.get(unit.owner_fragment_index)
+            if target is None:
+                reason_counts["OWNER_TARGET_MISSING"] += 1
+                processed_count += len(generated)
+                report_progress()
+                continue
+        automaton = MprojPairedExitAutomaton(unit)
+        for directed in generated:
+            try:
+                state = _materialize_unit_campaign_state(
+                    runner=runner,
+                    unit=unit,
+                    entry_key=entry_key,
+                    recipe=base_recipe,
+                    fixed_gpr_overrides=dict(directed.gpr_overrides),
+                )
+                state = _materialize_directed_path_state(
+                    state=state,
+                    recipe=directed,
+                )
+                source_run = runner.run_arm(
+                    target=target,
+                    state=state,
+                    paired_exit_automaton=automaton,
+                    entry_anchor=entry_anchor,
+                    instruction_limit=instruction_limit,
+                )
+            except Exception as error:
+                error_text = str(error)
+                error_code = error_text.split(":", 1)[0].strip()
+                reason_counts[
+                    error_code or "DIRECTED_SOURCE_EXECUTION_ERROR"
+                ] += 1
+                if len(failure_samples) < 20:
+                    detail = (
+                        error_text.split(":", 1)[1].strip()
+                        if ":" in error_text
+                        else error_text
+                    )
+                    failure_samples.append({
+                        "owner_fragment_index": unit.owner_fragment_index,
+                        "guest_pc": f"0x{directed.branch_guest_pc:x}",
+                        "desired_outcome": directed.desired_outcome,
+                        "derivation": directed.derivation,
+                        "reason_code": (
+                            error_code or "DIRECTED_SOURCE_EXECUTION_ERROR"
+                        ),
+                        "detail": re.sub(
+                            r"(?i)\b[0-9a-f]{64}\b", "<identity>", detail
+                        )[:160],
+                    })
+            else:
+                executed_count += 1
+                observed = {
+                    str(item["outcome_id"])
+                    for item in source_run.branch_trace
+                    if item.get("outcome_id") is not None
+                }
+                if directed.target_outcome_id in observed:
+                    reached_count += 1
+                else:
+                    reason_counts["DIRECTED_SOURCE_EDGE_NOT_REACHED"] += 1
+                    if len(failure_samples) < 20:
+                        observed_labels = sorted({
+                            (
+                                f"{item.get('kind', 'unknown')}@"
+                                f"{item.get('instruction_guest_pc', item.get('guest_pc', '?'))}:"
+                                f"{item.get('outcome', '?')}"
+                            )
+                            for item in source_run.branch_trace
+                        })
+                        failure_samples.append({
+                            "owner_fragment_index": unit.owner_fragment_index,
+                            "guest_pc": f"0x{directed.branch_guest_pc:x}",
+                            "desired_outcome": directed.desired_outcome,
+                            "derivation": directed.derivation,
+                            "reason_code": "DIRECTED_SOURCE_EDGE_NOT_REACHED",
+                            "observed": observed_labels[:12],
+                        })
+            processed_count += 1
+            report_progress()
+    report_progress(force=True)
+    return {
+        "generated": generated_count,
+        "executed": executed_count,
+        "reached": reached_count,
+        "reason_counts": dict(sorted(reason_counts.items())),
+        "failure_samples": failure_samples,
+        "status": "passed" if not reason_counts else "blocked",
+    }
+
+
+_directed_preflight_worker_runner: MprojUnicornBoundaryRunner | None = None
+_directed_preflight_worker_inputs: _DirectedPreflightInputs | None = None
+
+
+def _initialize_directed_preflight_worker(
+    cache_path: str,
+    source_path: str,
+    runtime_sha256: str,
+    inputs: _DirectedPreflightInputs,
+) -> None:
+    """Build one isolated Unicorn runner for a source-preflight worker."""
+
+    global _directed_preflight_worker_runner
+    global _directed_preflight_worker_inputs
+    _directed_preflight_worker_runner = MprojUnicornBoundaryRunner(
+        cache=parse_mproj_cache(Path(cache_path)),
+        source_path=Path(source_path),
+        runtime_sha256=runtime_sha256,
+    )
+    _directed_preflight_worker_inputs = inputs
+
+
+def _run_directed_preflight_worker(
+    ordinal: int,
+    unit: MprojVerificationUnit,
+) -> tuple[int, dict[str, Any]]:
+    """Execute one unit on the process-local source runner."""
+
+    if (
+        _directed_preflight_worker_runner is None
+        or _directed_preflight_worker_inputs is None
+    ):
+        raise MprojCacheError(
+            "MPROJ_DIRECTED_SOURCE_PREFLIGHT_WORKER: runner is unavailable"
+        )
+    result = _preflight_directed_source_recipes(
+        runner=_directed_preflight_worker_runner,
+        units=(unit,),
+        inputs=_directed_preflight_worker_inputs,
+    )
+    return ordinal, result
+
+
+def preflight_mproj_directed_source_recipes_parallel(
+    *,
+    runner: MprojUnicornBoundaryRunner,
+    cache_path: Path,
+    units: Iterable[MprojVerificationUnit],
+    anchors: Iterable[MprojBlockAnchor],
+    master_seed: int,
+    workers: int,
+    instruction_limit: int = 10_000,
+    progress_callback: Callable[[int, int, int, int], None] | None = None,
+) -> dict[str, Any]:
+    """Run source recipes in isolated processes and merge in unit order."""
+
+    if workers <= 0:
+        raise MprojCacheError(
+            "MPROJ_DIRECTED_SOURCE_PREFLIGHT_WORKER: invalid worker count"
+        )
+    unit_values = tuple(units)
+    anchor_values = tuple(anchors)
+    if workers == 1:
+        return preflight_mproj_directed_source_recipes(
+            runner=runner,
+            units=unit_values,
+            anchors=anchor_values,
+            master_seed=master_seed,
+            instruction_limit=instruction_limit,
+            progress_callback=progress_callback,
+        )
+
+    inputs = _prepare_directed_preflight_inputs(
+        anchors=anchor_values,
+        master_seed=master_seed,
+        instruction_limit=instruction_limit,
+    )
+    initial_reasons: Counter[str] = Counter()
+    pending: list[tuple[int, MprojVerificationUnit, int]] = []
+    generated_count = 0
+    for ordinal, unit in enumerate(unit_values):
+        unit.validate_identity()
+        generated, rejected = build_directed_path_recipes(
+            source_instructions=unit.source_instructions,
+            effects=runner.corrected_source_effects(unit),
+            writable_elf_ranges=runner.directed_writable_elf_ranges,
+            immutable_elf_regions=runner.directed_immutable_elf_regions,
+        )
+        generated_count += len(generated)
+        for rejection in rejected:
+            reason = str(
+                rejection.get("reason_code")
+                or rejection.get("reason")
+                or "DIRECTED_RECIPE_REJECTED"
+            )
+            initial_reasons[f"RECIPE_REJECTED_{reason.upper()}"] += 1
+        if generated:
+            pending.append((ordinal, unit, len(generated)))
+
+    if progress_callback is not None:
+        progress_callback(
+            0, generated_count, 0, sum(initial_reasons.values())
+        )
+    if not pending:
+        return {
+            "generated": generated_count,
+            "executed": 0,
+            "reached": 0,
+            "reason_counts": dict(sorted(initial_reasons.items())),
+            "failure_samples": [],
+            "status": "passed" if not initial_reasons else "blocked",
+        }
+
+    results: dict[int, dict[str, Any]] = {}
+    expected_counts = {
+        ordinal: expected for ordinal, _unit, expected in pending
+    }
+    completed = 0
+    reached = 0
+    live_reasons = initial_reasons.copy()
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(
+        max_workers=min(workers, len(pending)),
+        mp_context=context,
+        initializer=_initialize_directed_preflight_worker,
+        initargs=(
+            str(cache_path),
+            str(runner.source_path),
+            runner.runtime_sha256,
+            inputs,
+        ),
+    ) as executor:
+        futures = {
+            executor.submit(
+                _run_directed_preflight_worker,
+                ordinal,
+                unit,
+            ): ordinal
+            # Start the largest known recipe groups first to reduce the tail
+            # where one busy worker leaves the rest idle. Results still merge
+            # by the original unit ordinal, independently of dispatch order.
+            for ordinal, unit, _expected in sorted(
+                pending, key=lambda item: (-item[2], item[0])
+            )
+        }
+        for future in as_completed(futures):
+            ordinal, result = future.result()
+            if ordinal != futures[future] or ordinal in results:
+                raise MprojCacheError(
+                    "MPROJ_DIRECTED_SOURCE_PREFLIGHT_WORKER: "
+                    "result does not match submitted unit"
+                )
+            expected = expected_counts[ordinal]
+            if int(result["generated"]) != expected:
+                raise MprojCacheError(
+                    "MPROJ_DIRECTED_SOURCE_PREFLIGHT_WORKER: "
+                    "recipe construction is nondeterministic"
+                )
+            results[ordinal] = result
+            completed += expected
+            reached += int(result["reached"])
+            live_reasons.update({
+                name: int(count)
+                for name, count in result["reason_counts"].items()
+                if not str(name).startswith("RECIPE_REJECTED_")
+            })
+            if progress_callback is not None:
+                progress_callback(
+                    completed,
+                    generated_count,
+                    reached,
+                    sum(live_reasons.values()),
+                )
+
+    executed_count = 0
+    reached_count = 0
+    reason_counts = initial_reasons.copy()
+    failure_samples: list[dict[str, Any]] = []
+    for ordinal in sorted(results):
+        result = results[ordinal]
+        executed_count += int(result["executed"])
+        reached_count += int(result["reached"])
+        reason_counts.update({
+            name: int(count)
+            for name, count in result["reason_counts"].items()
+            if not str(name).startswith("RECIPE_REJECTED_")
+        })
+        if len(failure_samples) < 20:
+            failure_samples.extend(
+                result.get("failure_samples", ())[
+                    : 20 - len(failure_samples)
+                ]
+            )
+    if completed != generated_count:
+        raise MprojCacheError(
+            "MPROJ_DIRECTED_SOURCE_PREFLIGHT_WORKER: work is incomplete"
+        )
+    return {
+        "generated": generated_count,
+        "executed": executed_count,
+        "reached": reached_count,
+        "reason_counts": dict(sorted(reason_counts.items())),
+        "failure_samples": failure_samples,
+        "status": "passed" if not reason_counts else "blocked",
+    }
 
 
 def execute_mproj_verification_unit_campaign(
+    *, runner: MprojUnicornBoundaryRunner, units: Iterable[MprojVerificationUnit],
+    anchors: Iterable[MprojBlockAnchor], master_seed: int,
+    instruction_limit: int = 10_000,
+    execution_sink: Callable[[MprojVerificationUnitCaseExecution | Mapping[str, Any]], None] | None = None,
+    retain_executions: bool = True,
+    execution_cache: MprojExecutionCache | None = None,
+    unit_result_cache: MprojUnitResultCache | None = None,
+    execution_artifact_mode: str = "full", gc_engine_budget: int = 16,
+) -> MprojVerificationUnitCampaign:
+    """Execute a campaign and return its fully materialized canonical result."""
+    return _execute_mproj_verification_unit_campaign(
+        runner=runner, units=units, anchors=anchors, master_seed=master_seed,
+        instruction_limit=instruction_limit, execution_sink=execution_sink,
+        retain_executions=retain_executions, execution_cache=execution_cache,
+        unit_result_cache=unit_result_cache, execution_artifact_mode=execution_artifact_mode,
+        gc_engine_budget=gc_engine_budget,
+    )
+
+
+@_campaign_resources
+def _execute_mproj_verification_unit_campaign(
     *,
     runner: MprojUnicornBoundaryRunner,
     units: Iterable[MprojVerificationUnit],
@@ -534,10 +1078,18 @@ def execute_mproj_verification_unit_campaign(
     execution_cache: MprojExecutionCache | None = None,
     unit_result_cache: MprojUnitResultCache | None = None,
     execution_artifact_mode: str = "full",
-) -> MprojVerificationUnitCampaign:
+    _result_sink: Callable | None = None,
+    _progress_sink: Callable[[int, int], None] | None = None,
+    gc_engine_budget: int = 16,
+) -> MprojVerificationUnitCampaign | None:
     """Execute every relevance-derived state obligation and aggregate proof."""
 
     unit_values = tuple(units)
+    if gc_engine_budget <= 0:
+        raise ValueError("gc_engine_budget must be positive")
+    if _result_sink is not None and retain_executions:
+        raise ValueError("bounded result streaming cannot retain executions")
+    runner._gc_engine_budget = gc_engine_budget
     if not retain_executions and execution_sink is None:
         raise MprojCacheError(
             "MPROJ_UNIT_CAMPAIGN: non-retained executions require a sink"
@@ -582,15 +1134,16 @@ def execute_mproj_verification_unit_campaign(
         cache_key: MprojExecutionCacheKey | None = None,
     ) -> None:
         if execution_sink is not None:
-            execution_sink(execution)
+            with runner.measurements.phase("result_output"):
+                execution_sink(execution)
         current_unit_execution_ids.append(str(execution.as_record()["execution_id"]))
         unit = units_by_id.get(execution.unit_id)
         if unit is None:
             raise MprojCacheError(
                 "MPROJ_UNIT_CAMPAIGN: execution names unknown unit"
             )
-        witness = MprojVerificationUnitWitness.from_execution(
-            unit=unit, execution=execution
+        witness = MprojVerificationUnitWitness._from_prepared_execution(
+            prepared=runner._prepared_campaign_unit, execution=execution
         )
         if (
             witness.backend_id != runner.backend_id
@@ -675,7 +1228,8 @@ def execute_mproj_verification_unit_campaign(
                 "MPROJ_EXECUTION_CACHE_READ: execution and witness differ"
             )
         if execution_sink is not None:
-            execution_sink(execution_record)
+            with runner.measurements.phase("result_output"):
+                execution_sink(execution_record)
         streamed_witnesses.append(witness)
         if witness.passed:
             observed_path_by_unit[unit.unit_id].update(
@@ -719,8 +1273,28 @@ def execute_mproj_verification_unit_campaign(
         execution_errors.append(
             {**error_body, "error_id": stable_digest(error_body)}
         )
-    for unit in unit_values:
+    def flush_results():
+        runner.measurements.sample_rss()
+        if _result_sink is not None:
+            with runner.measurements.phase("result_output"):
+                _result_sink(
+                    streamed_witnesses,
+                    (item[1] for item in streamed_proofs.values()),
+                    execution_errors,
+                )
+            streamed_witnesses.clear()
+            streamed_proofs.clear()
+            execution_errors.clear()
+            observed_path_by_unit.clear()
+            executed_recipe_ids.clear()
+
+    for unit_ordinal, unit in enumerate(unit_values, 1):
+        flush_results()
+        if _progress_sink is not None:
+            _progress_sink(unit_ordinal - 1, len(unit_values))
         runner.reset_unit_execution_state()
+        runner.measurements.counts["units"] += 1
+        unit = _prepare_unit(runner, unit, harness)
         current_unit_execution_ids = []
         current_unit_mutation_basis = []
         current_unit_comparator_mutations = {}
@@ -743,9 +1317,10 @@ def execute_mproj_verification_unit_campaign(
             raise MprojCacheError("MPROJ_UNIT_CAMPAIGN: entry anchor is missing")
         if not unit.required_state_obligations:
             raise MprojCacheError("MPROJ_UNIT_CAMPAIGN: relevance basis is missing")
+        prepared_analysis = None
         unit_cache_key = None
         if unit_result_cache is not None:
-            plan = build_mproj_verification_unit_execution_plan(
+            plan, prepared_analysis = _prepare_unit_execution_plan(
                 runner=runner,
                 unit=unit,
                 anchor=entry_anchor,
@@ -753,20 +1328,16 @@ def execute_mproj_verification_unit_campaign(
                 master_seed=master_seed,
                 instruction_limit=instruction_limit,
                 artifact_mode=execution_artifact_mode,
+                recipes=recipes,
             )
             unit_cache_key = MprojUnitResultCacheKey.create(plan)
-            cached_unit = unit_result_cache.load(unit_cache_key)
-            compatible_backend_rebind = False
-            if cached_unit is None:
-                cached_unit = unit_result_cache.load_compatible(
-                    unit_cache_key,
-                    source_guest_pcs=(
-                        instruction.guest_pc
-                        for instruction in unit.source_instructions
-                    ),
-                )
-                compatible_backend_rebind = cached_unit is not None
-            if cached_unit is not None:
+            cache_accepted = False
+            for cached_unit, cache_kind in unit_result_cache.candidates(
+                unit_cache_key,
+                source_guest_pcs=(
+                    instruction.guest_pc for instruction in unit.source_instructions
+                ),
+            ):
                 try:
                     _accept_cached_unit_result(
                         record=cached_unit,
@@ -777,12 +1348,27 @@ def execute_mproj_verification_unit_campaign(
                         witnesses=streamed_witnesses,
                         proofs=streamed_proofs,
                         execution_errors=execution_errors,
-                        compatible_backend_rebind=compatible_backend_rebind,
+                        compatible_backend_rebind=cache_kind == "compatible",
                     )
-                except MprojCacheError:
-                    unit_result_cache.reject_loaded()
+                except (MprojCacheError, KeyError, TypeError, ValueError):
+                    unit_result_cache.reject_loaded(
+                        key=unit_cache_key, compatible=cache_kind == "compatible",
+                        recovered=cache_kind == "recovered",
+                    )
                 else:
-                    continue
+                    if cache_kind != "compatible" and any(
+                        witness.get("schema_version") != MPROJ_UNIT_CAMPAIGN_SCHEMA_VERSION
+                        or witness.get("campaign_version") != MPROJ_UNIT_CAMPAIGN_VERSION
+                        for witness in cached_unit["witnesses"]
+                    ):
+                        # An exact execution plan can outlive the campaign's
+                        # artifact format. Retain reuse, but require a fresh
+                        # determinism reference for normalized legacy records.
+                        unit_result_cache.artifact_rebind_hits += 1
+                    cache_accepted = True
+                    break
+            if cache_accepted:
+                continue
         for obligation in unit.required_state_obligations:
             family = str(obligation["recipe_family"])
             recipe = recipes_by_family.get(family)
@@ -851,22 +1437,13 @@ def execute_mproj_verification_unit_campaign(
             else:
                 accept_execution(execution, cache_key)
         required_paths = set(unit.required_path_outcome_ids)
-        cfg_recipes, cfg_rejections = build_directed_path_recipes(
-            source_instructions=unit.source_instructions,
-            effects=runner.corrected_source_effects(unit),
-            writable_elf_ranges=runner.directed_writable_elf_ranges,
-            immutable_elf_regions=runner.directed_immutable_elf_regions,
-        )
-        cache_recipes = _retarget_source_predicates_to_cache_edges(
-            runner=runner,
-            unit=unit,
-            source_recipes=cfg_recipes,
-        )
-        directed_recipes = (
-            *cfg_recipes,
-            *cache_recipes,
-            *_predicated_memory_path_recipes(unit.memory_accesses),
-        )
+        if prepared_analysis is None:
+            prepared_analysis = _prepare_unit_analysis(
+                runner=runner, unit=unit
+            )
+        cfg_recipes = prepared_analysis.source_recipes
+        cfg_rejections = prepared_analysis.rejections
+        directed_recipes = prepared_analysis.directed_recipes
         for directed in directed_recipes:
             exploration_id = directed.target_outcome_id
             if (
@@ -882,6 +1459,7 @@ def execute_mproj_verification_unit_campaign(
                     unit=unit,
                     entry_key=entry_key,
                     recipe=base_recipe,
+                    fixed_gpr_overrides=dict(directed.gpr_overrides),
                 )
                 state = _materialize_directed_path_state(
                     state=state,
@@ -990,6 +1568,7 @@ def execute_mproj_verification_unit_campaign(
                         state=state,
                         recipe=reachability_recipe,
                         accesses=unit.memory_accesses,
+                        elf_regions=runner.elf_regions,
                         source_effects=(
                             unit.normalized_effects
                             if _unit_allows_recovered_equations(unit)
@@ -1096,24 +1675,30 @@ def execute_mproj_verification_unit_campaign(
                 accept_execution(execution, cache_key)
         if unit_result_cache is not None and unit_cache_key is not None:
             selected = streamed_proofs.get(unit.unit_id)
-            unit_result_cache.store(
-                unit_cache_key,
-                execution_ids=current_unit_execution_ids,
-                witnesses=(
-                    item.as_record() for item in streamed_witnesses[witness_start:]
-                ),
-                mutation_proof=(
-                    selected[1].as_record() if selected is not None else None
-                ),
-                mutation_basis=current_unit_mutation_basis,
-                comparator_mutations=current_unit_comparator_mutations.values(),
-                errors=execution_errors[error_start:],
-            )
-        # Unicorn engines discarded after a concrete-layout change retain
-        # reference cycles until Python collects them.  Collect once after the
-        # complete unit instead of once per obligation so memory stays bounded
-        # without making every focused access pay for a full collection.
-        gc.collect()
+            unit_witnesses = streamed_witnesses[witness_start:]
+            observed = {
+                obligation_id for witness in unit_witnesses if witness.passed
+                for obligation_id in witness.observed_obligation_ids
+            }
+            if (
+                selected is not None and selected[1].all_mutations_detected
+                and observed == set(unit.required_obligation_ids)
+                and not unit.opaque_dependencies and len(execution_errors) == error_start
+            ):
+                unit_result_cache.store(
+                    unit_cache_key,
+                    execution_ids=current_unit_execution_ids,
+                    witnesses=(item.as_record() for item in unit_witnesses),
+                    mutation_proof=selected[1].as_record(),
+                    mutation_basis=current_unit_mutation_basis,
+                    comparator_mutations=current_unit_comparator_mutations.values(),
+                    errors=(),
+                )
+    flush_results()
+    if _progress_sink is not None:
+        _progress_sink(len(unit_values), len(unit_values))
+    if _result_sink is not None:
+        return None
     if not retain_executions:
         proofs = [
             streamed_proofs[unit.unit_id][1]
@@ -1250,6 +1835,7 @@ def aggregate_mproj_verification_unit_campaign(
     )
 
 
+@_measured("materialization")
 def _materialize_unit_campaign_state(
     *,
     runner: MprojUnicornBoundaryRunner,
@@ -1257,10 +1843,13 @@ def _materialize_unit_campaign_state(
     entry_key: Any,
     recipe: Any,
     focus_fault_id: str | None = None,
+    fixed_gpr_overrides: Mapping[int, int] | None = None,
 ) -> MprojConcreteState:
     """Materialize one obligation while letting the caller fail one unit closed."""
 
-    state = materialize_mproj_generated_state(key=entry_key, recipe=recipe)
+    state = _materialize_mproj_generated_state(
+        key=entry_key, recipe=recipe, state_factory=_MprojConcreteStateDraft,
+    )
     if recipe.family in {"cpsr_q:clear", "cpsr_q:set"}:
         state = replace(
             state,
@@ -1287,6 +1876,7 @@ def _materialize_unit_campaign_state(
         state, pattern=recipe.elf_memory_pattern
     )
     if unit.memory_accesses:
+        prepared_accesses = runner.prepared_source_accesses(unit)
         legacy_accesses = tuple(
             (
                 corrected
@@ -1299,25 +1889,21 @@ def _materialize_unit_campaign_state(
                     if key != "source_entry_address_equation"
                 }
             )
-            for access in unit.memory_accesses
-            for corrected in (
-                runner.corrected_source_access(unit, access),
+            for access, corrected in zip(
+                unit.memory_accesses, prepared_accesses, strict=True
             )
         )
-        corrected_effects = runner.corrected_source_effects(unit)
         state = _materialize_memory_access_state(
             state=state,
             accesses=legacy_accesses,
             focus_fault_id=focus_fault_id,
+            elf_regions=runner.elf_regions,
+            fixed_gpr_overrides=fixed_gpr_overrides,
         )
         recovered_accesses = tuple(
             value
-            for access in unit.memory_accesses
-            for value in (
-                _access_with_entry_address_equation(
-                    runner.corrected_source_access(unit, access),
-                    effects=corrected_effects,
-                ),
+            for access, value in zip(
+                unit.memory_accesses, prepared_accesses, strict=True
             )
             if not isinstance(
                 access.get("source_entry_address_equation"), Mapping
@@ -1337,6 +1923,7 @@ def _materialize_unit_campaign_state(
                 state=state,
                 legacy_accesses=legacy_accesses,
                 recovered_accesses=recovered_accesses,
+                elf_regions=runner.elf_regions,
             )
     if recipe.family in {"runtime_ras:empty", "runtime_ras:nonempty"}:
         state = _materialize_state_bound_return_state(
@@ -1357,7 +1944,7 @@ def _materialize_unit_campaign_state(
     # that final entry-register image so an earlier planner cannot restore an
     # extreme value that feeds an SP adjustment.
     state = _materialize_bounded_stack_state(state=state, unit=unit)
-    return state
+    return state.seal()
 
 
 def _materialize_finite_resolver_state(
@@ -1764,6 +2351,10 @@ def _retarget_source_predicates_to_cache_edges(
             source_effects=source_effects,
             source_recipes=source_recipes,
             cache_region=cache_region,
+            cache_code=fragment.code[
+                unit.cache_start - fragment_start:unit.cache_end - fragment_start
+            ],
+            cache_start=unit.cache_start,
             cache_instruction_base=fragment_start,
             cache_scope_end=fragment_start + len(fragment.code),
         )
@@ -1826,6 +2417,10 @@ def _retarget_source_predicates_to_cache_edges(
         source_effects=source_effects,
         source_recipes=source_recipes,
         cache_region=cache_region,
+        cache_code=fragment.code[
+            unit.cache_start - fragment_start:unit.cache_end - fragment_start
+        ],
+        cache_start=unit.cache_start,
         cache_instruction_base=fragment_start,
         cache_scope_end=fragment_start + len(fragment.code),
     )
@@ -1867,6 +2462,8 @@ def _retarget_predicated_source_to_cache_branch(
     source_effects: tuple[Mapping[str, Any], ...],
     source_recipes: tuple[MprojDirectedPathRecipe, ...],
     cache_region: Any,
+    cache_code: bytes,
+    cache_start: int,
     cache_instruction_base: int,
     cache_scope_end: int,
 ) -> tuple[MprojDirectedPathRecipe, ...]:
@@ -1876,7 +2473,12 @@ def _retarget_predicated_source_to_cache_branch(
     for edge in cache_region.edges:
         if edge.outcome in {"taken", "fallthrough"}:
             conditional_by_origin.setdefault(edge.origin, []).append(edge)
-    cache_pairs: list[tuple[str, tuple[Any, ...]]] = []
+    cache_guard_signatures = _cache_branch_guard_signatures(
+        cache_code=cache_code,
+        cache_start=cache_start,
+        branch_origins=conditional_by_origin,
+    )
+    cache_pairs: list[tuple[str, tuple[Any, ...], tuple[Any, ...] | None]] = []
     for origin in sorted(conditional_by_origin):
         edges = tuple(conditional_by_origin[origin])
         if (
@@ -1889,19 +2491,29 @@ def _retarget_predicated_source_to_cache_branch(
             for edge in edges
         }
         if len(conditions) == 1 and None not in conditions:
-            cache_pairs.append((next(iter(conditions)), edges))
+            cache_pairs.append(
+                (
+                    next(iter(conditions)),
+                    edges,
+                    cache_guard_signatures.get(origin),
+                )
+            )
     if not cache_pairs:
         return ()
-    recipe_pairs: list[tuple[str, tuple[MprojDirectedPathRecipe, ...]]] = []
+    recipe_pairs: list[
+        tuple[
+            str,
+            tuple[MprojDirectedPathRecipe, ...],
+            int,
+            tuple[Any, ...] | None,
+        ]
+    ] = []
     predicate_generation = -1
-    represented_generations: set[int] = set()
+    flag_writer: Mapping[str, Any] | None = None
     for effect in source_effects:
         mnemonic = str(effect.get("mnemonic", "")).lower()
         source_condition = _predicated_effect_condition(mnemonic)
-        if (
-            source_condition is not None
-            and predicate_generation not in represented_generations
-        ):
+        if source_condition is not None:
             guest_pc = int(str(effect.get("guest_pc", "0")), 0)
             recipes = tuple(
                 recipe
@@ -1913,14 +2525,21 @@ def _retarget_predicated_source_to_cache_branch(
                 "taken",
                 "fallthrough",
             }:
-                recipe_pairs.append((source_condition, recipes))
-                represented_generations.add(predicate_generation)
+                recipe_pairs.append(
+                    (
+                        source_condition,
+                        recipes,
+                        predicate_generation,
+                        _source_compare_guard_signature(flag_writer),
+                    )
+                )
         # A predicated flag writer consumes the incoming generation for its
         # own execution guard, then conditionally establishes the next one.
         # Retarget its guard before advancing, otherwise cache branches for
         # instructions such as CMPNE are silently left without recipes.
         if arm32_integer_flag_writer_mnemonic(mnemonic) is not None:
             predicate_generation += 1
+            flag_writer = effect if source_condition is None else None
     if not recipe_pairs:
         return ()
     inverse = {
@@ -1930,20 +2549,14 @@ def _retarget_predicated_source_to_cache_branch(
         "gt": "le", "le": "gt",
     }
     result: list[MprojDirectedPathRecipe] = []
-    unused = list(cache_pairs)
-    for source_condition, recipes in recipe_pairs:
-        match_index = next(
-            (
-                index
-                for index, (cache_condition, _) in enumerate(unused)
-                if cache_condition
-                in {source_condition, inverse.get(source_condition)}
-            ),
-            None,
-        )
-        if match_index is None:
-            continue
-        cache_condition, edges = unused.pop(match_index)
+    used_sources: set[int] = set()
+    used_caches: set[int] = set()
+
+    def append_pair(
+        source_index: int, cache_index: int, *, exact_compare: bool
+    ) -> None:
+        source_condition, recipes, _, _ = recipe_pairs[source_index]
+        cache_condition, edges, _ = cache_pairs[cache_index]
         targets = {
             str(edge.outcome): str(
                 mproj_cache_path_outcome(
@@ -1984,10 +2597,176 @@ def _retarget_predicated_source_to_cache_branch(
                     fpscr_nzcv_override=recipe.fpscr_nzcv_override,
                     derivation=(
                         f"{recipe.derivation}:predicated_source_cache_branch"
+                        + ("_exact_compare" if exact_compare else "")
                     ),
                 )
             )
+        used_sources.add(source_index)
+        used_caches.add(cache_index)
+
+    # Compare provenance distinguishes a branch-lowered predicate from a
+    # neighboring predicate implemented as CSEL, and preserves repeated
+    # predicated operations which intentionally share one ARM flag writer.
+    for source_index, (source_condition, _, _, source_signature) in enumerate(
+        recipe_pairs
+    ):
+        if source_signature is None:
+            continue
+        match_index = next(
+            (
+                index
+                for index, (cache_condition, _, cache_signature) in enumerate(
+                    cache_pairs
+                )
+                if index not in used_caches
+                and cache_signature == source_signature
+                and cache_condition
+                in {source_condition, inverse.get(source_condition)}
+            ),
+            None,
+        )
+        if match_index is not None:
+            append_pair(source_index, match_index, exact_compare=True)
+
+    # Retain the prior conservative condition-order fallback only where at
+    # least one side lacks an exact compare signature. Known unequal guards
+    # must never be paired merely because their condition codes agree.
+    fallback_generations: set[int] = set()
+    for source_index, (
+        source_condition,
+        _,
+        generation,
+        source_signature,
+    ) in enumerate(recipe_pairs):
+        if source_index in used_sources or generation in fallback_generations:
+            continue
+        match_index = next(
+            (
+                index
+                for index, (cache_condition, _, cache_signature) in enumerate(
+                    cache_pairs
+                )
+                if index not in used_caches
+                and cache_condition
+                in {source_condition, inverse.get(source_condition)}
+                and not (
+                    source_signature is not None
+                    and cache_signature is not None
+                    and source_signature != cache_signature
+                )
+            ),
+            None,
+        )
+        if match_index is None:
+            continue
+        append_pair(source_index, match_index, exact_compare=False)
+        fallback_generations.add(generation)
     return tuple(result)
+
+
+def _source_gpr_index(name: str) -> int | None:
+    aliases = {"sb": 9, "sl": 10, "fp": 11, "ip": 12, "sp": 13, "lr": 14}
+    value = name.lower()
+    if value in aliases:
+        return aliases[value]
+    if value.startswith("r") and value[1:].isdigit():
+        index = int(value[1:])
+        return index if 0 <= index <= 14 else None
+    return None
+
+
+def _source_compare_guard_signature(
+    effect: Mapping[str, Any] | None,
+) -> tuple[Any, ...] | None:
+    if not isinstance(effect, Mapping) or str(effect.get("mnemonic", "")).lower() != "cmp":
+        return None
+    operands = tuple(effect.get("operands") or ())
+    if len(operands) != 2 or any(
+        int(operand.get("shift_type", 0) or 0) != 0
+        or int(operand.get("shift_value", 0) or 0) != 0
+        for operand in operands
+        if isinstance(operand, Mapping)
+    ):
+        return None
+    left = operands[0]
+    right = operands[1]
+    if not isinstance(left, Mapping) or left.get("type") != "register":
+        return None
+    left_index = _source_gpr_index(str(left.get("name", "")))
+    if left_index is None or not isinstance(right, Mapping):
+        return None
+    if right.get("type") == "immediate" and isinstance(right.get("value"), int):
+        return ("cmp", left_index, "immediate", int(right["value"]) & 0xFFFF_FFFF)
+    if right.get("type") == "register":
+        right_index = _source_gpr_index(str(right.get("name", "")))
+        if right_index is not None:
+            return ("cmp", left_index, "register", right_index)
+    return None
+
+
+def _cache_branch_guard_signatures(
+    *,
+    cache_code: bytes,
+    cache_start: int,
+    branch_origins: Iterable[int],
+) -> dict[int, tuple[Any, ...] | None]:
+    """Recover the nearest exact A64 CMP guard for each cache branch."""
+
+    import capstone
+
+    decoder = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
+    decoder.detail = True
+    instructions = tuple(decoder.disasm(cache_code, cache_start))
+    by_address = {int(item.address): index for index, item in enumerate(instructions)}
+    result: dict[int, tuple[Any, ...] | None] = {}
+    for origin in branch_origins:
+        position = by_address.get(int(origin))
+        signature = None
+        if position is not None:
+            for instruction in reversed(instructions[:position]):
+                groups = {
+                    instruction.group_name(group)
+                    for group in instruction.groups
+                    if instruction.group_name(group)
+                }
+                if groups & {"call", "ret", "return"} or (
+                    "jump" in groups and instruction.mnemonic.lower() == "b"
+                ):
+                    break
+                if not bool(getattr(instruction, "update_flags", False)):
+                    continue
+                if instruction.mnemonic.lower() != "cmp" or len(instruction.operands) != 2:
+                    break
+                left, right = instruction.operands
+                if left.type != capstone.CS_OP_REG:
+                    break
+                left_name = instruction.reg_name(left.reg).lower()
+                if len(left_name) < 2 or left_name[0] not in {"w", "x"} or not left_name[1:].isdigit():
+                    break
+                left_index = int(left_name[1:])
+                if not 0 <= left_index <= 14 or int(right.shift.value) != 0:
+                    break
+                if right.type == capstone.CS_OP_IMM:
+                    signature = (
+                        "cmp",
+                        left_index,
+                        "immediate",
+                        int(right.imm) & 0xFFFF_FFFF,
+                    )
+                elif right.type == capstone.CS_OP_REG:
+                    right_name = instruction.reg_name(right.reg).lower()
+                    if (
+                        len(right_name) >= 2
+                        and right_name[0] in {"w", "x"}
+                        and right_name[1:].isdigit()
+                        and 0 <= int(right_name[1:]) <= 14
+                    ):
+                        signature = (
+                            "cmp", left_index, "register", int(right_name[1:])
+                        )
+                break
+        result[int(origin)] = signature
+    return result
 
 
 def _materialize_directed_path_state(
@@ -2054,34 +2833,32 @@ def _materialize_directed_path_state(
                 )
             data[offset:offset + 4] = value.to_bytes(4, "little")
         memory[guest_stack_index] = replace(region, data=bytes(data))
-    elf_patches = list(state.elf_memory_patches)
+    # Concrete states already require nonoverlapping base patches. Index exact
+    # starts, then check adjacent intervals once after sorting the final union;
+    # scanning the growing patch list for each override would be quadratic.
+    elf_patches_by_address = {
+        patch.address: patch for patch in state.elf_memory_patches
+    }
     for address, value in recipe.elf_memory_u32_overrides:
         data = value.to_bytes(4, "little")
-        matching = next(
-            (
-                patch
-                for patch in elf_patches
-                if patch.address == address and patch.data == data
-            ),
-            None,
-        )
-        if matching is not None:
+        matching = elf_patches_by_address.get(address)
+        if matching is not None and matching.data == data:
             continue
-        if any(
-            address < patch.address + len(patch.data)
-            and patch.address < address + len(data)
-            for patch in elf_patches
-        ):
+        if matching is not None:
             raise MprojCacheError(
                 "MPROJ_CFG_RECIPE: directed ELF override conflicts with base state"
             )
-        elf_patches.append(
-            MprojConcreteMemoryPatch(
-                name=f"directed_elf_u32_{address:08x}",
-                address=address,
-                data=data,
-            )
+        elf_patches_by_address[address] = MprojConcreteMemoryPatch(
+            name=f"directed_elf_u32_{address:08x}",
+            address=address,
+            data=data,
         )
+    elf_patches = tuple(sorted(elf_patches_by_address.values(), key=lambda item: item.address))
+    for left, right in zip(elf_patches, elf_patches[1:]):
+        if left.address + len(left.data) > right.address:
+            raise MprojCacheError(
+                "MPROJ_CFG_RECIPE: directed ELF override conflicts with base state"
+            )
     cpsr = state.boundary.cpsr
     if recipe.nzcv_override is not None:
         cpsr = (cpsr & ~0xF000_0000) | (recipe.nzcv_override << 28)
@@ -2092,9 +2869,7 @@ def _materialize_directed_path_state(
         state,
         vector_image=bytes(vector_image),
         memory=tuple(memory),
-        elf_memory_patches=tuple(
-            sorted(elf_patches, key=lambda item: item.address)
-        ),
+        elf_memory_patches=elf_patches,
         boundary=replace(
             state.boundary,
             gpr_r0_r14=tuple(registers),
@@ -2161,6 +2936,7 @@ def _materialize_directed_fault_state(
     recipe: MprojDirectedPathRecipe,
     accesses: Iterable[Mapping[str, Any]],
     source_effects: Iterable[Mapping[str, Any]] = (),
+    elf_regions: Iterable[Any] = (),
     focus_fault_id: str,
 ) -> MprojConcreteState:
     """Combine a path witness with a page-bound focused fault address.
@@ -2173,6 +2949,7 @@ def _materialize_directed_fault_state(
     """
 
     effects = tuple(source_effects)
+    elf_regions = tuple(elf_regions)
     values = tuple(
         _access_with_entry_address_equation(access, effects=effects)
         for access in accesses
@@ -2203,11 +2980,72 @@ def _materialize_directed_fault_state(
         state=directed,
         accesses=values,
         focus_fault_id=focus_fault_id,
+        fixed_gpr_overrides=dict(recipe.gpr_overrides),
+        elf_regions=elf_regions,
     )
     focused_load_values = _plan_entry_load_values(
         accesses=values,
         registers=focused.boundary.gpr_r0_r14,
+        memory=focused.memory,
+        immutable_memory=(
+            region for region in elf_regions if "w" not in region.permissions
+        ),
     )
+    unconstrained_load_values = _plan_entry_load_values(
+        accesses=values,
+        registers=focused.boundary.gpr_r0_r14,
+        memory=(),
+        immutable_memory=(
+            region for region in elf_regions if "w" not in region.permissions
+        ),
+    )
+    replaced_patch_addresses: set[int] = set()
+    dependencies = _collect_entry_load_dependencies(values)
+    for ordinal, replacement in sorted(unconstrained_load_values.items()):
+        dependency = dependencies.get(ordinal)
+        if dependency is None or focused_load_values.get(ordinal) == replacement:
+            continue
+        dependency_address = _evaluate_entry_address_equation(
+            dependency["address_equation"],
+            focused.boundary.gpr_r0_r14,
+            unconstrained_load_values,
+        )
+        if (
+            dependency_address not in patch_values
+            or not _directed_loaded_compare_accepts_value(
+                recipe=recipe,
+                effects=effects,
+                destination_register=str(
+                    dependency.get("destination_register", "")
+                ),
+                value=replacement,
+            )
+        ):
+            continue
+        focused_load_values[ordinal] = replacement
+        replaced_patch_addresses.add(dependency_address)
+    if replaced_patch_addresses:
+        focused = _materialize_solved_access_pages(
+            focused,
+            (
+                (
+                    _evaluate_access_address(
+                        access,
+                        focused.boundary.gpr_r0_r14,
+                        focused_load_values,
+                    ),
+                    int(access["access_size"]),
+                )
+                for access in values
+            ),
+            elf_regions=elf_regions,
+        )
+        focused = _materialize_entry_load_dependencies(
+            state=focused,
+            accesses=values,
+            registers=focused.boundary.gpr_r0_r14,
+            load_values=focused_load_values,
+        )
     relocated: dict[int, int] = {}
     for access in values:
         old_address = old_addresses[str(access["fault_id"])]
@@ -2221,6 +3059,8 @@ def _materialize_directed_fault_state(
         if len(covering) != 1 or width <= 0:
             continue
         patch_address, value = covering[0]
+        if patch_address in replaced_patch_addresses:
+            continue
         lane = old_address - patch_address
         address = _evaluate_access_address(
             access,
@@ -2262,6 +3102,49 @@ def _materialize_directed_fault_state(
             focused.boundary,
             memory=tuple(item.state_record() for item in memory),
         ),
+    )
+
+
+def _directed_loaded_compare_accepts_value(
+    *,
+    recipe: MprojDirectedPathRecipe,
+    effects: tuple[Mapping[str, Any], ...],
+    destination_register: str,
+    value: int,
+) -> bool:
+    """Prove that a jointly solved load value preserves one CMP branch."""
+
+    source = tuple(
+        effect for effect in effects if effect.get("side") == "arm32_source"
+    )
+    matches = tuple(
+        index for index, effect in enumerate(source)
+        if int(str(effect.get("guest_pc", "-1")), 0) == recipe.branch_guest_pc
+    )
+    if len(matches) != 1 or matches[0] == 0:
+        return False
+    branch = source[matches[0]]
+    compare = source[matches[0] - 1]
+    operands = tuple(compare.get("operands", ()))
+    mnemonic = str(compare.get("mnemonic", "")).lower()
+    branch_mnemonic = str(
+        (branch.get("control_flow") or {}).get("mnemonic")
+        or branch.get("mnemonic", "")
+    ).lower()
+    condition = _arm_branch_condition(branch_mnemonic)
+    if (
+        mnemonic != "cmp"
+        or condition is None
+        or len(operands) != 2
+        or operands[0].get("type") != "register"
+        or str(operands[0].get("name", "")).lower()
+        != destination_register.lower()
+        or operands[1].get("type") != "immediate"
+    ):
+        return False
+    nzcv = _nzcv_for_compare("cmp", value, int(operands[1].get("value", 0)))
+    return arm_condition_holds(condition, nzcv) == (
+        recipe.desired_outcome == "taken"
     )
 
 
@@ -2435,6 +3318,8 @@ def _materialize_memory_access_state(
     state: MprojConcreteState,
     accesses: Iterable[Mapping[str, Any]],
     focus_fault_id: str | None = None,
+    elf_regions: Iterable[Any] = (),
+    fixed_gpr_overrides: Mapping[int, int] | None = None,
 ) -> MprojConcreteState:
     """Jointly solve ordered access expressions into bounded guest memory.
 
@@ -2444,6 +3329,7 @@ def _materialize_memory_access_state(
     """
 
     values = tuple(accesses)
+    state = _materialize_entry_state_requirements(state=state, accesses=values)
     focused = next(
         (item for item in values if item.get("fault_id") == focus_fault_id),
         None,
@@ -2541,9 +3427,19 @@ def _materialize_memory_access_state(
 
     assigned: dict[int, int] = {}
     fixed_registers: set[int] = set()
+    for raw_register, raw_value in sorted((fixed_gpr_overrides or {}).items()):
+        register = int(raw_register)
+        value = int(raw_value)
+        if register < 0 or register > 14 or value < 0 or value > 0xFFFF_FFFF:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: fixed register override is invalid"
+            )
+        assigned[register] = value
+        fixed_registers.add(register)
     for ordinal, materialization in sorted(register_materializations.items()):
         if ordinal < 0 or materialization.get("reason") not in {
             "mla_zero_multiplicand",
+            "predicated_move_fallthrough",
             "shift_zero_source",
         }:
             raise MprojCacheError(
@@ -2633,6 +3529,9 @@ def _materialize_memory_access_state(
         accesses=values,
         registers=registers,
         memory=state.memory,
+        immutable_memory=(
+            region for region in elf_regions if "w" not in region.permissions
+        ),
     )
     state = _materialize_solved_access_pages(
         state,
@@ -2643,6 +3542,7 @@ def _materialize_memory_access_state(
             )
             for access in values
         ),
+        elf_regions=elf_regions,
     )
     state = _materialize_entry_load_dependencies(
         state=state,
@@ -2722,13 +3622,66 @@ def _materialize_memory_access_state(
     )
 
 
+def _materialize_entry_state_requirements(
+    *,
+    state: MprojConcreteState,
+    accesses: Iterable[Mapping[str, Any]],
+) -> MprojConcreteState:
+    """Apply validated FP state needed by exact recovered address equations."""
+
+    fpscr_nzcv: int | None = None
+    vector_values: dict[int, int] = {}
+    for access in accesses:
+        equation = access.get("source_entry_address_equation")
+        if not isinstance(equation, Mapping):
+            continue
+        try:
+            required_nzcv, required_vector = entry_state_materialization_plan(equation)
+        except MprojEntryContractError as error:
+            raise MprojCacheError(
+                "MPROJ_UNIT_MEMORY_STATE: entry state materialization is unsupported"
+            ) from error
+        if required_nzcv is not None:
+            if fpscr_nzcv is not None and fpscr_nzcv != required_nzcv:
+                raise MprojCacheError(
+                    "MPROJ_UNIT_MEMORY_STATE: entry FPSCR materializations conflict"
+                )
+            fpscr_nzcv = required_nzcv
+        for index, value in required_vector:
+            prior = vector_values.setdefault(index, value)
+            if prior != value:
+                raise MprojCacheError(
+                    "MPROJ_UNIT_MEMORY_STATE: entry vector materializations conflict"
+                )
+    if fpscr_nzcv is None and not vector_values:
+        return state
+    vector_image = bytearray(state.vector_image)
+    for index, value in sorted(vector_values.items()):
+        vector_image[index * 4:(index + 1) * 4] = value.to_bytes(4, "little")
+    fpscr = state.boundary.fpscr
+    if fpscr_nzcv is not None:
+        fpscr = (fpscr & ~0xF000_0000) | (fpscr_nzcv << 28)
+    return replace(
+        state,
+        vector_image=bytes(vector_image),
+        boundary=replace(
+            state.boundary,
+            fpscr=fpscr,
+            vector_registers_sha256=hashlib.sha256(vector_image).hexdigest(),
+        ),
+    )
+
+
 def _materialize_solved_access_pages(
     state: MprojConcreteState,
     accesses: Iterable[tuple[int, int]],
+    *,
+    elf_regions: Iterable[Any] = (),
 ) -> MprojConcreteState:
     """Add deterministic bounded pages for solved architectural accesses."""
 
     memory = list(state.memory)
+    elf_values = tuple(elf_regions)
     for address, width in accesses:
         if width <= 0 or address < 0 or address + width > 0x1_0000_0000:
             raise MprojCacheError(
@@ -2765,11 +3718,36 @@ def _materialize_solved_access_pages(
                 ),
             )
         else:
+            backing = tuple(
+                region
+                for region in elf_values
+                if start < region.start + region.memory_size
+                and region.start < end
+            )
+            if backing:
+                if (
+                    len(backing) != 1
+                    or backing[0].start > start
+                    or backing[0].start + backing[0].memory_size < end
+                ):
+                    raise MprojCacheError(
+                        "MPROJ_UNIT_MEMORY_STATE: solved page crosses ELF regions"
+                    )
+                region = backing[0]
+                image = region.data + bytes(region.memory_size - len(region.data))
+                page_data = image[
+                    start - region.start:end - region.start
+                ]
+                permissions = region.permissions
+            else:
+                page_data = bytes(end - start)
+                permissions = "rw"
             memory.append(
                 MprojConcreteMemoryRegion(
                     name=f"guest_solved_page_{start:08x}",
                     start=start,
-                    data=bytes(end - start),
+                    data=page_data,
+                    permissions=permissions,
                 )
             )
         memory.sort(key=lambda item: item.start)
@@ -2789,6 +3767,7 @@ def _materialize_recovered_entry_access_state(
     state: MprojConcreteState,
     legacy_accesses: tuple[Mapping[str, Any], ...],
     recovered_accesses: tuple[Mapping[str, Any], ...],
+    elf_regions: Iterable[Any] = (),
 ) -> MprojConcreteState:
     """Add derived memory state without replacing the legacy GPR solution."""
 
@@ -2800,6 +3779,7 @@ def _materialize_recovered_entry_access_state(
             continue
         try:
             plan = entry_register_materialization_plan(equation)
+            state_plan = entry_state_materialization_plan(equation)
         except MprojEntryContractError as error:
             detail = (
                 "invalid" if error.reason == "record_invalid" else "unsupported"
@@ -2807,7 +3787,14 @@ def _materialize_recovered_entry_access_state(
             raise MprojCacheError(
                 f"MPROJ_UNIT_MEMORY_STATE: register materialization is {detail}"
             ) from error
-        if entry_register_materializations_match(registers, plan):
+        if (
+            entry_register_materializations_match(registers, plan)
+            and entry_state_materializations_match(
+                fpscr=state.boundary.fpscr,
+                vector_image=state.vector_image,
+                plan=state_plan,
+            )
+        ):
             applicable.append(access)
     if not applicable:
         return state
@@ -2816,6 +3803,9 @@ def _materialize_recovered_entry_access_state(
         accesses=applicable,
         registers=registers,
         memory=state.memory,
+        immutable_memory=(
+            region for region in elf_regions if "w" not in region.permissions
+        ),
     )
     dependency_pages = []
     for dependency in _collect_entry_load_dependencies(
@@ -2845,6 +3835,7 @@ def _materialize_recovered_entry_access_state(
     state = _materialize_solved_access_pages(
         state,
         (*dependency_pages, *access_pages),
+        elf_regions=elf_regions,
     )
     state = _materialize_entry_load_dependencies(
         state=state,
@@ -3024,6 +4015,7 @@ def _plan_entry_load_values(
     accesses: Iterable[Mapping[str, Any]],
     registers: list[int] | tuple[int, ...],
     memory: Iterable[MprojConcreteMemoryRegion] = (),
+    immutable_memory: Iterable[Any] = (),
 ) -> dict[int, int]:
     """Solve dynamic load values without changing architectural entry GPRs."""
 
@@ -3055,6 +4047,7 @@ def _plan_entry_load_values(
     ):
         ssa_ordinals.update(dependencies)
     regions = tuple(memory)
+    immutable_regions = tuple(immutable_memory)
     planned: dict[int, int] = {}
     aliases: dict[int, int] = {}
     for ordinal, dependency in sorted(dependencies.items()):
@@ -3074,16 +4067,25 @@ def _plan_entry_load_values(
         address = _evaluate_entry_address_equation(
             address_equation, registers, planned
         )
-        matches = tuple(
+        state_matches = tuple(
             region
             for region in regions
             if region.start <= address
             and address + 4 <= region.start + len(region.data)
         )
-        if len(matches) > 1:
+        immutable_matches = tuple(
+            region
+            for region in immutable_regions
+            if region.start <= address
+            and address + 4 <= region.start + len(region.data)
+        )
+        if len(state_matches) > 1 or (
+            not state_matches and len(immutable_matches) > 1
+        ):
             raise MprojCacheError(
                 "MPROJ_UNIT_MEMORY_STATE: load SSA source is ambiguous"
             )
+        matches = state_matches or immutable_matches
         if matches and ordinal in ssa_ordinals:
             region = matches[0]
             offset = address - region.start
@@ -3583,6 +4585,7 @@ def validate_mproj_verification_unit_campaign(
         raise MprojCacheError("MPROJ_UNIT_CAMPAIGN: persisted artifact differs")
 
 
+@_measured("mutation_proof")
 def _prove_negative_mutations(
     *,
     unit: MprojVerificationUnit,
@@ -3616,6 +4619,7 @@ def _negative_mutation_basis(
     )
 
 
+@_measured("comparator_mutation")
 def _prove_comparator_mutation(
     *,
     witness: MprojVerificationUnitWitness,
@@ -3689,6 +4693,15 @@ def _validate_execution(
 ) -> None:
     unit.validate_identity()
     automaton_id = MprojPairedExitAutomaton(unit).automaton_id
+    _validate_execution_against_automaton(
+        unit=unit, execution=execution, automaton_id=automaton_id
+    )
+
+
+def _validate_execution_against_automaton(
+    *, unit: MprojVerificationUnit, execution: MprojVerificationUnitCaseExecution,
+    automaton_id: str,
+) -> None:
     result = execution.differential_result
     paired = execution.paired_exit_result
     if (
@@ -3903,6 +4916,7 @@ def _accept_cached_unit_result(
         or bool(unit.opaque_dependencies)
         or rebound_proof is None
         or not rebound_proof.all_mutations_detected
+        or bool(validated_errors)
     ):
         raise MprojCacheError(
             "MPROJ_UNIT_RESULT_CACHE_READ: cached unit is not promotion-complete"

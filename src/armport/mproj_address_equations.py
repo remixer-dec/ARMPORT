@@ -12,7 +12,157 @@ _Expression = tuple[
     int,
     frozenset[int],
     frozenset[int],
+    frozenset[int],
 ]
+
+
+_ARM_CONDITIONS = {
+    "eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc",
+    "hi", "ls", "ge", "lt", "gt", "le",
+}
+
+
+def _predicated_mnemonic_condition(mnemonic: str) -> str | None:
+    """Return a canonical condition suffix without misreading flag opcodes."""
+
+    excluded = {
+        "adcs", "adds", "ands", "asrs", "bics", "ble", "blt", "bgt", "bge",
+        "bhi", "bls", "beq", "bne", "eors", "lsls", "lsrs", "movs", "muls",
+        "mvns", "orrs", "rors", "rrxs", "rsbs", "rscs", "sbcs", "subs", "teq",
+    }
+    stem = mnemonic.split(".", 1)[0]
+    suffix = stem[-2:]
+    if len(stem) <= 2 or stem in excluded or suffix not in _ARM_CONDITIONS:
+        return None
+    return {"hs": "cs", "lo": "cc"}.get(suffix, suffix)
+
+
+def _condition_holds(condition: str, nzcv: int) -> bool:
+    n, z, c, v = ((nzcv >> shift) & 1 for shift in (3, 2, 1, 0))
+    return {
+        "eq": z == 1, "ne": z == 0,
+        "cs": c == 1, "cc": c == 0,
+        "mi": n == 1, "pl": n == 0,
+        "vs": v == 1, "vc": v == 0,
+        "hi": c == 1 and z == 0, "ls": c == 0 or z == 1,
+        "ge": n == v, "lt": n != v,
+        "gt": z == 0 and n == v, "le": z == 1 or n != v,
+    }[condition]
+
+
+def _s_lane_range(name: str) -> frozenset[int] | None:
+    normalized = name.lower()
+    for prefix, width in (("s", 1), ("d", 2), ("q", 4)):
+        if normalized.startswith(prefix) and normalized[1:].isdigit():
+            index = int(normalized[1:]) * width
+            if 0 <= index and index + width <= 64:
+                return frozenset(range(index, index + width))
+    return None
+
+
+def _predicate_fallthrough_materializations(
+    values: tuple[Mapping[str, Any], ...],
+    *,
+    before: int,
+    condition: str,
+) -> tuple[dict[str, Any], ...] | None:
+    """Bind entry FP state so a VMRS-selected instruction is suppressed."""
+
+    source_before = [
+        (index, item)
+        for index, item in enumerate(values[:before])
+        if item.get("side") == "arm32_source"
+    ]
+    vmrs = next(
+        (
+            (index, item)
+            for index, item in reversed(source_before)
+            if "cpsr" in {str(name).lower() for name in item.get("register_writes", ())}
+        ),
+        None,
+    )
+    if (
+        vmrs is None
+        or str(vmrs[1].get("mnemonic", "")).lower() != "vmrs"
+        or "fpscr_nzcv" not in {
+            str(name).lower() for name in vmrs[1].get("register_reads", ())
+        }
+    ):
+        return None
+    vmrs_index = vmrs[0]
+    fpscr_writer = next(
+        (
+            (index, item)
+            for index, item in reversed(source_before)
+            if index < vmrs_index
+            and "fpscr_nzcv" in {
+                str(name).lower() for name in item.get("register_writes", ())
+            }
+        ),
+        None,
+    )
+    if fpscr_writer is None:
+        value = next(
+            (candidate for candidate in range(16) if not _condition_holds(condition, candidate)),
+            None,
+        )
+        return (
+            {
+                "kind": "fpscr_nzcv",
+                "value": value,
+                "reason": "predicated_move_fallthrough",
+            },
+        ) if value is not None else None
+
+    compare_index, compare = fpscr_writer
+    mnemonic = str(compare.get("mnemonic", "")).lower()
+    operands = tuple(compare.get("operands") or ())
+    registers = tuple(
+        str(item.get("name", "")).lower()
+        for item in operands
+        if isinstance(item, Mapping) and item.get("type") == "register"
+    )
+    if (
+        mnemonic not in {"vcmp.f32", "vcmpe.f32"}
+        or len(registers) != 2
+        or any(_s_lane_range(name) is None or not name.startswith("s") for name in registers)
+    ):
+        return None
+    lanes = tuple(next(iter(_s_lane_range(name) or ())) for name in registers)
+    written_lanes = {
+        lane
+        for index, item in source_before
+        if index < compare_index
+        for name in item.get("register_writes", ())
+        for lane in (_s_lane_range(str(name)) or ())
+    }
+    if any(lane in written_lanes for lane in lanes):
+        return None
+    relations = (
+        (8, (0x0000_0000, 0x3F80_0000)),
+        (6, (0x0000_0000, 0x0000_0000)),
+        (2, (0x3F80_0000, 0x0000_0000)),
+    )
+    selected = next(
+        (
+            pair
+            for nzcv, pair in relations
+            if not _condition_holds(condition, nzcv)
+            and (lanes[0] != lanes[1] or pair[0] == pair[1])
+        ),
+        None,
+    )
+    if selected is None:
+        return None
+    return tuple(
+        {
+            "kind": "vector_u32",
+            "index": lane,
+            "value": value,
+            "reason": "predicated_move_fallthrough",
+        }
+        for lane, value in zip(lanes, selected, strict=True)
+    )
 
 
 def source_entry_address_equation(
@@ -55,11 +205,14 @@ def source_entry_address_equation(
                 literal, "little"
             )
     expressions: dict[str, _Expression | None] = {
-        f"r{index}": ({f"r{index}": 1}, {}, 0, frozenset(), frozenset())
+        f"r{index}": (
+            {f"r{index}": 1}, {}, 0, frozenset(), frozenset(), frozenset()
+        )
         for index in range(15)
     }
     load_materializations: list[dict[str, Any]] = []
     register_materializations: list[dict[str, Any]] = []
+    state_materializations: list[dict[str, Any]] = []
     memory_writes: list[tuple[_Expression | None, int]] = []
 
     def combine(
@@ -81,6 +234,7 @@ def source_entry_address_equation(
             left[2] + sign * right[2],
             left[3] | right[3],
             left[4] | right[4],
+            left[5] | right[5],
         )
 
     def scale(
@@ -102,6 +256,7 @@ def source_entry_address_equation(
             expression[2] * multiplier,
             expression[3] | fixed[3],
             expression[4] | fixed[4],
+            expression[5] | fixed[5],
         )
 
     def address_expression(
@@ -111,7 +266,7 @@ def source_entry_address_equation(
     ) -> _Expression | None:
         base_name = canonical(str(value.get("base", "")))
         base = (
-            ({}, {}, architectural_pc, frozenset(), frozenset())
+            ({}, {}, architectural_pc, frozenset(), frozenset(), frozenset())
             if base_name == "pc"
             else expressions.get(base_name)
         )
@@ -123,6 +278,7 @@ def source_entry_address_equation(
             base[2] + int(value.get("displacement", 0)),
             base[3],
             base[4],
+            base[5],
         )
         if value.get("index") is None:
             return result
@@ -148,6 +304,7 @@ def source_entry_address_equation(
                 index[2] * multiplier,
                 index[3],
                 index[4],
+                index[5],
             ),
             1,
         )
@@ -196,9 +353,14 @@ def source_entry_address_equation(
                 register_materializations[ordinal]
                 for ordinal in sorted(expression[4])
             ]
+        if expression[5]:
+            result["state_materializations"] = [
+                state_materializations[ordinal]
+                for ordinal in sorted(expression[5])
+            ]
         return result
 
-    for effect in values:
+    for effect_index, effect in enumerate(values):
         if effect.get("side") != "arm32_source":
             continue
         effect_pc = int(str(effect.get("guest_pc", 0)), 0)
@@ -213,12 +375,18 @@ def source_entry_address_equation(
             operand: Mapping[str, Any],
         ) -> _Expression | None:
             if operand.get("type") == "immediate":
-                return {}, {}, int(operand.get("value", 0)), frozenset(), frozenset()
+                return (
+                    {}, {}, int(operand.get("value", 0)),
+                    frozenset(), frozenset(), frozenset(),
+                )
             if operand.get("type") != "register":
                 return None
             name = canonical(str(operand.get("name", "")))
             if name == "pc":
-                return {}, {}, architectural_pc, frozenset(), frozenset()
+                return (
+                    {}, {}, architectural_pc,
+                    frozenset(), frozenset(), frozenset(),
+                )
             return expressions.get(name)
 
         if str(effect.get("effect_id")) == source_effect_id:
@@ -303,6 +471,7 @@ def source_entry_address_equation(
                                     + transfer_index * 4,
                                     base_expression[3],
                                     base_expression[4],
+                                    base_expression[5],
                                 ),
                                 4,
                             )
@@ -327,6 +496,21 @@ def source_entry_address_equation(
             and canonical(str(operands[0].get("name", ""))) in writes
             else None
         )
+        scalar_writeback_register: str | None = None
+        scalar_writeback_expression: _Expression | None = None
+        memory_operands = tuple(
+            operand
+            for operand in operands
+            if isinstance(operand, Mapping)
+            and operand.get("type") == "memory"
+        )
+        if bool(effect.get("writeback")) and len(memory_operands) == 1:
+            candidate_base = canonical(str(memory_operands[0].get("base", "")))
+            if candidate_base in writes and candidate_base != destination:
+                scalar_writeback_register = candidate_base
+                scalar_writeback_expression = address_expression(
+                    memory_operands[0], architectural_pc=architectural_pc
+                )
         if (
             mnemonic in {"push", "pop"}
             or bool(effect.get("writeback"))
@@ -373,6 +557,7 @@ def source_entry_address_equation(
                     base_expression[2] + delta,
                     base_expression[3],
                     base_expression[4],
+                    base_expression[5],
                 )
             for register in writes:
                 if register in expressions and register != base_name:
@@ -381,12 +566,74 @@ def source_entry_address_equation(
         if destination is None or destination not in expressions:
             for register in writes:
                 if register in expressions:
-                    expressions[register] = None
+                    expressions[register] = (
+                        scalar_writeback_expression
+                        if register == scalar_writeback_register
+                        else None
+                    )
             continue
         resolved: _Expression | None = None
         writeback_register: str | None = None
         writeback_expression: _Expression | None = None
-        if mnemonic == "movt" and len(operands) >= 2:
+        condition = _predicated_mnemonic_condition(mnemonic)
+        operation = (
+            mnemonic.split(".", 1)[0][:-2]
+            + ("." + mnemonic.split(".", 1)[1] if "." in mnemonic else "")
+            if condition is not None
+            else mnemonic
+        )
+        if condition is not None and operation == "mov" and len(operands) >= 2:
+            prior = expressions.get(destination)
+            requirements = _predicate_fallthrough_materializations(
+                values,
+                before=effect_index,
+                condition=condition,
+            )
+            register_ordinals = prior[4] if prior is not None else frozenset()
+            if (
+                prior is not None
+                and requirements is not None
+                and not prior[0]
+                and not prior[1]
+                and prior[2] == 0
+            ):
+                pass
+            elif (
+                prior is not None
+                and requirements is not None
+                and prior[0] == {destination: 1}
+                and not prior[1]
+                and prior[2] == 0
+                and not prior[3]
+                and not prior[4]
+                and not prior[5]
+                and destination != "r13"
+            ):
+                ordinal = len(register_materializations)
+                register_materializations.append(
+                    {
+                        "ordinal": ordinal,
+                        "register": destination,
+                        "value": 0,
+                        "reason": "predicated_move_fallthrough",
+                    }
+                )
+                register_ordinals = frozenset((ordinal,))
+            else:
+                requirements = None
+            if prior is not None and requirements is not None:
+                state_ordinals = []
+                for requirement in requirements:
+                    ordinal = len(state_materializations)
+                    state_materializations.append({"ordinal": ordinal, **requirement})
+                    state_ordinals.append(ordinal)
+                resolved = (
+                    {}, {}, 0,
+                    prior[3],
+                    register_ordinals,
+                    prior[5] | frozenset(state_ordinals),
+                )
+        elif mnemonic == "movt" and len(operands) >= 2:
             prior = expressions.get(destination)
             upper = operand_expression(operands[1])
             if (
@@ -403,6 +650,7 @@ def source_entry_address_equation(
                     (prior[2] & 0xFFFF) | ((upper[2] & 0xFFFF) << 16),
                     prior[3] | upper[3],
                     prior[4] | upper[4],
+                    prior[5] | upper[5],
                 )
             elif (
                 prior is not None
@@ -419,9 +667,27 @@ def source_entry_address_equation(
                     (upper[2] & 0xFFFF) << 16,
                     prior[3] | upper[3],
                     prior[4] | upper[4],
+                    prior[5] | upper[5],
                 )
         elif mnemonic.startswith("mov") and len(operands) >= 2:
             resolved = operand_expression(operands[1])
+        elif mnemonic in {"orr", "orrs"} and len(operands) >= 3:
+            left = operand_expression(operands[1])
+            right = operand_expression(operands[2])
+            shift_value = int(operands[2].get("shift_value", 0))
+            shift_type = int(operands[2].get("shift_type", 0))
+            if (
+                left is not None
+                and right is not None
+                and not right[0]
+                and not right[1]
+                and right[2] == 0
+                and 0 <= shift_value < 32
+                and (shift_value == 0 or shift_type == 2)
+            ):
+                # The shifted operand is zero under explicit entry-state
+                # requirements, making this bitwise operation exactly affine.
+                resolved = combine(left, right, 1)
         elif mnemonic.startswith(("add", "sub")) and len(operands) >= 2:
             left_operand, right_operand = (
                 (operands[1], operands[2])
@@ -449,6 +715,7 @@ def source_entry_address_equation(
                         right[2] << shift_value,
                         right[3],
                         right[4],
+                        right[5],
                     )
                 resolved = combine(
                     left,
@@ -480,6 +747,7 @@ def source_entry_address_equation(
                     source[2] << shift_value,
                     source[3],
                     source[4],
+                    source[5],
                 )
         elif mnemonic.startswith(("asr", "lsr", "ror")) and len(operands) >= 2:
             source = operand_expression(operands[1])
@@ -513,6 +781,7 @@ def source_entry_address_equation(
                     0,
                     frozenset(),
                     frozenset((ordinal,)),
+                    frozenset(),
                 )
         elif mnemonic.startswith("mla") and len(operands) >= 4:
             multiplicands = (
@@ -574,10 +843,13 @@ def source_entry_address_equation(
                     accumulator[2],
                     accumulator[3],
                     accumulator[4] | frozenset((ordinal,)),
+                    accumulator[5],
                 )
         literal_value = literal_values.get((effect_pc, destination))
         if mnemonic.startswith("ldr") and literal_value is not None:
-            resolved = ({}, {}, literal_value, frozenset(), frozenset())
+            resolved = (
+                {}, {}, literal_value, frozenset(), frozenset(), frozenset()
+            )
         elif (
             mnemonic == "ldr"
             and all(item[0] is not None for item in memory_writes)
@@ -618,6 +890,7 @@ def source_entry_address_equation(
                     0,
                     load_address[3] | frozenset((ordinal,)),
                     load_address[4],
+                    load_address[5],
                 )
         expressions[destination] = resolved
         for register in writes:
@@ -625,6 +898,8 @@ def source_entry_address_equation(
                 expressions[register] = (
                     writeback_expression
                     if register == writeback_register
+                    else scalar_writeback_expression
+                    if register == scalar_writeback_register
                     else None
                 )
     return None

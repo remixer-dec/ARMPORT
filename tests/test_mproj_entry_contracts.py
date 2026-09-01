@@ -12,8 +12,11 @@ from armport.mproj_entry_contracts import (
     entry_equation_is_unit_invariant,
     entry_register_materialization_plan,
     entry_register_materializations_match,
+    entry_state_materialization_plan,
+    entry_state_materializations_match,
     recovered_loop_entry_equation_is_proven,
     source_access_has_linear_entry_prefix,
+    source_access_entry_equation,
 )
 from armport.mproj_regression_corpus import (
     MPROJ_REGRESSION_CORPUS_VERSION,
@@ -86,6 +89,36 @@ class MprojEntryContractsTests(unittest.TestCase):
         with self.assertRaises(MprojEntryContractError):
             entry_register_materialization_plan(equation)
 
+    def test_entry_fp_state_plan_is_bounded(self) -> None:
+        equation = {
+            "state_materializations": [
+                {
+                    "ordinal": 0,
+                    "kind": "fpscr_nzcv",
+                    "value": 1,
+                    "reason": "predicated_move_fallthrough",
+                },
+                {
+                    "ordinal": 1,
+                    "kind": "vector_u32",
+                    "index": 6,
+                    "value": 0x3F80_0000,
+                    "reason": "predicated_move_fallthrough",
+                },
+            ]
+        }
+        plan = entry_state_materialization_plan(equation)
+        image = bytearray(256)
+        image[24:28] = (0x3F80_0000).to_bytes(4, "little")
+        self.assertTrue(
+            entry_state_materializations_match(
+                fpscr=0x1000_0000, vector_image=bytes(image), plan=plan
+            )
+        )
+        equation["state_materializations"][1]["index"] = 64
+        with self.assertRaises(MprojEntryContractError):
+            entry_state_materialization_plan(equation)
+
     def test_linear_prefix_stops_after_control_flow(self) -> None:
         target = {"side": "arm32_source", "effect_id": "target"}
         straight = _unit(target)
@@ -100,6 +133,44 @@ class MprojEntryContractsTests(unittest.TestCase):
         access = {"source_effect_id": "target"}
         self.assertTrue(source_access_has_linear_entry_prefix(straight, access))
         self.assertFalse(source_access_has_linear_entry_prefix(branched, access))
+
+    def test_source_access_equation_recovers_only_at_proven_boundary(self) -> None:
+        target = {
+            "side": "arm32_source",
+            "effect_id": "target",
+            "mnemonic": "ldr",
+            "operands": [
+                {"type": "register", "name": "r0"},
+                {"type": "memory", "base": "r1", "displacement": 4},
+            ],
+        }
+        access = {
+            "source_effect_id": "target",
+            "source_address": {
+                "base": "r1", "index": None, "displacement": 4,
+                "scale": 1, "shift_type": 0, "shift_value": 0,
+            },
+        }
+        ordinary = SimpleNamespace(
+            pairing_proof={}, normalized_effects=(target,)
+        )
+        self.assertIsNotNone(source_access_entry_equation(ordinary, access))
+
+        loop = _unit(
+            {
+                "side": "arm32_source",
+                "effect_id": "write",
+                "mnemonic": "add",
+                "register_writes": ["r1"],
+                "operands": [
+                    {"type": "register", "name": "r1"},
+                    {"type": "register", "name": "r1"},
+                    {"type": "immediate", "value": 4},
+                ],
+            },
+            target,
+        )
+        self.assertIsNone(source_access_entry_equation(loop, access))
 
     def test_regression_corpus_binds_units_anchors_and_exact_pcs(self) -> None:
         unit = {
