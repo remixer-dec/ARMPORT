@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 from armport.io import read_jsonl, write_json
@@ -15,6 +14,7 @@ from armport.mproj_verification_ir import (
     MprojSourceInstruction,
     MprojVerificationUnit,
     MprojVerificationUnitEvidence,
+    validate_mproj_accepted_verification_unit_evidence,
 )
 
 
@@ -26,6 +26,7 @@ def main() -> int:
     parser.add_argument("--eligible-source", type=Path)
     parser.add_argument("--eligible-packets", type=Path)
     parser.add_argument("--unit-limit", type=int)
+    parser.add_argument("--include-zero-marginal", action="store_true")
     parser.add_argument("--state-ms", type=int, default=1000)
     parser.add_argument("--fault-ms", type=int, default=1500)
     parser.add_argument("--nzcv-ms", type=int, default=250)
@@ -37,20 +38,20 @@ def main() -> int:
         parser.error("--eligible-source and --eligible-packets must be paired")
     covered: list[MprojSourceInstruction] = []
     if args.covered_units is not None:
-        prior = {
-            item.unit_id: item
-            for item in (
-                MprojVerificationUnit.from_record(record)
-                for record in read_jsonl(args.covered_units)
-            )
-        }
-        evidence = (
+        prior = tuple(
+            MprojVerificationUnit.from_record(record)
+            for record in read_jsonl(args.covered_units)
+        )
+        evidence = tuple(
             MprojVerificationUnitEvidence.from_record(record)
             for record in read_jsonl(args.covered_evidence)
         )
-        for item in evidence:
-            if item.claimed_promoted and item.unit_id in prior:
-                covered.extend(prior[item.unit_id].source_instructions)
+        promoted = validate_mproj_accepted_verification_unit_evidence(
+            units=prior,
+            evidence=evidence,
+        )
+        for unit in promoted.values():
+            covered.extend(unit.source_instructions)
     eligible: list[MprojSourceInstruction] | None = None
     if args.eligible_source is not None:
         packets = tuple(read_jsonl(args.eligible_packets))
@@ -84,12 +85,14 @@ def main() -> int:
             "nzcv": args.nzcv_ms,
         },
         unit_limit=args.unit_limit,
+        include_zero_marginal=args.include_zero_marginal,
     )
     write_json(args.output, plan)
-    print(json.dumps({key: plan[key] for key in (
-        "priority_plan_id", "candidate_units", "selected_units",
-        "cumulative_marginal_unique_pcs",
-    )}))
+    print(
+        f"candidates={plan['candidate_units']} "
+        f"selected={plan['selected_units']} "
+        f"marginal_pcs={plan['cumulative_marginal_unique_pcs']}"
+    )
     return 0
 
 

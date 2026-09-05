@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from pathlib import Path
 
 from armport.io import (
@@ -21,9 +22,9 @@ from armport.mproj_bridge import parse_mproj_cache
 from armport.mproj_emulator import MprojUnicornBoundaryRunner
 from armport.mproj_execution_cache import MprojExecutionCache
 from armport.mproj_unit_campaign import (
-    execute_mproj_verification_unit_campaign,
     mproj_verification_unit_execution_record,
 )
+from armport.mproj_unit_campaign_stream import execute_mproj_verification_unit_campaign_streaming
 from armport.mproj_unit_result_cache import (
     DEFAULT_MPROJ_UNIT_RESULT_CACHE,
     MprojUnitResultCache,
@@ -41,6 +42,15 @@ def main() -> int:
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--master-seed", type=lambda value: int(value, 0), default=0x4E5334)
     parser.add_argument("--instruction-limit", type=int, default=10_000)
+    parser.add_argument("--gc-engine-budget", type=int, default=16)
+    parser.add_argument("--result-chunk-records", type=int, default=256)
+    parser.add_argument("--metrics", type=Path, help="noncanonical aggregate timing and byte counts")
+    parser.add_argument(
+        "--progress-file",
+        type=Path,
+        help="noncanonical aggregate live unit progress",
+    )
+    parser.add_argument("--progress-seconds", type=float, default=30.0)
     parser.add_argument("--shard-count", type=int)
     parser.add_argument("--shard-index", type=int)
     parser.add_argument("--memory-only", action="store_true")
@@ -88,6 +98,12 @@ def main() -> int:
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
+    if (
+        args.gc_engine_budget <= 0
+        or args.result_chunk_records <= 0
+        or args.progress_seconds <= 0
+    ):
+        parser.error("engine budget and result chunk size must be positive")
     if (
         args.unit_result_cache is None
         and not args.reverse
@@ -165,6 +181,34 @@ def main() -> int:
         for item in read_jsonl(args.anchors)
         if item.get("anchor_id") in required_anchor_ids
     )
+    progress_started = time.monotonic()
+    last_progress = 0.0
+
+    def publish_progress(completed: int, total: int) -> None:
+        nonlocal last_progress
+        if args.progress_file is None:
+            return
+        now = time.monotonic()
+        if (
+            completed not in {0, total}
+            and now - last_progress < args.progress_seconds
+        ):
+            return
+        write_json(
+            args.progress_file,
+            {
+                "schema_version": 1,
+                "status": "complete" if completed == total else "running",
+                "units_completed": completed,
+                "units_total": total,
+                "current_unit_ordinal": (
+                    completed + 1 if completed < total else None
+                ),
+                "elapsed_seconds": round(now - progress_started, 3),
+            },
+        )
+        last_progress = now
+
     with CanonicalJsonlSpool(
         directory=args.executions.parent,
         record_key="execution_id",
@@ -186,7 +230,7 @@ def main() -> int:
             if args.unit_result_cache is not None
             else None
         )
-        campaign = execute_mproj_verification_unit_campaign(
+        campaign = execute_mproj_verification_unit_campaign_streaming(
             runner=runner,
             units=units,
             anchors=anchors,
@@ -198,19 +242,18 @@ def main() -> int:
                     mode=args.execution_artifact_mode,
                 )
             ),
-            retain_executions=False,
+            witnesses_path=args.witnesses,
+            mutation_proofs_path=args.mutation_proofs,
+            errors_path=args.errors,
+            evidence_path=args.evidence,
+            chunk_records=args.result_chunk_records,
+            gc_engine_budget=args.gc_engine_budget,
             execution_cache=execution_cache,
             unit_result_cache=unit_result_cache,
             execution_artifact_mode=args.execution_artifact_mode,
+            _progress_sink=publish_progress,
         )
         execution_summary = execution_spool.write(args.executions)
-    write_jsonl(args.errors, campaign.execution_errors)
-    write_jsonl(args.witnesses, (item.as_record() for item in campaign.witnesses))
-    write_jsonl(
-        args.mutation_proofs,
-        (item.as_record() for item in campaign.mutation_proofs),
-    )
-    write_jsonl(args.evidence, (item.as_record() for item in campaign.evidence))
     report_body = {
         key: value
         for key, value in campaign.report.items()
@@ -226,6 +269,10 @@ def main() -> int:
             args.report.parent / "unit-cache-summary.json",
             unit_result_cache.summary(),
         )
+    write_json(
+        args.metrics or args.report.with_suffix(".metrics.json"),
+        runner.measurements.as_record(),
+    )
     print(
         json.dumps(
             {

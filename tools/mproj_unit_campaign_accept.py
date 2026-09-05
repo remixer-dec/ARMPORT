@@ -9,10 +9,14 @@ from typing import Any
 
 from armport.io import CanonicalJsonlSpool, read_json, read_jsonl, stable_digest, write_json
 from armport.mproj_bridge import MprojCacheError
+from armport.mproj_campaign_evidence import validate_campaign_replay_binding
+from armport.mproj_coverage_scope import validate_mproj_coverage_scope
 from armport.mproj_verification_ir import (
     MprojVerificationUnit,
     MprojVerificationUnitEvidence,
     measure_mproj_verification_unit_exact_pc_gate,
+    require_mproj_source_boundary,
+    validate_mproj_accepted_verification_unit_evidence,
     validate_mproj_verification_unit_evidence,
 )
 
@@ -53,6 +57,7 @@ def main() -> int:
     parser.add_argument("cohort_units", type=Path)
     parser.add_argument("campaign_evidence", type=Path)
     parser.add_argument("--campaign-state", type=Path, required=True)
+    parser.add_argument("--coverage-scope", type=Path, required=True)
     parser.add_argument("--library", required=True)
     parser.add_argument("--library-key", required=True)
     parser.add_argument("--denominator", type=int, required=True)
@@ -66,6 +71,10 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     state = _validated_campaign_state(args.campaign_state)
+    source_identity = validate_campaign_replay_binding(
+        state, campaign_root=args.campaign_state.parent,
+        units=args.cohort_units, evidence=args.campaign_evidence,
+    )
 
     cohort = tuple(
         MprojVerificationUnit.from_record(record)
@@ -99,17 +108,40 @@ def main() -> int:
             "MPROJ_UNIT_CAMPAIGN_ACCEPT: recomputed exact-PC gate failed"
         )
 
+    prior_units = tuple(
+        MprojVerificationUnit.from_record(record)
+        for record in read_jsonl(args.prior_units)
+    )
+    prior_evidence = tuple(
+        MprojVerificationUnitEvidence.from_record(record)
+        for record in read_jsonl(args.prior_evidence)
+    )
+    require_mproj_source_boundary(
+        (*prior_units, *cohort), source_sha256=source_identity
+    )
+    scope = read_json(args.coverage_scope)
+    validate_mproj_coverage_scope(
+        scope, units=(*prior_units, *cohort), source_sha256=source_identity,
+        library=args.library, library_key=args.library_key, denominator=args.denominator,
+    )
+    prior_promoted = validate_mproj_accepted_verification_unit_evidence(
+        units=prior_units,
+        evidence=prior_evidence,
+    )
+
     args.output.mkdir(parents=True, exist_ok=False)
-    prior_pcs: set[tuple[int, str, int]] = set()
+    prior_pcs = {
+        instruction.identity
+        for unit in prior_promoted.values()
+        for instruction in unit.source_instructions
+    }
     with CanonicalJsonlSpool(
         directory=args.output,
         record_key="unit_id",
         chunk_records=4096,
     ) as unit_spool:
-        for record in read_jsonl(args.prior_units):
-            unit = MprojVerificationUnit.from_record(record)
-            prior_pcs.update(_source_pcs(unit))
-            unit_spool.add(record)
+        for unit in prior_units:
+            unit_spool.add(unit.as_record())
         new_pcs: set[tuple[int, str, int]] = set()
         for unit in promoted.values():
             new_pcs.update(_source_pcs(unit))
@@ -124,11 +156,10 @@ def main() -> int:
         record_key="unit_id",
         chunk_records=4096,
     ) as evidence_spool:
-        for record in read_jsonl(args.prior_evidence):
-            prior_item = MprojVerificationUnitEvidence.from_record(record)
+        for prior_item in prior_evidence:
             if prior_item.unit_id in promoted:
                 continue
-            evidence_spool.add(record)
+            evidence_spool.add(prior_item.as_record())
         for item in campaign_evidence:
             if item.unit_id in promoted:
                 evidence_spool.add(item.as_record())
@@ -142,6 +173,7 @@ def main() -> int:
     report_body = {
         "schema_version": 1,
         "library": args.library,
+        "coverage_scope_id": scope["scope_id"],
         "denominator_exact_pcs": args.denominator,
         "previous_accepted_exact_pcs": len(prior_pcs),
         "new_promoted_exact_pcs": len(new_pcs),

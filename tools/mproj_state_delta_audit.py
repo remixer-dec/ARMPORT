@@ -11,7 +11,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from armport.io import read_jsonl
+from armport.io import read_jsonl, stable_digest, write_json
 from armport.mproj_address_equations import source_entry_address_equation
 from armport.mproj_bridge import MprojCacheError
 from armport.mproj_unit_campaign import (
@@ -70,7 +70,21 @@ def _state_contexts(
         str, set[tuple[tuple[int, ...], tuple[tuple[int, int], ...]]]
     ] = defaultdict(set)
     for record in _execution_records(root):
-        initial = record["case"]["initial_state"]
+        case = record.get("case")
+        if case is None:
+            # Current identity-mode campaign artifacts intentionally retain
+            # execution identities rather than concrete state images.  They
+            # can prove a no-delta replay, but never a changed-state repair:
+            # with no contexts, any lost unit remains outside contract_valid
+            # and the gate fails closed below.
+            continue
+        if not isinstance(case, Mapping) or not isinstance(
+            case.get("initial_state"), Mapping
+        ):
+            raise MprojCacheError(
+                "MPROJ_STATE_DELTA_AUDIT: malformed concrete execution state"
+            )
+        initial = case["initial_state"]
         registers = tuple(_integer(value) for value in initial["gpr_r0_r14"])
         memory = tuple(
             sorted(
@@ -97,8 +111,17 @@ def _state_field_sets(
         "memory": "memory",
     }
     for record in _execution_records(root):
+        case = record.get("case")
+        if case is None:
+            continue
+        if not isinstance(case, Mapping) or not isinstance(
+            case.get("initial_state"), Mapping
+        ):
+            raise MprojCacheError(
+                "MPROJ_STATE_DELTA_AUDIT: malformed concrete execution state"
+            )
         unit_id = str(record["unit_id"])
-        initial = record["case"]["initial_state"]
+        initial = case["initial_state"]
         for label, field in fields.items():
             values[unit_id][label].add(
                 json.dumps(initial.get(field), sort_keys=True, separators=(",", ":"))
@@ -120,6 +143,10 @@ def _register_index(name: str) -> int | None:
 def _materializations_hold(
     equation: Mapping[str, Any], registers: tuple[int, ...]
 ) -> bool:
+    # Historical identity-mode evidence does not retain the concrete FP image.
+    # It cannot prove a newly introduced FPSCR/vector entry requirement.
+    if equation.get("state_materializations"):
+        return False
     for item in equation.get("register_materializations") or ():
         if not isinstance(item, Mapping):
             return False
@@ -135,6 +162,7 @@ def _recovered_accesses(
     recovered = []
     for access in unit.memory_accesses:
         if isinstance(access.get("source_entry_address_equation"), Mapping):
+            recovered.append(dict(access))
             continue
         equation = source_entry_address_equation(
             effects=unit.normalized_effects,
@@ -246,6 +274,11 @@ def main() -> int:
     parser.add_argument("--residual-output", type=Path)
     parser.add_argument("--gained-output", type=Path)
     parser.add_argument("--baseline-lower-output", type=Path)
+    parser.add_argument(
+        "--report",
+        type=Path,
+        help="optional authoritative machine-readable gate report",
+    )
     args = parser.parse_args()
     if args.canary_size <= 0:
         parser.error("--canary-size must be positive")
@@ -423,6 +456,25 @@ def main() -> int:
         )
         print(f"baseline_lower units={len(lower)}")
     decision = "READY" if invariants_hold else "BLOCKED"
+    if args.report is not None:
+        report_body = {
+            "schema_version": 1,
+            "status": "passed" if invariants_hold else "blocked",
+            "decision": decision,
+            "cohort_units": len(units),
+            "cohort_unchanged": cohort_unchanged,
+            "baseline_units": len(baseline),
+            "lost_units": len(lost),
+            "gained_units": len(gained),
+            "planner_failures": planner_failures,
+            "projected_exact_pcs": len(projected_pcs),
+            "required_gate_exact_pcs": args.gate,
+            "target_exact_pcs": args.target,
+        }
+        write_json(
+            args.report,
+            {**report_body, "report_id": stable_digest(report_body)},
+        )
     print(f"decision={decision}")
     return 0 if invariants_hold else 1
 

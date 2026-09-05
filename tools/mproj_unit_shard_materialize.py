@@ -71,6 +71,41 @@ class _CanonicalStringListDigest:
         return self._digest.hexdigest()
 
 
+def _unit_static_cost(record: dict[str, Any]) -> int:
+    """Deterministic execution cost from immutable unit structure."""
+
+    return max(
+        1,
+        len(record.get("source_instructions", ()))
+        + len(record.get("paired_exits", ()))
+        + len(record.get("required_state_obligations", ()))
+        + len(record.get("required_path_outcome_ids", ()))
+        + len(record.get("required_fault_ids", ())),
+    )
+
+
+def deterministic_cost_balanced_membership(
+    records: list[dict[str, Any]], shard_count: int
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Assign frozen ordinals by largest-first deterministic greedy balance."""
+
+    if shard_count <= 0:
+        raise ValueError("shard count must be positive")
+    costs = tuple(_unit_static_cost(record) for record in records)
+    totals = [0] * shard_count
+    counts = [0] * shard_count
+    assignment = [-1] * len(records)
+    for ordinal in sorted(range(len(records)), key=lambda value: (-costs[value], value)):
+        shard = min(
+            range(shard_count),
+            key=lambda value: (totals[value], counts[value], value),
+        )
+        assignment[ordinal] = shard
+        totals[shard] += costs[ordinal]
+        counts[shard] += 1
+    return tuple(assignment), costs
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("units", type=Path)
@@ -88,22 +123,28 @@ def main() -> int:
         tempfile.mkdtemp(prefix=f".{args.output.name}.", dir=args.output.parent)
     )
     counts = [0] * args.shard_count
+    estimated_work = [0] * args.shard_count
     unit_id_digests = [
         _CanonicalStringListDigest() for _ in range(args.shard_count)
     ]
     anchor_shards: dict[str, set[int]] = {}
     try:
+        unit_records = [dict(record) for record in read_jsonl(args.units)]
+        membership, unit_costs = deterministic_cost_balanced_membership(
+            unit_records, args.shard_count
+        )
         raw, streams = _open_shards(temporary, args.shard_count, "units.jsonl.gz")
         try:
-            for ordinal, record in enumerate(read_jsonl(args.units)):
+            for ordinal, record in enumerate(unit_records):
                 unit_id = str(record.get("unit_id", ""))
                 if len(unit_id) != 64:
                     raise MprojCacheError(
                         "MPROJ_UNIT_SHARD_MATERIALIZE: invalid unit ID"
                     )
-                shard = ordinal % args.shard_count
+                shard = membership[ordinal]
                 streams[shard].write(_encoded(record))
                 counts[shard] += 1
+                estimated_work[shard] += unit_costs[ordinal]
                 unit_id_digests[shard].add(unit_id)
                 for cutpoint in record.get("entry_cutpoints", ()):
                     anchor_id = cutpoint.get("entry_anchor_id")
@@ -131,6 +172,7 @@ def main() -> int:
                 {
                     "shard_index": index,
                     "units": counts[index],
+                    "estimated_work": estimated_work[index],
                     "unit_ids_digest": unit_id_digests[index].finish(),
                     "anchors": anchor_counts[index],
                     "units_sha256": sha256_file(shard_root / "units.jsonl.gz"),
@@ -139,13 +181,13 @@ def main() -> int:
             )
         body = {
             "schema_version": 1,
-            "materializer_version": "balanced-ordinal-prefilter-gzip-v2",
+            "materializer_version": "deterministic-cost-balanced-gzip-v4",
             "source_units_sha256": sha256_file(args.units),
             "source_anchors_sha256": sha256_file(args.anchors),
             "shard_count": args.shard_count,
             "units": sum(counts),
             "anchors_referenced_with_shard_duplication": sum(anchor_counts),
-            "membership": "canonical input ordinal modulo shard_count",
+            "membership": "largest-static-cost greedy balance; canonical ordinal tie-break",
             "shards": shards,
         }
         write_json(temporary / "manifest.json", {**body, "manifest_id": stable_digest(body)})
