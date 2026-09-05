@@ -1,4 +1,828 @@
+## 2026-09-11: Persistent result reuse and bounded cache recovery
+
+The cache/workflow review found two avoidable costs behind the recent namespace
+churn. Semantic preflight treated a resident current-plan result as a freshness
+failure, even though affected execution disables cache reads. Campaign replay
+also treated every hit as historical compatibility, and aggregation discarded
+the hit provenance already present in shard summaries.
+
+Preflight now permits warm affected entries, retains the fresh affected and
+production-shape gates, validates cache candidates with the execution consumer's
+complete admission checks, and skips redundant warming of an already warm
+production closure. Full campaigns compare exact current-plan hits directly
+with fresh reverse execution; historical compatibility, artifact-format
+normalization under an exact key, and unclassified legacy hits still require a
+fresh forward reference. Canonical exact-PC, reverse,
+determinism, and protected acceptance requirements remain in force.
+
+Additional cache review fixes cover truncated gzip, malformed JSON and field
+types, duplicate same-plan disk lookups, rejected compatibility-hit accounting,
+and incomplete results occupying immutable slots. Only complete local results
+are newly stored. Rejected entries recover through append-only records under
+the same plan key and existing entry-identity calculation; damaged recovery
+copies can also be replaced without overwriting retained bytes. Atomic writes
+use unique temporary files, and a cache write failure retains computed evidence
+while exposing an aggregate failure count. Required cache-replay preflight stops
+with a specific storage reason if reuse cannot be demonstrated.
+
+The retained v15 resource report records 663.395 seconds forward, 640.863
+seconds reverse, and 606.260 seconds for the unnecessary exact-hit forward
+replay, within 1,944.232 seconds of campaign time. Its 23/2,871 forward hits
+(0.801115%) were all exact; no historical compatibility hits were present.
+A read-only lookup after completion finds 2,871/2,871 structurally valid
+current-plan candidates, zero missing entries, and zero rejections in the v15
+cache. These are reuse diagnostics, not new promotion or measured speedup.
+
+`WORKFLOW.md` and repository policy now require a persistent cache path across
+run names and separate plan-change, physical-hit, write-failure, and replay-time
+diagnostics. Existing cache schemas, keys, and stored bytes are preserved.
+Validation is confined to the cache/replay regression batch, real bounded
+Unicorn cold/warm/recovery equivalence, protected acceptance checks, and
+whitespace checking. No production campaign, acceptance, or coverage update
+is part of this task. The earlier v10/v11 empty-cache workaround below is
+historical and is superseded by this policy.
+
+## 2026-09-11: v15 MBExp full campaign passed; fresh-cache setup automated
+
+The v15 continuation preserves the v14 frozen 2,871-unit / 7,064-exact-PC
+cohort and changes only the campaign family and fresh mutable result-cache
+namespace. Its first read-only preview exposed an orchestration setup defect:
+configuration validation required that new mutable cache leaf to exist already.
+No execution or run namespace was created by that failed preview.
+
+Configuration loading now distinguishes the designated mutable result cache
+from immutable integration inputs. A missing cache leaf is accepted only under
+an existing canonical directory; preview performs zero writes, while `run`
+creates and revalidates the exact leaf under both campaign and destination
+locks. Files, missing parents, and symlinked leaves still fail closed. Existing
+caches and their identities are untouched. Three focused integration tests cover
+write-free preview, locked run creation, and the symlink near miss; compilation
+and whitespace checks pass.
+
+The repaired official preview passed with 2,871 units, 7,064 raw and marginal
+exact PCs, zero replacements, all 16 canary strata, and all eight stages ready.
+The fresh v15 run passed state delta (`decision=READY`) and semantic preflight:
+342 affected exact PCs across 15 units, with zero execution errors. Its canary
+then passed 533/533 exact PCs (100%), reverse replay, and deterministic merge.
+
+The same validated namespace resumed through the predeclared full campaign.
+Canonically merged, identity-validated evidence promotes 7,064/7,064 exact PCs
+(100%) across all 2,871 units. Reverse replay and byte-identical deterministic
+merge both pass, with no failure reasons. Full-stage invocation uptime was
+37m08s; the forward cache report recorded 23 hits, 2,848 misses, and zero
+rejections. No post-execution success filtering occurred. Acceptance and exact
+coverage regeneration have not run and remain a separate protected command.
+
+Pending acceptance, the projected MBExp coverage moves from 177,596/521,461
+(34.057389%) to 184,660/521,461 (35.412044%): +1.354655 percentage points, or
++3.977567% relative to the accepted MBExp baseline. FMOD remains
+14,168/44,191 (32.060827%), with 0.000000-point / 0.000000% relative uplift.
+Combined exact E3 coverage projects from 191,764/565,652 (33.901409%) to
+198,828/565,652 (35.150234%): +1.248824 percentage points, or +3.683695%
+relative. These are projections, not accepted coverage claims.
+
+## 2026-09-11: v14 MBExp pipeline repair passed canary; progress display corrected
+
+The v13 semantic-preflight stop was a construction/plan-baseline mismatch:
+all four configured replacement units were already unchanged in the frozen
+v11 plan baseline. `AFFECTED_SELECTOR_CACHE_COMPATIBLE:4` blocked execution;
+the other blocked preflight subresults were downstream preconditions.
+
+`armport-workspace/configs/mbexp-fp-semantics-v14.json` now uses the validated
+v11 frozen units, anchors, and priority plan directly, declares zero additional
+replacements, and retains all four historical repair units as explicit canary
+members. The v11 and v13 frozen unit records were identical in the same order.
+The executable cohort remains 2,871 units / 7,064 exact marginal PCs; no units
+were filtered by execution success. A separate fresh mutable result cache was
+created, and existing caches and immutable records were preserved.
+
+The official preview passed. The fresh integration at
+`armport-workspace/runs/ns4-e3-mbexp-fp-semantics-integration-v14-20260911`
+then passed freeze, prioritize, static-plan, and state-delta (8,896/8,896,
+`decision=READY`). Semantic preflight promoted all 342/342 affected exact PCs
+across 15 units, with 80 directed recipes, zero execution errors, and passing
+production-shape, order-invariance, and cache-replay subresults.
+
+Canary construction included 30 units, 533 exact marginal PCs, all 16 configured
+strata, eight unchanged controls, and the historical repair units. Canary
+execution passed 533/533 exact PCs (100%) and 30/30 units, reverse replay, and
+byte-identical deterministic merge. The official exact-PC measurement was
+repeated against authoritative merged evidence and confirmed 533/533. Total
+invocation uptime was 15m25s. No full campaign, acceptance, or coverage
+regeneration ran. This is the requested pipeline-fix stopping checkpoint.
+
+A requested progress-reporting quick fix now announces initial frozen-input
+validation, displays unknown setup work as `progress=?`, and preserves the
+current subphase in bounded status. Phase transitions are printed immediately,
+so forward/reverse/cache-replay denominator resets are visible. The resumable
+top-level stage is unchanged, legacy state records round-trip without adding
+fields, and measured zero progress still displays zero. The 36 integration
+contract/reporting/orchestration tests pass, including phase transitions,
+unknown-versus-measured-zero progress, invalid phase labels, legacy state
+compatibility, and phase persistence through the real orchestration event sink.
+Compilation and whitespace checks pass. WORKFLOW.md documents both corrections.
+
+The reporting changes were made after v14 started and are not loaded into its
+completed process. They change the pinned implementation package boundary;
+execution component versions remain identical. Do not resume v14 through the
+full campaign under this changed implementation. A continuation needs a fresh
+config/cache/run namespace, the same 2,871-unit/7,064-PC frozen cohort and
+historical canary members, read-only preview, state-delta, and a passing canary
+before the full campaign. Acceptance remains a separate protected command.
+
+## 2026-09-10: v8 semantic-preflight mismatch repair checkpoint
+
+The official v8 integration stopped at semantic preflight, as required, with
+2,820 / 2,876 units and 6,704 / 7,071 exact PCs promoted (94.808372%). It did
+not run canary, campaign, reverse replay, deterministic merge, coverage, or
+acceptance. The failed namespace is terminal and must not be resumed.
+
+The complete differential subset contained 47 units, 260 exact PCs, 829
+witnesses, and 361 mismatch events. The general causes were an address
+preparation after the paired source completion point, an imprecise internal
+`w28` PC anchor, temporary NZCV written by the SMLABB sticky-Q lowering, stale
+source-event pairing for lowered PUSH stores, and one structure-store vector
+live-in omitted at the exit binding.
+
+The emulator backend is now
+`unicorn-boundary-core-v106-unit-completion-projection`. It prefers a complete,
+unambiguous per-unit affine PC equation over the metadata-owner anchor and
+supports a PC-relative ADD whose addend differs from its destination. A
+fail-closed completion recognizer captures one guest scalar before an in-place,
+flag-neutral immediate ADD/SUB only when the preceding native instruction maps
+the final source effect. Flag-writing and operand-mismatched near misses remain
+unsupported. Vector projection now seeds every validated internal live mapping
+from the entry image and replaces only source-owned writes at their proved
+completion offsets. Lowered block-transfer fault projection validates native
+operand order against the source register list, so legacy sequential
+descriptors are detected without rewriting their identities; after paired-exit
+validation it projects the architectural partial memory and fault observation.
+
+Rerunning the same frozen 47-unit diagnostic reduced mismatches from 361 to
+zero across all 829 witnesses. The diagnostic promotes 230 / 260 exact PCs;
+the remaining gap is caused by eight pre-existing execution errors rather than
+differential mismatches: four fault-scenario-address errors, three memory
+predicate errors, and one directed CFG reachability error. Those errors belong
+to the next repair checkpoint. No acceptance or coverage regeneration has
+occurred.
+
+Focused validation passes the new affine-PC and completion-suffix positive and
+near-miss test, the FP memory/writeback/predication test, and the skipped-vector
+definition test. Python compilation and diff whitespace validation also pass.
+Work pauses here after resolving the differential mismatches, per the requested
+break point.
+
+## 2026-09-10: MBExp FP vector spill/literal repair and v8 launch checkpoint
+
+This entry is the durable continuation record for the MBExp FP-semantics family
+described in the 2026-09-08 and 2026-09-09 entries below. It records the failed
+v7 execution, the subsequent diagnosis and repair, the corrections to two false
+diagnostics, the exact frozen-cohort construction result, and the launch state
+needed to continue without relying on conversational context.
+
+The canonical v7 forward result remains 6,058 / 7,450 exact PCs promoted
+(81.315436%), covering 2,613 / 2,918 units. The required 100% forward gate
+failed, so v7 stopped before reverse replay, deterministic merge, coverage, or
+acceptance and must never be resumed after the code changes below. Aggregate v7
+errors were `VECTOR_MAPPING` 2,240, `FP_SHAPE` 185,
+`CFG_EDGE_NOT_REACHED` 54, `MEMORY_PREDICATE` 30, `UNIT_CASE_FAULT` 30,
+`STATE_STACK` 11, `CFG_EDGE_PAIR_REMAINS_UNOBSERVED` 6, and
+`FAULT_SCENARIO_ADDRESS` 4.
+
+Implemented in the repair:
+
+- Advanced the emulator backend boundary to
+  `unicorn-boundary-core-v103-vector-spill-literal-provenance` so new execution
+  evidence cannot alias evidence produced by the prior vector mapper.
+- Added one exact semantic decoder for canonical S, D, and Q `LDR`, `LDUR`,
+  `STR`, and `STUR` transfers through SP plus a nonnegative, naturally aligned
+  guest-vector byte offset within the 256-byte canonical vector image.
+- Added byte-precise host/guest provenance to internal vector live-in
+  materialization. Canonical reloads establish hard provenance. Canonical stores
+  require matching provenance or materialize an unwritten entry live-in proved
+  by the exact canonical offset. Stores after a conflicting semantic or stack
+  definition fail closed. Binding-profile provenance remains an entry hint;
+  canonical reloads supersede it because the binding record is not the current
+  internal allocator state.
+- Preserved alias semantics across S, D, and Q views by comparing absolute guest
+  byte ownership. This covers save-before-partial-write, stack reload followed
+  by scalar arithmetic, and structure-style aliases without rules keyed to a
+  PC, instruction position, owner, or fixture length.
+- Added a contract-backed scalar PC-relative `VLDR` fold for the exact lowering
+  to `FMOV` from `WZR`/`XZR` or an AArch64 FP immediate with identical bits.
+  It requires one identity-valid immutable-literal record bound to the same
+  source artifact, effect, guest PC/state, destination, width, literal bytes,
+  zero addend, and literal-value materialization. Missing, stale, predicated,
+  wrong-width, or otherwise noncanonical folds stay rejected.
+- Made `MprojImmutableLiteralContract.from_record` validate both current v6 and
+  frozen legacy v3 literal records without normalizing their version or changing
+  their existing identity. All 173 frozen records validate: 168 legacy v3 and
+  five current v6.
+- Made trailing unmatched native FP definitions fail closed. Moved stable
+  validator imports out of the per-unit admission loop and made static FP shape
+  validation decode the cache-side entry cutpoint's bound raw profile. It no
+  longer substitutes the owning fragment's current/default profile or trusts a
+  legacy unit profile identifier as current allocator state.
+- Added a real-runner Milestone R regression covering scaled S spill/reload plus
+  arithmetic, unscaled D spill/reload plus arithmetic, Q save/reload observed
+  through an S alias, an immutable zero literal folded to `FMOV`, and legacy
+  literal identity. Near misses cover non-SP loads, H-width transfers, a store
+  with conflicting semantic provenance, arbitrary trailing FP arithmetic, a
+  missing literal contract, and a stale legacy contract.
+
+Two intermediate diagnoses were invalid and were corrected without rewriting
+old cache identities. First, 1,965 profile failures came from comparing frozen
+anchor-bound profile identities with the current fragment/default profile;
+the cache-side entry cutpoint index is the compatible trust path. Second, 32
+literal failures came from rebuilding legacy records as current-version
+records; the parser now validates each supported version against its own
+canonical identity. A later 43-unit binding-provenance rejection was also
+discarded after establishing that the entry binding does not describe current
+allocator state and that an exact stack reload provides stronger provenance.
+
+Frozen v7 units now pass the construction gate at 2,876 / 2,918 units. The new
+stack/literal rules recover 163 units representing 645 unique exact PCs relative
+to the same validator with both recognizers disabled. This is static opportunity,
+not execution promotion. The remaining 42 rejects represent 379 unique exact
+PCs: 25 units / 291 PCs are unproved `VMRS` transfer cutpoints; 10 units / 41
+PCs are PC-relative `VLDR`-to-`FMOV` candidates with no immutable-literal
+contract; and seven units / 47 PCs have unsupported source operands or
+predication. These are separate capabilities and were not absorbed into the
+vector spill/literal rule. The ten contractless folds remain fail closed; a
+future family may regenerate them only if their bytes are proven file-backed,
+otherwise it must exclude them by a general pre-execution static rule and
+recompute the marginal exact-PC threshold.
+
+Validation before v8 launch: the new end-to-end regression passes; the nearby
+FP memory/predication, skipped-definition vector projection, and immutable
+literal tests pass; `py_compile` and `git diff --check` pass; and the full
+Milestone R plus FP-extension suite passes 189 tests with five skips. The fresh
+v8 integration must run the configured state-delta audit before semantic
+preflight, freeze its executable cohort before execution, report exact-PC
+promotion, and stop at the first failed gate. Only the official integration
+runner may continue a passing canary into the full campaign; acceptance remains
+a separate identity-bound command and output namespace.
+
+Safe pre-execution checkpoint: the cohort freezer now represents the candidate
+and selected exact-PC frontiers separately, so a general static admission rule
+can narrow a cohort without falsely requiring the rejected PCs to remain in the
+selected plan. The original candidate frontier remains bound at 2,918 units and
+7,450 marginal exact PCs. Current semantic admission produced a new immutable
+v8 artifact with 2,876 selected units, 7,071 marginal exact PCs, and 2,624
+required anchors at
+`armport-workspace/runs/ns4-e3-mbexp-fp-semantics-static-v8-20260910/`.
+The first construction attempt against the pre-replacement source stopped at
+its candidate-count gate and wrote no artifact; the successful artifact was
+built from the canonical frozen v7 units and anchors, which already contain the
+validated owner-26131 replacement.
+
+`armport-workspace/configs/mbexp-fp-semantics-v8.json` binds the new cohort,
+current backend, zero additional replacements, and an exact static gate of
+2,876 units / 7,071 raw PCs / 7,071 marginal PCs. The official read-only preview
+passed with `READY_TO_RUN`, 16 required canary strata, and all eight configured
+stages. No v8 output namespace has been created and no v8 execution process was
+launched before this break. After the break, start a fresh namespace through
+canary, poll only its bounded model status, and stop at the first failed gate.
+If canary reaches 100% exact-PC promotion, resume that same validated namespace
+through campaign. Run acceptance only afterward as a separate command using the
+machine-bound state identity and a new output namespace.
+
+## 2026-09-09: Semantic-preflight permission-reset overhead and status timing
+
+- Profiled the existing MBExp semantic-preflight workers without restarting the
+  campaign. A 10-second, 499-sample profile spent 99.2% in Unicorn `mem_protect`
+  under `_restore_shared_memory`, rather than executing guest instructions.
+  Another worker's 8-second, 399-sample profile was entirely in native engine
+  teardown. These are short samples, not a whole-stage timing breakdown.
+- The harness restored permissions separately on every mapped page for every
+  case, including unchanged mappings. Engine ownership now tracks successful
+  map/protect operations and skips only known, aligned permission no-ops during
+  shared-memory restoration. Fault protection changes still reset normally;
+  unknown permissions still reach Unicorn. Failed operations invalidate the
+  affected tracking entries before returning, and unmaps discard them. Byte
+  restoration, dirty-page handling, and sparse ELF-page restoration remain in
+  place. This also avoids redundant native mapping fragmentation.
+- A bounded native benchmark with 256 pages and three resets reduced permission
+  calls from 768 to zero and reset time from 243.93 ms to 0.84 ms: 290.8x, or
+  99.66% less reset time, with identical bytes and permissions. An initial
+  2,048-page comparison aborted inside the legacy path at Unicorn's section-table
+  assertion; the reported timing comparison uses the smaller bounded case.
+  Applying the measured reset ratio to the 99.2% profile share predicts about
+  98.9% less time (approximately 87.6x) for that sampled workload mix. This is
+  an estimate for the reset-heavy execution portion; full-preflight elapsed
+  time and exact-PC promotion were not measured by this optimization session.
+- Campaign ETA now samples live unit work before any shard finishes, uses
+  consistent live-work samples, and resets its estimate when progress falls
+  during a retry. Integration output includes compact `eta=2m05s uptime=27m10s`
+  fields; unknown values display `?`. Uptime spans stages within one invocation
+  and restarts on resume. Legacy status records still round-trip without adding
+  fields or changing their existing identity.
+- Kept the configured four-worker ceiling. The container has a 16 GiB limit;
+  observed usage was approximately 11.4-12.3 GiB, worker high-water RSS was
+  approximately 0.95-0.96 GiB each, and the parent was approximately 3.3 GiB.
+  Another worker at observed peak usage would not preserve both the configured
+  2 GiB reserve and 15% headroom. Current budgeting uses total capacity rather
+  than current occupancy, so its nominal spare-worker allowance is insufficient
+  evidence to raise this limit safely.
+- Validation: 68 focused tests pass across memory mapping, engine lifecycle,
+  integration status/orchestration, campaign resources, directed preflight,
+  and existing Unicorn overhead checks. New checks cover no-op call counts,
+  fault restoration, sparse pages, unknown/failed/remapped permissions, early
+  ETA and retry resets, uptime and legacy-state compatibility. Full memory-fault
+  execution artifacts match unconditional permission resets. A direct native
+  code-rewrite probe also produced identical results with both reset modes.
+  No cache identities, proof requirements, or campaign gates changed. No
+  production campaign was launched, resumed, or accepted. Already-loaded
+  workers retain their old code; newly launched workers load the optimization,
+  and the running parent needs a restart to load the new live-status behavior.
+
+## 2026-09-09: Preflight and later-stage efficiency checkpoint
+
+Implemented across this optimization session:
+
+- Directed source preflight now uses the existing dispatcher owner index
+  instead of sorting/scanning all targets for each unit. Missing owners still
+  fail closed. Larger recipe groups are submitted first to reduce worker idle
+  time, while results are merged in original unit order. Every cache-scan
+  result path now advances progress, including early-return paths.
+- Anchor validation/indexing and base-recipe preparation are reused within
+  each isolated worker: anchor preparation drops from O(U*A) to
+  O(W*A + U), for U units, A anchors, and W workers. Directed ELF patch
+  merging replaces repeated overlap scans with O(N log N) ordered checking,
+  preserving exact duplicate and overlap semantics.
+- Parallel preflight rejects results associated with the wrong submitted unit
+  and rejects recipe-count drift. Real spawned-process fixture tests cover
+  serial/parallel equivalence, reversed input order, fresh seeds and limits,
+  per-unit state resets, and missing named-edge rejection.
+- Later-stage evidence validation now uses an indexed dependency worklist
+  instead of repeatedly sorting pending units and copying the growing
+  promoted-ID set. Graph traversal is O(U log U + E), for E dependency
+  edges, rather than quadratic copying for independent units or cubic work
+  for unfavorably ordered chains. The worklist preserves the previous
+  sorted-pass evaluation order, promotion order, and first-failure behavior.
+  Identity validation, exact obligation checks, missing/failed-dependency
+  rejection, and cycle rejection remain intact.
+- Canary construction indexes first representatives, required strata, and
+  eligible controls in frozen cohort order. It replaces repeated per-feature
+  cohort scans with linear indexing over feature memberships and removes the
+  O(U*C) full-set rebuilding during a C-unit dependency closure. Membership
+  checks now use one cohort-ID set; deterministic dependency sorting and
+  static cohort selection rules are unchanged.
+
+Validation and measurements:
+
+- All 41 focused tests pass, including five new later-stage regressions,
+  spawned-worker isolation, canary qualification/controls, exact-PC credit,
+  failed predecessors, accepted evidence, and streaming identity equivalence.
+  Operation-count tests require one evidence-worklist pop per unit and one
+  full cohort-ID set construction. Shuffled-order tests compare against the
+  previous scan algorithms and check that input artifacts remain unchanged.
+- A synthetic 1,024-unit reverse dependency chain took 1,792.12 ms with the
+  previous traversal and 5.72 ms with the indexed traversal (313x), with
+  identical promotion order. This isolates traversal; identity/automaton
+  costs and end-to-end campaign runtime are not included. Earlier synthetic
+  checks measured owner lookup at 584 ms versus 0.06 ms and a
+  2,048-base/2,048-override patch merge at 388 ms versus 2.15 ms.
+- Fixed two unrelated regression-runner fixture errors found by the broader
+  run: both argument fixtures omitted `instruction_limit`. Each now supplies
+  an explicit nondefault limit and asserts that it reaches the generated
+  cohort command, covering success and failure paths without changing
+  production defaults or gates. Diff whitespace validation passes.
+- No cache identities, schema versions, proof requirements, or campaign gates
+  were changed. No production campaign was launched, resumed, or accepted;
+  production exact-PC promotion and end-to-end speedup remain unmeasured.
+
+## 2026-09-09: MBExp shifted-OR fault equations repaired
+
+- Repaired the final two missing fault-entry equations with a semantic,
+  fail-closed rule. A VMRS-selected predicated `MOV` may be suppressed only
+  when explicit entry FPSCR or scalar-vector materializations prove the
+  fallthrough value, and shifted `ORR` is reduced to its base only when the
+  shifted operand is thereby proven zero. Unsupported bitwise variants and
+  pre-compare vector clobbers remain rejected.
+- The frozen 2,918-unit input now reconstructs all 3,104 required fault
+  accesses: 3,015 plain affine equations, 87 load-SSA equations, and two
+  explicit FP-state equations, with zero missing equations. Both production
+  residuals materialize to bounded addresses.
+- Entry-state contracts, execution materialization, fault validation, pure
+  affine forwarding, loop admission, and the historical state-delta audit now
+  handle the new metadata explicitly. Old unit/cache identities remain
+  unchanged; only freshly rebuilt units containing the repaired equations get
+  new artifact identities.
+- Eleven nearby Milestone R tests, the entry-contract and unit-result-cache
+  suites, two integration state-delta tests, compilation, and diff validation
+  pass. The frozen-baseline 8,896/8,896 exact-PC state-delta audit reports
+  `decision=READY`.
+- NEXT: finish the read-only preview, then run a fresh v4 namespace through
+  the 2,918-unit semantic preflight and canary gates. Stop and repair the first
+  failed gate; otherwise resume the same namespace through the 7,450-PC
+  campaign and accept in a separate namespace before reporting fresh global
+  coverage.
+
+## 2026-09-09: Break checkpoint — directed MBExp recipes repaired
+
+- Resolved the last verified eight directed-recipe failures without owner- or
+  PC-specific rules. The six shared conversion/division cases now preserve
+  memory constraints while reconstructing a dynamic VLDR base derived from an
+  earlier load. Materialization checks constraints created during base solving
+  before writing the scalar value, and it prioritizes an already constrained
+  exact base.
+- Independent unconstrained VLDR producers now start in deterministic
+  per-writer guest-data slots. This removed the accidental alias that made the
+  fourth repeated-BHI outcome infeasible while retaining a shared base when
+  the same live GPR actually requires one.
+- The bounded forward F32 interpreter now fails closed on unmodelled scalar
+  lane writers, including overlapping D/Q clobbers and conversions delegated
+  to the exact backward solver. Whole-path F32 solutions retain incoming GPR,
+  vector, and memory constraints and can enumerate alternatives, allowing
+  correlated FP comparisons, predicated GPR moves, ORRS, and the final
+  predicated FP move to share one valid entry state.
+- Added focused positive and unsupported near-miss tests for load-derived VLDR
+  placement and FP-selected ORRS inputs. The existing overlapping-vector
+  clobber near miss is restored. Eleven nearby directed-CFG tests pass, as do
+  compileall and `git diff --check`.
+- A compact recheck of all six units belonging to the five previously failing
+  owners reports zero directed-recipe rejections. This is an affected-owner
+  result, not the required fresh 2,918-unit reconstruction/preflight gate.
+- AFTER BREAK: model the two remaining predicated shifted-OR fault-address
+  equations soundly with positive-generalization and unsupported near-miss
+  tests. Then run one fresh reconstruction and identity-validated compact
+  2,918-unit static preflight. Repair and rerun at that gate until it has zero
+  failure reasons before creating a new execution namespace.
+
+## 2026-09-09: Break checkpoint — MBExp 7,450-PC campaign preflight
+
+- This work is still the MBExp half of the `/tmp/9k.md` VFP/FPSCR closure
+  roadmap. The current predeclared campaign covers the complete actionable
+  MBExp frontier: 2,918 executable units and 7,450/7,450 exact marginal PCs.
+  None of those PCs has been promoted or accepted yet. FMOD's separate
+  2,194-PC family remains for a later session, as required by the one-family
+  campaign rule.
+- The representative repaired-owner gates are complete: owner 498 passed 6/6,
+  owner 2,170 passed 16/16, and rebuilt owner 26,131 passed 30/30 exact PCs.
+  Each passed forward execution, reverse replay, and deterministic merge.
+  The frozen-baseline state-delta audit passed `READY` at 683/683 units and
+  8,896/8,896 exact PCs. The integration preview passed `READY_TO_RUN` with
+  all 16 required canary strata.
+- A fresh v3 namespace reached semantic preflight and stopped there, before
+  canary execution. Its first aggregate failure contained 131 missing
+  fault-entry equations and 88 unsupported directed comparison recipes. This
+  was a real construction gate, so no full campaign or acceptance was run.
+- Recent sessions consolidated fault-address reconstruction behind the
+  canonical `source_entry_address_equation` implementation and added semantic
+  propagation for scalar memory writeback. A fresh reconstruction now covers
+  129 of those 131 previously missing equations. The two residual shapes use
+  a predicated selector combined with a base by shifted `ORR`; they still need
+  a sound exact model and must not be treated as affine without proving the
+  selector and bit constraints.
+- Semantic preflight now supplies the directed solver with the same writable
+  and immutable ELF regions used by execution. The directed F32 solver gained
+  exact immutable PC-relative loads, bounded dynamic VLDR placement, signed
+  and unsigned conversion paths, F32 arithmetic/sign operations, F64-to-U32
+  back-solving, and SSA-scoped base-use checks. Predicated GPR moves now retain
+  their selecting NZCV constraints. These are semantic rules rather than
+  owner-, PC-, or fixture-position exceptions.
+- The last complete 2,918-unit compact static scan reduced directed-recipe
+  rejection from 88 to 12. A later five-owner recheck reduced that subset to
+  eight rejections: one repeated-BHI case, six correlated dynamic-load /
+  conversion / division cases shared by three owners, and one chained
+  FP-compare/predicated-move case. The final forward-predicate adjustment is
+  syntax-clean but has not received a fresh aggregate scan or focused tests,
+  so eight is the last verified count rather than a claim about the current
+  worktree.
+- Safe stopping state: `compileall` and `git diff --check` pass for the files
+  changed in this repair pass. No new integration namespace, canary, campaign,
+  ledger append, or coverage regeneration was launched after the failed v3
+  preflight.
+- AFTER BREAK: add focused positive-generalization and unsupported-near-miss
+  tests for the retained solver changes; resolve the remaining directed
+  recipes and the two shifted-OR fault equations; then run one fresh compact
+  2,918-unit static reconstruction/preflight audit. Stop if any reason remains.
+  When that audit is clean, create a new namespace, run the statically declared
+  canaries through exact-PC, reverse, and determinism gates, resume the same
+  namespace through the 7,450-PC MBExp campaign, and accept in a separate
+  command only after every required gate passes. FMOD follows as its own
+  campaign family in a later session.
+
+## 2026-09-08: FP integration v2 stopped at adapter construction
+
+- Final owner-26131 cleanup recheck passed: focused FP/vector, partial NEON
+  fault, threshold solver, and reordered block-transfer pairing tests pass;
+  bytecode compilation and `git diff --check` are clean. The canonical owner
+  replay remains 30/30 exact PCs (100%) with reverse replay and deterministic
+  merge both passing.
+- The explicit frozen-baseline state-delta audit passed `READY`: 683/683 units,
+  8,896/8,896 exact PCs, unchanged cohort, zero lost or gained units, and zero
+  planner failures.
+- Added the artifact-boundary MBExp coverage scope with 521,461 eligible exact
+  PCs and a fresh v2 integration configuration. Its read-only preview passed
+  `READY_TO_RUN`: 2,918 units, one predeclared owner-26131 replacement,
+  7,450/7,450 raw and marginal exact PCs, and 16 required canary strata.
+- STOP at the first fresh-run failure. Freeze and prioritization passed. Static
+  planning passed 2,918/2,918 units with 7,450/7,450 prospective exact PCs.
+  Before the in-run state-delta stage launched, adapter construction failed as
+  `INVALID_ARTIFACT`: configuration validation requires the audited
+  `mproj-state-delta-v2-before-execution` and
+  `mproj-semantic-preflight-v3-audited` identifiers, but the runtime adapter
+  factory does not register either identifier. The last valid namespace receipt
+  is static-plan; no canary execution, campaign, or acceptance ran.
+- Failed namespace:
+  `armport-workspace/runs/ns4-e3-mbexp-fp-semantics-integration-v2-20260908/`.
+  Treat it as terminal despite its bounded state retaining the last passed
+  static-plan receipt. Repair the general adapter registration inconsistency,
+  cover both required identifiers with an orchestration test, then use a new
+  namespace from the same predeclared configuration and repeat from canary.
+
+## 2026-09-08: Immediate break checkpoint — owner 26131
+
+- Retained owner-498 F32 threshold-neighbour fix and integer-prefix regressions.
+  Fresh canonical forward gates passed: owner 498 = 6/6 exact PCs (100%);
+  owner 2170 = 16/16 exact PCs (100%).
+- Original owner-26131 replay failed at 0/30 exact PCs: 12 passing witnesses,
+  14 differential failures and two MPROJ_FAULT_SCENARIO_ADDRESS errors.
+- Diagnosed stale PUSH pairing: cache stores execute out of source register
+  order. Current construction already supports relative-address pairing.
+  Rebuilt owner 26131 through build_mproj_verification_units with validated
+  graph/closure and raw ELF ownership fallback. One unit, zero rejections,
+  same 30-PC scope; fp-semantics admission selects 1/1. No saved unit records
+  or historical cache identities were edited.
+- Implemented generic execution-aware vector projection in mproj_emulator.py:
+  capture guest definitions after validated cache completion points; preserve
+  skipped definitions and earlier values when later redefinitions are skipped.
+  LD1 fault-prefix projection reads completed lanes from independent cache
+  memory and preserves faulting/later lanes. No PC/owner-specific rules or new
+  recursive hashes. The implementation is retained at the user's instruction.
+- Focused tests pass: skipped definitions, redefinitions in different native
+  registers, unsupported precision, predicated-memory guard, partial NEON fault
+  completion; ten nearby FP/mapping/pairing tests also pass. Compile/diff checks
+  passed before removing an unused optional capture_completed parameter; repeat
+  those checks after the break. The canonical repaired owner replay PASSED:
+  30/30 exact PCs (100%). Reverse and merge checks are recorded below.
+- Immediate stop requested. Replay status: passed; state exact-PC: 30/30.
+  Reverse artifacts byte-identical: True.
+  Merged artifacts byte-identical: True.
+  Sent termination to any remaining processes for this explicitly named replay.
+- Rebuilt inputs/admission:
+  /tmp/armport-owner-replay-20260908/owner-26131-rebuilt-inputs
+  Replay: /tmp/armport-owner-replay-20260908/owner-26131-rebuilt-replay
+- AFTER BREAK: recheck the final cleanup with focused tests/compile/diff and
+  review the passed canonical replay. Then run the frozen-baseline state-delta
+  audit (READY), preview a fresh integration configuration (READY_TO_RUN), and
+  run representative canary forward/reverse/determinism gates before resuming
+  the same namespace through campaign. Accept separately only after all gates
+  pass. Stop at the first failed gate.
+  State-delta audit, integration preview, replacement canary, full campaign and
+  acceptance remain pending. Latest scope was to stop after this owner repair.
+
+## 2026-09-08: Owner 498 threshold-prefix repair and fresh replay gates
+
+- Root cause: the forward F32 path solver cannot evaluate the preceding integer
+  guard, so owner 498 falls back to the backward compare solver. That solver
+  included the immutable 55.0 value but lacked its ordering neighbours.
+- Added exact F32 threshold neighbours to the backward solver. Extended the
+  focused regression with an independent integer guard, three positive/negative
+  thresholds, retained integer reachability constraints, and an unsupported
+  literal-contract near miss. Ten focused tests pass; compile and diff checks pass.
+- Original owner-498 unit inputs now construct four branch recipes with zero
+  rejections. Fresh cache-disabled canonical forward replay promotes 6/6 exact
+  PCs (100%), with 16 passing witnesses and no failures or execution errors.
+  No cohort reconstruction or historical identity changes were needed.
+- Fresh owner-2170 replay promotes 16/16 exact PCs (100%), with 18 passing
+  witnesses and no failures or execution errors.
+- STOP: fresh owner-26131 replay fails the forward gate at 0/30 exact PCs,
+  with 12 passing witnesses, 14 failed witnesses, and two
+  MPROJ_FAULT_SCENARIO_ADDRESS execution errors. Promotion reason is
+  MPROJ_UNIT_OBLIGATION_INCOMPLETE. No state-delta audit, integration preview,
+  replacement canary, full campaign, or acceptance was run in this attempt.
+- Canonical replay artifacts are under
+  /tmp/armport-owner-replay-20260908/owner-{498,2170,26131}-threshold-prefix.
+
 # ARMport progress
+
+## 2026-09-08: Joined compatibility progress checkpoint
+
+- Completed compatibility work spans FMOD integer flags, MBExp VFP/NEON,
+  memory/fault handling, helpers, runtime ABI, typed exits, RAS/resolver,
+  directed CFG, writeback, literals, pointers, and derived addresses.
+- Retrospective: audits covered `TOFIX.md`, `TOFIX2.md`, and `ANALYSIS.md`.
+  All TOFIX-series findings were fixed; all high- and medium-severity ANALYSIS
+  findings were fixed.
+- Owner 498's `phys_section_add` assertion was reproduced and isolated to
+  eagerly mapping the 9,150-page ELF/BSS zero-fill extent into both Unicorn
+  engines. ELF file-backed pages are now mapped initially, zero-backed pages
+  are demand-mapped with their effective permissions, touched pages are reset,
+  and full logical writable-region digests remain unchanged. No cache or
+  evidence identity changed.
+- The later semantic failure was isolated to `_solve_f32_path_input`: owner
+  498 compares variable `s0` with immutable `s2 = 55.0` through `vldr`,
+  `vcmpe.f32`, `vmrs`, and `bgt`. Threshold-adjacent F32 candidates and
+  immutable-VLDR interpretation were added. Seven focused mapping/FP tests
+  pass, as do compile and diff checks.
+- Final outcome: owner 498 completes 15 paired executions without a native
+  abort, but still stops at `MPROJ_UNIT_OBLIGATION_INCOMPLETE` with no
+  promotion. Before continuing, determine why the new 55.0 recipe is absent
+  from this replay, repair or freshly reconstruct the predeclared owner-498
+  cohort, and rerun owner 498. Only after it passes should owners 2,170 and
+  26,131, state-delta `READY`, integration `READY_TO_RUN`, canary
+  forward/reverse/determinism, the same-namespace campaign, and separate
+  acceptance run.
+
+## 2026-09-08: Recent scalar VFP instruction additions
+
+The last three scalar-extension sessions added fail-closed admission and
+ARM32/AArch64 execution support for:
+
+- `VABS.F64`, `VNEG.F64`, `VNMUL.F64`, `VSQRT.F32`, `VCMP.F64`, and
+  `VCMPE.F64`; comparisons include register/zero forms and exact VMRS transfer.
+- Non-fused `VMLA.F64`, `VMLS.F64`, `VNMLA.F64`, and `VNMLS.F64`, preserving
+  separate product/addition rounding and rejecting temporary-register clobbers.
+- Fused `VFMA`, `VFMS`, `VFNMA`, and `VFNMS`, each in scalar `.F32` and `.F64`,
+  with explicit accumulator provenance and single-rounding cancellation tests.
+- `VCVTB.F16.F32`, `VCVTT.F16.F32`, `VCVTB.F32.F16`, and `VCVTT.F32.F16`,
+  including preservation of the untouched half-register and FPSCR controls.
+- Immediate-scaled `VCVT` between `.F32`/`.F64` and `.S32`/`.U32` in both
+  directions, plus `.S16`/`.U16` fixed-point inputs to `.F32`/`.F64`.
+  Fixed-to-F32 requires a proved native round-to-nearest scope where rounding
+  is needed. A decoded-instruction-scoped workaround corrects Unicorn 2.1.4's
+  fixed-to-F32 rounding behavior and restores FPSCR controls without losing
+  exception flags. The existing integer-conversion GPR bridge recognizer was
+  also repaired and regression-tested.
+
+Unsupported boundaries remain explicit: float-to-16-bit fixed-point saturation,
+F16/F64 conversion (requires a newer source CPU), fused F16/NEON forms, and
+predicated forms of these new operations. F64 compare-input solving remains
+bounded to live-ins and move/sign chains, not load/arithmetic producers.
+
+Validation: four new parameterized extension methods and six nearby regression
+methods pass; syntax checks and `git diff --check` pass. Existing cache identities
+are preserved through dependency-scoped semantic versions. No execution campaign
+or acceptance was run, and no exact-PC coverage promotion is claimed.
+
+## 2026-09-06: Broad FP cohorts frozen and static planning checkpoint
+
+The no-Futures broad VFP/NEON family has completed its architectural,
+admission, regression-baseline, and cohort-freeze prerequisites. The full
+Milestone R gate passed 164 tests with five expected environment-dependent
+skips. The campaign-resource and integration suites, accepted-evidence focus
+tests, integration regressions, `compileall`, and `git diff --check` also
+passed. No broad-FP execution campaign or acceptance has started.
+
+The passed eight-cohort MBExp replay was qualified as the current baseline at
+`armport-workspace/runs/ns4-e3-mbexp-v78-qualified-baseline-v1-20260906/`.
+All 96,133 units and all 177,596 exact PCs passed across the eight frozen
+cohorts. Qualification retains per-cohort identity, current-exit-automaton,
+dependency, reverse, duplicate, and cumulative exact-PC checks while avoiding
+one redundant final reread of the complete accepted ledger.
+
+Both broad-FP cohorts are now frozen by the same fail-closed no-Futures
+admission path:
+
+- FMOD: 1,070 executable units, 2,194/2,194 marginal exact PCs, 988 required
+  anchors, and no Future or unsupported-opcode residual.
+- MBExp: 2,920 candidates, 2,918 executable units, 7,450/7,450 marginal exact
+  PCs, 2,661 required anchors, seven Future residual PCs, and no
+  unsupported-opcode residual. The two Future units remain visible in the
+  candidate count but are excluded from the executable cohort.
+
+FMOD static plan construction then passed for all 1,070 units and 2,194
+prospective exact PCs at
+`armport-workspace/runs/ns4-e3-fmod-fp-semantics-plan-v1-20260906/`.
+MBExp initially stopped at its first construction gate, before writing a plan:
+one pathwise `VLDR`/`VCMPE`/`VMRS` unit lacked an exact fallthrough recipe.
+The scalar-F32 back-solver now admits validated immutable PC-relative literal
+values into its bounded candidate domain and reuses an already constrained,
+bounded guest-data base for a later scalar VLDR. A focused test covers a
+noncanonical finite literal, a preceding integer branch sharing the base, both
+FP branch outcomes, and a malformed immutable-literal contract near miss. The
+test and `git diff --check` pass.
+
+Owner fragment 26,131 now constructs. Bounded validation for an already
+constrained indexed narrow load includes its proven index contribution, and
+the alternative-prefix candidate domain retains nearby values needed to
+satisfy a preceding mask test together with a later unsigned threshold. A
+focused positive and malformed-shift near miss passes, as do five nearby
+directed-CFG tests. The real 30-instruction owner constructs with eight
+directed recipes and all 15 fault recipes.
+
+Owner fragment 35,281 now constructs. The backward F32 lane solver inverts
+only signed integers with an exact `VCVT.F32.S32` representation, crosses a
+validated unpredicated `VMOV S<-GPR` bridge, and back-solves the preceding
+integer arithmetic. A general positive test covers distinct S registers,
+local arithmetic, and both `VSTRGT` outcomes; malformed VMOV metadata and a
+predicated conversion fail closed. The real owner has both predicate recipes
+and its selected-fault witness.
+
+The canonical sequential construction probe then passed all 2,918 MBExp
+units. The official static plan published all 2,918 plans and exactly 7,450
+prospective PCs at
+`armport-workspace/runs/ns4-e3-mbexp-fp-semantics-plan-v1-20260906/`.
+Focused tests now cover explicit FP canary strata and the unchanged accepted-
+coverage snapshot path that skips unnecessary repair replay. Six nearby
+directed-F32 methods plus both integration suites pass, 35 tests total;
+`compileall` and `git diff --check` pass. No integration config has been
+previewed, and no FP canary or campaign has started. Full FP campaigns remain
+postponed until the requested later session.
+
+## 2026-09-05: Broad FP architectural differential checkpoint
+
+The active no-Futures VFP/NEON family reached a stable pre-campaign checkpoint.
+All nine observed conversion forms now execute ARM32 against their exact
+AArch64 direct or GPR-bridged sequences across zero, signed zero, integer
+extrema, fractional, out-of-range, infinity, qNaN, and sNaN inputs. Scalar and
+immediate VMOV, both GPR directions, split 64-bit VMOV, D/Q `VDUP.32`,
+predicated taken/suppressed VMOV, and packed `VMOV.32` lane extraction also
+pass end to end. GPR provenance and duplicate width are checked fail closed.
+
+The FPSCR checkpoint covers IOC, DZC, OFC, UFC, IXC, and IDC generation and
+stickiness; all four rounding modes for arithmetic and conversion; FZ, DN, and
+AHP preservation; finite, infinity, NaN, signed-zero, subnormal, overflow,
+underflow, divide-by-zero, and invalid-square-root cases; and independent CPSR
+and FPSCR NZCV. F64 arithmetic/conversion/square root and all four expanded
+accumulate sequences have real differential coverage.
+
+Scalar S/D VLDR/VSTR and one-D/two-D VLD1/VST1 success paths pass for aligned
+and allowed four-byte-aligned D accesses, structure writeback, and taken or
+suppressed scalar predicates. A suppressed VLDR bug was fixed by seeding the
+old guest destination into the guarded cache output lane. A constructed scalar
+VLDR campaign also passes both normal execution and exact fault/restart parity.
+
+Gate result: 17 focused Milestone R methods passed. The next task after the
+requested break is the remaining roadmap section 5 gate: differential
+multi-register structure fault/partial-completion coverage and the named
+unsupported memory near misses. Do not start static no-Futures cohort work
+until that gate and the required broader tests pass.
+
+## 2026-09-02: NS4 VFP/FPSCR stabilization gate passed
+
+The active campaign family is the no-Futures broad VFP/NEON frontier described
+in `/tmp/9k.md`. Integration and eventual campaign execution will follow the
+protected `WORKFLOW.md` sequence; no cohort has been executed or accepted at
+this checkpoint.
+
+The initial broad-FP boundary is now fail closed over the exact observed
+surface. A table-driven admission test covers 42 source opcode forms both
+unpredicated and under all 12 observed ARM conditions, for 546 admitted source
+effects. This specifically proves that condition parsing does not mistake the
+`LS` in `VMLS` for a predicate. The boundary no longer admits unobserved
+accumulate, compare, square-root, vector-duplicate, structure-memory, or
+conversion type combinations. Exact `VMRS APSR_nzcv,FPSCR` operand/read/write
+shape is required.
+
+The named near misses reject an unknown V opcode, F16 arithmetic, an invalid
+conversion pair, malformed VMRS operands, and a typed Future exit. The stale
+narrow execution-cache expectation now names the broad FP semantic component,
+while the existing assertion proves that a genuinely non-FP unit retains its
+unchanged repair-component identity.
+
+Gate result: 15 focused admission and FP/FPSCR test methods ran with 14 passes
+and one environment-dependent skip; `compileall` and `git diff --check` both
+passed. Decision: continue within this FP family to packed vector-slice mapping
+and its positive/generalization and unsupported near-miss tests.
+
+## 2026-09-02: NS4 packed vector-slice mapping gate passed
+
+The cache live-in/projector now distinguishes the 256-byte guest S/D/Q image
+from the 32-register AArch64 S/D/Q/V namespace. Adjacent guest D registers map
+to explicit low/high eight-byte slices of one host V register. Projection is
+still limited to source-written guest slices, while structure-store inputs are
+seeded into their exact host bytes.
+
+Focused positive checks cover one-D and packed two-D forms of both `VLD1` and
+`VST1`. Fail-closed checks reject a three-D list mapped to one 128-bit host
+view, two unrelated guest registers demanding the same host bytes, and a
+source-side V register masquerading as guest state. `VMOV.32` extraction now
+requires an earlier packed mapping and verifies that the selected cache S lane
+falls within the source guest D slice; missing provenance and a lane from the
+wrong D half are rejected.
+
+Gate result: four focused vector/binding methods passed, followed by successful
+`compileall` and `git diff --check`. Decision: continue within the same FP
+family to exact scalar and expanded accumulate sequence matching.
+
+## 2026-09-02: NS4 scalar and expanded-accumulate mapping gate passed
+
+Scalar FP cache mapping now keeps source live-in seeding separate from
+source-written result projection. This models translated SSA shapes where an
+old guest destination and its new result occupy different host registers,
+without losing destination/source aliasing. Focused table coverage exercises
+the complete observed scalar arithmetic surface at its required S/F32 or
+D/F64 width, including `VNMUL.F32` and `VSQRT.F64`; an F32/D-register near
+miss fails closed.
+
+Expanded `VMLA.F32`, `VMLS.F32`, `VNMLA.F32`, and `VNMLS.F32` mappings now
+require their exact ordered multiply/negative-multiply, optional negate, and
+add sequences. Old-destination, multiplicand, result, and temporary host
+registers are validated independently. Each form passes with distinct
+operands and with the guest destination aliasing either multiplicand. Reordered
+or sign-mismatched sequences fail closed for every form, and a fused `FMADD`
+near miss is explicitly rejected to preserve ARM intermediate rounding.
+
+Gate result: five focused scalar/accumulate/vector construction methods and
+eight existing FP/FPSCR regression methods passed, followed by successful
+`compileall` and `git diff --check`. This is a mapping-construction checkpoint,
+not the required end-to-end differential or campaign gate. Decision after the
+requested break: remain in this FP family and continue with conversion/move
+precision contracts; no cohort has been run.
 
 ## 2026-08-31: FMOD E3.F v98 cohort accepted
 
@@ -87,6 +911,12 @@ Canonical accepted E3 coverage is now:
 | `libfmodex.so` | 14,168 | 44,191 | 32.060827% |
 | `libMBExpMobile.so` | 177,596 | 521,461 | 34.057389% |
 | Combined | 191,764 | 565,652 | 33.901409% |
+
+This is the historical accepted snapshot for that checkpoint. The completed
+but unaccepted v15 MBExp campaign now projects combined coverage of
+198,828/565,652 (35.150234%), an uplift of +1.248824 percentage points or
++3.683695% relative; accepted coverage remains 33.901409% until the protected
+acceptance step.
 
 The FMOD ledger gained 6,532 exact PCs over its prior 7,636-PC baseline. The
 accepted ledger and exact E3 report are in the final campaign's
@@ -2702,3 +3532,125 @@ neither run linked a `.so` or passed a release gate.
 
 Artifacts are under
 `armport-workspace/runs/milestone-t-ownership-20260802/`.
+# 2026-09-10: MBExp FP semantic-preflight repair checkpoint (v8 failure bundle)
+
+The official v8 integration namespace
+`armport-workspace/runs/ns4-e3-mbexp-fp-semantics-integration-v8-20260910`
+passed freeze, prioritize, static-plan, and the required state-delta-before-
+execution gate. Semantic preflight then failed and stopped: 2,820/2,876 units
+and 6,704/7,071 exact marginal PCs (94.808372%) were promoted. No canary,
+full campaign, replay, acceptance, or coverage regeneration ran. The last
+validated integration receipt is state-delta; semantic preflight is the next
+unresolved gate. The original bounded 47-unit/260-PC diagnostic is retained at
+`/tmp/mbexp-v8-differential-diagnostic-v2-inputs` and
+`/tmp/mbexp-v8-differential-diagnostic-v2-run`.
+
+The first repair addressed the repair-plan construction and boundary-
+projection contract for SMLABB. Supported VFP/NEON operations other than VMRS
+are now classified through the existing FP opcode boundary as CPSR.NZCV-
+neutral. Legacy immutable units can recover the existing sticky-Q x19 contract
+only from their exact cache slice, with matching cache/runtime/owner
+provenance and a one-to-one source-SMLABB to native `adds; csinc` chain. The
+backend version advanced to v105; prior cache and unit identities were not
+rewritten. Standalone plan/contract tests, unsupported VMRS/source-count near
+misses, py_compile, and diff checks passed. The production two-unit campaign at
+`/tmp/mbexp-smlabb-repair-v2-run` passed 5/5 exact PCs, using two workers, full
+artifacts, fresh execution, the production source/cache/runtime, and the
+standard 10,000-instruction limit. Forward took 3.280 seconds and peak memory
+was about 0.30 GiB per shard. Game impact remains unmeasured.
+
+A fresh 47-unit diagnostic at
+`/tmp/mbexp-v8-differential-diagnostic-v3-run` stopped at its forward gate as
+required. It improved from 0/260 to 35/260 exact PCs (13.461538%) and promoted
+five complete units. The CPSR mismatch class disappeared. Forward took 19.840
+seconds and peak memory was about 0.82 GiB per shard. Residual evidence contains
+352 differential mismatches across 42 units/225 PCs plus 15 execution errors:
+GPR r0 105, r2 73, r1 56, r7 34, r6 24, r3 14, r5 14, r4 7, fault 11,
+memory 9, and vector state 5. Execution errors remain eight directed-CFG edge,
+four fault-address, and three memory-predicate failures.
+
+The second repair scoped internal PC-base affine recovery to the immutable unit
+cache range. The prior whole-fragment scan mixed unrelated earlier PC-relative
+materializations into the candidate list. Direct inspection showed unit-scoped
+recovery derives the common expected base, while whole-fragment recovery either
+failed or returned a wrong base. The focused production cohort at
+`/tmp/mbexp-pc-repair-v1-run` contained 21 units/141 exact PCs and stopped at
+90/141 (63.829787%). Forward took 9.034 seconds with four workers and peak
+memory about 0.47 GiB per shard. This is a partial repair, not qualification.
+Before another rerun, use that run's bounded failure bundle to separate units
+fixed by scoped recovery from remaining failures and revise the theory. Add a
+focused positive regression with an unrelated preceding PC chain and an
+ambiguous in-range near miss; this test was not completed before the handoff.
+
+Remaining known general shapes are unmatched trailing native scalar writes,
+stale block-transfer event pairing (owners 14905 and 38082), and one structure-
+store vector projection mismatch (owner 17982). Explicit preflight failures
+also include directed fault-state load-value relocation, predicated VSTR
+guards, directed CFG recipes, and one stack-growth case. Continue only this
+campaign family. Do not resume the failed v8 namespace. After all bounded
+repairs pass, rebuild/freeze a new cohort, run state-delta and then official
+semantic preflight, qualify canaries through the configured adapters, and only
+then proceed to the full campaign, reverse/determinism, separate identity-bound
+acceptance, and coverage regeneration.
+
+# 2026-09-10: MBExp FP semantic-preflight v10 freshness stop
+
+The v10 read-only integration plan passed with 2,871 statically admitted units,
+four replacements, and 7,064/7,064 exact marginal PCs. The official namespace
+`armport-workspace/runs/ns4-e3-mbexp-fp-semantics-integration-v10-20260910-r2`
+then passed freeze, prioritize, static-plan, and state-delta. Semantic preflight
+stopped before execution because its shared result cache contained one exact
+current-plan result among the 2,871 units that require fresh execution. The
+affected cohort therefore admitted 2,870/2,871 fresh units; repair execution was
+0/7,064 exact PCs because the precondition failed. No canary, campaign, replay,
+acceptance, or coverage regeneration ran.
+
+The one exact hit is owner 3212, a 13-PC unit with no fault obligation. Its cache
+record validates, so it must remain intact. A later repaired campaign should use
+a new empty mutable cache namespace while preserving the shared content-addressed
+cache. Focused regressions now cover exact loaded-CMP branch preservation in the
+joint fault solver and inclusion of persisted per-load entry equations in the
+state-delta audit; both pass.
+
+# 2026-09-10: MBExp FP semantic-preflight v11 directed-edge stop
+
+The v11 repair changed only the campaign label and mutable result-cache path,
+leaving the frozen 2,871-unit/7,064-PC cohort and four replacement selectors
+unchanged. The required read-only preview passed, and the official namespace
+`armport-workspace/runs/ns4-e3-mbexp-fp-semantics-integration-v11-20260910`
+passed freeze, prioritize, static-plan, and state-delta. Its fresh cache was
+empty at preflight admission, resolving the v10 freshness failure without
+altering the existing shared content-addressed cache.
+
+Semantic preflight then stopped at its forward exact-PC gate. It promoted
+2,869/2,871 units and 7,030/7,064 exact PCs (99.518686%). Owner 5042 accounts
+for 8 residual PCs and owner 10567 for 26; both failed with
+`MPROJ_CFG_EDGE_NOT_REACHED_BY_DIRECTED_RECIPE`. There were exactly two
+execution errors. No canary, full campaign, reverse replay, acceptance, or
+coverage regeneration ran. Diagnose and repair these two general directed-CFG
+execution shapes before declaring another statically frozen campaign.
+
+# 2026-09-10: Exact predicate/cache guard repair and v12 checkpoint
+
+The directed-CFG repair now pairs predicated ARM operations with native cache
+branches through the nearest exact CMP register/immediate or register/register
+guard. It preserves repeated predicated operations sharing one flag generation,
+skips neighboring predicates lowered branchlessly, and fails closed when known
+source/cache compare signatures disagree or a predicated flag writer makes the
+next guard conditional. Units using this proof receive the v9 CFG execution
+component; other units retain the v8 component, so the plan impact remains
+statically scoped. The focused regression includes the repeated-guard case and
+an unsupported mismatched-register near miss.
+
+The repaired owner-5042/owner-10567 production cohort passed 34/34 exact PCs,
+reverse replay, and byte-identical deterministic merge at
+`/tmp/mbexp-v12-directed-owners-run-v2`. The v12 official namespace then passed
+freeze, prioritize, static-plan, state-delta, and complete semantic preflight:
+2,871/2,871 units and 7,064/7,064 exact PCs, including fresh execution,
+production-shape equivalence, order invariance, and deterministic cache replay.
+Canary freeze stopped before execution because the globally stale baseline plan
+index classified every candidate as affected, leaving 29 required feature
+controls unavailable inside the frozen cohort. No canary execution, full
+campaign, acceptance, or coverage regeneration ran. The next campaign must
+compare against the frozen pre-repair v11 plans so the scoped v9 component marks
+only materially affected predicate/cache units and leaves eligible v8 controls.
