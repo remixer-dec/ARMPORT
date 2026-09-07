@@ -49,7 +49,12 @@ from .mproj_flag_ownership import (
     source_fp_compare_transfer_index,
     source_fp_compare_transfer_plan,
 )
-from .mproj_cfg import _predicated_effect_condition, _predicated_effect_outcome
+from .mproj_cfg import (
+    _arm_branch_condition,
+    _predicated_effect_condition,
+    _predicated_effect_outcome,
+)
+from .mproj_block_anchors import mproj_unit_entry_anchor_claim_matches
 from .mproj_fp_semantics import normalize_mproj_fp_mnemonic
 from .mproj_entry_contracts import (
     MprojEntryContractError,
@@ -3453,6 +3458,13 @@ class MprojUnicornBoundaryRunner:
                         instruction, guarded_accesses, decoded,
                         cache_end=paired_exit_automaton.unit.cache_end,
                         source_effects=paired_exit_automaton.unit.normalized_effects,
+                        unit=paired_exit_automaton.unit,
+                        declared_target_offsets=frozenset(
+                            int(paired.cache_cutpoint.cache_code_offset)
+                            for paired in paired_exit_automaton.unit.paired_exits
+                            if paired.exit_kind is not MprojCutpointKind.FAULT_RESTART
+                            and paired.cache_cutpoint.cache_code_offset is not None
+                        ),
                     )
                     if (
                         int(uc.reg_read(arm64_const.UC_ARM64_REG_NZCV)) & 0xF0000000
@@ -5952,17 +5964,72 @@ class MprojUnicornBoundaryRunner:
                     "MPROJ_BLOCK_ANCHOR_ENTRY: fragment-entry unit supplied an anchor"
                 )
             return
+        derived_guard = unit.pairing_proof.get("derived_native_guard_entry")
+        derived_guard_valid = False
         if (
-            len(anchor_ids) != 1
-            or None in anchor_ids
-            or entry_anchor is None
-            or entry_anchor.anchor_id not in anchor_ids
-            or entry_anchor.owner_record_id != unit.owner_record_id
-            or entry_anchor.owner_fragment_index != unit.owner_fragment_index
-            or entry_anchor.cache_code_offset != unit.cache_start
-            or entry_anchor.binding_profile_id != unit.binding_profile_id
-            or entry_anchor.live_state != unit.live_in
-            or {item.key for item in unit.entry_cutpoints} != {entry_anchor.key}
+            entry_anchor is not None
+            and entry_anchor.cache_code_offset != unit.cache_start
+            and isinstance(derived_guard, Mapping)
+        ):
+            import capstone
+
+            decoder = capstone.Cs(
+                capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+            )
+            decoder.detail = True
+            decoded = {
+                int(item.address): item
+                for item in decoder.disasm(
+                    self.cache.code_image[unit.cache_start:unit.cache_end],
+                    unit.cache_start,
+                )
+            }
+            guard = decoded.get(unit.cache_start)
+            guarded_accesses = tuple(
+                item
+                for item in unit.memory_accesses
+                if str(item.get("source_condition", "al")) != "al"
+                and unit.cache_start
+                < int(item.get("cache_instruction_offset", -1))
+                < int(derived_guard.get("target_code_offset", -1))
+            )
+            if (
+                guard is not None
+                and guarded_accesses
+                and int(derived_guard.get("guard_instruction_offset", -1))
+                == unit.cache_start
+                and int(derived_guard.get("anchor_cache_offset", -1))
+                == entry_anchor.cache_code_offset
+                and min(
+                    int(item.get("cache_instruction_offset", -1))
+                    for item in guarded_accesses
+                ) == entry_anchor.cache_code_offset
+                and unit.cache_start
+                < int(derived_guard.get("target_code_offset", -1))
+                <= unit.cache_end
+                and int(
+                    derived_guard.get(
+                        "unit_exit_offset",
+                        derived_guard.get("target_code_offset", -1),
+                    )
+                ) == unit.cache_end
+            ):
+                _validate_native_memory_guard(
+                    guard,
+                    guarded_accesses,
+                    decoded,
+                    cache_end=unit.cache_end,
+                    source_effects=unit.normalized_effects,
+                    unit=unit,
+                )
+                derived_guard_valid = True
+        if (
+            entry_anchor is None
+            or not mproj_unit_entry_anchor_claim_matches(unit, entry_anchor)
+            or (
+                entry_anchor.cache_code_offset != unit.cache_start
+                and not derived_guard_valid
+            )
         ):
             raise MprojCacheError(
                 "MPROJ_BLOCK_ANCHOR_ENTRY: unit materialization identity differs"
@@ -7399,6 +7466,8 @@ def _folded_vldr_literal_output(
     unit: Any,
     effect: Mapping[str, Any],
     instruction: Any,
+    decoded: Mapping[int, Any] | None = None,
+    validate_predicate_guard: bool = True,
 ) -> tuple[str, _CacheVectorSlice] | None:
     """Validate an exact immutable scalar literal represented by FMOV."""
 
@@ -7418,7 +7487,6 @@ def _folded_vldr_literal_output(
     guest_shape = _vector_register_shape(guest)
     if (
         base != "vldr"
-        or condition is not None
         or precision is not None
         or guest_shape is None
         or guest not in {
@@ -7430,6 +7498,16 @@ def _folded_vldr_literal_output(
         or instruction.mnemonic.lower() != "fmov"
     ):
         return None
+    if condition is not None and validate_predicate_guard:
+        if decoded is None:
+            return None
+        _validate_native_predicated_fp_sequence(
+            condition=condition,
+            first_offset=int(instruction.address),
+            end_offset=int(instruction.address) + int(instruction.size),
+            decoded=decoded,
+            unit=unit,
+        )
     width = guest_shape[1]
     native_operands = tuple(instruction.operands)
     if (
@@ -7486,6 +7564,70 @@ def _folded_vldr_literal_output(
     ):
         return None
     return guest, _CacheVectorSlice(host_shape[0], host_name, 0, width)
+
+
+def _validate_native_predicated_fp_sequence(
+    *,
+    condition: str,
+    first_offset: int,
+    end_offset: int,
+    decoded: Mapping[int, Any],
+    unit: Any | None = None,
+) -> None:
+    """Require one exact inverse branch around a scalar FP definition."""
+
+    aliases = {"hs": "cs", "lo": "cc"}
+    inverse = {
+        "eq": "ne", "ne": "eq", "cs": "cc", "cc": "cs",
+        "mi": "pl", "pl": "mi", "vs": "vc", "vc": "vs",
+        "hi": "ls", "ls": "hi", "ge": "lt", "lt": "ge",
+        "gt": "le", "le": "gt",
+    }
+    source_condition = aliases.get(condition, condition)
+    guards = tuple(
+        candidate
+        for candidate in decoded.values()
+        if int(candidate.address) + int(candidate.size) == first_offset
+        and _is_conditional_direct_jump(candidate)
+    )
+    guard = guards[0] if len(guards) == 1 else None
+    native_condition = (
+        aliases.get(
+            guard.mnemonic.lower().removeprefix("b."),
+            guard.mnemonic.lower().removeprefix("b."),
+        )
+        if guard is not None
+        else None
+    )
+    complete_memory_group = False
+    if (
+        unit is not None
+        and guard is not None
+        and guard.operands
+        and int(guard.operands[0].imm) > end_offset
+        and native_condition == inverse.get(source_condition)
+    ):
+        accesses = tuple(
+            access for access in unit.memory_accesses
+            if end_offset <= int(access.get("cache_instruction_offset", -1))
+            < int(guard.operands[0].imm)
+            and str(access.get("source_condition", "al")) != "al"
+        )
+        if accesses:
+            _validate_native_memory_guard(
+                guard, accesses, decoded, cache_end=unit.cache_end,
+                source_effects=unit.normalized_effects, unit=unit,
+            )
+            complete_memory_group = True
+    if (
+        guard is None
+        or not guard.operands
+        or int(guard.operands[0].imm) != end_offset and not complete_memory_group
+        or native_condition != inverse.get(source_condition)
+    ):
+        raise MprojCacheError(
+            "MPROJ_VECTOR_MAPPING: predicated FP inverse guard differs"
+        )
 
 
 class _GuestVectorWrites(set[str]):
@@ -7644,6 +7786,8 @@ def _validate_native_memory_guard(
     instruction: Any, accesses: tuple[Mapping[str, Any], ...],
     decoded: Mapping[int, Any], *, cache_end: int,
     source_effects: tuple[Mapping[str, Any], ...] = (),
+    declared_target_offsets: frozenset[int] = frozenset(),
+    unit: Any | None = None,
 ) -> None:
     """Admit a native inverse guard for one complete memory-event group.
 
@@ -7651,79 +7795,239 @@ def _validate_native_memory_guard(
     effect, predicate, and operands match exactly.  Crucially this recognizer
     never changes flags or control flow.
     """
+    import capstone
+
+    if (
+        not _is_conditional_direct_jump(instruction)
+        or len(instruction.operands) != 1
+        or instruction.operands[0].type != capstone.CS_OP_IMM
+    ):
+        raise MprojCacheError("MPROJ_MEMORY_PREDICATE: inverse branch is missing")
     inverse = {
         "eq": "ne", "ne": "eq", "cs": "cc", "cc": "cs",
         "mi": "pl", "pl": "mi", "vs": "vc", "vc": "vs",
         "hi": "ls", "ls": "hi", "ge": "lt", "lt": "ge",
         "gt": "le", "le": "gt",
     }
-    groups = {
-        (str(item.get("source_effect_id", "")),
-         int(item.get("cache_instruction_offset", -1)),
-         str(item.get("source_condition", "al")))
+    group_keys = sorted({
+        (
+            int(item.get("cache_instruction_offset", -1)),
+            str(item.get("source_effect_id", "")),
+            {"hs": "cs", "lo": "cc"}.get(
+                str(item.get("source_condition", "al")),
+                str(item.get("source_condition", "al")),
+            ),
+        )
         for item in accesses
-    }
-    if len(groups) != 1:
+    })
+    conditions = {item[2] for item in group_keys}
+    if not group_keys or len(conditions) != 1:
         raise MprojCacheError("MPROJ_MEMORY_PREDICATE: guard group is ambiguous")
-    effect, access_offset, condition = next(iter(groups))
-    access = decoded.get(access_offset)
+    condition = next(iter(conditions))
     from .mproj_memory_events import cache_memory_events
 
-    ordered = tuple(
-        sorted(
-            accesses,
+    complete_group = True
+    for access_offset, effect, _ in group_keys:
+        access = decoded.get(access_offset)
+        ordered = tuple(sorted(
+            (
+                item for item in accesses
+                if int(item.get("cache_instruction_offset", -1)) == access_offset
+                and str(item.get("source_effect_id", "")) == effect
+            ),
             key=lambda item: int(item.get("cache_event_subordinal", -1)),
+        ))
+        native_events = cache_memory_events(access) if access is not None else ()
+        source_ordinals = tuple(
+            ordinal
+            for item in ordered
+            for ordinal in range(
+                int(item.get("source_event_subordinal", -1)),
+                int(item.get("source_event_subordinal", -1))
+                + int(item.get("source_event_count", 1)),
+            )
         )
-    )
-    native_events = cache_memory_events(access) if access is not None else ()
-    source_ordinals = tuple(
-        ordinal
-        for item in ordered
-        for ordinal in range(
-            int(item.get("source_event_subordinal", -1)),
-            int(item.get("source_event_subordinal", -1))
-            + int(item.get("source_event_count", 1)),
+        complete_group = complete_group and bool(effect) and (
+            len(native_events) == len(ordered)
+            and tuple(
+                int(item.get("cache_event_subordinal", -1)) for item in ordered
+            ) == tuple(range(len(ordered)))
+            and source_ordinals == tuple(range(len(source_ordinals)))
+            and len({item.get("source_guest_pc") for item in ordered}) == 1
+            and all(
+                int(descriptor.get("access_size", -1))
+                == int(native.get("access_size", -2))
+                and descriptor.get("access_class") == native.get("access_class")
+                and descriptor.get("fault_granularity")
+                == native.get("fault_granularity")
+                for descriptor, native in zip(
+                    ordered, native_events, strict=True
+                )
+            )
         )
-    )
-    complete_group = (
-        len(native_events) == len(ordered)
-        and tuple(
-            int(item.get("cache_event_subordinal", -1)) for item in ordered
-        )
-        == tuple(range(len(ordered)))
-        and source_ordinals == tuple(range(len(source_ordinals)))
-        and len({item.get("source_guest_pc") for item in ordered}) == 1
-        and all(
-            int(descriptor.get("access_size", -1))
-            == int(native.get("access_size", -2))
-            and descriptor.get("access_class") == native.get("access_class")
-            and descriptor.get("fault_granularity")
-            == native.get("fault_granularity")
-            for descriptor, native in zip(ordered, native_events, strict=True)
-        )
-    )
+    first_access_offset, first_effect, _ = group_keys[0]
+    last_access_offset = group_keys[-1][0]
+    first_access = decoded.get(first_access_offset)
+    last_access = decoded.get(last_access_offset)
     branch_condition = instruction.mnemonic.lower().removeprefix("b.")
     branch_condition = {"hs": "cs", "lo": "cc"}.get(branch_condition, branch_condition)
     target = int(instruction.operands[0].imm)
     companions_proved = (
-        access_offset == instruction.address + instruction.size
+        first_access_offset == instruction.address + instruction.size
         or _native_memory_guard_companions_match_source(
             instruction=instruction,
-            access_offset=access_offset,
+            access_offset=first_access_offset,
             condition=condition,
-            source_effect_id=effect,
+            source_effect_id=first_effect,
             decoded=decoded,
+            source_effects=source_effects,
+            unit=unit,
+        )
+    )
+    # Every native memory operation and every intervening definition belongs
+    # to this group. Hidden memory or control flow cannot be justified by the
+    # presence of a later metadata access alone.
+    group_offsets = {item[0] for item in group_keys}
+    previous = instruction
+    offset = int(instruction.address) + int(instruction.size)
+    while offset <= last_access_offset:
+        native = decoded.get(offset)
+        if native is None or int(native.size) <= 0:
+            complete_group = False
+            break
+        events = cache_memory_events(native)
+        if events:
+            if offset not in group_offsets:
+                complete_group = False
+                break
+            if offset != int(previous.address) + int(previous.size):
+                effect_id = next(item[1] for item in group_keys if item[0] == offset)
+                companions_proved = companions_proved and (
+                    _native_memory_guard_companions_match_source(
+                        instruction=previous,
+                        access_offset=offset,
+                        condition=condition,
+                        source_effect_id=effect_id,
+                        decoded=decoded,
+                        source_effects=source_effects,
+                        unit=unit,
+                    )
+                )
+            previous = native
+        elif any(native.group(group) for group in (
+            capstone.CS_GRP_JUMP, capstone.CS_GRP_CALL,
+            capstone.CS_GRP_RET, capstone.CS_GRP_INT,
+        )):
+            complete_group = False
+            break
+        offset += int(native.size)
+    local_skip = (
+        last_access is not None
+        and target == last_access_offset + last_access.size
+        and target <= cache_end
+    )
+    # The same source predicate can also guard a following direct branch.
+    # Its native lowering is an unconditional B immediately after the last
+    # access, with the inverse guard joining immediately after that B.
+    guarded_branch = decoded.get(
+        last_access_offset + int(last_access.size)
+    ) if last_access is not None else None
+    arm_effects = tuple(
+        effect for effect in source_effects
+        if effect.get("side") == "arm32_source"
+    )
+    last_positions = tuple(
+        index for index, effect in enumerate(arm_effects)
+        if str(effect.get("effect_id", "")) == group_keys[-1][1]
+    )
+    next_source = (
+        arm_effects[last_positions[0] + 1]
+        if len(last_positions) == 1 and last_positions[0] + 1 < len(arm_effects)
+        else {}
+    )
+    source_branch = next_source.get("control_flow") or {}
+    guarded_source_branch = (
+        guarded_branch is not None
+        and guarded_branch.mnemonic.lower() == "b"
+        and len(guarded_branch.operands) == 1
+        and guarded_branch.operands[0].type == capstone.CS_OP_IMM
+        and target == int(guarded_branch.address) + int(guarded_branch.size)
+        and target <= cache_end
+        and (
+            int(guarded_branch.operands[0].imm) in declared_target_offsets
+            or int(guarded_branch.operands[0].imm) in decoded
+        )
+        and source_branch.get("kind") == "conditional_direct_branch"
+        and _arm_branch_condition(
+            str(source_branch.get("mnemonic") or next_source.get("mnemonic") or "")
+        ) == condition
+    )
+    combined_source_branch = (
+        target in declared_target_offsets
+        and _native_guard_combines_source_memory_and_branch(
+            condition=condition,
+            branch_condition=branch_condition,
+            source_effect_ids=tuple(item[1] for item in group_keys),
             source_effects=source_effects,
         )
     )
     if (
-        not effect or not complete_group
+        not complete_group
         or inverse.get(condition) != branch_condition
-        or access is None
+        or first_access is None
+        or last_access is None
         or not companions_proved
-        or target != access_offset + access.size or target > cache_end
+        or not (local_skip or combined_source_branch or guarded_source_branch)
     ):
         raise MprojCacheError("MPROJ_MEMORY_PREDICATE: native guard is not proved")
+
+
+def _native_guard_combines_source_memory_and_branch(
+    *,
+    condition: str,
+    branch_condition: str,
+    source_effect_ids: tuple[str, ...],
+    source_effects: tuple[Mapping[str, Any], ...],
+) -> bool:
+    """Prove one native branch implements a predicate and its source branch."""
+
+    aliases = {"hs": "cs", "lo": "cc"}
+    inverse = {
+        "eq": "ne", "ne": "eq", "cs": "cc", "cc": "cs",
+        "mi": "pl", "pl": "mi", "vs": "vc", "vc": "vs",
+        "hi": "ls", "ls": "hi", "ge": "lt", "lt": "ge",
+        "gt": "le", "le": "gt",
+    }
+    condition = aliases.get(condition, condition)
+    branch_condition = aliases.get(branch_condition, branch_condition)
+    arm_effects = tuple(
+        effect for effect in source_effects
+        if effect.get("side") == "arm32_source"
+    )
+    positions: list[int] = []
+    for effect_id in dict.fromkeys(source_effect_ids):
+        matches = tuple(
+            index for index, effect in enumerate(arm_effects)
+            if str(effect.get("effect_id", "")) == effect_id
+        )
+        if len(matches) != 1:
+            return False
+        positions.append(matches[0])
+    if (
+        not positions
+        or positions != list(range(positions[0], positions[0] + len(positions)))
+        or positions[-1] + 1 >= len(arm_effects)
+        or inverse.get(condition) != branch_condition
+    ):
+        return False
+    branch = arm_effects[positions[-1] + 1]
+    flow = branch.get("control_flow") or {}
+    return (
+        flow.get("kind") == "conditional_direct_branch"
+        and _arm_branch_condition(
+            str(flow.get("mnemonic") or branch.get("mnemonic") or "")
+        ) == branch_condition
+    )
 
 
 def _native_memory_guard_companions_match_source(
@@ -7734,6 +8038,7 @@ def _native_memory_guard_companions_match_source(
     source_effect_id: str,
     decoded: Mapping[int, Any],
     source_effects: tuple[Mapping[str, Any], ...],
+    unit: Any | None = None,
 ) -> bool:
     """Prove every instruction between an inverse guard and its memory event."""
 
@@ -7768,6 +8073,12 @@ def _native_memory_guard_companions_match_source(
     ]
 
     def source_operand(operand: Mapping[str, Any]) -> tuple[str, int] | None:
+        if (
+            operand.get("shift_type", 0)
+            or operand.get("shift_value", 0)
+            or operand.get("shift_register")
+        ):
+            return None
         if operand.get("type") == "immediate":
             return "imm", int(operand.get("value", 0)) & 0xFFFF_FFFF
         if operand.get("type") != "register":
@@ -7806,10 +8117,22 @@ def _native_memory_guard_companions_match_source(
     for effect, native in zip(paired_effects, companions, strict=True):
         mnemonic = str(effect.get("mnemonic", "")).lower()
         predicate = _predicated_effect_condition(mnemonic)
+        if native.mnemonic.lower() == "fmov":
+            if (
+                unit is None or predicate != condition
+                or _folded_vldr_literal_output(
+                    unit=unit, effect=effect, instruction=native,
+                    decoded=decoded, validate_predicate_guard=False,
+                ) is None
+            ):
+                return False
+            continue
         operation = mnemonic[:-2] if predicate is not None else mnemonic
+        if operation == "movw":
+            operation = "mov"
         if (
             predicate != condition
-            or operation not in {"add", "sub", "mov"}
+            or operation not in {"add", "sub", "mov", "orr"}
             or native.mnemonic.lower() != operation
             or bool((effect.get("flags") or {}).get("writes_nzcv"))
             or any(
@@ -7837,6 +8160,7 @@ def _folded_accumulator_input(
     """Prove an unconditional entry-value move into an expanded accumulator."""
     shape = _vector_register_shape(guest)
     assert shape is not None
+    folding_barrier = False
     for prior_index in range(index - 1, -1, -1):
         prior = effects[prior_index]
         writes = _GuestVectorWrites(str(name).lower() for name in prior.get("register_writes", ()))
@@ -7855,13 +8179,19 @@ def _folded_accumulator_input(
                 raise MprojCacheError("MPROJ_VECTOR_MAPPING: accumulator move width differs")
             if any(source in _GuestVectorWrites(str(name).lower() for name in item.get("register_writes", ())) for item in effects[:prior_index]):
                 raise MprojCacheError("MPROJ_VECTOR_MAPPING: folded accumulator source is not live at entry")
+            if folding_barrier:
+                raise MprojCacheError("MPROJ_VECTOR_MAPPING: accumulator folding crosses control or flags")
             return source
         if (
             any(str(name).lower() in {"pc", "cpsr", "apsr", "nzcv"} for name in prior.get("register_writes", ()))
             or base in {"b", "bx", "bl", "blx", "cbz", "cbnz", "tbb", "tbh", "cmp", "cmn", "tst", "teq", "vmrs"}
             or prior.get("control_flow")
         ):
-            raise MprojCacheError("MPROJ_VECTOR_MAPPING: accumulator folding crosses control or flags")
+            # A barrier prevents folding an earlier definition into this
+            # accumulate. It does not invalidate an untouched entry value.
+            # Continue scanning so a definition before the barrier cannot be
+            # mistaken for an entry value either.
+            folding_barrier = True
     return guest
 
 
@@ -8371,9 +8701,7 @@ def _materialize_cache_unit_vector_live_ins(
         if unit.cache_start <= offset < unit.cache_end
         and cache_vector_names(instruction)
     )
-    expanded_cache_offsets: set[int] = set()
-    composite_write_offsets: list[tuple[Mapping[str, Any], int]] = []
-    composite_mappings = _materialize_composite_cache_vector_live_ins(
+    _materialize_composite_cache_vector_live_ins(
         engine=engine,
         source_effects=tuple(
             item
@@ -8382,14 +8710,13 @@ def _materialize_cache_unit_vector_live_ins(
         ),
         cache_instructions=cache_instructions,
         vector_image=vector_image,
-        consumed_cache_offsets=expanded_cache_offsets,
-        output_completion_offsets=composite_write_offsets,
     )
     if not source_effects:
         return _CacheVectorDefinitions()
     cursor = 0
     written: set[str] = _GuestVectorWrites()
     folded_source_effects: set[int] = set()
+    folded_accumulator_sources: dict[int, str] = {}
     live_mappings: list[tuple[str, _CacheVectorSlice]] = []
     projection_mappings = _CacheVectorDefinitions()
     host_provenance: dict[tuple[int, int], tuple[int, str]] = {}
@@ -8624,20 +8951,32 @@ def _materialize_cache_unit_vector_live_ins(
             cursor += count
             continue
         if source_mnemonic in {"vmla", "vmls", "vnmla", "vnmls"}:
-            for guest in effect.get("register_writes", ()):
-                guest = str(guest).lower()
-                if _vector_register_shape(guest) is not None:
-                    if guest not in composite_mappings:
-                        raise MprojCacheError("MPROJ_VECTOR_MAPPING: expanded output is missing")
-                    completion = next(
-                        (offset for source_effect, offset in composite_write_offsets
-                         if source_effect is effect), None,
+            while cursor < len(cache_instructions) and accept_native_stack_transfer(
+                cache_instructions[cursor]
+            ):
+                cursor += 1
+            count, inputs, output = _match_cache_expanded_accumulate(
+                effect, cache_instructions[cursor:]
+            )
+            for operand_index, (guest, host_slice) in enumerate(inputs):
+                if operand_index == 0:
+                    guest = folded_accumulator_sources.get(id(effect), guest)
+                bind_input(guest, host_slice, "expanded input provenance differs")
+            # The product (and optional negation) is a temporary, not a guest
+            # definition. It may not destroy a previously proved guest value.
+            for temporary in cache_instructions[cursor:cursor + count - 1]:
+                host = _host_vector_register(
+                    temporary.reg_name(temporary.operands[0].reg)
+                )
+                assert host is not None
+                if any(location[0] == host[0]
+                       for location in projection_mappings.definitions.values()):
+                    raise MprojCacheError(
+                        "MPROJ_VECTOR_MAPPING: expanded temporary clobbers live guest bytes"
                     )
-                    if completion is None:
-                        raise MprojCacheError("MPROJ_VECTOR_MAPPING: expanded completion is missing")
-                    replace_projection(guest, composite_mappings[guest],
-                                       "expanded output conflicts", completion_offset=completion)
-                    written.add(guest)
+            cursor += count
+            replace_projection(*output, "expanded output conflicts")
+            written.add(output[0])
             continue
         strict_scalar = source_mnemonic in {
             "vabs", "vadd", "vcmp", "vcmpe", "vdiv", "vmul",
@@ -8779,6 +9118,7 @@ def _materialize_cache_unit_vector_live_ins(
                 following_index = next(index for index, item in enumerate(full_effects) if item is following_full)
                 if _folded_accumulator_input(full_effects, following_index, move_vectors[0], source_type) != move_vectors[1]:
                     raise MprojCacheError("MPROJ_VECTOR_MAPPING: folded move provenance differs")
+                folded_accumulator_sources[id(following_full)] = move_vectors[1]
                 written.add(move_vectors[0])
                 continue
 
@@ -8789,12 +9129,6 @@ def _materialize_cache_unit_vector_live_ins(
             candidate = cache_instructions[cursor]
             candidate_index = cursor
             cursor += 1
-            # Expanded multiply-accumulates are validated and materialized as
-            # complete multi-instruction sequences.  Their temporary FMUL,
-            # FNEG, and FADD operations cannot satisfy a later one-to-one
-            # scalar source operation.
-            if int(candidate.address) in expanded_cache_offsets:
-                continue
             if accept_native_stack_transfer(candidate):
                 continue
             if source_mnemonic == "vldr":
@@ -8802,6 +9136,7 @@ def _materialize_cache_unit_vector_live_ins(
                     unit=unit,
                     effect=effect,
                     instruction=candidate,
+                    decoded=decoded,
                 )
                 if folded_literal_output is not None:
                     match = candidate
@@ -8934,6 +9269,13 @@ def _materialize_cache_unit_vector_live_ins(
                 )
             continue
         if source_mnemonic == "vcvt":
+            if source_condition is not None:
+                _validate_native_predicated_fp_sequence(
+                    condition=source_condition,
+                    first_offset=int(match.address),
+                    end_offset=int(match.address) + int(match.size),
+                    decoded=decoded,
+                )
             expected_opcode = conversion_opcodes.get(source_type or "")
             widths = {
                 "f32": 4,
@@ -9544,8 +9886,6 @@ def _materialize_cache_unit_vector_live_ins(
     while cursor < len(cache_instructions):
         candidate = cache_instructions[cursor]
         cursor += 1
-        if int(candidate.address) in expanded_cache_offsets:
-            continue
         if accept_native_stack_transfer(candidate):
             continue
         raise MprojCacheError(
@@ -9562,16 +9902,83 @@ def _materialize_cache_unit_vector_live_ins(
     return projection_mappings
 
 
+def _match_cache_expanded_accumulate(
+    effect: Mapping[str, Any], instructions: tuple[Any, ...],
+) -> tuple[
+    int, tuple[tuple[str, _CacheVectorSlice], ...], tuple[str, _CacheVectorSlice],
+]:
+    """Match the next complete, nonfused scalar accumulate in execution order."""
+    import capstone
+
+    base, condition, precision = normalize_mproj_fp_mnemonic(
+        str(effect.get("mnemonic", ""))
+    )
+    width = {"f32": 4, "f64": 8}.get(precision)
+    operands = tuple(effect.get("operands", ()))
+    source = tuple(str(item.get("name", "")).lower() for item in operands)
+    if (
+        condition is not None or width is None or len(source) != 3
+        or any(item.get("type") != "register" for item in operands)
+        or any((_vector_register_shape(name) or (0, 0))[1] != width for name in source)
+    ):
+        raise MprojCacheError("MPROJ_VECTOR_MAPPING: expanded accumulate operands differ")
+    negative = base in {"vnmla", "vnmls"}
+    count = 3 if negative else 2
+    sequence = instructions[:count]
+    names = tuple(
+        tuple(instruction.reg_name(operand.reg).lower()
+              for operand in instruction.operands if operand.type == capstone.CS_OP_REG)
+        for instruction in sequence
+    )
+    prefix = "d" if width == 8 else "s"
+    if (
+        len(sequence) != count
+        or any(right.address != left.address + left.size
+               for left, right in zip(sequence, sequence[1:]))
+        or any(len(registers) != (2 if negative and index == 0 else 3)
+               or len(instruction.operands) != len(registers)
+               for index, (instruction, registers) in enumerate(zip(sequence, names)))
+        or any(not name.startswith(prefix) or _host_vector_register(name) is None
+               for registers in names for name in registers)
+    ):
+        raise MprojCacheError("MPROJ_VECTOR_MAPPING: expanded accumulate sequence differs")
+    multiply, accumulate = sequence[-2:]
+    mul_names, add_names = names[-2:]
+    destination_host = names[0][1] if negative else add_names[1]
+    if (
+        multiply.mnemonic.lower() != ("fnmul" if base in {"vmls", "vnmla"} else "fmul")
+        or accumulate.mnemonic.lower() != "fadd"
+        or add_names[2] != mul_names[0] or mul_names[0] == add_names[1]
+        or (negative and (
+            sequence[0].mnemonic.lower() != "fneg"
+            or names[0][0] != add_names[1]
+            or names[0][0] in mul_names[1:]
+        ))
+    ):
+        raise MprojCacheError("MPROJ_VECTOR_MAPPING: expanded accumulate sequence differs")
+
+    def host_slice(name: str) -> _CacheVectorSlice:
+        shape = _host_vector_register(name)
+        assert shape is not None
+        return _CacheVectorSlice(shape[0], name, 0, width)
+
+    return (
+        count,
+        tuple((guest, host_slice(host)) for guest, host in zip(
+            source, (destination_host, *mul_names[1:]), strict=True,
+        )),
+        (source[0], host_slice(add_names[0])),
+    )
+
+
 def _materialize_composite_cache_vector_live_ins(
     *,
     engine: Any,
     source_effects: tuple[Mapping[str, Any], ...],
     cache_instructions: tuple[Any, ...],
     vector_image: bytes,
-    consumed_cache_offsets: set[int] | None = None,
-    output_completion_offsets: list[tuple[Mapping[str, Any], int]] | None = None,
 ) -> dict[str, _CacheVectorSlice]:
-    """Seed live vector values used by expanded predicated/accumulate shapes."""
+    """Seed structure transfers and in-place scalar multiply live values."""
 
     import capstone
     from unicorn import arm64_const
@@ -9584,7 +9991,6 @@ def _materialize_composite_cache_vector_live_ins(
         )
 
     mappings: dict[str, _CacheVectorSlice] = {}
-    additional_live_mappings: list[tuple[str, _CacheVectorSlice]] = []
     entry_mappings: list[tuple[str, _CacheVectorSlice]] = []
 
     def bind(guest: str, host: str, *, byte_offset: int = 0, live: bool = True) -> bool:
@@ -9605,21 +10011,6 @@ def _materialize_composite_cache_vector_live_ins(
         mappings[guest] = host_slice
         if live:
             entry_mappings.append((guest, host_slice))
-        return True
-
-    def bind_live(guest: str, host: str, *, byte_offset: int = 0) -> bool:
-        guest = guest.lower()
-        host = host.lower()
-        guest_shape = _vector_register_shape(guest)
-        host_shape = _host_vector_register(host)
-        if guest_shape is None or host_shape is None:
-            return False
-        width = guest_shape[1]
-        if byte_offset < 0 or byte_offset + width > host_shape[1]:
-            return False
-        additional_live_mappings.append(
-            (guest, _CacheVectorSlice(host_shape[0], host, byte_offset, width))
-        )
         return True
 
     structure_effects = tuple(
@@ -9675,122 +10066,6 @@ def _materialize_composite_cache_vector_live_ins(
                     "MPROJ_VECTOR_MAPPING: structure register list exceeds view"
                 )
 
-    multiply_accumulates = tuple(
-        (effect_index, effect)
-        for effect_index, effect in enumerate(source_effects)
-        if normalize_mproj_fp_mnemonic(
-            str(effect.get("mnemonic", "")).lower()
-        )[0]
-        in {"vmla", "vmls", "vnmla", "vnmls"}
-    )
-    cache_cursor = 0
-    for effect_index, effect in multiply_accumulates:
-        source = tuple(
-            str(operand.get("name", "")).lower()
-            for operand in effect.get("operands", ())
-            if isinstance(operand, Mapping)
-            and _vector_register_shape(str(operand.get("name", "")))
-            is not None
-        )
-        if len(source) != 3:
-            raise MprojCacheError(
-                "MPROJ_VECTOR_MAPPING: expanded accumulate operands differ"
-            )
-        base, _, precision = normalize_mproj_fp_mnemonic(
-            str(effect.get("mnemonic", "")).lower()
-        )
-        width = {"f32": 4, "f64": 8}.get(precision)
-        if width is None or any(
-            (_vector_register_shape(name) or (0, 0))[1] != width
-            for name in source
-        ):
-            raise MprojCacheError(
-                "MPROJ_VECTOR_MAPPING: expanded accumulate precision differs"
-            )
-        negative_destination = base in {"vnmla", "vnmls"}
-        multiply_name = "fnmul" if base in {"vmls", "vnmla"} else "fmul"
-        sequence_length = 3 if negative_destination else 2
-        match = None
-        for index in range(
-            cache_cursor, len(cache_instructions) - sequence_length + 1
-        ):
-            sequence = cache_instructions[index:index + sequence_length]
-            negate = sequence[0] if negative_destination else None
-            multiply = sequence[1] if negative_destination else sequence[0]
-            accumulate = sequence[-1]
-            mul_names = vector_names(multiply)
-            add_names = vector_names(accumulate)
-            neg_names = vector_names(negate) if negate is not None else ()
-            shape_matches = (
-                multiply.mnemonic.lower() == multiply_name
-                and accumulate.mnemonic.lower() == "fadd"
-                and len(mul_names) == 3
-                and len(add_names) == 3
-            )
-            if negative_destination:
-                shape_matches = shape_matches and (
-                    negate is not None
-                    and negate.mnemonic.lower() == "fneg"
-                    and len(neg_names) == 2
-                    and neg_names[0] == add_names[1]
-                    and mul_names[0] == add_names[2]
-                    # Negation must not destroy a product input; the product
-                    # must not overwrite the saved negated accumulator.
-                    and neg_names[0] not in mul_names[1:]
-                    and mul_names[0] != neg_names[0]
-                )
-            else:
-                shape_matches = shape_matches and (
-                    add_names[2] == mul_names[0]
-                    and mul_names[0] != add_names[1]
-                )
-            shape_matches = shape_matches and all(
-                name.startswith("d" if width == 8 else "s")
-                for name in (*neg_names, *mul_names, *add_names)
-            )
-            if shape_matches:
-                match = (index, mul_names, add_names, neg_names)
-                break
-        if match is None:
-            raise MprojCacheError(
-                "MPROJ_VECTOR_MAPPING: expanded accumulate sequence differs"
-            )
-        index, mul_names, add_names, neg_names = match
-        if consumed_cache_offsets is not None:
-            consumed_cache_offsets.update(
-                int(instruction.address)
-                for instruction in cache_instructions[
-                    index:index + sequence_length
-                ]
-            )
-        destination_output_host = add_names[0]
-        destination_input_host = (
-            neg_names[1] if negative_destination else add_names[1]
-        )
-        destination_live_guest = _folded_accumulator_input(
-            source_effects, effect_index, source[0], precision
-        )
-        if any(
-            guest in _GuestVectorWrites(str(name).lower() for name in prior.get("register_writes", ()))
-            for guest in source[1:]
-            for prior in source_effects[:effect_index]
-        ):
-            raise MprojCacheError("MPROJ_VECTOR_MAPPING: expanded operand is not an entry value")
-        if not (
-            bind(source[0], destination_output_host, live=False)
-            and bind_live(destination_live_guest, destination_input_host)
-            and bind_live(source[1], mul_names[1])
-            and bind_live(source[2], mul_names[2])
-        ):
-            raise MprojCacheError(
-                "MPROJ_VECTOR_MAPPING: expanded accumulate mapping conflicts"
-            )
-        if output_completion_offsets is not None:
-            output_completion_offsets.append((
-                effect, int(cache_instructions[index + sequence_length - 1].address),
-            ))
-        cache_cursor = index + sequence_length
-
     source_multiplies = tuple(
         effect
         for effect in source_effects
@@ -9825,10 +10100,10 @@ def _materialize_composite_cache_vector_live_ins(
     if not mappings:
         return {}
     if engine is None:
-        _merge_vector_live_values((*entry_mappings, *additional_live_mappings), vector_image)
+        _merge_vector_live_values(entry_mappings, vector_image)
         return dict(mappings)
     native_sp = int(engine.reg_read(arm64_const.UC_ARM64_REG_SP))
-    live_mappings = (*entry_mappings, *additional_live_mappings)
+    live_mappings = tuple(entry_mappings)
     host_values = _merge_vector_live_values(live_mappings, vector_image)
     for guest, host_slice in live_mappings:
         guest_offset, guest_width = _vector_register_shape(guest) or (0, 0)

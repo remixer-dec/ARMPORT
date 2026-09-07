@@ -6,6 +6,7 @@ import copy
 import hashlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -1462,7 +1463,31 @@ def build_mproj_exit_contract(
     if len(edge_id) != 64:
         return None
     if target_kind == "runtime_native_return_boundary":
-        return runtime_contract_registry.native_returns_by_edge.get(edge_id)
+        registered = runtime_contract_registry.native_returns_by_edge.get(edge_id)
+        if registered is not None:
+            return registered
+        if not _is_decoded_conditional_return_exit(required_exit):
+            return None
+        try:
+            key = _dispatch_key_from_record(required_exit["selected_target_key"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        target = _cache_target_for_key(cache, key)
+        if target is None:
+            return None
+        selected_offset, selected_hash = target
+        return MprojExitContract.create(
+            cutpoint_kind=MprojCutpointKind.NATIVE_RETURN,
+            key=key,
+            edge_id=edge_id,
+            target_kind=target_kind,
+            target_code_offset=selected_offset,
+            target_code_sha256=selected_hash,
+            stop_rule="at_state_bound_architectural_ras_return_target",
+            source_sha256=runtime_contract_registry.source_sha256,
+            cache_sha256=runtime_contract_registry.cache_sha256,
+            runtime_sha256=runtime_contract_registry.runtime_sha256,
+        )
     if target_kind == "declared_indirect_resolver":
         resolver = runtime_contract_registry.resolver_contracts_by_edge.get(edge_id)
         if resolver is None or len(resolver.target_keys) != 1:
@@ -1535,28 +1560,57 @@ def build_mproj_exit_contract(
         stop_rule = helper.stop_rule
     elif target_kind == "validated_runtime_prefix_boundary":
         resolver = runtime_contract_registry.resolver_contracts_by_edge.get(edge_id)
-        if resolver is None:
-            return None
         selected_record = required_exit.get("selected_target_key")
         try:
             selected = (
                 _dispatch_key_from_record(selected_record)
                 if isinstance(selected_record, Mapping)
                 else resolver.target_keys[0]
-                if len(resolver.target_keys) == 1
+                if resolver is not None and len(resolver.target_keys) == 1
                 else None
             )
         except (KeyError, TypeError, ValueError):
             return None
-        if selected is None or selected not in resolver.target_keys:
+        derived_return = _is_decoded_conditional_return_exit(required_exit)
+        if (
+            selected is None
+            or resolver is not None and selected not in resolver.target_keys
+            or resolver is None and not derived_return
+        ):
             return None
         key = selected
         kind = MprojCutpointKind.RUNTIME_PREFIX
         stop_rule = (
-            resolver.resolver_path
-            if resolver.resolver_path == "state_bound_return_target_v1"
+            "state_bound_return_target_v1"
+            if derived_return
+            else resolver.resolver_path
+            if resolver is not None
+            and resolver.resolver_path == "state_bound_return_target_v1"
             else "after_decoded_edge_before_target_instruction"
         )
+    elif target_kind == "metadata_internal_cfg_boundary_v1":
+        selected_record = required_exit.get("selected_target_key")
+        try:
+            selected = (
+                _dispatch_key_from_record(selected_record)
+                if isinstance(selected_record, Mapping)
+                else None
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+        if (
+            selected is None
+            or target_offset < 0
+            or target_offset > len(cache.code_image)
+            or target_offset % 4
+        ):
+            return None
+        key = selected
+        kind = MprojCutpointKind.UNIT_SUCCESSOR
+        target_hash = hashlib.sha256(
+            cache.code_image[target_offset:target_offset + 4]
+        ).hexdigest()
+        stop_rule = "at_exact_metadata_cfg_boundary"
     if key is None or kind is None or len(target_hash) != 64:
         return None
     return MprojExitContract.create(
@@ -1573,27 +1627,42 @@ def build_mproj_exit_contract(
     )
 
 
-def build_immutable_literal_contracts(
-    *,
-    source_path: Path,
+def _is_decoded_conditional_return_exit(
+    required_exit: Mapping[str, Any],
+) -> bool:
+    """Validate one synthetic endpoint at the decoded return-tail boundary."""
+
+    if required_exit.get("derivation") != "decoded_conditional_return_tail_v1":
+        return False
+    edge_id = required_exit.get("edge_id")
+    body = {
+        key: value
+        for key, value in required_exit.items()
+        if key != "edge_id"
+    }
+    return isinstance(edge_id, str) and edge_id == stable_digest(body)
+
+
+@lru_cache(maxsize=4)
+def _immutable_literal_source_index(
+    source_path: str,
     source_sha256: str,
-    effects: Iterable[Mapping[str, Any]],
-) -> tuple[MprojImmutableLiteralContract, ...]:
-    """Bind every immutable PC-relative load to bytes and its address use-chain."""
+) -> tuple[
+    tuple[tuple[int, bytes], ...],
+    tuple[tuple[int, bytes], ...],
+    dict[int, dict[str, Any]],
+]:
+    """Parse immutable source bytes and relocations once per source identity."""
 
     from elftools.elf.elffile import ELFFile
     from elftools.elf.relocation import RelocationSection
 
-    from .mproj_memory_events import source_memory_events
-
-    values = tuple(copy.deepcopy(dict(item)) for item in effects)
-    with source_path.open("rb") as stream:
+    with Path(source_path).open("rb") as stream:
         elf = ELFFile(stream)
-        segments = tuple(
+        segment_images = tuple(
             (
                 int(segment["p_vaddr"]),
-                int(segment["p_offset"]),
-                int(segment["p_filesz"]),
+                bytes(segment.data())[: int(segment["p_filesz"])],
             )
             for segment in elf.iter_segments()
             if segment["p_type"] == "PT_LOAD"
@@ -1640,130 +1709,144 @@ def build_immutable_literal_contracts(
                     ),
                     "section": section.name,
                 }
+    return segment_images, section_images, relocations
 
-        def read_virtual(address: int, size: int) -> bytes:
-            for start, file_offset, file_size in segments:
-                if start <= address and address + size <= start + file_size:
-                    stream.seek(file_offset + address - start)
-                    data = stream.read(size)
-                    if len(data) == size:
-                        return data
-            for start, data in section_images:
-                if start <= address and address + size <= start + len(data):
-                    return data[address - start : address - start + size]
+
+def build_immutable_literal_contracts(
+    *,
+    source_path: Path,
+    source_sha256: str,
+    effects: Iterable[Mapping[str, Any]],
+) -> tuple[MprojImmutableLiteralContract, ...]:
+    """Bind every immutable PC-relative load to bytes and its address use-chain."""
+
+    from .mproj_memory_events import source_memory_events
+
+    values = tuple(copy.deepcopy(dict(item)) for item in effects)
+    segment_images, section_images, relocations = _immutable_literal_source_index(
+        str(source_path.resolve()), source_sha256
+    )
+
+    def read_virtual(address: int, size: int) -> bytes:
+        for start, data in segment_images:
+            if start <= address and address + size <= start + len(data):
+                return data[address - start : address - start + size]
+        for start, data in section_images:
+            if start <= address and address + size <= start + len(data):
+                return data[address - start : address - start + size]
+        raise MprojCacheError(
+            "MPROJ_LITERAL_CONTRACT: literal bytes are not file-backed"
+        )
+
+    result: list[MprojImmutableLiteralContract] = []
+    for effect_index, effect in enumerate(values):
+        events = source_memory_events(effect)
+        if len(events) != 1:
+            continue
+        event = events[0]
+        address = event.get("source_address")
+        if (
+            event.get("access_class") != "read"
+            or not isinstance(address, Mapping)
+            or not isinstance(address.get("absolute"), int)
+        ):
+            continue
+        literal_address = int(address["absolute"])
+        width = int(event["access_size"])
+        literal_bytes = read_virtual(literal_address, width)
+        literal_value = int.from_bytes(literal_bytes, "little")
+        operands = tuple(effect.get("operands") or ())
+        destination = next(
+            (
+                str(item.get("name", "")).lower()
+                for item in operands
+                if isinstance(item, Mapping)
+                and item.get("type") == "register"
+            ),
+            "",
+        )
+        if not destination:
             raise MprojCacheError(
-                "MPROJ_LITERAL_CONTRACT: literal bytes are not file-backed"
+                "MPROJ_LITERAL_CONTRACT: destination register is missing"
             )
-
-        result: list[MprojImmutableLiteralContract] = []
-        for effect_index, effect in enumerate(values):
-            events = source_memory_events(effect)
-            if len(events) != 1:
-                continue
-            event = events[0]
-            address = event.get("source_address")
+        guest_pc = int(str(effect["guest_pc"]), 0)
+        isa_state = str(effect["isa_state"])
+        architectural_pc = (
+            guest_pc + 8
+            if isa_state == "arm"
+            else (guest_pc + 4) & ~3
+        ) & 0xFFFF_FFFF
+        materialization_kind = "literal_value"
+        addend = 0
+        resulting_value = literal_value
+        final_destination = destination
+        # Recognize the canonical LDR-literal -> ADD pc address sequence.
+        # Stop at the first overwrite of the literal-bearing register.
+        for consumer in values[effect_index + 1:]:
+            consumer_operands = tuple(consumer.get("operands") or ())
+            writes = {
+                str(item).lower()
+                for item in consumer.get("register_writes", ())
+            }
+            mnemonic = str(consumer.get("mnemonic", "")).lower()
+            register_names = [
+                str(item.get("name", "")).lower()
+                for item in consumer_operands
+                if isinstance(item, Mapping)
+                and item.get("type") == "register"
+            ]
             if (
-                event.get("access_class") != "read"
-                or not isinstance(address, Mapping)
-                or not isinstance(address.get("absolute"), int)
+                mnemonic.startswith("add")
+                and len(register_names) >= 3
+                and destination in register_names[1:]
+                and "pc" in register_names[1:]
             ):
-                continue
-            literal_address = int(address["absolute"])
-            width = int(event["access_size"])
-            literal_bytes = read_virtual(literal_address, width)
-            literal_value = int.from_bytes(literal_bytes, "little")
-            operands = tuple(effect.get("operands") or ())
-            destination = next(
-                (
-                    str(item.get("name", "")).lower()
-                    for item in operands
-                    if isinstance(item, Mapping)
-                    and item.get("type") == "register"
-                ),
-                "",
-            )
-            if not destination:
-                raise MprojCacheError(
-                    "MPROJ_LITERAL_CONTRACT: destination register is missing"
-                )
-            guest_pc = int(str(effect["guest_pc"]), 0)
-            isa_state = str(effect["isa_state"])
-            architectural_pc = (
-                guest_pc + 8
-                if isa_state == "arm"
-                else (guest_pc + 4) & ~3
-            ) & 0xFFFF_FFFF
-            materialization_kind = "literal_value"
-            addend = 0
-            resulting_value = literal_value
-            final_destination = destination
-            # Recognize the canonical LDR-literal -> ADD pc address sequence.
-            # Stop at the first overwrite of the literal-bearing register.
-            for consumer in values[effect_index + 1:]:
-                consumer_operands = tuple(consumer.get("operands") or ())
-                writes = {
-                    str(item).lower()
-                    for item in consumer.get("register_writes", ())
-                }
-                mnemonic = str(consumer.get("mnemonic", "")).lower()
-                register_names = [
-                    str(item.get("name", "")).lower()
+                final_destination = register_names[0]
+                consumer_pc = int(str(consumer["guest_pc"]), 0)
+                consumer_state = str(consumer["isa_state"])
+                pc_value = (
+                    consumer_pc + 8
+                    if consumer_state == "arm"
+                    else (consumer_pc + 4) & ~3
+                ) & 0xFFFF_FFFF
+                immediate = sum(
+                    int(item.get("value", 0))
                     for item in consumer_operands
                     if isinstance(item, Mapping)
-                    and item.get("type") == "register"
-                ]
-                if (
-                    mnemonic.startswith("add")
-                    and len(register_names) >= 3
-                    and destination in register_names[1:]
-                    and "pc" in register_names[1:]
-                ):
-                    final_destination = register_names[0]
-                    consumer_pc = int(str(consumer["guest_pc"]), 0)
-                    consumer_state = str(consumer["isa_state"])
-                    pc_value = (
-                        consumer_pc + 8
-                        if consumer_state == "arm"
-                        else (consumer_pc + 4) & ~3
-                    ) & 0xFFFF_FFFF
-                    immediate = sum(
-                        int(item.get("value", 0))
-                        for item in consumer_operands
-                        if isinstance(item, Mapping)
-                        and item.get("type") == "immediate"
-                    )
-                    addend = pc_value + immediate
-                    resulting_value = (literal_value + addend) & 0xFFFF_FFFF
-                    materialization_kind = "pc_relative_address"
-                    break
-                if destination in writes:
-                    break
-            relocation = relocations.get(
-                literal_address,
-                {
-                    "type": "none",
-                    "symbol": None,
-                    "symbol_value": None,
-                    "addend": None,
-                    "section": None,
-                },
-            )
-            result.append(
-                MprojImmutableLiteralContract.create(
-                    source_sha256=source_sha256,
-                    source_effect_id=str(effect["effect_id"]),
-                    guest_pc=guest_pc,
-                    isa_state=isa_state,
-                    architectural_pc=architectural_pc,
-                    literal_address=literal_address,
-                    literal_bytes=literal_bytes,
-                    relocation_interpretation=relocation,
-                    destination_register=final_destination,
-                    materialization_kind=materialization_kind,
-                    addend=addend,
-                    resulting_guest_value=resulting_value,
+                    and item.get("type") == "immediate"
                 )
+                addend = pc_value + immediate
+                resulting_value = (literal_value + addend) & 0xFFFF_FFFF
+                materialization_kind = "pc_relative_address"
+                break
+            if destination in writes:
+                break
+        relocation = relocations.get(
+            literal_address,
+            {
+                "type": "none",
+                "symbol": None,
+                "symbol_value": None,
+                "addend": None,
+                "section": None,
+            },
+        )
+        result.append(
+            MprojImmutableLiteralContract.create(
+                source_sha256=source_sha256,
+                source_effect_id=str(effect["effect_id"]),
+                guest_pc=guest_pc,
+                isa_state=isa_state,
+                architectural_pc=architectural_pc,
+                literal_address=literal_address,
+                literal_bytes=literal_bytes,
+                relocation_interpretation=relocation,
+                destination_register=final_destination,
+                materialization_kind=materialization_kind,
+                addend=addend,
+                resulting_guest_value=resulting_value,
             )
+        )
     return tuple(result)
 
 

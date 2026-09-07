@@ -874,10 +874,7 @@ class MprojSourceOwnershipIndex:
                 )
                 guest_candidates.setdefault(
                     (instruction.guest_pc, instruction.isa_state), set()
-                ).update(
-                    int(value)
-                    for value in effect.get("cache_candidate_fragment_indices", ())
-                )
+                ).update(effect.get("cache_candidate_fragment_indices", ()))
                 if owner in owner_fragment_indices:
                     retained.append(instruction)
             if owner in owner_fragment_indices:
@@ -885,6 +882,10 @@ class MprojSourceOwnershipIndex:
                 selected_effects[owner] = tuple(
                     copy.deepcopy(dict(item)) for item in raw_effects
                 )
+        normalized_guest_candidates = {
+            key: {int(value) for value in candidates}
+            for key, candidates in guest_candidates.items()
+        }
         identity_body = {
             "schema_version": MPROJ_SOURCE_OWNERSHIP_SCHEMA_VERSION,
             "ownership_version": MPROJ_SOURCE_OWNERSHIP_VERSION,
@@ -894,7 +895,7 @@ class MprojSourceOwnershipIndex:
                 [
                     [pc, isa.value, sorted(values)]
                     for (pc, isa), values in sorted(
-                        guest_candidates.items(),
+                        normalized_guest_candidates.items(),
                         key=lambda item: (item[0][0], item[0][1].value),
                     )
                 ]
@@ -920,7 +921,7 @@ class MprojSourceOwnershipIndex:
             frozenset(boundaries),
             {
                 key: tuple(sorted(value))
-                for key, value in guest_candidates.items()
+                for key, value in normalized_guest_candidates.items()
             },
             partial.fragment_spans,
             partial.graph_by_fragment,

@@ -37,6 +37,42 @@ MPROJ_BLOCK_ANCHOR_LIVE_STATE = (
 _SUPPORTED_PROVENANCE = frozenset({"fault_point", "return_target"})
 
 
+def mproj_unit_entry_anchor_claim_matches(unit: Any, anchor: Any) -> bool:
+    """Validate the identity-bound structural claim for one unit entry.
+
+    A derived guard entry may begin before its metadata anchor. Runtime code
+    must still re-decode and validate the native guard before execution.
+    """
+    anchor_ids = {item.entry_anchor_id for item in unit.entry_cutpoints}
+    if len(anchor_ids) != 1 or None in anchor_ids or anchor.anchor_id not in anchor_ids:
+        return False
+    derived = unit.pairing_proof.get("derived_native_guard_entry")
+    offset_matches = anchor.cache_code_offset == unit.cache_start
+    if not offset_matches and isinstance(derived, Mapping):
+        try:
+            target = int(derived.get("target_code_offset", -1))
+            offset_matches = (
+                int(derived.get("guard_instruction_offset", -1))
+                == unit.cache_start
+                and int(derived.get("anchor_cache_offset", -1))
+                == anchor.cache_code_offset
+                and target > unit.cache_start
+                and target <= unit.cache_end
+                and int(derived.get("unit_exit_offset", target))
+                == unit.cache_end
+            )
+        except (TypeError, ValueError):
+            return False
+    return (
+        offset_matches
+        and anchor.owner_record_id == unit.owner_record_id
+        and anchor.owner_fragment_index == unit.owner_fragment_index
+        and anchor.binding_profile_id == unit.binding_profile_id
+        and anchor.live_state == unit.live_in
+        and {item.key for item in unit.entry_cutpoints} == {anchor.key}
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class MprojBlockAnchor:
     cache_sha256: str

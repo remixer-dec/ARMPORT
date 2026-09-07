@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import heapq
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from fractions import Fraction
+from multiprocessing import TimeoutError as ProcessTimeoutError, get_context
 from typing import Any
 
 from .io import stable_digest
 from .mproj_bridge import MprojCacheError
 from .mproj_address_equations import source_entry_address_equation
-from .mproj_cfg import MPROJ_DIRECTED_RECIPE_VERSION, build_directed_path_recipes
+from .mproj_cfg import (
+    MPROJ_DIRECTED_RECIPE_VERSION,
+    build_directed_path_recipes,
+    source_directed_path_recipe_work_required,
+)
 from .mproj_flag_ownership import (
     MPROJ_FP_FLAG_OWNERSHIP_VERSION,
     MPROJ_PATHWISE_FP_FLAG_OWNERSHIP_VERSION,
@@ -23,7 +28,10 @@ from .mproj_fp_semantics import (
     mproj_unit_has_future_exit,
 )
 from .mproj_semantic_repair import plan_mproj_nzcv_repair
-from .mproj_verification_ir import MprojSourceInstruction, MprojVerificationUnit
+from .mproj_verification_ir import (
+    MprojSourceInstruction, MprojVerificationUnit,
+    _parallel_unit_identity_checks,
+)
 
 
 MPROJ_UNIT_PRIORITY_SCHEMA_VERSION = 2
@@ -48,7 +56,116 @@ MPROJ_UNIT_PRE_HELPER_ADMISSION_VERSION = (
 MPROJ_UNIT_PRE_HELPER_LEVEL1_ADMISSION_VERSION = (
     "exact-pre-helper-level1-affine-single-access-quality-cohort-v1"
 )
+_PRE_HELPER_SUBFRAGMENT_ATTRIBUTIONS = frozenset(
+    {
+        "entry_to_exact_helper_call_v2_declared_early_exits",
+        "anchored_entry_to_exact_helper_call_v1",
+    }
+)
 InstructionKey = tuple[int, str, int]
+
+
+def _validate_unit_identities(
+    units: tuple[MprojVerificationUnit, ...], *, workers: int,
+    phase: str,
+    progress_callback: Callable[[str, int, int], None] | None,
+) -> None:
+    if workers < 1:
+        raise ValueError("validation_workers must be positive")
+    if progress_callback is not None:
+        progress_callback(phase, 0, len(units))
+    if workers == 1:
+        for completed, unit in enumerate(units, 1):
+            unit.validate_identity()
+            if progress_callback is not None:
+                progress_callback(phase, completed, len(units))
+        return
+    _parallel_unit_identity_checks(
+        units,
+        workers=workers,
+        progress_callback=(
+            None
+            if progress_callback is None
+            else lambda _phase, completed, total: progress_callback(
+                phase, completed, total)
+        ),
+    )
+
+
+def _classify_pre_helper_candidate(
+    task: tuple[MprojVerificationUnit, bool],
+) -> tuple[str | None, dict[str, Any] | None, tuple[InstructionKey, ...]]:
+    unit, level1 = task
+    source_effects = tuple(
+        item
+        for item in unit.normalized_effects
+        if item.get("side") == "arm32_source"
+    )
+    if (
+        unit.pairing_proof.get("method")
+        != "paired_cfg_identity_effect_and_endpoint_contracts_v2"
+    ):
+        return "pairing_method", None, ()
+    attribution = str(unit.pairing_proof.get("subfragment_attribution", ""))
+    if attribution not in _PRE_HELPER_SUBFRAGMENT_ATTRIBUTIONS:
+        return "subfragment_attribution", None, ()
+    if level1 and attribution != "entry_to_exact_helper_call_v2_declared_early_exits":
+        return "level1_fragment_entry_required", None, ()
+    if level1 and any(_effect_is_predicated(item) for item in source_effects):
+        return "level1_predicated_effect", None, ()
+    if level1 and len(unit.memory_accesses) > 1:
+        return "level1_multiple_memory_accesses", None, ()
+    if level1 and any(
+        source_entry_address_equation(
+            effects=source_effects,
+            source_effect_id=str(access.get("source_effect_id", "")),
+            address=access.get("source_address") or {},
+        )
+        is None
+        for access in unit.memory_accesses
+    ):
+        return "level1_non_affine_memory_access", None, ()
+    helper_exits = tuple(
+        item for item in unit.paired_exits if item.exit_kind.value == "pre_helper"
+    )
+    if len(helper_exits) != 1:
+        return "unique_pre_helper_exit", None, ()
+    if unit.opaque_dependencies:
+        return "opaque_dependency", None, ()
+    if source_directed_path_recipe_work_required(
+        source_instructions=unit.source_instructions,
+        effects=source_effects,
+    ):
+        recipes, recipe_rejections = build_directed_path_recipes(
+            source_instructions=unit.source_instructions,
+            effects=unit.normalized_effects,
+        )
+    else:
+        recipes, recipe_rejections = (), ()
+    if recipe_rejections:
+        return "directed_recipe_incomplete", None, ()
+    return (
+        None,
+        {
+            "unit_id": unit.unit_id,
+            "owner_fragment_index": unit.owner_fragment_index,
+            "source_effects": len(source_effects),
+            "source_directed_recipes": len(recipes),
+            "memory_accesses": len(unit.memory_accesses),
+            "subfragment_attribution": attribution,
+        },
+        tuple(item.identity for item in unit.source_instructions),
+    )
+
+
+def _classify_indexed_pre_helper_candidate(
+    task: tuple[int, MprojVerificationUnit, bool],
+) -> tuple[
+    int,
+    tuple[str | None, dict[str, Any] | None, tuple[InstructionKey, ...]],
+]:
+    ordinal, unit, level1 = task
+    return ordinal, _classify_pre_helper_candidate((unit, level1))
 
 
 def validate_mproj_unit_priority_plan(plan: Mapping[str, Any]) -> None:
@@ -486,6 +603,9 @@ def admit_mproj_pre_helper_units(
     units: Iterable[MprojVerificationUnit],
     candidate_priority_plan: Mapping[str, Any],
     level1: bool = False,
+    progress_callback: Callable[[str, int, int], None] | None = None,
+    rejection_callback: Callable[[str, str], None] | None = None,
+    validation_workers: int = 1,
 ) -> dict[str, Any]:
     """Bind every marginal exact pre-helper region before execution."""
 
@@ -501,11 +621,17 @@ def admit_mproj_pre_helper_units(
     ):
         raise MprojCacheError("MPROJ_UNIT_ADMISSION: candidate selection is stale")
     candidate_id_set = set(candidate_ids)
+    unit_values = tuple(units)
+    _validate_unit_identities(
+        unit_values,
+        workers=validation_workers,
+        phase="admission-unit-identities",
+        progress_callback=progress_callback,
+    )
     all_unit_ids: list[str] = []
     seen_unit_ids: set[str] = set()
     by_id: dict[str, MprojVerificationUnit] = {}
-    for unit in units:
-        unit.validate_identity()
+    for unit in unit_values:
         if unit.unit_id in seen_unit_ids:
             raise MprojCacheError("MPROJ_UNIT_ADMISSION: duplicate unit")
         seen_unit_ids.add(unit.unit_id)
@@ -518,84 +644,97 @@ def admit_mproj_pre_helper_units(
     if any(unit_id not in by_id for unit_id in candidate_ids):
         raise MprojCacheError("MPROJ_UNIT_ADMISSION: candidate unit is unknown")
 
-    allowed_attribution = {
-        "entry_to_exact_helper_call_v2_declared_early_exits",
-        "anchored_entry_to_exact_helper_call_v1",
-    }
     selections: list[dict[str, Any]] = []
     selected_source_instructions: set[InstructionKey] = set()
     rejection_counts: dict[str, int] = defaultdict(int)
-    for unit_id in candidate_ids:
+    results_by_ordinal: list[
+        tuple[str | None, dict[str, Any] | None, tuple[InstructionKey, ...]] | None
+    ] = [None] * len(candidate_ids)
+    solver_tasks: list[tuple[int, MprojVerificationUnit, bool]] = []
+    if progress_callback is not None:
+        progress_callback("admission-precheck", 0, len(candidate_ids))
+    for ordinal, unit_id in enumerate(candidate_ids):
         unit = by_id[unit_id]
-        source_effects = tuple(
-            item
-            for item in unit.normalized_effects
-            if item.get("side") == "arm32_source"
-        )
-        if (
-            unit.pairing_proof.get("method")
-            != "paired_cfg_identity_effect_and_endpoint_contracts_v2"
-        ):
-            rejection_counts["pairing_method"] += 1
-            continue
-        attribution = str(
-            unit.pairing_proof.get("subfragment_attribution", "")
-        )
-        if attribution not in allowed_attribution:
-            rejection_counts["subfragment_attribution"] += 1
-            continue
-        if level1 and attribution != "entry_to_exact_helper_call_v2_declared_early_exits":
-            rejection_counts["level1_fragment_entry_required"] += 1
-            continue
-        if level1 and any(_effect_is_predicated(item) for item in source_effects):
-            rejection_counts["level1_predicated_effect"] += 1
-            continue
-        if level1 and len(unit.memory_accesses) > 1:
-            rejection_counts["level1_multiple_memory_accesses"] += 1
-            continue
-        if level1 and any(
-            source_entry_address_equation(
-                effects=source_effects,
-                source_effect_id=str(access.get("source_effect_id", "")),
-                address=access.get("source_address") or {},
-            )
-            is None
-            for access in unit.memory_accesses
-        ):
-            rejection_counts["level1_non_affine_memory_access"] += 1
-            continue
-        helper_exits = tuple(
-            item
-            for item in unit.paired_exits
-            if item.exit_kind.value == "pre_helper"
-        )
-        if len(helper_exits) != 1:
-            rejection_counts["unique_pre_helper_exit"] += 1
-            continue
-        if unit.opaque_dependencies:
-            rejection_counts["opaque_dependency"] += 1
-            continue
-        recipes, recipe_rejections = build_directed_path_recipes(
+        if source_directed_path_recipe_work_required(
             source_instructions=unit.source_instructions,
             effects=unit.normalized_effects,
-        )
-        if recipe_rejections:
-            rejection_counts["directed_recipe_incomplete"] += 1
-            continue
-        selections.append(
-            {
-                "ordinal": len(selections),
-                "unit_id": unit.unit_id,
-                "owner_fragment_index": unit.owner_fragment_index,
-                "source_effects": len(source_effects),
-                "source_directed_recipes": len(recipes),
-                "memory_accesses": len(unit.memory_accesses),
-                "subfragment_attribution": attribution,
-            }
-        )
-        selected_source_instructions.update(
-            item.identity for item in unit.source_instructions
-        )
+        ):
+            solver_tasks.append((ordinal, unit, level1))
+        else:
+            results_by_ordinal[ordinal] = _classify_pre_helper_candidate(
+                (unit, level1)
+            )
+        if progress_callback is not None:
+            progress_callback("admission-precheck", ordinal + 1, len(candidate_ids))
+    # Longest-first dynamic scheduling keeps all workers useful near the tail.
+    # The original ordinal travels with each task, so completion order cannot
+    # affect rejection counts, selection order, or the artifact identity.
+    solver_tasks.sort(
+        key=lambda item: (-len(item[1].source_instructions), item[0])
+    )
+    pool = None
+    completed_all = False
+    try:
+        if progress_callback is not None:
+            progress_callback("admission-candidates", 0, len(solver_tasks))
+        if validation_workers == 1:
+            for completed, task in enumerate(solver_tasks, 1):
+                ordinal, result = _classify_indexed_pre_helper_candidate(task)
+                results_by_ordinal[ordinal] = result
+                if progress_callback is not None:
+                    progress_callback(
+                        "admission-candidates", completed, len(solver_tasks)
+                    )
+        elif solver_tasks:
+            pool = get_context("spawn").Pool(processes=validation_workers)
+            pending = pool.imap_unordered(
+                _classify_indexed_pre_helper_candidate,
+                solver_tasks,
+                chunksize=1,
+            )
+            completed = 0
+            while completed < len(solver_tasks):
+                try:
+                    ordinal, result = pending.next(timeout=1.0)
+                except ProcessTimeoutError:
+                    if progress_callback is not None:
+                        progress_callback(
+                            "admission-candidates", completed, len(solver_tasks)
+                        )
+                    continue
+                results_by_ordinal[ordinal] = result
+                completed += 1
+                if progress_callback is not None:
+                    progress_callback(
+                        "admission-candidates", completed, len(solver_tasks)
+                    )
+        for ordinal, result in enumerate(results_by_ordinal):
+            if result is None:
+                raise RuntimeError("MPROJ_UNIT_ADMISSION: missing candidate result")
+            reason, selection, source_keys = result
+            if reason is not None:
+                rejection_counts[reason] += 1
+                if rejection_callback is not None:
+                    # Diagnostics stay outside the identity-bearing admission
+                    # plan.  Canonical reduction order makes callback output
+                    # deterministic even when classifiers finish out of order.
+                    rejection_callback(candidate_ids[ordinal], reason)
+            else:
+                if selection is None:
+                    raise RuntimeError(
+                        "MPROJ_UNIT_ADMISSION: accepted result lacks selection"
+                    )
+                selection["ordinal"] = len(selections)
+                selections.append(selection)
+                selected_source_instructions.update(source_keys)
+        completed_all = True
+    finally:
+        if pool is not None:
+            if completed_all:
+                pool.close()
+            else:
+                pool.terminate()
+            pool.join()
     source_instruction_keys = sorted(selected_source_instructions)
     body = {
         "schema_version": MPROJ_UNIT_ADMISSION_SCHEMA_VERSION,
@@ -621,7 +760,9 @@ def admit_mproj_pre_helper_units(
         ),
         "policy": {
             "pairing_method": "paired_cfg_identity_effect_and_endpoint_contracts_v2",
-            "subfragment_attribution": sorted(allowed_attribution),
+            "subfragment_attribution": sorted(
+                _PRE_HELPER_SUBFRAGMENT_ATTRIBUTIONS
+            ),
             "level1_fragment_entry_only": level1,
             "level1_predicated_effects_allowed": not level1,
             "level1_maximum_memory_accesses": 1 if level1 else None,
@@ -791,6 +932,8 @@ def prioritize_mproj_verification_units(
     estimated_milliseconds_per_obligation: Mapping[str, int] | None = None,
     unit_limit: int | None = None,
     include_zero_marginal: bool = False,
+    progress_callback: Callable[[str, int, int], None] | None = None,
+    validation_workers: int = 1,
 ) -> dict[str, Any]:
     """Return a deterministic lazy-greedy marginal-PC execution schedule.
 
@@ -811,8 +954,12 @@ def prioritize_mproj_verification_units(
         raise MprojCacheError("MPROJ_UNIT_PRIORITY: duplicate unit")
     if unit_limit is not None and unit_limit <= 0:
         raise MprojCacheError("MPROJ_UNIT_PRIORITY: unit limit must be positive")
-    for unit in values:
-        unit.validate_identity()
+    _validate_unit_identities(
+        values,
+        workers=validation_workers,
+        phase="priority-unit-identities",
+        progress_callback=progress_callback,
+    )
     timings = {
         "state": 1000,
         "fault": 1500,
@@ -839,11 +986,15 @@ def prioritize_mproj_verification_units(
         }
     )
     remaining: dict[str, set[InstructionKey]] = {}
-    for unit in values:
+    if progress_callback is not None:
+        progress_callback("priority-index", 0, len(values))
+    for completed, unit in enumerate(values, 1):
         source_keys = {item.identity for item in unit.source_instructions}
         if eligible is not None:
             source_keys.intersection_update(eligible)
         remaining[unit.unit_id] = source_keys - covered
+        if progress_callback is not None:
+            progress_callback("priority-index", completed, len(values))
     by_pc: dict[InstructionKey, set[str]] = defaultdict(set)
     for unit_id, pcs in remaining.items():
         for pc in pcs:
@@ -867,6 +1018,8 @@ def prioritize_mproj_verification_units(
     selected_ids: set[str] = set()
     cumulative = 0
     desired = len(values) if unit_limit is None else min(unit_limit, len(values))
+    if progress_callback is not None:
+        progress_callback("priority-selection", 0, desired)
     while heap and len(selected) < desired:
         _, _, unit_id, stamp = heapq.heappop(heap)
         if unit_id in selected_ids or stamp != generation[unit_id]:
@@ -904,6 +1057,8 @@ def prioritize_mproj_verification_units(
             remaining[affected_id].difference_update(marginal_pcs)
             generation[affected_id] += 1
             push(affected_id)
+        if progress_callback is not None:
+            progress_callback("priority-selection", len(selected), desired)
     body = {
         "schema_version": MPROJ_UNIT_PRIORITY_SCHEMA_VERSION,
         "priority_version": MPROJ_UNIT_PRIORITY_VERSION,

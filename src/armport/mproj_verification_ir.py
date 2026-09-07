@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import heapq
+from multiprocessing import get_context
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -460,6 +461,14 @@ class MprojVerificationUnit:
         pairing = copy.deepcopy(dict(pairing_proof))
         _validate_dominance_proof(dominance)
         _validate_pairing_proof(pairing)
+        _validate_internal_predicate_join_boundary(
+            pairing=pairing,
+            entries=entries,
+            exits=exits,
+            cache_start=cache_start,
+            cache_end=cache_end,
+            source_instructions=source_values,
+        )
         opaque = tuple(sorted(set(str(value) for value in opaque_dependencies)))
         effects = tuple(copy.deepcopy(dict(item)) for item in normalized_effects)
         accesses = tuple(copy.deepcopy(dict(item)) for item in memory_accesses)
@@ -758,6 +767,7 @@ def validate_mproj_accepted_verification_unit_evidence(
     units: Iterable[MprojVerificationUnit],
     evidence: Iterable[MprojVerificationUnitEvidence],
     progress_callback: Callable[[str, int, int], None] | None = None,
+    validation_workers: int = 1,
 ) -> dict[str, MprojVerificationUnit]:
     """Validate a cumulative ledger containing independently accepted campaigns."""
 
@@ -766,7 +776,60 @@ def validate_mproj_accepted_verification_unit_evidence(
         evidence=evidence,
         require_single_campaign_contract=False,
         progress_callback=progress_callback,
+        validation_workers=validation_workers,
     )
+
+
+def _validate_unit_identity_item(item: MprojVerificationUnit) -> None:
+    item.validate_identity()
+
+
+def _validate_evidence_identity_item(
+    pair: tuple[MprojVerificationUnitEvidence, MprojVerificationUnit],
+) -> None:
+    item, unit = pair
+    item.validate_identity()
+    from .mproj_exit_automaton import MprojPairedExitAutomaton
+
+    if item.exit_automaton_id != MprojPairedExitAutomaton(unit).automaton_id:
+        raise MprojCacheError(
+            "MPROJ_UNIT_EVIDENCE: exit automaton identity is stale"
+        )
+
+
+def _parallel_unit_identity_checks(
+    unit_values: tuple[MprojVerificationUnit, ...], *, workers: int,
+    progress_callback: Callable[[str, int, int], None] | None,
+) -> None:
+    # A clean spawned process does not inherit the potentially multi-gigabyte
+    # accepted ledger. Passing bounded tasks costs some IPC, but avoids fork
+    # copy-on-write amplification when identity rebuilding touches nested data.
+    with get_context("spawn").Pool(processes=workers) as pool:
+        for completed, _ in enumerate(
+            pool.imap_unordered(
+                _validate_unit_identity_item, unit_values, chunksize=16
+            ),
+            1,
+        ):
+            if progress_callback is not None:
+                progress_callback("validate-unit-identities", completed, len(unit_values))
+
+
+def _parallel_evidence_identity_checks(
+    evidence_values: tuple[MprojVerificationUnitEvidence, ...], *,
+    by_id: dict[str, MprojVerificationUnit], workers: int,
+    progress_callback: Callable[[str, int, int], None] | None,
+) -> None:
+    pairs = ((item, by_id[item.unit_id]) for item in evidence_values)
+    with get_context("spawn").Pool(processes=workers) as pool:
+        for completed, _ in enumerate(
+            pool.imap_unordered(
+                _validate_evidence_identity_item, pairs, chunksize=16
+            ),
+            1,
+        ):
+            if progress_callback is not None:
+                progress_callback("validate-evidence", completed, len(evidence_values))
 
 
 def _validate_mproj_verification_unit_evidence(
@@ -775,6 +838,7 @@ def _validate_mproj_verification_unit_evidence(
     evidence: Iterable[MprojVerificationUnitEvidence],
     require_single_campaign_contract: bool,
     progress_callback: Callable[[str, int, int], None] | None = None,
+    validation_workers: int = 1,
 ) -> dict[str, MprojVerificationUnit]:
     """Validate exact evidence under either a campaign or accepted-ledger scope."""
 
@@ -782,12 +846,20 @@ def _validate_mproj_verification_unit_evidence(
     by_id = {item.unit_id: item for item in unit_values}
     if len(by_id) != len(unit_values):
         raise MprojCacheError("MPROJ_UNIT_SET: duplicate unit identity")
+    if validation_workers < 1:
+        raise ValueError("validation_workers must be positive")
     if progress_callback is not None:
         progress_callback("validate-unit-identities", 0, len(unit_values))
-    for completed, unit in enumerate(unit_values, 1):
-        unit.validate_identity()
-        if progress_callback is not None:
-            progress_callback("validate-unit-identities", completed, len(unit_values))
+    if validation_workers == 1:
+        for completed, unit in enumerate(unit_values, 1):
+            unit.validate_identity()
+            if progress_callback is not None:
+                progress_callback("validate-unit-identities", completed, len(unit_values))
+    else:
+        _parallel_unit_identity_checks(
+            unit_values, workers=validation_workers,
+            progress_callback=progress_callback,
+        )
     if unit_values:
         require_mproj_source_boundary(
             unit_values, source_sha256=unit_values[0].source_sha256
@@ -800,18 +872,26 @@ def _validate_mproj_verification_unit_evidence(
         raise MprojCacheError("MPROJ_UNIT_EVIDENCE: evidence names an unknown unit")
     if progress_callback is not None:
         progress_callback("validate-evidence", 0, len(evidence_values))
-    for completed, item in enumerate(evidence_values, 1):
-        item.validate_identity()
-        from .mproj_exit_automaton import MprojPairedExitAutomaton
+    if validation_workers == 1:
+        for completed, item in enumerate(evidence_values, 1):
+            item.validate_identity()
+            from .mproj_exit_automaton import MprojPairedExitAutomaton
 
-        if item.exit_automaton_id != MprojPairedExitAutomaton(
-            by_id[item.unit_id]
-        ).automaton_id:
-            raise MprojCacheError(
-                "MPROJ_UNIT_EVIDENCE: exit automaton identity is stale"
-            )
-        if progress_callback is not None:
-            progress_callback("validate-evidence", completed, len(evidence_values))
+            if item.exit_automaton_id != MprojPairedExitAutomaton(
+                by_id[item.unit_id]
+            ).automaton_id:
+                raise MprojCacheError(
+                    "MPROJ_UNIT_EVIDENCE: exit automaton identity is stale"
+                )
+            if progress_callback is not None:
+                progress_callback("validate-evidence", completed, len(evidence_values))
+    else:
+        _parallel_evidence_identity_checks(
+            evidence_values,
+            by_id=by_id,
+            workers=validation_workers,
+            progress_callback=progress_callback,
+        )
     if require_single_campaign_contract and len({
         (item.campaign_id, item.backend_id, item.differential_contract_id)
         for item in evidence_values
@@ -1060,13 +1140,97 @@ def _validate_pairing_proof(value: dict[str, Any]) -> None:
             "exact_metadata_endpoints_unique_source_ownership",
             "exact_metadata_endpoints_contextual_unique_source_ownership",
             "exact_metadata_endpoints_contextual_unique_source_ownership_cfg",
+            "exact_metadata_entry_declared_exit_native_guard_group",
+            "exact_metadata_entry_internal_predicate_join",
             "paired_cfg_identity_effect_and_endpoint_contracts_v2",
         }
         or int(value.get("candidate_pairs", 0)) != 1
         or value.get("address_proximity_only") is not False
     ):
         raise MprojCacheError("MPROJ_UNIT_PAIRING: exact unambiguous pairing required")
+    join = value.get("internal_predicate_join_boundary")
+    if (
+        value.get("method") == "exact_metadata_entry_internal_predicate_join"
+        and join is None
+    ):
+        raise MprojCacheError(
+            "MPROJ_UNIT_PAIRING: internal predicate join is missing"
+        )
+    if join is not None:
+        if not isinstance(join, dict):
+            raise MprojCacheError(
+                "MPROJ_UNIT_PAIRING: internal predicate join is invalid"
+            )
+        contract_id = str(join.get("contract_id", ""))
+        body = {key: item for key, item in join.items() if key != "contract_id"}
+        if (
+            value.get("method") != "exact_metadata_entry_internal_predicate_join"
+            or join.get("method") not in {
+                "inverse_guard_target_source_branch_boundary_v1",
+                "inverse_guard_target_source_boundary_v2",
+            }
+            or join.get("boundary_scope") != "end_only"
+            or contract_id != stable_digest(body)
+        ):
+            raise MprojCacheError(
+                "MPROJ_UNIT_PAIRING: internal predicate join differs"
+            )
     _embedded_digest("pairing", value)
+
+
+def _validate_internal_predicate_join_boundary(
+    *,
+    pairing: dict[str, Any],
+    entries: tuple[MprojCutpoint, ...],
+    exits: tuple[MprojPairedExit, ...],
+    cache_start: int,
+    cache_end: int,
+    source_instructions: tuple[MprojSourceInstruction, ...],
+) -> None:
+    """Bind an end-only predicate join to the exact paired unit boundary."""
+
+    join = pairing.get("internal_predicate_join_boundary")
+    if join is None:
+        return
+    try:
+        contract_id = str(join["contract_id"])
+        target = int(join["cache_code_offset"])
+        guard = int(join["guard_instruction_offset"])
+        key = _key_from_record(join["key"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise MprojCacheError(
+            "MPROJ_UNIT_PAIRING: internal predicate join is invalid"
+        ) from error
+    derived = pairing.get("derived_native_guard_entry") or {}
+    guard_owned = (
+        guard in pairing.get("owned_native_memory_guard_offsets", ())
+        or int(derived.get("guard_instruction_offset", -1)) == guard
+        and int(derived.get("target_code_offset", -1)) == target
+        and int(derived.get("unit_exit_offset", -1)) == target
+    )
+    matched = tuple(
+        paired
+        for paired in exits
+        if paired.cache_cutpoint.boundary_contract_id == contract_id
+    )
+    if (
+        target != cache_end
+        or not cache_start <= guard < target
+        or not guard_owned
+        or contract_id in {item.entry_anchor_id for item in entries}
+        or len(matched) != 1
+        or matched[0].exit_kind is not MprojCutpointKind.UNIT_SUCCESSOR
+        or matched[0].cache_cutpoint.cache_code_offset != target
+        or matched[0].cache_cutpoint.key != key
+        or len(matched[0].source_cutpoints) != 1
+        or matched[0].source_cutpoints[0].key != key
+        or source_instructions[-1].guest_pc + source_instructions[-1].size
+        != key.guest_pc
+        or source_instructions[-1].isa_state is not key.isa_state
+    ):
+        raise MprojCacheError(
+            "MPROJ_UNIT_PAIRING: internal predicate join boundary differs"
+        )
 
 
 def _embedded_digest(name: str, value: dict[str, Any]) -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import platform
 import tempfile
@@ -19,6 +20,7 @@ from armport.io import (
 from armport.mproj_block_anchors import (
     MPROJ_BLOCK_ANCHOR_LIVE_STATE,
     MprojBlockAnchor,
+    mproj_unit_entry_anchor_claim_matches,
 )
 from armport.extract import scan_elf
 from armport.mproj_bridge import (
@@ -97,6 +99,7 @@ from armport.mproj_emulator import (
     _source_predicated_instruction_trace_record,
     _source_fp_compare_transfer_index,
     _unpaired_trailing_gpr_definition,
+    _validate_native_memory_guard,
     _validate_entry_load_materializations,
     _validate_entry_register_materializations,
     _validate_fp_transfer_cache_shape,
@@ -121,6 +124,7 @@ from armport.mproj_cfg import (
     normalized_cfg_effect_digest,
     pair_cfg_regions,
     pair_state_bound_return_cfg_regions,
+    source_control_descriptor,
     source_path_infeasibility_certificates,
     source_control_flow_region,
 )
@@ -148,9 +152,14 @@ from armport.mproj_verification_builder import (
     _build_general_cfg_whole_fragment_unit,
     _cache_control_flow_region,
     _coalesce_exclusive_monitor_delimiters,
+    _coalesce_native_predicate_guard_delimiters,
+    _coalesce_owned_predicate_guard_regions,
+    _coalesce_terminal_predicate_control_region,
     _entry_to_helper_subfragments,
     _metadata_unit_delimiters,
     _ordered_memory_access_contracts,
+    _owned_metadata_predicate_guards,
+    _pair_metadata_cfg_exit_boundaries,
     _paired_fault_metadata,
     _relevant_state_obligations,
     _recover_entry_to_first_direct_call,
@@ -159,6 +168,7 @@ from armport.mproj_verification_builder import (
     _source_control_flow_region,
     _source_memory_is_immutable_literal_only,
     _typed_memory_access_descriptors,
+    _unit_anchor_ids,
     build_mproj_verification_units,
     validate_mproj_verification_unit_construction,
 )
@@ -172,6 +182,7 @@ from armport.mproj_unit_campaign import (
     _materialize_directed_path_state,
     _materialize_memory_access_state,
     _materialize_matching_runtime_fault_page,
+    _relaxable_directed_fault_address_overrides,
     _materialize_state_bound_return_state,
     _materialize_unit_campaign_state,
     _plan_entry_load_values,
@@ -208,6 +219,7 @@ from armport.mproj_source_ownership import (
 from armport.mproj_runtime_contracts import (
     build_immutable_literal_contracts,
     MprojImmutableLiteralContract,
+    MprojExitContract,
     MprojHelperEntryContract,
     MprojRuntimeContractRegistry,
     MprojRuntimeRegisterContract,
@@ -2212,7 +2224,7 @@ class MilestoneRTests(unittest.TestCase):
                 {"type": "register", "name": "s15"},
             ],
         }
-        with self.assertRaisesRegex(MprojCacheError, "FP instruction differs"):
+        with self.assertRaisesRegex(MprojCacheError, "unexplained intervening FP definition"):
             _materialize_cache_unit_vector_live_ins(
                 engine=Engine(),
                 unit=SimpleNamespace(
@@ -2610,6 +2622,38 @@ class MilestoneRTests(unittest.TestCase):
                             cache_start=0,
                             cache_end=len(code),
                             normalized_effects=(effect,),
+                        ),
+                        decoded=decoded(code),
+                        vector_image=bytes(vector),
+                    )
+
+        predicated = conversion("vcvtlo.f32.u32", "s8", "s14")
+        guarded_code = bytes.fromhex("42000054c4da217e")
+        guarded = _materialize_cache_unit_vector_live_ins(
+            engine=Engine(),
+            unit=SimpleNamespace(
+                cache_start=0,
+                cache_end=len(guarded_code),
+                normalized_effects=(predicated,),
+            ),
+            decoded=decoded(guarded_code),
+            vector_image=bytes(vector),
+        )
+        self.assertEqual(guarded["s8"].host_register, 4)
+        for code in (
+            bytes.fromhex("43000054c4da217e"),  # same, not inverse condition
+            bytes.fromhex("22000054c4da217e"),  # branch does not span conversion
+        ):
+            with self.subTest(predicated_near_miss=code[:4].hex()):
+                with self.assertRaisesRegex(
+                    MprojCacheError, "predicated FP inverse guard differs"
+                ):
+                    _materialize_cache_unit_vector_live_ins(
+                        engine=Engine(),
+                        unit=SimpleNamespace(
+                            cache_start=0,
+                            cache_end=len(code),
+                            normalized_effects=(predicated,),
                         ),
                         decoded=decoded(code),
                         vector_image=bytes(vector),
@@ -3842,7 +3886,8 @@ class MilestoneRTests(unittest.TestCase):
         import capstone
         from armport.mproj_fp_semantics import (
             MPROJ_FP_SEMANTICS_VERSION, MPROJ_FP_EXTENDED_PRECISIONS_VERSION,
-            MPROJ_FP_F64_ACCUMULATES_VERSION, mproj_fp_semantics_version,
+            MPROJ_FP_F64_ACCUMULATES_VERSION, MPROJ_FP_ORDERED_ACCUMULATES_VERSION,
+            mproj_fp_semantics_version,
         )
 
         decoder = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN)
@@ -3877,7 +3922,11 @@ class MilestoneRTests(unittest.TestCase):
             extended = effect("vabs.f64", ("d8", "d10"))
             self.assertEqual(mproj_fp_semantics_version((extended,)), MPROJ_FP_EXTENDED_PRECISIONS_VERSION)
             for effects in ((item, extended), (extended, item)):
-                self.assertEqual(mproj_fp_semantics_version(iter(effects)), MPROJ_FP_F64_ACCUMULATES_VERSION)
+                self.assertEqual(
+                    mproj_fp_semantics_version(iter(effects)),
+                    MPROJ_FP_ORDERED_ACCUMULATES_VERSION
+                    if effects[0] is extended else MPROJ_FP_F64_ACCUMULATES_VERSION,
+                )
             self.assertEqual(mproj_fp_semantics_version((effect(base + ".f32", ("s8", "s10", "s12")),)), MPROJ_FP_SEMANTICS_VERSION)
             for bad in (
                 effect(base + "ne.f64", ("d8", "d10", "d12")),
@@ -4176,6 +4225,35 @@ class MilestoneRTests(unittest.TestCase):
             effects=(literal,), attach_literal_contracts=True,
         )
         self.assertEqual(source.vector_image, cache.vector_image)
+
+        predicated_literal = {
+            **literal,
+            "mnemonic": "vldrlo",
+        }
+        for cpsr in (0x10, 0x2000_0010):
+            with self.subTest(
+                predicated_literal="loaded" if cpsr == 0x10 else "suppressed"
+            ):
+                source, cache = self._run_synthetic_fp_unit(
+                    source_code=bytes.fromhex("004a9f3d1eff2fe100000000"),
+                    cache_code=bytes.fromhex(
+                        "42000054e003271ec0035fd6"
+                    ),
+                    effects=(predicated_literal,),
+                    vector_image=bytes(range(256)),
+                    cpsr=cpsr,
+                    attach_literal_contracts=True,
+                )
+                self.assertEqual(source.vector_image, cache.vector_image)
+        with self.assertRaisesRegex(
+            MprojCacheError, "predicated FP inverse guard differs"
+        ):
+            self._run_synthetic_fp_unit(
+                source_code=bytes.fromhex("004a9f3d1eff2fe100000000"),
+                cache_code=bytes.fromhex("43000054e003271ec0035fd6"),
+                effects=(predicated_literal,),
+                attach_literal_contracts=True,
+            )
 
         near_misses = (
             bytes.fromhex("293840bd20292b1ec0035fd6"),  # non-SP load
@@ -6640,6 +6718,117 @@ class MilestoneRTests(unittest.TestCase):
             8,
         )
 
+    def test_directed_cfg_recipe_uses_constant_shifted_load_index(self) -> None:
+        def solve(
+            *, base_register: str, index_register: str,
+            shift: str, seed: int, amount: int,
+        ):
+            instructions = tuple(
+                MprojSourceInstruction(
+                    0x1C80 + ordinal * 4, MprojIsaState.ARM, 4
+                )
+                for ordinal in range(5)
+            )
+            effects = (
+                {
+                    "side": "arm32_source", "mnemonic": "movs",
+                    "register_reads": [],
+                    "register_writes": [index_register, "cpsr"],
+                    "operands": [
+                        {"type": "register", "name": index_register},
+                        {"type": "immediate", "value": seed},
+                    ],
+                },
+                {
+                    "side": "arm32_source", "mnemonic": shift,
+                    "register_reads": [index_register],
+                    "register_writes": [index_register, "cpsr"],
+                    "operands": [
+                        {"type": "register", "name": index_register},
+                        {"type": "register", "name": index_register},
+                        {"type": "immediate", "value": amount},
+                    ],
+                },
+                {
+                    "side": "arm32_source", "mnemonic": "ldr",
+                    "register_reads": [base_register, index_register],
+                    "register_writes": ["r0"],
+                    "operands": [
+                        {"type": "register", "name": "r0"},
+                        {
+                            "type": "memory", "base": base_register,
+                            "index": index_register, "displacement": 0,
+                            "scale": 1, "shift_type": 0, "shift_value": 0,
+                        },
+                    ],
+                    "writeback": False,
+                },
+                {
+                    "side": "arm32_source", "mnemonic": "cmp",
+                    "register_reads": ["r0"], "register_writes": ["cpsr"],
+                    "operands": [
+                        {"type": "register", "name": "r0"},
+                        {"type": "immediate", "value": 0},
+                    ],
+                    "flags": {"writes_nzcv": True},
+                },
+                {
+                    "side": "arm32_source", "mnemonic": "beq",
+                    "register_reads": ["cpsr"], "register_writes": ["pc"],
+                    "operands": [],
+                    "control_flow": {
+                        "kind": "conditional_direct_branch",
+                        "mnemonic": "beq", "target_guest_pc": 0x1D80,
+                    },
+                },
+            )
+            return instructions, effects, build_directed_path_recipes(
+                source_instructions=instructions, effects=effects
+            )
+
+        for case in (
+            {"base_register": "r5", "index_register": "r4",
+             "shift": "lsls", "seed": 234, "amount": 1},
+            {"base_register": "r7", "index_register": "r2",
+             "shift": "lsrs", "seed": 288, "amount": 2},
+        ):
+            with self.subTest(case=case):
+                _, _, (recipes, rejected) = solve(**case)
+                self.assertEqual(rejected, ())
+                self.assertEqual(
+                    {item.desired_outcome for item in recipes},
+                    {"taken", "fallthrough"},
+                )
+                taken = next(
+                    item for item in recipes
+                    if item.desired_outcome == "taken"
+                )
+                self.assertIn(
+                    0, dict(taken.guest_data_u32_overrides).values()
+                )
+
+        instructions, effects, _ = solve(
+            base_register="r5", index_register="r4",
+            shift="lsls", seed=234, amount=1,
+        )
+        dynamic_shift = list(effects)
+        dynamic_shift[1] = {
+            **dynamic_shift[1],
+            "mnemonic": "lsl",
+            "register_reads": ["r4", "r3"],
+            "register_writes": ["r4"],
+            "operands": [
+                {"type": "register", "name": "r4"},
+                {"type": "register", "name": "r4"},
+                {"type": "register", "name": "r3"},
+            ],
+        }
+        near_miss, near_miss_rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=tuple(dynamic_shift)
+        )
+        self.assertEqual(near_miss, ())
+        self.assertEqual(len(near_miss_rejected), 2)
+
     def test_directed_cfg_recipe_accounts_for_push_stack_prefix(self) -> None:
         instructions = tuple(
             MprojSourceInstruction(0x1D00 + ordinal * 4, MprojIsaState.ARM, 4)
@@ -8361,6 +8550,314 @@ class MilestoneRTests(unittest.TestCase):
         )
         self.assertTrue(all(item.vector_u32_overrides for item in final))
 
+    def test_directed_cfg_recipe_recovers_rotated_immediate_carry(self) -> None:
+        cases = (
+            (
+                "tst", "bne", 0x100,
+                [
+                    {"type": "register", "name": "r3"},
+                    {"type": "immediate", "value": 0x100},
+                ],
+            ),
+            (
+                "ands", "rsbmi", -0x8000_0000,
+                [
+                    {"type": "register", "name": "r3"},
+                    {"type": "register", "name": "r0"},
+                    {"type": "immediate", "value": -0x8000_0000},
+                ],
+            ),
+        )
+        for ordinal, (writer, consumer, _immediate, operands) in enumerate(cases):
+            base = 0x2900 + ordinal * 0x100
+            instructions = tuple(
+                MprojSourceInstruction(
+                    base + index * 4, MprojIsaState.ARM, 4
+                )
+                for index in range(2)
+            )
+            effects = (
+                {
+                    "side": "arm32_source", "mnemonic": writer,
+                    "register_reads": ["r3"] if writer == "tst" else ["r0"],
+                    "register_writes": ["cpsr"] if writer == "tst" else ["r3"],
+                    "operands": operands,
+                },
+                {
+                    "side": "arm32_source", "mnemonic": consumer,
+                    "register_reads": ["cpsr"],
+                    "register_writes": ["pc"] if consumer.startswith("b") else ["r0"],
+                    "operands": (
+                        []
+                        if consumer.startswith("b")
+                        else [
+                            {"type": "register", "name": "r0"},
+                            {"type": "register", "name": "r0"},
+                            {"type": "immediate", "value": 0},
+                        ]
+                    ),
+                    **(
+                        {
+                            "control_flow": {
+                                "kind": "conditional_direct_branch",
+                                "mnemonic": consumer,
+                                "target_guest_pc": base + 0x40,
+                            }
+                        }
+                        if consumer.startswith("b")
+                        else {}
+                    ),
+                },
+            )
+            recipes, rejected = build_directed_path_recipes(
+                source_instructions=instructions, effects=effects
+            )
+            self.assertEqual(rejected, ())
+            self.assertEqual(
+                {
+                    item.desired_outcome
+                    for item in recipes
+                    if item.branch_guest_pc == base + 4
+                },
+                {"taken", "fallthrough"},
+            )
+
+        malformed = list(effects)
+        malformed[0] = {
+            **malformed[0],
+            "mnemonic": "tst",
+            "register_reads": ["r3"],
+            "register_writes": ["cpsr"],
+            "operands": [
+                {"type": "register", "name": "r3"},
+                {"type": "immediate", "value": 0x1234_5678},
+            ],
+        }
+        malformed[1] = {
+            **malformed[1],
+            "mnemonic": "bne",
+            "register_writes": ["pc"],
+            "operands": [],
+            "control_flow": {
+                "kind": "conditional_direct_branch", "mnemonic": "bne",
+                "target_guest_pc": 0x2B40,
+            },
+        }
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=tuple(malformed)
+        )
+        self.assertFalse(
+            any(item.branch_guest_pc == 0x2A04 for item in recipes)
+        )
+        self.assertEqual(len(rejected), 2)
+
+    def test_directed_cfg_recipe_keeps_predicated_addend_nzcv(self) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(0x2C00 + index * 4, MprojIsaState.ARM, 4)
+            for index in range(4)
+        )
+        effects = (
+            {
+                "side": "arm32_source", "mnemonic": "rsbeq",
+                "register_reads": ["r5"], "register_writes": ["r5"],
+                "operands": [
+                    {"type": "register", "name": "r5"},
+                    {"type": "register", "name": "r5"},
+                    {"type": "immediate", "value": 0},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "add",
+                "register_reads": ["r2", "r5"], "register_writes": ["r2"],
+                "operands": [
+                    {"type": "register", "name": "r2"},
+                    {"type": "register", "name": "r5"},
+                    {"type": "register", "name": "r2"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "cmp",
+                "register_reads": ["r2"], "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "r2"},
+                    {"type": "immediate", "value": 0},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "movle",
+                "register_reads": ["cpsr"], "register_writes": ["r2"],
+                "operands": [
+                    {"type": "register", "name": "r2"},
+                    {"type": "immediate", "value": 0},
+                ],
+            },
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=effects
+        )
+        self.assertEqual(rejected, ())
+        final = [item for item in recipes if item.branch_guest_pc == 0x2C0C]
+        self.assertEqual(
+            {item.desired_outcome for item in final}, {"taken", "fallthrough"}
+        )
+        self.assertTrue(all(item.nzcv_override is not None for item in final))
+
+        unsupported = list(effects)
+        unsupported[0] = {
+            **unsupported[0],
+            "mnemonic": "muleq",
+            "register_reads": ["r5", "r6"],
+            "operands": [
+                {"type": "register", "name": "r5"},
+                {"type": "register", "name": "r5"},
+                {"type": "register", "name": "r6"},
+            ],
+        }
+        near_miss, near_miss_rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=tuple(unsupported)
+        )
+        self.assertFalse(
+            any(item.branch_guest_pc == 0x2C0C for item in near_miss)
+        )
+        self.assertEqual(
+            sum(
+                item.get("guest_pc") == 0x2C0C
+                for item in near_miss_rejected
+            ),
+            2,
+        )
+
+    def test_directed_cfg_recipe_interprets_f32_f64_sqrt_chain(self) -> None:
+        mnemonics = (
+            "vldr", "vmla.f32", "vcvt.f64.f32", "vsqrt.f64",
+            "vcvt.f32.f64", "vmul.f32", "vcmpe.f32", "vmrs",
+            "vmovhi.f32",
+        )
+        instructions = tuple(
+            MprojSourceInstruction(0x2D00 + index * 4, MprojIsaState.ARM, 4)
+            for index in range(len(mnemonics))
+        )
+        effects = (
+            {
+                "side": "arm32_source", "mnemonic": "vldr",
+                "register_reads": ["r4"], "register_writes": ["s14"],
+                "operands": [
+                    {"type": "register", "name": "s14"},
+                    {
+                        "type": "memory", "base": "r4", "index": None,
+                        "displacement": 4, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vmla.f32",
+                "register_reads": ["s14", "s15"],
+                "register_writes": ["s15"],
+                "operands": [
+                    {"type": "register", "name": "s15"},
+                    {"type": "register", "name": "s14"},
+                    {"type": "register", "name": "s14"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vcvt.f64.f32",
+                "register_reads": ["s15"], "register_writes": ["d7"],
+                "operands": [
+                    {"type": "register", "name": "d7"},
+                    {"type": "register", "name": "s15"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vsqrt.f64",
+                "register_reads": ["d7"], "register_writes": ["d7"],
+                "operands": [
+                    {"type": "register", "name": "d7"},
+                    {"type": "register", "name": "d7"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vcvt.f32.f64",
+                "register_reads": ["d7"], "register_writes": ["s15"],
+                "operands": [
+                    {"type": "register", "name": "s15"},
+                    {"type": "register", "name": "d7"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vmul.f32",
+                "register_reads": ["s12", "s15"],
+                "register_writes": ["s15"],
+                "operands": [
+                    {"type": "register", "name": "s15"},
+                    {"type": "register", "name": "s15"},
+                    {"type": "register", "name": "s12"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vcmpe.f32",
+                "register_reads": ["s13", "s15"],
+                "register_writes": ["fpscr_nzcv"],
+                "operands": [
+                    {"type": "register", "name": "s15"},
+                    {"type": "register", "name": "s13"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vmrs",
+                "register_reads": ["fpscr_nzcv"],
+                "register_writes": ["cpsr"],
+                "operands": [
+                    {"type": "register", "name": "apsr_nzcv"},
+                    {"type": "register", "name": "fpscr"},
+                ],
+            },
+            {
+                "side": "arm32_source", "mnemonic": "vmovhi.f32",
+                "register_reads": ["s13"], "register_writes": ["s15"],
+                "operands": [
+                    {"type": "register", "name": "s15"},
+                    {"type": "register", "name": "s13"},
+                ],
+            },
+        )
+        recipes, rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=effects
+        )
+        self.assertEqual(rejected, ())
+        final = [item for item in recipes if item.branch_guest_pc == 0x2D20]
+        self.assertEqual(
+            {item.desired_outcome for item in final}, {"taken", "fallthrough"}
+        )
+        self.assertTrue(
+            all(item.derivation == "forward_exact_f32_path_inputs" for item in final)
+        )
+
+        unsupported = list(effects)
+        unsupported[3] = {
+            **unsupported[3],
+            "mnemonic": "vdiv.f64",
+            "register_reads": ["d6", "d7"],
+            "operands": [
+                {"type": "register", "name": "d7"},
+                {"type": "register", "name": "d7"},
+                {"type": "register", "name": "d6"},
+            ],
+        }
+        near_miss, near_miss_rejected = build_directed_path_recipes(
+            source_instructions=instructions, effects=tuple(unsupported)
+        )
+        self.assertFalse(
+            any(item.branch_guest_pc == 0x2D20 for item in near_miss)
+        )
+        self.assertEqual(
+            sum(
+                item.get("guest_pc") == 0x2D20
+                for item in near_miss_rejected
+            ),
+            2,
+        )
+
     def test_directed_cfg_recipe_keeps_loaded_vldr_bases_and_values_distinct(
         self,
     ) -> None:
@@ -9014,6 +9511,63 @@ class MilestoneRTests(unittest.TestCase):
         self.assertEqual(first_address & -0x1000, second_address & -0x1000)
         self.assertGreaterEqual(first_address, GUEST_DATA_BASE)
         self.assertGreaterEqual(second_address, GUEST_DATA_BASE)
+
+    def test_directed_fault_address_relocation_requires_exact_cmp_branch(self) -> None:
+        register = lambda name: {"type": "register", "name": name}
+        immediate = lambda value: {"type": "immediate", "value": value}
+        compare = {
+            "side": "arm32_source",
+            "guest_pc": "0x1000",
+            "mnemonic": "cmp",
+            "operands": [register("r3"), immediate(0)],
+        }
+        branch = {
+            "side": "arm32_source",
+            "guest_pc": "0x1004",
+            "mnemonic": "bhs",
+            "control_flow": {
+                "kind": "conditional_direct_branch",
+                "mnemonic": "bhs",
+            },
+        }
+        recipe = MprojDirectedPathRecipe.create(
+            target_outcome_id="a" * 64,
+            branch_guest_pc=0x1004,
+            desired_outcome="taken",
+            gpr_overrides={3: 1},
+            vector_u32_overrides={},
+            guest_data_u32_overrides={},
+            nzcv_override=None,
+            derivation="test",
+        )
+        access = {
+            "source_address": {
+                "base": "r3",
+                "index": None,
+                "displacement": 8,
+            },
+        }
+        self.assertEqual(
+            _relaxable_directed_fault_address_overrides(
+                recipe=recipe,
+                effects=(compare, branch),
+                accesses=(access,),
+            ),
+            frozenset({3}),
+        )
+        for effects, changed_access in (
+            (({**compare, "mnemonic": "tst"}, branch), access),
+            ((compare, {"side": "arm32_source", "mnemonic": "mov"}, branch), access),
+            ((compare, branch), {"source_address": {"base": "r2"}}),
+        ):
+            with self.subTest(near_miss=(effects, changed_access)):
+                self.assertFalse(
+                    _relaxable_directed_fault_address_overrides(
+                        recipe=recipe,
+                        effects=effects,
+                        accesses=(changed_access,),
+                    )
+                )
 
     def test_joint_fault_solver_materializes_every_free_address_register(self) -> None:
         recipe = generate_mproj_state_recipes(0x4E5334)[0]
@@ -10382,6 +10936,572 @@ class MilestoneRTests(unittest.TestCase):
             exact_anchors={0x28: first, 0x2C: rebound},
         )
         self.assertEqual(len(rebound_delimiters), 3)
+
+    def test_metadata_delimiters_keep_complete_native_predicate_guard(self) -> None:
+        entry = MprojDispatchKey(0x1000, MprojIsaState.ARM, 7)
+        load_key = MprojDispatchKey(0x1004, MprojIsaState.ARM, 7)
+        store_key = MprojDispatchKey(0x1008, MprojIsaState.ARM, 7)
+        exit_key = MprojDispatchKey(0x100C, MprojIsaState.ARM, 7)
+        load_anchor = SimpleNamespace(key=load_key)
+        store_anchor = SimpleNamespace(key=store_key)
+        instructions = (
+            MprojSourceInstruction(0x1004, MprojIsaState.ARM, 4),
+            MprojSourceInstruction(0x1008, MprojIsaState.ARM, 4),
+        )
+
+        def effect(pc: int, mnemonic: str, destination: str) -> dict[str, Any]:
+            body = {
+                "side": "arm32_source",
+                "guest_pc": f"0x{pc:x}",
+                "isa_state": "arm",
+                "size": 4,
+                "mnemonic": mnemonic,
+                "register_reads": ["r1", "cpsr"],
+                "register_writes": [destination] if mnemonic.startswith("ldr") else [],
+                "operands": [
+                    {"type": "register", "name": destination},
+                    {
+                        "type": "memory", "base": "r1", "index": None,
+                        "displacement": 0, "scale": 1,
+                        "shift_type": 0, "shift_value": 0,
+                    },
+                ],
+                "writeback": False,
+            }
+            return {**body, "effect_id": stable_digest(body)}
+
+        load = effect(0x1004, "ldrbne", "r3")
+        store = effect(0x1008, "strne", "r3")
+        effects = {
+            instructions[0].identity: load,
+            instructions[1].identity: store,
+        }
+        exit_contract = MprojExitContract.create(
+            cutpoint_kind=MprojCutpointKind.FRAGMENT_EXIT,
+            key=exit_key,
+            edge_id="1" * 64,
+            target_kind="validated_fragment_entry",
+            target_code_offset=0x30,
+            target_code_sha256="2" * 64,
+            stop_rule="before_exact_dispatch_target",
+            source_sha256="3" * 64,
+            cache_sha256="4" * 64,
+            runtime_sha256="5" * 64,
+        )
+        delimiters = (
+            (0x20, entry, None),
+            (0x28, load_key, load_anchor),
+            (0x2C, store_key, store_anchor),
+        )
+        # B.EQ skips the complete LDRB/STR pair to the declared exit.
+        code = bytes.fromhex("1f2003d560000054a31d4039830000b9")
+        merged, proofs = _coalesce_native_predicate_guard_delimiters(
+            delimiters=delimiters,
+            fragment_code=code,
+            fragment_start=0x20,
+            source_instructions=instructions,
+            instruction_effects=effects,
+            exit_contracts=(exit_contract,),
+        )
+        self.assertEqual([item[0] for item in merged], [0x20, 0x24, 0x30])
+        self.assertIs(merged[1][2], load_anchor)
+        self.assertIs(merged[2][2], exit_contract)
+        self.assertEqual(proofs[0x24]["source_instruction_count"], 2)
+
+        # Production shape: the source continues with an unconditional branch,
+        # while the native inverse guard joins exactly after both accesses.
+        # That exact join is a legal unit end but not a reusable entry anchor.
+        branch_instruction = MprojSourceInstruction(
+            0x100C, MprojIsaState.ARM, 4
+        )
+        branch_effect = {
+            "side": "arm32_source",
+            "guest_pc": "0x100c",
+            "isa_state": "arm",
+            "size": 4,
+            "mnemonic": "b",
+            "register_reads": [],
+            "register_writes": ["pc"],
+            "operands": [{"type": "immediate", "value": 0xF00}],
+            "control_flow": {
+                "kind": "unconditional_direct_branch",
+                "mnemonic": "b",
+                "target_guest_pc": 0xF00,
+            },
+        }
+        branch_effect = {
+            **branch_effect,
+            "effect_id": stable_digest(branch_effect),
+        }
+        internal, internal_proofs = (
+            _coalesce_native_predicate_guard_delimiters(
+                delimiters=delimiters,
+                fragment_code=code,
+                fragment_start=0x20,
+                source_instructions=(*instructions, branch_instruction),
+                instruction_effects={
+                    **effects,
+                    branch_instruction.identity: branch_effect,
+                },
+                exit_contracts=(),
+            )
+        )
+        self.assertEqual([item[0] for item in internal], [0x20, 0x24, 0x30])
+        self.assertEqual(internal[2][1], exit_key)
+        self.assertEqual(internal[2][2].as_record()["boundary_scope"], "end_only")
+        self.assertEqual(
+            internal_proofs[0x24]["end_boundary_scope"], "end_only"
+        )
+
+        conditional_branch = {
+            **branch_effect,
+            "mnemonic": "bne",
+            "control_flow": {
+                **branch_effect["control_flow"],
+                "kind": "conditional_direct_branch",
+                "mnemonic": "bne",
+            },
+        }
+        conditional_branch["effect_id"] = stable_digest(conditional_branch)
+        conditional_join, conditional_join_proofs = (
+            _coalesce_native_predicate_guard_delimiters(
+                delimiters=delimiters,
+                fragment_code=code,
+                fragment_start=0x20,
+                source_instructions=(*instructions, branch_instruction),
+                instruction_effects={
+                    **effects,
+                    branch_instruction.identity: conditional_branch,
+                },
+                exit_contracts=(),
+            )
+        )
+        self.assertEqual([item[0] for item in conditional_join], [0x20, 0x24, 0x30])
+        self.assertEqual(conditional_join_proofs[0x24]["target_code_offset"], 0x30)
+
+        # A later exact anchor must not suppress the already complete guarded
+        # group merely because an ordinary control-flow suffix cannot be
+        # folded into that group.  Stop before the unpredicated suffix and
+        # retain the later anchor independently.
+        later_key = MprojDispatchKey(0x1010, MprojIsaState.ARM, 7)
+        later_anchor = SimpleNamespace(key=later_key)
+        later_delimiters = (*delimiters, (0x38, later_key, later_anchor))
+        later_join, later_join_proofs = (
+            _coalesce_native_predicate_guard_delimiters(
+                delimiters=later_delimiters,
+                fragment_code=code + bytes.fromhex("020000141f2003d5"),
+                fragment_start=0x20,
+                source_instructions=(*instructions, branch_instruction),
+                instruction_effects={
+                    **effects, branch_instruction.identity: branch_effect,
+                },
+                exit_contracts=(),
+            )
+        )
+        self.assertEqual(
+            [item[0] for item in later_join], [0x20, 0x24, 0x30, 0x38]
+        )
+        self.assertEqual(later_join_proofs[0x24]["unit_exit_offset"], 0x30)
+        self.assertIs(later_join[-1][2], later_anchor)
+
+        # The next instruction's condition is irrelevant when stopping before
+        # it; a native target beyond the proved source boundary is not.
+        unsupported_join, unsupported_join_proofs = (
+            _coalesce_native_predicate_guard_delimiters(
+                delimiters=delimiters,
+                fragment_code=code[:4] + bytes.fromhex("80000054") + code[8:],
+                fragment_start=0x20,
+                source_instructions=(*instructions, branch_instruction),
+                instruction_effects={
+                    **effects, branch_instruction.identity: conditional_branch,
+                },
+                exit_contracts=(),
+            )
+        )
+        self.assertEqual(unsupported_join, delimiters)
+        self.assertFalse(unsupported_join_proofs)
+
+        # A real lowering can join after the final guarded access, execute an
+        # unconditional flag-only suffix, and stop immediately before the
+        # next inverse guard. Both guarded groups must remain independently
+        # materializable from their first fault anchors.
+        compare_instruction = MprojSourceInstruction(
+            0x100C, MprojIsaState.ARM, 4
+        )
+        next_load_instruction = MprojSourceInstruction(
+            0x1010, MprojIsaState.ARM, 4
+        )
+        next_store_instruction = MprojSourceInstruction(
+            0x1014, MprojIsaState.ARM, 4
+        )
+        compare_effect = {
+            "side": "arm32_source",
+            "guest_pc": "0x100c",
+            "isa_state": "arm",
+            "size": 4,
+            "mnemonic": "cmp",
+            "register_reads": ["r4"],
+            "register_writes": ["cpsr"],
+            "operands": [
+                {"type": "register", "name": "r4"},
+                {"type": "immediate", "value": 0},
+            ],
+        }
+        compare_effect = {
+            **compare_effect,
+            "effect_id": stable_digest(compare_effect),
+        }
+        joined_instructions = (
+            *instructions,
+            compare_instruction,
+            next_load_instruction,
+            next_store_instruction,
+        )
+        next_load = effect(0x1010, "ldrbne", "r3")
+        next_store = effect(0x1014, "strne", "r3")
+        joined_effects = {
+            **effects,
+            compare_instruction.identity: compare_effect,
+            next_load_instruction.identity: next_load,
+            next_store_instruction.identity: next_store,
+        }
+        next_load_anchor = SimpleNamespace(key=MprojDispatchKey(
+            0x1010, MprojIsaState.ARM, 7
+        ))
+        next_store_anchor = SimpleNamespace(key=MprojDispatchKey(
+            0x1014, MprojIsaState.ARM, 7
+        ))
+        joined_exit = MprojExitContract.create(
+            cutpoint_kind=MprojCutpointKind.FRAGMENT_EXIT,
+            key=MprojDispatchKey(0x1018, MprojIsaState.ARM, 7),
+            edge_id="6" * 64,
+            target_kind="validated_fragment_entry",
+            target_code_offset=0x40,
+            target_code_sha256="7" * 64,
+            stop_rule="before_exact_dispatch_target",
+            source_sha256="3" * 64,
+            cache_sha256="4" * 64,
+            runtime_sha256="5" * 64,
+        )
+        joined_delimiters = (
+            (0x20, entry, None),
+            (0x28, load_key, load_anchor),
+            (0x2C, store_key, store_anchor),
+            (0x38, next_load_anchor.key, next_load_anchor),
+            (0x3C, next_store_anchor.key, next_store_anchor),
+        )
+        joined_code = bytes.fromhex(
+            "1f2003d560000054a31d4039830000b9"
+            "9f00007160000054a31d4039830000b9"
+        )
+        joined, joined_proofs = _coalesce_native_predicate_guard_delimiters(
+            delimiters=joined_delimiters,
+            fragment_code=joined_code,
+            fragment_start=0x20,
+            source_instructions=joined_instructions,
+            instruction_effects=joined_effects,
+            exit_contracts=(joined_exit,),
+        )
+        self.assertEqual(
+            [item[0] for item in joined], [0x20, 0x24, 0x34, 0x40]
+        )
+        self.assertEqual(joined_proofs[0x24]["target_code_offset"], 0x30)
+        self.assertEqual(joined_proofs[0x24]["unit_exit_offset"], 0x34)
+        self.assertEqual(
+            joined_proofs[0x24]["guarded_source_instruction_count"], 2
+        )
+        self.assertEqual(joined_proofs[0x24]["source_instruction_count"], 3)
+
+        predicated_compare = {
+            **compare_effect,
+            "mnemonic": "cmpne",
+        }
+        predicated_compare["effect_id"] = stable_digest(predicated_compare)
+        unsupported_effects = {
+            **joined_effects,
+            compare_instruction.identity: predicated_compare,
+        }
+        unsupported, unsupported_proofs = (
+            _coalesce_native_predicate_guard_delimiters(
+                delimiters=joined_delimiters,
+                fragment_code=joined_code,
+                fragment_start=0x20,
+                source_instructions=joined_instructions,
+                instruction_effects=unsupported_effects,
+                exit_contracts=(joined_exit,),
+            )
+        )
+        self.assertNotIn(0x24, unsupported_proofs)
+        self.assertIn(0x28, [item[0] for item in unsupported])
+
+        anchor = SimpleNamespace(
+            anchor_id="anchor",
+            owner_record_id="owner",
+            owner_fragment_index=7,
+            cache_code_offset=0x28,
+            binding_profile_id="binding",
+            live_state=("r0-r14",),
+            key=load_key,
+        )
+        unit = SimpleNamespace(
+            entry_cutpoints=(
+                SimpleNamespace(entry_anchor_id="anchor", key=load_key),
+            ),
+            pairing_proof={"derived_native_guard_entry": proofs[0x24]},
+            owner_record_id="owner",
+            owner_fragment_index=7,
+            cache_start=0x24,
+            cache_end=0x30,
+            binding_profile_id="binding",
+            live_in=("r0-r14",),
+        )
+        self.assertTrue(mproj_unit_entry_anchor_claim_matches(unit, anchor))
+        self.assertFalse(
+            mproj_unit_entry_anchor_claim_matches(
+                SimpleNamespace(
+                    **{
+                        **unit.__dict__,
+                        "pairing_proof": {
+                            "derived_native_guard_entry": {
+                                **proofs[0x24],
+                                "target_code_offset": 0x34,
+                            }
+                        },
+                    }
+                ),
+                anchor,
+            )
+        )
+
+        for label, changed_code, changed_effects in (
+            ("wrong_branch", bytes.fromhex("1f2003d561000054a31d4039830000b9"), effects),
+            ("mixed_condition", code, {**effects, instructions[1].identity: effect(0x1008, "streq", "r3")}),
+        ):
+            with self.subTest(near_miss=label):
+                unchanged, rejected = _coalesce_native_predicate_guard_delimiters(
+                    delimiters=delimiters,
+                    fragment_code=changed_code,
+                    fragment_start=0x20,
+                    source_instructions=instructions,
+                    instruction_effects=changed_effects,
+                    exit_contracts=(exit_contract,),
+                )
+                self.assertEqual(unchanged, delimiters)
+                self.assertFalse(rejected)
+
+    def test_metadata_predicate_region_keeps_preceding_entry_and_setup(self) -> None:
+        import capstone
+
+        # ARM: LDR; ORRNE; STRNE; LDRNE; STR.
+        # A64: LDR; B.EQ join; ORR; STR; LDR; join: STR.
+        code = bytes.fromhex(
+            "a40040b98000005463000032230000b9220040b9a20000b9"
+        )
+        decoder = capstone.Cs(
+            capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+        )
+        decoder.detail = True
+        decoded = {item.address: item for item in decoder.disasm(code, 0x20)}
+        self.assertEqual(decoded[0x24].mnemonic, "b.eq")
+        self.assertEqual(decoded[0x24].operands[0].imm, 0x34)
+        self.assertEqual(decoded[0x28].mnemonic, "orr")
+        instructions = tuple(
+            MprojSourceInstruction(0x1000 + index * 4, MprojIsaState.ARM, 4)
+            for index in range(5)
+        )
+        effects = []
+        for item, mnemonic, register, base in zip(
+            instructions, ("ldr", "orrne", "strne", "ldrne", "str"),
+            ("r4", "r3", "r3", "r2", "r2"),
+            ("r5", "r3", "r1", "r1", "r5"), strict=True,
+        ):
+            operands = [
+                {"type": "register", "name": register},
+                {"type": "memory", "base": base, "index": None,
+                 "displacement": 0, "scale": 1,
+                 "shift_type": 0, "shift_value": 0},
+            ]
+            if mnemonic == "orrne":
+                operands = [
+                    {"type": "register", "name": "r3"},
+                    {"type": "register", "name": "r3"},
+                    {"type": "immediate", "value": 1},
+                ]
+            body = {
+                "side": "arm32_source", "guest_pc": f"0x{item.guest_pc:x}",
+                "isa_state": "arm", "size": 4, "mnemonic": mnemonic,
+                "register_reads": [base, "cpsr"],
+                "register_writes": [register] if not mnemonic.startswith("str") else [],
+                "operands": operands, "writeback": False,
+            }
+            effects.append({**body, "effect_id": stable_digest(body)})
+        # The fragment entry is already materializable. The setup has no
+        # metadata anchor of its own, so the group must retain that entry.
+        delimiters = tuple(
+            (offset, MprojDispatchKey(pc, MprojIsaState.ARM, 7), None)
+            for offset, pc in ((0x20, 0x1000), (0x2C, 0x1008),
+                               (0x30, 0x100C), (0x34, 0x1010))
+        )
+        arguments = dict(
+            delimiters=delimiters, fragment_code=code, fragment_start=0x20,
+            source_instructions=instructions,
+            instruction_effects=dict(zip(
+                (item.identity for item in instructions), effects, strict=True
+            )),
+        )
+        self.assertEqual(
+            _coalesce_owned_predicate_guard_regions(**arguments),
+            (delimiters[0], delimiters[-1]),
+        )
+        final_arguments = {
+            **arguments, "delimiters": delimiters[:-1],
+            "source_boundaries": frozenset({(0x1010, MprojIsaState.ARM)}),
+        }
+        final_group = _coalesce_owned_predicate_guard_regions(**final_arguments)
+        self.assertEqual([item[0] for item in final_group], [0x20, 0x34])
+        self.assertEqual(final_group[-1][1].guest_pc, 0x1010)
+        self.assertEqual(final_group[-1][2].as_record()["boundary_scope"], "end_only")
+        self.assertEqual(_coalesce_owned_predicate_guard_regions(**{
+            **final_arguments, "source_boundaries": frozenset(),
+        }), delimiters[:-1])
+        accesses = tuple(
+            {
+                **cache_memory_events(decoded[offset])[0],
+                "cache_instruction_offset": offset,
+                "source_condition": "ne",
+                "source_effect_id": effects[index]["effect_id"],
+                "source_guest_pc": effects[index]["guest_pc"],
+                "cache_event_subordinal": 0, "source_event_subordinal": 0,
+                "source_event_count": 1,
+            }
+            for index, offset in ((2, 0x2C), (3, 0x30))
+        )
+        self.assertEqual(_owned_metadata_predicate_guards(
+            cache_code=code[:20], cache_start=0x20, cache_end=0x34,
+            memory_accesses=accesses,
+        ), (0x24,))
+        _validate_native_memory_guard(
+            decoded[0x24], accesses, decoded, cache_end=0x34,
+            source_effects=tuple(effects),
+        )
+        wrong_branch = code[:4] + bytes.fromhex("81000054") + code[8:]
+        self.assertEqual(_coalesce_owned_predicate_guard_regions(
+            **{**arguments, "fragment_code": wrong_branch}
+        ), delimiters)
+        self.assertIsNone(_owned_metadata_predicate_guards(
+            cache_code=wrong_branch[:20], cache_start=0x20, cache_end=0x34,
+            memory_accesses=accesses,
+        ))
+        shifted = copy.deepcopy(effects)
+        shifted[1]["operands"][1]["shift_type"] = 1
+        shifted[1]["operands"][1]["shift_value"] = 2
+        for changed_accesses, changed_effects in (
+            (accesses[1:], effects),  # unaccounted native store
+            (accesses, shifted),     # unsupported shifted source companion
+        ):
+            with self.subTest(near_miss=changed_accesses == accesses):
+                with self.assertRaisesRegex(MprojCacheError, "native guard is not proved"):
+                    _validate_native_memory_guard(
+                        decoded[0x24], changed_accesses, decoded, cache_end=0x34,
+                        source_effects=tuple(changed_effects),
+                    )
+
+    def test_native_memory_guard_validates_every_predicated_access_group(self) -> None:
+        import capstone
+
+        decoder = capstone.Cs(
+            capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+        )
+        decoder.detail = True
+        instructions = tuple(decoder.disasm(
+            bytes.fromhex("60000054a31d4039830000b9"), 0x24
+        ))
+        decoded = {item.address: item for item in instructions}
+        accesses = []
+        for ordinal, instruction in enumerate(instructions[1:]):
+            native = cache_memory_events(instruction)
+            self.assertEqual(len(native), 1)
+            accesses.append({
+                **native[0],
+                "source_effect_id": str(ordinal + 1) * 64,
+                "source_guest_pc": f"0x{0x1004 + ordinal * 4:x}",
+                "source_condition": "ne",
+                "cache_instruction_offset": instruction.address,
+                "cache_event_subordinal": 0,
+                "source_event_subordinal": 0,
+                "source_event_count": 1,
+            })
+        _validate_native_memory_guard(
+            instructions[0], tuple(accesses), decoded, cache_end=0x30
+        )
+        with self.assertRaisesRegex(
+            MprojCacheError, "guard group is ambiguous"
+        ):
+            _validate_native_memory_guard(
+                instructions[0],
+                (accesses[0], {**accesses[1], "source_condition": "eq"}),
+                decoded,
+                cache_end=0x30,
+            )
+
+        combined_instructions = tuple(decoder.disasm(
+            bytes.fromhex("80000054a31d4039"), 0x24
+        ))
+        combined_decoded = {
+            item.address: item for item in combined_instructions
+        }
+        combined_access = ({
+            **accesses[0],
+            "cache_instruction_offset": 0x28,
+        },)
+        source_effects = (
+            {
+                "side": "arm32_source",
+                "effect_id": combined_access[0]["source_effect_id"],
+                "guest_pc": "0x1004",
+                "mnemonic": "ldrne",
+            },
+            {
+                "side": "arm32_source",
+                "guest_pc": "0x1008",
+                "mnemonic": "beq",
+                "control_flow": {
+                    "kind": "conditional_direct_branch",
+                    "mnemonic": "beq",
+                },
+            },
+        )
+        _validate_native_memory_guard(
+            combined_instructions[0],
+            combined_access,
+            combined_decoded,
+            cache_end=0x2c,
+            source_effects=source_effects,
+            declared_target_offsets=frozenset({0x34}),
+        )
+        for effects, targets in (
+            (source_effects, frozenset()),
+            (
+                (
+                    source_effects[0],
+                    {"side": "arm32_source", "mnemonic": "mov"},
+                    source_effects[1],
+                ),
+                frozenset({0x34}),
+            ),
+        ):
+            with self.subTest(combined_near_miss=(effects, targets)):
+                with self.assertRaisesRegex(
+                    MprojCacheError, "native guard is not proved"
+                ):
+                    _validate_native_memory_guard(
+                        combined_instructions[0],
+                        combined_access,
+                        combined_decoded,
+                        cache_end=0x2c,
+                        source_effects=effects,
+                        declared_target_offsets=targets,
+                    )
 
     def test_metadata_delimiters_keep_exclusive_pair_atomic(self) -> None:
         entry = MprojDispatchKey(0x1000, MprojIsaState.ARM, 7)
@@ -15328,6 +16448,40 @@ class MilestoneRTests(unittest.TestCase):
         self.assertIsNone(rejection)
         self.assertEqual(region.exits[0].kind, "return")
 
+    def test_source_control_descriptor_recognizes_predicated_returns(self) -> None:
+        for label, code in (
+            ("popne_pc", bytes.fromhex("7080bd18")),
+            ("bxne_lr", bytes.fromhex("1eff2f11")),
+        ):
+            with self.subTest(shape=label):
+                control = source_control_descriptor(
+                    regions=(SimpleNamespace(start=0x1000, data=code),),
+                    guest_pc=0x1000,
+                    isa_state=MprojIsaState.ARM,
+                    size=4,
+                )
+                self.assertEqual(control["kind"], "indirect_return")
+                self.assertEqual(control["mnemonic"][-2:], "ne")
+
+        no_pc = source_control_descriptor(
+            regions=(SimpleNamespace(
+                start=0x1000, data=bytes.fromhex("3000bd18")
+            ),),
+            guest_pc=0x1000,
+            isa_state=MprojIsaState.ARM,
+            size=4,
+        )
+        self.assertNotEqual(no_pc["kind"], "indirect_return")
+        bx_register = source_control_descriptor(
+            regions=(SimpleNamespace(
+                start=0x1000, data=bytes.fromhex("13ff2f11")
+            ),),
+            guest_pc=0x1000,
+            isa_state=MprojIsaState.ARM,
+            size=4,
+        )
+        self.assertEqual(bx_register["kind"], "indirect_branch")
+
     def test_cfg_backedge_splits_only_at_materializable_header(self) -> None:
         instructions = tuple(
             MprojSourceInstruction(pc, MprojIsaState.ARM, 4)
@@ -15455,6 +16609,267 @@ class MilestoneRTests(unittest.TestCase):
         )
         self.assertIsNotNone(proof)
         self.assertEqual(len(proof.edge_pairs), 1)
+
+    def test_metadata_cfg_pairing_collapses_only_identical_exit_boundaries(
+        self,
+    ) -> None:
+        source, source_rejection = build_source_cfg_region(
+            instructions=(
+                MprojSourceInstruction(0x1000, MprojIsaState.ARM, 4),
+                MprojSourceInstruction(0x1004, MprojIsaState.ARM, 4),
+            ),
+            effects=(
+                {
+                    "mnemonic": "beq",
+                    "register_writes": ["pc"],
+                    "control_flow": {
+                        "kind": "conditional_direct_branch",
+                        "target_guest_pc": 0x2000,
+                    },
+                },
+                {"mnemonic": "ldrne", "register_writes": ["r0"]},
+            ),
+            entry_guest_pc=0x1000,
+            materialized_boundaries=(0x1008, 0x2000),
+            declared_exit_guest_pcs=(0x1008, 0x2000),
+        )
+        cache, cache_rejection = build_cache_cfg_region(
+            # Outer source branch, then an inverse guard whose taken and
+            # fallthrough paths both reach the same exact normal endpoint.
+            cache_code=bytes.fromhex("0001005440000054a31d4039"),
+            cache_start=0,
+            entry_code_offset=0,
+            materialized_boundaries=(12, 32),
+            declared_exit_code_offsets=(12, 32),
+        )
+        self.assertIsNone(source_rejection)
+        self.assertIsNone(cache_rejection)
+        self.assertEqual((len(source.exits), len(cache.exits)), (2, 3))
+        pairs = _pair_metadata_cfg_exit_boundaries(
+            source_region=source,
+            cache_region=cache,
+            source_normal_exit=0x1008,
+            cache_normal_exit=12,
+        )
+        self.assertIsNotNone(pairs)
+        self.assertEqual(len(pairs), 2)
+        projection_contract_id = "6" * 64
+        projected_unit = SimpleNamespace(
+            entry_cutpoints=(),
+            paired_exits=(SimpleNamespace(
+                exit_kind=MprojCutpointKind.UNIT_SUCCESSOR,
+                cache_cutpoint=SimpleNamespace(
+                    boundary_contract_id=projection_contract_id,
+                ),
+            ),),
+            pairing_proof={
+                "metadata_cfg_exit_projection": {
+                    "boundary_contract_ids": [projection_contract_id],
+                },
+            },
+        )
+        self.assertEqual(_unit_anchor_ids((projected_unit,)), frozenset())
+
+        unpaired_cache, unpaired_rejection = build_cache_cfg_region(
+            # The extra conditional escape creates a third unique boundary;
+            # it must not be hidden by destination collapsing.
+            cache_code=bytes.fromhex(
+                "000100546000005401010054a31d4039"
+            ),
+            cache_start=0,
+            entry_code_offset=0,
+            materialized_boundaries=(16, 32, 40),
+            declared_exit_code_offsets=(16, 32, 40),
+        )
+        self.assertIsNone(unpaired_rejection)
+        self.assertIsNone(_pair_metadata_cfg_exit_boundaries(
+            source_region=source,
+            cache_region=unpaired_cache,
+            source_normal_exit=0x1008,
+            cache_normal_exit=16,
+        ))
+
+    def test_metadata_cfg_pairing_orders_lowered_terminal_exits(self) -> None:
+        source, source_rejection = build_source_cfg_region(
+            instructions=tuple(
+                MprojSourceInstruction(
+                    0x1000 + index * 4, MprojIsaState.ARM, 4
+                )
+                for index in range(3)
+            ),
+            effects=(
+                {
+                    "mnemonic": "beq", "register_writes": ["pc"],
+                    "control_flow": {
+                        "kind": "conditional_direct_branch",
+                        "target_guest_pc": 0x2000,
+                    },
+                },
+                {
+                    "mnemonic": "bne", "register_writes": ["pc"],
+                    "control_flow": {
+                        "kind": "conditional_direct_branch",
+                        "target_guest_pc": 0x3000,
+                    },
+                },
+                {
+                    "mnemonic": "bl", "register_writes": ["pc"],
+                    "control_flow": {
+                        "kind": "direct_call",
+                        "target_guest_pc": 0x4000,
+                    },
+                },
+            ),
+            entry_guest_pc=0x1000,
+            materialized_boundaries=(0x2000, 0x3000, 0x4000),
+            declared_exit_guest_pcs=(0x2000, 0x3000, 0x4000),
+        )
+        self.assertIsNone(source_rejection)
+        cache_arguments = {
+            "cache_start": 0,
+            "entry_code_offset": 0,
+            "materialized_boundaries": (0x40, 0x44, 0x48),
+            "declared_exit_code_offsets": (0x40, 0x44, 0x48),
+        }
+        cache, cache_rejection = build_cache_cfg_region(
+            # Two inverse guards each lead through one terminal direct branch;
+            # the final path is a uniquely typed call.
+            cache_code=bytes.fromhex(
+                "410000540f000014400000540e0000140e000094"
+            ),
+            **cache_arguments,
+        )
+        self.assertIsNone(cache_rejection)
+        pairs = _pair_metadata_cfg_exit_boundaries(
+            source_region=source,
+            cache_region=cache,
+            source_normal_exit=0x100C,
+            cache_normal_exit=20,
+        )
+        self.assertIsNotNone(pairs)
+        self.assertEqual(len(pairs), 3)
+
+        wrong_cache, wrong_rejection = build_cache_cfg_region(
+            # Replacing a terminal direct exit with another conditional edge
+            # makes the ordered lowering ambiguous and must fail closed.
+            cache_code=bytes.fromhex(
+                "41000054e0010054400000540e0000140e000094"
+            ),
+            **cache_arguments,
+        )
+        self.assertIsNone(wrong_rejection)
+        self.assertIsNone(_pair_metadata_cfg_exit_boundaries(
+            source_region=source,
+            cache_region=wrong_cache,
+            source_normal_exit=0x100C,
+            cache_normal_exit=20,
+        ))
+
+    def test_metadata_terminal_predicate_control_group_gets_end_only_join(
+        self,
+    ) -> None:
+        instructions = tuple(
+            MprojSourceInstruction(
+                0x1000 + index * 4, MprojIsaState.ARM, 4
+            )
+            for index in range(5)
+        )
+
+        def effect(
+            instruction: MprojSourceInstruction,
+            mnemonic: str,
+            *,
+            memory: bool = False,
+            target: int | None = None,
+        ) -> dict[str, Any]:
+            body: dict[str, Any] = {
+                "side": "arm32_source",
+                "guest_pc": f"0x{instruction.guest_pc:x}",
+                "isa_state": "arm",
+                "size": 4,
+                "mnemonic": mnemonic,
+                "register_reads": ["r1", "cpsr"],
+                "register_writes": (
+                    ["pc"] if target is not None
+                    else [] if mnemonic.startswith("str")
+                    else ["r3"]
+                ),
+                "operands": (
+                    [
+                        {"type": "register", "name": "r3"},
+                        {
+                            "type": "memory", "base": "r1", "index": None,
+                            "displacement": 0, "scale": 1,
+                            "shift_type": 0, "shift_value": 0,
+                        },
+                    ]
+                    if memory else []
+                ),
+                "writeback": False,
+            }
+            if target is not None:
+                body["control_flow"] = {
+                    "kind": "conditional_direct_branch",
+                    "mnemonic": mnemonic,
+                    "target_guest_pc": target,
+                }
+            return {**body, "effect_id": stable_digest(body)}
+
+        effects = (
+            effect(instructions[0], "ldr", memory=True),
+            effect(instructions[1], "cmp"),
+            effect(instructions[2], "ldreq", memory=True),
+            effect(instructions[3], "streq", memory=True),
+            effect(instructions[4], "beq", target=0x2000),
+        )
+        by_identity = dict(zip(
+            (item.identity for item in instructions), effects, strict=True
+        ))
+        delimiters = (
+            (0, MprojDispatchKey(0x1000, MprojIsaState.ARM, 7), None),
+            (12, MprojDispatchKey(0x1008, MprojIsaState.ARM, 7), None),
+            (16, MprojDispatchKey(0x100C, MprojIsaState.ARM, 7), None),
+        )
+        code = bytes.fromhex(
+            "a31d40391f00007181000054a31d4039830000b90b000014"
+        )
+        arguments = {
+            "delimiters": delimiters,
+            "fragment_code": code,
+            "fragment_start": 0,
+            "source_instructions": instructions,
+            "instruction_effects": by_identity,
+            "source_boundaries": frozenset({
+                (0x1014, MprojIsaState.ARM),
+                (0x2000, MprojIsaState.ARM),
+            }),
+        }
+        coalesced = _coalesce_terminal_predicate_control_region(**arguments)
+        self.assertEqual([item[0] for item in coalesced], [0, 24])
+        self.assertEqual(coalesced[-1][1].guest_pc, 0x1014)
+        self.assertEqual(
+            coalesced[-1][2].as_record()["boundary_scope"], "end_only"
+        )
+
+        wrong_effects = list(effects)
+        wrong_effects[-1] = effect(
+            instructions[-1], "bne", target=0x2000
+        )
+        for changed_code, changed_effects in (
+            (code, tuple(wrong_effects)),
+            (code[:-4] + bytes.fromhex("00010054"), effects),
+        ):
+            with self.subTest(near_miss=changed_code == code):
+                unchanged = _coalesce_terminal_predicate_control_region(**{
+                    **arguments,
+                    "fragment_code": changed_code,
+                    "instruction_effects": dict(zip(
+                        (item.identity for item in instructions),
+                        changed_effects,
+                        strict=True,
+                    )),
+                })
+                self.assertEqual(unchanged, delimiters)
 
     def test_cfg_state_bound_return_pairs_only_exact_ras_hit_miss(self) -> None:
         source, source_rejection = build_source_cfg_region(
@@ -15589,6 +17004,84 @@ class MilestoneRTests(unittest.TestCase):
                     ("a" * 64, "a" * 64),
                     ("b" * 64, "b" * 64),
                 ),
+            )
+        )
+
+    def test_cfg_predicated_return_pairs_guard_fallthrough_and_ras_split(
+        self,
+    ) -> None:
+        source, source_rejection = build_source_cfg_region(
+            instructions=(
+                MprojSourceInstruction(0x1000, MprojIsaState.ARM, 4),
+            ),
+            effects=(
+                {
+                    "mnemonic": "popne",
+                    "control_flow": {
+                        "kind": "indirect_return",
+                        "mnemonic": "popne",
+                        "target_guest_pc": None,
+                    },
+                },
+            ),
+            entry_guest_pc=0x1000,
+            materialized_boundaries=(0x1004, 0x2000),
+            declared_exit_guest_pcs=(0x1004, 0x2000),
+            return_targets={0x1000: (0x2000,)},
+        )
+        cache, cache_rejection = build_cache_cfg_region(
+            # b.eq normal; cbnz x29, resolver; ret
+            cache_code=bytes.fromhex("600000547d0000b5c0035fd6"),
+            cache_start=0,
+            entry_code_offset=0,
+            materialized_boundaries=(12, 16, 0x100),
+            declared_exit_code_offsets=(12, 16, 0x100),
+            return_targets={8: (0x100,)},
+        )
+        self.assertIsNone(source_rejection)
+        self.assertIsNone(cache_rejection)
+        assert source is not None and cache is not None
+        proof = pair_state_bound_return_cfg_regions(
+            source_region=source,
+            cache_region=cache,
+            entry_key=MprojDispatchKey(
+                0x1000, MprojIsaState.ARM, 0
+            ).as_record(),
+            binding_identity=0,
+            architectural_guest_pc=0x2000,
+            native_target_code_offset=0x100,
+            resolver_target_code_offset=16,
+            endpoint_identity_pairs=(
+                ("a" * 64, "a" * 64),
+                ("b" * 64, "b" * 64),
+                ("c" * 64, "c" * 64),
+            ),
+            architectural_fallthrough_guest_pc=0x1004,
+            normal_target_code_offset=12,
+        )
+        self.assertIsNotNone(proof)
+        assert proof is not None
+        self.assertEqual(len(proof.edge_pairs), 3)
+        self.assertEqual(len({left for left, _ in proof.edge_pairs}), 2)
+
+        self.assertIsNone(
+            pair_state_bound_return_cfg_regions(
+                source_region=source,
+                cache_region=cache,
+                entry_key=MprojDispatchKey(
+                    0x1000, MprojIsaState.ARM, 0
+                ).as_record(),
+                binding_identity=0,
+                architectural_guest_pc=0x2000,
+                native_target_code_offset=0x100,
+                resolver_target_code_offset=16,
+                endpoint_identity_pairs=(
+                    ("a" * 64, "a" * 64),
+                    ("b" * 64, "b" * 64),
+                    ("c" * 64, "c" * 64),
+                ),
+                architectural_fallthrough_guest_pc=0x1008,
+                normal_target_code_offset=12,
             )
         )
 
@@ -16677,15 +18170,23 @@ class MilestoneRTests(unittest.TestCase):
             admission["policy"]["promotion_denominator"],
             "exact_predeclared_e2_source_pc_union",
         )
+        rejection_diagnostics = []
         level1_admission = admit_mproj_pre_helper_units(
             units=(anchored_unit,),
             candidate_priority_plan=candidate_plan,
             level1=True,
+            rejection_callback=lambda unit_id, reason: rejection_diagnostics.append(
+                (unit_id, reason)
+            ),
         )
         self.assertEqual(level1_admission["selected_units"], 0)
         self.assertEqual(
             level1_admission["rejection_counts"],
             {"level1_fragment_entry_required": 1},
+        )
+        self.assertEqual(
+            rejection_diagnostics,
+            [(anchored_unit.unit_id, "level1_fragment_entry_required")],
         )
 
     def test_native_return_compares_pc_lr_sp_and_binding(self) -> None:

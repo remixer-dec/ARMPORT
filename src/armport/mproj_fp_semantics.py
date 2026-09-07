@@ -10,6 +10,10 @@ MPROJ_FP_SEMANTICS_VERSION = "arm32-vfp-neon-source-boundary-v2-exact-vmrs"
 MPROJ_FP_EXTENDED_PRECISIONS_VERSION = "arm32-vfp-source-boundary-v3-scalar-precisions"
 MPROJ_FP_F64_ACCUMULATES_VERSION = "arm32-vfp-source-boundary-v4-f64-accumulates"
 MPROJ_FP_CONVERSIONS_FUSED_VERSION = "arm32-vfp-source-boundary-v5-half-fixed-fused"
+MPROJ_FP_ORDERED_ACCUMULATES_VERSION = "arm32-vfp-source-boundary-v6-ordered-accumulates"
+MPROJ_FP_PREDICATED_CONVERSION_VERSION = (
+    "arm32-vfp-source-boundary-v7-predicated-conversion"
+)
 _F64_ACCUMULATES = frozenset({"vmla.f64", "vmls.f64", "vnmla.f64", "vnmls.f64"})
 _EXTENDED_PRECISIONS = frozenset({
     "vabs.f64", "vneg.f64", "vnmul.f64", "vsqrt.f32", "vcmp.f64", "vcmpe.f64",
@@ -153,6 +157,36 @@ def mproj_fp_unit_source_opcodes(
 
 def mproj_fp_semantics_version(effects: Iterable[Mapping[str, object]]) -> str:
     """Keep legacy plan identities stable outside the extended source boundary."""
+    effects = tuple(effects)
+    written: set[int] = set()
+
+    def vector_bytes(name: object) -> range:
+        name = str(name).lower()
+        width = {"s": 4, "d": 8, "q": 16}.get(name[:1])
+        if width is None or not name[1:].isdigit():
+            return range(0)
+        index = int(name[1:])
+        if index >= (16 if width == 16 else 32):
+            return range(0)
+        return range(index * width, (index + 1) * width)
+
+    for effect in effects:
+        if effect.get("side") != "arm32_source":
+            continue
+        base, condition, _ = normalize_mproj_fp_mnemonic(
+            str(effect.get("mnemonic", ""))
+        )
+        if base == "vcvt" and condition is not None:
+            return MPROJ_FP_PREDICATED_CONVERSION_VERSION
+        if base in {"vmla", "vmls", "vnmla", "vnmls"} and any(
+            byte in written
+            for operand in (effect.get("operands") or ())
+            if isinstance(operand, Mapping) and operand.get("type") == "register"
+            for byte in vector_bytes(operand.get("name", ""))
+        ):
+            return MPROJ_FP_ORDERED_ACCUMULATES_VERSION
+        for name in (effect.get("register_writes") or ()):
+            written.update(vector_bytes(name))
     version = MPROJ_FP_SEMANTICS_VERSION
     for effect in effects:
         if effect.get("side") != "arm32_source":
@@ -217,8 +251,10 @@ def validate_mproj_fp_source_shapes(effects: Iterable[Mapping[str, object]]) -> 
         )
         if valid:
             assert opcode is not None
-            # Predication needs an explicit select or guarded memory lowering.
-            valid = opcode.condition is None or opcode.base in {"vmov", "vldr", "vstr"}
+            # Cache admission separately proves the exact native guard.
+            valid = opcode.condition is None or opcode.base in {
+                "vmov", "vldr", "vstr", "vcvt",
+            }
             if opcode.base == "vmrs":
                 valid = valid and is_exact_vmrs_nzcv_transfer(effect)
             elif opcode.family in {"arithmetic", "accumulate", "fused_accumulate", "compare", "conversion"}:

@@ -102,9 +102,9 @@ MPROJ_UNIT_EXECUTION_PLAN_VERSION = "complete-unit-execution-plan-v1"
 MPROJ_UNIT_EXECUTION_COMPONENT_VERSIONS = {
     "core": "unit-execution-core-v3-complete-cache-admission",
     "state": "state-materialization-v1",
-    "cfg": "directed-cfg-v9-exact-predicate-cache-guards",
+    "cfg": "directed-cfg-v10-combined-predicate-cache-guards",
     "memory": "memory-materialization-v1",
-    "fault": "fault-execution-v4-joint-loaded-compare-address",
+    "fault": "fault-execution-v5-equivalent-predicate-address",
     "resolver": "resolver-materialization-v1",
     "mutation": "negative-mutation-v1",
 }
@@ -2976,13 +2976,31 @@ def _materialize_directed_fault_state(
         )
         for access in values
     }
+    fixed_overrides = dict(recipe.gpr_overrides)
+    relaxed_overrides = _relaxable_directed_fault_address_overrides(
+        recipe=recipe,
+        effects=effects,
+        accesses=values,
+    )
+    for register in relaxed_overrides:
+        fixed_overrides.pop(register, None)
     focused = _materialize_memory_access_state(
         state=directed,
         accesses=values,
         focus_fault_id=focus_fault_id,
-        fixed_gpr_overrides=dict(recipe.gpr_overrides),
+        fixed_gpr_overrides=fixed_overrides,
         elf_regions=elf_regions,
     )
+    for register in relaxed_overrides:
+        if not _directed_loaded_compare_accepts_value(
+            recipe=recipe,
+            effects=effects,
+            destination_register=f"r{register}",
+            value=focused.boundary.gpr_r0_r14[register],
+        ):
+            raise MprojCacheError(
+                "MPROJ_UNIT_FAULT_REACHABILITY: relocated predicate input differs"
+            )
     focused_load_values = _plan_entry_load_values(
         accesses=values,
         registers=focused.boundary.gpr_r0_r14,
@@ -3102,6 +3120,50 @@ def _materialize_directed_fault_state(
             focused.boundary,
             memory=tuple(item.state_record() for item in memory),
         ),
+    )
+
+
+def _relaxable_directed_fault_address_overrides(
+    *,
+    recipe: MprojDirectedPathRecipe,
+    effects: tuple[Mapping[str, Any], ...],
+    accesses: tuple[Mapping[str, Any], ...],
+) -> frozenset[int]:
+    """Find predicate inputs which an address solve may safely relocate.
+
+    The final value is checked again after solving.  This admits only an exact
+    immediate-CMP recipe for which a representative bounded pointer preserves
+    the requested edge; register relations and unsupported flag producers stay
+    fixed and fail closed.
+    """
+
+    address_registers: set[int] = set()
+    for access in accesses:
+        equation = access.get("source_entry_address_equation")
+        if isinstance(equation, Mapping) and not equation.get("load_coefficients"):
+            names = tuple((equation.get("coefficients") or {}).keys())
+        else:
+            address = access.get("source_address") or {}
+            names = tuple(
+                name for name in (address.get("base"), address.get("index"))
+                if name is not None
+            )
+        for raw_name in names:
+            name = str(raw_name).lower().partition("&")[0]
+            index = 13 if name in {"sp", "r13"} else _guest_gpr_index(name)
+            if index is not None:
+                address_registers.add(index)
+    representative = GUEST_DATA_BASE + 0x8000
+    return frozenset(
+        register
+        for register, _ in recipe.gpr_overrides
+        if register in address_registers
+        and _directed_loaded_compare_accepts_value(
+            recipe=recipe,
+            effects=effects,
+            destination_register=f"r{register}",
+            value=representative,
+        )
     )
 
 

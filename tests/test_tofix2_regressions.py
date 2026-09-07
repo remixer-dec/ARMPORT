@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import capstone
 
-from armport.io import read_json, stable_digest, write_json, write_jsonl
+from armport.io import read_json, read_jsonl, stable_digest, write_json, write_jsonl
 from armport.mproj_bridge import MprojCacheError
 from armport.mproj_campaign_evidence import bind_campaign_replay, validate_campaign_replay_binding
 from armport.mproj_coverage_scope import create_mproj_coverage_scope, validate_mproj_coverage_scope
@@ -24,6 +24,8 @@ from armport.mproj_verification_ir import validate_mproj_accepted_verification_u
 from tests import test_milestone_r as fixtures
 from tools.mproj_unit_campaign_accept import main as accept_main
 from tools.mproj_unit_campaign_run import MprojWorkerProcessError, _run_phase
+from tools.mproj_coverage_scope_freeze import _packet_instructions
+from tools.mproj_coverage_scope_cohort_freeze import freeze_scope_cohort
 
 
 def compare():
@@ -39,6 +41,131 @@ def transfer():
 
 
 class Tofix2BasicTests(unittest.TestCase):
+    def test_coverage_scope_packet_mode_flattens_arm_and_thumb_inputs(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            packets = root / "packets.jsonl"
+            write_jsonl(packets, [
+                {"function_id": "arm", "source_isa": "arm", "instructions": [
+                    {"offset": 0, "size": 4}, {"offset": 4, "size": 4},
+                ]},
+                {"function_id": "thumb", "source_isa": "thumb", "instructions": [
+                    {"offset": 0, "size": 2}, {"offset": 2, "size": 4},
+                ]},
+            ])
+            ranges = {"arm": (0x1000, 0x1008, "arm"), "thumb": (0x2000, 0x2006, "thumb")}
+            with patch("tools.mproj_coverage_scope_freeze._packet_ranges", return_value=ranges):
+                records = tuple(_packet_instructions(root / "source", packets))
+            self.assertEqual(
+                [(item["guest_pc"], item["isa_state"], item["size"]) for item in records],
+                [("0x1000", "arm", 4), ("0x1004", "arm", 4),
+                 ("0x2000", "thumb", 2), ("0x2002", "thumb", 4)],
+            )
+
+    def test_coverage_scope_cohort_freeze_is_complete_and_dependency_closed(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.write_bytes(b"scope-cohort")
+            from armport.io import sha256_file
+            source_sha256 = sha256_file(source)
+            outside = fixtures._verification_unit(
+                source_pc=0x2000, cache_start=8, exit_pc=0x2004,
+                source_sha256=source_sha256,
+            )
+            dependent = fixtures._verification_unit(
+                source_pc=0x1004, cache_start=4, exit_pc=0x1008,
+                source_sha256=source_sha256,
+                successor_unit_ids=(outside.unit_id,),
+            )
+            retained = fixtures._verification_unit(
+                source_pc=0x1000, cache_start=0, exit_pc=0x1004,
+                source_sha256=source_sha256,
+            )
+            units = root / "units.jsonl"
+            write_jsonl(units, [retained.as_record(), dependent.as_record(), outside.as_record()])
+            scope = root / "scope.json"
+            write_json(scope, create_mproj_coverage_scope(
+                source_sha256=source_sha256,
+                library="fixture.so",
+                library_key="fixture",
+                instructions=[
+                    retained.source_instructions[0].as_record(),
+                    dependent.source_instructions[0].as_record(),
+                ],
+            ))
+            arguments = dict(
+                source=source, coverage_scope=scope, units_path=units,
+                anchor_paths=(), library="fixture.so", library_key="fixture",
+                denominator=2, expected_input_units=3, expected_selected_units=1,
+                expected_selected_exact_pcs=1, expected_outside_units=1,
+                expected_mixed_units=0, expected_dependency_rejects=1,
+            )
+            report = freeze_scope_cohort(output=root / "frozen", **arguments)
+            self.assertEqual(report["selected_units"], 1)
+            frozen = tuple(read_jsonl(root / "frozen" / "units.jsonl.gz"))
+            self.assertEqual([item["unit_id"] for item in frozen], [retained.unit_id])
+            with self.assertRaisesRegex(MprojCacheError, "declared gates"):
+                freeze_scope_cohort(
+                    output=root / "near-miss", **{
+                        **arguments, "expected_dependency_rejects": 0,
+                    },
+                )
+
+    def test_coverage_scope_cohort_freeze_replaces_complete_static_owners(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            source.write_bytes(b"scope-owner-replacement")
+            from armport.io import sha256_file
+            source_sha256 = sha256_file(source)
+            retained = fixtures._verification_unit(
+                source_pc=0x1000, cache_start=0, exit_pc=0x1004,
+                source_sha256=source_sha256,
+            )
+            old = fixtures._verification_unit(
+                source_pc=0x1004, cache_start=4, exit_pc=0x1008,
+                source_sha256=source_sha256, owner_fragment_index=7,
+            )
+            new = fixtures._verification_unit(
+                source_pc=0x1004, cache_start=8, exit_pc=0x1008,
+                source_sha256=source_sha256, owner_fragment_index=7,
+            )
+            units = root / "units.jsonl"
+            regenerated = root / "regenerated.jsonl"
+            write_jsonl(units, [retained.as_record(), old.as_record()])
+            write_jsonl(regenerated, [new.as_record()])
+            scope = root / "scope.json"
+            write_json(scope, create_mproj_coverage_scope(
+                source_sha256=source_sha256, library="fixture.so",
+                library_key="fixture", instructions=[
+                    retained.source_instructions[0].as_record(),
+                    new.source_instructions[0].as_record(),
+                ],
+            ))
+            arguments = dict(
+                source=source, coverage_scope=scope, units_path=units,
+                anchor_paths=(), library="fixture.so", library_key="fixture",
+                denominator=2, expected_input_units=2,
+                expected_selected_units=2, expected_selected_exact_pcs=2,
+                expected_outside_units=0, expected_mixed_units=0,
+                expected_dependency_rejects=0,
+                regenerated_unit_paths=(regenerated,),
+                replacement_owner_fragment_indices=(7,),
+                expected_replaced_units=1, expected_regenerated_units=1,
+            )
+            report = freeze_scope_cohort(output=root / "frozen", **arguments)
+            self.assertEqual(report["replacement_owners"], 1)
+            frozen = tuple(read_jsonl(root / "frozen" / "units.jsonl.gz"))
+            self.assertEqual({item["unit_id"] for item in frozen},
+                             {retained.unit_id, new.unit_id})
+            with self.assertRaisesRegex(MprojCacheError, "regenerated owner set"):
+                freeze_scope_cohort(
+                    output=root / "near-miss", **{
+                        **arguments, "replacement_owner_fragment_indices": (8,),
+                    },
+                )
+
     def test_flag_cutpoints_and_static_compare_offsets(self):
         self.assertIsNotNone(source_fp_compare_transfer_plan((compare(), transfer())))
         for intervening in (

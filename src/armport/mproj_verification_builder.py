@@ -14,12 +14,12 @@ from __future__ import annotations
 
 import copy
 import hashlib
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .mproj_address_equations import source_entry_address_equation
 from .io import sha256_file, stable_digest
@@ -38,14 +38,18 @@ from .mproj_bridge import (
 from .mproj_dispatcher import MprojDispatchKey, MprojIsaState
 from .mproj_emulator import MprojUnicornBoundaryRunner
 from .mproj_cfg import (
+    MprojPairedCfgProof,
+    _arm_branch_condition,
     _acyclic_region_is_complete,
     _cache_control_flow_region,
     _is_conditional_direct_instruction,
+    _predicated_effect_condition,
     _source_control_descriptor,
     _source_control_flow_region,
     build_cache_cfg_region,
     build_source_cfg_region,
     normalized_cfg_effect_digest,
+    pair_cfg_edge_identities,
     pair_cfg_regions,
     pair_state_bound_resolver_cfg_regions,
     pair_state_bound_return_cfg_regions,
@@ -68,6 +72,7 @@ from .mproj_source_ownership import (
 from .mproj_runtime_contracts import (
     MprojExitContract,
     MprojRuntimeContractRegistry,
+    _canonical_state_bound_return_key,
     build_immutable_literal_contracts,
     build_mproj_exit_contract,
     build_mproj_readonly_runtime_slot_records,
@@ -93,7 +98,7 @@ from .mproj_verification_ir import (
 
 MPROJ_VERIFICATION_BUILDER_SCHEMA_VERSION = 6
 MPROJ_VERIFICATION_BUILDER_VERSION = (
-    "paired-cfg-ordered-memory-fault-contracts-v27-entry-helper-prefix"
+    "paired-cfg-ordered-memory-fault-contracts-v31-conditional-return-tail"
     "-infeasible-path-certificates"
 )
 _EMPTY_SLOT = 0xFFFF_FFFF
@@ -209,6 +214,57 @@ class _MprojPreHelperSubfragment:
     cache_code: bytes
     cache_semantics: dict[str, Any]
     attribution_method: str
+    cfg_edge_pairs: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _MprojInternalPredicateJoin:
+    """Identity-bound unit end that must never be used as an entry."""
+
+    key: MprojDispatchKey
+    cache_code_offset: int
+    guard_instruction_offset: int
+    contract_id: str
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        key: MprojDispatchKey,
+        cache_code_offset: int,
+        guard_instruction_offset: int,
+    ) -> "_MprojInternalPredicateJoin":
+        if (
+            cache_code_offset <= guard_instruction_offset
+            or cache_code_offset % 4
+            or guard_instruction_offset % 4
+        ):
+            raise MprojCacheError(
+                "MPROJ_UNIT_BUILD_INTERNAL_PREDICATE_JOIN: invalid boundary"
+            )
+        body = {
+            "method": "inverse_guard_target_source_boundary_v2",
+            "boundary_scope": "end_only",
+            "key": key.as_record(),
+            "cache_code_offset": cache_code_offset,
+            "guard_instruction_offset": guard_instruction_offset,
+        }
+        return cls(
+            key=key,
+            cache_code_offset=cache_code_offset,
+            guard_instruction_offset=guard_instruction_offset,
+            contract_id=stable_digest(body),
+        )
+
+    def as_record(self) -> dict[str, Any]:
+        body = {
+            "method": "inverse_guard_target_source_boundary_v2",
+            "boundary_scope": "end_only",
+            "key": self.key.as_record(),
+            "cache_code_offset": self.cache_code_offset,
+            "guard_instruction_offset": self.guard_instruction_offset,
+        }
+        return {**body, "contract_id": self.contract_id}
 
 
 def _unit_anchor_ids(
@@ -223,13 +279,27 @@ def _unit_anchor_ids(
         for entry in unit.entry_cutpoints
         if entry.entry_anchor_id is not None
     }
-    result.update(
-        paired.cache_cutpoint.boundary_contract_id
-        for unit in values
-        for paired in unit.paired_exits
-        if paired.exit_kind is MprojCutpointKind.UNIT_SUCCESSOR
-        and paired.cache_cutpoint.boundary_contract_id is not None
-    )
+    for unit in values:
+        non_anchor_contract_ids = {
+            str(value)
+            for value in (
+                *((unit.pairing_proof.get(
+                    "metadata_cfg_exit_projection"
+                ) or {}).get("boundary_contract_ids") or ()),
+                (unit.pairing_proof.get(
+                    "internal_predicate_join_boundary"
+                ) or {}).get("contract_id"),
+            )
+            if value is not None
+        }
+        result.update(
+            paired.cache_cutpoint.boundary_contract_id
+            for paired in unit.paired_exits
+            if paired.exit_kind is MprojCutpointKind.UNIT_SUCCESSOR
+            and paired.cache_cutpoint.boundary_contract_id is not None
+            and paired.cache_cutpoint.boundary_contract_id
+            not in non_anchor_contract_ids
+        )
     return frozenset(result)
 
 
@@ -255,6 +325,7 @@ def build_mproj_verification_units(
     ownership_cache_path: Path | None = None,
     include_raw_elf_ownership_fallback: bool = True,
     owner_fragment_indices: frozenset[int] | None = None,
+    progress_callback: Callable[[str, int, int], None] | None = None,
 ) -> MprojVerificationUnitConstruction:
     """Build every currently provable linear whole-fragment verification unit.
 
@@ -263,6 +334,10 @@ def build_mproj_verification_units(
     Construction never promotes a unit; dynamic evidence remains mandatory.
     """
 
+    def progress(stage: str, completed: int, total: int) -> None:
+        if progress_callback is not None:
+            progress_callback(stage, completed, total)
+
     source = source_path.resolve()
     _validate_cache_source_identity(cache, source)
     source_sha256 = sha256_file(source)
@@ -270,6 +345,7 @@ def build_mproj_verification_units(
     if packet_corpus_sha256 is not None:
         _sha256("packet corpus", packet_corpus_sha256)
     graph_record_ids: list[str] = []
+    progress("validate_graph", 0, 1)
     if owner_fragment_indices is None:
         graph_values = tuple(graph_records)
         graph_record_ids.extend(
@@ -300,6 +376,8 @@ def build_mproj_verification_units(
             graph_records=validated_graph_stream(),
         )
         graph_values = tuple(retained_graph_values)
+    progress("validate_graph", 1, 1)
+    progress("validate_closure", 0, 1)
     decisions = _validated_closure_decisions(
         cache=cache,
         source_sha256=source_sha256,
@@ -309,6 +387,16 @@ def build_mproj_verification_units(
         records=static_closure_records,
         owner_fragment_indices=owner_fragment_indices,
     )
+    progress("validate_closure", 1, 1)
+    fragment_decisions = {
+        int(index): value
+        for (kind, index), value in decisions.items()
+        if kind == "fragment"
+        and (
+            owner_fragment_indices is None
+            or int(index) in owner_fragment_indices
+        )
+    }
     graph_by_fragment = {
         int(record["record_index"]): record
         for record in graph_values
@@ -333,6 +421,7 @@ def build_mproj_verification_units(
         "closure_id": static_closure_report["closure_id"],
         "include_raw_elf_fallback": include_raw_elf_ownership_fallback,
     }
+    progress("load_ownership", 0, 1)
     if ownership_cache_path is not None and ownership_cache_path.is_file() and Path(
         str(ownership_cache_path) + ".manifest.json"
     ).is_file():
@@ -370,6 +459,7 @@ def build_mproj_verification_units(
                 input_identity=ownership_identity,
             )
         del packet_values
+    progress("load_ownership", 1, 1)
     # Ownership retains the fragment graph records used by construction.  Do
     # not also retain the complete graph tuple (notably all future records) or
     # a second fragment dictionary throughout the 521k-PC build.
@@ -385,12 +475,15 @@ def build_mproj_verification_units(
             tuple[dict[str, Any], ...],
         ],
     ] = {}
-    for (record_kind, fragment_index), decision in decisions.items():
-        if record_kind != "fragment" or (
-            owner_fragment_indices is not None
-            and fragment_index not in owner_fragment_indices
-        ):
-            continue
+    progress("recover_helper_prefixes", 0, len(fragment_decisions))
+    for prefix_ordinal, (fragment_index, decision) in enumerate(
+        sorted(fragment_decisions.items()), 1
+    ):
+        progress(
+            "recover_helper_prefixes",
+            prefix_ordinal - 1,
+            len(fragment_decisions),
+        )
         helper_exits = tuple(
             item
             for item in (
@@ -425,6 +518,9 @@ def build_mproj_verification_units(
         )
         if recovered is not None:
             recovered_helper_prefixes[fragment_index] = recovered
+    progress(
+        "recover_helper_prefixes", len(fragment_decisions), len(fragment_decisions)
+    )
     if recovered_helper_prefixes:
         all_source_boundaries = frozenset(
             {
@@ -447,18 +543,16 @@ def build_mproj_verification_units(
             for fragment_index, (_, effects) in recovered_helper_prefixes.items()
         },
     }
+    progress("build_runtime_contracts", 0, 1)
     runtime_contract_registry = MprojRuntimeContractRegistry.build_for_units(
         cache=cache,
         source_sha256=source_sha256,
         runtime_sha256=runtime_sha256,
-        decisions_by_fragment={
-            int(index): value
-            for (kind, index), value in decisions.items()
-            if kind == "fragment"
-        },
+        decisions_by_fragment=fragment_decisions,
         source_effects_by_fragment=runtime_source_effects,
         source_boundaries=all_source_boundaries,
     )
+    progress("build_runtime_contracts", 1, 1)
     units: list[MprojVerificationUnit] = []
     used_anchors: dict[str, MprojBlockAnchor] = {}
     rejections: list[MprojVerificationUnitRejection] = []
@@ -485,7 +579,9 @@ def build_mproj_verification_units(
         if owner_fragment_indices is None
         else sorted(set(all_active) & set(owner_fragment_indices))
     )
-    for fragment_index in active:
+    progress("construct_owners", 0, len(active))
+    for owner_ordinal, fragment_index in enumerate(active, 1):
+        progress("construct_owners", owner_ordinal - 1, len(active))
         graph_record = graph_by_fragment[fragment_index]
         decision = decisions[("fragment", fragment_index)]
         if decision.get("record_id") != graph_record.get("record_id"):
@@ -546,6 +642,29 @@ def build_mproj_verification_units(
                 profile["event_size_shapes"]
             )
         retained_metadata_units = bool(metadata_units)
+        metadata_source_keys = {
+            instruction.identity
+            for unit in metadata_units
+            for instruction in unit.source_instructions
+        }
+        metadata_needs_cfg_fallback = bool(
+            metadata_reasons[
+                "MPROJ_UNIT_BUILD_METADATA_PREDICATE_GUARD_REQUIRED"
+            ]
+            or metadata_reasons[
+                "MPROJ_UNIT_BUILD_METADATA_PREDICATE_CFG_REQUIRED"
+            ]
+            or any(
+                instruction.identity not in metadata_source_keys
+                and any(
+                    event.get("source_condition", "al") != "al"
+                    for event in _source_memory_events(effect)
+                )
+                for instruction, effect in zip(
+                    owner_instructions, owner_effects, strict=True
+                )
+            )
+        )
         if retained_metadata_units:
             helper_edge_ids = {
                 str(item.get("edge_id", ""))
@@ -583,7 +702,7 @@ def build_mproj_verification_units(
                 )
                 if item.get("target_kind") == "declared_indirect_resolver"
             }
-            if not (
+            if not metadata_needs_cfg_fallback and not (
                 helper_edge_ids
                 & runtime_contract_registry.helper_entries_by_edge.keys()
                 or native_return_edge_ids
@@ -605,6 +724,14 @@ def build_mproj_verification_units(
             (owner_instructions, owner_effects),
         )
         pre_helper_candidates = (
+            *_entry_to_metadata_cfg_subfragments(
+                cache=cache,
+                fragment_index=fragment_index,
+                source_instructions=owner_instructions,
+                source_effects=owner_effects,
+                all_source_boundaries=all_source_boundaries,
+                anchors=anchors,
+            ),
             *_entry_to_helper_subfragments(
                 cache=cache,
                 fragment_index=fragment_index,
@@ -621,6 +748,15 @@ def build_mproj_verification_units(
                 source_instructions=owner_instructions,
                 source_effects=owner_effects,
                 runtime_contract_registry=runtime_contract_registry,
+                anchors=anchors,
+            ),
+            *_entry_to_conditional_runtime_return_subfragments(
+                cache=cache,
+                fragment_index=fragment_index,
+                decision=decision,
+                source_instructions=owner_instructions,
+                source_effects=owner_effects,
+                all_source_boundaries=all_source_boundaries,
                 anchors=anchors,
             ),
             *_entry_to_runtime_resolver_subfragments(
@@ -671,6 +807,9 @@ def build_mproj_verification_units(
                 entry_key_override=pre_helper.entry_key,
                 entry_anchor=pre_helper.entry_anchor,
                 attribution_method=pre_helper.attribution_method,
+                cfg_edge_pairs_override=(
+                    pre_helper.cfg_edge_pairs or None
+                ),
             )
             if candidate_unit is not None:
                 pre_helper_unit = candidate_unit
@@ -789,6 +928,7 @@ def build_mproj_verification_units(
                 runtime_contract_registry=runtime_contract_registry,
             )
         )
+    progress("construct_owners", len(active), len(active))
 
     units.sort(key=lambda item: (item.owner_fragment_index, item.cache_start, item.unit_id))
     anchors = tuple(
@@ -953,12 +1093,14 @@ def build_mproj_verification_units(
         rejections=tuple(rejections),
         report={**body, "construction_id": stable_digest(body)},
     )
+    progress("validate_result", 0, 1)
     validate_mproj_verification_unit_construction(
         report=result.report,
         units=result.units,
         anchors=result.anchors,
         rejections=result.rejections,
     )
+    progress("validate_result", 1, 1)
     return result
 
 
@@ -1014,13 +1156,7 @@ def validate_mproj_verification_unit_construction(
         for entry in unit.entry_cutpoints
         if entry.entry_anchor_id is not None
     }
-    required_anchor_ids.update(
-        paired.cache_cutpoint.boundary_contract_id
-        for unit in unit_values
-        for paired in unit.paired_exits
-        if paired.exit_kind is MprojCutpointKind.UNIT_SUCCESSOR
-        and paired.cache_cutpoint.boundary_contract_id is not None
-    )
+    required_anchor_ids.update(_unit_anchor_ids(unit_values))
     reason_counts = Counter(item.reason_code for item in rejection_values)
     if (
         report.get("active_fragments") != len(owner_indices)
@@ -1046,7 +1182,7 @@ def validate_mproj_verification_unit_construction(
         raise MprojCacheError("MPROJ_UNIT_BUILD_REPORT: accounting differs")
 
 
-def _build_metadata_linear_units(
+def _build_metadata_linear_units_variant(
     *,
     cache: MprojCache,
     source_path: Path,
@@ -1062,6 +1198,7 @@ def _build_metadata_linear_units(
     anchors: tuple[MprojBlockAnchor, ...],
     metadata_events: tuple[Any, ...],
     runtime_contract_registry: MprojRuntimeContractRegistry,
+    coalesce_owned_predicate_regions: bool,
 ) -> tuple[
     tuple[MprojVerificationUnit, ...],
     Counter[str],
@@ -1150,13 +1287,76 @@ def _build_metadata_linear_units(
         source_instructions=source_instructions,
         instruction_effects=instruction_effects,
     )
+    exit_contracts = tuple(
+        contract
+        for required_exit in (
+            ((decision.get("dependencies") or {}).get("cfg") or {}).get(
+                "required_exits", ()
+            )
+        )
+        if (
+            contract := build_mproj_exit_contract(
+                required_exit=required_exit,
+                graph_record=graph_record,
+                dispatcher_index=cache,
+                metadata_index=None,
+                runtime_contract_registry=runtime_contract_registry,
+            )
+        )
+        is not None
+    )
+    delimiters, derived_guard_entries = (
+        _coalesce_native_predicate_guard_delimiters(
+            delimiters=delimiters,
+            fragment_code=fragment.code,
+            fragment_start=fragment_start,
+            source_instructions=source_instructions,
+            instruction_effects=instruction_effects,
+            exit_contracts=exit_contracts,
+        )
+    )
+    if coalesce_owned_predicate_regions:
+        delimiters = _coalesce_owned_predicate_guard_regions(
+            delimiters=delimiters,
+            fragment_code=fragment.code,
+            fragment_start=fragment_start,
+            source_instructions=source_instructions,
+            instruction_effects=instruction_effects,
+            source_boundaries=all_source_boundaries,
+        )
     units: list[MprojVerificationUnit] = []
     used: dict[str, MprojBlockAnchor] = {}
-    for (cache_start, start_key, start_anchor), (
+    for (cache_start, start_key, start_boundary), (
         cache_end,
         end_key,
-        end_anchor,
+        end_boundary,
     ) in zip(delimiters, delimiters[1:]):
+        # Internal predicate joins are proved unit ends, not independently
+        # materializable entries. The next real anchor starts the next slice.
+        if start_boundary is not None and not isinstance(
+            start_boundary, MprojBlockAnchor
+        ):
+            continue
+        start_anchor = (
+            start_boundary
+            if isinstance(start_boundary, MprojBlockAnchor)
+            else None
+        )
+        end_anchor = (
+            end_boundary
+            if isinstance(end_boundary, MprojBlockAnchor)
+            else None
+        )
+        end_contract = (
+            end_boundary
+            if isinstance(end_boundary, MprojExitContract)
+            else None
+        )
+        end_join = (
+            end_boundary
+            if isinstance(end_boundary, _MprojInternalPredicateJoin)
+            else None
+        )
         unit_runtime_register_contracts = tuple(
             item
             for item in runtime_register_contracts
@@ -1169,7 +1369,7 @@ def _build_metadata_linear_units(
             reasons["MPROJ_UNIT_BUILD_METADATA_ANCHOR_AMBIGUOUS"] += 1
             continue
         if (
-            end_anchor is None
+            end_boundary is None
             or start_key.bindings_index != end_key.bindings_index
             or start_key.isa_state is not end_key.isa_state
             or end_key.guest_pc <= start_key.guest_pc
@@ -1244,7 +1444,15 @@ def _build_metadata_linear_units(
             )
         )
         if source_cfg is None:
-            reasons["MPROJ_UNIT_BUILD_METADATA_SOURCE_CFG_NOT_LINEAR"] += 1
+            reasons[
+                "MPROJ_UNIT_BUILD_METADATA_PREDICATE_CFG_REQUIRED"
+                if any(
+                    event.get("source_condition", "al") != "al"
+                    for effect in source_memory_effects
+                    for event in _source_memory_events(effect)
+                )
+                else "MPROJ_UNIT_BUILD_METADATA_SOURCE_CFG_NOT_LINEAR"
+            ] += 1
             continue
 
         cache_code = cache.code_image[cache_start:cache_end]
@@ -1268,7 +1476,15 @@ def _build_metadata_linear_units(
             )
         )
         if cache_cfg is None or cache_semantics["traps"]:
-            reasons["MPROJ_UNIT_BUILD_METADATA_CACHE_CFG_NOT_LINEAR"] += 1
+            reasons[
+                "MPROJ_UNIT_BUILD_METADATA_PREDICATE_CFG_REQUIRED"
+                if any(
+                    event.get("source_condition", "al") != "al"
+                    for effect in source_memory_effects
+                    for event in _source_memory_events(effect)
+                )
+                else "MPROJ_UNIT_BUILD_METADATA_CACHE_CFG_NOT_LINEAR"
+            ] += 1
             continue
         memory = cache_semantics["memory"]
         raw_cache_has_memory = any(
@@ -1298,15 +1514,18 @@ def _build_metadata_linear_units(
                 for effect in source_memory_effects
             )
         )
+        metadata_anchor = start_anchor or end_anchor or (
+            exact_anchors.get(int(memory_contracts[0]["cache_instruction_offset"]))
+            if memory_contracts else None
+        )
+        if memory_contracts and metadata_anchor is None:
+            reasons["MPROJ_UNIT_BUILD_METADATA_MEMORY_CONTRACT_REQUIRED"] += 1
+            continue
         fault_metadata = (
             _paired_fault_metadata(
                 contracts=memory_contracts,
                 metadata_events=metadata_events,
-                metadata_sha256=(
-                    start_anchor.metadata_sha256
-                    if start_anchor is not None
-                    else end_anchor.metadata_sha256
-                ),
+                metadata_sha256=metadata_anchor.metadata_sha256,
             )
             if memory_contracts and not legacy_memory_contract
             else ()
@@ -1339,18 +1558,24 @@ def _build_metadata_linear_units(
         if source_memory_effects and not cache_has_memory and not immutable_source_literals:
             reasons["MPROJ_UNIT_BUILD_METADATA_MEMORY_PAIRING_AMBIGUOUS"] += 1
             continue
+        # A slice can contain both architectural memory and a VLDR folded to
+        # an immediate. The latter still needs its immutable source-byte proof.
+        literal_effects = tuple(
+            effect
+            for effect in source_memory_effects
+            if (events := _source_memory_events(effect))
+            and all(_source_event_is_immutable_literal(event) for event in events)
+        )
         literal_contracts = (
             build_immutable_literal_contracts(
                 source_path=source_path,
                 source_sha256=source_sha256,
-                effects=source_memory_effects,
+                effects=literal_effects,
             )
-            if immutable_source_literals
+            if literal_effects
             else ()
         )
-        if immutable_source_literals and len(literal_contracts) != len(
-            source_memory_effects
-        ):
+        if len(literal_contracts) != len(literal_effects):
             reasons["MPROJ_UNIT_BUILD_LITERAL_CONTRACT_REQUIRED"] += 1
             continue
         memory_accesses: tuple[dict[str, Any], ...] = ()
@@ -1426,11 +1651,7 @@ def _build_metadata_linear_units(
                         if start_anchor is not None
                         else None
                     ),
-                    "metadata_sha256": (
-                        start_anchor.metadata_sha256
-                        if start_anchor is not None
-                        else end_anchor.metadata_sha256
-                    ),
+                    "metadata_sha256": metadata_anchor.metadata_sha256,
                     "source_effect_id": str(memory_contract["source_effect_id"]),
                     "cache_semantics_digest": cache_semantics[
                         "instruction_semantics_digest"
@@ -1458,6 +1679,21 @@ def _build_metadata_linear_units(
             for access in memory_accesses
             for outcome in access.get("predicate_outcomes", ())
         )
+        owned_guard_offsets = _owned_metadata_predicate_guards(
+            cache_code=cache_code,
+            cache_start=cache_start,
+            cache_end=cache_end,
+            memory_accesses=memory_accesses,
+        )
+        if predicated_memory_outcome_ids and owned_guard_offsets is None:
+            # A native memory instruction is unconditional. A source
+            # predicate is admissible only when this exact unit also owns the
+            # inverse native guard which implements it. An exact preceding
+            # anchor may also own flag/register setup before that guard.
+            reasons[
+                "MPROJ_UNIT_BUILD_METADATA_PREDICATE_GUARD_REQUIRED"
+            ] += 1
+            continue
 
         entry_anchor_id = start_anchor.anchor_id if start_anchor is not None else None
         entry_kind = (
@@ -1489,28 +1725,46 @@ def _build_metadata_linear_units(
                 "source_entry": start_key.as_record(),
                 "source_exit": end_key.as_record(),
                 "entry_anchor_id": entry_anchor_id,
-                "exit_anchor_id": end_anchor.anchor_id,
+                "boundary_contract_id": (
+                    end_anchor.anchor_id
+                    if end_anchor is not None
+                    else end_contract.contract_id
+                    if end_contract is not None
+                    else end_join.contract_id
+                ),
             }
+        )
+        exit_kind = (
+            MprojCutpointKind.UNIT_SUCCESSOR
+            if end_anchor is not None or end_join is not None
+            else end_contract.cutpoint_kind
+        )
+        boundary_contract_id = (
+            end_anchor.anchor_id
+            if end_anchor is not None
+            else end_contract.contract_id
+            if end_contract is not None
+            else end_join.contract_id
         )
         cache_exit = MprojCutpoint.create(
             side=MprojCutpointSide.CACHE,
-            kind=MprojCutpointKind.UNIT_SUCCESSOR,
+            kind=exit_kind,
             key=end_key,
             live_state=MPROJ_BLOCK_ANCHOR_LIVE_STATE,
             edge_id=edge_id,
-            boundary_contract_id=end_anchor.anchor_id,
+            boundary_contract_id=boundary_contract_id,
             cache_code_offset=cache_end,
         )
         source_exit = MprojCutpoint.create(
             side=MprojCutpointSide.SOURCE,
-            kind=MprojCutpointKind.UNIT_SUCCESSOR,
+            kind=exit_kind,
             key=end_key,
             live_state=MPROJ_BLOCK_ANCHOR_LIVE_STATE,
             edge_id=edge_id,
-            boundary_contract_id=end_anchor.anchor_id,
+            boundary_contract_id=boundary_contract_id,
         )
         paired_exit = MprojPairedExit.create(
-            exit_kind=MprojCutpointKind.UNIT_SUCCESSOR,
+            exit_kind=exit_kind,
             cache_cutpoint=cache_exit,
             source_cutpoints=(source_exit,),
         )
@@ -1590,14 +1844,20 @@ def _build_metadata_linear_units(
         }
         pairing_body = {
             "method": (
-                "exact_metadata_endpoints_contextual_unique_source_ownership"
+                "exact_metadata_entry_declared_exit_native_guard_group"
+                if end_contract is not None
+                else "exact_metadata_entry_internal_predicate_join"
+                if end_join is not None
+                else "exact_metadata_endpoints_contextual_unique_source_ownership"
                 if cfg_is_linear
                 else "exact_metadata_endpoints_contextual_unique_source_ownership_cfg"
             ),
             "candidate_pairs": 1,
             "address_proximity_only": False,
             "entry_anchor_id": entry_anchor_id,
-            "exit_anchor_id": end_anchor.anchor_id,
+            "exit_anchor_id": (
+                end_anchor.anchor_id if end_anchor is not None else None
+            ),
             "source_instruction_set_digest": stable_digest(
                 [item.as_record() for item in selected]
             ),
@@ -1606,6 +1866,22 @@ def _build_metadata_linear_units(
             ],
             "source_ownership_proof": ownership_proof,
         }
+        if cache_start in derived_guard_entries:
+            pairing_body["derived_native_guard_entry"] = copy.deepcopy(
+                derived_guard_entries[cache_start]
+            )
+            pairing_body["derived_native_guard_entry"].update(
+                unit_exit_offset=cache_end,
+                source_instruction_count=len(selected),
+            )
+        if owned_guard_offsets:
+            pairing_body["owned_native_memory_guard_offsets"] = list(
+                owned_guard_offsets
+            )
+        if end_join is not None:
+            pairing_body["internal_predicate_join_boundary"] = (
+                end_join.as_record()
+            )
         cache_effect = {
             "side": "aarch64_cache",
             "instruction_semantics_digest": cache_semantics[
@@ -1693,7 +1969,8 @@ def _build_metadata_linear_units(
             },
         )
         units.append(unit)
-        used[end_anchor.anchor_id] = end_anchor
+        if end_anchor is not None:
+            used[end_anchor.anchor_id] = end_anchor
         if start_anchor is not None:
             used[start_anchor.anchor_id] = start_anchor
 
@@ -1701,6 +1978,86 @@ def _build_metadata_linear_units(
         tuple(units),
         reasons,
         tuple(used.values()),
+        tuple(memory_rejections),
+    )
+
+
+def _build_metadata_linear_units(
+    *,
+    cache: MprojCache,
+    source_path: Path,
+    source_sha256: str,
+    runtime_sha256: str,
+    graph_record: dict[str, Any],
+    graph_by_fragment: Mapping[int, dict[str, Any]],
+    ownership_index: MprojSourceOwnershipIndex,
+    decision: dict[str, Any],
+    source_instructions: tuple[MprojSourceInstruction, ...],
+    source_effects: tuple[dict[str, Any], ...],
+    all_source_boundaries: frozenset[tuple[int, MprojIsaState]],
+    anchors: tuple[MprojBlockAnchor, ...],
+    metadata_events: tuple[Any, ...],
+    runtime_contract_registry: MprojRuntimeContractRegistry,
+) -> tuple[
+    tuple[MprojVerificationUnit, ...],
+    Counter[str],
+    tuple[MprojBlockAnchor, ...],
+    tuple[dict[str, Any], ...],
+]:
+    """Build the original and expanded predicate regions monotonically.
+
+    A broader guarded interval can prove source PCs that an anchor-to-anchor
+    slice cannot, while a narrower slice may still be independently valid.
+    Build both statically declared shapes and retain their identity-distinct
+    units.  This prevents a new grouping rule from silently replacing older
+    cache-compatible units.
+    """
+
+    common = dict(
+        cache=cache,
+        source_path=source_path,
+        source_sha256=source_sha256,
+        runtime_sha256=runtime_sha256,
+        graph_record=graph_record,
+        graph_by_fragment=graph_by_fragment,
+        ownership_index=ownership_index,
+        decision=decision,
+        source_instructions=source_instructions,
+        source_effects=source_effects,
+        all_source_boundaries=all_source_boundaries,
+        anchors=anchors,
+        metadata_events=metadata_events,
+        runtime_contract_registry=runtime_contract_registry,
+    )
+    original = _build_metadata_linear_units_variant(
+        **common, coalesce_owned_predicate_regions=False
+    )
+    expanded = _build_metadata_linear_units_variant(
+        **common, coalesce_owned_predicate_regions=True
+    )
+    units_by_id = {
+        unit.unit_id: unit for result in (original, expanded) for unit in result[0]
+    }
+    anchors_by_id = {
+        anchor.anchor_id: anchor
+        for result in (original, expanded)
+        for anchor in result[2]
+    }
+    memory_rejections: list[dict[str, Any]] = []
+    for result in (original, expanded):
+        for profile in result[3]:
+            if profile not in memory_rejections:
+                memory_rejections.append(profile)
+    return (
+        tuple(sorted(
+            units_by_id.values(),
+            key=lambda unit: (unit.cache_start, unit.cache_end, unit.unit_id),
+        )),
+        original[1] | expanded[1],
+        tuple(sorted(
+            anchors_by_id.values(),
+            key=lambda anchor: (anchor.cache_code_offset, anchor.anchor_id),
+        )),
         tuple(memory_rejections),
     )
 
@@ -1734,6 +2091,1096 @@ def _metadata_unit_delimiters(
         delimiters.append((offset, anchor.key, anchor))
         previous_key = anchor.key
     return tuple(delimiters)
+
+
+def _coalesce_native_predicate_guard_delimiters(
+    *,
+    delimiters: tuple[tuple[int, MprojDispatchKey, Any], ...],
+    fragment_code: bytes,
+    fragment_start: int,
+    source_instructions: tuple[MprojSourceInstruction, ...],
+    instruction_effects: Mapping[
+        tuple[int, str, int], Mapping[str, Any]
+    ],
+    exit_contracts: tuple[MprojExitContract, ...],
+) -> tuple[
+    tuple[tuple[int, MprojDispatchKey, Any], ...],
+    dict[int, dict[str, Any]],
+]:
+    """Keep one inverse native guard and its complete lowering together.
+
+    Fault metadata anchors individual native memory instructions. A single
+    ARM predicate can guard several consecutive source memory instructions,
+    while the next exact anchor can follow an unconditional flag/register
+    completion suffix. Split at the next guard (or anchor), never inside the
+    guarded memory group. Unsupported predicates, joins, suffix effects, and
+    cache memory/control remain unchanged and are rejected by admission.
+    """
+
+    import capstone
+
+    if len(delimiters) < 2:
+        return delimiters, {}
+    decoder = capstone.Cs(
+        capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+    )
+    decoder.detail = True
+    decoded = {
+        int(item.address): item
+        for item in decoder.disasm(fragment_code, fragment_start)
+    }
+    source_by_key = {
+        (item.guest_pc, item.isa_state): (
+            item,
+            instruction_effects.get(item.identity),
+        )
+        for item in source_instructions
+    }
+    inverse = {
+        "eq": "ne", "ne": "eq", "cs": "cc", "cc": "cs",
+        "mi": "pl", "pl": "mi", "vs": "vc", "vc": "vs",
+        "hi": "ls", "ls": "hi", "ge": "lt", "lt": "ge",
+        "gt": "le", "le": "gt",
+    }
+
+    def source_memory_condition(
+        key: MprojDispatchKey,
+    ) -> tuple[MprojSourceInstruction, str] | None:
+        pair = source_by_key.get((key.guest_pc, key.isa_state))
+        if pair is None or pair[1] is None:
+            return None
+        events = _source_memory_events(pair[1])
+        conditions = {str(item.get("source_condition", "al")) for item in events}
+        if not events or len(conditions) != 1 or "al" in conditions:
+            return None
+        return pair[0], next(iter(conditions))
+
+    def inverse_guard_before(
+        offset: int, key: MprojDispatchKey,
+    ) -> Any | None:
+        source = source_memory_condition(key)
+        guard = decoded.get(offset - 4)
+        if (
+            source is None
+            or guard is None
+            or guard.mnemonic.lower() not in {
+                "b.eq", "b.ne", "b.cs", "b.hs", "b.cc", "b.lo",
+                "b.mi", "b.pl", "b.vs", "b.vc", "b.hi", "b.ls",
+                "b.ge", "b.lt", "b.gt", "b.le",
+            }
+            or len(guard.operands) != 1
+            or guard.operands[0].type != capstone.CS_OP_IMM
+        ):
+            return None
+        branch_condition = guard.mnemonic.lower().removeprefix("b.")
+        branch_condition = {"hs": "cs", "lo": "cc"}.get(
+            branch_condition, branch_condition
+        )
+        return (
+            guard
+            if inverse.get(source[1]) == branch_condition
+            and int(guard.operands[0].imm) > offset
+            else None
+        )
+
+    def suffix_is_proved(
+        *,
+        start_key: MprojDispatchKey,
+        guarded_source_end: int,
+        end_key: MprojDispatchKey,
+        condition: str,
+        guarded_cache_start: int,
+        join_offset: int,
+        unit_end: int,
+    ) -> tuple[bool, tuple[MprojSourceInstruction, ...]]:
+        interval = tuple(
+            item
+            for item in source_instructions
+            if item.isa_state is start_key.isa_state
+            and start_key.guest_pc <= item.guest_pc < end_key.guest_pc
+        )
+        tail_instructions = tuple(
+            item for item in interval if item.guest_pc >= guarded_source_end
+        )
+        tail_effects = tuple(
+            instruction_effects.get(item.identity)
+            for item in tail_instructions
+        )
+        if any(item is None for item in tail_effects):
+            return False, interval
+        seen_unconditional = False
+        guarded_tail = []
+        unconditional_tail = []
+        for effect in tail_effects:
+            assert effect is not None
+            predicate = _predicated_effect_condition(
+                str(effect.get("mnemonic", ""))
+            )
+            if (
+                _source_memory_events(effect)
+                or effect.get("control_flow")
+                or predicate not in {None, condition}
+                or seen_unconditional and predicate is not None
+            ):
+                return False, interval
+            if predicate == condition:
+                guarded_tail.append(effect)
+            else:
+                seen_unconditional = True
+                unconditional_tail.append(effect)
+
+        def neutral_cache_slice(start: int, end: int) -> bool:
+            if start > end:
+                return False
+            if start == end:
+                return True
+            semantics = _decode_a64_semantics(
+                fragment_code[
+                    start - fragment_start:end - fragment_start
+                ],
+                start=start,
+                code_targets={},
+            )
+            memory = semantics["memory"]
+            return bool(
+                semantics["fully_decoded"]
+                and not semantics["control_flow"]
+                and not semantics["traps"]
+                and not any(
+                    int(memory[name]) for name in ("read", "write", "unknown")
+                )
+            )
+
+        guarded_cache = guarded_cache_start < join_offset
+        unconditional_cache = join_offset < unit_end
+        return (
+            bool(
+                neutral_cache_slice(guarded_cache_start, join_offset)
+                and neutral_cache_slice(join_offset, unit_end)
+                and bool(guarded_tail) == guarded_cache
+                and bool(unconditional_tail) == unconditional_cache
+            ),
+            interval,
+        )
+
+    result = [delimiters[0]]
+    proofs: dict[int, dict[str, Any]] = {}
+    position = 1
+    while position < len(delimiters):
+        access_offset, start_key, start_anchor = delimiters[position]
+        source = source_memory_condition(start_key)
+        access_instruction = decoded.get(access_offset)
+        guard = inverse_guard_before(access_offset, start_key)
+        if (
+            source is None
+            or access_instruction is None
+            or not _cache_memory_events(access_instruction)
+            or guard is None
+            or int(guard.address) < result[-1][0]
+        ):
+            if result[-1] != delimiters[position]:
+                result.append(delimiters[position])
+            position += 1
+            continue
+        source_instruction, condition = source
+        target = int(guard.operands[0].imm)
+        if target <= access_offset:
+            if result[-1] != delimiters[position]:
+                result.append(delimiters[position])
+            position += 1
+            continue
+
+        group_end = position
+        last_source = source_instruction
+        while group_end < len(delimiters):
+            offset, key, _ = delimiters[group_end]
+            candidate = source_memory_condition(key)
+            native = decoded.get(offset)
+            if (
+                offset >= target
+                or candidate is None
+                or candidate[1] != condition
+                or native is None
+                or not _cache_memory_events(native)
+            ):
+                break
+            last_source = candidate[0]
+            group_end += 1
+        guarded_source_end = last_source.guest_pc + last_source.size
+        endpoint: tuple[int, MprojDispatchKey, Any] | None = None
+        endpoint_is_delimiter = False
+        endpoint_starts_guard = False
+        interval: tuple[MprojSourceInstruction, ...] = ()
+        if group_end < len(delimiters):
+            candidate = delimiters[group_end]
+            candidate_guard = inverse_guard_before(candidate[0], candidate[1])
+            endpoint_offset = (
+                int(candidate_guard.address)
+                if candidate_guard is not None
+                else candidate[0]
+            )
+            suffix_ok, interval = suffix_is_proved(
+                start_key=start_key,
+                guarded_source_end=guarded_source_end,
+                end_key=candidate[1],
+                condition=condition,
+                guarded_cache_start=(
+                    int(decoded[delimiters[group_end - 1][0]].address)
+                    + int(decoded[delimiters[group_end - 1][0]].size)
+                ),
+                join_offset=target,
+                unit_end=endpoint_offset,
+            )
+            if suffix_ok:
+                endpoint = (endpoint_offset, candidate[1], candidate[2])
+                endpoint_is_delimiter = True
+                endpoint_starts_guard = candidate_guard is not None
+        else:
+            contract = next(
+                (
+                    item
+                    for item in exit_contracts
+                    if item.target_code_offset == target
+                    and item.key.guest_pc == guarded_source_end
+                    and item.key.isa_state is start_key.isa_state
+                    and item.key.bindings_index == start_key.bindings_index
+                ),
+                None,
+            )
+            if contract is not None:
+                endpoint = (target, contract.key, contract)
+                interval = tuple(
+                    item
+                    for item in source_instructions
+                    if item.isa_state is start_key.isa_state
+                    and start_key.guest_pc <= item.guest_pc < contract.key.guest_pc
+                )
+        last_native = decoded[delimiters[group_end - 1][0]]
+        next_source = source_by_key.get(
+            (guarded_source_end, start_key.isa_state)
+        )
+        next_effect = next_source[1] if next_source is not None else None
+        next_predicate = (
+            _predicated_effect_condition(
+                str(next_effect.get("mnemonic", "")).lower()
+            )
+            if next_effect is not None
+            else None
+        )
+        if (
+            endpoint is None
+            and (
+                group_end == len(delimiters)
+                or next_effect is not None and next_predicate is None
+            )
+            and target == int(last_native.address) + int(last_native.size)
+            and (guarded_source_end, start_key.isa_state) in source_by_key
+        ):
+            join_key = MprojDispatchKey(
+                guest_pc=guarded_source_end,
+                isa_state=start_key.isa_state,
+                bindings_index=start_key.bindings_index,
+            )
+            join = _MprojInternalPredicateJoin.create(
+                key=join_key,
+                cache_code_offset=target,
+                guard_instruction_offset=int(guard.address),
+            )
+            endpoint = (target, join_key, join)
+            interval = tuple(
+                item
+                for item in source_instructions
+                if item.isa_state is start_key.isa_state
+                and start_key.guest_pc <= item.guest_pc < guarded_source_end
+            )
+        group_keys = {
+            delimiters[index][1].guest_pc
+            for index in range(position, group_end)
+        }
+        interval_memory_keys = {
+            item.guest_pc
+            for item in interval
+            if (
+                effect := instruction_effects.get(item.identity)
+            ) is not None
+            and _source_memory_events(effect)
+        }
+        if (
+            endpoint is None
+            or target < int(decoded[delimiters[group_end - 1][0]].address)
+            + int(decoded[delimiters[group_end - 1][0]].size)
+            or interval_memory_keys != group_keys
+        ):
+            if result[-1] != delimiters[position]:
+                result.append(delimiters[position])
+            position += 1
+            continue
+        guard_offset = int(guard.address)
+        start = (guard_offset, start_key, start_anchor)
+        if result[-1][0] != guard_offset:
+            result.append(start)
+        elif result[-1] != start:
+            if result[-1] != delimiters[position]:
+                result.append(delimiters[position])
+            position += 1
+            continue
+        if result[-1] != endpoint:
+            result.append(endpoint)
+        proofs[guard_offset] = {
+            "method": "immediate_inverse_guard_complete_memory_group_join_v2",
+            "anchor_cache_offset": access_offset,
+            "guard_instruction_offset": guard_offset,
+            "target_code_offset": target,
+            "unit_exit_offset": endpoint[0],
+            "source_condition": condition,
+            "source_instruction_count": len(interval),
+            "guarded_source_instruction_count": len(group_keys),
+            "end_boundary_scope": (
+                "end_only"
+                if isinstance(endpoint[2], _MprojInternalPredicateJoin)
+                else "materializable_or_declared"
+            ),
+        }
+        position = (
+            group_end
+            if endpoint_is_delimiter and endpoint_starts_guard
+            else group_end + (1 if endpoint_is_delimiter else 0)
+        )
+    return tuple(result), proofs
+
+
+def _metadata_native_inverse_guard_index(
+    *, cache_code: bytes, cache_start: int,
+) -> tuple[dict[int, Any], dict[int, dict[str, tuple[int, int]]]]:
+    """Index the nearest enclosing inverse branch at each native instruction."""
+
+    import capstone
+
+    decoder = capstone.Cs(
+        capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+    )
+    decoder.detail = True
+    decoded = {
+        int(item.address): item
+        for item in decoder.disasm(cache_code, cache_start)
+    }
+    inverse = {
+        "eq": "ne", "ne": "eq", "cs": "cc", "cc": "cs",
+        "mi": "pl", "pl": "mi", "vs": "vc", "vc": "vs",
+        "hi": "ls", "ls": "hi", "ge": "lt", "lt": "ge",
+        "gt": "le", "le": "gt",
+    }
+    active: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    enclosing: dict[int, dict[str, tuple[int, int]]] = {}
+    for offset, instruction in decoded.items():
+        at_offset = {}
+        for condition, stack in active.items():
+            while stack and stack[-1][1] <= offset:
+                stack.pop()
+            if stack:
+                at_offset[condition] = stack[-1]
+        enclosing[offset] = at_offset
+        mnemonic = instruction.mnemonic.lower()
+        if not mnemonic.startswith("b."):
+            continue
+        condition = mnemonic[2:]
+        condition = {"hs": "cs", "lo": "cc"}.get(condition, condition)
+        if (
+            condition in inverse
+            and len(instruction.operands) == 1
+            and instruction.operands[0].type == capstone.CS_OP_IMM
+        ):
+            target = int(instruction.operands[0].imm)
+            if target > offset and target % 4 == 0:
+                active[inverse[condition]].append((offset, target))
+    return decoded, enclosing
+
+
+def _owned_metadata_predicate_guards(
+    *,
+    cache_code: bytes,
+    cache_start: int,
+    cache_end: int,
+    memory_accesses: tuple[dict[str, Any], ...],
+) -> tuple[int, ...] | None:
+    """Require each predicated event's inverse guard inside this exact unit.
+
+    This is construction admission only. Runtime re-decodes complete event
+    groups and checks their companions, predicate state, and exit boundaries.
+    """
+
+    predicated = tuple(
+        item for item in memory_accesses
+        if item.get("source_condition", "al") != "al"
+    )
+    if not predicated:
+        return ()
+    _, enclosing = _metadata_native_inverse_guard_index(
+        cache_code=cache_code, cache_start=cache_start
+    )
+    owned = set()
+    for access in predicated:
+        condition = str(access.get("source_condition"))
+        condition = {"hs": "cs", "lo": "cc"}.get(condition, condition)
+        guard = enclosing.get(
+            int(access["cache_instruction_offset"]), {}
+        ).get(condition)
+        if guard is None or guard[1] > cache_end:
+            return None
+        owned.add(guard[0])
+    return tuple(sorted(owned))
+
+
+def _coalesce_owned_predicate_guard_regions(
+    *,
+    delimiters: tuple[tuple[int, MprojDispatchKey, Any], ...],
+    fragment_code: bytes,
+    fragment_start: int,
+    source_instructions: tuple[MprojSourceInstruction, ...],
+    instruction_effects: Mapping[tuple[int, str, int], Mapping[str, Any]],
+    source_boundaries: frozenset[tuple[int, MprojIsaState]] = frozenset(),
+) -> tuple[tuple[int, MprojDispatchKey, Any], ...]:
+    """Retain an existing entry before guarded setup and all enclosed accesses.
+
+    Delimiter selection introduces no new entry snapshot or semantic proof.
+    The selected interval still needs complete source ownership, paired memory,
+    closed CFGs, and owned guards in the normal metadata admission path.
+    A final complete group may use an end-only join when its last exact
+    memory anchor and decoded source boundary prove that endpoint.
+    """
+
+    decoded, enclosing = _metadata_native_inverse_guard_index(
+        cache_code=fragment_code, cache_start=fragment_start
+    )
+    source_by_key = {
+        (item.guest_pc, item.isa_state): instruction_effects.get(item.identity)
+        for item in source_instructions
+    }
+    source_items = {
+        (item.guest_pc, item.isa_state): item for item in source_instructions
+    }
+    offsets = tuple(item[0] for item in delimiters)
+    removed: set[int] = set()
+    appended: dict[int, tuple[int, MprojDispatchKey, Any]] = {}
+    for offset, key, _ in delimiters:
+        native = decoded.get(offset)
+        effect = source_by_key.get((key.guest_pc, key.isa_state))
+        if native is None or effect is None or not _cache_memory_events(native):
+            continue
+        conditions = {
+            str(item.get("source_condition", "al"))
+            for item in _source_memory_events(effect)
+        }
+        if len(conditions) != 1 or "al" in conditions:
+            continue
+        condition = next(iter(conditions))
+        condition = {"hs": "cs", "lo": "cc"}.get(condition, condition)
+        guard = enclosing.get(offset, {}).get(condition)
+        if guard is None:
+            continue
+        left = bisect_right(offsets, guard[0]) - 1
+        right = bisect_left(offsets, guard[1])
+        if left < 0:
+            continue
+        _, start_key, start_boundary = delimiters[left]
+        if right >= len(delimiters):
+            last_offset, last_key, _ = delimiters[-1]
+            last_native = decoded.get(last_offset)
+            last_source = source_items.get((last_key.guest_pc, last_key.isa_state))
+            if (
+                last_native is None or last_source is None
+                or not _cache_memory_events(last_native)
+                or last_offset + int(last_native.size) != guard[1]
+                or (last_source.guest_pc + last_source.size, last_source.isa_state)
+                not in source_boundaries
+            ):
+                continue
+            end_key = MprojDispatchKey(
+                guest_pc=last_source.guest_pc + last_source.size,
+                isa_state=last_key.isa_state,
+                bindings_index=last_key.bindings_index,
+            )
+            join = _MprojInternalPredicateJoin.create(
+                key=end_key, cache_code_offset=guard[1],
+                guard_instruction_offset=guard[0],
+            )
+            endpoint = (guard[1], end_key, join)
+            previous = appended.get(guard[1])
+            if previous is not None and previous != endpoint:
+                continue
+        else:
+            endpoint = delimiters[right]
+            _, end_key, _ = endpoint
+        if (
+            start_boundary is not None
+            and not isinstance(start_boundary, MprojBlockAnchor)
+            or start_key.bindings_index != end_key.bindings_index
+            or start_key.isa_state is not end_key.isa_state
+            or start_key.guest_pc >= end_key.guest_pc
+        ):
+            continue
+        removed.update(range(left + 1, right))
+        if right >= len(delimiters):
+            appended[endpoint[0]] = endpoint
+    return tuple(sorted(
+        (
+            *(item for index, item in enumerate(delimiters) if index not in removed),
+            *appended.values(),
+        ), key=lambda item: item[0],
+    ))
+
+
+def _pair_metadata_cfg_exit_boundaries(
+    *,
+    source_region: Any,
+    cache_region: Any,
+    source_normal_exit: int,
+    cache_normal_exit: int,
+) -> tuple[tuple[Any, Any], ...] | None:
+    """Pair unique exits after predicate lowering, never raw branch counts.
+
+    One ARM predicate can lower to an inverse native guard around several
+    instructions.  Both native guard outcomes can therefore reach the same
+    exact unit boundary even though the source CFG has one fallthrough edge.
+    Collapse only edges with an identical decoded destination.  The normal
+    endpoint is supplied by the metadata interval; every other endpoint must
+    have one unique control-flow signature on both ISAs.
+
+    This is only an endpoint projection.  The complete source/cache regions
+    remain identity-bound, and all of their branch outcomes remain mandatory
+    dynamic obligations on the resulting unit.
+    """
+
+    def grouped(region: Any) -> dict[int, tuple[Any, ...]] | None:
+        values: defaultdict[int, list[Any]] = defaultdict(list)
+        for edge in region.exits:
+            if edge.destination is None:
+                return None
+            values[int(edge.destination)].append(edge)
+        return {
+            destination: tuple(sorted(edges, key=lambda item: (
+                item.origin, item.kind, item.edge_id
+            )))
+            for destination, edges in values.items()
+        }
+
+    source_groups = grouped(source_region)
+    cache_groups = grouped(cache_region)
+    if (
+        source_groups is None
+        or cache_groups is None
+        or (source_normal_exit in source_groups)
+        != (cache_normal_exit in cache_groups)
+        or len(source_groups) != len(cache_groups)
+    ):
+        return None
+
+    def signature(edges: tuple[Any, ...]) -> tuple[str, bool] | None:
+        target_kinds = {
+            str(edge.target_kind or "ordinary") for edge in edges
+        }
+        backedges = {edge.kind == "backedge" for edge in edges}
+        if len(target_kinds) != 1 or len(backedges) != 1:
+            return None
+        return next(iter(target_kinds)), next(iter(backedges))
+
+    pairs = (
+        [(
+            source_groups[source_normal_exit][0],
+            cache_groups[cache_normal_exit][0],
+        )]
+        if source_normal_exit in source_groups
+        else []
+    )
+    source_remaining: defaultdict[tuple[str, bool], list[int]] = defaultdict(list)
+    cache_remaining: defaultdict[tuple[str, bool], list[int]] = defaultdict(list)
+    for destination, edges in source_groups.items():
+        if destination == source_normal_exit:
+            continue
+        value = signature(edges)
+        if value is None:
+            return None
+        source_remaining[value].append(destination)
+    for destination, edges in cache_groups.items():
+        if destination == cache_normal_exit:
+            continue
+        value = signature(edges)
+        if value is None:
+            return None
+        cache_remaining[value].append(destination)
+    if set(source_remaining) != set(cache_remaining):
+        return None
+    for key in sorted(source_remaining):
+        source_destinations = source_remaining[key]
+        cache_destinations = cache_remaining[key]
+        if len(source_destinations) != len(cache_destinations):
+            return None
+        source_edges = tuple(
+            source_groups[destination][0]
+            for destination in sorted(
+                source_destinations,
+                key=lambda value: source_groups[value][0].origin,
+            )
+        )
+        cache_edges = tuple(
+            cache_groups[destination][0]
+            for destination in sorted(
+                cache_destinations,
+                key=lambda value: cache_groups[value][0].origin,
+            )
+        )
+        if len(source_edges) > 1 and not (
+            all(
+                len(source_groups[destination]) == 1
+                and source_groups[destination][0].kind
+                in {"conditional_taken", "conditional_fallthrough"}
+                for destination in source_destinations
+            )
+            and all(
+                len(cache_groups[destination]) == 1
+                and cache_groups[destination][0].kind == "direct_branch"
+                for destination in cache_destinations
+            )
+        ):
+            return None
+        pairs.extend(zip(source_edges, cache_edges, strict=True))
+    return tuple(pairs)
+
+
+def _coalesce_terminal_predicate_control_region(
+    *,
+    delimiters: tuple[tuple[int, MprojDispatchKey, Any], ...],
+    fragment_code: bytes,
+    fragment_start: int,
+    source_instructions: tuple[MprojSourceInstruction, ...],
+    instruction_effects: Mapping[tuple[int, str, int], Mapping[str, Any]],
+    source_boundaries: frozenset[tuple[int, MprojIsaState]],
+) -> tuple[tuple[int, MprojDispatchKey, Any], ...]:
+    """Close a final guarded memory/control group at its exact join.
+
+    Some predicate lowerings end with a direct branch inside the guard, so the
+    final metadata anchor is one instruction before the native guard target.
+    Admit only a same-predicate source suffix ending in one conditional direct
+    branch and a native suffix ending in one unconditional direct branch.
+    The resulting join is end-only and cannot seed another unit.
+    """
+
+    import capstone
+
+    if len(delimiters) < 2:
+        return delimiters
+    decoded, enclosing = _metadata_native_inverse_guard_index(
+        cache_code=fragment_code, cache_start=fragment_start
+    )
+    source_positions = {
+        (item.guest_pc, item.isa_state): index
+        for index, item in enumerate(source_instructions)
+    }
+    offsets = tuple(item[0] for item in delimiters)
+    for position, (access_offset, access_key, _) in enumerate(delimiters[1:], 1):
+        source_index = source_positions.get(
+            (access_key.guest_pc, access_key.isa_state)
+        )
+        effect = (
+            instruction_effects.get(source_instructions[source_index].identity)
+            if source_index is not None
+            else None
+        )
+        events = _source_memory_events(effect or {})
+        conditions = {
+            str(item.get("source_condition", "al")) for item in events
+        }
+        if not events or len(conditions) != 1 or "al" in conditions:
+            continue
+        condition = next(iter(conditions))
+        condition = {"hs": "cs", "lo": "cc"}.get(condition, condition)
+        guard = enclosing.get(access_offset, {}).get(condition)
+        if guard is None:
+            continue
+        target = int(guard[1])
+        if target <= offsets[-1] or target != fragment_start + len(fragment_code):
+            continue
+        suffix_instructions = []
+        suffix_effects = []
+        for instruction in source_instructions[source_index:]:
+            candidate = instruction_effects.get(instruction.identity)
+            if candidate is None:
+                suffix_instructions = []
+                break
+            candidate_control = candidate.get("control_flow") or {}
+            predicate = (
+                _arm_branch_condition(
+                    str(candidate_control.get("mnemonic")
+                        or candidate.get("mnemonic", "")).lower()
+                )
+                if candidate_control.get("kind")
+                == "conditional_direct_branch"
+                else _predicated_effect_condition(
+                    str(candidate.get("mnemonic", ""))
+                )
+            )
+            predicate = {"hs": "cs", "lo": "cc"}.get(predicate, predicate)
+            if predicate != condition:
+                break
+            suffix_instructions.append(instruction)
+            suffix_effects.append(candidate)
+            if candidate.get("control_flow"):
+                break
+        if not suffix_instructions or len(suffix_instructions) < 2:
+            continue
+        controls = tuple(
+            item.get("control_flow") or {} for item in suffix_effects
+            if item.get("control_flow")
+        )
+        if (
+            len(controls) != 1
+            or suffix_effects[-1].get("control_flow") is None
+            or controls[0].get("kind") != "conditional_direct_branch"
+            or not isinstance(controls[0].get("target_guest_pc"), int)
+            or not any(_source_memory_events(item) for item in suffix_effects[:-1])
+        ):
+            continue
+        source_end = (
+            suffix_instructions[-1].guest_pc + suffix_instructions[-1].size
+        )
+        if (
+            (source_end, access_key.isa_state) not in source_boundaries
+            or (int(controls[0]["target_guest_pc"]), access_key.isa_state)
+            not in source_boundaries
+        ):
+            continue
+        native_suffix = tuple(
+            decoded[offset]
+            for offset in range(access_offset, target, 4)
+            if offset in decoded
+        )
+        if (
+            len(native_suffix) * 4 != target - access_offset
+            or native_suffix[-1].mnemonic.lower() != "b"
+            or len(native_suffix[-1].operands) != 1
+            or native_suffix[-1].operands[0].type != capstone.CS_OP_IMM
+            or access_offset <= int(native_suffix[-1].operands[0].imm) < target
+            or any(
+                instruction.mnemonic.lower() == "b"
+                for instruction in native_suffix[:-1]
+            )
+        ):
+            continue
+        left = bisect_right(offsets, int(guard[0])) - 1
+        if left < 0:
+            continue
+        _, start_key, start_boundary = delimiters[left]
+        if (
+            start_boundary is not None
+            and not isinstance(start_boundary, MprojBlockAnchor)
+            or start_key.isa_state is not access_key.isa_state
+            or start_key.bindings_index != access_key.bindings_index
+            or start_key.guest_pc >= source_end
+        ):
+            continue
+        end_key = MprojDispatchKey(
+            guest_pc=source_end,
+            isa_state=access_key.isa_state,
+            bindings_index=access_key.bindings_index,
+        )
+        join = _MprojInternalPredicateJoin.create(
+            key=end_key,
+            cache_code_offset=target,
+            guard_instruction_offset=int(guard[0]),
+        )
+        return (
+            *delimiters[:left + 1],
+            (target, end_key, join),
+        )
+    return delimiters
+
+
+def _entry_to_metadata_cfg_subfragments(
+    *,
+    cache: MprojCache,
+    fragment_index: int,
+    source_instructions: tuple[MprojSourceInstruction, ...],
+    source_effects: tuple[dict[str, Any], ...],
+    all_source_boundaries: frozenset[tuple[int, MprojIsaState]],
+    anchors: tuple[MprojBlockAnchor, ...],
+) -> tuple[_MprojPreHelperSubfragment, ...]:
+    """Recover exact anchored guarded regions with more than one CFG exit.
+
+    A metadata slice normally has one successor.  Predicate lowering can also
+    contain a direct source/cache branch whose other edge leaves that slice.
+    Derive both CFGs independently, require one unambiguous structural pairing,
+    and declare every paired boundary before asking the ordinary whole-CFG
+    constructor to prove effects, memory, faults, ownership, and replay.
+    """
+
+    import capstone
+
+    if (
+        not 0 <= fragment_index < len(cache.fragments)
+        or not source_instructions
+        or len(source_instructions) != len(source_effects)
+    ):
+        return ()
+    fragment = cache.fragments[fragment_index]
+    fragment_start = fragment.code_offset_instructions * 4
+    instruction_effects = {
+        instruction.identity: effect
+        for instruction, effect in zip(
+            source_instructions, source_effects, strict=True
+        )
+    }
+    anchors_by_offset: defaultdict[int, list[MprojBlockAnchor]] = defaultdict(list)
+    for anchor in anchors:
+        if anchor.owner_fragment_index == fragment_index:
+            anchors_by_offset[anchor.cache_code_offset].append(anchor)
+    exact_anchors = {
+        offset: values[0]
+        for offset, values in anchors_by_offset.items()
+        if len(values) == 1
+    }
+    delimiters = _metadata_unit_delimiters(
+        fragment_start=fragment_start,
+        entry_key=MprojDispatchKey.from_guest_id(
+            fragment.guest_id, fragment.bindings_index
+        ),
+        exact_anchors=exact_anchors,
+    )
+    delimiters = _coalesce_exclusive_monitor_delimiters(
+        delimiters=delimiters,
+        source_instructions=source_instructions,
+        instruction_effects=instruction_effects,
+    )
+    delimiters, _ = _coalesce_native_predicate_guard_delimiters(
+        delimiters=delimiters,
+        fragment_code=fragment.code,
+        fragment_start=fragment_start,
+        source_instructions=source_instructions,
+        instruction_effects=instruction_effects,
+        exit_contracts=(),
+    )
+    delimiters = _coalesce_owned_predicate_guard_regions(
+        delimiters=delimiters,
+        fragment_code=fragment.code,
+        fragment_start=fragment_start,
+        source_instructions=source_instructions,
+        instruction_effects=instruction_effects,
+        source_boundaries=all_source_boundaries,
+    )
+    delimiters = _coalesce_terminal_predicate_control_region(
+        delimiters=delimiters,
+        fragment_code=fragment.code,
+        fragment_start=fragment_start,
+        source_instructions=source_instructions,
+        instruction_effects=instruction_effects,
+        source_boundaries=all_source_boundaries,
+    )
+    boundary_positions: defaultdict[
+        tuple[int, MprojIsaState], set[int]
+    ] = defaultdict(set)
+    for index, instruction in enumerate(source_instructions):
+        boundary_positions[(instruction.guest_pc, instruction.isa_state)].add(
+            index
+        )
+        boundary_positions[
+            (instruction.guest_pc + instruction.size, instruction.isa_state)
+        ].add(index + 1)
+
+    def unique_boundary_index(key: MprojDispatchKey) -> int | None:
+        positions = boundary_positions.get((key.guest_pc, key.isa_state), ())
+        return next(iter(positions)) if len(positions) == 1 else None
+    decoder = capstone.Cs(
+        capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+    )
+    decoder.detail = True
+    result: list[_MprojPreHelperSubfragment] = []
+    for (cache_start, start_key, start_boundary), (
+        cache_end, end_key, _
+    ) in zip(delimiters, delimiters[1:]):
+        if (
+            start_boundary is not None
+            and not isinstance(start_boundary, MprojBlockAnchor)
+        ):
+            continue
+        start_index = unique_boundary_index(start_key)
+        end_index = unique_boundary_index(end_key)
+        if (
+            start_index is None
+            or end_index is None
+            or end_index <= start_index
+            or start_key.isa_state is not end_key.isa_state
+            or start_key.bindings_index != end_key.bindings_index
+        ):
+            continue
+        selected_instructions = source_instructions[start_index:end_index]
+        selected_effects = source_effects[start_index:end_index]
+        if (
+            not selected_instructions
+            or selected_instructions[-1].guest_pc
+            + selected_instructions[-1].size != end_key.guest_pc
+            or not any(
+                event.get("source_condition", "al") != "al"
+                for effect in selected_effects
+                for event in _source_memory_events(effect)
+            )
+        ):
+            continue
+        source_nodes = {item.guest_pc for item in selected_instructions}
+        source_exits = {end_key.guest_pc}
+        unsupported_source_control = False
+        for effect in selected_effects:
+            control = effect.get("control_flow") or {}
+            kind = control.get("kind")
+            target = control.get("target_guest_pc")
+            if kind in {"indirect_branch", "indirect_call", "indirect_return"}:
+                unsupported_source_control = True
+                break
+            if (
+                kind in {
+                    "conditional_direct_branch",
+                    "unconditional_direct_branch",
+                    "direct_call",
+                }
+                and isinstance(target, int)
+                and target not in source_nodes
+            ):
+                source_exits.add(target)
+        if unsupported_source_control or any(
+            (pc, start_key.isa_state) not in all_source_boundaries
+            for pc in source_exits
+        ):
+            continue
+        cache_code = fragment.code[
+            cache_start - fragment_start:cache_end - fragment_start
+        ]
+        decoded = tuple(decoder.disasm(cache_code, cache_start))
+        if len(decoded) * 4 != len(cache_code):
+            continue
+        cache_nodes = {int(item.address) for item in decoded}
+        cache_exits = {cache_end}
+        unsupported_cache_control = False
+        for instruction in decoded:
+            try:
+                groups = {
+                    instruction.group_name(group)
+                    for group in instruction.groups
+                    if instruction.group_name(group)
+                }
+            except (AttributeError, capstone.CsError):
+                unsupported_cache_control = True
+                break
+            if groups & {"ret", "return"}:
+                unsupported_cache_control = True
+                break
+            if groups & {"jump", "call"}:
+                targets = tuple(
+                    int(operand.imm)
+                    for operand in instruction.operands
+                    if operand.type == capstone.CS_OP_IMM
+                )
+                if len(targets) != 1:
+                    unsupported_cache_control = True
+                    break
+                if targets[0] not in cache_nodes:
+                    cache_exits.add(targets[0])
+        if unsupported_cache_control or len(source_exits) < 2 or len(cache_exits) < 2:
+            continue
+        source_region, _ = build_source_cfg_region(
+            instructions=selected_instructions,
+            effects=selected_effects,
+            entry_guest_pc=start_key.guest_pc,
+            materialized_boundaries=source_exits,
+            declared_exit_guest_pcs=source_exits,
+        )
+        cache_region, _ = build_cache_cfg_region(
+            cache_code=cache_code,
+            cache_start=cache_start,
+            entry_code_offset=cache_start,
+            materialized_boundaries=cache_exits,
+            declared_exit_code_offsets=cache_exits,
+        )
+        if source_region is None or cache_region is None:
+            continue
+        edge_pairs = pair_cfg_edge_identities(
+            source_region=source_region, cache_region=cache_region
+        )
+        source_exit_by_id = {item.edge_id: item for item in source_region.exits}
+        cache_exit_by_id = {item.edge_id: item for item in cache_region.exits}
+        paired_boundaries = (
+            tuple(
+                (source_exit_by_id[source_id], cache_exit_by_id[cache_id])
+                for source_id, cache_id in edge_pairs
+                if source_id in source_exit_by_id
+                and cache_id in cache_exit_by_id
+            )
+            if edge_pairs is not None
+            else _pair_metadata_cfg_exit_boundaries(
+                source_region=source_region,
+                cache_region=cache_region,
+                source_normal_exit=end_key.guest_pc,
+                cache_normal_exit=cache_end,
+            )
+        )
+        if not paired_boundaries:
+            continue
+        required_exits = []
+        for source_edge, cache_edge in paired_boundaries:
+            if (
+                source_edge.destination is None
+                or cache_edge.destination is None
+                or (
+                    int(source_edge.destination), start_key.isa_state
+                ) not in all_source_boundaries
+            ):
+                required_exits = []
+                break
+            target_key = MprojDispatchKey(
+                guest_pc=int(source_edge.destination),
+                isa_state=start_key.isa_state,
+                bindings_index=start_key.bindings_index,
+            )
+            body = {
+                "instruction_offset": int(cache_edge.origin) - fragment_start,
+                "target_kind": "metadata_internal_cfg_boundary_v1",
+                "target_code_offset": int(cache_edge.destination),
+                "selected_target_key": target_key.as_record(),
+                "source_origin_guest_pc": int(source_edge.origin),
+            }
+            required_exits.append({**body, "edge_id": stable_digest(body)})
+        if not required_exits:
+            continue
+        cache_semantics = _decode_a64_semantics(
+            cache_code,
+            start=cache_start,
+            code_targets={
+                int(item["target_code_offset"]): {
+                    "target_kind": str(item["target_kind"])
+                }
+                for item in required_exits
+            },
+        )
+        if not cache_semantics["fully_decoded"] or cache_semantics["traps"]:
+            continue
+        result.append(_MprojPreHelperSubfragment(
+            required_exits=tuple(required_exits),
+            entry_key=start_key,
+            entry_anchor=(
+                start_boundary
+                if isinstance(start_boundary, MprojBlockAnchor)
+                else None
+            ),
+            source_instructions=selected_instructions,
+            source_effects=selected_effects,
+            cache_start=cache_start,
+            cache_end=cache_end,
+            cache_code=cache_code,
+            cache_semantics=cache_semantics,
+            attribution_method="anchored_metadata_cfg_region_v1",
+            cfg_edge_pairs=tuple(
+                (source_edge.edge_id, cache_edge.edge_id)
+                for source_edge, cache_edge in paired_boundaries
+            ),
+        ))
+    return tuple(result)
 
 
 def _coalesce_exclusive_monitor_delimiters(
@@ -2305,6 +3752,294 @@ def _entry_to_runtime_return_subfragments(
     return tuple(result)
 
 
+def _entry_to_conditional_runtime_return_subfragments(
+    *,
+    cache: MprojCache,
+    fragment_index: int,
+    decision: dict[str, Any],
+    source_instructions: tuple[MprojSourceInstruction, ...],
+    source_effects: tuple[dict[str, Any], ...],
+    all_source_boundaries: frozenset[tuple[int, MprojIsaState]],
+    anchors: tuple[MprojBlockAnchor, ...],
+) -> tuple[_MprojPreHelperSubfragment, ...]:
+    """Recover a predicated ARM return and Mproj's guarded RAS tail.
+
+    Mproj lowers a predicated return to an inverse branch around the complete
+    architectural effect, followed by its private RAS hit/miss sequence.  Old
+    graph artifacts may not declare those tail exits when the source decoder
+    did not recognize predicated POP-to-PC.  Derive them only from an exact
+    metadata entry and the fully decoded three-endpoint shape.
+    """
+
+    import capstone
+
+    if (
+        not 0 <= fragment_index < len(cache.fragments)
+        or not source_instructions
+        or len(source_instructions) != len(source_effects)
+    ):
+        return ()
+    return_indices = tuple(
+        index
+        for index, effect in enumerate(source_effects)
+        if (effect.get("control_flow") or {}).get("kind") == "indirect_return"
+        and _predicated_effect_condition(
+            str(
+                (effect.get("control_flow") or {}).get("mnemonic")
+                or effect.get("mnemonic")
+                or ""
+            ).lower()
+        )
+        is not None
+    )
+    if not return_indices:
+        return ()
+    fragment = cache.fragments[fragment_index]
+    fragment_start = fragment.code_offset_instructions * 4
+    fragment_end = fragment_start + len(fragment.code)
+    entry = _key_from_record(decision["key"])
+    source_indices_by_pc: defaultdict[int, list[int]] = defaultdict(list)
+    for index, instruction in enumerate(source_instructions):
+        source_indices_by_pc[instruction.guest_pc].append(index)
+    entries: list[tuple[int, int, MprojDispatchKey, MprojBlockAnchor]] = []
+    for anchor in anchors:
+        indices = source_indices_by_pc.get(anchor.key.guest_pc, ())
+        if (
+            anchor.owner_fragment_index == fragment_index
+            and anchor.key.isa_state is entry.isa_state
+            and anchor.key.bindings_index == entry.bindings_index
+            and fragment_start <= anchor.cache_code_offset < fragment_end
+            and len(indices) == 1
+        ):
+            entries.append(
+                (anchor.cache_code_offset, indices[0], anchor.key, anchor)
+            )
+    if not entries:
+        return ()
+
+    decoder = capstone.Cs(
+        capstone.CS_ARCH_ARM64, capstone.CS_MODE_LITTLE_ENDIAN
+    )
+    decoder.detail = True
+    inverse = {
+        "eq": "ne", "ne": "eq", "cs": "cc", "cc": "cs",
+        "mi": "pl", "pl": "mi", "vs": "vc", "vc": "vs",
+        "hi": "ls", "ls": "hi", "ge": "lt", "lt": "ge",
+        "gt": "le", "le": "gt",
+    }
+    result: list[_MprojPreHelperSubfragment] = []
+    for cache_start, source_start, start_key, entry_anchor in sorted(entries):
+        eligible_returns = tuple(
+            index for index in return_indices if index >= source_start
+        )
+        if not eligible_returns:
+            continue
+        source_end = eligible_returns[0] + 1
+        selected_instructions = source_instructions[source_start:source_end]
+        selected_effects = source_effects[source_start:source_end]
+        if (
+            not selected_instructions
+            or any(
+                left.guest_pc + left.size != right.guest_pc
+                for left, right in zip(
+                    selected_instructions, selected_instructions[1:]
+                )
+            )
+            or any(
+                (effect.get("control_flow") or {}).get("kind")
+                not in {None, "indirect_return"}
+                for effect in selected_effects
+            )
+        ):
+            continue
+        return_effect = selected_effects[-1]
+        condition = _predicated_effect_condition(
+            str(
+                (return_effect.get("control_flow") or {}).get("mnemonic")
+                or return_effect.get("mnemonic")
+                or ""
+            ).lower()
+        )
+        predicates = tuple(
+            _predicated_effect_condition(str(effect.get("mnemonic", "")).lower())
+            for effect in selected_effects
+        )
+        if (
+            condition not in inverse
+            or any(value not in {None, condition} for value in predicates)
+            or not any(
+                value == condition and _source_memory_events(effect)
+                for value, effect in zip(predicates, selected_effects, strict=True)
+            )
+        ):
+            continue
+        fallthrough_pc = (
+            selected_instructions[-1].guest_pc
+            + selected_instructions[-1].size
+        )
+        if (fallthrough_pc, start_key.isa_state) not in all_source_boundaries:
+            continue
+        normal_key = MprojDispatchKey(
+            guest_pc=fallthrough_pc,
+            isa_state=start_key.isa_state,
+            bindings_index=start_key.bindings_index,
+        )
+        normal_fragments = tuple(
+            (index, candidate)
+            for index, candidate in enumerate(cache.fragments)
+            if candidate.code_offset_instructions * 4 >= cache_start
+            and MprojDispatchKey.from_guest_id(
+                candidate.guest_id, candidate.bindings_index
+            ) == normal_key
+        )
+        return_key = _canonical_state_bound_return_key(cache, start_key.as_record())
+        if (
+            len(normal_fragments) != 1
+            or return_key is None
+            or (return_key.guest_pc, return_key.isa_state)
+            not in all_source_boundaries
+        ):
+            continue
+        normal_index, normal_fragment = normal_fragments[0]
+        cache_end = normal_fragment.code_offset_instructions * 4
+        if not cache_start < cache_end <= fragment_end:
+            continue
+        cache_code = fragment.code[
+            cache_start - fragment_start:cache_end - fragment_start
+        ]
+        decoded = tuple(decoder.disasm(cache_code, cache_start))
+        if not decoded or len(decoded) * 4 != len(cache_code):
+            continue
+
+        def instruction_groups(instruction: Any) -> set[str]:
+            try:
+                return {
+                    instruction.group_name(group)
+                    for group in instruction.groups
+                    if instruction.group_name(group)
+                }
+            except (AttributeError, capstone.CsError):
+                return set()
+
+        controls = tuple(
+            instruction
+            for instruction in decoded
+            if instruction_groups(instruction) & {"jump", "call", "ret", "return"}
+        )
+        returns = tuple(
+            instruction
+            for instruction in controls
+            if instruction.mnemonic.lower().startswith("ret")
+            or instruction_groups(instruction) & {"ret", "return"}
+        )
+        guards = []
+        for instruction in controls:
+            mnemonic = instruction.mnemonic.lower()
+            branch_condition = (
+                mnemonic.removeprefix("b.")
+                if mnemonic.startswith("b.")
+                else _arm_branch_condition(mnemonic)
+            )
+            immediates = tuple(
+                int(operand.imm)
+                for operand in instruction.operands
+                if operand.type == capstone.CS_OP_IMM
+            )
+            if (
+                branch_condition == inverse[condition]
+                and immediates == (cache_end,)
+            ):
+                guards.append(instruction)
+        if (
+            len(returns) != 1
+            or int(returns[0].address) + 4 != cache_end
+            or len(guards) != 1
+        ):
+            continue
+        resolver = next(
+            (
+                instruction
+                for instruction in controls
+                if int(instruction.address) + 4 == int(returns[0].address)
+                and _is_conditional_direct_instruction(instruction)
+                and tuple(
+                    int(operand.imm)
+                    for operand in instruction.operands
+                    if operand.type == capstone.CS_OP_IMM
+                )
+            ),
+            None,
+        )
+        if resolver is None or set(controls) != {guards[0], resolver, returns[0]}:
+            continue
+        resolver_target = next(
+            int(operand.imm)
+            for operand in resolver.operands
+            if operand.type == capstone.CS_OP_IMM
+        )
+        if (
+            resolver_target in {cache_end, int(returns[0].address)}
+            or not 0 <= resolver_target <= len(cache.code_image) - 4
+            or resolver_target % 4
+        ):
+            continue
+        normal_body = {
+            "instruction_offset": int(guards[0].address) - fragment_start,
+            "target_kind": "validated_fragment_entry",
+            "target_code_offset": cache_end,
+            "target_fragment_indices": [normal_index],
+            "target_binding_indices": [normal_key.bindings_index],
+            "source_origin_guest_pc": selected_instructions[-1].guest_pc,
+        }
+        native_body = {
+            "instruction_offset": int(returns[0].address) - fragment_start,
+            "target_kind": "runtime_native_return_boundary",
+            "selected_target_key": return_key.as_record(),
+            "derivation": "decoded_conditional_return_tail_v1",
+        }
+        resolver_body = {
+            "instruction_offset": int(resolver.address) - fragment_start,
+            "target_kind": "validated_runtime_prefix_boundary",
+            "target_code_offset": resolver_target,
+            "target_code_sha256": hashlib.sha256(
+                cache.code_image[resolver_target:resolver_target + 4]
+            ).hexdigest(),
+            "selected_target_key": return_key.as_record(),
+            "resolver_path": "state_bound_return_target_v1",
+            "derivation": "decoded_conditional_return_tail_v1",
+        }
+        required_exits = tuple(
+            {**body, "edge_id": stable_digest(body)}
+            for body in (normal_body, native_body, resolver_body)
+        )
+        cache_semantics = _decode_a64_semantics(
+            cache_code,
+            start=cache_start,
+            code_targets={
+                int(item["target_code_offset"]): {
+                    "target_kind": str(item["target_kind"])
+                }
+                for item in required_exits
+                if isinstance(item.get("target_code_offset"), int)
+            },
+        )
+        if not cache_semantics["fully_decoded"] or cache_semantics["traps"]:
+            continue
+        result.append(_MprojPreHelperSubfragment(
+            required_exits=required_exits,
+            entry_key=start_key,
+            entry_anchor=entry_anchor,
+            source_instructions=selected_instructions,
+            source_effects=selected_effects,
+            cache_start=cache_start,
+            cache_end=cache_end,
+            cache_code=cache_code,
+            cache_semantics=cache_semantics,
+            attribution_method="anchored_conditional_runtime_return_v1",
+        ))
+    return tuple(result)
+
+
 def _entry_to_runtime_resolver_subfragments(
     *,
     cache: MprojCache,
@@ -2490,6 +4225,7 @@ def _build_general_cfg_whole_fragment_unit(
     entry_key_override: MprojDispatchKey | None = None,
     entry_anchor: MprojBlockAnchor | None = None,
     attribution_method: str | None = None,
+    cfg_edge_pairs_override: tuple[tuple[str, str], ...] | None = None,
 ) -> MprojVerificationUnit | None:
     """Admit an entry-bounded CFG region only when every edge pairs exactly."""
 
@@ -2526,15 +4262,29 @@ def _build_general_cfg_whole_fragment_unit(
     state_bound_return_contract_shape = (
         attribution_method is not None
         and "runtime_return" in attribution_method
-        and len(exit_contracts) == 2
+        and len(exit_contracts) in {2, 3}
         and {item.cutpoint_kind for item in exit_contracts}
-        == {MprojCutpointKind.NATIVE_RETURN, MprojCutpointKind.RUNTIME_PREFIX}
-        and len({item.key for item in exit_contracts}) == 1
+        == (
+            {MprojCutpointKind.NATIVE_RETURN, MprojCutpointKind.RUNTIME_PREFIX}
+            if len(exit_contracts) == 2
+            else {
+                MprojCutpointKind.FRAGMENT_EXIT,
+                MprojCutpointKind.NATIVE_RETURN,
+                MprojCutpointKind.RUNTIME_PREFIX,
+            }
+        )
+        and len({
+            item.key
+            for item in exit_contracts
+            if item.cutpoint_kind
+            in {MprojCutpointKind.NATIVE_RETURN, MprojCutpointKind.RUNTIME_PREFIX}
+        }) == 1
         and all(
             item.stop_rule
             in {
                 "at_state_bound_architectural_ras_return_target",
                 "state_bound_return_target_v1",
+                "before_exact_dispatch_target",
             }
             for item in exit_contracts
         )
@@ -2810,22 +4560,25 @@ def _build_general_cfg_whole_fragment_unit(
     endpoint_pairs = tuple(
         (item.contract_id, item.contract_id) for item in exit_contracts
     )
-    if memory_contracts:
-        memory_contract_identity = stable_digest(memory_contracts)
-        source_effects_id = normalized_cfg_effect_digest(
-            source_region, memory_contract=memory_contract_identity
-        )
-        cache_effects_id = normalized_cfg_effect_digest(
-            cache_region, memory_contract=memory_contract_identity
-        )
-    else:
-        # Preserve the identity of the previously admitted memory-free CFG
-        # unit.  A stronger builder may add independent units, but must not
-        # invalidate already-proved evidence by salting an unchanged proof.
-        source_effects_id = normalized_cfg_effect_digest(source_region)
-        cache_effects_id = normalized_cfg_effect_digest(cache_region)
-    if source_effects_id is None or cache_effects_id is None:
-        return None
+    source_effects_id = None
+    cache_effects_id = None
+    if cfg_edge_pairs_override is None:
+        if memory_contracts:
+            memory_contract_identity = stable_digest(memory_contracts)
+            source_effects_id = normalized_cfg_effect_digest(
+                source_region, memory_contract=memory_contract_identity
+            )
+            cache_effects_id = normalized_cfg_effect_digest(
+                cache_region, memory_contract=memory_contract_identity
+            )
+        else:
+            # Preserve the identity of the previously admitted memory-free CFG
+            # unit.  A stronger builder may add independent units, but must not
+            # invalidate already-proved evidence by salting an unchanged proof.
+            source_effects_id = normalized_cfg_effect_digest(source_region)
+            cache_effects_id = normalized_cfg_effect_digest(cache_region)
+        if source_effects_id is None or cache_effects_id is None:
+            return None
     state_bound_return = state_bound_return_contract_shape
     state_bound_resolver = state_bound_resolver_contract_shape
     if state_bound_return:
@@ -2839,6 +4592,14 @@ def _build_general_cfg_whole_fragment_unit(
             for item in exit_contracts
             if item.cutpoint_kind is MprojCutpointKind.RUNTIME_PREFIX
         )
+        normal_contract = next(
+            (
+                item
+                for item in exit_contracts
+                if item.cutpoint_kind is MprojCutpointKind.FRAGMENT_EXIT
+            ),
+            None,
+        )
         cfg_proof = pair_state_bound_return_cfg_regions(
             source_region=source_region,
             cache_region=cache_region,
@@ -2848,6 +4609,16 @@ def _build_general_cfg_whole_fragment_unit(
             native_target_code_offset=native_contract.target_code_offset,
             resolver_target_code_offset=resolver_contract.target_code_offset,
             endpoint_identity_pairs=endpoint_pairs,
+            architectural_fallthrough_guest_pc=(
+                normal_contract.key.guest_pc
+                if normal_contract is not None
+                else None
+            ),
+            normal_target_code_offset=(
+                normal_contract.target_code_offset
+                if normal_contract is not None
+                else None
+            ),
         )
     elif state_bound_resolver:
         cached_contract = next(
@@ -2869,6 +4640,29 @@ def _build_general_cfg_whole_fragment_unit(
             cached_target_code_offset=cached_contract.target_code_offset,
             resolver_target_code_offset=miss_contract.target_code_offset,
             endpoint_identity_pairs=endpoint_pairs,
+        )
+    elif cfg_edge_pairs_override is not None:
+        source_exit_ids = {item.edge_id for item in source_region.exits}
+        cache_exit_ids = {item.edge_id for item in cache_region.exits}
+        if (
+            not cfg_edge_pairs_override
+            or len(set(cfg_edge_pairs_override)) != len(cfg_edge_pairs_override)
+            or any(
+                source_id not in source_exit_ids or cache_id not in cache_exit_ids
+                for source_id, cache_id in cfg_edge_pairs_override
+            )
+        ):
+            return None
+        cfg_proof = MprojPairedCfgProof.create(
+            source_region=source_region,
+            cache_region=cache_region,
+            entry_key=entry_key.as_record(),
+            binding_identity=entry_key.bindings_index,
+            edge_pairs=cfg_edge_pairs_override,
+            endpoint_identity_ids=(
+                stable_digest({"source": left, "cache": right})
+                for left, right in endpoint_pairs
+            ),
         )
     else:
         cfg_proof = pair_cfg_regions(
@@ -3022,6 +4816,9 @@ def _build_general_cfg_whole_fragment_unit(
             )
         )
     expected_paired_exit_count = (
+        len(cfg_edge_pairs_override)
+        if cfg_edge_pairs_override is not None
+        else
         len(cache_region.exits)
         if state_bound_return or state_bound_resolver
         else len(source_region.exits)
@@ -3130,6 +4927,16 @@ def _build_general_cfg_whole_fragment_unit(
         )
     if attribution_method is not None:
         pairing["subfragment_attribution"] = attribution_method
+    if cfg_edge_pairs_override is not None:
+        pairing["metadata_cfg_exit_projection"] = {
+            "method": "unique_decoded_boundary_projection_v1",
+            "boundary_contract_ids": sorted(
+                item.contract_id for item in exit_contracts
+            ),
+            "source_exit_edge_count": len(source_region.exits),
+            "cache_exit_edge_count": len(cache_region.exits),
+            "paired_boundary_count": len(cfg_edge_pairs_override),
+        }
     if state_bound_resolver:
         selected = exit_contracts[0].key
         pairing["state_bound_resolver"] = {

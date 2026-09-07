@@ -32,7 +32,9 @@ from .mproj_verification_ir import MprojVerificationUnit
 
 MPROJ_EXECUTION_CACHE_SCHEMA_VERSION = 1
 MPROJ_EXECUTION_CACHE_VERSION = "unit-obligation-content-addressed-gzip-v3-directed-faults"
-MPROJ_MEMORY_PREDICATE_GUARD_VERSION = "native-inverse-guard-v2-companions"
+MPROJ_MEMORY_PREDICATE_GUARD_VERSION = (
+    "native-inverse-guard-v5-owned-complete-memory-regions"
+)
 
 
 @dataclass(frozen=True, slots=True)
