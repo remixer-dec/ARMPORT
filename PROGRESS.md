@@ -1,3 +1,397 @@
+## 2026-09-13: MBExp baseline plus FP build fully reconciled
+
+The completed v17 MBExp FP integration is the current authority. Its frozen
+2,871-unit cohort passed the 533/533 exact-PC typed canary, 7,064/7,064 exact
+PCs in the full forward campaign, independent reverse replay, and byte-identical
+deterministic merge. Protected acceptance appended 7,064 marginal PCs to the
+177,596-PC baseline, producing 184,660/521,461 accepted MBExp PCs and combined
+coverage of 198,828/565,652 (35.150234%). The accepted union contains 99,004
+unit and evidence records.
+
+The official acceptance finalizer was rerun from the v17 campaign state,
+frozen units, canonical merged evidence, prior ledger, and coverage scope. Its
+accepted units, accepted evidence, coverage-ledger report, and exact-coverage
+summary matched the retained v17 accepted artifacts byte for byte. This closes
+the baseline-plus-FP workstream; the old 65/142-PC v1 canary remains a terminal
+historical diagnostic, and seven typed Future PCs remain an explicit unsupported
+residual. No helper-only or other campaign family ran during reconciliation.
+
+## 2026-09-12: FMOD guarded-region construction repair checkpoint
+
+Artifact reconciliation corrects the previous handoff: static v3 retained
+176/254 original target PCs (78 missing), not 168/254. The end-only internal
+predicate-join repair in static v4 retained 184/254 (70 missing), an eight-PC
+construction gain. That rebuild produced 755 units / 1,331 exact PCs and six
+rejected fragments in 28.2 seconds. These are construction counts; the last
+canonical execution result remains 72/254 original targets promoted.
+
+The next bounded repair preserves the existing entry anchor through native
+guarded register setup and complete memory groups, and checks inverse-guard
+ownership throughout the selected unit. It keeps exact source ownership,
+ordered fault contracts, and closed CFG admission. Runtime validation now
+rejects unaccounted native memory/control inside a group and supports proved
+flag-neutral ORR/MOVW companions alongside ADD/SUB/MOV. Derived entry checks
+consider only the accesses inside their own guard. The dependency-scoped
+guard component advances to v5; existing cache bytes and shared cache location
+remain intact.
+
+The measured construction opportunity before this repair is 70 target PCs:
+32 in groups with register/FP setup and 38 in group-completion/exit shapes.
+The yield of this repair remains an estimate pending the v5 static diagnostic.
+The configured state-delta, semantic-preflight, canary, campaign, and acceptance
+adapters are registered; three focused adapter/state-delta checks pass. No
+post-repair integration readiness or game-impact claim is established.
+
+At the user's request, stop after focused regressions and one same-owner
+construction comparison in ns4-e3-fmod-residual-254-rebuild-static-v5-20260912.
+Do not launch semantic preflight or any execution campaign in this attempt.
+
+## 2026-09-12: FMOD residual predicate repair pause before next run
+
+The failed 1,025/1,310-PC owner canary was not rerun. Work stopped before the
+next official attempt at the user's request. Its prior canonical result remains
+72/254 original target PCs promoted and 182 missing.
+
+The current repair changes construction rather than suppressing runtime
+failures. Metadata units containing predicated source memory are now rejected
+unless the exact unit owns its inverse native guard, and that rejection requests
+a whole-CFG fallback. Native predicate coalescing now keeps a complete guarded
+memory group through a proved join and permits only a decoded, memory-free,
+control-free unconditional completion suffix before the next anchor/guard.
+Derived guard proofs distinguish the branch target from the unit exit.
+Entry-anchor validation rechecks both offsets, and the dependency-scoped memory
+guard component advanced to v4 without rotating or removing the shared cache.
+
+The focused native-predicate constructor and runtime-guard methods pass (two
+methods), including a positive two-group internal-join case and a predicated
+suffix near miss; the four changed modules compile. Rebuilding the same 103
+complete owners in
+ns4-e3-fmod-residual-254-rebuild-static-v3-20260912 produced 743 units and
+835 anchors. Static target retention is currently 168/254, so the measured
+construction remainder is 86 PCs, not 78. Ten fragments remain rejected:
+seven for missing whole-CFG memory contracts and three for non-linear cache
+CFG. No campaign, reverse replay, acceptance, or coverage step followed.
+
+The highest-value remaining construction shape is now known. A representative
+source region is STRNE; LDRNE; B; its native region is the exact inverse
+B.EQ; STR; LDR, with the branch target immediately after both accesses.
+There is no metadata anchor or declared exit at that internal source-branch
+join, so the sound guarded pair is currently discarded. The next fix should
+add an end-only, typed internal predicate-join cutpoint (not an independently
+materializable entry), bind it to the exact source boundary and native target,
+and keep unsupported conditions, targets, extra memory, and control-flow
+near-misses closed. After that, handle only the residual proved prefix forms
+(FMOV, MOV, ADD, ORR, or SUB) and then the eight pre-existing
+paired-CFG exit-automaton units. Rebuild must retain 254/254 target PCs before
+the one requested fresh official run.
+
+## 2026-09-12: FMOD residual-254 owner rebuild stopped at forward canary
+
+The 162 failed units from the repaired-baseline semantic preflight mapped to
+103 complete fragment owners. Rebuilding those owners with the current unit
+constructor retained all 254 target PCs, produced 774 units covering 1,310
+exact PCs, and had zero construction rejection. Compared with the legacy
+owner slices, the rebuild retained all 1,063 prior owner PCs, exposed 247
+additional PCs in the same owners, and materialized 40 complete native guard
+regions. Static prioritization predeclared all 774 units and 1,310/1,310 exact
+marginal PCs; all 774 execution plans constructed. The required frozen-baseline
+state-delta audit returned `decision=READY` at 7,199/7,199 PCs.
+
+The fresh official canary
+`ns4-e3-fmod-residual-254-canary-v1-20260912` then failed its forward exact-PC
+gate at 1,025/1,310 PCs (78.244275%) and 662/774 units. Of the original 254
+target PCs, 72 promoted and 182 remain missing. Promotion outcomes were 662
+complete, 104 incomplete-obligation, and eight without a passing witness. The
+734 execution errors were memory predicate 344, exit automaton 179, directed
+CFG edge not reached 157, unobserved CFG edge pair 51, and unit-case fault 3.
+All 774 plans were fresh misses; there were no rejected cache reads or resource
+retries.
+
+Per the first-failed-gate rule, the run stopped immediately. No reverse replay,
+result acceptance, full baseline integration, coverage regeneration, or other
+campaign family followed. The owner rebuild removed the prior vector-mapping
+failure class but is not sufficient for the remaining guarded-memory and exit
+shapes.
+
+## 2026-09-12: FMOD repaired baseline stopped at semantic preflight
+
+The full FMOD baseline was statically frozen by replacing every unit owned by
+the seven repaired fragments, rather than filtering any execution result. The
+scope freezer now supports this fail-closed owner overlay: it requires the
+declared old and regenerated unit counts, exact equality between declared and
+regenerated owner sets, a complete post-replacement dependency graph, and the
+existing source/cache/runtime and coverage-scope contracts. Its positive and
+owner-near-miss regression passes.
+
+The frozen cohort replaced 16 old units with all 18 regenerated units and kept
+4,858 unaffected units. It passed construction with 4,876 units, 8,556 exact
+PCs, no duplicates, no missing dependencies, no outside- or mixed-scope units,
+and no dependency rejection. The official read-only integration preview passed
+at 4,876 units and 8,556/8,556 marginal exact PCs. Fresh integration namespace
+`ns4-e3-fmod-scope-baseline-repaired-integration-v1-20260912` then passed
+freeze, prioritization, the full static plan, and the required 7,199/7,199
+state-delta audit.
+
+Semantic preflight stopped at its forward exact-PC gate. Canonically merged,
+identity-validated evidence promoted 6,374/6,628 changed-plan exact PCs
+(96.167773%) and 3,558/3,720 units. The 712 execution errors were memory
+predicate 469, directed CFG edge not reached 150, vector mapping 92, and one
+unobserved CFG edge pair. Promotion outcomes were 3,558 complete, 152
+incomplete-obligation, and 10 without a passing witness. There were no resource
+retries. Per the first-failed-gate rule, no canary, full campaign, reverse
+replay, acceptance, coverage regeneration, or separate FP campaign followed.
+
+## 2026-09-12: FMOD repaired-shape canary fully passed
+
+The five residual failures from the prior 37/70-PC canary were repaired as
+general execution shapes. A native inverse memory guard may now jointly
+implement an immediately following source conditional branch only when the
+source effects are consecutive, the conditions are exact inverses, and the
+native target is a declared nonfault paired exit. Predicated immutable scalar
+literal materialization and scalar VCVT accept only an exact inverse native
+branch immediately spanning the complete FP definition. Focused compound-fault
+state solving may relocate an address register fixed by a directed recipe only
+for an exact adjacent register/immediate CMP branch whose requested outcome is
+preserved; the realized post-solve value is checked again. Unsupported
+conditions, targets, intervening effects, flag shapes, and unrelated address
+registers remain closed.
+
+Four focused regression methods cover the supported memory, literal,
+conversion, and fault-address shapes plus unsupported near misses; all passed.
+A fresh direct execution of the five formerly failing production units passed
+5/5 units, 57 executions, and zero errors. The narrow memory-guard, FP
+semantics, CFG-plan, and fault-plan versions were advanced without modifying or
+removing any existing content-addressed cache record.
+
+The first static rebuild attempt stopped at construction because an optional
+older ownership-index cache did not match the current ownership contract. No
+later gate ran in that namespace. Rebuilding without that stale accelerator in
+`ns4-e3-fmod-scope-baseline-repair-canary-static-v3-20260912` produced the
+same statically named seven-owner cohort: 18 units, 18 anchors, zero fragment
+rejections, 18/18 complete plans, and 70/70 exact marginal PCs. The required
+frozen-baseline state-delta audit returned `decision=READY` at 7,199/7,199 PCs.
+
+The official sharded canary at
+`ns4-e3-fmod-scope-baseline-repair-canary-campaign-v2-20260912` then passed
+18/18 units and 70/70 exact PCs in both forward and reverse execution. It had
+zero execution errors, no resource retry, and a byte-identical deterministic
+merge. All 18 current plans were fresh misses and complete successes were
+appended under the unchanged shared result-cache path; old cache bytes remain
+intact.
+
+Per the requested pause, no full baseline integration, acceptance, coverage
+regeneration, or separate FP campaign follows in this session. The next session
+must stay on FMOD, freeze the current repaired baseline cohort and recompute its
+exact-PC threshold, run the official read-only integration preview, then run a
+fresh namespace through canary. Resume that same namespace through the full
+campaign only if every earlier gate passes; accept separately afterward.
+
+## 2026-09-11: FMOD repaired-shape canary stopped at forward gate
+
+The next-session FMOD prerequisite canary regenerated seven statically named
+owners spanning the two repeated guarded-memory cases, predicated conversion,
+expanded FP provenance, and both multi-store fault-restart cases. Construction
+produced 18 units and 18 anchors with zero fragment rejections. Static
+prioritization retained all 18 units for 70 exact marginal PCs, all 18 execution
+plans constructed, and the frozen state-delta audit returned `decision=READY`
+at 7,199/7,199 PCs.
+
+The official sharded canary then failed its first execution gate. Canonically
+merged evidence promoted 37/70 exact PCs (52.857143%), leaving 33 PCs missing;
+13/18 units promoted. The 57 aggregate errors were vector mapping 16, FP shape
+14, memory predicate 13, directed CFG edge not reached 12, and unit-case fault
+2. The campaign state is `failed_forward_gate`. Complete successful results
+were appended under the existing shared cache contract; no cache namespace was
+rotated and no rejected bytes were removed.
+
+Per campaign discipline, no full baseline integration, reverse replay,
+acceptance, coverage regeneration, or separate FP campaign followed. Repair
+must resume from these canary failure classes and rerun a newly predeclared
+canary before the baseline sequence can continue.
+
+## 2026-09-11: Complete native predicate-region construction checkpoint
+
+The metadata constructor now keeps a translated inverse predicate branch and
+every consecutive same-condition source memory operation in one verification
+unit. Admission requires an immediately preceding inverse AArch64 conditional
+branch, exact native memory anchors for every source operation, a branch target
+immediately after the final native access, a contiguous source interval, and
+an existing materialized delimiter or declared exit at that target. The entry
+continues to use the first immutable fault anchor; a typed derived-entry proof
+binds the earlier guard offset to that anchor. Wrong branch conditions,
+incomplete targets, mixed source predicates, non-memory gaps, and missing exit
+contracts remain uncoalesced and therefore fail closed.
+
+Runtime guard validation now verifies each source-effect/native-access group
+under the shared condition and requires the branch to skip the complete final
+group. Derived anchored entries are admitted only after re-decoding the unit
+and repeating that proof. This covers the observed FMOD `LDRBNE`/`STRNE`
+shape without rules keyed to its PCs or instruction positions. Existing units
+outside this semantic shape retain their prior identities; only regenerated
+guarded units acquire the new builder/proof form. The shared result cache and
+all rejected bytes remain untouched.
+
+Focused positive and near-miss regressions cover delimiter coalescing and
+multi-effect runtime guard validation. No unit reconstruction, state-delta
+audit, integration run, acceptance, coverage regeneration, or separate FP
+campaign was started at this checkpoint.
+
+Next session stays on the FMOD family. First regenerate a small static canary
+covering the two repeated guarded-memory owners plus the predicated-conversion
+and multi-store fault-restart shapes. Require construction, admission, exact
+marginal-PC, and state-delta gates before the official read-only preview. If
+any canary fails, stop and repair that gate. Only after every canary passes,
+regenerate the statically predeclared baseline, run a fresh integration through
+canary and then campaign, require the full exact-PC/reverse/determinism gates,
+and accept separately. The FP cohort may follow only after canonical baseline
+acceptance; it remains a separate predeclared campaign and is not folded into
+the baseline run.
+
+## 2026-09-11: Ordered FP provenance repair; remaining baseline work
+
+The fresh v3 rerun reproduced the v2 forward stop: canonically merged,
+identity-validated evidence promotes 8,125/8,550 exact PCs (95.029240%),
+with 425 missing PCs across 189 unpromoted units. That measurement was checked
+again with `measure_mproj_verification_unit_exact_pc_gate`. No canary,
+acceptance, or coverage update followed. The earlier accumulator-entry fix
+therefore did not establish recovery of those PCs.
+
+Expanded scalar VMLA/VMLS/VNMLA/VNMLS mappings now consume each complete
+native sequence in source order. Their inputs use the same proved definitions
+as ordinary scalar instructions, so a prior load, arithmetic result, conversion,
+or accumulate can feed the next operation without being reseeded as an entry
+value. Exact precision, product/sign/order, temporary clobber, alias, and
+operand-provenance checks remain closed. Folded unconditional moves retain
+their existing barrier proof. The existing semantic-version field advances
+only for accumulates with a preceding overlapping input definition; unaffected
+unit plans and stored cache identities are preserved.
+
+Static rechecking of the 25 units with FP mapping/shape errors now finds 11
+whose mappings validate. This is diagnostic progress, not promoted evidence.
+Twelve still lack an explained native FP definition, one has an out-of-unit
+memory guard, and one has unsupported predicated conversion. In particular,
+mixed dynamic-memory/literal metadata slices omitted immutable literal
+contracts. Their builder now emits those contracts even when ordinary memory
+also occurs; existing frozen unit bytes are not modified and need regeneration.
+
+The main remaining defect is structural: many predicated-memory units enter
+after the native guard, sometimes ending before the guard's complete region.
+The v3 errors comprise 475 suppressed accesses, 13 unproved guards, 164
+directed edges, 124 unexplained FP definitions, 59 nonentry expanded operands,
+44 non-move accumulator definitions, 14 unsupported FP shapes, two fault
+restart mismatches, and one unobserved edge pair. Counts overlap by unit and
+must not be added as missing-PC counts. Read-only reconstruction of owners
+509 and 1864 still produced their five old slices; the general CFG attempt for
+owner 509 stopped at literal-contract completeness, before CFG pairing.
+
+Focused regressions now cover computed F32/F64 accumulator chains, a loaded
+multiply input, a wrong-register near miss, and alias-sensitive version
+selection. Existing scalar execution and F64 mapping checks passed in the
+quick check; the earlier negative mapping fixture now expects its earlier,
+more precise rejection. The final limited test batch follows this edit; its
+result is reported in the conversation because the user requested no actions
+after that test turn. No repaired production campaign has run.
+
+Next: finish native-guard region construction and exit/dependency rebuilding;
+regenerate literal-bearing units; prove folded branch/memory guards and the
+predicated conversion; resolve the two multi-store fault restarts (expected
+access 5, observed 3). Statically predeclare the resulting complete cohort,
+require state-delta READY, and use the official preview and fresh integration
+through canary before any full campaign or acceptance. Keep the shared result
+cache path and rejected bytes. The separate low-uplift FP cohort remains
+skipped. The user lifted the earlier restriction on structural edits; this
+checkpoint stops only at the newly requested edit/test turn limit.
+
+## 2026-09-11: Baseline execution discrepancy; partial FP provenance repair
+
+The retained v98 qualification passed 6,340/6,340 units and 14,168/14,168
+exact PCs with zero forward/reverse errors and deterministic merge. All 4,874
+units and 3,572 anchors in the scope baseline match records from that run.
+However, the backend changed: the older runner skipped suppressed cache
+accesses and rewrote branch observations in Python, while current execution
+requires native predicate behavior and stricter FP provenance. Identical input
+records therefore do not establish that historical evidence satisfies today's
+execution contract. The earlier unconditional claim that it remained valid
+was too strong.
+
+A bounded FP fix now distinguishes an untouched entry accumulator from a
+folded move across flag/control effects. Unrelated flag writers no longer
+reject the unchanged entry value; actual folded definitions across barriers,
+predicated moves, and alias writes remain rejected. Focused regression tests
+cover those cases. This is a partial repair, not recovery of the 189 units /
+425 PCs: predicated-memory boundaries, other FP mappings, directed edges, and
+the fault mismatch remain unresolved. Work stops here at the user's requested
+step limit; no campaign rerun or acceptance occurred.
+
+## 2026-09-11: FMOD scope-baseline v2 stopped at semantic preflight
+
+The repaired read-only preview passed for the predeclared 4,874-unit / 8,550-PC
+baseline. Fresh v2 then passed freeze, prioritization, static plan, and state
+delta, but failed the semantic-preflight forward gate at 8,125/8,550 exact PCs
+(95.029240%): 425 PCs and 189 units were not promoted.
+
+The 896 aggregate execution errors were memory predicate 488, vector mapping
+227, directed CFG edge not reached 164, FP shape 14, unit-case fault 2, and CFG
+edge pair unobserved 1. There were no resource kills or retries. The run stopped
+at that first failure; canary, campaign, replay, acceptance, coverage
+regeneration, and the low-uplift FP cohort did not run. Canonical coverage is
+unchanged.
+
+## 2026-09-11: FMOD scope-baseline comparison-expression repair checkpoint
+
+The canonical FMOD packet scope contains 44,191 exact PCs. The historical
+accepted ledger has 6,340 units, but 1,466 complete units / 5,618 PCs are
+wholly outside that scope. Those old accepted bytes and identities remain
+preserved. A statically predeclared, dependency-closed recovery baseline keeps
+the 4,874 wholly in-scope units / 8,550 exact PCs and rejects no mixed or
+dependency-crossing units. This is a new campaign from an empty prior ledger;
+it is not a post-execution filter of the historical acceptance.
+
+The first official recovery namespace,
+`armport-workspace/runs/ns4-e3-fmod-scope-baseline-recovery-integration-v1-20260911`,
+passed freeze, prioritization, the 4,874-unit / 8,550-PC static gate, and state
+delta. Semantic preflight then stopped before execution with eight
+`comparison_expression_unsupported` records. The other four reported
+preflight failures were downstream preconditions. No canary, full campaign,
+acceptance, or coverage regeneration ran in that namespace.
+
+The eight records were the taken and fallthrough expressions at four source
+sites and reduced to three general gaps:
+
+- A32 logical-immediate `TST #0x100` and `ANDS #0x80000000` records lacked
+  explicit shifter-carry metadata even though every valid nonzero-rotation
+  encoding has carry equal to the expanded constant's top bit. The solver now
+  recovers carry only for a valid A32 modified immediate outside the unrotated
+  eight-bit domain and rejects unencodable constants.
+- A register-register `ADD` feeding `CMP` discarded the entry-NZCV constraint
+  while recursively solving an `RSBEQ` addend. Recursive arithmetic assignment
+  now carries and commits the complete GPR, vector, memory, NZCV, and FPSCR
+  constraint state. Unsupported predicated producer operations remain closed.
+- The exact bounded scalar-FP path interpreter lacked the source chain
+  `VMLA.F32 -> VCVT.F64.F32 -> VSQRT.F64 -> VCVT.F32.F64`. It now evaluates
+  that finite scalar chain with explicit S/D aliasing and continues to reject
+  unmodelled F64 arithmetic.
+
+Three focused regression methods cover the supported general forms and their
+unsupported near misses. They pass together with six nearby directed-CFG and
+FP solver tests. A bounded rescan of all 4,874 frozen units now constructs 964
+directed recipes with zero rejections; each of the four former failure sites
+constructs both required outcomes. The directed-recipe contract advanced to
+v15. The current-version frozen artifacts are preserved under
+`armport-workspace/runs/ns4-e3-fmod-scope-baseline-static-v2-20260911` with the
+same predeclared 4,874 units / 8,550 exact PCs. No fresh official execution has
+started after this repair.
+
+Next session must stay on this FMOD family. Rerun the read-only integration
+preview from `armport-workspace/configs/fmod-scope-baseline-recovery-v1.json`,
+then start a fresh recovery namespace through canary. Continue the same
+validated namespace through campaign only if every earlier gate passes. If
+the full 8,550/8,550 exact-PC gate, reverse replay, and deterministic merge
+pass, accept in a separate identity-bound command and regenerate canonical
+coverage. Then freeze and qualify the already predeclared in-scope FMOD FP
+cohort of 166 units / 340 marginal PCs against that corrected accepted
+baseline. Do not reuse or resume the failed v1 integration namespace.
+
 ## 2026-09-11: Persistent result reuse and bounded cache recovery
 
 The cache/workflow review found two avoidable costs behind the recent namespace
@@ -912,11 +1306,10 @@ Canonical accepted E3 coverage is now:
 | `libMBExpMobile.so` | 177,596 | 521,461 | 34.057389% |
 | Combined | 191,764 | 565,652 | 33.901409% |
 
-This is the historical accepted snapshot for that checkpoint. The completed
-but unaccepted v15 MBExp campaign now projects combined coverage of
-198,828/565,652 (35.150234%), an uplift of +1.248824 percentage points or
-+3.683695% relative; accepted coverage remains 33.901409% until the protected
-acceptance step.
+This is the historical accepted snapshot for that checkpoint. At that time the
+completed v15 MBExp campaign was still unaccepted and projected combined
+coverage of 198,828/565,652 (35.150234%). The v17 protected acceptance recorded
+at the top of this file later made that projection canonical.
 
 The FMOD ledger gained 6,532 exact PCs over its prior 7,636-PC baseline. The
 accepted ledger and exact E3 report are in the final campaign's
