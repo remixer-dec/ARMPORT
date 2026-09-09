@@ -172,13 +172,23 @@ def shape_records(survey: Survey):
 
 def dependency_records(survey: Survey):
     groups = defaultdict(set)
+    units = defaultdict(set)
+    owners = defaultdict(set)
+    shapes = defaultdict(set)
     for c in survey.candidates:
         for reason in c.blockers:
             groups[reason].update((c.pcs & survey.corpus) - survey.baseline)
+            units[reason].add(c.label)
+            owners[reason].add(c.owner)
+            shapes[reason].add(str(c.shape.get("execution_shape", "unknown")))
     for owner, reasons in survey.owner_reasons.items():
         for reason in reasons:
             groups[reason].update((survey.owners[owner] & survey.corpus) - survey.baseline)
+            owners[reason].add(owner)
     for reason, pcs in sorted(groups.items(), key=lambda item: (-len(item[1]), item[0])):
         yield {"library": survey.library, "reason": reason,
                "overlapping_affected_marginal_exact_pcs": len(pcs),
+               "candidate_units": len(units[reason]),
+               "owner_fragments": len(owners[reason]),
+               "execution_shapes": sorted(shapes[reason]),
                "unlocked_exact_pcs": None, "diagnosis_complete": False}

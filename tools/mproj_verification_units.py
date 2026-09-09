@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import time
 
 from armport.io import (
     read_json,
@@ -98,12 +99,47 @@ def main() -> int:
             "owner; repeat to select more than one owner"
         ),
     )
+    parser.add_argument(
+        "--progress-seconds",
+        type=float,
+        default=10.0,
+        help="emit compact construction progress at this interval",
+    )
     args = parser.parse_args()
     if (
         args.owner_shard_count < 1
         or not 0 <= args.owner_shard_index < args.owner_shard_count
+        or args.progress_seconds <= 0
     ):
         parser.error("owner shard index/count is invalid")
+
+    process_started = time.monotonic()
+    current_stage = None
+    stage_started = process_started
+    last_progress = 0.0
+
+    def progress(stage: str, completed: int, total: int) -> None:
+        nonlocal current_stage, stage_started, last_progress
+        now = time.monotonic()
+        if stage != current_stage:
+            current_stage = stage
+            stage_started = now
+            last_progress = 0.0
+        if (
+            completed == 0
+            or completed >= total
+            or now - last_progress >= args.progress_seconds
+        ):
+            state = "COMPLETE" if completed >= total else "WORKING"
+            print(
+                f"stage=unit-construction.{stage} state={state}"
+                f" shard={args.owner_shard_index}/{args.owner_shard_count}"
+                f" work={completed}/{total}"
+                f" elapsed_seconds={now - stage_started:.3f}"
+                f" uptime_seconds={now - process_started:.3f}",
+                flush=True,
+            )
+            last_progress = now
     explicit_scopes = sum(
         (
             bool(args.pre_helper_only),
@@ -127,6 +163,7 @@ def main() -> int:
     ):
         parser.error("owner sharding requires an explicit owner scope")
 
+    progress("select_scope", 0, 1)
     owner_fragment_indices = None
     if args.pre_helper_only:
         owner_fragment_indices = frozenset(
@@ -203,6 +240,7 @@ def main() -> int:
             // args.owner_shard_count
         )
         owner_fragment_indices = frozenset(ordered_owners[start:end])
+    progress("select_scope", 1, 1)
 
     construction = build_mproj_verification_units(
         cache=parse_mproj_cache(args.cache),
@@ -217,6 +255,7 @@ def main() -> int:
         ownership_cache_path=args.ownership_cache,
         include_raw_elf_ownership_fallback=not args.packet_ownership_only,
         owner_fragment_indices=owner_fragment_indices,
+        progress_callback=progress,
     )
     writer = write_gzip_jsonl if args.units.suffix == ".gz" else write_jsonl
     writer(args.units, (item.as_record() for item in construction.units))

@@ -8,15 +8,21 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from armport.io import read_json, read_jsonl, write_json, write_jsonl, sha256_file
+from armport.io import (
+    read_json, read_jsonl, write_json, write_jsonl, sha256_file, stable_digest,
+)
 from armport.mproj_bridge import MprojCacheError
 from tools.coverage_funnel.accounting import (
     Candidate, Survey, analyze, combine, report_records, closed_candidates,
 )
 from tools.coverage_funnel.artifacts import (
     freeze_config, validate_manifest, require_unchanged, ledger, packet_corpus, _plans,
+    _plain_status, _progress_iter, _ValidationProgress, _source_span_bounds,
+    _validated_rejection_record, _classification_coverage,
 )
-from tools.coverage_funnel.planning import build_proposal, COST_STAGES, cost_model
+from tools.coverage_funnel.planning import (
+    build_proposal, COST_STAGES, cost_model, dependency_records,
+)
 from tools.coverage_funnel.__main__ import main, render
 from tests.test_milestone_r import _verification_unit, _unit_evidence
 
@@ -39,6 +45,45 @@ def survey(candidates=(), **kwargs):
 
 
 class AccountingTests(unittest.TestCase):
+    def test_classification_coverage_partitions_full_uncovered_scope(self):
+        from armport.mproj_dispatcher import MprojIsaState
+
+        class Ownership:
+            seen = set()
+
+            def candidates_for_pc(self, guest_pc, isa_state):
+                self.seen.add((guest_pc, isa_state))
+                return {4: (1,), 8: (2, 3)}.get(guest_pc, ())
+
+        inputs = survey()
+        ownership = Ownership()
+        decisions = {
+            ("fragment", 1): {"promoted": True, "dependencies": {}},
+            ("fragment", 2): {"promoted": True, "dependencies": {}},
+            ("fragment", 3): {
+                "promoted": True,
+                "dependencies": {"cfg": {"required_exits": [
+                    {"target_kind": "declared_cache_runtime_helper"}
+                ]}},
+            },
+        }
+        result = _classification_coverage(
+            source=inputs.source_identity,
+            corpus=inputs.corpus,
+            baseline=inputs.baseline,
+            helper_owners={0: {pc(12)}},
+            ownership=ownership,
+            decisions=decisions,
+        )
+        self.assertEqual(result["uncovered_exact_pcs"], 3)
+        self.assertEqual(result["classified_exact_pcs"], 2)
+        self.assertEqual(result["residual_exact_pcs"], 1)
+        self.assertEqual(result["status"], "BELOW_TARGET")
+        self.assertEqual(
+            ownership.seen,
+            {(4, MprojIsaState.ARM), (8, MprojIsaState.ARM)},
+        )
+
     def test_exact_funnel_alternatives_and_conservation(self):
         inputs = survey((
             candidate("a", (0, 4), executable=True),
@@ -64,6 +109,14 @@ class AccountingTests(unittest.TestCase):
         self.assertEqual(row["primary_reasons"], {"CONTROL": 1})
         self.assertEqual(row["overlapping_blocker_unions"], {"CONTROL": 1, "FAULT": 1, "MEMORY": 1})
         self.assertEqual(row["incomplete_diagnosis_exact_pcs"], 1)
+
+        classes = {item["reason"]: item for item in dependency_records(inputs)}
+        self.assertEqual(classes["MEMORY"]["candidate_units"], 1)
+        self.assertEqual(classes["MEMORY"]["owner_fragments"], 1)
+        self.assertEqual(classes["MEMORY"]["execution_shapes"], ["unknown"])
+        self.assertEqual(
+            classes["MEMORY"]["overlapping_affected_marginal_exact_pcs"], 1
+        )
 
     def test_missing_and_partial_plans_are_unmeasured(self):
         inputs = survey((candidate("a", (4,), executable=True), candidate("b", (8,))))
@@ -143,6 +196,72 @@ class AccountingTests(unittest.TestCase):
 
 
 class EvidenceAndPlanningTests(unittest.TestCase):
+    def test_historical_rejection_identity_is_preserved(self):
+        body = {
+            "schema_version": 6,
+            "builder_version": "historical-builder",
+            "owner_record_id": "a" * 64,
+            "owner_fragment_index": 7,
+            "decision_id": "b" * 64,
+            "reason_code": "MPROJ_UNIT_BUILD_SOURCE_CFG_NOT_LINEAR",
+            "details": {"category": "control"},
+        }
+        row = {**body, "rejection_id": stable_digest(body)}
+        self.assertEqual(
+            _validated_rejection_record(row),
+            (7, "a" * 64, "b" * 64,
+             "MPROJ_UNIT_BUILD_SOURCE_CFG_NOT_LINEAR"),
+        )
+        stale = {**row, "details": {"category": "changed"}}
+        with self.assertRaisesRegex(ValueError, "IDENTITY_STALE"):
+            _validated_rejection_record(stale)
+        unsupported = {**row, "schema_version": 5}
+        with self.assertRaisesRegex(ValueError, "SCHEMA_UNSUPPORTED"):
+            _validated_rejection_record(unsupported)
+
+    def test_source_span_null_falls_back_but_malformed_span_fails(self):
+        self.assertEqual(
+            _source_span_bounds({"start_guest_pc": "0x10",
+                                 "end_guest_pc_exclusive": "0x20"}),
+            (0x10, 0x20),
+        )
+        self.assertIsNone(
+            _source_span_bounds({"start_guest_pc": None,
+                                 "end_guest_pc_exclusive": None})
+        )
+        with self.assertRaisesRegex(ValueError, "SOURCE_SPAN_INVALID"):
+            _source_span_bounds({"start_guest_pc": "unknown",
+                                 "end_guest_pc_exclusive": "0x20"})
+
+    def test_plain_progress_is_default_renderer_for_enabled_progress(self):
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            _plain_status("near-complete", 2028, 2029, started=0, records=2028)
+            self.assertEqual(
+                list(_progress_iter(range(2), label="decode", progress=True,
+                                    human=False)),
+                [0, 1],
+            )
+            callback = _ValidationProgress(
+                "accepted", enabled=True, human=False)
+            callback("validate-units", 1, 2)
+            callback("validate-units", 2, 2)
+        output = stderr.getvalue()
+        self.assertIn(
+            "near-complete: records=2028 work=2028/2029 remaining=1 "
+            "state=WORKING progress=99.950714%",
+            output,
+        )
+        self.assertNotIn("work=2028/2029 remaining=1 state=WORKING progress=100", output)
+        self.assertIn("decode: records=2 progress=100.0%", output)
+        self.assertIn(
+            "accepted validate-units: records=2 work=2/2 remaining=0 "
+            "state=COMPLETE progress=100.0%",
+            output,
+        )
+        self.assertIn(" uptime=", output)
+        self.assertIn(" eta=0s decision=COMPLETE", output)
+
     def test_plan_index_requires_current_complete_plan(self):
         from types import SimpleNamespace
         unit = _verification_unit(source_pc=4, cache_start=0, exit_pc=8)
@@ -177,10 +296,28 @@ class EvidenceAndPlanningTests(unittest.TestCase):
         from tools.coverage_funnel.artifacts import _admission
         units = (_verification_unit(source_pc=0, cache_start=0, exit_pc=4),
                  _verification_unit(source_pc=4, cache_start=4, exit_pc=8))
-        reasons, counts = _admission(units, level1=False)
+        serial = _admission(units, level1=False)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            reasons, counts = _admission(
+                units,
+                level1=False,
+                workers=2,
+                progress=True,
+                label="fixture: stage=8/8 prioritize and admit",
+            )
+        self.assertEqual((reasons, counts), serial)
         self.assertEqual(counts, {"pairing_method": 2})
         self.assertEqual(set(reasons), {u.unit_id for u in units})
-        self.assertTrue(all(value == ("ADMISSION_REJECTED",) for value in reasons.values()))
+        self.assertTrue(
+            all(
+                value == ("MPROJ_PRE_HELPER_ADMISSION_PAIRING_METHOD",)
+                for value in reasons.values()
+            )
+        )
+        self.assertIn("stage=8/8", stderr.getvalue())
+        self.assertIn("priority-unit-identities", stderr.getvalue())
+        self.assertIn("admission-candidates", stderr.getvalue())
 
     def test_proposal_stops_for_unknown_plans_and_denominator(self):
         for inputs, gate in ((survey((candidate("a", (4,)),)), "static_plans_unmeasured"),
@@ -202,6 +339,7 @@ class EvidenceAndPlanningTests(unittest.TestCase):
             self.assertEqual(ledger(units, evidence, "b" * 64), set())
             write_jsonl(evidence, (_unit_evidence(unit).as_record(),))
             self.assertEqual(ledger(units, evidence, "b" * 64), {pc(0)})
+            self.assertEqual(ledger(units, evidence, "b" * 64, workers=2), {pc(0)})
             with self.assertRaisesRegex(MprojCacheError, "SOURCE_BOUNDARY"):
                 ledger(units, evidence, "c" * 64)
             row = unit.as_record()

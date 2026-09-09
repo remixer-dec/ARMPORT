@@ -7,7 +7,10 @@ without executing ARM/AArch64 or accessing a result cache.
 """
 
 from bisect import bisect_left
+from multiprocessing import get_context
 from pathlib import Path
+import sys
+from time import monotonic
 from typing import Any
 
 from armport.io import read_json, read_jsonl, sha256_file, stable_digest
@@ -24,6 +27,228 @@ REQUIRED = {"source", "cache", "runtime", "packets", "graph_report", "graph_reco
             "rejections", "accepted_units", "accepted_evidence"}
 OPTIONAL = {"plan_index", "selection", "after_units", "after_evidence", "coverage_scope",
             "cost_snapshot"}
+_PROCESS_STARTED = monotonic()
+
+
+def _unit_from_record(record):
+    return MprojVerificationUnit.from_record(record)
+
+
+def _evidence_from_record(record):
+    return MprojVerificationUnitEvidence.from_record(record)
+
+
+def _duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "unknown"
+    seconds = max(0, round(seconds))
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{seconds:02d}s"
+    if minutes:
+        return f"{minutes}m{seconds:02d}s"
+    return f"{seconds}s"
+
+
+def _plain_status(label: str, completed: int, total: int, *,
+                  started: float, records: int | None = None,
+                  complete: bool = False,
+                  last_advance: float | None = None) -> None:
+    now = monotonic()
+    fraction = 1.0 if total == 0 else min(1.0, completed / total)
+    if total == 0 or completed >= total:
+        percent = "100.0%"
+    else:
+        # Truncate at six decimal places so an incomplete phase can never be
+        # rendered as 100%, even when only one item remains in a large cohort.
+        millionths = max(0, completed) * 100_000_000 // total
+        whole, decimal = divmod(millionths, 1_000_000)
+        percent = f"{whole}.{decimal:06d}%"
+    phase_elapsed = max(0.0, now - started)
+    eta = (phase_elapsed * (1.0 - fraction) / fraction) if fraction > 0 else None
+    rate = completed / phase_elapsed if completed and phase_elapsed > 0 else None
+    count = f" records={records}" if records is not None else ""
+    remaining = max(0, total - completed)
+    state = "COMPLETE" if complete else "WORKING"
+    since_advance = (
+        None if last_advance is None else max(0.0, now - last_advance)
+    )
+    if remaining and since_advance is not None and since_advance >= 10:
+        eta = None
+    activity = (
+        ""
+        if since_advance is None or complete
+        else f" since_last_completion={_duration(since_advance)}"
+    )
+    suffix = " decision=COMPLETE" if complete else ""
+    print(
+        f"{label}:{count} work={completed}/{total} remaining={remaining}"
+        f" state={state} progress={percent}"
+        f" elapsed={_duration(phase_elapsed)}"
+        f" completion_rate={'unknown' if rate is None else f'{rate:.1f}/s'}"
+        f"{activity} uptime={_duration(now - _PROCESS_STARTED)}"
+        f" eta={_duration(eta)}{suffix}",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _plain_progress_iter(records, *, label: str):
+    started = monotonic()
+    print(f"{label}: records=0 progress=unknown"
+          f" uptime={_duration(started - _PROCESS_STARTED)} eta=unknown",
+          file=sys.stderr, flush=True)
+    completed = 0
+    for completed, record in enumerate(records, 1):
+        if completed % 10_000 == 0:
+            print(f"{label}: records={completed} progress=unknown"
+                  f" uptime={_duration(monotonic() - _PROCESS_STARTED)} eta=unknown",
+                  file=sys.stderr, flush=True)
+        yield record
+    print(f"{label}: records={completed} progress=100.0%"
+          f" uptime={_duration(monotonic() - _PROCESS_STARTED)} eta=0s decision=COMPLETE",
+          file=sys.stderr, flush=True)
+
+
+def _progress_iter(records, *, label: str, progress: bool, human: bool):
+    if not progress:
+        return records
+    if human:
+        from tqdm.auto import tqdm
+        return tqdm(records, desc=label, unit="record", dynamic_ncols=True)
+    return _plain_progress_iter(records, label=label)
+
+
+class _FileProgress:
+    def __init__(self, label: str, *, enabled: bool, human: bool):
+        self.label = label
+        self.enabled = enabled
+        self.human = human
+        self.started = monotonic()
+        self.records = 0
+        self.bar = None
+        self.last_completed = 0
+        self.last_fraction = -1.0
+        self.last_print = self.started
+        self.last_advance = self.started
+        self.complete = False
+
+    def record(self) -> None:
+        self.records += 1
+
+    def __call__(self, completed: int, total: int) -> None:
+        if not self.enabled:
+            return
+        now = monotonic()
+        fraction = 1.0 if total == 0 else min(1.0, completed / total)
+        if completed > self.last_completed:
+            self.last_advance = now
+        if self.human:
+            if self.bar is None:
+                from tqdm.auto import tqdm
+                self.bar = tqdm(total=total, desc=self.label, unit="B",
+                                unit_scale=True, dynamic_ncols=True)
+            self.bar.update(max(0, completed - self.last_completed))
+            self.bar.set_postfix_str(
+                f"records={self.records} uptime={_duration(now - _PROCESS_STARTED)}",
+                refresh=False,
+            )
+        elif (self.last_fraction < 0 or completed == total
+              or fraction - self.last_fraction >= 0.1
+              or now - self.last_print >= 10):
+            _plain_status(self.label, completed, total, started=self.started,
+                          records=self.records, complete=completed == total,
+                          last_advance=self.last_advance)
+            self.last_fraction = fraction
+            self.last_print = now
+        self.last_completed = completed
+        self.complete = completed == total
+
+    def close(self) -> None:
+        if self.bar is not None:
+            self.bar.close()
+        self.bar = None
+
+
+def _read_records(path: Path, *, label: str, progress: bool, human: bool):
+    tracker = _FileProgress(label, enabled=progress, human=human)
+    try:
+        for row in read_jsonl(path, progress_callback=tracker):
+            tracker.record()
+            yield row
+    finally:
+        tracker.close()
+
+
+class _ValidationProgress:
+    def __init__(self, label: str, *, enabled: bool, human: bool):
+        self.label = label
+        self.enabled = enabled
+        self.human = human
+        self.phase = None
+        self.bar = None
+        self.reported = 0
+        self.started = monotonic()
+        self.last_print = self.started
+        self.last_completed = 0
+        self.last_advance = self.started
+
+    def __call__(self, phase: str, completed: int, total: int) -> None:
+        if not self.enabled:
+            return
+        if phase != self.phase:
+            self.close()
+            self.phase = phase
+            self.reported = 0
+            self.started = monotonic()
+            self.last_print = self.started
+            self.last_completed = 0
+            self.last_advance = self.started
+            if self.human:
+                from tqdm.auto import tqdm
+                self.bar = tqdm(total=total, desc=f"{self.label} {phase}",
+                                unit="record", dynamic_ncols=True)
+            else:
+                _plain_status(f"{self.label} {phase}", 0, total,
+                              started=self.started, records=0,
+                              last_advance=self.last_advance)
+        now = monotonic()
+        if completed > self.last_completed:
+            self.last_completed = completed
+            self.last_advance = now
+        if self.human:
+            self.bar.update(max(0, completed - self.bar.n))
+        elif (completed == total or completed - self.reported >= 10_000
+              or monotonic() - self.last_print >= 10):
+            _plain_status(f"{self.label} {phase}", completed, total,
+                          started=self.started, records=completed,
+                          complete=completed == total,
+                          last_advance=self.last_advance)
+            self.reported = completed
+            self.last_print = monotonic()
+        if completed == total:
+            self.close()
+
+    def close(self) -> None:
+        if self.bar is not None:
+            self.bar.close()
+        self.bar = None
+        self.phase = None
+        self.reported = 0
+        self.last_completed = 0
+
+
+def _parallel_records(path: Path, parser, *, workers: int, progress: bool = False,
+                      human: bool = False, label: str = "decode records"):
+    """Decode identity-bearing records in bounded process-pool chunks."""
+    records = _read_records(path, label=label, progress=progress, human=human)
+    if workers <= 1:
+        return tuple(parser(row) for row in records)
+    # A clean spawned worker does not inherit an accepted ledger already held by
+    # the parent. ``imap`` also bounds in-flight records while the JSONL streams.
+    with get_context("spawn").Pool(processes=workers) as pool:
+        return tuple(pool.imap(parser, records, chunksize=32))
 
 
 def freeze_config(path: Path) -> dict[str, Any]:
@@ -107,28 +332,160 @@ def qualified(source: str, instructions):
     return {(source, *instruction.identity) for instruction in instructions}
 
 
-def ledger(units_path: Path, evidence_path: Path, source: str):
-    units = tuple(MprojVerificationUnit.from_record(row) for row in read_jsonl(units_path))
+def _classification_coverage(*, source, corpus, baseline, helper_owners,
+                             ownership, decisions):
+    """Partition uncovered PCs by exact helper ownership or runtime stratum.
+
+    This is planning classification only.  Candidate ownership outside the
+    active helper family does not claim construction or executability.
+    """
+    from armport.mproj_dispatcher import MprojIsaState
+    from armport.mproj_selection import _decision_stratum_components
+
+    exact_helper = set().union(*helper_owners.values()) if helper_owners else set()
+    classes = {}
+    classified = 0
+    uncovered = corpus - baseline
+    for pc in uncovered:
+        if pc in exact_helper:
+            label = "helper_only_exact_owner"
+            status = "classified"
+        else:
+            candidates = ownership.candidates_for_pc(
+                pc[1], MprojIsaState(pc[2])
+            )
+            strata = []
+            incomplete = False
+            for owner in candidates:
+                decision = decisions.get(("fragment", owner))
+                if decision is None or not decision.get("promoted", False):
+                    incomplete = True
+                    continue
+                components = _decision_stratum_components(decision)
+                strata.append(
+                    "ordinary_eligible"
+                    if not components
+                    else "+".join(sorted(components))
+                )
+            distinct = set(strata)
+            if candidates and not incomplete and len(distinct) == 1:
+                label = "runtime_stratum:" + next(iter(distinct))
+                status = "classified"
+            elif not candidates:
+                label = "residual:no_owner_candidate"
+                status = "residual"
+            elif incomplete:
+                label = "residual:closure_not_promoted_or_missing"
+                status = "residual"
+            else:
+                label = "residual:runtime_stratum_ambiguous"
+                status = "residual"
+        classes.setdefault((label, status), set()).add(pc)
+        classified += status == "classified"
+    denominator = len(uncovered)
+    target = (denominator * 90 + 99) // 100
+    return {
+        "scope": "all_uncovered_packet_pcs",
+        "target_percent": 90,
+        "uncovered_exact_pcs": denominator,
+        "classified_exact_pcs": classified,
+        "residual_exact_pcs": denominator - classified,
+        "target_classified_exact_pcs": target,
+        "status": "MEETS_TARGET" if classified >= target else "BELOW_TARGET",
+        "classes": [
+            {"class": label, "status": status, "exact_pcs": len(pcs)}
+            for (label, status), pcs in sorted(
+                classes.items(), key=lambda item: (-len(item[1]), item[0])
+            )
+        ],
+        "translation_or_execution_claimed": False,
+    }
+
+
+def _source_span_bounds(span: dict[str, Any]) -> tuple[int, int] | None:
+    if ("start_guest_pc" not in span or "end_guest_pc_exclusive" not in span
+            or span["start_guest_pc"] is None
+            or span["end_guest_pc_exclusive"] is None):
+        return None
+    try:
+        start = int(str(span["start_guest_pc"]), 0)
+        end = int(str(span["end_guest_pc_exclusive"]), 0)
+    except (TypeError, ValueError) as error:
+        raise ValueError("FUNNEL_GRAPH_SOURCE_SPAN_INVALID") from error
+    if start < 0 or end <= start:
+        raise ValueError("FUNNEL_GRAPH_SOURCE_SPAN_INVALID")
+    return start, end
+
+
+def _validated_rejection_record(row: dict[str, Any]) -> tuple[int, str, str, str]:
+    fields = {
+        "schema_version", "builder_version", "owner_record_id",
+        "owner_fragment_index", "decision_id", "reason_code", "details",
+        "rejection_id",
+    }
+    if set(row) != fields or row.get("schema_version") != 6:
+        raise ValueError("FUNNEL_REJECTION_SCHEMA_UNSUPPORTED")
+    builder = row.get("builder_version")
+    reason = row.get("reason_code")
+    details = row.get("details")
+    owner = row.get("owner_fragment_index")
+    if (not isinstance(builder, str) or not builder
+            or not isinstance(reason, str)
+            or not reason.startswith("MPROJ_UNIT_BUILD_")
+            or not isinstance(details, dict)
+            or type(owner) is not int or owner < 0):
+        raise ValueError("FUNNEL_REJECTION_RECORD_INVALID")
+    for name in ("owner_record_id", "decision_id", "rejection_id"):
+        value = row.get(name)
+        try:
+            if not isinstance(value, str) or len(value) != 64:
+                raise ValueError
+            int(value, 16)
+        except ValueError as error:
+            raise ValueError("FUNNEL_REJECTION_IDENTITY_INVALID") from error
+    body = {name: row[name] for name in fields - {"rejection_id"}}
+    if stable_digest(body) != row["rejection_id"]:
+        raise ValueError("FUNNEL_REJECTION_IDENTITY_STALE")
+    return owner, row["owner_record_id"], row["decision_id"], reason
+
+
+def ledger(units_path: Path, evidence_path: Path, source: str, *, workers: int = 1,
+           progress: bool = False, human: bool = False,
+           label: str = "accepted baseline"):
+    units = _parallel_records(units_path, _unit_from_record, workers=workers,
+                              progress=progress, human=human,
+                              label=f"{label}: decode units")
     require_mproj_source_boundary(units, source_sha256=source)
     # Check the graph before the cumulative evidence validator follows successors.
     unit_ids = {u.unit_id for u in units}
     if any(set(u.entry_dependency_unit_ids) - unit_ids or
            {s for p in u.paired_exits for s in p.successor_unit_ids} - unit_ids for u in units):
         raise ValueError("FUNNEL_LEDGER_DEPENDENCY_MISSING")
-    promoted = validate_mproj_accepted_verification_unit_evidence(
-        units=units, evidence=(MprojVerificationUnitEvidence.from_record(row)
-                               for row in read_jsonl(evidence_path)))
+    evidence = _parallel_records(evidence_path, _evidence_from_record, workers=workers,
+                                 progress=progress, human=human,
+                                 label=f"{label}: decode evidence")
+    validation_progress = _ValidationProgress(
+        label, enabled=progress, human=human)
+    try:
+        promoted = validate_mproj_accepted_verification_unit_evidence(
+            units=units, evidence=evidence, progress_callback=validation_progress,
+            validation_workers=workers)
+    finally:
+        validation_progress.close()
     return {pc for unit in promoted.values() for pc in qualified(source, unit.source_instructions)}
 
 
-def packet_corpus(source_path: Path, packet_path: Path, source: str):
+def packet_corpus(source_path: Path, packet_path: Path, source: str, *,
+                  progress: bool = False, human: bool = False,
+                  label: str = "packet corpus"):
     from elftools.elf.elffile import ELFFile
     pcs = set()
     with source_path.open("rb") as stream:
         elf = ELFFile(stream)
         if elf.elfclass != 32 or elf.header["e_machine"] != "EM_ARM":
             raise ValueError("FUNNEL_SOURCE_NOT_ARM32")
-        for packet in read_jsonl(packet_path):
+        for packet in _read_records(packet_path, label=label,
+                                    progress=progress, human=human):
             boundary = packet["extraction_evidence"]["boundary"]
             section = elf.get_section(int(boundary["section_index"]))
             offset = int(boundary["section_offset"])
@@ -151,16 +508,48 @@ def packet_corpus(source_path: Path, packet_path: Path, source: str):
     return pcs
 
 
-def _admission(units, *, level1: bool):
+def _admission(units, *, level1: bool, workers: int = 1,
+               progress: bool = False, human: bool = False,
+               label: str = "admission"):
     from armport.mproj_unit_prioritization import (
         admit_mproj_pre_helper_units, prioritize_mproj_verification_units,
     )
     # One canonical admission artifact for the whole boundary. Do not create
     # per-unit plan identities merely to recover diagnostic first-error labels.
-    plan = prioritize_mproj_verification_units(units=units, include_zero_marginal=True)
-    result = admit_mproj_pre_helper_units(units=units, candidate_priority_plan=plan, level1=level1)
+    validation_progress = _ValidationProgress(
+        label, enabled=progress, human=human)
+    rejection_reasons = {}
+
+    def rejected(unit_id, reason):
+        if unit_id in rejection_reasons:
+            raise ValueError("FUNNEL_DUPLICATE_ADMISSION_DIAGNOSTIC")
+        rejection_reasons[unit_id] = (
+            "MPROJ_PRE_HELPER_ADMISSION_" + str(reason).upper()
+        )
+
+    try:
+        plan = prioritize_mproj_verification_units(
+            units=units,
+            include_zero_marginal=True,
+            progress_callback=validation_progress,
+            validation_workers=workers,
+        )
+        result = admit_mproj_pre_helper_units(
+            units=units,
+            candidate_priority_plan=plan,
+            level1=level1,
+            progress_callback=validation_progress,
+            rejection_callback=rejected,
+            validation_workers=workers,
+        )
+    finally:
+        validation_progress.close()
     admitted = {row["unit_id"] for row in result["selections"]}
-    return ({unit.unit_id: () if unit.unit_id in admitted else ("ADMISSION_REJECTED",) for unit in units},
+    rejected_ids = {unit.unit_id for unit in units} - admitted
+    if set(rejection_reasons) != rejected_ids:
+        raise ValueError("FUNNEL_INCOMPLETE_ADMISSION_DIAGNOSTICS")
+    return ({unit.unit_id: () if unit.unit_id in admitted
+             else (rejection_reasons[unit.unit_id],) for unit in units},
             dict(sorted(result["rejection_counts"].items())))
 
 
@@ -201,20 +590,28 @@ def _plans(item, paths, units, anchors, cache, source, runtime):
     return planned
 
 
-def load_survey(item: dict[str, Any]):
+def load_survey(item: dict[str, Any], *, workers: int = 1,
+                progress: bool = False, human: bool = False):
     from armport.mproj_block_anchors import MprojBlockAnchor
+    from armport.mproj_block_anchors import mproj_unit_entry_anchor_claim_matches
     from armport.mproj_bridge import parse_mproj_cache, _validate_cache_source_identity
     from armport.mproj_selection import _decision_stratum_components
     from armport.mproj_source_ownership import MprojSourceOwnershipIndex
     from armport.mproj_static_closure import _validate_graph
     from armport.mproj_verification_builder import (
-        MprojVerificationUnitRejection, _validated_closure_decisions, _unit_anchor_ids,
+        _validated_closure_decisions, _unit_anchor_ids,
     )
     from armport.mproj_unit_prioritization import validate_mproj_unit_priority_plan
 
     paths = {name: Path(value["path"]) for name, value in item["artifacts"].items()}
     source = item["artifacts"]["source"]["sha256"]
     runtime = item["artifacts"]["runtime"]["sha256"]
+    has_after = "after_units" in paths
+    stage_total = 8 + int(has_after)
+
+    def stage(number: int, label: str) -> str:
+        return f"{item['library']}: stage={number}/{stage_total} {label}"
+
     cache = parse_mproj_cache(paths["cache"])
     _validate_cache_source_identity(cache, paths["source"])
     graph_report, closure_report = read_json(paths["graph_report"]), read_json(paths["closure_report"])
@@ -222,7 +619,9 @@ def load_survey(item: dict[str, Any]):
     graph_ids = []
 
     def graph_stream():
-        for row in read_jsonl(paths["graph_records"]):
+        for row in _read_records(paths["graph_records"],
+                                 label=stage(1, "validate graph"),
+                                 progress=progress, human=human):
             graph_ids.append(row["record_id"])
             if row["record_kind"] == "fragment":
                 graph.append(row)
@@ -233,7 +632,9 @@ def load_survey(item: dict[str, Any]):
     decisions = _validated_closure_decisions(
         cache=cache, source_sha256=source, runtime_sha256=runtime,
         graph_id=graph_report["graph_id"], report=closure_report,
-        records=read_jsonl(paths["closure_records"]))
+        records=_read_records(paths["closure_records"],
+                              label=stage(2, "validate closure"),
+                              progress=progress, human=human))
     components = frozenset({"declared_cache_runtime_helper"})
     owner_ids = frozenset(index for (kind, index), row in decisions.items()
                           if kind == "fragment" and _decision_stratum_components(row) == components)
@@ -248,7 +649,9 @@ def load_survey(item: dict[str, Any]):
         paths["ownership_cache"], cache=cache, graph_records=tuple(graph),
         graph_record_ids_digest=stable_digest(sorted(graph_ids)),
         input_identity=ownership_identity, owner_fragment_indices=owner_ids)
-    corpus = packet_corpus(paths["source"], paths["packets"], source)
+    corpus = packet_corpus(paths["source"], paths["packets"], source,
+                           progress=progress, human=human,
+                           label=stage(3, "read packet corpus"))
     if "coverage_scope" in paths:
         from armport.mproj_coverage_scope import validate_mproj_coverage_scope
         scope = read_json(paths["coverage_scope"])
@@ -257,33 +660,56 @@ def load_survey(item: dict[str, Any]):
                                      denominator=len(corpus))
         if {(source, *pc) for pc in scope["eligible_source_instructions"]} != corpus:
             raise ValueError("FUNNEL_COVERAGE_DENOMINATOR_DIFFERS")
-    baseline = ledger(paths["accepted_units"], paths["accepted_evidence"], source)
-    after = ledger(paths["after_units"], paths["after_evidence"], source) if "after_units" in paths else None
+    baseline = ledger(paths["accepted_units"], paths["accepted_evidence"], source,
+                      workers=workers, progress=progress, human=human,
+                      label=stage(4, "accepted baseline"))
+    after = (ledger(paths["after_units"], paths["after_evidence"], source,
+                    workers=workers, progress=progress, human=human,
+                    label=stage(5, "accepted after")) if has_after else None)
     by_owner = {int(row["record_index"]): row for row in graph}
     owners = {owner: qualified(source, ownership.instructions_by_owner.get(owner, ())) for owner in owner_ids}
+    classification = _classification_coverage(
+        source=source,
+        corpus=corpus,
+        baseline=baseline,
+        helper_owners=owners,
+        ownership=ownership,
+        decisions=decisions,
+    )
     # Graph intervals are an explicitly separate upper bound, never exact owners.
     ordered_corpus = sorted(corpus, key=lambda pc: pc[1])
     addresses = [pc[1] for pc in ordered_corpus]
     upper_bound = set()
+    span_fallback_count = 0
     for owner in owner_ids:
         span = by_owner[owner].get("source_span") or {}
-        if "start_guest_pc" in span and "end_guest_pc_exclusive" in span:
-            left = bisect_left(addresses, int(str(span["start_guest_pc"]), 0))
-            right = bisect_left(addresses, int(str(span["end_guest_pc_exclusive"]), 0))
-            upper_bound.update(ordered_corpus[left:right])
+        bounds = _source_span_bounds(span)
+        if bounds is None:
+            # A graph span is only a diagnostic upper bound. Exact ownership is
+            # a safe substitute when the validated graph explicitly has no span.
+            upper_bound.update(owners[owner])
+            span_fallback_count += 1
+            continue
+        left = bisect_left(addresses, bounds[0])
+        right = bisect_left(addresses, bounds[1])
+        upper_bound.update(ordered_corpus[left:right])
     owner_reasons = {}
-    for row in read_jsonl(paths["rejections"]):
-        rejection = MprojVerificationUnitRejection.from_record(row)
-        owner = rejection.owner_fragment_index
-        if (owner not in by_owner or rejection.owner_record_id != by_owner[owner]["record_id"]
-                or rejection.decision_id != decisions[("fragment", owner)]["decision_id"]):
+    for row in _read_records(paths["rejections"],
+                             label=stage(5 + int(has_after), "validate rejections"),
+                             progress=progress, human=human):
+        owner, owner_record_id, decision_id, reason_code = _validated_rejection_record(row)
+        if (owner not in by_owner or owner_record_id != by_owner[owner]["record_id"]
+                or decision_id != decisions[("fragment", owner)]["decision_id"]):
             raise ValueError("FUNNEL_STALE_REJECTION_OWNER")
         if owner in owner_ids:
-            owner_reasons[owner] = tuple(sorted(set(owner_reasons.get(owner, ())) | {rejection.reason_code}))
+            owner_reasons[owner] = tuple(sorted(
+                set(owner_reasons.get(owner, ())) | {reason_code}))
     units = []
     seen = set()
-    for row in read_jsonl(paths["units"]):
-        unit = MprojVerificationUnit.from_record(row)
+    for unit in _parallel_records(paths["units"], _unit_from_record, workers=workers,
+                                  progress=progress, human=human,
+                                  label=stage(6 + int(has_after),
+                                              "decode candidate units")):
         require_mproj_source_boundary((unit,), source_sha256=source)
         if unit.cache_sha256 != cache.sha256 or unit.runtime_sha256 != runtime:
             raise ValueError("FUNNEL_STALE_UNIT_BOUNDARY")
@@ -295,7 +721,9 @@ def load_survey(item: dict[str, Any]):
         if unit.owner_fragment_index in owner_ids:
             units.append(unit)
     anchors = {}
-    for row in read_jsonl(paths["anchors"]):
+    for row in _read_records(paths["anchors"],
+                             label=stage(7 + int(has_after), "validate anchors"),
+                             progress=progress, human=human):
         anchor = MprojBlockAnchor.from_record(row)
         if (anchor.source_sha256 != source or anchor.cache_sha256 != cache.sha256
                 or anchor.runtime_sha256 != runtime):
@@ -311,7 +739,14 @@ def load_survey(item: dict[str, Any]):
                 dependencies[unit.unit_id].add(successor)
                 if successor in dependencies:
                     dependencies[successor].add(unit.unit_id)
-    admitted_reasons, admission_counts = _admission(units, level1=item.get("level1", False))
+    admitted_reasons, admission_counts = _admission(
+        units,
+        level1=item.get("level1", False),
+        workers=workers,
+        progress=progress,
+        human=human,
+        label=stage(8 + int(has_after), "prioritize and admit"),
+    )
     planned = _plans(item, paths, units, anchors, cache, source, runtime)
     candidates = []
     from .planning import unit_shape
@@ -329,12 +764,7 @@ def load_survey(item: dict[str, Any]):
             construction_reasons.append("BOUNDARY_ANCHOR_MISSING")
         for anchor_id in anchor_ids & set(anchors):
             anchor = anchors[anchor_id]
-            if (anchor.owner_record_id != unit.owner_record_id
-                    or anchor.owner_fragment_index != unit.owner_fragment_index
-                    or anchor.cache_code_offset != unit.cache_start
-                    or anchor.binding_profile_id != unit.binding_profile_id
-                    or anchor.live_state != unit.live_in
-                    or {c.key for c in unit.entry_cutpoints} != {anchor.key}):
+            if not mproj_unit_entry_anchor_claim_matches(unit, anchor):
                 raise ValueError("FUNNEL_ANCHOR_UNIT_BINDING_DIFFERS")
         # A unit retains its entire PC set, including any out-of-corpus instructions.
         if construction_reasons:
@@ -371,7 +801,9 @@ def load_survey(item: dict[str, Any]):
                     owner_reasons=owner_reasons, owner_upper_bound=upper_bound,
                     selected=selected, accepted_after=after,
                     diagnostics={"admission_rejection_unit_counts": admission_counts,
-                                 "admission_per_candidate_reason_membership": "unavailable_in_existing_api"})
+                                 "admission_per_candidate_reason_membership": "typed_reason_callback",
+                                 "graph_span_exact_owner_fallback_count": span_fallback_count,
+                                 "classification_coverage": classification})
     return survey, tuple(units), labels, anchors
 
 

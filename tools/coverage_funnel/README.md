@@ -14,6 +14,18 @@ PYTHONPATH=src python3 -m tools.coverage_funnel freeze survey-config.json --outp
 PYTHONPATH=src python3 -m tools.coverage_funnel report /tmp/helper-funnel-inputs-v1/inputs.json --output /tmp/helper-funnel-report-v1
 ```
 
+`report` and `propose` use up to seven worker processes by default for
+identity-bearing JSONL record construction, validation, and directed-path
+admission. Use `--workers N` to select a different process limit. Commands emit periodic plain-text
+progress to stderr. Add `--human` to render the same progress with `tqdm` bars
+while large graph, closure, packet, unit, and evidence inputs are consumed and
+accepted evidence is validated. Plain progress includes the overall stage,
+exact completed/total work count, remaining work, state, exact percentage,
+process uptime, and phase ETA. An incomplete phase never rounds up to 100%.
+When a task is still running, heartbeats report the time since the last completed
+task and suppress a stale ETA. Admission first reports its complete
+cheap precheck, then counts only candidates that require directed-path solving.
+
 `freeze` pins existing artifacts by file identity in one manifest. It does not
 declare them valid or determine the accepted starting point. `report` validates
 those inputs against existing artifact contracts and computes the funnel. It
@@ -117,6 +129,15 @@ the supplied accepted ledgers must come from the official acceptance workflow.
 ```text
 owner PCs -> constructed units -> static executable units -> selected cohort -> accepted gain
 ```
+
+The diagnostic classification coverage covers the full uncovered packet corpus,
+including PCs outside the active helper family. Its 90% target is an informative
+status, not a campaign gate. It maps each classified PC either to an exact
+helper owner or to one unambiguous runtime-component
+stratum. Missing ownership candidates, missing/unpromoted closure records, and
+conflicting strata remain explicit residuals. This classification makes no
+construction, translation, or execution claim and does not switch campaign
+families.
 
 Internal keys are `(source artifact, guest_pc, isa_state, instruction_size)`.
 Library labels resolve to pinned source artifacts; duplicate source artifacts
