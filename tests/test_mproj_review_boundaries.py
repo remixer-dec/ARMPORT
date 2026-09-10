@@ -35,8 +35,27 @@ class MprojReviewBoundaryTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         for name in (
             "src/armport/mproj_emulator.py",
+            "src/armport/mproj_execution_fpscr.py",
+            "src/armport/mproj_execution_flags.py",
+            "src/armport/mproj_execution_vectors.py",
+            "src/armport/mproj_execution_images.py",
+            "src/armport/mproj_execution_faults.py",
+            "src/armport/mproj_cfg_models.py",
+            "src/armport/mproj_cfg_graph.py",
+            "src/armport/mproj_cfg_solver.py",
+            "src/armport/mproj_builder_models.py",
+            "src/armport/mproj_builder_delimiters.py",
+            "src/armport/mproj_builder_linear.py",
+            "src/armport/mproj_builder_cfg.py",
+            "src/armport/mproj_builder_runtime.py",
             "src/armport/mproj_verification_ir.py",
             "src/armport/mproj_unit_integration.py",
+            "src/armport/mproj_integration_stage_audit.py",
+            "src/armport/mproj_integration_stage_base.py",
+            "src/armport/mproj_integration_stage_campaign.py",
+            "src/armport/mproj_integration_stage_canary.py",
+            "src/armport/mproj_integration_stage_plan.py",
+            "src/armport/mproj_integration_stage_preflight.py",
             "src/armport/mproj_integration_stages/__init__.py",
             "src/armport/mproj_integration_artifacts.py",
             "src/armport/mproj_integration_contracts.py",
@@ -79,7 +98,16 @@ class MprojReviewBoundaryTests(unittest.TestCase):
                 definitions[f"d{guest_d + 1}"] = wide
 
         for address in (64, 160):
-            branch = Record(address=address, size=4, mnemonic="b.ne", operands=(Record(imm=address + 8),))
+            branch = Record(
+                address=address,
+                size=4,
+                mnemonic="b.ne",
+                operands=(Record(type=capstone.CS_OP_IMM, imm=address + 8),),
+                groups=(capstone.CS_GRP_JUMP,),
+                group_name=lambda group: (
+                    "jump" if group == capstone.CS_GRP_JUMP else ""
+                ),
+            )
             access = Record(
                 address=address + 4,
                 size=4,
@@ -111,7 +139,9 @@ class MprojReviewBoundaryTests(unittest.TestCase):
             with self.assertRaises(MprojCacheError):
                 _validate_native_memory_guard(branch, descriptors, {address + 4: access}, cache_end=address + 16)
             branch.mnemonic = "b.ne"
-            branch.operands = (Record(imm=address + 12),)
+            branch.operands = (
+                Record(type=capstone.CS_OP_IMM, imm=address + 12),
+            )
             with self.assertRaises(MprojCacheError):
                 _validate_native_memory_guard(branch, descriptors, {address + 4: access}, cache_end=address + 16)
 

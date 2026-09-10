@@ -292,7 +292,7 @@ class Tofix2BasicTests(unittest.TestCase):
                         runtime_sha256=unit.runtime_sha256, backend_id="f" * 64)
         arguments = dict(runner=runner, unit=unit, anchor=None, differential_contract_id="e" * 64,
                          master_seed=1, instruction_limit=10, artifact_mode="identity", recipes=())
-        with patch("armport.mproj_unit_campaign._prepare_unit_analysis", return_value=analysis):
+        with patch("armport.mproj_unit_planning._prepare_unit_analysis", return_value=analysis):
             current, _ = _prepare_unit_execution_plan(**arguments)
             with patch("armport.mproj_unit_campaign.mproj_semantic_repair_manifest", return_value=dict(version=None, plan_id=None)):
                 historical, _ = _prepare_unit_execution_plan(**arguments)

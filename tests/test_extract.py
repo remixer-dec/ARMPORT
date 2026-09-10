@@ -141,7 +141,7 @@ class ExtractTests(unittest.TestCase):
                 ),
             )
             with elf_path.open("rb") as handle, patch(
-                "armport.extract._decode_reachable_known_mode"
+                "armport.extract_decode._decode_reachable_known_mode"
             ) as decode:
                 elf = ELFFile(handle)
                 decoded = _decode_reachable(
@@ -184,7 +184,7 @@ class ExtractTests(unittest.TestCase):
                 text=bytes.fromhex("00001eff2fe1"),
             )
             with elf_path.open("rb") as handle, patch(
-                "armport.extract._decode_reachable_known_mode"
+                "armport.extract_decode._decode_reachable_known_mode"
             ) as decode:
                 elf = ELFFile(handle)
                 decoded = _decode_reachable(
@@ -249,7 +249,7 @@ class ExtractTests(unittest.TestCase):
             elf_path = Path(temporary) / "data-is-not-code.o"
             write_arm_elf(elf_path)
             with elf_path.open("rb") as handle, patch(
-                "armport.extract._decode_reachable_known_mode"
+                "armport.extract_decode._decode_reachable_known_mode"
             ) as decode:
                 elf = ELFFile(handle)
                 decoded = _decode_reachable(
@@ -285,7 +285,7 @@ class ExtractTests(unittest.TestCase):
             exported=False,
             state_conflicts=("incoming_edge:direct_call",),
         )
-        with patch("armport.extract._decode_reachable_known_mode") as decode:
+        with patch("armport.extract_decode._decode_reachable_known_mode") as decode:
             result = _decode_reachable(
                 elf=object(),
                 symbol=symbol,
@@ -390,7 +390,7 @@ class ExtractTests(unittest.TestCase):
             elf = Path(temporary) / "input.o"
             write_arm_elf(elf)
             with patch(
-                "armport.extract._decode_reachable",
+                "armport.extract_decode._decode_reachable",
                 wraps=_decode_reachable,
             ) as decode:
                 functions, rejected = scan_elf(elf)

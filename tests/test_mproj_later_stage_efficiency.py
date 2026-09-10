@@ -203,8 +203,8 @@ class LaterStageEfficiencyTests(unittest.TestCase):
                     if isinstance(value, dict) and len(value) == len(units):
                         full_set_copies.append(1)
                     return set(value)
-                with patch.object(stages, "_unit_strata", side_effect=lambda unit: shapes[unit.unit_id]) as strata:
-                    with patch.object(stages, "set", counted_set, create=True):
+                with patch("armport.mproj_integration_stage_canary._unit_strata", side_effect=lambda unit: shapes[unit.unit_id]) as strata:
+                    with patch("armport.mproj_integration_stage_canary.set", counted_set, create=True):
                         actual = stages._select_canary_units(
                             units=ordered, affected_records=affected, canary=canary,
                             replacement_ids=set(), accepted_promoted_ids=accepted,
@@ -220,7 +220,7 @@ class LaterStageEfficiencyTests(unittest.TestCase):
             ({"required_strata": ["memory"]}, "dependency is outside"),
             ({"required_strata": ["fault"], "strata": {"fault": "unit"}}, "named shape"),
         ):
-            with patch.object(stages, "_unit_strata", return_value={"memory"}):
+            with patch("armport.mproj_integration_stage_canary._unit_strata", return_value={"memory"}):
                 with self.assertRaisesRegex(stages.MprojIntegrationContractError, reason):
                     stages._select_canary_units(
                         units=(unit,), affected_records=(), canary=canary,

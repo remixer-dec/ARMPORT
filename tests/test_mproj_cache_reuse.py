@@ -109,16 +109,16 @@ class MprojCacheReuseTests(unittest.TestCase):
         # Mock only the external execution boundary. The adapter still checks
         # canonical, identity-valid evidence and the exact 2-PC denominator.
         with (
-            patch("armport.mproj_integration_stages.parse_mproj_cache"),
-            patch("armport.mproj_integration_stages.MprojUnicornBoundaryRunner"),
-            patch("armport.mproj_integration_stages.MprojDifferentialHarness"),
-            patch("armport.mproj_integration_stages.MprojRuntimeStateContract"),
-            patch("armport.mproj_integration_stages._accept_cached_unit_result"),
-            patch("armport.mproj_integration_stages.build_directed_path_recipes", return_value=((), ())),
-            patch("armport.mproj_integration_stages.preflight_mproj_directed_source_recipes_parallel", return_value={
+            patch("armport.mproj_integration_stage_preflight.parse_mproj_cache"),
+            patch("armport.mproj_integration_stage_preflight.MprojUnicornBoundaryRunner"),
+            patch("armport.mproj_integration_stage_preflight.MprojDifferentialHarness"),
+            patch("armport.mproj_integration_stage_preflight.MprojRuntimeStateContract"),
+            patch("armport.mproj_integration_stage_preflight._accept_cached_unit_result"),
+            patch("armport.mproj_integration_stage_preflight.build_directed_path_recipes", return_value=((), ())),
+            patch("armport.mproj_integration_stage_preflight.preflight_mproj_directed_source_recipes_parallel", return_value={
                 "status": "passed", "generated": 0, "executed": 0, "reached": 0, "reason_counts": {},
             }),
-            patch("armport.mproj_integration_stages.MprojUnitResultCache.load",
+            patch("armport.mproj_integration_stage_preflight.MprojUnitResultCache.load",
                   return_value={"errors": [], "mutation_proof": {}} if warm else None),
             patch.object(adapter.launcher, "run", side_effect=launch),
             redirect_stdout(io.StringIO()),

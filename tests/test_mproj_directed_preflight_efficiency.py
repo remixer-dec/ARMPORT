@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from armport import mproj_unit_campaign as campaign
+from armport import mproj_unit_preflight as preflight
 from armport.mproj_bridge import MprojCacheError
 from armport.mproj_campaign import generate_mproj_state_recipes, materialize_mproj_generated_state
 from armport.mproj_cfg import MprojDirectedPathRecipe
@@ -99,8 +100,8 @@ def _initialize_fixture_worker(cache_path, source_path, runtime, inputs):
     # This function is imported in each actual spawn child, not inherited as
     # a parent mock. Exercise the production initializer and worker entrypoint.
     with (
-        patch.object(campaign, "parse_mproj_cache", return_value=object()),
-        patch.object(campaign, "MprojUnicornBoundaryRunner", return_value=_SourceRunner(inputs)),
+        patch.object(preflight, "parse_mproj_cache", return_value=object()),
+        patch.object(preflight, "MprojUnicornBoundaryRunner", return_value=_SourceRunner(inputs)),
     ):
         campaign._initialize_directed_preflight_worker(cache_path, source_path, runtime, inputs)
 
@@ -162,7 +163,7 @@ class DirectedPreflightEfficiencyTests(unittest.TestCase):
                     return future
 
             with self.subTest(reason=reason):
-                with patch.object(campaign, "ProcessPoolExecutor", Executor):
+                with patch.object(preflight, "ProcessPoolExecutor", Executor):
                     with self.assertRaisesRegex(MprojCacheError, reason):
                         campaign.preflight_mproj_directed_source_recipes_parallel(
                             runner=runner, cache_path="/fixture/cache", units=units,
@@ -188,7 +189,7 @@ class DirectedPreflightEfficiencyTests(unittest.TestCase):
                     master_seed=seed, instruction_limit=limit,
                 )
                 self.assertEqual(runner.unit_resets, len(selected))
-                with patch.object(campaign, "ProcessPoolExecutor", _fixture_executor):
+                with patch.object(preflight, "ProcessPoolExecutor", _fixture_executor):
                     parallel = campaign.preflight_mproj_directed_source_recipes_parallel(
                         runner=runner, cache_path="/fixture/cache", units=selected,
                         anchors=(), master_seed=seed, workers=workers, instruction_limit=limit,
@@ -204,7 +205,7 @@ class DirectedPreflightEfficiencyTests(unittest.TestCase):
 
     def test_worker_inputs_are_prepared_once_and_survive_spawn_serialization(self):
         anchors = tuple(SimpleNamespace(anchor_id=str(i)) for i in range(32))
-        with patch.object(campaign, "generate_mproj_state_recipes",
+        with patch.object(preflight, "generate_mproj_state_recipes",
                           wraps=generate_mproj_state_recipes) as generate:
             inputs = campaign._prepare_directed_preflight_inputs(
                 anchors=anchors, master_seed=7, instruction_limit=123,
@@ -213,11 +214,11 @@ class DirectedPreflightEfficiencyTests(unittest.TestCase):
             self.assertEqual(restored, inputs)
             runner = object()
             with (
-                patch.object(campaign, "parse_mproj_cache", return_value=object()),
-                patch.object(campaign, "MprojUnicornBoundaryRunner", return_value=runner),
-                patch.object(campaign, "_directed_preflight_worker_runner", None),
-                patch.object(campaign, "_directed_preflight_worker_inputs", None),
-                patch.object(campaign, "_preflight_directed_source_recipes",
+                patch.object(preflight, "parse_mproj_cache", return_value=object()),
+                patch.object(preflight, "MprojUnicornBoundaryRunner", return_value=runner),
+                patch.object(preflight, "_directed_preflight_worker_runner", None),
+                patch.object(preflight, "_directed_preflight_worker_inputs", None),
+                patch.object(preflight, "_preflight_directed_source_recipes",
                              return_value={"status": "passed"}) as execute,
             ):
                 campaign._initialize_directed_preflight_worker(

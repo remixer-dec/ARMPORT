@@ -364,13 +364,13 @@ class MprojIntegrationOrchestrationTests(unittest.TestCase):
             (attempt_root / "static").mkdir(parents=True)
             progress = []
             with (
-                patch("armport.mproj_integration_stages.MprojUnitResultCache.load",
+                patch("armport.mproj_integration_stage_preflight.MprojUnitResultCache.load",
                       return_value={"errors": [], "mutation_proof": {}}),
-                patch("armport.mproj_integration_stages.parse_mproj_cache"),
-                patch("armport.mproj_integration_stages.MprojUnicornBoundaryRunner"),
-                patch("armport.mproj_integration_stages.MprojDifferentialHarness"),
-                patch("armport.mproj_integration_stages.MprojRuntimeStateContract"),
-                patch("armport.mproj_integration_stages._accept_cached_unit_result"),
+                patch("armport.mproj_integration_stage_preflight.parse_mproj_cache"),
+                patch("armport.mproj_integration_stage_preflight.MprojUnicornBoundaryRunner"),
+                patch("armport.mproj_integration_stage_preflight.MprojDifferentialHarness"),
+                patch("armport.mproj_integration_stage_preflight.MprojRuntimeStateContract"),
+                patch("armport.mproj_integration_stage_preflight._accept_cached_unit_result"),
             ):
                 candidate = adapter_for(config, "semantic-preflight").execute(
                     StageContext(run_root, attempt_root, input_catalog),
@@ -535,7 +535,7 @@ class MprojIntegrationOrchestrationTests(unittest.TestCase):
             for unit in units
         )
         with patch(
-            "armport.mproj_integration_stages._unit_strata",
+            "armport.mproj_integration_stage_canary._unit_strata",
             side_effect=lambda unit: shapes[unit.unit_id],
         ):
             selection = _select_canary_units(
@@ -556,7 +556,7 @@ class MprojIntegrationOrchestrationTests(unittest.TestCase):
     def test_canary_construction_reports_missing_shape_and_control(self) -> None:
         unit = _unit(source_pcs=(0x1000, 0x1004))
         with patch(
-            "armport.mproj_integration_stages._unit_strata",
+            "armport.mproj_integration_stage_canary._unit_strata",
             return_value={"memory"},
         ):
             selection = _select_canary_units(
@@ -624,7 +624,7 @@ class MprojIntegrationOrchestrationTests(unittest.TestCase):
             adapter = adapter_for(config, "canary-freeze")
             candidate = adapter.execute(
                 StageContext(run_root, attempt_root, input_catalog),
-                SimpleNamespace(),
+                SimpleNamespace(emit=lambda _event: None),
             )
             output_catalog = ArtifactCatalog(
                 "canary-freeze", candidate.artifacts
@@ -675,19 +675,19 @@ class MprojIntegrationOrchestrationTests(unittest.TestCase):
         )
         patches = (
             patch(
-                "armport.mproj_unit_campaign.generate_mproj_state_recipes",
+                "armport.mproj_unit_preflight.generate_mproj_state_recipes",
                 return_value=(SimpleNamespace(family="scalar:lane"),),
             ),
             patch(
-                "armport.mproj_unit_campaign.build_directed_path_recipes",
+                "armport.mproj_unit_preflight.build_directed_path_recipes",
                 return_value=((directed,), ()),
             ),
             patch(
-                "armport.mproj_unit_campaign._materialize_unit_campaign_state",
+                "armport.mproj_unit_preflight._materialize_unit_campaign_state",
                 return_value=object(),
             ),
             patch(
-                "armport.mproj_unit_campaign._materialize_directed_path_state",
+                "armport.mproj_unit_preflight._materialize_directed_path_state",
                 return_value=object(),
             ),
         )
@@ -771,13 +771,13 @@ class MprojIntegrationOrchestrationTests(unittest.TestCase):
                 return SimpleNamespace(branch_trace=[{"outcome_id": outcome}])
 
         with (
-            patch("armport.mproj_unit_campaign.generate_mproj_state_recipes",
+            patch("armport.mproj_unit_preflight.generate_mproj_state_recipes",
                   return_value=(SimpleNamespace(family="scalar:lane"),)),
-            patch("armport.mproj_unit_campaign.build_directed_path_recipes",
+            patch("armport.mproj_unit_preflight.build_directed_path_recipes",
                   return_value=((directed,), ())),
-            patch("armport.mproj_unit_campaign._materialize_unit_campaign_state",
+            patch("armport.mproj_unit_preflight._materialize_unit_campaign_state",
                   return_value=object()),
-            patch("armport.mproj_unit_campaign._materialize_directed_path_state",
+            patch("armport.mproj_unit_preflight._materialize_directed_path_state",
                   return_value=object()),
         ):
             for targets, expected in (
@@ -864,21 +864,21 @@ class MprojIntegrationOrchestrationTests(unittest.TestCase):
         progress = []
         with (
             patch(
-                "armport.mproj_unit_campaign.build_directed_path_recipes",
+                "armport.mproj_unit_preflight.build_directed_path_recipes",
                 side_effect=build,
             ),
             patch(
-                "armport.mproj_unit_campaign.ProcessPoolExecutor",
+                "armport.mproj_unit_preflight.ProcessPoolExecutor",
                 Executor,
             ),
             patch(
-                "armport.mproj_unit_campaign.as_completed",
+                "armport.mproj_unit_preflight.as_completed",
                 side_effect=lambda futures: sorted(
                     futures, key=lambda future: future.value[0], reverse=True
                 ),
             ),
             patch(
-                "armport.mproj_unit_campaign._run_directed_preflight_worker",
+                "armport.mproj_unit_preflight._run_directed_preflight_worker",
                 side_effect=execute,
             ),
         ):
