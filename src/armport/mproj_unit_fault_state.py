@@ -20,6 +20,7 @@ from .mproj_cfg import (
     _nzcv_for_compare,
 )
 from .mproj_emulator import (
+    GUEST_DATA_BASE,
     PAGE_SIZE,
     MprojConcreteMemoryRegion,
     MprojConcreteState,

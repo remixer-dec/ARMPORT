@@ -463,18 +463,13 @@ def _execute_mproj_verification_unit_campaign(
                 recipes=recipes,
             )
             unit_cache_key = MprojUnitResultCacheKey.create(plan)
-            cached_unit = unit_result_cache.load(unit_cache_key)
-            compatible_backend_rebind = False
-            if cached_unit is None:
-                cached_unit = unit_result_cache.load_compatible(
-                    unit_cache_key,
-                    source_guest_pcs=(
-                        instruction.guest_pc
-                        for instruction in unit.source_instructions
-                    ),
-                )
-                compatible_backend_rebind = cached_unit is not None
-            if cached_unit is not None:
+            cache_accepted = False
+            for cached_unit, cache_kind in unit_result_cache.candidates(
+                unit_cache_key,
+                source_guest_pcs=(
+                    instruction.guest_pc for instruction in unit.source_instructions
+                ),
+            ):
                 try:
                     _accept_cached_unit_result(
                         record=cached_unit,
@@ -485,12 +480,29 @@ def _execute_mproj_verification_unit_campaign(
                         witnesses=streamed_witnesses,
                         proofs=streamed_proofs,
                         execution_errors=execution_errors,
-                        compatible_backend_rebind=compatible_backend_rebind,
+                        compatible_backend_rebind=cache_kind == "compatible",
                     )
-                except MprojCacheError:
-                    unit_result_cache.reject_loaded()
+                except (MprojCacheError, KeyError, TypeError, ValueError):
+                    unit_result_cache.reject_loaded(
+                        key=unit_cache_key, compatible=cache_kind == "compatible",
+                        recovered=cache_kind == "recovered",
+                    )
                 else:
-                    continue
+                    if cache_kind != "compatible" and any(
+                        witness.get("schema_version")
+                        != MPROJ_UNIT_CAMPAIGN_SCHEMA_VERSION
+                        or witness.get("campaign_version")
+                        != MPROJ_UNIT_CAMPAIGN_VERSION
+                        for witness in cached_unit["witnesses"]
+                    ):
+                        # An exact execution plan can outlive the campaign's
+                        # artifact format. Retain reuse, but require a fresh
+                        # determinism reference for normalized legacy records.
+                        unit_result_cache.artifact_rebind_hits += 1
+                    cache_accepted = True
+                    break
+            if cache_accepted:
+                continue
         for obligation in unit.required_state_obligations:
             family = str(obligation["recipe_family"])
             recipe = recipes_by_family.get(family)
@@ -795,19 +807,29 @@ def _execute_mproj_verification_unit_campaign(
                 accept_execution(execution, cache_key)
         if unit_result_cache is not None and unit_cache_key is not None:
             selected = streamed_proofs.get(unit.unit_id)
-            unit_result_cache.store(
-                unit_cache_key,
-                execution_ids=current_unit_execution_ids,
-                witnesses=(
-                    item.as_record() for item in streamed_witnesses[witness_start:]
-                ),
-                mutation_proof=(
-                    selected[1].as_record() if selected is not None else None
-                ),
-                mutation_basis=current_unit_mutation_basis,
-                comparator_mutations=current_unit_comparator_mutations.values(),
-                errors=execution_errors[error_start:],
-            )
+            unit_witnesses = streamed_witnesses[witness_start:]
+            observed = {
+                obligation_id
+                for witness in unit_witnesses
+                if witness.passed
+                for obligation_id in witness.observed_obligation_ids
+            }
+            if (
+                selected is not None
+                and selected[1].all_mutations_detected
+                and observed == set(unit.required_obligation_ids)
+                and not unit.opaque_dependencies
+                and len(execution_errors) == error_start
+            ):
+                unit_result_cache.store(
+                    unit_cache_key,
+                    execution_ids=current_unit_execution_ids,
+                    witnesses=(item.as_record() for item in unit_witnesses),
+                    mutation_proof=selected[1].as_record(),
+                    mutation_basis=current_unit_mutation_basis,
+                    comparator_mutations=current_unit_comparator_mutations.values(),
+                    errors=(),
+                )
     flush_results()
     if _progress_sink is not None:
         _progress_sink(len(unit_values), len(unit_values))

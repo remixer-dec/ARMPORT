@@ -280,6 +280,7 @@ class UnicornPreparedTests(unittest.TestCase):
         from pathlib import Path
         from unittest.mock import patch
         from armport import mproj_unit_campaign
+        from armport import mproj_unit_planning
         from armport.mproj_unit_result_cache import MprojUnitResultCache
         from tests import test_milestone_r
 
@@ -308,8 +309,8 @@ class UnicornPreparedTests(unittest.TestCase):
                 return (item if isinstance(item, dict) else item.as_record())['execution_id']
 
             with patch.object(
-                mproj_unit_campaign, 'build_directed_path_recipes',
-                wraps=mproj_unit_campaign.build_directed_path_recipes,
+                mproj_unit_planning, 'build_directed_path_recipes',
+                wraps=mproj_unit_planning.build_directed_path_recipes,
             ) as planning:
                 cold = execute(**{**arguments, 'execution_sink': lambda item: cold_ids.append(identity(item))})
                 self.assertEqual(planning.call_count, len(kwargs['units']))

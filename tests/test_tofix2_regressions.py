@@ -12,7 +12,7 @@ from unittest.mock import patch
 import capstone
 
 from armport.io import read_json, read_jsonl, stable_digest, write_json, write_jsonl
-from armport.mproj_bridge import MprojCacheError
+from armport.mproj_bridge import MprojBindingProfile, MprojCacheError
 from armport.mproj_campaign_evidence import bind_campaign_replay, validate_campaign_replay_binding
 from armport.mproj_coverage_scope import create_mproj_coverage_scope, validate_mproj_coverage_scope
 from armport.mproj_emulator import _validate_fp_transfer_cache_shape
@@ -277,7 +277,18 @@ class Tofix2BasicTests(unittest.TestCase):
             effect = dict(side="arm32_source", mnemonic="vadd.f32", register_reads=list(source_names[1:]),
                           register_writes=[source_names[0]], operands=[dict(type="register", name=n) for n in source_names])
             unit = fixtures._verification_unit(source_pc=0x1000, cache_start=0, exit_pc=0x1004, normalized_effects=(effect,))
-            cache = Record(sha256=unit.cache_sha256, fragments=(Record(code_offset_instructions=0, code=bytes.fromhex(cache_code)),))
+            raw_profile = bytearray(48)
+            raw_profile[32:36] = (1).to_bytes(4, "little")
+            cache = Record(
+                sha256=unit.cache_sha256,
+                fragments=(
+                    Record(
+                        code_offset_instructions=0,
+                        code=bytes.fromhex(cache_code),
+                    ),
+                ),
+                binding_profiles=(MprojBindingProfile(bytes(raw_profile)),),
+            )
             plan = admit_mproj_fp_semantics_units(units=(unit,), candidate_priority_plan=prioritize_mproj_verification_units(units=(unit,)), cache=cache)
             self.assertEqual(plan["selected_units"], expected)
             self.assertEqual(plan["predeclared_e2_source_pcs"], len(unit.source_instructions) * expected)
@@ -294,7 +305,7 @@ class Tofix2BasicTests(unittest.TestCase):
                          master_seed=1, instruction_limit=10, artifact_mode="identity", recipes=())
         with patch("armport.mproj_unit_planning._prepare_unit_analysis", return_value=analysis):
             current, _ = _prepare_unit_execution_plan(**arguments)
-            with patch("armport.mproj_unit_campaign.mproj_semantic_repair_manifest", return_value=dict(version=None, plan_id=None)):
+            with patch("armport.mproj_unit_planning.mproj_semantic_repair_manifest", return_value=dict(version=None, plan_id=None)):
                 historical, _ = _prepare_unit_execution_plan(**arguments)
         self.assertTrue(current == historical)
         fp = fixtures._verification_unit(source_pc=0x1000, cache_start=0, exit_pc=0x1004,
