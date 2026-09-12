@@ -6,12 +6,14 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 from armport.io import read_json, write_json
 from armport.mproj_integration_contracts import (
     IntegrationState,
     TERMINAL_STAGE_STATUSES,
 )
+from armport.progress_reporting import ProgressReporter
 
 
 def _print_flushed(value: str) -> None:
@@ -125,6 +127,36 @@ def render_model_status(state: IntegrationState, *, reason_limit: int = 5) -> st
     return " ".join(fields)
 
 
+def integration_total_progress(
+    state: IntegrationState, *, task_count: int
+) -> float:
+    """Return progress across the selected ordered integration workload."""
+
+    if task_count <= 0:
+        return 0.0
+    from armport.mproj_unit_integration import RUN_STAGES
+
+    if state.stage not in RUN_STAGES:
+        return 0.0
+    stage_index = RUN_STAGES.index(state.stage)
+    if stage_index >= task_count:
+        return 0.0
+    progress = state.progress
+    if progress.work_total > 0:
+        stage_fraction = progress.work_completed / progress.work_total
+    elif progress.items_total > 0:
+        stage_fraction = progress.items_completed / progress.items_total
+    elif state.status == "passed":
+        stage_fraction = 1.0
+    else:
+        stage_fraction = 0.0
+    stage_fraction = min(1.0, max(0.0, stage_fraction))
+    return min(
+        100.0,
+        max(0.0, 100.0 * (stage_index + stage_fraction) / task_count),
+    )
+
+
 @dataclass(slots=True)
 class ModelStatusReporter:
     """Publish all state changes while rate-limiting model-facing text."""
@@ -135,6 +167,8 @@ class ModelStatusReporter:
     clock: Callable[[], float] = time.monotonic
     output: Callable[[str], None] = _print_flushed
     started_at: float | None = None
+    remote: ProgressReporter | None = None
+    total_progress: Callable[[IntegrationState], Any] | None = None
     _last_output: float | None = field(default=None, init=False, repr=False)
     _last_stage: str | None = field(default=None, init=False, repr=False)
     _last_status: str | None = field(default=None, init=False, repr=False)
@@ -154,6 +188,12 @@ class ModelStatusReporter:
             self.started_at = now
         state = replace(state, uptime_seconds=max(0, int(now - self.started_at)))
         publish_integration_state(self.state_path, state)
+        if self.remote is None:
+            self.remote = ProgressReporter(
+                script_name="mproj-unit-integrate",
+                clock=self.clock,
+                started_at=self.started_at,
+            )
         transitioned = (
             state.stage != self._last_stage
             or state.status != self._last_status
@@ -172,8 +212,26 @@ class ModelStatusReporter:
         self._last_stage = state.stage
         self._last_status = state.status
         self._last_phase = state.phase
+
+        def report_remote() -> None:
+            try:
+                if self.total_progress is None:
+                    self.remote.report_state(state)
+                else:
+                    self.remote.report_state(
+                        state,
+                        total_progress_all_tasks=self.total_progress(state),
+                    )
+            except Exception:
+                pass
+
         if not emit:
+            # Remote reporting is intentionally not rate-limited with the
+            # console.  A dashboard can consume every state update while the
+            # existing human-facing output remains bounded.
+            report_remote()
             return False
         self.output(render_model_status(state, reason_limit=self.reason_limit))
         self._last_output = now
+        report_remote()
         return True

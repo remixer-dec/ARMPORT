@@ -1068,9 +1068,11 @@ def execute_integration_run(
     )
     from armport.mproj_integration_reporting import (
         ModelStatusReporter,
+        integration_total_progress,
         load_integration_state,
         render_model_status,
     )
+    from armport.progress_reporting import ProgressReporter
     from armport.mproj_integration_stages import (
         IntegrationToolFailure,
         StageCandidate,
@@ -1079,17 +1081,34 @@ def execute_integration_run(
 
     if through not in {"canary", "campaign"}:
         raise IntegrationConfigurationError("run target must be canary or campaign")
+    remote_progress = ProgressReporter(
+        script_name="mproj-unit-integrate",
+        started_at=run_started,
+    )
     target = "canary-campaign" if through == "canary" else "full-campaign"
     target_index = RUN_STAGES.index(target)
+    total_progress = lambda state: integration_total_progress(
+        state, task_count=target_index + 1
+    )
     fresh = not output.exists()
     resumed_stage: str | None = None
     resumed_infrastructure_retries = 0
     # Input validation precedes namespace publication and can be expensive.
     # Announce it without creating a state file or inventing a work denominator.
-    print(render_model_status(_integration_state(
+    initial_state = _integration_state(
         config, stage="plan", status="running", completed=0, total=0,
         retries=0, sequence=0, checkpoint=None,
-    )) + " phase=validate-frozen-inputs", flush=True)
+    )
+    print(render_model_status(initial_state) + " phase=validate-frozen-inputs", flush=True)
+    remote_progress.report(
+        stage="plan",
+        phase="validate-frozen-inputs",
+        progress=0,
+        uptime=0,
+        cpus_active=0,
+        cpus_total=1,
+        total_progress_all_tasks=0,
+    )
     freeze_plan = build_freeze_plan(config)
     if fresh:
         final_root = validate_output_path(config, output)
@@ -1172,6 +1191,8 @@ def execute_integration_run(
                     active_root / "integration-state.json",
                     started_at=run_started,
                     interval_seconds=float(config.group("reporting")["progress_seconds"]),
+                    remote=remote_progress,
+                    total_progress=total_progress,
                 )
                 reporter.publish(failed, force=True)
                 raise IntegrationGateBlocked(stage)
@@ -1196,6 +1217,8 @@ def execute_integration_run(
                     interval_seconds=float(
                         config.group("reporting")["progress_seconds"]
                     ),
+                    remote=remote_progress,
+                    total_progress=total_progress,
                 )
                 reporter.publish(
                     _integration_state(
@@ -1218,6 +1241,8 @@ def execute_integration_run(
                 active_root / "integration-state.json",
                 started_at=run_started,
                 interval_seconds=float(config.group("reporting")["progress_seconds"]),
+                remote=remote_progress,
+                total_progress=total_progress,
             )
             running = _integration_state(
                 config, stage=stage, status="running", completed=0, total=0,
@@ -1548,6 +1573,8 @@ def execute_integration_run(
                     active_root / "integration-state.json",
                     started_at=run_started,
                     interval_seconds=float(config.group("reporting")["progress_seconds"]),
+                    remote=remote_progress,
+                    total_progress=total_progress,
                 )
                 reporter.publish(failed, force=True)
                 if fresh:

@@ -29,6 +29,7 @@ from .mproj_bridge import prepare_mproj_bridge
 from .pipeline import RunOptions, run_pipeline
 from .provider import CommandProvider, HttpJsonProvider, ModelProvider, RecordingProvider
 from .project_service import serve_dashboard
+from .progress_reporting import ProgressReporter
 from .release import command_identity
 from .target_profile import load_target_profile
 from .translate import translate_functions
@@ -821,12 +822,27 @@ def _material_config_overrides(args: argparse.Namespace) -> list[str]:
     )
 
 
+_CLI_PROGRESS_REPORTER: ProgressReporter | None = None
+
+
 def _print_progress(stage: str, detail: dict[str, Any]) -> None:
+    global _CLI_PROGRESS_REPORTER
     print(
         json.dumps({"stage": stage, **detail}, sort_keys=True),
         file=sys.stderr,
         flush=True,
     )
+    if _CLI_PROGRESS_REPORTER is None:
+        _CLI_PROGRESS_REPORTER = ProgressReporter(script_name="armport")
+    remote_detail = {**detail, "stage": stage}
+    if "total_progress_all_tasks" not in remote_detail:
+        remote_detail["total_progress_all_tasks"] = (
+            100.0 if stage == "complete" else remote_detail.get(
+                "overall_progress",
+                remote_detail.get("progress", remote_detail.get("actual_percent", 0)),
+            )
+        )
+    _CLI_PROGRESS_REPORTER.report(remote_detail)
 
 
 def _positive_int(value: str) -> int:
