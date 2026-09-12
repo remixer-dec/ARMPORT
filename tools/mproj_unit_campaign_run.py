@@ -37,6 +37,7 @@ from armport.mproj_verification_ir import (
     mproj_verification_unit_manifest,
     measure_mproj_verification_unit_exact_pc_gate,
 )
+from armport.progress_reporting import ProgressReporter
 
 
 ARTIFACTS = (
@@ -594,6 +595,10 @@ def _run_phase(
     arguments: dict[str, Any],
 ) -> dict[str, Any]:
     phase_started = time.monotonic()
+    remote_progress = ProgressReporter(
+        script_name="mproj-unit-campaign-run",
+        started_at=phase_started,
+    )
     phase_root = arguments["output"] / phase
     worker_arguments = {
         key: value
@@ -722,6 +727,18 @@ def _run_phase(
             f"retries={resource_retries}{cache_fields}{eta_field}{age_field} "
             f"elapsed_seconds={now - phase_started:.3f}",
             flush=True,
+        )
+        remote_progress.report(
+            stage="campaign",
+            phase=phase,
+            progress=item_percent,
+            uptime=now - phase_started,
+            eta=eta,
+            cpus_active=active_workers,
+            cpus_total=effective_cores,
+            cache_hits=cache_counts["hits"],
+            cache_misses=cache_counts["misses"],
+            total_progress_all_tasks=work_percent,
         )
         last_progress = now
 

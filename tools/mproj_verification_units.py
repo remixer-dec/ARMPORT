@@ -22,6 +22,7 @@ from armport.mproj_selection import (
     _normalize_selection_stratum,
 )
 from armport.mproj_verification_builder import build_mproj_verification_units
+from armport.progress_reporting import ProgressReporter
 
 
 def main() -> int:
@@ -114,6 +115,10 @@ def main() -> int:
         parser.error("owner shard index/count is invalid")
 
     process_started = time.monotonic()
+    remote_progress = ProgressReporter(
+        script_name="mproj-verification-units",
+        started_at=process_started,
+    )
     current_stage = None
     stage_started = process_started
     last_progress = 0.0
@@ -138,6 +143,18 @@ def main() -> int:
                 f" elapsed_seconds={now - stage_started:.3f}"
                 f" uptime_seconds={now - process_started:.3f}",
                 flush=True,
+            )
+            phase_progress = (
+                0.0 if total <= 0 else min(100.0, completed * 100.0 / total)
+            )
+            remote_progress.report(
+                stage="unit-construction",
+                phase=stage,
+                progress=phase_progress,
+                uptime=now - process_started,
+                cpus_active=0,
+                cpus_total=1,
+                total_progress_all_tasks=phase_progress,
             )
             last_progress = now
     explicit_scopes = sum(

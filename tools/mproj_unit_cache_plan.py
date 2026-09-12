@@ -27,6 +27,7 @@ from armport.mproj_unit_campaign import build_mproj_verification_unit_execution_
 from armport.mproj_unit_result_cache import compare_mproj_unit_result_plans
 from armport.mproj_integration_scheduler import effective_cpu_limit
 from armport.mproj_verification_ir import MprojVerificationUnit
+from armport.progress_reporting import ProgressReporter
 
 
 _PLAN_WORKER_CONTEXT: tuple[
@@ -188,6 +189,10 @@ def main() -> int:
     runtime_sha256 = sha256_file(args.runtime)
     setup_seconds = time.monotonic() - setup_started
     build_started = time.monotonic()
+    remote_progress = ProgressReporter(
+        script_name="mproj-unit-cache-plan",
+        started_at=build_started,
+    )
 
     def progress(completed: int, total: int) -> None:
         elapsed = time.monotonic() - build_started
@@ -198,6 +203,19 @@ def main() -> int:
             f"cores={active}/{workers} retries=0 cache_hits=0 cache_misses=0 "
             f"cache_rejected=0 elapsed_seconds={elapsed:.3f}",
             flush=True,
+        )
+        remote_progress.report(
+            stage="static-plan",
+            phase="build",
+            progress=(0.0 if total <= 0 else completed * 100.0 / total),
+            uptime=elapsed,
+            cpus_active=active,
+            cpus_total=workers,
+            cache_hits=0,
+            cache_misses=0,
+            total_progress_all_tasks=(
+                0.0 if total <= 0 else completed * 100.0 / total
+            ),
         )
 
     records_by_ordinal: dict[int, dict[str, Any]] = {}

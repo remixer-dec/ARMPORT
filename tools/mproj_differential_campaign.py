@@ -21,6 +21,7 @@ from armport.mproj_campaign import run_mproj_differential_campaign
 from armport.mproj_campaign import _campaign_eligibility
 from armport.mproj_emulator import MprojUnicornBoundaryRunner
 from armport.mproj_fault_scenarios import mproj_fault_scenario_suite_id
+from armport.progress_reporting import ProgressReporter
 
 
 def _timed_progress_update(
@@ -108,6 +109,10 @@ def main() -> int:
     phase_started = started
     phase_start_completed = 0
     current_phase: str | None = None
+    remote_progress = ProgressReporter(
+        script_name="mproj-differential-campaign",
+        started_at=started,
+    )
 
     def write_progress(update: dict[str, object]) -> None:
         nonlocal current_phase, phase_started, phase_start_completed
@@ -118,14 +123,24 @@ def main() -> int:
             current_phase = phase
             phase_started = now
             phase_start_completed = completed
-        write_json(
-            progress_path,
-            _timed_progress_update(
-                update,
-                elapsed_seconds=now - started,
-                phase_elapsed_seconds=now - phase_started,
-                phase_start_completed=phase_start_completed,
-            ),
+        timed = _timed_progress_update(
+            update,
+            elapsed_seconds=now - started,
+            phase_elapsed_seconds=now - phase_started,
+            phase_start_completed=phase_start_completed,
+        )
+        write_json(progress_path, timed)
+        phase_progress = timed.get("actual_percent")
+        remote_progress.report(
+            timed,
+            stage="differential-campaign",
+            phase=phase,
+            progress=phase_progress,
+            uptime=timed.get("elapsed_seconds"),
+            eta=timed.get("estimated_remaining_seconds"),
+            cpus_active=1,
+            cpus_total=1,
+            total_progress_all_tasks=phase_progress,
         )
 
     write_progress(

@@ -31,6 +31,7 @@ from armport.mproj_unit_result_cache import (
 )
 from armport.mproj_unit_prioritization import validate_mproj_unit_priority_plan
 from armport.mproj_verification_ir import MprojVerificationUnit
+from armport.progress_reporting import ProgressReporter
 
 
 def main() -> int:
@@ -182,6 +183,10 @@ def main() -> int:
         if item.get("anchor_id") in required_anchor_ids
     )
     progress_started = time.monotonic()
+    remote_progress = ProgressReporter(
+        script_name="mproj-unit-execute",
+        started_at=progress_started,
+    )
     last_progress = 0.0
 
     def publish_progress(completed: int, total: int) -> None:
@@ -206,6 +211,17 @@ def main() -> int:
                 ),
                 "elapsed_seconds": round(now - progress_started, 3),
             },
+        )
+        remote_progress.report(
+            stage="unit-execute",
+            phase="reverse" if args.reverse else "forward",
+            progress=(0.0 if total <= 0 else completed * 100.0 / total),
+            uptime=now - progress_started,
+            cpus_active=1,
+            cpus_total=1,
+            total_progress_all_tasks=(
+                0.0 if total <= 0 else completed * 100.0 / total
+            ),
         )
         last_progress = now
 
