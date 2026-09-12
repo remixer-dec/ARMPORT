@@ -80,6 +80,7 @@
 - Build per-run indexes and dependency worklists instead of repeated scans; be aware of scaling, deterministic ordering, and fail-closed behavior before adding parallelism.
 - Try to increase use of parallel tools when they do not depend on each other to reduce amount of turns needed to complete the task
 - Never use this exact syntax "from armport.mproj import". U cannot directly import from mproj, but you can do it from sub-modules.
+- Be efficient in work: parallel tool calls instead of multi-turn operations are preffered.
 - When built-in tools are not enough, we have a python ../../solab/armso-mcp/.venv env with some extra tools:
 | Backend | Use |
 |---|---|
