@@ -1,7 +1,7 @@
 # Repository agent policy
 
 - Preserve compatibility with existing content-addressed caches and their current
-  SHA-256 identities. Do not invalidate or rewrite old cache identities merely to
+  SHA-256 identities. Do not invalidate or rewrite existing cache identities merely to
   simplify diagnostics.
 - Do not add a new SHA-256 identity for every intermediate step or nested record.
   New hashing must protect a concrete trust boundary, immutable artifact, cache
@@ -56,20 +56,31 @@
 - Use `PYTHONPATH=src python3 tools/mproj_unit_integrate.py CONFIG.json` for a read-only preview, then `... mproj_unit_integrate.py run CONFIG.json --output RUN --through canary`; resume the same validated namespace with `--through campaign` only after canary passes.
 - Query long runs with `... mproj_unit_integrate.py status --state RUN/integration-state.json --format model`; accept only in a separate command using the machine-bound state value in `RUN/integration-state-identity.json`, an explicit state path, and a new output namespace.
 
-## Milestone R test navigation
+## Component test navigation
 
-- Do not read `tests/test_milestone_r.py` from top to bottom. Locate tests with
-  `rg -n '^    def test_.*KEYWORD' tests/test_milestone_r.py`, then read only the
-  matching method and its local helpers.
-- Stable topic anchors are: `verification_unit` and `exact_pc_gate` for unit
-  construction and credit; `directed_cfg` and `fault` for state solving;
-  `paired_exit` and `cfg_` for exits; `runtime_ras`, `resolver`, and `helper`
-  for runtime contracts; `fp_compare` and `fpscr` for VFP; `integer_flags`,
-  `shift_flags`, `q_and_ge`, and `nzcv_repair` for E3.F; `campaign`,
-  `streaming`, and `static_closure` for execution and aggregation.
-- Run one method with
-  `PYTHONPATH=src python3 -m unittest tests.test_milestone_r.MilestoneRTests.METHOD`;
-  combine only the nearby topic methods needed for the checkpoint.
+- Route by file first and method keyword second. Use `rg -n '^    def test_.*KEYWORD'`
+  against the owning component suite; current definitions are in the component
+  suites listed below.
+- Stable topic routes are:
+  `verification/evidence -> tests/test_mproj_verification_ir.py`,
+  `construction/ownership -> tests/test_mproj_unit_construction.py and
+  tests/test_mproj_source_ownership.py`,
+  `exits/memory faults -> tests/test_mproj_exit_contracts.py and
+  tests/test_mproj_memory_faults.py`,
+  `directed integer -> tests/test_mproj_directed_cfg_integer.py`,
+  `directed memory -> tests/test_mproj_directed_cfg_memory.py`,
+  `directed FP/fault -> tests/test_mproj_directed_cfg_fp.py and
+  tests/test_mproj_directed_faults.py`,
+  `FP/FPSCR -> tests/test_mproj_fp_mapping.py,
+  tests/test_mproj_fp_execution.py, and tests/test_mproj_fpscr.py`,
+  `runtime control -> tests/test_mproj_runtime_boundaries.py and
+  tests/test_mproj_runtime_dispatch.py`, and
+  `campaign/closure -> tests/test_mproj_campaign_contracts.py and
+  tests/test_mproj_static_closure.py`.
+- Run one current method with
+  `PYTHONPATH=src python3 -m unittest tests.MODULE.CLASS.METHOD` and run the
+  owning module for the component checkpoint. Use
+  `PYTHONPATH=src python3 tools/run_tests.py` for the complete suite.
 
 ## Approach
 - Maintainibility focus: when translating, make sure a case is covering all possible scenarios within its boundary, so that we do not have to rework it later on.
