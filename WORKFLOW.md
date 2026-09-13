@@ -31,6 +31,20 @@ status and remaining verification work are recorded at the end of this guide;
 implemented does not mean release-qualified until the corresponding integration
 tests pass.
 
+Progress can be mirrored to a local or remote log service by setting `LOG_SERVER`
+to its base URL, for example `LOG_SERVER=http://127.0.0.1:8765`. When
+`LOG_SERVER` is unset, the sender probes these defaults in order and uses the
+first healthy service: `http://192.168.227.208:8765`, then
+`http://192.168.64.1:8765`. An explicit `LOG_SERVER` is used by itself. The
+shared progress sender probes `GET /health` once, then posts each progress
+update to `POST /progress` using the `ProgressReport` contract. Remote failures
+are best-effort: they are bounded and disable further remote attempts without
+changing local console/state reporting or the task result. Unknown numeric
+values are sent as `0` (with `cpus_total=1` when its schema-required minimum is
+otherwise unknown). Integration runs calculate `total_progress_all_tasks` over
+the selected ordered stages, while each standalone phase reports its aggregate
+work across its own workers/shards.
+
 ## Before starting
 
 Create a versioned integration configuration using the schema shown in
