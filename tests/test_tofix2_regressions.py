@@ -20,8 +20,11 @@ from armport.mproj_flag_ownership import source_fp_compare_transfer_plan
 from armport.mproj_runtime_contracts import build_mproj_readonly_runtime_slot_records
 from armport.mproj_semantic_repair import mproj_semantic_repair_manifest
 from armport.mproj_unit_prioritization import admit_mproj_fp_semantics_units, prioritize_mproj_verification_units
-from armport.mproj_verification_ir import validate_mproj_accepted_verification_unit_evidence
-from tests import test_milestone_r as fixtures
+from armport.mproj_verification_ir import (
+    measure_mproj_verification_unit_exact_pc_gate,
+    validate_mproj_accepted_verification_unit_evidence,
+)
+from tests.mproj_support.units import _unit_evidence, _verification_unit
 from tools.mproj_unit_campaign_accept import main as accept_main
 from tools.mproj_unit_campaign_run import MprojWorkerProcessError, _run_phase
 from tools.mproj_coverage_scope_freeze import _packet_instructions
@@ -69,16 +72,16 @@ class Tofix2BasicTests(unittest.TestCase):
             source.write_bytes(b"scope-cohort")
             from armport.io import sha256_file
             source_sha256 = sha256_file(source)
-            outside = fixtures._verification_unit(
+            outside = _verification_unit(
                 source_pc=0x2000, cache_start=8, exit_pc=0x2004,
                 source_sha256=source_sha256,
             )
-            dependent = fixtures._verification_unit(
+            dependent = _verification_unit(
                 source_pc=0x1004, cache_start=4, exit_pc=0x1008,
                 source_sha256=source_sha256,
                 successor_unit_ids=(outside.unit_id,),
             )
-            retained = fixtures._verification_unit(
+            retained = _verification_unit(
                 source_pc=0x1000, cache_start=0, exit_pc=0x1004,
                 source_sha256=source_sha256,
             )
@@ -119,15 +122,15 @@ class Tofix2BasicTests(unittest.TestCase):
             source.write_bytes(b"scope-owner-replacement")
             from armport.io import sha256_file
             source_sha256 = sha256_file(source)
-            retained = fixtures._verification_unit(
+            retained = _verification_unit(
                 source_pc=0x1000, cache_start=0, exit_pc=0x1004,
                 source_sha256=source_sha256,
             )
-            old = fixtures._verification_unit(
+            old = _verification_unit(
                 source_pc=0x1004, cache_start=4, exit_pc=0x1008,
                 source_sha256=source_sha256, owner_fragment_index=7,
             )
-            new = fixtures._verification_unit(
+            new = _verification_unit(
                 source_pc=0x1004, cache_start=8, exit_pc=0x1008,
                 source_sha256=source_sha256, owner_fragment_index=7,
             )
@@ -186,7 +189,8 @@ class Tofix2BasicTests(unittest.TestCase):
             "test_folded_single_fp_compare_transfers_to_fpscr_and_guest_cpsr",
             "test_final_vmrs_transfer_wins_over_earlier_integer_flag_repair",
         ):
-            getattr(fixtures.MilestoneRTests(method), method)()
+            from tests import test_mproj_fpscr as fpscr
+            getattr(fpscr.MprojFpscrTests(method), method)()
 
     def test_runtime_slots_reject_aliases_branches_and_loops(self):
         def slots(code):
@@ -204,21 +208,22 @@ class Tofix2BasicTests(unittest.TestCase):
             self.assertEqual(slots(code), ())
 
     def test_ledger_scope_rejects_cross_binary_and_outside_universe(self):
-        first = fixtures._verification_unit(source_pc=0x1000, cache_start=0, exit_pc=0x1004)
-        other = fixtures._verification_unit(source_pc=0x2000, cache_start=4, exit_pc=0x2004, source_sha256="e" * 64)
+        first = _verification_unit(source_pc=0x1000, cache_start=0, exit_pc=0x1004)
+        other = _verification_unit(source_pc=0x2000, cache_start=4, exit_pc=0x2004, source_sha256="e" * 64)
         with self.assertRaisesRegex(MprojCacheError, "source artifact"):
             validate_mproj_accepted_verification_unit_evidence(
-                units=(first, other), evidence=(fixtures._unit_evidence(first), fixtures._unit_evidence(other)))
+                units=(first, other), evidence=(_unit_evidence(first), _unit_evidence(other)))
         scope = create_mproj_coverage_scope(source_sha256=first.source_sha256, library="fixture.so",
             library_key="fixture", instructions=[i.as_record() for i in first.source_instructions])
         arguments = dict(source_sha256=first.source_sha256, library="fixture.so", library_key="fixture",
                          denominator=len(first.source_instructions))
         validate_mproj_coverage_scope(scope, units=(first,), **arguments)
-        outside = fixtures._verification_unit(source_pc=0x3000, cache_start=4, exit_pc=0x3004)
+        outside = _verification_unit(source_pc=0x3000, cache_start=4, exit_pc=0x3004)
         with self.assertRaisesRegex(MprojCacheError, "outside"):
             validate_mproj_coverage_scope(scope, units=(outside,), **arguments)
         method = "test_accepted_evidence_allows_valid_independent_campaigns"
-        getattr(fixtures.MilestoneRTests(method), method)()
+        from tests import test_mproj_verification_ir as verification_ir
+        getattr(verification_ir.MprojVerificationIrTests(method), method)()
 
     def test_acceptance_binds_equal_count_artifacts_and_writes_matching_ledger(self):
         with TemporaryDirectory() as directory:
@@ -226,7 +231,7 @@ class Tofix2BasicTests(unittest.TestCase):
             source = root / "source"
             source.write_bytes(b"source")
             from armport.io import sha256_file
-            units = tuple(fixtures._verification_unit(source_pc=pc, cache_start=0, exit_pc=pc + 4,
+            units = tuple(_verification_unit(source_pc=pc, cache_start=0, exit_pc=pc + 4,
                 source_sha256=sha256_file(source)) for pc in (0x1000, 0x2000))
             paths = []
             for index, unit in enumerate(units):
@@ -237,10 +242,10 @@ class Tofix2BasicTests(unittest.TestCase):
             reverse = root / "reverse" / "merged" / "evidence.jsonl"
             evidence.parent.mkdir(parents=True)
             reverse.parent.mkdir(parents=True)
-            write_jsonl(evidence, [fixtures._unit_evidence(units[0]).as_record()])
+            write_jsonl(evidence, [_unit_evidence(units[0]).as_record()])
             reverse.write_bytes(evidence.read_bytes())
-            gate = fixtures.measure_mproj_verification_unit_exact_pc_gate(
-                units=(units[0],), evidence=(fixtures._unit_evidence(units[0]),))
+            gate = measure_mproj_verification_unit_exact_pc_gate(
+                units=(units[0],), evidence=(_unit_evidence(units[0]),))
             state = bind_campaign_replay(dict(status="passed", reverse_artifacts_byte_identical=True,
                 merged_artifacts_byte_identical=True, minimum_forward_percent=100, **gate),
                 source=source, units=paths[0], evidence=evidence)
@@ -248,7 +253,7 @@ class Tofix2BasicTests(unittest.TestCase):
             with self.assertRaisesRegex(MprojCacheError, "artifacts differ"):
                 validate_campaign_replay_binding(state, campaign_root=root, units=paths[1], evidence=evidence)
             substitute = root / "substitute.jsonl"
-            write_jsonl(substitute, [fixtures._unit_evidence(units[1]).as_record()])
+            write_jsonl(substitute, [_unit_evidence(units[1]).as_record()])
             with self.assertRaisesRegex(MprojCacheError, "artifacts differ"):
                 validate_campaign_replay_binding(state, campaign_root=root, units=paths[0], evidence=substitute)
             state_path = root / "campaign-state.json"
@@ -276,7 +281,7 @@ class Tofix2BasicTests(unittest.TestCase):
         ):
             effect = dict(side="arm32_source", mnemonic="vadd.f32", register_reads=list(source_names[1:]),
                           register_writes=[source_names[0]], operands=[dict(type="register", name=n) for n in source_names])
-            unit = fixtures._verification_unit(source_pc=0x1000, cache_start=0, exit_pc=0x1004, normalized_effects=(effect,))
+            unit = _verification_unit(source_pc=0x1000, cache_start=0, exit_pc=0x1004, normalized_effects=(effect,))
             raw_profile = bytearray(48)
             raw_profile[32:36] = (1).to_bytes(4, "little")
             cache = Record(
@@ -294,7 +299,7 @@ class Tofix2BasicTests(unittest.TestCase):
             self.assertEqual(plan["predeclared_e2_source_pcs"], len(unit.source_instructions) * expected)
 
     def test_neutral_execution_plan_identity_is_preserved(self):
-        unit = fixtures._verification_unit(source_pc=0x1000, cache_start=0, exit_pc=0x1004)
+        unit = _verification_unit(source_pc=0x1000, cache_start=0, exit_pc=0x1004)
         neutral = mproj_semantic_repair_manifest(unit)
         self.assertEqual(neutral, dict(version=None, plan_id=None))
         from armport.mproj_unit_campaign import _prepare_unit_execution_plan
@@ -308,7 +313,7 @@ class Tofix2BasicTests(unittest.TestCase):
             with patch("armport.mproj_unit_planning.mproj_semantic_repair_manifest", return_value=dict(version=None, plan_id=None)):
                 historical, _ = _prepare_unit_execution_plan(**arguments)
         self.assertTrue(current == historical)
-        fp = fixtures._verification_unit(source_pc=0x1000, cache_start=0, exit_pc=0x1004,
+        fp = _verification_unit(source_pc=0x1000, cache_start=0, exit_pc=0x1004,
                                          normalized_effects=(compare(), transfer()))
         self.assertTrue(stable_digest(mproj_semantic_repair_manifest(fp)) != stable_digest(neutral))
 

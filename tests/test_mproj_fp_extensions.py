@@ -15,7 +15,7 @@ from armport.mproj_fp_semantics import (
     mproj_fp_semantics_version,
     validate_mproj_fp_source_shapes,
 )
-from tests import test_milestone_r as fixtures
+from tests.mproj_support.execution import _run_synthetic_fp_unit
 
 
 # Native allocations differ from guest allocations. The RN scope preserves the
@@ -65,7 +65,7 @@ class MprojFpExtensionTests(unittest.TestCase):
             width = 8 if name[0] == "d" else 4
             start = int(name[1:]) * width
             vector[start:start + width] = value.to_bytes(width, "little")
-        source, cache = fixtures.MilestoneRTests()._run_synthetic_fp_unit(
+        source, cache = _run_synthetic_fp_unit(self,
             source_code=bytes.fromhex(arm + "1eff2fe1"),
             cache_code=bytes.fromhex(native + "c0035fd6"),
             effects=(self.effect(mnemonic, names, scale),), vector_image=bytes(vector),

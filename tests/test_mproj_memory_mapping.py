@@ -269,7 +269,7 @@ class MprojMemoryMappingTests(unittest.TestCase):
     def test_memory_fault_artifacts_match_unconditional_permission_reset(self):
         from armport.io import _canonical_json
         from armport.mproj_unit_campaign import execute_mproj_verification_unit_campaign
-        from tests import test_milestone_r
+        from tests import test_mproj_memory_faults as memory_faults
 
         def compare(**arguments):
             arguments["units"] = tuple(arguments["units"])
@@ -287,8 +287,8 @@ class MprojMemoryMappingTests(unittest.TestCase):
             self.assertEqual(optimized.execution_errors, legacy.execution_errors)
             return optimized
 
-        with patch.object(test_milestone_r, "execute_mproj_verification_unit_campaign", compare):
-            test_milestone_r.MilestoneRTests(
+        with patch.object(memory_faults, "execute_mproj_verification_unit_campaign", compare):
+            memory_faults.MprojMemoryFaultTests(
                 "test_verification_unit_single_memory_fault_executes_both_boundaries"
             ).debug()
 

@@ -95,7 +95,7 @@ class UnicornPreparedTests(unittest.TestCase):
         from armport.io import _canonical_json, read_jsonl
         from armport.mproj_unit_campaign import execute_mproj_verification_unit_campaign
         from armport.mproj_unit_campaign_stream import execute_mproj_verification_unit_campaign_streaming
-        from tests import test_milestone_r
+        from tests import test_mproj_memory_faults as memory_faults
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -128,8 +128,8 @@ class UnicornPreparedTests(unittest.TestCase):
                     self.assertTrue(list(read_jsonl(streamed.errors_path)) == list(result.execution_errors))
                 return result
 
-            with patch.object(test_milestone_r, 'execute_mproj_verification_unit_campaign', capture):
-                test_milestone_r.MilestoneRTests(
+            with patch.object(memory_faults, 'execute_mproj_verification_unit_campaign', capture):
+                memory_faults.MprojMemoryFaultTests(
                     'test_verification_unit_single_memory_fault_executes_both_boundaries'
                 ).debug()
 
@@ -137,7 +137,7 @@ class UnicornPreparedTests(unittest.TestCase):
         import copy
         from armport.mproj_bridge import MprojCacheError
         from armport.mproj_prepared import _snapshot
-        from tests.test_milestone_r import _verification_unit
+        from tests.mproj_support.units import _verification_unit
         unit = _verification_unit(source_pc=0x1000, cache_start=0, exit_pc=0x1004)
         snapshot = _snapshot(unit)
         snapshot.validate_identity()
@@ -175,11 +175,11 @@ class UnicornPreparedTests(unittest.TestCase):
         from unittest.mock import patch
         from armport import mproj_campaign, mproj_unit_campaign
         from armport.io import _canonical_json
-        from tests import test_milestone_r
+        from tests import test_mproj_memory_faults as memory_faults
 
         execute = mproj_unit_campaign.execute_mproj_verification_unit_campaign
         run_case = mproj_unit_campaign.run_mproj_verification_unit_case
-        write_elf = test_milestone_r.write_arm_elf
+        write_elf = memory_faults.write_arm_elf
 
         def collect(legacy, root):
             records = []
@@ -215,16 +215,16 @@ class UnicornPreparedTests(unittest.TestCase):
                     wraps=mproj_campaign.MprojPairedExitAutomaton,
                 ))
                 stack.enter_context(patch.object(
-                    test_milestone_r, 'tempfile',
+                    memory_faults, 'tempfile',
                     SimpleNamespace(TemporaryDirectory=lambda: nullcontext(root)),
                 ))
                 stack.enter_context(patch.object(
-                    test_milestone_r, 'write_arm_elf',
+                    memory_faults, 'write_arm_elf',
                     lambda path, **kwargs: (
                         None if path.exists() else write_elf(path, **kwargs)
                     ),
                 ))
-                stack.enter_context(patch.object(test_milestone_r, 'execute_mproj_verification_unit_campaign', capture))
+                stack.enter_context(patch.object(memory_faults, 'execute_mproj_verification_unit_campaign', capture))
                 if legacy:
                     from armport.mproj_emulator import MprojUnicornBoundaryRunner
                     stack.enter_context(patch.object(
@@ -232,7 +232,7 @@ class UnicornPreparedTests(unittest.TestCase):
                     ))
                     stack.enter_context(patch.object(mproj_campaign, '_memory_image', old_image))
                     stack.enter_context(patch.object(mproj_unit_campaign, 'run_mproj_verification_unit_case', unprepared))
-                fixture = test_milestone_r.MilestoneRTests('test_verification_unit_single_memory_fault_executes_both_boundaries')
+                fixture = memory_faults.MprojMemoryFaultTests('test_verification_unit_single_memory_fault_executes_both_boundaries')
                 fixture.debug()
                 if not legacy:
                     self.assertEqual(automata.call_count, prepared_units)
@@ -282,7 +282,7 @@ class UnicornPreparedTests(unittest.TestCase):
         from armport import mproj_unit_campaign
         from armport import mproj_unit_planning
         from armport.mproj_unit_result_cache import MprojUnitResultCache
-        from tests import test_milestone_r
+        from tests import test_mproj_memory_faults as memory_faults
 
         execute = mproj_unit_campaign.execute_mproj_verification_unit_campaign
         checked = False
@@ -361,8 +361,8 @@ class UnicornPreparedTests(unittest.TestCase):
             self.assertEqual(failed_cache.writes, 0, 'incomplete results occupied immutable slots')
             return result
 
-        with patch.object(test_milestone_r, 'execute_mproj_verification_unit_campaign', capture):
-            test_milestone_r.MilestoneRTests(
+        with patch.object(memory_faults, 'execute_mproj_verification_unit_campaign', capture):
+            memory_faults.MprojMemoryFaultTests(
                 'test_verification_unit_single_memory_fault_executes_both_boundaries'
             ).debug()
         self.assertTrue(checked)

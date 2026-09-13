@@ -10,7 +10,7 @@ from armport.mproj_fp_semantics import (
     MPROJ_FP_SEMANTICS_VERSION,
     mproj_fp_semantics_version,
 )
-from tests.test_milestone_r import MilestoneRTests
+from tests.mproj_support.execution import _run_synthetic_fp_unit
 
 
 class AccumulatorEntryRegressionTests(unittest.TestCase):
@@ -29,7 +29,6 @@ class AccumulatorEntryRegressionTests(unittest.TestCase):
                 | (right << 16)).to_bytes(4, "little")
 
     def test_computed_accumulator_is_consumed_in_execution_order(self):
-        runner = MilestoneRTests("test_expanded_accumulates_execute_arm32_against_aarch64")
         for double, prefix, names, arm_add, arm_accumulate in (
             (False, "f32", ("s8", "s14", "s16"), "084a37ee", "084a07ee"),
             (True, "f64", ("d8", "d10", "d12"), "0c8b3aee", "0c8b0aee"),
@@ -45,7 +44,7 @@ class AccumulatorEntryRegressionTests(unittest.TestCase):
                     self._binary(0x1E200800, 24, 22, 23, double=double)
                     + self._binary(0x1E202800, 4, 4, 24, double=double)
                 )
-                source, cache = runner._run_synthetic_fp_unit(
+                source, cache = _run_synthetic_fp_unit(self,
                     source_code=bytes.fromhex(arm_add + arm_accumulate * 2 + "1eff2fe1"),
                     cache_code=add + accumulate * 2 + bytes.fromhex("c0035fd6"),
                     effects=(self._effect("vadd." + prefix, names),
@@ -58,7 +57,6 @@ class AccumulatorEntryRegressionTests(unittest.TestCase):
                 self.assertEqual(source.vector_image[8 * width:9 * width], struct.pack(fmt, 17.0))
 
     def test_loaded_operand_requires_its_proved_native_definition(self):
-        runner = MilestoneRTests("test_expanded_accumulates_execute_arm32_against_aarch64")
         load = {
             "side": "arm32_source", "mnemonic": "vldr",
             "register_reads": ["r1"], "register_writes": ["s8"],
@@ -84,12 +82,12 @@ class AccumulatorEntryRegressionTests(unittest.TestCase):
                     + self._binary(0x1E202800, 4, 4, 24)
                     + bytes.fromhex("c0035fd6"))
 
-        source, cache = runner._run_synthetic_fp_unit(cache_code=native(4), **arguments)
+        source, cache = _run_synthetic_fp_unit(self,cache_code=native(4), **arguments)
         self.assertEqual(source.boundary, cache.boundary)
         self.assertEqual(source.vector_image, cache.vector_image)
         self.assertEqual(source.vector_image[32:36], struct.pack("<f", 8.0))
         with self.assertRaisesRegex(MprojCacheError, "expanded input provenance differs"):
-            runner._run_synthetic_fp_unit(cache_code=native(5), **arguments)
+            _run_synthetic_fp_unit(self,cache_code=native(5), **arguments)
 
     def test_ordered_semantic_version_is_limited_to_aliasing_producers(self):
         accumulate = self._effect("vmla.f32", ("s8", "s14", "s16"))
