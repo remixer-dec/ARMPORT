@@ -24,7 +24,7 @@ from tools.coverage_funnel.planning import (
     build_proposal, COST_STAGES, cost_model, dependency_records,
 )
 from tools.coverage_funnel.__main__ import main, render
-from tests.test_milestone_r import _verification_unit, _unit_evidence
+from tests.mproj_support.units import _verification_unit, _unit_evidence
 
 
 def pc(address, source="b" * 64, isa="arm", size=4):
