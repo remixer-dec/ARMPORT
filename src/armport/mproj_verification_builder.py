@@ -141,6 +141,8 @@ from .mproj_builder_runtime import (
     _entry_to_runtime_return_subfragments,
     _entry_to_runtime_resolver_subfragments,
 )
+from .mproj_verification_adapter import MprojVerificationBoundaryAdapter
+
 _EMPTY_SLOT = 0xFFFF_FFFF
 
 
@@ -282,6 +284,7 @@ def build_mproj_verification_units(
         source_path=source,
         runtime_sha256=runtime_sha256,
     )
+    boundary_adapter = MprojVerificationBoundaryAdapter(runner)
     ownership_identity = {
         "cache_sha256": cache.sha256,
         "source_sha256": source_sha256,
@@ -800,6 +803,8 @@ def build_mproj_verification_units(
     progress("construct_owners", len(active), len(active))
 
     units.sort(key=lambda item: (item.owner_fragment_index, item.cache_start, item.unit_id))
+    for unit in units:
+        boundary_adapter.bind_constructed_unit(unit)
     anchors = tuple(
         sorted(
             used_anchors.values(),

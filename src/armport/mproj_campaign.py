@@ -50,6 +50,10 @@ from .mproj_runtime_state import (
     MprojRuntimeStateContract,
     MprojThreadState,
 )
+from .mproj_verification_adapter import (
+    MprojUnitExecutors,
+    MprojVerificationBoundaryAdapter,
+)
 from .mproj_verification_ir import MprojVerificationUnit
 
 MPROJ_CAMPAIGN_SCHEMA_VERSION = 1
@@ -335,6 +339,8 @@ def run_mproj_verification_unit_case(
             raise MprojCacheError("MPROJ_UNIT_CASE: unit owner is not active")
     if target.fragment_index != unit.owner_fragment_index:
         raise MprojCacheError("MPROJ_UNIT_CASE: unit owner differs from dispatcher")
+    boundary_adapter = MprojVerificationBoundaryAdapter(runner)
+    boundary = boundary_adapter.bind(unit=unit, target=target)
     automaton = prepared.automaton if prepared else MprojPairedExitAutomaton(unit)
     harness = prepared.harness if prepared else MprojDifferentialHarness(
         MprojRuntimeStateContract(runner.dispatcher)
@@ -352,30 +358,22 @@ def run_mproj_verification_unit_case(
             value for value in MprojExitReason if value is not MprojExitReason.PROCESS_EXIT
         ),
     )
-    source_run = runner.run_arm(
-        target=target,
+    execution_request = boundary_adapter.execution_request(
+        boundary=boundary,
+        unit=unit,
         state=state,
+    )
+    executors = MprojUnitExecutors(
+        runner=runner,
+        target=target,
         paired_exit_automaton=automaton,
         entry_anchor=entry_anchor,
         fault_scenario=fault_scenario,
         exclusive_monitor_outcome=exclusive_monitor_outcome,
         instruction_limit=instruction_limit,
     )
-    source_fault_address = None
-    if fault_scenario is not None:
-        source_fault = source_run.fault
-        if isinstance(source_fault, dict) and source_fault.get("address") is not None:
-            source_fault_address = int(str(source_fault["address"]), 0)
-    cache_run = runner.run_cache(
-        target=target,
-        state=state,
-        paired_exit_automaton=automaton,
-        entry_anchor=entry_anchor,
-        fault_scenario=fault_scenario,
-        semantic_fault_address_override=source_fault_address,
-        exclusive_monitor_outcome=exclusive_monitor_outcome,
-        instruction_limit=instruction_limit,
-    )
+    source_run = executors.execute_source(execution_request)
+    cache_run = executors.execute_target(execution_request)
     if isinstance(cache_run, bool):  # pragma: no cover - probe-only return is disabled
         raise MprojCacheError("MPROJ_UNIT_CASE: cache execution returned a probe")
     _validate_fault_observation(
@@ -414,17 +412,11 @@ def run_mproj_verification_unit_case(
             source_run=source_run,
             paired_exit_result=paired_result,
         )
-    cache_observation = observation_from_emulator_run(
-        case=case,
-        run=cache_run,
-        source_sha256=runner.source_sha256,
-        cache_sha256=runner.cache.sha256,
+    cache_observation = boundary_adapter.observation_from_run(
+        case=case, run=cache_run
     )
-    source_observation = observation_from_emulator_run(
-        case=case,
-        run=source_run,
-        source_sha256=runner.source_sha256,
-        cache_sha256=runner.cache.sha256,
+    source_observation = boundary_adapter.observation_from_run(
+        case=case, run=source_run
     )
     result = harness.compare(
         case=case,

@@ -57,6 +57,7 @@ from .mproj_unit_result_cache import (
     MprojUnitResultCache,
     MprojUnitResultCacheKey,
 )
+from .mproj_verification_adapter import reset_mproj_unit_execution_state
 from .mproj_exit_automaton import MprojPairedExitAutomaton
 from .mproj_fault_scenarios import MprojFaultScenario
 from .mproj_cfg import (
@@ -424,7 +425,7 @@ def _execute_mproj_verification_unit_campaign(
         flush_results()
         if _progress_sink is not None:
             _progress_sink(unit_ordinal - 1, len(unit_values))
-        runner.reset_unit_execution_state()
+        reset_mproj_unit_execution_state(runner)
         runner.measurements.counts["units"] += 1
         unit = _prepare_unit(runner, unit, harness)
         current_unit_execution_ids = []

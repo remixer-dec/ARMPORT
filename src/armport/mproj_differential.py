@@ -24,6 +24,11 @@ from .mproj_runtime_state import (
     MprojRuntimeStateContract,
     MprojThreadState,
 )
+from .mproj_verification_adapter import (
+    mproj_projected_state,
+    mproj_state_projection_declaration,
+)
+from .verification_boundary import compare_projected_states
 
 MPROJ_DIFFERENTIAL_SCHEMA_VERSION = 2
 MPROJ_DIFFERENTIAL_CONTRACT_VERSION = "matched-independent-exit-boundary-state-v5-internal-entry"
@@ -293,11 +298,11 @@ class MprojDifferentialHarness:
         cache: MprojDifferentialObservation,
         paired_exit_result: "MprojPairedExitResult | None" = None,
     ) -> MprojDifferentialResult:
-        self._validate_case(case)
-        self._validate_observation(
+        self.validate_case_binding(case)
+        self.validate_observation(
             case, source, architecture=MprojDifferentialArchitecture.ARM32_SOURCE
         )
-        self._validate_observation(
+        self.validate_observation(
             case, cache, architecture=MprojDifferentialArchitecture.AARCH64_CACHE
         )
         mismatches: list[MprojDifferentialMismatch] = []
@@ -424,7 +429,9 @@ class MprojDifferentialHarness:
         }
         return {**body, "manifest_id": stable_digest(body)}
 
-    def _validate_case(self, case: MprojDifferentialCase) -> None:
+    def validate_case_binding(self, case: MprojDifferentialCase) -> None:
+        """Validate target/case binding independently of observations."""
+
         if case.contract_id != self.contract_id:
             raise MprojDispatchError("MPROJ_DIFF_CASE: case contract is stale")
         rebuilt = self.make_case(
@@ -438,7 +445,10 @@ class MprojDifferentialHarness:
         if rebuilt.case_id != case.case_id:
             raise MprojDispatchError("MPROJ_DIFF_CASE: case identity is invalid")
 
-    def _validate_observation(
+    def _validate_case(self, case: MprojDifferentialCase) -> None:
+        self.validate_case_binding(case)
+
+    def validate_observation(
         self,
         case: MprojDifferentialCase,
         observation: MprojDifferentialObservation,
@@ -471,6 +481,17 @@ class MprojDifferentialHarness:
             raise MprojDispatchError(
                 "MPROJ_DIFF_EVIDENCE: exit reason was not declared by the case"
             )
+
+    def _validate_observation(
+        self,
+        case: MprojDifferentialCase,
+        observation: MprojDifferentialObservation,
+        *,
+        architecture: MprojDifferentialArchitecture,
+    ) -> None:
+        self.validate_observation(
+            case, observation, architecture=architecture
+        )
 
 
 def observation_from_emulator_run(
@@ -620,74 +641,64 @@ def _compare_boundary_states(
     source: MprojBoundaryState,
     cache: MprojBoundaryState,
 ) -> None:
-    _difference(
-        mismatches,
-        "MPROJ_DIFF_DISPATCH_KEY",
-        "state.key",
-        source.key.as_record(),
-        cache.key.as_record(),
+    shared_mismatches = compare_projected_states(
+        mproj_projected_state(source),
+        mproj_projected_state(cache),
+        declaration=mproj_state_projection_declaration(),
     )
-    for index, (source_value, cache_value) in enumerate(
-        zip(source.gpr_r0_r14, cache.gpr_r0_r14)
-    ):
-        _difference(
-            mismatches,
-            f"MPROJ_DIFF_GPR_R{index}",
-            f"state.gpr_r0_r14[{index}]",
-            f"0x{source_value:08x}",
-            f"0x{cache_value:08x}",
-        )
-    for code, path, source_value, cache_value in (
-        ("MPROJ_DIFF_CPSR", "state.cpsr", source.cpsr, cache.cpsr),
-        ("MPROJ_DIFF_FPSCR", "state.fpscr", source.fpscr, cache.fpscr),
-    ):
-        _difference(
+    for mismatch in shared_mismatches:
+        component = mismatch.path.removeprefix("state.")
+        detail = _MPROJ_COMPONENT_OUTPUT.get(component)
+        if mismatch.code != "BOUNDARY_COMPONENT_VALUE" or detail is None:
+            raise MprojDispatchError(
+                "MPROJ_DIFF_STATE: projected state contract is incomplete"
+            )
+        code, path = detail
+        _append_mismatch(
             mismatches,
             code,
             path,
-            f"0x{source_value:08x}",
-            f"0x{cache_value:08x}",
+            _mproj_component_value(component, mismatch.source_value),
+            _mproj_component_value(component, mismatch.target_value),
         )
-    _difference(
-        mismatches,
+
+
+_MPROJ_COMPONENT_OUTPUT = {
+    "dispatch_key": ("MPROJ_DIFF_DISPATCH_KEY", "state.key"),
+    **{
+        f"gpr_r{index}": (
+            f"MPROJ_DIFF_GPR_R{index}",
+            f"state.gpr_r0_r14[{index}]",
+        )
+        for index in range(15)
+    },
+    "cpsr": ("MPROJ_DIFF_CPSR", "state.cpsr"),
+    "fpscr": ("MPROJ_DIFF_FPSCR", "state.fpscr"),
+    "vector_state": (
         "MPROJ_DIFF_VECTOR_STATE",
         "state.vector_registers_sha256",
-        source.vector_registers_sha256,
-        cache.vector_registers_sha256,
-    )
-    for code, path, source_value, cache_value in (
-        (
-            "MPROJ_DIFF_GUEST_STACK",
-            "state.guest_stack",
-            source.guest_stack.as_record(),
-            cache.guest_stack.as_record(),
-        ),
-        (
-            "MPROJ_DIFF_RAS",
-            "state.ras",
-            [item.as_record() for item in source.ras],
-            [item.as_record() for item in cache.ras],
-        ),
-        (
-            "MPROJ_DIFF_MEMORY",
-            "state.memory",
-            [item.as_record() for item in sorted(source.memory, key=lambda x: x.start)],
-            [item.as_record() for item in sorted(cache.memory, key=lambda x: x.start)],
-        ),
-        (
-            "MPROJ_DIFF_THREAD",
-            "state.thread",
-            source.thread.as_record(),
-            cache.thread.as_record(),
-        ),
-        (
-            "MPROJ_DIFF_FAULT_RESTART",
-            "state.fault_restart",
-            source.fault_restart.as_record() if source.fault_restart else None,
-            cache.fault_restart.as_record() if cache.fault_restart else None,
-        ),
-    ):
-        _difference(mismatches, code, path, source_value, cache_value)
+    ),
+    "guest_stack": ("MPROJ_DIFF_GUEST_STACK", "state.guest_stack"),
+    "ras": ("MPROJ_DIFF_RAS", "state.ras"),
+    "memory": ("MPROJ_DIFF_MEMORY", "state.memory"),
+    "thread": ("MPROJ_DIFF_THREAD", "state.thread"),
+    "fault_restart": (
+        "MPROJ_DIFF_FAULT_RESTART",
+        "state.fault_restart",
+    ),
+}
+
+
+def _mproj_component_value(component: str, value: object) -> Any:
+    if component == "dispatch_key":
+        return value.as_record()  # type: ignore[union-attr]
+    if component.startswith("gpr_r") or component in {"cpsr", "fpscr"}:
+        return f"0x{int(value):08x}"  # type: ignore[arg-type]
+    if component in {"guest_stack", "thread", "fault_restart"}:
+        return value.as_record() if value is not None else None  # type: ignore[union-attr]
+    if component in {"ras", "memory"}:
+        return [item.as_record() for item in value]  # type: ignore[union-attr]
+    return value
 
 
 def _difference(
