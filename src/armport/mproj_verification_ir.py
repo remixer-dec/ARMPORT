@@ -20,6 +20,10 @@ from typing import Any
 from .io import stable_digest
 from .mproj_bridge import MprojCacheError
 from .mproj_dispatcher import MprojDispatchKey, MprojIsaState
+from .verification_evidence import (
+    measure_exact_source_gate,
+    promotion_proof_is_complete,
+)
 
 
 MPROJ_VERIFICATION_IR_SCHEMA_VERSION = 4
@@ -935,13 +939,15 @@ def _validate_mproj_verification_unit_evidence(
         pass_number, unit_id = heapq.heappop(ready)
         unit = by_id[unit_id]
         item = evidence_by_unit[unit_id]
-        valid = (
-            item.claimed_promoted
-            and not unit.opaque_dependencies
-            and bool(item.passing_witness_ids)
-            and set(item.satisfied_obligation_ids) == set(unit.required_obligation_ids)
-            and required_mutations <= set(item.negative_mutation_ids)
-            and all(dependency in promoted for dependency in dependencies[unit_id])
+        valid = item.claimed_promoted and promotion_proof_is_complete(
+            passing_witnesses=item.passing_witness_ids,
+            satisfied_obligations=item.satisfied_obligation_ids,
+            required_obligations=unit.required_obligation_ids,
+            detected_mutation_classes=item.negative_mutation_ids,
+            required_mutation_classes=required_mutations,
+            opaque_dependencies=unit.opaque_dependencies,
+            dependencies=dependencies[unit_id],
+            promoted_dependencies=promoted,
         )
         if item.claimed_promoted and not valid:
             raise MprojCacheError(
@@ -976,22 +982,22 @@ def measure_mproj_verification_unit_exact_pc_gate(
         units=unit_values,
         evidence=evidence_values,
     )
-    denominator = {
-        instruction.identity
-        for unit in unit_values
-        for instruction in unit.source_instructions
-    }
-    numerator = {
-        instruction.identity
-        for unit in promoted.values()
-        for instruction in unit.source_instructions
-    }
-    percent = len(numerator) * 100 / len(denominator) if denominator else 100.0
+    promoted_exact_pcs, exact_pcs = measure_exact_source_gate(
+        predeclared_source_sets=(
+            (instruction.identity for instruction in unit.source_instructions)
+            for unit in unit_values
+        ),
+        promoted_source_sets=(
+            (instruction.identity for instruction in unit.source_instructions)
+            for unit in promoted.values()
+        ),
+    )
+    percent = promoted_exact_pcs * 100 / exact_pcs if exact_pcs else 100.0
     return {
         "units": len(unit_values),
         "promoted_units": len(promoted),
-        "exact_pcs": len(denominator),
-        "promoted_exact_pcs": len(numerator),
+        "exact_pcs": exact_pcs,
+        "promoted_exact_pcs": promoted_exact_pcs,
         "forward_percent": round(percent, 6),
     }
 

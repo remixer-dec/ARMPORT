@@ -21,7 +21,7 @@ from .rule_operands import (
 def _plan_stack_rules(
     packet: dict[str, Any],
     instructions: list[dict[str, Any]],
-) -> dict[int, tuple[str, list[str]]]:
+) -> tuple[dict[int, tuple[str, list[str]]], dict[int, int]]:
     """Recognize one balanced source save/restore envelope.
 
     Source stack slots are deliberately excluded here.  The rule regenerates an
@@ -38,12 +38,12 @@ def _plan_stack_rules(
         }
     ]
     if not stack_users:
-        return {}
+        return {}, {}
     post_indexed_return = _plan_post_indexed_stack_return(
         packet, instructions, stack_users
     )
     if post_indexed_return is not None:
-        return post_indexed_return
+        return post_indexed_return, {}
     pushes = [item for item in instructions if _mnemonic(item) == "push"]
     pops = [
         item
@@ -214,7 +214,9 @@ def _plan_stack_rules(
         )
     for item in ignored_frame_moves:
         rules[int(item["offset"])] = ("stack.frame_pointer.unused", [])
-    return rules
+    return rules, {
+        int(item["offset"]): push_offset for item in ignored_frame_moves
+    }
 
 def _plan_post_indexed_stack_return(
     packet: dict[str, Any],

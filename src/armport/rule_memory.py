@@ -103,15 +103,17 @@ def _plan_global_rules(
     dict[int, tuple[str, list[str]]],
     frozenset[int],
     dict[int, str],
+    dict[int, int],
 ]:
     globals_expected = {
         str(item) for item in packet.get("global_references", [])
     }
     if not globals_expected:
-        return {}, frozenset(), {}
+        return {}, frozenset(), {}, {}
     rules: dict[int, tuple[str, list[str]]] = {}
     skipped: set[int] = set()
     pointer_writes: dict[int, str] = {}
+    emission_owners: dict[int, int] = {}
     used: set[str] = set()
     for left, right in zip(instructions, instructions[1:]):
         if _mnemonic(left) != "movw" or _mnemonic(right) != "movt":
@@ -135,6 +137,7 @@ def _plan_global_rules(
             [f"adrp {destination}, {symbol}", f"add {destination}, {destination}, :lo12:{symbol}"],
         )
         skipped.add(int(right["offset"]))
+        emission_owners[int(right["offset"])] = int(left["offset"])
         pointer_writes[int(left["offset"])] = str(_register(left_operands[0]))
         used.add(symbol)
 
@@ -231,6 +234,7 @@ def _plan_global_rules(
             ],
         )
         skipped.add(producer_offset)
+        emission_owners[producer_offset] = consumer_offset
         pointer_writes[consumer_offset] = destination_register
         used.add(symbol)
     if used != globals_expected:
@@ -239,7 +243,7 @@ def _plan_global_rules(
             "RULE_GLOBALS_UNSUPPORTED",
             f"global references lack a complete relocation-backed address pair: {missing}",
         )
-    return rules, frozenset(skipped), pointer_writes
+    return rules, frozenset(skipped), pointer_writes, emission_owners
 
 def _pic_offset_temporary_is_private(
     instructions: list[dict[str, Any]],

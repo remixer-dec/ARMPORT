@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from .abi import IMPORT_LOWERINGS
@@ -159,6 +160,14 @@ SUPPORTED_RULE_MNEMONICS = frozenset(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _RuleEmission:
+    instruction_id: str
+    source_offset: int
+    prefix: tuple[str, ...]
+    instructions: tuple[str, ...]
+
+
 class RuleTranslationEngine(TranslationEngine):
     """Translate complete functions and independently safe instruction regions."""
 
@@ -177,14 +186,29 @@ class RuleTranslationEngine(TranslationEngine):
         "compiler_helpers",
     )
 
+    def __init__(self, *, retain_target_maps: bool = False) -> None:
+        self.retain_target_maps = bool(retain_target_maps)
+
+    def identity(self) -> dict[str, Any]:
+        identity = super().identity()
+        if self.retain_target_maps:
+            identity["configuration"] = {"retain_target_maps": True}
+        return identity
+
     def translate(self, request: EngineRequest) -> EngineResult:
         try:
             if request.region.kind == "full_function":
-                assembly, matches = _translate_exact_function(request)
+                assembly, matches, target_maps = _translate_exact_function(
+                    request,
+                    retain_target_maps=self.retain_target_maps,
+                )
                 function_kind = "deterministic_exact_function"
                 assembly_kind = "complete_function"
             else:
-                assembly, matches = _translate_exact_region(request)
+                assembly, matches, target_maps = _translate_exact_region(
+                    request,
+                    retain_target_maps=self.retain_target_maps,
+                )
                 function_kind = "deterministic_exact_region"
                 assembly_kind = "region_body"
         except _RuleDecline as decline:
@@ -206,6 +230,8 @@ class RuleTranslationEngine(TranslationEngine):
                 "exit_state": request.region.exit_state,
             },
         }
+        if self.retain_target_maps:
+            metadata["target_maps"] = target_maps
         if any(
             item.get("rule_id") == "control.a32_bounded_jump_table"
             for item in matches
@@ -270,7 +296,9 @@ class RuleTranslationEngine(TranslationEngine):
 
 def _translate_exact_region(
     request: EngineRequest,
-) -> tuple[str, list[dict[str, Any]]]:
+    *,
+    retain_target_maps: bool = False,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
     if request.region.kind not in {"basic_block", "instruction_run"}:
         _decline("RULE_REGION_UNSUPPORTED", "region kind is not composable")
     planned = {
@@ -309,7 +337,7 @@ def _translate_exact_region(
 
     pointer_arguments = _pointer_arguments(request, packet_instructions)
     context = _build_context(request, packet_instructions, pointer_arguments)
-    body: list[str] = []
+    emissions: list[_RuleEmission] = []
     matches: list[dict[str, Any]] = []
     for instruction_id, instruction in zip(
         request.region.instruction_ids, instructions
@@ -317,6 +345,9 @@ def _translate_exact_region(
         mnemonic = _mnemonic(instruction)
         offset = int(instruction.get("offset", 0))
         if offset in context.skipped_offsets:
+            emissions.append(
+                _RuleEmission(instruction_id, offset, (), ())
+            )
             matches.append(
                 {
                     "instruction_id": instruction_id,
@@ -326,8 +357,11 @@ def _translate_exact_region(
                 }
             )
             continue
-        if offset in context.local_labels:
-            body.append(f"{context.local_labels[offset]}:")
+        prefix = (
+            (f"{context.local_labels[offset]}:",)
+            if offset in context.local_labels
+            else ()
+        )
         if offset in context.direct_call_rules:
             rule_id, emitted = context.direct_call_rules[offset]
         elif offset in context.stack_rules:
@@ -350,7 +384,14 @@ def _translate_exact_region(
             rule_id, emitted = _translate_memory(instruction, context)
         else:
             rule_id, emitted = _translate_scalar(instruction, context)
-        body.extend(f"    {line}" for line in emitted)
+        emissions.append(
+            _RuleEmission(
+                instruction_id,
+                offset,
+                prefix,
+                tuple(emitted),
+            )
+        )
         matches.append(
             {
                 "instruction_id": instruction_id,
@@ -359,12 +400,21 @@ def _translate_exact_region(
                 "rule_id": rule_id,
             }
         )
-    return "\n".join(body) + "\n", matches
+    body, target_maps = _render_emission_groups(
+        region_id=request.region.region_id,
+        emissions=emissions,
+        emission_owners=context.emission_owners,
+        synthesized_tail=None,
+        retain_target_maps=retain_target_maps,
+    )
+    return "\n".join(body) + "\n", matches, target_maps
 
 
 def _translate_exact_function(
     request: EngineRequest,
-) -> tuple[str, list[dict[str, Any]]]:
+    *,
+    retain_target_maps: bool = False,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
     packet = request.packet
     if request.region.kind != "full_function":
         _decline(
@@ -374,12 +424,15 @@ def _translate_exact_function(
     if packet.get("source_isa") not in {"arm", "thumb1", "thumb2"}:
         _decline("RULE_SOURCE_ISA_UNSUPPORTED", "source ISA is not ARM or Thumb")
     classification = packet.get("classification") or {}
-    if classification.get("lane") != "direct":
+    fixed_pointer_lane = _fixed_pointer_access_lane_is_supported(request)
+    if classification.get("lane") != "direct" and not fixed_pointer_lane:
         _decline(
             "RULE_LANE_UNSUPPORTED",
             "the current rule set accepts direct-lane functions only",
         )
-    if request.layout_facts or classification.get("layout_sensitive"):
+    if request.layout_facts or (
+        classification.get("layout_sensitive") and not fixed_pointer_lane
+    ):
         _decline(
             "RULE_LAYOUT_SENSITIVE",
             "the current rule set does not rewrite object layouts",
@@ -435,17 +488,26 @@ def _translate_exact_function(
     stateful_entries = _validated_stateful_entries(request)
     aliases = _validated_same_address_aliases(request)
 
-    body: list[str] = []
+    emissions: list[_RuleEmission] = []
     matches: list[dict[str, Any]] = []
     saw_return = False
     for index, instruction in enumerate(instructions):
         mnemonic = _mnemonic(instruction)
         offset = int(instruction.get("offset", 0))
+        prefix: list[str] = []
         for entry in native_entries.get(offset, []):
-            body.extend(_native_entry_directives(entry))
+            prefix.extend(_native_entry_directives(entry))
         for entry in stateful_entries.get(offset, []):
-            body.extend(_stateful_entry_directives(entry))
+            prefix.extend(_stateful_entry_directives(entry))
         if offset in context.skipped_offsets:
+            emissions.append(
+                _RuleEmission(
+                    request.region.instruction_ids[index],
+                    offset,
+                    tuple(prefix),
+                    (),
+                )
+            )
             matches.append(
                 {
                     "instruction_id": request.region.instruction_ids[index],
@@ -456,7 +518,7 @@ def _translate_exact_function(
             )
             continue
         if offset in context.local_labels:
-            body.append(f"{context.local_labels[offset]}:")
+            prefix.append(f"{context.local_labels[offset]}:")
         if offset in context.shared_tail_rules:
             rule_id, emitted = context.shared_tail_rules[offset]
             saw_return = True
@@ -488,7 +550,14 @@ def _translate_exact_function(
             rule_id, emitted = _translate_memory(instruction, context)
         else:
             rule_id, emitted = _translate_scalar(instruction, context)
-        body.extend(f"    {line}" for line in emitted)
+        emissions.append(
+            _RuleEmission(
+                request.region.instruction_ids[index],
+                offset,
+                tuple(prefix),
+                tuple(emitted),
+            )
+        )
         matches.append(
             {
                 "instruction_id": request.region.instruction_ids[index],
@@ -497,12 +566,21 @@ def _translate_exact_function(
                 "rule_id": rule_id,
             }
         )
+    synthesized_tail: tuple[str, ...] | None = None
     if context.synthesized_tail is not None:
         rule_id, emitted = context.synthesized_tail
-        body.extend(f"    {line}" for line in emitted)
+        synthesized_tail = tuple(emitted)
         saw_return = True
     if not saw_return:
         _decline("RULE_RETURN_UNSUPPORTED", "no ordinary return was proven")
+
+    body, target_maps = _render_emission_groups(
+        region_id=request.region.region_id,
+        emissions=emissions,
+        emission_owners=context.emission_owners,
+        synthesized_tail=synthesized_tail,
+        retain_target_maps=retain_target_maps,
+    )
 
     symbol = str(packet["symbol"])
     visibility = [] if packet.get("exported") else [f".hidden {symbol}"]
@@ -527,7 +605,146 @@ def _translate_exact_function(
             for entry in entries
         ),
     ]
-    return "\n".join(lines) + "\n", matches
+    return "\n".join(lines) + "\n", matches, target_maps
+
+
+def _render_emission_groups(
+    *,
+    region_id: str,
+    emissions: list[_RuleEmission],
+    emission_owners: dict[int, int],
+    synthesized_tail: tuple[str, ...] | None,
+    retain_target_maps: bool,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Render selected rule emissions and optionally retain exact map labels."""
+
+    if not retain_target_maps:
+        body = [
+            line
+            for emission in emissions
+            for line in (
+                *emission.prefix,
+                *(f"    {item}" for item in emission.instructions),
+            )
+        ]
+        body.extend(f"    {item}" for item in synthesized_tail or ())
+        return body, []
+
+    by_offset = {emission.source_offset: emission for emission in emissions}
+    if len(by_offset) != len(emissions):
+        _decline(
+            "RULE_TARGET_MAP_COVER_UNPROVEN",
+            "mapped emission has duplicate source offsets",
+        )
+    source_index = {
+        emission.source_offset: index for index, emission in enumerate(emissions)
+    }
+    owner_for_offset: dict[int, int] = {}
+    for index, emission in enumerate(emissions):
+        if emission.instructions:
+            owner_for_offset[emission.source_offset] = emission.source_offset
+            continue
+        owner = emission_owners.get(emission.source_offset)
+        if owner is None:
+            adjacent = [
+                candidate.source_offset
+                for candidate in (
+                    emissions[index - 1] if index else None,
+                    emissions[index + 1] if index + 1 < len(emissions) else None,
+                )
+                if candidate is not None and candidate.instructions
+            ]
+            if len(adjacent) == 1 and not emission.prefix:
+                owner = adjacent[0]
+        if (
+            owner is None
+            or owner not in by_offset
+            or not by_offset[owner].instructions
+            or emission.prefix
+        ):
+            _decline(
+                "RULE_TARGET_MAP_COVER_UNPROVEN",
+                "an empty or consumed rule lacks one proven emitting owner",
+            )
+        owner_for_offset[emission.source_offset] = owner
+
+    grouped_offsets: dict[int, list[int]] = {}
+    for emission in emissions:
+        grouped_offsets.setdefault(
+            owner_for_offset[emission.source_offset], []
+        ).append(emission.source_offset)
+    ordered_owners = sorted(
+        grouped_offsets,
+        key=lambda owner: min(source_index[item] for item in grouped_offsets[owner]),
+    )
+    flattened = [
+        offset
+        for owner in ordered_owners
+        for offset in sorted(grouped_offsets[owner], key=source_index.__getitem__)
+    ]
+    if flattened != [emission.source_offset for emission in emissions]:
+        _decline(
+            "RULE_TARGET_MAP_COVER_UNPROVEN",
+            "emission owners do not form a contiguous source-order cover",
+        )
+    if [source_index[owner] for owner in ordered_owners] != sorted(
+        source_index[owner] for owner in ordered_owners
+    ):
+        _decline(
+            "RULE_TARGET_MAP_COVER_UNPROVEN",
+            "emission owner order disagrees with source order",
+        )
+    if synthesized_tail and not ordered_owners:
+        _decline(
+            "RULE_TARGET_MAP_TAIL_UNPROVEN",
+            "a synthesized tail has no final emitting owner",
+        )
+
+    sanitized_region = re.sub(r"[^A-Za-z0-9_]", "_", region_id)
+    if not sanitized_region:
+        _decline("RULE_TARGET_MAP_NAME_INVALID", "region ID has no safe label form")
+    body: list[str] = []
+    target_maps: list[dict[str, Any]] = []
+    names: set[str] = set()
+    for ordinal, owner in enumerate(ordered_owners):
+        emission = by_offset[owner]
+        start_label = (
+            f"__armport_rule_map_{sanitized_region}_{ordinal}_begin"
+        )
+        end_label = f"__armport_rule_map_{sanitized_region}_{ordinal}_end"
+        mapping_id = f"rule-map-{sanitized_region}-{ordinal}"
+        declared_names = {start_label, end_label, mapping_id}
+        if len(declared_names) != 3 or names & declared_names:
+            _decline(
+                "RULE_TARGET_MAP_NAME_COLLISION",
+                "sanitized rule-map names collide",
+            )
+        names.update(declared_names)
+        body.extend(emission.prefix)
+        body.append(f"{start_label}:")
+        body.extend(f"    {item}" for item in emission.instructions)
+        includes_tail = bool(
+            synthesized_tail and ordinal == len(ordered_owners) - 1
+        )
+        if includes_tail:
+            body.extend(f"    {item}" for item in synthesized_tail or ())
+        body.append(f"{end_label}:")
+        target_maps.append(
+            {
+                "mapping_id": mapping_id,
+                "region_id": region_id,
+                "source_instruction_ids": [
+                    by_offset[offset].instruction_id
+                    for offset in sorted(
+                        grouped_offsets[owner], key=source_index.__getitem__
+                    )
+                ],
+                "start_label": start_label,
+                "end_label": end_label,
+                "includes_synthesized_tail": includes_tail,
+            }
+        )
+    return body, target_maps
 
 
 def _validated_native_entries(
@@ -830,6 +1047,41 @@ def _pointer_arguments(
     return pointer_arguments
 
 
+def _fixed_pointer_access_lane_is_supported(request: EngineRequest) -> bool:
+    classification = request.packet.get("classification") or {}
+    accesses = request.packet.get("memory_accesses")
+    if (
+        classification.get("lane") != "context_sensitive"
+        or set(classification.get("reasons", []))
+        != {"fixed-offset access through a proven origin"}
+        or classification.get("layout_sensitive") is not True
+        or request.layout_facts
+        or not isinstance(accesses, list)
+        or not accesses
+    ):
+        return False
+    symbol = str(request.packet.get("symbol", "")).split("@", 1)[0]
+    prototypes = request.module_context.get("known_prototypes", {})
+    prototype = prototypes.get(symbol) if isinstance(prototypes, dict) else None
+    arguments = prototype.get("arguments") if isinstance(prototype, dict) else None
+    pointer_arguments = {
+        f"r{index}"
+        for index, argument in enumerate(arguments[:4])
+        if isinstance(argument, dict) and argument.get("role") == "pointer"
+    } if isinstance(arguments, list) else set()
+    return all(
+        isinstance(item, dict)
+        and str(item.get("base", "")).lower() in pointer_arguments
+        and item.get("index") is None
+        and item.get("writeback") is False
+        and isinstance(item.get("offset"), int)
+        and isinstance(item.get("width"), int)
+        and item.get("width") in {1, 2, 4}
+        and item.get("direction") in {"read", "write"}
+        for item in accesses
+    )
+
+
 def _pointer_return_is_proven(
     instructions: list[dict[str, Any]], pointer_arguments: frozenset[str]
 ) -> bool:
@@ -956,10 +1208,15 @@ def _build_context(
         if _mnemonic(producer) == "orrs":
             recorded_shifter_carry_producers.add(producer_offset)
 
-    global_rules, global_skips, global_pointer_writes = _plan_global_rules(
-        packet, instructions
+    (
+        global_rules,
+        global_skips,
+        global_pointer_writes,
+        global_emission_owners,
+    ) = _plan_global_rules(packet, instructions)
+    jump_rules, jump_skips, jump_emission_owners = (
+        _plan_a32_jump_table_rules(packet, instructions)
     )
-    jump_rules, jump_skips = _plan_a32_jump_table_rules(packet, instructions)
     pointer_at_offset: dict[int, frozenset[str]] = {}
     live_pointers = set(pointer_arguments)
     for instruction in instructions:
@@ -985,10 +1242,17 @@ def _build_context(
                 f"multiple memory accesses occur at source offset {offset}",
             )
         memory_evidence[offset] = record
-    stack_rules = _plan_stack_rules(packet, instructions)
+    stack_rules, stack_emission_owners = _plan_stack_rules(
+        packet, instructions
+    )
     call_targets = frozenset(str(item) for item in packet.get("calls", []))
     call_lowerings = _call_lowerings(request, call_targets)
-    direct_call_rules, direct_call_skips, legacy_call_branches = (
+    (
+        direct_call_rules,
+        direct_call_skips,
+        legacy_call_branches,
+        direct_call_emission_owners,
+    ) = (
         _plan_a32_mov_lr_pc_call_rules(
             packet,
             instructions,
@@ -1019,6 +1283,12 @@ def _build_context(
         shared_tail_rules,
         synthesized_tail,
         frozenset(global_skips | jump_skips | direct_call_skips),
+        {
+            **global_emission_owners,
+            **jump_emission_owners,
+            **direct_call_emission_owners,
+            **stack_emission_owners,
+        },
         {
             offset: frozenset(values)
             for offset, values in sorted(flag_consumers.items())

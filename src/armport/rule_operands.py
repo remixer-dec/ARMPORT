@@ -66,6 +66,7 @@ class _RuleContext:
     shared_tail_rules: dict[int, tuple[str, list[str]]]
     synthesized_tail: tuple[str, list[str]] | None
     skipped_offsets: frozenset[int]
+    emission_owners: dict[int, int]
     flag_consumers: dict[int, frozenset[str]]
     carry_producers: dict[int, int]
     recorded_shifter_carry_producers: frozenset[int]

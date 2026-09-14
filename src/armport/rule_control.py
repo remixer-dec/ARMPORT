@@ -20,12 +20,16 @@ from .rule_scalar import _raw_work_register, _shift
 def _plan_a32_jump_table_rules(
     packet: dict[str, Any],
     instructions: list[dict[str, Any]],
-) -> tuple[dict[int, tuple[str, list[str]]], frozenset[int]]:
+) -> tuple[
+    dict[int, tuple[str, list[str]]],
+    frozenset[int],
+    dict[int, int],
+]:
     """Rebuild exact A32 ADDls-PC tables as symbolic AArch64 veneers."""
 
     raw_tables = packet.get("extraction_evidence", {}).get("jump_tables", [])
     if not packet.get("has_switch"):
-        return {}, frozenset()
+        return {}, frozenset(), {}
     if not isinstance(raw_tables, list) or not raw_tables:
         _decline(
             "RULE_JUMP_TABLE_EVIDENCE_INVALID",
@@ -36,6 +40,7 @@ def _plan_a32_jump_table_rules(
         _decline("RULE_PLAN_MISMATCH", "instruction offsets are not unique")
     rules: dict[int, tuple[str, list[str]]] = {}
     skipped: set[int] = set()
+    emission_owners: dict[int, int] = {}
     for table in raw_tables:
         if (
             not isinstance(table, dict)
@@ -154,7 +159,10 @@ def _plan_a32_jump_table_rules(
             emitted,
         )
         skipped.update(consumed)
-    return rules, frozenset(skipped)
+        emission_owners.update(
+            {source_offset: dispatch_offset for source_offset in consumed}
+        )
+    return rules, frozenset(skipped), emission_owners
 
 def _plan_a32_mov_lr_pc_call_rules(
     packet: dict[str, Any],
@@ -166,6 +174,7 @@ def _plan_a32_mov_lr_pc_call_rules(
     dict[int, tuple[str, list[str]]],
     frozenset[int],
     frozenset[int],
+    dict[int, int],
 ]:
     """Lower an extraction-proved A32 MOV LR,PC / B pair as one BL."""
 
@@ -176,7 +185,7 @@ def _plan_a32_mov_lr_pc_call_rules(
             "direct-call idiom evidence is malformed",
         )
     if not raw:
-        return {}, frozenset(), frozenset()
+        return {}, frozenset(), frozenset(), {}
     by_offset = {
         int(item.get("offset", -1)): item
         for item in instructions
@@ -185,6 +194,7 @@ def _plan_a32_mov_lr_pc_call_rules(
     rules: dict[int, tuple[str, list[str]]] = {}
     skipped: set[int] = set()
     branches: set[int] = set()
+    emission_owners: dict[int, int] = {}
     for evidence in raw:
         if (
             not isinstance(evidence, dict)
@@ -243,7 +253,13 @@ def _plan_a32_mov_lr_pc_call_rules(
         )
         skipped.add(branch_offset)
         branches.add(branch_offset)
-    return rules, frozenset(skipped), frozenset(branches)
+        emission_owners[branch_offset] = producer_offset
+    return (
+        rules,
+        frozenset(skipped),
+        frozenset(branches),
+        emission_owners,
+    )
 
 def _translate_call(
     instruction: dict[str, Any], context: _RuleContext
