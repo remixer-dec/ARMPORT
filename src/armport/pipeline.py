@@ -85,6 +85,9 @@ class RunOptions:
     translation_route: list[str] = field(default_factory=lambda: ["llm"])
     mproj_cache: Path | None = None
     mproj_pretranslator: Path | None = None
+    dynarmic_helper: Path | None = None
+    dynarmic_lock: Path | None = None
+    dynarmic_limits: Path | None = None
     target_profile_path: Path | None = None
     target_reference_elf: Path | None = None
     jobs: int = 1
@@ -445,6 +448,25 @@ def run_pipeline(
         )
     if mproj_engine is not None:
         context["mproj_evidence"] = mproj_engine.evidence()
+    dynarmic_engine = None
+    if "dynarmic_a32" in options.translation_route:
+        if options.dynarmic_helper is None or options.dynarmic_lock is None:
+            raise InputError(
+                "dynarmic_a32 route requires explicit dynarmic_helper and dynarmic_lock"
+            )
+        from .dynarmic_branch import DynarmicTranslationEngine
+        from .dynarmic_bridge import BridgeLimits
+
+        dynarmic_engine = DynarmicTranslationEngine(
+            helper_command=options.dynarmic_helper,
+            source_elf=options.input_elf,
+            build_metadata=options.dynarmic_lock,
+            limits=(
+                BridgeLimits.from_mapping(read_json(options.dynarmic_limits))
+                if options.dynarmic_limits
+                else None
+            ),
+        )
     write_json(paths["module_context"], context)
     write_json(paths["layout_candidates"], candidates)
 
@@ -521,7 +543,15 @@ def run_pipeline(
         jobs=options.jobs,
         force=options.force,
         artifact_dir=root,
-        engines={"mproj": mproj_engine} if mproj_engine is not None else None,
+        engines={
+            **({"mproj": mproj_engine} if mproj_engine is not None else {}),
+            **(
+                {"dynarmic_a32": dynarmic_engine}
+                if dynarmic_engine is not None
+                else {}
+            ),
+        }
+        or None,
     )
 
     emit("verify", {"translations": len(manifests)})
@@ -1492,6 +1522,10 @@ def _configuration_digest(
             "mproj_pretranslator_sha256": _optional_file_digest(
                 options.mproj_pretranslator
             ),
+            # Helper bytes and approved build metadata belong to the optional
+            # engine identity, not the shared scan/extract configuration. This
+            # keeps changes confined to Dynarmic translation results.
+            "dynarmic_selected": "dynarmic_a32" in options.translation_route,
             "jobs": options.jobs,
             "max_instructions": options.max_instructions,
             "android_toolchain": not options.allow_non_android_toolchain,

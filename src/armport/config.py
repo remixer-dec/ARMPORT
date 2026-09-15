@@ -32,6 +32,9 @@ _SECTION_KEYS = {
         "route",
         "mproj_cache",
         "mproj_pretranslator",
+        "dynarmic_helper",
+        "dynarmic_lock",
+        "dynarmic_limits",
         "jobs",
         "allow_partial",
         "force",
@@ -138,7 +141,10 @@ def load_run_config(path: Path) -> LoadedRunConfig:
         settings["translation_route"] = _translation_route(
             translation["route"], "config.translation.route"
         )
-    for key in ("mproj_cache", "mproj_pretranslator"):
+    for key in (
+        "mproj_cache", "mproj_pretranslator", "dynarmic_helper", "dynarmic_lock",
+        "dynarmic_limits",
+    ):
         if key in translation:
             settings[key] = _path(
                 translation[key], base, f"config.translation.{key}"

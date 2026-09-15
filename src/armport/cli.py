@@ -95,7 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--translation-route",
         type=_translation_route,
-        help="ordered comma-separated engine names (available: rules, llm, edge, mproj)",
+        help="ordered comma-separated engine names (available: rules, llm, edge, mproj, dynarmic_a32)",
     )
     run.add_argument(
         "--mproj-cache",
@@ -106,6 +106,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--mproj-pretranslator",
         type=Path,
         help="optional host-native Mproj pretranslator used to create a cache",
+    )
+    run.add_argument(
+        "--dynarmic-helper",
+        type=Path,
+        help="explicit path to the optional Dynarmic helper",
+    )
+    run.add_argument(
+        "--dynarmic-lock",
+        type=Path,
+        help="explicit approved Dynarmic build metadata",
+    )
+    run.add_argument(
+        "--dynarmic-limits",
+        type=Path,
+        help="optional strict bridge-limits JSON record",
     )
     run.add_argument("--jobs", type=_positive_int)
     run.add_argument(
@@ -208,7 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--translation-route",
         type=_translation_route,
         default=["llm"],
-        help="ordered comma-separated engine names (available: rules, llm, edge, mproj)",
+        help="ordered comma-separated engine names (available: rules, llm, edge, mproj, dynarmic_a32)",
     )
     translate.add_argument(
         "--mproj-source",
@@ -217,6 +232,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     translate.add_argument("--mproj-cache", type=Path)
     translate.add_argument("--mproj-pretranslator", type=Path)
+    translate.add_argument("--dynarmic-helper", type=Path)
+    translate.add_argument("--dynarmic-lock", type=Path)
+    translate.add_argument("--dynarmic-limits", type=Path)
+    translate.add_argument(
+        "--dynarmic-source",
+        type=Path,
+        help="explicit source ELF whose packet bytes are translated",
+    )
     translate.add_argument("--target-profile", type=Path)
     translate.add_argument("--jobs", type=_positive_int, default=1)
     translate.add_argument("--force", action="store_true")
@@ -391,6 +414,9 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             translation_route=route,
             mproj_cache=option("mproj_cache", None),
             mproj_pretranslator=option("mproj_pretranslator", None),
+            dynarmic_helper=option("dynarmic_helper", None),
+            dynarmic_lock=option("dynarmic_lock", None),
+            dynarmic_limits=option("dynarmic_limits", None),
             target_profile_path=option("target_profile", None),
             target_reference_elf=option("target_reference_elf", None),
             jobs=option("jobs", 1),
@@ -504,6 +530,25 @@ def _translate(args: argparse.Namespace) -> dict[str, Any]:
         )
         if mproj_engine is not None:
             context["mproj_evidence"] = mproj_engine.evidence()
+    dynarmic_engine = None
+    if "dynarmic_a32" in args.translation_route:
+        if not args.dynarmic_helper or not args.dynarmic_source or not args.dynarmic_lock:
+            raise InputError(
+                "dynarmic_a32 route requires --dynarmic-helper, --dynarmic-source, and --dynarmic-lock"
+            )
+        from .dynarmic_branch import DynarmicTranslationEngine
+        from .dynarmic_bridge import BridgeLimits
+
+        dynarmic_engine = DynarmicTranslationEngine(
+            helper_command=args.dynarmic_helper,
+            source_elf=args.dynarmic_source,
+            build_metadata=args.dynarmic_lock,
+            limits=(
+                BridgeLimits.from_mapping(read_json(args.dynarmic_limits))
+                if args.dynarmic_limits
+                else None
+            ),
+        )
     if args.layouts:
         frozen = validate_and_freeze_layouts(read_json(args.layouts), candidates)
     else:
@@ -529,7 +574,15 @@ def _translate(args: argparse.Namespace) -> dict[str, Any]:
         jobs=args.jobs,
         force=args.force,
         artifact_dir=args.output_dir,
-        engines={"mproj": mproj_engine} if mproj_engine is not None else None,
+        engines={
+            **({"mproj": mproj_engine} if mproj_engine is not None else {}),
+            **(
+                {"dynarmic_a32": dynarmic_engine}
+                if dynarmic_engine is not None
+                else {}
+            ),
+        }
+        or None,
     )
     write_jsonl(args.output_dir / "failures.jsonl", failures)
     return {
@@ -800,6 +853,9 @@ def _material_config_overrides(args: argparse.Namespace) -> list[str]:
         "max_instructions",
         "mproj_cache",
         "mproj_pretranslator",
+        "dynarmic_helper",
+        "dynarmic_lock",
+        "dynarmic_limits",
         "prototypes",
         "provider_command",
         "provider_timeout",
