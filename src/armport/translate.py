@@ -961,6 +961,7 @@ def _try_region_composition(
         for region, result, record in selected
     ]
     try:
+        target_maps = _aggregate_composed_target_maps(selected)
         assembly, composition = compose_function(
             packet=packet,
             function_plan=function_plan,
@@ -1028,6 +1029,8 @@ def _try_region_composition(
         "composition": composition,
         "matched_rules": matched_rules,
     }
+    if target_maps is not None:
+        metadata["target_maps"] = target_maps
     identity = {
         "contract_version": ENGINE_CONTRACT_VERSION,
         "name": "composed",
@@ -1051,6 +1054,57 @@ def _try_region_composition(
         identity,
         [region.region_id for region in regions],
     ), attempts, failure_reasons
+
+
+def _aggregate_composed_target_maps(
+    selected: list[tuple[TranslationRegion, EngineResult, dict[str, Any]]],
+) -> list[dict[str, Any]] | None:
+    """Aggregate a complete mapped fragment cover without changing mixed routes."""
+
+    declared = [result.metadata.get("target_maps") for _, result, _ in selected]
+    if not any(item is not None for item in declared):
+        return None
+    if not all(isinstance(item, list) and item for item in declared):
+        return None
+    result: list[dict[str, Any]] = []
+    names: set[str] = set()
+    for (region, _, _), raw_maps in zip(selected, declared, strict=True):
+        assert isinstance(raw_maps, list)
+        source_ids: list[str] = []
+        for raw_map in raw_maps:
+            if not isinstance(raw_map, dict):
+                raise CompositionError("mapped fragment declaration is malformed")
+            required = {
+                "mapping_id",
+                "region_id",
+                "source_instruction_ids",
+                "start_label",
+                "end_label",
+                "includes_synthesized_tail",
+            }
+            if set(raw_map) != required or raw_map.get("region_id") != region.region_id:
+                raise CompositionError("mapped fragment changed its region contract")
+            identifiers = {
+                str(raw_map.get("mapping_id", "")),
+                str(raw_map.get("start_label", "")),
+                str(raw_map.get("end_label", "")),
+            }
+            if "" in identifiers or len(identifiers) != 3 or names & identifiers:
+                raise CompositionError("mapped fragment labels or names collide")
+            raw_source_ids = raw_map.get("source_instruction_ids")
+            if (
+                not isinstance(raw_source_ids, list)
+                or not raw_source_ids
+                or not all(isinstance(item, str) for item in raw_source_ids)
+                or not isinstance(raw_map.get("includes_synthesized_tail"), bool)
+            ):
+                raise CompositionError("mapped fragment source cover is malformed")
+            names.update(identifiers)
+            source_ids.extend(raw_source_ids)
+            result.append(dict(raw_map))
+        if source_ids != list(region.instruction_ids):
+            raise CompositionError("mapped fragment is not an exact source cover")
+    return result
 
 
 def _run_engine_attempt(

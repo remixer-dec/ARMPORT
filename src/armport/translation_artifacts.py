@@ -127,6 +127,33 @@ def update_region_fragment_verification(
     return updated
 
 
+def write_rule_verification_binding(
+    artifact_dir: Path,
+    *,
+    function_id: str,
+    record: dict[str, Any],
+) -> Path:
+    """Persist one direct-rule verification binding outside legacy schemas."""
+
+    from .io import safe_name
+
+    path = artifact_dir / "verification-bindings" / f"{safe_name(function_id)}.json"
+    write_json(path, record)
+    return path
+
+
+def read_rule_verification_binding(path: Path) -> dict[str, Any]:
+    """Read one separately persisted direct-rule verification binding."""
+
+    value = read_json(path)
+    if (
+        value.get("schema_version") != 1
+        or value.get("kind") != "direct_rule_verification_binding"
+    ):
+        raise ValueError("direct-rule verification binding header is invalid")
+    return value
+
+
 def publish_translation_artifacts(
     artifact_dir: Path,
     *,
