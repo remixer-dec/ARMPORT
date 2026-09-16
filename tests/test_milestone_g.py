@@ -11,6 +11,7 @@ from armport.errors import InputError
 from armport.provider import ModelProvider
 from armport.translate import translate_functions
 from armport.translation_engine import (
+    EngineCapability,
     EngineRequest,
     EngineResult,
     TranslationEngine,
@@ -81,6 +82,47 @@ class _SuccessfulEngine(TranslationEngine):
         )
 
 
+class _DispositionEngine(TranslationEngine):
+    name = "disposition"
+    version = "fixture-disposition-v1"
+    capabilities = ("full_function",)
+
+    def __init__(self, disposition: str) -> None:
+        self.disposition = disposition
+        self.capability_calls = 0
+        self.translation_calls = 0
+
+    def check_capability(self, request: EngineRequest) -> EngineCapability:
+        self.capability_calls += 1
+        if self.disposition in {"declined", "unavailable"}:
+            return EngineCapability(
+                status=self.disposition,
+                reason_code=(
+                    "FIXTURE_OUTSIDE_CONTRACT"
+                    if self.disposition == "declined"
+                    else "FIXTURE_DEPENDENCY_UNAVAILABLE"
+                ),
+                label=(
+                    "fixture is outside the static contract"
+                    if self.disposition == "declined"
+                    else "fixture dependency is unavailable"
+                ),
+            )
+        return EngineCapability(status="supported")
+
+    def translate(self, request: EngineRequest) -> EngineResult:
+        self.translation_calls += 1
+        if self.disposition == "malformed":
+            return EngineResult(
+                status="translated",
+                analysis={"layout_facts_used": [], "assumptions": []},
+            )
+        return EngineResult(
+            status="failed",
+            diagnostics=["fixture failed after admission"],
+        )
+
+
 def _source_packet() -> dict[str, Any]:
     value = packet(
         function_id="sample.so:add_one",
@@ -99,6 +141,122 @@ def _source_packet() -> dict[str, Any]:
 
 
 class MilestoneGTests(unittest.TestCase):
+    def test_cached_success_after_failed_attempt_is_not_reused(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = _SuccessfulEngine()
+            arguments = {
+                "packets": [_source_packet()],
+                "provider": None,
+                "module_context": {"known_prototypes": {}},
+                "layout_candidates": {"object_candidates": []},
+                "frozen_layouts": {"object_families": []},
+                "generated_dir": root / "generated",
+                "manifest_dir": root / "manifests",
+                "translation_route": ["fixture"],
+                "engines": {"fixture": fixture},
+            }
+            translate_functions(**arguments)
+            manifest_path = next((root / "manifests").glob("*.json"))
+            cached = json.loads(manifest_path.read_text(encoding="utf-8"))
+            cached["engine_attempts"].insert(
+                0,
+                {
+                    "engine": "legacy",
+                    "status": "failed",
+                    "diagnostics": ["legacy route fell through after failure"],
+                },
+            )
+            manifest_path.write_text(json.dumps(cached), encoding="utf-8")
+
+            translate_functions(**arguments)
+
+            self.assertEqual(fixture.calls, 2)
+
+    def test_unavailable_falls_through_but_failed_stops_the_route(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            unavailable = _DispositionEngine("unavailable")
+            fallback = _SuccessfulEngine()
+            manifests, failures = translate_functions(
+                [_source_packet()],
+                provider=None,
+                module_context={"known_prototypes": {}},
+                layout_candidates={"object_candidates": []},
+                frozen_layouts={"object_families": []},
+                generated_dir=root / "unavailable-generated",
+                manifest_dir=root / "unavailable-manifests",
+                translation_route=["disposition", "fixture"],
+                engines={"disposition": unavailable, "fixture": fallback},
+            )
+            self.assertEqual(failures, [])
+            self.assertEqual(unavailable.capability_calls, 1)
+            self.assertEqual(unavailable.translation_calls, 0)
+            self.assertEqual(fallback.calls, 1)
+            self.assertEqual(
+                [item["status"] for item in manifests[0]["engine_attempts"]],
+                ["unavailable", "translated"],
+            )
+
+            declined = _DispositionEngine("declined")
+            declined_fallback = _SuccessfulEngine()
+            declined_manifests, declined_failures = translate_functions(
+                [_source_packet()],
+                provider=None,
+                module_context={"known_prototypes": {}},
+                layout_candidates={"object_candidates": []},
+                frozen_layouts={"object_families": []},
+                generated_dir=root / "declined-generated",
+                manifest_dir=root / "declined-manifests",
+                translation_route=["disposition", "fixture"],
+                engines={"disposition": declined, "fixture": declined_fallback},
+            )
+            self.assertEqual(declined_failures, [])
+            self.assertEqual(declined.translation_calls, 0)
+            self.assertEqual(
+                [item["status"] for item in declined_manifests[0]["engine_attempts"]],
+                ["declined", "translated"],
+            )
+
+            failed = _DispositionEngine("failed")
+            forbidden_fallback = _SuccessfulEngine()
+            failed_manifests, failed_records = translate_functions(
+                [_source_packet()],
+                provider=None,
+                module_context={"known_prototypes": {}},
+                layout_candidates={"object_candidates": []},
+                frozen_layouts={"object_families": []},
+                generated_dir=root / "failed-generated",
+                manifest_dir=root / "failed-manifests",
+                translation_route=["disposition", "fixture"],
+                engines={"disposition": failed, "fixture": forbidden_fallback},
+            )
+            self.assertEqual(len(failed_records), 1)
+            self.assertEqual(failed_manifests[0]["status"], "translation_failed")
+            self.assertEqual(failed.translation_calls, 1)
+            self.assertEqual(forbidden_fallback.calls, 0)
+            self.assertEqual(
+                [item["status"] for item in failed_manifests[0]["engine_attempts"]],
+                ["failed"],
+            )
+
+            malformed = _DispositionEngine("malformed")
+            malformed_fallback = _SuccessfulEngine()
+            malformed_manifests, malformed_records = translate_functions(
+                [_source_packet()],
+                provider=None,
+                module_context={"known_prototypes": {}},
+                layout_candidates={"object_candidates": []},
+                frozen_layouts={"object_families": []},
+                generated_dir=root / "malformed-generated",
+                manifest_dir=root / "malformed-manifests",
+                translation_route=["disposition", "fixture"],
+                engines={"disposition": malformed, "fixture": malformed_fallback},
+            )
+            self.assertEqual(len(malformed_records), 1)
+            self.assertEqual(malformed_manifests[0]["status"], "translation_failed")
+            self.assertEqual(malformed_fallback.calls, 0)
+
     def test_provider_terminal_failure_is_retried(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -114,6 +114,10 @@ class _RegionFixtureEngine(TranslationEngine):
             )
         if self.mode == "interrupt_after_first" and request.region.start_offset != 0:
             raise KeyboardInterrupt("simulated interrupted translation run")
+        if self.mode == "fail_middle" and request.region.start_offset == 8:
+            return EngineResult(
+                status="failed", diagnostics=["fixture failed after admission"]
+            )
         if self.mode == "middle_only" and request.region.start_offset != 8:
             return EngineResult(
                 status="declined", diagnostics=["fixture only owns the middle block"]
@@ -146,6 +150,31 @@ class _LlmRegionProvider(ModelProvider):
 
 
 class MilestoneITests(unittest.TestCase):
+    def test_failed_region_stops_composition_and_whole_function_fallback(self) -> None:
+        source, _ = _fixture()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = _RegionFixtureEngine("fail_middle")
+            manifests, failures = translate_functions(
+                [source],
+                provider=None,
+                module_context={"known_prototypes": {}},
+                layout_candidates={"object_candidates": []},
+                frozen_layouts={"object_families": []},
+                generated_dir=root / "generated",
+                manifest_dir=root / "manifests",
+                translation_route=["fixture", "rules"],
+                engines={"fixture": fixture},
+            )
+
+            self.assertEqual(len(failures), 1)
+            self.assertEqual(manifests[0]["status"], "translation_failed")
+            self.assertEqual(
+                [item["status"] for item in manifests[0]["engine_attempts"]],
+                ["translated", "failed"],
+            )
+            self.assertNotIn(("full_function", 0), fixture.calls)
+
     def test_safe_regions_are_stable_and_two_engines_compose_to_one_object(self) -> None:
         source, plan = _fixture()
         regions = composition_regions_from_plan(plan)
