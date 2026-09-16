@@ -7,6 +7,7 @@ without executing ARM/AArch64 or accessing a result cache.
 """
 
 from bisect import bisect_left
+from collections.abc import Callable
 from multiprocessing import get_context
 from pathlib import Path
 import sys
@@ -28,6 +29,24 @@ REQUIRED = {"source", "cache", "runtime", "packets", "graph_report", "graph_reco
 OPTIONAL = {"plan_index", "selection", "after_units", "after_evidence", "coverage_scope",
             "cost_snapshot"}
 _PROCESS_STARTED = monotonic()
+
+
+def _notify_remote(
+    callback: Callable[[str, int, int], None] | None,
+    phase: str,
+    completed: int,
+    total: int,
+) -> None:
+    """Keep optional remote progress outside the funnel execution contract."""
+
+    if callback is None:
+        return
+    try:
+        callback(phase, completed, total)
+    except Exception:
+        # A dashboard or callback implementation must never affect validation,
+        # accounting, or atomic publication.
+        pass
 
 
 def _unit_from_record(record):
@@ -121,10 +140,12 @@ def _progress_iter(records, *, label: str, progress: bool, human: bool):
 
 
 class _FileProgress:
-    def __init__(self, label: str, *, enabled: bool, human: bool):
+    def __init__(self, label: str, *, enabled: bool, human: bool,
+                 remote_callback: Callable[[str, int, int], None] | None = None):
         self.label = label
         self.enabled = enabled
         self.human = human
+        self.remote_callback = remote_callback
         self.started = monotonic()
         self.records = 0
         self.bar = None
@@ -140,6 +161,7 @@ class _FileProgress:
     def __call__(self, completed: int, total: int) -> None:
         if not self.enabled:
             return
+        _notify_remote(self.remote_callback, self.label, completed, total)
         now = monotonic()
         fraction = 1.0 if total == 0 else min(1.0, completed / total)
         if completed > self.last_completed:
@@ -171,8 +193,10 @@ class _FileProgress:
         self.bar = None
 
 
-def _read_records(path: Path, *, label: str, progress: bool, human: bool):
-    tracker = _FileProgress(label, enabled=progress, human=human)
+def _read_records(path: Path, *, label: str, progress: bool, human: bool,
+                  remote_callback: Callable[[str, int, int], None] | None = None):
+    tracker = _FileProgress(label, enabled=progress, human=human,
+                            remote_callback=remote_callback)
     try:
         for row in read_jsonl(path, progress_callback=tracker):
             tracker.record()
@@ -182,10 +206,12 @@ def _read_records(path: Path, *, label: str, progress: bool, human: bool):
 
 
 class _ValidationProgress:
-    def __init__(self, label: str, *, enabled: bool, human: bool):
+    def __init__(self, label: str, *, enabled: bool, human: bool,
+                 remote_callback: Callable[[str, int, int], None] | None = None):
         self.label = label
         self.enabled = enabled
         self.human = human
+        self.remote_callback = remote_callback
         self.phase = None
         self.bar = None
         self.reported = 0
@@ -197,6 +223,9 @@ class _ValidationProgress:
     def __call__(self, phase: str, completed: int, total: int) -> None:
         if not self.enabled:
             return
+        _notify_remote(
+            self.remote_callback, f"{self.label} {phase}", completed, total
+        )
         if phase != self.phase:
             self.close()
             self.phase = phase
@@ -240,9 +269,11 @@ class _ValidationProgress:
 
 
 def _parallel_records(path: Path, parser, *, workers: int, progress: bool = False,
-                      human: bool = False, label: str = "decode records"):
+                      human: bool = False, label: str = "decode records",
+                      remote_callback: Callable[[str, int, int], None] | None = None):
     """Decode identity-bearing records in bounded process-pool chunks."""
-    records = _read_records(path, label=label, progress=progress, human=human)
+    records = _read_records(path, label=label, progress=progress, human=human,
+                             remote_callback=remote_callback)
     if workers <= 1:
         return tuple(parser(row) for row in records)
     # A clean spawned worker does not inherit an accepted ledger already held by
@@ -451,10 +482,12 @@ def _validated_rejection_record(row: dict[str, Any]) -> tuple[int, str, str, str
 
 def ledger(units_path: Path, evidence_path: Path, source: str, *, workers: int = 1,
            progress: bool = False, human: bool = False,
-           label: str = "accepted baseline"):
+           label: str = "accepted baseline",
+           remote_callback: Callable[[str, int, int], None] | None = None):
     units = _parallel_records(units_path, _unit_from_record, workers=workers,
                               progress=progress, human=human,
-                              label=f"{label}: decode units")
+                              label=f"{label}: decode units",
+                              remote_callback=remote_callback)
     require_mproj_source_boundary(units, source_sha256=source)
     # Check the graph before the cumulative evidence validator follows successors.
     unit_ids = {u.unit_id for u in units}
@@ -463,9 +496,11 @@ def ledger(units_path: Path, evidence_path: Path, source: str, *, workers: int =
         raise ValueError("FUNNEL_LEDGER_DEPENDENCY_MISSING")
     evidence = _parallel_records(evidence_path, _evidence_from_record, workers=workers,
                                  progress=progress, human=human,
-                                 label=f"{label}: decode evidence")
+                                 label=f"{label}: decode evidence",
+                                 remote_callback=remote_callback)
     validation_progress = _ValidationProgress(
-        label, enabled=progress, human=human)
+        label, enabled=progress, human=human,
+        remote_callback=remote_callback)
     try:
         promoted = validate_mproj_accepted_verification_unit_evidence(
             units=units, evidence=evidence, progress_callback=validation_progress,
@@ -477,7 +512,8 @@ def ledger(units_path: Path, evidence_path: Path, source: str, *, workers: int =
 
 def packet_corpus(source_path: Path, packet_path: Path, source: str, *,
                   progress: bool = False, human: bool = False,
-                  label: str = "packet corpus"):
+                  label: str = "packet corpus",
+                  remote_callback: Callable[[str, int, int], None] | None = None):
     from elftools.elf.elffile import ELFFile
     pcs = set()
     with source_path.open("rb") as stream:
@@ -485,7 +521,8 @@ def packet_corpus(source_path: Path, packet_path: Path, source: str, *,
         if elf.elfclass != 32 or elf.header["e_machine"] != "EM_ARM":
             raise ValueError("FUNNEL_SOURCE_NOT_ARM32")
         for packet in _read_records(packet_path, label=label,
-                                    progress=progress, human=human):
+                                    progress=progress, human=human,
+                                    remote_callback=remote_callback):
             boundary = packet["extraction_evidence"]["boundary"]
             section = elf.get_section(int(boundary["section_index"]))
             offset = int(boundary["section_offset"])
@@ -510,14 +547,16 @@ def packet_corpus(source_path: Path, packet_path: Path, source: str, *,
 
 def _admission(units, *, level1: bool, workers: int = 1,
                progress: bool = False, human: bool = False,
-               label: str = "admission"):
+               label: str = "admission",
+               remote_callback: Callable[[str, int, int], None] | None = None):
     from armport.mproj_unit_prioritization import (
         admit_mproj_pre_helper_units, prioritize_mproj_verification_units,
     )
     # One canonical admission artifact for the whole boundary. Do not create
     # per-unit plan identities merely to recover diagnostic first-error labels.
     validation_progress = _ValidationProgress(
-        label, enabled=progress, human=human)
+        label, enabled=progress, human=human,
+        remote_callback=remote_callback)
     rejection_reasons = {}
 
     def rejected(unit_id, reason):
@@ -591,7 +630,8 @@ def _plans(item, paths, units, anchors, cache, source, runtime):
 
 
 def load_survey(item: dict[str, Any], *, workers: int = 1,
-                progress: bool = False, human: bool = False):
+                progress: bool = False, human: bool = False,
+                remote_callback: Callable[[str, int, int], None] | None = None):
     from armport.mproj_block_anchors import MprojBlockAnchor
     from armport.mproj_block_anchors import mproj_unit_entry_anchor_claim_matches
     from armport.mproj_bridge import parse_mproj_cache, _validate_cache_source_identity
@@ -621,7 +661,8 @@ def load_survey(item: dict[str, Any], *, workers: int = 1,
     def graph_stream():
         for row in _read_records(paths["graph_records"],
                                  label=stage(1, "validate graph"),
-                                 progress=progress, human=human):
+                                 progress=progress, human=human,
+                                 remote_callback=remote_callback):
             graph_ids.append(row["record_id"])
             if row["record_kind"] == "fragment":
                 graph.append(row)
@@ -634,7 +675,8 @@ def load_survey(item: dict[str, Any], *, workers: int = 1,
         graph_id=graph_report["graph_id"], report=closure_report,
         records=_read_records(paths["closure_records"],
                               label=stage(2, "validate closure"),
-                              progress=progress, human=human))
+                              progress=progress, human=human,
+                              remote_callback=remote_callback))
     components = frozenset({"declared_cache_runtime_helper"})
     owner_ids = frozenset(index for (kind, index), row in decisions.items()
                           if kind == "fragment" and _decision_stratum_components(row) == components)
@@ -651,7 +693,8 @@ def load_survey(item: dict[str, Any], *, workers: int = 1,
         input_identity=ownership_identity, owner_fragment_indices=owner_ids)
     corpus = packet_corpus(paths["source"], paths["packets"], source,
                            progress=progress, human=human,
-                           label=stage(3, "read packet corpus"))
+                           label=stage(3, "read packet corpus"),
+                           remote_callback=remote_callback)
     if "coverage_scope" in paths:
         from armport.mproj_coverage_scope import validate_mproj_coverage_scope
         scope = read_json(paths["coverage_scope"])
@@ -662,10 +705,12 @@ def load_survey(item: dict[str, Any], *, workers: int = 1,
             raise ValueError("FUNNEL_COVERAGE_DENOMINATOR_DIFFERS")
     baseline = ledger(paths["accepted_units"], paths["accepted_evidence"], source,
                       workers=workers, progress=progress, human=human,
-                      label=stage(4, "accepted baseline"))
+                      label=stage(4, "accepted baseline"),
+                      remote_callback=remote_callback)
     after = (ledger(paths["after_units"], paths["after_evidence"], source,
                     workers=workers, progress=progress, human=human,
-                    label=stage(5, "accepted after")) if has_after else None)
+                    label=stage(5, "accepted after"),
+                    remote_callback=remote_callback) if has_after else None)
     by_owner = {int(row["record_index"]): row for row in graph}
     owners = {owner: qualified(source, ownership.instructions_by_owner.get(owner, ())) for owner in owner_ids}
     classification = _classification_coverage(
@@ -696,7 +741,8 @@ def load_survey(item: dict[str, Any], *, workers: int = 1,
     owner_reasons = {}
     for row in _read_records(paths["rejections"],
                              label=stage(5 + int(has_after), "validate rejections"),
-                             progress=progress, human=human):
+                             progress=progress, human=human,
+                             remote_callback=remote_callback):
         owner, owner_record_id, decision_id, reason_code = _validated_rejection_record(row)
         if (owner not in by_owner or owner_record_id != by_owner[owner]["record_id"]
                 or decision_id != decisions[("fragment", owner)]["decision_id"]):
@@ -709,7 +755,8 @@ def load_survey(item: dict[str, Any], *, workers: int = 1,
     for unit in _parallel_records(paths["units"], _unit_from_record, workers=workers,
                                   progress=progress, human=human,
                                   label=stage(6 + int(has_after),
-                                              "decode candidate units")):
+                                              "decode candidate units"),
+                                  remote_callback=remote_callback):
         require_mproj_source_boundary((unit,), source_sha256=source)
         if unit.cache_sha256 != cache.sha256 or unit.runtime_sha256 != runtime:
             raise ValueError("FUNNEL_STALE_UNIT_BOUNDARY")
@@ -723,7 +770,8 @@ def load_survey(item: dict[str, Any], *, workers: int = 1,
     anchors = {}
     for row in _read_records(paths["anchors"],
                              label=stage(7 + int(has_after), "validate anchors"),
-                             progress=progress, human=human):
+                             progress=progress, human=human,
+                             remote_callback=remote_callback):
         anchor = MprojBlockAnchor.from_record(row)
         if (anchor.source_sha256 != source or anchor.cache_sha256 != cache.sha256
                 or anchor.runtime_sha256 != runtime):
@@ -746,6 +794,7 @@ def load_survey(item: dict[str, Any], *, workers: int = 1,
         progress=progress,
         human=human,
         label=stage(8 + int(has_after), "prioritize and admit"),
+        remote_callback=remote_callback,
     )
     planned = _plans(item, paths, units, anchors, cache, source, runtime)
     candidates = []

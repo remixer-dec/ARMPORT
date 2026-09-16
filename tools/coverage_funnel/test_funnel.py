@@ -23,7 +23,7 @@ from tools.coverage_funnel.artifacts import (
 from tools.coverage_funnel.planning import (
     build_proposal, COST_STAGES, cost_model, dependency_records,
 )
-from tools.coverage_funnel.__main__ import main, render
+from tools.coverage_funnel.__main__ import _FunnelRemoteProgress, main, render
 from tests.mproj_support.units import _verification_unit, _unit_evidence
 
 
@@ -395,6 +395,24 @@ class EvidenceAndPlanningTests(unittest.TestCase):
 
 
 class CLITests(unittest.TestCase):
+    def test_remote_progress_failure_is_fail_free_and_disables_retries(self):
+        class FailingReporter:
+            calls = 0
+
+            def report(self, **_values):
+                self.calls += 1
+                raise OSError("log server unavailable")
+
+        reporter = FailingReporter()
+        remote = _FunnelRemoteProgress(
+            reporter, library_count=1, workers=1, started_at=0,
+            interval_seconds=0,
+        )
+        remote(0, "fixture: stage=1/8 validate graph", 0, 10)
+        remote(0, "fixture: stage=1/8 validate graph", 10, 10)
+        self.assertEqual(reporter.calls, 1)
+        self.assertIsNone(remote.reporter)
+
     def test_freeze_real_artifacts_report_read_only_and_reject_stale(self):
         from armport.extract import scan_elf
         from armport.mproj_bridge import parse_mproj_cache
