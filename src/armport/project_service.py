@@ -1573,7 +1573,7 @@ def _function_row(
         "has_switch": bool(packet.get("has_switch")),
         "has_indirect_control_flow": bool(packet.get("has_indirect_control_flow")),
         "problem_count": failure_count + sum(
-            item.get("status") in {"declined", "failed"}
+            item.get("status") in {"declined", "unavailable", "failed"}
             for item in manifest.get("engine_attempts", [])
             if isinstance(item, dict)
         ),
@@ -1600,7 +1600,8 @@ def _function_problem_blocks(
         attempts = [
             item
             for item in manifest.get("engine_attempts", [])
-            if isinstance(item, dict) and item.get("status") in {"declined", "failed"}
+            if isinstance(item, dict)
+            and item.get("status") in {"declined", "unavailable", "failed"}
         ]
         status = str(manifest.get("status", "not_attempted"))
         reasons = [

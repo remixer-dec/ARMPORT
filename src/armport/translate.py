@@ -34,6 +34,7 @@ from .translation_artifacts import (
 from .translation_engine import (
     ENGINE_CONTRACT_VERSION,
     LLM_ENGINE_VERSION,
+    EngineCapability,
     EngineRequest,
     EngineResult,
     TranslationEngine,
@@ -619,6 +620,7 @@ def _translate_one(
         if (
             source_path.exists()
             and cache_matches
+            and _cached_route_dispositions_are_valid(cached)
             and cached.get("status") in {"translated", "verified"}
         ):
             identity = cached.get("engine")
@@ -720,20 +722,22 @@ def _translate_one(
     failure_reasons: list[str] = []
     attempts: list[dict[str, Any]] = []
 
-    composition, region_attempts, region_reasons = _try_region_composition(
-        packet=packet,
-        function_plan=function_plan,
-        route=route,
-        engines=engines,
-        module_context=module_context,
-        layout_facts=layout_facts,
-        manifest_dir=manifest_dir,
-        target_style=target_style,
-        target=target,
-        source_digest=source_digest,
-        force=force,
-        event_log=event_log,
-        verifier_diagnostics=verifier_diagnostics,
+    composition, region_attempts, region_reasons, region_failed = (
+        _try_region_composition(
+            packet=packet,
+            function_plan=function_plan,
+            route=route,
+            engines=engines,
+            module_context=module_context,
+            layout_facts=layout_facts,
+            manifest_dir=manifest_dir,
+            target_style=target_style,
+            target=target,
+            source_digest=source_digest,
+            force=force,
+            event_log=event_log,
+            verifier_diagnostics=verifier_diagnostics,
+        )
     )
     attempts.extend(region_attempts)
     outcome["engine_attempts"] = attempts
@@ -775,6 +779,25 @@ def _translate_one(
         return manifest, None, outcome
 
     failure_reasons.extend(region_reasons)
+    if region_failed:
+        manifest, failure = _write_failure_manifest(
+            manifest_path=manifest_path,
+            function_id=function_id,
+            source_digest=source_digest,
+            status="translation_failed",
+            reasons=failure_reasons or ["region translation failed after admission"],
+            attempt=max(
+                (int(item.get("repair_attempts", 0)) for item in attempts),
+                default=0,
+            ),
+            engine_route=route,
+            function_plan=function_plan,
+            engine_attempts=attempts,
+            target=target,
+        )
+        _emit_function_completion(event_log, manifest)
+        return manifest, failure, outcome
+
     region = region_from_plan(function_plan)
     for route_index, engine_name in enumerate(route):
         if (
@@ -805,10 +828,14 @@ def _translate_one(
         attempts.append(attempt_record)
         outcome["engine_attempts"] = attempts
         if result.status != "translated":
-            reasons = result.diagnostics or [f"{engine_name} declined the region"]
+            reasons = result.diagnostics or [
+                f"{engine_name} returned {result.status} for the region"
+            ]
             failure_reasons.extend(
                 f"{engine_name}: {reason}" for reason in reasons
             )
+            if result.status == "failed":
+                break
             continue
 
         assert result.assembly is not None
@@ -885,12 +912,13 @@ def _try_region_composition(
     | None,
     list[dict[str, Any]],
     list[str],
+    bool,
 ]:
     """Try an exact region cover before the safe whole-function fallback."""
 
     regions = composition_regions_from_plan(function_plan)
     if not regions:
-        return None, [], []
+        return None, [], [], False
 
     attempts: list[dict[str, Any]] = []
     failure_reasons: list[str] = []
@@ -936,6 +964,8 @@ def _try_region_composition(
                 f"{engine_name}/{region.region_id}: {reason}"
                 for reason in reasons
             )
+            if result.status == "failed":
+                return None, attempts, failure_reasons, True
         if accepted is None:
             if event_log is not None:
                 event_log.emit(
@@ -945,7 +975,7 @@ def _try_region_composition(
                     uncovered_region_id=region.region_id,
                     reason="route left the region uncovered",
                 )
-            return None, attempts, failure_reasons
+            return None, attempts, failure_reasons, False
         selected.append((region, *accepted))
 
     fragments = [
@@ -976,7 +1006,7 @@ def _try_region_composition(
                 plan_id=function_plan["plan_id"],
                 reason=str(error),
             )
-        return None, attempts, failure_reasons
+        return None, attempts, failure_reasons, True
 
     assembly_errors = validate_model_assembly(
         assembly, str(packet["symbol"])
@@ -992,7 +1022,7 @@ def _try_region_composition(
                 plan_id=function_plan["plan_id"],
                 reason="; ".join(assembly_errors),
             )
-        return None, attempts, failure_reasons
+        return None, attempts, failure_reasons, True
 
     result_id = "result-" + stable_digest(
         {
@@ -1053,7 +1083,7 @@ def _try_region_composition(
         result_id,
         identity,
         [region.region_id for region in regions],
-    ), attempts, failure_reasons
+    ), attempts, failure_reasons, False
 
 
 def _aggregate_composed_target_maps(
@@ -1192,23 +1222,29 @@ def _run_engine_attempt(
             engine=engine.identity(),
             input_digest=engine_input_digest,
         )
+    request = EngineRequest(
+        packet=packet,
+        function_plan=function_plan,
+        region=region,
+        module_context=module_context,
+        layout_facts=layout_facts,
+        target_style=target_style,
+        target=target,
+        prior_attempts=tuple(prior_attempts),
+        verifier_diagnostics=tuple(verifier_diagnostics),
+    )
     started = time.perf_counter_ns()
     try:
-        result = engine.translate(
-            EngineRequest(
-                packet=packet,
-                function_plan=function_plan,
-                region=region,
-                module_context=module_context,
-                layout_facts=layout_facts,
-                target_style=target_style,
-                target=target,
-                prior_attempts=tuple(prior_attempts),
-                verifier_diagnostics=tuple(verifier_diagnostics),
-            )
-        )
+        capability = engine.check_capability(request)
     except Exception as error:  # Engine extensions must fail as records.
         result = EngineResult(status="failed", diagnostics=[str(error)])
+    else:
+        result = _capability_result(capability)
+        if result is None:
+            try:
+                result = engine.translate(request)
+            except Exception as error:  # Engine extensions must fail as records.
+                result = EngineResult(status="failed", diagnostics=[str(error)])
     result = _normalize_engine_result(result)
     duration_ms = round((time.perf_counter_ns() - started) / 1_000_000, 3)
     if result.status == "translated":
@@ -1311,7 +1347,7 @@ def _normalize_engine_result(value: Any) -> EngineResult:
             status="failed",
             diagnostics=["translation engine returned an invalid result"],
         )
-    if value.status not in {"translated", "declined", "failed"}:
+    if value.status not in {"translated", "declined", "unavailable", "failed"}:
         return EngineResult(
             status="failed",
             diagnostics=[
@@ -1329,6 +1365,46 @@ def _normalize_engine_result(value: Any) -> EngineResult:
             diagnostics=["translation engine diagnostics must be an array"],
         )
     return value
+
+
+def _capability_result(value: Any) -> EngineResult | None:
+    if not isinstance(value, EngineCapability):
+        return EngineResult(
+            status="failed",
+            diagnostics=["translation engine returned an invalid capability result"],
+        )
+    if value.status == "supported":
+        if value.reason_code is not None or value.label is not None:
+            return EngineResult(
+                status="failed",
+                diagnostics=["supported capability must not include a reason"],
+            )
+        return None
+    if value.status not in {"declined", "unavailable"}:
+        return EngineResult(
+            status="failed",
+            diagnostics=[
+                f"translation engine returned invalid capability status {value.status!r}"
+            ],
+        )
+    if not isinstance(value.reason_code, str) or not value.reason_code:
+        return EngineResult(
+            status="failed",
+            diagnostics=["capability decline requires a stable reason code"],
+        )
+    if not isinstance(value.label, str) or not value.label:
+        return EngineResult(
+            status="failed",
+            diagnostics=["capability decline requires a bounded label"],
+        )
+    return EngineResult(
+        status=value.status,
+        diagnostics=[value.label],
+        metadata={
+            "capability_decision": True,
+            "reason_codes": [value.reason_code],
+        },
+    )
 
 
 def _validate_region_engine_result(
@@ -1643,6 +1719,23 @@ def _cached_terminal_failure(
         "status": status,
         "reasons": reasons,
     }
+
+
+def _cached_route_dispositions_are_valid(manifest: dict[str, Any]) -> bool:
+    """Reject legacy successes that fell through after a failed attempt."""
+
+    attempts = manifest.get("engine_attempts", [])
+    if not isinstance(attempts, list):
+        return False
+    for attempt in attempts:
+        if not isinstance(attempt, dict):
+            return False
+        status = attempt.get("status")
+        if status not in {"translated", "declined", "unavailable", "failed"}:
+            return False
+        if status == "failed":
+            return False
+    return True
 
 
 def _write_failure_manifest(

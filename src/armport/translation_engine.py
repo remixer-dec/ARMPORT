@@ -14,7 +14,17 @@ ENGINE_CONTRACT_VERSION = TRANSLATION_ENGINE_CONTRACT_VERSION
 FUNCTION_PLAN_SCHEMA_VERSION = 2
 LLM_ENGINE_VERSION = "region-contract-2-v2"
 
-EngineStatus = Literal["translated", "declined", "failed"]
+EngineStatus = Literal["translated", "declined", "unavailable", "failed"]
+EngineCapabilityStatus = Literal["supported", "declined", "unavailable"]
+
+
+@dataclass(frozen=True, slots=True)
+class EngineCapability:
+    """Pure pre-translation decision for one exact engine request."""
+
+    status: EngineCapabilityStatus
+    reason_code: str | None = None
+    label: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +82,11 @@ class TranslationEngine(ABC):
     name: str
     version: str
     capabilities: tuple[str, ...]
+
+    def check_capability(self, request: EngineRequest) -> EngineCapability:
+        """Decide static support before translation or target construction."""
+
+        return EngineCapability(status="supported")
 
     @abstractmethod
     def translate(self, request: EngineRequest) -> EngineResult:

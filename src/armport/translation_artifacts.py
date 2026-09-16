@@ -312,6 +312,7 @@ def _session_metrics(outcomes: list[dict[str, Any]]) -> dict[str, Any]:
             "attempts": 0,
             "translated": 0,
             "declined": 0,
+            "unavailable": 0,
             "failed": 0,
             "cache_hits": 0,
             "duration_ms": 0.0,
@@ -332,7 +333,7 @@ def _session_metrics(outcomes: list[dict[str, Any]]) -> dict[str, Any]:
                 continue
             aggregate["attempts"] += 1
             status = str(attempt.get("status"))
-            if status in {"translated", "declined", "failed"}:
+            if status in {"translated", "declined", "unavailable", "failed"}:
                 aggregate[status] += 1
             aggregate["duration_ms"] += float(attempt.get("duration_ms", 0.0))
             cost = attempt.get("reported_cost")
