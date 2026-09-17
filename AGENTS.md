@@ -1,5 +1,7 @@
 # Repository agent policy
 
+- Environment: this repository is being worked on in an AArch64 (`aarch64`) container.
+
 - Preserve compatibility with existing content-addressed caches and their current
   SHA-256 identities. Do not invalidate or rewrite existing cache identities merely to
   simplify diagnostics.
@@ -83,6 +85,13 @@
   `PYTHONPATH=src python3 tools/run_tests.py` for the complete suite.
 
 ## Approach
+- Treat translation failures as reproducible inputs: isolate the first mismatch
+  and its contract, then make a reusable semantic fix checked against independent
+  source behavior. Investigate suspected verifier defects separately; never
+  adjust the oracle merely to make a candidate pass.
+- Turn recurring extraction, comparison, case reduction, and test selection into
+  reusable scripts. State missing semantic facts explicitly when automation
+  cannot establish them. This development guidance does not relax campaign gates.
 - Maintainibility focus: when translating, make sure a case is covering all possible scenarios within its boundary, so that we do not have to rework it later on.
 - Do not add fragile translation rules keyed to specific PCs, fixture lengths, or
   fixed instruction positions. Express fixes as semantic, fail-closed rules that
