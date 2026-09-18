@@ -9,13 +9,17 @@ from typing import Any
 from armport.config import load_run_config
 from armport.errors import InputError
 from armport.provider import ModelProvider
+from armport.rule_engine import RuleTranslationEngine
 from armport.translate import translate_functions
 from armport.translation_engine import (
     EngineCapability,
     EngineRequest,
     EngineResult,
     TranslationEngine,
+    build_function_plan,
+    region_from_plan,
 )
+from armport.address_profile import plan_address_profile
 
 from .helpers import packet
 
@@ -23,6 +27,23 @@ from .helpers import packet
 class _UnusedProvider(ModelProvider):
     def invoke(self, request: dict[str, Any]) -> dict[str, Any]:
         raise AssertionError(f"provider should not receive {request['task']}")
+
+
+class _ForbiddenWideEngine(TranslationEngine):
+    version = "fixture-compat32-only-v1"
+    capabilities = ("full_function",)
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.invoked = False
+
+    def check_capability(self, request: EngineRequest) -> EngineCapability:
+        self.invoked = True
+        raise AssertionError("wide request reached a compatibility helper")
+
+    def translate(self, request: EngineRequest) -> EngineResult:
+        self.invoked = True
+        raise AssertionError("wide request reached a compatibility helper")
 
 
 class _DecliningProvider(ModelProvider):
@@ -141,6 +162,84 @@ def _source_packet() -> dict[str, Any]:
 
 
 class MilestoneGTests(unittest.TestCase):
+    def test_address_profile_plan_version_and_static_engine_decline(self) -> None:
+        source = _source_packet()
+        arguments = {
+            "packet": source,
+            "related_prototypes": {},
+            "layout_facts": [],
+            "target_style": "speed",
+            "target": "aarch64-linux-android21",
+            "route": ["rules"],
+        }
+        legacy = build_function_plan(**arguments)
+        self.assertEqual(legacy["schema_version"], 2)
+        self.assertNotIn("address_profile", legacy)
+        self.assertEqual(plan_address_profile(legacy), "compat32")
+        self.assertEqual(build_function_plan(**arguments, address_profile=None), legacy)
+        explicit = build_function_plan(**arguments, address_profile="compat32")
+        wide = build_function_plan(**arguments, address_profile="wide_data64")
+        self.assertEqual(explicit["schema_version"], 3)
+        self.assertEqual(wide["schema_version"], 3)
+        self.assertNotEqual(legacy["plan_id"], explicit["plan_id"])
+        self.assertNotEqual(explicit["plan_id"], wide["plan_id"])
+        self.assertEqual(wide["composition_regions"], [])
+        for damaged in (
+            {**legacy, "address_profile": "compat32"},
+            {**wide, "address_profile": "invalid"},
+            {**wide, "schema_version": 2},
+        ):
+            with self.assertRaises(InputError):
+                plan_address_profile(damaged)
+        request_args = {
+            "packet": source,
+            "function_plan": wide,
+            "region": region_from_plan(wide),
+            "module_context": {"known_prototypes": {}},
+            "layout_facts": [],
+            "target_style": "speed",
+            "target": "aarch64-linux-android21",
+        }
+        with self.assertRaisesRegex(ValueError, "address profile disagrees"):
+            EngineRequest(**request_args)
+        direct_result = RuleTranslationEngine().translate(
+            EngineRequest(**request_args, address_profile="wide_data64")
+        )
+        self.assertEqual(direct_result.status, "declined")
+        self.assertEqual(
+            direct_result.metadata["reason_codes"],
+            ["ADDRESS_PROFILE_UNSUPPORTED"],
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            mproj = _ForbiddenWideEngine("mproj")
+            dynarmic = _ForbiddenWideEngine("dynarmic_a32")
+            manifests, _ = translate_functions(
+                [source],
+                provider=_UnusedProvider(),
+                module_context={"known_prototypes": {}},
+                layout_candidates={"object_candidates": []},
+                frozen_layouts={"object_families": []},
+                generated_dir=root / "generated",
+                manifest_dir=root / "manifests",
+                artifact_dir=root,
+                translation_route=["mproj", "dynarmic_a32", "rules", "llm"],
+                address_profile="wide_data64",
+                engines={"mproj": mproj, "dynarmic_a32": dynarmic},
+            )
+            self.assertFalse(mproj.invoked)
+            self.assertFalse(dynarmic.invoked)
+            self.assertEqual(
+                [item["reason_codes"] for item in manifests[0]["engine_attempts"]],
+                [["ADDRESS_PROFILE_UNSUPPORTED"]] * 4,
+            )
+            self.assertFalse(list((root / "generated").glob("*.S")))
+            self.assertEqual(
+                json.loads((root / "translation-plan.json").read_text())["address_profile"],
+                "wide_data64",
+            )
+
     def test_cached_success_after_failed_attempt_is_not_reused(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

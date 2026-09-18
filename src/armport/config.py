@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .address_profile import resolve_address_profile
 from .errors import InputError
 from .io import read_json, sha256_file
 
@@ -30,6 +31,7 @@ _SECTION_KEYS = {
         "layouts",
         "target_style",
         "route",
+        "address_profile",
         "mproj_cache",
         "mproj_pretranslator",
         "dynarmic_helper",
@@ -41,6 +43,7 @@ _SECTION_KEYS = {
     },
     "toolchain": {
         "assembler",
+        "runtime_compiler",
         "linker",
         "target",
         "sysroot",
@@ -141,6 +144,14 @@ def load_run_config(path: Path) -> LoadedRunConfig:
         settings["translation_route"] = _translation_route(
             translation["route"], "config.translation.route"
         )
+    if "address_profile" in translation:
+        if translation["address_profile"] is None:
+            raise InputError(
+                "config.translation.address_profile must be compat32 or wide_data64"
+            )
+        settings["address_profile"] = resolve_address_profile(
+            translation["address_profile"]
+        )
     for key in (
         "mproj_cache", "mproj_pretranslator", "dynarmic_helper", "dynarmic_lock",
         "dynarmic_limits",
@@ -164,7 +175,7 @@ def load_run_config(path: Path) -> LoadedRunConfig:
             )
 
     toolchain = value.get("toolchain", {})
-    for key in ("assembler", "linker", "target"):
+    for key in ("assembler", "runtime_compiler", "linker", "target"):
         if key in toolchain:
             settings[key] = _string(
                 toolchain[key], f"config.toolchain.{key}"

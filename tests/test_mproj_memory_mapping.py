@@ -16,7 +16,11 @@ from armport.mproj_emulator import (
     MprojUnicornBoundaryRunner,
     _add_page_region,
 )
-from armport.mproj_unicorn_resources import _OwnedEngine, UnicornMeasurements
+from armport.mproj_unicorn_resources import (
+    ExecutionPageGeometry,
+    _OwnedEngine,
+    UnicornMeasurements,
+)
 
 
 class RecordingMemory:
@@ -37,14 +41,17 @@ class RecordingMemory:
 
 class MprojMemoryMappingTests(unittest.TestCase):
     @staticmethod
-    def _runner(page_images, page_permissions):
+    def _runner(page_images, page_permissions, *, host_page_size=None):
         runner = object.__new__(MprojUnicornBoundaryRunner)
         runner._elf_page_templates = {
             address: bytes(data) for address, data in page_images.items()
         }
         runner._elf_page_permissions = dict(page_permissions)
         runner.elf_regions = ()
-        runner.measurements = UnicornMeasurements()
+        runner.page_geometry = ExecutionPageGeometry(
+            host_page_size=host_page_size or 4096
+        )
+        runner.measurements = UnicornMeasurements(page_geometry=runner.page_geometry)
         runner._validate_elf_memory_patches = lambda _state: None
         return runner
 
@@ -167,6 +174,88 @@ class MprojMemoryMappingTests(unittest.TestCase):
             [address for address, _, _ in memory.maps],
             [0x8000, 0xA000],
         )
+
+    def test_host_geometry_preserves_guest_faults_and_restore(self):
+        from unicorn import arm_const
+
+        for host_page_size in (4096, 16384):
+            with self.subTest(host_page_size=host_page_size):
+                first = 0x8000
+                runner = self._runner(
+                    {
+                        first: b"R" * PAGE_SIZE,
+                        first + PAGE_SIZE: b"W" * PAGE_SIZE,
+                    },
+                    {
+                        first: unicorn.UC_PROT_READ,
+                        first + PAGE_SIZE: unicorn.UC_PROT_READ | unicorn.UC_PROT_WRITE,
+                        first + 3 * PAGE_SIZE: unicorn.UC_PROT_READ,
+                    },
+                    host_page_size=host_page_size,
+                )
+                raw = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_ARM)
+                memory = _OwnedEngine(raw, runner.measurements)
+                state = self._empty_state()
+                runner._map_shared_memory(memory, state)
+                index = runner._guest_index_for_state(state)
+                self.assertIsNone(index.first_denied(first + PAGE_SIZE, 4, unicorn.UC_PROT_WRITE))
+                self.assertEqual(
+                    index.first_denied(first + PAGE_SIZE - 1, 2, unicorn.UC_PROT_WRITE),
+                    (first + PAGE_SIZE - 1, "permission"),
+                )
+                self.assertEqual(
+                    index.first_denied(first + 2 * PAGE_SIZE - 1, 2, unicorn.UC_PROT_READ),
+                    (first + 2 * PAGE_SIZE, "unmapped"),
+                )
+                self.assertTrue(runner._materialize_sparse_elf_access(
+                    memory,
+                    unicorn.UC_MEM_READ_UNMAPPED,
+                    first + 3 * PAGE_SIZE,
+                    4,
+                ))
+                self.assertFalse(runner._materialize_sparse_elf_access(
+                    memory,
+                    unicorn.UC_MEM_READ_UNMAPPED,
+                    first + 2 * PAGE_SIZE,
+                    4,
+                ))
+
+                raw.mem_map(0x1000, PAGE_SIZE, unicorn.UC_PROT_READ | unicorn.UC_PROT_EXEC)
+                raw.mem_write(0x1000, bytes.fromhex("002080e5002090e5"))
+                raw.reg_write(arm_const.UC_ARM_REG_R2, 0x12345678)
+                faults = []
+                raw.hook_add(
+                    unicorn.UC_HOOK_MEM_INVALID,
+                    lambda _uc, access, address, size, _value, _user: (
+                        faults.append((access, address, size)) or False
+                    ),
+                )
+                raw.hook_add(
+                    unicorn.UC_HOOK_MEM_WRITE,
+                    lambda _uc, _access, address, size, _value, _user: memory.mark_write(address, size),
+                )
+                raw.reg_write(arm_const.UC_ARM_REG_R0, first + 4)
+                with self.assertRaises(unicorn.UcError):
+                    raw.emu_start(0x1000, 0x1004, count=1)
+                self.assertEqual(faults[-1][:2], (unicorn.UC_MEM_WRITE_PROT, first + 4))
+
+                raw.reg_write(arm_const.UC_ARM_REG_R0, first + 2 * PAGE_SIZE + 4)
+                with self.assertRaises(unicorn.UcError):
+                    raw.emu_start(0x1004, 0x1008, count=1)
+                self.assertEqual(
+                    faults[-1][:2],
+                    (unicorn.UC_MEM_READ_UNMAPPED, first + 2 * PAGE_SIZE + 4),
+                )
+                raw.reg_write(arm_const.UC_ARM_REG_R0, first + PAGE_SIZE + 4)
+                raw.emu_start(0x1000, 0x1004, count=1)
+                self.assertEqual(raw.mem_read(first + PAGE_SIZE + 4, 4), bytes.fromhex("78563412"))
+                runner._restore_shared_memory(memory, state, dirty=set(), prior_overlays=set())
+                self.assertEqual(raw.mem_read(first + PAGE_SIZE + 4, 4), b"W" * 4)
+                self.assertEqual(runner._permissions_for_address(state, first), unicorn.UC_PROT_READ)
+                self.assertEqual(
+                    runner._permissions_for_address(state, first + PAGE_SIZE),
+                    unicorn.UC_PROT_READ | unicorn.UC_PROT_WRITE,
+                )
 
     def test_overlapping_concrete_regions_remain_unsupported(self):
         state = materialize_mproj_generated_state(

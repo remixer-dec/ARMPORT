@@ -140,3 +140,16 @@ def adapter_for(
     if adapter.name != stage:
         raise MprojIntegrationContractError("configured adapter stage mismatch")
     return adapter
+
+
+def adapter_for_dynarmic_campaign(*, plan: Any, boundaries: Mapping[str, Any]) -> Any:
+    """Construct the opt-in Dynarmic campaign adapter.
+
+    The normal configuration-driven Mproj factory deliberately does not
+    register this backend.  Callers must provide the predeclared plan and
+    materialized boundaries explicitly.
+    """
+
+    from armport.dynarmic_campaign import create_dynarmic_campaign_adapter
+
+    return create_dynarmic_campaign_adapter(plan=plan, boundaries=boundaries)

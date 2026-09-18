@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from .address_profile import resolve_address_profile
 from .abi import import_lowerings_for
 from .context import build_signature_context
 from .io import read_json
@@ -67,10 +68,14 @@ def analyze_functions(
     inventory: dict[str, Any] | None = None,
     max_instructions: int = 1500,
     build_layout_graph: bool = True,
+    address_profile: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """Classify packets and produce one evidence-backed module layout graph."""
 
+    capture_wide_uses = resolve_address_profile(address_profile) == "wide_data64"
     packets = [FunctionPacket.from_dict(item) for item in raw_packets]
+    if capture_wide_uses:
+        packets.sort(key=lambda item: str(item.function_id))
     # These shallow views become the analyzed output. Keeping them beside the
     # dataclass wrappers costs one small mapping per function, not a second copy
     # of every instruction and evidence tree.
@@ -79,8 +84,11 @@ def analyze_functions(
         packet_views,
         inventory=inventory,
         user_prototypes=prototypes,
+        address_profile=address_profile,
     )
-    traces, inferred_prototypes = trace_module_provenance(packets, known)
+    traces, inferred_prototypes = trace_module_provenance(
+        packets, known, capture_wide_uses=capture_wide_uses
+    )
     known.update(inferred_prototypes)
     for packet in packets:
         packet.has_variadic_call = any(
@@ -108,7 +116,7 @@ def analyze_functions(
     layout_trace_ids = {
         packet.function_id
         for packet in packets
-        if packet.classification["lane"] == "context_sensitive"
+        if capture_wide_uses or packet.classification["lane"] == "context_sensitive"
     }
     # Full traces are large. Once classification and the compact provenance
     # summary are fixed, direct/unsupported functions cannot contribute an
@@ -121,9 +129,12 @@ def analyze_functions(
     }
 
     if build_layout_graph:
-        candidates = _build_layout_candidates(packets, traces)
+        candidates = _build_layout_candidates(
+            packets, traces, capture_wide_uses=capture_wide_uses
+        )
         clusters, evidence_edges = _cluster_object_candidates(
-            packets, candidates, traces
+            packets, candidates, traces,
+            capture_wide_uses=capture_wide_uses,
         )
         cluster_by_candidate = {
             candidate_id: cluster["cluster_id"]
@@ -171,6 +182,8 @@ def analyze_functions(
             if packet.classification["lane"] == "unsupported"
         ],
     }
+    if capture_wide_uses:
+        context["address_profile"] = "wide_data64"
     inventory_imports = {
         _base_symbol(str(item["name"]))
         for item in (
@@ -193,7 +206,7 @@ def analyze_functions(
         "evidence_edges": evidence_edges,
         "provenance": [
             traces[function_id] for function_id in sorted(traces)
-            if function_id in candidate_function_ids
+            if capture_wide_uses or function_id in candidate_function_ids
         ],
         "rules": {
             "similarity_edge_policy": "deterministic_spanning_star_v1",
@@ -214,7 +227,96 @@ def analyze_functions(
             "unsupported_operations_kill_facts": True,
         },
     }
+    if capture_wide_uses:
+        layout_document["address_profile"] = "wide_data64"
+        layout_document["wide_relocation_sites"] = _wide_relocation_sites(
+            inventory, packets
+        )
     return packet_views, context, layout_document
+
+
+def _wide_relocation_sites(
+    inventory: dict[str, Any] | None,
+    packets: list[FunctionPacket],
+) -> list[dict[str, Any]]:
+    """Index data-slot relocations as unresolved use facts for wide closure."""
+
+    if not inventory:
+        return []
+    symbol_types: dict[str, set[str]] = defaultdict(set)
+    for symbol in inventory.get("symbols", {}).get("defined", []):
+        name = symbol.get("name")
+        if isinstance(name, str):
+            symbol_types[_base_symbol(name)].add(str(symbol.get("type")))
+    references: dict[str, set[str]] = defaultdict(set)
+    instruction_references: dict[str, set[str]] = defaultdict(set)
+    for packet in packets:
+        for name in packet.global_references:
+            references[_base_symbol(str(name))].add(packet.function_id)
+        for instruction in packet.instructions:
+            symbol = (
+                instruction.get("symbolic_reference")
+                or instruction.get("relocation")
+            )
+            if isinstance(symbol, str) and symbol:
+                instruction_references[_base_symbol(symbol)].add(
+                    f"{packet.function_id}:instruction:{int(instruction.get('offset', -1))}"
+                )
+    result: list[dict[str, Any]] = []
+    for group in inventory.get("relocations", []):
+        for relocation in group.get("entries", []):
+            target = relocation.get("target", {})
+            if not isinstance(target, dict) or target.get("executable"):
+                continue
+            section_index = target.get("section_index")
+            section_offset = relocation.get("section_offset")
+            if not isinstance(section_index, int) or not isinstance(section_offset, int):
+                continue
+            symbol = relocation.get("symbol")
+            base_symbol = _base_symbol(str(symbol)) if symbol else None
+            types = symbol_types.get(base_symbol or "", set())
+            target_role = (
+                "data_pointer_candidate" if types == {"STT_OBJECT"} else
+                "code_pointer_candidate" if types == {"STT_FUNC"} else
+                "unresolved"
+            )
+            site_id = f"relocation:{section_index}:{section_offset}"
+            result.append({
+                "site_id": site_id,
+                "section": target.get("section"),
+                "section_index": section_index,
+                "source_offset": section_offset,
+                "source_width": (
+                    4 if relocation.get("type") in {
+                        "R_ARM_ABS32", "R_ARM_TARGET1", "R_ARM_RELATIVE",
+                        "R_ARM_GLOB_DAT", "R_ARM_JUMP_SLOT",
+                    } else None
+                ),
+                "relocation_type": relocation.get("type"),
+                "symbol": base_symbol,
+                "target_role": target_role,
+                "writable": bool(target.get("writable")),
+                "referencing_function_ids": sorted(references.get(base_symbol or "", set())),
+                "referencing_instruction_ids": sorted(
+                    instruction_references.get(base_symbol or "", set())
+                ),
+                "reader_site_ids": [],
+                "writer_site_ids": [],
+                "reader_writer_closure": "unresolved",
+                "producer": {
+                    "site_id": f"{site_id}:producer",
+                    "function_id": None,
+                    "instruction_offset": None,
+                    "origin_id": site_id,
+                    "role": target_role,
+                    "kind": "relocated_global",
+                },
+                "reason_code": "GLOBAL_POINTER_RELOCATION_UNRESOLVED",
+            })
+    return sorted(result, key=lambda item: (
+        item["section_index"], item["source_offset"],
+        str(item["relocation_type"]), str(item["symbol"]),
+    ))
 
 
 def _classify(
@@ -504,6 +606,8 @@ def _lowerable_bounded_a32_tables(
 def _build_layout_candidates(
     packets: list[FunctionPacket],
     traces: dict[str, dict[str, Any]],
+    *,
+    capture_wide_uses: bool = False,
 ) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     ordinal = 1
@@ -512,6 +616,13 @@ def _build_layout_candidates(
             continue
         trace = traces[packet.function_id]
         by_origin: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        accesses_by_field: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+        field_offsets_by_origin: dict[str, set[int]] = defaultdict(set)
+        flows_by_field: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+        strides_by_origin: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        allocations_by_origin: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        copies_by_origin: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        truncations_by_origin: dict[str, list[dict[str, Any]]] = defaultdict(list)
         origins: dict[str, dict[str, Any]] = {}
         for access in trace["object_accesses"]:
             origin = access.get("object_origin", {})
@@ -519,6 +630,25 @@ def _build_layout_candidates(
             if origin_id:
                 by_origin[str(origin_id)].append(access)
                 origins[str(origin_id)] = origin
+                # An indexed access wider than one ARM pointer slot can name a
+                # field inside a record element. Keep its within-element
+                # offset as field evidence; a four-byte indexed access remains
+                # a pointer-array element, not a record field.
+                if (not access.get("index")
+                        or capture_wide_uses
+                        and int(access.get("index_shift", 0)) > 2):
+                    field_offset = int(access["object_offset"])
+                    accesses_by_field[(str(origin_id), field_offset)].append(access)
+                    field_offsets_by_origin[str(origin_id)].add(field_offset)
+        for flow in trace["field_flows"]:
+            origin_id = flow.get("object_origin_id")
+            offset = flow.get("armv7_offset")
+            if origin_id is not None and offset is not None:
+                flows_by_field[(str(origin_id), int(offset))].append(flow)
+        for stride in trace["stride_sites"]:
+            origin_id = stride.get("object_origin_id")
+            if origin_id is not None:
+                strides_by_origin[str(origin_id)].append(stride)
         for site in trace["allocation_sites"]:
             origin_id = site.get("result_origin_id")
             if origin_id:
@@ -533,47 +663,70 @@ def _build_layout_candidates(
             source = site.get("source")
             if _fact_origin(source):
                 origins.setdefault(str(_fact_origin(source)), dict(source))
+            for linked_origin in {
+                str(value) for value in (origin_id, _fact_origin(source)) if value
+            }:
+                allocations_by_origin[linked_origin].append(site)
         for site in trace["copy_sites"]:
             for key in ("source", "destination"):
                 fact = site.get(key)
                 if _fact_origin(fact):
                     origins.setdefault(str(_fact_origin(fact)), dict(fact))
+            for linked_origin in {
+                str(_fact_origin(site.get(key)))
+                for key in ("source", "destination")
+                if _fact_origin(site.get(key))
+            }:
+                copies_by_origin[linked_origin].append(site)
         for truncation in trace["truncations"]:
             fact = truncation.get("source")
             if _fact_origin(fact):
                 origins.setdefault(str(_fact_origin(fact)), dict(fact))
+                truncations_by_origin[str(_fact_origin(fact))].append(truncation)
         for returned in trace["return_values"]:
             fact = returned.get("value")
             if _fact_origin(fact):
                 origins.setdefault(str(_fact_origin(fact)), dict(fact))
+        pointer_elements = {
+            flow.get("field_origin_id")
+            for flow in trace["field_flows"]
+            if flow.get("inferred_role") in {"pointer", "code_pointer"}
+        }
 
         for origin_id in sorted(origins):
             accesses = by_origin.get(origin_id, [])
             origin = origins[origin_id]
             fields = [
-                _field_candidate(trace, origin_id, offset, accesses)
-                for offset in sorted(
-                    {
-                        int(item["object_offset"])
-                        for item in accesses
-                        if not item.get("index")
-                    }
+                _field_candidate(
+                    trace, origin_id, offset, accesses,
+                    at_offset=accesses_by_field[(origin_id, offset)],
+                    flows=flows_by_field[(origin_id, offset)],
                 )
+                for offset in sorted(field_offsets_by_origin.get(origin_id, set()))
             ]
-            strides = [
-                item
-                for item in trace["stride_sites"]
-                if item.get("object_origin_id") == origin_id
-            ]
-            pointer_elements = {
-                flow.get("field_origin_id")
-                for flow in trace["field_flows"]
-                if flow.get("inferred_role") in {"pointer", "code_pointer"}
-            }
+            strides = strides_by_origin.get(origin_id, [])
             normalized_strides = []
             for item in strides:
                 enriched = dict(item)
-                if item.get("element_origin_id") in pointer_elements:
+                source_stride = int(item["armv7_stride"])
+                record_fields = [field for field in fields
+                                 if 0 <= int(field["armv7_offset"]) < source_stride]
+                record_evidence = (
+                    capture_wide_uses and source_stride > 4
+                    and int(item.get("access_width", 0)) == 4
+                    and len(record_fields) >= 2
+                    and len(record_fields) == len(fields)
+                    and any(field["suggested_role"] == "pointer"
+                            for field in record_fields)
+                )
+                if record_evidence:
+                    enriched["record_evidence"] = True
+                    enriched["suggested_role"] = "record_array"
+                    enriched["confidence"] = 0.9
+                elif (
+                    item.get("element_origin_id") in pointer_elements
+                    or item.get("pointer_evidence")
+                ):
                     enriched["pointer_evidence"] = True
                     enriched["suggested_role"] = "pointer_array"
                     enriched["confidence"] = 0.9
@@ -582,21 +735,8 @@ def _build_layout_candidates(
                     enriched["confidence"] = 0.0
                 normalized_strides.append(enriched)
 
-            allocation_sites = [
-                item
-                for item in trace["allocation_sites"]
-                if item.get("result_origin_id") == origin_id
-                or _fact_origin(item.get("source")) == origin_id
-            ]
-            copy_sites = [
-                item
-                for item in trace["copy_sites"]
-                if origin_id
-                in {
-                    _fact_origin(item.get("source")),
-                    _fact_origin(item.get("destination")),
-                }
-            ]
+            allocation_sites = allocations_by_origin.get(origin_id, [])
+            copy_sites = copies_by_origin.get(origin_id, [])
             result.append(
                 {
                     "candidate_id": f"object_candidate_{ordinal}",
@@ -608,11 +748,7 @@ def _build_layout_candidates(
                     "copy_sites": copy_sites,
                     "stride_sites": normalized_strides,
                     "consumers": [packet.function_id],
-                    "unresolved_truncations": [
-                        item
-                        for item in trace["truncations"]
-                        if _fact_origin(item.get("source")) == origin_id
-                    ],
+                    "unresolved_truncations": truncations_by_origin.get(origin_id, []),
                 }
             )
             ordinal += 1
@@ -624,13 +760,16 @@ def _field_candidate(
     origin_id: str,
     offset: int,
     accesses: list[dict[str, Any]],
+    *,
+    at_offset: list[dict[str, Any]] | None = None,
+    flows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    at_offset = [
+    at_offset = at_offset if at_offset is not None else [
         item
         for item in accesses
         if not item.get("index") and int(item["object_offset"]) == offset
     ]
-    flows = [
+    flows = flows if flows is not None else [
         item
         for item in trace["field_flows"]
         if item.get("object_origin_id") == origin_id
@@ -718,6 +857,8 @@ def _cluster_object_candidates(
     packets: list[FunctionPacket],
     candidates: list[dict[str, Any]],
     traces: dict[str, dict[str, Any]],
+    *,
+    capture_wide_uses: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     parent = {item["candidate_id"]: item["candidate_id"] for item in candidates}
     packet_by_id = {packet.function_id: packet for packet in packets}
@@ -996,6 +1137,16 @@ def _cluster_object_candidates(
                 links_family=False,
             )
 
+    if capture_wide_uses:
+        for left_id, right_id in _wide_exact_candidate_links(
+            packet_by_symbol, candidate_by_origin, traces
+        ):
+            add_edge(
+                left_id, right_id, "wide_exact_pointer_transfer", 1.0,
+                {"proof": "closed_direct_transfer_or_dominated_field_roundtrip"},
+                links_family=True,
+            )
+
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for candidate in candidates:
         grouped[find(candidate["candidate_id"])].append(candidate)
@@ -1040,6 +1191,206 @@ def _cluster_object_candidates(
             item["kind"],
         ),
     )
+
+
+def _wide_exact_candidate_links(
+    packet_by_symbol: dict[str, FunctionPacket],
+    candidate_by_origin: dict[tuple[str, str], str],
+    traces: dict[str, dict[str, Any]],
+) -> list[tuple[str, str]]:
+    """Link candidate views through exact pointer transfers via non-candidates.
+
+    This graph contains no similarity edges. A field roundtrip is included only
+    for one unconditional store that dominates an unconditional read in the
+    same block, with no intervening call that could change the field.
+    """
+
+    parent: dict[str, str] = {}
+
+    def find(value: str) -> str:
+        parent.setdefault(value, value)
+        while parent[value] != value:
+            parent[value] = parent[parent[value]]
+            value = parent[value]
+        return value
+
+    def connect(left: Any, right: Any) -> None:
+        if not isinstance(left, str) or not left or not isinstance(right, str) or not right:
+            return
+        a, b = find(left), find(right)
+        if a != b:
+            parent[max(a, b)] = min(a, b)
+
+    closed_field_loads: set[str] = set()
+    for trace in traces.values():
+        for stored_origin, loaded_origin in _wide_dominated_pointer_roundtrips(trace):
+            connect(stored_origin, loaded_origin)
+            closed_field_loads.add(loaded_origin)
+
+    incoming_by_parameter: dict[str, set[str]] = defaultdict(set)
+    call_values: dict[tuple[str, int, int], str] = {}
+    for function_id, trace in sorted(traces.items()):
+        for call in trace.get("wide_call_arguments", []):
+            target = packet_by_symbol.get(str(call.get("target")))
+            ordinal = call.get("argument_ordinal")
+            if (
+                target is not None and isinstance(ordinal, int)
+                and call.get("declared_role") == "pointer"
+                and (
+                    (
+                        call.get("value_role") == "pointer"
+                        and call.get("reason_code") is None
+                    )
+                    or (
+                        call.get("value_origin_id") in closed_field_loads
+                        and call.get("reason_code") == "UNRESOLVED_POINTER_PRODUCER"
+                    )
+                )
+                and call.get("value_bias") == 0
+                and not call.get("conditional")
+            ):
+                origin = call.get("value_origin_id")
+                if isinstance(origin, str) and origin:
+                    incoming_by_parameter[
+                        f"{target.function_id}:arg:r{ordinal}"
+                    ].add(origin)
+                    call_values[(
+                        function_id, int(call["instruction_offset"]), ordinal
+                    )] = origin
+    # A generic callee can receive distinct object families. Its parameter is
+    # an identity bridge only when every static caller supplies one origin.
+    for parameter, origins in sorted(incoming_by_parameter.items()):
+        if len(origins) == 1:
+            connect(next(iter(origins)), parameter)
+
+    for function_id, trace in sorted(traces.items()):
+        for call in trace.get("wide_call_returns", []):
+            if (
+                call.get("role") != "pointer"
+                or call.get("reason_code") is not None
+                or not call.get("return_site_facts")
+                or call.get("conditional")
+            ):
+                continue
+            values = [
+                item.get("value") for item in call["return_site_facts"]
+                if isinstance(item, dict)
+            ]
+            non_null = {
+                str(value["origin_id"])
+                for value in values
+                if isinstance(value, dict) and value.get("origin_id")
+                and (
+                    value.get("role") == "pointer"
+                    or value.get("kind") in {"allocation", "call_return"}
+                )
+            }
+            if len(non_null) == 1 and len(values) == len(call["return_site_facts"]):
+                if all(
+                    isinstance(value, dict) and (
+                        value.get("origin_id") in non_null
+                        or value.get("kind") == "constant" and value.get("value") == 0
+                    )
+                    for value in values
+                ):
+                    returned_origin = next(iter(non_null))
+                    target = packet_by_symbol.get(str(call.get("target")))
+                    prefix = f"{target.function_id}:arg:r" if target else ""
+                    if prefix and returned_origin.startswith(prefix):
+                        suffix = returned_origin[len(prefix):]
+                        if suffix.isdigit():
+                            returned_origin = call_values.get((
+                                function_id, int(call["instruction_offset"]),
+                                int(suffix),
+                            ), "")
+                        else:
+                            returned_origin = ""
+                    connect(returned_origin, call.get("result_origin_id"))
+        for lifecycle in trace.get("wide_lifecycle_sites", []):
+            if lifecycle.get("operation") != "resize":
+                continue
+            source = lifecycle.get("old_object")
+            if isinstance(source, dict) and source.get("bias", 0) == 0:
+                connect(source.get("origin_id"), lifecycle.get("result_origin_id"))
+
+    components: dict[str, list[str]] = defaultdict(list)
+    for (_, origin), candidate_id in candidate_by_origin.items():
+        components[find(origin)].append(candidate_id)
+    return sorted({
+        tuple(sorted((members[0], candidate_id)))
+        for members in components.values()
+        for candidate_id in members[1:]
+    })
+
+
+def _wide_dominated_pointer_roundtrips(
+    trace: dict[str, Any],
+) -> list[tuple[str, str]]:
+    stores_by_field: dict[
+        tuple[str, int, str | None, int | None], list[dict[str, Any]]
+    ] = defaultdict(list)
+    for store in trace.get("wide_storage_escapes", []):
+        destination = store.get("destination_origin")
+        if (
+            store.get("destination_kind") == "known_field"
+            and store.get("operation") == "str"
+            and store.get("role") == "pointer"
+            and not store.get("writeback")
+            and isinstance(destination, dict)
+            and isinstance(store.get("source_offset"), int)
+        ):
+            stores_by_field[(
+                str(destination.get("origin_id")), int(store["source_offset"]),
+                store.get("index_register"), store.get("source_stride"),
+            )].append(store)
+    call_offsets = {
+        int(call["instruction_offset"])
+        for call in trace.get("call_sites", [])
+    }
+    stores_per_array_base: dict[str, int] = defaultdict(int)
+    for key, values in stores_by_field.items():
+        if key[2] is not None:
+            stores_per_array_base[key[0]] += len(values)
+    result: list[tuple[str, str]] = []
+    for read in (
+        trace.get("wide_field_accesses", [])
+        + trace.get("wide_array_accesses", [])
+    ):
+        if (
+            read.get("direction") != "read" or read.get("writeback")
+            or read.get("operation") != "ldr"
+        ):
+            continue
+        key = (
+            str(read.get("object_origin_id")), read.get("source_offset"),
+            read.get("index_register"), read.get("source_stride"),
+        )
+        stores = stores_by_field.get(key, [])
+        if len(stores) != 1:
+            continue
+        store = stores[0]
+        if read.get("index_register") is not None and (
+            store.get("index_fact") != read.get("index_fact")
+            or not isinstance(read.get("index_fact"), dict)
+            or _pointer_fact(read["index_fact"])
+            or stores_per_array_base[key[0]] != 1
+        ):
+            continue
+        start, end = store.get("instruction_offset"), read.get("instruction_offset")
+        if (
+            isinstance(start, int) and isinstance(end, int)
+            and start < end and store.get("path_block") == read.get("path_block")
+            and not store.get("conditional") and not read.get("conditional")
+            and not any(start < call_offset < end for call_offset in call_offsets)
+        ):
+            value = store.get("origin")
+            stored_origin = store.get("value_origin_id") or (
+                value.get("origin_id") if isinstance(value, dict) else None
+            )
+            loaded_origin = read.get("field_origin_id") or read.get("element_origin_id")
+            if isinstance(stored_origin, str) and isinstance(loaded_origin, str):
+                result.append((stored_origin, loaded_origin))
+    return sorted(set(result))
 
 
 def _fact_origin(value: Any) -> str | None:

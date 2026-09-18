@@ -5,6 +5,8 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
+from .address_profile import resolve_address_profile
+from .memory_calls import DEALLOCATOR_POINTER_ARGUMENTS
 
 def _prototype(
     arguments: list[str],
@@ -85,12 +87,23 @@ _BUILTIN_PROTOTYPES = {
     "_ZnajRKSt9nothrow_t": _prototype(["size", "pointer"], "pointer"),
 }
 
+_WIDE_DEALLOCATOR_PROTOTYPES = {
+    name: _prototype(
+        ["pointer", *(["size"] if "Pvj" in name else []),
+         *(["unsigned_integer"] if "align_val_t" in name else [])],
+        "void",
+    )
+    for name in DEALLOCATOR_POINTER_ARGUMENTS
+    if name != "free"
+}
+
 
 def build_signature_context(
     packets: list[dict[str, Any]],
     *,
     inventory: dict[str, Any] | None,
     user_prototypes: dict[str, Any] | None,
+    address_profile: str | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """Merge relevant built-ins, exact JNI evidence, then user overrides."""
 
@@ -113,6 +126,14 @@ def build_signature_context(
         for name, prototype in _BUILTIN_PROTOTYPES.items()
         if name in relevant
     }
+    if resolve_address_profile(address_profile) == "wide_data64":
+        known.update(
+            {
+                name: deepcopy(prototype)
+                for name, prototype in _WIDE_DEALLOCATOR_PROTOTYPES.items()
+                if name in relevant
+            }
+        )
     jni_records: list[dict[str, Any]] = []
     for packet in packets:
         parsed = parse_jni_symbol(packet["symbol"])

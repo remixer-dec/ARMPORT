@@ -2,17 +2,205 @@
 from __future__ import annotations
 
 from collections import Counter
+from bisect import bisect_right
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 import gc
 import os
 import platform
+from dataclasses import dataclass
 from pathlib import Path
 import time
 
 PAGE_SIZE = 4096
 _active_measurements = ContextVar("unicorn_measurements", default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionPageGeometry:
+    """Separate host, backend, guest, and software tracking granules."""
+
+    host_page_size: int
+    mapping_granule: int = PAGE_SIZE
+    guest_page_size: int = PAGE_SIZE
+    tracking_granule: int = PAGE_SIZE
+
+    def __post_init__(self):
+        for name in (
+            "host_page_size",
+            "mapping_granule",
+            "guest_page_size",
+            "tracking_granule",
+        ):
+            value = getattr(self, name)
+            if (
+                type(value) is not int
+                or value <= 0
+                or value & (value - 1)
+                or value > 1024 * 1024
+            ):
+                raise ValueError(f"{name} must be a positive power-of-two size")
+
+    @classmethod
+    def from_runtime(cls, *, mapping_granule: int = PAGE_SIZE):
+        try:
+            host_page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            raise ValueError("host page size is unavailable") from error
+        return cls(host_page_size=host_page_size, mapping_granule=mapping_granule)
+
+    def as_record(self) -> dict[str, int]:
+        return {
+            "host_page_size": self.host_page_size,
+            "mapping_granule": self.mapping_granule,
+            "guest_page_size": self.guest_page_size,
+            "tracking_granule": self.tracking_granule,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CheckedMemoryInterval:
+    logical_start: int
+    logical_end: int
+    mapping_start: int
+    mapping_end: int
+
+    @property
+    def logical_length(self) -> int:
+        return self.logical_end - self.logical_start
+
+
+@dataclass(frozen=True, slots=True)
+class LogicalGuestMemoryIndex:
+    """Immutable guest-page permissions, independent of host page rounding.
+
+    Contiguous pages with identical permissions form one interval.  Gaps stay
+    absent, even when they share an OS page with a mapped guest interval.
+    """
+
+    page_size: int
+    intervals: tuple[tuple[int, int, int], ...]
+    starts: tuple[int, ...]
+
+    @classmethod
+    def from_pages(
+        cls, page_permissions: dict[int, int], *, page_size: int
+    ) -> "LogicalGuestMemoryIndex":
+        if (
+            type(page_size) is not int
+            or page_size <= 0
+            or page_size & (page_size - 1)
+        ):
+            raise ValueError("guest page size must be a positive power of two")
+        intervals: list[tuple[int, int, int]] = []
+        for start, permissions in sorted(page_permissions.items()):
+            if (
+                type(start) is not int
+                or start < 0
+                or start % page_size
+                or start > 0x1_0000_0000 - page_size
+                or type(permissions) is not int
+                or permissions < 0
+                or permissions > 7
+            ):
+                raise ValueError("invalid guest page or permissions")
+            end = start + page_size
+            if intervals and start < intervals[-1][1]:
+                raise ValueError("guest pages overlap")
+            if intervals and start == intervals[-1][1] and permissions == intervals[-1][2]:
+                first, _, _ = intervals[-1]
+                intervals[-1] = (first, end, permissions)
+            else:
+                intervals.append((start, end, permissions))
+        return cls(page_size, tuple(intervals), tuple(item[0] for item in intervals))
+
+    def permissions_at(self, address: int) -> int | None:
+        if type(address) is not int or not 0 <= address < 0x1_0000_0000:
+            return None
+        position = bisect_right(self.starts, address) - 1
+        if position >= 0 and address < self.intervals[position][1]:
+            return self.intervals[position][2]
+        return None
+
+    def first_denied(
+        self, address: int, size: int, required_permission: int
+    ) -> tuple[int, str] | None:
+        """Return the first exact denied byte and its guest fault class."""
+
+        if type(required_permission) is not int or required_permission not in (1, 2, 4):
+            raise ValueError("one guest access permission is required")
+        interval = checked_memory_interval(
+            address, size, alignment=self.page_size, upper_bound=0x1_0000_0000
+        )
+        cursor = interval.logical_start
+        while cursor < interval.logical_end:
+            position = bisect_right(self.starts, cursor) - 1
+            if position < 0 or cursor >= self.intervals[position][1]:
+                return cursor, "unmapped"
+            _, end, permissions = self.intervals[position]
+            if not permissions & required_permission:
+                return cursor, "permission"
+            cursor = min(end, interval.logical_end)
+        return None
+
+
+def checked_memory_interval(
+    address: int,
+    length: int,
+    *,
+    alignment: int,
+    upper_bound: int,
+) -> CheckedMemoryInterval:
+    """Validate a logical interval and return its enclosing mapping interval."""
+
+    if (
+        type(alignment) is not int
+        or alignment <= 0
+        or alignment & (alignment - 1)
+    ):
+        raise ValueError("alignment must be a positive power of two")
+    if type(upper_bound) is not int or upper_bound <= 0:
+        raise ValueError("upper_bound must be positive")
+    if type(address) is not int or address < 0:
+        raise ValueError("address must be nonnegative")
+    if type(length) is not int:
+        raise ValueError("length must be an integer")
+    if length == 0:
+        raise ValueError("empty memory interval is not mappable")
+    if length < 0:
+        raise ValueError("length must be positive")
+    if address > upper_bound or length > upper_bound - address:
+        raise OverflowError("memory interval exceeds its address domain")
+    end = address + length
+    mapping_start = address & -alignment
+    if end > upper_bound:
+        raise OverflowError("memory interval exceeds its address domain")
+    remainder = end & (alignment - 1)
+    increment = 0 if remainder == 0 else alignment - remainder
+    if increment > upper_bound - end:
+        raise OverflowError("rounded memory interval exceeds its address domain")
+    mapping_end = end + increment
+    return CheckedMemoryInterval(address, end, mapping_start, mapping_end)
+
+
+def checked_file_mapping_congruence(
+    address: int, file_offset: int, *, alignment: int
+) -> None:
+    """Require the congruence needed before a file-backed native mapping."""
+
+    if (
+        type(alignment) is not int
+        or alignment <= 0
+        or alignment & (alignment - 1)
+    ):
+        raise ValueError("alignment must be a positive power of two")
+    if type(address) is not int or address < 0:
+        raise ValueError("address must be nonnegative")
+    if type(file_offset) is not int or file_offset < 0:
+        raise ValueError("file offset must be nonnegative")
+    if address % alignment != file_offset % alignment:
+        raise ValueError("file offset and mapping address are incongruent")
 
 
 def _measured(name, *, byte_result=False):
@@ -34,9 +222,10 @@ def _measured(name, *, byte_result=False):
 class UnicornMeasurements:
     """Aggregate diagnostics; no artifact identities or case labels are retained."""
 
-    def __init__(self):
+    def __init__(self, *, page_geometry=None):
         self.counts = Counter()
         self.seconds = Counter()
+        self.page_geometry = page_geometry or ExecutionPageGeometry.from_runtime()
         self.rss_samples = 0
         self.rss_min = None
         self.rss_max = None
@@ -83,6 +272,7 @@ class UnicornMeasurements:
             "address_space_limit_bytes": (list(resource.getrlimit(resource.RLIMIT_AS)) if resource else None),
             "cgroup_limits": host_limits,
             "timing_semantics": "inclusive nested wall seconds; callbacks included in emulation",
+            "execution_page_geometry": self.page_geometry.as_record(),
             "counts": dict(sorted(self.counts.items())),
             "seconds": dict(sorted(self.seconds.items())),
             "execution_outside_emulation_seconds": max(
@@ -96,8 +286,8 @@ class UnicornMeasurements:
         }
 
 
-def _pages(start, size):
-    return range(start // PAGE_SIZE, (start + size + PAGE_SIZE - 1) // PAGE_SIZE)
+def _pages(start, size, granule=PAGE_SIZE):
+    return range(start // granule, (start + size + granule - 1) // granule)
 
 
 class _OwnedEngine:
@@ -107,9 +297,13 @@ class _OwnedEngine:
     tracked too. Unknown baselines always fall back to complete reads/writes.
     """
 
-    def __init__(self, engine, measurements):
+    def __init__(self, engine, measurements, geometry=None):
         self.raw = engine
         self.measurements = measurements
+        self.page_geometry = geometry or getattr(
+            measurements, "page_geometry", ExecutionPageGeometry.from_runtime()
+        )
+        self.tracking_granule = self.page_geometry.tracking_granule
         self.hooks = set()
         self.dirty_pages = set()
         self.baselines = {}
@@ -121,7 +315,7 @@ class _OwnedEngine:
         return getattr(self.raw, name)
 
     def mark_write(self, address, size):
-        self.dirty_pages.update(_pages(address, size))
+        self.dirty_pages.update(_pages(address, size, self.tracking_granule))
 
     def mem_write(self, address, data):
         # Mark before dispatch: an exception may follow a partial native write.
@@ -130,21 +324,25 @@ class _OwnedEngine:
         return self.raw.mem_write(address, data)
 
     def _forget_permissions(self, address, size):
-        for page in _pages(address, size):
+        for page in _pages(address, size, self.tracking_granule):
             self.page_permissions.pop(page, None)
 
     def mem_map(self, address, size, perms=7):
         self.measurements.counts["mapped_bytes"] += size
         self._forget_permissions(address, size)
         result = self.raw.mem_map(address, size, perms)
-        self.page_permissions.update((page, perms) for page in _pages(address, size))
+        self.page_permissions.update(
+            (page, perms) for page in _pages(address, size, self.tracking_granule)
+        )
         return result
 
     def mem_protect(self, address, size, perms):
         # Forget first: a native failure may have changed only part of a range.
         self._forget_permissions(address, size)
         result = self.raw.mem_protect(address, size, perms)
-        self.page_permissions.update((page, perms) for page in _pages(address, size))
+        self.page_permissions.update(
+            (page, perms) for page in _pages(address, size, self.tracking_granule)
+        )
         self.measurements.counts["protection_calls"] += 1
         return result
 
@@ -155,10 +353,10 @@ class _OwnedEngine:
     def restore_permissions(self, address, size, perms):
         # Only elide a valid, fully known no-op. Unknown mappings and invalid
         # requests still reach Unicorn and retain its validation/failure rules.
-        if (address >= 0 and size > 0 and address % PAGE_SIZE == 0
-                and size % PAGE_SIZE == 0
+        if (address >= 0 and size > 0 and address % self.tracking_granule == 0
+                and size % self.tracking_granule == 0
                 and all(self.page_permissions.get(page) == perms
-                        for page in _pages(address, size))):
+                        for page in _pages(address, size, self.tracking_granule))):
             return
         self.mem_protect(address, size, perms)
 
@@ -194,21 +392,29 @@ class _OwnedEngine:
             return self.raw.emu_start(*args, **kwargs)
 
     def logical_read(self, start, base):
-        pages = [page for page in _pages(start, len(base)) if page in self.dirty_pages]
+        pages = [
+            page
+            for page in _pages(start, len(base), self.tracking_granule)
+            if page in self.dirty_pages
+        ]
         self.measurements.counts["logical_read_bytes"] += len(base)
         if not pages:
             return base
         result = bytearray(base)
         self.measurements.counts["logical_copy_bytes"] += 2 * len(base)
         for page in pages:
-            left, right = max(start, page * PAGE_SIZE), min(start + len(base), (page + 1) * PAGE_SIZE)
+            left, right = max(start, page * self.tracking_granule), min(
+                start + len(base), (page + 1) * self.tracking_granule
+            )
             result[left - start:right - start] = self.mem_read(left, right - left)
         return bytes(result)
 
     def restore(self, start, data):
         previous = self.baselines.get(start)
-        for page in _pages(start, len(data)):
-            left, right = max(start, page * PAGE_SIZE), min(start + len(data), (page + 1) * PAGE_SIZE)
+        for page in _pages(start, len(data), self.tracking_granule):
+            left, right = max(start, page * self.tracking_granule), min(
+                start + len(data), (page + 1) * self.tracking_granule
+            )
             lo, hi = left - start, right - start
             if (previous is None or len(previous) != len(data)
                     or page in self.dirty_pages or previous[lo:hi] != data[lo:hi]):

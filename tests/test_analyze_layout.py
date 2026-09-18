@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import unittest
+from copy import deepcopy
 from unittest.mock import patch
 
 from armport.analyze import analyze_functions
@@ -13,12 +15,1111 @@ from armport.layout import (
 )
 from armport.provenance import trace_function_provenance
 from armport.models import FunctionPacket
-from armport.provenance import trace_function_provenance
 
 from .helpers import packet
+from .wide_pilot_fixture import (
+    pilot_artifacts, pilot_packets, pilot_prototypes,
+    _imm as _pilot_imm, _store as _pilot_store,
+)
 
 
 class AnalyzeAndLayoutTests(unittest.TestCase):
+    def test_w20_freezes_data_pointer_only_pilot_and_revalidates(self) -> None:
+        _, _, candidates, frozen = pilot_artifacts()
+        self.assertEqual(frozen["ledger_version"], 3)
+        families = {item["object_family"]: item for item in frozen["object_families"]}
+        record = families["mixed_record"]
+        self.assertEqual(record["outcome"], "wide_data64")
+        self.assertEqual(
+            [(field["armv7_width"], field["aarch64_width"],
+              field["aarch64_offset"]) for field in record["fields"]],
+            [(4, 4, 0), (4, 8, 8)],
+        )
+        self.assertEqual((record["armv7_size"], record["aarch64_size"]), (8, 16))
+        self.assertEqual((record["armv7_alignment"], record["aarch64_alignment"]),
+                         (4, 8))
+        self.assertEqual(families["pointer_table"]["aarch64_size"], 24)
+        self.assertEqual(
+            {item["aarch64_stride"] for item in families["pointer_table"]["stride_facts"]},
+            {8},
+        )
+        self.assertEqual(
+            validate_and_freeze_layouts(frozen, candidates), frozen
+        )
+
+    def test_w20_record_array_and_copy_count_are_derived(self) -> None:
+        source_size = {"kind": "constant", "value": 24, "expression": "24"}
+        candidate = {
+            "candidate_id": "record_candidate", "function_id": "m:f",
+            "origin": {"origin_id": "m:f:object", "kind": "allocation"},
+            "fields": [
+                {"armv7_offset": 0, "observed_widths": [4],
+                 "suggested_role": "signed_integer", "confidence": 0.9},
+                {"armv7_offset": 4, "observed_widths": [4],
+                 "suggested_role": "pointer", "confidence": 0.9},
+                {"armv7_offset": 8, "observed_widths": [4],
+                 "suggested_role": "size", "confidence": 0.9},
+            ],
+            "allocation_sites": [{"site_id": "alloc", "armv7_size": source_size}],
+            "copy_sites": [{"site_id": "copy", "armv7_size": source_size,
+                            "source": {"origin_id": "m:f:object"},
+                            "destination": {"origin_id": "m:f:object"}}],
+            "stride_sites": [{"site_id": "stride", "armv7_stride": 12,
+                              "access_width": 4, "record_evidence": True}],
+        }
+        candidates = {"object_candidates": [candidate]}
+        family = {
+            "object_family": "record", "source_candidates": ["record_candidate"],
+            "outcome": "wide_data64", "armv7_size": 12,
+            "fields": [
+                {"armv7_offset": 0, "aarch64_offset": 0,
+                 "role": "signed_integer", "confidence": 1.0},
+                {"armv7_offset": 4, "aarch64_offset": 8,
+                 "role": "pointer", "confidence": 1.0},
+                {"armv7_offset": 8, "aarch64_offset": 16,
+                 "role": "size", "confidence": 1.0},
+            ],
+            "allocation_facts": [{"site_id": "alloc"}],
+            "copy_facts": [{"site_id": "copy"}],
+            "stride_facts": [{"site_id": "stride", "role": "record_array"}],
+        }
+        document = {"ledger_version": 3,
+                    "selected_families": [family["object_family"]],
+                    "object_families": [family],
+                    "unresolved_candidates": []}
+        frozen = validate_and_freeze_layouts(document, candidates)
+        result = frozen["object_families"][0]
+        self.assertEqual((result["armv7_size"], result["aarch64_size"]), (12, 24))
+        self.assertEqual(result["stride_facts"][0]["aarch64_stride"], 24)
+        for kind in ("allocation_facts", "copy_facts"):
+            fact = result[kind][0]
+            self.assertEqual(fact["aarch64_size"], 48)
+            self.assertEqual(fact["target_size_expression"]["element_count"], 2)
+            self.assertEqual(fact["element_count_provenance"]["source_element_size"], 12)
+        self.assertEqual(result["copy_facts"][0]["source_family"], "record")
+        self.assertEqual(validate_and_freeze_layouts(frozen, candidates), frozen)
+
+        mutations = {
+            "old_offset": lambda value: value["fields"][1].__setitem__("aarch64_offset", 4),
+            "scalar_widened": lambda value: value["fields"][2].__setitem__("aarch64_width", 8),
+            "old_size": lambda value: value.__setitem__("aarch64_size", 12),
+            "old_stride": lambda value: value["stride_facts"][0].__setitem__("aarch64_stride", 12),
+            "old_allocation": lambda value: value["allocation_facts"][0].__setitem__("aarch64_size", 24),
+            "stale_copy_family": lambda value: value["copy_facts"][0].__setitem__("destination_family", "other"),
+            "missing_copy": lambda value: value.__setitem__("copy_facts", []),
+            "partial_copy": lambda value: candidate["copy_sites"][0].__setitem__(
+                "armv7_size", {"kind": "constant", "value": 4}),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label=label):
+                changed = deepcopy(frozen)
+                changed_family = changed["object_families"][0]
+                source_candidates = deepcopy(candidates)
+                if label == "partial_copy":
+                    source_candidates["object_candidates"][0]["copy_sites"][0]["armv7_size"] = {
+                        "kind": "constant", "value": 4,
+                    }
+                else:
+                    mutate(changed_family)
+                with self.assertRaises(ProviderError):
+                    validate_and_freeze_layouts(changed, source_candidates)
+
+    def test_w12_union_and_bitfield_overlay_cannot_freeze_pilot_pointer(self) -> None:
+        _, _, candidates, layouts = pilot_artifacts()
+        for name, overlay in {
+            "union": {
+                "armv7_offset": 4, "aarch64_offset": 8,
+                "role": "unsigned_integer", "confidence": 1.0,
+            },
+            "bitfield": {
+                "armv7_offset": 5, "aarch64_offset": 9,
+                "role": "unsigned_integer", "confidence": 1.0,
+            },
+        }.items():
+            with self.subTest(name=name):
+                families = deepcopy(layouts["object_families"])
+                record = next(
+                    item for item in families
+                    if item["object_family"] == "mixed_record"
+                )
+                record["fields"].append(overlay)
+                with self.assertRaises(ProviderError):
+                    validate_and_freeze_layouts(
+                        {"object_families": families, "unresolved_candidates": []},
+                        candidates,
+                    )
+
+    def test_w12_pilot_exact_alias_clusters_generalize_and_fail_closed(self) -> None:
+        functions, context, candidates, layouts = pilot_artifacts()
+        self.assertEqual(len(functions), 11)
+        self.assertEqual(len(candidates["object_clusters"]), 3)
+        self.assertEqual(len(layouts["object_families"]), 3)
+        self.assertTrue(any(
+            edge["kind"] == "wide_exact_pointer_transfer"
+            for edge in candidates["evidence_edges"]
+        ))
+
+        shifted = pilot_packets()
+        record = next(item for item in shifted if item["symbol"] == "forward_record")
+        for instruction in record["instructions"]:
+            instruction["offset"] += 4
+        record["instructions"].insert(0, _pilot_imm(0, "r3", 0))
+        _, shifted_context, shifted_candidates, shifted_layouts = pilot_artifacts(
+            packets=shifted
+        )
+        self.assertEqual(len(shifted_candidates["object_clusters"]), 3)
+        self.assertEqual(len(shifted_layouts["object_families"]), 3)
+        self.assertEqual(
+            sorted(shifted_context["known_prototypes"]),
+            sorted(context["known_prototypes"]),
+        )
+
+        # A second reachable writer removes the unique store/reload proof.
+        ambiguous = pilot_packets()
+        record = next(item for item in ambiguous if item["symbol"] == "forward_record")
+        for instruction in record["instructions"][1:]:
+            instruction["offset"] += 4
+        record["instructions"].insert(1, _pilot_store(4, "r1", "r0", 4))
+        _, _, ambiguous_candidates = analyze_functions(
+            ambiguous, prototypes=pilot_prototypes(),
+            address_profile="wide_data64",
+        )
+        self.assertGreater(len(ambiguous_candidates["object_clusters"]), 3)
+
+        # A generic deallocator called with several families is a valid call
+        # shape, but its one formal parameter cannot merge those families.
+        shared_callee = pilot_packets()
+        entry = next(item for item in shared_callee if item["symbol"] == "entry")
+        for instruction in entry["instructions"]:
+            if instruction["mnemonic"] == "bl" and instruction["operands"][0][
+                "label"
+            ] in {"release_record", "release_table"}:
+                instruction["operands"][0]["label"] = "release_payload"
+        _, _, shared_candidates = analyze_functions(
+            shared_callee, prototypes=pilot_prototypes(),
+            address_profile="wide_data64",
+        )
+        self.assertEqual(len(shared_candidates["object_clusters"]), 3)
+
+    def test_wide_nullable_internal_return_keeps_every_path_fact(self) -> None:
+        caller = packet(
+            function_id="m:nullable_caller", symbol="nullable_caller",
+            calls=["nullable_helper"],
+            instructions=[_call_instruction(0, "nullable_helper"),
+                          _return_instruction(4)],
+        )
+        helper = packet(
+            function_id="m:nullable_helper", symbol="nullable_helper",
+            instructions=[
+                {"offset": 0, "mnemonic": "cmp", "operands": [
+                    {"type": "register", "name": "r1"},
+                    {"type": "immediate", "value": 0},
+                ], "registers_read": ["r1"], "registers_written": []},
+                {"offset": 4, "mnemonic": "beq",
+                 "operands": [{"type": "target", "label": ".Lsrc_000c"}],
+                 "registers_read": [], "registers_written": []},
+                _return_instruction(8),
+                _immediate_instruction(12, "mov", "r0", 0),
+                _return_instruction(16),
+            ],
+        )
+        _, _, document = analyze_functions(
+            [caller, helper], prototypes={"functions": {
+                "nullable_helper": {
+                    "arguments": [{"role": "pointer"},
+                                  {"role": "signed_integer"}],
+                    "return_role": "pointer",
+                    "provenance": "user_prototype",
+                },
+            }}, address_profile="wide_data64",
+        )
+        caller_trace = next(item for item in document["provenance"]
+                            if item["function_id"] == "m:nullable_caller")
+        returned = caller_trace["wide_call_returns"][0]
+        self.assertEqual(len(returned["return_site_facts"]), 2)
+        self.assertEqual(returned["reason_code"], "LAYOUT_FAMILY_INCOMPLETE")
+
+    def test_wide_pointer_masking_is_typed_unresolved_arithmetic(self) -> None:
+        source = packet(
+            function_id="m:mask", symbol="mask",
+            instructions=[{
+                "offset": 0, "mnemonic": "and",
+                "operands": [
+                    {"type": "register", "name": "r2"},
+                    {"type": "register", "name": "r0"},
+                    {"type": "immediate", "value": 255},
+                ],
+                "registers_read": ["r0"], "registers_written": ["r2"],
+            }, _return_instruction(4)],
+        )
+        trace = trace_function_provenance(
+            FunctionPacket.from_dict(source),
+            {"mask": {"arguments": [{"role": "pointer"}]}},
+            capture_wide_uses=True,
+        )
+        self.assertEqual(trace["wide_comparisons"][0]["reason_code"],
+                         "POINTER_MASKING_UNRESOLVED")
+        self.assertTrue(any(item["destination_kind"] == "integer"
+                            for item in trace["wide_storage_escapes"]))
+
+    def test_wide_conflicting_join_reaches_later_use_as_unresolved(self) -> None:
+        source = packet(
+            function_id="m:join_conflict", symbol="join_conflict",
+            instructions=[
+                {"offset": 0, "mnemonic": "cmp", "operands": [
+                    {"type": "register", "name": "r2"},
+                    {"type": "immediate", "value": 0},
+                ], "registers_read": ["r2"], "registers_written": []},
+                {"offset": 4, "mnemonic": "beq",
+                 "operands": [{"type": "target", "label": ".Lsrc_0010"}],
+                 "registers_read": [], "registers_written": []},
+                _register_instruction(8, "mov", "r4", "r0"),
+                {"offset": 12, "mnemonic": "b",
+                 "operands": [{"type": "target", "label": ".Lsrc_0014"}],
+                 "registers_read": [], "registers_written": ["pc"]},
+                _immediate_instruction(16, "mov", "r4", 7),
+                _load_instruction(20, "r1", "r4", 0),
+                _return_instruction(24),
+            ],
+        )
+        trace = trace_function_provenance(
+            FunctionPacket.from_dict(source),
+            {"join_conflict": {"arguments": [{"role": "pointer"}]}},
+            capture_wide_uses=True,
+        )
+        self.assertTrue(any(item["reason_code"] == "POINTER_ROLE_CONFLICT"
+                            for item in trace["wide_join_sites"]))
+        self.assertTrue(any(
+            item["instruction_offset"] == 20
+            and item["reason_code"] == "POINTER_ROLE_CONFLICT"
+            for item in trace["wide_use_sites"]
+        ))
+
+    def test_wide_pointer_array_index_is_rejected(self) -> None:
+        source = packet(
+            function_id="m:index_role", symbol="index_role",
+            instructions=[{
+                "offset": 0, "mnemonic": "ldr",
+                "operands": [
+                    {"type": "register", "name": "r2"},
+                    {"type": "memory", "base": "r0", "index": "r1",
+                     "displacement": 8, "shift_value": 2},
+                ],
+                "registers_read": ["r0", "r1"],
+                "registers_written": ["r2"],
+            }, _return_instruction(4)],
+        )
+        trace = trace_function_provenance(
+            FunctionPacket.from_dict(source),
+            {"index_role": {"arguments": [
+                {"role": "pointer"}, {"role": "pointer"},
+            ]}}, capture_wide_uses=True,
+        )
+        self.assertEqual(trace["wide_array_accesses"][0]["source_stride"], 4)
+        self.assertTrue(any(item["register"] == "r1"
+                            and item["kind"] == "array_index"
+                            and item["reason_code"] == "POINTER_ROLE_CONFLICT"
+                            for item in trace["wide_use_sites"]))
+
+    def test_wide_first_memory_base_requires_pointer_proof(self) -> None:
+        source = packet(
+            function_id="m:first_base", symbol="first_base",
+            instructions=[
+                _load_instruction(0, "r2", "r0", 4),
+                _return_instruction(4),
+            ],
+        )
+        for role, reason in (
+            (None, "UNRESOLVED_POINTER_PRODUCER"),
+            ("signed_integer", "POINTER_ROLE_CONFLICT"),
+            ("pointer", None),
+        ):
+            with self.subTest(role=role):
+                prototype = {"arguments": [{"role": role}]} if role else {}
+                trace = trace_function_provenance(
+                    FunctionPacket.from_dict(source),
+                    {"first_base": prototype}, capture_wide_uses=True,
+                )
+                use = next(item for item in trace["wide_use_sites"]
+                           if item["instruction_offset"] == 0)
+                self.assertEqual(use.get("reason_code"), reason)
+
+    def test_wide_copy_rejects_missing_and_pointer_byte_counts(self) -> None:
+        memcpy = {"arguments": [
+            {"role": "pointer"}, {"role": "pointer"}, {"role": "size"},
+        ], "arguments_complete": True, "return_role": "pointer",
+            "provenance": "builtin_android_bionic"}
+        cases = (
+            ("missing", [
+                _register_instruction(0, "mov", "r2", "r6"),
+                _call_instruction(4, "memcpy"),
+            ], ["pointer", "pointer"], "COPY_SIZE_UNRESOLVED"),
+            ("pointer", [_call_instruction(0, "memcpy")],
+             ["pointer", "pointer", "pointer"], "POINTER_ROLE_CONFLICT"),
+        )
+        for name, instructions, roles, expected in cases:
+            with self.subTest(name=name):
+                source = packet(
+                    function_id=f"m:copy_{name}", symbol=f"copy_{name}",
+                    calls=["memcpy"], instructions=instructions,
+                )
+                trace = trace_function_provenance(
+                    FunctionPacket.from_dict(source),
+                    {f"copy_{name}": {"arguments": [
+                        {"role": role} for role in roles
+                    ]}, "memcpy": memcpy}, capture_wide_uses=True,
+                )
+                self.assertEqual(trace["wide_copy_uses"][0]["reason_code"],
+                                 expected)
+
+    def test_wide_branch_local_transfers_are_conditional_after_join_is_not(self) -> None:
+        source = packet(
+            function_id="m:branch_roles", symbol="branch_roles", calls=["free"],
+            instructions=[
+                {"offset": 0, "mnemonic": "cmp", "operands": [
+                    {"type": "register", "name": "r0"},
+                    {"type": "immediate", "value": 0},
+                ], "registers_read": ["r0"], "registers_written": []},
+                {"offset": 4, "mnemonic": "beq",
+                 "operands": [{"type": "target", "label": ".Lsrc_0010"}],
+                 "registers_read": [], "registers_written": []},
+                _register_instruction(8, "mov", "r4", "r0"),
+                {"offset": 12, "mnemonic": "b",
+                 "operands": [{"type": "target", "label": ".Lsrc_0014"}],
+                 "registers_read": [], "registers_written": ["pc"]},
+                _register_instruction(16, "mov", "r4", "r0"),
+                _register_instruction(20, "mov", "r0", "r4"),
+                _call_instruction(24, "free"), _return_instruction(28),
+            ],
+        )
+        trace = trace_function_provenance(
+            FunctionPacket.from_dict(source),
+            {"branch_roles": {"arguments": [{"role": "pointer"}]},
+             "free": {"arguments": [{"role": "pointer"}],
+                      "arguments_complete": True}},
+            capture_wide_uses=True,
+        )
+        by_offset = {item["instruction_offset"]: item
+                     for item in trace["wide_alias_transfers"]}
+        self.assertTrue(by_offset[8]["conditional"])
+        self.assertTrue(by_offset[16]["conditional"])
+        self.assertFalse(by_offset[20]["conditional"])
+        self.assertFalse(trace["wide_lifecycle_sites"][0]["conditional"])
+
+    def test_wide_realloc_interior_pointer_and_indirect_escape(self) -> None:
+        source = packet(
+            function_id="m:resize", symbol="resize", calls=["realloc"],
+            instructions=[
+                _register_instruction(0, "mov", "r4", "r0"),
+                {
+                    "offset": 4, "mnemonic": "add",
+                    "operands": [
+                        {"type": "register", "name": "r4"},
+                        {"type": "register", "name": "r4"},
+                        {"type": "immediate", "value": 12},
+                    ],
+                    "registers_read": ["r4"], "registers_written": ["r4"],
+                },
+                _register_instruction(8, "mov", "r0", "r4"),
+                _immediate_instruction(12, "mov", "r1", 64),
+                _call_instruction(16, "realloc"),
+                _register_instruction(20, "mov", "r5", "r0"),
+                {
+                    "offset": 24, "mnemonic": "eor",
+                    "operands": [
+                        {"type": "register", "name": "r6"},
+                        {"type": "register", "name": "r5"},
+                        {"type": "register", "name": "r1"},
+                    ],
+                    "registers_read": ["r5", "r1"],
+                    "registers_written": ["r6"],
+                },
+                _register_instruction(28, "mov", "r0", "r6"),
+                {
+                    "offset": 32, "mnemonic": "blx",
+                    "operands": [{"type": "register", "name": "r7"}],
+                    "registers_read": ["r7"],
+                    "registers_written": ["lr", "pc"],
+                },
+                _return_instruction(36),
+            ],
+        )
+        prototypes = {
+            "resize": {"arguments": [{"role": "pointer"}],
+                       "provenance": "user_prototype"},
+            "realloc": {"arguments": [
+                {"role": "pointer"}, {"role": "size"},
+            ], "arguments_complete": True, "return_role": "pointer",
+                "provenance": "builtin_android_bionic"},
+        }
+        trace = trace_function_provenance(
+            FunctionPacket.from_dict(source), prototypes, capture_wide_uses=True
+        )
+        lifecycle = trace["wide_lifecycle_sites"][0]
+        self.assertEqual(lifecycle["operation"], "resize")
+        self.assertEqual(lifecycle["old_object"]["bias"], 12)
+        self.assertEqual(lifecycle["source_size_arguments"][0]["value"], 64)
+        self.assertEqual(lifecycle["failure_null_path"], "may_return_null")
+        self.assertEqual(
+            next(item for item in trace["wide_alias_transfers"]
+                 if item["instruction_offset"] == 4)["constant_bias"], 12
+        )
+        uses = {item["instruction_offset"]: item for item in trace["wide_use_sites"]
+                if item["register"] in {"r5", "r6", "r0"}}
+        self.assertEqual(uses[24]["reason_code"], "UNRESOLVED_POINTER_USE")
+        self.assertEqual(uses[28]["reason_code"], "UNRESOLVED_POINTER_PRODUCER")
+        self.assertEqual(uses[32]["reason_code"], "INDIRECT_CALL_TARGET_UNRESOLVED")
+        self.assertTrue(any(item["kind"] == "unresolved"
+                            for item in trace["wide_producers"]))
+
+    def test_wide_conditional_producer_field_store_and_ordering_reject(self) -> None:
+        source = packet(
+            function_id="m:conditional", symbol="conditional",
+            instructions=[
+                _register_instruction(0, "mov", "r4", "r0"),
+                _register_instruction(4, "moveq", "r5", "r4"),
+                _load_instruction(8, "r2", "r5", 0),
+                {
+                    "offset": 12, "mnemonic": "str",
+                    "operands": [
+                        {"type": "register", "name": "r0"},
+                        {"type": "memory", "base": "r1", "index": None,
+                         "displacement": 4},
+                    ],
+                    "registers_read": ["r0", "r1"], "registers_written": [],
+                },
+                {
+                    "offset": 16, "mnemonic": "cmp",
+                    "operands": [
+                        {"type": "register", "name": "r0"},
+                        {"type": "immediate", "value": 0},
+                    ],
+                    "registers_read": ["r0"], "registers_written": [],
+                },
+                {"offset": 20, "mnemonic": "bgt",
+                 "operands": [{"type": "target", "label": ".Lsrc_001c"}],
+                 "registers_read": [], "registers_written": []},
+                _return_instruction(24), _return_instruction(28),
+            ],
+        )
+        trace = trace_function_provenance(
+            FunctionPacket.from_dict(source),
+            {"conditional": {"arguments": [
+                {"role": "pointer"}, {"role": "pointer"},
+            ], "provenance": "user_prototype"}},
+            capture_wide_uses=True,
+        )
+        self.assertTrue(any(
+            item["instruction_offset"] == 8
+            and item["reason_code"] == "UNRESOLVED_POINTER_PRODUCER"
+            for item in trace["wide_use_sites"]
+        ))
+        self.assertTrue(any(
+            item["destination_kind"] == "known_field"
+            and item["reason_code"] == "LAYOUT_FAMILY_INCOMPLETE"
+            for item in trace["wide_storage_escapes"]
+        ))
+        self.assertEqual(trace["wide_comparisons"][0]["reason_code"],
+                         "POINTER_ORDERING_UNRESOLVED")
+
+    def test_wide_direct_call_inference_uses_instruction_index(self) -> None:
+        caller = packet(
+            function_id="m:caller", symbol="caller", calls=[],
+            instructions=[
+                _call_instruction(0, "helper"),
+                _load_instruction(4, "r2", "r0", 0),
+                _return_instruction(8),
+            ],
+        )
+        helper = packet(
+            function_id="m:helper", symbol="helper",
+            instructions=[_return_instruction(0)],
+        )
+        _, _, document = analyze_functions(
+            [caller, helper],
+            prototypes={"functions": {"helper": {
+                "arguments": [{"role": "pointer"}],
+                "provenance": "user_prototype",
+            }}},
+            address_profile="wide_data64",
+        )
+        traces = {item["function_id"]: item for item in document["provenance"]}
+        self.assertEqual(traces["m:caller"]["wide_field_accesses"][0][
+            "object_origin_id"], "m:caller:call_return:0")
+        self.assertEqual(traces["m:caller"]["wide_call_returns"][0][
+            "target_function_id"], "m:helper")
+
+    def test_wide_pointer_comparison_and_subtraction_are_fail_closed(self) -> None:
+        source = packet(
+            function_id="m:compare", symbol="compare",
+            instructions=[
+                {"offset": 0, "mnemonic": "cmp", "operands": [
+                    {"type": "register", "name": "r0"},
+                    {"type": "register", "name": "r1"},
+                ], "registers_read": ["r0", "r1"], "registers_written": []},
+                {"offset": 4, "mnemonic": "beq",
+                 "operands": [{"type": "target", "label": ".Lsrc_000c"}],
+                 "registers_read": [], "registers_written": []},
+                {"offset": 8, "mnemonic": "sub", "operands": [
+                    {"type": "register", "name": "r2"},
+                    {"type": "register", "name": "r0"},
+                    {"type": "register", "name": "r1"},
+                ], "registers_read": ["r0", "r1"],
+                 "registers_written": ["r2"]},
+                _return_instruction(12),
+            ],
+        )
+        trace = trace_function_provenance(
+            FunctionPacket.from_dict(source),
+            {"compare": {"arguments": [
+                {"role": "pointer"}, {"role": "pointer"},
+            ]}}, capture_wide_uses=True,
+        )
+        self.assertTrue(all(item.get("reason_code") is None
+                            for item in trace["wide_comparisons"]
+                            if item["instruction_offset"] == 0))
+        self.assertTrue(all(item["reason_code"] == "UNRESOLVED_POINTER_USE"
+                            for item in trace["wide_comparisons"]
+                            if item["instruction_offset"] == 8))
+        self.assertFalse(any(item["value"].get("kind") == "size"
+                             for item in trace["return_values"]
+                             if isinstance(item["value"], dict)))
+
+    def test_wide_indexed_records_cover_field_copy_stack_and_calls(self) -> None:
+        source = packet(
+            function_id="m:indexed",
+            symbol="indexed",
+            calls=["memcpy"],
+            instructions=[
+                _register_instruction(0, "mov", "r4", "r0"),
+                _load_instruction(4, "r2", "r4", 4),
+                _load_instruction(8, "r3", "r2", 0),
+                {
+                    "offset": 12, "mnemonic": "cmp",
+                    "operands": [
+                        {"type": "register", "name": "r4"},
+                        {"type": "immediate", "value": 0},
+                    ],
+                    "registers_read": ["r4"], "registers_written": [],
+                },
+                {
+                    "offset": 16, "mnemonic": "str",
+                    "operands": [
+                        {"type": "register", "name": "r4"},
+                        {"type": "memory", "base": "sp", "index": None,
+                         "displacement": 8},
+                    ],
+                    "registers_read": ["r4", "sp"], "registers_written": [],
+                },
+                _register_instruction(20, "mov", "r0", "r4"),
+                _register_instruction(24, "mov", "r1", "r4"),
+                _immediate_instruction(28, "mov", "r2", 8),
+                _call_instruction(32, "memcpy"),
+                _return_instruction(36),
+            ],
+        )
+        prototypes = {
+            "indexed": {
+                "arguments": [{"role": "pointer"}],
+                "arguments_complete": True,
+                "provenance": "user_prototype",
+            },
+            "memcpy": {
+                "arguments": [
+                    {"role": "pointer"}, {"role": "pointer"},
+                    {"role": "size"},
+                ],
+                "arguments_complete": True,
+                "return_role": "pointer",
+                "provenance": "builtin",
+            },
+        }
+        trace = trace_function_provenance(
+            FunctionPacket.from_dict(source), prototypes,
+            capture_wide_uses=True,
+        )
+        loaded = next(item for item in trace["wide_producers"]
+                      if item["kind"] == "loaded_pointer_field_candidate")
+        self.assertEqual(loaded["role"], "unresolved")
+        self.assertEqual(loaded["inferred_role"], "pointer")
+        self.assertEqual(loaded["reason_code"], "LAYOUT_FAMILY_INCOMPLETE")
+        self.assertEqual(trace["wide_alias_transfers"][0]["constant_bias"], 0)
+        self.assertEqual(trace["wide_field_accesses"][0]["source_offset"], 4)
+        self.assertEqual(trace["wide_comparisons"][0]["kind"], "null_comparison")
+        self.assertEqual(trace["wide_stack_sites"][0]["reason_code"],
+                         "SOURCE_STACK_SLOT_UNRESOLVED")
+        self.assertEqual(trace["wide_copy_uses"][0]["byte_count"]["value"], 8)
+        pointer_arguments = [
+            item for item in trace["wide_call_arguments"]
+            if item["value_role"] == "pointer"
+        ]
+        self.assertEqual(len(pointer_arguments), 2)
+        self.assertTrue(all(item["reason_code"] is None for item in pointer_arguments))
+        self.assertTrue(any(item["destination_kind"] == "source_stack_slot"
+                            for item in trace["wide_storage_escapes"]))
+        reversed_source = dict(source)
+        reversed_source["instructions"] = list(reversed(source["instructions"]))
+        self.assertEqual(
+            trace,
+            trace_function_provenance(
+                FunctionPacket.from_dict(reversed_source), prototypes,
+                capture_wide_uses=True,
+            ),
+        )
+
+    def test_wide_role_conflict_null_join_and_unknown_use_are_recorded(self) -> None:
+        source = packet(
+            function_id="m:wide_conflicts",
+            symbol="wide_conflicts",
+            instructions=[
+                {
+                    "offset": 0, "mnemonic": "cmp",
+                    "operands": [
+                        {"type": "register", "name": "r0"},
+                        {"type": "register", "name": "r1"},
+                    ],
+                    "registers_read": ["r0", "r1"], "registers_written": [],
+                },
+                {
+                    "offset": 4, "mnemonic": "beq",
+                    "operands": [{"type": "target", "label": ".Lsrc_0010"}],
+                    "registers_read": [], "registers_written": [],
+                },
+                _register_instruction(8, "mov", "r4", "r0"),
+                {
+                    "offset": 12, "mnemonic": "b",
+                    "operands": [{"type": "target", "label": ".Lsrc_0014"}],
+                    "registers_read": [], "registers_written": ["pc"],
+                },
+                _immediate_instruction(16, "mov", "r4", 0),
+                _load_instruction(20, "r2", "r4", 0),
+                {
+                    "offset": 24, "mnemonic": "eor",
+                    "operands": [
+                        {"type": "register", "name": "r5"},
+                        {"type": "register", "name": "r0"},
+                        {"type": "register", "name": "r1"},
+                    ],
+                    "registers_read": ["r0", "r1"],
+                    "registers_written": ["r5"],
+                },
+            ],
+        )
+        trace = trace_function_provenance(
+            FunctionPacket.from_dict(source),
+            {"wide_conflicts": {
+                "arguments": [{"role": "pointer"}, {"role": "signed_integer"}],
+                "provenance": "user_prototype",
+            }},
+            capture_wide_uses=True,
+        )
+        self.assertTrue(any(item["reason_code"] == "POINTER_ROLE_CONFLICT"
+                            for item in trace["wide_comparisons"]))
+        self.assertTrue(any(item["kind"] == "nullable_pointer_candidate"
+                            for item in trace["wide_join_sites"]))
+        self.assertTrue(any(item["instruction_offset"] == 24
+                            and item["reason_code"] == "UNRESOLVED_POINTER_USE"
+                            for item in trace["wide_use_sites"]))
+        mixed = packet(
+            function_id="m:mixed_roles",
+            symbol="mixed_roles",
+            calls=["invoke"],
+            instructions=[
+                _load_instruction(0, "r2", "r1", 4),
+                _call_instruction(4, "invoke"),
+            ],
+        )
+        mixed_trace = trace_function_provenance(
+            FunctionPacket.from_dict(mixed),
+            {
+                "mixed_roles": {"arguments": [
+                    {"role": "pointer"}, {"role": "code_pointer"},
+                ]},
+                "invoke": {
+                    "arguments": [{"role": "code_pointer"}],
+                    "arguments_complete": True,
+                },
+            },
+            capture_wide_uses=True,
+        )
+        self.assertTrue(any(
+            item.get("reason_code") == "MIXED_CODE_DATA_POINTER"
+            for item in mixed_trace["wide_use_sites"]
+        ))
+        self.assertEqual(
+            mixed_trace["wide_call_arguments"][0]["reason_code"],
+            "MIXED_CODE_DATA_POINTER",
+        )
+
+    def test_wide_relocation_slots_remain_unresolved_until_use_closure(self) -> None:
+        source = packet(
+            function_id="m:global", symbol="global",
+            instructions=[{
+                "offset": 0, "mnemonic": "str", "relocation": "payload",
+                "operands": [
+                    {"type": "register", "name": "r0"},
+                    {"type": "memory", "base": "r1", "index": None,
+                     "displacement": 0},
+                ],
+                "registers_read": ["r0", "r1"], "registers_written": [],
+            }, _return_instruction(4)],
+        )
+        source["global_references"] = ["payload"]
+        inventory = {
+            "symbols": {"defined": [
+                {"name": "payload", "type": "STT_OBJECT"},
+            ]},
+            "relocations": [{"entries": [{
+                "type": "R_ARM_ABS32", "symbol": "payload",
+                "section_offset": 4,
+                "target": {
+                    "section": ".data", "section_index": 3,
+                    "writable": True, "executable": False,
+                },
+            }]}],
+        }
+        _, _, document = analyze_functions(
+            [source], inventory=inventory,
+            prototypes={"functions": {"global": {
+                "arguments": [{"role": "pointer"}],
+            }}}, address_profile="wide_data64"
+        )
+        site = document["wide_relocation_sites"][0]
+        self.assertEqual(site["target_role"], "data_pointer_candidate")
+        self.assertEqual(site["referencing_function_ids"], ["m:global"])
+        self.assertEqual(site["producer"]["kind"], "relocated_global")
+        self.assertEqual(site["source_width"], 4)
+        self.assertEqual(site["reader_writer_closure"], "unresolved")
+        self.assertEqual(site["referencing_instruction_ids"],
+                         ["m:global:instruction:0"])
+        self.assertEqual(site["reason_code"],
+                         "GLOBAL_POINTER_RELOCATION_UNRESOLVED")
+        trace = document["provenance"][0]
+        self.assertTrue(any(item["kind"] == "address_of_global_candidate"
+                            and item["instruction_offset"] == 0
+                            for item in trace["wide_producers"]))
+        self.assertTrue(any(item["destination_kind"] == "known_global"
+                            and item["reason_code"]
+                            == "GLOBAL_POINTER_RELOCATION_UNRESOLVED"
+                            for item in trace["wide_storage_escapes"]))
+
+    def test_wide_indexed_array_and_internal_return_vary_registers_and_offsets(self) -> None:
+        for base_register, index_register, displacement in (
+            ("r4", "r1", 0), ("r5", "r2", 12),
+        ):
+            with self.subTest(base=base_register, displacement=displacement):
+                caller = packet(
+                    function_id=f"m:array_{base_register}",
+                    symbol=f"array_{base_register}",
+                    calls=["return_pointer"],
+                    instructions=[
+                        _call_instruction(0, "return_pointer"),
+                        _register_instruction(4, "mov", base_register, "r0"),
+                        {
+                            "offset": 8, "mnemonic": "ldr",
+                            "operands": [
+                                {"type": "register", "name": "r3"},
+                                {"type": "memory", "base": base_register,
+                                 "index": index_register,
+                                 "displacement": displacement,
+                                 "shift_value": 2},
+                            ],
+                            "registers_read": [base_register, index_register],
+                            "registers_written": ["r3"],
+                        },
+                        _load_instruction(12, "r3", "r3", 0),
+                        _return_instruction(16),
+                    ],
+                )
+                helper = packet(
+                    function_id="m:return_pointer",
+                    symbol="return_pointer",
+                    instructions=[_return_instruction(0)],
+                )
+                _, _, document = analyze_functions(
+                    [caller, helper],
+                    prototypes={"functions": {
+                        "return_pointer": {
+                            "arguments": [{"role": "pointer"}],
+                            "arguments_complete": True,
+                            "return_role": "pointer",
+                            "provenance": "user_prototype",
+                        },
+                    }},
+                    address_profile="wide_data64",
+                )
+                traces = {
+                    item["function_id"]: item
+                    for item in document["provenance"]
+                }
+                trace = traces[caller["function_id"]]
+                self.assertEqual(
+                    trace["wide_array_accesses"][0]["source_stride"], 4
+                )
+                self.assertEqual(
+                    trace["wide_array_accesses"][0]["source_offset"],
+                    displacement,
+                )
+                result = trace["wide_call_returns"][0]
+                self.assertEqual(result["target_function_id"], "m:return_pointer")
+                self.assertEqual(len(result["return_site_facts"]), 1)
+                self.assertEqual(result["prototype_provenance"], "user_prototype")
+
+    def test_wide_stack_arguments_and_return_conflicts_are_explicit(self) -> None:
+        caller = packet(
+            function_id="m:call_five",
+            symbol="call_five",
+            calls=["five_args"],
+            instructions=[_call_instruction(0, "five_args")],
+        )
+        callee = packet(
+            function_id="m:five_args",
+            symbol="five_args",
+            instructions=[
+                _immediate_instruction(0, "mov", "r0", 7),
+                _return_instruction(4),
+            ],
+        )
+        _, _, document = analyze_functions(
+            [caller, callee],
+            prototypes={"functions": {"five_args": {
+                "arguments": [{"role": "signed_integer"}] * 4
+                + [{"role": "pointer"}],
+                "arguments_complete": True,
+                "return_role": "pointer",
+                "provenance": "user_prototype",
+            }}},
+            address_profile="wide_data64",
+        )
+        trace = next(item for item in document["provenance"]
+                     if item["function_id"] == "m:call_five")
+        self.assertEqual(
+            trace["wide_call_arguments"][-1]["reason_code"],
+            "SOURCE_STACK_SLOT_UNRESOLVED",
+        )
+        self.assertEqual(
+            trace["wide_call_returns"][0]["reason_code"],
+            "POINTER_ROLE_CONFLICT",
+        )
+        callee_trace = next(item for item in document["provenance"]
+                            if item["function_id"] == "m:five_args")
+        self.assertEqual(
+            callee_trace["wide_storage_escapes"][0]["reason_code"],
+            "POINTER_ROLE_CONFLICT",
+        )
+
+    def test_wide_provenance_records_reachable_uses_and_near_misses(self) -> None:
+        source = packet(
+            function_id="m:wide_uses",
+            symbol="wide_uses",
+            calls=["consume"],
+            instructions=[
+                _register_instruction(0, "mov", "r4", "r0"),
+                {
+                    "offset": 4,
+                    "mnemonic": "add",
+                    "operands": [
+                        {"type": "register", "name": "r4"},
+                        {"type": "register", "name": "r4"},
+                        {"type": "immediate", "value": 8},
+                    ],
+                    "registers_read": ["r4"],
+                    "registers_written": ["r4"],
+                },
+                _load_instruction(8, "r2", "r4", 4),
+                {
+                    "offset": 12,
+                    "mnemonic": "str",
+                    "operands": [
+                        {"type": "register", "name": "r4"},
+                        {"type": "memory", "base": "r1", "index": None, "displacement": 0},
+                    ],
+                    "registers_read": ["r4", "r1"],
+                    "registers_written": [],
+                },
+                {
+                    "offset": 16,
+                    "mnemonic": "lsl",
+                    "operands": [
+                        {"type": "register", "name": "r5"},
+                        {"type": "register", "name": "r4"},
+                        {"type": "immediate", "value": 1},
+                    ],
+                    "registers_read": ["r4"],
+                    "registers_written": ["r5"],
+                },
+                _call_instruction(20, "consume"),
+                _return_instruction(24),
+            ],
+        )
+        prototypes = {
+            "wide_uses": {
+                "arguments": [{"role": "pointer"}, {"role": "signed_integer"}],
+                "arguments_complete": True,
+            },
+            "consume": {
+                "arguments": [{"role": "pointer"}],
+                "arguments_complete": True,
+                "provenance": "user_prototype",
+            },
+        }
+        baseline = trace_function_provenance(FunctionPacket.from_dict(source), prototypes)
+        self.assertNotIn("wide_use_sites", baseline)
+        wide = trace_function_provenance(
+            FunctionPacket.from_dict(source), prototypes, capture_wide_uses=True
+        )
+        sites = {item["instruction_offset"]: item for item in wide["wide_use_sites"]}
+        self.assertEqual(sites[0]["kind"], "alias_transfer")
+        self.assertEqual(sites[4]["bias"], 8)
+        self.assertEqual(sites[8]["kind"], "field_access")
+        self.assertEqual(sites[12]["reason_code"], "POINTER_ESCAPE_OPAQUE")
+        self.assertEqual(sites[16]["reason_code"], "POINTER_TRUNCATION_OBSERVABLE")
+        self.assertEqual(sites[20]["prototype_provenance"], "user_prototype")
+        self.assertEqual(
+            [item["site_id"] for item in wide["wide_use_sites"]],
+            [item["site_id"] for item in trace_function_provenance(
+                FunctionPacket.from_dict(source), prototypes,
+                capture_wide_uses=True,
+            )["wide_use_sites"]],
+        )
+
+    def test_wide_analysis_retains_direct_function_provenance(self) -> None:
+        source = packet(function_id="m:plain", symbol="plain")
+        _, _, legacy = analyze_functions([source])
+        _, context, wide = analyze_functions(
+            [source], address_profile="wide_data64"
+        )
+        self.assertEqual(legacy["provenance"], [])
+        self.assertEqual(len(wide["provenance"]), 1)
+        self.assertEqual(wide["provenance"][0]["wide_use_sites"], [])
+        self.assertEqual(context["address_profile"], "wide_data64")
+
+    def test_wide_lifecycle_includes_sized_delete_without_changing_legacy_registry(
+        self,
+    ) -> None:
+        source = packet(
+            function_id="m:lifecycle",
+            symbol="lifecycle",
+            calls=["malloc", "_ZdlPvj"],
+            instructions=[
+                _immediate_instruction(0, "mov", "r0", 24),
+                _call_instruction(4, "malloc"),
+                _register_instruction(8, "mov", "r4", "r0"),
+                _register_instruction(12, "mov", "r0", "r4"),
+                _immediate_instruction(16, "mov", "r1", 24),
+                _call_instruction(20, "_ZdlPvj"),
+            ],
+        )
+        legacy, _ = build_signature_context(
+            [source], inventory=None, user_prototypes=None
+        )
+        wide, _ = build_signature_context(
+            [source], inventory=None, user_prototypes=None,
+            address_profile="wide_data64",
+        )
+        self.assertNotIn("_ZdlPvj", legacy)
+        self.assertEqual(wide["_ZdlPvj"]["arguments"][0]["role"], "pointer")
+        trace = trace_function_provenance(
+            FunctionPacket.from_dict(source), wide, capture_wide_uses=True
+        )
+        self.assertEqual(
+            [item["operation"] for item in trace["wide_lifecycle_sites"]],
+            ["allocate", "deallocate"],
+        )
+        self.assertEqual(
+            trace["wide_lifecycle_sites"][1]["source_pointer"]["kind"],
+            "allocation",
+        )
+
+    def test_wide_trace_includes_reachable_unsupported_branch(self) -> None:
+        source = packet(
+            function_id="m:branch",
+            symbol="branch",
+            instructions=[
+                {
+                    "offset": 0, "mnemonic": "cmp",
+                    "operands": [
+                        {"type": "register", "name": "r0"},
+                        {"type": "immediate", "value": 0},
+                    ],
+                    "registers_read": ["r0"], "registers_written": [],
+                },
+                {
+                    "offset": 4, "mnemonic": "beq",
+                    "operands": [{"type": "target", "label": ".Lsrc_0010"}],
+                    "registers_read": [], "registers_written": [],
+                },
+                _return_instruction(8),
+                {
+                    "offset": 12, "mnemonic": "lsl",
+                    "operands": [
+                        {"type": "register", "name": "r5"},
+                        {"type": "register", "name": "r0"},
+                        {"type": "immediate", "value": 1},
+                    ],
+                    "registers_read": ["r0"], "registers_written": ["r5"],
+                },
+                {
+                    "offset": 16, "mnemonic": "lsl",
+                    "operands": [
+                        {"type": "register", "name": "r6"},
+                        {"type": "register", "name": "r0"},
+                        {"type": "immediate", "value": 2},
+                    ],
+                    "registers_read": ["r0"], "registers_written": ["r6"],
+                },
+                _return_instruction(20),
+            ],
+        )
+        trace = trace_function_provenance(
+            FunctionPacket.from_dict(source),
+            {"branch": {"arguments": [{"role": "pointer"}]}},
+            capture_wide_uses=True,
+        )
+        offsets = {item["instruction_offset"] for item in trace["wide_use_sites"]}
+        self.assertIn(16, offsets)
+        self.assertNotIn(12, offsets)
+        self.assertEqual(
+            next(item for item in trace["wide_use_sites"]
+                 if item["instruction_offset"] == 16)["reason_code"],
+            "POINTER_TRUNCATION_OBSERVABLE",
+        )
+
+    def test_wide_analysis_is_independent_of_packet_order(self) -> None:
+        first = packet(
+            function_id="m:first", symbol="first",
+            instructions=[
+                _register_instruction(0, "mov", "r4", "r0"),
+                _load_instruction(4, "r2", "r4", 0),
+                _return_instruction(8),
+            ],
+        )
+        second = packet(function_id="m:second", symbol="second")
+        prototypes = {"functions": {"first": {
+            "arguments": [{"role": "pointer"}],
+            "provenance": "user_prototype",
+        }}}
+        _, _, forward = analyze_functions(
+            [first, second], prototypes=prototypes, address_profile="wide_data64"
+        )
+        reversed_first = dict(first)
+        reversed_first["instructions"] = list(reversed(first["instructions"]))
+        _, _, reversed_document = analyze_functions(
+            [second, reversed_first], prototypes=prototypes,
+            address_profile="wide_data64",
+        )
+        def normalized(document: dict) -> bytes:
+            return json.dumps(
+                {item["function_id"]: {
+                    key: value for key, value in item.items()
+                    if key.startswith("wide_")
+                } for item in document["provenance"]},
+                sort_keys=True, separators=(",", ":"),
+            ).encode()
+        self.assertEqual(
+            normalized(forward), normalized(reversed_document),
+        )
+
     def test_tampered_decoder_contract_is_never_classified_as_direct(self) -> None:
         source = packet(function_id="m:decode", symbol="decode")
         source["extraction_evidence"] = {

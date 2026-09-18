@@ -12,6 +12,7 @@ from . import __version__
 from .analyze import analyze_functions, load_prototypes
 from .apk import translate_apk
 from .config import LoadedRunConfig, load_run_config
+from .address_profile import resolve_address_profile
 from .errors import (
     ArmportError,
     DependencyError,
@@ -31,7 +32,11 @@ from .provider import CommandProvider, HttpJsonProvider, ModelProvider, Recordin
 from .project_service import serve_dashboard
 from .progress_reporting import ProgressReporter
 from .release import command_identity
-from .target_profile import load_target_profile
+from .target_profile import (
+    DEPENDENCY_RESOLUTION_SCHEMA_VERSION,
+    load_target_profile,
+    resolve_target_dependencies,
+)
 from .translate import translate_functions
 from .translation_artifacts import publish_translation_artifacts
 from .validate import run_validation_suite
@@ -91,6 +96,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--target-style",
         choices=["debug", "speed", "size", "unknown_production"],
         default=None,
+    )
+    run.add_argument(
+        "--address-profile",
+        choices=["compat32", "wide_data64"],
     )
     run.add_argument(
         "--translation-route",
@@ -199,6 +208,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="optional module_inventory.json for import and JNI evidence",
     )
+    analyze.add_argument(
+        "--address-profile",
+        choices=["compat32", "wide_data64"],
+    )
     _add_analysis_options(analyze)
 
     translate = commands.add_parser(
@@ -213,6 +226,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--target-style",
         choices=["debug", "speed", "size", "unknown_production"],
         default="unknown_production",
+    )
+    translate.add_argument(
+        "--address-profile",
+        choices=["compat32", "wide_data64"],
     )
     translate.add_argument(
         "--target",
@@ -241,6 +258,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicit source ELF whose packet bytes are translated",
     )
     translate.add_argument("--target-profile", type=Path)
+    translate.add_argument("--target-reference-elf", type=Path)
+    translate.add_argument(
+        "--inventory", type=Path,
+        help="module_inventory.json used by the normal dependency resolver",
+    )
+    translate.add_argument(
+        "--dependency-resolution", type=Path,
+        help="previously frozen dependency-resolution.json",
+    )
     translate.add_argument("--jobs", type=_positive_int, default=1)
     translate.add_argument("--force", action="store_true")
     _add_provider_options(translate, required=False)
@@ -411,6 +437,7 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             prototypes_path=option("prototypes", None),
             approved_layouts_path=option("layouts", None),
             target_style=option("target_style", "unknown_production"),
+            address_profile=option("address_profile", None),
             translation_route=route,
             mproj_cache=option("mproj_cache", None),
             mproj_pretranslator=option("mproj_pretranslator", None),
@@ -422,6 +449,7 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             jobs=option("jobs", 1),
             max_instructions=option("max_instructions", 1500),
             assembler_command=option("assembler", None),
+            runtime_compiler_command=option("runtime_compiler", None),
             linker_command=option("linker", None),
             target=option("target", "aarch64-linux-android21"),
             sysroot=option("sysroot", None),
@@ -480,6 +508,7 @@ def _analyze(args: argparse.Namespace) -> dict[str, Any]:
         prototypes=load_prototypes(args.prototypes),
         inventory=read_json(args.inventory) if args.inventory else None,
         max_instructions=args.max_instructions,
+        address_profile=args.address_profile,
     )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     write_jsonl(args.output_dir / "analyzed_functions.jsonl", analyzed)
@@ -501,6 +530,12 @@ def _translate(args: argparse.Namespace) -> dict[str, Any]:
     packets = list(read_jsonl(args.functions))
     context = read_json(args.context)
     candidates = read_json(args.layout_candidates)
+    selected_profile = resolve_address_profile(args.address_profile)
+    analyzed_profile = context.get("address_profile", "compat32")
+    if analyzed_profile != selected_profile:
+        raise InputError(
+            "standalone translate address profile differs from the analysis artifact"
+        )
     if (args.mproj_cache or args.mproj_pretranslator) and not args.mproj_source:
         raise InputError(
             "--mproj-source is required with --mproj-cache or --mproj-pretranslator"
@@ -515,8 +550,37 @@ def _translate(args: argparse.Namespace) -> dict[str, Any]:
             "profile_id": target_profile["profile_id"],
             "profile_sha256": target_profile["profile_sha256"],
         }
+        if args.dependency_resolution:
+            dependency_resolution = read_json(args.dependency_resolution)
+            if (
+                dependency_resolution.get("schema_version")
+                != DEPENDENCY_RESOLUTION_SCHEMA_VERSION
+                or dependency_resolution.get("profile", {}).get("id")
+                != target_profile["profile_id"]
+            ):
+                raise InputError(
+                    "frozen dependency resolution does not match the target profile"
+                )
+        elif args.inventory:
+            dependency_resolution = resolve_target_dependencies(
+                source_inventory=read_json(args.inventory),
+                profile=target_profile,
+                target_reference_elf=args.target_reference_elf,
+            )
+        else:
+            raise InputError(
+                "--target-profile requires --dependency-resolution or --inventory"
+            )
+        if (
+            selected_profile == "wide_data64"
+            and dependency_resolution.get("status") != "resolved"
+        ):
+            raise InputError(
+                "wide_data64 target profile dependency resolution is not closed"
+            )
+        context["dependency_resolution"] = dependency_resolution
     mproj_engine = None
-    if args.mproj_source:
+    if args.mproj_source and args.address_profile != "wide_data64":
         mproj_engine = prepare_mproj_bridge(
             source_path=args.mproj_source,
             packets=packets,
@@ -531,7 +595,10 @@ def _translate(args: argparse.Namespace) -> dict[str, Any]:
         if mproj_engine is not None:
             context["mproj_evidence"] = mproj_engine.evidence()
     dynarmic_engine = None
-    if "dynarmic_a32" in args.translation_route:
+    if (
+        "dynarmic_a32" in args.translation_route
+        and args.address_profile != "wide_data64"
+    ):
         if not args.dynarmic_helper or not args.dynarmic_source or not args.dynarmic_lock:
             raise InputError(
                 "dynarmic_a32 route requires --dynarmic-helper, --dynarmic-source, and --dynarmic-lock"
@@ -557,6 +624,7 @@ def _translate(args: argparse.Namespace) -> dict[str, Any]:
             candidates=candidates,
             module_context=context,
             functions=packets,
+            address_profile=selected_profile,
         )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     write_json(args.output_dir / "approved_layouts.json", frozen)
@@ -571,6 +639,7 @@ def _translate(args: argparse.Namespace) -> dict[str, Any]:
         target_style=args.target_style,
         target=args.target,
         translation_route=args.translation_route,
+        address_profile=args.address_profile,
         jobs=args.jobs,
         force=args.force,
         artifact_dir=args.output_dir,
@@ -719,6 +788,10 @@ def _add_toolchain_options(
     defaults: bool = True,
 ) -> None:
     parser.add_argument("--assembler", help="Android Clang assembler command")
+    parser.add_argument(
+        "--runtime-compiler",
+        help="Android C compiler command for the ARMport-owned wide runtime",
+    )
     if include_linker:
         parser.add_argument("--linker", help="Android Clang linker command")
     parser.add_argument(
@@ -863,9 +936,11 @@ def _material_config_overrides(args: argparse.Namespace) -> list[str]:
         "provider_url",
         "record_requests",
         "reproducibility_runs",
+        "runtime_compiler",
         "sysroot",
         "target",
         "target_style",
+        "address_profile",
         "target_profile",
         "target_reference_elf",
         "translation_route",

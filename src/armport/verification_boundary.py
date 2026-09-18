@@ -361,6 +361,22 @@ class MemoryRequirement:
 
 
 @dataclass(frozen=True, slots=True)
+class LogicalMemoryRequirement(MemoryRequirement):
+    """Wide-only logical access; physical extents live in WideProjectionMap."""
+
+    logical_family: str = ""
+    logical_range: ByteRange | None = None
+
+    def __post_init__(self) -> None:
+        super(LogicalMemoryRequirement, self).__post_init__()
+        if self.byte_range is not None or not self.logical_family or self.logical_range is None:
+            raise VerificationBoundaryError(
+                "WIDE_MEMORY_REQUIREMENT_INVALID",
+                "logical memory requirement needs a family and exact bounds",
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class RelocationRequirement:
     offset: int
     kind: str
@@ -597,11 +613,24 @@ class ExecutionRequest:
     initial_projection: ProjectedState
     runtime_bindings: tuple[RuntimeBinding, ...]
     source_executor_identity: str
+    wide_projection_map: object | None = None
 
     def __post_init__(self) -> None:
         validate_verification_boundary(
             self.source_image, self.source_region, self.target
         )
+        if self.wide_projection_map is not None:
+            from .wide_projection import WideProjectionMap
+
+            if not isinstance(self.wide_projection_map, WideProjectionMap):
+                raise VerificationBoundaryError(
+                    "WIDE_PROJECTION_MAP_INVALID", "wide projection map is malformed"
+                )
+            self.wide_projection_map.validate_target(self.target)
+        elif self.target.backend_label == "direct_rule_wide_data64":
+            raise VerificationBoundaryError(
+                "WIDE_PROJECTION_MAP_MISSING", "wide execution has no logical map"
+            )
         if not _is_immutable_value(self.initial_state):
             raise VerificationBoundaryError(
                 "BOUNDARY_EXECUTION_STATE_INVALID",

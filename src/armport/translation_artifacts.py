@@ -65,6 +65,7 @@ def write_translation_plan(
     target: str,
     target_style: str,
     engines: list[dict[str, Any]],
+    address_profile: str | None = None,
 ) -> dict[str, Any]:
     body = {
         "schema_version": TRANSLATION_ARTIFACT_SCHEMA_VERSION,
@@ -74,6 +75,8 @@ def write_translation_plan(
         "engines": sorted(engines, key=lambda item: str(item["name"])),
         "functions": sorted(plans, key=lambda item: str(item["function_id"])),
     }
+    if address_profile is not None:
+        body["address_profile"] = address_profile
     value = {**body, "plan_digest": stable_digest(body)}
     write_json(artifact_dir / "translation-plan.json", value)
     return value

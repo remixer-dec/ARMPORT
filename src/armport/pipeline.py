@@ -12,8 +12,12 @@ from .analyze import (
     analyze_functions,
     load_prototypes,
 )
+from .address_profile import resolve_address_profile
 from .application import application_failure, run_application_integration
-from .compatibility import build_compatibility_report
+from .compatibility import (
+    build_compatibility_report,
+    publish_wide_capability_report,
+)
 from .elf_audit import audit_linked_elf, elf_audit_failure
 from .errors import InputError, ToolchainError
 from .extract import scan_elf
@@ -62,6 +66,7 @@ from .sharding import (
 )
 from .target_profile import (
     DEPENDENCY_RESOLUTION_SCHEMA_VERSION,
+    bind_runtime_symbols,
     load_target_profile,
     resolve_target_dependencies,
     target_profile_import_lowerings,
@@ -82,6 +87,7 @@ class RunOptions:
     prototypes_path: Path | None = None
     approved_layouts_path: Path | None = None
     target_style: str = "unknown_production"
+    address_profile: str | None = None
     translation_route: list[str] = field(default_factory=lambda: ["llm"])
     mproj_cache: Path | None = None
     mproj_pretranslator: Path | None = None
@@ -93,6 +99,7 @@ class RunOptions:
     jobs: int = 1
     max_instructions: int = 1500
     assembler_command: str | None = None
+    runtime_compiler_command: str | None = None
     linker_command: str | None = None
     target: str = "aarch64-linux-android21"
     sysroot: Path | None = None
@@ -122,6 +129,7 @@ def run_pipeline(
 ) -> dict[str, Any]:
     """Execute all six passes and link only mechanically accepted output."""
 
+    selected_address_profile = resolve_address_profile(options.address_profile)
     if bool(options.validation_suite) != bool(options.validation_command):
         raise InputError(
             "validation_suite and validation_command must be provided together"
@@ -150,6 +158,9 @@ def run_pipeline(
         "dependency_resolution": root / "dependency-resolution.json",
         "module_assembly": root / "module-support.S",
         "module_object": root / "module-support.o",
+        "wide_runtime_source": root / "generated" / "wide-runtime.c",
+        "wide_runtime_object": root / "wide-runtime.o",
+        "wide_runtime_report": root / "wide-runtime-report.json",
         "version_script": root / "exports.map",
         "analyzed_functions": root / "analyzed_functions.jsonl",
         "analyzed_functions_index": root / "analyzed_functions.index.json",
@@ -183,6 +194,8 @@ def run_pipeline(
         "validation": root / "validation.json",
         "state": root / "run-state.json",
     }
+    if selected_address_profile == "wide_data64":
+        paths["wide_capability_report"] = root / "wide-capability-report.json"
     linked_output_path = root / f"{options.input_elf.stem}_arm64.so"
     linked_output_path.unlink(missing_ok=True)
     paths["validation"].unlink(missing_ok=True)
@@ -196,6 +209,8 @@ def run_pipeline(
     paths["pipeline_scalability"].unlink(missing_ok=True)
     paths["mproj_import"].unlink(missing_ok=True)
     paths["mproj_isa_state"].unlink(missing_ok=True)
+    if "wide_capability_report" in paths:
+        paths["wide_capability_report"].unlink(missing_ok=True)
     input_digest = sha256_file(options.input_elf)
     if options.mproj_cache and options.mproj_pretranslator:
         raise InputError(
@@ -203,7 +218,10 @@ def run_pipeline(
         )
     mproj_execution: dict[str, Any] | None = None
     effective_mproj_cache = options.mproj_cache
-    if options.mproj_pretranslator is not None:
+    if (
+        options.mproj_pretranslator is not None
+        and selected_address_profile != "wide_data64"
+    ):
         mproj_execution = run_mproj_pretranslator(
             binary=options.mproj_pretranslator,
             source_path=options.input_elf,
@@ -258,6 +276,16 @@ def run_pipeline(
         load_target_profile(options.target_profile_path)
         if options.target_profile_path
         else None
+    )
+    page_compatibility = (
+        target_profile.get("page_compatibility", {
+            "required_elf_load_alignment": 4096,
+        })
+        if target_profile is not None
+        else {"required_elf_load_alignment": 4096}
+    )
+    required_elf_load_alignment = int(
+        page_compatibility["required_elf_load_alignment"]
     )
     dependency_resolution = (
         resolve_target_dependencies(
@@ -378,8 +406,7 @@ def run_pipeline(
         },
     )
     prototypes = load_prototypes(options.prototypes_path)
-    analysis_key = stable_digest(
-        {
+    analysis_key_body = {
             "contract_version": ANALYSIS_CONTRACT_VERSION,
             "runtime_identity_id": runtime_identity["identity_id"],
             "functions_index_id": functions.index_id,
@@ -387,7 +414,9 @@ def run_pipeline(
             "prototypes": prototypes,
             "max_instructions": options.max_instructions,
         }
-    )
+    if selected_address_profile == "wide_data64":
+        analysis_key_body["address_profile"] = "wide_data64"
+    analysis_key = stable_digest(analysis_key_body)
     reuse_analysis = _analysis_checkpoint_reusable(
         paths=paths,
         analysis_key=analysis_key,
@@ -411,6 +440,7 @@ def run_pipeline(
             prototypes=prototypes,
             inventory=inventory,
             max_instructions=options.max_instructions,
+            address_profile=options.address_profile,
         )
         analyzed_packets.sort(key=lambda item: str(item["function_id"]))
         write_indexed_jsonl(
@@ -435,7 +465,10 @@ def run_pipeline(
     context["dependency_resolution"] = dependency_resolution
     context.pop("mproj_evidence", None)
     mproj_engine = None
-    if "mproj" in options.translation_route:
+    if (
+        "mproj" in options.translation_route
+        and selected_address_profile != "wide_data64"
+    ):
         mproj_engine = prepare_mproj_bridge(
             source_path=options.input_elf,
             packets=analyzed,
@@ -449,7 +482,10 @@ def run_pipeline(
     if mproj_engine is not None:
         context["mproj_evidence"] = mproj_engine.evidence()
     dynarmic_engine = None
-    if "dynarmic_a32" in options.translation_route:
+    if (
+        "dynarmic_a32" in options.translation_route
+        and selected_address_profile != "wide_data64"
+    ):
         if options.dynarmic_helper is None or options.dynarmic_lock is None:
             raise InputError(
                 "dynarmic_a32 route requires explicit dynarmic_helper and dynarmic_lock"
@@ -475,7 +511,9 @@ def run_pipeline(
         {
             "layout_candidates": candidates,
             "module_context": context,
-            "contract_version": 2,
+            "contract_version": (
+                3 if selected_address_profile == "wide_data64" else 2
+            ),
         }
     )
     write_json(
@@ -498,7 +536,9 @@ def run_pipeline(
         cached_layouts = read_json(paths["approved_layouts"])
         layouts_reusable = (
             cached_layouts.get("planning_digest") == planning_digest
-            and cached_layouts.get("ledger_version") == 2
+            and cached_layouts.get("ledger_version") == (
+                3 if selected_address_profile == "wide_data64" else 2
+            )
             and cached_layouts.get("status") == "frozen"
         )
     emit(
@@ -512,6 +552,8 @@ def run_pipeline(
         frozen = validate_and_freeze_layouts(
             read_json(options.approved_layouts_path), candidates
         )
+        if selected_address_profile == "wide_data64" and frozen["ledger_version"] != 3:
+            raise InputError("wide_data64 requires a version-3 approved layout ledger")
     elif layouts_reusable:
         frozen = read_json(paths["approved_layouts"])
     else:
@@ -520,10 +562,28 @@ def run_pipeline(
             candidates=candidates,
             module_context=context,
             functions=analyzed,
+            address_profile=selected_address_profile,
         )
     frozen["candidate_digest"] = candidate_digest
     frozen["planning_digest"] = planning_digest
     write_json(paths["approved_layouts"], frozen)
+
+    if selected_address_profile == "wide_data64":
+        module_plan = plan_module_reconstruction(
+            options.input_elf, inventory, functions,
+            native_ownership_plan=native_ownership_plan,
+            address_profile="wide_data64", frozen_layouts=frozen,
+        )
+        _apply_target_resolution(module_plan, dependency_resolution)
+        write_json(paths["module_plan"], module_plan)
+        inventory["eligibility"] = assess_module_eligibility(
+            inventory, functions, rejected_decode, module_plan,
+            executable_ownership, native_ownership_plan,
+        )
+        write_json(paths["module_inventory"], inventory)
+        module_blocked = not inventory["eligibility"]["can_translate"]
+        context["import_lowerings"] = module_plan.get("import_lowerings", {})
+        write_json(paths["module_context"], context)
 
     emit(
         "translate",
@@ -540,6 +600,7 @@ def run_pipeline(
         target_style=options.target_style,
         target=options.target,
         translation_route=options.translation_route,
+        address_profile=options.address_profile,
         jobs=options.jobs,
         force=options.force,
         artifact_dir=root,
@@ -589,11 +650,79 @@ def run_pipeline(
         manifests=verified_manifests,
     )
 
+    wide_runtime_report: dict[str, Any] = {"status": "not_applicable"}
+    wide_runtime_object: Path | None = None
+    wide_runtime_failures: list[dict[str, Any]] = []
+    if selected_address_profile == "wide_data64":
+        try:
+            if not options.runtime_compiler_command:
+                raise ToolchainError(
+                    "wide runtime requires an explicit C compiler command"
+                )
+            wide_plan = read_json(root / "wide-data-plan.json")
+            if (
+                wide_plan.get("status") != "frozen"
+                or wide_plan.get("admission", {}).get("decision") != "ADMIT"
+            ):
+                raise ToolchainError("wide runtime requires an admitted wide-data plan")
+            families = [
+                str(item) for item in frozen.get("selected_families", [])
+            ]
+            if not families:
+                raise ToolchainError(
+                    "wide runtime requires an explicit selected-family cohort"
+                )
+            wide_runtime_report = _build_wide_runtime(
+                source_path=paths["wide_runtime_source"],
+                object_path=paths["wide_runtime_object"],
+                compiler_command=options.runtime_compiler_command,
+                target=options.target,
+                sysroot=options.sysroot,
+                families=families,
+                allow_non_android_toolchain=options.allow_non_android_toolchain,
+            )
+            if wide_runtime_report.get("contract_id") != wide_plan.get(
+                "wide_runtime", {}
+            ).get("contract_id"):
+                raise ToolchainError("built wide runtime differs from the frozen call plan")
+            target_binding = bind_runtime_symbols(
+                dependency_resolution,
+                runtime_name="armport-wide-runtime",
+                symbols=list(wide_runtime_report.get("imports", [])),
+            )
+            wide_runtime_report["target_binding"] = target_binding
+            if target_profile is not None and target_binding["status"] != "resolved":
+                wide_runtime_report["status"] = "failed"
+                wide_runtime_report["reason_code"] = "WIDE_RUNTIME_TARGET_UNRESOLVED"
+                wide_runtime_failures.append({
+                    "function_id": None,
+                    "status": "wide_runtime_failed",
+                    "reason": "WIDE_RUNTIME_TARGET_UNRESOLVED",
+                    "diagnostics": [],
+                })
+            else:
+                wide_runtime_object = paths["wide_runtime_object"]
+        except (OSError, ValueError, KeyError, ToolchainError) as error:
+            wide_runtime_report = {
+                "schema_version": 1,
+                "status": "failed",
+                "reason_code": "WIDE_RUNTIME_CONSTRUCTION_FAILED",
+                "reason": str(error),
+            }
+            wide_runtime_failures.append({
+                "function_id": None,
+                "status": "wide_runtime_failed",
+                "reason": "WIDE_RUNTIME_CONSTRUCTION_FAILED",
+                "diagnostics": [],
+            })
+    write_json(paths["wide_runtime_report"], wide_runtime_report)
+
     failures = [
         *([module_failure(inventory)] if module_blocked else []),
         *rejected_decode,
         *translation_failures,
         *verification_failures,
+        *wide_runtime_failures,
     ]
     failures = _unique_failures(failures)
     had_prelink_failures = bool(failures)
@@ -612,6 +741,7 @@ def run_pipeline(
         manifests=verified_manifests,
         target_profile=target_profile,
         dependency_resolution=dependency_resolution,
+        wide_runtime=wide_runtime_report,
     )
     link_succeeded = False
     audit_failed = False
@@ -635,6 +765,8 @@ def run_pipeline(
             )
             version_script = paths["version_script"]
             module_metadata = module_link_metadata(module_plan)
+        if wide_runtime_object is not None:
+            support_objects.append(wide_runtime_object)
         emit(
             "link",
             {
@@ -658,6 +790,7 @@ def run_pipeline(
             extra_objects=support_objects,
             version_script=version_script,
             module_metadata=module_metadata,
+            required_elf_load_alignment=required_elf_load_alignment,
         )
         link_succeeded = True
         emit("elf_audit", {"strict_module": not had_prelink_failures})
@@ -677,6 +810,12 @@ def run_pipeline(
                 not had_prelink_failures
                 and module_plan.get("status") == "supported"
             ),
+            runtime_contract=(
+                wide_runtime_report
+                if wide_runtime_report.get("status") == "passed"
+                else None
+            ),
+            required_elf_load_alignment=required_elf_load_alignment,
         )
         write_json(paths["elf_audit"], elf_audit)
         if elf_audit["status"] != "passed":
@@ -810,6 +949,7 @@ def run_pipeline(
                             extra_objects=support_objects,
                             version_script=version_script,
                             module_metadata=module_metadata,
+                            required_elf_load_alignment=required_elf_load_alignment,
                         )
                     )
                 reproducibility = compare_relinked_outputs(
@@ -911,6 +1051,11 @@ def run_pipeline(
         ),
         "release_manifest": True,
     }
+    if selected_address_profile == "wide_data64":
+        release_gates["wide_runtime"] = (
+            wide_runtime_report.get("status") == "passed"
+            and elf_audit.get("runtime_contract", {}).get("status") == "passed"
+        )
     if run_status == "partial_translation":
         write_json(
             paths["partial_translation_report"],
@@ -927,6 +1072,31 @@ def run_pipeline(
                 module_plan=module_plan,
                 dependency_resolution=dependency_resolution,
                 release_gates=release_gates,
+            ),
+        )
+    wide_capability: dict[str, Any] | None = None
+    if selected_address_profile == "wide_data64":
+        producer_names = sorted({
+            str(engine["name"])
+            for manifest in verified_manifests
+            if isinstance(manifest, dict)
+            for engine in (manifest.get("engine"),)
+            if isinstance(engine, dict) and engine.get("name")
+        })
+        wide_capability = publish_wide_capability_report(
+            paths["wide_capability_report"],
+            wide_plan=(
+                read_json(root / "wide-data-plan.json")
+                if (root / "wide-data-plan.json").is_file()
+                else None
+            ),
+            layouts=frozen,
+            runtime_report=wide_runtime_report,
+            producer=(
+                producer_names[0]
+                if len(producer_names) == 1
+                else "mixed" if producer_names
+                else "no_verified_translation"
             ),
         )
     compatibility = build_compatibility_report(
@@ -1029,6 +1199,20 @@ def run_pipeline(
             "status": elf_audit.get("status"),
             "diagnostics": len(elf_audit.get("diagnostics", [])),
         },
+        "wide_runtime": {
+            "status": wide_runtime_report.get("status"),
+            "contract_id": wide_runtime_report.get("contract_id"),
+            "object_audit": wide_runtime_report.get("object_audit", {}).get("status"),
+        },
+        **(
+            {
+                "wide_capability": {
+                    "status": wide_capability["status"],
+                    "reason_code": wide_capability["reason_code"],
+                }
+            }
+            if wide_capability is not None else {}
+        ),
         "loader_validation": loader_validation,
         "validation": {
             key: value
@@ -1067,6 +1251,14 @@ def run_pipeline(
     )
     (progress or (lambda _stage, _detail: None))("complete", summary)
     return summary
+
+
+def _build_wide_runtime(**arguments: Any) -> dict[str, Any]:
+    """Load the wide-only runtime builder only for a selected wide run."""
+
+    from .wide_runtime import build_wide_runtime
+
+    return build_wide_runtime(**arguments)
 
 
 def _entry_evidence_records(
@@ -1508,11 +1700,11 @@ def _configuration_digest(
     manifests: list[dict[str, Any]],
     target_profile: dict[str, Any] | None,
     dependency_resolution: dict[str, Any],
+    wide_runtime: dict[str, Any] | None = None,
 ) -> str:
     """Hash effective release inputs without recording command-line secrets."""
 
-    return stable_digest(
-        {
+    body = {
             "input_sha256": input_digest,
             "scan_state": state_key,
             "target": options.target,
@@ -1538,6 +1730,9 @@ def _configuration_digest(
             "linker_arguments": options.linker_arguments,
             "assembler_command_digest": stable_digest(
                 options.assembler_command or "auto"
+            ),
+            "runtime_compiler_command_digest": stable_digest(
+                options.runtime_compiler_command or "auto"
             ),
             "linker_command_digest": stable_digest(
                 options.linker_command or "auto"
@@ -1578,7 +1773,16 @@ def _configuration_digest(
             "verified_manifests": manifests,
             "reproducibility_runs": options.reproducibility_runs,
         }
-    )
+    if options.address_profile is not None:
+        body["address_profile"] = resolve_address_profile(options.address_profile)
+    if wide_runtime and wide_runtime.get("status") != "not_applicable":
+        body["wide_runtime"] = {
+            "status": wide_runtime.get("status"),
+            "contract_id": wide_runtime.get("contract_id"),
+            "object_sha256": wide_runtime.get("object_sha256"),
+            "target_binding": wide_runtime.get("target_binding"),
+        }
+    return stable_digest(body)
 
 
 def _optional_file_digest(path: Path | None) -> str | None:
@@ -1654,6 +1858,12 @@ def _target_profile_context(
         "source_abi": profile["source_abi"],
         "target_abi": profile["target_abi"],
         "android_api_level": profile["android_api_level"],
+        "page_compatibility": dict(profile.get("page_compatibility", {
+            "supported_host_page_sizes": [4096],
+            "required_elf_load_alignment": 4096,
+            "required_apk_native_entry_alignment": 4096,
+            "apk_native_libraries_uncompressed": False,
+        })),
         "validation_identity": profile["device_runtime_validation_identity"],
     }
 

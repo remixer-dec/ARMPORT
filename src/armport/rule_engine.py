@@ -85,7 +85,12 @@ from .rule_scalar import (
     _translate_unary,
     _work_register,
 )
-from .translation_engine import EngineRequest, EngineResult, TranslationEngine
+from .translation_engine import (
+    EngineRequest,
+    EngineResult,
+    TranslationEngine,
+    address_profile_decline_result,
+)
 
 RULE_ENGINE_VERSION = "exact-composable-v19"
 _SYMBOL_NAME = re.compile(r"^[A-Za-z_.$][A-Za-z0-9_.$]*$")
@@ -173,6 +178,7 @@ class RuleTranslationEngine(TranslationEngine):
 
     name = "rules"
     version = RULE_ENGINE_VERSION
+    supports_wide_data64 = True
     capabilities = (
         "full_function",
         "instruction_run",
@@ -196,8 +202,21 @@ class RuleTranslationEngine(TranslationEngine):
         return identity
 
     def translate(self, request: EngineRequest) -> EngineResult:
+        profile_decline = address_profile_decline_result(request, self)
+        if profile_decline is not None:
+            return profile_decline
         try:
-            if request.region.kind == "full_function":
+            if request.address_profile == "wide_data64":
+                from .rule_wide import lower_wide_function
+
+                assembly, matches, wide_site_maps, wide_frame_contract, target_maps = (
+                    lower_wide_function(
+                        request, retain_target_maps=self.retain_target_maps
+                    )
+                )
+                function_kind = "deterministic_wide_function"
+                assembly_kind = "complete_function"
+            elif request.region.kind == "full_function":
                 assembly, matches, target_maps = _translate_exact_function(
                     request,
                     retain_target_maps=self.retain_target_maps,
@@ -230,6 +249,10 @@ class RuleTranslationEngine(TranslationEngine):
                 "exit_state": request.region.exit_state,
             },
         }
+        if request.address_profile == "wide_data64":
+            metadata["wide_contract_id"] = request.wide_plan["contract_id"]
+            metadata["wide_site_maps"] = wide_site_maps
+            metadata["wide_frame_contract"] = wide_frame_contract
         if self.retain_target_maps:
             metadata["target_maps"] = target_maps
         if any(
@@ -286,7 +309,10 @@ class RuleTranslationEngine(TranslationEngine):
                 "function_kind": function_kind,
                 "argument_roles": {},
                 "control_flow_changes": [],
-                "layout_facts_used": [],
+                "layout_facts_used": (
+                    [item["object_family"] for item in request.layout_facts]
+                    if request.address_profile == "wide_data64" else []
+                ),
                 "assumptions": [],
                 "rules": matches,
             },

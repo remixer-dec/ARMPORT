@@ -15,6 +15,8 @@ from elftools.elf.elffile import ELFFile
 from armport.analyze import analyze_functions
 from armport.extract import scan_elf
 from armport.io import stable_digest
+from armport.layout import validate_and_freeze_layouts
+from armport.mproj_unicorn_resources import ExecutionPageGeometry
 from armport.object_verify import inspect_function_object
 from armport.rule_engine import RuleTranslationEngine
 from armport.rule_verification_adapter import (
@@ -52,6 +54,7 @@ from armport.verification_boundary import (
     execute_verification_case,
 )
 from armport.verify import Assembler
+from armport.wide_data import build_wide_data_plan, wide_plan_for_function
 from armport.verification_dispatch import (
     measure_verification_exact_pc_gate,
     validate_verification_evidence,
@@ -63,6 +66,12 @@ from .test_milestone_h import (
     _register,
 )
 from .test_milestone_i import _fixture as _composition_fixture
+from .wide_adapter_fixture import reviewed_record_adapter
+from .w40_logical_fixture import W40_LOGICAL_FIXTURE, W40_OWNER_HELPER_INVENTORY
+from .w41_domain_fixture import (
+    W41_COMMON_DOMAIN_CASES,
+    W41_EXTENSION_DOMAIN_CASES,
+)
 
 
 TARGET = "aarch64-linux-android21"
@@ -111,6 +120,7 @@ def _assemble_rule_fixture(
     prototype: dict[str, Any],
     engine: RuleTranslationEngine | None = None,
     allow_layout_candidates: bool = False,
+    address_profile: str | None = None,
 ) -> _RuleFixture:
     """Build and translate one real ELF32 ARM rule fixture."""
 
@@ -173,6 +183,7 @@ def _assemble_rule_fixture(
         target_style="speed",
         target=TARGET,
         route=["rules"],
+        address_profile=address_profile,
     )
     request = EngineRequest(
         packet=packet,
@@ -182,6 +193,7 @@ def _assemble_rule_fixture(
         layout_facts=[],
         target_style="speed",
         target=TARGET,
+        address_profile=address_profile or "compat32",
     )
     result = (engine or RuleTranslationEngine()).translate(request)
     if result.status != "translated":
@@ -200,6 +212,7 @@ def _assemble_rule_fixture(
         target_style="speed",
         target=TARGET,
         force=True,
+        address_profile=address_profile,
     )
     if failures or len(manifests) != 1:
         raise AssertionError("fixture manifest construction failed")
@@ -427,6 +440,541 @@ def _memory_state(
 
 
 class RuleVerificationAdapterTests(unittest.TestCase):
+    def test_w41_fixture_inputs_are_not_raw_address_evidence(self) -> None:
+        cases = (*W41_COMMON_DOMAIN_CASES, *W41_EXTENSION_DOMAIN_CASES)
+        self.assertTrue(cases)
+        self.assertTrue(all(item.source_object_ids for item in cases))
+        self.assertTrue(all(item.expected_logical_effects for item in cases))
+        self.assertFalse(
+            any(
+                "address" in effect
+                for item in cases
+                for effect in item.expected_logical_effects
+            )
+        )
+
+    def test_w40_fixture_is_reusable_by_adapter_replay_cases(self) -> None:
+        fixture = W40_LOGICAL_FIXTURE
+
+        self.assertEqual(
+            fixture.aliases[0].object_id, fixture.aliases[1].object_id
+        )
+        self.assertEqual(
+            fixture.aliases[0].target_address,
+            fixture.aliases[1].target_address,
+        )
+        self.assertNotEqual(
+            fixture.aliases[0].object_id, fixture.distinct_pointer.object_id
+        )
+        self.assertEqual(
+            fixture.record.target_base & 0xFFFFFFFF,
+            fixture.distinct.target_base & 0xFFFFFFFF,
+        )
+        self.assertEqual(
+            fixture.pointer_field.value_label, fixture.aliases[0].label
+        )
+        self.assertEqual(
+            dict(W40_OWNER_HELPER_INVENTORY)[
+                "tests.test_rule_verification_adapter"
+            ][-1][0],
+            "replay",
+        )
+
+    def test_w31_reviewed_external_adapter_binds_exact_frozen_call(self) -> None:
+        engine = RuleTranslationEngine(retain_target_maps=True)
+        binder = RuleVerificationBoundaryAdapter(
+            Assembler(["aarch64-linux-gnu-as"], "gas", TARGET)
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "external.S"
+            source_elf = root / "external.o"
+            source.write_text(
+                ".syntax unified\n.arm\n.text\n"
+                ".global external\n.type external,%function\n"
+                "external:\nmov r2,r1\nstr r2,[r1,#4]\n"
+                "mov r0,r1\nbl consume\nbx lr\n"
+                ".size external,.-external\n", encoding="utf-8",
+            )
+            subprocess.run(
+                ["arm-linux-gnueabihf-as", "-o", str(source_elf), str(source)],
+                check=True, capture_output=True,
+            )
+            packets, rejected = scan_elf(source_elf)
+            self.assertFalse(rejected)
+            prototypes = {"functions": {
+                "external": {
+                    "arguments": [{"role": "signed_integer"}, {"role": "pointer"}],
+                    "arguments_complete": True, "return_role": "signed_integer",
+                    "provenance": "user_prototype",
+                },
+                "consume": {
+                    "arguments": [{"role": "pointer"}],
+                    "arguments_complete": True, "return_role": "signed_integer",
+                    "provenance": "user_prototype",
+                },
+            }}
+            functions, context, candidates = analyze_functions(
+                packets, prototypes=prototypes, address_profile="wide_data64",
+            )
+            adapter = reviewed_record_adapter()
+            context["dependency_resolution"] = {"symbols": [{
+                "status": "adapter", "wide_call": adapter,
+            }]}
+            layouts = validate_and_freeze_layouts({
+                "ledger_version": 3,
+                "selected_families": ["record"],
+                "object_families": [{
+                    "object_family": "record",
+                    "source_candidates": [item["candidate_id"] for item in
+                                          candidates["object_candidates"]],
+                    "outcome": "wide_data64",
+                    "fields": [{"armv7_offset": 4, "aarch64_offset": 8,
+                                "role": "pointer", "confidence": 1.0}],
+                    "armv7_size": 8, "aarch64_size": 16,
+                    "armv7_alignment": 4, "aarch64_alignment": 8,
+                }],
+                "unresolved_candidates": [],
+            }, candidates)
+            module_plan = build_wide_data_plan(
+                selected_families=["record"], layout_candidates=candidates,
+                approved_layouts=layouts, module_context=context,
+                functions=functions, call_adapters=[adapter],
+            )
+            self.assertEqual(module_plan["admission"]["decision"], "ADMIT")
+            packet = functions[0]
+            view = wide_plan_for_function(packet["function_id"], module_plan)
+            facts = layouts["object_families"]
+            plan = build_function_plan(
+                packet=packet, related_prototypes=context["known_prototypes"],
+                layout_facts=facts, target_style="speed", target=TARGET,
+                route=["rules"], address_profile="wide_data64",
+                wide_contract_id=module_plan["contract_id"],
+            )
+            request = EngineRequest(
+                packet=packet, function_plan=plan, region=region_from_plan(plan),
+                module_context=context, layout_facts=facts,
+                target_style="speed", target=TARGET,
+                address_profile="wide_data64", wide_plan=view,
+            )
+            result = engine.translate(request)
+            self.assertEqual(result.status, "translated", result.diagnostics)
+            manifests, failures = translate_functions(
+                functions, provider=None, module_context=context,
+                layout_candidates=candidates, frozen_layouts=layouts,
+                generated_dir=root / "generated", manifest_dir=root / "manifests",
+                artifact_dir=root / "artifacts", translation_route=["rules"],
+                address_profile="wide_data64", engines={"rules": engine},
+                target_style="speed", target=TARGET,
+            )
+            self.assertFalse(failures)
+            boundary = binder.bind(
+                source_elf=source_elf, request=request, result=result,
+                manifest=manifests[0], engine=engine,
+            )
+            self.assertEqual(
+                [(item.kind, item.symbol) for item in
+                 boundary.target.relocation_requirements],
+                [("R_AARCH64_CALL26", "adapter_roundtrip_record")],
+            )
+            self.assertEqual(boundary.target.runtime_requirements, ())
+            changed_view = copy.deepcopy(view)
+            changed_view["call_edges"][0]["target_symbol"] = "consume"
+            with self.assertRaises(VerificationBoundaryError) as failure:
+                binder.bind(
+                    source_elf=source_elf,
+                    request=replace(request, wide_plan=changed_view),
+                    result=result, manifest=manifests[0], engine=engine,
+                )
+            self.assertEqual(failure.exception.code, "DIRECT_RESULT_MISMATCH")
+
+    def test_w22_wide_allocator_freezes_call_relocation_and_runtime(self) -> None:
+        engine = RuleTranslationEngine(retain_target_maps=True)
+        adapter = RuleVerificationBoundaryAdapter(
+            Assembler(["aarch64-linux-gnu-as"], "gas", TARGET)
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "wide_module.S"
+            source_elf = root / "wide_module.o"
+            source.write_text(
+                ".syntax unified\n.arm\n.text\n"
+                ".global make_record\n.type make_record,%function\n"
+                "make_record:\nmov r0,#8\nbl malloc\nbx lr\n"
+                ".size make_record,.-make_record\n"
+                ".global read_field\n.type read_field,%function\n"
+                "read_field:\nbl make_record\nldr r0,[r0,#4]\nbx lr\n"
+                ".size read_field,.-read_field\n", encoding="utf-8",
+            )
+            subprocess.run(
+                ["arm-linux-gnueabihf-as", "-o", str(source_elf), str(source)],
+                check=True, capture_output=True,
+            )
+            packets, rejected = scan_elf(source_elf)
+            self.assertFalse(rejected)
+            prototypes = {"functions": {
+                "make_record": {"arguments": [], "arguments_complete": True,
+                                "return_role": "pointer", "provenance": "user_prototype"},
+                "read_field": {"arguments": [], "arguments_complete": True,
+                               "return_role": "pointer", "provenance": "user_prototype"},
+                "malloc": {"arguments": [{"role": "size"}], "arguments_complete": True,
+                           "return_role": "pointer", "provenance": "user_prototype"},
+            }}
+            functions, context, candidates = analyze_functions(
+                packets, prototypes=prototypes, address_profile="wide_data64",
+            )
+            sources = candidates["object_candidates"]
+            allocation = next(item for item in sources
+                              if item["allocation_sites"])
+            record_sources = [item["candidate_id"] for item in sources
+                              if item["cluster_id"] == allocation["cluster_id"]]
+            payload_sources = [item["candidate_id"] for item in sources
+                               if item["cluster_id"] != allocation["cluster_id"]]
+            layouts = validate_and_freeze_layouts({
+                "ledger_version": 3,
+                "selected_families": ["record", "payload"],
+                "object_families": [
+                    {"object_family": "record", "source_candidates": record_sources,
+                     "outcome": "wide_data64", "armv7_size": 8, "aarch64_size": 16,
+                     "armv7_alignment": 4, "aarch64_alignment": 8,
+                     "fields": [{"armv7_offset": 4, "aarch64_offset": 8,
+                                 "role": "pointer", "confidence": 1.0}],
+                     "allocation_facts": [{
+                         "site_id": allocation["allocation_sites"][0]["site_id"],
+                         "aarch64_size": 16,
+                     }]},
+                    {"object_family": "payload", "source_candidates": payload_sources,
+                     "outcome": "opaque", "armv7_size": 4, "aarch64_size": 4,
+                     "armv7_alignment": 4, "aarch64_alignment": 4, "fields": []},
+                ], "unresolved_candidates": [],
+            }, candidates)
+            module_plan = build_wide_data_plan(
+                selected_families=["record", "payload"],
+                layout_candidates=candidates, approved_layouts=layouts,
+                module_context=context, functions=functions,
+            )
+            self.assertEqual(module_plan["admission"]["decision"], "ADMIT")
+            packet = next(item for item in functions
+                          if item["symbol"] == "make_record")
+            view = wide_plan_for_function(packet["function_id"], module_plan)
+            self.assertIsNotNone(view)
+            names = {item["object_family"] for item in view["family_references"]}
+            facts = [item for item in layouts["object_families"]
+                     if item["object_family"] in names]
+            plan = build_function_plan(
+                packet=packet, related_prototypes=context["known_prototypes"],
+                layout_facts=facts, target_style="speed", target=TARGET,
+                route=["rules"], address_profile="wide_data64",
+                wide_contract_id=module_plan["contract_id"],
+            )
+            request = EngineRequest(
+                packet=packet, function_plan=plan, region=region_from_plan(plan),
+                module_context=context, layout_facts=facts,
+                target_style="speed", target=TARGET,
+                address_profile="wide_data64", wide_plan=view,
+            )
+            result = engine.translate(request)
+            self.assertEqual(result.status, "translated", result.diagnostics)
+            self.assertIn("strb wzr, [x15], #1", result.assembly)
+            self.assertTrue(any("padding_contract" in item
+                                for item in result.metadata["wide_site_maps"]))
+            manifests, failures = translate_functions(
+                functions, provider=None, module_context=context,
+                layout_candidates=candidates, frozen_layouts=layouts,
+                generated_dir=root / "generated", manifest_dir=root / "manifests",
+                artifact_dir=root / "artifacts", translation_route=["rules"],
+                address_profile="wide_data64", engines={"rules": engine},
+                target_style="speed", target=TARGET,
+            )
+            self.assertFalse(failures)
+            manifest = next(item for item in manifests
+                            if item["function_id"] == packet["function_id"])
+            self.assertEqual(manifest["function_plan_id"], plan["plan_id"])
+            boundary = adapter.bind(
+                source_elf=source_elf, request=request, result=result,
+                manifest=manifest, engine=engine,
+            )
+            self.assertEqual(
+                [(item.kind, item.symbol)
+                 for item in boundary.target.relocation_requirements],
+                [("R_AARCH64_CALL26", "__armport_wide_malloc")],
+            )
+            self.assertEqual(
+                [item.name for item in boundary.target.runtime_requirements],
+                ["__armport_wide_malloc"],
+            )
+            runtime_call = next(
+                item["call_contract"]
+                for item in result.metadata["wide_site_maps"]
+                if "call_contract" in item
+            )
+            self.assertEqual(
+                (runtime_call["original_symbol"], runtime_call["runtime_symbol"],
+                 runtime_call["object_family"], runtime_call["family_tag"]),
+                ("malloc", "__armport_wide_malloc", "record", 2),
+            )
+            self.assertEqual(
+                [item.requirement_id.split(":", 1)[0]
+                 for item in boundary.target.memory_requirements],
+                ["padding"],
+            )
+            mutated_source = root / "padding_mutation.S"
+            mutated_object = root / "padding_mutation.o"
+            mutated_source.write_text(
+                result.assembly.replace("strb wzr, [x15], #1",
+                                        "strb w1, [x15], #1"),
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["aarch64-linux-gnu-as", "-o", str(mutated_object),
+                 str(mutated_source)], check=True, capture_output=True,
+            )
+            _, diagnostics = inspect_function_object(
+                mutated_object, symbol="make_record", source_calls=packet["calls"],
+                wide_contract={
+                    "site_maps": result.metadata["wide_site_maps"],
+                    "frame_contract": result.metadata["wide_frame_contract"],
+                    "packet": packet, "layouts": layouts,
+                },
+            )
+            self.assertIn("object_wide_padding_program",
+                          {item.code for item in diagnostics})
+            family_source = root / "runtime_family_mutation.S"
+            family_object = root / "runtime_family_mutation.o"
+            changed_family = result.assembly.replace(
+                "movz x1, #2", "movz x1, #1", 1
+            )
+            self.assertNotEqual(changed_family, result.assembly)
+            family_source.write_text(changed_family, encoding="utf-8")
+            subprocess.run(
+                ["aarch64-linux-gnu-as", "-o", str(family_object),
+                 str(family_source)], check=True, capture_output=True,
+            )
+            _, family_diagnostics = inspect_function_object(
+                family_object, symbol="make_record", source_calls=packet["calls"],
+                wide_contract={
+                    "site_maps": result.metadata["wide_site_maps"],
+                    "frame_contract": result.metadata["wide_frame_contract"],
+                    "packet": packet, "layouts": layouts,
+                },
+            )
+            self.assertIn(
+                "object_wide_runtime_arguments",
+                {item.code for item in family_diagnostics},
+            )
+            persisted = adapter.persist(root, boundary)
+            self.assertEqual(adapter.load(
+                persisted, source_elf=source_elf, request=request,
+                result=result, manifest=manifest, engine=engine,
+                reproduce=True,
+            ), boundary)
+
+    def test_w22_real_wide_object_binds_layout_frame_and_memory(self) -> None:
+        engine = RuleTranslationEngine(retain_target_maps=True)
+        adapter = RuleVerificationBoundaryAdapter(
+            Assembler(["aarch64-linux-gnu-as"], "gas", TARGET)
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "wide_record.S"
+            source_elf = root / "wide_record.o"
+            source.write_text(
+                ".syntax unified\n.arm\n.text\n.global read_field\n"
+                ".type read_field,%function\nread_field:\n"
+                "ldr r0, [r0, #4]\nbx lr\n"
+                ".size read_field,.-read_field\n", encoding="utf-8",
+            )
+            subprocess.run(
+                ["arm-linux-gnueabihf-as", "-o", str(source_elf), str(source)],
+                check=True, capture_output=True,
+            )
+            packets, rejected = scan_elf(source_elf)
+            self.assertFalse(rejected)
+            functions, context, candidates = analyze_functions(
+                packets,
+                prototypes={"functions": {"read_field": {
+                    "arguments": [{"role": "pointer"}],
+                    "arguments_complete": True,
+                    "return_role": "pointer",
+                    "provenance": "user_prototype",
+                }}}, address_profile="wide_data64",
+            )
+            by_origin = {item["origin"]["origin_id"]: item
+                         for item in candidates["object_candidates"]}
+            base = next(item for origin, item in by_origin.items()
+                        if origin.endswith(":arg:r0"))
+            pointee = next(item for origin, item in by_origin.items()
+                           if origin.endswith(":arg:r0:field:4"))
+            layouts = validate_and_freeze_layouts({
+                "ledger_version": 3,
+                "selected_families": ["record", "pointee"],
+                "object_families": [
+                    {"object_family": "record", "source_candidates": [base["candidate_id"]],
+                     "outcome": "wide_data64", "armv7_size": 8, "aarch64_size": 16,
+                     "armv7_alignment": 4, "aarch64_alignment": 8,
+                     "fields": [{"armv7_offset": 4, "aarch64_offset": 8,
+                                 "role": "pointer", "confidence": 1.0}]},
+                    {"object_family": "pointee", "source_candidates": [pointee["candidate_id"]],
+                     "outcome": "opaque", "armv7_size": 4, "aarch64_size": 4,
+                     "armv7_alignment": 4, "aarch64_alignment": 4, "fields": []},
+                ], "unresolved_candidates": [],
+            }, candidates)
+            module_plan = build_wide_data_plan(
+                selected_families=["record", "pointee"],
+                layout_candidates=candidates, approved_layouts=layouts,
+                module_context=context, functions=functions,
+            )
+            self.assertEqual(module_plan["admission"]["decision"], "ADMIT")
+            packet = functions[0]
+            view = wide_plan_for_function(packet["function_id"], module_plan)
+            self.assertIsNotNone(view)
+            names = {item["object_family"] for item in view["family_references"]}
+            facts = [item for item in layouts["object_families"]
+                     if item["object_family"] in names]
+            plan = build_function_plan(
+                packet=packet, related_prototypes=context["known_prototypes"],
+                layout_facts=facts, target_style="speed", target=TARGET,
+                route=["rules"], address_profile="wide_data64",
+                wide_contract_id=module_plan["contract_id"],
+            )
+            request = EngineRequest(
+                packet=packet, function_plan=plan, region=region_from_plan(plan),
+                module_context=context, layout_facts=facts,
+                target_style="speed", target=TARGET,
+                address_profile="wide_data64", wide_plan=view,
+            )
+            result = engine.translate(request)
+            self.assertEqual(result.status, "translated", result.diagnostics)
+            manifests, failures = translate_functions(
+                functions, provider=None, module_context=context,
+                layout_candidates=candidates, frozen_layouts=layouts,
+                generated_dir=root / "generated", manifest_dir=root / "manifests",
+                artifact_dir=root / "artifacts", translation_route=["rules"],
+                address_profile="wide_data64", engines={"rules": engine},
+                target_style="speed", target=TARGET,
+            )
+            self.assertFalse(failures)
+            self.assertEqual(manifests[0]["function_plan_id"], plan["plan_id"])
+            boundary = adapter.bind(
+                source_elf=source_elf, request=request, result=result,
+                manifest=manifests[0], engine=engine,
+            )
+            self.assertIn("wide_data64", boundary.target.compatibility_labels)
+            self.assertEqual(len(boundary.target.memory_requirements), 1)
+            self.assertEqual(len(boundary.target.region_mappings), 2)
+            self.assertEqual(len(boundary.target.relocation_requirements), 0)
+            validation = json.loads(boundary.target.validation_identity)
+            self.assertEqual(validation["wide_contract_id"], module_plan["contract_id"])
+            self.assertEqual(validation["frame_contract"]["compiler_spills"], [])
+            self.assertEqual(manifests[0]["address_profile"], "wide_data64")
+            self.assertEqual(manifests[0]["wide_contract_id"], module_plan["contract_id"])
+            self.assertEqual(json.loads(boundary.object_report_record)["wide_contract_id"],
+                             module_plan["contract_id"])
+            with self.assertRaisesRegex(VerificationBoundaryError,
+                                        "BOUNDARY_TARGET_IDENTITY_MISMATCH"):
+                replace(boundary.target,
+                        validation_identity=boundary.target.validation_identity
+                        .replace('"record"', '"changed_record"', 1))
+            with self.assertRaisesRegex(VerificationBoundaryError,
+                                        "DIRECT_WIDE_EXECUTION_UNAVAILABLE"):
+                adapter.execution_request(boundary, _scalar_state("wide-static-only"))
+            persisted = adapter.persist(root, boundary)
+            self.assertEqual(adapter.load(
+                persisted, source_elf=source_elf, request=request,
+                result=result, manifest=manifests[0], engine=engine,
+                reproduce=True,
+            ), boundary)
+            changed_view = copy.deepcopy(view)
+            changed_view["sites"] = []
+            with self.assertRaisesRegex(VerificationBoundaryError,
+                                        "DIRECT_BINDING_EXPECTATION_MISMATCH"):
+                adapter.load(
+                    persisted, source_elf=source_elf,
+                    request=replace(request, wide_plan=changed_view),
+                    result=result, manifest=manifests[0], engine=engine,
+                )
+
+    def test_explicit_compat32_profile_is_bound_to_target_and_replay(self) -> None:
+        engine = RuleTranslationEngine(retain_target_maps=True)
+        adapter = RuleVerificationBoundaryAdapter(
+            Assembler(["aarch64-linux-gnu-as"], "gas", TARGET)
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            legacy = _assemble_rule_fixture(
+                root,
+                name="legacy_profile_arm",
+                source_isa="arm",
+                body=("add r0, r0, r1", "bx lr"),
+                prototype=_integer_prototype(),
+                engine=engine,
+            )
+            explicit = _assemble_rule_fixture(
+                root,
+                name="explicit_profile_arm",
+                source_isa="arm",
+                body=("add r0, r0, r1", "bx lr"),
+                prototype=_integer_prototype(),
+                engine=engine,
+                address_profile="compat32",
+            )
+            legacy_boundary = adapter.bind(
+                source_elf=legacy.source_path,
+                request=legacy.request,
+                result=legacy.result,
+                manifest=legacy.manifest,
+                engine=engine,
+            )
+            explicit_boundary = adapter.bind(
+                source_elf=explicit.source_path,
+                request=explicit.request,
+                result=explicit.result,
+                manifest=explicit.manifest,
+                engine=engine,
+            )
+            self.assertNotIn("compat32", legacy_boundary.target.compatibility_labels)
+            self.assertIn("compat32", explicit_boundary.target.compatibility_labels)
+            persisted = adapter.persist(root, explicit_boundary)
+            self.assertEqual(
+                adapter.load(
+                    persisted,
+                    source_elf=explicit.source_path,
+                    request=explicit.request,
+                    result=explicit.result,
+                    manifest=explicit.manifest,
+                    engine=engine,
+                    reproduce=True,
+                ),
+                explicit_boundary,
+            )
+            target = explicit_boundary.target
+            relabeled = FrozenTarget.create(
+                source_artifact_identity=target.source_artifact_identity,
+                source_region_id=target.source_region_id,
+                source_instruction_ids=target.source_instruction_ids,
+                backend_label=target.backend_label,
+                compatibility_labels=tuple(
+                    label for label in target.compatibility_labels if label != "compat32"
+                ),
+                target_bytes=target.target_bytes,
+                executable_ranges=target.executable_ranges,
+                region_mappings=target.region_mappings,
+                entries=target.entries,
+                exits=target.exits,
+                abi=target.abi,
+                state_projection=target.state_projection,
+                memory_requirements=target.memory_requirements,
+                relocation_requirements=target.relocation_requirements,
+                runtime_requirements=target.runtime_requirements,
+                executor_identity=target.executor_identity,
+                artifact_identity=target.artifact_identity,
+                validation_identity=target.validation_identity,
+            )
+            with self.assertRaisesRegex(
+                VerificationBoundaryError, "DIRECT_ADDRESS_PROFILE_MISMATCH"
+            ):
+                replace(explicit_boundary, target=relabeled)
+
     def test_real_arm_and_thumb_scalar_fixtures_expose_the_rule_contract(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1605,10 +2153,40 @@ class RuleVerificationAdapterTests(unittest.TestCase):
                     ),
                 ),
             )
+            safe = replace(
+                _scalar_state("same-page", 0x5A0FF8, 0),
+                memory_regions=cross_page.memory_regions,
+            )
+            request = adapter.execution_request(boundary, safe)
+            for host_page_size in (4096, 16384):
+                with self.subTest(host_page_size=host_page_size):
+                    executors = DirectRuleExecutors(
+                        boundary,
+                        page_geometry=ExecutionPageGeometry(
+                            host_page_size=host_page_size
+                        ),
+                    )
+                    comparison = execute_verification_case(
+                        request,
+                        source_executor=executors,
+                        target_executor=executors,
+                        observation_converter=DirectRuleObservationConverter(boundary),
+                        observation_validator=BoundaryObservationValidator(),
+                    )
+                    self.assertTrue(comparison.passed)
+                    with self.assertRaisesRegex(
+                        VerificationBoundaryError, "DIRECT_MEMORY_RECIPE_UNSUPPORTED"
+                    ):
+                        adapter.execution_request(boundary, cross_page)
             with self.assertRaisesRegex(
-                VerificationBoundaryError, "DIRECT_MEMORY_RECIPE_UNSUPPORTED"
+                VerificationBoundaryError, "DIRECT_PAGE_GEOMETRY_UNSUPPORTED"
             ):
-                adapter.execution_request(boundary, cross_page)
+                DirectRuleExecutors(
+                    boundary,
+                    page_geometry=ExecutionPageGeometry(
+                        host_page_size=16384, mapping_granule=16384
+                    ),
+                )
 
     def test_direct_evidence_shards_replay_and_exact_pc_gate(self) -> None:
         engine = _WholeMappedRuleEngine()

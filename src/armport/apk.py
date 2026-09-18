@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
@@ -17,14 +18,26 @@ from elftools.elf.elffile import ELFFile
 
 from .config import load_run_config
 from .contracts import APK_PLAN_SCHEMA_VERSION, APK_REPORT_SCHEMA_VERSION
+from .elf_audit import audit_native_elf
 from .errors import InputError, ToolchainError
 from .io import read_json, sha256_file, stable_digest, write_json
 from .release import command_identity
+from .target_profile import load_target_profile, normalize_page_compatibility
 
 _MAX_ENTRIES = 100_000
 _MAX_UNCOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
 _MAX_COMPRESSION_RATIO = 500
 _SUPPORTED_COMPRESSION = {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+_KNOWN_ANDROID_ABIS = {
+    "armeabi",
+    "armeabi-v7a",
+    "arm64-v8a",
+    "x86",
+    "x86_64",
+    "mips",
+    "mips64",
+    "riscv64",
+}
 _SIGNATURE_SUFFIXES = (".RSA", ".DSA", ".EC", ".SF")
 _AOSP_TESTKEY_SHA256 = {
     "private_key": "495675d32e89a149d5abe191f4e9c0e218b9068714e9b53a7c91e164a0741a23",
@@ -67,6 +80,16 @@ def translate_apk(
     if source_apk.suffix.casefold() != ".apk":
         raise InputError("APK input must use the .apk extension")
     config = load_run_config(config_path)
+    target_profile = (
+        load_target_profile(config.settings["target_profile"])
+        if config.settings.get("target_profile")
+        else None
+    )
+    page_compatibility = (
+        normalize_page_compatibility(target_profile.get("page_compatibility"))
+        if target_profile is not None
+        else None
+    )
     destination = output_apk.resolve()
     root = (work_dir or destination.parent / f"{destination.stem}-armport-work").resolve()
     apk_settings = config.settings
@@ -165,6 +188,7 @@ def translate_apk(
         "translation_order": order,
         "dependency_cycles": cycles,
         "existing_arm64_without_v7_peer": sorted(set(arm64) - set(v7)),
+        "page_compatibility": page_compatibility,
     }
     plan = {**plan_body, "plan_id": "apk-plan-" + stable_digest(plan_body)[:20]}
     write_json(paths["plan"], plan)
@@ -283,9 +307,14 @@ def translate_apk(
         certificate=certificate,
         development_key=development_key,
         allow_unsigned=allow_unsigned,
+        page_compatibility=page_compatibility,
     )
     packaged = Path(signing["output"]).resolve()
-    _verify_packaged_libraries(packaged, set(v7))
+    packaging_audit = _verify_packaged_libraries(
+        packaged,
+        set(v7),
+        page_compatibility=page_compatibility,
+    )
     validation = (
         _run_apk_validation(
             validation_command,
@@ -334,6 +363,7 @@ def translate_apk(
             },
         },
         "packaging": signing,
+        "packaging_audit": packaging_audit,
         "validation": validation,
         "artifacts": {key: str(value) for key, value in paths.items()},
     }
@@ -369,6 +399,7 @@ def inventory_apk(path: Path) -> dict[str, Any]:
                 raise InputError(f"APK entry {name!r} exceeds the compression-ratio limit")
             parts = PurePosixPath(name).parts
             if len(parts) == 3 and parts[0] == "lib" and parts[2].endswith(".so"):
+                data_offset = _zip_member_data_offset(archive, info)
                 native.append(
                     {
                         "path": name,
@@ -377,6 +408,14 @@ def inventory_apk(path: Path) -> dict[str, Any]:
                         "sha256": _zip_member_sha256(archive, info),
                         "size_bytes": info.file_size,
                         "compression": "stored" if info.compress_type == zipfile.ZIP_STORED else "deflated",
+                        "data_offset": data_offset,
+                        "role": (
+                            "guest_arm32_image"
+                            if parts[1] == "armeabi-v7a"
+                            else "native_android_loadable"
+                            if parts[1] in _KNOWN_ANDROID_ABIS
+                            else "unresolved_or_ambiguous"
+                        ),
                     }
                 )
             if _is_signature_entry(name):
@@ -462,9 +501,11 @@ def _repack_apk(source: Path, output: Path, replacements: dict[str, Path]) -> No
         }
         for soname, path in sorted(replacements.items()):
             target = f"lib/arm64-v8a/{soname}"
-            template = v7_infos.get(soname)
             info = zipfile.ZipInfo(target, date_time=(1980, 1, 1, 0, 0, 0))
-            info.compress_type = template.compress_type if template else zipfile.ZIP_STORED
+            # Native replacements are never allowed to inherit a compressed
+            # ARM32 template.  The final profile audit still checks every
+            # preserved ARM64 entry independently.
+            info.compress_type = zipfile.ZIP_STORED
             info.external_attr = (0o100644 & 0xFFFF) << 16
             rebuilt.writestr(info, path.read_bytes())
 
@@ -502,12 +543,21 @@ def _package_apk(
     certificate: Path | None,
     development_key: bool,
     allow_unsigned: bool,
+    page_compatibility: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if allow_unsigned:
+        output = unsigned
+        if page_compatibility is not None:
+            _align_apk_native_entries(
+                unsigned,
+                aligned,
+                int(page_compatibility["required_apk_native_entry_alignment"]),
+            )
+            output = aligned
         return {
             "status": "unsigned_diagnostic",
-            "output": str(unsigned),
-            "zipalign": None,
+            "output": str(output),
+            "zipalign": "internal-native-entry-alignment" if output == aligned else None,
             "apksigner": None,
             "signature_verified": False,
             "development_key": False,
@@ -589,6 +639,43 @@ def _package_apk(
     }
 
 
+def _align_apk_native_entries(source: Path, output: Path, alignment: int) -> None:
+    """Rewrite an APK with aligned ARM64 local-file data offsets.
+
+    This is a bounded fallback for unsigned structural diagnostics when the
+    Android ``zipalign`` tool is unavailable.  Signed output still uses the
+    configured Android toolchain.  Only ARM64 native entries are padded; the
+    guest ARM32 input is intentionally not subjected to this native policy.
+    """
+
+    if (
+        type(alignment) is not int
+        or alignment <= 0
+        or alignment & (alignment - 1)
+    ):
+        raise InputError("APK native-entry alignment must be a positive power of two")
+    output.unlink(missing_ok=True)
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(
+        output, "w", allowZip64=True
+    ) as rebuilt:
+        for info in original.infolist():
+            name = _safe_member_name(info)
+            data = original.read(info)
+            cloned = _cloned_info(info)
+            if name.startswith("lib/arm64-v8a/") and name.endswith(".so"):
+                filename_bytes = len(cloned.filename.encode("utf-8"))
+                base = rebuilt.fp.tell() + 30 + filename_bytes + len(cloned.extra)
+                padding = (-base) % alignment
+                if padding and padding < 4:
+                    padding += alignment
+                if padding:
+                    if len(cloned.extra) + padding > 0xFFFF:
+                        raise InputError("APK native-entry alignment extra field is too large")
+                    cloned.extra += struct.pack("<HH", 0xFFFF, padding - 4)
+                    cloned.extra += bytes(padding - 4)
+            rebuilt.writestr(cloned, data)
+
+
 def _run_apk_validation(
     command: str,
     *,
@@ -637,24 +724,108 @@ def _run_apk_validation(
     }
 
 
-def _verify_packaged_libraries(path: Path, required: set[str]) -> None:
+def _verify_packaged_libraries(
+    path: Path,
+    required: set[str],
+    *,
+    page_compatibility: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if page_compatibility is not None:
+        page_compatibility = normalize_page_compatibility(page_compatibility)
     inventory = inventory_apk(path)
-    actual = {
-        str(item["soname"])
+    unresolved = [
+        item
+        for item in inventory["native_libraries"]
+        if item["role"] == "unresolved_or_ambiguous"
+    ]
+    arm64_items = {
+        str(item["soname"]): item
         for item in inventory["native_libraries"]
         if item["abi"] == "arm64-v8a"
     }
+    actual = set(arm64_items)
     missing = sorted(required - actual)
     if missing:
         raise ToolchainError("rebuilt APK is missing ARM64 libraries: " + ", ".join(missing))
+    audit = {
+        "status": "not_configured",
+        "native_libraries_checked": 0,
+        "native_libraries_passed": 0,
+        "native_libraries_failed": 0,
+        "unresolved_native_libraries": len(unresolved),
+        "elf_alignment": {"status": "not_configured", "reason_counts": {}},
+        "apk_entry_alignment": {"status": "not_configured", "reason_counts": {}},
+    }
+    if page_compatibility is not None and unresolved:
+        raise ToolchainError(
+            "packaged APK contains native libraries with unresolved roles: "
+            + ", ".join(sorted(str(item["path"]) for item in unresolved))
+        )
     with zipfile.ZipFile(path) as archive:
-        for soname in sorted(required):
+        for soname in sorted(actual):
             temporary = path.parent / f".verify-{_safe_library_directory(soname)}"
             _write_zip_member(archive, f"lib/arm64-v8a/{soname}", temporary)
             try:
-                _require_elf(temporary, machine="EM_AARCH64", elfclass=64)
+                audit["native_libraries_checked"] += 1
+                if page_compatibility is None:
+                    _require_elf(temporary, machine="EM_AARCH64", elfclass=64)
+                    audit["native_libraries_passed"] += 1
+                    continue
+                item = arm64_items[soname]
+                reasons: list[str] = []
+                required_entry_alignment = int(
+                    page_compatibility["required_apk_native_entry_alignment"]
+                )
+                if int(item["data_offset"]) % required_entry_alignment:
+                    reasons.append("APK_NATIVE_ENTRY_ALIGNMENT_INVALID")
+                if (
+                    page_compatibility["apk_native_libraries_uncompressed"]
+                    and item["compression"] != "stored"
+                ):
+                    reasons.append("APK_NATIVE_ENTRY_COMPRESSED")
+                elf_report = audit_native_elf(
+                    temporary,
+                    required_elf_load_alignment=int(
+                        page_compatibility["required_elf_load_alignment"]
+                    ),
+                )
+                if elf_report["status"] != "passed":
+                    reasons.extend(
+                        str(diagnostic["code"])
+                        for diagnostic in elf_report["diagnostics"]
+                    )
+                alignment_reasons = audit["apk_entry_alignment"]["reason_counts"]
+                elf_reasons = audit["elf_alignment"]["reason_counts"]
+                for reason in reasons:
+                    if reason.startswith("ELF_"):
+                        elf_reasons[reason] = elf_reasons.get(reason, 0) + 1
+                    else:
+                        alignment_reasons[reason] = alignment_reasons.get(reason, 0) + 1
+                if reasons:
+                    audit["native_libraries_failed"] += 1
+                else:
+                    audit["native_libraries_passed"] += 1
+                audit["elf_alignment"]["status"] = (
+                    "failed" if elf_reasons else "passed"
+                )
+                audit["apk_entry_alignment"]["status"] = (
+                    "failed" if alignment_reasons else "passed"
+                )
             finally:
                 temporary.unlink(missing_ok=True)
+    if page_compatibility is not None:
+        if audit["native_libraries_failed"]:
+            raise ToolchainError(
+                "packaged ARM64 native-library page audit failed: "
+                + ", ".join(
+                    sorted(
+                        set(audit["elf_alignment"]["reason_counts"])
+                        | set(audit["apk_entry_alignment"]["reason_counts"])
+                    )
+                )
+            )
+        audit["status"] = "passed"
+    return audit
 
 
 def _write_failed_report(
@@ -729,6 +900,44 @@ def _zip_member_sha256(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str:
         while chunk := handle.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _zip_member_data_offset(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> int:
+    """Return and validate a ZIP local-file data offset.
+
+    ``header_offset`` points at the local header, not the compressed bytes.
+    This check deliberately uses the local header and central-directory
+    bounds, so a cosmetic central-directory position cannot satisfy the APK
+    native-entry alignment contract.
+    """
+
+    header_offset = int(info.header_offset)
+    if header_offset < 0 or archive.fp is None:
+        raise InputError("APK entry has an invalid local-header offset")
+    archive.fp.seek(header_offset)
+    header = archive.fp.read(30)
+    if len(header) != 30 or header[:4] != b"PK\x03\x04":
+        raise InputError(f"APK entry {info.filename!r} has an invalid local header")
+    fields = struct.unpack("<4s5H3I2H", header)
+    _, _version, flags, method, _mtime, _mdate, _crc, _compressed, _size, name_len, extra_len = fields
+    if method != info.compress_type:
+        raise InputError(f"APK entry {info.filename!r} compression metadata disagrees")
+    local_name = archive.fp.read(int(name_len))
+    expected_name = info.filename.encode("utf-8" if flags & 0x800 else "cp437")
+    if local_name != expected_name:
+        raise InputError(f"APK entry {info.filename!r} local name disagrees")
+    local_extra = archive.fp.read(int(extra_len))
+    if len(local_extra) != int(extra_len):
+        raise InputError(f"APK entry {info.filename!r} local extra is truncated")
+    data_offset = header_offset + 30 + int(name_len) + int(extra_len)
+    data_end = data_offset + int(info.compress_size)
+    if data_offset < header_offset or data_end < data_offset:
+        raise InputError(f"APK entry {info.filename!r} local offset overflows")
+    if data_end > int(archive.start_dir):
+        raise InputError(f"APK entry {info.filename!r} exceeds archive bounds")
+    if not (flags & 0x8) and int(_compressed) != int(info.compress_size):
+        raise InputError(f"APK entry {info.filename!r} local size disagrees")
+    return data_offset
 
 
 def _require_elf(path: Path, *, machine: str, elfclass: int) -> None:

@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from .abi import import_lowerings_for, lowering_records
-from .errors import DependencyError, ToolchainError
+from .errors import DependencyError, ProviderError, ToolchainError
+from .layout import map_wide_source_offset
 
 _SECTION_NAME = re.compile(r"^\.[A-Za-z0-9_.+-]+$")
 _SYMBOL_NAME = re.compile(r"^[A-Za-z_.$][A-Za-z0-9_.$]*$")
@@ -56,10 +57,16 @@ def plan_module_reconstruction(
     functions: list[dict[str, Any]],
     *,
     native_ownership_plan: dict[str, Any] | None = None,
+    address_profile: str | None = None,
+    frozen_layouts: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Plan only state that can be migrated without inferring source types."""
 
     ELFFile, SymbolTableSection = _load_dependencies()
+    wide = address_profile == "wide_data64"
+    if wide and (not isinstance(frozen_layouts, dict)
+                 or frozen_layouts.get("ledger_version") != 3):
+        raise ValueError("wide module reconstruction needs the frozen version-3 ledger")
     diagnostics: list[dict[str, Any]] = []
     section_plans: list[dict[str, Any]] = []
     function_symbols = {
@@ -214,12 +221,56 @@ def plan_module_reconstruction(
                 }
             )
 
+    if wide:
+        for plan in section_plans:
+            if plan["encoding"] != "pointer_table":
+                continue
+            matches = [family for family in frozen_layouts["object_families"]
+                       if family.get("outcome") == "wide_data64"
+                       and family.get("armv7_size") == plan["source_size"]
+                       and family.get("aarch64_size") == plan["size"]
+                       and family.get("stride_facts")
+                       and all(item.get("role") == "pointer_array"
+                               for item in family["stride_facts"])]
+            if len(matches) != 1:
+                diagnostics.append(_diagnostic(
+                    "GLOBAL_POINTER_RELOCATION_UNRESOLVED",
+                    "pointer table has no unique frozen wide family",
+                    section=plan["name"],
+                ))
+            else:
+                plan["wide_family"] = matches[0]["object_family"]
+                plan["wide_layout"] = matches[0]
+
     _resolve_pointer_entries(
         section_plans,
         inventory=inventory,
         functions=functions,
         diagnostics=diagnostics,
     )
+    if wide:
+        data_symbols = {
+            str(symbol["name"])
+            for plan in section_plans
+            for symbol in plan.get("symbols", [])
+        }
+        for plan in section_plans:
+            if plan["encoding"] != "pointer_table":
+                continue
+            for entry in plan["pointer_entries"]:
+                if entry["kind"] == "null":
+                    entry["role"] = "data_pointer"
+                    continue
+                expression = entry.get("expression")
+                if not isinstance(expression, str) or expression not in data_symbols:
+                    diagnostics.append(_diagnostic(
+                        "GLOBAL_POINTER_RELOCATION_UNRESOLVED",
+                        "wide pointer slot does not resolve to reconstructed data",
+                        section=plan["name"], offset=entry["source_offset"],
+                    ))
+                else:
+                    entry["role"] = "data_pointer"
+            plan.pop("wide_layout", None)
 
     dynamic = inventory.get("dynamic", {})
     dynamic_plan = {
@@ -339,6 +390,10 @@ def plan_module_reconstruction(
         "drop_arm_unwind": drop_arm_unwind,
         "diagnostics": diagnostics,
         "resolved_eligibility_blockers": sorted(_RECONSTRUCTED_GENERIC_BLOCKERS),
+        **({"address_profile": "wide_data64",
+            "wide_layout_contract": sorted(
+                {plan["wide_family"] for plan in section_plans
+                 if "wide_family" in plan})} if wide else {}),
     }
 
 
@@ -830,6 +885,11 @@ def _locate_alloc_address(
 
 
 def _map_data_offset(plan: dict[str, Any], source_offset: int) -> int | None:
+    if "wide_layout" in plan:
+        try:
+            return map_wide_source_offset(plan["wide_layout"], source_offset)
+        except (ProviderError, KeyError, TypeError):
+            return None
     if plan.get("encoding") != "pointer_table":
         return source_offset
     if source_offset % 4:

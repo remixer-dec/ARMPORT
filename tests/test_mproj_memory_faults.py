@@ -24,6 +24,7 @@ from armport.mproj_emulator import (
     GUEST_DATA_BASE,
     MprojUnicornBoundaryRunner,
 )
+from armport.mproj_unicorn_resources import ExecutionPageGeometry
 from armport.mproj_execution_cache import MprojExecutionCache
 from armport.mproj_exit_automaton import MprojPairedExitAutomaton
 from armport.mproj_fault_scenarios import MprojFaultScenario, build_mproj_fault_scenarios
@@ -267,6 +268,16 @@ class MprojMemoryFaultTests(unittest.TestCase):
     def test_neon_multi_register_fault_restart_preserves_partial_completion(
         self,
     ) -> None:
+        self._check_neon_multi_register_fault_restart(None)
+
+    def test_neon_multi_register_fault_restart_on_synthetic_16k_host(self) -> None:
+        self._check_neon_multi_register_fault_restart(
+            ExecutionPageGeometry(host_page_size=16384)
+        )
+
+    def _check_neon_multi_register_fault_restart(
+        self, page_geometry: ExecutionPageGeometry | None
+    ) -> None:
         cases = (
             (
                 "load",
@@ -324,6 +335,7 @@ class MprojMemoryFaultTests(unittest.TestCase):
                         cache=cache,
                         source_path=source,
                         runtime_sha256="c" * 64,
+                        page_geometry=page_geometry,
                     )
                     effect_body = {
                         "side": "arm32_source",

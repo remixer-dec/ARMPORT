@@ -14,6 +14,7 @@ from typing import Any
 
 from elftools.elf.elffile import ELFFile
 
+from .address_profile import plan_address_profile
 from .contracts import TRANSLATION_CACHE_CONTRACT_VERSION
 from .extract import scan_elf
 from .io import stable_digest
@@ -37,10 +38,13 @@ from .verification_boundary import (
     ByteRange,
     FrozenTarget,
     MappedImageRegion,
+    LogicalMemoryRequirement,
     MemoryRequirement,
     ProjectedState,
     ProjectedStateComponent,
+    RelocationRequirement,
     RegionMapping,
+    RuntimeRequirement,
     SourceImage,
     SourceInstructionRange,
     SourceRegion,
@@ -304,6 +308,72 @@ class RuleVerificationBoundary:
             raise VerificationBoundaryError(
                 "DIRECT_BINDING_INVALID", "producer snapshots are incomplete"
             )
+        plan = _json_value(self.plan_record)
+        if not isinstance(plan, dict):
+            raise VerificationBoundaryError(
+                "DIRECT_BINDING_INVALID", "stored function plan is malformed"
+            )
+        # Qualification-only reference boundaries predate persisted function
+        # plans and deliberately bind the historical ``{}`` snapshot.  Keep
+        # those bytes (and therefore their replay identities) stable while
+        # retaining strict schema validation for every producer-backed plan.
+        qualification_placeholder = (
+            plan == {}
+            and self.assembler_configuration.kind == "qualification-reference"
+        )
+        profile = (
+            "compat32" if qualification_placeholder else plan_address_profile(plan)
+        )
+        expected_labels = (
+            ()
+            if qualification_placeholder
+            else (profile,) if "address_profile" in plan else ()
+        )
+        actual_labels = tuple(
+            label for label in self.target.compatibility_labels
+            if label in {"compat32", "wide_data64"}
+        )
+        if actual_labels != expected_labels:
+            raise VerificationBoundaryError(
+                "DIRECT_ADDRESS_PROFILE_MISMATCH",
+                "target profile label disagrees with the stored function plan",
+            )
+        if profile == "wide_data64":
+            try:
+                validation = json.loads(self.target.validation_identity)
+                result = _json_value(self.result_record)
+                layout_facts = validation["layout_facts"]
+                wide_plan = validation["wide_plan"]
+            except (ValueError, KeyError, TypeError) as error:
+                raise VerificationBoundaryError(
+                    "DIRECT_WIDE_CONTRACT_MISMATCH", "wide target validation is incomplete"
+                ) from error
+            if (
+                not isinstance(validation, dict)
+                or not isinstance(layout_facts, list)
+                or not isinstance(wide_plan, dict)
+                or not isinstance(result, dict)
+                or not isinstance(result.get("metadata"), dict)
+                or validation.get("wide_contract_id") != plan.get("wide_contract_id")
+                or wide_plan.get("contract_id") != plan.get("wide_contract_id")
+                or wide_plan.get("function_id") != _json_value(self.packet_record).get("function_id")
+                or stable_digest(layout_facts) != plan.get("layout_contract", {}).get("digest")
+                or validation.get("site_maps") != result.get("metadata", {}).get("wide_site_maps")
+                or validation.get("frame_contract") != result.get("metadata", {}).get("wide_frame_contract")
+                or result["metadata"].get("wide_contract_id") != plan["wide_contract_id"]
+            ):
+                raise VerificationBoundaryError(
+                    "DIRECT_WIDE_CONTRACT_MISMATCH", "wide target and producer layout disagree"
+                )
+            manifest = _json_value(self.manifest_record)
+            report = _json_value(self.object_report_record)
+            if (manifest.get("address_profile") != "wide_data64"
+                    or report.get("address_profile") != "wide_data64"
+                    or manifest.get("wide_contract_id") != plan["wide_contract_id"]
+                    or report.get("wide_contract_id") != plan["wide_contract_id"]):
+                raise VerificationBoundaryError(
+                    "DIRECT_WIDE_CONTRACT_MISMATCH", "wide manifest or object lost its module reference"
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -870,10 +940,31 @@ class RuleVerificationBoundaryAdapter:
             target=str(request.target),
             route=[str(item) for item in plan.get("route", [])],
             native_ownership=plan.get("native_ownership_contract") or None,
+            address_profile=plan.get("address_profile"),
+            wide_contract_id=plan.get("wide_contract_id"),
         )
-        if rebuilt_plan != plan or region_from_plan(plan) != request.region:
+        if (
+            rebuilt_plan != plan
+            or region_from_plan(plan) != request.region
+            or request.address_profile != plan_address_profile(plan)
+        ):
             raise VerificationBoundaryError(
                 "DIRECT_PLAN_MISMATCH", "function plan does not reconstruct exactly"
+            )
+        if request.address_profile == "wide_data64" and (
+            not isinstance(request.wide_plan, dict)
+            or request.wide_plan.get("contract_id") != plan.get("wide_contract_id")
+            or request.wide_plan.get("function_id") != packet.get("function_id")
+        ):
+            raise VerificationBoundaryError(
+                "DIRECT_WIDE_CONTRACT_MISMATCH", "wide function lacks its module contract"
+            )
+        if request.address_profile == "wide_data64" and (
+            manifest_snapshot.get("address_profile") != "wide_data64"
+            or manifest_snapshot.get("wide_contract_id") != plan.get("wide_contract_id")
+        ):
+            raise VerificationBoundaryError(
+                "DIRECT_WIDE_CONTRACT_MISMATCH", "wide manifest names another module contract"
             )
         frozen_request = EngineRequest(
             packet=packet,
@@ -883,6 +974,8 @@ class RuleVerificationBoundaryAdapter:
             layout_facts=layout_facts,
             target_style=str(request.target_style),
             target=str(request.target),
+            address_profile=request.address_profile,
+            wide_plan=_json_snapshot(request.wide_plan) if request.wide_plan is not None else None,
             prior_attempts=tuple(_json_snapshot(list(request.prior_attempts))),
             verifier_diagnostics=tuple(
                 _json_snapshot(list(request.verifier_diagnostics))
@@ -902,17 +995,20 @@ class RuleVerificationBoundaryAdapter:
             engine_identity,
         )
         _validate_direct_admission(packet, plan, result_snapshot)
+        wide = request.address_profile == "wide_data64"
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source_snapshot = root / source_elf.name
             source_snapshot.write_bytes(source_bytes)
             extracted, rejected = scan_elf(source_snapshot)
-            if rejected or len(extracted) != 1:
+            selected = [item for item in extracted
+                        if item.get("function_id") == packet.get("function_id")]
+            if rejected or len(selected) != 1 or (not wide and len(extracted) != 1):
                 raise VerificationBoundaryError(
-                    "DIRECT_SOURCE_RECONSTRUCTION", "source snapshot does not extract exactly"
+                    "DIRECT_SOURCE_RECONSTRUCTION", "source function does not extract exactly"
                 )
-            _validate_source_packet(packet, extracted[0])
+            _validate_source_packet(packet, selected[0])
             source_image, source_region = _build_source_boundary(
                 source_bytes, source_identity, packet, request.region
             )
@@ -943,17 +1039,28 @@ class RuleVerificationBoundaryAdapter:
                 source_globals=list(packet.get("global_references", [])),
                 prototype=prototype,
                 known_prototypes=module_context.get("known_prototypes", {}),
+                wide_contract={
+                    "site_maps": result_snapshot.metadata.get("wide_site_maps"),
+                    "frame_contract": result_snapshot.metadata.get("wide_frame_contract"),
+                    "packet": packet,
+                    "layouts": {"ledger_version": 3, "object_families": layout_facts},
+                    "call_edges": request.wide_plan.get("call_edges", []),
+                } if wide else None,
             )
             if (
                 report.get("status") != "passed"
                 or any(item.severity == "error" for item in diagnostics)
-                or report.get("relocations")
+                or (report.get("relocations") and not wide)
                 or first_object.read_bytes() != first_bytes
             ):
                 raise VerificationBoundaryError(
                     "DIRECT_OBJECT_VALIDATION", "adapter-owned object did not pass"
                 )
-            report = {**report, "object": "adapter-owned-object"}
+            report = {
+                **report, "object": "adapter-owned-object",
+                **({"address_profile": "wide_data64",
+                    "wide_contract_id": plan["wide_contract_id"]} if wide else {}),
+            }
             target_bytes, mappings = _resolve_target_maps(
                 first_bytes,
                 symbol=str(packet["symbol"]),
@@ -963,11 +1070,38 @@ class RuleVerificationBoundaryAdapter:
                 decoded=report.get("instructions"),
             )
 
-        memory_requirements, fault_exits = _memory_contract(
-            packet,
-            plan,
-            mappings,
-            request.module_context.get("known_prototypes", {}),
+        memory_requirements, fault_exits = (
+            _wide_memory_contract(packet, plan, mappings,
+                                  result_snapshot.metadata["wide_site_maps"])
+            if wide else _memory_contract(
+                packet, plan, mappings,
+                request.module_context.get("known_prototypes", {}),
+            )
+        )
+        if wide and any(item.get("addend", 0) != 0
+                        for item in report.get("relocations", [])):
+            raise VerificationBoundaryError(
+                "DIRECT_WIDE_RELOCATION_UNSUPPORTED", "wide relocation has an addend"
+            )
+        relocation_requirements = tuple(
+            RelocationRequirement(
+                int(item["function_offset"]), str(item["type"]), item.get("symbol")
+            )
+            for item in report.get("relocations", [])
+        ) if wide else ()
+        runtime_requirements = tuple(
+            RuntimeRequirement(
+                str(item["runtime_symbol"]), str(item["runtime_contract_id"])
+            )
+            for item in sorted(request.wide_plan.get("call_adapters", []),
+                               key=lambda item: str(item["target"]))
+            if "runtime_symbol" in item and "runtime_contract_id" in item
+        ) if wide else ()
+        wide_pointer_registers = (
+            _wide_pointer_registers(
+                packet, request.wide_plan, layout_facts,
+                module_context.get("known_prototypes", {}),
+            ) if wide else ()
         )
         config_label = _canonical_text(self.assembler_configuration.as_record())
         validation_label = _canonical_text(
@@ -979,6 +1113,14 @@ class RuleVerificationBoundaryAdapter:
                 "relocations": report.get("relocations", []),
                 "calls": report.get("calls", []),
                 "globals": report.get("global_references", []),
+                **({
+                    "wide_contract_id": plan["wide_contract_id"],
+                    "layout_facts": layout_facts,
+                    "site_maps": result_snapshot.metadata["wide_site_maps"],
+                    "frame_contract": result_snapshot.metadata["wide_frame_contract"],
+                    "wide_plan": request.wide_plan,
+                    "pointer_registers": wide_pointer_registers,
+                } if wide else {}),
             }
         )
         target = FrozenTarget.create(
@@ -992,6 +1134,7 @@ class RuleVerificationBoundaryAdapter:
                 DIRECT_RULE_SOURCE_EXECUTOR_VERSION,
                 DIRECT_RULE_TARGET_EXECUTOR_VERSION,
                 config_label,
+                *((plan_address_profile(plan),) if "address_profile" in plan else ()),
             ),
             target_bytes=target_bytes,
             executable_ranges=(ByteRange(0, len(target_bytes)),),
@@ -1006,8 +1149,8 @@ class RuleVerificationBoundaryAdapter:
             ),
             state_projection=direct_rule_state_projection(),
             memory_requirements=memory_requirements,
-            relocation_requirements=(),
-            runtime_requirements=(),
+            relocation_requirements=relocation_requirements,
+            runtime_requirements=runtime_requirements,
             executor_identity=DIRECT_RULE_TARGET_EXECUTOR_VERSION,
             artifact_identity=str(manifest_snapshot["engine_result_id"]),
             validation_identity=validation_label,
@@ -1048,6 +1191,11 @@ class RuleVerificationBoundaryAdapter:
             raise VerificationBoundaryError(
                 "DIRECT_ASSEMBLER_MISMATCH", "binding uses another assembler"
             )
+        if "wide_data64" in boundary.target.compatibility_labels:
+            raise VerificationBoundaryError(
+                "DIRECT_WIDE_EXECUTION_UNAVAILABLE",
+                "wide logical state and runtime replay are not yet bound",
+            )
         _validate_initial_memory_shape(boundary, initial_state)
         return ExecutionRequest(
             source_image=boundary.source_image,
@@ -1085,6 +1233,15 @@ class RuleVerificationBoundaryAdapter:
             or boundary.plan_record != _canonical_bytes(request.function_plan)
             or boundary.result_record != _canonical_bytes(_result_record(result))
             or boundary.manifest_record != _canonical_bytes(manifest)
+            or (
+                request.address_profile == "wide_data64"
+                and (
+                    json.loads(boundary.target.validation_identity).get("wide_plan")
+                    != request.wide_plan
+                    or json.loads(boundary.target.validation_identity).get("layout_facts")
+                    != request.layout_facts
+                )
+            )
             or engine.identity().get("configuration")
             != {"retain_target_maps": True}
         ):
@@ -1232,8 +1389,7 @@ def _validate_producer_contract(
         if isinstance(value, dict) and function_id in value
         else value
     )
-    expected_source_digest = stable_digest(
-        {
+    source_body = {
             "packet": request.packet,
             "function_plan": request.function_plan,
             "layout_facts": request.layout_facts,
@@ -1251,7 +1407,9 @@ def _validate_producer_contract(
             "engines": [engine_identity],
             "cache_contract_version": TRANSLATION_CACHE_CONTRACT_VERSION,
         }
-    )
+    if "address_profile" in request.function_plan:
+        source_body["address_profile"] = plan_address_profile(request.function_plan)
+    expected_source_digest = stable_digest(source_body)
     output_digest = stable_digest(
         {
             "status": result.status,
@@ -1320,6 +1478,7 @@ def _validate_direct_admission(
 ) -> None:
     ownership = plan.get("native_ownership_contract") or {}
     rules = result.metadata.get("matched_rules")
+    wide = plan_address_profile(plan) == "wide_data64"
     allowed_prefixes = (
         "scalar.",
         "flags.",
@@ -1327,7 +1486,19 @@ def _validate_direct_admission(
         "predicate.",
         "memory.",
         "return.",
+        *(("wide.",) if wide else ()),
     )
+    if wide and (
+        not isinstance(plan.get("wide_contract_id"), str)
+        or not plan["wide_contract_id"]
+        or not isinstance(result.metadata.get("wide_site_maps"), list)
+        or result.metadata.get("wide_contract_id") != plan["wide_contract_id"]
+        or len(result.metadata["wide_site_maps"]) != len(packet.get("instructions", []))
+        or not isinstance(result.metadata.get("wide_frame_contract"), dict)
+    ):
+        raise VerificationBoundaryError(
+            "DIRECT_WIDE_CONTRACT_MISMATCH", "wide target site or frame contract is missing"
+        )
     if (
         result.metadata.get("rule_set") != RULE_ENGINE_VERSION
         or result.metadata.get("deterministic") is not True
@@ -1346,8 +1517,8 @@ def _validate_direct_admission(
         )
         or not isinstance(result.metadata.get("target_maps"), list)
         or not result.metadata["target_maps"]
-        or packet.get("calls")
-        or packet.get("global_references")
+        or (packet.get("calls") and not wide)
+        or (packet.get("global_references") and not wide)
         or packet.get("has_indirect_control_flow")
         or packet.get("has_switch")
         or packet.get("has_simd")
@@ -1551,6 +1722,126 @@ def _resolve_target_maps(
         decoded=decoded,
         error_prefix="DIRECT_TARGET",
     )
+
+
+def _wide_memory_contract(
+    packet: dict[str, Any],
+    plan: dict[str, Any],
+    mappings: tuple[RegionMapping, ...],
+    site_maps: list[dict[str, Any]],
+) -> tuple[tuple[MemoryRequirement, ...], tuple[TypedExit, ...]]:
+    ids = {
+        int(item["offset"]): str(item["instruction_id"])
+        for item in plan["instructions"]
+    }
+    mapping_by_id = {
+        source_id: mapping
+        for mapping in mappings
+        for source_id in mapping.source_instruction_ids
+    }
+    instruction_by_offset = {
+        item["offset"]: item for item in packet["instructions"]
+    }
+    requirements: list[MemoryRequirement] = []
+    exits: list[TypedExit] = []
+    for site in site_maps:
+        source_id = ids.get(site.get("source_offset"))
+        mapping = mapping_by_id.get(source_id or "")
+        padding = site.get("padding_contract")
+        if padding is not None:
+            if (not isinstance(padding, dict) or mapping is None
+                    or not isinstance(padding.get("object_family"), str)
+                    or type(padding.get("element_count")) is not int
+                    or type(padding.get("target_stride")) is not int):
+                raise VerificationBoundaryError(
+                    "DIRECT_WIDE_MEMORY_CONTRACT", "padding has no mapped allocation owner"
+                )
+            requirements.append(MemoryRequirement(
+                f"padding:{source_id}", ("write",), None,
+                f"wide-padding:{padding['object_family']}:"
+                f"{padding['element_count']}:{padding['target_stride']}",
+            ))
+            exits.append(TypedExit(
+                f"fault:padding:{source_id}", "memory_fault",
+                mapping.target_range.start,
+            ))
+        memory = site.get("memory_contract")
+        if memory is None:
+            continue
+        family = site.get("object_families")
+        instruction = instruction_by_offset.get(site.get("source_offset"))
+        if (not isinstance(memory, dict) or mapping is None
+                or not isinstance(family, list)
+                or memory.get("object_family") not in family
+                or instruction is None
+                or instruction.get("mnemonic") not in {"ldr", "str"}
+                or memory.get("role") not in {"pointer", "signed_integer",
+                                               "unsigned_integer", "size"}
+                or type(memory.get("source_layout_offset")) is not int
+                or type(memory.get("target_offset")) is not int):
+            raise VerificationBoundaryError(
+                "DIRECT_WIDE_MEMORY_CONTRACT", "wide memory site has no exact layout owner"
+            )
+        direction = "read" if instruction["mnemonic"] == "ldr" else "write"
+        requirements.append(LogicalMemoryRequirement(
+            requirement_id=f"memory:{source_id}", permissions=(direction,),
+            byte_range=None,
+            contract_label=(f"wide-layout:{memory['object_family']}:"
+                            f"{memory['role']}:{memory['source_layout_offset']}:"
+                            f"{memory['target_offset']}:"
+                            f"{('field' if memory.get('target_stride') is None else 'array-' + str(memory['target_stride']))}"),
+            logical_family=str(memory["object_family"]),
+            logical_range=ByteRange(
+                int(memory["source_layout_offset"]),
+                int(memory["source_layout_offset"]) + 4,
+            ),
+        ))
+        exits.append(TypedExit(
+            f"fault:{source_id}", "memory_fault", mapping.target_range.start,
+        ))
+    return tuple(requirements), tuple(exits)
+
+
+def _wide_pointer_registers(
+    packet: dict[str, Any], wide_plan: object, layout_facts: list[dict[str, Any]],
+    prototypes: object,
+) -> dict[str, list[int]]:
+    """Freeze exact entry and return roles from deterministic wide dataflow."""
+
+    if not isinstance(wide_plan, dict) or not isinstance(prototypes, dict):
+        raise VerificationBoundaryError(
+            "DIRECT_WIDE_CONTRACT_MISMATCH", "pointer role inputs are malformed"
+        )
+    from .rule_wide import _prototype, _role_states, _site_index
+
+    instructions = packet.get("instructions", [])
+    if not isinstance(instructions, list) or not instructions:
+        raise VerificationBoundaryError(
+            "DIRECT_WIDE_CONTRACT_MISMATCH", "wide function has no role states"
+        )
+    by_offset = {int(item["offset"]): item for item in instructions}
+    sites = _site_index(wide_plan, packet, by_offset)
+    layouts = {str(item["object_family"]): item for item in layout_facts}
+    own = _prototype(prototypes, str(packet["symbol"]).split("@", 1)[0])
+    states = _role_states(instructions, sites, layouts, prototypes, own)
+
+    def pointer_indexes(state: dict[str, str]) -> list[int]:
+        return sorted(
+            int(name[1:]) for name, role in state.items()
+            if role == "pointer" and name in {f"r{index}" for index in range(13)}
+        )
+
+    entry = pointer_indexes(states[min(states)])
+    returns = [
+        pointer_indexes(states[int(item["offset"])])
+        for item in instructions
+        if normalize_rule_mnemonic(str(item.get("mnemonic", ""))) == "bx"
+    ]
+    if not returns or any(value != returns[0] for value in returns[1:]):
+        raise VerificationBoundaryError(
+            "DIRECT_WIDE_CONTRACT_MISMATCH", "return pointer roles are ambiguous"
+        )
+    return {"entry": entry, "exit": returns[0]}
 
 
 def _memory_contract(
@@ -1784,11 +2075,15 @@ def _target_record(value: FrozenTarget) -> dict[str, Any]:
                 "permissions": list(item.permissions),
                 "byte_range": asdict(item.byte_range) if item.byte_range else None,
                 "contract_label": item.contract_label,
+                **({
+                    "logical_family": item.logical_family,
+                    "logical_range": asdict(item.logical_range),
+                } if isinstance(item, LogicalMemoryRequirement) else {}),
             }
             for item in value.memory_requirements
         ],
-        "relocation_requirements": [],
-        "runtime_requirements": [],
+        "relocation_requirements": [asdict(item) for item in value.relocation_requirements],
+        "runtime_requirements": [asdict(item) for item in value.runtime_requirements],
         "executor_identity": value.executor_identity,
         "artifact_identity": value.artifact_identity,
         "validation_identity": value.validation_identity,
@@ -1830,16 +2125,28 @@ def _target_from_record(value: object) -> FrozenTarget:
                 )
             ),
             memory_requirements=tuple(
-                MemoryRequirement(
-                    item["requirement_id"],
-                    tuple(item["permissions"]),
+                (LogicalMemoryRequirement(
+                    requirement_id=item["requirement_id"],
+                    permissions=tuple(item["permissions"]),
+                    byte_range=None,
+                    contract_label=item["contract_label"],
+                    logical_family=item["logical_family"],
+                    logical_range=ByteRange(**item["logical_range"]),
+                ) if "logical_family" in item else MemoryRequirement(
+                    item["requirement_id"], tuple(item["permissions"]),
                     ByteRange(**item["byte_range"]) if item["byte_range"] else None,
                     item["contract_label"],
-                )
+                ))
                 for item in value["memory_requirements"]
             ),
-            relocation_requirements=(),
-            runtime_requirements=(),
+            relocation_requirements=tuple(
+                RelocationRequirement(**item)
+                for item in value["relocation_requirements"]
+            ),
+            runtime_requirements=tuple(
+                RuntimeRequirement(**item)
+                for item in value["runtime_requirements"]
+            ),
             executor_identity=str(value["executor_identity"]),
             artifact_identity=str(value["artifact_identity"]),
             validation_identity=str(value["validation_identity"]),

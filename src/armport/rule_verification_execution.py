@@ -34,6 +34,7 @@ from unicorn import (
 )
 from unicorn import arm64_const, arm_const
 
+from .mproj_unicorn_resources import ExecutionPageGeometry
 from .rule_verification_adapter import (
     DIRECT_RULE_SOURCE_EXECUTOR_VERSION,
     DIRECT_RULE_TARGET_EXECUTOR_VERSION,
@@ -101,8 +102,20 @@ class _ExecutionTrace:
 class DirectRuleExecutors:
     """Create a fresh architecture-specific engine for every execution."""
 
-    def __init__(self, boundary: RuleVerificationBoundary) -> None:
+    def __init__(
+        self,
+        boundary: RuleVerificationBoundary,
+        *,
+        page_geometry: ExecutionPageGeometry | None = None,
+    ) -> None:
+        geometry = page_geometry or ExecutionPageGeometry.from_runtime()
+        if geometry.mapping_granule != _PAGE_SIZE or geometry.guest_page_size != _PAGE_SIZE:
+            raise VerificationBoundaryError(
+                "DIRECT_PAGE_GEOMETRY_UNSUPPORTED",
+                "direct Unicorn execution requires 4 KiB mapping and guest pages",
+            )
         self.boundary = boundary
+        self.page_geometry = geometry
 
     def execute_source(self, request: ExecutionRequest) -> DirectRuleRawObservation:
         self._validate_request(request)
@@ -131,8 +144,21 @@ class DirectRuleExecutors:
 class DirectRuleObservationConverter:
     """Validate each raw side and project the shared architectural contract."""
 
-    def __init__(self, boundary: RuleVerificationBoundary) -> None:
+    def __init__(
+        self,
+        boundary: RuleVerificationBoundary,
+        *,
+        source_executor_identity: str = DIRECT_RULE_SOURCE_EXECUTOR_VERSION,
+        target_executor_identity: str = DIRECT_RULE_TARGET_EXECUTOR_VERSION,
+    ) -> None:
+        if not source_executor_identity or not target_executor_identity:
+            raise VerificationBoundaryError(
+                "DIRECT_EXECUTOR_IDENTITY_INVALID",
+                "provider executor identities must be nonempty",
+            )
         self.boundary = boundary
+        self.source_executor_identity = source_executor_identity
+        self.target_executor_identity = target_executor_identity
 
     def convert_observation(
         self,
@@ -145,14 +171,16 @@ class DirectRuleObservationConverter:
             not isinstance(raw_observation, DirectRuleRawObservation)
             or raw_observation.side != side
             or not isinstance(request.initial_state, DirectRuleInitialState)
+            or request.source_executor_identity != self.source_executor_identity
+            or request.target.executor_identity != self.target_executor_identity
         ):
             raise VerificationBoundaryError(
                 "DIRECT_OBSERVATION_INVALID", "raw observation side is invalid"
             )
         expected_executor = (
-            DIRECT_RULE_SOURCE_EXECUTOR_VERSION
+            self.source_executor_identity
             if side == "source"
-            else DIRECT_RULE_TARGET_EXECUTOR_VERSION
+            else self.target_executor_identity
         )
         if raw_observation.executor_identity != expected_executor:
             raise VerificationBoundaryError(
@@ -787,6 +815,7 @@ def _execute_to_sentinel(
     instruction_limit: int,
     boundary: RuleVerificationBoundary,
     side: Literal["source", "target"],
+    access_validator: Callable[[str, int, int], str | None] | None = None,
 ) -> tuple[
     int,
     int,
@@ -828,8 +857,20 @@ def _execute_to_sentinel(
         user_data: object,
     ) -> None:
         del user_data
-        source_id = _source_id_for_pc(boundary, side, trace.current_pc)
         direction = "write" if access == UC_MEM_WRITE else "read"
+        if access_validator is not None:
+            fault_class = access_validator(direction, address, size)
+            if fault_class == "__ignore__":
+                return
+        source_id = _source_id_for_pc(boundary, side, trace.current_pc)
+        if access_validator is not None:
+            if fault_class is not None:
+                trace.fault = (
+                    source_id, direction, size, address, fault_class,
+                    int(trace.current_pc or 0),
+                )
+                uc.emu_stop()
+                return
         observed_value = (
             value & ((1 << (size * 8)) - 1)
             if direction == "write"
@@ -854,10 +895,19 @@ def _execute_to_sentinel(
             if access in {UC_MEM_READ_UNMAPPED, UC_MEM_READ_PROT}
             else "write"
         )
-        fault_class = (
+        physical_class = (
             "unmapped"
             if access in {UC_MEM_READ_UNMAPPED, UC_MEM_WRITE_UNMAPPED}
             else "permission"
+        )
+        declared_class = (
+            access_validator(direction, address, size)
+            if access_validator is not None else None
+        )
+        fault_class = (
+            declared_class
+            if declared_class not in {None, "__ignore__"}
+            else physical_class
         )
         trace.fault = (
             source_id,
@@ -891,6 +941,8 @@ def _execute_to_sentinel(
         raise VerificationBoundaryError(
             "DIRECT_INSTRUCTION_LIMIT", "instruction limit was reached"
         )
+    if trace.fault is not None and observed_exit is None:
+        observed_exit = int(trace.current_pc or 0)
     if observed_entry is None or observed_exit is None:
         raise VerificationBoundaryError(
             "DIRECT_UNEXPECTED_EXIT", "execution did not reach its return sentinel"
@@ -971,8 +1023,9 @@ def _source_id_for_pc(
     else:
         offset = pc - _TARGET_CODE_BASE
         memory_ids = {
-            item.requirement_id.removeprefix("memory:")
+            item.requirement_id.split(":", 1)[1]
             for item in boundary.target.memory_requirements
+            if item.requirement_id.startswith(("memory:", "padding:"))
         }
         owners = [
             source_id

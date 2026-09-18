@@ -1263,7 +1263,7 @@ def execute_integration_run(
                         # Resume binds the top-level stage; phase explains the
                         # active denominator and forward/reverse progress resets.
                         stage=stage,
-                        phase=str(event.get("stage", stage)),
+                        phase=str(event.get("phase", event.get("stage", stage))),
                         status="running",
                         progress=ProgressSnapshot(
                             items_completed=int(event["items_completed"]),

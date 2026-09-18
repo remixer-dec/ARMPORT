@@ -31,7 +31,7 @@ from .mproj_entry_contracts import (
     unit_allows_recovered_entry_equations as _unit_allows_recovered_equations,
 )
 from .mproj_memory_events import arm_condition_holds
-from .mproj_unicorn_resources import _measured
+from .mproj_unicorn_resources import _measured, checked_memory_interval
 from .mproj_verification_ir import MprojCutpointKind, MprojVerificationUnit
 
 
@@ -931,18 +931,22 @@ def _materialize_solved_access_pages(
     memory = list(state.memory)
     elf_values = tuple(elf_regions)
     for address, width in accesses:
-        if width <= 0 or address < 0 or address + width > 0x1_0000_0000:
+        try:
+            interval = checked_memory_interval(
+                address, width, alignment=PAGE_SIZE,
+                upper_bound=0x1_0000_0000,
+            )
+        except (ValueError, OverflowError) as error:
             raise MprojCacheError(
                 "MPROJ_UNIT_MEMORY_STATE: solved address is outside ARM32"
-            )
+            ) from error
         if any(
             region.start <= address
-            and address + width <= region.start + len(region.data)
+            and interval.logical_end <= region.start + len(region.data)
             for region in memory
         ):
             continue
-        start = address & ~(PAGE_SIZE - 1)
-        end = (address + width + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+        start, end = interval.mapping_start, interval.mapping_end
         overlaps = [
             (index, region)
             for index, region in enumerate(memory)

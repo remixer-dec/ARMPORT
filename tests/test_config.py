@@ -24,6 +24,44 @@ from .helpers import write_arm_elf
 
 
 class ReleaseConfigTests(unittest.TestCase):
+    def test_address_profile_is_optional_and_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            profile = Path(temporary) / "release.json"
+            for selection, expected in ((None, None), ("compat32", "compat32"), ("wide_data64", "wide_data64")):
+                translation = {} if selection is None else {"address_profile": selection}
+                profile.write_text(
+                    json.dumps({"schema_version": 1, "translation": translation}),
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    load_run_config(profile).settings.get("address_profile"), expected
+                )
+            for selection in ("wide", "", 4, None):
+                profile.write_text(
+                    json.dumps({"schema_version": 1, "translation": {"address_profile": selection}}),
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(InputError, "address_profile"):
+                    load_run_config(profile)
+        self.assertIsNone(build_parser().parse_args(["run", "input.so"]).address_profile)
+        self.assertEqual(
+            build_parser().parse_args(["translate", "functions.jsonl", "--context", "context.json", "--layout-candidates", "candidates.json", "-o", "out", "--address-profile", "wide_data64"]).address_profile,
+            "wide_data64",
+        )
+        self.assertEqual(
+            build_parser().parse_args([
+                "analyze", "functions.jsonl", "-o", "out",
+                "--address-profile", "wide_data64",
+            ]).address_profile,
+            "wide_data64",
+        )
+        self.assertEqual(
+            build_parser().parse_args([
+                "run", "input.so", "--runtime-compiler", "clang",
+            ]).runtime_compiler,
+            "clang",
+        )
+
     def test_loads_strict_profile_and_resolves_relative_paths(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

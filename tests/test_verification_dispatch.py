@@ -12,6 +12,7 @@ from armport.mproj_verification_ir import (
 from armport.verification_boundary import VerificationBoundaryError
 from armport.verification_dispatch import (
     measure_verification_exact_pc_gate,
+    summarize_profile_exact_pc_coverage,
     validate_verification_evidence,
 )
 from armport.verification_evidence import (
@@ -23,6 +24,54 @@ from .mproj_support.units import _unit_evidence, _verification_unit
 
 
 class VerificationDispatchTests(unittest.TestCase):
+    def test_w50_profile_exact_pc_namespaces_do_not_sum_overlap(self) -> None:
+        compat32 = (("source-a", "pc-0"), ("source-a", "pc-1"))
+        wide = (("source-a", "pc-1"), ("source-a", "pc-2"))
+
+        separate = summarize_profile_exact_pc_coverage(
+            compat32_exact_pc_keys=compat32,
+            wide_data64_exact_pc_keys=wide,
+        )
+        self.assertEqual(
+            separate["policy"],
+            "separate_profile_namespaces_no_summed_overlap",
+        )
+        self.assertEqual(separate["compat32"]["exact_pcs"], 2)
+        self.assertEqual(separate["wide_data64"]["exact_pcs"], 2)
+        self.assertEqual(separate["overlap"]["exact_pcs"], 1)
+        self.assertEqual(separate["labeled_union"], {"status": "not_requested"})
+
+        union = summarize_profile_exact_pc_coverage(
+            compat32_exact_pc_keys=compat32,
+            wide_data64_exact_pc_keys=wide,
+            include_labeled_union=True,
+        )
+        self.assertEqual(
+            union["labeled_union"],
+            {
+                "status": "measured",
+                "label": "compat32_or_wide_data64",
+                "exact_pcs": 3,
+            },
+        )
+        self.assertNotEqual(
+            union["labeled_union"]["exact_pcs"],
+            union["compat32"]["exact_pcs"]
+            + union["wide_data64"]["exact_pcs"],
+        )
+
+        missing = summarize_profile_exact_pc_coverage(
+            wide_data64_exact_pc_keys=wide,
+            include_labeled_union=True,
+        )
+        self.assertEqual(missing["compat32"]["status"], "not_supplied")
+        self.assertEqual(missing["overlap"]["status"], "not_computable")
+        self.assertEqual(missing["labeled_union"]["status"], "unavailable")
+        with self.assertRaisesRegex(ValueError, "string pairs"):
+            summarize_profile_exact_pc_coverage(
+                compat32_exact_pc_keys=(("source-a", ""),),
+            )
+
     def test_shared_predicates_require_exact_proof_and_union_overlaps(self) -> None:
         self.assertTrue(
             promotion_proof_is_complete(

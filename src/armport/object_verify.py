@@ -6,9 +6,12 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+import re
 
 from .abi import equivalent_target
 from .errors import DependencyError
+from .errors import ProviderError
+from .layout import map_wide_source_offset
 from .models import CheckDiagnostic
 
 _CALL_RELOCATIONS = {"R_AARCH64_CALL26", "R_AARCH64_JUMP26"}
@@ -52,6 +55,7 @@ def inspect_function_object(
     entry_symbols: list[str] | None = None,
     stateful_entries: list[dict[str, Any]] | None = None,
     alias_symbols: list[str] | None = None,
+    wide_contract: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[CheckDiagnostic]]:
     """Disassemble one ET_REL function and check its real CFG and relocations."""
 
@@ -393,7 +397,9 @@ def inspect_function_object(
                     instructions,
                     relocation_by_offset=relocation_by_offset,
                     prototype=prototype or {},
-                    known_prototypes=known_prototypes or {},
+                    known_prototypes=_wide_runtime_prototypes(
+                        known_prototypes or {}, wide_contract
+                    ),
                     constants=constants,
                 )
             )
@@ -405,7 +411,9 @@ def inspect_function_object(
                 }
             )
             report["calls"] = calls
-            diagnostics.extend(_check_call_set(source_calls, calls))
+            diagnostics.extend(_check_call_set(
+                _wide_expected_calls(source_calls, wide_contract), calls
+            ))
             globals_used = sorted(
                 {
                     str(item["symbol"])
@@ -419,6 +427,11 @@ def inspect_function_object(
             diagnostics.extend(
                 _check_global_set(source_globals or [], globals_used)
             )
+            if wide_contract is not None:
+                diagnostics.extend(_check_wide_object_sites(
+                    report["instructions"], relocations, wide_contract,
+                    function_size=size,
+                ))
     except (OSError, ValueError, TypeError, KeyError) as error:
         diagnostics.append(
             _error("object_inspection_failed", f"cannot inspect object: {error}")
@@ -431,6 +444,455 @@ def inspect_function_object(
     )
     report["diagnostics"] = [item.to_dict() for item in diagnostics]
     return report, _deduplicate(diagnostics)
+
+
+def _check_wide_object_sites(
+    instructions: list[dict[str, Any]], relocations: list[dict[str, Any]],
+    contract: dict[str, Any], *, function_size: int,
+) -> list[CheckDiagnostic]:
+    """Check encoded site widths and size rewrites against the frozen v3 map."""
+    errors: list[CheckDiagnostic] = []
+    maps = contract.get("site_maps")
+    packet = contract.get("packet")
+    layouts = contract.get("layouts")
+    if not isinstance(maps, list) or not isinstance(packet, dict) or not isinstance(layouts, dict) or layouts.get("ledger_version") != 3:
+        return [_error("object_wide_contract_missing", "wide object lacks a version-3 site contract")]
+    source = {int(item["offset"]): item for item in packet.get("instructions", [])}
+    expected_edges = {
+        (item.get("function_id"), item.get("source_offset")): item
+        for item in contract.get("call_edges", [])
+        if isinstance(item, dict)
+    }
+    families = {item["object_family"]: item for item in layouts.get("object_families", [])}
+    decoded_by_offset = {int(item["offset"]): item for item in instructions}
+    allocation_by_id: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    copy_by_id: dict[str, list[dict[str, Any]]] = {}
+    for family in families.values():
+        for fact in family.get("allocation_facts", []):
+            allocation_by_id.setdefault(fact["site_id"], []).append((family, fact))
+        for fact in family.get("copy_facts", []):
+            copy_by_id.setdefault(fact["site_id"], []).append(fact)
+    if len(maps) != len(source) or len(source) != len(packet.get("instructions", [])):
+        return [_error("object_wide_site_cover", "wide site map does not cover every source instruction")]
+    ordered = sorted(maps, key=lambda item: item.get("start_offset", -1))
+    if "frame_contract" in contract:
+        errors.extend(_check_wide_frame(
+            instructions, ordered, packet, contract["frame_contract"]
+        ))
+    preceding_end: int | None = None
+    for site in ordered:
+        offset = site.get("source_offset")
+        start, end = site.get("start_offset"), site.get("end_offset")
+        if (type(offset) is not int or offset not in source
+                or type(start) is not int or type(end) is not int
+                or start < 0 or end <= start or end > function_size
+                or start % 4 or end % 4
+                or preceding_end is not None and start != preceding_end):
+            errors.append(_error("object_wide_site_cover", "wide site range is missing or overlapping"))
+            break
+        preceding_end = end
+        segment = [decoded_by_offset.get(position)
+                   for position in range(start, end, 4)]
+        if any(item is None for item in segment):
+            errors.append(_error("object_wide_site_cover", "encoded site length disagrees with the map"))
+            continue
+        instruction = source[offset]
+        mnemonic = str(instruction.get("mnemonic", "")).lower().removesuffix(".w")
+        if mnemonic == "mov":
+            source_operands = instruction.get("operands", [])
+            if (len(source_operands) == 2
+                    and source_operands[0].get("type") == "register"
+                    and source_operands[1].get("type") == "register"):
+                move = site.get("move_contract")
+                if (not isinstance(move, dict)
+                        or move.get("destination_register") != source_operands[0].get("name")
+                        or move.get("source_register") != source_operands[1].get("name")
+                        or move.get("width") not in {"x", "w"}):
+                    errors.append(_error("object_wide_move_contract", "register move lacks its frozen width"))
+                else:
+                    width = move["width"]
+                    destination = _wide_target_register(move["destination_register"], width)
+                    origin = _wide_target_register(move["source_register"], width)
+                    if (destination is None or origin is None or len(segment) != 1
+                            or segment[0]["mnemonic"] != "mov"
+                            or segment[0]["operands"].lower() != f"{destination}, {origin}"):
+                        errors.append(_error("object_wide_move_width", "encoded register move differs from its frozen width"))
+            elif (len(source_operands) == 2
+                    and source_operands[0].get("type") == "register"
+                    and source_operands[1].get("type") == "immediate"
+                    and site.get("rule_id") == "wide.scalar.constant"):
+                register = source_operands[0].get("name")
+                value = source_operands[1].get("value")
+                if (not isinstance(register, str)
+                        or not re.fullmatch(r"r(?:[0-9]|1[01])", register)
+                        or type(value) is not int):
+                    errors.append(_error("object_wide_scalar_constant", "source scalar constant is invalid"))
+                else:
+                    number = int(register[1:])
+                    mapped_register = f"w{number if number < 4 else number + 15}"
+                    if _wide_site_constant(segment, mapped_register) != value:
+                        errors.append(_error("object_wide_scalar_constant", "encoded scalar constant differs from the source site"))
+        if site.get("rule_id") == "wide.pointer_bias":
+            operands = instruction.get("operands", [])
+            bias = site.get("pointer_bias_contract")
+            if (mnemonic not in {"add", "sub"} or len(operands) != 3
+                    or not isinstance(bias, dict)
+                    or bias.get("destination_register") != operands[0].get("name")
+                    or bias.get("source_register") != operands[1].get("name")
+                    or type(bias.get("target_delta")) is not int
+                    or not 0 <= bias["target_delta"] <= 4095):
+                errors.append(_error("object_wide_pointer_bias", "pointer bias lacks its frozen register and displacement"))
+            else:
+                destination = _wide_target_register(bias["destination_register"], "x")
+                origin = _wide_target_register(bias["source_register"], "x")
+                if (destination is None or origin is None or len(segment) != 1
+                        or segment[0]["mnemonic"] != mnemonic
+                        or not re.fullmatch(
+                            rf"{destination},\s*{origin},\s*#(?:0x[0-9a-f]+|\d+)",
+                            segment[0]["operands"].lower(),
+                        )
+                        or int(segment[0]["operands"].rsplit("#", 1)[1], 0)
+                        != bias["target_delta"]):
+                    errors.append(_error("object_wide_pointer_bias", "encoded pointer bias changes its X-width path"))
+        if mnemonic in {"ldr", "str"}:
+            memory = site.get("memory_contract")
+            if (not isinstance(memory, dict)
+                    or memory.get("object_family") not in site.get("object_families", [])):
+                errors.append(_error("object_wide_memory_contract", "memory site has no unique family"))
+                continue
+            family = families.get(memory["object_family"])
+            if family is None:
+                errors.append(_error("object_wide_memory_contract", "memory family is absent from ledger"))
+                continue
+            # AArch64 assemblers encode an unaligned scaled access as LDUR/STUR.
+            # It is still the same memory operation and must be checked against
+            # the frozen field offset and register width.
+            access_mnemonics = {mnemonic, "ldur" if mnemonic == "ldr" else "stur"}
+            accesses = [item for item in segment
+                        if item["mnemonic"] in access_mnemonics]
+            role = memory.get("role")
+            operands = instruction.get("operands", [])
+            source_memory = operands[1] if len(operands) > 1 else {}
+            source_offset = memory.get("source_layout_offset")
+            base_bias = memory.get("source_base_bias")
+            if (not isinstance(source_memory, dict)
+                    or type(source_offset) is not int or type(base_bias) is not int
+                    or type(source_memory.get("displacement")) is not int
+                    or source_offset != base_bias + source_memory["displacement"]):
+                errors.append(_error("object_wide_memory_contract", "source memory site disagrees with the map"))
+                continue
+            expected_width = "x" if role == "pointer" else "w"
+            if len(accesses) != 1 or not accesses[0]["operands"].startswith(expected_width):
+                errors.append(_error("object_wide_data_width", "encoded memory value has the wrong X/W width"))
+            stride = memory.get("target_stride")
+            if stride is None:
+                target_offset = memory.get("target_offset")
+                field = next((field for field in family.get("fields", [])
+                              if field.get("armv7_offset") == source_offset
+                              and field.get("role") == role), None)
+                try:
+                    expected_offset = field["aarch64_offset"] - map_wide_source_offset(family, base_bias) if field else None
+                except ProviderError:
+                    expected_offset = None
+                if type(target_offset) is not int or target_offset != expected_offset:
+                    errors.append(_error("object_wide_memory_contract", "target field offset is unbound"))
+                if accesses:
+                    match = re.search(r"\[[^\]]*,\s*#(0x[0-9a-f]+|\d+)\]", accesses[0]["operands"], re.I)
+                    actual_offset = int(match.group(1), 0) if match else 0
+                    if actual_offset != target_offset:
+                        errors.append(_error("object_wide_field_offset", "encoded field offset differs from the frozen map"))
+            elif stride not in {fact.get("aarch64_stride") for fact in family.get("stride_facts", [])}:
+                errors.append(_error("object_wide_array_stride", "array stride differs from the frozen map"))
+            elif stride == 8 and not any("uxtw #3" in item["operands"] for item in segment):
+                errors.append(_error("object_wide_array_stride", "eight-byte pointer stride is absent"))
+        if mnemonic == "bl":
+            target = (instruction.get("operands") or [{}])[0].get("label")
+            runtime_call = site.get("call_contract")
+            boundary = site.get("boundary_contract")
+            if (not isinstance(boundary, dict)
+                    or boundary.get("source_symbol") != target
+                    or boundary.get("source_offset") != offset
+                    or boundary.get("boundary_class") not in {
+                        "translated_wide_internal", "native_pointer_only", "native_layout_adapter",
+                    }
+                    or not isinstance(boundary.get("target_symbol"), str)):
+                errors.append(_error("object_wide_call_boundary", "call has no exact frozen boundary"))
+                boundary = None
+            elif expected_edges and expected_edges.get((packet.get("function_id"), offset)) != boundary:
+                errors.append(_error("object_wide_call_boundary", "call conversion differs from the frozen edge"))
+            runtime_targets = {"malloc", "calloc", "realloc", "free"}
+            if target in runtime_targets:
+                if (
+                    not isinstance(runtime_call, dict)
+                    or runtime_call.get("original_symbol") != target
+                    or not isinstance(runtime_call.get("runtime_symbol"), str)
+                    or not isinstance(runtime_call.get("runtime_contract_id"), str)
+                    or not isinstance(runtime_call.get("object_family"), str)
+                    or type(runtime_call.get("family_tag")) is not int
+                    or type(runtime_call.get("flags")) is not int
+                ):
+                    errors.append(_error(
+                        "object_wide_runtime_contract",
+                        "allocator call has no frozen runtime binding",
+                    ))
+                    expected_target = target
+                else:
+                    expected_target = runtime_call["runtime_symbol"]
+            else:
+                if runtime_call is not None:
+                    errors.append(_error(
+                        "object_wide_runtime_contract",
+                        "non-runtime call carries an allocator binding",
+                    ))
+                expected_target = boundary["target_symbol"] if boundary else target
+                if boundary and boundary.get("adapter_id") is not None:
+                    signature = boundary.get("target_signature")
+                    rules = boundary.get("argument_rules")
+                    if (not isinstance(signature, dict) or not isinstance(rules, list)
+                            or len(rules) != len(signature.get("arguments", []))):
+                        errors.append(_error("object_wide_call_boundary", "adapter signature is incomplete"))
+                    else:
+                        for index, (role, rule) in enumerate(zip(signature["arguments"], rules)):
+                            if role == "native_size" and boundary.get("size_argument") == index:
+                                count = boundary.get("source_byte_count")
+                                maximum = boundary.get("max_bytes")
+                                if (type(count) is not int or type(maximum) is not int
+                                        or not 0 <= count <= maximum <= 0xffffffff
+                                        or _wide_site_constant(segment, f"w{index}") != count):
+                                    errors.append(_error(
+                                        "object_wide_byte_count", "encoded call count differs from the frozen bound"
+                                    ))
+                            if role == "native_size" and not any(
+                                (item["mnemonic"] in {"uxtw", "ubfm"}
+                                 and re.fullmatch(
+                                     rf"x{index},\s*w{index}(?:,.*)?", item["operands"]
+                                 ))
+                                or (item["mnemonic"] == "mov"
+                                    and re.fullmatch(
+                                        rf"w{index},\s*w{index}", item["operands"]
+                                    ))
+                                for item in segment
+                            ):
+                                errors.append(_error(
+                                    "object_wide_size_extension", "native size lacks the declared zero extension"
+                                ))
+                            if role == "data_pointer64" and any(
+                                re.search(rf"\bw{index}\b", item["operands"])
+                                and item["mnemonic"] not in {"cmp", "tst"}
+                                for item in segment
+                            ):
+                                errors.append(_error(
+                                    "object_wide_call_argument_width", "wide call argument is written through W"
+                                ))
+            calls = [item for item in relocations
+                     if item.get("type") == "R_AARCH64_CALL26"
+                     and start <= item.get("function_offset", -1) < end]
+            if len(calls) != 1 or calls[0].get("symbol") != expected_target:
+                errors.append(_error("object_wide_call_relocation", "wide call has no exact relocation"))
+            site_id = f"{packet['function_id']}:allocation:{offset}"
+            allocation = allocation_by_id.get(site_id, [])
+            if len(allocation) == 1:
+                family, fact = allocation[0]
+                if target == "calloc":
+                    count = _wide_site_constant(segment, "x0")
+                    element_size = _wide_site_constant(segment, "x1")
+                    encoded_size = (
+                        count * element_size
+                        if isinstance(count, int) and isinstance(element_size, int)
+                        else None
+                    )
+                else:
+                    register = "x1" if target == "realloc" else "x0"
+                    encoded_size = _wide_site_constant(segment, register)
+                if encoded_size != fact.get("aarch64_size"):
+                    errors.append(_error("object_wide_allocation_size", "encoded allocation size retains an old count"))
+                if isinstance(runtime_call, dict):
+                    family_register = "x2" if target in {"calloc", "realloc"} else "x1"
+                    flags_register = "x3" if target in {"calloc", "realloc"} else "x2"
+                    if (
+                        runtime_call.get("object_family") != family.get("object_family")
+                        or _wide_site_constant(segment, family_register)
+                        != runtime_call.get("family_tag")
+                        or _wide_site_constant(segment, flags_register)
+                        != runtime_call.get("flags")
+                    ):
+                        errors.append(_error(
+                            "object_wide_runtime_arguments",
+                            "allocator runtime family or flags differ from the frozen call plan",
+                        ))
+                errors.extend(_check_wide_padding_site(segment, site, family, fact))
+            elif target in {"malloc", "calloc", "realloc"}:
+                errors.append(_error("object_wide_allocation_size", "allocator has no frozen size fact"))
+            elif target == "free" and isinstance(runtime_call, dict):
+                if _wide_site_constant(segment, "x1") != runtime_call.get("family_tag"):
+                    errors.append(_error(
+                        "object_wide_runtime_arguments",
+                        "free runtime family differs from the frozen call plan",
+                    ))
+            copy_id = f"{packet['function_id']}:copy:{offset}"
+            copies = copy_by_id.get(copy_id, [])
+            if len(copies) == 1:
+                copy = copies[0]
+                if _wide_site_constant(segment, "x2") != copy.get("aarch64_size"):
+                    errors.append(_error("object_wide_copy_size", "encoded copy size retains an old count"))
+            elif target in {"memcpy", "memmove", "bcopy"}:
+                errors.append(_error("object_wide_copy_size", "copy has no frozen size fact"))
+    if {item.get("source_offset") for item in maps} != set(source):
+        errors.append(_error("object_wide_site_cover", "wide source sites are duplicated or omitted"))
+    return errors
+
+
+def _check_wide_padding_site(
+    segment: list[dict[str, Any]], site: dict[str, Any],
+    family: dict[str, Any], fact: dict[str, Any],
+) -> list[CheckDiagnostic]:
+    padding = family.get("target_padding", [])
+    contract = site.get("padding_contract")
+    if not padding:
+        return ([] if contract is None else [_error(
+            "object_wide_padding_contract", "unexpected padding program"
+        )])
+    expected = {
+        "object_family": family["object_family"],
+        "element_count": fact.get("target_size_expression", {}).get("element_count"),
+        "target_stride": family.get("aarch64_size"),
+        "ranges": padding,
+    }
+    if (not isinstance(contract, dict)
+            or {key: contract.get(key) for key in expected} != expected
+            or not isinstance(contract.get("program"), list)):
+        return [_error("object_wide_padding_contract", "allocation padding disagrees with ledger")]
+    calls = [index for index, item in enumerate(segment)
+             if item["mnemonic"] == "bl"]
+    if len(calls) != 1:
+        return [_error("object_wide_padding_program", "padding has no unique allocator call")]
+    after = segment[calls[0] + 1:]
+    lines = contract["program"]
+    labels: dict[str, int] = {}
+    pc = segment[calls[0]]["offset"] + 4
+    for line in lines:
+        if not isinstance(line, str):
+            return [_error("object_wide_padding_program", "padding program is malformed")]
+        if line.endswith(":"):
+            labels[line[:-1]] = pc
+        else:
+            pc += 4
+    expected_instructions: list[tuple[str, str]] = []
+    for line in lines:
+        if line.endswith(":"):
+            continue
+        mnemonic, _, operands = line.partition(" ")
+        for label, target in labels.items():
+            operands = operands.replace(label, f"#{target}")
+        expected_instructions.append((
+            "mov" if mnemonic == "movz" else mnemonic,
+            _normal_wide_operands(operands),
+        ))
+    actual = [
+        ("mov" if item["mnemonic"] == "movz" else item["mnemonic"],
+         _normal_wide_operands(item["operands"]))
+        for item in after
+    ]
+    if actual != expected_instructions:
+        return [_error("object_wide_padding_program", "encoded padding initialization differs")]
+    return []
+
+
+def _normal_wide_operands(operands: str) -> str:
+    return re.sub(
+        r"#(-?)0x([0-9a-f]+)",
+        lambda match: f"#{match.group(1)}{int(match.group(2), 16)}",
+        operands.lower(),
+    ).replace(" ", "")
+
+
+def _check_wide_frame(
+    instructions: list[dict[str, Any]], maps: list[dict[str, Any]],
+    packet: dict[str, Any], frame: object,
+) -> list[CheckDiagnostic]:
+    """Admit only the generated ABI frame; source stack slots have no map."""
+    expected_saved = sorted({
+        f"x{int(str(register).lower()[1:]) + 15}"
+        for item in packet.get("instructions", [])
+        for register in item.get("registers_written", [])
+        if str(register).lower() in {f"r{index}" for index in range(4, 12)}
+    }, key=lambda register: int(register[1:]))
+    if frame != {
+        "kind": "callee_save_only_v1",
+        "saved_registers": expected_saved,
+        "source_addressable_slots": [],
+        "compiler_spills": [],
+    }:
+        return [_error("object_wide_stack_contract", "wide frame has unbound stack slots")]
+    prologue = [
+        ("stp", "x29, x30, [sp, #-16]!"),
+        ("mov", "x29, sp"),
+        *(("str", f"{register}, [sp, #-16]!") for register in expected_saved),
+    ]
+    epilogue = [
+        *(("ldr", f"{register}, [sp], #16") for register in reversed(expected_saved)),
+        ("ldp", "x29, x30, [sp], #16"),
+        ("ret", ""),
+    ]
+    if (not maps or len(instructions) < len(prologue) + len(epilogue)
+            or maps[0].get("start_offset") != len(prologue) * 4
+            or maps[-1].get("end_offset") != (len(instructions) - len(epilogue)) * 4):
+        return [_error("object_wide_stack_contract", "wide frame does not bound source sites")]
+
+    def encoded(item: dict[str, Any]) -> tuple[str, str]:
+        operands = re.sub(
+            r"#(-?)0x([0-9a-f]+)",
+            lambda match: f"#{match.group(1)}{int(match.group(2), 16)}",
+            item["operands"].lower(),
+        )
+        return item["mnemonic"], operands.strip()
+
+    if ([encoded(item) for item in instructions[:len(prologue)]] != prologue
+            or [encoded(item) for item in instructions[-len(epilogue):]] != epilogue
+            or any(re.search(r"\bsp\b", item["operands"], re.I)
+                   for item in instructions[len(prologue):-len(epilogue)])):
+        return [_error("object_wide_stack_contract", "wide frame or spill width differs from contract")]
+    return []
+
+
+def _wide_target_register(register: object, width: str) -> str | None:
+    if not isinstance(register, str):
+        return None
+    if register in {"ip", "r12"}:
+        return f"{width}16"
+    if not re.fullmatch(r"r(?:[0-9]|1[01])", register):
+        return None
+    number = int(register[1:])
+    return f"{width}{number if number < 4 else number + 15}"
+
+
+def _wide_site_constant(segment: list[dict[str, Any]], register: str) -> int | None:
+    """Recover a call-site MOVZ/MOVK constant without trusting assembly text."""
+    value: int | None = None
+    for item in segment:
+        mnemonic = item["mnemonic"]
+        parts = [part.strip() for part in item["operands"].split(",")]
+        if not parts or parts[0] != register:
+            continue
+        if mnemonic == "mov" and len(parts) == 2 and parts[1] == register:
+            continue
+        if mnemonic not in {"mov", "movz", "movk"} or len(parts) < 2:
+            value = None
+            continue
+        try:
+            immediate = int(parts[1].lstrip("#"), 0)
+            shift = int(parts[2].removeprefix("lsl").strip().lstrip("#"), 0) if len(parts) > 2 else 0
+        except ValueError:
+            value = None
+            continue
+        if mnemonic == "movk":
+            if value is None:
+                continue
+            mask = 0xffff << shift
+            value = (value & ~mask) | (immediate << shift)
+        else:
+            value = immediate << shift
+    return value
 
 
 def _function_relocations(
@@ -1095,6 +1557,56 @@ def _is_x_register_operand(
         "lr",
         *(f"x{number}" for number in range(31)),
     }
+
+
+def _wide_expected_calls(
+    source_calls: list[str], contract: dict[str, Any] | None
+) -> list[str]:
+    if not isinstance(contract, dict):
+        return source_calls
+    replacements = {}
+    for site in contract.get("site_maps", []):
+        if not isinstance(site, dict):
+            continue
+        call = site.get("call_contract")
+        boundary = site.get("boundary_contract")
+        if isinstance(call, dict) and isinstance(call.get("original_symbol"), str) and isinstance(call.get("runtime_symbol"), str):
+            replacements[call["original_symbol"]] = call["runtime_symbol"]
+        elif isinstance(boundary, dict) and isinstance(boundary.get("source_symbol"), str) and isinstance(boundary.get("target_symbol"), str):
+            replacements[boundary["source_symbol"]] = boundary["target_symbol"]
+    return [
+        replacements.get(str(item).split("@", 1)[0], str(item))
+        for item in source_calls
+    ]
+
+
+def _wide_runtime_prototypes(
+    known: dict[str, Any], contract: dict[str, Any] | None
+) -> dict[str, Any]:
+    if not isinstance(contract, dict):
+        return known
+    result = dict(known)
+    for site in contract.get("site_maps", []):
+        call = site.get("call_contract") if isinstance(site, dict) else None
+        if not isinstance(call, dict):
+            continue
+        original = call.get("original_symbol")
+        runtime = call.get("runtime_symbol")
+        if not isinstance(original, str) or not isinstance(runtime, str):
+            continue
+        result[runtime] = {
+            "return_role": "pointer" if original in {"malloc", "calloc", "realloc"} else None
+        }
+    for site in contract.get("site_maps", []):
+        boundary = site.get("boundary_contract") if isinstance(site, dict) else None
+        if not isinstance(boundary, dict) or not isinstance(boundary.get("target_symbol"), str):
+            continue
+        signature = boundary.get("target_signature")
+        if isinstance(signature, dict):
+            result[boundary["target_symbol"]] = {
+                "return_role": "pointer" if signature.get("return_role") == "data_pointer64" else signature.get("return_role")
+            }
+    return result
 
 
 def _check_call_set(

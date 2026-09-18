@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from pathlib import Path
+import re
 from typing import Any
 
 from .errors import InputError
@@ -11,6 +12,12 @@ from .io import read_json, sha256_file, stable_digest
 
 TARGET_PROFILE_SCHEMA_VERSION = 1
 DEPENDENCY_RESOLUTION_SCHEMA_VERSION = 4
+DEFAULT_PAGE_COMPATIBILITY = {
+    "supported_host_page_sizes": [4096],
+    "required_elf_load_alignment": 4096,
+    "required_apk_native_entry_alignment": 4096,
+    "apk_native_libraries_uncompressed": False,
+}
 _PROFILE_KEYS = {
     "schema_version",
     "name",
@@ -25,8 +32,9 @@ _PROFILE_KEYS = {
     "symbol_contracts",
     "approved_adapter_shims",
     "device_runtime_validation_identity",
+    "page_compatibility",
 }
-_REQUIRED_PROFILE_KEYS = _PROFILE_KEYS - {"symbol_contracts"}
+_REQUIRED_PROFILE_KEYS = _PROFILE_KEYS - {"symbol_contracts", "page_compatibility"}
 _SHIM_KINDS = {
     "indirect_tail_call",
     "indirect_call",
@@ -46,7 +54,32 @@ _IDENTITY_KEYS = {
         "architecture",
     },
 }
-_CONTRACT_KEYS = {"target_symbol", "source_signature", "target_signature"}
+_CONTRACT_KEYS = {"target_symbol", "source_signature", "target_signature", "wide_call"}
+_WIDE_BOUNDARY_CLASSES = {
+    "native_pointer_only", "native_layout_adapter", "bounded_low_copy_or_handle",
+}
+_WIDE_CONVERSIONS = {
+    "identity64", "zero_extend32", "sign_extend32", "source_to_native",
+    "native_to_source", "bounded_copy", "handle_lookup", "none",
+}
+_WIDE_ROLES = {
+    "pointer", "data_pointer64", "signed_integer", "unsigned_integer",
+    "size", "native_size", "void",
+}
+_WIDE_FAILURE_POLICIES = {
+    "never", "negative_status_preserves_source", "null_preserves_source",
+}
+_WIDE_LOGICAL_EFFECTS = {
+    "read_source", "write_source", "read_opaque", "write_opaque",
+}
+_WIDE_C_TYPES = {
+    "int": "signed_integer",
+    "int32_t": "signed_integer",
+    "unsigned int": "unsigned_integer",
+    "uint32_t": "unsigned_integer",
+    "size_t": "size",
+    "void": "void",
+}
 _RUNTIME_SUBDIRECTORIES = (
     "",
     "lib64",
@@ -170,7 +203,7 @@ def load_target_profile(path: Path) -> dict[str, Any]:
     contracts = value.get("symbol_contracts", {})
     if not isinstance(contracts, dict):
         raise InputError("target profile symbol_contracts must be an object")
-    normalized_contracts: dict[str, dict[str, str]] = {}
+    normalized_contracts: dict[str, dict[str, Any]] = {}
     for source, contract in contracts.items():
         if not isinstance(source, str) or not source or not isinstance(contract, dict):
             raise InputError("target profile symbol contracts must be named objects")
@@ -179,18 +212,34 @@ def load_target_profile(path: Path) -> dict[str, Any]:
             raise InputError(
                 f"target profile symbol contract {source!r} has unknown field: {extra[0]}"
             )
-        required = _CONTRACT_KEYS - set(contract)
+        required = {"target_symbol", "source_signature", "target_signature"} - set(contract)
         if required or not all(
             isinstance(contract.get(key), str) and contract[key].strip()
-            for key in _CONTRACT_KEYS
+            for key in required | {"target_symbol", "source_signature", "target_signature"}
         ):
             raise InputError(
                 f"target profile symbol contract {source!r} requires target_symbol, "
                 "source_signature, and target_signature"
             )
         normalized_contracts[source] = {
-            key: str(contract[key]) for key in sorted(_CONTRACT_KEYS)
+            key: str(contract[key])
+            for key in ("source_signature", "target_signature", "target_symbol")
         }
+        if "wide_call" in contract:
+            normalized_contracts[source]["wide_call"] = normalize_wide_call_contract(
+                contract["wide_call"], source_symbol=source,
+                target_symbol=contract["target_symbol"],
+            )
+            wide = normalized_contracts[source]["wide_call"]
+            if (
+                _wide_c_signature(contract["source_signature"], target=False)
+                != wide["source_signature"]
+                or _wide_c_signature(contract["target_signature"], target=True)
+                != wide["target_signature"]
+            ):
+                raise InputError(
+                    f"target profile wide call {source!r} disagrees with its C signatures"
+                )
     result["symbol_contracts"] = dict(sorted(normalized_contracts.items()))
 
     shims = value.get("approved_adapter_shims")
@@ -210,15 +259,332 @@ def load_target_profile(path: Path) -> dict[str, Any]:
             raise InputError(
                 f"target profile symbol adapter {symbol!r} needs target_symbol"
             )
+        wide_call = normalized_contracts.get(symbol, {}).get("wide_call")
+        if wide_call is not None and (
+            wide_call["boundary_class"] != "native_pointer_only"
+            and (shim.get("kind") != "symbol_adapter"
+                 or shim.get("target_symbol") != wide_call["target_symbol"])
+        ):
+            raise InputError(
+                f"target profile shim {symbol!r} disagrees with its wide call target"
+            )
+        if wide_call is not None and wide_call["boundary_class"] != "native_pointer_only" and (
+            _wide_c_signature(signature, target=True) != wide_call["target_signature"]
+        ):
+            raise InputError(f"target profile shim {symbol!r} has the wrong target signature")
+    for symbol, contract in normalized_contracts.items():
+        wide_call = contract.get("wide_call")
+        if wide_call is not None and wide_call["boundary_class"] != "native_pointer_only" and symbol not in shims:
+            raise InputError(
+                f"target profile wide call {symbol!r} requires a named approved adapter shim"
+            )
     result["approved_adapter_shims"] = {
         shim_name: dict(record) for shim_name, record in sorted(shims.items())
     }
+    result["page_compatibility"] = normalize_page_compatibility(
+        value.get("page_compatibility")
+    )
     result["profile_path"] = str(resolved)
     result["profile_sha256"] = sha256_file(resolved)
     result["profile_id"] = stable_digest(
         {key: result.get(key) for key in sorted(_PROFILE_KEYS)}
     )
     return result
+
+
+def _wide_c_signature(value: str, *, target: bool) -> dict[str, Any]:
+    """Parse only the unambiguous C subset admitted by wide call contracts."""
+
+    match = re.fullmatch(r"\s*([^(),]+?)\s*\(\s*([^()]*)\s*\)\s*", value)
+    if match is None:
+        raise InputError("wide call has an unsupported C signature")
+    result_type, arguments_text = match.groups()
+
+    def role(type_text: str) -> str:
+        item = " ".join(type_text.strip().split())
+        if item.endswith("*"):
+            base = item[:-1].strip()
+            if re.fullmatch(
+                r"(?:(?:const|volatile) )*(?:void|char|unsigned char|"
+                r"struct [A-Za-z_][A-Za-z_0-9]*)", base,
+            ):
+                return "data_pointer64" if target else "pointer"
+        found = _WIDE_C_TYPES.get(item)
+        if found is not None:
+            return "native_size" if target and found == "size" else found
+        raise InputError("wide call has an unsupported C type")
+
+    arguments = [] if arguments_text.strip() in {"", "void"} else [
+        role(item) for item in arguments_text.split(",")
+    ]
+    if "void" in arguments or len(arguments) > 4:
+        raise InputError("wide call has an unsupported C argument")
+    returned = role(result_type)
+    return {"arguments": arguments, "return_role": None if returned == "void" else returned}
+
+
+def normalize_wide_call_contract(
+    value: Any, *, source_symbol: str, target_symbol: str,
+) -> dict[str, Any]:
+    """Validate one reviewed, typed external wide call without inferring an ABI."""
+
+    keys = {
+        "adapter_id", "operation", "boundary_class", "source_signature", "target_signature",
+        "argument_rules", "return_rule", "families", "direction", "failure",
+        "runtime_requirements", "may_retain_pointer", "may_invoke_callback",
+        "logical_effects", "size_argument", "max_bytes",
+    }
+    if not isinstance(value, dict) or set(value) != keys:
+        raise InputError(f"wide call {source_symbol!r} requires the complete typed contract")
+    if not isinstance(value["boundary_class"], str) or value["boundary_class"] not in _WIDE_BOUNDARY_CLASSES:
+        raise InputError(f"wide call {source_symbol!r} has an unsupported boundary class")
+    if not isinstance(value["adapter_id"], str) or not value["adapter_id"]:
+        raise InputError(f"wide call {source_symbol!r} needs an adapter ID")
+    if not isinstance(value["operation"], str) or not re.fullmatch(
+        r"[A-Za-z_][A-Za-z_0-9]*", value["operation"]
+    ):
+        raise InputError(f"wide call {source_symbol!r} needs a named operation")
+    signatures = {}
+    for key in ("source_signature", "target_signature"):
+        signature = value[key]
+        if (not isinstance(signature, dict) or set(signature) != {"arguments", "return_role"}
+                or not isinstance(signature["arguments"], list)
+                or len(signature["arguments"]) > 4
+                or any(not isinstance(role, str) or role not in _WIDE_ROLES - {"void"}
+                       for role in signature["arguments"])
+                or (signature["return_role"] is not None and (
+                    not isinstance(signature["return_role"], str)
+                    or signature["return_role"] not in _WIDE_ROLES))):
+            raise InputError(f"wide call {source_symbol!r} has an invalid {key}")
+        signatures[key] = {
+            "arguments": list(signature["arguments"]),
+            "return_role": signature["return_role"],
+        }
+    source = signatures["source_signature"]
+    target = signatures["target_signature"]
+    rules = value["argument_rules"]
+    if (not isinstance(rules, list)
+            or len(rules) != len(source["arguments"])
+            or len(rules) != len(target["arguments"])):
+        raise InputError(f"wide call {source_symbol!r} has incomplete argument rules")
+    normalized_rules = []
+    for index, (rule, source_role, target_role) in enumerate(zip(
+        rules, source["arguments"], target["arguments"]
+    )):
+        if (not isinstance(rule, dict)
+                or set(rule) != {"source_width", "target_width", "conversion", "ownership", "nullable", "alias"}
+                or type(rule["source_width"]) is not int
+                or rule["source_width"] != 32
+                or type(rule["target_width"]) is not int
+                or rule["target_width"] != (64 if target_role in {"data_pointer64", "native_size"} else 32)
+                or not isinstance(rule["conversion"], str)
+                or rule["conversion"] not in _WIDE_CONVERSIONS
+                or not isinstance(rule["ownership"], str)
+                or rule["ownership"] not in {"borrowed", "transferred", "none"}
+                or type(rule["nullable"]) is not bool
+                or not isinstance(rule["alias"], str)
+                or rule["alias"] not in {"preserved", "none"}):
+            raise InputError(f"wide call {source_symbol!r} has an invalid argument rule {index}")
+        if source_role == "pointer":
+            if (target_role != "data_pointer64" or rule["conversion"] != "identity64"
+                    or rule["ownership"] != "borrowed" or rule["alias"] != "preserved"):
+                raise InputError(f"wide call {source_symbol!r} would lose a pointer at argument {index}")
+        elif source_role == "size":
+            if (target_role != "native_size" or rule["conversion"] != "zero_extend32"
+                    or rule["ownership"] != "none" or rule["nullable"]
+                    or rule["alias"] != "none"):
+                raise InputError(f"wide call {source_symbol!r} has an unproved size conversion")
+        elif (source_role != target_role or rule["conversion"] != "none"
+              or rule["ownership"] != "none" or rule["nullable"]
+              or rule["alias"] != "none"):
+            raise InputError(f"wide call {source_symbol!r} changes a scalar argument")
+        normalized_rules.append(dict(rule))
+    returned = value["return_rule"]
+    if source["return_role"] in {None, "void"}:
+        if returned is not None or target["return_role"] not in {None, "void"}:
+            raise InputError(f"wide call {source_symbol!r} has an unexpected return")
+    elif (not isinstance(returned, dict)
+          or set(returned) != {"source_width", "target_width", "conversion", "ownership", "nullable", "alias"}
+          or type(returned["source_width"]) is not int or returned["source_width"] != 32
+          or type(returned["target_width"]) is not int
+          or returned["target_width"] != (64 if target["return_role"] in {"data_pointer64", "native_size"} else 32)
+          or not isinstance(returned["conversion"], str)
+          or returned["conversion"] not in _WIDE_CONVERSIONS
+          or not isinstance(returned["ownership"], str)
+          or returned["ownership"] not in {"borrowed", "transferred", "none"}
+          or type(returned["nullable"]) is not bool
+          or not isinstance(returned["alias"], str)
+          or returned["alias"] not in {"preserved", "none"}):
+        raise InputError(f"wide call {source_symbol!r} has an invalid return rule")
+    elif source["return_role"] == "pointer":
+        if (target["return_role"] != "data_pointer64"
+                or returned["conversion"] != "identity64"
+                or returned["ownership"] != "borrowed"
+                or returned["alias"] != "preserved"):
+            raise InputError(f"wide call {source_symbol!r} would truncate its return")
+    elif (source["return_role"] != target["return_role"]
+          or returned["conversion"] != "none"
+          or returned["ownership"] != "none" or returned["nullable"]
+          or returned["alias"] != "none"):
+        raise InputError(f"wide call {source_symbol!r} changes a scalar return")
+
+    families = value["families"]
+    if (not isinstance(families, list) or not families
+            or any(not isinstance(item, str) or not item for item in families)
+            or families != sorted(set(families))):
+        raise InputError(f"wide call {source_symbol!r} needs ordered layout families")
+    boundary_class = value["boundary_class"]
+    direction = value["direction"]
+    if (not isinstance(direction, str)
+            or direction not in {"none", "source_to_native", "native_to_source", "bidirectional"}
+            or (boundary_class == "native_pointer_only" and direction != "none")
+            or (boundary_class == "native_layout_adapter" and direction == "none")):
+        raise InputError(f"wide call {source_symbol!r} has no exact conversion direction")
+    if boundary_class == "bounded_low_copy_or_handle":
+        raise InputError(f"wide call {source_symbol!r} needs a separately verified low-copy adapter")
+    if boundary_class == "native_layout_adapter" and len(families) != 1:
+        raise InputError(f"wide call {source_symbol!r} must name one layout family")
+    if (type(value["may_retain_pointer"]) is not bool
+            or value["may_retain_pointer"]
+            or type(value["may_invoke_callback"]) is not bool
+            or value["may_invoke_callback"]):
+        raise InputError(f"wide call {source_symbol!r} may retain or call back through a wide pointer")
+    if (not isinstance(value["failure"], str)
+            or value["failure"] not in _WIDE_FAILURE_POLICIES
+            or not isinstance(value["runtime_requirements"], list)
+            or any(not isinstance(item, str) or not item for item in value["runtime_requirements"])
+            or value["runtime_requirements"] != sorted(set(value["runtime_requirements"]))
+            or not isinstance(value["logical_effects"], list)
+            or not value["logical_effects"]
+            or any(not isinstance(item, str) or item not in _WIDE_LOGICAL_EFFECTS
+                   for item in value["logical_effects"])
+            or value["logical_effects"] != sorted(set(value["logical_effects"]))):
+        raise InputError(f"wide call {source_symbol!r} has incomplete failure or effect policy")
+    effects = set(value["logical_effects"])
+    if (boundary_class == "native_layout_adapter" and (
+            direction in {"source_to_native", "bidirectional"} and "read_source" not in effects
+            or direction in {"native_to_source", "bidirectional"} and "write_source" not in effects
+            or effects - {"read_source", "write_source"}
+    )):
+        raise InputError(f"wide call {source_symbol!r} has effects inconsistent with conversion")
+    if boundary_class == "native_pointer_only" and effects - {"read_opaque", "write_opaque"}:
+        raise InputError(f"wide call {source_symbol!r} inspects an opaque layout")
+    if value["failure"] == "negative_status_preserves_source" and source["return_role"] != "signed_integer":
+        raise InputError(f"wide call {source_symbol!r} has no negative status return")
+    size_argument = value["size_argument"]
+    max_bytes = value["max_bytes"]
+    if (type(max_bytes) is not int or not 0 < max_bytes <= 0xffffffff
+            or (size_argument is None and boundary_class != "native_layout_adapter")
+            or (size_argument is not None and (
+                type(size_argument) is not int
+                or not 0 <= size_argument < len(source["arguments"])
+                or source["arguments"][size_argument] != "size"))):
+        raise InputError(f"wide call {source_symbol!r} has no bounded source length")
+    return {
+        "adapter_id": value["adapter_id"],
+        "operation": value["operation"],
+        "target": source_symbol,
+        "target_symbol": target_symbol,
+        "boundary_class": boundary_class,
+        **signatures,
+        "argument_rules": normalized_rules,
+        "return_rule": dict(returned) if returned is not None else None,
+        "families": list(families),
+        "direction": direction,
+        "failure": value["failure"],
+        "runtime_requirements": list(value["runtime_requirements"]),
+        "may_retain_pointer": False,
+        "may_invoke_callback": False,
+        "logical_effects": list(value["logical_effects"]),
+        "size_argument": size_argument,
+        "max_bytes": max_bytes,
+    }
+
+
+def normalize_page_compatibility(value: Any = None) -> dict[str, Any]:
+    """Validate and normalize the produced-file page compatibility policy.
+
+    An omitted policy retains the existing 4 KiB behavior.  The policy is
+    about declared output properties; it never reports the current host page
+    size and never changes the guest address contract.
+    """
+
+    if value is None:
+        return {
+            key: (list(item) if isinstance(item, list) else item)
+            for key, item in DEFAULT_PAGE_COMPATIBILITY.items()
+        }
+    if not isinstance(value, dict):
+        raise InputError("target profile page_compatibility must be an object")
+    allowed = set(DEFAULT_PAGE_COMPATIBILITY)
+    unknown = sorted(set(value) - allowed)
+    if unknown:
+        raise InputError(
+            f"target profile page_compatibility has unknown field: {unknown[0]}"
+        )
+    missing = sorted(allowed - set(value))
+    if missing:
+        raise InputError(
+            f"target profile page_compatibility is missing field: {missing[0]}"
+        )
+
+    supported = value.get("supported_host_page_sizes")
+    if not isinstance(supported, list) or not supported:
+        raise InputError(
+            "target profile page_compatibility.supported_host_page_sizes "
+            "must be a non-empty array"
+        )
+    normalized_supported: list[int] = []
+    for size in supported:
+        _validate_page_size(size, "supported host page size")
+        normalized_supported.append(size)
+    if normalized_supported != sorted(set(normalized_supported)):
+        raise InputError(
+            "target profile page_compatibility.supported_host_page_sizes "
+            "must be sorted and duplicate-free"
+        )
+
+    required_elf = value.get(
+        "required_elf_load_alignment",
+        DEFAULT_PAGE_COMPATIBILITY["required_elf_load_alignment"],
+    )
+    required_apk = value.get(
+        "required_apk_native_entry_alignment",
+        DEFAULT_PAGE_COMPATIBILITY["required_apk_native_entry_alignment"],
+    )
+    _validate_page_size(required_elf, "required ELF load alignment")
+    _validate_page_size(required_apk, "required APK native-entry alignment")
+    strongest_host = normalized_supported[-1]
+    if required_elf < strongest_host or required_apk < strongest_host:
+        raise InputError(
+            "target profile page_compatibility requirements must cover the "
+            "strongest supported host page size"
+        )
+    uncompressed = value.get(
+        "apk_native_libraries_uncompressed",
+        DEFAULT_PAGE_COMPATIBILITY["apk_native_libraries_uncompressed"],
+    )
+    if type(uncompressed) is not bool:
+        raise InputError(
+            "target profile page_compatibility.apk_native_libraries_uncompressed "
+            "must be boolean"
+        )
+    return {
+        "supported_host_page_sizes": normalized_supported,
+        "required_elf_load_alignment": required_elf,
+        "required_apk_native_entry_alignment": required_apk,
+        "apk_native_libraries_uncompressed": uncompressed,
+    }
+
+
+def _validate_page_size(value: Any, label: str) -> None:
+    if (
+        type(value) is not int
+        or value <= 0
+        or value & (value - 1)
+        or value > 1024 * 1024
+    ):
+        raise InputError(f"{label} must be a power-of-two size no larger than 1 MiB")
 
 
 def resolve_target_dependencies(
@@ -405,6 +771,88 @@ def target_profile_import_lowerings(
             "target": target,
         }
     return dict(sorted(result.items()))
+
+
+def wide_call_adapters_for_resolution(
+    resolution: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Expose only exact, resolved reviewed wide call boundaries to closure."""
+
+    return [
+        dict(item["wide_call"])
+        for item in resolution.get("symbols", [])
+        if item.get("status") in {"resolved", "adapter"}
+        and isinstance(item.get("wide_call"), dict)
+    ]
+
+
+def bind_runtime_symbols(
+    resolution: dict[str, Any], *, runtime_name: str, symbols: list[str]
+) -> dict[str, Any]:
+    """Bind a generated runtime's imports to exactly one resolved target ELF.
+
+    Generated support objects are not part of the ARM32 source inventory, so
+    their imports cannot be silently inferred by ``_resolve_symbols``.  This
+    adjacent gate applies the same exact-provider policy to their declared
+    symbol set without changing the source dependency graph.
+    """
+
+    required = sorted(set(symbols))
+    if not runtime_name or not required or len(required) != len(symbols):
+        raise InputError("runtime symbol binding requires unique named symbols")
+    if resolution.get("status") == "not_configured":
+        return {
+            "schema_version": 1,
+            "runtime": runtime_name,
+            "status": "not_configured",
+            "resolved": 0,
+            "required": len(required),
+            "reason_counts": {"TARGET_PROFILE_NOT_CONFIGURED": len(required)},
+            "symbols": [],
+        }
+    providers: dict[str, set[str]] = {}
+    for dependency in resolution.get("dependencies", []):
+        if dependency.get("status") != "resolved":
+            continue
+        library = dependency.get("chosen_link")
+        if not isinstance(library, dict):
+            continue
+        soname = str(
+            library.get("soname") or Path(str(library.get("path", ""))).name
+        )
+        for symbol in library.get("exports", []):
+            providers.setdefault(str(symbol), set()).add(soname)
+    records = []
+    reason_counts: dict[str, int] = {}
+    for symbol in required:
+        matches = sorted(providers.get(symbol, set()))
+        if len(matches) == 1:
+            status = "resolved"
+            reason = "TARGET_EXACT_AARCH64_SYMBOL"
+        elif matches:
+            status = "unresolved"
+            reason = "TARGET_SYMBOL_PROVIDER_AMBIGUOUS"
+        else:
+            status = "unresolved"
+            reason = "TARGET_SYMBOL_NOT_FOUND"
+        if status != "resolved":
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        records.append({
+            "symbol": symbol,
+            "status": status,
+            "reason_code": reason,
+            "providers": matches,
+        })
+    resolved = sum(item["status"] == "resolved" for item in records)
+    return {
+        "schema_version": 1,
+        "runtime": runtime_name,
+        "status": "resolved" if resolved == len(required) else "unresolved",
+        "resolved": resolved,
+        "required": len(required),
+        "reason_counts": dict(sorted(reason_counts.items())),
+        "symbols": records,
+    }
 
 
 def _audit_target_reference(
@@ -742,7 +1190,36 @@ def _resolve_symbols(
             if hinted:
                 matches = hinted
 
-        if contract is not None and contract["source_signature"] != contract["target_signature"]:
+        wide_call = contract.get("wide_call") if isinstance(contract, dict) else None
+        wide_shim = (
+            isinstance(shim, dict)
+            and shim.get("kind") == "symbol_adapter"
+            and shim.get("target_symbol") == target_symbol
+        )
+        wide_signature_matches = True
+        if wide_call is not None:
+            try:
+                wide_signature_matches = (
+                    _wide_c_signature(contract["source_signature"], target=False)
+                    == wide_call["source_signature"]
+                    and _wide_c_signature(contract["target_signature"], target=True)
+                    == wide_call["target_signature"]
+                    and (
+                        not wide_shim
+                        or _wide_c_signature(shim["signature"], target=True)
+                        == wide_call["target_signature"]
+                    )
+                )
+            except (InputError, KeyError, TypeError):
+                wide_signature_matches = False
+        if wide_call is not None and (
+            wide_call["target_symbol"] != target_symbol
+            or not wide_signature_matches
+            or (wide_call["boundary_class"] != "native_pointer_only" and not wide_shim)
+        ):
+            status = "unresolved"
+            reason = "TARGET_WIDE_ADAPTER_CONTRACT_MISMATCH"
+        elif contract is not None and contract["source_signature"] != contract["target_signature"] and wide_call is None:
             status = "unresolved"
             reason = "TARGET_SYMBOL_CALLING_CONTRACT_MISMATCH"
         elif len(matches) > 1:
@@ -784,6 +1261,8 @@ def _resolve_symbols(
         }
         if contract is not None:
             record["calling_contract"] = contract
+            if wide_call is not None:
+                record["wide_call"] = wide_call
         if source_symbol in shims:
             record["adapter"] = shims[source_symbol]
         results.append(record)

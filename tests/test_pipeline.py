@@ -12,7 +12,10 @@ from unittest.mock import patch
 
 from armport.pipeline import RunOptions, run_pipeline
 from armport.provider import ModelProvider
-from armport.io import sha256_file, stable_digest
+from armport.io import sha256_file, stable_digest, write_json
+from armport.analyze import analyze_functions
+from armport.extract import scan_elf
+from armport.layout import validate_and_freeze_layouts
 from armport.translate import translate_functions
 
 from .helpers import packet, write_arm_elf
@@ -53,6 +56,308 @@ add_one:
 
 
 class PipelineTests(unittest.TestCase):
+    def test_w50_omitted_and_explicit_compat32_keep_legacy_semantics(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "input.o"
+            write_arm_elf(source)
+
+            def run(profile: str | None, name: str) -> dict[str, Any]:
+                return run_pipeline(
+                    RunOptions(
+                        input_elf=source,
+                        output_dir=root / name,
+                        provider=_AddOneProvider(),
+                        address_profile=profile,
+                        assembler_command="aarch64-linux-gnu-as",
+                        linker_command="aarch64-linux-gnu-ld",
+                        allow_non_android_toolchain=True,
+                    )
+                )
+
+            omitted = run(None, "omitted")
+            explicit = run("compat32", "explicit")
+
+            self.assertEqual(omitted["status"], "linked")
+            self.assertEqual(explicit["status"], "linked")
+            self.assertEqual(omitted["counts"], explicit["counts"])
+            self.assertEqual(omitted["release_gates"], explicit["release_gates"])
+            self.assertEqual(
+                omitted["translation"]["counts"],
+                explicit["translation"]["counts"],
+            )
+            self.assertEqual(
+                omitted["compatibility"], explicit["compatibility"]
+            )
+
+            omitted_plan = json.loads(
+                Path(omitted["artifacts"]["translation_plan"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            explicit_plan = json.loads(
+                Path(explicit["artifacts"]["translation_plan"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            omitted_function_plan = omitted_plan["functions"][0]
+            explicit_function_plan = explicit_plan["functions"][0]
+            self.assertEqual(omitted_function_plan["schema_version"], 2)
+            self.assertNotIn("address_profile", omitted_function_plan)
+            self.assertEqual(explicit_function_plan["schema_version"], 3)
+            self.assertEqual(explicit_function_plan["address_profile"], "compat32")
+
+            omitted_coverage = [
+                json.loads(line)
+                for line in Path(omitted["artifacts"]["translation_coverage"])
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            explicit_coverage = [
+                json.loads(line)
+                for line in Path(explicit["artifacts"]["translation_coverage"])
+                .read_text(encoding="utf-8")
+                .splitlines()
+            ]
+            coverage_fields = (
+                "function_id",
+                "source_offset",
+                "source_size",
+                "mnemonic",
+                "status",
+                "engine",
+                "rule_id",
+            )
+            self.assertEqual(
+                [
+                    tuple(item.get(field) for field in coverage_fields)
+                    for item in omitted_coverage
+                ],
+                [
+                    tuple(item.get(field) for field in coverage_fields)
+                    for item in explicit_coverage
+                ],
+            )
+            self.assertEqual(
+                Path(omitted["output_library"]).read_bytes(),
+                Path(explicit["output_library"]).read_bytes(),
+            )
+
+    def test_w50_compat32_needs_no_remote_optional_or_wide_components(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "input.o"
+            output = root / "out"
+            write_arm_elf(source)
+
+            with (
+                patch(
+                    "armport.pipeline.prepare_mproj_bridge",
+                    side_effect=AssertionError("Mproj must stay out of compat32 rules"),
+                ) as mproj,
+                patch(
+                    "armport.pipeline.run_mproj_pretranslator",
+                    side_effect=AssertionError(
+                        "Mproj pretranslation must stay out of compat32 rules"
+                    ),
+                ) as mproj_pretranslator,
+                patch(
+                    "armport.pipeline._build_wide_runtime",
+                    side_effect=AssertionError(
+                        "wide runtime must stay out of compat32 rules"
+                    ),
+                ) as wide_runtime,
+            ):
+                summary = run_pipeline(
+                    RunOptions(
+                        input_elf=source,
+                        output_dir=output,
+                        provider=None,
+                        translation_route=["rules"],
+                        assembler_command="aarch64-linux-gnu-as",
+                        linker_command="aarch64-linux-gnu-ld",
+                        allow_non_android_toolchain=True,
+                    )
+                )
+
+            self.assertEqual(summary["status"], "linked")
+            self.assertEqual(summary["wide_runtime"]["status"], "not_applicable")
+            self.assertEqual(mproj.call_count, 0)
+            self.assertEqual(mproj_pretranslator.call_count, 0)
+            self.assertEqual(wide_runtime.call_count, 0)
+            self.assertFalse((output / "wide-data-plan.json").exists())
+            self.assertFalse((output / "wide-runtime.o").exists())
+            self.assertFalse((output / "wide-capability-report.json").exists())
+            self.assertFalse((output / "mproj-import.json").exists())
+            self.assertFalse((output / "mproj-isa-state.json").exists())
+
+    def test_w50_importing_compat_pipeline_does_not_load_wide_only_modules(
+        self,
+    ) -> None:
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = str(
+            (Path(__file__).parents[1] / "src").resolve()
+        )
+        script = (
+            "import sys; import armport.pipeline; "
+            "blocked=sorted(set(sys.modules) & {"
+            "'armport.wide_runtime','armport.wide_data',"
+            "'armport.wide_verification','armport.rule_wide'}); "
+            "print(','.join(blocked) if blocked else 'none'); "
+            "raise SystemExit(1 if blocked else 0)"
+        )
+        completed = subprocess.run(
+            ["python3", "-c", script],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=30,
+            env=environment,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout.strip(), "none")
+
+    def test_w30_wide_pipeline_builds_audits_and_links_runtime_object(self) -> None:
+        arm_as = shutil.which("arm-linux-gnueabihf-as")
+        arm_ld = shutil.which("arm-linux-gnueabihf-ld")
+        if not arm_as or not arm_ld or not shutil.which("aarch64-linux-gnu-gcc"):
+            self.skipTest("ARM/AArch64 GNU tools are required")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "wide.S"
+            source_object = root / "wide.o"
+            source_elf = root / "libwide.so"
+            prototypes_path = root / "prototypes.json"
+            layouts_path = root / "layouts.json"
+            output = root / "out"
+            source.write_text(
+                ".syntax unified\n.arm\n.text\n"
+                ".global make_record\n.type make_record,%function\n"
+                "make_record:\nmov r0,#8\nbl malloc\nbx lr\n"
+                ".size make_record,.-make_record\n"
+                ".global read_field\n.type read_field,%function\n"
+                "read_field:\nbl make_record\nldr r0,[r0,#4]\nbx lr\n"
+                ".size read_field,.-read_field\n"
+                '.section .note.GNU-stack,"",%progbits\n',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [arm_as, "-o", source_object, source],
+                check=True, capture_output=True, text=True,
+            )
+            subprocess.run(
+                [arm_ld, "-shared", "-z", "noexecstack", "-o", source_elf,
+                 source_object],
+                check=True, capture_output=True, text=True,
+            )
+            prototypes = {"functions": {
+                "make_record": {
+                    "arguments": [], "arguments_complete": True,
+                    "return_role": "pointer", "provenance": "user_prototype",
+                },
+                "read_field": {
+                    "arguments": [], "arguments_complete": True,
+                    "return_role": "pointer", "provenance": "user_prototype",
+                },
+                "malloc": {
+                    "arguments": [{"role": "size"}], "arguments_complete": True,
+                    "return_role": "pointer", "provenance": "user_prototype",
+                },
+            }}
+            write_json(prototypes_path, prototypes)
+            packets, rejected = scan_elf(source_elf)
+            self.assertEqual(rejected, [])
+            functions, _, candidates = analyze_functions(
+                packets, prototypes=prototypes, address_profile="wide_data64",
+            )
+            sources = candidates["object_candidates"]
+            allocation = next(item for item in sources if item["allocation_sites"])
+            record_sources = [
+                item["candidate_id"] for item in sources
+                if item["cluster_id"] == allocation["cluster_id"]
+            ]
+            opaque_sources = [
+                item["candidate_id"] for item in sources
+                if item["cluster_id"] != allocation["cluster_id"]
+            ]
+            ledger = validate_and_freeze_layouts({
+                "ledger_version": 3,
+                "selected_families": ["record", "opaque"],
+                "object_families": [
+                    {
+                        "object_family": "record",
+                        "source_candidates": record_sources,
+                        "outcome": "wide_data64",
+                        "armv7_size": 8, "aarch64_size": 16,
+                        "armv7_alignment": 4, "aarch64_alignment": 8,
+                        "fields": [{
+                            "armv7_offset": 4, "aarch64_offset": 8,
+                            "role": "pointer", "confidence": 1.0,
+                        }],
+                        "allocation_facts": [{
+                            "site_id": allocation["allocation_sites"][0]["site_id"],
+                            "aarch64_size": 16,
+                        }],
+                    },
+                    {
+                        "object_family": "opaque",
+                        "source_candidates": opaque_sources,
+                        "outcome": "opaque",
+                        "armv7_size": 4, "aarch64_size": 4,
+                        "armv7_alignment": 4, "aarch64_alignment": 4,
+                        "fields": [],
+                    },
+                ],
+                "unresolved_candidates": [],
+            }, candidates)
+            write_json(layouts_path, ledger)
+
+            summary = run_pipeline(RunOptions(
+                input_elf=source_elf,
+                output_dir=output,
+                provider=None,
+                prototypes_path=prototypes_path,
+                approved_layouts_path=layouts_path,
+                translation_route=["rules"],
+                address_profile="wide_data64",
+                assembler_command="aarch64-linux-gnu-as",
+                runtime_compiler_command="aarch64-linux-gnu-gcc",
+                linker_command="aarch64-linux-gnu-ld",
+                allow_non_android_toolchain=True,
+            ))
+
+            runtime_report = json.loads(
+                Path(summary["artifacts"]["wide_runtime_report"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            capability_report = json.loads(
+                Path(summary["artifacts"]["wide_capability_report"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            failure_text = Path(summary["artifacts"]["failures"]).read_text(
+                encoding="utf-8"
+            )
+            self.assertEqual(summary["status"], "linked", failure_text)
+            audit = json.loads(
+                Path(summary["artifacts"]["elf_audit"]).read_text(encoding="utf-8")
+            )
+            self.assertEqual(runtime_report["status"], "passed")
+            self.assertEqual(runtime_report["object_audit"]["status"], "passed")
+            self.assertEqual(audit["runtime_contract"]["status"], "passed")
+            self.assertTrue(summary["release_gates"]["wide_runtime"])
+            self.assertEqual(summary["wide_capability"]["status"], "NOT_SUPPLIED")
+            self.assertEqual(
+                capability_report["reason_code"],
+                "WIDE_QUALIFICATION_EVIDENCE_UNAVAILABLE",
+            )
+            self.assertEqual(
+                capability_report["selection"]["address_profile"],
+                "wide_data64",
+            )
+            self.assertEqual(capability_report["selection"]["producer"], "rules")
+
     def test_function_shards_are_worker_invariant_and_resume_one_missing_shard(
         self,
     ) -> None:

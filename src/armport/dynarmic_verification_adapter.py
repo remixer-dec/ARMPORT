@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -482,6 +483,253 @@ def verify_dynarmic_case(
     )
 
 
+def _dynarmic_case_evidence(
+    *,
+    boundary: DynarmicVerificationBoundary,
+    case: DynarmicCaseSpecification,
+    replay_stable: bool = False,
+) -> DynarmicCaseEvidence:
+    result = verify_dynarmic_case(boundary, case.initial_state)
+    return DynarmicCaseEvidence(
+        case.case_name,
+        result.passed,
+        case.required_obligations if result.passed else (),
+        replay_stable,
+        _observation_bytes(result.source_observation),
+        _observation_bytes(result.target_observation),
+    )
+
+
+def _validate_dynarmic_evidence_binding(
+    *,
+    specification: DynarmicQualificationSpecification,
+    evidence: DynarmicQualificationEvidence,
+    require_complete: bool = False,
+) -> None:
+    if (
+        evidence.backend != DYNARMIC_BACKEND
+        or evidence.target_identity != specification.target_identity
+        or evidence.source_instruction_keys != specification.source_instruction_keys
+        or evidence.dependencies != specification.dependencies
+        or len({item.case_name for item in evidence.cases}) != len(evidence.cases)
+        or len({item.mutation_name for item in evidence.mutations}) != len(evidence.mutations)
+    ):
+        raise VerificationBoundaryError(
+            "DYNARMIC_EVIDENCE_BINDING", "evidence binding is stale or mixed"
+        )
+    expected_cases = {item.case_name for item in specification.cases}
+    expected_mutations = {item.mutation_name for item in specification.mutations}
+    actual_cases = {item.case_name for item in evidence.cases}
+    actual_mutations = {item.mutation_name for item in evidence.mutations}
+    if not actual_cases <= expected_cases or not actual_mutations <= expected_mutations:
+        raise VerificationBoundaryError(
+            "DYNARMIC_EVIDENCE_RECORD", "evidence contains a foreign case or mutation"
+        )
+    if require_complete and (
+        actual_cases != expected_cases or actual_mutations != expected_mutations
+    ):
+        raise VerificationBoundaryError(
+            "DYNARMIC_EVIDENCE_INCOMPLETE", "evidence does not cover the specification"
+        )
+
+
+def execute_dynarmic_evidence_shard(
+    *,
+    boundary: DynarmicVerificationBoundary,
+    specification: DynarmicQualificationSpecification,
+    case_names: Iterable[str],
+    mutation_names: Iterable[str],
+    stop_on_failure: bool = False,
+) -> DynarmicQualificationEvidence:
+    """Execute one non-overlapping shard of a frozen Dynarmic specification.
+
+    The default retains all observations for bounded diagnostics.  Campaign
+    and replay callers enable ``stop_on_failure`` so a failed gate cannot
+    execute later cases or mutation classes.
+    """
+
+    if specification.target_identity != boundary.target.target_identity:
+        raise VerificationBoundaryError(
+            "DYNARMIC_SPECIFICATION_BINDING", "specification is foreign to the boundary"
+        )
+    requested_cases = tuple(case_names)
+    requested_mutations = tuple(mutation_names)
+    if (
+        len(set(requested_cases)) != len(requested_cases)
+        or len(set(requested_mutations)) != len(requested_mutations)
+    ):
+        raise VerificationBoundaryError(
+            "DYNARMIC_SHARD_DUPLICATE", "shard contains duplicate case or mutation names"
+        )
+    cases_by_name = {item.case_name: item for item in specification.cases}
+    mutations_by_name = {item.mutation_name: item for item in specification.mutations}
+    if not set(requested_cases) <= set(cases_by_name) or not set(requested_mutations) <= set(mutations_by_name):
+        raise VerificationBoundaryError(
+            "DYNARMIC_SHARD_FOREIGN", "shard names are outside the specification"
+        )
+    case_evidence_values: list[DynarmicCaseEvidence] = []
+    for name in requested_cases:
+        case_evidence = _dynarmic_case_evidence(
+            boundary=boundary,
+            case=cases_by_name[name],
+        )
+        if stop_on_failure and not case_evidence.passed:
+            raise VerificationBoundaryError(
+                "DYNARMIC_FORWARD_GATE", "Dynarmic case verification failed"
+            )
+        case_evidence_values.append(case_evidence)
+    case_evidence = tuple(sorted(case_evidence_values, key=lambda item: item.case_name))
+    mutation_evidence_by_name: dict[str, DynarmicMutationEvidence] = {}
+    for name in requested_mutations:
+        mutation = mutations_by_name[name]
+        detected = _detect_mutation(
+            boundary, specification.cases, mutation.mutation_class
+        )
+        if stop_on_failure and not detected:
+            raise VerificationBoundaryError(
+                "DYNARMIC_MUTATION_GATE", "required Dynarmic mutation was not detected"
+            )
+        mutation_evidence_by_name[name] = DynarmicMutationEvidence(
+            mutation.mutation_name,
+            mutation.mutation_class,
+            detected,
+        )
+    mutation_evidence = tuple(
+        mutation_evidence_by_name[name]
+        for name in (item.mutation_name for item in specification.mutations)
+        if name in mutation_evidence_by_name
+    )
+    return DynarmicQualificationEvidence(
+        DYNARMIC_BACKEND,
+        specification.target_identity,
+        specification.source_instruction_keys,
+        case_evidence,
+        mutation_evidence,
+        specification.dependencies,
+        (),
+        (),
+        (),
+    )
+
+
+def merge_dynarmic_evidence(
+    *,
+    specification: DynarmicQualificationSpecification,
+    shards: Iterable[DynarmicQualificationEvidence],
+) -> DynarmicQualificationEvidence:
+    """Merge complete, disjoint shards without choosing duplicate results."""
+
+    values = tuple(shards)
+    if not values:
+        raise VerificationBoundaryError(
+            "DYNARMIC_MERGE_BINDING", "no Dynarmic evidence shards were supplied"
+        )
+    for value in values:
+        _validate_dynarmic_evidence_binding(
+            specification=specification, evidence=value
+        )
+        if value.forward_case_order or value.reverse_case_order:
+            raise VerificationBoundaryError(
+                "DYNARMIC_MERGE_BINDING", "replay metadata is not valid in a raw shard"
+            )
+    cases = tuple(item for value in values for item in value.cases)
+    mutations = tuple(item for value in values for item in value.mutations)
+    if (
+        len({item.case_name for item in cases}) != len(cases)
+        or len({item.mutation_name for item in mutations}) != len(mutations)
+    ):
+        raise VerificationBoundaryError(
+            "DYNARMIC_MERGE_CONFLICT", "shards overlap on a case or mutation"
+        )
+    cases_by_name = {item.case_name: item for item in cases}
+    mutations_by_name = {item.mutation_name: item for item in mutations}
+    merged = DynarmicQualificationEvidence(
+        DYNARMIC_BACKEND,
+        specification.target_identity,
+        specification.source_instruction_keys,
+        tuple(cases_by_name[name] for name in (item.case_name for item in specification.cases)),
+        tuple(mutations_by_name[name] for name in (item.mutation_name for item in specification.mutations)),
+        specification.dependencies,
+        (),
+        (),
+        (),
+    )
+    _validate_dynarmic_evidence_binding(
+        specification=specification, evidence=merged, require_complete=True
+    )
+    return merged
+
+
+def dynarmic_evidence_execution_bytes(
+    evidence: DynarmicQualificationEvidence,
+) -> bytes:
+    """Return canonical execution content, excluding replay bookkeeping."""
+
+    return _canonical_bytes(
+        {
+            "backend": evidence.backend,
+            "target_identity": evidence.target_identity,
+            "source_instruction_keys": [list(item) for item in evidence.source_instruction_keys],
+            "cases": [
+                {
+                    "case_name": item.case_name,
+                    "passed": item.passed,
+                    "satisfied_obligations": list(item.satisfied_obligations),
+                    "source_observation": item.source_observation.hex(),
+                    "target_observation": item.target_observation.hex(),
+                }
+                for item in evidence.cases
+            ],
+            "mutations": [item.as_record() for item in evidence.mutations],
+            "dependencies": list(evidence.dependencies),
+            "opaque_dependencies": list(evidence.opaque_dependencies),
+        }
+    )
+
+
+def replay_dynarmic_evidence(
+    *,
+    boundary: DynarmicVerificationBoundary,
+    specification: DynarmicQualificationSpecification,
+    evidence: DynarmicQualificationEvidence,
+    reverse: bool,
+) -> DynarmicQualificationEvidence:
+    """Freshly replay all cases and mutations in forward or reverse order."""
+
+    _validate_dynarmic_evidence_binding(
+        specification=specification, evidence=evidence, require_complete=True
+    )
+    case_names = [item.case_name for item in specification.cases]
+    mutation_names = [item.mutation_name for item in specification.mutations]
+    if reverse:
+        case_names.reverse()
+        mutation_names.reverse()
+    replayed = execute_dynarmic_evidence_shard(
+        boundary=boundary,
+        specification=specification,
+        case_names=case_names,
+        mutation_names=mutation_names,
+        stop_on_failure=True,
+    )
+    if dynarmic_evidence_execution_bytes(replayed) != dynarmic_evidence_execution_bytes(evidence):
+        raise VerificationBoundaryError(
+            "DYNARMIC_REPLAY_MISMATCH", "fresh replay differs from canonical evidence"
+        )
+    stable_cases = tuple(replace(item, replay_stable=True) for item in replayed.cases)
+    forward_order = evidence.forward_case_order
+    reverse_order = evidence.reverse_case_order
+    if reverse:
+        reverse_order = tuple(case_names)
+    else:
+        forward_order = tuple(case_names)
+    return replace(
+        evidence,
+        cases=stable_cases,
+        forward_case_order=forward_order,
+        reverse_case_order=reverse_order,
+    )
+
+
 def _run_source(boundary: DynarmicVerificationBoundary, state: object) -> DynarmicRawObservation:
     assert isinstance(state, DynarmicInitialState)
     uc = Uc(UC_ARCH_ARM, UC_MODE_ARM | UC_MODE_LITTLE_ENDIAN)
@@ -577,6 +825,40 @@ class DynarmicCaseSpecification:
             "required_obligations": list(self.required_obligations),
         }
 
+    @classmethod
+    def from_record(cls, record: object) -> "DynarmicCaseSpecification":
+        if not isinstance(record, dict) or set(record) != {
+            "case_name", "initial_state", "required_obligations"
+        }:
+            raise VerificationBoundaryError(
+                "DYNARMIC_SPECIFICATION_INVALID", "case record is malformed"
+            )
+        try:
+            state_record = record["initial_state"]
+            if not isinstance(state_record, dict) or set(state_record) != {
+                "registers", "s_registers", "cpsr_nzcv", "fpscr",
+                "stack_pointer", "instruction_limit", "case_name",
+            }:
+                raise ValueError("initial state record is malformed")
+            state = DynarmicInitialState(
+                tuple(state_record["registers"]),
+                tuple(state_record["s_registers"]),
+                state_record["cpsr_nzcv"],
+                state_record["fpscr"],
+                state_record["stack_pointer"],
+                state_record["instruction_limit"],
+                state_record["case_name"],
+            )
+            return cls(
+                str(record["case_name"]),
+                state,
+                tuple(record["required_obligations"]),
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise VerificationBoundaryError(
+                "DYNARMIC_SPECIFICATION_INVALID", "case values are malformed"
+            ) from error
+
 
 @dataclass(frozen=True, slots=True)
 class DynarmicMutationSpecification:
@@ -589,6 +871,19 @@ class DynarmicMutationSpecification:
 
     def as_record(self) -> dict[str, str]:
         return {"mutation_name": self.mutation_name, "mutation_class": self.mutation_class}
+
+    @classmethod
+    def from_record(cls, record: object) -> "DynarmicMutationSpecification":
+        if not isinstance(record, dict) or set(record) != {"mutation_name", "mutation_class"}:
+            raise VerificationBoundaryError(
+                "DYNARMIC_SPECIFICATION_INVALID", "mutation record is malformed"
+            )
+        try:
+            return cls(str(record["mutation_name"]), str(record["mutation_class"]))
+        except (KeyError, TypeError, ValueError) as error:
+            raise VerificationBoundaryError(
+                "DYNARMIC_SPECIFICATION_INVALID", "mutation values are malformed"
+            ) from error
 
 
 @dataclass(frozen=True, slots=True)
@@ -639,6 +934,30 @@ class DynarmicQualificationSpecification:
             "mutations": [item.as_record() for item in self.mutations],
             "dependencies": list(self.dependencies),
         }
+
+    @classmethod
+    def from_record(cls, record: object) -> "DynarmicQualificationSpecification":
+        required = {
+            "backend", "target_identity", "source_instruction_keys", "cases",
+            "mutations", "dependencies",
+        }
+        if not isinstance(record, dict) or set(record) != required:
+            raise VerificationBoundaryError(
+                "DYNARMIC_SPECIFICATION_INVALID", "specification record is malformed"
+            )
+        try:
+            return cls(
+                str(record["backend"]),
+                str(record["target_identity"]),
+                tuple(tuple(item) for item in record["source_instruction_keys"]),
+                tuple(DynarmicCaseSpecification.from_record(item) for item in record["cases"]),
+                tuple(DynarmicMutationSpecification.from_record(item) for item in record["mutations"]),
+                tuple(record["dependencies"]),
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise VerificationBoundaryError(
+                "DYNARMIC_SPECIFICATION_INVALID", "specification values are malformed"
+            ) from error
 
 
 @dataclass(frozen=True, slots=True)
@@ -894,55 +1213,84 @@ def validate_dynarmic_evidence(
 ) -> dict[str, DynarmicQualificationEvidence]:
     if not specifications or len(specifications) != len(evidence):
         raise VerificationBoundaryError("DYNARMIC_EVIDENCE_INCOMPLETE", "specification/evidence set is incomplete")
+    by_target = {item.target_identity: item for item in specifications}
+    evidence_by_target = {item.target_identity: item for item in evidence}
     if (
-        len({item.target_identity for item in specifications}) != len(specifications)
-        or len({item.target_identity for item in evidence}) != len(evidence)
+        len(by_target) != len(specifications)
+        or len(evidence_by_target) != len(evidence)
+        or set(evidence_by_target) != set(by_target)
     ):
         raise VerificationBoundaryError(
             "DYNARMIC_EVIDENCE_BINDING", "qualification targets must be unique"
         )
-    result: dict[str, DynarmicQualificationEvidence] = {}
-    for specification, item in zip(specifications, evidence, strict=True):
-        case_by_name = {case.case_name: case for case in item.cases}
-        mutation_by_name = {mutation.mutation_name: mutation for mutation in item.mutations}
-        if (
-            specification.backend != DYNARMIC_BACKEND
-            or item.backend != DYNARMIC_BACKEND
-            or item.target_identity != specification.target_identity
-            or item.source_instruction_keys != specification.source_instruction_keys
-            or item.dependencies != specification.dependencies
-            or len(case_by_name) != len(item.cases)
-            or len(mutation_by_name) != len(item.mutations)
-        ):
-            raise VerificationBoundaryError("DYNARMIC_EVIDENCE_BINDING", "evidence binding is stale or mixed")
-        required_cases = tuple(case.case_name for case in specification.cases)
-        required_mutations = tuple(mutation.mutation_name for mutation in specification.mutations)
-        required_obligations = {
-            obligation for case in specification.cases for obligation in case.required_obligations
-        }
-        satisfied = {
-            obligation for case in item.cases for obligation in case.satisfied_obligations if case.passed
-        }
-        complete = promotion_proof_is_complete(
-            passing_witnesses=[case for case in item.cases if case.passed and case.replay_stable],
-            satisfied_obligations=satisfied,
-            required_obligations=required_obligations,
-            detected_mutation_classes=[mutation.mutation_class for mutation in item.mutations if mutation.detected],
-            required_mutation_classes=[mutation.mutation_class for mutation in specification.mutations],
-            opaque_dependencies=item.opaque_dependencies,
-            dependencies=item.dependencies,
-            promoted_dependencies=promoted_dependencies,
+    external_dependencies = set(promoted_dependencies)
+    unknown_dependencies = {
+        dependency
+        for item in specifications
+        for dependency in item.dependencies
+        if dependency not in by_target and dependency not in external_dependencies
+    }
+    if unknown_dependencies:
+        raise VerificationBoundaryError(
+            "DYNARMIC_DEPENDENCY_UNSUPPORTED", "Dynarmic dependency is not predeclared"
         )
-        if (
-            tuple(case_by_name) != required_cases
-            or tuple(mutation_by_name) != required_mutations
-            or item.forward_case_order != required_cases
-            or item.reverse_case_order != tuple(reversed(required_cases))
-            or any(not case.passed or not case.replay_stable for case in item.cases)
-            or not complete
-        ):
-            raise VerificationBoundaryError("DYNARMIC_EVIDENCE_INCOMPLETE", "evidence obligations or replay are incomplete")
-        result[item.target_identity] = item
+    result: dict[str, DynarmicQualificationEvidence] = {}
+    pending = set(evidence_by_target)
+    processed = set(external_dependencies)
+    while pending:
+        ready = [
+            target_identity
+            for target_identity in sorted(pending)
+            if set(by_target[target_identity].dependencies) <= processed
+        ]
+        if not ready:
+            raise VerificationBoundaryError(
+                "DYNARMIC_DEPENDENCY_CYCLE", "Dynarmic dependency cycle"
+            )
+        for target_identity in ready:
+            specification = by_target[target_identity]
+            item = evidence_by_target[target_identity]
+            _validate_dynarmic_evidence_binding(
+                specification=specification, evidence=item, require_complete=True
+            )
+            required_cases = tuple(case.case_name for case in specification.cases)
+            required_mutations = tuple(mutation.mutation_name for mutation in specification.mutations)
+            required_obligations = {
+                obligation
+                for case in specification.cases
+                for obligation in case.required_obligations
+            }
+            satisfied = {
+                obligation
+                for case in item.cases
+                for obligation in case.satisfied_obligations
+                if case.passed
+            }
+            complete = promotion_proof_is_complete(
+                passing_witnesses=[case for case in item.cases if case.passed and case.replay_stable],
+                satisfied_obligations=satisfied,
+                required_obligations=required_obligations,
+                detected_mutation_classes=[mutation.mutation_class for mutation in item.mutations if mutation.detected],
+                required_mutation_classes=[mutation.mutation_class for mutation in specification.mutations],
+                opaque_dependencies=item.opaque_dependencies,
+                dependencies=item.dependencies,
+                promoted_dependencies=processed | set(result),
+            )
+            if (
+                tuple(case.case_name for case in item.cases) != required_cases
+                or tuple(mutation.mutation_name for mutation in item.mutations) != required_mutations
+                or item.forward_case_order != required_cases
+                or item.reverse_case_order != tuple(reversed(required_cases))
+                or any(not case.passed or not case.replay_stable for case in item.cases)
+                or not complete
+            ):
+                raise VerificationBoundaryError(
+                    "DYNARMIC_EVIDENCE_INCOMPLETE",
+                    "evidence obligations or replay are incomplete",
+                )
+            result[target_identity] = item
+            pending.remove(target_identity)
+            processed.add(target_identity)
     return result
 
 

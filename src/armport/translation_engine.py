@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from .abi import IMPORT_LOWERINGS
+from .address_profile import plan_address_profile, resolve_address_profile
 from .contracts import TRANSLATION_ENGINE_CONTRACT_VERSION
 from .io import stable_digest
 
 ENGINE_CONTRACT_VERSION = TRANSLATION_ENGINE_CONTRACT_VERSION
 FUNCTION_PLAN_SCHEMA_VERSION = 2
+WIDE_FUNCTION_PLAN_SCHEMA_VERSION = 3
 LLM_ENGINE_VERSION = "region-contract-2-v2"
 
 EngineStatus = Literal["translated", "declined", "unavailable", "failed"]
@@ -60,8 +63,29 @@ class EngineRequest:
     layout_facts: list[dict[str, Any]]
     target_style: str
     target: str
+    address_profile: str = "compat32"
     prior_attempts: tuple[dict[str, Any], ...] = ()
     verifier_diagnostics: tuple[dict[str, Any], ...] = ()
+    wide_plan: dict[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            "schema_version" in self.function_plan
+            and self.address_profile != plan_address_profile(self.function_plan)
+        ):
+            raise ValueError("engine request address profile disagrees with function plan")
+        if self.wide_plan is not None and (
+            self.address_profile != "wide_data64"
+            or self.wide_plan.get("function_id") != self.packet.get("function_id")
+            or self.wide_plan.get("contract_id")
+            != self.function_plan.get("wide_contract_id")
+        ):
+            raise ValueError("engine request wide plan disagrees with function plan")
+        if self.wide_plan is not None and (
+            self.function_plan.get("layout_contract", {}).get("digest")
+            != stable_digest(self.layout_facts)
+        ):
+            raise ValueError("engine request layout facts disagree with the frozen function plan")
 
 
 @dataclass(slots=True)
@@ -86,6 +110,9 @@ class TranslationEngine(ABC):
     def check_capability(self, request: EngineRequest) -> EngineCapability:
         """Decide static support before translation or target construction."""
 
+        decline = address_profile_capability(request, self)
+        if decline is not None:
+            return decline
         return EngineCapability(status="supported")
 
     @abstractmethod
@@ -101,6 +128,44 @@ class TranslationEngine(ABC):
         }
 
 
+def address_profile_capability(
+    request: EngineRequest, engine: TranslationEngine
+) -> EngineCapability | None:
+    """Apply the profile gate even when an engine overrides capability checks."""
+
+    if request.address_profile == "wide_data64" and (
+        engine.name in {"mproj", "dynarmic_a32", "llm", "edge"}
+        or not (
+            "wide_data64" in engine.capabilities
+            or (
+                getattr(engine, "supports_wide_data64", False)
+                and request.wide_plan is not None
+            )
+        )
+    ):
+        return EngineCapability(
+            status="declined",
+            reason_code="ADDRESS_PROFILE_UNSUPPORTED",
+            label="engine has no verified wide_data64 lowering",
+        )
+    return None
+
+
+def address_profile_decline_result(
+    request: EngineRequest, engine: TranslationEngine
+) -> EngineResult | None:
+    """Fail closed for callers that invoke translate directly."""
+
+    decline = address_profile_capability(request, engine)
+    if decline is None:
+        return None
+    return EngineResult(
+        status="declined",
+        diagnostics=[str(decline.label)],
+        metadata={"reason_codes": [str(decline.reason_code)]},
+    )
+
+
 def build_function_plan(
     *,
     packet: dict[str, Any],
@@ -110,9 +175,12 @@ def build_function_plan(
     target: str,
     route: list[str],
     native_ownership: dict[str, Any] | None = None,
+    address_profile: str | None = None,
+    wide_contract_id: str | None = None,
 ) -> dict[str, Any]:
     """Build the stable whole-function plan used by all milestone-G engines."""
 
+    selected_profile = resolve_address_profile(address_profile)
     credited_offsets = (
         {
             int(item)
@@ -162,7 +230,11 @@ def build_function_plan(
     symbol = str(packet["symbol"])
     own_prototype = related_prototypes.get(symbol.split("@", 1)[0])
     plan_body = {
-        "schema_version": FUNCTION_PLAN_SCHEMA_VERSION,
+        "schema_version": (
+            FUNCTION_PLAN_SCHEMA_VERSION
+            if address_profile is None
+            else WIDE_FUNCTION_PLAN_SCHEMA_VERSION
+        ),
         "engine_contract_version": ENGINE_CONTRACT_VERSION,
         "function_id": packet["function_id"],
         "symbol": symbol,
@@ -211,12 +283,15 @@ def build_function_plan(
         "regions": [region.to_dict()],
         "composition_regions": (
             []
-            if isinstance(native_ownership, dict)
-            and (
-                native_ownership.get("shared_tail_transfer")
-                or native_ownership.get("contract") == "multi_entry_group"
-                or native_ownership.get("stateful_entries")
-                or native_ownership.get("same_address_aliases")
+            if selected_profile == "wide_data64"
+            or (
+                isinstance(native_ownership, dict)
+                and (
+                    native_ownership.get("shared_tail_transfer")
+                    or native_ownership.get("contract") == "multi_entry_group"
+                    or native_ownership.get("stateful_entries")
+                    or native_ownership.get("same_address_aliases")
+                )
             )
             else _composition_regions(
                 packet,
@@ -226,6 +301,29 @@ def build_function_plan(
             )
         ),
     }
+    if address_profile is not None:
+        plan_body["address_profile"] = selected_profile
+    if selected_profile == "wide_data64" and wide_contract_id is not None:
+        plan_body["wide_contract_id"] = wide_contract_id
+        # The whole-function wide rule consumes operands and register effects,
+        # not just the instruction IDs in the ordinary region plan.  Bind the
+        # complete consumed shape once at this plan boundary so a stale packet
+        # cannot silently change an admitted site during lowering.
+        plan_body["wide_source_instructions"] = [
+            {
+                "offset": int(instruction["offset"]),
+                "size": int(instruction.get("size", 0)),
+                "mnemonic": str(instruction.get("mnemonic", "")),
+                "operands": deepcopy(instruction.get("operands", [])),
+                "registers_read": deepcopy(instruction.get("registers_read", [])),
+                "registers_written": deepcopy(instruction.get("registers_written", [])),
+                "writeback": bool(instruction.get("writeback", False)),
+            }
+            for instruction in sorted(
+                packet.get("instructions", []),
+                key=lambda item: int(item["offset"]),
+            )
+        ]
     return {
         **plan_body,
         "plan_id": f"plan-{stable_digest(plan_body)[:20]}",
@@ -237,6 +335,7 @@ def composition_regions_from_plan(
 ) -> list[TranslationRegion]:
     """Return the optional, ordered regions proven safe for composition."""
 
+    plan_address_profile(plan)
     result: list[TranslationRegion] = []
     for value in plan.get("composition_regions", []):
         if not isinstance(value, dict):
@@ -622,6 +721,7 @@ def _source_label_offset(value: Any) -> int | None:
 def region_from_plan(plan: dict[str, Any]) -> TranslationRegion:
     """Return the single whole-function region currently emitted by the planner."""
 
+    plan_address_profile(plan)
     regions = plan.get("regions", [])
     if len(regions) != 1 or not isinstance(regions[0], dict):
         raise ValueError("milestone-G function plan must contain one region")

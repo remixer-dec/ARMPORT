@@ -30,7 +30,16 @@ def link_shared_library(
     extra_objects: list[Path] | None = None,
     version_script: Path | None = None,
     module_metadata: dict[str, Any] | None = None,
+    required_elf_load_alignment: int = 4096,
 ) -> Path:
+    if (
+        type(required_elf_load_alignment) is not int
+        or required_elf_load_alignment <= 0
+        or required_elf_load_alignment & (required_elf_load_alignment - 1)
+    ):
+        raise ToolchainError(
+            "required ELF load alignment must be a positive power of two"
+        )
     verified = [
         item for item in manifests if item.get("status") == "verified"
     ]

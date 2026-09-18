@@ -18,6 +18,7 @@ from .translation_engine import (
     EngineRequest,
     EngineResult,
     TranslationEngine,
+    address_profile_decline_result,
     instruction_identity,
 )
 
@@ -851,6 +852,9 @@ class MprojTranslationEngine(TranslationEngine):
         }
 
     def translate(self, request: EngineRequest) -> EngineResult:
+        profile_decline = address_profile_decline_result(request, self)
+        if profile_decline is not None:
+            return profile_decline
         evidence = self.functions.get(str(request.packet["function_id"]))
         public_evidence = (
             {

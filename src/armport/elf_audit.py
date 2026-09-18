@@ -22,6 +22,8 @@ def audit_linked_elf(
     module_plan: dict[str, Any],
     translated_symbols: set[str],
     strict_module: bool,
+    runtime_contract: dict[str, Any] | None = None,
+    required_elf_load_alignment: int = 4096,
 ) -> dict[str, Any]:
     """Audit linked identity, symbols, dynamic state, relocations, and segments."""
 
@@ -38,6 +40,7 @@ def audit_linked_elf(
         "status": "failed",
         "library": str(path),
         "strict_module": strict_module,
+        "required_elf_load_alignment": required_elf_load_alignment,
     }
     try:
         with path.open("rb") as handle:
@@ -59,6 +62,42 @@ def audit_linked_elf(
             report["exports"] = sorted(symbols["exports"])
             report["imports"] = sorted(symbols["imports"])
             report["defined_symbols"] = sorted(symbols["defined"])
+            if runtime_contract is not None:
+                expected_runtime_symbols = set(runtime_contract.get("symbols", []))
+                expected_runtime_imports = set(runtime_contract.get("imports", []))
+                missing_runtime = expected_runtime_symbols - symbols["defined"]
+                exported_runtime = expected_runtime_symbols & symbols["exports"]
+                missing_runtime_imports = expected_runtime_imports - symbols["imports"]
+                for name in sorted(missing_runtime):
+                    diagnostics.append(_diagnostic(
+                        "ELF_WIDE_RUNTIME_SYMBOL_MISSING",
+                        f"wide runtime symbol {name!r} is absent after linking",
+                        symbol=name,
+                    ))
+                for name in sorted(exported_runtime):
+                    diagnostics.append(_diagnostic(
+                        "ELF_WIDE_RUNTIME_SYMBOL_EXPORTED",
+                        f"wide runtime symbol {name!r} must remain hidden",
+                        symbol=name,
+                    ))
+                for name in sorted(missing_runtime_imports):
+                    diagnostics.append(_diagnostic(
+                        "ELF_WIDE_RUNTIME_IMPORT_MISSING",
+                        f"wide runtime import {name!r} did not remain an external boundary",
+                        symbol=name,
+                    ))
+                report["runtime_contract"] = {
+                    "status": (
+                        "passed"
+                        if not missing_runtime and not exported_runtime
+                        and not missing_runtime_imports
+                        else "failed"
+                    ),
+                    "defined_symbols": len(expected_runtime_symbols - missing_runtime),
+                    "expected_symbols": len(expected_runtime_symbols),
+                    "declared_imports": len(expected_runtime_imports),
+                    "bound_imports": len(expected_runtime_imports - missing_runtime_imports),
+                }
             missing_internal = translated_symbols - symbols["defined"]
             for name in sorted(missing_internal):
                 diagnostics.append(
@@ -110,6 +149,8 @@ def audit_linked_elf(
                 )
             if strict_module:
                 allowed_imports = set(module_plan.get("allowed_imports", []))
+                if runtime_contract is not None:
+                    allowed_imports.update(runtime_contract.get("imports", []))
                 for name in sorted(symbols["imports"] - allowed_imports):
                     diagnostics.append(
                         _diagnostic(
@@ -124,6 +165,8 @@ def audit_linked_elf(
             if strict_module:
                 expected_dynamic = module_plan.get("dynamic", {})
                 _compare_dynamic(expected_dynamic, dynamic, diagnostics)
+            else:
+                diagnostics.extend(_dynamic_policy_diagnostics(dynamic))
 
             relocations = _relocations(
                 elf, RelocationSection, describe_reloc_type
@@ -181,17 +224,30 @@ def audit_linked_elf(
                             virtual_address=segment["virtual_address"],
                         )
                     )
-                alignment = int(segment["alignment"])
-                if alignment and (
-                    int(segment["file_offset"]) - int(segment["virtual_address"])
-                ) % alignment:
-                    diagnostics.append(
-                        _diagnostic(
+            diagnostics.extend(
+                _load_alignment_diagnostics(
+                    load_segments,
+                    required_alignment=required_elf_load_alignment,
+                )
+            )
+            report["load_alignment"] = {
+                "required": required_elf_load_alignment,
+                "checked_segments": len(load_segments),
+                "status": (
+                    "passed"
+                    if not any(
+                        item.get("code", "") in {
+                            "ELF_LOAD_SEGMENTS_MISSING",
+                            "ELF_LOAD_ALIGNMENT_MISSING",
+                            "ELF_LOAD_ALIGNMENT_NOT_POWER_OF_TWO",
+                            "ELF_LOAD_ALIGNMENT_BELOW_PROFILE",
                             "ELF_LOAD_ALIGNMENT_INVALID",
-                            "PT_LOAD offset and virtual address are incongruent",
-                            virtual_address=segment["virtual_address"],
-                        )
+                        }
+                        for item in diagnostics
                     )
+                    else "failed"
+                ),
+            }
             stack = next(
                 (item for item in segments if item["type"] == "PT_GNU_STACK"),
                 None,
@@ -231,7 +287,11 @@ def audit_linked_elf(
                         )
                     )
             if strict_module:
-                _check_reconstructed_sections(elf, module_plan, diagnostics)
+                _check_reconstructed_sections(
+                    elf, module_plan, diagnostics,
+                    symbol_addresses=symbols["name_to_address"],
+                    relocations=relocations,
+                )
                 actual_initializers = _initializer_symbols(
                     elf, symbols["address_to_name"], relocations
                 )
@@ -248,7 +308,7 @@ def audit_linked_elf(
                             actual=sorted(actual_initializers),
                         )
                     )
-    except (OSError, ValueError, TypeError, KeyError) as error:
+    except Exception as error:
         diagnostics.append(
             _diagnostic("ELF_AUDIT_FAILED", f"cannot audit linked ELF: {error}")
         )
@@ -256,6 +316,231 @@ def audit_linked_elf(
     report["diagnostics"] = diagnostics
     report["status"] = "passed" if not diagnostics else "failed"
     return report
+
+
+def audit_elf_load_alignment(
+    path: Path, *, required_alignment: int = 4096
+) -> dict[str, Any]:
+    """Audit native ELF PT_LOAD geometry without applying module policy."""
+
+    ELFFile, *_ = _load_dependencies()
+    diagnostics: list[dict[str, Any]] = []
+    segments: list[dict[str, Any]] = []
+    try:
+        with path.open("rb") as handle:
+            elf = ELFFile(handle)
+            segments = _segments(elf)
+            load_segments = [item for item in segments if item["type"] == "PT_LOAD"]
+            if not load_segments:
+                diagnostics.append(
+                    _diagnostic("ELF_LOAD_SEGMENTS_MISSING", "output has no PT_LOAD")
+                )
+            diagnostics.extend(
+                _load_alignment_diagnostics(
+                    load_segments, required_alignment=required_alignment
+                )
+            )
+            return {
+                "status": "passed" if not diagnostics else "failed",
+                "required": required_alignment,
+                "checked_segments": len(load_segments),
+                "diagnostics": diagnostics,
+            }
+    except Exception as error:
+        return {
+            "status": "failed",
+            "required": required_alignment,
+            "checked_segments": 0,
+            "diagnostics": [
+                _diagnostic("ELF_AUDIT_FAILED", f"cannot audit ELF: {error}")
+            ],
+        }
+
+
+def audit_native_elf(
+    path: Path, *, required_elf_load_alignment: int = 4096
+) -> dict[str, Any]:
+    """Audit a shipped AArch64 ELF with the ordinary security gates.
+
+    APK verification and standalone qualification do not have a translated
+    module plan, but they must not get a weaker ELF policy than the primary
+    link path.  Apply the same identity, load-segment, W+X, executable-stack,
+    relocation, and text-relocation policy without constructing the primary
+    audit's full symbol report.
+    """
+
+    (
+        ELFFile,
+        _SymbolTableSection,
+        RelocationSection,
+        DynamicSection,
+        describe_reloc_type,
+    ) = _load_dependencies()
+    diagnostics: list[dict[str, Any]] = []
+    checked_segments = 0
+    try:
+        with path.open("rb") as handle:
+            elf = ELFFile(handle)
+            if (
+                elf.elfclass != 64
+                or not elf.little_endian
+                or str(elf.header["e_machine"]) != "EM_AARCH64"
+                or str(elf.header["e_type"]) != "ET_DYN"
+            ):
+                diagnostics.append(
+                    _diagnostic(
+                        "ELF_IDENTITY_INVALID",
+                        "output must be a little-endian ELF64 AArch64 ET_DYN",
+                    )
+                )
+            dynamic = _dynamic_state(elf, DynamicSection)
+            diagnostics.extend(_dynamic_policy_diagnostics(dynamic))
+            diagnostics.extend(
+                _relocation_policy_diagnostics(
+                    elf, RelocationSection, describe_reloc_type
+                )
+            )
+            segments = _segments(elf)
+            load_segments = [item for item in segments if item["type"] == "PT_LOAD"]
+            checked_segments = len(load_segments)
+            if not load_segments:
+                diagnostics.append(
+                    _diagnostic("ELF_LOAD_SEGMENTS_MISSING", "output has no PT_LOAD")
+                )
+            if not any(item["executable"] for item in load_segments):
+                diagnostics.append(
+                    _diagnostic(
+                        "ELF_EXECUTABLE_SEGMENT_MISSING",
+                        "output has no executable PT_LOAD",
+                    )
+                )
+            for segment in load_segments:
+                if segment["writable"] and segment["executable"]:
+                    diagnostics.append(
+                        _diagnostic(
+                            "ELF_WRITABLE_EXECUTABLE_SEGMENT",
+                            "output contains a writable/executable PT_LOAD",
+                            virtual_address=segment["virtual_address"],
+                        )
+                    )
+                if segment["file_size"] > segment["memory_size"]:
+                    diagnostics.append(
+                        _diagnostic(
+                            "ELF_LOAD_SIZE_INVALID",
+                            "PT_LOAD file size exceeds memory size",
+                            virtual_address=segment["virtual_address"],
+                        )
+                    )
+            diagnostics.extend(
+                _load_alignment_diagnostics(
+                    load_segments, required_alignment=required_elf_load_alignment
+                )
+            )
+            stack = next(
+                (item for item in segments if item["type"] == "PT_GNU_STACK"),
+                None,
+            )
+            if stack and stack["executable"]:
+                diagnostics.append(
+                    _diagnostic(
+                        "ELF_EXECUTABLE_STACK",
+                        "output requests an executable process stack",
+                    )
+                )
+            for section in elf.iter_sections():
+                flags = int(section["sh_flags"])
+                if str(section["sh_type"]) == "SHT_RELR":
+                    diagnostics.append(
+                        _diagnostic(
+                            "ELF_RELR_UNINSPECTED",
+                            "packed RELR relocations are not yet inspected",
+                            section=section.name,
+                        )
+                    )
+                if flags & 0x1 and flags & 0x4:
+                    diagnostics.append(
+                        _diagnostic(
+                            "ELF_WRITABLE_EXECUTABLE_SECTION",
+                            f"section {section.name} is writable and executable",
+                            section=section.name,
+                        )
+                    )
+                if flags & 0x400:
+                    diagnostics.append(
+                        _diagnostic(
+                            "ELF_TLS_UNEXPECTED",
+                            f"unexpected TLS section {section.name} was emitted",
+                            section=section.name,
+                        )
+                    )
+    except Exception as error:
+        diagnostics.append(
+            _diagnostic("ELF_AUDIT_FAILED", f"cannot audit native ELF: {error}")
+        )
+    return {
+        "status": "passed" if not diagnostics else "failed",
+        "required": required_elf_load_alignment,
+        "checked_segments": checked_segments,
+        "diagnostics": diagnostics,
+    }
+
+
+def _load_alignment_diagnostics(
+    load_segments: list[dict[str, Any]], *, required_alignment: int
+) -> list[dict[str, Any]]:
+    if (
+        type(required_alignment) is not int
+        or required_alignment <= 0
+        or required_alignment & (required_alignment - 1)
+    ):
+        raise ValueError("required ELF load alignment must be a positive power of two")
+    diagnostics: list[dict[str, Any]] = []
+    for ordinal, segment in enumerate(load_segments):
+        alignment = int(segment["alignment"])
+        evidence = {
+            "segment_ordinal": ordinal,
+            "virtual_address": segment["virtual_address"],
+        }
+        if alignment <= 0:
+            diagnostics.append(
+                _diagnostic(
+                    "ELF_LOAD_ALIGNMENT_MISSING",
+                    "PT_LOAD alignment must be positive",
+                    **evidence,
+                )
+            )
+            continue
+        if alignment & (alignment - 1):
+            diagnostics.append(
+                _diagnostic(
+                    "ELF_LOAD_ALIGNMENT_NOT_POWER_OF_TWO",
+                    "PT_LOAD alignment must be a power of two",
+                    alignment=alignment,
+                    **evidence,
+                )
+            )
+        elif alignment < required_alignment:
+            diagnostics.append(
+                _diagnostic(
+                    "ELF_LOAD_ALIGNMENT_BELOW_PROFILE",
+                    "PT_LOAD alignment is below the declared profile requirement",
+                    alignment=alignment,
+                    required_alignment=required_alignment,
+                    **evidence,
+                )
+            )
+        if (
+            int(segment["file_offset"]) - int(segment["virtual_address"])
+        ) % alignment:
+            diagnostics.append(
+                _diagnostic(
+                    "ELF_LOAD_ALIGNMENT_INVALID",
+                    "PT_LOAD offset and virtual address are incongruent",
+                    alignment=alignment,
+                    **evidence,
+                )
+            )
+    return diagnostics
 
 
 def elf_audit_failure(report: dict[str, Any]) -> dict[str, Any]:
@@ -272,6 +557,7 @@ def _symbols(elf: Any, symbol_table_type: Any) -> dict[str, Any]:
     imports: set[str] = set()
     defined: set[str] = set()
     address_to_name: dict[int, tuple[int, str]] = {}
+    name_to_address: dict[str, int] = {}
     for section in elf.iter_sections():
         if not isinstance(section, symbol_table_type):
             continue
@@ -292,6 +578,7 @@ def _symbols(elf: Any, symbol_table_type: Any) -> dict[str, Any]:
                     imports.add(name)
                 continue
             defined.add(name)
+            name_to_address[name] = int(symbol["st_value"])
             if int(symbol["st_value"]):
                 symbol_type = str(symbol["st_info"]["type"])
                 priority = 2 if symbol_type == "STT_FUNC" else 1
@@ -307,6 +594,7 @@ def _symbols(elf: Any, symbol_table_type: Any) -> dict[str, Any]:
         "address_to_name": {
             address: value[1] for address, value in address_to_name.items()
         },
+        "name_to_address": name_to_address,
     }
 
 
@@ -376,6 +664,11 @@ def _compare_dynamic(
                     actual=actual.get(field),
                 )
             )
+    diagnostics.extend(_dynamic_policy_diagnostics(actual))
+
+
+def _dynamic_policy_diagnostics(actual: dict[str, Any]) -> list[dict[str, Any]]:
+    diagnostics: list[dict[str, Any]] = []
     if actual.get("text_relocations"):
         diagnostics.append(
             _diagnostic(
@@ -401,13 +694,52 @@ def _compare_dynamic(
                 "linked output uses packed RELR relocations",
             )
         )
+    return diagnostics
+
+
+def _relocation_policy_diagnostics(
+    elf: Any, relocation_type: Any, describe_reloc_type: Any
+) -> list[dict[str, Any]]:
+    diagnostics: list[dict[str, Any]] = []
+    sections = tuple(elf.iter_sections())
+    for section in sections:
+        if not isinstance(section, relocation_type):
+            continue
+        for relocation in section.iter_relocations():
+            type_number = int(relocation["r_info_type"])
+            try:
+                name = str(describe_reloc_type(type_number, elf))
+            except (KeyError, TypeError, ValueError):
+                name = f"R_AARCH64_{type_number}"
+            offset = int(relocation["r_offset"])
+            target = _section_at_address(elf, offset, sections=sections)
+            if name not in _SUPPORTED_DYNAMIC_RELOCATIONS:
+                diagnostics.append(
+                    _diagnostic(
+                        "ELF_RELOCATION_UNSUPPORTED",
+                        f"dynamic relocation {name} is unsupported",
+                        section=section.name,
+                        offset=offset,
+                    )
+                )
+            if target is not None and int(target["sh_flags"]) & 0x4:
+                diagnostics.append(
+                    _diagnostic(
+                        "ELF_TEXT_RELOCATION",
+                        "dynamic relocation targets executable memory",
+                        section=section.name,
+                        offset=offset,
+                    )
+                )
+    return diagnostics
 
 
 def _relocations(
     elf: Any, relocation_type: Any, describe_reloc_type: Any
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
-    for section in elf.iter_sections():
+    sections = tuple(elf.iter_sections())
+    for section in sections:
         if not isinstance(section, relocation_type):
             continue
         symbols = elf.get_section(int(section["sh_link"]))
@@ -424,7 +756,7 @@ def _relocations(
                 else None
             )
             offset = int(relocation["r_offset"])
-            target = _section_at_address(elf, offset)
+            target = _section_at_address(elf, offset, sections=sections)
             records.append(
                 {
                     "section": section.name,
@@ -465,8 +797,10 @@ def _segments(elf: Any) -> list[dict[str, Any]]:
     return result
 
 
-def _section_at_address(elf: Any, address: int) -> Any | None:
-    for section in elf.iter_sections():
+def _section_at_address(
+    elf: Any, address: int, *, sections: tuple[Any, ...] | None = None
+) -> Any | None:
+    for section in sections if sections is not None else elf.iter_sections():
         start = int(section["sh_addr"])
         if start <= address < start + int(section["sh_size"]):
             return section
@@ -477,6 +811,9 @@ def _check_reconstructed_sections(
     elf: Any,
     plan: dict[str, Any],
     diagnostics: list[dict[str, Any]],
+    *,
+    symbol_addresses: dict[str, int],
+    relocations: list[dict[str, Any]],
 ) -> None:
     for expected in plan.get("sections", []):
         section = elf.get_section_by_name(str(expected["name"]))
@@ -507,6 +844,49 @@ def _check_reconstructed_sections(
                     section=expected["name"],
                 )
             )
+        if plan.get("address_profile") == "wide_data64" and expected.get("encoding") == "pointer_table":
+            raw = section.data()
+            by_offset = {int(item["offset"]): item for item in relocations
+                         if item.get("target_section") == expected["name"]}
+            for ordinal, entry in enumerate(expected.get("pointer_entries", [])):
+                offset = ordinal * 8
+                if offset + 8 > len(raw):
+                    diagnostics.append(_diagnostic(
+                        "ELF_WIDE_POINTER_SLOT_TRUNCATED",
+                        "linked pointer table is missing a complete eight-byte slot",
+                        section=expected["name"], offset=offset,
+                    ))
+                    continue
+                value = int.from_bytes(raw[offset:offset + 8], "little")
+                relocation = by_offset.get(int(section["sh_addr"]) + offset)
+                if entry.get("role") != "data_pointer":
+                    diagnostics.append(_diagnostic(
+                        "ELF_WIDE_POINTER_ROLE_UNRESOLVED",
+                        "linked pointer slot lacks a data role",
+                        section=expected["name"], offset=offset,
+                    ))
+                    continue
+                if entry.get("kind") == "null":
+                    valid = value == 0 and relocation is None
+                else:
+                    expression = entry.get("expression")
+                    address = symbol_addresses.get(expression)
+                    valid = address is not None and (
+                        relocation is None and value == address
+                        or relocation is not None and (
+                            relocation["type"] == "R_AARCH64_RELATIVE"
+                            and relocation.get("addend") == address
+                            or relocation["type"] == "R_AARCH64_ABS64"
+                            and relocation.get("symbol") == expression
+                            and relocation.get("addend") in {0, None}
+                        )
+                    )
+                if not valid:
+                    diagnostics.append(_diagnostic(
+                        "ELF_WIDE_POINTER_SLOT_MISMATCH",
+                        "linked pointer slot does not resolve to its frozen data target",
+                        section=expected["name"], offset=offset,
+                    ))
 
 
 def _initializer_symbols(

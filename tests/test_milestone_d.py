@@ -26,6 +26,95 @@ from .helpers import write_arm_elf
 
 
 class MilestoneDTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("arm-linux-gnueabihf-as"),
+                         "ARM assembler is required")
+    def test_w22_wide_global_table_requires_exact_data_relocations(self) -> None:
+        layout = {"ledger_version": 3, "selected_families": ["record"],
+                  "object_families": [{
+            "object_family": "table", "outcome": "wide_data64",
+            "armv7_size": 8, "aarch64_size": 16,
+            "stride_facts": [{"role": "pointer_array", "armv7_stride": 4,
+                              "aarch64_stride": 8}],
+        }]}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for label, initializer, rejected in (
+                ("data", ".word payload\n.word 0\n", False),
+                ("code", ".word foo\n.word 0\n", True),
+                ("mixed", ".word payload\n.word 1\n", True),
+            ):
+                with self.subTest(label=label):
+                    source = root / f"{label}.S"
+                    obj = root / f"{label}.o"
+                    source.write_text(
+                        ".syntax unified\n.text\n.global foo\n.type foo,%function\n"
+                        "foo:\n bx lr\n.size foo,.-foo\n"
+                        ".data\n.global table\n.type table,%object\n"
+                        f"table:\n{initializer}.size table,.-table\n"
+                        ".bss\n.global payload\n.type payload,%object\n"
+                        "payload:\n.space 8\n.size payload,.-payload\n",
+                        encoding="utf-8",
+                    )
+                    subprocess.run(["arm-linux-gnueabihf-as", "-o", str(obj), str(source)],
+                                   check=True, capture_output=True)
+                    inventory = inventory_elf(obj)
+                    functions, _ = scan_elf(obj)
+                    plan = plan_module_reconstruction(
+                        obj, inventory, functions,
+                        address_profile="wide_data64", frozen_layouts=layout,
+                    )
+                    codes = {item["code"] for item in plan["diagnostics"]}
+                    if rejected:
+                        self.assertIn("GLOBAL_POINTER_RELOCATION_UNRESOLVED"
+                                      if label == "code" else "MODULE_DATA_RELOCATION_UNSUPPORTED",
+                                      codes)
+                    else:
+                        self.assertEqual(plan["status"], "supported", codes)
+                        table = next(item for item in plan["sections"]
+                                     if item["name"] == ".data")
+                        self.assertEqual(table["encoding"], "pointer_table")
+                        self.assertEqual(table["size"], 16)
+                        self.assertEqual(table["wide_family"], "table")
+                        self.assertEqual({item["role"] for item in table["pointer_entries"]},
+                                         {"data_pointer"})
+                        self.assertNotIn("GLOBAL_POINTER_RELOCATION_UNRESOLVED", codes)
+                        if shutil.which("aarch64-linux-gnu-as") and shutil.which("aarch64-linux-gnu-ld"):
+                            support = write_module_support(
+                                obj, plan, source_path=root / "support.S",
+                                object_path=root / "support.o",
+                                version_script_path=root / "exports.map",
+                                assembler=Assembler(["aarch64-linux-gnu-as"], "gas"),
+                            )
+                            target_source = root / "target.S"
+                            target_object = root / "target.o"
+                            library = root / "libtarget.so"
+                            target_source.write_text(
+                                ".text\n.global foo\n.type foo,%function\nfoo:\nret\n.size foo,.-foo\n"
+                                '.section .note.GNU-stack,"",%progbits\n',
+                                encoding="utf-8",
+                            )
+                            subprocess.run(["aarch64-linux-gnu-as", "-o", str(target_object),
+                                            str(target_source)], check=True, capture_output=True)
+                            subprocess.run(["aarch64-linux-gnu-ld", "-shared", "-z", "noexecstack",
+                                            "-o", str(library), str(target_object), str(support[0])],
+                                           check=True, capture_output=True)
+                            report = audit_linked_elf(library, module_plan=plan,
+                                                      translated_symbols={"foo"},
+                                                      strict_module=True)
+                            self.assertFalse({item["code"] for item in report["diagnostics"]
+                                              if item["code"].startswith("ELF_WIDE_POINTER")})
+                            changed = {**plan, "sections": [dict(item) for item in plan["sections"]]}
+                            changed_table = next(item for item in changed["sections"]
+                                                 if item["name"] == ".data")
+                            changed_table["pointer_entries"] = [dict(item)
+                                for item in changed_table["pointer_entries"]]
+                            changed_table["pointer_entries"][0]["expression"] = "table"
+                            mutated = audit_linked_elf(library, module_plan=changed,
+                                                       translated_symbols={"foo"},
+                                                       strict_module=True)
+                            self.assertIn("ELF_WIDE_POINTER_SLOT_MISMATCH",
+                                          {item["code"] for item in mutated["diagnostics"]})
+
     def test_relative_initializer_uses_exact_slot_addend_target(self) -> None:
         class InitArray:
             name = ".init_array"

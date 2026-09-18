@@ -27,6 +27,7 @@ from .mproj_emulator import (
     MprojUnicornBoundaryRunner,
 )
 from .mproj_runtime_state import MprojExitReason
+from .mproj_unicorn_resources import checked_memory_interval
 from .mproj_unit_state import (
     _collect_entry_load_dependencies,
     _evaluate_access_address,
@@ -392,15 +393,18 @@ def _materialize_matching_runtime_fault_page(
         if run.exit_reason is not MprojExitReason.FAULT_RESTART or run.fault is None:
             continue
         raw_address = run.fault.get("address")
-        width = int(run.fault.get("size", 1))
-        if raw_address is None or width <= 0:
+        if raw_address is None:
             continue
-        address = int(str(raw_address), 0)
-        start = address & ~(PAGE_SIZE - 1)
-        end = (address + width + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
-        if start < 0 or end > 0x1_0000_0000:
+        try:
+            width = int(run.fault.get("size", 1))
+            address = int(str(raw_address), 0)
+            interval = checked_memory_interval(
+                address, width, alignment=PAGE_SIZE,
+                upper_bound=0x1_0000_0000,
+            )
+        except (ValueError, OverflowError):
             return None
-        requested.append((start, end))
+        requested.append((interval.mapping_start, interval.mapping_end))
     if not requested:
         return None
     merged = []

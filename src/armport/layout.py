@@ -22,6 +22,7 @@ _ROLES = {
     "unknown",
 }
 _OUTCOMES = {"native_lp64", "legacy_layout", "opaque"}
+_WIDE_OUTCOMES = {"wide_data64", "opaque"}
 _STRIDE_ROLES = {"pointer_array", "fixed_width", "unknown"}
 
 
@@ -31,13 +32,16 @@ def plan_layouts(
     candidates: dict[str, Any],
     module_context: dict[str, Any],
     functions: list[dict[str, Any]],
+    address_profile: str | None = None,
 ) -> dict[str, Any]:
+    wide = address_profile == "wide_data64"
     object_candidates = candidates.get("object_candidates", [])
     if not object_candidates:
         return {
             "schema_version": SCHEMA_VERSION,
-            "ledger_version": 2,
+            "ledger_version": 3 if wide else 2,
             "status": "frozen",
+            **({"selected_families": []} if wide else {}),
             "object_families": [],
             "unresolved_candidates": [],
         }
@@ -48,6 +52,10 @@ def plan_layouts(
         # layout-sensitive functions still decline fail-closed.
         return validate_and_freeze_layouts(
             {
+                **(
+                    {"ledger_version": 3, "selected_families": []}
+                    if wide else {}
+                ),
                 "object_families": [],
                 "unresolved_candidates": sorted(
                     str(item["candidate_id"])
@@ -80,8 +88,16 @@ def plan_layouts(
             "Infer only module-consistent ARMv7-to-AArch64 layout facts.",
             "Do not merge candidates from different deterministic clusters.",
             "Keep every candidate in a cluster in one family or unresolved.",
-            "Choose native_lp64, legacy_layout, or opaque for each family.",
-            "For native_lp64, resolve every field, allocation, copy, and stride site.",
+            (
+                "Choose wide_data64 or opaque; derive data-pointer-only widths."
+                if wide else
+                "Choose native_lp64, legacy_layout, or opaque for each family."
+            ),
+            (
+                "For wide_data64, resolve every field, allocation, copy, and stride site."
+                if wide else
+                "For native_lp64, resolve every field, allocation, copy, and stride site."
+            ),
             "Do not widen serialized, protocol, handle, or unknown values.",
             "Unknown or contradictory evidence must remain unresolved.",
         ],
@@ -127,13 +143,39 @@ def plan_layouts(
         "layout_candidates": candidates,
         "related_functions": compact_functions,
     }
+    if wide:
+        request["response_schema"]["ledger_version"] = 3
+        request["response_schema"]["selected_families"] = ["obj_1"]
+        example = request["response_schema"]["object_families"][0]
+        example["outcome"] = "wide_data64"
+        example["fields"][0]["armv7_width"] = 4
+        example["fields"][0]["aarch64_width"] = 8
     response = provider.invoke(request)
+    if wide:
+        response = {**response, "ledger_version": 3}
     return validate_and_freeze_layouts(response, candidates)
 
 
 def validate_and_freeze_layouts(
     document: dict[str, Any], candidates: dict[str, Any]
 ) -> dict[str, Any]:
+    ledger_version = document.get("ledger_version", 2)
+    if type(ledger_version) is not int or ledger_version not in {2, 3}:
+        raise ProviderError("layout ledger_version must be 2 or 3")
+    wide = ledger_version == 3
+    selected_families = document.get("selected_families")
+    if wide and (
+        not isinstance(selected_families, list)
+        or any(not isinstance(item, str) or not item for item in selected_families)
+        or len(selected_families) != len(set(selected_families))
+    ):
+        raise ProviderError(
+            "wide layout response needs an ordered selected_families array"
+        )
+    if not wide and selected_families is not None:
+        raise ProviderError(
+            "selected_families is only valid in layout ledger version 3"
+        )
     families = document.get("object_families")
     unresolved = document.get("unresolved_candidates", [])
     if not isinstance(families, list) or not isinstance(unresolved, list):
@@ -173,7 +215,7 @@ def validate_and_freeze_layouts(
             raise ProviderError(f"{name}: source_candidates cannot be empty")
         if len(sources) != len(set(sources)):
             raise ProviderError(f"{name}: duplicate source candidate")
-        if outcome not in _OUTCOMES:
+        if outcome not in (_WIDE_OUTCOMES if wide else _OUTCOMES):
             raise ProviderError(f"{name}: invalid layout outcome {outcome!r}")
         if not isinstance(fields, list):
             raise ProviderError(f"{name}: fields must be an array")
@@ -194,7 +236,7 @@ def validate_and_freeze_layouts(
             )
 
         normalized_fields = _normalize_fields(
-            name, fields, sources, candidates_by_id
+            name, fields, sources, candidates_by_id, wide=wide
         )
         normalized = {
             "object_family": name,
@@ -221,6 +263,7 @@ def validate_and_freeze_layouts(
                 sources,
                 candidates_by_id,
                 outcome,
+                wide=wide,
             ),
             "copy_facts": _normalize_site_facts(
                 name,
@@ -229,6 +272,7 @@ def validate_and_freeze_layouts(
                 sources,
                 candidates_by_id,
                 outcome,
+                wide=wide,
             ),
             "stride_facts": _normalize_stride_facts(
                 name,
@@ -236,6 +280,7 @@ def validate_and_freeze_layouts(
                 sources,
                 candidates_by_id,
                 outcome,
+                wide=wide,
             ),
             "consumers": sorted(
                 {
@@ -262,7 +307,7 @@ def validate_and_freeze_layouts(
             ),
         }
         normalized_families.append(
-            _validate_family_invariants(normalized, candidates_by_id)
+            _validate_family_invariants(normalized, candidates_by_id, wide=wide)
         )
 
     unresolved_set = {str(item) for item in unresolved}
@@ -288,10 +333,23 @@ def validate_and_freeze_layouts(
         candidates, assigned_to, unresolved_set
     )
     _validate_shared_site_consistency(normalized_families)
+    if wide:
+        _validate_wide_copy_families(normalized_families, candidates_by_id)
+        by_name = {item["object_family"]: item for item in normalized_families}
+        for family in families:
+            _check_wide_claims(family["object_family"], family,
+                               by_name[family["object_family"]])
+        unknown_selected = set(selected_families) - set(by_name)
+        if unknown_selected:
+            raise ProviderError(
+                "selected_families references unknown families: "
+                + ", ".join(sorted(unknown_selected))
+            )
     return {
         "schema_version": SCHEMA_VERSION,
-        "ledger_version": 2,
+        "ledger_version": ledger_version,
         "status": "frozen",
+        **({"selected_families": list(selected_families)} if wide else {}),
         "object_families": sorted(
             normalized_families, key=lambda item: item["object_family"]
         ),
@@ -340,6 +398,8 @@ def _normalize_fields(
     fields: list[Any],
     sources: list[str],
     candidates_by_id: dict[str, dict[str, Any]],
+    *,
+    wide: bool = False,
 ) -> list[dict[str, Any]]:
     seen_arm_offsets: set[int] = set()
     seen_a64_offsets: set[int] = set()
@@ -377,19 +437,35 @@ def _normalize_fields(
             for candidate_field in candidates_by_id.get(source, {}).get("fields", [])
             if int(candidate_field["armv7_offset"]) == arm_offset
         ]
-        normalized.append(
-            {
+        widths = {
+            int(width)
+            for item in observations
+            for width in item.get("observed_widths", [])
+        }
+        if wide:
+            if len(widths) != 1 or next(iter(widths)) not in {1, 2, 4, 8}:
+                raise ProviderError(
+                    f"{name}: field at {arm_offset} has no unique source width"
+                )
+            if role in {"code_pointer", "unknown"}:
+                raise ProviderError(f"{name}: wide field role {role} is unsupported")
+            source_width = next(iter(widths))
+            if role == "pointer" and source_width != 4:
+                raise ProviderError(f"{name}: data pointer at {arm_offset} must be four bytes")
+            target_width = 8 if role == "pointer" else source_width
+            for key, expected in (
+                ("armv7_width", source_width), ("aarch64_width", target_width)
+            ):
+                if key in field and field[key] != expected:
+                    raise ProviderError(
+                        f"{name}: field at {arm_offset} has incorrect {key}"
+                    )
+        normalized_field = {
                 "armv7_offset": arm_offset,
                 "aarch64_offset": target_offset,
                 "role": role,
                 "confidence": confidence,
-                "observed_widths": sorted(
-                    {
-                        int(width)
-                        for item in observations
-                        for width in item.get("observed_widths", [])
-                    }
-                ),
+                "observed_widths": sorted(widths),
                 "observed_directions": sorted(
                     {
                         str(direction)
@@ -410,7 +486,10 @@ def _normalize_fields(
                     }
                 ),
             }
-        )
+        if wide:
+            normalized_field["armv7_width"] = source_width
+            normalized_field["aarch64_width"] = target_width
+        normalized.append(normalized_field)
     return sorted(normalized, key=lambda item: item["armv7_offset"])
 
 
@@ -421,6 +500,8 @@ def _normalize_site_facts(
     sources: list[str],
     candidates_by_id: dict[str, dict[str, Any]],
     outcome: str,
+    *,
+    wide: bool = False,
 ) -> list[dict[str, Any]]:
     if not isinstance(supplied, list):
         raise ProviderError(f"{name}: {kind}_facts must be an array")
@@ -430,6 +511,16 @@ def _normalize_site_facts(
         for source in sources
         for item in candidates_by_id.get(source, {}).get(observed_key, [])
     }
+    if wide:
+        for source in sources:
+            for item in candidates_by_id.get(source, {}).get(observed_key, []):
+                previous = observed[item["site_id"]]
+                if any(previous.get(key) != item.get(key) for key in (
+                    "armv7_size", "allocator", "callee", "source", "destination"
+                )):
+                    raise ProviderError(
+                        f"{name}: conflicting source sizes at {item['site_id']}"
+                    )
     supplied_by_id: dict[str, dict[str, Any]] = {}
     for item in supplied:
         if not isinstance(item, dict) or not isinstance(item.get("site_id"), str):
@@ -443,9 +534,9 @@ def _normalize_site_facts(
         raise ProviderError(
             f"{name}: unknown {kind} sites " + ", ".join(sorted(unknown))
         )
-    if outcome == "native_lp64" and set(observed) - set(supplied_by_id):
+    if (outcome == "native_lp64" or wide) and set(observed) - set(supplied_by_id):
         raise ProviderError(
-            f"{name}: native_lp64 omits {kind} sites "
+            f"{name}: {outcome} omits {kind} sites "
             + ", ".join(sorted(set(observed) - set(supplied_by_id)))
         )
 
@@ -453,7 +544,7 @@ def _normalize_site_facts(
     for site_id, source in sorted(observed.items()):
         target = supplied_by_id.get(site_id, {}).get("aarch64_size")
         source_size = source.get("armv7_size")
-        if outcome in {"native_lp64", "legacy_layout"} and source_size is None:
+        if (outcome in {"native_lp64", "legacy_layout"} or wide) and source_size is None:
             raise ProviderError(
                 f"{name}: {kind} source size at {site_id} is unresolved"
             )
@@ -473,6 +564,11 @@ def _normalize_site_facts(
             target = _normalize_target_size(
                 target,
                 f"{name}.{kind}_facts[{site_id}].aarch64_size",
+                source_size,
+            )
+        elif wide and target is not None:
+            target = _normalize_target_size(
+                target, f"{name}.{kind}_facts[{site_id}].aarch64_size",
                 source_size,
             )
         result.append(
@@ -504,6 +600,8 @@ def _normalize_stride_facts(
     sources: list[str],
     candidates_by_id: dict[str, dict[str, Any]],
     outcome: str,
+    *,
+    wide: bool = False,
 ) -> list[dict[str, Any]]:
     if not isinstance(supplied, list):
         raise ProviderError(f"{name}: stride_facts must be an array")
@@ -512,6 +610,16 @@ def _normalize_stride_facts(
         for source in sources
         for item in candidates_by_id.get(source, {}).get("stride_sites", [])
     }
+    if wide:
+        for source in sources:
+            for item in candidates_by_id.get(source, {}).get("stride_sites", []):
+                previous = observed[item["site_id"]]
+                for key in ("armv7_stride", "access_width", "pointer_evidence",
+                            "record_evidence", "fixed_width_evidence"):
+                    if previous.get(key) != item.get(key):
+                        raise ProviderError(
+                            f"{name}: conflicting stride evidence at {item['site_id']}"
+                        )
     supplied_by_id: dict[str, dict[str, Any]] = {}
     for item in supplied:
         if not isinstance(item, dict) or not isinstance(item.get("site_id"), str):
@@ -525,9 +633,9 @@ def _normalize_stride_facts(
         raise ProviderError(
             f"{name}: unknown stride sites " + ", ".join(sorted(unknown))
         )
-    if outcome == "native_lp64" and set(observed) - set(supplied_by_id):
+    if (outcome == "native_lp64" or wide) and set(observed) - set(supplied_by_id):
         raise ProviderError(
-            f"{name}: native_lp64 omits stride sites "
+            f"{name}: {outcome} omits stride sites "
             + ", ".join(sorted(set(observed) - set(supplied_by_id)))
         )
 
@@ -535,7 +643,7 @@ def _normalize_stride_facts(
     for site_id, source in sorted(observed.items()):
         supplied_fact = supplied_by_id.get(site_id, {})
         role = str(supplied_fact.get("role", "unknown"))
-        if role not in _STRIDE_ROLES:
+        if role not in (_STRIDE_ROLES | {"record_array"} if wide else _STRIDE_ROLES):
             raise ProviderError(f"{name}: invalid stride role {role!r}")
         arm_stride = int(source["armv7_stride"])
         if arm_stride <= 0:
@@ -601,7 +709,8 @@ def _normalize_stride_facts(
 
 
 def _validate_family_invariants(
-    family: dict[str, Any], candidates_by_id: dict[str, dict[str, Any]]
+    family: dict[str, Any], candidates_by_id: dict[str, dict[str, Any]],
+    *, wide: bool = False,
 ) -> dict[str, Any]:
     name = family["object_family"]
     outcome = family["outcome"]
@@ -624,6 +733,8 @@ def _validate_family_invariants(
             f"{name}: assigned candidates omit observed ARMv7 offsets "
             + ", ".join(str(item) for item in sorted(missing))
         )
+    if wide:
+        return _validate_wide_family(family, candidates_by_id)
 
     if outcome == "legacy_layout":
         if any(
@@ -779,6 +890,280 @@ def _validate_family_invariants(
         )
     )
     return family
+
+
+def _align_up(value: int, alignment: int) -> int:
+    return (value + alignment - 1) // alignment * alignment
+
+
+def map_wide_source_offset(family: dict[str, Any], source_offset: int) -> int:
+    """Map one proven source object offset through the frozen v3 equation."""
+    if (type(source_offset) is not int or source_offset < 0
+            or source_offset >= family.get("armv7_size", 0)):
+        raise ProviderError("wide source offset is outside its object")
+    if source_offset == 0:
+        return 0
+    if family.get("outcome") == "opaque":
+        return source_offset
+    if family.get("outcome") != "wide_data64":
+        raise ProviderError("family has no wide-data offset equation")
+    strides = family.get("stride_facts", [])
+    if strides and all(fact["role"] == "pointer_array" for fact in strides):
+        source_stride = strides[0]["armv7_stride"]
+        target_stride = strides[0]["aarch64_stride"]
+        if source_offset % source_stride:
+            raise ProviderError("pointer-array offset is not an element boundary")
+        return source_offset // source_stride * target_stride
+    for field in family.get("fields", []):
+        start = field["armv7_offset"]
+        end = start + field["armv7_width"]
+        if start <= source_offset < end:
+            if field["role"] == "pointer" and source_offset != start:
+                raise ProviderError("wide pointer bytes cannot be addressed")
+            return field["aarch64_offset"] + source_offset - start
+    raise ProviderError("source offset points into unclassified padding")
+
+
+def _validate_wide_family(
+    family: dict[str, Any], candidates_by_id: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """Derive the complete version-3 representation from current observations."""
+    name = family["object_family"]
+    outcome = family["outcome"]
+    fields = family["fields"]
+    if family["unresolved_contradictions"] or family["pointer_truncations"]:
+        raise ProviderError(f"{name}: wide family has unresolved pointer evidence")
+    if outcome == "opaque" and (fields or family["stride_facts"]):
+        raise ProviderError(f"{name}: opaque byte extent cannot contain layout sites")
+    if outcome == "wide_data64":
+        _validate_role_evidence(name, fields, family["source_candidates"], candidates_by_id)
+        if not fields and not family["stride_facts"]:
+            raise ProviderError(f"{name}: wide family has no field or array evidence")
+
+    source_end = 0
+    target_end = 0
+    source_alignment = 1
+    target_alignment = 1
+    target_padding: list[dict[str, int]] = []
+    for field in fields:
+        offset = field["armv7_offset"]
+        source_width = field["armv7_width"]
+        target_width = field["aarch64_width"]
+        source_field_alignment = min(source_width, 4)
+        target_field_alignment = min(target_width, 8)
+        if offset < source_end:
+            raise ProviderError(f"{name}: ARMv7 field intervals overlap")
+        if offset % source_field_alignment:
+            raise ProviderError(f"{name}: ARMv7 field is misaligned")
+        gap = offset - source_end
+        expected_offset = _align_up(target_end + gap, target_field_alignment)
+        if field["aarch64_offset"] != expected_offset:
+            raise ProviderError(
+                f"{name}: target offset for source field {offset} must be {expected_offset}"
+            )
+        if expected_offset > target_end:
+            target_padding.append(
+                {"offset": target_end, "width": expected_offset - target_end}
+            )
+        field["address_equation"] = {
+            "kind": "target_base_plus_field_offset",
+            "target_field_offset": expected_offset,
+        }
+        source_end = offset + source_width
+        target_end = expected_offset + target_width
+        source_alignment = max(source_alignment, source_field_alignment)
+        target_alignment = max(target_alignment, target_field_alignment)
+    if outcome == "wide_data64" and fields and family["aarch64_size"] is None:
+        family["aarch64_size"] = _align_up(target_end, target_alignment)
+
+    strides = family["stride_facts"]
+    stride_sources = {
+        site["site_id"]: site
+        for candidate_id in family["source_candidates"]
+        for site in candidates_by_id[candidate_id].get("stride_sites", [])
+    }
+    stride_roles = {fact["role"] for fact in strides}
+    if len(stride_roles) > 1:
+        raise ProviderError(f"{name}: array sites disagree about element role")
+    for fact in strides:
+        role = fact["role"]
+        arm_stride = fact["armv7_stride"]
+        if role == "unknown":
+            raise ProviderError(f"{name}: array element role is unresolved")
+        if role == "pointer_array":
+            if fields or arm_stride != 4 or fact["access_width"] != 4:
+                raise ProviderError(f"{name}: pointer-array source element must be four bytes")
+            if fact["evidence"] != "loaded element is subsequently used as an address":
+                raise ProviderError(f"{name}: pointer-array role lacks use evidence")
+            expected_stride = 8
+            source_alignment = max(source_alignment, 4)
+            target_alignment = max(target_alignment, 8)
+        elif role == "record_array":
+            source_site = stride_sources.get(fact["site_id"])
+            if (not fields or arm_stride != family["armv7_size"]
+                    or not source_site or not source_site.get("record_evidence")):
+                raise ProviderError(f"{name}: record-array stride lacks object-size evidence")
+            expected_stride = family["aarch64_size"]
+        else:
+            source_site = stride_sources.get(fact["site_id"])
+            if (fields or fact["access_width"] not in {arm_stride, None}
+                    or not source_site or not source_site.get("fixed_width_evidence")):
+                raise ProviderError(f"{name}: fixed-width array is not a proven scalar array")
+            expected_stride = arm_stride
+            source_alignment = max(source_alignment, min(arm_stride, 4))
+            target_alignment = max(target_alignment, min(arm_stride, 4))
+        if fact["aarch64_stride"] not in {None, expected_stride}:
+            raise ProviderError(f"{name}: array site retains an incorrect target stride")
+        fact["aarch64_stride"] = expected_stride
+        fact["address_equation"] = {
+            "kind": "target_base_plus_index_times_stride",
+            "target_stride": expected_stride,
+        }
+
+    arm_size = family["armv7_size"]
+    target_size = family["aarch64_size"]
+    if arm_size is None or arm_size <= 0 or (target_size is not None and target_size <= 0):
+        raise ProviderError(f"{name}: version-3 family needs exact positive object sizes")
+    if outcome == "wide_data64":
+        if fields:
+            expected_arm_size = _align_up(source_end, source_alignment)
+            expected_target_size = _align_up(target_end, target_alignment)
+        else:
+            arm_strides = {fact["armv7_stride"] for fact in strides}
+            target_strides = {fact["aarch64_stride"] for fact in strides}
+            if len(arm_strides) != 1 or len(target_strides) != 1:
+                raise ProviderError(f"{name}: array sites disagree about stride")
+            source_stride = next(iter(arm_strides))
+            target_stride = next(iter(target_strides))
+            if arm_size % source_stride:
+                raise ProviderError(f"{name}: array size is not a whole element count")
+            expected_arm_size = arm_size
+            expected_target_size = arm_size // source_stride * target_stride
+        if target_size is None:
+            family["aarch64_size"] = target_size = expected_target_size
+        if (arm_size, target_size) != (expected_arm_size, expected_target_size):
+            raise ProviderError(f"{name}: source or target size disagrees with derived layout")
+        if fields and target_size > target_end:
+            target_padding.append(
+                {"offset": target_end, "width": target_size - target_end}
+            )
+        if family["armv7_alignment"] not in {None, source_alignment}:
+            raise ProviderError(f"{name}: ARMv7 alignment disagrees with fields")
+        if family["aarch64_alignment"] not in {None, target_alignment}:
+            raise ProviderError(f"{name}: AArch64 alignment disagrees with fields")
+        family["armv7_alignment"] = source_alignment
+        family["aarch64_alignment"] = target_alignment
+    else:
+        if target_size is None:
+            family["aarch64_size"] = target_size = arm_size
+        if target_size != arm_size:
+            raise ProviderError(f"{name}: opaque byte extent changes size")
+        if family["armv7_alignment"] != family["aarch64_alignment"]:
+            raise ProviderError(f"{name}: opaque byte extent changes alignment")
+
+    for kind in ("allocation_facts", "copy_facts"):
+        for fact in family[kind]:
+            source_size = _constant_size(fact["armv7_size"])
+            if source_size is None or source_size > 0xffffffff:
+                raise ProviderError(
+                    f"{name}: {kind} site lacks an exact ARM32 size expression"
+                )
+            if source_size % arm_size:
+                raise ProviderError(f"{name}: {kind} site is a partial object")
+            count = source_size // arm_size
+            expected_target = count * target_size
+            if expected_target > 0xffffffffffffffff:
+                raise ProviderError(f"{name}: target size multiplication overflows")
+            if fact["aarch64_size"] is not None and not _size_facts_equal(
+                fact["aarch64_size"], expected_target
+            ):
+                raise ProviderError(f"{name}: {kind} site retains an incorrect size")
+            fact["aarch64_size"] = expected_target
+            fact["object_family"] = name
+            fact["source_size_expression"] = deepcopy(fact["armv7_size"])
+            fact["target_size_expression"] = {
+                "kind": "element_count_times_target_size",
+                "element_count": count,
+                "target_element_size": target_size,
+            }
+            fact["element_count_provenance"] = {
+                "kind": "exact_source_size_division",
+                "source_size": source_size,
+                "source_element_size": arm_size,
+            }
+            fact["overflow_policy"] = "source_u32_then_checked_target_u64"
+    family["requires_low_address_arena"] = False
+    family["target_padding"] = target_padding
+    family["padding_policy"] = (
+        "zero_before_copy_or_comparison" if target_padding else "none"
+    )
+    return family
+
+
+def _check_wide_claims(name: str, supplied: dict[str, Any], frozen: dict[str, Any]) -> None:
+    """A frozen version-3 ledger can be revalidated without trusting its derived facts."""
+    for key in ("armv7_alignment", "aarch64_alignment", "requires_low_address_arena",
+                "target_padding", "padding_policy"):
+        if key in supplied and supplied[key] != frozen[key]:
+            raise ProviderError(f"{name}: stale {key}")
+    for kind in ("fields", "allocation_facts", "copy_facts", "stride_facts"):
+        supplied_records = supplied.get(kind, [])
+        frozen_records = frozen[kind]
+        index_key = "armv7_offset" if kind == "fields" else "site_id"
+        by_key = {record[index_key]: record for record in frozen_records}
+        for record in supplied_records:
+            expected = by_key[record[index_key]]
+            for key, value in record.items():
+                if key in expected and value != expected[key]:
+                    raise ProviderError(f"{name}: stale {kind} {key}")
+
+
+def _validate_wide_copy_families(
+    families: list[dict[str, Any]], candidates_by_id: dict[str, dict[str, Any]]
+) -> None:
+    origin_family = {
+        str(candidate.get("origin", {}).get("origin_id")): family["object_family"]
+        for family in families
+        for candidate_id in family["source_candidates"]
+        for candidate in (candidates_by_id[candidate_id],)
+        if candidate.get("origin", {}).get("origin_id")
+    }
+    copies_by_family = {
+        family["object_family"]: {
+            site_id: sites
+            for site_id, sites in _group_sites(
+                site
+                for candidate_id in family["source_candidates"]
+                for site in candidates_by_id[candidate_id].get("copy_sites", [])
+            ).items()
+        }
+        for family in families
+    }
+    for family in families:
+        name = family["object_family"]
+        for fact in family["copy_facts"]:
+            observed = copies_by_family[name].get(fact["site_id"], [])
+            pairs = {
+                tuple(
+                    origin_family.get(
+                        str(site.get(key, {}).get("origin_id"))
+                        if isinstance(site.get(key), dict) else None
+                    )
+                    for key in ("source", "destination")
+                )
+                for site in observed
+            }
+            if pairs != {(name, name)}:
+                raise ProviderError(f"{name}: copy site lacks exact matching families")
+            fact["source_family"] = name
+            fact["destination_family"] = name
+
+
+def _group_sites(sites: Any) -> dict[str, list[dict[str, Any]]]:
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for site in sites:
+        grouped[str(site["site_id"])].append(site)
+    return grouped
 
 
 def _validate_role_evidence(

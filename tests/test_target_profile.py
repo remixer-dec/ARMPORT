@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import ctypes
+from copy import deepcopy
 import shutil
 import subprocess
 import tempfile
@@ -10,9 +12,18 @@ from pathlib import Path
 from armport.errors import InputError
 from armport.loader import run_loader_validation
 from armport.target_profile import (
+    _resolve_symbols,
+    bind_runtime_symbols,
     load_target_profile,
+    normalize_wide_call_contract,
     resolve_target_dependencies,
     target_profile_import_lowerings,
+    wide_call_adapters_for_resolution,
+)
+from .wide_adapter_fixture import (
+    ADAPTER_SOURCE,
+    reviewed_byte_adapter,
+    reviewed_record_adapter,
 )
 
 
@@ -20,6 +31,229 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 class TargetProfileTests(unittest.TestCase):
+    def test_w31_layout_adapter_requires_one_provider_and_real_shim(self) -> None:
+        adapter = reviewed_record_adapter()
+        contract = {
+            "target_symbol": "adapter_roundtrip_record",
+            "source_signature": "int(void*)",
+            "target_signature": "int(void*)",
+            "wide_call": adapter,
+        }
+        shim = {
+            "kind": "symbol_adapter", "target_symbol": "adapter_roundtrip_record",
+            "signature": "int(void*)",
+        }
+        inventory = {"symbols": {"imports": [{"name": "consume"}], "undefined": []}}
+        provider = {
+            "path": "/target/libadapter.so", "soname": "libadapter.so",
+            "exports": ["adapter_roundtrip_record"], "sha256": "fixture-identity",
+        }
+        profile = {
+            "symbol_contracts": {"consume": contract},
+            "approved_adapter_shims": {"consume": shim},
+        }
+
+        def result(selected: list[dict], current: dict = profile) -> dict:
+            return _resolve_symbols(
+                source_inventory=inventory, profile=current,
+                dependencies=[], selected=selected, source_to_target={},
+            )[0]
+
+        self.assertEqual(result([provider])["status"], "adapter")
+        self.assertEqual(result([])["reason_code"],
+                         "TARGET_ADAPTER_IMPLEMENTATION_NOT_FOUND")
+        second = dict(provider, path="/target/libneighbor.so", soname="libneighbor.so")
+        self.assertEqual(result([provider, second])["reason_code"],
+                         "TARGET_SYMBOL_PROVIDER_AMBIGUOUS")
+        alias = {
+            "symbol_contracts": {"consume": contract},
+            "symbol_aliases": {"consume": "adapter_roundtrip_record"},
+            "approved_adapter_shims": {},
+        }
+        self.assertEqual(result([provider], alias)["reason_code"],
+                         "TARGET_WIDE_ADAPTER_CONTRACT_MISMATCH")
+
+    def test_w31_opaque_byte_adapter_requires_native_size_and_bound(self) -> None:
+        adapter = reviewed_byte_adapter()
+        self.assertEqual(adapter["boundary_class"], "native_pointer_only")
+        self.assertEqual(adapter["source_signature"]["arguments"], ["pointer", "size"])
+        self.assertEqual(adapter["target_signature"]["arguments"], [
+            "data_pointer64", "native_size",
+        ])
+        self.assertEqual(adapter["size_argument"], 1)
+        self.assertEqual(adapter["max_bytes"], 64)
+
+        mutations = {
+            "missing_size": {"size_argument": None},
+            "unbounded": {"max_bytes": 0},
+            "layout_effect": {"logical_effects": ["read_source"]},
+            "wrong_direction": {"direction": "source_to_native"},
+            "retained": {"may_retain_pointer": True},
+            "callback": {"may_invoke_callback": True},
+        }
+        for name, changes in mutations.items():
+            with self.subTest(name=name):
+                changed = deepcopy(adapter)
+                changed.update(changes)
+                with self.assertRaises(InputError):
+                    normalize_wide_call_contract(
+                        {key: value for key, value in changed.items()
+                         if key not in {"target", "target_symbol"}},
+                        source_symbol="byte_observe",
+                        target_symbol="adapter_read_bytes",
+                    )
+
+    def test_w31_reviewed_record_adapter_resolves_and_converts_both_directions(self) -> None:
+        adapter = reviewed_record_adapter()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "adapter.c"
+            library = root / "libadapter.so"
+            source.write_text(ADAPTER_SOURCE, encoding="utf-8")
+            subprocess.run(
+                ["cc", "-shared", "-fPIC", "-nostdlib", "-Wl,-soname,libadapter.so",
+                 "-o", str(library), str(source)], check=True,
+                capture_output=True, text=True,
+            )
+            profile_value = _profile_value(
+                name="wide-adapter", link_roots=[root], runtime_roots=[root],
+                contracts={"consume": {
+                    "target_symbol": "adapter_roundtrip_record",
+                    "source_signature": "int(void*)",
+                    "target_signature": "int(void*)",
+                    "wide_call": {key: value for key, value in adapter.items()
+                                  if key not in {"target", "target_symbol"}},
+                }},
+            )
+            profile_value["approved_adapter_shims"] = {"consume": {
+                "kind": "symbol_adapter", "target_symbol": "adapter_roundtrip_record",
+                "signature": "int(void*)",
+            }}
+            profile_path = root / "profile.json"
+            profile_path.write_text(json.dumps(profile_value), encoding="utf-8")
+            resolution = resolve_target_dependencies(
+                source_inventory={
+                    "dynamic": {"needed": ["libadapter.so"]},
+                    "symbols": {"imports": [{"name": "consume"}], "undefined": []},
+                },
+                profile=load_target_profile(profile_path),
+            )
+            self.assertEqual(
+                resolution["status"], "resolved",
+                ([item["reason_code"] for item in resolution["symbols"]],
+                 [item.get("reason_code") for item in resolution["dependencies"]]),
+            )
+            self.assertEqual(resolution["symbols"][0]["status"], "adapter")
+            self.assertEqual(wide_call_adapters_for_resolution(resolution), [adapter])
+
+            class WideRecord(ctypes.Structure):
+                _fields_ = [("value", ctypes.c_int32), ("padding", ctypes.c_uint32),
+                            ("pointer", ctypes.c_uint64)]
+
+            self.assertEqual((ctypes.sizeof(WideRecord), WideRecord.pointer.offset), (16, 8))
+            function = ctypes.CDLL(str(library)).adapter_roundtrip_record
+            function.argtypes = [ctypes.c_void_p]
+            function.restype = ctypes.c_int
+            record = WideRecord(5, 0, 0x1_0000_2000)
+            self.assertEqual(function(ctypes.byref(record)), 0)
+            self.assertEqual((record.value, record.pointer), (12, 0x1_0000_2000))
+            record.value = -1
+            before = bytes(record)
+            self.assertEqual(function(ctypes.byref(record)), -1)
+            self.assertEqual(bytes(record), before)
+            self.assertEqual(function(None), -2)
+
+            mutations = {
+                "source": lambda value: value["symbol_contracts"]["consume"].__setitem__(
+                    "source_signature", "void(void*)"),
+                "target": lambda value: value["symbol_contracts"]["consume"].__setitem__(
+                    "target_signature", "int(int)"),
+                "shim": lambda value: value["approved_adapter_shims"]["consume"].__setitem__(
+                    "signature", "int(int)"),
+                "nested_role": lambda value: value["symbol_contracts"]["consume"]["wide_call"][
+                    "source_signature"]["arguments"].__setitem__(0, []),
+                "nested_rule": lambda value: value["symbol_contracts"]["consume"]["wide_call"][
+                    "argument_rules"][0].__setitem__("conversion", []),
+            }
+            for name, mutate in mutations.items():
+                with self.subTest(name=name):
+                    changed = deepcopy(profile_value)
+                    mutate(changed)
+                    profile_path.write_text(json.dumps(changed), encoding="utf-8")
+                    with self.assertRaises(InputError):
+                        load_target_profile(profile_path)
+
+    def test_generated_runtime_symbols_require_one_exact_target_provider(self) -> None:
+        resolution = {
+            "status": "resolved",
+            "dependencies": [
+                {
+                    "status": "resolved",
+                    "chosen_link": {
+                        "path": "/target/libc.so",
+                        "soname": "libc.so",
+                        "exports": ["mmap", "munmap", "getpagesize"],
+                    },
+                }
+            ],
+        }
+        bound = bind_runtime_symbols(
+            resolution,
+            runtime_name="armport-wide-runtime",
+            symbols=["getpagesize", "mmap", "munmap"],
+        )
+        ambiguous = {
+            **resolution,
+            "dependencies": [
+                *resolution["dependencies"],
+                {
+                    "status": "resolved",
+                    "chosen_link": {
+                        "path": "/target/libforeign.so",
+                        "soname": "libforeign.so",
+                        "exports": ["mmap"],
+                    },
+                },
+            ],
+        }
+        rejected = bind_runtime_symbols(
+            ambiguous,
+            runtime_name="armport-wide-runtime",
+            symbols=["getpagesize", "mmap", "munmap", "missing_neighbor"],
+        )
+
+        self.assertEqual(bound["status"], "resolved")
+        self.assertEqual((bound["resolved"], bound["required"]), (3, 3))
+        self.assertEqual(rejected["status"], "unresolved")
+        self.assertEqual(
+            rejected["reason_counts"],
+            {"TARGET_SYMBOL_NOT_FOUND": 1, "TARGET_SYMBOL_PROVIDER_AMBIGUOUS": 1},
+        )
+
+    def test_page_policy_is_normalized_and_bound_to_profile_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            default_path = root / "default.json"
+            custom_path = root / "custom.json"
+            default_value = _profile_value(
+                name="page-default", link_roots=[], runtime_roots=[]
+            )
+            custom_value = dict(default_value)
+            custom_value["page_compatibility"] = {
+                "supported_host_page_sizes": [4096, 16384],
+                "required_elf_load_alignment": 16384,
+                "required_apk_native_entry_alignment": 16384,
+                "apk_native_libraries_uncompressed": True,
+            }
+            default_path.write_text(json.dumps(default_value), encoding="utf-8")
+            custom_path.write_text(json.dumps(custom_value), encoding="utf-8")
+            default = load_target_profile(default_path)
+            custom = load_target_profile(custom_path)
+
+        self.assertEqual(default["page_compatibility"]["required_elf_load_alignment"], 4096)
+        self.assertEqual(custom["page_compatibility"]["required_elf_load_alignment"], 16384)
+        self.assertNotEqual(default["profile_id"], custom["profile_id"])
+
     def test_rejects_android_api_before_aarch64_was_available(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "profile.json"

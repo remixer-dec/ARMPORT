@@ -288,6 +288,7 @@ def structural_checks(
     assembly: str,
     layout_candidates: dict[str, Any],
     frozen_layouts: dict[str, Any],
+    wide_contract: dict[str, Any] | None = None,
 ) -> list[CheckDiagnostic]:
     parsed = _parse_assembly(assembly)
     diagnostics: list[CheckDiagnostic] = []
@@ -351,7 +352,20 @@ def structural_checks(
             item.mnemonic == "b" and target not in parsed.labels
         ):
             generated_calls.add(target)
-    source_calls = {_normalize_symbol(item) for item in packet.get("calls", [])}
+    runtime_replacements = {}
+    for site in (wide_contract or {}).get("site_maps", []):
+        if not isinstance(site, dict):
+            continue
+        call = site.get("call_contract")
+        boundary = site.get("boundary_contract")
+        if isinstance(call, dict) and isinstance(call.get("original_symbol"), str) and isinstance(call.get("runtime_symbol"), str):
+            runtime_replacements[_normalize_symbol(call["original_symbol"])] = _normalize_symbol(call["runtime_symbol"])
+        elif isinstance(boundary, dict) and isinstance(boundary.get("source_symbol"), str) and isinstance(boundary.get("target_symbol"), str):
+            runtime_replacements[_normalize_symbol(boundary["source_symbol"])] = _normalize_symbol(boundary["target_symbol"])
+    source_calls = {
+        runtime_replacements.get(_normalize_symbol(item), _normalize_symbol(item))
+        for item in packet.get("calls", [])
+    }
     missing = source_calls - generated_calls
     extra = generated_calls - source_calls
     for symbol in sorted(missing):
@@ -799,6 +813,18 @@ def _run_checks(
         ]
     assembly = source.read_text(encoding="utf-8")
     policy = verification_policy or {}
+    wide_contract = None
+    if frozen_layouts.get("ledger_version") == 3:
+        maps = policy.get("wide_site_maps")
+        if not isinstance(maps, list) or not maps:
+            return [CheckDiagnostic(
+                checker="object", code="object_wide_contract_missing",
+                message="wide translation has no encoded site map",
+            )]
+        wide_contract = {
+            "site_maps": maps, "packet": packet, "layouts": frozen_layouts,
+            "frame_contract": policy.get("wide_frame_contract"),
+        }
     effective_packet = packet
     if policy.get("native_ownership_valid"):
         source_calls = policy.get("source_calls_override")
@@ -869,7 +895,22 @@ def _run_checks(
             alias_symbols=[
                 str(item) for item in policy.get("alias_symbols", [])
             ],
+            wide_contract=wide_contract,
         )
+        if wide_contract is not None:
+            if (policy.get("address_profile") != "wide_data64"
+                    or not isinstance(policy.get("wide_contract_id"), str)
+                    or policy["wide_contract_id"] != policy.get("engine_wide_contract_id")):
+                diagnostic = CheckDiagnostic(
+                    checker="object", code="object_wide_contract_missing",
+                    message="wide object lacks its module contract reference",
+                )
+                object_diagnostics.append(diagnostic)
+                object_report["status"] = "failed"
+                object_report.setdefault("diagnostics", []).append(diagnostic.to_dict())
+            else:
+                object_report["address_profile"] = "wide_data64"
+                object_report["wide_contract_id"] = policy["wide_contract_id"]
         diagnostics.extend(object_diagnostics)
         if object_report_path is not None:
             write_json(object_report_path, object_report)
@@ -880,6 +921,7 @@ def _run_checks(
             assembly=assembly,
             layout_candidates=layout_candidates,
             frozen_layouts=frozen_layouts,
+            wide_contract=wide_contract,
         )
     )
     return _deduplicate_diagnostics(diagnostics)
@@ -1055,6 +1097,17 @@ def _engine_verification_policy(
     )
     return {
         "approved_indirect_mnemonics": approved,
+        "wide_site_maps": (
+            metadata.get("wide_site_maps") if isinstance(metadata, dict) else None
+        ),
+        "wide_frame_contract": (
+            metadata.get("wide_frame_contract") if isinstance(metadata, dict) else None
+        ),
+        "address_profile": manifest.get("address_profile"),
+        "wide_contract_id": manifest.get("wide_contract_id"),
+        "engine_wide_contract_id": (
+            metadata.get("wide_contract_id") if isinstance(metadata, dict) else None
+        ),
         "allow_native_unwind": (
             isinstance(native_unwind, dict)
             and native_unwind.get("kind") == "dwarf_cfi"

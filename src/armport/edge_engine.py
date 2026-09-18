@@ -12,6 +12,7 @@ from .translation_engine import (
     EngineRequest,
     EngineResult,
     TranslationEngine,
+    address_profile_decline_result,
 )
 
 EDGE_ENGINE_VERSION = "focused-case-v1"
@@ -49,6 +50,9 @@ class EdgeTranslationEngine(TranslationEngine):
         self.provider = provider
 
     def translate(self, request: EngineRequest) -> EngineResult:
+        profile_decline = address_profile_decline_result(request, self)
+        if profile_decline is not None:
+            return profile_decline
         case_file = build_edge_case_file(request)
         prompt = _solver_request(case_file)
         try:

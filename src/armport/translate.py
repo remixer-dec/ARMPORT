@@ -9,6 +9,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
+from .address_profile import plan_address_profile, resolve_address_profile
 from .contracts import (
     TRANSLATION_CACHE_CONTRACT_VERSION,
     TRANSLATION_CONTRACT_VERSION,
@@ -40,9 +41,12 @@ from .translation_engine import (
     TranslationEngine,
     TranslationRegion,
     build_function_plan,
+    address_profile_capability,
+    address_profile_decline_result,
     composition_regions_from_plan,
     region_from_plan,
 )
+from .target_profile import wide_call_adapters_for_resolution
 
 _FORBIDDEN_DIRECTIVES = {
     ".abort",
@@ -81,6 +85,9 @@ class LlmTranslationEngine(TranslationEngine):
         self.provider = provider
 
     def translate(self, engine_request: EngineRequest) -> EngineResult:
+        decline = address_profile_decline_result(engine_request, self)
+        if decline is not None:
+            return decline
         is_region = engine_request.region.kind != "full_function"
         request = build_translation_request(
             packet=engine_request.packet,
@@ -198,6 +205,19 @@ class LlmTranslationEngine(TranslationEngine):
         )
 
 
+class _UnavailableWideEngine(TranslationEngine):
+    """Represent an optional producer without loading its compat32 helper."""
+
+    version = "address-profile-decline-v1"
+    capabilities: tuple[str, ...] = ()
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def translate(self, request: EngineRequest) -> EngineResult:
+        raise AssertionError("unsupported address profile reached an engine")
+
+
 def translate_functions(
     packets: Sequence[dict[str, Any]],
     *,
@@ -210,6 +230,7 @@ def translate_functions(
     target_style: str = "unknown_production",
     target: str = "aarch64-linux-android21",
     translation_route: list[str] | None = None,
+    address_profile: str | None = None,
     jobs: int = 1,
     force: bool = False,
     artifact_dir: Path | None = None,
@@ -217,6 +238,7 @@ def translate_functions(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Translate every supported function, returning manifests and failures."""
 
+    selected_address_profile = resolve_address_profile(address_profile)
     generated_dir.mkdir(parents=True, exist_ok=True)
     manifest_dir.mkdir(parents=True, exist_ok=True)
     route = list(translation_route or ["llm"])
@@ -232,17 +254,55 @@ def translate_functions(
         registry["edge"] = EdgeTranslationEngine(provider)
     if engines:
         registry.update(engines)
+    if selected_address_profile == "wide_data64":
+        for name in ("mproj", "dynarmic_a32"):
+            registry.setdefault(name, _UnavailableWideEngine(name))
     missing_engines = [name for name in route if name not in registry]
     if missing_engines:
         raise InputError(
             "translation engine is not available: " + missing_engines[0]
         )
 
+    module_wide_plan: dict[str, Any] | None = None
+    wide_plans_by_id: dict[str, dict[str, Any]] = {}
+    if selected_address_profile == "wide_data64" and frozen_layouts.get("ledger_version") == 3:
+        from .wide_data import build_wide_data_plan, wide_plan_for_function
+
+        selected_families = frozen_layouts.get("selected_families")
+        if not isinstance(selected_families, list) or not selected_families:
+            raise InputError(
+                "wide_data64 requires an explicit selected_families set in the frozen layout ledger"
+            )
+        if selected_families:
+            module_wide_plan = build_wide_data_plan(
+                selected_families=selected_families,
+                layout_candidates=layout_candidates,
+                approved_layouts=frozen_layouts,
+                module_context=module_context,
+                functions=list(packets),
+                call_adapters=wide_call_adapters_for_resolution(
+                    module_context.get("dependency_resolution", {})
+                ),
+            )
+            wide_plans_by_id = {
+                str(packet["function_id"]): view
+                for packet in packets
+                if (view := wide_plan_for_function(
+                    str(packet["function_id"]), module_wide_plan
+                )) is not None
+            }
+            if artifact_dir is not None:
+                artifact_dir.mkdir(parents=True, exist_ok=True)
+                write_json(artifact_dir / "wide-data-plan.json", module_wide_plan)
+
     plans: list[dict[str, Any]] = []
     for packet in packets:
         layout_facts, _ = _layout_state_for_packet(
             packet, layout_candidates, frozen_layouts
         )
+        view = wide_plans_by_id.get(str(packet["function_id"]))
+        if view is not None:
+            layout_facts = _wide_layout_facts(layout_facts, view, frozen_layouts)
         native_ownership = (
             module_context.get("native_ownership_plan", {})
             .get("functions", {})
@@ -256,6 +316,11 @@ def translate_functions(
                 target_style=target_style,
                 target=target,
                 route=route,
+                address_profile=address_profile,
+                wide_contract_id=(
+                    wide_plans_by_id[str(packet["function_id"])]["contract_id"]
+                    if str(packet["function_id"]) in wide_plans_by_id else None
+                ),
                 native_ownership=(
                     native_ownership
                     if isinstance(native_ownership, dict)
@@ -275,6 +340,7 @@ def translate_functions(
             target=target,
             target_style=target_style,
             engines=[registry[name].identity() for name in route],
+            address_profile=address_profile,
         )
         event_log = TranslationEventLog(
             artifact_dir / "translation-events.jsonl"
@@ -307,6 +373,7 @@ def translate_functions(
             target=target,
             force=force,
             event_log=event_log,
+            wide_plan=wide_plans_by_id.get(str(packet["function_id"])),
         )
 
     results: list[
@@ -568,6 +635,7 @@ def _translate_one(
     target: str,
     force: bool,
     event_log: TranslationEventLog | None,
+    wide_plan: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]:
     function_id = packet["function_id"]
     file_stem = safe_name(function_id)
@@ -579,9 +647,22 @@ def _translate_one(
     layout_facts, unresolved = _layout_state_for_packet(
         packet, layout_candidates, frozen_layouts
     )
+    if wide_plan is not None:
+        layout_facts = _wide_layout_facts(layout_facts, wide_plan, frozen_layouts)
+    if wide_plan is not None and frozen_layouts.get("ledger_version") == 3:
+        admitted_opaque = {
+            str(candidate_id)
+            for family in layout_facts
+            if family.get("outcome") == "opaque"
+            for candidate_id in family.get("source_candidates", [])
+            if any(
+                reference.get("object_family") == family.get("object_family")
+                for reference in wide_plan.get("family_references", [])
+            )
+        }
+        unresolved = sorted(set(unresolved) - admitted_opaque)
     engine_identities = [engines[name].identity() for name in route]
-    source_digest = stable_digest(
-        {
+    source_body = {
             "packet": packet,
             "function_plan": function_plan,
             "layout_facts": layout_facts,
@@ -599,7 +680,9 @@ def _translate_one(
             "engines": engine_identities,
             "cache_contract_version": TRANSLATION_CACHE_CONTRACT_VERSION,
         }
-    )
+    if "address_profile" in function_plan:
+        source_body["address_profile"] = plan_address_profile(function_plan)
+    source_digest = stable_digest(source_body)
     outcome: dict[str, Any] = {
         "function_id": function_id,
         "cached": False,
@@ -737,6 +820,7 @@ def _translate_one(
             force=force,
             event_log=event_log,
             verifier_diagnostics=verifier_diagnostics,
+            wide_plan=wide_plan,
         )
     )
     attempts.extend(region_attempts)
@@ -772,6 +856,9 @@ def _translate_one(
             engine_attempts=attempts,
             target={"triple": target, "style": target_style},
         ).to_dict()
+        if plan_address_profile(function_plan) == "wide_data64":
+            manifest["address_profile"] = "wide_data64"
+            manifest["wide_contract_id"] = function_plan["wide_contract_id"]
         write_json(manifest_path, manifest)
         outcome["engine"] = "composed"
         outcome["composition"] = True
@@ -824,6 +911,7 @@ def _translate_one(
             event_log=event_log,
             prior_attempts=attempts,
             verifier_diagnostics=verifier_diagnostics,
+            wide_plan=wide_plan,
         )
         attempts.append(attempt_record)
         outcome["engine_attempts"] = attempts
@@ -861,6 +949,9 @@ def _translate_one(
             engine_attempts=attempts,
             target={"triple": target, "style": target_style},
         ).to_dict()
+        if plan_address_profile(function_plan) == "wide_data64":
+            manifest["address_profile"] = "wide_data64"
+            manifest["wide_contract_id"] = function_plan["wide_contract_id"]
         write_json(manifest_path, manifest)
         outcome["engine"] = engine_name
         _emit_function_completion(event_log, manifest)
@@ -900,6 +991,7 @@ def _try_region_composition(
     force: bool,
     event_log: TranslationEventLog | None,
     verifier_diagnostics: list[dict[str, Any]],
+    wide_plan: dict[str, Any] | None = None,
 ) -> tuple[
     tuple[
         str,
@@ -952,6 +1044,7 @@ def _try_region_composition(
                 force=force,
                 prior_attempts=attempts,
                 verifier_diagnostics=verifier_diagnostics,
+                wide_plan=wide_plan,
             )
             attempts.append(record)
             if result.status == "translated":
@@ -1156,6 +1249,7 @@ def _run_engine_attempt(
     force: bool = False,
     prior_attempts: list[dict[str, Any]] | None = None,
     verifier_diagnostics: list[dict[str, Any]] | None = None,
+    wide_plan: dict[str, Any] | None = None,
 ) -> tuple[EngineResult, dict[str, Any]]:
     prior_attempts = list(prior_attempts or [])
     verifier_diagnostics = list(verifier_diagnostics or [])
@@ -1167,6 +1261,7 @@ def _run_engine_attempt(
             "region": region.to_dict(),
             "module_context": module_context,
             "layout_facts": layout_facts,
+            **({"wide_plan": wide_plan} if wide_plan is not None else {}),
             "target_style": target_style,
             "target": target,
             "prior_attempts": [
@@ -1230,12 +1325,16 @@ def _run_engine_attempt(
         layout_facts=layout_facts,
         target_style=target_style,
         target=target,
+        address_profile=plan_address_profile(function_plan),
         prior_attempts=tuple(prior_attempts),
         verifier_diagnostics=tuple(verifier_diagnostics),
+        wide_plan=wide_plan,
     )
     started = time.perf_counter_ns()
     try:
-        capability = engine.check_capability(request)
+        capability = address_profile_capability(request, engine)
+        if capability is None:
+            capability = engine.check_capability(request)
     except Exception as error:  # Engine extensions must fail as records.
         result = EngineResult(status="failed", diagnostics=[str(error)])
     else:
@@ -1570,6 +1669,34 @@ def _layout_state_for_packet(
     return layouts_for_function(
         str(packet["function_id"]), layout_candidates, frozen_layouts
     )
+
+
+def _wide_layout_facts(
+    local_facts: list[dict[str, Any]],
+    wide_plan: dict[str, Any],
+    frozen_layouts: dict[str, Any],
+) -> list[dict[str, Any]]:
+    if wide_plan.get("approved_layouts_identity") != (
+        "wide-layouts-" + stable_digest(frozen_layouts)
+    ):
+        raise InputError(
+            "wide function plan names another approved layout ledger"
+        )
+    by_name = {
+        str(family["object_family"]): family
+        for family in frozen_layouts.get("object_families", [])
+    }
+    names = {
+        str(family["object_family"])
+        for family in local_facts
+    } | {
+        str(reference["object_family"])
+        for reference in wide_plan.get("family_references", [])
+    }
+    missing = names - set(by_name)
+    if missing:
+        raise InputError("wide plan references an absent frozen layout family")
+    return [by_name[name] for name in sorted(names)]
 
 
 def _reported_metadata(metadata: dict[str, Any], key: str) -> Any:

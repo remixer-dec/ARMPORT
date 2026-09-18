@@ -31,6 +31,8 @@ from .translation_engine import (
     EngineRequest,
     EngineResult,
     TranslationEngine,
+    address_profile_capability,
+    address_profile_decline_result,
 )
 
 
@@ -118,6 +120,9 @@ class DynarmicTranslationEngine(TranslationEngine):
         }
 
     def check_capability(self, request: EngineRequest) -> EngineCapability:
+        profile_decline = address_profile_capability(request, self)
+        if profile_decline is not None:
+            return profile_decline
         reason = _static_admission_reason(request)
         if reason is not None:
             return EngineCapability("declined", reason, _reason_label(reason))
@@ -130,6 +135,9 @@ class DynarmicTranslationEngine(TranslationEngine):
         return EngineCapability("supported")
 
     def translate(self, request: EngineRequest) -> EngineResult:
+        profile_decline = address_profile_decline_result(request, self)
+        if profile_decline is not None:
+            return profile_decline
         reason = _static_admission_reason(request)
         if reason is not None:
             return _declined(reason)

@@ -245,6 +245,34 @@ class MprojDirectedFaultTests(unittest.TestCase):
         self.assertIsNotNone(expanded)
         self.assertIn(0x33000000, {item.start for item in expanded.memory})
 
+        same_host_page = SimpleNamespace(
+            source_run=SimpleNamespace(
+                exit_reason=MprojExitReason.FAULT_RESTART,
+                fault={"address": "0x34000100", "size": 4},
+            ),
+            cache_run=SimpleNamespace(
+                exit_reason=MprojExitReason.FAULT_RESTART,
+                fault={"address": "0x34002100", "size": 4},
+            ),
+        )
+        expanded = _materialize_matching_runtime_fault_page(state, same_host_page)
+        self.assertIsNotNone(expanded)
+        for start in (0x34000000, 0x34002000):
+            matches = [item for item in expanded.memory if item.start == start]
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(len(matches[0].data), 4096)
+        overflow = SimpleNamespace(
+            source_run=SimpleNamespace(
+                exit_reason=MprojExitReason.FAULT_RESTART,
+                fault={"address": "0xfffffffe", "size": 4},
+            ),
+            cache_run=SimpleNamespace(
+                exit_reason=MprojExitReason.FAULT_RESTART,
+                fault={"address": "0x34002100", "size": 4},
+            ),
+        )
+        self.assertIsNone(_materialize_matching_runtime_fault_page(state, overflow))
+
     def test_focused_fault_label_requires_observed_restart_edge(self) -> None:
         fault_id = "d" * 64
         unit = _verification_unit(

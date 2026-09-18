@@ -15,7 +15,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .io import sha256_file, stable_digest
-from .mproj_unicorn_resources import _OwnedEngine, _engine_attempt, _measured, UnicornMeasurements
+from .mproj_unicorn_resources import (
+    ExecutionPageGeometry,
+    LogicalGuestMemoryIndex,
+    checked_memory_interval,
+    _OwnedEngine,
+    _engine_attempt,
+    _measured,
+    UnicornMeasurements,
+)
 from .mproj_address_equations import source_entry_address_equation
 from .mproj_bindings import (
     MprojDecodedBindingProfile,
@@ -542,8 +550,19 @@ class MprojUnicornBoundaryRunner:
         cache: MprojCache,
         source_path: Path,
         runtime_sha256: str,
+        page_geometry: ExecutionPageGeometry | None = None,
     ) -> None:
-        self.measurements = UnicornMeasurements()
+        self.page_geometry = page_geometry or ExecutionPageGeometry.from_runtime()
+        if (
+            self.page_geometry.mapping_granule != PAGE_SIZE
+            or self.page_geometry.guest_page_size != PAGE_SIZE
+            or self.page_geometry.tracking_granule != PAGE_SIZE
+        ):
+            raise MprojCacheError(
+                "MPROJ_EMULATOR_PAGE_GEOMETRY: current Unicorn contract "
+                "requires 4 KiB mapping, guest, and tracking granules"
+            )
+        self.measurements = UnicornMeasurements(page_geometry=self.page_geometry)
         self._attempt_engines = None
         source = source_path.resolve()
         _validate_cache_source_identity(cache, source)
@@ -566,9 +585,12 @@ class MprojUnicornBoundaryRunner:
                 elf_pages, elf_permissions, start=region.start, data=region.data,
                 memory_size=region.memory_size, permissions=region.permissions,
                 materialize_zero_fill=False,
+                page_size=self.page_geometry.guest_page_size,
             )
         self._elf_page_templates = {page: bytes(data) for page, data in elf_pages.items()}
         self._elf_page_permissions = elf_permissions
+        self._logical_guest_index_state = None
+        self._logical_guest_index = None
         self._elf_writable_digests = {
             region.name: hashlib.sha256(
                 region.data + bytes(region.memory_size - len(region.data))
@@ -641,7 +663,10 @@ class MprojUnicornBoundaryRunner:
         budget = getattr(self, "_gc_engine_budget", 16)
         if self.measurements.counts["engines_created"] and self.measurements.counts["engines_created"] % budget == 0:
             self.measurements.collect()
-        owned = _OwnedEngine(engine, self.measurements)
+        geometry = getattr(
+            self, "page_geometry", getattr(self.measurements, "page_geometry", None)
+        )
+        owned = _OwnedEngine(engine, self.measurements, geometry=geometry)
         self._attempt_engines.append(owned)
         return owned
 
@@ -4656,14 +4681,17 @@ class MprojUnicornBoundaryRunner:
     ) -> tuple[dict[str, Any], ...]:
         import unicorn
 
+        page_size = getattr(
+            getattr(self, "page_geometry", None), "guest_page_size", PAGE_SIZE
+        )
         self._validate_elf_memory_patches(state)
         page_images: dict[int, bytes | bytearray] = dict(self._elf_page_templates)
         page_permissions = dict(self._elf_page_permissions)
         for patch in state.elf_memory_patches:
-            first = patch.address & -PAGE_SIZE
-            limit = _align(patch.address + len(patch.data), PAGE_SIZE)
-            for page in range(first, limit, PAGE_SIZE):
-                page_images.setdefault(page, bytearray(PAGE_SIZE))
+            first = patch.address & -page_size
+            limit = _align(patch.address + len(patch.data), page_size)
+            for page in range(first, limit, page_size):
+                page_images.setdefault(page, bytearray(page_size))
         tracked: list[dict[str, Any]] = []
         for region in self.elf_regions:
             if "w" in region.permissions:
@@ -4678,20 +4706,24 @@ class MprojUnicornBoundaryRunner:
                 data=region.data,
                 memory_size=len(region.data),
                 permissions=region.permissions,
+                page_size=page_size,
             )
             tracked.append(
                 {"name": region.name, "start": region.start, "size": len(region.data)}
             )
+        guest_index = self._set_logical_guest_index(state, page_permissions, page_size)
         pages = sorted(page_images)
         position = 0
         while position < len(pages):
             start = pages[position]
-            permissions = page_permissions[start]
+            permissions = guest_index.permissions_at(start)
+            if permissions is None:
+                raise MprojCacheError("MPROJ_EMULATOR_MEMORY: mapped page is undeclared")
             end_position = position + 1
             while (
                 end_position < len(pages)
-                and pages[end_position] == pages[end_position - 1] + PAGE_SIZE
-                and page_permissions[pages[end_position]] == permissions
+                and pages[end_position] == pages[end_position - 1] + page_size
+                and guest_index.permissions_at(pages[end_position]) == permissions
             ):
                 end_position += 1
             run = pages[position:end_position]
@@ -4702,7 +4734,7 @@ class MprojUnicornBoundaryRunner:
             # table and abort the process.  Host mem_write initialization does
             # not require guest write permission, so no permissive intermediate
             # mapping is needed.
-            engine.mem_map(start, len(run) * PAGE_SIZE, permissions)
+            engine.mem_map(start, len(run) * page_size, permissions)
             engine.mem_write(start, b"".join(bytes(page_images[item]) for item in run))
             position = end_position
         if isinstance(engine, _OwnedEngine):
@@ -4731,25 +4763,55 @@ class MprojUnicornBoundaryRunner:
 
         import unicorn
 
+        page_size = getattr(
+            getattr(self, "page_geometry", None), "guest_page_size", PAGE_SIZE
+        )
         if access not in {
             unicorn.UC_MEM_READ_UNMAPPED,
             unicorn.UC_MEM_WRITE_UNMAPPED,
             unicorn.UC_MEM_FETCH_UNMAPPED,
         }:
             return False
-        first = address & -PAGE_SIZE
-        limit = _align(address + max(size, 1), PAGE_SIZE)
+        if type(size) is not int or size < 0:
+            return False
+        access_size = size or 1
+        required_permission = {
+            unicorn.UC_MEM_READ_UNMAPPED: unicorn.UC_PROT_READ,
+            unicorn.UC_MEM_WRITE_UNMAPPED: unicorn.UC_PROT_WRITE,
+            unicorn.UC_MEM_FETCH_UNMAPPED: unicorn.UC_PROT_EXEC,
+        }[access]
+        index = getattr(self, "_logical_guest_index", None)
+        if index is None:
+            index = LogicalGuestMemoryIndex.from_pages(
+                self._elf_page_permissions, page_size=page_size
+            )
+        try:
+            denied = index.first_denied(address, access_size, required_permission)
+            interval = checked_memory_interval(
+                address, access_size, alignment=page_size,
+                upper_bound=0x1_0000_0000,
+            )
+        except (ValueError, OverflowError):
+            return False
+        if denied is not None:
+            return False
+        first, limit = interval.mapping_start, interval.mapping_end
         mapped = engine.baselines if isinstance(engine, _OwnedEngine) else {}
         missing = [
-            page for page in range(first, limit, PAGE_SIZE) if page not in mapped
+            page for page in range(first, limit, page_size) if page not in mapped
         ]
         if not missing or any(page not in self._elf_page_permissions for page in missing):
             return False
         for page in missing:
-            engine.mem_map(page, PAGE_SIZE, self._elf_page_permissions[page])
+            permissions = index.permissions_at(page)
+            if permissions is None:
+                return False
+            engine.mem_map(page, page_size, permissions)
             if isinstance(engine, _OwnedEngine):
-                engine.baselines[page] = bytes(PAGE_SIZE)
-                engine.dirty_pages.discard(page // PAGE_SIZE)
+                engine.baselines[page] = bytes(page_size)
+                engine.dirty_pages.discard(
+                    page // getattr(engine, "tracking_granule", page_size)
+                )
         return True
 
     def _restore_shared_memory(
@@ -4760,6 +4822,9 @@ class MprojUnicornBoundaryRunner:
         dirty: set[str],
         prior_overlays: set[str],
     ) -> None:
+        page_size = getattr(
+            getattr(self, "page_geometry", None), "guest_page_size", PAGE_SIZE
+        )
         self._validate_elf_memory_patches(state)
         page_images: dict[int, bytes | bytearray] = dict(self._elf_page_templates)
         page_permissions = dict(self._elf_page_permissions)
@@ -4768,19 +4833,26 @@ class MprojUnicornBoundaryRunner:
                 page_images, page_permissions, start=region.start,
                 data=region.data, memory_size=len(region.data),
                 permissions=region.permissions,
+                page_size=page_size,
             )
+        guest_index = self._set_logical_guest_index(state, page_permissions, page_size)
         if isinstance(engine, _OwnedEngine):
             for page in engine.baselines:
                 if page in self._elf_page_permissions and page not in page_images:
-                    page_images[page] = bytes(PAGE_SIZE)
+                    page_images[page] = bytes(page_size)
         with self.measurements.phase("memory_reset"):
             for start, data in sorted(page_images.items()):
+                permissions = guest_index.permissions_at(start)
+                if permissions is None:
+                    raise MprojCacheError(
+                        "MPROJ_EMULATOR_MEMORY: restored page is undeclared"
+                    )
                 if isinstance(engine, _OwnedEngine):
                     engine.restore(start, bytes(data))
-                    engine.restore_permissions(start, PAGE_SIZE, page_permissions[start])
+                    engine.restore_permissions(start, page_size, permissions)
                 else:
                     engine.mem_write(start, bytes(data))
-                    engine.mem_protect(start, PAGE_SIZE, page_permissions[start])
+                    engine.mem_protect(start, page_size, permissions)
             if isinstance(engine, _OwnedEngine):
                 engine.dirty_pages.clear()
                 engine.logical_baselines = {
@@ -4880,19 +4952,55 @@ class MprojUnicornBoundaryRunner:
         self._elf_overlay_digests[key] = digest
         return digest
 
+    def _set_logical_guest_index(
+        self,
+        state: MprojConcreteState,
+        page_permissions: dict[int, int],
+        page_size: int,
+    ) -> LogicalGuestMemoryIndex:
+        if (
+            getattr(self, "_logical_guest_index_state", None) is state
+            and getattr(self, "_logical_guest_index", None) is not None
+        ):
+            return self._logical_guest_index
+        try:
+            index = LogicalGuestMemoryIndex.from_pages(
+                page_permissions, page_size=page_size
+            )
+        except ValueError as error:
+            raise MprojCacheError(
+                f"MPROJ_EMULATOR_MEMORY: invalid logical guest pages: {error}"
+            ) from error
+        self._logical_guest_index_state = state
+        self._logical_guest_index = index
+        return index
+
+    def _guest_index_for_state(
+        self, state: MprojConcreteState
+    ) -> LogicalGuestMemoryIndex:
+        if (
+            getattr(self, "_logical_guest_index_state", None) is state
+            and getattr(self, "_logical_guest_index", None) is not None
+        ):
+            return self._logical_guest_index
+        page_size = getattr(
+            getattr(self, "page_geometry", None), "guest_page_size", PAGE_SIZE
+        )
+        permissions = dict(self._elf_page_permissions)
+        for region in state.memory:
+            _add_page_region(
+                {}, permissions, start=region.start, data=b"",
+                memory_size=len(region.data), permissions=region.permissions,
+                materialize_zero_fill=False, page_size=page_size,
+            )
+        return self._set_logical_guest_index(state, permissions, page_size)
+
     def _permissions_for_address(
         self, state: MprojConcreteState, address: int
     ) -> int:
-        import unicorn
-
-        for region in (*self.elf_regions, *state.memory):
-            size = region.memory_size if isinstance(region, _ElfImageRegion) else len(region.data)
-            if region.start <= address < region.start + size:
-                result = 0
-                result |= unicorn.UC_PROT_READ if "r" in region.permissions else 0
-                result |= unicorn.UC_PROT_WRITE if "w" in region.permissions else 0
-                result |= unicorn.UC_PROT_EXEC if "x" in region.permissions else 0
-                return result
+        permissions = self._guest_index_for_state(state).permissions_at(address)
+        if permissions is not None:
+            return permissions
         raise MprojCacheError(
             "MPROJ_FAULT_SCENARIO_ADDRESS: target page is not mapped"
         )
