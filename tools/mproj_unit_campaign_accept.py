@@ -52,15 +52,20 @@ def _coverage(exact: int, denominator: int) -> dict[str, int | float]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("prior_units", type=Path)
-    parser.add_argument("prior_evidence", type=Path)
-    parser.add_argument("cohort_units", type=Path)
-    parser.add_argument("campaign_evidence", type=Path)
-    parser.add_argument("--campaign-state", type=Path, required=True)
-    parser.add_argument("--coverage-scope", type=Path, required=True)
-    parser.add_argument("--library", required=True)
-    parser.add_argument("--library-key", required=True)
-    parser.add_argument("--denominator", type=int, required=True)
+    parser.add_argument(
+        "--backend", choices=("mproj", "dynarmic_a32"), default="mproj"
+    )
+    parser.add_argument("prior_units", type=Path, nargs="?")
+    parser.add_argument("prior_evidence", type=Path, nargs="?")
+    parser.add_argument("cohort_units", type=Path, nargs="?")
+    parser.add_argument("campaign_evidence", type=Path, nargs="?")
+    parser.add_argument("--campaign-state", type=Path)
+    parser.add_argument("--campaign-result", type=Path)
+    parser.add_argument("--expect-state-identity")
+    parser.add_argument("--coverage-scope", type=Path)
+    parser.add_argument("--library")
+    parser.add_argument("--library-key")
+    parser.add_argument("--denominator", type=int)
     parser.add_argument(
         "--other-library",
         nargs=3,
@@ -70,6 +75,73 @@ def main() -> int:
     )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.backend == "dynarmic_a32":
+        from armport.dynarmic_campaign import (
+            DynarmicCampaignResult,
+            accept_dynarmic_campaign,
+            validate_dynarmic_campaign_state,
+        )
+
+        if (
+            args.campaign_result is None
+            or args.campaign_state is None
+            or args.expect_state_identity is None
+            or args.prior_units is not None
+            or args.prior_evidence is not None
+            or args.cohort_units is not None
+            or args.campaign_evidence is not None
+        ):
+            parser.error(
+                "Dynarmic acceptance requires --campaign-result, --campaign-state, "
+                "--expect-state-identity and no Mproj positional inputs"
+            )
+        result = DynarmicCampaignResult.from_record(read_json(args.campaign_result))
+        state = read_json(args.campaign_state)
+        validate_dynarmic_campaign_state(state, result)
+        if state["state_identity"] != args.expect_state_identity:
+            raise MprojCacheError(
+                "DYNARMIC_CAMPAIGN_ACCEPT: expected state identity differs"
+            )
+        accepted = accept_dynarmic_campaign(
+            result,
+            expected_state_identity=args.expect_state_identity,
+        )
+        if args.output.exists():
+            raise MprojCacheError(
+                "DYNARMIC_CAMPAIGN_ACCEPT: output namespace already exists"
+            )
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        write_json(args.output, accepted.as_record())
+        print(
+            f"accepted {len(accepted.source_instruction_keys)} exact source keys; "
+            "backend=dynarmic_a32"
+        )
+        return 0
+    if any(
+        value is None
+        for value in (
+            args.prior_units,
+            args.prior_evidence,
+            args.cohort_units,
+            args.campaign_evidence,
+        )
+    ):
+        parser.error("Mproj acceptance requires all four positional inputs")
+    if args.campaign_state is None:
+        parser.error("Mproj acceptance requires --campaign-state")
+    if any(
+        value is None
+        for value in (
+            args.coverage_scope,
+            args.library,
+            args.library_key,
+            args.denominator,
+        )
+    ):
+        parser.error(
+            "Mproj acceptance requires --coverage-scope, --library, "
+            "--library-key and --denominator"
+        )
     state = _validated_campaign_state(args.campaign_state)
     source_identity = validate_campaign_replay_binding(
         state, campaign_root=args.campaign_state.parent,
