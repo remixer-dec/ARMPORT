@@ -1,0 +1,8 @@
+.cache/
+src/.gradle/
+src/build/
+src/app/build/
+src/app/src/main/cpp/fixture_build_manifest.h
+src/app/src/main/cpp/fixture_build_manifest.h.pending
+src/app/src/main/jniLibs/
+src/local.properties

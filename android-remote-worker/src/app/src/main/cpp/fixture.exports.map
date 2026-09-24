@@ -1,0 +1,6 @@
+ARMPORT_FIXTURE_V1 {
+  global:
+    armport_fixture_entry_v1;
+  local:
+    *;
+};

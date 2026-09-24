@@ -1,0 +1,1360 @@
+package com.armport.remote.worker
+
+import android.content.Context
+import android.content.pm.ApplicationInfo
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.File
+import java.net.InetAddress
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
+
+private const val LISTEN_PORT = 49321
+private const val MAX_HEADER_BYTES = 16 * 1024
+private const val MAX_RETAINED_JOBS = 128
+
+private fun readinessLabel(code: String, probeReasonCode: String?): String {
+    val label = when (code) {
+        "READY" -> "all native readiness probes passed"
+        "UNSUPPORTED_PROCESS_ARCHITECTURE" -> "the worker is not a 32-bit little-endian ARM process"
+        "FIXTURE_PATH_INVALID" -> "the installed fixture path could not be inspected"
+        "BASELINE_HELPER_FAILED" -> "the initial helper load or capture probe failed"
+        "FAILURE_ISOLATION_PROBE_FAILED" -> "the controlled failure-isolation probe failed"
+        "POST_FAILURE_CAPTURE_FAILED" -> "capture failed after the controlled failure probe"
+        "CRASH_ISOLATION_PROBE_FAILED" -> "the controlled crash-isolation probe failed"
+        "POST_CRASH_CAPTURE_FAILED" -> "capture failed after the controlled crash probe"
+        "TIMEOUT_ISOLATION_PROBE_FAILED" -> "the controlled timeout-isolation probe failed"
+        "POST_TIMEOUT_CAPTURE_FAILED" -> "capture failed after the controlled timeout probe"
+        else -> if (code.startsWith("BASELINE_")) {
+            "the initial helper probe failed at ${code.removePrefix("BASELINE_").lowercase(Locale.ROOT)}"
+        } else {
+            "native readiness returned an unknown status"
+        }
+    }
+    return if (probeReasonCode == null) label
+    else "$label: ${probeReasonCode.lowercase(Locale.ROOT).replace('_', ' ')}"
+}
+
+internal data class WorkerStatsSnapshot(
+    val requests: Long,
+    val acceptedJobs: Long,
+    val completedJobs: Long,
+    val failedJobs: Long,
+    val cancelledJobs: Long,
+    val queuedJobs: Int,
+    val runningJobs: Int,
+    val boundInterface: String,
+    val boundAddress: String,
+    val ipv6Listener: Boolean,
+    val executionAvailable: Boolean,
+    val readinessCode: String,
+    val readinessProbeReasonCode: String?,
+)
+
+private class WorkerStats(
+    val boundInterface: String,
+    val boundAddress: String,
+) {
+    val requests = AtomicLong()
+    val acceptedJobs = AtomicLong()
+    val completedJobs = AtomicLong()
+    val failedJobs = AtomicLong()
+    val cancelledJobs = AtomicLong()
+}
+
+internal data class NetworkBinding(
+    val interfaceName: String,
+    val address: Inet4Address,
+)
+
+internal data class NetworkInterfaceChoice(
+    val interfaceName: String?,
+    val address: String,
+    val label: String,
+)
+
+internal data class InitialState(
+    val registers: LongArray,
+    val nzcv: Long,
+    val stackPointer: Long,
+    val stackBytes: ByteArray,
+    val instructionLimit: Long,
+)
+
+private data class ValidatedCase(
+    val initialState: InitialState,
+    val sourceImage: JObject,
+    val sourceArtifactIdentity: String,
+    val targetArtifactIdentity: String,
+    val timeoutMs: Int,
+    val maxResponseBytes: Int,
+    val executionMode: NativeExecutionMode,
+)
+
+private data class Job(
+    val requestIdentity: String,
+    val jobId: String,
+    val requestBytes: ByteArray,
+    var state: String,
+    var reasonCode: String? = null,
+    var shortLabel: String? = null,
+    var result: JObject? = null,
+    val retainedUntilMs: Long,
+    var restartGeneration: Long = 0,
+    val cancellation: AtomicBoolean = AtomicBoolean(false),
+    val retainedLedgerFields: Map<String, JValue> = emptyMap(),
+)
+
+private data class LoadedLedger(
+    val generation: Long,
+    val nextJobNumber: Long,
+    val jobs: List<Job>,
+    val expiredRequestIdentities: Set<String>,
+)
+
+private class LedgerStore(private val context: Context) : AutoCloseable {
+    private val file = File(context.filesDir, "execution-ledger.json")
+    private val marker = File(context.filesDir, "execution-ledger-created")
+    private val ownership = java.io.RandomAccessFile(File(context.filesDir, "execution-ledger.lock"), "rw")
+    private val ownershipLock = try {
+        ownership.channel.tryLock() ?: error("execution ledger is already owned")
+    } catch (failure: Exception) {
+        ownership.close()
+        throw failure
+    }
+    private val bootCount = runCatching {
+        android.provider.Settings.Global.getInt(context.contentResolver, "boot_count", -1)
+    }.getOrDefault(-1)
+    private val openedWall = System.currentTimeMillis()
+    private val openedElapsed = android.os.SystemClock.elapsedRealtime()
+
+    fun wallTime(): Long {
+        val wall = System.currentTimeMillis()
+        val elapsed = android.os.SystemClock.elapsedRealtime()
+        check(bootCount >= 0 && elapsed >= openedElapsed &&
+            kotlin.math.abs((wall - openedWall) - (elapsed - openedElapsed)) <= 2000L) {
+            "retention clock is ambiguous; ledger preserved"
+        }
+        return wall
+    }
+
+    fun load(): LoadedLedger {
+        val now = wallTime()
+        check(!File(file.parentFile, file.name + ".pending").exists()) {
+            "uncommitted ledger exists; recovery requires inspection"
+        }
+        if (!file.exists()) {
+            check(!marker.exists()) { "previously initialized ledger is missing" }
+            return LoadedLedger(1L, 1L, emptyList(), emptySet())
+        }
+        val root = parseCanonicalJson(readBounded(file, WorkerConfig.maxLedgerBytes), "ledger", WorkerConfig.maxLedgerBytes)
+        // Preserve old bytes when clock provenance is absent; do not upgrade
+        // identities or retention deadlines merely to make recovery easier.
+        check(root.values.keys.containsAll(setOf("boot_count", "saved_wall_time_ms", "saved_elapsed_time_ms"))) {
+            "legacy ledger has no retention clock proof; ledger preserved"
+        }
+        val legacyKeys = setOf(
+            "restart_generation", "next_job_number", "jobs",
+            "boot_count", "saved_wall_time_ms", "saved_elapsed_time_ms",
+        )
+        check(root.values.keys == legacyKeys ||
+            root.values.keys == legacyKeys + "expired_request_identities") {
+            "ledger fields are invalid"
+        }
+        val elapsed = android.os.SystemClock.elapsedRealtime()
+        val savedBootCount = root.number("boot_count")
+        val savedWall = root.number("saved_wall_time_ms")
+        val savedElapsed = root.number("saved_elapsed_time_ms")
+        val expireRetained = LedgerRecoveryRules.clockDisposition(
+            bootCount.toLong(), now, elapsed, savedBootCount, savedWall, savedElapsed,
+        ) == LedgerClockDisposition.EXPIRE
+        val generation = Math.addExact(root.number("restart_generation"), 1L)
+        val next = root.number("next_job_number", 1L)
+        val records = root.array("jobs").values
+        check(records.size <= MAX_RETAINED_JOBS) { "ledger job limit exceeded" }
+        val expiredRequestIdentities = LedgerRetentionRules.mergeExpired(
+            emptySet(),
+            if ("expired_request_identities" in root.values) {
+                root.array("expired_request_identities").values.map { it.asString() }
+            } else {
+                emptyList()
+            },
+            WorkerConfig.maxExpiredRequestIdentities,
+        )
+        val identities = mutableSetOf<String>()
+        val jobIds = mutableSetOf<String>()
+        val jobs = mutableListOf<Job>()
+        var requestBytesTotal = 0L
+        for (item in records) {
+            val record = item.asObject()
+            val requiredJobFields = setOf(
+                "request_identity", "job_id", "request_hex", "state", "reason_code",
+                "short_label", "result", "retained_until_ms", "restart_generation",
+            )
+            check(record.values.keys.containsAll(requiredJobFields)) {
+                "ledger job required fields are missing"
+            }
+            val retainedLedgerFields = record.values.filterKeys { it !in requiredJobFields }
+            check(retainedLedgerFields.size <= 16 &&
+                retainedLedgerFields.keys.all { it.length in 1..64 }) {
+                "ledger job extension fields are invalid"
+            }
+            val identity = record.string("request_identity", 64)
+            val jobId = record.string("job_id", 32)
+            check(jobId.matches(Regex("job-[0-9]{8,19}"))) { "ledger job ID is invalid" }
+            val number = jobId.removePrefix("job-").toLongOrNull()
+            check(number != null && number in 1 until next) { "ledger job counter is invalid" }
+            check(identity !in expiredRequestIdentities &&
+                identities.add(identity) && jobIds.add(jobId)) {
+                "ledger has duplicate bindings"
+            }
+            val requestBytes = record.bytes("request_hex", WorkerConfig.maxRequestBytes.toInt())
+            requestBytesTotal += requestBytes.size
+            check(requestBytesTotal <= WorkerConfig.maxRetainedRequestBytes) { "ledger request storage limit exceeded" }
+            val request = parseCanonicalJson(requestBytes, "retained request", WorkerConfig.maxRequestBytes.toInt())
+            check(request.string("request_identity", 64) == identity &&
+                sha256Hex(JObject(request.values - "request_identity").canonical().toByteArray(Charsets.US_ASCII)) == identity) {
+                "ledger request binding is invalid"
+            }
+            val state = record.string("state")
+            check(state in setOf("queued", "running", "cancel_requested", "completed", "failed", "cancelled")) {
+                "ledger state is invalid"
+            }
+            val result = if (record["result"] == JNull) null else record["result"].asObject()
+            check((state == "completed") == (result != null)) { "ledger result/state mismatch" }
+            if (result != null) {
+                check(result.string("request_identity", 64) == identity &&
+                    result.string("job_id", 32) == jobId &&
+                    result["provider_identity"] == request["provider_identity"] &&
+                    result["capability_identity"] == request["capability_identity"]) {
+                    "ledger result binding is invalid"
+                }
+            }
+            val retainedUntil = record.number("retained_until_ms")
+            check(retainedUntil <= Math.addExact(savedWall, WorkerConfig.retainedJobLifetimeSeconds * 1000L)) {
+                "ledger retention exceeds its limit"
+            }
+            val recordGeneration = record.number("restart_generation")
+            check(recordGeneration < generation) { "ledger generation is invalid" }
+            if (expireRetained || retainedUntil <= now) {
+                val merged = LedgerRetentionRules.mergeExpired(
+                    expiredRequestIdentities, listOf(identity),
+                    WorkerConfig.maxExpiredRequestIdentities,
+                )
+                expiredRequestIdentities.clear()
+                expiredRequestIdentities.addAll(merged)
+                continue
+            }
+            val nonterminal = state in setOf("queued", "running", "cancel_requested")
+            val recoveredState = WorkerLifecycleRules.recover(state)
+            jobs += Job(
+                identity, jobId, requestBytes,
+                recoveredState,
+                if (nonterminal) "CONTROL_PROCESS_RESTARTED" else record.nullableString("reason_code"),
+                if (nonterminal) "nonterminal job failed during control restart" else record.nullableString("short_label"),
+                result, retainedUntil, if (nonterminal) generation else recordGeneration,
+                retainedLedgerFields = retainedLedgerFields,
+            )
+        }
+        return LoadedLedger(generation, next, jobs, expiredRequestIdentities)
+    }
+
+    fun save(
+        generation: Long,
+        nextJobNumber: Long,
+        jobs: Collection<Job>,
+        expiredRequestIdentities: Collection<String>,
+    ) {
+        val wall = wallTime()
+        val expired = LedgerRetentionRules.mergeExpired(
+            emptySet(), expiredRequestIdentities, WorkerConfig.maxExpiredRequestIdentities,
+        )
+        check(jobs.size <= MAX_RETAINED_JOBS &&
+            jobs.sumOf { it.requestBytes.size.toLong() } <= WorkerConfig.maxRetainedRequestBytes &&
+            jobs.none { it.requestIdentity in expired }) {
+            "ledger storage limit exceeded"
+        }
+        val estimatedSize = jobs.sumOf {
+            it.requestBytes.size.toLong() * 2L + (it.result?.canonical()?.length ?: 0) + 4096L
+        } + expired.size.toLong() * 72L
+        check(estimatedSize <= WorkerConfig.maxLedgerBytes) { "ledger storage limit exceeded" }
+        val root = jObject(
+            "restart_generation" to jNumber(generation),
+            "next_job_number" to jNumber(nextJobNumber),
+            "boot_count" to jNumber(bootCount.toLong()),
+            "saved_wall_time_ms" to jNumber(wall),
+            "saved_elapsed_time_ms" to jNumber(android.os.SystemClock.elapsedRealtime()),
+            "expired_request_identities" to jArray(expired.sorted().map(::jString)),
+            "jobs" to jArray(jobs.map { job ->
+                JObject(job.retainedLedgerFields + mapOf(
+                    "request_identity" to jString(job.requestIdentity),
+                    "job_id" to jString(job.jobId),
+                    "request_hex" to jString(job.requestBytes.hex()),
+                    "state" to jString(job.state),
+                    "reason_code" to (job.reasonCode?.let(::jString) ?: JNull),
+                    "short_label" to (job.shortLabel?.let(::jString) ?: JNull),
+                    "result" to (job.result ?: JNull),
+                    "retained_until_ms" to jNumber(job.retainedUntilMs),
+                    "restart_generation" to jNumber(job.restartGeneration),
+                ))
+            }),
+        )
+        val bytes = root.canonical().toByteArray(Charsets.US_ASCII)
+        check(bytes.size <= WorkerConfig.maxLedgerBytes) { "ledger storage limit exceeded" }
+        if (!marker.exists()) durableReplace(marker, byteArrayOf(1))
+        durableReplace(file, bytes)
+    }
+
+    override fun close() {
+        try { ownershipLock.release() } finally { ownership.close() }
+    }
+}
+
+class ExecutionWorkerServer(
+    context: Context,
+    private val authToken: String,
+    private val nativeLibraryDirectory: String,
+) : AutoCloseable {
+    private val ledger = LedgerStore(context)
+    private val lock = Any()
+    private val running = AtomicBoolean(false)
+    private val workers: ExecutorService = ThreadPoolExecutor(
+        4, 4, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(16),
+    )
+    private val scheduler: ExecutorService = Executors.newSingleThreadExecutor()
+    private val deadlines = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
+    private val connections = ConcurrentHashMap<Socket, ScheduledFuture<*>>()
+    private val connectionLock = Any()
+    private val closed = AtomicBoolean(false)
+    private val ledgerReleased = AtomicBoolean(false)
+    private var acceptThread: Thread? = null
+    private var storageFailed = false
+    private val jobs = linkedMapOf<String, Job>()
+    private val jobsById = linkedMapOf<String, Job>()
+    private val expiredRequestIdentities = linkedSetOf<String>()
+    private val artifacts = linkedMapOf<String, ByteArray>()
+    private val artifactDeadlines = linkedMapOf<String, Long>()
+    private var artifactBytes = 0L
+    private val serverSocket: ServerSocket
+    private val generation: Long
+    private var nextJobNumber: Long
+    private val capabilities: JObject
+    private val fixturePath: String
+    private val executionAvailable: Boolean
+    private val readinessCode: String
+    private val readinessProbeReasonCode: String?
+    private val binding: NetworkBinding
+    private val stats: WorkerStats
+    private val qualificationExecutionEnabled =
+        context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+
+    init {
+        try {
+        require(authToken.isNotEmpty()) { "worker authentication is required" }
+        val (loadedGeneration, loadedNextJobNumber, loadedJobs, loadedExpiredRequests) = ledger.load()
+        generation = loadedGeneration
+        loadedJobs.forEach { jobs[it.requestIdentity] = it; jobsById[it.jobId] = it }
+        expiredRequestIdentities.addAll(loadedExpiredRequests)
+        nextJobNumber = loadedNextJobNumber
+        val pageSize = Arm32Adapter.pageSize()
+        val processArchitecture = Arm32Adapter.processArchitecture()
+        if (!processArchitecture.startsWith("armeabi-v7a/32-bit")) {
+            throw IllegalStateException("32-bit ARM process is unavailable")
+        }
+        fixturePath = "$nativeLibraryDirectory/${WorkerConfig.fixtureLibraryName}"
+        val nativeReadiness = Arm32Adapter.readinessStatus(fixturePath)
+        readinessCode = nativeReadiness.code
+        readinessProbeReasonCode = nativeReadiness.probeReasonCode
+        executionAvailable = readinessCode == Arm32Adapter.readyReadinessCode
+        val engineBuild = "${WorkerConfig.engineBuildPrefix}:${Arm32Adapter.fixtureBuildIdentity()}"
+        capabilities = WorkerConfig.capabilities(pageSize, processArchitecture, executionAvailable, engineBuild)
+        synchronized(lock) { persistLocked() }
+        binding = selectNetworkBinding(context.filesDir)
+        stats = WorkerStats(binding.interfaceName, binding.address.hostAddress ?: "127.0.0.1")
+        // Construct an IPv4 socket explicitly. An IPv6 address on the selected
+        // Android interface never becomes a listener.
+        serverSocket = ServerSocket(LISTEN_PORT, 32, binding.address)
+        } catch (failure: Throwable) {
+            workers.shutdownNow()
+            scheduler.shutdownNow()
+            deadlines.shutdownNow()
+            ledger.close()
+            throw failure
+        }
+    }
+
+    val port: Int get() = serverSocket.localPort
+
+    internal fun stats(): WorkerStatsSnapshot = synchronized(lock) {
+        WorkerStatsSnapshot(
+            requests = stats.requests.get(),
+            acceptedJobs = stats.acceptedJobs.get(),
+            completedJobs = stats.completedJobs.get(),
+            failedJobs = stats.failedJobs.get(),
+            cancelledJobs = stats.cancelledJobs.get(),
+            queuedJobs = jobs.values.count { it.state == "queued" },
+            runningJobs = jobs.values.count { it.state == "running" || it.state == "cancel_requested" },
+            boundInterface = stats.boundInterface,
+            boundAddress = stats.boundAddress,
+            ipv6Listener = false,
+            executionAvailable = executionAvailable,
+            readinessCode = readinessCode,
+            readinessProbeReasonCode = readinessProbeReasonCode,
+        )
+    }
+
+    fun isOperational(): Boolean = synchronized(lock) {
+        !closed.get() && !storageFailed && runCatching { ledger.wallTime() }.isSuccess
+    }
+
+    fun start() {
+        check(!closed.get()) { "worker is closed" }
+        if (!running.compareAndSet(false, true)) return
+        acceptThread = thread(name = "armport-worker-accept", isDaemon = true) {
+            while (running.get()) {
+                try {
+                    val socket = serverSocket.accept()
+                    synchronized(connectionLock) {
+                        if (!running.get() || connections.size >= 20) {
+                            socket.close()
+                        } else {
+                            try {
+                                connections[socket] = deadlines.schedule(
+                                    { runCatching { socket.close() } }, WorkerConfig.requestDeadlineMs, TimeUnit.MILLISECONDS,
+                                )
+                                workers.submit {
+                                    try { handle(socket) } finally {
+                                        connections.remove(socket)?.cancel(false)
+                                        runCatching { socket.close() }
+                                    }
+                                }
+                            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                                connections.remove(socket)?.cancel(false)
+                                socket.close()
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    if (running.get()) continue
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        if (ledgerReleased.get()) return
+        closed.set(true)
+        running.set(false)
+        runCatching { serverSocket.close() }
+        synchronized(connectionLock) {
+            connections.keys.forEach { runCatching { it.close() } }
+        }
+        synchronized(lock) { jobs.values.forEach { it.cancellation.set(true) } }
+        workers.shutdownNow()
+        scheduler.shutdownNow()
+        deadlines.shutdownNow()
+        acceptThread?.join(1000L)
+        val workersStopped = workers.awaitTermination(5000L, TimeUnit.MILLISECONDS)
+        val schedulerStopped = scheduler.awaitTermination(WorkerConfig.maxWallTimeMs + 2000L, TimeUnit.MILLISECONDS)
+        check(workersStopped && schedulerStopped && acceptThread?.isAlive != true) {
+            "worker shutdown is incomplete; ledger ownership retained"
+        }
+        ledger.close()
+        ledgerReleased.set(true)
+    }
+
+    private fun handle(socket: Socket) {
+        socket.use { connection ->
+            stats.requests.incrementAndGet()
+            connection.soTimeout = 10_000
+            try {
+                val request = readHttpRequest(connection, authToken)
+                synchronized(lock) { ensureOperationalLocked() }
+                val response = route(request)
+                writeResponse(connection, response.first, response.second)
+            } catch (failure: ProtocolFailure) {
+                runCatching { writeResponse(connection, httpStatus(failure.reasonCode), jObject(
+                    "reason_code" to jString(failure.reasonCode),
+                    "short_label" to jString(failure.shortLabel),
+                )) }
+            } catch (_: Exception) {
+                runCatching { writeResponse(connection, 400, jObject(
+                    "reason_code" to jString("PROTOCOL_REQUEST_INVALID"),
+                    "short_label" to jString("request could not be handled"),
+                )) }
+            }
+        }
+    }
+
+    private fun route(request: HttpRequest): Pair<Int, JObject> {
+        return when {
+            request.method == "GET" && request.path == "/v1/capabilities" -> 200 to capabilities
+            request.method == "GET" && request.path == "/v1/readiness" -> 200 to readiness()
+            request.method == "POST" && request.path == "/v1/artifacts" -> 200 to ensureArtifact(request.body)
+            request.method == "POST" && request.path == "/v1/jobs" -> 200 to submit(request.body)
+            request.method == "GET" && request.path.matches(Regex("/v1/jobs/job-[0-9]{8,19}/result")) ->
+                200 to result(request.path.removePrefix("/v1/jobs/").removeSuffix("/result"))
+            request.method == "GET" && request.path.matches(Regex("/v1/jobs/job-[0-9]{8,19}")) ->
+                200 to status(request.path.removePrefix("/v1/jobs/"))
+            request.method == "POST" && request.path.matches(Regex("/v1/jobs/job-[0-9]{8,19}/cancel")) ->
+                200 to cancel(request.path.removePrefix("/v1/jobs/").removeSuffix("/cancel"), request.body)
+            else -> throw ProtocolFailure("REQUEST_NOT_FOUND", "endpoint path is not supported")
+        }
+    }
+
+    private fun readiness(): JObject {
+        val child = Arm32Adapter.childLifecycleSnapshot()
+        return jObject(
+            "execution_available" to jBool(executionAvailable),
+            "readiness_code" to jString(readinessCode),
+            "probe_reason_code" to (readinessProbeReasonCode?.let(::jString) ?: JNull),
+            "short_label" to jString(readinessLabel(readinessCode, readinessProbeReasonCode)),
+            "child_lifecycle" to jObject(
+                "started" to jNumber(child.started),
+                "active" to jNumber(child.active),
+                "reaped" to jNumber(child.reaped),
+                "cancelled_reaped" to jNumber(child.cancelledReaped),
+                "timed_out_reaped" to jNumber(child.timedOutReaped),
+                "crashed_reaped" to jNumber(child.crashedReaped),
+                "controlled_failed_reaped" to jNumber(child.controlledFailedReaped),
+                "isolation_audited" to jNumber(child.isolationAudited),
+                "isolation_rejected" to jNumber(child.isolationRejected),
+            ),
+        )
+    }
+
+    private fun ensureArtifact(body: ByteArray): JObject {
+        val record = parseCanonicalJson(body, "artifact request", WorkerConfig.maxRequestBytes.toInt())
+            .exactKeys(setOf("reference", "content_hex"))
+        val reference = record.obj("reference").exactKeys(setOf("kind", "identity", "size_bytes", "content_hex"))
+        val kind = reference.string("kind")
+        if (kind !in setOf("source_image", "frozen_target", "runtime_artifact")) {
+            throw ProtocolFailure("ARTIFACT_REFERENCE_INVALID", "artifact kind is unsupported")
+        }
+        val identity = reference.string("identity")
+        if (identity.contains('/') || identity.contains('\\') || identity.contains("://")) {
+            throw ProtocolFailure("ARTIFACT_REFERENCE_INVALID", "artifact identity is invalid")
+        }
+        val size = reference.number("size_bytes")
+        if (size > WorkerConfig.maxArtifactBytes) {
+            throw ProtocolFailure("TRANSPORT_ARTIFACT_OVERSIZE", "artifact exceeds the provider limit")
+        }
+        if (reference["content_hex"] != JNull) {
+            throw ProtocolFailure("ARTIFACT_REFERENCE_INVALID", "artifact content must be in the request body")
+        }
+        val supplied = if (record["content_hex"] == JNull) null else record.bytes("content_hex", WorkerConfig.maxArtifactBytes.toInt())
+        if (supplied != null && supplied.size.toLong() != size) {
+            throw ProtocolFailure("ARTIFACT_OVERSIZE", "artifact bytes do not match the frozen size")
+        }
+        val key = "$kind:$identity"
+        synchronized(lock) {
+            ensureOperationalLocked()
+            expireArtifactsLocked()
+            val present = artifacts[key]
+            if (present == null && supplied == null) {
+                throw ProtocolFailure("ARTIFACT_BYTES_REQUIRED", "immutable artifact is not present")
+            }
+            if (present != null && supplied != null && !present.contentEquals(supplied)) {
+                throw ProtocolFailure("ARTIFACT_IDENTITY_CONFLICT", "artifact identity has different bytes")
+            }
+            if (present == null && supplied != null) {
+                if (artifacts.size >= MAX_RETAINED_JOBS * 2 ||
+                    artifactBytes + supplied.size > WorkerConfig.maxRetainedArtifactBytes) {
+                    throw ProtocolFailure("ARTIFACT_RETENTION_LIMIT", "artifact retention capacity is full")
+                }
+                artifacts[key] = supplied
+                artifactBytes += supplied.size
+            }
+            artifactDeadlines.putIfAbsent(key, ledger.wallTime() + WorkerConfig.retainedJobLifetimeSeconds * 1000L)
+        }
+        return jObject(
+            "status" to jString("present"),
+            "kind" to jString(kind),
+            "identity" to jString(identity),
+        )
+    }
+
+    private fun submit(body: ByteArray): JObject {
+        val record = parseCanonicalJson(body, "job request", WorkerConfig.maxRequestBytes.toInt())
+            .exactKeys(setOf(
+                "schema_version", "provider_profile", "provider_identity", "capability_identity",
+                "side", "case_envelope", "limits", "network_access", "side_effect_classes",
+                "request_identity",
+            ))
+        val requestIdentity = record.string("request_identity", 128)
+        synchronized(lock) {
+            ensureOperationalLocked()
+            val existing = jobs[requestIdentity]
+            if (existing != null && existing.retainedUntilMs > ledger.wallTime()) {
+                if (!existing.requestBytes.contentEquals(body)) {
+                    throw ProtocolFailure("REQUEST_IDENTITY_CONFLICT", "request identity has different content")
+                }
+                return submission(existing)
+            }
+            if (requestIdentity in expiredRequestIdentities) {
+                throw ProtocolFailure("REQUEST_RETENTION_EXPIRED", "request retention expired")
+            }
+        }
+        // A retained identity is a durable request-to-job lookup key. Compare
+        // candidate bytes with that binding before validating a would-be new
+        // identity, so altered bytes under a retained identity are reported as
+        // a conflict and can never pass through admission as another job.
+        val bodyRecord = JObject(record.values - "request_identity")
+        if (sha256Hex(bodyRecord.canonical().toByteArray(Charsets.US_ASCII)) != requestIdentity) {
+            throw ProtocolFailure("REQUEST_IDENTITY_MISMATCH", "request identity does not match canonical content")
+        }
+        if (record.number("schema_version") != WorkerConfig.jobSchemaVersion
+            || record.string("provider_profile") != capabilities.string("provider_profile")
+            || record.string("provider_identity") != capabilities.string("provider_identity")
+            || record.string("capability_identity") != capabilities.string("capability_identity")
+            || record.string("side") != "source"
+        ) {
+            throw ProtocolFailure("CAPABILITY_CHANGED", "request is not bound to this source worker")
+        }
+        if (record.bool("network_access") || record.array("side_effect_classes").values.isNotEmpty()) {
+            throw ProtocolFailure("UNSUPPORTED_SIDE_EFFECT", "worker rejects network or side effects")
+        }
+        validateLimits(record.obj("limits"))
+        val requestedLimits = record.obj("limits")
+        if (body.size.toLong() > requestedLimits.number("max_request_bytes", 1)) {
+            throw ProtocolFailure("TRANSPORT_REQUEST_OVERSIZE", "request exceeds its frozen limit")
+        }
+        val envelope = record.obj("case_envelope").exactKeys(setOf(
+            "schema_version", "codec_label", "codec_version", "source_artifact",
+            "source_region_record", "frozen_target_identity", "target_artifact",
+            "target_validation_identity", "entry_id", "initial_state_record",
+            "initial_projection_record", "runtime_bindings_record", "required_observations",
+            "producer_side_input", "case_payload",
+        ))
+        if (envelope.number("schema_version") != WorkerConfig.caseSchemaVersion
+            || envelope.string("codec_label") != WorkerConfig.caseCodec
+            || envelope.string("codec_version") != WorkerConfig.caseCodecVersion
+            || envelope.string("entry_id") != "entry"
+        ) {
+            throw ProtocolFailure("PROTOCOL_CASE_INVALID", "case codec or entry is unsupported")
+        }
+        val sourceReference = artifactReference(envelope.obj("source_artifact"))
+        val targetReference = artifactReference(envelope.obj("target_artifact"))
+        val requestedArtifactBytes = requestedLimits.number("max_artifact_bytes", 1)
+        if (sourceReference.size > requestedArtifactBytes || targetReference.size > requestedArtifactBytes) {
+            throw ProtocolFailure("TRANSPORT_ARTIFACT_OVERSIZE", "artifact exceeds the frozen request limit")
+        }
+        val payload = envelope.bytes("case_payload", WorkerConfig.maxRequestBytes.toInt())
+        val validated = validateCase(payload, sourceReference, targetReference, envelope, requestedLimits)
+        if (!executionAvailable) {
+            throw ProtocolFailure("UNSUPPORTED_CASE", "installed ARM32 fixture is unavailable or invalid")
+        }
+        synchronized(lock) {
+            ensureOperationalLocked()
+            expireLocked()
+            if (requestIdentity in expiredRequestIdentities) {
+                throw ProtocolFailure("REQUEST_RETENTION_EXPIRED", "request retention expired")
+            }
+            val existing = jobs[requestIdentity]
+            if (existing != null) {
+                if (!existing.requestBytes.contentEquals(body)) {
+                    throw ProtocolFailure("REQUEST_IDENTITY_CONFLICT", "request identity has different content")
+                }
+                return submission(existing)
+            }
+            if (jobs.size >= MAX_RETAINED_JOBS) {
+                throw ProtocolFailure("RESOURCE_LIMIT", "job retention capacity is full")
+            }
+            if (jobs.values.sumOf { it.requestBytes.size.toLong() } + body.size > WorkerConfig.maxRetainedRequestBytes) {
+                throw ProtocolFailure("RESOURCE_LIMIT", "retained request storage is full")
+            }
+            val jobId = "job-%08d".format(Locale.ROOT, nextJobNumber)
+            nextJobNumber = Math.addExact(nextJobNumber, 1L)
+            val job = Job(
+                requestIdentity, jobId, body.copyOf(), "queued",
+                retainedUntilMs = ledger.wallTime() +
+                    requestedLimits.number("retained_job_lifetime_s", 1) * 1000L,
+                restartGeneration = generation,
+            )
+            jobs[requestIdentity] = job
+            jobsById[jobId] = job
+            persistLocked()
+            stats.acceptedJobs.incrementAndGet()
+            scheduler.submit { runJob(job, record, validated) }
+            return submission(job)
+        }
+    }
+
+    private fun validateLimits(limits: JObject) {
+        val names = setOf(
+            "max_artifact_bytes", "max_request_bytes", "max_response_bytes", "max_memory_bytes",
+            "max_instructions", "max_wall_time_ms", "max_concurrency", "retained_job_lifetime_s",
+        )
+        limits.exactKeys(names)
+        val capabilityLimits = capabilities.obj("limits")
+        for (name in names) {
+            if (limits.number(name, 1) > capabilityLimits.number(name, 1)) {
+                throw ProtocolFailure("INSUFFICIENT_LIMIT", "request limit exceeds capability")
+            }
+        }
+    }
+
+    private fun artifactReference(reference: JObject): ArtifactReference {
+        reference.exactKeys(setOf("kind", "identity", "size_bytes", "content_hex"))
+        val kind = reference.string("kind")
+        val identity = reference.string("identity")
+        if (identity.contains('/') || identity.contains('\\') || identity.contains("://")) {
+            throw ProtocolFailure("ARTIFACT_REFERENCE_INVALID", "artifact identity is invalid")
+        }
+        val size = reference.number("size_bytes")
+        if (size > WorkerConfig.maxArtifactBytes) {
+            throw ProtocolFailure("TRANSPORT_ARTIFACT_OVERSIZE", "artifact exceeds the provider limit")
+        }
+        val inline = if (reference["content_hex"] == JNull) null else reference.bytes("content_hex", WorkerConfig.maxArtifactBytes.toInt())
+        if (inline != null && inline.size.toLong() != size) {
+            throw ProtocolFailure("ARTIFACT_OVERSIZE", "artifact bytes do not match the frozen size")
+        }
+        return ArtifactReference(kind, identity, size, inline)
+    }
+
+    private data class ArtifactReference(val kind: String, val identity: String, val size: Long, val inline: ByteArray?)
+
+    private fun validateCase(
+        payload: ByteArray, source: ArtifactReference, target: ArtifactReference,
+        envelope: JObject, requestedLimits: JObject,
+    ): ValidatedCase {
+        val case = parseCanonicalJson(payload, "direct case", WorkerConfig.maxRequestBytes.toInt())
+            .exactKeys(setOf(
+                "schema_version", "kind", "source_image", "source_region", "target", "entry_id",
+                "initial_state", "initial_projection", "runtime_bindings", "source_executor_identity",
+            ))
+        if (case.number("schema_version") != WorkerConfig.caseSchemaVersion
+            || case.string("kind") != "direct_rule_execution_case"
+            || case.string("source_executor_identity") != WorkerConfig.executorIdentity
+            || case.string("entry_id") != "entry"
+        ) {
+            throw ProtocolFailure("STALE_EXECUTOR_BINDING", "case is not bound to the ARM32 source adapter")
+        }
+        val reproduced = mapOf(
+            "source_region_record" to case["source_region"],
+            "initial_state_record" to case["initial_state"],
+            "initial_projection_record" to case["initial_projection"],
+            "runtime_bindings_record" to case["runtime_bindings"],
+        )
+        for ((field, value) in reproduced) {
+            if (!envelope.bytes(field, WorkerConfig.maxRequestBytes.toInt())
+                    .contentEquals(value.canonical().toByteArray(Charsets.US_ASCII))) {
+                throw ProtocolFailure("STALE_ARTIFACT_BINDING", "case envelope does not reproduce the frozen case")
+            }
+        }
+        if (envelope.string("entry_id") != case.string("entry_id") ||
+            envelope["producer_side_input"] != JNull ||
+            case.array("runtime_bindings").values.isNotEmpty()) {
+            throw ProtocolFailure("UNSUPPORTED_CASE", "entry or runtime binding is unsupported")
+        }
+        val required = envelope.obj("required_observations").exactKeys(setOf(
+            "capability", "memory_requirements", "runtime_requirements", "fault_detail",
+        ))
+        val observation = required.obj("capability").exactKeys(setOf(
+            "projected_components", "registers", "integer_flags", "fp_flags", "fp_state",
+            "vector_state", "memory_before_after", "ordered_completed_effects", "typed_exits",
+            "fault_kind_address_pc", "partial_fault_state", "restart_metadata", "runtime_effects",
+        ))
+        val projectedRequirements = observation.array("projected_components").values.map {
+            val item = it.asObject().exactKeys(setOf("name", "classification"))
+            item.string("name") to item.string("classification")
+        }
+        val requiredProjection = FixtureAdmissionRules.projectionNames
+        if (projectedRequirements.size != requiredProjection.size ||
+            projectedRequirements.map { it.first } != requiredProjection ||
+            projectedRequirements.any { it.second != "architectural" } ||
+            !observation.bool("registers") || !observation.bool("integer_flags") ||
+            observation.bool("memory_before_after") || !observation.bool("ordered_completed_effects") ||
+            !observation.bool("typed_exits") || observation.bool("restart_metadata") ||
+            required.array("memory_requirements").values.isNotEmpty() ||
+            required.bool("fault_detail") || required.array("runtime_requirements").values.isNotEmpty() ||
+            observation.bool("fp_flags") || observation.bool("fp_state") ||
+            observation.bool("vector_state") || observation.bool("fault_kind_address_pc") ||
+            observation.bool("partial_fault_state") || observation.bool("runtime_effects")) {
+            throw ProtocolFailure("UNSUPPORTED_CASE", "observation obligation is unsupported")
+        }
+        val sourceImage = case.obj("source_image").exactKeys(setOf("artifact_identity", "architecture", "regions"))
+        if (sourceImage.string("architecture") != WorkerConfig.fixtureSourceArchitecture
+            || sourceImage.string("artifact_identity") != source.identity
+        ) {
+            throw ProtocolFailure("STALE_ARTIFACT_BINDING", "source image binding is stale")
+        }
+        if (source.kind != "source_image") {
+            throw ProtocolFailure("ARTIFACT_REFERENCE_INVALID", "source artifact kind is invalid")
+        }
+        if (target.kind != "frozen_target") {
+            throw ProtocolFailure("ARTIFACT_REFERENCE_INVALID", "target artifact kind is invalid")
+        }
+        val targetRecord = case.obj("target").exactKeys(setOf(
+            "source_artifact_identity", "source_region_id", "source_instruction_ids", "backend_label",
+            "compatibility_labels", "target_bytes_hex", "executable_ranges", "region_mappings",
+            "entries", "exits", "abi", "state_projection", "memory_requirements",
+            "relocation_requirements", "runtime_requirements", "executor_identity", "artifact_identity",
+            "validation_identity", "target_identity",
+        ))
+        val targetBytes = targetRecord.bytes("target_bytes_hex", WorkerConfig.maxArtifactBytes.toInt())
+        if (targetRecord.string("source_artifact_identity") != source.identity ||
+            targetRecord.string("artifact_identity") != target.identity ||
+            targetRecord.string("target_identity") != envelope.string("frozen_target_identity") ||
+            targetRecord.string("validation_identity") != envelope.string("target_validation_identity") ||
+            targetBytes.size.toLong() != target.size ||
+            targetRecord.array("runtime_requirements").values.isNotEmpty() ||
+            targetRecord.array("memory_requirements").values.isNotEmpty()) {
+            throw ProtocolFailure("STALE_ARTIFACT_BINDING", "target binding or obligations are unsupported")
+        }
+        synchronized(lock) {
+            val stored = artifacts["frozen_target:${target.identity}"]
+            val available = target.inline ?: stored
+            if (available == null) {
+                throw ProtocolFailure("ARTIFACT_BYTES_REQUIRED", "target artifact is not present")
+            }
+            if (!available.contentEquals(targetBytes) ||
+                (stored != null && target.inline != null && !stored.contentEquals(target.inline))) {
+                throw ProtocolFailure("STALE_ARTIFACT_BINDING", "target bytes do not reproduce the frozen case")
+            }
+        }
+        val sourceBytes = source.inline ?: synchronized(lock) { artifacts["source_image:${source.identity}"] }
+        if (sourceBytes == null || sourceBytes.size.toLong() != source.size ||
+            sourceBytes.contentEquals(sourceImage.canonical().toByteArray(Charsets.US_ASCII)).not()) {
+            throw ProtocolFailure("STALE_ARTIFACT_BINDING", "source image artifact bytes do not reproduce the case")
+        }
+        val regions = sourceImage.array("regions").values.map { it.asObject().exactKeys(setOf(
+            "name", "start", "data_hex", "permissions", "memory_size",
+        )) }
+        val text = regions.singleOrNull { it.string("name") == WorkerConfig.fixtureSourceRegionName }
+            ?: throw ProtocolFailure("UNSUPPORTED_CASE", "source fixture needs one text region")
+        if (regions.size != 1
+            || text.number("start") != 0L
+            || text.string("data_hex") != WorkerConfig.fixtureSourceBytesHex
+            || text.number("memory_size", 1) != 8L
+            || text.array("permissions").values.map { it.asString() }.toSet() != setOf("read", "execute")
+        ) {
+            throw ProtocolFailure("UNSUPPORTED_CASE", "source bytes or mapping do not match the frozen fixture")
+        }
+        val region = case.obj("source_region").exactKeys(setOf("translation_region", "instructions"))
+        val translation = region.obj("translation_region").exactKeys(setOf(
+            "region_id", "kind", "instruction_ids", "start_offset", "end_offset",
+            "entry_state", "exit_state", "safe_boundary_evidence",
+        ))
+        val instructions = region.array("instructions").values.map {
+            it.asObject().exactKeys(setOf("instruction_id", "start", "end", "alignment", "isa_mode"))
+        }
+        val instructionIds = instructions.map { it.string("instruction_id") }
+        if (instructions.size != 2 || instructionIds.toSet().size != 2 ||
+            instructions.withIndex().any { (index, instruction) ->
+                instruction.number("start") != index * 4L || instruction.number("end") != (index + 1L) * 4L ||
+                    instruction.number("alignment") != 4L || instruction.string("isa_mode") != "arm"
+            } || translation.string("kind") != "full_function" ||
+            translation.array("instruction_ids").values.map { it.asString() } != instructionIds ||
+            translation.number("start_offset") != 0L || translation.number("end_offset", 1) != 8L ||
+            translation.array("safe_boundary_evidence").values.map { it.asString() }.let {
+                it.isEmpty() || it.size != it.toSet().size
+            }
+        ) {
+            throw ProtocolFailure("UNSUPPORTED_MODE", "only little-endian ARM mode is admitted")
+        }
+        if (targetRecord.string("source_region_id") != translation.string("region_id") ||
+            targetRecord.array("source_instruction_ids").values.map { it.asString() } != instructionIds) {
+            throw ProtocolFailure("STALE_ARTIFACT_BINDING", "source region and target instruction binding disagree")
+        }
+        val targetAbi = targetRecord.obj("abi").exactKeys(setOf(
+            "name", "stack_alignment", "entry_state", "exit_state",
+        ))
+        FixtureAdmissionRules.validateTargetAbi(
+            targetAbi.string("name"), targetAbi.number("stack_alignment", 1),
+            targetAbi.string("entry_state"), targetAbi.string("exit_state"),
+        )
+        val projectionItems = targetRecord.array("state_projection").values.map {
+            it.asObject().exactKeys(setOf("name", "classification"))
+        }
+        val projection = projectionItems.map { it.string("name") }
+        if (projection != requiredProjection ||
+            projectionItems.any { it.string("classification") != "architectural" }) {
+            throw ProtocolFailure("MISSING_OBSERVATION", "case does not declare the complete raw observation")
+        }
+        val state = case.obj("initial_state").exactKeys(setOf(
+            "registers", "nzcv", "stack_pointer", "stack_bytes", "memory_regions", "instruction_limit", "recipe_label",
+        ))
+        val executionMode = WorkerQualificationRules.executionMode(
+            state.string("recipe_label"), qualificationExecutionEnabled,
+        )
+        val registers = state.array("registers").values.map { it.asNumber() }.toLongArray()
+        if (registers.size != 13 || registers.any { it !in 0..0xffffffffL }) {
+            throw ProtocolFailure("PROTOCOL_STATE_INVALID", "ARM32 register state is invalid")
+        }
+        val stack = state.bytes("stack_bytes", WorkerConfig.maxMemoryBytes.toInt())
+        if (stack.size.toLong() != WorkerConfig.maxMemoryBytes) {
+            throw ProtocolFailure("UNSUPPORTED_CASE", "fixture stack must cover one logical 4-KB page")
+        }
+        if (stack.size.toLong() > requestedLimits.number("max_memory_bytes", 1)) {
+            throw ProtocolFailure("RESOURCE_LIMIT", "stack state exceeds requested memory limit")
+        }
+        if (state.array("memory_regions").values.isNotEmpty()) {
+            throw ProtocolFailure("UNSUPPORTED_CASE", "named data regions need a separately frozen adapter map")
+        }
+        val instructionLimit = state.number("instruction_limit", 1)
+        val stackPointer = state.number("stack_pointer", 1)
+        if (instructionLimit < 2L || instructionLimit > requestedLimits.number("max_instructions", 1) ||
+            instructionLimit > WorkerConfig.maxInstructions || stackPointer > 0xffffffffL) {
+            throw ProtocolFailure("RESOURCE_LIMIT", "initial state exceeds requested ARM32 limits")
+        }
+        if (stackPointer < WorkerConfig.maxMemoryBytes || (stackPointer and 0xfffL) != 0L) {
+            throw ProtocolFailure("PROTOCOL_STATE_INVALID", "logical stack range is not 4-KB aligned")
+        }
+        val stackStart = stackPointer - WorkerConfig.maxMemoryBytes
+        val reserved = listOf(
+            WorkerConfig.sourceCodeBase to WorkerConfig.sourceCodeBase + 4096L,
+            0x200000L to 0x201000L,
+            WorkerConfig.sourceSentinel to WorkerConfig.sourceSentinel + 4096L,
+            0x310000L to 0x311000L,
+        )
+        if (reserved.any { stackStart < it.second && it.first < stackPointer }) {
+            throw ProtocolFailure("UNSUPPORTED_CASE", "logical stack overlaps a fixed execution mapping")
+        }
+        val initialProjection = case.obj("initial_projection").exactKeys(setOf("components"))
+        val initialComponents = initialProjection.array("components").values.map {
+            it.asObject().exactKeys(setOf("name", "classification", "value"))
+        }
+        val emptyTuple = jObject("kind" to jString("tuple"), "items" to jArray(emptyList()))
+        val entryTuple = jObject(
+            "kind" to jString("tuple"),
+            "items" to jArray(listOf(jString("entry"), jString(case.string("entry_id")))),
+        )
+        val expectedInitialValues: List<JValue> = registers.map { jNumber(it) } + listOf(
+            jNumber(state.number("nzcv", 0)), jNumber(0), jBool(true), emptyTuple, emptyTuple, entryTuple,
+        )
+        val initialProjectionMatches = initialComponents.size == requiredProjection.size &&
+            initialComponents.map { it.string("name") } == requiredProjection &&
+            initialComponents.all { it.string("classification") == "architectural" } &&
+            initialComponents.map { it["value"] } == expectedInitialValues
+        if (!initialProjectionMatches) {
+            throw ProtocolFailure("PROTOCOL_STATE_INVALID", "initial projection disagrees with admitted state")
+        }
+        FixtureAdmissionRules.validate(
+            FixtureSourceShape(
+                case.string("source_executor_identity"), case.string("entry_id"),
+                sourceImage.string("artifact_identity"), sourceImage.string("architecture"),
+                text.string("name"), text.number("start"),
+                text.string("data_hex"), text.number("memory_size", 1),
+                text.array("permissions").values.map { it.asString() }.toSet(),
+                translation.string("region_id"), translation.string("kind"),
+                translation.number("start_offset"),
+                translation.number("end_offset", 1),
+                translation.string("entry_state"), translation.string("exit_state"), instructionIds,
+                translation.array("instruction_ids").values.map { it.asString() },
+                instructions.map {
+                    FixtureInstructionShape(
+                        it.number("start"), it.number("end"), it.number("alignment"), it.string("isa_mode"),
+                    )
+                },
+                translation.array("safe_boundary_evidence").values.map { it.asString() },
+                targetRecord.string("source_region_id") == translation.string("region_id") &&
+                    targetRecord.array("source_instruction_ids").values.map { it.asString() } == instructionIds,
+            ),
+            FixtureObservationShape(
+                projectedRequirements,
+                projectionItems.map { it.string("name") to it.string("classification") },
+                observation.bool("registers"), observation.bool("integer_flags"),
+                observation.bool("fp_flags"), observation.bool("fp_state"),
+                observation.bool("vector_state"), observation.bool("memory_before_after"),
+                observation.bool("ordered_completed_effects"), observation.bool("typed_exits"),
+                observation.bool("fault_kind_address_pc"), observation.bool("partial_fault_state"),
+                observation.bool("restart_metadata"), observation.bool("runtime_effects"),
+                required.array("memory_requirements").values.size,
+                required.array("runtime_requirements").values.size, required.bool("fault_detail"),
+            ),
+            FixtureStateShape(
+                registers.size, registers.all { it in 0..0xffffffffL }, state.number("nzcv", 0),
+                stackPointer, stack.size.toLong(), state.array("memory_regions").values.size,
+                instructionLimit, requestedLimits.number("max_memory_bytes", 1),
+                requestedLimits.number("max_instructions", 1), initialProjectionMatches,
+            ),
+        )
+        val timeoutMs = requestedLimits.number("max_wall_time_ms", 1)
+            .coerceAtMost(WorkerConfig.maxWallTimeMs).toInt()
+        val maxResponseBytes = requestedLimits.number("max_response_bytes", 1)
+            .coerceAtMost(WorkerConfig.maxResponseBytes).toInt()
+        return ValidatedCase(
+            InitialState(
+                registers,
+                state.number("nzcv", 0).also { if (it > 15) throw ProtocolFailure("PROTOCOL_STATE_INVALID", "NZCV is invalid") },
+                stackPointer,
+                stack,
+                instructionLimit,
+            ),
+            sourceImage,
+            source.identity,
+            target.identity,
+            timeoutMs,
+            maxResponseBytes,
+            executionMode,
+        )
+    }
+
+    private fun runJob(job: Job, request: JObject, validated: ValidatedCase) {
+        synchronized(lock) {
+            ensureOperationalLocked()
+            if (job.state != "queued") return
+            job.state = WorkerLifecycleRules.start(job.state)
+            persistLocked()
+        }
+        val started = System.nanoTime()
+        try {
+            val input = Arm32Adapter.encodeInput(validated.initialState)
+            val raw = Arm32Adapter.execute(
+                input,
+                fixturePath,
+                validated.timeoutMs,
+                job.cancellation,
+                validated.executionMode,
+            )
+            val rawRecord = parseCanonicalJson(raw, "raw observation", WorkerConfig.maxResponseBytes.toInt())
+            val elapsed = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(0L)
+            if (elapsed > validated.timeoutMs.toLong()) {
+                throw ProtocolFailure("EXECUTION_TIMEOUT", "job exceeded its frozen wall-time limit")
+            }
+            val result = buildResult(job, request, validated, rawRecord, elapsed)
+            synchronized(lock) {
+                ensureOperationalLocked()
+                val terminalState = WorkerLifecycleRules.complete(job.state)
+                if (terminalState == "cancelled") {
+                    job.state = terminalState
+                    stats.cancelledJobs.incrementAndGet()
+                    job.reasonCode = "CANCELLED"
+                    job.shortLabel = "job cancelled after child termination"
+                    job.result = null
+                } else {
+                    job.state = terminalState
+                    stats.completedJobs.incrementAndGet()
+                    job.reasonCode = null
+                    job.shortLabel = null
+                    job.result = result
+                }
+                persistLocked()
+            }
+        } catch (failure: ProtocolFailure) {
+            failJob(job, failure.reasonCode, failure.shortLabel)
+        } catch (_: Throwable) {
+            failJob(job, "WORKER_EXECUTION_FAILURE", "native child failed")
+        }
+    }
+
+    private fun buildResult(job: Job, request: JObject, validated: ValidatedCase, raw: JObject, elapsedMs: Long): JObject {
+        val envelope = request.obj("case_envelope")
+        val rawBytes = raw.canonical().toByteArray(Charsets.US_ASCII)
+        val manifest = WorkerConfig.engineManifest(capabilities)
+        fun record(responseBytes: Long) = jObject(
+                "schema_version" to jNumber(WorkerConfig.resultSchemaVersion),
+                "request_identity" to jString(job.requestIdentity),
+                "job_id" to jString(job.jobId),
+                "provider_identity" to capabilities["provider_identity"],
+                "capability_identity" to capabilities["capability_identity"],
+                "side" to jString("source"),
+                "case_codec" to envelope["codec_label"],
+                "case_codec_version" to envelope["codec_version"],
+                "source_artifact_identity" to jString(validated.sourceArtifactIdentity),
+                "frozen_target_identity" to envelope["frozen_target_identity"],
+                "target_artifact_identity" to jString(validated.targetArtifactIdentity),
+                "target_validation_identity" to envelope["target_validation_identity"],
+                "terminal_outcome" to jString("returned"),
+                "actual_engine_manifest_hex" to jString(manifest.hex()),
+                "raw_observation_hex" to jString(rawBytes.hex()),
+                "instruction_count" to (raw["instruction_count"] ?: jNumber(0)),
+                "wall_time_ms" to jNumber(elapsedMs),
+                "peak_memory_bytes" to jNumber(validated.initialState.stackBytes.size.toLong()),
+                "response_bytes" to jNumber(responseBytes),
+                "reason_code" to JNull,
+                "short_label" to JNull,
+            )
+        var result = record(0)
+        repeat(3) {
+            val encodedSize = result.canonical().toByteArray(Charsets.US_ASCII).size.toLong()
+            result = record(encodedSize)
+        }
+        val resultSize = result.canonical().toByteArray(Charsets.US_ASCII).size
+        if (resultSize > validated.maxResponseBytes || result.number("response_bytes") != resultSize.toLong()) {
+            throw ProtocolFailure("TRANSPORT_RESPONSE_OVERSIZE", "worker result exceeds the frozen limit")
+        }
+        return result
+    }
+
+    private fun failJob(job: Job, reason: String, label: String) {
+        synchronized(lock) {
+            if (storageFailed || closed.get()) return
+            val nextState = WorkerLifecycleRules.fail(job.state, reason)
+            if (nextState == job.state) return
+            val cancelled = nextState == "cancelled"
+            job.state = nextState
+            job.reasonCode = if (cancelled) "CANCELLED" else reason
+            job.shortLabel = if (cancelled) "job cancelled after child termination" else label
+            job.result = null
+            persistLocked()
+            if (cancelled) stats.cancelledJobs.incrementAndGet() else stats.failedJobs.incrementAndGet()
+        }
+    }
+
+    private fun status(jobId: String): JObject = synchronized(lock) {
+        val job = findJobLocked(jobId)
+        lifecycle(job)
+    }
+
+    private fun result(jobId: String): JObject = synchronized(lock) {
+        val job = findJobLocked(jobId)
+        if (!WorkerLifecycleRules.canPublishResult(job.state, job.result != null)) {
+            jObject("status" to jString("not_ready"))
+        } else {
+            job.result!!
+        }
+    }
+
+    private fun cancel(jobId: String, body: ByteArray): JObject = synchronized(lock) {
+        val request = parseCanonicalJson(body, "cancel request", WorkerConfig.maxRequestBytes.toInt())
+        request.exactKeys(emptySet())
+        val job = findJobLocked(jobId)
+        val previousState = job.state
+        val nextState = WorkerLifecycleRules.cancel(previousState)
+        val runningCancellation = previousState == "running" && nextState == "cancel_requested"
+        if (nextState != previousState) {
+            job.state = nextState
+            if (nextState == "cancelled") {
+                job.reasonCode = "CANCELLED"
+                job.shortLabel = "job cancelled before execution"
+            }
+            persistLocked()
+        }
+        if (runningCancellation) job.cancellation.set(true)
+        if (previousState != "cancelled" && job.state == "cancelled") stats.cancelledJobs.incrementAndGet()
+        lifecycle(job)
+    }
+
+    private fun submission(job: Job): JObject = jObject(
+        "job_id" to jString(job.jobId),
+        "lifecycle" to lifecycle(job),
+    )
+
+    private fun lifecycle(job: Job): JObject = jObject(
+        "schema_version" to jNumber(WorkerConfig.lifecycleSchemaVersion),
+        "request_identity" to jString(job.requestIdentity),
+        "job_id" to jString(job.jobId),
+        "state" to jString(job.state),
+        "reason_code" to (job.reasonCode?.let(::jString) ?: JNull),
+        "short_label" to (job.shortLabel?.let(::jString) ?: JNull),
+        "restart_generation" to jNumber(job.restartGeneration),
+    )
+
+    private fun findJobLocked(jobId: String): Job {
+        val job = jobsById[jobId] ?: throw ProtocolFailure("REQUEST_NOT_FOUND", "job is not retained")
+        if (job.retainedUntilMs <= ledger.wallTime()) {
+            throw ProtocolFailure("REQUEST_RETENTION_EXPIRED", "job retention expired")
+        }
+        return job
+    }
+
+    private fun expireLocked() {
+        val now = ledger.wallTime()
+        val expired = jobs.values.filter { it.retainedUntilMs <= now }
+        if (expired.isEmpty()) return
+        val merged = try {
+            LedgerRetentionRules.mergeExpired(
+                expiredRequestIdentities,
+                expired.map { it.requestIdentity },
+                WorkerConfig.maxExpiredRequestIdentities,
+            )
+        } catch (_: IllegalStateException) {
+            throw ProtocolFailure(
+                "WORKER_STORE_UNAVAILABLE", "expired request retention capacity is exhausted",
+            )
+        }
+        expiredRequestIdentities.clear()
+        expiredRequestIdentities.addAll(merged)
+        expired.forEach { jobs.remove(it.requestIdentity); jobsById.remove(it.jobId) }
+    }
+
+    private fun expireArtifactsLocked() {
+        val now = ledger.wallTime()
+        val expired = artifactDeadlines.filterValues { it <= now }.keys.toList()
+        expired.forEach { key ->
+            artifactBytes -= artifacts.remove(key)?.size ?: 0
+            artifactDeadlines.remove(key)
+        }
+    }
+
+    private fun ensureOperationalLocked() {
+        if (storageFailed || closed.get()) {
+            throw ProtocolFailure("WORKER_STORE_UNAVAILABLE", "worker ledger is unavailable")
+        }
+        try {
+            ledger.wallTime()
+        } catch (_: Exception) {
+            storageFailed = true
+            jobs.values.forEach { it.cancellation.set(true) }
+            throw ProtocolFailure("WORKER_STORE_UNAVAILABLE", "worker retention clock is unavailable")
+        }
+    }
+
+    private fun persistLocked() {
+        ensureOperationalLocked()
+        try {
+            ledger.save(generation, nextJobNumber, jobs.values, expiredRequestIdentities)
+        } catch (_: Exception) {
+            storageFailed = true
+            jobs.values.forEach { it.cancellation.set(true) }
+            throw ProtocolFailure("WORKER_STORE_UNAVAILABLE", "worker ledger commit failed")
+        }
+    }
+}
+
+private fun selectNetworkBinding(filesDir: File): NetworkBinding {
+    val interfaceFile = File(filesDir, "network-interface")
+    if (!interfaceFile.isFile) {
+        return NetworkBinding(
+            "loopback",
+            InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)) as Inet4Address,
+        )
+    }
+    val name = interfaceFile.readText(Charsets.US_ASCII).trim()
+    if (name.isEmpty() || name.length > 64 || !name.matches(Regex("[A-Za-z0-9_.-]+"))) {
+        throw IllegalStateException("configured network interface name is invalid")
+    }
+    val networkInterface = NetworkInterface.getByName(name)
+        ?: throw IllegalStateException("configured network interface is unavailable")
+    if (!networkInterface.isUp || networkInterface.isLoopback || networkInterface.isVirtual) {
+        throw IllegalStateException("configured network interface is not a tethered interface")
+    }
+    val privateAddresses = privateIpv4Addresses(networkInterface)
+    if (privateAddresses.size != 1) {
+        throw IllegalStateException("tethered interface must have exactly one private IPv4 address")
+    }
+    return NetworkBinding(name, privateAddresses.single())
+}
+
+internal fun availableNetworkInterfaceChoices(): List<NetworkInterfaceChoice> {
+    val choices = mutableListOf(
+        NetworkInterfaceChoice(null, "127.0.0.1", "Loopback only (127.0.0.1)"),
+    )
+    val interfaces = NetworkInterface.getNetworkInterfaces()?.asSequence().orEmpty()
+    interfaces
+        .filter { it.isUp && !it.isLoopback && !it.isVirtual }
+        .map { networkInterface -> networkInterface to privateIpv4Addresses(networkInterface) }
+        .filter { (_, addresses) -> addresses.size == 1 }
+        .sortedBy { (networkInterface, _) -> networkInterface.name }
+        .forEach { (networkInterface, addresses) ->
+            choices += NetworkInterfaceChoice(
+                networkInterface.name,
+                addresses.single().hostAddress ?: "private IPv4",
+                "${networkInterface.name} (${addresses.single().hostAddress})",
+            )
+        }
+    return choices
+}
+
+internal fun selectedNetworkInterface(filesDir: File): String? {
+    val file = File(filesDir, "network-interface")
+    return if (file.isFile) file.readText(Charsets.US_ASCII).trim().ifEmpty { null } else null
+}
+
+private fun privateIpv4Addresses(networkInterface: NetworkInterface): List<Inet4Address> {
+    val addresses = networkInterface.inetAddresses.asSequence().filterIsInstance<Inet4Address>().toList()
+    return if (addresses.any { !isPrivateIpv4(it) }) emptyList() else addresses
+}
+
+private fun isPrivateIpv4(address: Inet4Address): Boolean {
+    val bytes = address.address.map { it.toInt() and 0xff }
+    val first = bytes[0]
+    val second = bytes[1]
+    return first == 10 ||
+        (first == 172 && second in 16..31) ||
+        (first == 192 && second == 168) ||
+        (first == 169 && second == 254) ||
+        (first == 100 && second in 64..127)
+}
+
+private data class HttpRequest(val method: String, val path: String, val headers: Map<String, String>, val body: ByteArray)
+
+private fun readHttpRequest(socket: Socket, authToken: String): HttpRequest {
+    val input = BufferedInputStream(socket.getInputStream())
+    val headerBytes = java.io.ByteArrayOutputStream()
+    var matched = 0
+    var complete = false
+    while (headerBytes.size() < MAX_HEADER_BYTES) {
+        val next = input.read()
+        if (next < 0) throw ProtocolFailure("TRANSPORT_TRUNCATED", "request headers are truncated")
+        headerBytes.write(next)
+        matched = when {
+            matched == 0 && next == '\r'.code -> 1
+            matched == 1 && next == '\n'.code -> 2
+            matched == 2 && next == '\r'.code -> 3
+            matched == 3 && next == '\n'.code -> {
+                complete = true
+                4
+            }
+            else -> 0
+        }
+        if (complete) break
+    }
+    if (!complete) throw ProtocolFailure("TRANSPORT_REQUEST_OVERSIZE", "HTTP headers exceed the worker limit")
+    val lines = headerBytes.toByteArray().toString(Charsets.US_ASCII).removeSuffix("\r\n\r\n").split("\r\n")
+    if (lines.isEmpty()) throw ProtocolFailure("PROTOCOL_REQUEST_INVALID", "request line is missing")
+    val requestLine = lines.first().split(' ')
+    if (requestLine.size != 3 || requestLine[2] != "HTTP/1.1") throw ProtocolFailure("PROTOCOL_REQUEST_INVALID", "HTTP request line is invalid")
+    val headers = linkedMapOf<String, String>()
+    for (line in lines.drop(1)) {
+        val separator = line.indexOf(':')
+        if (separator <= 0) throw ProtocolFailure("PROTOCOL_REQUEST_INVALID", "HTTP header is invalid")
+        val name = line.substring(0, separator).lowercase()
+        if (headers.containsKey(name)) throw ProtocolFailure("PROTOCOL_DUPLICATE_FIELD", "HTTP header is duplicated")
+        headers[name] = line.substring(separator + 1).trim()
+    }
+    if (headers["authorization"] != "Bearer $authToken") {
+        throw ProtocolFailure("TRANSPORT_AUTHENTICATION_FAILED", "authentication failed")
+    }
+    if (headers.containsKey("transfer-encoding") || headers.containsKey("expect")) {
+        throw ProtocolFailure("PROTOCOL_REQUEST_INVALID", "unsupported HTTP framing")
+    }
+    val length = headers["content-length"]?.toLongOrNull()
+        ?: if (requestLine[0] == "GET") 0L else throw ProtocolFailure("PROTOCOL_REQUEST_INVALID", "content length is required")
+    if (length < 0L || length > WorkerConfig.maxRequestBytes) throw ProtocolFailure("TRANSPORT_REQUEST_OVERSIZE", "request exceeds the worker limit")
+    val body = ByteArray(length.toInt())
+    var read = 0
+    while (read < body.size) {
+        val count = input.read(body, read, body.size - read)
+        if (count < 0) throw ProtocolFailure("TRANSPORT_TRUNCATED", "request body is truncated")
+        read += count
+    }
+    if (requestLine[0] == "GET" && body.isNotEmpty()) throw ProtocolFailure("PROTOCOL_REQUEST_INVALID", "GET request has a body")
+    return HttpRequest(requestLine[0], requestLine[1], headers, body)
+}
+
+private fun writeResponse(socket: Socket, status: Int, value: JObject) {
+    val body = value.canonical().toByteArray(Charsets.US_ASCII)
+    if (body.size > WorkerConfig.maxResponseBytes) throw ProtocolFailure("TRANSPORT_RESPONSE_OVERSIZE", "response exceeds the worker limit")
+    val phrase = when (status) { 200 -> "OK"; 400 -> "Bad Request"; 401 -> "Unauthorized"; 404 -> "Not Found"; 409 -> "Conflict"; 413 -> "Payload Too Large"; else -> "Error" }
+    val output = BufferedOutputStream(socket.getOutputStream())
+    output.write("HTTP/1.1 $status $phrase\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+    output.write(body)
+    output.flush()
+}
+
+private fun httpStatus(reason: String): Int = when {
+    reason == "TRANSPORT_AUTHENTICATION_FAILED" -> 401
+    reason == "REQUEST_NOT_FOUND" || reason == "REQUEST_RETENTION_EXPIRED" -> 404
+    reason == "REQUEST_IDENTITY_CONFLICT" || reason == "CAPABILITY_CHANGED" || reason == "STALE_PROVIDER_PROFILE" || reason == "ARTIFACT_IDENTITY_CONFLICT" -> 409
+    reason.contains("OVERSIZE") -> 413
+    reason == "WORKER_STORE_UNAVAILABLE" -> 503
+    else -> 400
+}

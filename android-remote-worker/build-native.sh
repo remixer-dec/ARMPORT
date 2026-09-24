@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Build the trusted ARM32 fixture, its fresh-process helper, and the JNI adapter.
+# The toolchain path is configurable and all dependency resolution stays offline.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+NDK="${ANDROID_NDK_ROOT:-/workspace/android-ndk-r23}"
+TC="$NDK/toolchains/llvm/prebuilt/linux-aarch64"
+API="${ANDROID_API:-24}"
+CC="$TC/bin/armv7a-linux-androideabi${API}-clang"
+CXX="$TC/bin/armv7a-linux-androideabi${API}-clang++"
+CPP="$ROOT/src/app/src/main/cpp"
+OUT="$ROOT/src/app/src/main/jniLibs/armeabi-v7a"
+NM="$TC/bin/llvm-nm"
+READELF="$TC/bin/llvm-readelf"
+FIXTURE="$OUT/libarmport_fixture.so"
+MANIFEST="$CPP/fixture_build_manifest.h"
+
+[ -x "$CC" ] || { echo "missing ARM32 compiler: $CC" >&2; exit 1; }
+[ -x "$CXX" ] || { echo "missing ARM32 C++ compiler: $CXX" >&2; exit 1; }
+[ -x "$NM" ] || { echo "missing LLVM symbol reader: $NM" >&2; exit 1; }
+[ -x "$READELF" ] || { echo "missing LLVM ELF reader: $READELF" >&2; exit 1; }
+mkdir -p "$OUT"
+
+"$CC" -shared -fPIC -fuse-ld=lld -O2 -Wall -Wextra -Werror \
+  -fvisibility=hidden -DANDROID -I"$CPP" \
+  "$CPP/fixture.c" "$CPP/fixture_trampoline.S" \
+  -Wl,--version-script,"$CPP/fixture.exports.map" \
+  -Wl,-soname,libarmport_fixture.so,-z,relro,-z,now,-z,noexecstack \
+  -o "$FIXTURE"
+
+symbol_value() {
+  "$NM" --defined-only --format=posix "$FIXTURE" | \
+    awk -v symbol="$1" '$1 == symbol { print $3; found = 1 } END { if (!found) exit 1 }'
+}
+
+fixture_size="$(wc -c < "$FIXTURE")"
+fixture_digest="$(sha256sum "$FIXTURE" | awk '{print $1}')"
+entry_value="$(symbol_value armport_fixture_entry_v1)"
+source_value="$(symbol_value armport_fixture_source_v1)"
+sentinel_value="$(symbol_value armport_fixture_return_sentinel_v1)"
+digest_bytes="$(printf '%s' "$fixture_digest" | sed 's/../0x&,/g')"
+{
+  printf '%s\n' '#pragma once' '#include <stdint.h>'
+  printf '#define ARMPORT_FIXTURE_FILE_SIZE UINT64_C(%s)\n' "$fixture_size"
+  printf '#define ARMPORT_FIXTURE_ENTRY_VADDR UINTPTR_C(0x%s)\n' "$entry_value"
+  printf '#define ARMPORT_FIXTURE_SOURCE_VADDR UINTPTR_C(0x%s)\n' "$source_value"
+  printf '#define ARMPORT_FIXTURE_SENTINEL_VADDR UINTPTR_C(0x%s)\n' "$sentinel_value"
+  printf 'static constexpr uint8_t ARMPORT_FIXTURE_SHA256[32] = {%s};\n' "$digest_bytes"
+  printf 'static constexpr char ARMPORT_FIXTURE_BUILD_ID[] = "sha256:%s";\n' "$fixture_digest"
+} > "$MANIFEST.pending"
+mv "$MANIFEST.pending" "$MANIFEST"
+
+"$CXX" -std=c++17 -fPIE -pie -fuse-ld=lld -static-libstdc++ \
+  -O2 -fvisibility=hidden -Wall -Wextra -Werror \
+  -DANDROID -I"$CPP" \
+  "$CPP/worker_child.cpp" "$CPP/sha256.cpp" -ldl \
+  -Wl,-z,relro,-z,now,-z,noexecstack \
+  -o "$OUT/libarmport_worker_child.so"
+
+"$CXX" -std=c++17 -shared -fPIC -fuse-ld=lld -static-libstdc++ \
+  -O2 -fvisibility=hidden -Wall -Wextra -Werror \
+  -DANDROID -I"$CPP" \
+  "$CPP/native_worker.cpp" -ldl -llog \
+  -Wl,-soname,libarmport_worker_native.so \
+  -o "$OUT/libarmport_worker_native.so"
+
+mapfile -t fixture_exports < <(
+  "$NM" -D --defined-only --format=posix "$FIXTURE" | awk '{ sub(/@@.*/, "", $1); print $1 }'
+)
+[ "${#fixture_exports[@]}" -eq 1 ] && [ "${fixture_exports[0]}" = armport_fixture_entry_v1 ] || {
+  echo "fixture export allowlist check failed" >&2
+  exit 1
+}
+[ "$("$READELF" -h "$OUT/libarmport_worker_child.so" | awk '/Type:/{print $2; exit}')" = DYN ] || {
+  echo "worker child is not a position-independent executable" >&2
+  exit 1
+}
+[ "$("$READELF" -l "$OUT/libarmport_worker_child.so" | awk '/Requesting program interpreter/{print $NF}' | tr -d ']')" = /system/bin/linker ] || {
+  echo "worker child has an unexpected program interpreter" >&2
+  exit 1
+}
+for native_binary in "$FIXTURE" "$OUT/libarmport_worker_child.so" "$OUT/libarmport_worker_native.so"; do
+  stack_flags="$("$READELF" -W -l "$native_binary" | awk '/GNU_STACK/{print $7; exit}')"
+  case "$stack_flags" in
+    *E*) echo "native executable stack is forbidden" >&2; exit 1 ;;
+  esac
+done
+
+echo "built ARM32 fixture, execution helper, and worker adapter in $OUT"
