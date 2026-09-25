@@ -23,8 +23,12 @@ from armport.mproj_integration_contracts import (
 )
 from armport.mproj_integration_reporting import (
     ModelStatusReporter,
+    StableStageProgress,
+    integration_total_progress,
     load_integration_state,
+    plan_validation_progress_callback,
     render_model_status,
+    stage_number_for,
 )
 from armport.mproj_integration_artifacts import (
     artifact_reference,
@@ -160,6 +164,65 @@ class MprojIntegrationContractTests(unittest.TestCase):
 
 
 class MprojIntegrationReportingTests(unittest.TestCase):
+    def test_stable_stage_progress_keeps_denominator_across_nested_phases(self) -> None:
+        composer = StableStageProgress("semantic-preflight")
+        first = composer.update({
+            "stage": "semantic-preflight.setup", "work_completed": 4,
+            "work_total": 4,
+        })
+        second = composer.update({
+            "stage": "semantic-preflight.run-1-of-2.production-shape.forward",
+            "work_completed": 0, "work_total": 20,
+        })
+        retry = composer.update({
+            "stage": "semantic-preflight.run-1-of-2.production-shape.forward",
+            "work_completed": 1, "work_total": 20,
+        })
+        self.assertEqual(first.work_total, second.work_total)
+        self.assertGreaterEqual(second.work_completed, first.work_completed)
+        self.assertGreaterEqual(retry.work_completed, second.work_completed)
+
+    def test_target_numbering_and_overall_progress_include_plan(self) -> None:
+        self.assertEqual(stage_number_for("plan", target="canary"), "1/8")
+        self.assertEqual(stage_number_for("plan", target="campaign"), "1/9")
+        state = _state(stage="freeze", completed=5, work_completed=50)
+        self.assertAlmostEqual(
+            integration_total_progress(state, task_count=9, target="campaign"),
+            100.0 * (1 + 0.5) / 9,
+        )
+
+    def test_plan_validation_progress_is_rate_limited_and_phase_weighted(self) -> None:
+        now = [0.0]
+        events: list[dict[str, object]] = []
+
+        class Reporter:
+            clock = staticmethod(lambda: now[0])
+
+            @staticmethod
+            def report(**values: object) -> bool:
+                events.append(dict(values))
+                return True
+
+        callback = plan_validation_progress_callback(
+            Reporter(), interval_seconds=30
+        )
+        callback("validate-unit-identities", 0, 100)
+        now[0] = 10
+        callback("validate-unit-identities", 50, 100)
+        now[0] = 31
+        callback("validate-unit-identities", 50, 100)
+        now[0] = 32
+        callback("validate-evidence", 0, 100)
+        callback("validate-promotion", 100, 100)
+
+        self.assertEqual(len(events), 4)
+        self.assertEqual(events[1]["progress"], 50.0)
+        self.assertEqual(events[1]["total_progress_all_tasks"], 12.5)
+        self.assertEqual(events[2]["total_progress_all_tasks"], 25.0)
+        self.assertEqual(events[-1]["total_progress_all_tasks"], 100.0)
+        self.assertEqual(events[1]["stage"], "plan[1/1]")
+        self.assertEqual(events[1]["phase"], "validate-unit-identities[2/5]")
+
     def test_state_round_trip_and_compact_render(self) -> None:
         state = _state()
         with TemporaryDirectory() as temporary:
@@ -175,7 +238,7 @@ class MprojIntegrationReportingTests(unittest.TestCase):
         rendered = render_model_status(parsed, reason_limit=1)
         self.assertIn("stage_number=outside-run", rendered)
         self.assertIn(
-            "stage_number=1/8", render_model_status(_state(stage="freeze"))
+            "stage_number=2/8", render_model_status(_state(stage="freeze"))
         )
         self.assertIn("items=4/10 progress=40.0% work=30.0%", rendered)
         self.assertIn("cores=3/4 cpu=2.5", rendered)
@@ -248,7 +311,7 @@ class MprojIntegrationReportingTests(unittest.TestCase):
             restored = load_integration_state(path)
             self.assertEqual(restored.stage, "canary-campaign")
             self.assertEqual(restored.phase, "campaign.reverse")
-            self.assertEqual(IntegrationState.from_record(state.to_record()), state)
+        self.assertEqual(IntegrationState.from_record(state.to_record()), state)
         self.assertIn("phase=campaign.reverse", output[-1])
         legacy = _state().to_record()
         self.assertNotIn("phase", legacy)
@@ -256,6 +319,35 @@ class MprojIntegrationReportingTests(unittest.TestCase):
         for invalid in ("", "phase with spaces", "phase=forged", "x" * 161):
             with self.subTest(phase=invalid), self.assertRaises(MprojIntegrationContractError):
                 replace(state, phase=invalid)
+
+    def test_status_inlines_counters_and_estimates_eta_after_progress_sample(self):
+        now = [0.0]
+        output: list[str] = []
+        state = replace(
+            _state(stage="canary-campaign"),
+            phase="campaign.forward",
+            eta_seconds=None,
+        )
+        with TemporaryDirectory() as temporary:
+            reporter = ModelStatusReporter(
+                Path(temporary) / "integration-state.json",
+                clock=lambda: now[0],
+                output=output.append,
+                started_at=0.0,
+            )
+            reporter.publish(state)
+            now[0] = 10.0
+            reporter.publish(
+                replace(
+                    state,
+                    progress=ProgressSnapshot(5, 10, 50, 100),
+                    eta_seconds=None,
+                ),
+                force=True,
+            )
+        self.assertIn("stage=canary-campaign[8/8]", output[-1])
+        self.assertIn("phase=campaign.forward[1/3]", output[-1])
+        self.assertIn("eta=25s", output[-1])
 
     def test_unmeasured_progress_is_unknown_but_measured_zero_remains_zero(self):
         unmeasured = replace(_state(), progress=ProgressSnapshot(0, 0, 0, 0))

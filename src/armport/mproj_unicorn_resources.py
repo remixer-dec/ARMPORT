@@ -306,8 +306,10 @@ class _OwnedEngine:
         self.tracking_granule = self.page_geometry.tracking_granule
         self.hooks = set()
         self.dirty_pages = set()
+        self.permission_dirty_pages = set()
         self.baselines = {}
         self.logical_baselines = {}
+        self.logical_baseline_overlay_key = None
         self.page_permissions = {}
         measurements.counts["engines_created"] += 1
 
@@ -331,6 +333,9 @@ class _OwnedEngine:
         self.measurements.counts["mapped_bytes"] += size
         self._forget_permissions(address, size)
         result = self.raw.mem_map(address, size, perms)
+        self.permission_dirty_pages.difference_update(
+            _pages(address, size, self.tracking_granule)
+        )
         self.page_permissions.update(
             (page, perms) for page in _pages(address, size, self.tracking_granule)
         )
@@ -338,6 +343,9 @@ class _OwnedEngine:
 
     def mem_protect(self, address, size, perms):
         # Forget first: a native failure may have changed only part of a range.
+        self.permission_dirty_pages.update(
+            _pages(address, size, self.tracking_granule)
+        )
         self._forget_permissions(address, size)
         result = self.raw.mem_protect(address, size, perms)
         self.page_permissions.update(

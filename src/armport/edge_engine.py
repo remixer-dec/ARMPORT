@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from .errors import ProviderError
+from .errors import ModelRequestLimitError, ProviderError
 from .io import stable_digest
 from .provider import ModelProvider
 from .translation_engine import (
@@ -62,7 +62,14 @@ class EdgeTranslationEngine(TranslationEngine):
             return EngineResult(
                 status="failed",
                 diagnostics=[str(error)],
-                metadata=_case_metadata(case_file, "EDGE_PROVIDER_FAILED"),
+                metadata=_case_metadata(
+                    case_file,
+                    (
+                        error.reason_code
+                        if isinstance(error, ModelRequestLimitError)
+                        else "EDGE_PROVIDER_FAILED"
+                    ),
+                ),
             )
         if result.status != "translated":
             return result
@@ -101,7 +108,14 @@ class EdgeTranslationEngine(TranslationEngine):
                 status="failed",
                 diagnostics=[str(error)],
                 repair_attempts=1,
-                metadata=_case_metadata(case_file, "EDGE_REPAIR_FAILED"),
+                metadata=_case_metadata(
+                    case_file,
+                    (
+                        error.reason_code
+                        if isinstance(error, ModelRequestLimitError)
+                        else "EDGE_REPAIR_FAILED"
+                    ),
+                ),
             )
         if result.status != "translated":
             result.repair_attempts = 1

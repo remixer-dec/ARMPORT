@@ -25,6 +25,8 @@ def build_executable_ownership(
     inventory: dict[str, Any],
     functions: Iterable[dict[str, Any]],
     rejected_decode: Iterable[dict[str, Any]],
+    *,
+    image: bytes | None = None,
 ) -> dict[str, Any]:
     """Partition every executable section from exact extraction evidence.
 
@@ -142,6 +144,56 @@ def build_executable_ownership(
             regions=regions,
         )
 
+    if image is not None:
+        for section_index, section in sorted(sections.items()):
+            section_claims = claims.get(section_index, [])
+            intervals = sorted(
+                (int(item["start"]), int(item["end"]))
+                for item in section_claims
+            )
+            merged: list[list[int]] = []
+            for start, end in intervals:
+                if merged and start <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], end)
+                else:
+                    merged.append([start, end])
+            file_offset = int(section.get("file_offset", -1))
+            section_size = int(section["size"])
+            if file_offset < 0 or file_offset + section_size > len(image):
+                continue
+            section_bytes = image[file_offset:file_offset + section_size]
+            owner_id = f"linker-alignment:{section_index}"
+            group_id = f"linker-alignment-group:{section_index}"
+            added = False
+            for left, right in zip(merged, merged[1:]):
+                gap_start, gap_end = left[1], right[0]
+                if gap_start >= gap_end or gap_end - gap_start > 15:
+                    continue
+                raw = section_bytes[gap_start:gap_end]
+                evidence = _interfunction_alignment_evidence(raw)
+                if evidence is None:
+                    continue
+                section_claims.append(
+                    {
+                        "start": gap_start,
+                        "end": gap_end,
+                        "owner_id": owner_id,
+                        "group_id": group_id,
+                        "status": "accepted",
+                        "kind": "padding",
+                        "evidence": evidence,
+                    }
+                )
+                added = True
+            if added:
+                groups[group_id] = {
+                    "group_id": group_id,
+                    "contract": "linker_interfunction_alignment",
+                    "translated_once": True,
+                    "owners": [owner_id],
+                    "entries": [],
+                }
+
     section_records: list[dict[str, Any]] = []
     byte_counts: dict[str, int] = defaultdict(int)
     shared_groups: dict[str, dict[str, Any]] = {}
@@ -196,6 +248,7 @@ def build_executable_ownership(
                 byte_counts.get(kind, 0)
                 for kind in (
                     "ambiguous_bytes",
+                    "deferred_unreachable_bytes",
                     "rejected_bytes",
                     "unowned_bytes",
                 )
@@ -210,6 +263,26 @@ def build_executable_ownership(
         },
     }
     return {**body, "ledger_id": stable_digest(body)}
+
+
+def _interfunction_alignment_evidence(raw: bytes) -> str | None:
+    """Recognize exact short linker fill between two candidate ranges."""
+
+    if not raw or len(raw) % 2:
+        return None
+    if not any(raw):
+        return "zero_linker_interfunction_alignment"
+    for pattern, label in (
+        (bytes.fromhex("c046"), "thumb_nop_linker_interfunction_alignment"),
+        (bytes.fromhex("00bf"), "thumb_nop_linker_interfunction_alignment"),
+        (bytes.fromhex("00f020e3"), "a32_nop_linker_interfunction_alignment"),
+        (bytes.fromhex("0000a0e1"), "a32_nop_linker_interfunction_alignment"),
+    ):
+        if len(raw) % len(pattern) == 0 and raw == pattern * (
+            len(raw) // len(pattern)
+        ):
+            return label
+    return None
 
 
 def plan_native_ownership_lowering(
@@ -805,6 +878,10 @@ def ownership_blockers(
             "EXECUTABLE_OWNERSHIP_AMBIGUOUS",
             "executable bytes have conflicting accepted roles",
         ),
+        "deferred_unreachable_bytes": (
+            "EXECUTABLE_OWNERSHIP_DEFERRED",
+            "entry-less bytes outside every reachable decoded path are deferred",
+        ),
         "rejected_bytes": (
             "EXECUTABLE_OWNERSHIP_REJECTED",
             "executable bytes are covered only by a rejected candidate",
@@ -1030,6 +1107,7 @@ def _partition_section(
             classification = {
                 "code": "proved_instruction_bytes",
                 "data": "proved_embedded_data",
+                "deferred_unreachable": "deferred_unreachable_bytes",
                 "padding": "proved_alignment",
             }.get(kinds[0], "ambiguous_bytes")
         record = {

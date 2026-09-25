@@ -4746,7 +4746,11 @@ class MprojUnicornBoundaryRunner:
                 for region in self.elf_regions
                 if "w" in region.permissions
             }
+            engine.logical_baseline_overlay_key = tuple(
+                (patch.address, patch.data) for patch in state.elf_memory_patches
+            )
             engine.dirty_pages.clear()
+            engine.permission_dirty_pages.clear()
             self._mark_initial_overlaps(engine, state)
         for patch in state.elf_memory_patches:
             engine.mem_write(patch.address, patch.data)
@@ -4828,6 +4832,7 @@ class MprojUnicornBoundaryRunner:
         self._validate_elf_memory_patches(state)
         page_images: dict[int, bytes | bytearray] = dict(self._elf_page_templates)
         page_permissions = dict(self._elf_page_permissions)
+        variable_pages: set[int] = set()
         for region in state.memory:
             _add_page_region(
                 page_images, page_permissions, start=region.start,
@@ -4835,13 +4840,34 @@ class MprojUnicornBoundaryRunner:
                 permissions=region.permissions,
                 page_size=page_size,
             )
+            variable_pages.update(
+                range(
+                    region.start & -page_size,
+                    _align(region.start + len(region.data), page_size),
+                    page_size,
+                )
+            )
         guest_index = self._set_logical_guest_index(state, page_permissions, page_size)
         if isinstance(engine, _OwnedEngine):
             for page in engine.baselines:
                 if page in self._elf_page_permissions and page not in page_images:
                     page_images[page] = bytes(page_size)
+            reset_pages = variable_pages | {
+                page * engine.tracking_granule
+                for page in engine.dirty_pages | engine.permission_dirty_pages
+            }
+            reset_pages.intersection_update(page_images)
+            self.measurements.counts["memory_reset_candidate_pages"] += len(
+                reset_pages
+            )
+            self.measurements.counts["memory_reset_skipped_pages"] += (
+                len(page_images) - len(reset_pages)
+            )
+        else:
+            reset_pages = set(page_images)
         with self.measurements.phase("memory_reset"):
-            for start, data in sorted(page_images.items()):
+            for start in sorted(reset_pages):
+                data = page_images[start]
                 permissions = guest_index.permissions_at(start)
                 if permissions is None:
                     raise MprojCacheError(
@@ -4855,11 +4881,25 @@ class MprojUnicornBoundaryRunner:
                     engine.mem_protect(start, page_size, permissions)
             if isinstance(engine, _OwnedEngine):
                 engine.dirty_pages.clear()
-                engine.logical_baselines = {
-                    region.start: self._elf_writable_image(state, region)
-                    for region in self.elf_regions
-                    if "w" in region.permissions
-                }
+                engine.permission_dirty_pages.clear()
+                overlay_key = tuple(
+                    (patch.address, patch.data)
+                    for patch in state.elf_memory_patches
+                )
+                if engine.logical_baseline_overlay_key != overlay_key:
+                    engine.logical_baselines = {
+                        region.start: self._elf_writable_image(state, region)
+                        for region in self.elf_regions
+                        if "w" in region.permissions
+                    }
+                    engine.logical_baseline_overlay_key = overlay_key
+                    self.measurements.counts[
+                        "memory_logical_baseline_rebuilds"
+                    ] += 1
+                else:
+                    self.measurements.counts[
+                        "memory_logical_baseline_reuses"
+                    ] += 1
                 self._mark_initial_overlaps(engine, state)
             for patch in state.elf_memory_patches:
                 engine.mem_write(patch.address, patch.data)

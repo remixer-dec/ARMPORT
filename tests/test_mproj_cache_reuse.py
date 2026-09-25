@@ -84,9 +84,16 @@ class MprojCacheReuseTests(unittest.TestCase):
 
         def launch(argv, **_kwargs):
             output = Path(argv[argv.index("--output") + 1])
-            fresh = "--disable-unit-result-cache" in argv
-            calls.append((output.name, fresh))
-            if fresh:
+            cache_mode = (
+                "write-only"
+                if "--unit-result-cache-write-only" in argv
+                else "disabled"
+                if "--disable-unit-result-cache" in argv
+                else "enabled"
+            )
+            fresh = cache_mode != "enabled"
+            calls.append((output.name, cache_mode))
+            if cache_mode == "disabled":
                 self.assertNotIn("--unit-result-cache", argv)
             else:
                 self.assertEqual(
@@ -103,7 +110,10 @@ class MprojCacheReuseTests(unittest.TestCase):
                 "backend_id": config.group("campaign")["expected_backend_id"],
                 "reverse_artifacts_byte_identical": True,
                 "merged_artifacts_byte_identical": True,
-                "unit_result_cache": {"hits": 0 if fresh else 1},
+                "unit_result_cache": {
+                    "hits": 0 if fresh else 1,
+                    "write_failures": 0,
+                },
             })
 
         # Mock only the external execution boundary. The adapter still checks
@@ -126,7 +136,10 @@ class MprojCacheReuseTests(unittest.TestCase):
             if fail_fresh:
                 with self.assertRaisesRegex(IntegrationToolFailure, "SEMANTIC_PREFLIGHT_RESULT_FAILED"):
                     adapter.execute(StageContext(run, attempt, catalog), SimpleNamespace(emit=lambda _: None))
-                self.assertEqual(calls, [("production-shape", True)])
+                self.assertEqual(
+                    calls,
+                    [("production-shape", "disabled" if warm else "write-only")],
+                )
                 failure = read_json(attempt / "semantic-repair" / "failed-gate.json")
                 self.assertEqual((failure["promoted_exact_pcs"], failure["exact_pcs"]), (0, 2))
                 return
@@ -139,9 +152,15 @@ class MprojCacheReuseTests(unittest.TestCase):
         admission = report["subresults"]["physical_cache_admission"]
         self.assertEqual(admission["affected_exact_hits"], int(warm))
         self.assertEqual(admission["fresh_execution_policy"], "cache-reads-disabled")
-        self.assertEqual(calls, [("production-shape", True)] + (
-            [] if warm else [("cache-warm", False)]
-        ) + [("cached-order", False)])
+        self.assertEqual(calls, [
+            ("production-shape", "disabled" if warm else "write-only"),
+            ("cached-order", "enabled"),
+        ])
+        self.assertIs(
+            report["subresults"]["order_invariance"]
+            ["cache_population_reused_fresh_production"],
+            not warm,
+        )
 
     def test_cold_and_warm_affected_preflight_keep_same_fresh_gate(self) -> None:
         for warm in (False, True):

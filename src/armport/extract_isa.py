@@ -202,22 +202,44 @@ def _mode_evidence_sources(
             sources.add("relocated_pointer_low_bit")
         elif source in {
             "direct_call",
+            "direct_branch_state",
             "a32_mov_lr_pc_direct_call",
             "abi_transparent_direct_tail",
             "balanced_aapcs_direct_tail",
         }:
             sources.add("direct_interworking_edge")
+        elif source == "a32_state_preserving_branch_stub":
+            sources.add("state_preserving_direct_branch_stub")
+        elif source == "pc_relative_control_target_consensus":
+            sources.add("pc_relative_control_target_consensus")
+        elif source == "ehabi_thumb_frame_correspondence":
+            sources.add("ehabi_thumb_frame_correspondence")
+        elif source == "ehabi_a32_frame_correspondence":
+            sources.add("ehabi_a32_frame_correspondence")
+        elif source == "ehabi_a32_leaf_correspondence":
+            sources.add("ehabi_a32_leaf_correspondence")
+        elif source == "a32_pc_relative_literal_tail_stub":
+            sources.add("a32_pc_relative_literal_tail_stub")
         elif source == "arm_exidx_relocated_symbol":
             sources.add("ehabi_relocation_symbol_low_bit")
         elif source == "arm_exidx":
             # Linked PREL31 entries establish a boundary, but do not carry
             # ARM/Thumb state.  A known state here came from another source.
             sources.add("ehabi_boundary_only")
+        elif source == "pc_relative_thumb_code_pointer":
+            sources.add("pc_relative_code_pointer_low_bit")
     if any(
         proof.method == "hash_bound_mproj_guest_pc_v1"
         for proof in isa_state_proofs
     ):
         sources.add("hash_bound_mproj_guest_pc")
+    if any(proof.method == "runtime_object_link_replay_v1" for proof in isa_state_proofs):
+        sources.add("runtime_object_link_replay")
+    if any(
+        proof.method == "runtime_object_unwind_correspondence_v1"
+        for proof in isa_state_proofs
+    ):
+        sources.add("runtime_object_unwind_correspondence")
     return sorted(sources)
 
 
@@ -272,6 +294,15 @@ def _entry_mode_proof(
         "direct_interworking_edge",
         "ehabi_relocation_symbol_low_bit",
         "hash_bound_mproj_guest_pc",
+        "pc_relative_code_pointer_low_bit",
+        "runtime_object_link_replay",
+        "runtime_object_unwind_correspondence",
+        "state_preserving_direct_branch_stub",
+        "pc_relative_control_target_consensus",
+        "ehabi_thumb_frame_correspondence",
+        "ehabi_a32_frame_correspondence",
+        "ehabi_a32_leaf_correspondence",
+        "a32_pc_relative_literal_tail_stub",
     }
     selected = (
         entries[0]["mode"]

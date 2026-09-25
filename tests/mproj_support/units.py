@@ -44,6 +44,7 @@ def _verification_unit(
     exit_bindings_index: int = 0,
     cache_size: int = 4,
     cache_exit_offset: int | None = None,
+    cache_exit_boundary_contract_id: str | None = None,
     normalized_effects=None,
     pairing_method: str = "guest_pc_metadata_and_normalized_effects",
     exit_kind: MprojCutpointKind = MprojCutpointKind.FRAGMENT_EXIT,
@@ -76,6 +77,7 @@ def _verification_unit(
             key=exit_key,
             live_state=_UNIT_LIVE_STATE,
             edge_id=edge_id,
+            boundary_contract_id=cache_exit_boundary_contract_id,
             cache_code_offset=(
                 cache_start + cache_size
                 if cache_exit_offset is None
@@ -186,4 +188,3 @@ def _unit_evidence(unit: MprojVerificationUnit, *, promoted: bool = True):
         negative_mutation_ids=mutations,
         claimed_promoted=promoted,
     )
-

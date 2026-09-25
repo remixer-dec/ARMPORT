@@ -85,6 +85,11 @@ class StageRecorder:
         self._current = (stage, now, _process_cpu_ns())
         self._progress(stage, detail)
 
+    def update(self, stage: str, detail: dict[str, Any]) -> None:
+        """Publish progress without restarting the timed stage."""
+
+        self._progress(stage, detail)
+
     def finish(self) -> list[dict[str, Any]]:
         self._close(time.perf_counter_ns())
         return [dict(item) for item in self._records]

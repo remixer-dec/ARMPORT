@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+import time
 from typing import Any, Callable
 
 from .analyze import (
@@ -21,6 +22,10 @@ from .compatibility import (
 from .elf_audit import audit_linked_elf, elf_audit_failure
 from .errors import InputError, ToolchainError
 from .extract import scan_elf
+from .function_production import (
+    build_function_production_jobs,
+    run_function_production_jobs,
+)
 from .io import (
     IndexedJsonl,
     build_jsonl_index,
@@ -71,10 +76,9 @@ from .target_profile import (
     resolve_target_dependencies,
     target_profile_import_lowerings,
 )
-from .translate import translate_functions
 from .translation_artifacts import publish_translation_artifacts
 from .validate import run_validation_suite, validation_failure
-from .verify import resolve_assembler, verify_translations
+from .verify import resolve_assembler
 
 Progress = Callable[[str, dict[str, Any]], None]
 
@@ -97,6 +101,9 @@ class RunOptions:
     target_profile_path: Path | None = None
     target_reference_elf: Path | None = None
     jobs: int = 1
+    model_jobs: int = 1
+    model_request_limit: int | None = None
+    translation_resource_budget: dict[str, Any] | None = None
     max_instructions: int = 1500
     assembler_command: str | None = None
     runtime_compiler_command: str | None = None
@@ -172,6 +179,7 @@ def run_pipeline(
         "translation_coverage": root / "translation-coverage.jsonl",
         "translation_events": root / "translation-events.jsonl",
         "engine_summary": root / "engine-summary.json",
+        "function_production_report": root / "function-production-report.json",
         "pipeline_scalability": root / "pipeline-scalability.json",
         "function_shards": root / "function-shards.json",
         "function_shard_root": root / "function-shards",
@@ -206,6 +214,7 @@ def run_pipeline(
     paths["compatibility"].unlink(missing_ok=True)
     paths["run_manifest"].unlink(missing_ok=True)
     paths["partial_translation_report"].unlink(missing_ok=True)
+    paths["function_production_report"].unlink(missing_ok=True)
     paths["pipeline_scalability"].unlink(missing_ok=True)
     paths["mproj_import"].unlink(missing_ok=True)
     paths["mproj_isa_state"].unlink(missing_ok=True)
@@ -325,6 +334,7 @@ def run_pipeline(
         functions, rejected_decode = scan_elf(
             options.input_elf,
             isa_state_evidence=mproj_isa_state,
+            progress=timings.update,
         )
         functions.sort(key=lambda item: str(item["function_id"]))
         write_indexed_jsonl(
@@ -338,7 +348,10 @@ def run_pipeline(
         _entry_evidence_records(functions, rejected_decode),
     )
     executable_ownership = build_executable_ownership(
-        inventory, functions, rejected_decode
+        inventory,
+        functions,
+        rejected_decode,
+        image=Path(options.input_elf).read_bytes(),
     )
     native_ownership_plan = plan_native_ownership_lowering(
         executable_ownership, functions, inventory
@@ -424,7 +437,7 @@ def run_pipeline(
     )
     emit(
         "analyze",
-        {"functions": len(functions), "cached": reuse_analysis},
+        {"functions": len(functions), "cached": reuse_analysis, "progress": 0.0},
     )
     if reuse_analysis:
         analyzed = IndexedJsonl.open(
@@ -435,12 +448,23 @@ def run_pipeline(
         context = read_json(paths["module_context"])
         candidates = read_json(paths["layout_candidates"])
     else:
+        def analysis_progress(percent: float) -> None:
+            timings.update(
+                "analyze",
+                {
+                    "functions": len(functions),
+                    "cached": False,
+                    "progress": min(100.0, max(0.0, float(percent))),
+                },
+            )
+
         analyzed_packets, context, candidates = analyze_functions(
             functions,
             prototypes=prototypes,
             inventory=inventory,
             max_instructions=options.max_instructions,
             address_profile=options.address_profile,
+            progress=analysis_progress,
         )
         analyzed_packets.sort(key=lambda item: str(item["function_id"]))
         write_indexed_jsonl(
@@ -452,6 +476,10 @@ def run_pipeline(
             paths["analyzed_functions"],
             index_path=paths["analyzed_functions_index"],
         )
+    timings.update(
+        "analyze",
+        {"functions": len(functions), "cached": reuse_analysis, "progress": 100.0},
+    )
     analysis_shards = publish_indexed_function_shards(
         store=analyzed,
         stage="analysis",
@@ -546,6 +574,7 @@ def run_pipeline(
         {
             "candidates": len(candidates.get("object_candidates", [])),
             "cached": layouts_reusable,
+            "progress": 0.0,
         },
     )
     if options.approved_layouts_path:
@@ -554,15 +583,47 @@ def run_pipeline(
         )
         if selected_address_profile == "wide_data64" and frozen["ledger_version"] != 3:
             raise InputError("wide_data64 requires a version-3 approved layout ledger")
+        timings.update(
+            "layout",
+            {
+                "candidates": len(candidates.get("object_candidates", [])),
+                "cached": True,
+                "progress": 100.0,
+            },
+        )
     elif layouts_reusable:
         frozen = read_json(paths["approved_layouts"])
+        timings.update(
+            "layout",
+            {
+                "candidates": len(candidates.get("object_candidates", [])),
+                "cached": True,
+                "progress": 100.0,
+            },
+        )
     else:
+        timings.update(
+            "layout",
+            {
+                "candidates": len(candidates.get("object_candidates", [])),
+                "cached": False,
+                "progress": 50.0,
+            },
+        )
         frozen = plan_layouts(
             provider=options.provider,
             candidates=candidates,
             module_context=context,
             functions=analyzed,
             address_profile=selected_address_profile,
+        )
+        timings.update(
+            "layout",
+            {
+                "candidates": len(candidates.get("object_candidates", [])),
+                "cached": False,
+                "progress": 100.0,
+            },
         )
     frozen["candidate_digest"] = candidate_digest
     frozen["planning_digest"] = planning_digest
@@ -585,11 +646,59 @@ def run_pipeline(
         context["import_lowerings"] = module_plan.get("import_lowerings", {})
         write_json(paths["module_context"], context)
 
-    emit(
-        "translate",
-        {"jobs": options.jobs, "route": list(options.translation_route)},
+    assembler = resolve_assembler(
+        options.assembler_command,
+        target=options.target,
+        sysroot=options.sysroot,
+        allow_gnu_as=options.allow_non_android_toolchain,
     )
-    manifests, translation_failures = translate_functions(
+
+    progress_started = time.monotonic()
+    progress_last_sent = -1.0
+    progress_last_sent_at = progress_started
+
+    def function_production_progress(phase: str, percent: float) -> None:
+        nonlocal progress_last_sent, progress_last_sent_at
+        now = time.monotonic()
+        bounded = min(100.0, max(0.0, float(percent)))
+        if (
+            bounded < 100.0
+            and progress_last_sent >= 0.0
+            and now - progress_last_sent_at < 1.0
+            and bounded - progress_last_sent < 1.0
+        ):
+            return
+        progress_last_sent = bounded
+        progress_last_sent_at = now
+        elapsed = max(0.0, now - progress_started)
+        eta = (
+            round(elapsed * (100.0 - bounded) / bounded, 1)
+            if bounded > 0.0 and bounded < 100.0 and elapsed > 0.0
+            else 0.0
+            if bounded >= 100.0
+            else None
+        )
+        timings.update(
+            "function_production",
+            {
+                "phase": phase,
+                "progress": bounded,
+                "eta": eta,
+                "jobs": options.jobs,
+                "route": list(options.translation_route),
+            },
+        )
+
+    emit(
+        "function_production",
+        {
+            "jobs": options.jobs,
+            "model_jobs": options.model_jobs,
+            "route": list(options.translation_route),
+        },
+    )
+    function_production_started = time.monotonic()
+    production_batch = build_function_production_jobs(
         analyzed,
         provider=options.provider,
         module_context=context,
@@ -597,13 +706,16 @@ def run_pipeline(
         frozen_layouts=frozen,
         generated_dir=paths["generated"],
         manifest_dir=paths["manifests"],
+        artifact_dir=root,
         target_style=options.target_style,
         target=options.target,
         translation_route=options.translation_route,
         address_profile=options.address_profile,
         jobs=options.jobs,
+        model_jobs=options.model_jobs,
+        model_request_limit=options.model_request_limit,
+        resource_policy=options.translation_resource_budget,
         force=options.force,
-        artifact_dir=root,
         engines={
             **({"mproj": mproj_engine} if mproj_engine is not None else {}),
             **(
@@ -613,27 +725,32 @@ def run_pipeline(
             ),
         }
         or None,
+        progress=function_production_progress,
     )
-
-    emit("verify", {"translations": len(manifests)})
-    assembler = resolve_assembler(
-        options.assembler_command,
-        target=options.target,
-        sysroot=options.sysroot,
-        allow_gnu_as=options.allow_non_android_toolchain,
-    )
-    verified_manifests, verification_failures = verify_translations(
-        analyzed,
-        manifests,
+    production = run_function_production_jobs(
+        production_batch,
         assembler=assembler,
         object_dir=paths["objects"],
-        manifest_dir=paths["manifests"],
-        module_context=context,
-        layout_candidates=candidates,
-        frozen_layouts=frozen,
-        provider=options.provider,
         object_report_dir=paths["object_reports"],
+        generated_dir=paths["generated"],
+        manifest_dir=paths["manifests"],
+        progress=function_production_progress,
     )
+    production.report["timing_seconds"]["function_production_wall"] = round(
+        time.monotonic() - function_production_started,
+        6,
+    )
+    write_json(paths["function_production_report"], production.report)
+    emit(
+        "function_publication",
+        {
+            "completed": production.report["counts"]["completed"],
+            "object_validated": production.report["counts"]["object_validated"],
+        },
+    )
+    verified_manifests = production.manifests
+    translation_failures = production.failures
+    verification_failures: list[dict[str, Any]] = []
     translation_shards = publish_translation_function_shards(
         manifests=verified_manifests,
         root=paths["function_shard_root"],
@@ -648,12 +765,16 @@ def run_pipeline(
         root,
         packets=analyzed,
         manifests=verified_manifests,
+        outcomes=production.outcomes,
     )
 
     wide_runtime_report: dict[str, Any] = {"status": "not_applicable"}
     wide_runtime_object: Path | None = None
     wide_runtime_failures: list[dict[str, Any]] = []
-    if selected_address_profile == "wide_data64":
+    if (
+        selected_address_profile == "wide_data64"
+        and production.report.get("status") == "complete"
+    ):
         try:
             if not options.runtime_compiler_command:
                 raise ToolchainError(
@@ -715,6 +836,12 @@ def run_pipeline(
                 "reason": "WIDE_RUNTIME_CONSTRUCTION_FAILED",
                 "diagnostics": [],
             })
+    elif selected_address_profile == "wide_data64":
+        wide_runtime_report = {
+            "schema_version": 1,
+            "status": "not_run",
+            "reason_code": "FUNCTION_PRODUCTION_INCOMPLETE",
+        }
     write_json(paths["wide_runtime_report"], wide_runtime_report)
 
     failures = [
@@ -1119,6 +1246,14 @@ def run_pipeline(
         target_profile=target_profile,
     )
     write_json(paths["compatibility"], compatibility)
+    production.report["product"] = {
+        "link": "linked" if linked_library else "not_linked",
+        "loader": str(loader_validation.get("status", "not_run")),
+        "behavior": str(validation.get("status", "not_run")),
+        "application": str(application_validation.get("status", "not_run")),
+        "reproducibility": str(reproducibility.get("status", "not_run")),
+    }
+    write_json(paths["function_production_report"], production.report)
     stage_timings = timings.finish()
     write_json(
         paths["pipeline_scalability"],
@@ -1135,6 +1270,7 @@ def run_pipeline(
             planning_digest=planning_digest,
             engine_summary=engine_summary,
             shard_publications=shard_publications,
+            function_production=production.report,
         ),
     )
     run_manifest = build_run_manifest(
@@ -1230,6 +1366,11 @@ def run_pipeline(
             "release_ready": compatibility["release_ready"],
         },
         "translation": engine_summary,
+        "function_production": {
+            "status": production.report["status"],
+            "counts": production.report["counts"],
+            "report": str(paths["function_production_report"]),
+        },
         "stage_timings": stage_timings,
         "run_manifest": {
             "status": "published",
@@ -1483,6 +1624,7 @@ def _pipeline_scalability_report(
     planning_digest: str,
     engine_summary: dict[str, Any],
     shard_publications: list[Any],
+    function_production: dict[str, Any],
 ) -> dict[str, Any]:
     """Publish resource and determinism evidence for one complete pipeline run."""
 
@@ -1550,6 +1692,14 @@ def _pipeline_scalability_report(
             ),
         },
         "stages": stage_timings,
+        "function_production": {
+            "report": str(paths["function_production_report"].resolve()),
+            "status": function_production.get("status"),
+            "counts": function_production.get("counts", {}),
+            "workers": function_production.get("workers", {}),
+            "model": function_production.get("model", {}),
+            "timing_seconds": function_production.get("timing_seconds", {}),
+        },
         "packet_stores": packet_stores,
         "cache_reuse": {
             "scan_reused": scan_reused,
@@ -1718,7 +1868,7 @@ def _configuration_digest(
             # engine identity, not the shared scan/extract configuration. This
             # keeps changes confined to Dynarmic translation results.
             "dynarmic_selected": "dynarmic_a32" in options.translation_route,
-            "jobs": options.jobs,
+            "model_request_limit": options.model_request_limit,
             "max_instructions": options.max_instructions,
             "android_toolchain": not options.allow_non_android_toolchain,
             "allow_partial": options.allow_partial,

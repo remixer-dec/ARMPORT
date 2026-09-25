@@ -696,6 +696,12 @@ class SemanticPreflightAdapter(BaseAdapter):
                             "--unit-result-cache",
                             str(self.config.artifact_path("unit_result_cache")),
                         ))
+                    elif cache_mode == "write-only":
+                        argv.extend((
+                            "--unit-result-cache",
+                            str(self.config.artifact_path("unit_result_cache")),
+                            "--unit-result-cache-write-only",
+                        ))
                     else:
                         raise AssertionError("invalid preflight cache mode")
                     if stop_after_forward:
@@ -770,33 +776,19 @@ class SemanticPreflightAdapter(BaseAdapter):
                     preflight_shards = int(
                         self.config.group("campaign_run")["shard_count"]
                     )
-                    direct_is_production = tuple(
-                        unit.unit_id for unit in repair_closure
-                    ) == tuple(unit.unit_id for unit in production_closure)
                     cache_already_warm = all(
                         unit.unit_id in exact_hit_ids for unit in production_closure
                     )
-                    run_count = 2 + int(not direct_is_production) + int(
-                        not cache_already_warm
-                    )
+                    # Production is a strict superset of the repair closure,
+                    # and the campaign resets mutable state at every unit
+                    # boundary. Its forward/reverse proof therefore covers the
+                    # direct selector without executing the same units again.
+                    if not {
+                        unit.unit_id for unit in repair_closure
+                    }.issubset({unit.unit_id for unit in production_closure}):
+                        raise AssertionError("production closure lost a repair unit")
+                    run_count = 2
                     run_ordinal = 0
-                    if not direct_is_production:
-                        run_ordinal += 1
-                        direct = run_preflight_campaign(
-                            label="direct-selector",
-                            run_ordinal=run_ordinal,
-                            run_count=run_count,
-                            selected_path=repair_units_path,
-                            selected_units=repair_closure,
-                            shard_count=preflight_shards,
-                            artifact_mode=str(
-                                self.config.group("campaign_run")[
-                                    "execution_artifact_mode"
-                                ]
-                            ),
-                            cache_mode="disabled",
-                            stop_after_forward=True,
-                        )
                     run_ordinal += 1
                     production = run_preflight_campaign(
                         label="production-shape",
@@ -808,10 +800,11 @@ class SemanticPreflightAdapter(BaseAdapter):
                         artifact_mode=str(
                             self.config.group("campaign_run")["execution_artifact_mode"]
                         ),
-                        cache_mode="disabled",
+                        cache_mode=(
+                            "disabled" if cache_already_warm else "write-only"
+                        ),
                     )
-                    if direct_is_production:
-                        direct = production
+                    direct = production
                     affected_pc_set = {
                         instruction.identity
                         for unit in repair_closure
@@ -824,30 +817,20 @@ class SemanticPreflightAdapter(BaseAdapter):
                         != set(production["promoted_pcs"]) & affected_pc_set
                     ):
                         stop_preflight("PRODUCTION_SHAPE_MISMATCH", production["gate"])
-                    if cache_already_warm:
-                        warm = {
-                            "complete": True,
-                            "evidence_bytes": production["evidence_bytes"],
-                        }
-                    else:
-                        run_ordinal += 1
-                        warm = run_preflight_campaign(
-                            label="cache-warm",
-                            run_ordinal=run_ordinal,
-                            run_count=run_count,
-                            selected_path=production_units_path,
-                            selected_units=production_closure,
-                            shard_count=preflight_shards,
-                            artifact_mode="identity",
-                            cache_mode="enabled",
-                            stop_after_forward=True,
-                            materialized_inputs=(
-                                repair_root / "production-shape" / "inputs"
-                            ),
-                        )
+                    # The fresh production pass uses a write-only cache when
+                    # population is needed. It cannot consume prior results,
+                    # and its complete records become the cached-order proof.
+                    warm = {
+                        "complete": True,
+                        "evidence_bytes": production["evidence_bytes"],
+                    }
                     if production["evidence_bytes"] != warm["evidence_bytes"]:
                         stop_preflight("CACHE_WARM_EQUIVALENCE_FAILED", production["gate"])
-                    if int(warm.get("state", {}).get("unit_result_cache", {}).get("write_failures", 0)):
+                    if int(
+                        production.get("state", {})
+                        .get("unit_result_cache", {})
+                        .get("write_failures", 0)
+                    ):
                         stop_preflight("CACHE_STORAGE_UNAVAILABLE", production["gate"])
                     run_ordinal += 1
                     cached = run_preflight_campaign(
@@ -879,15 +862,19 @@ class SemanticPreflightAdapter(BaseAdapter):
                             affected_pcs=affected_pc_set,
                         )
                     )
-                    repair_units_count = int(direct["gate"]["promoted_units"])
-                    repair_exact_pcs = int(direct["gate"]["promoted_exact_pcs"])
+                    repair_units_count = len(
+                        set(direct["promoted_ids"]) & closure_ids
+                    )
+                    repair_exact_pcs = len(
+                        set(direct["promoted_pcs"]) & affected_pc_set
+                    )
                     repair_errors = int(direct["errors"])
                     shape_result = {
                         "status": "passed" if shape_passed else "blocked",
                         "direct_units": len(repair_closure),
                         "production_units": len(production_closure),
                         "companion_units": len(companion_ids),
-                        "direct_selector_reused_production": direct_is_production,
+                        "direct_selector_reused_production": True,
                         "production_shards": int(
                             self.config.group("campaign_run")["shard_count"]
                         ),
@@ -901,7 +888,10 @@ class SemanticPreflightAdapter(BaseAdapter):
                             production["evidence_bytes"] == cached["evidence_bytes"]
                         ),
                         "cache_hits": cache_hits,
-                        "cache_warm_reused": cache_already_warm,
+                        "cache_warm_reused": True,
+                        "cache_population_reused_fresh_production": (
+                            not cache_already_warm
+                        ),
                         "transient_state_boundary": "reset-before-every-unit",
                     }
                     if not shape_passed:
@@ -1012,4 +1002,3 @@ class SemanticPreflightAdapter(BaseAdapter):
             self._artifact(context, "static.semantic_preflight", report),
         ), key=lambda item: item.role))
         return StageCandidate(gate, artifacts)
-

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .errors import ProviderError, ToolchainError
+from .errors import ModelRequestLimitError, ProviderError, ToolchainError
 from .io import safe_name, stable_digest, write_json
 from .layout import layouts_for_function
 from .models import CheckDiagnostic
@@ -89,6 +89,15 @@ class Assembler:
         ]
 
 
+@dataclass(slots=True)
+class TranslationVerificationResult:
+    """One function's verification result with deferred canonical updates."""
+
+    manifest: dict[str, Any]
+    failure: dict[str, Any] | None
+    fragment_verification_status: str | None
+
+
 def resolve_assembler(
     command: str | None,
     *,
@@ -156,98 +165,131 @@ def verify_translations(
         )
         if packet is None:
             continue
-        if manifest.get("status") not in {"translated", "verified"}:
-            verified.append(manifest)
-            continue
-        engine_identity = manifest.get("engine")
-        composition_result_id = (
-            manifest.get("engine_result_id")
-            if isinstance(engine_identity, dict)
-            and engine_identity.get("name") == "composed"
-            else None
-        )
-        source = Path(str(manifest["output_file"]))
-        diagnostics = _run_checks(
+        result = _verify_one_translation(
             packet=packet,
-            source=source,
+            manifest=manifest,
             assembler=assembler,
             object_path=object_dir / f"{safe_name(function_id)}.o",
+            manifest_path=manifest_dir / f"{safe_name(function_id)}.json",
             module_context=module_context,
             layout_candidates=layout_candidates,
             frozen_layouts=frozen_layouts,
+            provider=provider,
             object_report_path=(
                 object_report_dir / f"{safe_name(function_id)}.json"
                 if object_report_dir
                 else None
             ),
-            verification_policy=_engine_verification_policy(
-                manifest, packet, module_context
-            ),
         )
-        errors = [item for item in diagnostics if item.severity == "error"]
-        if errors and provider is not None and int(manifest.get("attempt", 0)) < 1:
-            diagnostics = _repair_and_recheck(
-                packet=packet,
-                manifest=manifest,
-                source=source,
-                initial_diagnostics=diagnostics,
-                provider=provider,
-                assembler=assembler,
-                object_path=object_dir / f"{safe_name(function_id)}.o",
-                module_context=module_context,
-                layout_candidates=layout_candidates,
-                frozen_layouts=frozen_layouts,
-                object_report_path=(
-                    object_report_dir / f"{safe_name(function_id)}.json"
-                    if object_report_dir
-                    else None
-                ),
-            )
-            errors = [item for item in diagnostics if item.severity == "error"]
-
-        manifest["diagnostics"] = [item.to_dict() for item in diagnostics]
-        manifest["status"] = "translation_failed" if errors else "verified"
-        manifest["verification"] = {
-            "status": "failed" if errors else "passed",
-            "diagnostics": len(diagnostics),
-            "errors": len(errors),
-        }
-        final_status = "failed" if errors else "passed"
-        fragment_status = (
-            final_status
-            if composition_result_id is not None
-            and manifest.get("engine_result_id") == composition_result_id
-            else "superseded"
-        )
-        for attempt_record in manifest.get("engine_attempts", []):
-            if not isinstance(attempt_record, dict):
-                continue
-            if attempt_record.get("selected_for_composition"):
-                attempt_record["verification_status"] = fragment_status
-            elif (
-                attempt_record.get("result_id")
-                == manifest.get("engine_result_id")
-            ):
-                attempt_record["verification_status"] = final_status
-        if composition_result_id is not None:
+        if result.fragment_verification_status is not None:
             update_region_fragment_verification(
                 manifest_dir,
-                manifest=manifest,
-                status=fragment_status,
+                manifest=result.manifest,
+                status=result.fragment_verification_status,
             )
-        manifest_path = manifest_dir / f"{safe_name(function_id)}.json"
-        write_json(manifest_path, manifest)
-        verified.append(manifest)
-        if errors:
-            failures.append(
-                {
-                    "schema_version": 1,
-                    "function_id": function_id,
-                    "status": "translation_failed",
-                    "reasons": [item.message for item in errors],
-                }
-            )
+        verified.append(result.manifest)
+        if result.failure is not None:
+            failures.append(result.failure)
     return verified, failures
+
+
+def _verify_one_translation(
+    *,
+    packet: dict[str, Any],
+    manifest: dict[str, Any],
+    assembler: Assembler,
+    object_path: Path,
+    manifest_path: Path,
+    module_context: dict[str, Any],
+    layout_candidates: dict[str, Any],
+    frozen_layouts: dict[str, Any],
+    provider: ModelProvider | None = None,
+    object_report_path: Path | None = None,
+) -> TranslationVerificationResult:
+    """Verify one translated function without updating fragment artifacts."""
+
+    if manifest.get("status") not in {"translated", "verified"}:
+        write_json(manifest_path, manifest)
+        return TranslationVerificationResult(manifest, None, None)
+
+    function_id = str(manifest["function_id"])
+    engine_identity = manifest.get("engine")
+    composition_result_id = (
+        manifest.get("engine_result_id")
+        if isinstance(engine_identity, dict)
+        and engine_identity.get("name") == "composed"
+        else None
+    )
+    source = Path(str(manifest["output_file"]))
+    diagnostics = _run_checks(
+        packet=packet,
+        source=source,
+        assembler=assembler,
+        object_path=object_path,
+        module_context=module_context,
+        layout_candidates=layout_candidates,
+        frozen_layouts=frozen_layouts,
+        object_report_path=object_report_path,
+        verification_policy=_engine_verification_policy(
+            manifest, packet, module_context
+        ),
+    )
+    errors = [item for item in diagnostics if item.severity == "error"]
+    if errors and provider is not None and int(manifest.get("attempt", 0)) < 1:
+        diagnostics = _repair_and_recheck(
+            packet=packet,
+            manifest=manifest,
+            source=source,
+            initial_diagnostics=diagnostics,
+            provider=provider,
+            assembler=assembler,
+            object_path=object_path,
+            module_context=module_context,
+            layout_candidates=layout_candidates,
+            frozen_layouts=frozen_layouts,
+            object_report_path=object_report_path,
+        )
+        errors = [item for item in diagnostics if item.severity == "error"]
+
+    manifest["diagnostics"] = [item.to_dict() for item in diagnostics]
+    manifest["status"] = "translation_failed" if errors else "verified"
+    manifest["verification"] = {
+        "status": "failed" if errors else "passed",
+        "diagnostics": len(diagnostics),
+        "errors": len(errors),
+    }
+    final_status = "failed" if errors else "passed"
+    fragment_status = (
+        final_status
+        if composition_result_id is not None
+        and manifest.get("engine_result_id") == composition_result_id
+        else "superseded"
+    )
+    for attempt_record in manifest.get("engine_attempts", []):
+        if not isinstance(attempt_record, dict):
+            continue
+        if attempt_record.get("selected_for_composition"):
+            attempt_record["verification_status"] = fragment_status
+        elif attempt_record.get("result_id") == manifest.get("engine_result_id"):
+            attempt_record["verification_status"] = final_status
+    write_json(manifest_path, manifest)
+    failure = (
+        {
+            "schema_version": 1,
+            "function_id": function_id,
+            "status": "translation_failed",
+            "reasons": [item.message for item in errors],
+        }
+        if errors
+        else None
+    )
+    return TranslationVerificationResult(
+        manifest=manifest,
+        failure=failure,
+        fragment_verification_status=(
+            fragment_status if composition_result_id is not None else None
+        ),
+    )
 
 
 def lint_aapcs64(
@@ -1214,12 +1256,21 @@ def _repair_and_recheck(
             status="failed",
             duration_ms=duration_ms,
             diagnostics=[str(error)],
+            reason_codes=(
+                [error.reason_code]
+                if isinstance(error, ModelRequestLimitError)
+                else []
+            ),
         )
         return [
             *initial_diagnostics,
             CheckDiagnostic(
                 checker="repair",
-                code="repair_failed",
+                code=(
+                    "model_request_limit_exhausted"
+                    if isinstance(error, ModelRequestLimitError)
+                    else "repair_failed"
+                ),
                 message=str(error),
             ),
         ]
@@ -1276,6 +1327,7 @@ def _record_verification_repair_attempt(
     status: str,
     duration_ms: float,
     diagnostics: list[str],
+    reason_codes: list[str] | None = None,
     result_id: str | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> None:
@@ -1312,6 +1364,7 @@ def _record_verification_repair_attempt(
             "duration_ms": duration_ms,
             "repair_attempts": 0,
             "diagnostics": diagnostics,
+            "reason_codes": list(reason_codes or []),
             "reported_usage": usage if isinstance(usage, dict) else None,
             "reported_cost": (
                 cost

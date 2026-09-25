@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from .extract_runtime import RuntimeLayoutRegion, RuntimeStateProof
 
 
 @dataclass(slots=True, frozen=True)
@@ -19,6 +20,10 @@ class _IsaStateProof:
     guest_ids: tuple[str, ...]
     fragment_indices: tuple[int, ...]
     bindings_indices: tuple[int, ...]
+
+    @property
+    def sort_key(self):
+        return self.entry_digest
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -46,7 +51,7 @@ class _EntryPoint:
     exported: bool
     seed_sources: tuple[str, ...]
     kind: str
-    isa_state_proofs: tuple[_IsaStateProof, ...] = ()
+    isa_state_proofs: tuple[_IsaStateProof | RuntimeStateProof, ...] = ()
 
 
 @dataclass(slots=True)
@@ -64,7 +69,8 @@ class _Symbol:
     state_conflicts: tuple[str, ...] = ()
     section_offset: int | None = None
     alternate_entries: tuple[_EntryPoint, ...] = ()
-    isa_state_proofs: tuple[_IsaStateProof, ...] = ()
+    isa_state_proofs: tuple[_IsaStateProof | RuntimeStateProof, ...] = ()
+    runtime_layout: tuple[RuntimeLayoutRegion, ...] = ()
 
 
 @dataclass(slots=True)

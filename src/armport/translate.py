@@ -15,7 +15,7 @@ from .contracts import (
     TRANSLATION_CONTRACT_VERSION,
 )
 from .edge_engine import EdgeTranslationEngine
-from .errors import InputError, ProviderError
+from .errors import InputError, ModelRequestLimitError, ProviderError
 from .io import read_json, safe_name, stable_digest, write_json
 from .layout import layouts_for_function
 from .models import SCHEMA_VERSION, TranslationManifest
@@ -112,7 +112,15 @@ class LlmTranslationEngine(TranslationEngine):
                 analysis, engine_request.layout_facts
             )
         except ProviderError as error:
-            return EngineResult(status="failed", diagnostics=[str(error)])
+            return EngineResult(
+                status="failed",
+                diagnostics=[str(error)],
+                metadata=(
+                    {"reason_codes": [error.reason_code]}
+                    if isinstance(error, ModelRequestLimitError)
+                    else {}
+                ),
+            )
 
         if is_region:
             metadata = {
@@ -195,6 +203,11 @@ class LlmTranslationEngine(TranslationEngine):
                     status="failed",
                     diagnostics=[str(error)],
                     repair_attempts=repair_attempts,
+                    metadata=(
+                        {"reason_codes": [error.reason_code]}
+                        if isinstance(error, ModelRequestLimitError)
+                        else {}
+                    ),
                 )
         return EngineResult(
             status="translated",
@@ -631,6 +644,7 @@ def _translate_one(
     frozen_layouts: dict[str, Any],
     generated_dir: Path,
     manifest_dir: Path,
+    cache_manifest_dir: Path | None = None,
     target_style: str,
     target: str,
     force: bool,
@@ -661,31 +675,20 @@ def _translate_one(
             )
         }
         unresolved = sorted(set(unresolved) - admitted_opaque)
-    engine_identities = [engines[name].identity() for name in route]
-    source_body = {
-            "packet": packet,
-            "function_plan": function_plan,
-            "layout_facts": layout_facts,
-            "known_prototypes": _related_prototypes(packet, module_context),
-            "import_lowerings": _related_import_lowerings(packet, module_context),
-            "behavior_differences": _function_evidence(
-                module_context.get("behavior_differences"), str(packet["function_id"])
-            ),
-            "mproj_evidence": _function_evidence(
-                module_context.get("mproj_evidence"), str(packet["function_id"])
-            ),
-            "target_style": target_style,
-            "target": target,
-            "translation_route": route,
-            "engines": engine_identities,
-            "cache_contract_version": TRANSLATION_CACHE_CONTRACT_VERSION,
-        }
-    if "address_profile" in function_plan:
-        source_body["address_profile"] = plan_address_profile(function_plan)
-    source_digest = stable_digest(source_body)
+    source_digest = _translation_source_digest(
+        packet=packet,
+        function_plan=function_plan,
+        route=route,
+        engines=engines,
+        module_context=module_context,
+        layout_facts=layout_facts,
+        target_style=target_style,
+        target=target,
+    )
     outcome: dict[str, Any] = {
         "function_id": function_id,
         "cached": False,
+        "plan_matched": False,
         "engine": None,
         "engine_attempts": [],
     }
@@ -694,6 +697,7 @@ def _translate_one(
     if not force and manifest_path.exists():
         cached = read_json(manifest_path)
         cache_matches = cached.get("source_digest") == source_digest
+        outcome["plan_matched"] = cache_matches
         if cache_matches:
             verifier_diagnostics = [
                 dict(item)
@@ -814,6 +818,7 @@ def _translate_one(
             module_context=module_context,
             layout_facts=layout_facts,
             manifest_dir=manifest_dir,
+            cache_manifest_dir=cache_manifest_dir,
             target_style=target_style,
             target=target,
             source_digest=source_digest,
@@ -976,6 +981,40 @@ def _translate_one(
     return manifest, failure, outcome
 
 
+def _translation_source_digest(
+    *,
+    packet: dict[str, Any],
+    function_plan: dict[str, Any],
+    route: list[str],
+    engines: dict[str, TranslationEngine],
+    module_context: dict[str, Any],
+    layout_facts: list[dict[str, Any]],
+    target_style: str,
+    target: str,
+) -> str:
+    body = {
+        "packet": packet,
+        "function_plan": function_plan,
+        "layout_facts": layout_facts,
+        "known_prototypes": _related_prototypes(packet, module_context),
+        "import_lowerings": _related_import_lowerings(packet, module_context),
+        "behavior_differences": _function_evidence(
+            module_context.get("behavior_differences"), str(packet["function_id"])
+        ),
+        "mproj_evidence": _function_evidence(
+            module_context.get("mproj_evidence"), str(packet["function_id"])
+        ),
+        "target_style": target_style,
+        "target": target,
+        "translation_route": route,
+        "engines": [engines[name].identity() for name in route],
+        "cache_contract_version": TRANSLATION_CACHE_CONTRACT_VERSION,
+    }
+    if "address_profile" in function_plan:
+        body["address_profile"] = plan_address_profile(function_plan)
+    return stable_digest(body)
+
+
 def _try_region_composition(
     *,
     packet: dict[str, Any],
@@ -985,6 +1024,7 @@ def _try_region_composition(
     module_context: dict[str, Any],
     layout_facts: list[dict[str, Any]],
     manifest_dir: Path,
+    cache_manifest_dir: Path | None,
     target_style: str,
     target: str,
     source_digest: str,
@@ -1020,12 +1060,18 @@ def _try_region_composition(
     fragment_root = (
         manifest_dir / "regions" / safe_name(str(packet["function_id"]))
     )
+    cache_fragment_root = (
+        (cache_manifest_dir or manifest_dir)
+        / "regions"
+        / safe_name(str(packet["function_id"]))
+    )
     for region in regions:
         accepted: tuple[EngineResult, dict[str, Any]] | None = None
         for route_index, engine_name in enumerate(route):
             artifact_path = fragment_root / (
                 f"{region.region_id}-{safe_name(engine_name)}.json"
             )
+            cache_path = cache_fragment_root / artifact_path.name
             result, record = _run_engine_attempt(
                 packet=packet,
                 function_plan=function_plan,
@@ -1040,6 +1086,7 @@ def _try_region_composition(
                 source_digest=source_digest,
                 event_log=event_log,
                 fragment_artifact_path=artifact_path,
+                fragment_cache_path=cache_path,
                 fragment_artifact=str(artifact_path.relative_to(manifest_dir)),
                 force=force,
                 prior_attempts=attempts,
@@ -1245,6 +1292,7 @@ def _run_engine_attempt(
     source_digest: str,
     event_log: TranslationEventLog | None,
     fragment_artifact_path: Path | None = None,
+    fragment_cache_path: Path | None = None,
     fragment_artifact: str | None = None,
     force: bool = False,
     prior_attempts: list[dict[str, Any]] | None = None,
@@ -1253,8 +1301,29 @@ def _run_engine_attempt(
 ) -> tuple[EngineResult, dict[str, Any]]:
     prior_attempts = list(prior_attempts or [])
     verifier_diagnostics = list(verifier_diagnostics or [])
-    engine_input_digest = stable_digest(
-        {
+    if (
+        region.kind == "full_function"
+        and fragment_artifact_path is None
+        and fragment_cache_path is None
+    ):
+        # Full-function attempts have no independently reusable fragment
+        # artifact.  Their existing source digest already binds the packet,
+        # plan, relevant module facts, layouts, route, engines, and target.
+        # Re-serializing the complete module context here made each function
+        # hash gigabytes of shared data while producing no stronger cache key.
+        digest_input = {
+            "source_digest": source_digest,
+            "engine": engine.identity(),
+            "region": region.to_dict(),
+            **({"wide_plan": wide_plan} if wide_plan is not None else {}),
+            "prior_attempts": [
+                _stable_attempt_context(item) for item in prior_attempts
+            ],
+            "verifier_diagnostics": verifier_diagnostics,
+        }
+    else:
+        # Preserve the established identity for reusable region artifacts.
+        digest_input = {
             "packet": packet,
             "engine": engine.identity(),
             "function_plan": function_plan,
@@ -1269,7 +1338,7 @@ def _run_engine_attempt(
             ],
             "verifier_diagnostics": verifier_diagnostics,
         }
-    )
+    engine_input_digest = stable_digest(digest_input)
     attempt_id = "attempt-" + stable_digest(
         {
             "source_digest": source_digest,
@@ -1278,9 +1347,10 @@ def _run_engine_attempt(
             "region_id": region.region_id,
         }
     )[:20]
-    if fragment_artifact_path is not None and not force:
+    cache_path = fragment_cache_path or fragment_artifact_path
+    if cache_path is not None and not force:
         cached = _load_region_fragment(
-            fragment_artifact_path,
+            cache_path,
             function_id=str(packet["function_id"]),
             plan_id=str(function_plan["plan_id"]),
             region=region,

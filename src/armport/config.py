@@ -38,6 +38,9 @@ _SECTION_KEYS = {
         "dynarmic_lock",
         "dynarmic_limits",
         "jobs",
+        "model_jobs",
+        "model_request_limit",
+        "resource_budget",
         "allow_partial",
         "force",
     },
@@ -66,6 +69,12 @@ _SECTION_KEYS = {
         "validation_timeout",
         "preserve_existing_arm64",
     },
+}
+_TRANSLATION_RESOURCE_KEYS = {
+    "estimated_worker_bytes",
+    "memory_reserve_bytes",
+    "memory_headroom_percent",
+    "memory_limit_bytes",
 }
 _RUNNER_KEYS = {"command", "timeout"}
 _SUITE_RUNNER_KEYS = {"suite", "command", "timeout"}
@@ -168,6 +177,62 @@ def load_run_config(path: Path) -> LoadedRunConfig:
         settings["jobs"] = _positive_int(
             translation["jobs"], "config.translation.jobs"
         )
+    for key in ("model_jobs", "model_request_limit"):
+        if key in translation:
+            settings[key] = _positive_int(
+                translation[key], f"config.translation.{key}"
+            )
+    if "resource_budget" in translation:
+        resource_budget = _mapping(
+            translation["resource_budget"],
+            "config.translation.resource_budget",
+        )
+        _reject_unknown(
+            "config.translation.resource_budget",
+            resource_budget,
+            _TRANSLATION_RESOURCE_KEYS,
+        )
+        required = {
+            "estimated_worker_bytes",
+            "memory_reserve_bytes",
+            "memory_headroom_percent",
+        }
+        missing = sorted(required - set(resource_budget))
+        if missing:
+            raise InputError(
+                "config.translation.resource_budget is missing field: "
+                + missing[0]
+            )
+        headroom = resource_budget["memory_headroom_percent"]
+        if (
+            isinstance(headroom, bool)
+            or not isinstance(headroom, (int, float))
+            or not 0 <= float(headroom) < 100
+        ):
+            raise InputError(
+                "config.translation.resource_budget.memory_headroom_percent "
+                "must be a number in [0, 100)"
+            )
+        reserve = resource_budget["memory_reserve_bytes"]
+        if isinstance(reserve, bool) or not isinstance(reserve, int) or reserve < 0:
+            raise InputError(
+                "config.translation.resource_budget.memory_reserve_bytes "
+                "must be a nonnegative integer"
+            )
+        parsed_resource_budget: dict[str, Any] = {
+            "estimated_worker_bytes": _positive_int(
+                resource_budget["estimated_worker_bytes"],
+                "config.translation.resource_budget.estimated_worker_bytes",
+            ),
+            "memory_reserve_bytes": reserve,
+            "memory_headroom_percent": float(headroom),
+        }
+        if "memory_limit_bytes" in resource_budget:
+            parsed_resource_budget["memory_limit_bytes"] = _positive_int(
+                resource_budget["memory_limit_bytes"],
+                "config.translation.resource_budget.memory_limit_bytes",
+            )
+        settings["translation_resource_budget"] = parsed_resource_budget
     for key in ("allow_partial", "force"):
         if key in translation:
             settings[key] = _boolean(

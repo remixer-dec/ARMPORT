@@ -139,6 +139,44 @@ class MprojVerificationAdapterTests(unittest.TestCase):
                 unit=unit, target=target
             )
 
+    def test_contracted_external_fragment_exit_maps_to_closed_boundary(self) -> None:
+        runner = _runner()
+        unit = _verification_unit(
+            source_pc=0x1000,
+            cache_start=0,
+            exit_pc=0x1004,
+            cache_exit_offset=8,
+            cache_exit_boundary_contract_id="f" * 64,
+        )
+        target = runner.dispatcher.require(unit.entry_cutpoints[0].key)
+
+        boundary = MprojVerificationBoundaryAdapter(runner).bind(
+            unit=unit, target=target
+        )
+
+        self.assertEqual(len(boundary.target.target_bytes), 4)
+        self.assertEqual(boundary.target.exits[0].offset, 4)
+
+    def test_external_fragment_exit_requires_registered_contracted_entry(self) -> None:
+        runner = _runner()
+        target_offset = 8
+        for contract in (None, "f" * 64):
+            with self.subTest(contract=contract is not None):
+                unit = _verification_unit(
+                    source_pc=0x1000,
+                    cache_start=0,
+                    exit_pc=0x1004,
+                    cache_exit_offset=(target_offset if contract is None else 12),
+                    cache_exit_boundary_contract_id=contract,
+                )
+                target = runner.dispatcher.require(unit.entry_cutpoints[0].key)
+                with self.assertRaisesRegex(
+                    MprojCacheError, "MPROJ_BOUNDARY_EXIT"
+                ):
+                    MprojVerificationBoundaryAdapter(runner).bind(
+                        unit=unit, target=target
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

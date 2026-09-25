@@ -832,6 +832,11 @@ class MprojTranslationEngine(TranslationEngine):
             self.target_profile.get("approved_adapter_shims", {})
         )
         self._validate_source_identity()
+        # The source is immutable for the lifetime of this engine.  identity()
+        # is called for every function and engine attempt, so hashing a large
+        # ELF there turns identity reporting into the dominant translation
+        # cost.
+        self._source_sha256 = sha256_file(self.source_path)
         self.source_address_map = _source_address_map(self.source_path, cache)
         self.fragment_inspections = _inspect_all_fragments(
             cache, self.source_address_map
@@ -847,7 +852,7 @@ class MprojTranslationEngine(TranslationEngine):
             **super().identity(),
             "parser_version": MPROJ_PARSER_VERSION,
             "cache_sha256": self.cache.sha256,
-            "source_sha256": sha256_file(self.source_path),
+            "source_sha256": self._source_sha256,
             "target_profile_id": self.target_profile.get("profile_id"),
         }
 

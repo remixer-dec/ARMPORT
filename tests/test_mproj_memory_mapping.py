@@ -293,19 +293,76 @@ class MprojMemoryMappingTests(unittest.TestCase):
         state = self._empty_state()
         runner._map_shared_memory(memory, state)
         fault_page = first + 73 * PAGE_SIZE
-        with patch.object(raw, "mem_protect", wraps=raw.mem_protect) as protect:
+        with (
+            patch.object(raw, "mem_protect", wraps=raw.mem_protect) as protect,
+            patch.object(memory, "restore", wraps=memory.restore) as restore,
+        ):
             for _ in range(3):
                 runner._restore_shared_memory(memory, state, dirty=set(), prior_overlays=set())
             protect.assert_not_called()
+            restore.assert_not_called()
             memory.mem_write(first + PAGE_SIZE - 2, b"dirty")
             memory.mem_protect(fault_page, PAGE_SIZE, unicorn.UC_PROT_NONE)
             runner._restore_shared_memory(memory, state, dirty=set(), prior_overlays=set())
+            self.assertEqual(restore.call_count, 3)
             self.assertEqual(protect.call_count, 2)
             protect.assert_called_with(fault_page, PAGE_SIZE, unicorn.UC_PROT_READ)
             self.assertEqual(raw.mem_read(first + PAGE_SIZE - 2, 5), bytes(5))
             runner._restore_shared_memory(memory, state, dirty=set(), prior_overlays=set())
+            self.assertEqual(restore.call_count, 3)
             self.assertEqual(protect.call_count, 2)
         self.assertTrue(all(perms == unicorn.UC_PROT_READ for _, _, perms in raw.mem_regions()))
+
+    def test_restore_reuses_unchanged_large_writable_elf_baseline(self):
+        first = 0x10000
+        pages = 256
+        runner = self._runner(
+            {first: b"A" * PAGE_SIZE},
+            {
+                first + index * PAGE_SIZE: (
+                    unicorn.UC_PROT_READ | unicorn.UC_PROT_WRITE
+                )
+                for index in range(pages)
+            },
+        )
+        runner.elf_regions = (
+            SimpleNamespace(
+                name="writable",
+                start=first,
+                data=b"A" * PAGE_SIZE,
+                memory_size=pages * PAGE_SIZE,
+                permissions="rw",
+            ),
+        )
+        raw = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_ARM)
+        memory = _OwnedEngine(raw, runner.measurements)
+        state = self._empty_state()
+        with patch.object(
+            runner,
+            "_elf_writable_image",
+            wraps=runner._elf_writable_image,
+        ) as build_baseline:
+            runner._map_shared_memory(memory, state)
+            self.assertEqual(build_baseline.call_count, 1)
+            for _ in range(3):
+                runner._restore_shared_memory(
+                    memory, state, dirty=set(), prior_overlays=set()
+                )
+            self.assertEqual(build_baseline.call_count, 1)
+
+            patched = SimpleNamespace(
+                memory=(),
+                elf_memory_patches=(
+                    SimpleNamespace(address=first + 8, data=b"patch"),
+                ),
+            )
+            runner._restore_shared_memory(
+                memory, patched, dirty=set(), prior_overlays=set()
+            )
+            runner._restore_shared_memory(
+                memory, patched, dirty=set(), prior_overlays=set()
+            )
+            self.assertEqual(build_baseline.call_count, 2)
 
     def test_unknown_failed_and_remapped_permissions_require_native_validation(self):
         raw = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_ARM)

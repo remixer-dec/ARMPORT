@@ -19,9 +19,10 @@ from urllib.request import Request, urlopen
 
 
 _DEFAULT_TIMEOUT_SECONDS = 0.5
+_HEALTH_RETRY_SECONDS = 30.0
 _DEFAULT_LOG_SERVERS = (
-    "http://192.168.227.208:8765",
     "http://192.168.64.1:8765",
+    "http://host.docker.internal:8765",
 )
 
 
@@ -209,10 +210,9 @@ class ProgressReporter:
     """Send progress to the configured/default log server best-effort.
 
     The first report performs one ``GET /health`` probe.  If that probe fails,
-    the sender tries the next default address, if any, and remains disabled for
-    this process if no address is healthy.  A failed progress request disables
-    subsequent requests as well, preventing an unavailable endpoint from
-    adding repeated timeout delays to a heavy task.
+    the sender tries the next default address, if any.  Failed probes and
+    requests are retried after a bounded cooldown so a transient logger outage
+    cannot freeze the remote bar for the rest of a long run.
     """
 
     def __init__(
@@ -251,6 +251,7 @@ class ProgressReporter:
         self.opener = opener
         self._health_checked = False
         self._available = False
+        self._last_health_check_at: float | None = None
 
     @staticmethod
     def _normalize_server(value: str | None) -> str | None:
@@ -295,8 +296,15 @@ class ProgressReporter:
                 close()
 
     def _check_health(self) -> bool:
-        if self._health_checked:
-            return self._available
+        now = self.clock()
+        if self._available:
+            return True
+        if (
+            self._last_health_check_at is not None
+            and now - self._last_health_check_at < _HEALTH_RETRY_SECONDS
+        ):
+            return False
+        self._last_health_check_at = now
         self._health_checked = True
         if not self._server_candidates:
             return False
@@ -338,17 +346,20 @@ class ProgressReporter:
         self,
         state: Any,
         *,
+        progress: Any = None,
         total_progress_all_tasks: Any = None,
+        stage: Any = None,
+        phase: Any = None,
     ) -> bool:
         """Report an IntegrationState-like object through the same API."""
 
-        progress = getattr(state, "progress", None)
+        progress_snapshot = getattr(state, "progress", None)
         resources = getattr(state, "resources", None)
         cache = getattr(state, "cache", None)
-        work_completed = getattr(progress, "work_completed", 0)
-        work_total = getattr(progress, "work_total", 0)
-        items_completed = getattr(progress, "items_completed", 0)
-        items_total = getattr(progress, "items_total", 0)
+        work_completed = getattr(progress_snapshot, "work_completed", 0)
+        work_total = getattr(progress_snapshot, "work_total", 0)
+        items_completed = getattr(progress_snapshot, "items_completed", 0)
+        items_total = getattr(progress_snapshot, "items_total", 0)
         if total_progress_all_tasks is None:
             total_progress_all_tasks = _ratio_percent(
                 work_completed,
@@ -365,12 +376,15 @@ class ProgressReporter:
             )
         return self.report(
             script_name=self.script_name,
-            stage=getattr(state, "stage", None),
-            phase=getattr(state, "phase", None),
+            stage=(stage if stage is not None else getattr(state, "stage", None)),
+            phase=(phase if phase is not None else getattr(state, "phase", None)),
             progress=(
+                progress
+                if progress is not None
+                else
                 100.0
                 if getattr(state, "status", None) == "passed"
-                and getattr(progress, "items_total", 0) == 0
+                and getattr(progress_snapshot, "items_total", 0) == 0
                 else None
             ),
             items_completed=items_completed,

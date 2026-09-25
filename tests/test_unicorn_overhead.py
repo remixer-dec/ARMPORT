@@ -315,6 +315,22 @@ class UnicornPreparedTests(unittest.TestCase):
                 cold = execute(**{**arguments, 'execution_sink': lambda item: cold_ids.append(identity(item))})
                 self.assertEqual(planning.call_count, len(kwargs['units']))
             self.assertTrue(cold.report == result.report, 'cold cache evidence changed')
+            write_only_cache = MprojUnitResultCache(cache_root / 'write-only')
+            with patch.object(
+                MprojUnitResultCache,
+                'candidates',
+                side_effect=AssertionError('write-only cache attempted a read'),
+            ):
+                write_only = execute(**{
+                    **arguments,
+                    'unit_result_cache': write_only_cache,
+                    'unit_result_cache_read': False,
+                })
+            self.assertTrue(
+                write_only.report == result.report,
+                'write-only cache evidence changed',
+            )
+            self.assertEqual(write_only_cache.writes, len(kwargs['units']))
             with patch.object(
                 mproj_unit_campaign, '_materialize_unit_campaign_state',
                 side_effect=AssertionError('exact cache hit reran guest execution'),

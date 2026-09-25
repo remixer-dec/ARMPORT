@@ -6,7 +6,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from armport.extract import (
+    _admit_reachable_with_deferred_unreachable,
+    _DecodeDependencyCache,
     _DiscoveredTarget,
+    _IsaStateProof,
     _Mapping,
     _RelocationEvidence,
     _Seed,
@@ -18,8 +21,11 @@ from armport.extract import (
     _load_dependencies,
     _merge_discovered_targets,
     _proven_plt_layout,
+    _runtime_layout_for_bounded_size,
     scan_elf,
 )
+from armport.extract_models import _DecodedFunction
+from armport.extract_runtime import RuntimeLayoutRegion
 
 from .helpers import (
     write_arm_call_elf,
@@ -31,6 +37,83 @@ from .helpers import (
 
 
 class ExtractTests(unittest.TestCase):
+    def test_runtime_layout_requires_the_exact_assigned_range(self) -> None:
+        layout = (
+            RuntimeLayoutRegion(0, 8, "arm"),
+            RuntimeLayoutRegion(8, 4, "data"),
+        )
+
+        self.assertIs(_runtime_layout_for_bounded_size(layout, 12), layout)
+        self.assertEqual(_runtime_layout_for_bounded_size(layout, 8), ())
+        self.assertIs(_runtime_layout_for_bounded_size(layout, 16), layout)
+
+    def test_decode_cache_invalidates_only_exact_target_dependents(self) -> None:
+        cache = _DecodeDependencyCache()
+        caller = _DecodedFunction(
+            entries=[],
+            targets={_DiscoveredTarget(1, 0x100, False, "direct_call")},
+            error=None,
+            evidence={},
+        )
+        unrelated = _DecodedFunction(
+            entries=[], targets=set(), error=None, evidence={}
+        )
+        cache.put(("caller",), caller)
+        cache.put(("unrelated",), unrelated)
+
+        self.assertEqual(cache.invalidate_targets({0x100}), 1)
+        self.assertIsNone(cache.peek(("caller",)))
+        self.assertIs(cache.peek(("unrelated",)), unrelated)
+
+    def test_scan_reports_bounded_progress_without_affecting_results(self) -> None:
+        events: list[tuple[str, dict[str, object]]] = []
+        with tempfile.TemporaryDirectory() as temporary:
+            elf_path = Path(temporary) / "progress.o"
+            write_arm_elf(
+                elf_path,
+                text=bytes.fromhex(
+                    "010080e2"  # add r0, r0, #1
+                    "1eff2fe1"  # bx lr
+                ),
+            )
+            functions, rejected = scan_elf(
+                elf_path,
+                progress=lambda stage, detail: events.append((stage, detail)),
+            )
+
+        self.assertEqual(len(functions), 1)
+        self.assertEqual(rejected, [])
+        self.assertTrue(events)
+        self.assertTrue(all(stage == "scan" for stage, _ in events))
+        self.assertTrue(
+            any(
+                detail["phase"] == "candidate_discovery_decode"
+                for _, detail in events
+            )
+        )
+        self.assertEqual(events[-1][1]["phase"], "complete")
+        self.assertEqual(events[-1][1]["progress"], 100.0)
+        self.assertEqual(
+            [detail["progress"] for _, detail in events],
+            sorted(detail["progress"] for _, detail in events),
+        )
+
+    def test_scan_ignores_progress_callback_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf_path = Path(temporary) / "progress-failure.o"
+            write_arm_elf(
+                elf_path,
+                text=bytes.fromhex("1eff2fe1"),
+            )
+            functions, rejected = scan_elf(
+                elf_path,
+                progress=lambda _stage, _detail: (_ for _ in ()).throw(
+                    RuntimeError("remote unavailable")
+                ),
+            )
+
+        self.assertEqual(len(functions), 1)
+        self.assertEqual(rejected, [])
     def test_coprocessor_operands_are_stable_structural_values(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             elf_path = Path(temporary) / "wmmx-operands.o"
@@ -872,6 +955,128 @@ class ExtractTests(unittest.TestCase):
         self.assertEqual(functions, [])
         self.assertEqual(len(rejected), 1)
         self.assertIn("unexplained range", rejected[0]["reason"])
+
+    def test_hidden_discovery_extent_defers_entryless_unreachable_gap(self) -> None:
+        decoded = _DecodedFunction(
+            entries=[],
+            targets=set(),
+            evidence={
+                "decode_failures": [
+                    "decoder consumed 8 of 12 code bytes; "
+                    "unexplained range at offset 4 has 4 bytes"
+                ],
+                "regions": [
+                    {"offset": 0, "size": 4, "kind": "code"},
+                    {"offset": 4, "size": 4, "kind": "unexplained"},
+                    {"offset": 8, "size": 4, "kind": "code"},
+                ],
+                "decoder_contract": {"admitted": False},
+                "coverage": {"complete": False, "explained_size": 8},
+            },
+            error=(
+                "decoder consumed 8 of 12 code bytes; "
+                "unexplained range at offset 4 has 4 bytes"
+            ),
+        )
+
+        result = _admit_reachable_with_deferred_unreachable(
+            symbol=_Symbol(
+                "hidden_entry",
+                1,
+                0,
+                12,
+                False,
+                False,
+                identity_source="hidden",
+                boundary_source="next_entry_point",
+            ),
+            decoded=decoded,
+            mappings=[],
+        )
+
+        self.assertIsNone(result.error)
+        self.assertEqual(
+            result.evidence["regions"][1],
+            {
+                "offset": 4,
+                "size": 4,
+                "kind": "deferred_unreachable",
+                "evidence": (
+                    "recursive_descent_unreachable_without_entry_evidence"
+                ),
+            },
+        )
+        self.assertTrue(result.evidence["coverage"]["reachable_complete"])
+
+        observed = _admit_reachable_with_deferred_unreachable(
+            symbol=_Symbol(
+                "named_game_entry",
+                1,
+                0,
+                12,
+                False,
+                False,
+                isa_state_proofs=(
+                    _IsaStateProof(
+                        method="hash_bound_mproj_guest_pc_v1",
+                        mode="arm",
+                        section_index=1,
+                        section_offset=0,
+                        source_sha256="source",
+                        cache_sha256="cache",
+                        evidence_id="evidence",
+                        entry_digest="entry",
+                        guest_ids=("guest",),
+                        fragment_indices=(0,),
+                        bindings_indices=(0,),
+                    ),
+                ),
+            ),
+            decoded=decoded,
+            mappings=[],
+        )
+        self.assertIsNone(observed.error)
+
+    def test_unreachable_gap_with_mapping_entry_remains_rejected(self) -> None:
+        decoded = _DecodedFunction(
+            entries=[],
+            targets=set(),
+            evidence={
+                "decode_failures": [
+                    "decoder consumed 8 of 12 code bytes; "
+                    "unexplained range at offset 4 has 4 bytes"
+                ],
+                "regions": [
+                    {"offset": 0, "size": 4, "kind": "code"},
+                    {"offset": 4, "size": 4, "kind": "unexplained"},
+                    {"offset": 8, "size": 4, "kind": "code"},
+                ],
+                "decoder_contract": {"admitted": False},
+                "coverage": {"complete": False},
+            },
+            error=(
+                "decoder consumed 8 of 12 code bytes; "
+                "unexplained range at offset 4 has 4 bytes"
+            ),
+        )
+
+        result = _admit_reachable_with_deferred_unreachable(
+            symbol=_Symbol(
+                "hidden_entry",
+                1,
+                0,
+                12,
+                False,
+                False,
+                identity_source="hidden",
+                boundary_source="next_entry_point",
+            ),
+            decoded=decoded,
+            mappings=[_Mapping(address=4, kind="a")],
+        )
+
+        self.assertIs(result, decoded)
+        self.assertIsNotNone(result.error)
 
     def test_rejects_branch_into_referenced_literal_data(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

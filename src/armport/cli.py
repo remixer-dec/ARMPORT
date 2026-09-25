@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from .layout import plan_layouts, validate_and_freeze_layouts
 from .link import link_shared_library
 from .module_builder import plan_module_reconstruction
 from .mproj_bridge import prepare_mproj_bridge
+from .ownership import build_executable_ownership
 from .pipeline import RunOptions, run_pipeline
 from .provider import CommandProvider, HttpJsonProvider, ModelProvider, RecordingProvider
 from .project_service import serve_dashboard
@@ -132,6 +134,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="optional strict bridge-limits JSON record",
     )
     run.add_argument("--jobs", type=_positive_int)
+    run.add_argument("--model-jobs", type=_positive_int)
+    run.add_argument("--model-request-limit", type=_positive_int)
     run.add_argument(
         "--allow-partial", action=argparse.BooleanOptionalAction, default=None
     )
@@ -197,6 +201,14 @@ def build_parser() -> argparse.ArgumentParser:
     scan = commands.add_parser("scan", help="strictly extract one ARMv7 ELF")
     scan.add_argument("elf", type=Path)
     scan.add_argument("-o", "--output-dir", type=Path, required=True)
+    scan.add_argument(
+        "--isa-state-evidence",
+        type=Path,
+        help="optional source-bound external ISA-state evidence",
+    )
+    scan.add_argument("--runtime-reference", type=Path, nargs=2,
+                      metavar=("ARCHIVE", "CORRESPONDENCES"),
+                      help="replay reference runtime object relocations to prove missing entry state")
 
     analyze = commands.add_parser(
         "analyze", help="classify functions and create layout candidates"
@@ -447,6 +459,11 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             target_profile_path=option("target_profile", None),
             target_reference_elf=option("target_reference_elf", None),
             jobs=option("jobs", 1),
+            model_jobs=option("model_jobs", 1),
+            model_request_limit=option("model_request_limit", None),
+            translation_resource_budget=settings.get(
+                "translation_resource_budget"
+            ),
             max_instructions=option("max_instructions", 1500),
             assembler_command=option("assembler", None),
             runtime_compiler_command=option("runtime_compiler", None),
@@ -481,22 +498,51 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
 
 def _scan(args: argparse.Namespace) -> dict[str, Any]:
     inventory = inventory_elf(args.elf)
-    functions, rejected = scan_elf(args.elf)
+    functions, rejected = scan_elf(
+        args.elf,
+        runtime_reference=tuple(args.runtime_reference) if args.runtime_reference else None,
+        isa_state_evidence=(
+            read_json(args.isa_state_evidence)
+            if args.isa_state_evidence is not None
+            else None
+        ),
+        progress=_print_progress,
+    )
+    executable_ownership = build_executable_ownership(
+        inventory, functions, rejected, image=args.elf.read_bytes()
+    )
     module_plan = plan_module_reconstruction(args.elf, inventory, functions)
     inventory["eligibility"] = assess_module_eligibility(
-        inventory, functions, rejected, module_plan
+        inventory,
+        functions,
+        rejected,
+        module_plan,
+        executable_ownership=executable_ownership,
     )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     write_json(args.output_dir / "module_inventory.json", inventory)
     write_json(args.output_dir / "module_plan.json", module_plan)
+    write_json(
+        args.output_dir / "executable-ownership.json", executable_ownership
+    )
     write_jsonl(args.output_dir / "functions.jsonl", functions)
     write_jsonl(args.output_dir / "rejected_decode.jsonl", rejected)
+    ownership_counts = executable_ownership["denominator"]["byte_counts"]
     return {
         "functions": len(functions),
         "rejected_decode": len(rejected),
+        "deferred_unreachable_bytes": int(
+            ownership_counts.get("deferred_unreachable_bytes", 0)
+        ),
+        "rejected_executable_bytes": int(
+            ownership_counts.get("rejected_bytes", 0)
+        ),
         "module_eligibility": inventory["eligibility"]["status"],
         "module_blockers": inventory["eligibility"]["counts"]["blockers"],
         "module_reconstruction": module_plan["status"],
+        "executable_ownership_complete": executable_ownership["denominator"][
+            "complete"
+        ],
         "output_dir": str(args.output_dir),
     }
 
@@ -916,6 +962,8 @@ def _material_config_overrides(args: argparse.Namespace) -> list[str]:
         "application_timeout",
         "assembler",
         "jobs",
+        "model_jobs",
+        "model_request_limit",
         "layouts",
         "library",
         "library_path",
@@ -955,17 +1003,50 @@ def _material_config_overrides(args: argparse.Namespace) -> list[str]:
 
 _CLI_PROGRESS_REPORTER: ProgressReporter | None = None
 
+_PIPELINE_PROGRESS_STAGES = (
+    "inventory",
+    "target_resolve",
+    "scan",
+    "eligibility",
+    "analyze",
+    "layout",
+    "function_production",
+    "function_publication",
+    "link",
+    "elf_audit",
+    "loader_validate",
+    "validate",
+    "application_validate",
+    "reproduce",
+    "publish",
+    "complete",
+)
+_PIPELINE_PROGRESS_STAGE_NUMBERS = {
+    stage: index
+    for index, stage in enumerate(_PIPELINE_PROGRESS_STAGES, 1)
+}
+
+
+def _progress_stage_label(stage: str) -> str:
+    """Add the canonical pipeline position to human/remote stage labels."""
+
+    number = _PIPELINE_PROGRESS_STAGE_NUMBERS.get(stage)
+    if number is None:
+        return stage
+    return f"{stage} [{number}/{len(_PIPELINE_PROGRESS_STAGES)}]"
+
 
 def _print_progress(stage: str, detail: dict[str, Any]) -> None:
     global _CLI_PROGRESS_REPORTER
+    labeled_stage = _progress_stage_label(stage)
     print(
-        json.dumps({"stage": stage, **detail}, sort_keys=True),
+        json.dumps({"stage": labeled_stage, **detail}, sort_keys=True),
         file=sys.stderr,
         flush=True,
     )
     if _CLI_PROGRESS_REPORTER is None:
         _CLI_PROGRESS_REPORTER = ProgressReporter(script_name="armport")
-    remote_detail = {**detail, "stage": stage}
+    remote_detail = {**detail, "stage": labeled_stage}
     if "total_progress_all_tasks" not in remote_detail:
         remote_detail["total_progress_all_tasks"] = (
             100.0 if stage == "complete" else remote_detail.get(
@@ -973,7 +1054,40 @@ def _print_progress(stage: str, detail: dict[str, Any]) -> None:
                 remote_detail.get("progress", remote_detail.get("actual_percent", 0)),
             )
         )
-    _CLI_PROGRESS_REPORTER.report(remote_detail)
+    _queue_remote_progress(remote_detail)
+
+
+_CLI_PROGRESS_LOCK = threading.Lock()
+_CLI_PROGRESS_PENDING: dict[str, Any] | None = None
+_CLI_PROGRESS_THREAD: threading.Thread | None = None
+
+
+def _remote_progress_worker() -> None:
+    global _CLI_PROGRESS_PENDING, _CLI_PROGRESS_THREAD
+    while True:
+        with _CLI_PROGRESS_LOCK:
+            event = _CLI_PROGRESS_PENDING
+            _CLI_PROGRESS_PENDING = None
+            if event is None:
+                _CLI_PROGRESS_THREAD = None
+                return
+        if _CLI_PROGRESS_REPORTER is not None:
+            _CLI_PROGRESS_REPORTER.report(event)
+
+
+def _queue_remote_progress(event: dict[str, Any]) -> None:
+    """Coalesce remote updates so network I/O never blocks scan workers."""
+
+    global _CLI_PROGRESS_PENDING, _CLI_PROGRESS_THREAD
+    with _CLI_PROGRESS_LOCK:
+        _CLI_PROGRESS_PENDING = dict(event)
+        if _CLI_PROGRESS_THREAD is None:
+            _CLI_PROGRESS_THREAD = threading.Thread(
+                target=_remote_progress_worker,
+                name="armport-progress",
+                daemon=True,
+            )
+            _CLI_PROGRESS_THREAD.start()
 
 
 def _positive_int(value: str) -> int:

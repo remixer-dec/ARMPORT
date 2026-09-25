@@ -12,7 +12,9 @@ from .mproj_dispatcher import (
     MprojExecutionKind,
 )
 from .mproj_verification_ir import (
+    MprojCutpointKind,
     MprojCutpointSide,
+    MprojPairedExit,
     MprojVerificationUnit,
 )
 from .translation_engine import TranslationRegion
@@ -55,7 +57,9 @@ if TYPE_CHECKING:
     from .mproj_runtime_state import MprojBoundaryState
 
 
-MPROJ_SHARED_BOUNDARY_ADAPTER_VERSION = "mproj-shared-boundary-v1"
+MPROJ_SHARED_BOUNDARY_ADAPTER_VERSION = (
+    "mproj-shared-boundary-v2-contracted-external-fragment-exits"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,16 +372,10 @@ def mproj_frozen_target(
         raise MprojCacheError(
             "MPROJ_BOUNDARY_ENTRY: cache entry is outside the unit"
         )
-    if any(
-        item.cache_cutpoint.cache_code_offset is None
-        or not unit.cache_start
-        <= item.cache_cutpoint.cache_code_offset
-        <= unit.cache_end
+    exit_offsets = tuple(
+        _mproj_frozen_target_exit_offset(cache=cache, unit=unit, paired=item)
         for item in unit.paired_exits
-    ):
-        raise MprojCacheError(
-            "MPROJ_BOUNDARY_EXIT: typed exit is outside the unit"
-        )
+    )
 
     source_region = mproj_source_region(unit)
     source_ids = source_region.translation_region.instruction_ids
@@ -413,9 +411,9 @@ def mproj_frozen_target(
             TypedExit(
                 item.paired_exit_id,
                 item.exit_kind.value,
-                int(item.cache_cutpoint.cache_code_offset) - unit.cache_start,
+                offset,
             )
-            for item in unit.paired_exits
+            for item, offset in zip(unit.paired_exits, exit_offsets, strict=True)
         ),
         abi=AbiDeclaration(
             "mproj-internal-aarch64",
@@ -436,6 +434,42 @@ def mproj_frozen_target(
         artifact_identity=target.artifact_sha256,
         validation_identity=target.validation_id,
     )
+
+
+def _mproj_frozen_target_exit_offset(
+    *,
+    cache: MprojCache,
+    unit: MprojVerificationUnit,
+    paired: MprojPairedExit,
+) -> int:
+    """Project an exact Mproj exit onto the owned frozen-target boundary.
+
+    Unit-local exits retain their exact relative offset.  A fragment exit may
+    transfer directly to a different registered fragment or Future entry.  It
+    leaves the owned unit before that destination executes, so the shared
+    target represents the transfer at its closed end boundary; the paired-exit
+    identity and boundary contract continue to bind the exact destination.
+    """
+
+    absolute = paired.cache_cutpoint.cache_code_offset
+    if absolute is None:
+        raise MprojCacheError("MPROJ_BOUNDARY_EXIT: typed exit has no cache offset")
+    if unit.cache_start <= absolute <= unit.cache_end:
+        return absolute - unit.cache_start
+    registered_entries = {
+        item.code_offset_instructions * 4
+        for item in (*cache.fragments, *cache.futures)
+    }
+    if (
+        paired.exit_kind is not MprojCutpointKind.FRAGMENT_EXIT
+        or paired.cache_cutpoint.boundary_contract_id is None
+        or paired.successor_unit_ids
+        or absolute not in registered_entries
+    ):
+        raise MprojCacheError(
+            "MPROJ_BOUNDARY_EXIT: external typed exit is not a contracted code entry"
+        )
+    return unit.cache_end - unit.cache_start
 
 
 def mproj_state_projection_declaration() -> StateProjectionDeclaration:

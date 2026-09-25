@@ -8,7 +8,7 @@ from pathlib import Path
 from armport.extract import scan_elf
 from armport.inventory import _relocation_target, assess_module_eligibility, inventory_elf
 from armport.io import stable_digest
-from armport.ownership import build_executable_ownership
+from armport.ownership import build_executable_ownership, ownership_blockers
 from armport.pipeline import RunOptions, run_pipeline
 
 from .helpers import (
@@ -200,6 +200,21 @@ class InventoryTests(unittest.TestCase):
             {"ambiguous_bytes": 4, "proved_instruction_bytes": 8},
         )
         self.assertFalse(conflict["denominator"]["complete"])
+
+        deferred = build_executable_ownership(
+            inventory,
+            [owner("sample:deferred", 0, 12, "deferred_unreachable")],
+            [],
+        )
+        self.assertEqual(
+            deferred["denominator"]["byte_counts"],
+            {"deferred_unreachable_bytes": 12},
+        )
+        self.assertFalse(deferred["denominator"]["complete"])
+        self.assertEqual(
+            [item["code"] for item in ownership_blockers(deferred)],
+            ["EXECUTABLE_OWNERSHIP_DEFERRED"],
+        )
 
     def test_code_relocation_and_undefined_target_are_inventoried(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

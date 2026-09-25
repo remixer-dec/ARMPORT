@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -69,9 +69,12 @@ def analyze_functions(
     max_instructions: int = 1500,
     build_layout_graph: bool = True,
     address_profile: str | None = None,
+    progress: Callable[[float], None] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """Classify packets and produce one evidence-backed module layout graph."""
 
+    report_progress = progress or (lambda _percent: None)
+    report_progress(0.0)
     capture_wide_uses = resolve_address_profile(address_profile) == "wide_data64"
     packets = [FunctionPacket.from_dict(item) for item in raw_packets]
     if capture_wide_uses:
@@ -86,11 +89,13 @@ def analyze_functions(
         user_prototypes=prototypes,
         address_profile=address_profile,
     )
+    report_progress(20.0)
     traces, inferred_prototypes = trace_module_provenance(
         packets, known, capture_wide_uses=capture_wide_uses
     )
     known.update(inferred_prototypes)
-    for packet in packets:
+    total_packets = max(len(packets), 1)
+    for index, packet in enumerate(packets, 1):
         packet.has_variadic_call = any(
             bool(known.get(_base_symbol(call), {}).get("variadic"))
             for call in packet.calls
@@ -100,6 +105,8 @@ def analyze_functions(
             traces[packet.function_id],
             max_instructions=max_instructions,
         )
+        if index == 1 or index == len(packets) or index % 128 == 0:
+            report_progress(20.0 + 35.0 * index / total_packets)
     for packet, view in zip(packets, packet_views):
         view["has_variadic_call"] = packet.has_variadic_call
         view["classification"] = packet.classification
@@ -129,6 +136,7 @@ def analyze_functions(
     }
 
     if build_layout_graph:
+        report_progress(60.0)
         candidates = _build_layout_candidates(
             packets, traces, capture_wide_uses=capture_wide_uses
         )
@@ -145,6 +153,7 @@ def analyze_functions(
             candidate["cluster_id"] = cluster_by_candidate[
                 candidate["candidate_id"]
             ]
+        report_progress(85.0)
     else:
         # Coverage-only callers need signature/provenance classification, but
         # never consume the cross-function object-family graph.  Building that
@@ -232,6 +241,7 @@ def analyze_functions(
         layout_document["wide_relocation_sites"] = _wide_relocation_sites(
             inventory, packets
         )
+    report_progress(100.0)
     return packet_views, context, layout_document
 
 

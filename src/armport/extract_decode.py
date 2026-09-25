@@ -17,13 +17,28 @@ from .extract_models import (
     _RelocationEvidence,
     _Symbol,
 )
+from .extract_switch import relative_switch, thumb_relative_switch
+from .extract_constants import PathConstants
 
 _KNOWN_NORETURN_CALLS = {
     "__assert2",
+    "__cxa_call_unexpected",
+    "__cxa_rethrow",
+    "__cxa_throw",
+    "_Exit",
+    "_ZSt9terminatev",
+    "_ZSt10unexpectedv",
+    "_ZN10__cxxabiv111__terminateEPFvvE",
+    "_ZN10__cxxabiv112__unexpectedEPFvvE",
     "__stack_chk_fail",
     "_exit",
     "abort",
     "exit",
+    "longjmp",
+    "quick_exit",
+    "siglongjmp",
+    "_Unwind_Resume",
+    "_Unwind_Resume_or_Rethrow",
 }
 
 
@@ -37,6 +52,15 @@ _GOT_ADDRESS_RELOCATIONS = {
 
 
 _ARM_V8_ARCH_VALUES = {14, 15, 16, 17, 18, 19, 20, 21, 22}
+
+
+def _known_noreturn_call(target_name: str | None) -> bool:
+    """Return whether an exact ABI/runtime call contract does not return."""
+
+    return bool(
+        target_name
+        and _base_symbol_name(str(target_name)) in _KNOWN_NORETURN_CALLS
+    )
 
 
 def _single_architecture_attribute(
@@ -192,6 +216,7 @@ def _decode_reachable(
     executable_sections: list[tuple[int, int, int, str]],
     symbol_by_address: dict[int, str],
     architecture: dict[str, Any] | None = None,
+    known_noreturn_addresses: set[int] | frozenset[int] | None = None,
 ) -> _DecodedFunction:
     """Decode a candidate after proving its entry ISA state.
 
@@ -211,6 +236,7 @@ def _decode_reachable(
         "executable_sections": executable_sections,
         "symbol_by_address": symbol_by_address,
         "architecture": architecture,
+        "known_noreturn_addresses": known_noreturn_addresses,
     }
     if symbol.state_conflicts:
         evidence = _candidate_entry_evidence(symbol)
@@ -264,7 +290,32 @@ def _decode_reachable(
         return _DecodedFunction(
             entries=[], targets=set(), evidence=evidence, error=preflight_error
         )
-    return _decode_reachable_known_mode(symbol=symbol, **arguments)
+    decoded = _decode_reachable_known_mode(symbol=symbol, **arguments)
+    frame_exits: set[int] = set()
+    while decoded.error is not None:
+        discovered = _prove_local_frame_exit_entries(
+            entries=decoded.entries,
+            function_start=symbol.address,
+            function_end=symbol.address + symbol.size,
+            relocations=relocations,
+            symbol_by_address=symbol_by_address,
+            known_noreturn_addresses=known_noreturn_addresses or set(),
+            capstone=capstone,
+            arm_const=arm_const,
+        )
+        if not discovered - frame_exits:
+            break
+        frame_exits.update(discovered)
+        decoded = _decode_reachable_known_mode(
+            symbol=symbol,
+            local_frame_exit_addresses=frame_exits,
+            **arguments,
+        )
+    if frame_exits:
+        decoded.evidence.setdefault("control_exit_summary", {})[
+            "local_frame_exit_entry_offsets"
+        ] = sorted(address - symbol.address for address in frame_exits)
+    return decoded
 
 
 def _decode_reachable_known_mode(
@@ -280,6 +331,8 @@ def _decode_reachable_known_mode(
     executable_sections: list[tuple[int, int, int, str]],
     symbol_by_address: dict[int, str],
     architecture: dict[str, Any] | None = None,
+    known_noreturn_addresses: set[int] | frozenset[int] | None = None,
+    local_frame_exit_addresses: set[int] | frozenset[int] | None = None,
 ) -> _DecodedFunction:
     if symbol.thumb is None:
         raise ValueError("known-mode decoding requires an explicit ARM/Thumb state")
@@ -288,6 +341,35 @@ def _decode_reachable_known_mode(
     section_offset = symbol.address - section_start
     body = section.data()[section_offset : section_offset + symbol.size]
     end = symbol.address + symbol.size
+    structural_noreturn_targets = known_noreturn_addresses or set()
+    local_frame_exit_targets = local_frame_exit_addresses or set()
+    loaded_sections = getattr(elf, "_armport_loaded_sections_v1", None)
+    if loaded_sections is None:
+        loaded_sections = []
+        for loaded_section in elf.iter_sections():
+            loaded_start = int(loaded_section["sh_addr"])
+            loaded_size = int(loaded_section["sh_size"])
+            if not loaded_size or not int(loaded_section["sh_flags"]) & 0x2:
+                continue
+            try:
+                loaded_data = loaded_section.data()
+            except Exception:
+                continue
+            if len(loaded_data) != loaded_size:
+                continue
+            loaded_sections.append(
+                (loaded_start, loaded_start + loaded_size, loaded_data)
+            )
+        setattr(elf, "_armport_loaded_sections_v1", loaded_sections)
+
+    def read_loaded_u32(address: int) -> int | None:
+        for loaded_start, loaded_end, loaded_data in loaded_sections:
+            if loaded_start <= address and address + 4 <= loaded_end:
+                offset = address - loaded_start
+                return int.from_bytes(
+                    loaded_data[offset:offset + 4], "little"
+                )
+        return None
     targets: set[_DiscoveredTarget] = set()
     pending_tail_targets: list[dict[str, Any]] = []
     direct_call_idioms: list[dict[str, Any]] = []
@@ -301,11 +383,20 @@ def _decode_reachable_known_mode(
     terminal_indirect_branches: list[dict[str, Any]] = []
     stack_returns: list[dict[str, Any]] = []
     pic_global_references: list[dict[str, Any]] = []
+    literal_proof_chains: list[tuple[int, int, int, int]] = []
+    unreachable_after_terminal_call: list[tuple[int, str, str]] = []
+    return_exits: set[int] = set()
+    noreturn_exits: set[int] = set()
+    other_exits: set[int] = set()
     capstone_features: set[str] = set()
     error: str | None = None
+    path_failed = False
+    failure_reasons: set[str] = set()
 
     def fail(message: str) -> None:
-        nonlocal error
+        nonlocal error, path_failed
+        path_failed = True
+        failure_reasons.add(message)
         if error is None:
             error = message
 
@@ -325,6 +416,105 @@ def _decode_reachable_known_mode(
             if role_evidence[index] is None:
                 role_evidence[index] = evidence
         return True
+
+    def exact_shared_tail_fallthrough(
+        instruction: Any | None,
+        path_mode: str,
+        cursor: int,
+    ) -> bool:
+        """Prove a bounded fallthrough into the next exact candidate entry."""
+
+        if cursor != end or instruction is None:
+            return False
+        if (
+            not instruction.group(capstone.CS_GRP_CALL)
+            or _instruction_is_conditional(instruction, arm_const)
+            or end not in symbol_by_address
+        ):
+            return False
+        called_target = _direct_control_target(
+            instruction, capstone, arm_const
+        )
+        if (
+            called_target is None
+            or symbol_by_address.get(called_target & ~1) is None
+        ):
+            return False
+        mapping_kind = _mapping_kind_at(mappings, end)
+        if mapping_kind in {"a", "t"}:
+            expected_mode = "thumb" if mapping_kind == "t" else "arm"
+            if expected_mode != path_mode:
+                return False
+        if end >= section_start + int(section["sh_size"]):
+            return False
+        mode_flags, selected_features = _capstone_arm_mode(
+            capstone,
+            path_mode=path_mode,
+            architecture=architecture,
+        )
+        capstone_features.update(selected_features)
+        probe = capstone.Cs(capstone.CS_ARCH_ARM, mode_flags)
+        probe.detail = True
+        probe.skipdata = False
+        next_instruction = next(
+            probe.disasm(section.data()[end - section_start :], end), None
+        )
+        valid_sizes = {2, 4} if path_mode == "thumb" else {4}
+        return bool(
+            next_instruction is not None
+            and int(next_instruction.address) == end
+            and int(next_instruction.size) in valid_sizes
+        )
+
+    def exact_noop_entry_fallthrough(
+        instructions: list[Any],
+        path_mode: str,
+        cursor: int,
+    ) -> bool:
+        """Prove a side-effect-free entry veneer into the next exact entry."""
+
+        if cursor != end or not instructions or end not in symbol_by_address:
+            return False
+        for item in instructions:
+            if item.mnemonic == "nop":
+                continue
+            operands = list(getattr(item, "operands", ()))
+            if (
+                item.mnemonic != "mov"
+                or bool(getattr(item, "update_flags", False))
+                or len(operands) != 2
+                or operands[0].type != arm_const.ARM_OP_REG
+                or operands[1].type != arm_const.ARM_OP_REG
+                or operands[0].reg != operands[1].reg
+                or operands[0].reg == arm_const.ARM_REG_PC
+                or getattr(operands[1].shift, "type", 0)
+            ):
+                return False
+        mapping_kind = _mapping_kind_at(mappings, end)
+        if mapping_kind in {"a", "t"}:
+            expected_mode = "thumb" if mapping_kind == "t" else "arm"
+            if expected_mode != path_mode:
+                return False
+        if end >= section_start + int(section["sh_size"]):
+            return False
+        mode_flags, selected_features = _capstone_arm_mode(
+            capstone,
+            path_mode=path_mode,
+            architecture=architecture,
+        )
+        capstone_features.update(selected_features)
+        probe = capstone.Cs(capstone.CS_ARCH_ARM, mode_flags)
+        probe.detail = True
+        probe.skipdata = False
+        next_instruction = next(
+            probe.disasm(section.data()[end - section_start :], end), None
+        )
+        valid_sizes = {2, 4} if path_mode == "thumb" else {4}
+        return bool(
+            next_instruction is not None
+            and int(next_instruction.address) == end
+            and int(next_instruction.size) in valid_sizes
+        )
 
     mode = "thumb" if symbol.thumb else "arm"
     spans = _mapping_spans(
@@ -359,24 +549,28 @@ def _decode_reachable_known_mode(
         for entry in reversed(symbol.alternate_entries)
     ]
     worklist.append((symbol.address, mode, "function_entry"))
-    while worklist and error is None:
+    # A failed path blocks admission, but other independently reached paths
+    # still carry useful exact entry/state evidence. Never sweep past the
+    # failed instruction or invent a destination for an unresolved edge.
+    while worklist:
+        path_failed = False
         path_start, path_mode, path_source = worklist.pop()
         if not (symbol.address <= path_start < end):
             fail("local control-flow target is outside the candidate range")
-            break
+            continue
         required_alignment = 2 if path_mode == "thumb" else 4
         if path_start % required_alignment:
             fail(
                 f"{path_mode} control-flow entry at 0x{path_start:x} is not "
                 f"{required_alignment}-byte aligned"
             )
-            break
+            continue
         profile = _single_architecture_attribute(
             architecture, "TAG_CPU_ARCH_PROFILE"
         )
         if profile == 77 and path_mode != "thumb":
             fail("M-profile control flow cannot enter ARM state")
-            break
+            continue
         relative_start = path_start - symbol.address
         existing = roles[relative_start]
         if existing == "data":
@@ -384,7 +578,7 @@ def _decode_reachable_known_mode(
                 "control flow enters embedded data at offset "
                 f"{relative_start}"
             )
-            break
+            continue
         if existing == "code":
             if instruction_starts.get(path_start) != path_mode:
                 fail("control flow enters the middle of an instruction")
@@ -395,7 +589,7 @@ def _decode_reachable_known_mode(
             expected_mode = "thumb" if expected_mapping == "t" else "arm"
             if expected_mode != path_mode:
                 fail("control-flow state conflicts with an ARM mapping symbol")
-                break
+                continue
 
         cs_mode, selected_features = _capstone_arm_mode(
             capstone,
@@ -410,6 +604,9 @@ def _decode_reachable_known_mode(
         pending_it = 0
         decoded_any = False
         stopped = False
+        last_decoded_instruction: Any | None = None
+        path_instructions: list[Any] = []
+        constants = PathConstants(capstone, arm_const, body, symbol.address)
         for instruction in decoder.disasm(
             body[relative_start:], path_start
         ):
@@ -445,6 +642,8 @@ def _decode_reachable_known_mode(
             if not claim(address, size, "code", "reachable_control_flow"):
                 break
             decoded_any = True
+            last_decoded_instruction = instruction
+            path_instructions.append(instruction)
             instruction_starts[address] = path_mode
             entries.append(
                 _Entry(
@@ -458,6 +657,18 @@ def _decode_reachable_known_mode(
             )
 
             mnemonic = instruction.mnemonic.lower()
+            if address in control_targets:
+                constants.regs.clear()
+            constant_reads = constants.step(instruction, path_mode)
+            for read_address, read_size, producer_address in constant_reads:
+                if any(role is None for role in roles[read_address-symbol.address:read_address-symbol.address+read_size]):
+                    literal_proof_chains.append(
+                        (producer_address, address, read_address, read_size)
+                    )
+                if not claim(read_address, read_size, "data", "proved_register_relative_literal"):
+                    break
+            if path_failed:
+                break
             if pending_it:
                 it_followers.add(address)
                 pending_it -= 1
@@ -502,6 +713,18 @@ def _decode_reachable_known_mode(
             direct_target = _direct_control_target(
                 instruction, capstone, arm_const
             )
+            materialized_code_pointer = _pc_relative_thumb_code_pointer_target(
+                entries=entries,
+                body=body,
+                function_start=symbol.address,
+                function_end=end,
+                executable_sections=executable_sections,
+                control_targets=control_targets,
+                capstone=capstone,
+                arm_const=arm_const,
+            )
+            if materialized_code_pointer is not None:
+                targets.add(materialized_code_pointer)
             normalized_target = (
                 (direct_target & ~1)
                 if direct_target is not None and relocation is None
@@ -595,6 +818,20 @@ def _decode_reachable_known_mode(
             if normalized_target is not None and (
                 is_call or is_jump
             ):
+                if is_jump and not is_call and not symbol.address <= normalized_target < end:
+                    target_section = _section_containing(executable_sections, normalized_target)
+                    if target_section is not None and "plt" not in target_section[3].lower():
+                        # An edge into an independently known entry proves
+                        # state even when no whole-function tail ABI is known.
+                        # The merge boundary must never turn this into a new
+                        # function start.
+                        targets.add(_DiscoveredTarget(
+                            section_index=target_section[0],
+                            address=normalized_target,
+                            thumb=(target_mode == "thumb"),
+                            source="direct_branch_state",
+                            target_kind="existing_entry_state",
+                        ))
                 if symbol.address <= normalized_target < end:
                     control_targets.add(normalized_target)
                     worklist.append(
@@ -749,7 +986,51 @@ def _decode_reachable_known_mode(
                     jump_tables.append(table)
                     stopped = True
                     break
+            if path_mode == "arm" and instruction.id == arm_const.ARM_INS_ADD:
+                table = relative_switch(
+                    entries, body, symbol.address, end, capstone, arm_const
+                )
+                if table is not None:
+                    if not claim(table["table_address"], table["table_size"],
+                                 "data", "bounded_a32_relative_jump_table"):
+                        break
+                    for target in sorted(set(table["targets"]), reverse=True):
+                        control_targets.add(target)
+                        worklist.append((target, path_mode, "bounded_a32_relative_jump_table"))
+                    jump_tables.append(table)
+                    stopped = True
+                    break
+            if (
+                path_mode == "thumb"
+                and instruction.id == arm_const.ARM_INS_MOV
+                and len(instruction.operands) == 2
+                and instruction.operands[0].type == arm_const.ARM_OP_REG
+                and instruction.operands[0].reg == arm_const.ARM_REG_PC
+                and instruction.operands[1].type == arm_const.ARM_OP_REG
+            ):
+                table = thumb_relative_switch(
+                    entries, body, symbol.address, end, capstone, arm_const,
+                    read_loaded_u32,
+                    {
+                        symbol.address,
+                        *(item.address for item in symbol.alternate_entries),
+                    },
+                )
+                if table is not None:
+                    for target in sorted(set(table["targets"]), reverse=True):
+                        control_targets.add(target)
+                        worklist.append(
+                            (
+                                target,
+                                path_mode,
+                                "bounded_thumb_relative_jump_table",
+                            )
+                        )
+                    jump_tables.append(table)
+                    stopped = True
+                    break
             if _is_return_instruction(instruction, arm_const):
+                return_exits.add(address)
                 stack_return = _stack_return_details(instruction, arm_const)
                 if stack_return is not None:
                     stack_returns.append(
@@ -772,12 +1053,36 @@ def _decode_reachable_known_mode(
                     if normalized_target is not None
                     else None
                 )
-                if target_name and _base_symbol_name(
-                    target_name
-                ) in _KNOWN_NORETURN_CALLS:
+                target_is_noreturn = bool(
+                    _known_noreturn_call(target_name)
+                    or (
+                        normalized_target is not None
+                        and normalized_target in structural_noreturn_targets
+                    )
+                )
+                target_is_frame_exit = bool(
+                    normalized_target is not None
+                    and normalized_target in local_frame_exit_targets
+                )
+                if target_is_noreturn or target_is_frame_exit:
+                    if target_is_frame_exit:
+                        other_exits.add(address)
+                    else:
+                        noreturn_exits.add(address)
                     if not _instruction_is_conditional(
                         instruction, arm_const
                     ):
+                        unreachable_after_terminal_call.append(
+                            (
+                                address + size,
+                                path_mode,
+                                (
+                                    "unreachable_after_local_frame_exit"
+                                    if target_is_frame_exit
+                                    else "unreachable_after_noreturn"
+                                ),
+                            )
+                        )
                         if pending_it:
                             fail(
                                 "noreturn call terminates inside a Thumb IT sequence"
@@ -807,6 +1112,7 @@ def _decode_reachable_known_mode(
                             instruction.operands[0].reg
                         )
                         if target_register in {f"r{index}" for index in range(8)}:
+                            other_exits.add(address)
                             terminal_indirect_branches.append(
                                 {
                                     "instruction_offset": address - symbol.address,
@@ -821,6 +1127,24 @@ def _decode_reachable_known_mode(
                 if _instruction_is_conditional(instruction, arm_const):
                     cursor = address + size
                     continue
+                target_name = relocation or (
+                    symbol_by_address.get(normalized_target)
+                    if normalized_target is not None
+                    else None
+                )
+                if (
+                    _known_noreturn_call(target_name)
+                    or (
+                        normalized_target is not None
+                        and normalized_target in structural_noreturn_targets
+                    )
+                ):
+                    noreturn_exits.add(address)
+                elif (
+                    normalized_target is None
+                    or not symbol.address <= normalized_target < end
+                ):
+                    other_exits.add(address)
                 if pending_it:
                     fail("control flow terminates inside a Thumb IT sequence")
                     break
@@ -831,17 +1155,25 @@ def _decode_reachable_known_mode(
             if cursor == end:
                 break
 
-        if error is not None:
-            break
+        if path_failed:
+            continue
         if pending_it:
             fail("truncated Thumb IT sequence")
-            break
+            continue
         if not decoded_any:
             if path_source != "function_entry":
                 fail("direct control-flow target does not decode to an instruction")
             continue
         if not stopped:
             if cursor >= end:
+                if exact_shared_tail_fallthrough(
+                    last_decoded_instruction, path_mode, cursor
+                ) or exact_noop_entry_fallthrough(
+                    path_instructions, path_mode, cursor
+                ):
+                    other_exits.add(int(last_decoded_instruction.address))
+                    stopped = True
+                    continue
                 fail("reachable control flow falls through the function boundary")
             else:
                 fail(
@@ -849,8 +1181,42 @@ def _decode_reachable_known_mode(
                     f"{cursor - symbol.address}"
                 )
 
-    if error is None and control_targets & it_followers:
+    if control_targets & it_followers:
         fail("direct control flow enters the middle of a Thumb IT sequence")
+
+    for producer, consumer, _read_address, _read_size in literal_proof_chains:
+        for target in control_targets | {
+            entry.address for entry in symbol.alternate_entries
+        }:
+            if not producer < target <= consumer:
+                continue
+            alternate_data = None
+            if target < consumer:
+                alternate_data = _pc_literal_entry_has_exact_definition(
+                    entries=entries,
+                    target=target,
+                    consumer=consumer,
+                    read_size=_read_size,
+                    roles=roles,
+                    function_start=symbol.address,
+                    body_size=len(body),
+                    capstone=capstone,
+                    arm_const=arm_const,
+                )
+            if alternate_data is not None:
+                for literal_address in alternate_data:
+                    if not claim(
+                        literal_address,
+                        _read_size,
+                        "data",
+                        "alternate_entry_pc_relative_literal",
+                    ):
+                        break
+                continue
+            fail("register-relative literal proof has an alternate control-flow entry")
+            break
+        if error is not None:
+            break
 
     if error is None:
         alternate_addresses = {item.address for item in symbol.alternate_entries}
@@ -876,16 +1242,161 @@ def _decode_reachable_known_mode(
         )
         targets.update(admitted_tail_targets)
 
-    if error is None:
+    if jump_tables:
         for table in jump_tables:
+            if table.get("kind") == "thumb_relative_offset_table":
+                alternate_addresses = {
+                    item.address for item in symbol.alternate_entries
+                }
+                guard_branch = (
+                    symbol.address + int(table["guard_branch_offset"])
+                    if "guard_branch_offset" in table
+                    else None
+                )
+                guard_target = (
+                    symbol.address + int(table["guard_target_offset"])
+                    if "guard_target_offset" in table
+                    else None
+                )
+                protected_ranges = table["protected_ranges"]
+                equivalent_edges = {
+                    (
+                        symbol.address + int(item["guard_branch_offset"]),
+                        symbol.address + int(item["guard_target_offset"]),
+                    )
+                    for item in table.get("equivalent_guard_edges", [])
+                    if isinstance(item, dict)
+                    and "guard_branch_offset" in item
+                    and "guard_target_offset" in item
+                }
+                for target in sorted(
+                    control_targets
+                    | alternate_addresses
+                ):
+                    if not any(
+                        int(item["start"]) <= target < int(item["end"])
+                        for item in protected_ranges
+                    ):
+                        continue
+                    if target in alternate_addresses:
+                        fail(
+                            "Thumb relative jump-table proof has an alternate "
+                            "entry inside its protected chain"
+                        )
+                        targets.clear()
+                        break
+                    if target == guard_target and guard_branch is not None:
+                        incoming = []
+                        for candidate in entries:
+                            ins = candidate.instruction
+                            if candidate.kind != "instruction" or ins is None:
+                                continue
+                            direct = _direct_control_target(
+                                ins, capstone, arm_const
+                            )
+                            if direct is not None and (direct & ~1) == target:
+                                incoming.append(candidate.address)
+                        if incoming == [guard_branch]:
+                            continue
+                    equivalent = [
+                        (branch, edge_target)
+                        for branch, edge_target in equivalent_edges
+                        if edge_target == target
+                    ]
+                    if equivalent:
+                        incoming = []
+                        for candidate in entries:
+                            ins = candidate.instruction
+                            if candidate.kind != "instruction" or ins is None:
+                                continue
+                            direct = _direct_control_target(
+                                ins, capstone, arm_const
+                            )
+                            if direct is not None and (direct & ~1) == target:
+                                incoming.append(candidate.address)
+                        if any(incoming == [branch] for branch, _ in equivalent):
+                            continue
+                    if _thumb_equivalent_guard_reentry(
+                        entries=entries,
+                        target=target,
+                        dispatch=symbol.address + int(
+                            table["instruction_offset"]
+                        ),
+                        table=table,
+                        capstone=capstone,
+                        arm_const=arm_const,
+                    ):
+                        continue
+                    fail(
+                        "Thumb relative jump-table proof has an alternate "
+                        "control-flow entry"
+                    )
+                    targets.clear()
+                    break
+                if path_failed:
+                    break
+                continue
+            if table.get("kind") == "a32_relative_offset_table":
+                valid = True
+                positions = {entry.address: index for index, entry in enumerate(entries)}
+                dispatch_position = positions[symbol.address + table["instruction_offset"]]
+                guard_branch = (
+                    symbol.address + int(table["guard_branch_offset"])
+                    if "guard_branch_offset" in table
+                    else None
+                )
+                guard_target = (
+                    symbol.address + int(table["guard_target_offset"])
+                    if "guard_target_offset" in table
+                    else None
+                )
+                protected_ranges = table.get("protected_ranges") or [
+                    {
+                        "start": int(table["protected_start"]),
+                        "end": int(table["protected_end"]) + 1,
+                    }
+                ]
+                for target in sorted(control_targets | {item.address for item in symbol.alternate_entries}):
+                    if not any(
+                        int(item["start"]) <= target < int(item["end"])
+                        for item in protected_ranges
+                    ):
+                        continue
+                    if target == guard_target and guard_branch is not None:
+                        incoming = []
+                        for candidate in entries:
+                            ins = candidate.instruction
+                            if candidate.kind != "instruction" or ins is None:
+                                continue
+                            direct = _direct_control_target(
+                                ins, capstone, arm_const
+                            )
+                            if direct is not None and (direct & ~1) == target:
+                                incoming.append(candidate.address)
+                        if incoming == [guard_branch]:
+                            continue
+                    position = positions.get(target)
+                    suffix = relative_switch(
+                        entries[position:dispatch_position+1] if position is not None else [],
+                        body, symbol.address, end, capstone, arm_const,
+                        _linear_fallback=False,
+                    )
+                    if suffix is None or any(suffix[key] != table[key] for key in ("table_address", "table_size", "targets")):
+                        fail("relative jump-table proof has an alternate control-flow entry")
+                        # No descendant of this invalid dispatch may supply
+                        # new function starts or ISA-state constraints.
+                        targets.clear()
+                        valid = False
+                        break
+                if not valid:
+                    break
+                continue
             if table.get("kind") != "a32_add_pc_branch_veneers":
                 continue
-            protected = {
-                int(table["bound_instruction_offset"]),
-                int(table["instruction_offset"]),
-                int(table["default_target"]) - symbol.address,
-                *(int(item) for item in table["target_offsets"]),
-            }
+            # Re-entering CMP establishes the guard again; a direct entry
+            # into a fixed branch veneer does not use the index. Only the
+            # computed dispatcher depends on the preceding comparison.
+            protected = {int(table["instruction_offset"])}
             incoming = sorted(
                 offset
                 for offset in protected
@@ -897,6 +1408,192 @@ def _decode_reachable_known_mode(
                     f"control-flow entry at offset {incoming[0]}"
                 )
                 break
+
+    # Some old ARM runtimes retain a linearized cold tail after a call whose
+    # ABI contract is non-returning.  It is not reachable from the function's
+    # entry, but it is still an exact ISA-state-owned range.  Sweep only from
+    # those proven no-return continuations, preserving already proved literal
+    # data and linker padding.  This keeps the no-return rule structural while
+    # preventing the dead tail from becoming an unexplained ownership hole.
+    for tail_start, tail_mode, tail_evidence in sorted(
+        set(unreachable_after_terminal_call)
+    ):
+        cursor = tail_start
+        decoder_mode, selected_features = _capstone_arm_mode(
+            capstone,
+            path_mode=tail_mode,
+            architecture=architecture,
+        )
+        capstone_features.update(selected_features)
+        decoder = capstone.Cs(capstone.CS_ARCH_ARM, decoder_mode)
+        decoder.detail = True
+        decoder.skipdata = False
+        data_seen = False
+        while cursor < end:
+            relative = cursor - symbol.address
+            if relative < 0 or relative >= len(roles):
+                break
+            if roles[relative] == "data":
+                data_seen = True
+                cursor += 1
+                continue
+            if roles[relative] == "code":
+                cursor += 1
+                continue
+            if data_seen and not any(
+                symbol.address + offset in control_targets
+                for offset in range(relative, len(roles))
+            ):
+                claim(
+                    cursor,
+                    end - cursor,
+                    "data",
+                    (
+                        "unreachable_literal_pool_after_local_frame_exit"
+                        if tail_evidence
+                        == "unreachable_after_local_frame_exit"
+                        else "unreachable_literal_pool_after_noreturn"
+                    ),
+                )
+                break
+            instruction = next(
+                decoder.disasm(body[relative:], cursor), None
+            )
+            if instruction is None:
+                raw = body[relative:]
+                padding = _padding_evidence(raw, tail_mode)
+                if padding:
+                    claim(cursor, end - cursor, "padding", padding)
+                break
+            size = int(instruction.size)
+            valid_sizes = {2, 4} if tail_mode == "thumb" else {4}
+            if (
+                int(instruction.address) != cursor
+                or size not in valid_sizes
+                or cursor + size > end
+                or any(
+                    item == "data"
+                    for item in roles[relative:relative + size]
+                )
+            ):
+                break
+            if not claim(
+                cursor,
+                size,
+                "code",
+                tail_evidence,
+            ):
+                break
+            entries.append(
+                _Entry(
+                    address=cursor,
+                    size=size,
+                    kind="instruction",
+                    mode=tail_mode,
+                    instruction=instruction,
+                    evidence=tail_evidence,
+                )
+            )
+            instruction_starts.setdefault(cursor, tail_mode)
+            cursor += size
+
+    # A validated runtime-object correspondence may carry the compiler's
+    # mapping-symbol partition for the exact function-sized range.  This is
+    # independent instruction/data evidence for bytes that recursive descent
+    # cannot reach; it is never inferred from successful disassembly.
+    if error is None and symbol.runtime_layout:
+        layout_cursor = 0
+        for region in symbol.runtime_layout:
+            region_start = int(region.offset)
+            region_end = region_start + int(region.size)
+            if (
+                region_start != layout_cursor
+                or region.size <= 0
+                or region_end > len(body)
+                or region.kind not in {"arm", "thumb", "data"}
+            ):
+                fail("runtime object mapping layout is malformed")
+                break
+            layout_cursor = region_end
+            existing = roles[region_start:region_end]
+            if (
+                region.kind == "data"
+                and any(role == "code" for role in existing)
+            ) or (
+                region.kind in {"arm", "thumb"}
+                and any(role == "data" for role in existing)
+            ):
+                fail("runtime object mapping layout contradicts decoded roles")
+                break
+            cursor = region_start
+            while cursor < region_end:
+                if roles[cursor] is not None:
+                    cursor += 1
+                    continue
+                gap_end = cursor + 1
+                while gap_end < region_end and roles[gap_end] is None:
+                    gap_end += 1
+                address = symbol.address + cursor
+                if region.kind == "data":
+                    claim(
+                        address,
+                        gap_end - cursor,
+                        "data",
+                        "runtime_object_mapping_data",
+                    )
+                    cursor = gap_end
+                    continue
+                decoder_mode, selected_features = _capstone_arm_mode(
+                    capstone,
+                    path_mode=region.kind,
+                    architecture=architecture,
+                )
+                capstone_features.update(selected_features)
+                decoder = capstone.Cs(capstone.CS_ARCH_ARM, decoder_mode)
+                decoder.detail = True
+                decoder.skipdata = False
+                decoded = list(
+                    decoder.disasm(body[cursor:gap_end], address)
+                )
+                if (
+                    not decoded
+                    or sum(int(item.size) for item in decoded) != gap_end - cursor
+                    or any(
+                        int(item.size) not in (
+                            {2, 4} if region.kind == "thumb" else {4}
+                        )
+                        for item in decoded
+                    )
+                ):
+                    fail("runtime object mapped code does not decode exactly")
+                    break
+                for instruction in decoded:
+                    claim(
+                        int(instruction.address),
+                        int(instruction.size),
+                        "code",
+                        "runtime_object_mapping_code",
+                    )
+                    entries.append(
+                        _Entry(
+                            address=int(instruction.address),
+                            size=int(instruction.size),
+                            kind="instruction",
+                            mode=region.kind,
+                            instruction=instruction,
+                            evidence="runtime_object_mapping_code",
+                        )
+                    )
+                    instruction_starts.setdefault(
+                        int(instruction.address), region.kind
+                    )
+                cursor = gap_end
+            if error is not None:
+                break
+        # A validated object function may be a strict prefix of a coalesced
+        # linked candidate. Its mapping spans still classify that exact prefix;
+        # the suffix remains unowned until separate boundary/state evidence is
+        # established.
 
     if error is None:
         pic_global_references = _prove_indexed_pc_got_references(
@@ -932,6 +1629,22 @@ def _decode_reachable_known_mode(
                         data=raw,
                         evidence=padding,
                     )
+                )
+            elif (
+                gap_start > 0
+                and gap_end < len(roles)
+                and roles[gap_start - 1] == "data"
+                and roles[gap_end] == "data"
+                and role_evidence[gap_start - 1] == "pc_relative_literal"
+                and role_evidence[gap_end] == "pc_relative_literal"
+                and gap_start % 4 == 0
+                and (gap_end - gap_start) % 4 == 0
+            ):
+                claim(
+                    symbol.address + gap_start,
+                    gap_end - gap_start,
+                    "data",
+                    "bounded_pc_relative_literal_island",
                 )
             else:
                 consumed = sum(item == "code" for item in roles)
@@ -971,6 +1684,20 @@ def _decode_reachable_known_mode(
     )
     entries.sort(key=lambda item: (item.address, item.kind))
     regions = _evidence_regions(roles, role_evidence)
+    local_noreturn_entries = _prove_local_noreturn_entries(
+        entries=entries,
+        function_start=symbol.address,
+        function_end=end,
+        relocations=relocations,
+        symbol_by_address=symbol_by_address,
+        known_noreturn_addresses=structural_noreturn_targets,
+        capstone=capstone,
+        arm_const=arm_const,
+    )
+    proved_noreturn = bool(
+        error is None
+        and symbol.address in local_noreturn_entries
+    )
     evidence = {
         "identity": _candidate_entry_evidence(symbol)["identity"],
         "boundary": {
@@ -1002,8 +1729,31 @@ def _decode_reachable_known_mode(
         "direct_tail_edges": tail_edges,
         "terminal_indirect_branches": terminal_indirect_branches,
         "stack_returns": stack_returns,
+        "control_exit_summary": {
+            "proved_noreturn": proved_noreturn,
+            "local_noreturn_entry_offsets": sorted(
+                address - symbol.address
+                for address in local_noreturn_entries
+                if address != symbol.address
+            ),
+            "return_instruction_offsets": sorted(
+                address - symbol.address for address in return_exits
+            ),
+            "noreturn_instruction_offsets": sorted(
+                address - symbol.address for address in noreturn_exits
+            ),
+            "other_exit_instruction_offsets": sorted(
+                address - symbol.address for address in other_exits
+            ),
+            "proof": (
+                "all_reachable_exits_are_exact_noreturn_calls_or_tails"
+                if proved_noreturn
+                else "not_proved"
+            ),
+        },
         "pic_global_references": pic_global_references,
         "regions": regions,
+        **({"decode_failures": sorted(failure_reasons)} if failure_reasons else {}),
         "coverage": {
             "range_size": len(body),
             "explained_size": sum(item is not None for item in roles),
@@ -1222,6 +1972,8 @@ def _seed_confidence(source: str) -> str:
         return "exact_aapcs_tail_edge"
     if source == "a32_mov_lr_pc_direct_call":
         return "exact_legacy_direct_call_edge"
+    if source == "pc_relative_thumb_code_pointer":
+        return "exact_pc_relative_thumb_code_pointer"
     if source in {"symbol", "zero_sized_symbol"}:
         return "exact_symbol_table_entry"
     return "exact_structural_evidence"
@@ -1550,7 +2302,7 @@ def _candidate_ownership_contract(symbol: _Symbol) -> dict[str, Any]:
             (
                 f"{item['offset']}:{item['mode']}:{item['name']}:"
                 + "+".join(
-                    str(proof.get("entry_digest", ""))
+                    str(proof.get("entry_digest") or proof.get("archive_sha256", ""))
                     for proof in item["isa_state_proofs"]
                 )
             )
@@ -1828,7 +2580,10 @@ def _padding_evidence(raw: bytes, mode: str) -> str | None:
     if all(value == 0xD4 for value in raw):
         return "llvm_lld_trap_fill"
     patterns = (
-        (bytes.fromhex("00bf"),)
+        (
+            bytes.fromhex("00bf"),
+            bytes.fromhex("c046"),
+        )
         if mode == "thumb"
         else (
             bytes.fromhex("00f020e3"),
@@ -1841,6 +2596,122 @@ def _padding_evidence(raw: bytes, mode: str) -> str | None:
         ):
             return "architectural_nop_padding"
     return None
+
+
+def _pc_relative_thumb_code_pointer_target(
+    *,
+    entries: list[_Entry],
+    body: bytes,
+    function_start: int,
+    function_end: int,
+    executable_sections: list[tuple[int, int, int, str]],
+    control_targets: set[int],
+    capstone: Any,
+    arm_const: Any,
+) -> _DiscoveredTarget | None:
+    """Recover an exact out-of-function Thumb pointer from LDR/add-PC.
+
+    Old Thumb PIC code commonly loads a literal offset and later adds the
+    architectural PC, leaving bit zero set to carry Thumb state.  Requiring
+    one uninterrupted basic-block chain with no intervening destination write,
+    an in-function literal, an odd executable result, and an out-of-function
+    target avoids using decoder preference as ISA evidence.
+    """
+
+    if len(entries) < 2:
+        return None
+    consumer = entries[-1]
+    second = consumer.instruction
+    if (
+        second is None
+        or consumer.mode != "thumb"
+        or second.mnemonic.lower() != "add"
+        or _instruction_is_conditional(second, arm_const)
+        or len(second.operands) != 2
+    ):
+        return None
+    add_destination, add_pc = second.operands
+    if (
+        add_destination.type != arm_const.ARM_OP_REG
+        or add_pc.type != arm_const.ARM_OP_REG
+        or add_pc.reg != arm_const.ARM_REG_PC
+    ):
+        return None
+    destination_register = second.reg_name(add_destination.reg)
+
+    producer: _Entry | None = None
+    next_address = consumer.address
+    for index in range(len(entries) - 2, -1, -1):
+        candidate = entries[index]
+        first = candidate.instruction
+        if (
+            first is None
+            or candidate.mode != "thumb"
+            or candidate.address + candidate.size != next_address
+            or first.group(capstone.CS_GRP_CALL)
+            or first.group(capstone.CS_GRP_JUMP)
+        ):
+            break
+        try:
+            _, raw_written = first.regs_access()
+        except Exception:
+            return None
+        written = {
+            first.reg_name(register) for register in raw_written
+        }
+        if destination_register in written:
+            producer = candidate
+            break
+        next_address = candidate.address
+    if producer is None or producer.instruction is None:
+        return None
+    first = producer.instruction
+    if (
+        first.mnemonic.lower() != "ldr"
+        or first.writeback
+        or _instruction_is_conditional(first, arm_const)
+        or len(first.operands) != 2
+    ):
+        return None
+    destination, memory = first.operands
+    if (
+        destination.type != arm_const.ARM_OP_REG
+        or first.reg_name(destination.reg) != destination_register
+        or memory.type != arm_const.ARM_OP_MEM
+        or memory.mem.base != arm_const.ARM_REG_PC
+        or memory.mem.index
+        or _memory_width(first) != 4
+        or any(
+            producer.address < target <= consumer.address
+            for target in control_targets
+        )
+    ):
+        return None
+    literal_address = _pc_literal_address(first, "thumb", arm_const)
+    if literal_address is None:
+        return None
+    literal_offset = literal_address - function_start
+    if literal_offset < 0 or literal_offset + 4 > len(body):
+        return None
+    offset = int.from_bytes(
+        body[literal_offset : literal_offset + 4], "little", signed=False
+    )
+    raw_target = (consumer.address + 4 + offset) & 0xFFFFFFFF
+    if not raw_target & 1:
+        return None
+    target = raw_target & ~1
+    if function_start <= target < function_end:
+        return None
+    section = _section_containing(executable_sections, target)
+    if section is None or "plt" in section[3].lower():
+        return None
+    return _DiscoveredTarget(
+        section_index=section[0],
+        address=target,
+        thumb=True,
+        source="pc_relative_thumb_code_pointer",
+        target_kind="function_pointer_entry",
+    )
 
 
 def _data_entries_from_roles(
@@ -1910,6 +2781,362 @@ def _evidence_regions(
     return result
 
 
+def _thumb_equivalent_guard_reentry(
+    *,
+    entries: list[_Entry],
+    target: int,
+    dispatch: int,
+    table: dict[str, Any],
+    capstone: Any,
+    arm_const: Any,
+) -> bool:
+    """Reprove a loop guard that enters the exact proved Thumb chain start."""
+
+    protected_ranges = table.get("protected_ranges") or []
+    protected_starts = {
+        int(item["start"])
+        for item in protected_ranges
+        if isinstance(item, dict)
+        and "start" in item
+        and "end" in item
+    }
+    if target not in protected_starts:
+        return False
+    instructions = {
+        entry.address: entry
+        for entry in entries
+        if entry.kind == "instruction" and entry.instruction is not None
+    }
+    protected = {
+        address
+        for address, entry in instructions.items()
+        if any(
+            int(item["start"]) <= address < int(item["end"])
+            for item in protected_ranges
+            if isinstance(item, dict)
+        )
+    }
+    index_register = table.get("index_register")
+    maximum_index = table.get("maximum_index")
+    if not all(
+        isinstance(item, int)
+        for item in (
+            index_register,
+            maximum_index,
+            table.get("base_register"),
+        )
+    ):
+        return False
+
+    def direct_target(instruction: Any) -> int | None:
+        values = [
+            int(operand.imm) & ~1
+            for operand in instruction.operands
+            if operand.type == arm_const.ARM_OP_IMM
+        ]
+        return values[0] if len(values) == 1 else None
+
+    incoming = []
+    for entry in instructions.values():
+        instruction = entry.instruction
+        if (
+            instruction is not None
+            and instruction.group(capstone.CS_GRP_JUMP)
+            and direct_target(instruction) == target
+        ):
+            incoming.append(entry)
+    if not incoming:
+        return False
+
+    # Re-entry is valid only if every direct incoming edge re-establishes the
+    # same bound.  Finding one good guard must not hide a second bypass edge.
+    for branch_entry in incoming:
+        branch = branch_entry.instruction
+        if (
+            branch is None
+            or branch.id != arm_const.ARM_INS_B
+            or branch.cc not in {arm_const.ARM_CC_LS, arm_const.ARM_CC_LO}
+            or direct_target(branch) != target
+        ):
+            return False
+        compare_entry = next(
+            (
+                entry for entry in instructions.values()
+                if entry.address + entry.size == branch_entry.address
+            ),
+            None,
+        )
+        compare = compare_entry.instruction if compare_entry else None
+        if (
+            compare is None
+            or compare.id != arm_const.ARM_INS_CMP
+            or compare.cc not in {
+                arm_const.ARM_CC_AL,
+                arm_const.ARM_CC_INVALID,
+            }
+            or len(compare.operands) != 2
+            or compare.operands[0].type != arm_const.ARM_OP_REG
+            or int(compare.operands[0].reg) != index_register
+            or compare.operands[1].type != arm_const.ARM_OP_IMM
+            or int(compare.operands[1].imm) != maximum_index
+        ):
+            return False
+
+    cursor = target
+    seen: set[int] = set()
+    while cursor != dispatch:
+        if cursor in seen or cursor not in instructions:
+            return False
+        seen.add(cursor)
+        entry = instructions[cursor]
+        instruction = entry.instruction
+        if instruction is None or cursor not in protected:
+            return False
+        if (
+            instruction.group(capstone.CS_GRP_CALL)
+            or instruction.group(capstone.CS_GRP_JUMP)
+        ):
+            return False
+        cursor += entry.size
+    return True
+
+
+def _pc_literal_entry_has_exact_definition(
+    *,
+    entries: list[_Entry],
+    target: int,
+    consumer: int,
+    read_size: int,
+    roles: list[str | None],
+    function_start: int,
+    body_size: int,
+    capstone: Any,
+    arm_const: Any,
+) -> set[int] | None:
+    """Prove an alternate entry rebuilt the literal base before its use."""
+
+    instructions = {
+        entry.address: entry
+        for entry in entries
+        if entry.kind == "instruction" and entry.instruction is not None
+    }
+    consumer_entry = instructions.get(consumer)
+    if (
+        consumer_entry is None
+        or consumer_entry.instruction is None
+        or consumer_entry.mode != "arm"
+        or read_size <= 0
+    ):
+        return None
+    memory_operands = [
+        operand
+        for operand in consumer_entry.instruction.operands
+        if operand.type == arm_const.ARM_OP_MEM
+        and operand.mem.base != arm_const.ARM_REG_PC
+    ]
+    if (
+        len(memory_operands) != 1
+        or memory_operands[0].mem.index
+        or consumer_entry.instruction.writeback
+    ):
+        return None
+    memory = memory_operands[0]
+    base = memory.mem.base
+    incoming = []
+    for entry in instructions.values():
+        instruction = entry.instruction
+        if instruction is None or not instruction.group(capstone.CS_GRP_JUMP):
+            continue
+        target_values = [
+            int(operand.imm) & ~1
+            for operand in instruction.operands
+            if operand.type == arm_const.ARM_OP_IMM
+        ]
+        if len(target_values) == 1 and target_values[0] == target:
+            incoming.append(entry)
+    if not incoming:
+        return None
+
+    predecessors = {
+        entry.address + entry.size: entry for entry in instructions.values()
+    }
+    direct_entries = {
+        int(operand.imm) & ~1
+        for entry in instructions.values()
+        if entry.instruction is not None
+        and entry.instruction.group(capstone.CS_GRP_JUMP)
+        for operand in entry.instruction.operands
+        if operand.type == arm_const.ARM_OP_IMM
+    }
+    alternate_addresses: set[int] = set()
+    for source in incoming:
+        base_values: set[int] | None = None
+        adjustments = {0}
+        cursor = source.address
+        for _ in range(64):
+            if cursor != source.address and cursor in direct_entries:
+                return None
+            predecessor = predecessors.get(cursor)
+            if (
+                predecessor is None
+                or predecessor.instruction is None
+                or predecessor.mode != "arm"
+            ):
+                break
+            instruction = predecessor.instruction
+            try:
+                _, written = instruction.regs_access()
+            except Exception:
+                return None
+            if base in set(written):
+                exact_pc_definition = (
+                    instruction.id
+                    in {arm_const.ARM_INS_ADD, arm_const.ARM_INS_SUB}
+                    and not _instruction_is_conditional(
+                        instruction, arm_const
+                    )
+                    and len(instruction.operands) == 3
+                    and instruction.operands[0].type
+                    == arm_const.ARM_OP_REG
+                    and instruction.operands[0].reg == base
+                    and instruction.operands[1].type
+                    == arm_const.ARM_OP_REG
+                    and instruction.operands[1].reg
+                    == arm_const.ARM_REG_PC
+                    and instruction.operands[2].type
+                    == arm_const.ARM_OP_IMM
+                )
+                conditional_adjustment = (
+                    instruction.id
+                    in {arm_const.ARM_INS_ADD, arm_const.ARM_INS_SUB}
+                    and _instruction_is_conditional(instruction, arm_const)
+                    and len(instruction.operands) == 3
+                    and instruction.operands[0].type
+                    == arm_const.ARM_OP_REG
+                    and instruction.operands[0].reg == base
+                    and instruction.operands[1].type
+                    == arm_const.ARM_OP_REG
+                    and instruction.operands[1].reg == base
+                    and instruction.operands[2].type
+                    == arm_const.ARM_OP_IMM
+                )
+                if conditional_adjustment:
+                    immediate = int(instruction.operands[2].imm)
+                    delta = (
+                        -immediate
+                        if instruction.id == arm_const.ARM_INS_SUB
+                        else immediate
+                    )
+                    expanded = adjustments | {
+                        value + delta for value in adjustments
+                    }
+                    if len(expanded) > 64:
+                        return None
+                    adjustments = expanded
+                    cursor = predecessor.address
+                    continue
+                if not exact_pc_definition:
+                    return None
+                immediate = int(instruction.operands[2].imm)
+                base_value = instruction.address + 8
+                if instruction.id == arm_const.ARM_INS_SUB:
+                    base_value -= immediate
+                else:
+                    base_value += immediate
+                base_values = {
+                    (
+                        base_value
+                        + adjustment
+                    )
+                    & 0xFFFFFFFF
+                    for adjustment in adjustments
+                }
+                break
+            if (
+                instruction.group(capstone.CS_GRP_CALL)
+                or instruction.group(capstone.CS_GRP_JUMP)
+            ):
+                break
+            cursor = predecessor.address
+        if base_values is None:
+            return None
+
+        # Revalidate the short alternate suffix as an exact transfer of the
+        # recovered base. Conditional self-adjustments preserve both values;
+        # any other write, control transfer, or undecodable byte poisons the
+        # proof rather than guessing which value reaches the consumer.
+        cursor = target
+        while cursor < consumer:
+            if cursor != target and cursor in direct_entries:
+                return None
+            entry = instructions.get(cursor)
+            if (
+                entry is None
+                or entry.instruction is None
+                or entry.mode != "arm"
+            ):
+                return None
+            instruction = entry.instruction
+            try:
+                _, written = instruction.regs_access()
+            except Exception:
+                return None
+            if base in set(written):
+                if not (
+                    instruction.id
+                    in {arm_const.ARM_INS_ADD, arm_const.ARM_INS_SUB}
+                    and len(instruction.operands) == 3
+                    and instruction.operands[0].type
+                    == arm_const.ARM_OP_REG
+                    and instruction.operands[0].reg == base
+                    and instruction.operands[1].type
+                    == arm_const.ARM_OP_REG
+                    and instruction.operands[1].reg == base
+                    and instruction.operands[2].type
+                    == arm_const.ARM_OP_IMM
+                ):
+                    return None
+                immediate = int(instruction.operands[2].imm)
+                delta = (
+                    -immediate
+                    if instruction.id == arm_const.ARM_INS_SUB
+                    else immediate
+                )
+                adjusted = {
+                    (value + delta) & 0xFFFFFFFF
+                    for value in base_values
+                }
+                if _instruction_is_conditional(instruction, arm_const):
+                    adjusted |= base_values
+                if len(adjusted) > 64:
+                    return None
+                base_values = adjusted
+            if (
+                instruction.group(capstone.CS_GRP_CALL)
+                or instruction.group(capstone.CS_GRP_JUMP)
+            ):
+                return None
+            cursor += entry.size
+        if cursor != consumer:
+            return None
+
+        effective_addresses = {
+            (value + int(memory.mem.disp)) & 0xFFFFFFFF
+            for value in base_values
+        }
+        for found in effective_addresses:
+            relative = found - function_start
+            if not 0 <= relative <= body_size - read_size:
+                return None
+            if any(
+                item == "code"
+                for item in roles[relative : relative + read_size]
+            ):
+                return None
+            alternate_addresses.add(found)
+    return alternate_addresses
+
+
 def _mapping_spans(
     *, start: int, end: int, mappings: list[_Mapping], fallback: str
 ) -> list[tuple[int, int, str]]:
@@ -1953,6 +3180,267 @@ def _direct_control_target(
         if operand.type == arm_const.ARM_OP_IMM:
             return int(operand.imm)
     return None
+
+
+def _prove_local_frame_exit_entries(
+    *,
+    entries: list[_Entry],
+    function_start: int,
+    function_end: int,
+    relocations: dict[int, str],
+    symbol_by_address: dict[int, str],
+    known_noreturn_addresses: set[int] | frozenset[int],
+    capstone: Any,
+    arm_const: Any,
+) -> set[int]:
+    """Prove internal call targets that exit through the owner's saved PC.
+
+    GCC sometimes emits ``BL`` to a shared block that consumes the current
+    function frame and returns with its entry-saved PC.  Such a call cannot
+    reach its link-register continuation.  Require a canonical owner LR save,
+    reject any reachable nested LR save, and require every reachable return
+    to load PC from the existing stack frame.
+    """
+
+    instructions = {
+        entry.address: entry
+        for entry in entries
+        if entry.kind == "instruction" and entry.instruction is not None
+    }
+    first = instructions.get(function_start)
+    saved = _multi_stack_registers(first, store=True) if first else None
+    if not saved or "lr" not in saved:
+        return set()
+    candidates: set[int] = set()
+    for entry in instructions.values():
+        instruction = entry.instruction
+        if instruction is None or not instruction.group(capstone.CS_GRP_CALL):
+            continue
+        target = _direct_control_target(instruction, capstone, arm_const)
+        normalized = int(target) & ~1 if target is not None else None
+        if normalized is not None and function_start < normalized < function_end:
+            candidates.add(normalized)
+
+    proved: set[int] = set()
+
+    def saves_link_register(entry: _Entry) -> bool:
+        registers = _multi_stack_registers(entry, store=True)
+        if registers and "lr" in registers:
+            return True
+        instruction = entry.instruction
+        if instruction is None or not instruction.mnemonic.lower().startswith("str"):
+            return False
+        operands = list(getattr(instruction, "operands", ()))
+        return bool(
+            operands
+            and operands[0].type == arm_const.ARM_OP_REG
+            and instruction.reg_name(operands[0].reg).lower() == "lr"
+        )
+
+    def evaluate(start: int) -> bool:
+        worklist = [start]
+        visited: set[int] = set()
+        saw_terminal = False
+        while worklist:
+            address = worklist.pop()
+            if address in visited:
+                continue
+            visited.add(address)
+            entry = instructions.get(address)
+            if entry is None or entry.instruction is None:
+                return False
+            instruction = entry.instruction
+            next_address = address + entry.size
+            conditional = _instruction_is_conditional(instruction, arm_const)
+            if saves_link_register(entry):
+                return False
+            if _is_return_instruction(instruction, arm_const):
+                restored = _multi_stack_registers(entry, store=False)
+                stack_exit = bool(
+                    (restored and "pc" in restored)
+                    or _stack_return_details(instruction, arm_const) is not None
+                )
+                if not stack_exit:
+                    return False
+                saw_terminal = True
+                if conditional:
+                    worklist.append(next_address)
+                continue
+
+            is_call = instruction.group(capstone.CS_GRP_CALL)
+            is_jump = instruction.group(capstone.CS_GRP_JUMP)
+            relocation = _relocation_for_instruction(
+                relocations, address, entry.size
+            )
+            direct = _direct_control_target(instruction, capstone, arm_const)
+            normalized = int(direct) & ~1 if direct is not None else None
+            target_name = relocation or (
+                symbol_by_address.get(normalized)
+                if normalized is not None
+                else None
+            )
+            target_is_terminal = bool(
+                _known_noreturn_call(target_name)
+                or normalized in known_noreturn_addresses
+                or normalized in proved
+            )
+            if is_call:
+                if target_is_terminal:
+                    saw_terminal = True
+                    if conditional:
+                        worklist.append(next_address)
+                else:
+                    worklist.append(next_address)
+                continue
+            if is_jump:
+                if normalized is None:
+                    return False
+                if function_start <= normalized < function_end:
+                    worklist.append(normalized)
+                elif target_is_terminal:
+                    saw_terminal = True
+                else:
+                    return False
+                if conditional:
+                    worklist.append(next_address)
+                continue
+            if _writes_pc_indirectly(instruction, arm_const):
+                return False
+            if next_address >= function_end:
+                return False
+            worklist.append(next_address)
+        return saw_terminal
+
+    changed = True
+    while changed:
+        changed = False
+        for candidate in sorted(candidates - proved):
+            if evaluate(candidate):
+                proved.add(candidate)
+                changed = True
+    return proved
+
+
+def _prove_local_noreturn_entries(
+    *,
+    entries: list[_Entry],
+    function_start: int,
+    function_end: int,
+    relocations: dict[int, str],
+    symbol_by_address: dict[int, str],
+    known_noreturn_addresses: set[int] | frozenset[int],
+    capstone: Any,
+    arm_const: Any,
+) -> set[int]:
+    """Prove function/local-call entries whose reachable exits cannot return.
+
+    This is a bounded CFG fixed point over already decoded instruction
+    boundaries. Missing successors, ordinary returns, unresolved indirect
+    control flow, and external tails all fail closed. Calls are assumed to
+    return until their exact target has independently joined the fixed point.
+    """
+
+    instructions = {
+        entry.address: entry
+        for entry in entries
+        if entry.kind == "instruction" and entry.instruction is not None
+    }
+    candidates = {function_start}
+    for entry in instructions.values():
+        instruction = entry.instruction
+        if instruction is None or not instruction.group(capstone.CS_GRP_CALL):
+            continue
+        target = _direct_control_target(instruction, capstone, arm_const)
+        if target is None:
+            continue
+        normalized = int(target) & ~1
+        if function_start <= normalized < function_end:
+            candidates.add(normalized)
+
+    proved: set[int] = set()
+
+    def evaluate(start: int) -> bool:
+        worklist = [start]
+        visited: set[int] = set()
+        saw_noreturn = False
+        while worklist:
+            address = worklist.pop()
+            if address in visited:
+                continue
+            visited.add(address)
+            entry = instructions.get(address)
+            if entry is None or entry.instruction is None:
+                return False
+            instruction = entry.instruction
+            next_address = address + entry.size
+            conditional = _instruction_is_conditional(
+                instruction, arm_const
+            )
+            if _is_return_instruction(instruction, arm_const):
+                return False
+
+            is_call = instruction.group(capstone.CS_GRP_CALL)
+            is_jump = instruction.group(capstone.CS_GRP_JUMP)
+            relocation = _relocation_for_instruction(
+                relocations, address, entry.size
+            )
+            direct = _direct_control_target(
+                instruction, capstone, arm_const
+            )
+            normalized = int(direct) & ~1 if direct is not None else None
+            target_name = relocation or (
+                symbol_by_address.get(normalized)
+                if normalized is not None
+                else None
+            )
+            target_is_noreturn = bool(
+                _known_noreturn_call(target_name)
+                or (
+                    normalized is not None
+                    and (
+                        normalized in known_noreturn_addresses
+                        or normalized in proved
+                    )
+                )
+            )
+
+            if is_call:
+                if target_is_noreturn:
+                    saw_noreturn = True
+                    if conditional:
+                        worklist.append(next_address)
+                else:
+                    worklist.append(next_address)
+                continue
+
+            if is_jump:
+                if normalized is None:
+                    return False
+                if function_start <= normalized < function_end:
+                    worklist.append(normalized)
+                elif target_is_noreturn:
+                    saw_noreturn = True
+                else:
+                    return False
+                if conditional:
+                    worklist.append(next_address)
+                continue
+
+            if _writes_pc_indirectly(instruction, arm_const):
+                return False
+            if next_address >= function_end:
+                return False
+            worklist.append(next_address)
+        return saw_noreturn
+
+    changed = True
+    while changed:
+        changed = False
+        for candidate in sorted(candidates - proved):
+            if evaluate(candidate):
+                proved.add(candidate)
+                changed = True
+    return proved
 
 
 def _pc_literal_address(

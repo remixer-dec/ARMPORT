@@ -591,11 +591,19 @@ def write_arm_ehabi_only_elf(path: Path) -> None:
     path.write_bytes(image)
 
 
-def write_arm_call_elf(path: Path) -> None:
+def write_arm_call_elf(
+    path: Path,
+    *,
+    caller: str = "caller",
+    callee: str = "helper",
+    tail: bytes = b"",
+) -> None:
     """Write an ARM ET_REL where a BL relocation names an undefined helper."""
 
-    text = bytes.fromhex("feffffeb1eff2fe1")
-    string_table = b"\x00$a\x00caller\x00helper\x00"
+    caller_name = caller.encode()
+    callee_name = callee.encode()
+    text = bytes.fromhex("feffffeb1eff2fe1") + tail
+    string_table = b"\x00$a\x00" + caller_name + b"\x00" + callee_name + b"\x00"
     section_names = (
         b"\x00.text\x00.rel.text\x00.symtab\x00.strtab\x00.shstrtab\x00"
     )
@@ -615,7 +623,7 @@ def write_arm_call_elf(path: Path) -> None:
             struct.pack("<IIIBBH", 1, 0, 0, 0, 0, 1),
             struct.pack(
                 "<IIIBBH",
-                string_table.index(b"caller"),
+                string_table.index(caller_name),
                 0,
                 len(text),
                 (1 << 4) | 2,
@@ -624,7 +632,7 @@ def write_arm_call_elf(path: Path) -> None:
             ),
             struct.pack(
                 "<IIIBBH",
-                string_table.index(b"helper"),
+                string_table.index(callee_name),
                 0,
                 0,
                 (1 << 4) | 0,
@@ -731,6 +739,151 @@ def write_arm_call_elf(path: Path) -> None:
     image[symtab_offset : symtab_offset + len(symtab)] = symtab
     image[strtab_offset : strtab_offset + len(string_table)] = string_table
     image[shstrtab_offset : shstrtab_offset + len(section_names)] = section_names
+    image[
+        section_header_offset : section_header_offset + len(section_headers)
+    ] = section_headers
+    path.write_bytes(image)
+
+
+def write_arm_runtime_unwind_elf(
+    path: Path,
+    *,
+    unwind_word: int = 0x80B0B0B0,
+    robust: bool = True,
+) -> None:
+    """Write a relocatable ARM function with code and inline EHABI metadata."""
+
+    tail = bytes.fromhex("0000a0e10000a0e10000a0e1") if robust else b""
+    text = bytes.fromhex("feffffeb1eff2fe1") + tail
+    exidx = struct.pack("<II", 0, unwind_word)
+    rel_text = struct.pack("<II", 0, (3 << 8) | 28)
+    rel_exidx = struct.pack("<II", 0, (2 << 8) | 42)
+    strings = b"\x00$a\x00caller\x00helper\x00"
+    section_names = (
+        b"\x00.text\x00.ARM.exidx\x00.rel.text\x00.rel.ARM.exidx\x00"
+        b".symtab\x00.strtab\x00.shstrtab\x00"
+    )
+    names = {
+        name: section_names.index(name.encode())
+        for name in (
+            ".text",
+            ".ARM.exidx",
+            ".rel.text",
+            ".rel.ARM.exidx",
+            ".symtab",
+            ".strtab",
+            ".shstrtab",
+        )
+    }
+    symtab = b"".join(
+        [
+            b"\x00" * 16,
+            struct.pack("<IIIBBH", strings.index(b"$a"), 0, 0, 0, 0, 1),
+            struct.pack(
+                "<IIIBBH",
+                strings.index(b"caller"),
+                0,
+                len(text),
+                (1 << 4) | 2,
+                0,
+                1,
+            ),
+            struct.pack(
+                "<IIIBBH",
+                strings.index(b"helper"),
+                0,
+                0,
+                (1 << 4) | 0,
+                0,
+                0,
+            ),
+        ]
+    )
+    payloads = {
+        ".text": text,
+        ".ARM.exidx": exidx,
+        ".rel.text": rel_text,
+        ".rel.ARM.exidx": rel_exidx,
+        ".symtab": symtab,
+        ".strtab": strings,
+        ".shstrtab": section_names,
+    }
+    alignments = {
+        ".text": 4,
+        ".ARM.exidx": 4,
+        ".rel.text": 4,
+        ".rel.ARM.exidx": 4,
+        ".symtab": 4,
+        ".strtab": 1,
+        ".shstrtab": 1,
+    }
+    ordered = list(payloads)
+    offsets: dict[str, int] = {}
+    cursor = 52
+    for name in ordered:
+        cursor = _align(cursor, alignments[name])
+        offsets[name] = cursor
+        cursor += len(payloads[name])
+    section_header_offset = _align(cursor, 4)
+    ident = b"\x7fELF" + bytes([1, 1, 1, 0, 0]) + b"\x00" * 7
+    header = struct.pack(
+        "<16sHHIIIIIHHHHHH",
+        ident,
+        1,
+        40,
+        1,
+        0,
+        0,
+        section_header_offset,
+        0x05000000,
+        52,
+        0,
+        0,
+        40,
+        len(ordered) + 1,
+        ordered.index(".shstrtab") + 1,
+    )
+
+    def sh(
+        name: str,
+        section_type: int,
+        flags: int,
+        *,
+        link: int = 0,
+        info: int = 0,
+        entry_size: int = 0,
+    ) -> bytes:
+        return struct.pack(
+            "<IIIIIIIIII",
+            names[name],
+            section_type,
+            flags,
+            0,
+            offsets[name],
+            len(payloads[name]),
+            link,
+            info,
+            alignments[name],
+            entry_size,
+        )
+
+    section_headers = b"".join(
+        [
+            b"\x00" * 40,
+            sh(".text", 1, 0x6),
+            sh(".ARM.exidx", 0x70000001, 0x82, link=1, entry_size=8),
+            sh(".rel.text", 9, 0, link=5, info=1, entry_size=8),
+            sh(".rel.ARM.exidx", 9, 0, link=5, info=2, entry_size=8),
+            sh(".symtab", 2, 0, link=6, info=2, entry_size=16),
+            sh(".strtab", 3, 0),
+            sh(".shstrtab", 3, 0),
+        ]
+    )
+    image = bytearray(section_header_offset + len(section_headers))
+    image[: len(header)] = header
+    for name, payload in payloads.items():
+        start = offsets[name]
+        image[start : start + len(payload)] = payload
     image[
         section_header_offset : section_header_offset + len(section_headers)
     ] = section_headers

@@ -70,6 +70,11 @@ class ProcessLauncher:
             "PYTHONHASHSEED": "0",
             "LC_ALL": "C.UTF-8",
             "LANG": "C.UTF-8",
+            # Child campaign tools may still emit stdout progress for the
+            # supervising sink, but only the integration parent publishes to
+            # the remote dashboard.  Standalone invocations do not receive
+            # this marker and retain their own remote reporting.
+            "MPROJ_INTEGRATION_CHILD": "1",
         }
         for name in ("TMPDIR", "LD_LIBRARY_PATH"):
             if name in os.environ:

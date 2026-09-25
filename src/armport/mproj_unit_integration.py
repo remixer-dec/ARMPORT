@@ -8,8 +8,8 @@ import os
 import sys
 import tempfile
 import time
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 from typing import Any, BinaryIO
 
@@ -803,7 +803,11 @@ class FreezePlan:
     prior_exact_pcs: int
 
 
-def build_freeze_plan(config: IntegrationConfig) -> FreezePlan:
+def build_freeze_plan(
+    config: IntegrationConfig,
+    *,
+    progress_callback: Callable[[str, int, int], None] | None = None,
+) -> FreezePlan:
     validate_mproj_unit_priority_plan(
         read_json(config.artifact_path("baseline_priority_plan"))
     )
@@ -913,7 +917,9 @@ def build_freeze_plan(config: IntegrationConfig) -> FreezePlan:
         denominator=int(accepted["denominator"]),
     )
     promoted_prior = validate_mproj_accepted_verification_unit_evidence(
-        units=prior_units, evidence=prior_evidence
+        units=prior_units,
+        evidence=prior_evidence,
+        progress_callback=progress_callback,
     )
     prior_pcs = {
         instruction.identity
@@ -1068,9 +1074,14 @@ def execute_integration_run(
     )
     from armport.mproj_integration_reporting import (
         ModelStatusReporter,
+        StableStageProgress,
         integration_total_progress,
         load_integration_state,
+        plan_validation_progress_callback,
         render_model_status,
+        phase_label,
+        stage_label,
+        stage_number_for,
     )
     from armport.progress_reporting import ProgressReporter
     from armport.mproj_integration_stages import (
@@ -1087,8 +1098,9 @@ def execute_integration_run(
     )
     target = "canary-campaign" if through == "canary" else "full-campaign"
     target_index = RUN_STAGES.index(target)
+    stage_order = ("plan",) + RUN_STAGES[: target_index + 1]
     total_progress = lambda state: integration_total_progress(
-        state, task_count=target_index + 1
+        state, task_count=len(stage_order), target=through
     )
     fresh = not output.exists()
     resumed_stage: str | None = None
@@ -1099,17 +1111,31 @@ def execute_integration_run(
         config, stage="plan", status="running", completed=0, total=0,
         retries=0, sequence=0, checkpoint=None,
     )
-    print(render_model_status(initial_state) + " phase=validate-frozen-inputs", flush=True)
+    initial_state = replace(initial_state, phase="validate-frozen-inputs")
+    print(
+        render_model_status(initial_state, target=through),
+        flush=True,
+    )
     remote_progress.report(
-        stage="plan",
-        phase="validate-frozen-inputs",
+        stage=stage_label("plan", target=through),
+        phase=phase_label("plan", "validate-frozen-inputs"),
         progress=0,
         uptime=0,
         cpus_active=0,
         cpus_total=1,
         total_progress_all_tasks=0,
     )
-    freeze_plan = build_freeze_plan(config)
+    freeze_plan = build_freeze_plan(
+        config,
+        progress_callback=plan_validation_progress_callback(
+            remote_progress,
+            interval_seconds=float(config.group("reporting")["progress_seconds"]),
+            report_overall=True,
+            stable_progress=True,
+            overall_span=100.0 / len(stage_order),
+            stage_number=stage_number_for("plan", target=through),
+        ),
+    )
     if fresh:
         final_root = validate_output_path(config, output)
         active_root = staging_namespace(final_root)
@@ -1193,6 +1219,7 @@ def execute_integration_run(
                     interval_seconds=float(config.group("reporting")["progress_seconds"]),
                     remote=remote_progress,
                     total_progress=total_progress,
+                    target=through,
                 )
                 reporter.publish(failed, force=True)
                 raise IntegrationGateBlocked(stage)
@@ -1219,6 +1246,7 @@ def execute_integration_run(
                     ),
                     remote=remote_progress,
                     total_progress=total_progress,
+                    target=through,
                 )
                 reporter.publish(
                     _integration_state(
@@ -1243,6 +1271,7 @@ def execute_integration_run(
                 interval_seconds=float(config.group("reporting")["progress_seconds"]),
                 remote=remote_progress,
                 total_progress=total_progress,
+                target=through,
             )
             running = _integration_state(
                 config, stage=stage, status="running", completed=0, total=0,
@@ -1254,23 +1283,20 @@ def execute_integration_run(
             class SupervisedSink:
                 def __init__(self) -> None:
                     self.last_progress: IntegrationState | None = None
+                    self.composer = StableStageProgress(stage)
 
                 def emit(self, event: Mapping[str, Any]) -> None:
                     journal.emit(event)
                     if event.get("kind") != "progress":
                         return
+                    composed = self.composer.update(event)
                     progress_state = IntegrationState(
-                        # Resume binds the top-level stage; phase explains the
-                        # active denominator and forward/reverse progress resets.
+                        # The phase remains diagnostic.  The fixed-denominator
+                        # compositor owns both current-stage counters.
                         stage=stage,
                         phase=str(event.get("phase", event.get("stage", stage))),
                         status="running",
-                        progress=ProgressSnapshot(
-                            items_completed=int(event["items_completed"]),
-                            items_total=int(event["items_total"]),
-                            work_completed=int(event["work_completed"]),
-                            work_total=int(event["work_total"]),
-                        ),
+                        progress=composed,
                         resources=ResourceSnapshot(
                             active_workers=int(event["active_workers"]),
                             effective_cores=int(event["effective_cores"]),
@@ -1575,6 +1601,7 @@ def execute_integration_run(
                     interval_seconds=float(config.group("reporting")["progress_seconds"]),
                     remote=remote_progress,
                     total_progress=total_progress,
+                    target=through,
                 )
                 reporter.publish(failed, force=True)
                 if fresh:

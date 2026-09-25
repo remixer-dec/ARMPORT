@@ -185,6 +185,7 @@ def execute_mproj_verification_unit_campaign(
     retain_executions: bool = True,
     execution_cache: MprojExecutionCache | None = None,
     unit_result_cache: MprojUnitResultCache | None = None,
+    unit_result_cache_read: bool = True,
     execution_artifact_mode: str = "full", gc_engine_budget: int = 16,
 ) -> MprojVerificationUnitCampaign:
     """Execute a campaign and return its fully materialized canonical result."""
@@ -192,7 +193,9 @@ def execute_mproj_verification_unit_campaign(
         runner=runner, units=units, anchors=anchors, master_seed=master_seed,
         instruction_limit=instruction_limit, execution_sink=execution_sink,
         retain_executions=retain_executions, execution_cache=execution_cache,
-        unit_result_cache=unit_result_cache, execution_artifact_mode=execution_artifact_mode,
+        unit_result_cache=unit_result_cache,
+        unit_result_cache_read=unit_result_cache_read,
+        execution_artifact_mode=execution_artifact_mode,
         gc_engine_budget=gc_engine_budget,
     )
 
@@ -210,6 +213,7 @@ def _execute_mproj_verification_unit_campaign(
     retain_executions: bool = True,
     execution_cache: MprojExecutionCache | None = None,
     unit_result_cache: MprojUnitResultCache | None = None,
+    unit_result_cache_read: bool = True,
     execution_artifact_mode: str = "full",
     _result_sink: Callable | None = None,
     _progress_sink: Callable[[int, int], None] | None = None,
@@ -238,6 +242,10 @@ def _execute_mproj_verification_unit_campaign(
     ):
         raise MprojCacheError(
             "MPROJ_UNIT_CAMPAIGN: unit-result cache requires identity streaming"
+        )
+    if not unit_result_cache_read and unit_result_cache is None:
+        raise MprojCacheError(
+            "MPROJ_UNIT_CAMPAIGN: write-only result cache requires a cache"
         )
     anchor_values = tuple(anchors)
     anchors_by_id = {item.anchor_id: item for item in anchor_values}
@@ -465,43 +473,45 @@ def _execute_mproj_verification_unit_campaign(
             )
             unit_cache_key = MprojUnitResultCacheKey.create(plan)
             cache_accepted = False
-            for cached_unit, cache_kind in unit_result_cache.candidates(
-                unit_cache_key,
-                source_guest_pcs=(
-                    instruction.guest_pc for instruction in unit.source_instructions
-                ),
-            ):
-                try:
-                    _accept_cached_unit_result(
-                        record=cached_unit,
-                        unit=unit,
-                        runner=runner,
-                        differential_contract_id=harness.contract_id,
-                        execution_sink=execution_sink,
-                        witnesses=streamed_witnesses,
-                        proofs=streamed_proofs,
-                        execution_errors=execution_errors,
-                        compatible_backend_rebind=cache_kind == "compatible",
-                    )
-                except (MprojCacheError, KeyError, TypeError, ValueError):
-                    unit_result_cache.reject_loaded(
-                        key=unit_cache_key, compatible=cache_kind == "compatible",
-                        recovered=cache_kind == "recovered",
-                    )
-                else:
-                    if cache_kind != "compatible" and any(
-                        witness.get("schema_version")
-                        != MPROJ_UNIT_CAMPAIGN_SCHEMA_VERSION
-                        or witness.get("campaign_version")
-                        != MPROJ_UNIT_CAMPAIGN_VERSION
-                        for witness in cached_unit["witnesses"]
-                    ):
-                        # An exact execution plan can outlive the campaign's
-                        # artifact format. Retain reuse, but require a fresh
-                        # determinism reference for normalized legacy records.
-                        unit_result_cache.artifact_rebind_hits += 1
-                    cache_accepted = True
-                    break
+            if unit_result_cache_read:
+                for cached_unit, cache_kind in unit_result_cache.candidates(
+                    unit_cache_key,
+                    source_guest_pcs=(
+                        instruction.guest_pc for instruction in unit.source_instructions
+                    ),
+                ):
+                    try:
+                        _accept_cached_unit_result(
+                            record=cached_unit,
+                            unit=unit,
+                            runner=runner,
+                            differential_contract_id=harness.contract_id,
+                            execution_sink=execution_sink,
+                            witnesses=streamed_witnesses,
+                            proofs=streamed_proofs,
+                            execution_errors=execution_errors,
+                            compatible_backend_rebind=cache_kind == "compatible",
+                        )
+                    except (MprojCacheError, KeyError, TypeError, ValueError):
+                        unit_result_cache.reject_loaded(
+                            key=unit_cache_key,
+                            compatible=cache_kind == "compatible",
+                            recovered=cache_kind == "recovered",
+                        )
+                    else:
+                        if cache_kind != "compatible" and any(
+                            witness.get("schema_version")
+                            != MPROJ_UNIT_CAMPAIGN_SCHEMA_VERSION
+                            or witness.get("campaign_version")
+                            != MPROJ_UNIT_CAMPAIGN_VERSION
+                            for witness in cached_unit["witnesses"]
+                        ):
+                            # An exact execution plan can outlive the campaign's
+                            # artifact format. Retain reuse, but require a fresh
+                            # determinism reference for normalized legacy records.
+                            unit_result_cache.artifact_rebind_hits += 1
+                        cache_accepted = True
+                        break
             if cache_accepted:
                 continue
         for obligation in unit.required_state_obligations:

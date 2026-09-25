@@ -131,7 +131,11 @@ class PrioritizeAdapter(BaseAdapter):
         ]
         if self.config.group("campaign").get("purpose", "coverage") == "qualification":
             argv.append("--include-zero-marginal")
-        result = self.launcher.run(argv, attempt_root=context.attempt_root)
+        result = self.launcher.run(
+            argv,
+            attempt_root=context.attempt_root,
+            progress_callback=event_sink.emit,
+        )
         plan = read_json(output)
         validate_mproj_unit_priority_plan(plan)
         expected_units = int(self.config.group("static_gate")["expected_units"])
@@ -213,4 +217,3 @@ class StaticPlanAdapter(BaseAdapter):
             self._artifact(context, "static.execution_plans", plans),
         ), key=lambda item: item.role))
         return StageCandidate(gate, artifacts, result.attempts - 1)
-
