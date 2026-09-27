@@ -34,8 +34,8 @@ tests pass.
 Progress can be mirrored to a local or remote log service by setting `LOG_SERVER`
 to its base URL, for example `LOG_SERVER=http://127.0.0.1:8765`. When
 `LOG_SERVER` is unset, the sender probes these defaults in order and uses the
-first healthy service: `http://192.168.227.208:8765`, then
-`http://192.168.64.1:8765`. An explicit `LOG_SERVER` is used by itself. The
+first healthy service: `http://192.168.64.1:8765`, then
+`http://host.docker.internal:8765`. An explicit `LOG_SERVER` is used by itself. The
 shared progress sender probes `GET /health` once, then posts each progress
 update to `POST /progress` using the `ProgressReport` contract. Remote failures
 are best-effort: they are bounded and disable further remote attempts without
