@@ -476,6 +476,7 @@ def _execute_shard(
     execution_artifact_mode: str,
     unit_result_cache: Path | None,
     unit_result_cache_baseline_plans: Path | None,
+    unit_result_cache_write_only: bool,
     disable_unit_result_cache: bool,
     progress_seconds: float,
     instruction_limit: int,
@@ -542,6 +543,8 @@ def _execute_shard(
         command.append("--disable-unit-result-cache")
     elif unit_result_cache is not None:
         command.extend(("--unit-result-cache", str(unit_result_cache)))
+        if unit_result_cache_write_only:
+            command.append("--unit-result-cache-write-only")
         if unit_result_cache_baseline_plans is not None:
             command.extend(
                 (
@@ -595,7 +598,10 @@ def _run_phase(
     arguments: dict[str, Any],
 ) -> dict[str, Any]:
     phase_started = time.monotonic()
-    remote_progress = ProgressReporter(
+    # During orchestration the parent integration reporter owns the one
+    # remote stream.  The coordinator still prints aggregate stdout events
+    # for ProcessLauncher to consume; standalone runs keep remote reporting.
+    remote_progress = None if os.environ.get("MPROJ_INTEGRATION_CHILD") == "1" else ProgressReporter(
         script_name="mproj-unit-campaign-run",
         started_at=phase_started,
     )
@@ -611,6 +617,7 @@ def _run_phase(
     if force_fresh:
         worker_arguments["unit_result_cache"] = None
         worker_arguments["unit_result_cache_baseline_plans"] = None
+        worker_arguments["unit_result_cache_write_only"] = False
     resource_failures: list[int] = []
     other_failures: list[tuple[int, Exception]] = []
     shard_work = {
@@ -728,18 +735,19 @@ def _run_phase(
             f"elapsed_seconds={now - phase_started:.3f}",
             flush=True,
         )
-        remote_progress.report(
-            stage="campaign",
-            phase=phase,
-            progress=item_percent,
-            uptime=now - phase_started,
-            eta=eta,
-            cpus_active=active_workers,
-            cpus_total=effective_cores,
-            cache_hits=cache_counts["hits"],
-            cache_misses=cache_counts["misses"],
-            total_progress_all_tasks=work_percent,
-        )
+        if remote_progress is not None:
+            remote_progress.report(
+                stage="campaign",
+                phase=phase,
+                progress=item_percent,
+                uptime=now - phase_started,
+                eta=eta,
+                cpus_active=active_workers,
+                cpus_total=effective_cores,
+                cache_hits=cache_counts["hits"],
+                cache_misses=cache_counts["misses"],
+                total_progress_all_tasks=work_percent,
+            )
         last_progress = now
 
     def execute(index: int) -> tuple[int, bool]:
@@ -1317,6 +1325,11 @@ def main() -> int:
         action="store_true",
         help="execute every forward unit fresh without reading or writing the result cache",
     )
+    parser.add_argument(
+        "--unit-result-cache-write-only",
+        action="store_true",
+        help="execute every forward unit fresh and append only complete cache records",
+    )
     parser.add_argument("--regression-corpus-manifest", type=Path)
     parser.add_argument("--regression-suite-manifest", type=Path)
     parser.add_argument("--prior-accepted-units", type=Path)
@@ -1343,6 +1356,9 @@ def main() -> int:
         configured = read_json(cache_config)
         if configured.get("enabled") is True:
             args.unit_result_cache = Path(str(configured["path"]))
+            args.unit_result_cache_write_only = (
+                configured.get("read_policy") == "write_only"
+            )
             if configured.get("baseline_plans") is not None:
                 args.unit_result_cache_baseline_plans = Path(
                     str(configured["baseline_plans"])
@@ -1364,6 +1380,9 @@ def main() -> int:
             {
                 "schema_version": 1,
                 "enabled": True,
+                "read_policy": (
+                    "write_only" if args.unit_result_cache_write_only else "read_write"
+                ),
                 "path": str(args.unit_result_cache),
                 "baseline_plans": (
                     str(args.unit_result_cache_baseline_plans)
@@ -1379,6 +1398,13 @@ def main() -> int:
         parser.error(
             "--disable-unit-result-cache conflicts with unit-result cache options"
         )
+    if args.unit_result_cache_write_only and args.unit_result_cache is None:
+        parser.error("write-only unit-result cache requires --unit-result-cache")
+    if (
+        args.unit_result_cache_write_only
+        and args.unit_result_cache_baseline_plans is not None
+    ):
+        parser.error("write-only unit-result cache cannot use baseline plans")
     if (
         args.unit_result_cache_baseline_plans is not None
         and args.unit_result_cache is None
@@ -1559,6 +1585,7 @@ def main() -> int:
         "unit_result_cache_baseline_plans": (
             args.unit_result_cache_baseline_plans
         ),
+        "unit_result_cache_write_only": args.unit_result_cache_write_only,
         "disable_unit_result_cache": args.disable_unit_result_cache,
         "shard_work": {
             int(item["shard_index"]): max(

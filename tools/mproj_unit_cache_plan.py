@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
@@ -189,7 +190,7 @@ def main() -> int:
     runtime_sha256 = sha256_file(args.runtime)
     setup_seconds = time.monotonic() - setup_started
     build_started = time.monotonic()
-    remote_progress = ProgressReporter(
+    remote_progress = None if os.environ.get("MPROJ_INTEGRATION_CHILD") == "1" else ProgressReporter(
         script_name="mproj-unit-cache-plan",
         started_at=build_started,
     )
@@ -204,7 +205,8 @@ def main() -> int:
             f"cache_rejected=0 elapsed_seconds={elapsed:.3f}",
             flush=True,
         )
-        remote_progress.report(
+        if remote_progress is not None:
+            remote_progress.report(
             stage="static-plan",
             phase="build",
             progress=(0.0 if total <= 0 else completed * 100.0 / total),
@@ -216,7 +218,7 @@ def main() -> int:
             total_progress_all_tasks=(
                 0.0 if total <= 0 else completed * 100.0 / total
             ),
-        )
+            )
 
     records_by_ordinal: dict[int, dict[str, Any]] = {}
     plan_diagnostics = {

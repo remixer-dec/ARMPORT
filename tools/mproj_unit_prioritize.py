@@ -18,6 +18,20 @@ from armport.mproj_verification_ir import (
 )
 
 
+def _progress(phase: str, completed: int, total: int) -> None:
+    """Emit one coordinator-readable aggregate event; no remote side effect."""
+
+    percent = 100.0 if total <= 0 else min(100.0, completed * 100.0 / total)
+    print(
+        f"stage=prioritize.{phase} status=running "
+        f"items={completed}/{total} progress={percent:.1f}% "
+        f"work={percent:.1f}% work_items={completed}/{total} "
+        "cores=1/1 retries=0 cache_hits=0 cache_misses=0 "
+        "cache_rejected=0",
+        flush=True,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("units", type=Path)
@@ -49,6 +63,9 @@ def main() -> int:
         promoted = validate_mproj_accepted_verification_unit_evidence(
             units=prior,
             evidence=evidence,
+            progress_callback=lambda phase, completed, total: _progress(
+                f"covered-{phase}", completed, total
+            ),
         )
         for unit in promoted.values():
             covered.extend(unit.source_instructions)
@@ -86,6 +103,7 @@ def main() -> int:
         },
         unit_limit=args.unit_limit,
         include_zero_marginal=args.include_zero_marginal,
+        progress_callback=_progress,
     )
     write_json(args.output, plan)
     print(

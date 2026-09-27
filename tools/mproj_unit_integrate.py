@@ -11,6 +11,7 @@ from armport.mproj_integration_contracts import MprojIntegrationContractError
 from armport.mproj_bridge import MprojCacheError
 from armport.mproj_integration_reporting import (
     load_integration_state,
+    plan_validation_progress_callback,
     render_model_status,
 )
 from armport.mproj_integration_scheduler import InsufficientIntegrationMemory
@@ -26,6 +27,7 @@ from armport.mproj_unit_integration import (
     load_integration_config,
 )
 from armport.mproj_integration_stages import IntegrationToolFailure
+from armport.progress_reporting import ProgressReporter
 
 
 EXIT_INVALID_STATE = 3
@@ -90,7 +92,30 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = load_integration_config(args.config)
         if args.command == "plan":
-            print(compact_plan(config, build_freeze_plan(config)))
+            remote = ProgressReporter(script_name="mproj-unit-integrate")
+            remote.report(
+                stage="plan",
+                phase="load-frozen-inputs",
+                progress=0,
+                cpus_active=1,
+                cpus_total=1,
+                total_progress_all_tasks=0,
+            )
+            callback = plan_validation_progress_callback(
+                remote,
+                interval_seconds=float(config.group("reporting")["progress_seconds"]),
+                stable_progress=True,
+            )
+            plan_result = build_freeze_plan(config, progress_callback=callback)
+            remote.report(
+                stage="plan",
+                phase="complete",
+                progress=100,
+                cpus_active=0,
+                cpus_total=1,
+                total_progress_all_tasks=100,
+            )
+            print(compact_plan(config, plan_result))
         elif args.command == "run":
             execute_integration_run(
                 config, output=args.output, through=args.through

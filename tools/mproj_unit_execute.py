@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -88,6 +89,11 @@ def main() -> int:
         help="force fresh forward execution even in identity artifact mode",
     )
     parser.add_argument(
+        "--unit-result-cache-write-only",
+        action="store_true",
+        help="execute fresh and append complete results without cache reads",
+    )
+    parser.add_argument(
         "--execution-artifact-mode",
         choices=("full", "identity"),
         default="full",
@@ -117,6 +123,13 @@ def main() -> int:
         or args.unit_result_cache_baseline_plans is not None
     ):
         parser.error("disabled unit-result cache cannot have cache inputs")
+    if args.unit_result_cache_write_only and args.unit_result_cache is None:
+        parser.error("write-only unit-result cache requires --unit-result-cache")
+    if (
+        args.unit_result_cache_write_only
+        and args.unit_result_cache_baseline_plans is not None
+    ):
+        parser.error("write-only unit-result cache cannot use baseline plans")
     if (args.shard_count is None) != (args.shard_index is None):
         parser.error("--shard-count and --shard-index must be supplied together")
     if args.shard_count is not None and (
@@ -183,7 +196,7 @@ def main() -> int:
         if item.get("anchor_id") in required_anchor_ids
     )
     progress_started = time.monotonic()
-    remote_progress = ProgressReporter(
+    remote_progress = None if os.environ.get("MPROJ_INTEGRATION_CHILD") == "1" else ProgressReporter(
         script_name="mproj-unit-execute",
         started_at=progress_started,
     )
@@ -212,7 +225,8 @@ def main() -> int:
                 "elapsed_seconds": round(now - progress_started, 3),
             },
         )
-        remote_progress.report(
+        if remote_progress is not None:
+            remote_progress.report(
             stage="unit-execute",
             phase="reverse" if args.reverse else "forward",
             progress=(0.0 if total <= 0 else completed * 100.0 / total),
@@ -222,7 +236,7 @@ def main() -> int:
             total_progress_all_tasks=(
                 0.0 if total <= 0 else completed * 100.0 / total
             ),
-        )
+            )
         last_progress = now
 
     with CanonicalJsonlSpool(
@@ -266,6 +280,7 @@ def main() -> int:
             gc_engine_budget=args.gc_engine_budget,
             execution_cache=execution_cache,
             unit_result_cache=unit_result_cache,
+            unit_result_cache_read=not args.unit_result_cache_write_only,
             execution_artifact_mode=args.execution_artifact_mode,
             _progress_sink=publish_progress,
         )
