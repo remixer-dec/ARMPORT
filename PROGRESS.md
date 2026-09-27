@@ -1,3 +1,828 @@
+## 2026-09-26: v43 campaign accepted and exact coverage regenerated
+
+The passed v43 full campaign was accepted through
+`tools/mproj_unit_campaign_accept.py` into the new namespace
+`armport-workspace/runs/mbexp-static-v43-qualification-accepted-20260926/`.
+The prior v17 accepted ledger remains unchanged. The protected acceptance
+validated 2,871/2,871 units and 7,064/7,064 promoted exact PCs; those PCs were
+already present in the prior ledger, so the marginal gain is 0 and accepted
+Mproj coverage remains 184,660/840,289 (21.975773%) under the corrected v43
+denominator. The regenerated combined view is 198,828/884,480 (22.479649%),
+with 99,004 accepted unit and evidence records. No product-frontier
+translation or linking was started.
+
+## 2026-09-26: v43 full qualification campaign passed
+
+The validated v43 namespace was resumed through the full campaign with the
+remote progress logger. The final `full-campaign` stage passed in 513.551
+seconds with eight workers, zero retries, zero resource failures, and no cache
+misses or rejected entries.
+
+The canonical campaign state reports 2,871/2,871 units and 7,064/7,064 exact
+PCs promoted, 100% forward coverage, byte-identical reverse artifacts, and
+byte-identical deterministic merged artifacts. The namespace is therefore a
+passed qualification campaign, not merely a canary result. No acceptance-ledger
+append or product-frontier translation was started.
+
+## 2026-09-26: v43 fresh qualification canary passed
+
+The fresh namespace
+`armport-workspace/runs/mbexp-static-v43-qualification-integration-v3-20260926/`
+completed through canary with `LOG_SERVER=http://<reporter-host>:8765`.
+All eight stages passed: plan, freeze, prioritize, static-plan, state-delta,
+semantic-preflight, canary-freeze, and canary-campaign. The canary covered
+3,000 units with no infrastructure retries or resource failures.
+
+The optimized semantic-preflight stage completed in 672.350 seconds, down from
+the previous 2,713.642 seconds. It used the eight-worker ceiling and completed
+both production forward/reverse plus cached-order with 2,729 cache hits and no
+cache misses or rejected entries. The complete canary qualification took
+approximately 43 minutes and ended with status `passed`.
+
+The full-cohort campaign was not launched automatically after canary; the
+validated namespace is ready for the separate `--through campaign` resume.
+
+## 2026-09-26: incremental semantic-preflight memory reset
+
+One additional optimization was completed in the dominant production
+forward/reverse path; no qualification run or remote-device work was started.
+Historical production-shape metrics attribute about 3,195 aggregate CPU-seconds
+across forward and reverse to shared-memory reset, more than either ARM32 or
+AArch64 execution alone. The reset previously rebuilt the large writable-ELF
+logical baseline and revisited every materialized ELF page for every concrete
+case.
+
+The Unicorn owner now tracks content-dirty and permission-changed pages. A
+same-layout reset visits only those pages plus concrete-state overlay pages,
+while preserving full restoration for changed inputs, sparse ELF pages,
+fault-protected pages, patches, and non-owned engines. The large writable-ELF
+baseline is reused while the exact patch overlay is unchanged and rebuilt when
+that overlay changes. Aggregate counters report candidate/skipped reset pages
+and logical-baseline rebuild/reuse without changing cache identities or
+canonical evidence.
+
+The focused memory-mapping, memory-fault, exit-contract, review-boundary, and
+Unicorn-overhead suites pass: 36 tests run, 34 passed and two optional tests
+skipped. Compilation and whitespace checks pass. Fresh end-to-end timing remains
+deliberately deferred to the already documented validation run.
+
+## 2026-09-26: ARM32 remote-offload feasibility checkpoint
+
+`AUTO_T5.md` was applied to the proposed semantic-preflight offload. The
+result is recorded in the bounded, identity-free
+`reports/auto-t5-decision.json`; no remote-device benchmark or campaign run was
+started in this pass.
+
+The current Android worker cannot execute the v43 campaign workload. It exposes
+only the qualified fixed scalar ARM32 fixture, while every production unit in
+the frozen cohort uses FP/vector state and almost all also require memory and
+fault observations. Consequently, the current endpoint can offload zero
+production campaign units without a new executor contract.
+
+The smaller directed-recipe preflight is not a useful first integration target.
+The historical 316-case check completes locally in about 15.966 seconds, and
+the current v43 qualification path skips it entirely. Even making that older
+check free could save at most 0.829% of the historical 1,926.487-second
+semantic-preflight stage, well below AUTO_T5's 20% promotion threshold. The
+decision is therefore `NO_GO_LOW_IMPACT`, not a claim that remote acceleration
+is impossible.
+
+A meaningful remote speedup would require a general ARM32 source executor that
+loads bounded game code, restores GPR/FP/vector/FPSCR and memory state, enforces
+instruction boundaries, and returns branch, memory, exit, and fault
+observations in batches. That is a separate architectural project and remains
+unimplemented. The already completed local semantic-preflight simplification
+(two campaign runs, write-only cache population, and an eight-worker ceiling)
+remains the near-term optimization awaiting a fresh timed validation with the
+mandatory remote progress logger.
+
+## 2026-09-26: semantic-preflight optimization pause checkpoint
+
+The first heavy-stage optimization pass is implemented but not yet timed on a
+fresh integration namespace. The previous v2 qualification remains the latest
+published run: its semantic preflight took 2,713.642 seconds and passed. No new
+campaign or acceptance run was launched at this checkpoint.
+
+The old preflight executed four large passes over essentially the same frozen
+cohort: direct-selector forward, production forward/reverse, cache-warm
+forward, and cached-order forward. The new path retains the required fresh
+exact-PC and deterministic replay gates while reducing that to two campaign
+runs:
+
+- Production forward/reverse is the fresh proof. Its cohort is a statically
+  checked superset of the direct repair closure, and the executor resets all
+  mutable state at every unit boundary, so the same canonical result supplies
+  the direct-selector proof without re-executing 2,725 units.
+- A new explicit write-only result-cache mode disables every cache read while
+  allowing only complete freshly computed records to be appended under the
+  existing cache identity contract. Production can therefore populate the
+  cache, and cached-order can prove exact hits and byte-equivalent evidence
+  without a separate cache-warm execution.
+- The v43 qualification configuration now permits at most eight workers
+  instead of four. This is a conservative ceiling, not an assumption that all
+  eight will fit: the generic scheduler still caps by effective CPUs and
+  memory, and its existing confirmed-OOM retry remains active. The prior run
+  measured about 0.99 GiB peak per fresh shard; this container exposes 10 CPUs
+  and 16 GiB, while the frozen policy retains a 2 GiB reserve and 15% headroom.
+- Semantic-preflight progress now describes the actual seven logical phases
+  (four setup/static phases, production forward/reverse, and cached-order
+  forward) instead of reserving progress slots for four obsolete runs.
+
+The prior timing artifacts show why this is the correct first optimization.
+Direct-selector and cache-warm cost 589.962 and 587.723 seconds respectively,
+while production forward/reverse cost 1,163.026 seconds and cached-order cost
+36.661 seconds. Removing the two duplicate passes saves about 1,178 seconds at
+the old four-worker setting before parallel scaling. The fresh-pass aggregate
+also attributes about half of paired execution time to ARM32 source execution,
+but the available Android endpoint currently advertises only the qualified
+fixed scalar fixture, not the general memory/control/fault observation profile
+needed by this cohort. The endpoint at `<worker-host>:49321` is healthy and
+`READY`; no device benchmark was run because its present profile would not be
+representative.
+
+The write-only cache path has a positive execution test that fails if any read
+is attempted, and cold/warm integration tests now require exactly production
+plus cached-order. Campaign contracts, result-cache contracts, semantic-cache
+reuse, integration orchestration, integration scheduling/reporting, and the
+focused Unicorn execution test all pass. Compilation, CLI parsing, and
+`git diff --check` pass.
+
+Remaining work is bounded: run one fresh semantic-preflight validation in a
+new namespace with `LOG_SERVER=http://<reporter-host>:8765`, confirm the
+eight-worker ceiling fits without retry/OOM, require the same 100% exact-PC, reverse replay,
+deterministic merge, and cached-order gates, then compare actual wall time with
+2,713.642 seconds. Do not use the Android worker for this workload until its
+general source-executor profile and observation contract are implemented and
+independently qualified; notify the user before any device benchmark.
+
+## 2026-09-26: v43 post-discovery evidence, remap, and product-frontier checkpoint
+
+The non-mutating post-discovery stages are now recorded under
+`armport-workspace/runs/static-inventory-reconciliation-mbexp-v43-20260926/`.
+The corrected structural floor contains 840,289 exact PCs: 838,886 from
+accepted packets and 1,403 from established code regions of the two retained
+rejected owners. Independent decoder evidence is complete for all 840,289
+records; libvex supplies 834,612 and GNU binutils supplies 5,677 fallback
+records. The consensus stream has no emitted disagreement records and is bound
+to the byte-identical source/reference ELF. A separate pairwise diagnostic
+found 1,412 libvex/GNU overlap nonmatches; these are represented by the
+fail-closed fallback/selection policy, not claimed as strict dual-decoder
+agreement. If the next campaign requires that stronger interpretation, resolve
+that diagnostic before treating the decoder gate as closed.
+
+Inventory reconciliation itself remains incomplete, as intended by the v43
+ownership policy. It retains 5,570 structural records (5,568 accepted and two
+rejected), with conflict codes
+`EXECUTABLE_FUNCTION_RANGE_OWNERSHIP_INCOMPLETE` and
+`UNTRUSTED_ARMPORT_ADDITIONAL_START`. This is a static-ownership stop, not a
+decoder stop; no accepted ledger was rewritten.
+
+The backend remap in `coverage-remap-v43.json` uses `(RVA, ISA state, size)`:
+Mproj 184,660, Dynarmic 10,679, verified rules 84, and union 195,423 / 840,289
+(23.258%). All retained backend PCs are inside the corrected set; outside-set
+records are zero. The historical Mproj denominator and accepted artifacts
+remain immutable.
+
+The existing official v15 integration configuration was not reused: it is
+bound to the historical 521,461-PC scope and 2,871-unit cohort. Its prior v17
+namespace remains a passed historical canary/forward/reverse/deterministic
+campaign, but no new v43 canary was claimed. A fresh v43 predeclared cohort and
+coverage scope are required before any campaign gate can run.
+
+The v43 scope and a fresh namespace copy of the historical canary cohort are
+now materialized under the same reconciliation run. The cohort contains 2,871
+units and 7,064 exact PCs, with zero outside-scope, mixed-scope, or dependency
+rejections and 2,620 required anchors. This is a scoped canary input only; no
+integration configuration was created and no translation or execution run was
+started.
+
+The retained ordinary product frontier is also a historical partial result:
+4,164 functions entered production, 162 objects were assembled and validated,
+and the run stopped at module eligibility with 5,736 blockers; module
+reconstruction was unsupported and linking was not attempted. Re-running that
+frontier against the scoped v43 ownership model would require a new
+code/data-boundary decision, so it is deliberately deferred. The next session
+can resume at fresh v43 cohort definition and official canary preparation,
+then return to translate/assemble/object/module/link once the static policy is
+explicitly accepted for that cohort.
+
+## 2026-09-26: MBExp static-ownership v43 scoped-closure checkpoint
+
+The v43 scan in
+`armport-workspace/runs/static-discovery-mbexp-scan-v43-20260926/` is the new
+authoritative result. It emits 5,568 functions, gains 83 from v41, and has zero
+accepted-entry regressions. All unknown-state and non-Curl unexplained
+candidates are gone. The focused extraction/runtime/discovery/ownership suites
+pass 117/117; compilation and whitespace checks are clean.
+
+The common cause was not 83 independent decoder defects. Stripped discovery
+had assigned multiple cold fragments to coarse `next_entry_point` extents, so
+one entry-less unreachable range rejected an otherwise exact reachable packet.
+The final rule admits only the recursively reachable portion of a hidden
+discovery extent or an entry independently observed by the retained Mproj
+guest-PC evidence. It refuses a gap containing an ARM/Thumb mapping symbol or
+an independently proved alternate entry. Ordinary sized ELF symbols, literal
+near misses, unresolved control flow, and reachable code/data conflicts retain
+their previous fail-closed behavior.
+
+The 83 accepted packets explicitly quarantine 11,216 bytes as
+`deferred_unreachable_bytes`. This class is reported separately, remains an
+ownership/module-reconstruction blocker, and is not represented as code, data,
+padding, or complete static ownership. It therefore permits safe partial
+translation of the reachable packets without weakening the whole-module gate.
+The scan summary now reports deferred and rejected executable byte totals
+directly.
+
+Only two rejected owners remain, both Curl: `Curl_ssl_config_matches` has 92
+unexplained bytes and no retained Mproj guest-PC evidence;
+`Curl_http_readwrite_headers` has a 3,272-byte reachable-code/embedded-data
+conflict and does have retained Mproj entry evidence. Together they account for
+3,364 rejected executable bytes. The latter is an explicit unsupported direct
+path, not silently skipped. Per the current priority, stop case-by-case static
+work here and use the statically admitted function set as the predeclared
+partial-translation cohort; retain the exact-PC campaign gate before claiming
+game compatibility. Full module reconstruction remains closed.
+
+## 2026-09-26: MBExp static-ownership v40 pause checkpoint
+
+The v40 scan is the latest authoritative static-discovery result in
+`armport-workspace/runs/static-discovery-mbexp-scan-v40-20260926/`. It accepts
+5,444 functions with zero accepted-entry regressions from v39. Static
+ownership remains incomplete, so reconstruction, decoder-evidence generation,
+and reconciliation remain closed.
+
+The remaining frontier is 95 unexplained candidates covering 24,228 candidate
+bytes, three unknown-state candidates covering 296 bytes, and one deeper Curl
+reachable-code/embedded-data conflict covering 3,272 bytes. The ownership
+denominator contains 3,264,654 proved instruction bytes, 179,318 proved
+embedded-data bytes, 504 alignment bytes, 4,484 linker-owned bytes, and 27,796
+rejected bytes. The Curl case is not the next priority.
+
+The accepted progression from v34 was 5,403 -> 5,418 in v37 -> 5,428 in v39
+-> 5,444 in v40, always with zero accepted-entry regressions. V37 fixed an
+evidence-precedence defect: a validated runtime boundary may relax discovery
+to one control hit, but it cannot replace a satisfied two-hit control-target
+consensus. V39 added exact A32 state proofs for one-word branch veneers and
+compact-EHABI save/restore correspondence. V40 extended the latter to discover
+post-exit functions recursively within the same EHABI interval. These rules
+are semantic and fail closed; their unsupported near misses are covered.
+V38 was a no-change research scan produced before provisional runtime state
+could be upgraded and is superseded.
+
+One further bounded rule is implemented and locally tested but has not been
+scanned: an empty compact-EHABI interval may prove only a linear,
+SP-preserving A32 leaf ending in `BX LR`, or a state-preserving branch to an
+independently known ARM entry. SP-changing, calling, conditional, unresolved,
+and unwind-mismatch shapes remain unsupported. The focused extraction,
+runtime, and discovery-evidence checkpoint passes 106/106; compilation and
+whitespace checks pass. No scan process remains running.
+
+### Next session
+
+Run this exact tree as v41 and compare it to v40. Stop unless all 5,444 v40
+accepted entries remain accepted. If the gate passes, measure whether the
+three empty-frame state cases and small post-exit leaf tails close as expected,
+then continue the dominant unexplained family by aggregate shape. Keep the
+single Curl conflict deferred unless it becomes the final blocker. V35, v36,
+and v38 remain research artifacts only.
+
+## 2026-09-26: MBExp static-ownership v34 pause checkpoint
+
+The v34 scan is the latest authoritative static-discovery result in
+`armport-workspace/runs/static-discovery-mbexp-scan-v34-20260926/`. It accepts
+5,403 functions: three more than v33, with zero accepted-entry regressions.
+Static ownership remains incomplete, so no later reconstruction, decoder-
+evidence, or reconciliation stage was started.
+
+The remaining frontier is 113 unexplained candidates covering 25,972 candidate
+bytes and three reachable-code/embedded-data conflicts covering 12,104
+candidate bytes. The boundary frontier is zero. The ownership denominator
+contains 3,255,096 proved instruction bytes, 178,596 proved embedded-data
+bytes, 504 alignment bytes, 4,484 linker-owned code bytes, and 38,076 rejected
+bytes. The remaining data conflicts are the three deeper Curl cases; do not
+spend time treating them as isolated PC-specific exceptions.
+
+This checkpoint adds two general, fail-closed evidence rules. An architectural
+no-op entry veneer may fall through to an exact adjacent same-mode entry; a
+flag-setting near miss remains unsupported. Old-GCC Thumb shared-frame exits
+are recognized only when the outer entry canonically saves LR, the internal
+target path does not save LR again, and every return consumes the saved PC.
+The latter runs to a monotonic fixed point and removed the only boundary case
+plus two of the five Curl conflicts. Positive and unsupported-near-miss tests
+are included. The focused extraction, discovery-evidence, runtime, and
+inventory suites pass 102/102.
+
+V35 explored bounded runtime-layout prefixes and runtime-object-end plus
+direct-control entry evidence. It gained 15 accepted entries but regressed
+seven previously accepted entries, all associated with
+`pc_relative_control_target_consensus`, so it failed the accepted-entry gate
+and is not an accepted result. V36 was started with an additional split-
+stability guard, then interrupted at this pause before completion. Its
+namespace, `armport-workspace/runs/static-discovery-mbexp-scan-v36-20260926/`,
+is incomplete and must not be used as a result. No scan process remains
+running.
+
+### Next session
+
+Resume this static-ownership family from v34. Diagnose the seven exact v35
+interior-split sources before launching another full scan. The likely general
+fix is to retain a direct target inside an existing owner as an alternate entry
+when splitting would invalidate the incumbent's independent ISA-state proof;
+the rule must be semantic, fail closed, and have a near-miss test. Revalidate
+the runtime-boundary work in a fresh namespace with zero accepted-entry
+regressions, then continue the 113 unexplained ranges. V35 and v36 are research
+artifacts only.
+
+## 2026-09-26: MBExp static-ownership v33 checkpoint
+
+The fresh v33 scan is the authoritative static-discovery result in
+`armport-workspace/runs/static-discovery-mbexp-scan-v33-20260926/`. It accepts
+5,400 functions: 329 more than v29, with zero accepted-entry regressions. The
+Mission alternate-entry case is accepted. Static ownership remains incomplete,
+so decoder-evidence regeneration and reconciliation did not run.
+
+The remaining decode frontier is 113 unexplained candidates covering 25,972
+candidate bytes, 5 reachable-code/embedded-data conflicts covering 24,780
+candidate bytes, and one 2-byte boundary fallthrough. The ownership denominator
+contains 3,243,258 proved instruction bytes, 177,756 proved embedded-data bytes,
+504 alignment bytes, 4,484 linker-owned code bytes, and 50,754 rejected bytes.
+
+This checkpoint adds three fail-closed evidence families: exact compiler
+mapping-symbol layout transferred through validated GCC runtime-object
+correspondence; a two-sided PC-relative literal-island proof; and repeated A32
+raw-control-target consensus for post-return hidden entries. Runtime layouts are
+retained only when they cover the exact assigned candidate range. That last
+guard corrected the nine accepted-entry regressions exposed by v32. Positive
+and unsupported-near-miss coverage is included.
+
+Scan progress now reports continuous candidate-decoding progress rather than
+appearing stuck at a discovery-round percentage. Remote progress delivery is
+coalesced on a background worker, and fixed-point discovery uses a per-run
+reverse dependency index: new no-return facts invalidate only exact callers,
+while new boundaries invalidate only relevant boundary failures. On v33,
+later discovery rounds reused thousands of cached decodes instead of clearing
+the whole module. Focused extraction, discovery-evidence, runtime, and inventory
+tests pass 100/100; compilation and whitespace checks pass.
+
+The v30 and v31 namespaces were interrupted during performance diagnosis and
+are incomplete. V32 completed but failed the accepted-entry regression gate;
+it is superseded by v33 and must not be used as an accepted checkpoint.
+
+### Next session
+
+Continue the same static-ownership family from v33. Resolve the single 2-byte
+boundary case, the five data conflicts, and then the 113 unexplained ranges
+with general semantic evidence and near-miss tests. An in-item heartbeat for a
+single unusually expensive decode remains a useful progress refinement. Require
+zero rejected, unowned, and ambiguous executable bytes before starting decoder
+evidence regeneration or static reconciliation.
+
+## 2026-09-24: Mission frontier audit pause checkpoint
+
+The v28 static-ownership result remains the authoritative published result;
+this pause added no decoder or ownership changes and did not publish a new
+scan. The remaining frontier is unchanged: 415 unexplained ranges, 83
+reachable-code/embedded-data conflicts, 37 boundary fallthrough cases, and
+one Mission alternate-entry rejection.
+
+The first targeted audit narrowed the Mission case to
+`_ZNK7Mission11check_parryERKiS1_PK7MissileRK7rglVec3S7_RK10Attack_recRfSB_`
+at ARM entry `0xff188`, section 7 offset `709336`, sized range `6908` bytes.
+Its evidence has six bounded A32 relative tables, a proved register-relative
+literal region at offset `5780` of size `16`, and two adjacent unexplained
+8-byte holes at offsets `5548` and `5572`. The rejection is specifically
+`register-relative literal proof has an alternate control-flow entry`; this
+is not yet classified as data or padding. The surrounding bytes include
+already-proved PC-relative literals and a dispatch target, so a generic pool
+waiver would be unsafe.
+
+The exact producer/consumer/target trace was started and stopped at the pause
+request before any edit. The next session should resume that narrow trace,
+prove whether the dispatch target rebuilds the literal base and whether the
+two holes are compiler-emitted data, then add a general positive and
+unsupported-near-miss test before regeneration. After that, continue with
+the 37 boundary, 83 data-conflict, and 415 unexplained families. Decoder
+evidence regeneration and static reconciliation remain later steps.
+
+## 2026-09-24: MBExp static-ownership v28 remote-progress checkpoint
+
+The fresh scan completed in
+`armport-workspace/runs/static-discovery-mbexp-scan-v28-20260924/` using the
+documented Mproj ISA evidence and GCC 4.8 runtime correspondence inputs. The
+scan ran with `LOG_SERVER=http://<reporter-host>:8765`; the endpoint passed the
+health probe and accepted scan progress through completion.
+
+The result is an exact accepted-entry and ownership match to v21: 4,949
+accepted functions, 536 rejected candidates, zero unknown-state candidates,
+and zero accepted-entry regressions. The ownership ledger reports 4,484
+linker-owned bytes, 524 alignment bytes, 146,726 embedded-data bytes,
+2,813,622 instruction bytes, 511,400 rejected bytes, zero unowned bytes, and
+zero ambiguous bytes. Step 3 remains incomplete because rejected executable
+bytes are nonzero.
+
+The audit also added bounded scan progress reporting to `scan_elf`, the CLI
+scan path, and the pipeline scan stage. It reports candidate-discovery rounds
+and final function decoding through the existing best-effort `LOG_SERVER`
+contract; callback or remote failures cannot change scan results. The focused
+extraction, discovery-evidence, and inventory tests pass 87/87, with compile
+and whitespace checks clean.
+
+One audit experiment tightened no-return cold-tail ownership and caused 69
+accepted-entry regressions in v27. It was backtracked before v28; the
+published no-return rule remains the v21 rule. The guarded equivalent-entry,
+literal-address, shared-tail state, and register-metadata fixes remain.
+
+### Next session
+
+Resume from v28. Inspect the remaining Mission literal-chain alternate-entry
+case first, then repair the 37 boundary cases, 83 data conflicts, and 415
+unexplained ranges with explicit semantic evidence. Require zero rejected,
+unowned, and ambiguous executable bytes before changing this checkpoint to
+complete. Decoder-evidence regeneration and static reconciliation remain
+steps 4 and 5 and must not start before that gate.
+
+## 2026-09-24: MBExp static-ownership v21 pause checkpoint
+
+Decision: pause before decoder-evidence regeneration and static
+reconciliation. Step 3 is **not complete**: the last fully published scan is
+`armport-workspace/runs/static-discovery-mbexp-scan-v21-20260924/` with 4,949
+accepted functions and 536 rejected candidates. Unknown ISA-state candidates
+remain zero. The ownership ledger reports 4,484 linker-owned bytes, 524
+alignment bytes, 146,726 embedded-data bytes, 2,813,622 instruction bytes,
+511,400 rejected bytes, zero unowned bytes, and zero ambiguous bytes.
+
+Completed since v16:
+
+- v17 retained all 4,860 v16 accepted IDs and promoted both targeted A32
+  tables plus the 91-entry table in `hidden_554a81143a76`.
+- Equivalent Thumb guard revalidation promoted `curl_easy_escape` using an
+  exact same-index, same-bound, same-dispatch proof; no bypass waiver was
+  added.
+- Exact ABI no-return propagation and bounded cold-tail ownership reduced the
+  data-conflict/unexplained frontier substantially.
+- Exact known-call/next-entry fallthrough handling reduced boundary cases from
+  76 to 37. The remaining Mission literal-chain alternate is still rejected.
+- Focused extraction, discovery-evidence, and inventory tests pass: 82/82;
+  compilation and whitespace checks pass.
+
+The v23 scan was started after a fail-closed literal-path repair but was
+interrupted at the user's pause request before publishing. Its namespace is
+incomplete and must not be treated as a result.
+
+### Next session
+
+1. Resume from v21 and inspect the remaining Mission literal-chain alternate;
+   preserve the exact incoming-definition rule and add/retain its positive and
+   direct-at-consumer near-miss coverage.
+2. Resolve the remaining 37 boundary cases, then the 83 data conflicts and
+   415 unexplained ranges with explicit semantic instruction/data/padding
+   evidence. Do not use a generic inaccessible-byte waiver.
+3. Regenerate once into a fresh namespace after the next coherent repair set;
+   require zero rejected, unowned, and ambiguous executable bytes before
+   changing this checkpoint to complete.
+4. Only after step 3 is complete, update this file with the final ledger and
+   pause. Decoder evidence regeneration and static reconciliation remain later
+   steps 4 and 5.
+
+## 2026-09-24: MBExp static-ownership v16 checkpoint — pause before v17
+
+Decision: pause at a tested static-discovery checkpoint. Step 3 is **not yet
+complete**, so decoder-evidence regeneration and static reconciliation did not
+run. No execution campaign, accepted-ledger write, cache rewrite, or cache
+identity change was made.
+
+The latest published scan is
+`armport-workspace/runs/static-discovery-mbexp-scan-v16-20260924/`. It retained
+the zero-unknown-state result and completed with 4,860 accepted functions and
+625 known-state rejections. Relative to v14, the guarded relative-table work
+has promoted 21 whole functions: nine Thumb functions in v15 and twelve A32
+or Thumb functions in v16. V16's remaining rejection classes are:
+
+- 437 unexplained-range candidates;
+- 107 reachable-code/embedded-data conflicts;
+- 76 function-boundary fallthroughs;
+- 3 unresolved indirect-control-flow candidates;
+- 2 alternate-entry proof failures.
+
+The v16 ownership artifact itself contains 2,766,236 proved instruction bytes,
+144,396 proved embedded-data bytes, 298 proved alignment bytes, 561,100
+rejected bytes, 242 unowned bytes, and zero ambiguous bytes. It remains
+`complete=false`.
+
+### Implemented and verified after v16 (not regenerated)
+
+`src/armport/extract_switch.py` now proves both compiler families instead of
+matching PCs:
+
+- Thumb PIC relative-word tables in allocated read-only data, including exact
+  PC-literal base recovery, low/high-register base aliases, callee-saved bases
+  across calls, unsigned guards, remote accepted guard edges, and target-range
+  validation. This promoted the nine v15 functions and then the cookie/form
+  variants in v16.
+- A32 relative-word tables now use comparison-start suffixes, exact unchanged
+  stack-word reload aliases, conditional-return guards, repeated conditional
+  comparisons, and the GCC 64-bit `SUBS/SBC` booleanized range guard. This
+  promoted Agent, Operation, Android input, Notes, terrain/UI, and the other
+  v16 switch owners.
+- A bounded known-ISA fallback now reconstructs only the guard/dispatch slice
+  when incremental worklist order separates the two. Targeted checks recover
+  the remaining 29-entry Client table at `0xc657c` and Mission table at
+  `0xe9244`; these changes still need v17 regeneration. Suffix revalidation
+  disables that fallback so it cannot manufacture a guard for an alternate
+  entry.
+
+`src/armport/ownership.py` now accepts source image bytes and classifies only
+short exact linker fill between two already bounded candidate ranges. It
+recognizes repeated A32 NOP, legacy/modern Thumb NOP, and zero linker fill,
+with a 15-byte maximum. A read-only rebuild of the v16 ledger with this rule
+accounted for all 79 old gaps / 242 bytes: proved alignment rises from 298 to
+540 and `unowned_bytes` disappears. The CLI and pipeline pass the source image
+without changing cache identities. This must still be published by v17.
+
+A proposed generic "inaccessible bytes" admission was tested and rejected: it
+masked unsupported literal proofs and alternate switch entries in focused
+near-miss tests. That change was fully reverted. Remaining rejected bytes must
+therefore be resolved by concrete control-flow, no-return, boundary/alias, or
+data/padding evidence rather than relabeling them.
+
+Validation at this checkpoint is clean: 79/79 tests across
+`tests.test_extract`, `tests.test_extract_discovery_evidence`, and
+`tests.test_inventory` pass; `py_compile` and `git diff --check` pass for all
+touched files.
+
+### Exact continuation path
+
+1. Regenerate once into a fresh v17 namespace. Confirm the two targeted A32
+   tables and the first remaining table in `hidden_554a81143a76` are promoted,
+   all 4,860 v16 accepted IDs are retained, unknown state remains zero,
+   unowned bytes are zero, and ambiguous bytes remain zero.
+2. Resolve any residual indirect/alternate-entry case before changing class.
+   `curl_easy_escape` has a second loop guard that re-enters its proved dispatch
+   at `0x348be2`; it needs equivalent-guard revalidation, not a bypass waiver.
+3. Repair the remaining rejection families in this order: structural
+   no-return propagation for the 107 code/data conflicts, exact shared-tail or
+   alias handling for the 76 boundary fallthroughs, then explicit
+   instruction/data/padding classification of the 437 unreachable ranges.
+   Keep positive and unsupported-near-miss tests for each rule.
+4. Stop only when the published ownership ledger reports zero rejected,
+   unowned, and ambiguous executable bytes. Then update this file and pause.
+   Decoder-evidence regeneration and static reconciliation are steps 4 and 5
+   for the following session; do not start them as part of this checkpoint.
+
+## 2026-09-23: MBExp scan-only discovery v4 ownership stop
+
+Decision: stop at the first failed static-discovery gate. The fresh scan-only
+qualification now matches the documented discovery expectations, but 100%
+discovery has not been reached: ISA-state recovery and executable-byte
+ownership are still incomplete. No semantic campaign, accepted-ledger write,
+coverage publication, or exact-PC denominator regeneration ran. Existing
+Mproj cache bytes, cache identities, and historical run namespaces remain
+unchanged.
+
+The authoritative fresh scan is
+`armport-workspace/runs/static-discovery-mbexp-scan-v4-20260923/`. It used the
+source-bound validated ISA-state sidecar retained by the completed product
+frontier and wrote a first-class `executable-ownership.json` in the same new
+namespace. The command was:
+
+```sh
+PYTHONPATH=src python3 -m armport.cli scan \
+  armport-workspace/runs/mnb_noobb_3-1-5ec62d1760c8-20260801-073731/source-libraries/armeabi-v7a/libMBExpMobile.so \
+  --isa-state-evidence armport-workspace/runs/product-frontier-mbexp-v1-20260923/mproj-isa-state.json \
+  -o armport-workspace/runs/static-discovery-mbexp-scan-v4-20260923
+```
+
+### What passed
+
+The fresh scan contains 4,272 accepted and 1,203 rejected candidates, for
+5,475 unique starts. All 4,164 functions accepted by the prior product-frontier
+scan remain accepted: there are zero accepted-function regressions. Three new
+exact Thumb starts are accepted. They are the two expected missed functions at
+RVAs `0x33df44` and `0x33df80`, plus a second independently materialized
+callback at RVA `0x33f2ac`. The candidate-range audit has zero overlap. The old
+80 gaps / 302 bytes became 79 gaps / 242 bytes: the named 18-byte leaf plus its
+two-byte NOP and the 40-byte callback account for the exact 60-byte reduction.
+
+The prior PC-relative Thumb-pointer rule incorrectly required physical
+instruction adjacency. The real pointer at `0x33e042` has four unrelated
+instructions between its literal load and `ADD r2,pc`. The repaired rule finds
+the nearest same-register reaching definition only across one contiguous
+basic-block run, stops at calls/jumps, rejects an intervening register write,
+and rejects an alternate control-flow entry into the chain. It remains bound
+to an in-function 32-bit literal, an odd out-of-function result, and one
+non-PLT executable section. Five focused positive/fail-closed tests pass,
+including a separated chain and an intervening-clobber near miss. Compilation
+and whitespace checks pass.
+
+Standalone `armport scan` now accepts `--isa-state-evidence`, validates that
+contract through the existing extraction boundary, and publishes the existing
+deterministic executable-ownership ledger. This matters for scan-only
+qualification: scans v2 and v3 omitted the retained state sidecar and are
+diagnostics only. V4 restores every prior accepted function and reproduces the
+expected 788 unresolved ISA-state entries.
+
+### First failed gate
+
+The v4 ownership denominator is incomplete. `.plt` is separately classified
+as 4,484 linker-owned bytes. The 3,472,272 `.text` bytes currently partition
+as 2,090,528 proved instruction bytes, 94,484 proved embedded-data bytes, 266
+proved alignment bytes, 1,286,752 rejected bytes, and 242 unowned bytes. There
+are no overlap/ambiguous bytes. The 242 unowned bytes are 79 ranges: 51 of two
+bytes, 24 of four bytes, one of eight bytes, and three of twelve bytes.
+
+Exactly 788 rejected candidates still have no proved ISA state. Of the other
+415 known-state rejected candidates, 395 are ARM and 20 are Thumb. Their
+retained regions contain 439,140 code bytes, 20,948 data bytes, four padding
+bytes, and 698,072 unexplained bytes. The dominant explicit failures remain
+132 unresolved indirect-control-flow functions and 16 boundary-fallthrough
+functions, followed by embedded-data conflicts and incomplete large ranges.
+
+The validated Mproj state artifact contains no observation inside 786 of the
+788 unknown ranges. Two ranges each contain one ARM observation 112 bytes from
+the candidate entry. Those interior observations do not by themselves prove
+entry state and must not be promoted without an exact control-flow constraint
+from the entry. Decoder success and THE_GAME_RE's EHABI low-bit assumption
+remain prohibited as state evidence.
+
+### Exact next-session path
+
+1. Start from v4; do not resume v2/v3 and do not rerun a semantic campaign.
+   Treat `executable-ownership.json` as the byte gate and preserve its role
+   categories rather than collapsing rejected ranges into generic gaps.
+2. Implement a deterministic ISA-state constraint worklist over the frozen
+   5,475 starts. Seed it only from symbol/mapping state, relocation-backed and
+   PC-relative pointers, direct interworking edges, the validated exact Mproj
+   entries, or qualified runtime/source-build evidence. Propagate only exact
+   constraints and fail on disagreement. The two interior Mproj observations
+   need a proved entry-to-observation path before use. Any component with no
+   independent anchor requires new runtime or source-build evidence; do not
+   default it to ARM.
+3. Rerun scan-only into a new namespace after the state worklist changes. The
+   required gate is zero unknown-state candidates with all current accepted
+   starts retained. Stop immediately on a state conflict or regression.
+4. Reprocess the 415 known-state rejection frontier. Work by aggregate class:
+   bounded indirect/jump-table recovery, boundary fallthrough, embedded-data
+   ownership, then incomplete large ranges. Each rule needs one positive
+   generalization and one unsupported near miss. Rerun the scan after each
+   class and stop at the first ownership/decoder failure.
+5. Classify all 79 remaining inter-function gaps as exact instruction,
+   data/literal or jump table, proved architectural alignment, or explicit
+   conflict. Do not accept generic zero fill inside function ranges. Require
+   zero unowned, rejected, and ambiguous executable bytes in the ownership
+   ledger; `.plt` remains linker-owned.
+6. Only after that gate passes, regenerate independent decoder evidence for
+   the new exact-PC set. The old decoder-consensus manifest is bound to the
+   647,624-PC floor and cannot validate an expanded set. Then run
+   `tools/reconcile_static_inventory.py` with the v4 successor's
+   `functions.jsonl` and `rejected_decode.jsonl`, source/reference ELF paths
+   above and `/tmp/THE_GAME_RE/libMBExpMobile.so`, reference bounds
+   `/tmp/THE_GAME_RE/index/funcbounds.tsv`, the new consensus manifest, and a
+   new reconciliation output namespace. Require a complete denominator,
+   complete byte ownership, and zero cross-decoder disagreements before
+   mapping accepted PCs or starting any campaign.
+
+## 2026-09-23: MBExp static discovery reconciliation and exact-PC checkpoint
+
+Decision: stop before another product or semantic-coverage campaign. Function
+starts are now reconciled much more accurately than THE_GAME_RE, and the known
+instruction set has independent decoder confirmation, but whole-library static
+ownership and the final exact-PC denominator remain incomplete. The next
+session must continue source discovery/recovery first. Existing cache paths,
+cache bytes, cache identities, and accepted ledgers were not changed.
+
+### What the reconciliation established
+
+The ARMport and THE_GAME_RE inputs are byte-identical copies of
+`libMBExpMobile.so`. THE_GAME_RE has 5,204 `funcbounds.tsv` rows: 5,203
+positive-size function starts and one zero-size terminal marker. ARMport has
+5,472 unique, structurally evidenced starts: 4,164 previously accepted packets
+and 1,308 decode-rejected candidates. Every one of THE_GAME_RE's 5,203 real
+starts exists in ARMport. ARMport additionally found 269 starts backed by exact
+direct-control or relocated-pointer evidence. No ARMport start was duplicated.
+
+All 1,308 rejected entries remain in the corrected static inventory; the
+comparison found no basis to discard any as junk. THE_GAME_RE corroborates
+1,286 of their starts, while the other 22 are among ARMport's additional exact
+starts. Boundaries match exactly for 5,096 functions. The other 107 apparent
+boundary disagreements are explained by ARMport finding an additional start
+inside a larger THE_GAME_RE range; ARMport's shorter ranges are the refined
+ones. The corrected inventory therefore contains 5,472 functions.
+
+THE_GAME_RE must not be used as the ARM/Thumb authority. Its builder treats the
+low bit of an `.ARM.exidx` PREL31 result as an ISA-state bit, although linked
+EHABI entries provide a boundary but not ARM/Thumb state. That produced 73
+direct disagreements with ARMport entries that have independent state
+evidence. In particular, THE_GAME_RE cannot resolve ARMport's 788 EHABI-only
+unknown-state functions merely by labeling them ARM.
+
+The old 521,461-PC denominator is exactly reproduced from the accepted
+function packets. Another 126,163 unique instruction PCs are recoverable from
+the proved code regions of known-state rejected functions, producing a
+647,624-PC qualified floor. All 647,624 instruction boundaries received an
+independent check: libVEX agreed directly on 643,417, and GNU ARM objdump agreed
+on the remaining 4,207 Thumb PCs that libVEX does not decode correctly. There
+were zero unresolved cross-decoder boundary disagreements. This is still a
+floor, not the final denominator: 788 functions covering 128,588 bytes lack
+proved ISA state, and the 520 known-state rejected functions still contain
+698,348 unexplained bytes in aggregate.
+
+The new byte-ownership audit also found 80 gaps totaling 302 bytes between old
+function ranges. Of those, 72 bytes are zero alignment, 68 are ARM NOP
+alignment, and 100 are legacy Thumb NOP alignment. The remaining two gaps (62
+bytes) contain real Thumb code that both ARMport and THE_GAME_RE had missed:
+an 18-byte leaf at RVA `0x33df44` and a callback body at RVA `0x33df80` with
+its literal pool. Exact PC-relative Thumb pointers to those entries occur in
+decoded code, including pointers at `0x33e042`, `0x33e1cc`, and `0x33e418`.
+
+### What was implemented
+
+Added `tools/reconcile_static_inventory.py` and focused tests. It compares
+byte-identical source copies, normalizes ELF section offsets to RVAs, retains
+all evidence-backed ARMport starts, explains reference-range splits, emits the
+corrected inventory and compressed exact-PC set, audits executable-section
+range ownership, and can validate a source-bound independent-decoder evidence
+manifest without making the repository depend on the temporary armso virtual
+environment. The retained artifacts are in
+`armport-workspace/runs/static-inventory-reconciliation-mbexp-v1-20260923/`:
+
+- `corrected-static-functions.jsonl`: 5,472 reconciled function records.
+- `qualified-exact-pcs.jsonl.gz`: the 647,624-PC qualified floor.
+- `decoder-consensus.jsonl.gz` and `decoder-consensus-manifest.json`: complete
+  per-PC libVEX/GNU agreement evidence.
+- `reconciliation-report.json`: function-start reconciliation plus the current
+  302-byte ownership failure.
+- `exact-pc-denominator.json`: the incomplete denominator and stop decision.
+
+Two general extraction fixes were also implemented. Legacy Thumb `mov r8,r8`
+(`c046`) is now recognized as architectural NOP padding, while zero fill is
+still rejected inside a function because it can encode real instructions.
+Adjacent Thumb `LDR literal; ADD register, PC` address materialization now
+discovers an out-of-function target only when the computed pointer is odd,
+inside a non-PLT executable section, and therefore carries explicit Thumb-state
+evidence. This general rule discovers both missed callback entries without
+keying behavior to their PCs or instruction positions. Positive and fail-closed
+near-miss tests were added. The extraction, reconciliation, and existing
+extraction suite checkpoint passes 48/48 tests; compilation and whitespace
+checks pass.
+
+### Required next stage before any campaign rerun
+
+1. Run a fresh scan-only MBExp qualification in a new namespace with the two
+   extraction fixes. Confirm that the two newly discovered Thumb entries are
+   emitted, the affected neighboring functions decode correctly, no previous
+   function regresses, and the 302-byte gap report shrinks exactly as expected.
+   Do not overwrite the completed product-frontier run or rotate the shared
+   Mproj cache.
+
+2. Make executable-byte ownership a first-class gate. Every `.text` byte must
+   be classified as reachable instruction, proved embedded data/literal or
+   jump table, alignment/padding between proved boundaries, or an explicit
+   unresolved conflict. Keep `.plt` separately classified as linker-owned.
+   Require zero overlap and zero unclassified bytes. Do not accept generic zero
+   fill inside functions as padding.
+
+3. Recover the 788 unknown ARM/Thumb entries using only independent state
+   evidence: direct interworking edges, relocation-backed pointers, exact
+   PC-relative code pointers, mapping symbols, hash-bound Mproj guest PCs, or
+   qualified runtime traces. Propagate these facts through a deterministic
+   state-constraint worklist. Do not use decoder success or THE_GAME_RE's
+   `.ARM.exidx` low-bit assumption as evidence. Any irreducible residue needs
+   runtime/source-build evidence rather than a guessed default to ARM.
+
+4. Reprocess the known-state rejection frontier after the padding and entry
+   discoveries. The current major classes are 132 functions with unresolved
+   indirect control flow, 16 with boundary fallthrough, embedded-data or
+   jump-table entry conflicts, and many incomplete ranges inside very large
+   functions. Add reusable CFG, bounded jump-table, PC-relative pointer, and
+   literal/data ownership rules, each with an independent-decoder check and an
+   unsupported near-miss. Stop on the first failed ownership or decoder gate.
+
+5. Regenerate the corrected inventory and exact-PC set only after the fresh
+   extraction closes. The final denominator is valid only when every admitted
+   function has proved ISA state and every executable byte has one reconciled
+   role. Operationally, “100% discovery” means complete executable-byte
+   accounting plus closure over all static and runtime-observed entry evidence;
+   a stripped binary cannot justify a stronger claim by decoder preference.
+
+6. Map the existing Mproj, Dynarmic, and direct-rule accepted PCs onto the new
+   structural PC set. Preserve evidence for unchanged `(section, offset, mode,
+   size)` instructions, quarantine changed boundaries, and publish the revised
+   numerator and denominator. The old 184,660/521,461 and projected
+   195,339/521,461 percentages remain valid historical measurements of the old
+   cohort, not whole-library percentages after discovery expands.
+
+7. Only after the static gate is complete, rerun the ordinary product frontier
+   with the already prepared function-production performance and progress/ETA
+   fixes. Re-evaluate module eligibility, the unresolved-function frontier,
+   object production, and linking. Linking was previously not attempted because
+   module eligibility failed; it has not yet produced a linker failure.
+
+8. Start heavy semantic coverage only from that frozen corrected denominator.
+   Select one application-relevant family by exact marginal PCs and link/game
+   impact, then follow the normal construction, canary, forward/reverse,
+   determinism, and acceptance gates. Do not manufacture a cohort by filtering
+   post-execution successes.
+
 ## 2026-09-13: MBExp baseline plus FP build fully reconciled
 
 The completed v17 MBExp FP integration is the current authority. Its frozen
@@ -4047,3 +4872,168 @@ controls unavailable inside the frozen cohort. No canary execution, full
 campaign, acceptance, or coverage regeneration ran. The next campaign must
 compare against the frozen pre-repair v11 plans so the scoped v9 component marks
 only materially affected predicate/cache units and leaves eligible v8 controls.
+## 2026-09-24: MBExp final discovery edit checkpoint
+
+The last discovery edit is in `armport-workspace/runs/static-discovery-mbexp-scan-v9-20260924/`.
+It adds bounded A32 relative-offset dispatch recovery, continues collecting
+independent sibling paths after a rejected path, tracks exact register-relative
+literal addresses, propagates state from direct branches into already known
+entries, and validates matching GCC 4.8 ARM runtime objects by replaying their
+immutable bytes and relocations. The runtime archive supplied 696 validated
+object correspondences and resolved 173 previously unknown entry states.
+
+The v9 scan has 4,557 accepted and 918 rejected candidates, with zero accepted
+regressions against v4. Unknown ISA-state candidates fell from 788 to 609.
+Executable ownership improved to 2,529,216 proved instruction bytes,
+125,496 proved data bytes, 282 alignment bytes, 817,036 rejected bytes, and
+242 unowned bytes. The ownership gate is still incomplete. The focused
+extraction/runtime/discovery checkpoint passes 65 tests.
+
+Remaining work is the documented closure gate: recover the 609 unknown states
+using independently validated evidence, resolve the 289 ARM and 20 Thumb
+known-state rejection frontier, classify the 242 unowned bytes, and require
+zero rejected, unowned, or ambiguous executable bytes. Then regenerate the
+independent decoder evidence for the expanded exact-PC set, run static
+reconciliation, and only after its complete denominator passes proceed to
+translation or any campaign. The old decoder-consensus artifact remains a
+floor and must not be reused as the final denominator.
+
+## 2026-09-24: MBExp unknown-ISA closure ready for v13 regeneration
+
+Status: the source changes are complete and a read-only replay against the
+exact v12 frontier resolves all 73/73 unknown-state candidates. No v13 scan has
+been generated yet, by request. Therefore the last published artifact remains
+`armport-workspace/runs/static-discovery-mbexp-scan-v12-20260924/` with 4,746
+accepted functions, 738 rejected candidates, 73 unknown-state candidates
+(11,448 bytes), 795,992 rejected executable bytes, and 242 unowned bytes. The
+new zero is a pre-regeneration result, not yet a published scan claim.
+
+The discovery trajectory is now:
+
+| Checkpoint | Unknown-state candidates | Relevant result |
+| --- | ---: | --- |
+| Initial documented frontier | 788 | 1,286,752 rejected executable bytes |
+| v9 | 609 | relocation-aware runtime replay and bounded discovery began recovering stripped entries |
+| v12 | 73 | runtime code/EHABI correspondence retained every v11 accepted function and added 79 |
+| current read-only replay of the v12 denominator | 0 | 73/73 state gaps resolved; regeneration pending |
+
+The exact v12 residual attribution is:
+
+| Evidence rule | Candidates resolved | Why it is independent state evidence |
+| --- | ---: | --- |
+| A32 state-preserving direct-branch stub | 49 | An EHABI boundary starts with an unconditional A32 `B` to an independently ARM-proved entry; `BL`, conditional, self, conflicting, and Thumb-target cases fail closed. This covers 42 one-word veneers and seven larger alias/wrapper ranges whose primary entry exits in the first instruction. |
+| PC-relative control-target consensus | 18 | At least two distinct raw A32 or Thumb branch/call equations reach independently state-known code in one ISA and none do in the competing ISA. Decode success is never used to choose the mode. |
+| Runtime archive leaf backtracking | 2 | A short GNU runtime wrapper's unresolved branch relocation is followed backward to the concrete linked target, whose complete relocation-free body must exactly equal the named GCC 4.8 archive definition. Only then is the caller's original relocation replay admitted. |
+| EHABI/Thumb frame correspondence | 3 | The entry's Thumb-1 `PUSH` mask, a matching `POP {...,pc}`, and the independently encoded personality-zero EHABI restoration set must agree exactly. Unsupported unwind operations or any mask/return mismatch fail closed. |
+| A32 literal-materializing tail stub | 1 | A PC-relative A32 load/add chain must resolve every trailing literal to allocated non-executable data, while an unconditional terminal A32 branch reaches known ARM code and no competing Thumb control equation exists. |
+| **Total** | **73** | **Read-only residual: 0** |
+
+The four hand-inspected final application/library functions are:
+
+- `0x55348`, ARM: a DSO/C++ finalizer-registration adapter. It materializes the
+  DSO data address, supplies a null object argument, and tail-branches to the
+  ARM `__cxa_atexit` PLT entry. It is lifecycle/runtime plumbing rather than
+  gameplay logic, but incorrect state would break constructor/destructor
+  registration semantics.
+- `0x33aba8`, Thumb: curl 7.23.1's static `hash_element_dtor` from
+  `lib/hash.c`. It invokes configured destructors and frees hash elements. It
+  matters to libcurl resource cleanup and error/shutdown paths.
+- `0x34e5bc`, Thumb: curl 7.23.1's static `safe_strequal` from
+  `lib/sslgen.c`. It null-safely compares SSL configuration strings and feeds
+  `Curl_ssl_config_matches`, so it affects TLS connection/config reuse.
+- `0x3508b0`, Thumb: curl 7.23.1's static `AddFormInfo` from
+  `lib/formdata.c`. It allocates and links multipart form metadata, so it is
+  relevant when the game uses HTTP form uploads.
+
+The read-only audit also found two entries that the earlier projection had
+incorrectly counted under control-target consensus: `0x39cd18` and `0x39cf1c`.
+They are stripped GNU libstdc++ `stdio_filebuf` accessor-instantiation groups.
+Each EHABI range contains short `fd()`/`file()` wrappers and branches to exact
+`basic_file` leaf implementations. They are standard-stream/file-descriptor
+plumbing, normally low gameplay importance, but they must be discoverable if
+the corresponding C++ I/O path executes. The runtime proof count consequently
+increases from 1,648 to 1,650; both new proofs use complete
+`runtime_object_link_replay_v1`, not a byte-signature shortcut.
+
+Why these were not found first:
+
+- The binary is stripped: these hidden/static functions have no `STT_FUNC`
+  low-bit state and the linked EHABI PREL31 records prove boundaries but not
+  ARM versus Thumb state.
+- Successful ARM/Thumb decoding is deliberately not accepted as state
+  evidence. The three curl helpers looked obvious in Thumb disassembly, but
+  two use only indirect calls and `safe_strequal` has only one direct call, so
+  they were below the repeated-control-equation threshold.
+- The finalizer adapter has `cantunwind` and only one direct branch. Its second
+  independent fact is the PC-relative data materialization, which the earlier
+  control-only rule did not model.
+- EHABI linker coalescing grouped adjacent libstdc++ leaf wrappers. Their
+  archive matches had only four immutable bytes plus a branch relocation; the
+  prior 16-byte global-placement guard correctly refused to use those weak
+  matches. Symbol-specific exact leaf backtracking now resolves the concrete
+  relocations without weakening that guard.
+
+Implementation is in `src/armport/extract.py`,
+`src/armport/extract_isa.py`, and `src/armport/extract_runtime.py`. Positive
+generalization and unsupported near-miss coverage is in
+`tests/test_extract_discovery_evidence.py` and
+`tests/test_extract_runtime.py`. The complete owning checkpoints pass: 24/24
+discovery-evidence tests and 9/9 runtime-reference tests, plus `py_compile` and
+`git diff --check`. The compact in-memory audit reported: runtime leaf
+backtrack 2, branch stubs 49, control consensus 18, EHABI Thumb frames 3, A32
+literal tail 1, total 73, remaining 0.
+
+### Regeneration command (wait for explicit approval)
+
+Create a new namespace; do not overwrite v12:
+
+```bash
+PYTHONPATH=src python3 -m armport.cli scan \
+  armport-workspace/runs/mnb_noobb_3-1-5ec62d1760c8-20260801-073731/source-libraries/armeabi-v7a/libMBExpMobile.so \
+  --isa-state-evidence armport-workspace/runs/product-frontier-mbexp-v1-20260923/mproj-isa-state.json \
+  --runtime-reference \
+    armport-workspace/reference-libraries/ndk-runtime/gnustl-4.8-armv7.a.base64 \
+    armport-workspace/runs/static-discovery-runtime-research-v1-20260924/gnustl-4.8-all-contained-min4-matches.jsonl \
+  --output-dir armport-workspace/runs/static-discovery-mbexp-scan-v13-20260924
+```
+
+After regeneration, require zero unknown-state rejections, all 4,746 v12
+accepted function IDs retained, deterministic ownership accounting, and no new
+state conflicts before calling unknown-state discovery complete. Zero unknown
+state does **not** by itself complete the translation gate: use v13 to quantify
+and repair the remaining known-state decode rejections and rejected/unowned
+executable bytes, then regenerate independent decoder evidence over the
+expanded exact-PC denominator and run static reconciliation. Do not launch an
+execution campaign before those static gates pass.
+
+## 2026-09-24: MBExp v13 regeneration — unknown-state gate passed
+
+The approved regeneration completed successfully at
+`armport-workspace/runs/static-discovery-mbexp-scan-v13-20260924/` using the
+documented ELF, Mproj evidence, GCC 4.8 runtime archive, and correspondence
+index. The unknown-state gate is now published and closed:
+
+- 4,807 accepted functions, up from 4,746.
+- 678 rejected candidates, down from 738.
+- 0 unknown-state candidates and 0 unknown-state bytes, down from 73 and
+  11,448.
+- All 4,746 v12 accepted function IDs were retained; 0 were lost and 61 new
+  functions were accepted.
+- Proved instruction bytes increased from 2,549,748 to 2,558,482.
+- Rejected executable bytes decreased from 795,992 to 786,460.
+- Unowned bytes remain 242; the ownership ledger is therefore still
+  `complete=false` and module eligibility remains `unsupported_module`.
+
+The v13 rejection frontier is now entirely known-state work. Its dominant
+categories are 76 boundary fallthroughs, 60 unresolved indirect-control-flow
+cases, 21 embedded-data entries at one boundary shape, 12 at another, and the
+remaining bounded unexplained-range families. No unknown-state rejection
+remains. The v13 process reported 4,997 module blockers, so this is a static
+discovery milestone, not permission to translate or launch an execution
+campaign.
+
+Next session: preserve v13 as the immutable discovery baseline, repair the
+known-state rejection and 242 unowned-byte frontier with general semantic
+rules, regenerate the decoder evidence over the expanded 4,807-function exact
+set, and run static reconciliation. Require zero rejected, unowned, or
+ambiguous executable bytes before moving to translation or campaign gates.
