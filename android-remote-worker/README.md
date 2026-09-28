@@ -2,8 +2,10 @@
 
 This is an isolated, explicitly installed test app for TASK 7CD. It exposes the
 existing 7C protocol on loopback and qualifies one frozen direct-rule source
-case through a trusted ARM32 fixture. The only advertised native profile is
-little-endian ARM mode in an `armeabi-v7a` 32-bit process.
+case through a trusted ARM32 fixture. That qualified profile remains
+little-endian ARM mode in an `armeabi-v7a` 32-bit process. FASTPATH adds a
+separate, fail-closed SR oracle capability namespace without changing the
+qualified scalar capability identity.
 
 The control process owns the capability snapshot, artifact store, durable job
 ledger, scheduler, authentication, and the six protocol operations:
@@ -11,12 +13,27 @@ ledger, scheduler, authentication, and the six protocol operations:
 ```text
 GET  /v1/capabilities
 GET  /v1/readiness
+GET  /v1/sr-environment
+GET  /v1/sr-oracle/capabilities
+GET  /v1/sr-oracle/readiness
+POST /v1/sr-oracle/jobs
+GET  /v1/sr-oracle/jobs/{id}
+GET  /v1/sr-oracle/jobs/{id}/result
+POST /v1/sr-oracle/jobs/{id}/cancel
 POST /v1/artifacts
 POST /v1/jobs
 GET  /v1/jobs/{id}
 GET  /v1/jobs/{id}/result
 POST /v1/jobs/{id}/cancel
 ```
+
+The SR oracle endpoints report the independent `a32_instance_batch_v1`
+native-child probe. Once that probe is `READY`, the worker exposes the separate
+`/v1/sr-oracle/jobs` route. Admission requires the frozen fmodex accepted-only
+census binding (`fallback_pc_count=0`); fallback-lookup words remain held out
+until a later execution qualification. The oracle child and JNI launcher are
+packaged separately, and the existing scalar routes, capability snapshot,
+ledger, and cache bindings are unchanged.
 
 `GET /v1/readiness` is an authenticated diagnostic endpoint. It reports the
 fail-closed native readiness code without exposing fixture hashes or changing
@@ -31,6 +48,18 @@ started, active, reaped, cancellation-reaped, timeout-reaped, crash-reaped,
 controlled-failure-reaped, isolation-audited, and isolation-rejected execution
 helpers. They expose no job identity or native address and are used to prove
 terminal ordering and fresh-process isolation.
+
+`GET /v1/sr-environment` is a separate authenticated FASTPATH diagnostic. It
+execs a fresh ARM32 helper once, captures its initial FPSCR and CPU facts, and
+attempts every 64 KiB region in the contract's device-reproducible range with
+`MAP_FIXED_NOREPLACE`. The required map is segmented around the unused host-PIE
+gap: `[0x00010000,0x01000000)` and `[0x10000000,0x2c000000)`. Older kernels
+that ignore `MAP_FIXED_NOREPLACE` use a non-destructive hint in the fresh
+single-thread child and require the exact requested address. The response is
+compact aggregate evidence: checked and unmappable region counts plus at most
+eight failed starts and errno values. This route does not change the worker
+capability snapshot, admit a broader execution case, or publish semantic
+execution evidence.
 
 The server binds to `127.0.0.1:49321` and requires a bearer token. Forward a
 private host port with `adb forward tcp:49321 tcp:49321` or an explicitly

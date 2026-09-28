@@ -18,6 +18,35 @@ internal object WorkerConfig {
     const val caseCodec = "direct-rule"
     const val caseCodecVersion = "direct-rule-execution-case-v1"
     const val observationCodec = "direct-rule-observation-v1"
+    const val oracleProviderProfile = "a32_instance_batch_v1"
+    const val oracleAbiVersion = 1L
+    const val oracleVectorGeneratorVersion = 6L
+    const val oracleExecutionSemanticsVersion = 10L
+    const val oracleAddressReservationAttempts = 3L
+    const val oracleMaxConcurrency = 2L
+    // Each admitted census is an immutable artifact-bound class. Fmodex
+    // fallback-lookup words remain held out; MBExp's full structural census
+    // retains its separately labelled SR_UNOWNED ownership without granting
+    // those PCs module-emission ownership.
+    private val oracleCensusBindings = listOf(
+        jObject(
+            "census_identity" to jString("sr-0.4-census-fmodex-v2-accepted"),
+            "library" to jString("libfmodex.so"),
+            "qualification_class" to jString("accepted"),
+            "accepted_pc_count" to jNumber(98_016L),
+            "fallback_pc_count" to jNumber(0L),
+        ),
+        jObject(
+            "census_identity" to jString("sr-0.4-census-mbexp-v4-canonical-structural"),
+            "library" to jString("libMBExpMobile.so"),
+            "qualification_class" to jString("accepted"),
+            "accepted_pc_count" to jNumber(840_289L),
+            "fallback_pc_count" to jNumber(0L),
+        ),
+    )
+
+    fun oracleCensusBindingAdmitted(binding: JObject): Boolean =
+        oracleCensusBindings.any { it.canonical() == binding.canonical() }
 
     // Intended logical map. Native address capture/binding is still required;
     // these constants alone are not evidence that the source case executed.
@@ -136,5 +165,49 @@ internal object WorkerConfig {
             "operating_system" to fields.getValue("operating_system"),
             "host_architecture" to fields.getValue("host_architecture"),
         ).canonical().toByteArray(Charsets.US_ASCII)
+    }
+
+    fun oracleCapabilities(
+        pageSize: Long,
+        processArchitecture: String,
+        nativeReadinessCode: String,
+        workerSessionGeneration: Long,
+    ): JObject {
+        require(workerSessionGeneration > 0L) { "worker session generation must be positive" }
+        val body = jObject(
+            "protocol_version" to jNumber(protocolVersion),
+            "provider_profile" to jString(oracleProviderProfile),
+            "provider_identity" to jString(providerIdentity),
+            "oracle_abi_version" to jNumber(oracleAbiVersion),
+            "vector_generator_version" to jNumber(oracleVectorGeneratorVersion),
+            "execution_semantics_version" to jNumber(oracleExecutionSemanticsVersion),
+            "host_architecture" to jString(processArchitecture),
+            "page_size" to jNumber(pageSize),
+            "native_child_available" to jBool(nativeReadinessCode == "READY"),
+            "job_submission_available" to jBool(nativeReadinessCode == "READY"),
+            "readiness_code" to jString(
+                if (nativeReadinessCode == "READY") "READY"
+                else nativeReadinessCode,
+            ),
+            "census_bindings" to jArray(oracleCensusBindings),
+            "limits" to jObject(
+                "max_batch_bytes" to jNumber(16L * 1024L * 1024L),
+                "max_output_bytes" to jNumber(64L * 1024L * 1024L),
+                "max_vectors" to jNumber(1_000_000L),
+                "max_wall_time_ms" to jNumber(5L * 60L * 1000L),
+                "max_concurrency" to jNumber(oracleMaxConcurrency),
+                "max_address_reservation_attempts" to
+                    jNumber(oracleAddressReservationAttempts),
+            ),
+        )
+        return JObject(body.values + mapOf(
+            "capability_identity" to jString(
+                sha256Hex(body.canonical().toByteArray(Charsets.US_ASCII)),
+            ),
+            // A live-session binding is intentionally outside the stable
+            // semantic capability identity so restarts do not invalidate
+            // reusable, identity-validated result-cache bytes.
+            "worker_session_generation" to jNumber(workerSessionGeneration),
+        ))
     }
 }

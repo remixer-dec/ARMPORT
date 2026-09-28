@@ -1,7 +1,9 @@
 #include <jni.h>
 #include "armport_fixture.h"
 #include "fixture_build_manifest.h"
+#include "instance_oracle_abi.h"
 
+#include <array>
 #include <chrono>
 #include <errno.h>
 #include <fcntl.h>
@@ -16,6 +18,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 constexpr uint32_t kMaxStackBytes = ARMPORT_FIXTURE_MAX_STACK_BYTES;
@@ -137,6 +140,222 @@ std::string helper_path(const char* fixture_path) {
     return path.substr(0, separator + 1U) + "libarmport_worker_child.so";
 }
 
+std::string sibling_path(const char* fixture_path, const char* name) {
+    const std::string path(fixture_path == nullptr ? "" : fixture_path);
+    const size_t separator = path.find_last_of('/');
+    if (separator == std::string::npos || name == nullptr || strchr(name, '/') != nullptr) return {};
+    return path.substr(0, separator + 1U) + name;
+}
+
+pid_t spawn_sibling(const char* fixture_path, const char* name,
+                    int input_fd, int output_fd) {
+    const std::string executable = sibling_path(fixture_path, name);
+    if (executable.empty()) return -1;
+    struct rlimit descriptor_limit {};
+    if (getrlimit(RLIMIT_NOFILE, &descriptor_limit) != 0 ||
+        descriptor_limit.rlim_cur == RLIM_INFINITY ||
+        descriptor_limit.rlim_cur > 1024U * 1024U) return -1;
+    struct sigaction default_sigchld {};
+    default_sigchld.sa_handler = SIG_DFL;
+    sigemptyset(&default_sigchld.sa_mask);
+    if (sigaction(SIGCHLD, &default_sigchld, nullptr) != 0) return -1;
+    const pid_t parent = getpid();
+    const pid_t child = fork();
+    const int fork_error = errno;
+    if (child > 0) return child;
+    if (child < 0) {
+        errno = fork_error;
+        return -1;
+    }
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent ||
+        dup2(input_fd, STDIN_FILENO) < 0 || dup2(output_fd, STDOUT_FILENO) < 0) _exit(125);
+    for (int descriptor = STDERR_FILENO;
+         descriptor < static_cast<int>(descriptor_limit.rlim_cur); ++descriptor) close(descriptor);
+    char* const arguments[] = {const_cast<char*>(executable.c_str()), nullptr};
+    char* const environment[] = {const_cast<char*>("PATH=/system/bin"), nullptr};
+    execve(executable.c_str(), arguments, environment);
+    _exit(127);
+}
+
+struct OracleChildResult {
+    int status = kIncomplete;
+    std::vector<uint8_t> output;
+};
+
+OracleChildResult run_oracle_child(const uint8_t* input, size_t input_size,
+                                   const char* fixture_path, int timeout_ms,
+                                   size_t maximum_output, JNIEnv* env,
+                                   jobject cancellation, jmethodID cancelled_method) {
+    OracleChildResult result;
+    int input_pipe[2] = {-1, -1};
+    int output_pipe[2] = {-1, -1};
+    if (timeout_ms <= 0 || maximum_output < sizeof(sr_oracle_output_header_v1) ||
+        pipe2(input_pipe, O_CLOEXEC) != 0 || pipe2(output_pipe, O_CLOEXEC) != 0) {
+        if (input_pipe[0] >= 0) { close(input_pipe[0]); close(input_pipe[1]); }
+        return result;
+    }
+    const pid_t child = spawn_sibling(
+        fixture_path, "libarmport_instance_oracle.so", input_pipe[0], output_pipe[1]);
+    close(input_pipe[0]);
+    close(output_pipe[1]);
+    if (child < 0) {
+        close(input_pipe[1]);
+        close(output_pipe[0]);
+        return result;
+    }
+    record_child_started();
+    const int input_flags = fcntl(input_pipe[1], F_GETFL);
+    const int output_flags = fcntl(output_pipe[0], F_GETFL);
+    int failure = 0;
+    if (input_flags < 0 || output_flags < 0 ||
+        fcntl(input_pipe[1], F_SETFL, input_flags | O_NONBLOCK) != 0 ||
+        fcntl(output_pipe[0], F_SETFL, output_flags | O_NONBLOCK) != 0) failure = kIncomplete;
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(timeout_ms);
+    size_t sent = 0U;
+    bool input_closed = false;
+    bool input_broken = false;
+    bool output_eof = false;
+    bool reaped = false;
+    int child_status = 0;
+    result.output.reserve(std::min(maximum_output, size_t(64U * 1024U)));
+    while (failure == 0 && !(output_eof && reaped)) {
+        if (cancellation != nullptr &&
+            (env->CallBooleanMethod(cancellation, cancelled_method) || env->ExceptionCheck())) {
+            failure = kCancelled;
+            break;
+        }
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) {
+            failure = kTimeout;
+            break;
+        }
+        if (!input_closed && sent == input_size) {
+            close(input_pipe[1]);
+            input_pipe[1] = -1;
+            input_closed = true;
+        }
+        std::array<struct pollfd, 2> descriptors{{
+            {input_closed ? -1 : input_pipe[1], POLLOUT, 0},
+            {output_eof ? -1 : output_pipe[0], POLLIN, 0},
+        }};
+        const int ready = poll(descriptors.data(), descriptors.size(),
+                               static_cast<int>(remaining < 20 ? remaining : 20));
+        if (ready < 0 && errno != EINTR) {
+            failure = kIncomplete;
+            break;
+        }
+        const short input_error_events = descriptors[0].revents &
+            (POLLERR | POLLHUP | POLLNVAL);
+        if (!input_closed && input_error_events == 0 &&
+            (descriptors[0].revents & POLLOUT) != 0) {
+            const ssize_t count = write(input_pipe[1], input + sent, input_size - sent);
+            if (count > 0) sent += static_cast<size_t>(count);
+            else if (count < 0 && errno == EPIPE) {
+                close(input_pipe[1]);
+                input_pipe[1] = -1;
+                input_closed = true;
+                input_broken = sent != input_size;
+            } else if (count < 0 && errno != EINTR && errno != EAGAIN) {
+                failure = kIncomplete;
+            }
+        }
+        if (!input_closed && input_error_events != 0 && sent != input_size) {
+            close(input_pipe[1]);
+            input_pipe[1] = -1;
+            input_closed = true;
+            input_broken = true;
+        }
+        if (!output_eof && (descriptors[1].revents & (POLLIN | POLLHUP)) != 0) {
+            uint8_t buffer[8192];
+            const ssize_t count = read(output_pipe[0], buffer, sizeof(buffer));
+            if (count == 0) output_eof = true;
+            else if (count > 0 && static_cast<size_t>(count) <= maximum_output - result.output.size()) {
+                result.output.insert(result.output.end(), buffer, buffer + count);
+            } else if (count > 0 || (errno != EINTR && errno != EAGAIN)) {
+                failure = kIncomplete;
+            }
+        }
+        if (!output_eof && (descriptors[1].revents & (POLLERR | POLLNVAL)) != 0) {
+            failure = kIncomplete;
+        }
+        if (!reaped) {
+            const pid_t waited = waitpid(child, &child_status, WNOHANG);
+            if (waited == child) reaped = true;
+            else if (waited < 0 && errno != EINTR) failure = kCrash;
+        }
+    }
+    if (input_pipe[1] >= 0) close(input_pipe[1]);
+    close(output_pipe[0]);
+    if (!reaped) {
+        kill(child, SIGKILL);
+        pid_t waited;
+        do { waited = waitpid(child, &child_status, 0); } while (waited < 0 && errno == EINTR);
+        reaped = waited == child;
+    }
+    sr_oracle_output_header_v1 header {};
+    const bool complete_output = output_eof &&
+        result.output.size() >= sizeof(header) &&
+        (memcpy(&header, result.output.data(), sizeof(header)),
+         header.magic == SR_ORACLE_OUTPUT_MAGIC &&
+         header.abi_version == SR_ORACLE_ABI_VERSION &&
+         header.header_size == sizeof(header) &&
+         header.total_size == result.output.size());
+    if (!reaped) result.status = kCrash;
+    else if (failure != 0) result.status = failure;
+    else if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) result.status = kCrash;
+    else if (!complete_output) result.status = kIncomplete;
+    // Reservation is attempted before the oracle reads stdin.  A busy child
+    // can therefore close a multi-megabyte input pipe after emitting its
+    // complete, evidence-free status header.  Admit only that exact early
+    // status so the bounded fresh-child retry can observe it.  Every other
+    // early input close remains fail-closed.
+    else if (input_broken &&
+             (result.output.size() != sizeof(header) ||
+              header.status != SR_ORACLE_ADDRESS_BUSY)) result.status = kIncomplete;
+    else result.status = 0;
+    if (reaped) record_child_reaped(result.status);
+    return result;
+}
+
+bool oracle_child_status_is(const OracleChildResult& result, uint32_t status) {
+    if (result.status != 0 || result.output.size() < sizeof(sr_oracle_output_header_v1)) {
+        return false;
+    }
+    sr_oracle_output_header_v1 header {};
+    memcpy(&header, result.output.data(), sizeof(header));
+    return header.magic == SR_ORACLE_OUTPUT_MAGIC &&
+        header.abi_version == SR_ORACLE_ABI_VERSION &&
+        header.header_size == sizeof(header) &&
+        header.total_size == result.output.size() &&
+        header.status == status;
+}
+
+OracleChildResult run_oracle_child_with_reservation_retry(
+    const uint8_t* input, size_t input_size, const char* fixture_path,
+    int timeout_ms, size_t maximum_output, JNIEnv* env,
+    jobject cancellation, jmethodID cancelled_method) {
+    OracleChildResult result;
+    if (timeout_ms <= 0) return result;
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(timeout_ms);
+    for (uint32_t attempt = 0U;
+         attempt < SR_ORACLE_MAX_ADDRESS_RESERVATION_ATTEMPTS; ++attempt) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) {
+            result.status = kTimeout;
+            return result;
+        }
+        result = run_oracle_child(
+            input, input_size, fixture_path, static_cast<int>(remaining), maximum_output,
+            env, cancellation, cancelled_method);
+        if (!oracle_child_status_is(result, SR_ORACLE_ADDRESS_BUSY)) return result;
+    }
+    return result;
+}
+
 pid_t spawn_helper(const char* mode, const char* fixture_path, int input_fd, int output_fd) {
     const std::string executable = helper_path(fixture_path);
     if (executable.empty()) return -1;
@@ -184,6 +403,88 @@ pid_t spawn_helper(const char* mode, const char* fixture_path, int input_fd, int
     char* const environment[] = {const_cast<char*>("PATH=/system/bin"), nullptr};
     execve(executable.c_str(), arguments, environment);
     _exit(127);
+}
+
+std::string run_sr_environment_child(const char* fixture_path) {
+    const std::string executable = sibling_path(fixture_path, "libarmport_sr_env_child.so");
+    int output_pipe[2] = {-1, -1};
+    if (executable.empty() || pipe2(output_pipe, O_CLOEXEC) != 0) return {};
+    struct rlimit descriptor_limit {};
+    if (getrlimit(RLIMIT_NOFILE, &descriptor_limit) != 0 ||
+        descriptor_limit.rlim_cur == RLIM_INFINITY || descriptor_limit.rlim_cur > 1024U * 1024U) {
+        close(output_pipe[0]);
+        close(output_pipe[1]);
+        return {};
+    }
+    struct sigaction default_sigchld {};
+    default_sigchld.sa_handler = SIG_DFL;
+    sigemptyset(&default_sigchld.sa_mask);
+    if (sigaction(SIGCHLD, &default_sigchld, nullptr) != 0) {
+        close(output_pipe[0]);
+        close(output_pipe[1]);
+        return {};
+    }
+    const pid_t parent = getpid();
+    const pid_t child = fork();
+    if (child == 0) {
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent ||
+            dup2(output_pipe[1], STDOUT_FILENO) < 0) _exit(125);
+        const int null_input = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (null_input < 0 || dup2(null_input, STDIN_FILENO) < 0) _exit(125);
+        if (null_input != STDIN_FILENO) close(null_input);
+        for (int descriptor = STDERR_FILENO;
+             descriptor < static_cast<int>(descriptor_limit.rlim_cur); ++descriptor) close(descriptor);
+        char* const arguments[] = {const_cast<char*>(executable.c_str()), nullptr};
+        char* const environment[] = {const_cast<char*>("PATH=/system/bin"), nullptr};
+        execve(executable.c_str(), arguments, environment);
+        _exit(127);
+    }
+    close(output_pipe[1]);
+    if (child < 0) {
+        close(output_pipe[0]);
+        return {};
+    }
+    const int flags = fcntl(output_pipe[0], F_GETFL);
+    if (flags < 0 || fcntl(output_pipe[0], F_SETFL, flags | O_NONBLOCK) != 0) {
+        kill(child, SIGKILL);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    std::string output;
+    bool eof = false;
+    bool reaped = false;
+    bool failed = flags < 0;
+    int child_status = 0;
+    while (!failed && std::chrono::steady_clock::now() < deadline && !(eof && reaped)) {
+        if (!eof) {
+            struct pollfd descriptor {output_pipe[0], POLLIN, 0};
+            const int ready = poll(&descriptor, 1, 20);
+            if (ready < 0 && errno != EINTR) failed = true;
+            if (ready > 0 && (descriptor.revents & (POLLIN | POLLHUP)) != 0) {
+                char buffer[1024];
+                const ssize_t count = read(output_pipe[0], buffer, sizeof(buffer));
+                if (count == 0) eof = true;
+                else if (count > 0 && output.size() + static_cast<size_t>(count) <= 16U * 1024U) {
+                    output.append(buffer, static_cast<size_t>(count));
+                } else if (count > 0 || (errno != EINTR && errno != EAGAIN)) failed = true;
+            }
+        } else {
+            poll(nullptr, 0, 20);
+        }
+        if (!reaped) {
+            const pid_t waited = waitpid(child, &child_status, WNOHANG);
+            if (waited == child) reaped = true;
+            else if (waited < 0 && errno != EINTR) failed = true;
+        }
+    }
+    close(output_pipe[0]);
+    if (!reaped) {
+        kill(child, SIGKILL);
+        pid_t waited;
+        do { waited = waitpid(child, &child_status, 0); } while (waited < 0 && errno == EINTR);
+        reaped = waited == child;
+    }
+    if (failed || !eof || !reaped || !WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) return {};
+    return output;
 }
 
 ArmportChildResultV1 execute_child(const NativeInput& input, const char* fixture_path,
@@ -740,6 +1041,100 @@ Java_com_armport_remote_worker_Arm32Adapter_nativeChildLifecycleSnapshot(JNIEnv*
     jlongArray result = env->NewLongArray(9);
     if (result != nullptr) env->SetLongArrayRegion(result, 0, 9, values);
     return result;
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_armport_remote_worker_Arm32Adapter_nativeSrEnvironmentProbe(
+    JNIEnv* env, jobject, jstring fixture_path) {
+    if (fixture_path == nullptr) {
+        throw_failure(env, "PROTOCOL_STATE_INVALID", "SR environment probe path is invalid");
+        return nullptr;
+    }
+    const char* path = env->GetStringUTFChars(fixture_path, nullptr);
+    const std::string output = path == nullptr ? std::string() : run_sr_environment_child(path);
+    if (path != nullptr) env->ReleaseStringUTFChars(fixture_path, path);
+    if (output.empty() || output.size() > 16U * 1024U) {
+        throw_failure(env, "NATIVE_OUTPUT_INVALID", "SR environment probe failed");
+        return nullptr;
+    }
+    jbyteArray result = env->NewByteArray(static_cast<jsize>(output.size()));
+    if (result != nullptr) env->SetByteArrayRegion(
+        result, 0, static_cast<jsize>(output.size()),
+        reinterpret_cast<const jbyte*>(output.data()));
+    return result;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_armport_remote_worker_Arm32Adapter_nativeOracleReadinessStatus(
+    JNIEnv* env, jobject, jstring fixture_path) {
+    if (fixture_path == nullptr) return env->NewStringUTF("ORACLE_PATH_INVALID");
+    const char* path = env->GetStringUTFChars(fixture_path, nullptr);
+    if (path == nullptr) return env->NewStringUTF("ORACLE_PATH_INVALID");
+    const OracleChildResult result = run_oracle_child_with_reservation_retry(
+        nullptr, 0U, path, 2000, sizeof(sr_oracle_output_header_v1),
+        env, nullptr, nullptr);
+    env->ReleaseStringUTFChars(fixture_path, path);
+    if (result.status != 0 || result.output.size() != sizeof(sr_oracle_output_header_v1)) {
+        return env->NewStringUTF("ORACLE_PROBE_FAILED");
+    }
+    sr_oracle_output_header_v1 output {};
+    memcpy(&output, result.output.data(), sizeof(output));
+    if (output.status == SR_ORACLE_INPUT_INVALID) return env->NewStringUTF("READY");
+    if (output.status == SR_ORACLE_ADDRESS_BUSY) return env->NewStringUTF("ORACLE_ADDRESS_BUSY");
+    return env->NewStringUTF("ORACLE_PROBE_FAILED");
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_armport_remote_worker_Arm32Adapter_nativeExecuteOracle(
+    JNIEnv* env, jobject, jbyteArray input_bytes, jstring fixture_path,
+    jint timeout_ms, jint maximum_output_bytes, jobject cancellation) {
+    if (input_bytes == nullptr || fixture_path == nullptr || cancellation == nullptr ||
+        timeout_ms <= 0 || maximum_output_bytes < static_cast<jint>(sizeof(sr_oracle_output_header_v1)) ||
+        maximum_output_bytes > 64 * 1024 * 1024) {
+        throw_failure(env, "PROTOCOL_STATE_INVALID", "oracle execution input is invalid");
+        return nullptr;
+    }
+    jclass cancellation_class = env->GetObjectClass(cancellation);
+    jmethodID cancelled_method = cancellation_class == nullptr ? nullptr :
+        env->GetMethodID(cancellation_class, "get", "()Z");
+    if (cancelled_method == nullptr) return nullptr;
+    const jsize length = env->GetArrayLength(input_bytes);
+    if (length < static_cast<jsize>(sizeof(sr_oracle_input_header_v1)) ||
+        static_cast<size_t>(length) > 16U * 1024U * 1024U) {
+        throw_failure(env, "RESOURCE_LIMIT", "oracle batch exceeds its input limit");
+        return nullptr;
+    }
+    jbyte* bytes = env->GetByteArrayElements(input_bytes, nullptr);
+    const char* path = env->GetStringUTFChars(fixture_path, nullptr);
+    OracleChildResult result;
+    if (bytes != nullptr && path != nullptr) {
+        result = run_oracle_child_with_reservation_retry(
+            reinterpret_cast<const uint8_t*>(bytes), static_cast<size_t>(length),
+            path, timeout_ms, static_cast<size_t>(maximum_output_bytes),
+            env, cancellation, cancelled_method);
+    }
+    if (path != nullptr) env->ReleaseStringUTFChars(fixture_path, path);
+    if (bytes != nullptr) env->ReleaseByteArrayElements(input_bytes, bytes, JNI_ABORT);
+    if (env->ExceptionCheck()) return nullptr;
+    if (bytes == nullptr || path == nullptr) {
+        throw_failure(env, "PROTOCOL_STATE_INVALID", "oracle execution input is invalid");
+    } else if (result.status == kTimeout) {
+        throw_failure(env, "EXECUTION_TIMEOUT", "oracle child exceeded its deadline");
+    } else if (result.status == kCancelled) {
+        throw_failure(env, "CANCELLED", "oracle child cancellation observed");
+    } else if (result.status == kIncomplete) {
+        throw_failure(env, "NATIVE_OUTPUT_INCOMPLETE", "oracle output is incomplete");
+    } else if (result.status != 0) {
+        throw_failure(env, "WORKER_EXECUTION_FAILURE", "oracle child crashed");
+    } else {
+        jbyteArray output = env->NewByteArray(static_cast<jsize>(result.output.size()));
+        if (output != nullptr) {
+            env->SetByteArrayRegion(output, 0, static_cast<jsize>(result.output.size()),
+                                    reinterpret_cast<const jbyte*>(result.output.data()));
+            return output;
+        }
+    }
+    return nullptr;
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL

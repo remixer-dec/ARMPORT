@@ -9,7 +9,15 @@ TC="$NDK/toolchains/llvm/prebuilt/linux-aarch64"
 API="${ANDROID_API:-24}"
 CC="$TC/bin/armv7a-linux-androideabi${API}-clang"
 CXX="$TC/bin/armv7a-linux-androideabi${API}-clang++"
+A64CC="$TC/bin/aarch64-linux-android${API}-clang"
 CPP="$ROOT/src/app/src/main/cpp"
+if [ -n "${ARMPORT_SHARED_NATIVE_ROOT:-}" ]; then
+  SHARED_NATIVE="$ARMPORT_SHARED_NATIVE_ROOT"
+elif [ -d "$ROOT/../native/sr_oracle" ]; then
+  SHARED_NATIVE="$ROOT/../native"
+else
+  SHARED_NATIVE="$ROOT/shared-native"
+fi
 OUT="$ROOT/src/app/src/main/jniLibs/armeabi-v7a"
 NM="$TC/bin/llvm-nm"
 READELF="$TC/bin/llvm-readelf"
@@ -18,9 +26,23 @@ MANIFEST="$CPP/fixture_build_manifest.h"
 
 [ -x "$CC" ] || { echo "missing ARM32 compiler: $CC" >&2; exit 1; }
 [ -x "$CXX" ] || { echo "missing ARM32 C++ compiler: $CXX" >&2; exit 1; }
+[ -x "$A64CC" ] || { echo "missing AArch64 compiler: $A64CC" >&2; exit 1; }
 [ -x "$NM" ] || { echo "missing LLVM symbol reader: $NM" >&2; exit 1; }
 [ -x "$READELF" ] || { echo "missing LLVM ELF reader: $READELF" >&2; exit 1; }
+[ -r "$SHARED_NATIVE/sr_oracle/instance_oracle_abi.h" ] || {
+  echo "missing shared SR oracle ABI: $SHARED_NATIVE/sr_oracle/instance_oracle_abi.h" >&2
+  exit 1
+}
+[ -r "$SHARED_NATIVE/sr_vectors/sr_vectors.c" ] || {
+  echo "missing shared SR vector generator: $SHARED_NATIVE/sr_vectors/sr_vectors.c" >&2
+  exit 1
+}
 mkdir -p "$OUT"
+mkdir -p "$ROOT/out"
+
+"$A64CC" -fPIE -pie -fuse-ld=lld -O2 -Wall -Wextra -Werror \
+  "$CPP/sr_genymotion_probe.c" -Wl,-z,relro,-z,now,-z,noexecstack \
+  -o "$ROOT/out/sr_genymotion_probe"
 
 "$CC" -shared -fPIC -fuse-ld=lld -O2 -Wall -Wextra -Werror \
   -fvisibility=hidden -DANDROID -I"$CPP" \
@@ -58,9 +80,33 @@ mv "$MANIFEST.pending" "$MANIFEST"
   -Wl,-z,relro,-z,now,-z,noexecstack \
   -o "$OUT/libarmport_worker_child.so"
 
+"$CXX" -std=c++17 -fPIE -pie -fuse-ld=lld -static-libstdc++ \
+  -O2 -fvisibility=hidden -Wall -Wextra -Werror \
+  -DANDROID -march=armv7-a -mfpu=neon -mfloat-abi=softfp \
+  "$CPP/sr_env_child.cpp" \
+  -Wl,-z,relro,-z,now,-z,noexecstack \
+  -o "$OUT/libarmport_sr_env_child.so"
+
+"$CC" -std=c11 -fPIE -O2 -fvisibility=hidden -Wall -Wextra -Werror \
+  -DANDROID -march=armv7-a -mfpu=neon -mfloat-abi=softfp \
+  -I"$SHARED_NATIVE/sr_vectors" -I"$SHARED_NATIVE/sr_form_exec" \
+  -c "$SHARED_NATIVE/sr_vectors/sr_vectors.c" \
+  -o "$ROOT/out/sr_vectors_armv7.o"
+
+"$CXX" -std=c++17 -fPIE -pie -fuse-ld=lld -static-libstdc++ \
+  -O2 -fvisibility=hidden -Wall -Wextra -Werror \
+  -DANDROID -march=armv7-a -mfpu=neon -mfloat-abi=softfp \
+  -I"$CPP" -I"$SHARED_NATIVE/sr_oracle" -I"$SHARED_NATIVE/sr_vectors" \
+  -I"$SHARED_NATIVE/sr_form_exec" \
+  "$CPP/instance_oracle.cpp" \
+  "$CPP/sha256.cpp" "$ROOT/out/sr_vectors_armv7.o" \
+  -Wl,-z,relro,-z,now,-z,noexecstack \
+  -o "$OUT/libarmport_instance_oracle.so"
+
 "$CXX" -std=c++17 -shared -fPIC -fuse-ld=lld -static-libstdc++ \
   -O2 -fvisibility=hidden -Wall -Wextra -Werror \
-  -DANDROID -I"$CPP" \
+  -DANDROID -I"$CPP" -I"$SHARED_NATIVE/sr_oracle" \
+  -I"$SHARED_NATIVE/sr_vectors" -I"$SHARED_NATIVE/sr_form_exec" \
   "$CPP/native_worker.cpp" -ldl -llog \
   -Wl,-soname,libarmport_worker_native.so \
   -o "$OUT/libarmport_worker_native.so"
@@ -80,11 +126,13 @@ mapfile -t fixture_exports < <(
   echo "worker child has an unexpected program interpreter" >&2
   exit 1
 }
-for native_binary in "$FIXTURE" "$OUT/libarmport_worker_child.so" "$OUT/libarmport_worker_native.so"; do
+for native_binary in "$FIXTURE" "$OUT/libarmport_worker_child.so" \
+  "$OUT/libarmport_sr_env_child.so" "$OUT/libarmport_instance_oracle.so" \
+  "$OUT/libarmport_worker_native.so"; do
   stack_flags="$("$READELF" -W -l "$native_binary" | awk '/GNU_STACK/{print $7; exit}')"
   case "$stack_flags" in
     *E*) echo "native executable stack is forbidden" >&2; exit 1 ;;
   esac
 done
 
-echo "built ARM32 fixture, execution helper, and worker adapter in $OUT"
+echo "built ARM32 fixture, execution helpers, SR oracle, and worker adapter in $OUT"

@@ -50,7 +50,9 @@ else
   APK="$ANDROID_SRC/app/build/outputs/apk/release/app-release.apk"
 fi
 
-for native_name in libarmport_fixture.so libarmport_worker_child.so libarmport_worker_native.so; do
+for native_name in libarmport_fixture.so libarmport_worker_child.so \
+  libarmport_sr_env_child.so libarmport_instance_oracle.so \
+  libarmport_worker_native.so; do
   unzip -p "$APK" "lib/armeabi-v7a/$native_name" | \
     cmp -s - "$ANDROID_SRC/app/src/main/jniLibs/armeabi-v7a/$native_name" || {
       echo "packaged native bytes changed: $native_name" >&2

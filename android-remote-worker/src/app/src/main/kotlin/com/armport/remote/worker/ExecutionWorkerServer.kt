@@ -26,6 +26,12 @@ import kotlin.concurrent.thread
 private const val LISTEN_PORT = 49321
 private const val MAX_HEADER_BYTES = 16 * 1024
 private const val MAX_RETAINED_JOBS = 128
+private val ORACLE_JOB_ID = Regex("oracle-[0-9]{1,19}-[0-9]{8,19}")
+
+internal fun oracleJobId(generation: Long, ordinal: Long): String {
+    require(generation > 0L && ordinal > 0L)
+    return "oracle-%d-%08d".format(Locale.ROOT, generation, ordinal)
+}
 
 private fun readinessLabel(code: String, probeReasonCode: String?): String {
     val label = when (code) {
@@ -117,6 +123,20 @@ private data class Job(
     var restartGeneration: Long = 0,
     val cancellation: AtomicBoolean = AtomicBoolean(false),
     val retainedLedgerFields: Map<String, JValue> = emptyMap(),
+)
+
+private data class OracleJob(
+    val requestIdentity: String,
+    val jobId: String,
+    val requestBytes: ByteArray,
+    val batchBytes: ByteArray,
+    val timeoutMs: Int,
+    val maximumOutputBytes: Int,
+    val cancellation: AtomicBoolean = AtomicBoolean(false),
+    var state: String = "queued",
+    var reasonCode: String? = null,
+    var shortLabel: String? = null,
+    var result: JObject? = null,
 )
 
 private data class LoadedLedger(
@@ -336,6 +356,9 @@ class ExecutionWorkerServer(
         4, 4, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(16),
     )
     private val scheduler: ExecutorService = Executors.newSingleThreadExecutor()
+    private val oracleScheduler: ExecutorService = Executors.newFixedThreadPool(
+        WorkerConfig.oracleMaxConcurrency.toInt(),
+    )
     private val deadlines = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
     private val connections = ConcurrentHashMap<Socket, ScheduledFuture<*>>()
     private val connectionLock = Any()
@@ -345,6 +368,8 @@ class ExecutionWorkerServer(
     private var storageFailed = false
     private val jobs = linkedMapOf<String, Job>()
     private val jobsById = linkedMapOf<String, Job>()
+    private val oracleJobs = linkedMapOf<String, OracleJob>()
+    private val oracleJobsById = linkedMapOf<String, OracleJob>()
     private val expiredRequestIdentities = linkedSetOf<String>()
     private val artifacts = linkedMapOf<String, ByteArray>()
     private val artifactDeadlines = linkedMapOf<String, Long>()
@@ -352,7 +377,9 @@ class ExecutionWorkerServer(
     private val serverSocket: ServerSocket
     private val generation: Long
     private var nextJobNumber: Long
+    private var nextOracleJobNumber: Long = 1L
     private val capabilities: JObject
+    private val oracleCapabilities: JObject
     private val fixturePath: String
     private val executionAvailable: Boolean
     private val readinessCode: String
@@ -382,6 +409,10 @@ class ExecutionWorkerServer(
         executionAvailable = readinessCode == Arm32Adapter.readyReadinessCode
         val engineBuild = "${WorkerConfig.engineBuildPrefix}:${Arm32Adapter.fixtureBuildIdentity()}"
         capabilities = WorkerConfig.capabilities(pageSize, processArchitecture, executionAvailable, engineBuild)
+        val oracleNativeReadiness = Arm32Adapter.oracleReadinessStatus(fixturePath)
+        oracleCapabilities = WorkerConfig.oracleCapabilities(
+            pageSize, processArchitecture, oracleNativeReadiness, generation,
+        )
         synchronized(lock) { persistLocked() }
         binding = selectNetworkBinding(context.filesDir)
         stats = WorkerStats(binding.interfaceName, binding.address.hostAddress ?: "127.0.0.1")
@@ -391,6 +422,7 @@ class ExecutionWorkerServer(
         } catch (failure: Throwable) {
             workers.shutdownNow()
             scheduler.shutdownNow()
+            oracleScheduler.shutdownNow()
             deadlines.shutdownNow()
             ledger.close()
             throw failure
@@ -465,13 +497,19 @@ class ExecutionWorkerServer(
             connections.keys.forEach { runCatching { it.close() } }
         }
         synchronized(lock) { jobs.values.forEach { it.cancellation.set(true) } }
+        synchronized(lock) { oracleJobs.values.forEach { it.cancellation.set(true) } }
         workers.shutdownNow()
         scheduler.shutdownNow()
+        oracleScheduler.shutdownNow()
         deadlines.shutdownNow()
         acceptThread?.join(1000L)
         val workersStopped = workers.awaitTermination(5000L, TimeUnit.MILLISECONDS)
         val schedulerStopped = scheduler.awaitTermination(WorkerConfig.maxWallTimeMs + 2000L, TimeUnit.MILLISECONDS)
-        check(workersStopped && schedulerStopped && acceptThread?.isAlive != true) {
+        val oracleSchedulerStopped = oracleScheduler.awaitTermination(
+            5L * 60L * 1000L + 2000L, TimeUnit.MILLISECONDS,
+        )
+        check(workersStopped && schedulerStopped && oracleSchedulerStopped &&
+            acceptThread?.isAlive != true) {
             "worker shutdown is incomplete; ledger ownership retained"
         }
         ledger.close()
@@ -505,6 +543,16 @@ class ExecutionWorkerServer(
         return when {
             request.method == "GET" && request.path == "/v1/capabilities" -> 200 to capabilities
             request.method == "GET" && request.path == "/v1/readiness" -> 200 to readiness()
+            request.method == "GET" && request.path == "/v1/sr-environment" -> 200 to srEnvironment()
+            request.method == "GET" && request.path == "/v1/sr-oracle/capabilities" -> 200 to oracleCapabilities
+            request.method == "GET" && request.path == "/v1/sr-oracle/readiness" -> 200 to oracleReadiness()
+            request.method == "POST" && request.path == "/v1/sr-oracle/jobs" -> 200 to submitOracle(request.body)
+            request.method == "GET" && request.path.matches(Regex("/v1/sr-oracle/jobs/${ORACLE_JOB_ID.pattern}/result")) ->
+                200 to oracleResult(request.path.removePrefix("/v1/sr-oracle/jobs/").removeSuffix("/result"))
+            request.method == "GET" && request.path.matches(Regex("/v1/sr-oracle/jobs/${ORACLE_JOB_ID.pattern}")) ->
+                200 to oracleStatus(request.path.removePrefix("/v1/sr-oracle/jobs/"))
+            request.method == "POST" && request.path.matches(Regex("/v1/sr-oracle/jobs/${ORACLE_JOB_ID.pattern}/cancel")) ->
+                200 to cancelOracle(request.path.removePrefix("/v1/sr-oracle/jobs/").removeSuffix("/cancel"), request.body)
             request.method == "POST" && request.path == "/v1/artifacts" -> 200 to ensureArtifact(request.body)
             request.method == "POST" && request.path == "/v1/jobs" -> 200 to submit(request.body)
             request.method == "GET" && request.path.matches(Regex("/v1/jobs/job-[0-9]{8,19}/result")) ->
@@ -536,6 +584,189 @@ class ExecutionWorkerServer(
                 "isolation_rejected" to jNumber(child.isolationRejected),
             ),
         )
+    }
+
+    private fun srEnvironment(): JObject {
+        val record = parseCanonicalJson(
+            Arm32Adapter.srEnvironmentProbe(fixturePath),
+            "SR environment probe",
+            16 * 1024,
+        )
+        return record.exactKeys(setOf(
+            "cpu_features", "cpu_part", "device_reproducible_range", "fresh_process",
+            "initial_fpscr", "obb_present", "reason_codes", "schema", "status",
+        ))
+    }
+
+    private fun oracleReadiness(): JObject = jObject(
+        "native_child_available" to oracleCapabilities["native_child_available"],
+        "job_submission_available" to oracleCapabilities["job_submission_available"],
+        "readiness_code" to oracleCapabilities["readiness_code"],
+    )
+
+    private fun submitOracle(body: ByteArray): JObject {
+        val record = parseCanonicalJson(body, "SR oracle job request", WorkerConfig.maxRequestBytes.toInt())
+            .exactKeys(setOf(
+                "schema_version", "provider_profile", "provider_identity", "capability_identity",
+                "worker_session_generation", "batch_artifact", "census_binding", "limits",
+                "run_label", "request_identity",
+            ))
+        val requestIdentity = record.string("request_identity", 128)
+        val runLabel = record.string("run_label", 64)
+        if (!runLabel.matches(Regex("[A-Za-z0-9._-]+"))) {
+            throw ProtocolFailure("PROTOCOL_REQUEST_INVALID", "oracle run label is invalid")
+        }
+        synchronized(lock) {
+            ensureOperationalLocked()
+            val existing = oracleJobs[requestIdentity]
+            if (existing != null) {
+                if (!existing.requestBytes.contentEquals(body)) {
+                    throw ProtocolFailure("REQUEST_IDENTITY_CONFLICT", "request identity has different content")
+                }
+                return oracleSubmission(existing)
+            }
+        }
+        val identityBody = JObject(record.values - "request_identity")
+        if (sha256Hex(identityBody.canonical().toByteArray(Charsets.US_ASCII)) != requestIdentity) {
+            throw ProtocolFailure("REQUEST_IDENTITY_MISMATCH", "request identity does not match canonical content")
+        }
+        if (record.number("schema_version") != WorkerConfig.oracleAbiVersion ||
+            record.string("provider_profile") != WorkerConfig.oracleProviderProfile ||
+            record.string("provider_identity") != capabilities.string("provider_identity") ||
+            record.string("capability_identity") != oracleCapabilities.string("capability_identity") ||
+            record.number("worker_session_generation") != generation ||
+            oracleCapabilities.bool("native_child_available") != true ||
+            oracleCapabilities.bool("job_submission_available") != true) {
+            throw ProtocolFailure("CAPABILITY_CHANGED", "oracle request is not bound to this worker")
+        }
+        val binding = record.obj("census_binding").exactKeys(setOf(
+            "census_identity", "library", "qualification_class", "accepted_pc_count", "fallback_pc_count",
+        ))
+        if (!WorkerConfig.oracleCensusBindingAdmitted(binding)) {
+            throw ProtocolFailure("ORACLE_CENSUS_ADMISSION", "only a canonical accepted census class is admitted")
+        }
+        val artifact = record.obj("batch_artifact").exactKeys(setOf("kind", "identity", "size_bytes"))
+        if (artifact.string("kind") != "runtime_artifact") {
+            throw ProtocolFailure("ARTIFACT_REFERENCE_INVALID", "oracle batch must be a runtime artifact")
+        }
+        val artifactKey = "runtime_artifact:${artifact.string("identity")}"
+        val batch: ByteArray = synchronized(lock) {
+            artifacts[artifactKey]?.copyOf()
+                ?: throw ProtocolFailure("ARTIFACT_BYTES_REQUIRED", "oracle batch artifact is not present")
+        }
+        if (batch.size.toLong() != artifact.number("size_bytes") ||
+            batch.size.toLong() > oracleCapabilities.obj("limits").number("max_batch_bytes")) {
+            throw ProtocolFailure("TRANSPORT_ARTIFACT_OVERSIZE", "oracle batch exceeds its frozen limit")
+        }
+        val limits = record.obj("limits").exactKeys(setOf("max_batch_bytes", "max_output_bytes", "max_wall_time_ms"))
+        val oracleLimits = oracleCapabilities.obj("limits")
+        if (limits.number("max_batch_bytes") < batch.size ||
+            limits.number("max_batch_bytes") > oracleLimits.number("max_batch_bytes") ||
+            limits.number("max_output_bytes") < 64L ||
+            limits.number("max_output_bytes") > oracleLimits.number("max_output_bytes") ||
+            limits.number("max_wall_time_ms") < 1L ||
+            limits.number("max_wall_time_ms") > oracleLimits.number("max_wall_time_ms")) {
+            throw ProtocolFailure("INSUFFICIENT_LIMIT", "oracle request limit is invalid")
+        }
+        synchronized(lock) {
+            ensureOperationalLocked()
+            val existing = oracleJobs[requestIdentity]
+            if (existing != null) {
+                if (!existing.requestBytes.contentEquals(body)) {
+                    throw ProtocolFailure("REQUEST_IDENTITY_CONFLICT", "request identity has different content")
+                }
+                return oracleSubmission(existing)
+            }
+            if (oracleJobs.size >= MAX_RETAINED_JOBS) {
+                throw ProtocolFailure("RESOURCE_LIMIT", "oracle job retention capacity is full")
+            }
+            val jobId = oracleJobId(generation, nextOracleJobNumber++)
+            val job = OracleJob(
+                requestIdentity, jobId, body.copyOf(), batch,
+                limits.number("max_wall_time_ms").toInt(), limits.number("max_output_bytes").toInt(),
+            )
+            oracleJobs[requestIdentity] = job
+            oracleJobsById[jobId] = job
+            oracleScheduler.submit { runOracleJob(job) }
+            return oracleSubmission(job)
+        }
+    }
+
+    private fun oracleSubmission(job: OracleJob): JObject = jObject(
+        "request_identity" to jString(job.requestIdentity),
+        "job_id" to jString(job.jobId),
+        "state" to jString(job.state),
+        "reason_code" to (job.reasonCode?.let(::jString) ?: JNull),
+        "short_label" to (job.shortLabel?.let(::jString) ?: JNull),
+    )
+
+    private fun runOracleJob(job: OracleJob) {
+        synchronized(lock) {
+            if (job.state != "queued" || closed.get()) return
+            job.state = "running"
+        }
+        try {
+            val started = System.nanoTime()
+            val raw = Arm32Adapter.executeOracle(
+                job.batchBytes, fixturePath, job.timeoutMs, job.maximumOutputBytes, job.cancellation,
+            )
+            val elapsed = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(0L)
+            val result = jObject(
+                "request_identity" to jString(job.requestIdentity),
+                "job_id" to jString(job.jobId),
+                "status" to jString("completed"),
+                "output_hex" to jString(raw.hex()),
+                "output_bytes" to jNumber(raw.size.toLong()),
+                "wall_time_ms" to jNumber(elapsed),
+            )
+            synchronized(lock) {
+                if (job.cancellation.get()) {
+                    job.state = "cancelled"
+                    job.reasonCode = "CANCELLED"
+                    job.shortLabel = "oracle job cancelled after child termination"
+                } else {
+                    job.state = "completed"
+                    job.result = result
+                }
+            }
+        } catch (failure: ProtocolFailure) {
+            synchronized(lock) {
+                job.state = if (failure.reasonCode == "CANCELLED") "cancelled" else "failed"
+                job.reasonCode = failure.reasonCode
+                job.shortLabel = failure.shortLabel
+            }
+        } catch (_: Throwable) {
+            synchronized(lock) {
+                job.state = "failed"
+                job.reasonCode = "WORKER_EXECUTION_FAILURE"
+                job.shortLabel = "oracle child failed"
+            }
+        }
+    }
+
+    private fun findOracleJobLocked(jobId: String): OracleJob =
+        oracleJobsById[jobId] ?: throw ProtocolFailure("JOB_NOT_FOUND", "oracle job is not retained")
+
+    private fun oracleStatus(jobId: String): JObject = synchronized(lock) {
+        val job = findOracleJobLocked(jobId)
+        oracleSubmission(job)
+    }
+
+    private fun oracleResult(jobId: String): JObject = synchronized(lock) {
+        val job = findOracleJobLocked(jobId)
+        if (job.state == "completed" && job.result != null) job.result!!
+        else jObject("status" to jString("not_ready"), "job_id" to jString(job.jobId))
+    }
+
+    private fun cancelOracle(jobId: String, body: ByteArray): JObject = synchronized(lock) {
+        val request = parseCanonicalJson(body, "oracle cancel request", WorkerConfig.maxRequestBytes.toInt())
+        request.exactKeys(emptySet())
+        val job = findOracleJobLocked(jobId)
+        when (job.state) {
+            "queued" -> { job.state = "cancelled"; job.reasonCode = "CANCELLED"; job.shortLabel = "oracle job cancelled before start" }
+            "running" -> job.cancellation.set(true)
+        }
+        oracleSubmission(job)
     }
 
     private fun ensureArtifact(body: ByteArray): JObject {

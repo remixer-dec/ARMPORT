@@ -62,6 +62,47 @@ private fun expectRejected(label: String, block: () -> Unit) {
 }
 
 fun main() {
+    check(oracleJobId(7L, 1L) == "oracle-7-00000001")
+    check(oracleJobId(8L, 1L) != oracleJobId(7L, 1L))
+    check(runCatching { oracleJobId(0L, 1L) }.isFailure)
+    val oracleReady = WorkerConfig.oracleCapabilities(
+        4096, "armeabi-v7a/32-bit", "READY", 7L,
+    )
+    check(oracleReady.string("provider_profile") == WorkerConfig.oracleProviderProfile)
+    check(oracleReady.bool("native_child_available"))
+    check(oracleReady.bool("job_submission_available"))
+    check(oracleReady.string("readiness_code") == "READY")
+    check(oracleReady.number("vector_generator_version") ==
+        WorkerConfig.oracleVectorGeneratorVersion)
+    check(oracleReady.number("execution_semantics_version") ==
+        WorkerConfig.oracleExecutionSemanticsVersion)
+    check(oracleReady.obj("limits").number("max_address_reservation_attempts") ==
+        WorkerConfig.oracleAddressReservationAttempts)
+    check(oracleReady.obj("limits").number("max_concurrency") ==
+        WorkerConfig.oracleMaxConcurrency)
+    check(oracleReady.number("worker_session_generation") == 7L)
+    check(oracleReady.array("census_bindings").values.size == 2)
+    check(WorkerConfig.oracleCensusBindingAdmitted(
+        oracleReady.array("census_bindings").values[0] as JObject,
+    ))
+    check(WorkerConfig.oracleCensusBindingAdmitted(
+        oracleReady.array("census_bindings").values[1] as JObject,
+    ))
+    check(!WorkerConfig.oracleCensusBindingAdmitted(jObject(
+        "census_identity" to jString("other"),
+        "library" to jString("libMBExpMobile.so"),
+        "qualification_class" to jString("accepted"),
+        "accepted_pc_count" to jNumber(840_289L),
+        "fallback_pc_count" to jNumber(0L),
+    )))
+    val oracleBusy = WorkerConfig.oracleCapabilities(
+        4096, "armeabi-v7a/32-bit", "ORACLE_ADDRESS_BUSY", 7L,
+    )
+    check(!oracleBusy.bool("native_child_available"))
+    check(!oracleBusy.bool("job_submission_available"))
+    check(oracleBusy.string("readiness_code") == "ORACLE_ADDRESS_BUSY")
+    println("oracle_capability_vectors=PASS native_ready=1 accepted_only=1")
+
     check(NativeReadiness.parse("READY") == NativeReadiness("READY", null))
     check(NativeReadiness.parse("POST_CRASH_CAPTURE_FAILED|BASELINE_TIMEOUT") ==
         NativeReadiness("POST_CRASH_CAPTURE_FAILED", "BASELINE_TIMEOUT"))

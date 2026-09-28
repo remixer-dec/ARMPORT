@@ -4,7 +4,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REMOTE_HOST="${ARMPORT_WORKER_HOST:-root@172.17.0.3}"
+REMOTE_HOST="${ARMPORT_WORKER_HOST:-root@172.17.0.4}"
 REMOTE_PORT="${ARMPORT_WORKER_PORT:-2222}"
 SSH_KEY="${ARMPORT_WORKER_SSH_KEY:-$HOME/.ssh/id_dropbear}"
 REMOTE_DIR=/workspace/armport-android-remote-worker
@@ -30,6 +30,17 @@ tar -C "$SCRIPT_DIR" \
   --exclude=src/app/src/main/jniLibs \
   -cf - . | ssh "${ssh_options[@]}" "$REMOTE_HOST" \
     "cd '$REMOTE_DIR' && tar -xf -"
+
+echo "Copying byte-identical shared SR native sources"
+tar -C "$SCRIPT_DIR/.." -cf - \
+  native/sr_form_exec/sr_exec_abi.h \
+  native/sr_vectors/sr_vectors.h \
+  native/sr_vectors/sr_vectors.c \
+  native/sr_oracle/instance_oracle_abi.h \
+  native/sr_oracle/instance_oracle_trampoline_bytes.h \
+  native/sr_oracle/instance_oracle_trampoline.S | \
+  ssh "${ssh_options[@]}" "$REMOTE_HOST" \
+    "mkdir -p '$REMOTE_DIR/shared-native' && cd '$REMOTE_DIR/shared-native' && tar -xf - --strip-components=1"
 
 echo "Building $BUILD_TYPE in $REMOTE_DIR (offline)"
 ssh "${ssh_options[@]}" "$REMOTE_HOST" \

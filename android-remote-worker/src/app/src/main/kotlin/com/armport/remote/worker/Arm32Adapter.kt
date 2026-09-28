@@ -72,6 +72,12 @@ internal object Arm32Adapter {
     private external fun nativeReadinessStatus(fixturePath: String): String
     private external fun nativeSupportsArchitecturalCapture(fixturePath: String): Boolean
     private external fun nativeChildLifecycleSnapshot(): LongArray
+    private external fun nativeSrEnvironmentProbe(fixturePath: String): ByteArray
+    private external fun nativeOracleReadinessStatus(fixturePath: String): String
+    private external fun nativeExecuteOracle(
+        input: ByteArray, fixturePath: String, timeoutMs: Int, maximumOutputBytes: Int,
+        cancellation: AtomicBoolean,
+    ): ByteArray
     private external fun nativeExecute(
         input: ByteArray, fixturePath: String, timeoutMs: Int, cancellation: AtomicBoolean,
         executionMode: Int,
@@ -86,6 +92,25 @@ internal object Arm32Adapter {
         nativeSupportsArchitecturalCapture(fixturePath)
     fun childLifecycleSnapshot(): NativeChildLifecycle =
         NativeChildLifecycle.parse(nativeChildLifecycleSnapshot())
+    fun srEnvironmentProbe(fixturePath: String): ByteArray =
+        nativeSrEnvironmentProbe(fixturePath)
+
+    fun oracleReadinessStatus(fixturePath: String): String =
+        nativeOracleReadinessStatus(fixturePath).also { code ->
+            require(code in setOf("READY", "ORACLE_PATH_INVALID", "ORACLE_ADDRESS_BUSY", "ORACLE_PROBE_FAILED")) {
+                "native oracle readiness status is malformed"
+            }
+        }
+
+    fun executeOracle(
+        input: ByteArray,
+        fixturePath: String,
+        timeoutMs: Int,
+        maximumOutputBytes: Int,
+        cancellation: AtomicBoolean,
+    ): ByteArray = nativeExecuteOracle(
+        input, fixturePath, timeoutMs, maximumOutputBytes, cancellation,
+    )
 
     fun encodeInput(state: InitialState): ByteArray {
         require(state.registers.size == 13 && state.registers.all { it in 0..0xffffffffL })
