@@ -814,7 +814,7 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(summary["status"], "linked")
             self.assertTrue(Path(summary["output_library"]).is_file())
             self.assertIn('"stage": "scan"', completed.stderr)
-            self.assertIn('"stage": "complete"', completed.stderr)
+            self.assertIn('"stage": "complete [16/16]"', completed.stderr)
 
     def test_pipeline_runs_configured_loader_gate_automatically(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

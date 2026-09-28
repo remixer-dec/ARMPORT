@@ -21,6 +21,7 @@ from urllib.request import Request, urlopen
 _DEFAULT_TIMEOUT_SECONDS = 0.5
 _HEALTH_RETRY_SECONDS = 30.0
 _DEFAULT_LOG_SERVERS = (
+    "http://192.168.172.208:8765",
     "http://192.168.64.1:8765",
     "http://host.docker.internal:8765",
 )

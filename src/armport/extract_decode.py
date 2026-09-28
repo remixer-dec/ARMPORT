@@ -750,6 +750,43 @@ def _decode_reachable_known_mode(
                 and not _instruction_is_conditional(instruction, arm_const)
                 else None
             )
+            legacy_indirect_call = (
+                _a32_indirect_load_call_target(
+                    instruction=instruction,
+                    entries=entries,
+                    function_start=symbol.address,
+                    arm_const=arm_const,
+                )
+                if path_mode == "arm"
+                and direct_target is None
+                and relocation is None
+                and address + size < end
+                else None
+            )
+            legacy_indirect_call_offset = (
+                _a32_mov_lr_pc_call_predecessor(
+                    entries=entries,
+                    branch_address=address,
+                    arm_const=arm_const,
+                )
+                if legacy_indirect_call is not None
+                else None
+            )
+            if legacy_indirect_call_offset is not None:
+                direct_call_idioms.append(
+                    {
+                        "kind": "a32_mov_lr_pc_indirect_load_call",
+                        "producer_instruction_offset": (
+                            legacy_indirect_call_offset - symbol.address
+                        ),
+                        "branch_instruction_offset": address - symbol.address,
+                        "return_instruction_offset": address + size - symbol.address,
+                        **legacy_indirect_call,
+                        "proof": (
+                            "adjacent_unconditional_a32_mov_lr_pc_and_ldr_pc"
+                        ),
+                    }
+                )
             if legacy_call_offset is not None:
                 return_address = address + size
                 return_relative = return_address - symbol.address
@@ -1092,9 +1129,27 @@ def _decode_reachable_known_mode(
                         break
                 cursor = address + size
                 continue
-            if legacy_call_offset is not None:
+            if (
+                legacy_call_offset is not None
+                or legacy_indirect_call_offset is not None
+            ):
                 cursor = address + size
                 continue
+            unwinder_restore = (
+                _a32_unwinder_register_restore(
+                    entries=entries,
+                    function_start=symbol.address,
+                    function_end=end,
+                    arm_const=arm_const,
+                )
+                if path_mode == "arm"
+                else None
+            )
+            if unwinder_restore is not None:
+                other_exits.add(address)
+                terminal_indirect_branches.append(unwinder_restore)
+                stopped = True
+                break
             if is_jump or _writes_pc_indirectly(instruction, arm_const):
                 if direct_target is None and relocation is None:
                     if _is_return_instruction(instruction, arm_const):
@@ -1226,10 +1281,12 @@ def _decode_reachable_known_mode(
             )
             if branch_address in control_targets or branch_address in alternate_addresses:
                 fail(
-                    "A32 MOV-lr-PC direct-call branch has an alternate entry"
+                    "A32 MOV-lr-PC call transfer has an alternate entry"
                 )
                 break
-            targets.add(idiom.pop("_target"))
+            target = idiom.pop("_target", None)
+            if target is not None:
+                targets.add(target)
 
     tail_edges: list[dict[str, Any]] = []
     if error is None and pending_tail_targets:
@@ -2027,6 +2084,200 @@ def _a32_mov_lr_pc_call_predecessor(
     ):
         return None
     return producer.address
+
+
+def _a32_indirect_load_call_target(
+    *,
+    instruction: Any,
+    entries: list[_Entry],
+    function_start: int,
+    arm_const: Any,
+) -> dict[str, Any] | None:
+    """Recognize the target load in an old A32 indirect-call pair.
+
+    GCC's ARMv4T spelling sets LR with ``MOV LR,PC`` and immediately loads PC
+    from a register-relative function-pointer slot.  The predecessor proof is
+    kept separate so a non-adjacent, predicated, indexed, PC-relative, or
+    writeback load remains ordinary unresolved indirect control flow.
+    """
+
+    if (
+        instruction.mnemonic.lower() != "ldr"
+        or int(instruction.size) != 4
+        or _instruction_is_conditional(instruction, arm_const)
+        or bool(instruction.writeback)
+        or len(instruction.operands) != 2
+    ):
+        return None
+    destination, memory = instruction.operands
+    if (
+        destination.type != arm_const.ARM_OP_REG
+        or destination.reg != arm_const.ARM_REG_PC
+        or memory.type != arm_const.ARM_OP_MEM
+        or not memory.mem.base
+        or memory.mem.base == arm_const.ARM_REG_PC
+        or memory.mem.base not in {
+            *(getattr(arm_const, f"ARM_REG_R{index}") for index in range(13)),
+            arm_const.ARM_REG_SP,
+            arm_const.ARM_REG_LR,
+        }
+        or int(getattr(memory.shift, "type", 0))
+        or int(getattr(memory.shift, "value", 0))
+    ):
+        return None
+    base_register = instruction.reg_name(memory.mem.base).lower()
+    if memory.mem.index:
+        if (
+            memory.mem.index
+            not in {
+                *(getattr(arm_const, f"ARM_REG_R{index}") for index in range(13)),
+            }
+            or memory.mem.index == memory.mem.base
+            or int(memory.mem.disp) != 0
+        ):
+            return None
+        instructions = [
+            item
+            for item in entries
+            if item.kind == "instruction" and item.instruction is not None
+        ]
+        if len(instructions) < 3:
+            return None
+        producer, link, transfer = instructions[-3:]
+        producer_instruction = producer.instruction
+        if (
+            producer_instruction is None
+            or link.address != producer.address + producer.size
+            or transfer.address != link.address + link.size
+            or int(transfer.address) != int(instruction.address)
+            or producer.mode != "arm"
+            or producer.size != 4
+            or producer_instruction.mnemonic.lower() != "movw"
+            or _instruction_is_conditional(producer_instruction, arm_const)
+            or bool(producer_instruction.writeback)
+            or len(producer_instruction.operands) != 2
+            or producer_instruction.operands[0].type != arm_const.ARM_OP_REG
+            or producer_instruction.operands[0].reg != memory.mem.index
+            or producer_instruction.operands[1].type != arm_const.ARM_OP_IMM
+        ):
+            return None
+        return {
+            "target_addressing": "register_constant_index_load",
+            "target_base_register": base_register,
+            "target_index_register": instruction.reg_name(
+                memory.mem.index
+            ).lower(),
+            "target_index_value": int(producer_instruction.operands[1].imm),
+            "target_index_producer_instruction_offset": (
+                producer.address - function_start
+            ),
+            "target_pc_write": "load_write_pc_interworking",
+        }
+    return {
+        "target_addressing": "register_immediate_load",
+        "target_base_register": base_register,
+        "target_displacement": int(memory.mem.disp),
+        "target_pc_write": "load_write_pc_interworking",
+    }
+
+
+def _a32_unwinder_register_restore(
+    *,
+    entries: list[_Entry],
+    function_start: int,
+    function_end: int,
+    arm_const: Any,
+) -> dict[str, Any] | None:
+    """Classify the exact libgcc A32 context-restore transfer for SR-C4.
+
+    This is deliberately a whole-function proof.  It accepts only the five
+    contiguous, unconditional instructions that stage SP/LR/PC on the stack,
+    restore r0-r11 from the supplied context, and transfer through the staged
+    PC.  Any changed offset, register set, ordering, predication, writeback, or
+    extra instruction remains unresolved indirect control flow.
+    """
+
+    instructions = sorted(
+        (
+            item
+            for item in entries
+            if item.kind == "instruction" and item.instruction is not None
+        ),
+        key=lambda item: item.address,
+    )
+    if (
+        function_end - function_start != 20
+        or len(instructions) != 5
+        or [item.address for item in instructions]
+        != [function_start + offset for offset in range(0, 20, 4)]
+        or any(item.mode != "arm" or item.size != 4 for item in instructions)
+        or any(
+            _instruction_is_conditional(item.instruction, arm_const)
+            or bool(item.instruction.writeback)
+            for item in instructions
+        )
+    ):
+        return None
+    first, stage, push, restore, transfer = (
+        item.instruction for item in instructions
+    )
+
+    def registers(instruction: Any) -> list[int] | None:
+        result = []
+        for operand in instruction.operands:
+            if operand.type != arm_const.ARM_OP_REG:
+                return None
+            result.append(int(operand.reg))
+        return result
+
+    if (
+        first.id != arm_const.ARM_INS_ADD
+        or len(first.operands) != 3
+        or first.operands[0].type != arm_const.ARM_OP_REG
+        or first.operands[0].reg != arm_const.ARM_REG_R1
+        or first.operands[1].type != arm_const.ARM_OP_REG
+        or first.operands[1].reg != arm_const.ARM_REG_R0
+        or first.operands[2].type != arm_const.ARM_OP_IMM
+        or int(first.operands[2].imm) != 0x34
+        or stage.id != arm_const.ARM_INS_LDM
+        or registers(stage)
+        != [
+            arm_const.ARM_REG_R1,
+            arm_const.ARM_REG_R3,
+            arm_const.ARM_REG_R4,
+            arm_const.ARM_REG_R5,
+        ]
+        or push.id != arm_const.ARM_INS_PUSH
+        or registers(push)
+        != [
+            arm_const.ARM_REG_R3,
+            arm_const.ARM_REG_R4,
+            arm_const.ARM_REG_R5,
+        ]
+        or restore.id != arm_const.ARM_INS_LDM
+        or registers(restore)
+        != [
+            arm_const.ARM_REG_R0,
+            *(getattr(arm_const, f"ARM_REG_R{index}") for index in range(12)),
+        ]
+        or transfer.id != arm_const.ARM_INS_LDM
+        or registers(transfer)
+        != [
+            arm_const.ARM_REG_SP,
+            arm_const.ARM_REG_SP,
+            arm_const.ARM_REG_LR,
+            arm_const.ARM_REG_PC,
+        ]
+    ):
+        return None
+    return {
+        "kind": "unwinder_register_restore",
+        "instruction_offset": 16,
+        "context_register": "r0",
+        "restored_registers": [*(f"r{index}" for index in range(12)), "sp", "lr", "pc"],
+        "lowering_class": "sr_resume",
+        "proof": "exact_libgcc_a32_restore_core_regs_v1",
+    }
 
 
 def _prove_direct_tail_entries(

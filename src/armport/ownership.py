@@ -86,6 +86,13 @@ def build_executable_ownership(
             owner_id=owner_id,
             group_id=group_id,
             status="accepted",
+            mode=(
+                "thumb"
+                if str(function.get("source_isa", "")).startswith("thumb")
+                else "arm"
+                if str(function.get("source_isa", "")) == "arm"
+                else None
+            ),
             boundary_offset=section_offset,
             boundary_size=size,
             regions=regions,
@@ -139,6 +146,11 @@ def build_executable_ownership(
             owner_id=owner_id,
             group_id=group_id,
             status="rejected",
+            mode=(
+                str(evidence.get("entry_mode"))
+                if evidence.get("entry_mode") in {"arm", "thumb"}
+                else None
+            ),
             boundary_offset=section_offset,
             boundary_size=size,
             regions=regions,
@@ -217,6 +229,12 @@ def build_executable_ownership(
                 claims=claims.get(section_index, []),
                 shared_groups=shared_groups,
             )
+            if image is not None:
+                regions = _classify_bounded_a32_gaps(
+                    regions=regions,
+                    claims=claims.get(section_index, []),
+                    section_address=int(section.get("address", 0)),
+                )
         counts: dict[str, int] = defaultdict(int)
         for region in regions:
             classification = str(region["classification"])
@@ -250,6 +268,7 @@ def build_executable_ownership(
                     "ambiguous_bytes",
                     "deferred_unreachable_bytes",
                     "rejected_bytes",
+                    "sr_unowned_a32_bytes",
                     "unowned_bytes",
                 )
             ),
@@ -258,8 +277,10 @@ def build_executable_ownership(
             "candidate_ranges_are_observations": True,
             "overlapping_bytes_are_counted_once": True,
             "accepted_exact_role_beats_rejected_interpretation": True,
+            "reachable_code_beats_deferred_unreachable_overlap": True,
             "conflicting_accepted_roles_fail_closed": True,
             "shared_code_requires_one_native_lowering": True,
+            "bounded_a32_ownerless_words_are_sr_unowned": True,
         },
     }
     return {**body, "ledger_id": stable_digest(body)}
@@ -890,6 +911,10 @@ def ownership_blockers(
             "EXECUTABLE_COVERAGE_INCOMPLETE",
             "executable bytes have no exact owner",
         ),
+        "sr_unowned_a32_bytes": (
+            "EXECUTABLE_OWNERSHIP_SR_UNOWNED",
+            "aligned A32 executable bytes have no function owner and trap",
+        ),
     }
     aggregates: dict[tuple[str, str], list[dict[str, int]]] = defaultdict(list)
     for section in ledger.get("sections", []):
@@ -1027,6 +1052,7 @@ def _append_claims(
     owner_id: str,
     group_id: str,
     status: str,
+    mode: str | None,
     boundary_offset: int,
     boundary_size: int,
     regions: list[Any],
@@ -1049,6 +1075,7 @@ def _append_claims(
                 "owner_id": owner_id,
                 "group_id": group_id,
                 "status": status,
+                "mode": mode,
                 "kind": str(region.get("kind") or "unexplained"),
                 "evidence": str(region.get("evidence") or "unspecified"),
             }
@@ -1082,6 +1109,14 @@ def _partition_section(
         owners = sorted({str(item["owner_id"]) for item in accepted})
         owner_groups = sorted({str(item["group_id"]) for item in accepted})
         kinds = sorted({str(item["kind"]) for item in accepted})
+        if kinds == ["code", "deferred_unreachable"]:
+            # Reachability is positive ownership evidence; a deferred claim is
+            # only the absence of an entry in another coarse discovery extent.
+            # Genuine code/data and code/padding conflicts still fail closed.
+            accepted = [item for item in accepted if item["kind"] == "code"]
+            owners = sorted({str(item["owner_id"]) for item in accepted})
+            owner_groups = sorted({str(item["group_id"]) for item in accepted})
+            kinds = ["code"]
         if not active:
             classification = "unowned_bytes"
         elif not accepted:
@@ -1132,6 +1167,57 @@ def _partition_section(
         else:
             regions.append(record)
     return regions
+
+
+def _classify_bounded_a32_gaps(
+    *,
+    regions: list[dict[str, Any]],
+    claims: list[dict[str, Any]],
+    section_address: int,
+) -> list[dict[str, Any]]:
+    """Name ownerless aligned words bracketed by proved A32 extents.
+
+    This does not invent a function or translation owner.  It merely replaces
+    an unclassified hole with the explicit SR_UNOWNED structural class used by
+    the module lookup.  Both adjacent claims must be accepted ARM-mode ranges;
+    mixed state, edge gaps, and misalignment stay unowned.
+    """
+
+    result: list[dict[str, Any]] = []
+    for region in regions:
+        if region.get("classification") != "unowned_bytes":
+            result.append(region)
+            continue
+        start = int(region["offset"])
+        end = start + int(region["size"])
+        left = [
+            item
+            for item in claims
+            if int(item["end"]) == start and item.get("status") == "accepted"
+        ]
+        right = [
+            item
+            for item in claims
+            if int(item["start"]) == end and item.get("status") == "accepted"
+        ]
+        if (
+            not left
+            or not right
+            or {item.get("mode") for item in [*left, *right]} != {"arm"}
+            or (section_address + start) % 4
+            or (end - start) % 4
+        ):
+            result.append(region)
+            continue
+        result.append(
+            {
+                **region,
+                "classification": "sr_unowned_a32_bytes",
+                "source_kinds": ["a32_fallback"],
+                "evidence": ["bounded_between_proved_a32_extents"],
+            }
+        )
+    return result
 
 
 def _merge_key(region: dict[str, Any]) -> tuple[Any, ...]:

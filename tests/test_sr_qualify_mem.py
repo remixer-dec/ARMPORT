@@ -1,0 +1,82 @@
+from __future__ import annotations
+
+import unittest
+
+from armport.sr_qualify import SrQualificationCase
+from armport.sr_qualify_mem import (
+    MemoryQualificationPlan,
+    _memory_vector_profile,
+    _patched_host_pages,
+    select_memory_canary,
+    shard_memory_cases,
+)
+from armport.sr_target_exec import SrMappedPage
+from armport.sr_template_core import TemplateInstance
+from armport.sr_template_core import TemplateContext
+
+
+def _case(identifier: int, mnemonic: str, form: dict, *, pc: int = 0x10000) -> SrQualificationCase:
+    instance = TemplateInstance(
+        "A32", bytes.fromhex("000091e5"), None,
+        {"base_mnemonic": mnemonic, **form}, "lib.so",
+    )
+    return SrQualificationCase(
+        identifier, pc, identifier, 80, instance, instance.form_key, 1, 0,
+    )
+
+
+class SrMemoryQualificationTests(unittest.TestCase):
+    def test_memory_profile_comes_from_decoded_base_and_index(self) -> None:
+        context = TemplateContext.create(1, guest_pc=0x10001000)
+        double = _memory_vector_profile(
+            TemplateInstance("A32", bytes.fromhex("d000c0e1"), None,
+                             {"base_mnemonic": "ldrd"}, "lib.so"),
+            context,
+        )
+        indexed = _memory_vector_profile(
+            TemplateInstance("A32", bytes.fromhex("042143e6"), None,
+                             {"base_mnemonic": "strb"}, "lib.so"),
+            context,
+        )
+        literal = _memory_vector_profile(
+            TemplateInstance("T16", bytes.fromhex("0148"), None,
+                             {"base_mnemonic": "ldr"}, "lib.so"),
+            context,
+        )
+        self.assertEqual((double.base_register, double.index_register), (0, None))
+        self.assertEqual(double.minimum_alignment, 4)
+        self.assertEqual((indexed.base_register, indexed.index_register), (3, 4))
+        self.assertEqual(indexed.minimum_alignment, 1)
+        self.assertIsNone(literal)
+
+    def test_patched_host_page_matches_oracle_instruction_scaffolding(self) -> None:
+        case = _case(1, "ldr", {})
+        untouched = bytes(4096)
+        pages = (
+            SrMappedPage(0x10000, bytes(4096), True, True),
+            SrMappedPage(0x28002000, untouched, True, True),
+        )
+        result = _patched_host_pages(case, pages)
+        patched = result[0].contents
+        self.assertEqual(patched[:4], bytes.fromhex("000091e5"))
+        self.assertEqual(patched[4:8], bytes.fromhex("f000f0e7"))
+        self.assertIs(result[1].contents, untouched)
+
+    def test_sharding_is_library_stable_and_bounded(self) -> None:
+        cases = tuple(
+            _case(index + 1, "ldr", {}, pc=0x10000 + index * 0x1000)
+            for index in range(20)
+        )
+        shards = shard_memory_cases(cases)
+        self.assertGreater(len(shards), 1)
+        self.assertEqual(sum(map(len, shards)), len(cases))
+        self.assertTrue(all(sum(case.vector_count for case in shard) <= 150_000 for shard in shards))
+
+    def test_canary_fails_closed_when_required_shape_is_absent(self) -> None:
+        plan = MemoryQualificationPlan((_case(1, "ldr", {}),), 0, 0, 0, 0, 0)
+        with self.assertRaisesRegex(Exception, "required stratum"):
+            select_memory_canary(plan)
+
+
+if __name__ == "__main__":
+    unittest.main()

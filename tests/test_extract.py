@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from armport.extract import (
+    _admit_aligned_a32_residual_lookup,
     _admit_reachable_with_deferred_unreachable,
     _DecodeDependencyCache,
     _DiscoveredTarget,
@@ -881,6 +882,149 @@ class ExtractTests(unittest.TestCase):
             "cold_or_shared_fragment",
         )
 
+    def test_a32_mov_lr_pc_indirect_load_is_a_proved_call(self) -> None:
+        text = bytes.fromhex(
+            "00402de9"  # push {lr}
+            "0fe0a0e1"  # mov lr, pc
+            "04f090e5"  # ldr pc, [r0, #4]
+            "0080bde8"  # pop {pc}
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "legacy-indirect-call.o"
+            write_arm_elf(elf, text=text)
+            first, first_rejected = scan_elf(elf)
+            second, second_rejected = scan_elf(elf)
+
+        self.assertEqual(first_rejected, [])
+        self.assertEqual(second_rejected, [])
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 1)
+        self.assertEqual(
+            first[0]["extraction_evidence"]["direct_call_idioms"],
+            [
+                {
+                    "kind": "a32_mov_lr_pc_indirect_load_call",
+                    "producer_instruction_offset": 4,
+                    "branch_instruction_offset": 8,
+                    "return_instruction_offset": 12,
+                    "target_addressing": "register_immediate_load",
+                    "target_base_register": "r0",
+                    "target_displacement": 4,
+                    "target_pc_write": "load_write_pc_interworking",
+                    "proof": (
+                        "adjacent_unconditional_a32_mov_lr_pc_and_ldr_pc"
+                    ),
+                }
+            ],
+        )
+
+    def test_a32_indirect_load_call_requires_adjacent_mov_lr_pc(self) -> None:
+        text = bytes.fromhex(
+            "0fe0a0e1"  # mov lr, pc
+            "0000a0e1"  # mov r0, r0; adjacency near miss
+            "04f091e5"  # ldr pc, [r1, #4]
+            "1eff2fe1"  # bx lr
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "legacy-indirect-call-near-miss.o"
+            write_arm_elf(elf, text=text)
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(functions, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("indirect control flow", rejected[0]["reason"])
+
+    def test_a32_indirect_load_call_accepts_aapcs_alias_base(self) -> None:
+        text = bytes.fromhex(
+            "00402de9"  # push {lr}
+            "0fe0a0e1"  # mov lr, pc
+            "58f09ce5"  # ldr pc, [ip, #0x58]
+            "0080bde8"  # pop {pc}
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "legacy-indirect-call-ip.o"
+            write_arm_elf(elf, text=text)
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(functions), 1)
+        idiom = functions[0]["extraction_evidence"]["direct_call_idioms"][0]
+        self.assertEqual(idiom["target_base_register"], "ip")
+        self.assertEqual(idiom["target_displacement"], 0x58)
+
+    def test_a32_indirect_load_call_accepts_constant_index(self) -> None:
+        text = bytes.fromhex(
+            "00402de9"  # push {lr}
+            "50c705e3"  # movw ip, #0x5750
+            "0fe0a0e1"  # mov lr, pc
+            "0cf094e7"  # ldr pc, [r4, ip]
+            "0080bde8"  # pop {pc}
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "legacy-indirect-call-index.o"
+            write_arm_elf(elf, text=text)
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(functions), 1)
+        idiom = functions[0]["extraction_evidence"]["direct_call_idioms"][0]
+        self.assertEqual(idiom["target_addressing"], "register_constant_index_load")
+        self.assertEqual(idiom["target_base_register"], "r4")
+        self.assertEqual(idiom["target_index_register"], "ip")
+        self.assertEqual(idiom["target_index_value"], 0x5750)
+        self.assertEqual(idiom["target_index_producer_instruction_offset"], 4)
+
+    def test_exact_a32_unwinder_restore_is_classified_for_sr_resume(self) -> None:
+        text = bytes.fromhex(
+            "341080e2"  # add r1, r0, #0x34
+            "380091e8"  # ldm r1, {r3, r4, r5}
+            "38002de9"  # push {r3, r4, r5}
+            "ff0f90e8"  # ldm r0, {r0-r11}
+            "00e09de8"  # ldm sp, {sp, lr, pc}
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "unwinder-restore.o"
+            write_arm_elf(elf, text=text)
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(functions), 1)
+        self.assertEqual(
+            functions[0]["extraction_evidence"]["terminal_indirect_branches"],
+            [
+                {
+                    "kind": "unwinder_register_restore",
+                    "instruction_offset": 16,
+                    "context_register": "r0",
+                    "restored_registers": [
+                        *(f"r{index}" for index in range(12)),
+                        "sp",
+                        "lr",
+                        "pc",
+                    ],
+                    "lowering_class": "sr_resume",
+                    "proof": "exact_libgcc_a32_restore_core_regs_v1",
+                }
+            ],
+        )
+
+    def test_a32_unwinder_restore_rejects_changed_context_layout(self) -> None:
+        text = bytes.fromhex(
+            "301080e2"  # add r1, r0, #0x30: unsupported layout
+            "380091e8"
+            "38002de9"
+            "ff0f90e8"
+            "00e09de8"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "unwinder-restore-near-miss.o"
+            write_arm_elf(elf, text=text)
+            functions, rejected = scan_elf(elf)
+
+        self.assertEqual(functions, [])
+        self.assertEqual(len(rejected), 1)
+        self.assertIn("indirect control flow", rejected[0]["reason"])
+
     def test_interior_relocation_seed_forms_one_multi_entry_group(self) -> None:
         text = bytes.fromhex(
             "000000ea"  # primary entry branches to offset 8
@@ -1036,6 +1180,134 @@ class ExtractTests(unittest.TestCase):
             mappings=[],
         )
         self.assertIsNone(observed.error)
+
+    def test_aligned_a32_deferred_words_get_exact_lookup_entries(self) -> None:
+        decoded = _DecodedFunction(
+            entries=[],
+            targets=set(),
+            evidence={
+                "regions": [
+                    {"offset": 0, "size": 4, "kind": "code"},
+                    {
+                        "offset": 4,
+                        "size": 4,
+                        "kind": "deferred_unreachable",
+                    },
+                    {"offset": 8, "size": 4, "kind": "code"},
+                ],
+                "decoder_contract": {
+                    "admitted": True,
+                    "capstone_mode_features": [],
+                },
+                "coverage": {
+                    "complete": False,
+                    "explained_size": 8,
+                    "deferred_unreachable_size": 4,
+                    "deferred_unreachable_ranges": 1,
+                },
+            },
+            error=None,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "aligned-residual.o"
+            write_arm_elf(
+                source,
+                text=bytes.fromhex(
+                    "010080e2"  # add r0, r0, #1
+                    "0000a0e1"  # mov r0, r0: fallback word
+                    "1eff2fe1"  # bx lr
+                ),
+            )
+            capstone, _arm_const, elf_types = _load_dependencies()
+            with source.open("rb") as handle:
+                elf = elf_types[0](handle)
+                result = _admit_aligned_a32_residual_lookup(
+                    elf=elf,
+                    symbol=_Symbol("hidden", 1, 0, 12, False, False),
+                    decoded=decoded,
+                    mappings=[],
+                    capstone=capstone,
+                    architecture=None,
+                )
+
+        self.assertIsNone(result.error)
+        self.assertEqual([(item.address, item.size) for item in result.entries], [(4, 4)])
+        self.assertEqual(result.evidence["regions"][1]["kind"], "code")
+        self.assertEqual(
+            result.evidence["aligned_a32_residual_lookup"]["miss_action"],
+            "SR_UNOWNED",
+        )
+        self.assertTrue(result.evidence["coverage"]["complete"])
+
+        thumb = _admit_aligned_a32_residual_lookup(
+            elf=None,
+            symbol=_Symbol("thumb", 1, 0, 12, True, False),
+            decoded=decoded,
+            mappings=[],
+            capstone=None,
+            architecture=None,
+        )
+        self.assertIs(thumb, decoded)
+
+    def test_aligned_a32_residual_keeps_undecodable_word_as_trap(self) -> None:
+        decoded = _DecodedFunction(
+            entries=[],
+            targets=set(),
+            evidence={
+                "regions": [
+                    {"offset": 0, "size": 4, "kind": "code"},
+                    {
+                        "offset": 4,
+                        "size": 12,
+                        "kind": "deferred_unreachable",
+                        "evidence": "fixture",
+                    },
+                    {"offset": 16, "size": 4, "kind": "code"},
+                ],
+                "decoder_contract": {
+                    "admitted": True,
+                    "capstone_mode_features": [],
+                },
+                "coverage": {"complete": False, "explained_size": 8},
+            },
+            error=None,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "partial-aligned-residual.o"
+            write_arm_elf(
+                source,
+                text=bytes.fromhex(
+                    "010080e2"  # reachable code
+                    "0000a0e1"  # decodable residual word
+                    "00002041"  # undecodable residual word
+                    "0000a0e1"  # decodable residual word
+                    "1eff2fe1"  # reachable return
+                ),
+            )
+            capstone, _arm_const, elf_types = _load_dependencies()
+            with source.open("rb") as handle:
+                elf = elf_types[0](handle)
+                result = _admit_aligned_a32_residual_lookup(
+                    elf=elf,
+                    symbol=_Symbol("hidden", 1, 0, 20, False, False),
+                    decoded=decoded,
+                    mappings=[],
+                    capstone=capstone,
+                    architecture=None,
+                )
+
+        self.assertEqual([item.address for item in result.entries], [4, 12])
+        residual = [
+            item
+            for item in result.evidence["regions"]
+            if item["kind"] == "deferred_unreachable"
+        ]
+        self.assertEqual([(item["offset"], item["size"]) for item in residual], [(8, 4)])
+        self.assertEqual(
+            result.evidence["aligned_a32_residual_lookup"]["ranges"],
+            [{"offset": 4, "size": 4}, {"offset": 12, "size": 4}],
+        )
+        self.assertFalse(result.evidence["coverage"]["complete"])
 
     def test_unreachable_gap_with_mapping_entry_remains_rejected(self) -> None:
         decoded = _DecodedFunction(

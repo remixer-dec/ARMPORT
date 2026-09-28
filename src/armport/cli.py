@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import threading
 from pathlib import Path
@@ -33,6 +34,8 @@ from .provider import CommandProvider, HttpJsonProvider, ModelProvider, Recordin
 from .project_service import serve_dashboard
 from .progress_reporting import ProgressReporter
 from .release import command_identity
+from .sr_forms import run_sr_form_census
+from .sr_qualify import run_sr_a4_pilot
 from .target_profile import (
     DEPENDENCY_RESOLUTION_SCHEMA_VERSION,
     load_target_profile,
@@ -298,6 +301,40 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="permit an unauthenticated non-loopback bind (development use only)",
     )
+
+    sr = commands.add_parser("sr", help="whole-image static recompilation tools")
+    sr_commands = sr.add_subparsers(dest="sr_command", required=True)
+    sr_census = sr_commands.add_parser(
+        "census", help="build the SR instruction-instance and form census"
+    )
+    sr_census.add_argument("source", type=Path, help="source ELF32 ARM image")
+    sr_census.add_argument("packets", type=Path, help="accepted function packets")
+    sr_census.add_argument("--library", required=True, help="source library label")
+    sr_census.add_argument("-o", "--output-dir", type=Path, required=True)
+    sr_census.add_argument(
+        "--ir-census", type=Path, help="optional P3 Dynarmic IR census JSONL"
+    )
+    sr_census.add_argument(
+        "--structural-scope",
+        type=Path,
+        help="canonical exact-PC scope, including explicitly unowned PCs",
+    )
+    sr_census.add_argument(
+        "--executable-ownership",
+        type=Path,
+        help="ownership ledger required to canonicalize proved shared-tail PCs",
+    )
+    sr_census.add_argument("--expected-packet-pcs", type=_nonnegative_int)
+    sr_census.add_argument("--expected-structural-pcs", type=_nonnegative_int)
+    sr_census.add_argument("--expected-base-instances", type=_nonnegative_int)
+    sr_qualify = sr_commands.add_parser(
+        "qualify-pilot", help="run the SR-A4 orchestrator over the frozen A3 pilot"
+    )
+    sr_qualify.add_argument("--endpoint", required=True)
+    sr_qualify.add_argument("--auth-token-env", default="ARMPORT_TOKEN")
+    sr_qualify.add_argument("--census", type=Path, required=True)
+    sr_qualify.add_argument("--cache", type=Path, required=True)
+    sr_qualify.add_argument("-o", "--output-dir", type=Path, required=True)
     return parser
 
 
@@ -347,6 +384,53 @@ def main(arguments: list[str] | None = None) -> int:
                 allow_remote=args.allow_remote,
             )
             return EXIT_SUCCESS
+        if args.command == "sr":
+            if args.sr_command == "qualify-pilot":
+                token = os.environ.get(args.auth_token_env)
+                if not token:
+                    parser.error(f"missing {args.auth_token_env}")
+                report = run_sr_a4_pilot(
+                    endpoint=args.endpoint,
+                    token=token,
+                    census=args.census,
+                    cache_dir=args.cache,
+                    output_dir=args.output_dir,
+                )
+                exact = report["exact_pc"]
+                print(
+                    f"sr-a4-pilot={report['decision']} forms={report['forms']} "
+                    f"instances={report['instances']} exact_pc="
+                    f"{exact['accepted_numerator']}/{exact['accepted_denominator']} "
+                    f"traps={report['status_counts'].get('trap', 0)} "
+                    f"deterministic={str(report['deterministic_ledger_replay']).lower()} "
+                    f"cache_hits={report['cache']['hits']}"
+                )
+                return EXIT_SUCCESS if report["decision"] == "PASS" else EXIT_INCOMPLETE
+            if args.sr_command != "census":
+                parser.error(f"unknown SR command {args.sr_command}")
+            report = run_sr_form_census(
+                source=args.source,
+                packets=args.packets,
+                library=args.library,
+                output_dir=args.output_dir,
+                structural_scope=args.structural_scope,
+                executable_ownership=args.executable_ownership,
+                ir_census=args.ir_census,
+                expected_packet_pcs=args.expected_packet_pcs,
+                expected_structural_pcs=args.expected_structural_pcs,
+                expected_base_instances=args.expected_base_instances,
+            )
+            counts = report["counts"]
+            print(
+                f"sr-census decision={report['gate']['decision']} "
+                f"library={report['library']} pcs={counts['mapped_pcs']}/"
+                f"{counts['census_pcs']} packet_pcs={counts['mapped_packet_pcs']}/"
+                f"{counts['packet_pcs']} instances={counts['instances']} "
+                f"base_instances={counts['base_instances_without_it_context']} "
+                f"forms={counts['forms']} unknown={counts['unknown_or_undecodable']} "
+                f"it_split_delta={counts['it_context_split_delta']}"
+            )
+            return EXIT_SUCCESS if report["status"] == "passed" else EXIT_INCOMPLETE
         if args.command == "scan":
             result = _scan(args)
         elif args.command == "analyze":
@@ -490,6 +574,12 @@ def _scan(args: argparse.Namespace) -> dict[str, Any]:
         ),
         "rejected_executable_bytes": int(
             ownership_counts.get("rejected_bytes", 0)
+        ),
+        "sr_unowned_a32_bytes": int(
+            ownership_counts.get("sr_unowned_a32_bytes", 0)
+        ),
+        "unowned_executable_bytes": int(
+            ownership_counts.get("unowned_bytes", 0)
         ),
         "module_eligibility": inventory["eligibility"]["status"],
         "module_blockers": inventory["eligibility"]["counts"]["blockers"],

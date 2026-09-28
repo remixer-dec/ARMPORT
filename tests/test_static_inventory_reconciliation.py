@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import unittest
 
-from tools.reconcile_static_inventory import reconcile_inventory
+from tools.reconcile_static_inventory import (
+    build_exact_pc_denominator,
+    reconcile_inventory,
+)
 
 
 def _armport(rva: int, size: int, *, status: str = "accepted"):
@@ -76,6 +79,60 @@ class StaticInventoryReconciliationTests(unittest.TestCase):
             "REFERENCE_FUNCTION_STARTS_MISSING_FROM_ARMPORT",
             report["conflict_codes"],
         )
+
+    def test_only_ledger_proved_shared_tail_duplicates_are_canonicalized(self) -> None:
+        first = _accepted_packet(0, 8, instruction_offset=4)
+        second = _accepted_packet(4, 4, instruction_offset=0)
+        corrected = [
+            {"section_index": 7, "section_offset": 0, "inventory_ordinal": 0},
+            {"section_index": 7, "section_offset": 4, "inventory_ordinal": 1},
+        ]
+        sections = {7: {"name": ".text", "address": 0x1000, "size": 8}}
+
+        records, report = build_exact_pc_denominator(
+            [first, second],
+            corrected,
+            sections,
+            shared_tail_index={7: ((4, 8),)},
+        )
+
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["inventory_ordinal"], 0)
+        self.assertEqual(
+            report["shared_tail_canonicalization"],
+            {
+                "policy": "lowest_inventory_ordinal_within_proved_shared_tail",
+                "duplicate_pcs": 1,
+                "additional_claims": 1,
+            },
+        )
+        self.assertEqual(report["historical_accepted_packet_exact_pcs"], 1)
+
+    def test_duplicate_pc_without_shared_tail_proof_fails(self) -> None:
+        first = _accepted_packet(0, 8, instruction_offset=4)
+        second = _accepted_packet(4, 4, instruction_offset=0)
+        corrected = [
+            {"section_index": 7, "section_offset": 0, "inventory_ordinal": 0},
+            {"section_index": 7, "section_offset": 4, "inventory_ordinal": 1},
+        ]
+        sections = {7: {"name": ".text", "address": 0x1000, "size": 8}}
+
+        with self.assertRaisesRegex(ValueError, "outside a proved shared tail"):
+            build_exact_pc_denominator(
+                [first, second],
+                corrected,
+                sections,
+                shared_tail_index={7: ((0, 4),)},
+            )
+
+
+def _accepted_packet(start: int, size: int, *, instruction_offset: int):
+    item = _armport(0x1000 + start, size)
+    item["_raw"] = {
+        "instructions": [{"offset": instruction_offset, "size": 4}],
+    }
+    item["_evidence"] = {"regions": []}
+    return item
 
 
 if __name__ == "__main__":

@@ -1,0 +1,584 @@
+"""Memory, exclusive, barrier, and small system templates for SR-A6.
+
+All value-bearing fields are decoded again from the exact instruction bytes.
+The census form key selects only the family; malformed and unsupported shapes
+fall through to the universal trap.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from capstone import arm_const
+
+from .sr_template_core import (
+    TemplateContext,
+    TemplateInstance,
+    TemplateRegistry,
+    TemplateResult,
+    emit_unsupported_trap,
+    wrap_condition_skip,
+)
+from .sr_templates_int import _decode
+
+
+_ALIASES = {
+    "sb": "r9", "sl": "r10", "fp": "r11", "ip": "r12",
+    "sp": "r13", "lr": "r14", "pc": "r15",
+}
+_SINGLE_LOADS = frozenset({"ldr", "ldrb", "ldrh", "ldrsb", "ldrsh"})
+_SINGLE_STORES = frozenset({"str", "strb", "strh"})
+_DOUBLE_LOADS = frozenset({"ldrd"})
+_DOUBLE_STORES = frozenset({"strd"})
+_MULTI_LOADS = frozenset({"ldm", "ldmda", "ldmdb", "ldmib", "pop"})
+_MULTI_STORES = frozenset({"stm", "stmda", "stmdb", "stmib", "push"})
+_EXCLUSIVE_LOADS = frozenset({"ldrex", "ldrexb", "ldrexh", "ldrexd"})
+_EXCLUSIVE_STORES = frozenset({"strex", "strexb", "strexh", "strexd"})
+_BARRIERS = frozenset({"dmb", "dsb", "isb"})
+
+MEMORY_MNEMONICS = tuple(sorted(
+    _SINGLE_LOADS | _SINGLE_STORES | _DOUBLE_LOADS | _DOUBLE_STORES |
+    _MULTI_LOADS | _MULTI_STORES | _EXCLUSIVE_LOADS | _EXCLUSIVE_STORES |
+    _BARRIERS | {"clrex", "pld", "mrc", "svc"}
+))
+
+
+@dataclass(frozen=True, slots=True)
+class _Address:
+    lines: tuple[str, ...]
+    guest: str
+    host: str
+    base_destination: str | None
+    writeback: str | None
+    reads: frozenset[str]
+
+
+def register_memory_generators(registry: TemplateRegistry) -> None:
+    for mnemonic in MEMORY_MNEMONICS:
+        registry.register(mnemonic, emit_memory)
+
+
+def memory_template_registry() -> TemplateRegistry:
+    registry = TemplateRegistry()
+    register_memory_generators(registry)
+    return registry
+
+
+def literal_guest_address(
+    instance: TemplateInstance, context: TemplateContext
+) -> int | None:
+    """Return the statically known literal-memory address, if this is one."""
+
+    decoded = _decode(instance, context)
+    if decoded is None:
+        return None
+    operands = list(decoded.instruction.operands)
+    memory = next((operand for operand in operands if _is_mem(operand)), None)
+    if memory is None or decoded.instruction.reg_name(memory.mem.base).lower() != "pc":
+        return None
+    if memory.mem.index or operands.index(memory) + 1 < len(operands):
+        return None
+    pc = context.guest_pc + (8 if instance.isa == "A32" else 4)
+    if instance.isa != "A32":
+        pc &= ~3
+    return (pc + int(memory.mem.disp)) & 0xFFFF_FFFF
+
+
+def emit_memory(instance: TemplateInstance, context: TemplateContext) -> TemplateResult:
+    decoded = _decode(instance, context)
+    family = str(instance.form_key.get("base_mnemonic", "")).lower()
+    if decoded is None or decoded.mnemonic != family:
+        return emit_unsupported_trap(instance, context)
+    try:
+        if family in _SINGLE_LOADS | _SINGLE_STORES:
+            result = _emit_single(decoded, instance, context)
+        elif family in _DOUBLE_LOADS | _DOUBLE_STORES:
+            result = _emit_double(decoded, instance, context)
+        elif family in _MULTI_LOADS | _MULTI_STORES:
+            result = _emit_multiple(decoded, instance, context)
+        elif family in _EXCLUSIVE_LOADS:
+            result = _emit_ldrex(decoded, instance, context)
+        elif family in _EXCLUSIVE_STORES:
+            result = _emit_strex(decoded, instance, context)
+        elif family == "clrex":
+            result = _emit_clrex(decoded)
+        elif family in _BARRIERS:
+            result = _emit_barrier(decoded)
+        elif family == "pld":
+            result = TemplateResult(lines=("nop",))
+        elif family == "mrc":
+            result = _emit_tpidruro(decoded, context)
+        elif family == "svc":
+            result = _emit_svc(decoded)
+        else:
+            result = None
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        result = None
+    if result is None:
+        return emit_unsupported_trap(instance, context)
+    return wrap_condition_skip(result, decoded.condition, context)
+
+
+def _emit_single(decoded: Any, instance: TemplateInstance, context: TemplateContext) -> TemplateResult | None:
+    ins = decoded.instruction
+    operands = list(ins.operands)
+    if len(operands) < 2 or not _is_reg(operands[0]) or not _is_mem(operands[1]):
+        return None
+    loading = decoded.mnemonic in _SINGLE_LOADS
+    destination = _guest_destination(ins, operands[0], context) if loading else None
+    source_lines, source = _guest_source(ins.reg_name(operands[0].reg), instance, context, "w4")
+    if loading and destination is None:
+        return None
+    if not loading and source is None:
+        return None
+    address = _address(ins, operands[1], operands[2:], instance, context)
+    if address is None:
+        return None
+    operation = {
+        "ldr": "ldr", "ldrb": "ldrb", "ldrh": "ldrh",
+        "ldrsb": "ldrsb", "ldrsh": "ldrsh",
+        "str": "str", "strb": "strb", "strh": "strh",
+    }[decoded.mnemonic]
+    lines = [*source_lines, *address.lines]
+    if loading:
+        lines.append(f"{operation} w4, [{address.host}]")
+    else:
+        lines.append(f"{operation} {source}, [{address.host}]")
+    if address.writeback is not None:
+        assert address.base_destination is not None
+        lines.append(f"mov {address.base_destination}, {address.writeback}")
+    if loading:
+        assert destination is not None
+        lines.append(f"mov {destination}, w4")
+    reads = set(address.reads)
+    writes: set[str] = set()
+    if loading:
+        writes.add(str(destination))
+    else:
+        reads.add(str(source))
+    if address.base_destination is not None and address.writeback is not None:
+        writes.add(address.base_destination)
+    return TemplateResult(
+        lines=tuple(lines), reads=frozenset(reads), writes=frozenset(writes),
+        memory_effects=frozenset({"read" if loading else "write"}),
+    )
+
+
+def _emit_double(decoded: Any, instance: TemplateInstance, context: TemplateContext) -> TemplateResult | None:
+    ins = decoded.instruction
+    operands = list(ins.operands)
+    if len(operands) < 3 or not _is_reg(operands[0]) or not _is_reg(operands[1]) or not _is_mem(operands[2]):
+        return None
+    loading = decoded.mnemonic == "ldrd"
+    first_destination = _guest_destination(ins, operands[0], context) if loading else None
+    second_destination = _guest_destination(ins, operands[1], context) if loading else None
+    first_lines, first = _guest_source(ins.reg_name(operands[0].reg), instance, context, "w4")
+    second_lines, second = _guest_source(ins.reg_name(operands[1].reg), instance, context, "w5")
+    if loading and (first_destination is None or second_destination is None):
+        return None
+    if not loading and (first is None or second is None):
+        return None
+    address = _address(ins, operands[2], operands[3:], instance, context)
+    if address is None:
+        return None
+    lines = [*first_lines, *second_lines, *address.lines]
+    if loading:
+        lines.extend((f"ldr w4, [{address.host}]", f"ldr w5, [{address.host}, #4]"))
+    else:
+        lines.extend((f"str {first}, [{address.host}]", f"str {second}, [{address.host}, #4]"))
+    if address.writeback is not None:
+        assert address.base_destination is not None
+        lines.append(f"mov {address.base_destination}, {address.writeback}")
+    if loading:
+        lines.extend((f"mov {first_destination}, w4", f"mov {second_destination}, w5"))
+    reads = set(address.reads)
+    writes: set[str] = set()
+    if loading:
+        writes.update((str(first_destination), str(second_destination)))
+    else:
+        reads.update((str(first), str(second)))
+    if address.base_destination is not None and address.writeback is not None:
+        writes.add(address.base_destination)
+    return TemplateResult(
+        lines=tuple(lines), reads=frozenset(reads), writes=frozenset(writes),
+        memory_effects=frozenset({"read" if loading else "write"}),
+    )
+
+
+def _emit_multiple(decoded: Any, instance: TemplateInstance, context: TemplateContext) -> TemplateResult | None:
+    ins = decoded.instruction
+    operands = list(ins.operands)
+    loading = decoded.mnemonic in _MULTI_LOADS
+    alias = decoded.mnemonic in {"push", "pop"}
+    if alias:
+        registers = operands
+        base_name = "sp"
+        mode = "db" if decoded.mnemonic == "push" else "ia"
+        writeback = True
+    else:
+        if len(operands) < 2 or not _is_reg(operands[0]):
+            return None
+        base_name = ins.reg_name(operands[0].reg)
+        registers = operands[1:]
+        mode = {"ldm": "ia", "stm": "ia"}.get(decoded.mnemonic, decoded.mnemonic[-2:])
+        writeback = bool(ins.writeback)
+    if not registers or any(not _is_reg(operand) for operand in registers):
+        return None
+    destinations = [_guest_destination(ins, operand, context) for operand in registers]
+    if loading and any(value is None for value in destinations):
+        return None
+    sources = [_guest_source(ins.reg_name(operand.reg), instance, context, f"w{4 + index % 2}") for index, operand in enumerate(registers)]
+    if not loading and any(value is None for _, value in sources):
+        return None
+    base_lines, base = _guest_source(base_name, instance, context, "w6")
+    base_destination = _guest_destination_name(base_name, context)
+    if base is None or base_destination is None or mode not in {"ia", "ib", "da", "db"}:
+        return None
+    count = len(registers)
+    delta = count * 4
+    if mode == "ia":
+        start = 0
+    elif mode == "ib":
+        start = 4
+    elif mode == "da":
+        start = -4 * (count - 1)
+    else:
+        start = -delta
+    lines = [*base_lines]
+    lines.extend(_add_signed("w8", base, start))
+    lines.append("add x12, x28, w8, uxtw")
+    for index, operand in enumerate(registers):
+        offset = index * 4
+        address = "[x12]" if offset == 0 else f"[x12, #{offset}]"
+        if loading:
+            lines.append(f"ldr {destinations[index]}, {address}")
+        else:
+            source_lines, source = sources[index]
+            lines.extend(source_lines)
+            lines.append(f"str {source}, {address}")
+    if writeback:
+        lines.extend(_add_signed("w8", base, delta if mode in {"ia", "ib"} else -delta))
+        lines.append(f"mov {base_destination}, w8")
+    reads = {str(base)}
+    writes: set[str] = set()
+    if loading:
+        writes.update(str(value) for value in destinations)
+    else:
+        reads.update(str(value) for _, value in sources)
+    if writeback:
+        writes.add(base_destination)
+    return TemplateResult(
+        lines=tuple(lines), reads=frozenset(reads), writes=frozenset(writes),
+        memory_effects=frozenset({"read" if loading else "write"}),
+    )
+
+
+def _emit_ldrex(decoded: Any, instance: TemplateInstance, context: TemplateContext) -> TemplateResult | None:
+    ins = decoded.instruction
+    operands = list(ins.operands)
+    width = {"ldrexb": 1, "ldrexh": 2, "ldrex": 4, "ldrexd": 8}[decoded.mnemonic]
+    destination_count = 2 if width == 8 else 1
+    if len(operands) != destination_count + 1 or not _is_mem(operands[-1]):
+        return None
+    destinations = [_guest_destination(ins, operand, context) for operand in operands[:-1]]
+    if any(value is None for value in destinations):
+        return None
+    address = _address(ins, operands[-1], (), instance, context, allow_writeback=False)
+    if address is None:
+        return None
+    load = {1: "ldarb w4", 2: "ldarh w4", 4: "ldar w4", 8: "ldar x4"}[width]
+    lines = [*address.lines, f"{load}, [{address.host}]".replace(" w4,", " w4,").replace(" x4,", " x4,")]
+    # The string above deliberately keeps the width-bearing destination next to
+    # the opcode while sharing the remainder of the lowering.
+    lines.extend((
+        "str w8, [x15, #24]",
+        "str x4, [x15, #32]" if width == 8 else "str w4, [x15, #32]",
+        *_load_u32("w5", width),
+        "str w5, [x15, #56]",
+        "mov w5, #1",
+        "str w5, [x15, #60]",
+        f"mov {destinations[0]}, w4",
+    ))
+    if width == 8:
+        lines.extend(("lsr x5, x4, #32", f"mov {destinations[1]}, w5"))
+    return TemplateResult(
+        lines=tuple(lines), reads=address.reads,
+        writes=frozenset(str(value) for value in destinations),
+        memory_effects=frozenset({"exclusive"}),
+    )
+
+
+def _emit_strex(decoded: Any, instance: TemplateInstance, context: TemplateContext) -> TemplateResult | None:
+    ins = decoded.instruction
+    operands = list(ins.operands)
+    width = {"strexb": 1, "strexh": 2, "strex": 4, "strexd": 8}[decoded.mnemonic]
+    value_count = 2 if width == 8 else 1
+    if len(operands) != value_count + 2 or not all(_is_reg(o) for o in operands[:-1]) or not _is_mem(operands[-1]):
+        return None
+    status = _guest_destination(ins, operands[0], context)
+    if status is None:
+        return None
+    values = [_guest_source(ins.reg_name(o.reg), instance, context, f"w{5 + i}") for i, o in enumerate(operands[1:-1])]
+    if any(value is None for _, value in values):
+        return None
+    address = _address(ins, operands[-1], (), instance, context, allow_writeback=False)
+    if address is None:
+        return None
+    tag = f"{context.instance_id:08x}"
+    retry = f".Lsr_strex_retry_{tag}"
+    fail = f".Lsr_strex_fail_{tag}"
+    done = f".Lsr_strex_done_{tag}"
+    lines = ["mrs x14, nzcv"]
+    for source_lines, _ in values:
+        lines.extend(source_lines)
+    if width == 8:
+        lines.extend((f"mov w5, {values[0][1]}", f"bfi x5, x6, #32, #32"))
+        new_value = "x5"
+    else:
+        new_value = str(values[0][1])
+    lines.extend(address.lines)
+    # ARMv7 performs address translation and permission checks even when the
+    # local monitor cannot authorize the store.  Touch one byte first so an
+    # unmapped guest address faults before the logical monitor fast-fail path.
+    lines.append(f"ldrb w11, [{address.host}]")
+    lines.extend((
+        "ldr w11, [x15, #60]",
+        f"cbz w11, {fail}",
+        "ldr w11, [x15, #56]",
+        *_load_u32("w13", width),
+        "cmp w11, w13",
+        f"b.ne {fail}",
+        "ldr x13, [x15, #24]",
+        "cmp w8, w13",
+        f"b.ne {fail}",
+        "ldr x13, [x15, #32]",
+        f"{retry}:",
+    ))
+    load = {1: "ldaxrb w11", 2: "ldaxrh w11", 4: "ldaxr w11", 8: "ldaxr x11"}[width]
+    store = {1: "stlxrb w12", 2: "stlxrh w12", 4: "stlxr w12", 8: "stlxr w12"}[width]
+    compare = "x11, x13" if width == 8 else "w11, w13"
+    lines.extend((
+        f"{load}, [{address.host}]",
+        f"cmp {compare}",
+        f"b.ne {fail}",
+        f"{store}, {new_value}, [{address.host}]",
+        f"cbnz w12, {retry}",
+        "mov w4, #0",
+        f"b {done}",
+        f"{fail}:",
+        "clrex",
+        "mov w4, #1",
+        f"{done}:",
+        "str wzr, [x15, #60]",
+        "msr nzcv, x14",
+        f"mov {status}, w4",
+    ))
+    return TemplateResult(
+        lines=tuple(lines), reads=address.reads | frozenset(str(v) for _, v in values) | {"nzcv"},
+        writes=frozenset({status}), memory_effects=frozenset({"exclusive"}),
+    )
+
+
+def _emit_clrex(decoded: Any) -> TemplateResult | None:
+    if decoded.instruction.operands:
+        return None
+    return TemplateResult(
+        lines=("clrex", "str wzr, [x15, #60]"),
+        memory_effects=frozenset({"exclusive"}),
+    )
+
+
+def _emit_barrier(decoded: Any) -> TemplateResult | None:
+    ins = decoded.instruction
+    option = str(ins.op_str).strip().lower() or "sy"
+    allowed = {"sy", "st", "ld", "ish", "ishst", "ishld", "nsh", "nshst", "nshld", "osh", "oshst", "oshld"}
+    if option not in allowed or (decoded.mnemonic == "isb" and option != "sy"):
+        return None
+    return TemplateResult(
+        lines=(f"{decoded.mnemonic} {option}",),
+        memory_effects=frozenset({"barrier"}),
+    )
+
+
+def _emit_tpidruro(decoded: Any, context: TemplateContext) -> TemplateResult | None:
+    ins = decoded.instruction
+    operands = list(ins.operands)
+    if len(operands) != 6:
+        return None
+    values = tuple(int(getattr(operand, "imm", -1)) for operand in operands)
+    if values[0:2] != (15, 0) or values[3:] != (13, 0, 3) or not _is_reg(operands[2]):
+        return None
+    destination = _guest_destination(ins, operands[2], context)
+    if destination is None:
+        return None
+    return TemplateResult(
+        lines=("ldr w4, [x15, #16]", f"mov {destination}, w4"),
+        writes=frozenset({destination}),
+    )
+
+
+def _emit_svc(decoded: Any) -> TemplateResult | None:
+    operands = list(decoded.instruction.operands)
+    if len(operands) != 1 or not _is_imm(operands[0]):
+        return None
+    immediate = int(operands[0].imm) & 0x00FF_FFFF
+    return TemplateResult(
+        lines=(*_load_u32("w16", immediate), "bl sr_svc"),
+        reads=frozenset({"r7"}), writes=frozenset({"r0"}),
+        memory_effects=frozenset({"read_write"}), control_kind="call",
+    )
+
+
+def _address(
+    ins: Any,
+    memory: Any,
+    trailing: list[Any] | tuple[Any, ...],
+    instance: TemplateInstance,
+    context: TemplateContext,
+    *,
+    allow_writeback: bool = True,
+) -> _Address | None:
+    mem = memory.mem
+    base_name = ins.reg_name(mem.base)
+    base_lines, base = _guest_source(base_name, instance, context, "w6", literal_base=True)
+    if base is None:
+        return None
+    base_destination = _guest_destination_name(base_name, context)
+    post_index = bool(trailing)
+    writeback = bool(ins.writeback) or post_index
+    if not allow_writeback and writeback:
+        return None
+    if writeback and base_destination is None:
+        return None
+    offset_lines: tuple[str, ...]
+    offset = "w7"
+    subtract = False
+    reads = {base}
+    if post_index:
+        if len(trailing) != 1:
+            return None
+        operand = trailing[0]
+        if _is_imm(operand):
+            raw = int(operand.imm)
+            subtract = bool(getattr(operand, "subtracted", False)) or raw < 0
+            offset_lines = _load_u32(offset, abs(raw))
+        elif _is_reg(operand):
+            offset_lines, value = _guest_source(ins.reg_name(operand.reg), instance, context, offset)
+            if value is None:
+                return None
+            reads.add(value)
+            shift_lines = _address_shift(operand, value, offset)
+            if shift_lines is None:
+                return None
+            offset_lines = (*offset_lines, *shift_lines)
+            subtract = bool(getattr(operand, "subtracted", False))
+        else:
+            return None
+    elif mem.index:
+        index_name = ins.reg_name(mem.index)
+        index_lines, value = _guest_source(index_name, instance, context, offset)
+        if value is None:
+            return None
+        reads.add(value)
+        shift_lines = _address_shift(memory, value, offset)
+        if shift_lines is None:
+            return None
+        offset_lines = (*index_lines, *shift_lines)
+        subtract = bool(getattr(memory, "subtracted", False))
+    else:
+        raw = int(mem.disp)
+        subtract = raw < 0
+        offset_lines = _load_u32(offset, abs(raw))
+    lines = [*base_lines, *offset_lines]
+    if post_index:
+        lines.append(f"mov w8, {base}")
+        lines.append(f"{'sub' if subtract else 'add'} w11, {base}, {offset}")
+        writeback_value = "w11"
+    else:
+        lines.append(f"{'sub' if subtract else 'add'} w8, {base}, {offset}")
+        writeback_value = "w8" if writeback else None
+    lines.append("add x12, x28, w8, uxtw")
+    return _Address(
+        tuple(lines), "w8", "x12", base_destination,
+        writeback_value, frozenset(reads),
+    )
+
+
+def _address_shift(memory: Any, source: str, destination: str) -> tuple[str, ...] | None:
+    shift_type = int(getattr(memory.shift, "type", 0))
+    amount = int(getattr(memory.shift, "value", 0))
+    if shift_type == 0:
+        return () if source == destination else (f"mov {destination}, {source}",)
+    names = {
+        int(getattr(arm_const, "ARM_SFT_LSL")): "lsl",
+        int(getattr(arm_const, "ARM_SFT_LSR")): "lsr",
+        int(getattr(arm_const, "ARM_SFT_ASR")): "asr",
+        int(getattr(arm_const, "ARM_SFT_ROR")): "ror",
+        int(getattr(arm_const, "ARM_SFT_RRX")): "rrx",
+    }
+    kind = names.get(shift_type)
+    if kind == "rrx":
+        return None
+    if kind not in {"lsl", "lsr", "asr", "ror"} or not 0 <= amount <= 31:
+        return None
+    return (f"{kind} {destination}, {source}, #{amount}",)
+
+
+def _guest_source(
+    name: str,
+    instance: TemplateInstance,
+    context: TemplateContext,
+    scratch: str,
+    *,
+    literal_base: bool = False,
+) -> tuple[tuple[str, ...], str | None]:
+    normalized = _ALIASES.get(str(name).lower(), str(name).lower())
+    if normalized == "r15":
+        pc = context.guest_pc + (8 if instance.isa == "A32" else 4)
+        if literal_base and instance.isa != "A32":
+            pc &= ~3
+        return _load_u32(scratch, pc), scratch
+    mapped = context.contract["register_map"]["guest_core"].get(normalized)
+    return ((), str(mapped)) if mapped is not None else ((), None)
+
+
+def _guest_destination(ins: Any, operand: Any, context: TemplateContext) -> str | None:
+    if not _is_reg(operand):
+        return None
+    return _guest_destination_name(ins.reg_name(operand.reg), context)
+
+
+def _guest_destination_name(name: str, context: TemplateContext) -> str | None:
+    normalized = _ALIASES.get(str(name).lower(), str(name).lower())
+    if normalized == "r15":
+        return None
+    value = context.contract["register_map"]["guest_core"].get(normalized)
+    return str(value) if value is not None else None
+
+
+def _add_signed(destination: str, source: str, delta: int) -> tuple[str, ...]:
+    if delta == 0:
+        return (f"mov {destination}, {source}",)
+    temporary = "w7" if destination != "w7" else "w6"
+    return (*_load_u32(temporary, abs(delta)), f"{'sub' if delta < 0 else 'add'} {destination}, {source}, {temporary}")
+
+
+def _load_u32(register: str, value: int) -> tuple[str, ...]:
+    value &= 0xFFFF_FFFF
+    return (
+        f"movz {register}, #{value & 0xffff}",
+        f"movk {register}, #{value >> 16}, lsl #16",
+    )
+
+
+def _is_reg(operand: Any) -> bool:
+    return int(operand.type) == int(arm_const.ARM_OP_REG)
+
+
+def _is_imm(operand: Any) -> bool:
+    return int(operand.type) == int(arm_const.ARM_OP_IMM)
+
+
+def _is_mem(operand: Any) -> bool:
+    return int(operand.type) == int(arm_const.ARM_OP_MEM)

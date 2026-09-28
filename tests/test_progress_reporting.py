@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from armport.progress_reporting import ProgressReporter
 
@@ -13,6 +14,25 @@ class _Response:
 
 
 class ProgressReporterTests(unittest.TestCase):
+    def test_default_server_uses_remote_progress_host_first(self) -> None:
+        calls: list[str] = []
+
+        def opener(request, *, timeout):
+            calls.append(request.full_url)
+            return _Response()
+
+        with patch.dict("os.environ", {}, clear=True):
+            reporter = ProgressReporter(opener=opener)
+            self.assertTrue(reporter.report(stage="stage", phase="phase"))
+
+        self.assertEqual(
+            calls,
+            [
+                "http://192.168.172.208:8765/health",
+                "http://192.168.172.208:8765/progress",
+            ],
+        )
+
     def test_transient_health_failure_is_retried_after_cooldown(self) -> None:
         now = [0.0]
         calls: list[str] = []

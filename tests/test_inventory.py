@@ -137,11 +137,16 @@ class InventoryTests(unittest.TestCase):
         }
 
         def owner(
-            function_id: str, offset: int, size: int, kind: str = "code"
+            function_id: str,
+            offset: int,
+            size: int,
+            kind: str = "code",
+            source_isa: str = "arm",
         ) -> dict[str, object]:
             return {
                 "module_id": "sample:0123456789ab",
                 "function_id": function_id,
+                "source_isa": source_isa,
                 "instructions": [],
                 "extraction_evidence": {
                     "boundary": {
@@ -201,6 +206,23 @@ class InventoryTests(unittest.TestCase):
         )
         self.assertFalse(conflict["denominator"]["complete"])
 
+        reachable_over_deferred = build_executable_ownership(
+            inventory,
+            [
+                owner("sample:coarse", 0, 12, "deferred_unreachable"),
+                owner("sample:reachable", 8, 4, "code"),
+            ],
+            [],
+        )
+        self.assertEqual(
+            reachable_over_deferred["denominator"]["byte_counts"],
+            {"deferred_unreachable_bytes": 8, "proved_instruction_bytes": 4},
+        )
+        self.assertEqual(
+            reachable_over_deferred["sections"][0]["regions"][-1]["owners"],
+            ["sample:reachable"],
+        )
+
         deferred = build_executable_ownership(
             inventory,
             [owner("sample:deferred", 0, 12, "deferred_unreachable")],
@@ -214,6 +236,36 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(
             [item["code"] for item in ownership_blockers(deferred)],
             ["EXECUTABLE_OWNERSHIP_DEFERRED"],
+        )
+
+        inventory["sections"][0]["file_offset"] = 0
+        bounded_gap = build_executable_ownership(
+            inventory,
+            [owner("sample:left", 0, 4), owner("sample:right", 8, 4)],
+            [],
+            image=bytes.fromhex("1eff2fe1010203041eff2fe1"),
+        )
+        self.assertEqual(
+            bounded_gap["denominator"]["byte_counts"],
+            {"proved_instruction_bytes": 8, "sr_unowned_a32_bytes": 4},
+        )
+        self.assertEqual(
+            [item["code"] for item in ownership_blockers(bounded_gap)],
+            ["EXECUTABLE_OWNERSHIP_SR_UNOWNED"],
+        )
+
+        mixed_state_gap = build_executable_ownership(
+            inventory,
+            [
+                owner("sample:left", 0, 4),
+                owner("sample:right", 8, 4, source_isa="thumb"),
+            ],
+            [],
+            image=bytes.fromhex("1eff2fe10102030470470000"),
+        )
+        self.assertIn(
+            "unowned_bytes",
+            mixed_state_gap["denominator"]["byte_counts"],
         )
 
     def test_code_relocation_and_undefined_target_are_inventoried(self) -> None:

@@ -470,6 +470,14 @@ def scan_elf(
                 decoded=final_decode,
                 mappings=mappings.get(symbol.section_index, []),
             )
+            final_decode = _admit_aligned_a32_residual_lookup(
+                elf=elf,
+                symbol=symbol,
+                decoded=final_decode,
+                mappings=mappings.get(symbol.section_index, []),
+                capstone=capstone,
+                architecture=architecture,
+            )
             try:
                 packet = _extract_function(
                     elf=elf,
@@ -2518,6 +2526,189 @@ def _admit_reachable_with_deferred_unreachable(
         entries=decoded.entries,
         targets=decoded.targets,
         evidence=admitted_evidence,
+        error=None,
+    )
+
+
+def _admit_aligned_a32_residual_lookup(
+    *,
+    elf: Any,
+    symbol: _Symbol,
+    decoded: _DecodedFunction,
+    mappings: list[_Mapping],
+    capstone: Any,
+    architecture: dict[str, Any] | None,
+) -> _DecodedFunction:
+    """Materialize aligned A32 residual words behind an exact lookup gate.
+
+    This is the bounded fallback for a proved ARM-mode function extent.  It
+    never discovers an entry or sweeps Thumb: every complete four-byte word in
+    one deferred range must decode as exactly one A32 instruction, and no ELF
+    mapping entry may land inside the range.  Translation admission remains a
+    separate per-instruction decision; the function-local lookup traps misses.
+    """
+
+    if decoded.error is not None or symbol.thumb is not False:
+        return decoded
+    regions = decoded.evidence.get("regions")
+    if not isinstance(regions, list):
+        return decoded
+    deferred = [
+        item
+        for item in regions
+        if isinstance(item, dict) and item.get("kind") == "deferred_unreachable"
+    ]
+    if not deferred:
+        return decoded
+    mapping_addresses = {
+        marker.address for marker in mappings if marker.kind in {"a", "t", "d"}
+    }
+    section = elf.get_section(symbol.section_index)
+    if section is None:
+        return decoded
+    section_start = int(section["sh_addr"])
+    section_offset = symbol.address - section_start
+    body = section.data()[section_offset : section_offset + symbol.size]
+    decoder_mode, selected_features = _capstone_arm_mode(
+        capstone,
+        path_mode="arm",
+        architecture=architecture,
+    )
+    decoder = capstone.Cs(capstone.CS_ARCH_ARM, decoder_mode)
+    decoder.detail = True
+    decoder.skipdata = False
+
+    additions: list[_Entry] = []
+    admitted_ranges: set[tuple[int, int]] = set()
+    for gap in deferred:
+        relative = int(gap.get("offset", -1))
+        size = int(gap.get("size", 0))
+        start = symbol.address + relative
+        end = start + size
+        if (
+            relative <= 0
+            or size <= 0
+            or relative + size > symbol.size
+            or start % 4
+            or size % 4
+            or any(start <= address < end for address in mapping_addresses)
+        ):
+            continue
+        decoded_run: list[_Entry] = []
+        run_start: int | None = None
+        for offset in range(relative, relative + size, 4):
+            address = symbol.address + offset
+            instructions = list(
+                decoder.disasm(body[offset : offset + 4], address, count=1)
+            )
+            if (
+                len(instructions) != 1
+                or int(instructions[0].address) != address
+                or int(instructions[0].size) != 4
+            ):
+                if decoded_run and run_start is not None:
+                    additions.extend(decoded_run)
+                    admitted_ranges.add((run_start, offset - run_start))
+                decoded_run = []
+                run_start = None
+                continue
+            if run_start is None:
+                run_start = offset
+            decoded_run.append(
+                _Entry(
+                    address=address,
+                    size=4,
+                    kind="instruction",
+                    mode="arm",
+                    instruction=instructions[0],
+                    evidence="aligned_a32_residual_lookup",
+                )
+            )
+        if decoded_run and run_start is not None:
+            additions.extend(decoded_run)
+            admitted_ranges.add((run_start, relative + size - run_start))
+    if not additions:
+        return decoded
+
+    evidence = copy.deepcopy(decoded.evidence)
+    expanded_regions: list[dict[str, Any]] = []
+    for item in regions:
+        if not isinstance(item, dict) or item.get("kind") != "deferred_unreachable":
+            expanded_regions.append(item)
+            continue
+        item_start = int(item.get("offset", -1))
+        item_end = item_start + int(item.get("size", 0))
+        runs = sorted(
+            (start, start + size)
+            for start, size in admitted_ranges
+            if item_start <= start < start + size <= item_end
+        )
+        cursor = item_start
+        for run_start, run_end in runs:
+            if cursor < run_start:
+                expanded_regions.append(
+                    {**item, "offset": cursor, "size": run_start - cursor}
+                )
+            expanded_regions.append(
+                {
+                    **item,
+                    "offset": run_start,
+                    "size": run_end - run_start,
+                    "kind": "code",
+                    "evidence": "aligned_a32_residual_lookup",
+                }
+            )
+            cursor = run_end
+        if cursor < item_end:
+            expanded_regions.append(
+                {**item, "offset": cursor, "size": item_end - cursor}
+            )
+    evidence["regions"] = expanded_regions
+    evidence["aligned_a32_residual_lookup"] = {
+        "mode": "arm",
+        "word_size": 4,
+        "dispatch_scope": "exact_pc_within_function",
+        "miss_action": "SR_UNOWNED",
+        "lowering_admission": "per_instruction_fail_closed",
+        "ranges": [
+            {"offset": offset, "size": size}
+            for offset, size in sorted(admitted_ranges)
+        ],
+    }
+    contract = evidence.get("decoder_contract")
+    if isinstance(contract, dict):
+        contract["admission_scope"] = "reachable_plus_aligned_a32_residual_lookup"
+        contract["capstone_mode_features"] = sorted(
+            {
+                *contract.get("capstone_mode_features", []),
+                *selected_features,
+            }
+        )
+    coverage = evidence.get("coverage")
+    admitted_size = sum(size for _, size in admitted_ranges)
+    if isinstance(coverage, dict):
+        coverage["explained_size"] = int(coverage.get("explained_size", 0)) + admitted_size
+        coverage["aligned_a32_residual_size"] = admitted_size
+        coverage["aligned_a32_residual_ranges"] = len(admitted_ranges)
+        remaining = sum(
+            int(item.get("size", 0))
+            for item in evidence["regions"]
+            if isinstance(item, dict) and item.get("kind") == "deferred_unreachable"
+        )
+        coverage["deferred_unreachable_size"] = remaining
+        coverage["deferred_unreachable_ranges"] = sum(
+            1
+            for item in evidence["regions"]
+            if isinstance(item, dict) and item.get("kind") == "deferred_unreachable"
+        )
+        coverage["complete"] = remaining == 0
+    return _DecodedFunction(
+        entries=sorted(
+            [*decoded.entries, *additions],
+            key=lambda item: (item.address, item.kind),
+        ),
+        targets=decoded.targets,
+        evidence=evidence,
         error=None,
     )
 
