@@ -20,6 +20,7 @@ import gzip
 import hashlib
 import io
 import json
+from bisect import bisect_right
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -188,10 +189,122 @@ def load_reference_inventory(path: Path) -> list[dict[str, Any]]:
     return result
 
 
+def load_shared_tail_index(
+    path: Path,
+    *,
+    sections: dict[int, dict[str, Any]],
+    armport: list[dict[str, Any]],
+) -> tuple[
+    dict[int, tuple[tuple[int, int], ...]],
+    list[dict[str, Any]],
+    Counter[str],
+]:
+    """Load a source-bound index of ledger-proved shared-tail intervals.
+
+    The ownership artifact is accepted only when it is a complete, contiguous
+    partition of every executable ELF section and names the same module as all
+    extraction records.  This prevents a shared-tail classification from an
+    unrelated or partial ledger from weakening duplicate-PC rejection.
+    """
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if raw.get("schema_version") != 1:
+        raise ValueError("executable ownership ledger is not schema 1")
+    module_id = str(raw.get("module_id") or "")
+    inventory_modules = {
+        str(item.get("_raw", {}).get("module_id") or "") for item in armport
+    }
+    if not module_id or inventory_modules != {module_id}:
+        raise ValueError("executable ownership ledger describes another module")
+
+    ledger_sections = raw.get("sections")
+    if not isinstance(ledger_sections, list):
+        raise ValueError("executable ownership ledger has no section partition")
+    by_index: dict[int, dict[str, Any]] = {}
+    for item in ledger_sections:
+        if not isinstance(item, dict):
+            raise ValueError("executable ownership section is malformed")
+        index = int(item.get("section_index", -1))
+        if index in by_index:
+            raise ValueError("executable ownership ledger repeats a section")
+        by_index[index] = item
+    if set(by_index) != set(sections):
+        raise ValueError("executable ownership sections do not match the source ELF")
+
+    shared: dict[int, tuple[tuple[int, int], ...]] = {}
+    coverage: list[dict[str, Any]] = []
+    classifications: Counter[str] = Counter()
+    for index, section in sorted(sections.items()):
+        ledger_section = by_index[index]
+        if (
+            str(ledger_section.get("section") or "") != str(section["name"])
+            or int(ledger_section.get("size", -1)) != int(section["size"])
+        ):
+            raise ValueError("executable ownership section metadata mismatch")
+        regions = ledger_section.get("regions")
+        if not isinstance(regions, list):
+            raise ValueError("executable ownership section has no regions")
+        cursor = 0
+        intervals: list[tuple[int, int]] = []
+        for region in regions:
+            if not isinstance(region, dict):
+                raise ValueError("executable ownership region is malformed")
+            start = int(region.get("offset", -1))
+            size = int(region.get("size", 0))
+            end = start + size
+            if start != cursor or size <= 0 or end > int(section["size"]):
+                raise ValueError("executable ownership regions are not a partition")
+            if region.get("classification") == "proved_shared_tail":
+                intervals.append((start, end))
+            cursor = end
+        if cursor != int(section["size"]):
+            raise ValueError("executable ownership regions do not cover the section")
+        shared[index] = tuple(intervals)
+        counts = Counter()
+        for region in regions:
+            counts[str(region["classification"])] += int(region["size"])
+        classifications.update(counts)
+        coverage.append(
+            {
+                "section_index": index,
+                "section": section["name"],
+                "size": section["size"],
+                "function_ranges": sum(
+                    int(item["section_index"]) == index for item in armport
+                ),
+                "covered_bytes": section["size"],
+                "gap_bytes": 0,
+                "overlap_bytes": 0,
+                "role": str(ledger_section.get("role") or "classified"),
+                "authority": "validated_executable_ownership_partition",
+                "classification_bytes": dict(sorted(counts.items())),
+            }
+        )
+    return shared, coverage, classifications
+
+
+def _inside_shared_tail(
+    shared_tail_index: dict[int, tuple[tuple[int, int], ...]],
+    *,
+    section_index: int,
+    section_offset: int,
+    size: int,
+) -> bool:
+    intervals = shared_tail_index.get(section_index, ())
+    starts = [item[0] for item in intervals]
+    position = bisect_right(starts, section_offset) - 1
+    return (
+        position >= 0
+        and intervals[position][0] <= section_offset
+        and section_offset + size <= intervals[position][1]
+    )
+
+
 def reconcile_inventory(
     armport: list[dict[str, Any]],
     reference: list[dict[str, Any]],
     sections: dict[int, dict[str, Any]] | None = None,
+    ownership_section_coverage: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     arm_by_rva = {int(item["rva"]): item for item in armport}
     reference_functions = [item for item in reference if int(item["size"]) > 0]
@@ -252,7 +365,9 @@ def reconcile_inventory(
         bool(item["reference"]["start_corroborated"]) for item in rejected
     )
     section_coverage: list[dict[str, Any]] = []
-    if sections is not None:
+    if ownership_section_coverage is not None:
+        section_coverage = ownership_section_coverage
+    elif sections is not None:
         for section_index, section in sorted(sections.items()):
             intervals = sorted(
                 (
@@ -415,6 +530,8 @@ def build_exact_pc_denominator(
     corrected: list[dict[str, Any]],
     sections: dict[int, dict[str, Any]],
     decoder_consensus: dict[str, Any] | None = None,
+    shared_tail_index: dict[int, tuple[tuple[int, int], ...]] | None = None,
+    ownership_classifications: Counter[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     by_start = {
         (item["section_index"], item["section_offset"]): item for item in armport
@@ -427,6 +544,8 @@ def build_exact_pc_denominator(
     counts: Counter[str] = Counter()
     region_bytes: Counter[str] = Counter()
     rejected_modes: Counter[str] = Counter()
+    shared_tail_duplicate_keys: set[tuple[int, int, str, int]] = set()
+    shared_tail_duplicate_claims = 0
     for item in armport:
         if item["inventory_status"] == "accepted":
             candidates = _accepted_exact_pcs(item)
@@ -446,11 +565,30 @@ def build_exact_pc_denominator(
             )
             previous = exact.get(key)
             if previous is not None:
-                raise ValueError("exact PC appears in more than one function")
-            exact[key] = record
-            counts[str(record["qualification"])] += 1
+                if shared_tail_index is None or not _inside_shared_tail(
+                    shared_tail_index,
+                    section_index=key[0],
+                    section_offset=key[1],
+                    size=key[3],
+                ):
+                    raise ValueError(
+                        "exact PC appears in more than one function outside "
+                        "a proved shared tail"
+                    )
+                shared_tail_duplicate_keys.add(key)
+                shared_tail_duplicate_claims += 1
+                # Inventory order is stable and assigned after canonical
+                # section/start sorting.  Keep the lowest ordinal so input
+                # iteration cannot change the selected owner record.
+                if int(record["inventory_ordinal"]) < int(
+                    previous["inventory_ordinal"]
+                ):
+                    exact[key] = record
+            else:
+                exact[key] = record
 
     records = [exact[key] for key in sorted(exact)]
+    counts.update(str(record["qualification"]) for record in records)
     unknown_items = [
         item
         for item in armport
@@ -470,20 +608,47 @@ def build_exact_pc_denominator(
         "exact_pcs": 0,
         "engines": {},
     }
+    residual_classifications = {
+        key: value
+        for key, value in sorted((ownership_classifications or {}).items())
+        if key in {
+            "deferred_unreachable_bytes",
+            "sr_unowned_a32_bytes",
+            "rejected_bytes",
+            "unowned_bytes",
+            "ambiguous_bytes",
+        }
+        and value
+    }
+    denominator_complete = (
+        decoder_audit["status"] == "complete"
+        and not unknown_items
+        and not known_rejected
+        and not any(
+            residual_classifications.get(key, 0)
+            for key in ("rejected_bytes", "unowned_bytes", "ambiguous_bytes")
+        )
+    )
     report = {
         "schema_version": 1,
-        "status": "incomplete",
+        "status": "complete" if denominator_complete else "incomplete",
         "denominator_kind": (
             "multi_decoder_qualified_exact_pc_floor"
             if decoder_audit["status"] == "complete"
             else "single_decoder_qualified_exact_pc_floor"
         ),
         "qualified_exact_pcs": len(records),
+        "shared_tail_canonicalization": {
+            "policy": "lowest_inventory_ordinal_within_proved_shared_tail",
+            "duplicate_pcs": len(shared_tail_duplicate_keys),
+            "additional_claims": shared_tail_duplicate_claims,
+        },
         "historical_accepted_packet_exact_pcs": counts["accepted_packet"],
         "newly_accounted_rejected_region_exact_pcs": counts[
             "rejected_established_code_region"
         ],
-        "complete_whole_library_denominator": False,
+        "complete_whole_library_denominator": denominator_complete,
+        "classified_non_denominator_bytes": residual_classifications,
         "independent_decoder_audit": decoder_audit,
         "unresolved": {
             "unknown_isa_functions": len(unknown_items),
@@ -499,9 +664,17 @@ def build_exact_pc_denominator(
         },
         "rejected_entry_modes": dict(sorted(rejected_modes.items())),
         "decision": {
-            "heavy_semantic_coverage_ready": False,
-            "reason_code": "STATIC_EXACT_PC_DENOMINATOR_INCOMPLETE",
-            "next_gate": "recover ISA state and complete code ownership for rejected functions",
+            "heavy_semantic_coverage_ready": denominator_complete,
+            "reason_code": (
+                "STATIC_EXACT_PC_DENOMINATOR_COMPLETE"
+                if denominator_complete
+                else "STATIC_EXACT_PC_DENOMINATOR_INCOMPLETE"
+            ),
+            "next_gate": (
+                "SR instruction/form census"
+                if denominator_complete
+                else "recover ISA state and complete code ownership for rejected functions"
+            ),
         },
     }
     return records, report
@@ -595,9 +768,25 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("ARMport and reference inventories describe different binaries")
     sections = _load_sections(args.source_elf)
     armport = load_armport_inventory(args.functions, args.rejected, sections)
+    shared_tail_index, ownership_coverage, ownership_classifications = load_shared_tail_index(
+        args.executable_ownership,
+        sections=sections,
+        armport=armport,
+    )
     reference = load_reference_inventory(args.reference_funcbounds)
-    corrected, reconciliation = reconcile_inventory(armport, reference, sections)
-    exact_pcs, denominator = build_exact_pc_denominator(armport, corrected, sections)
+    corrected, reconciliation = reconcile_inventory(
+        armport,
+        reference,
+        sections,
+        ownership_section_coverage=ownership_coverage,
+    )
+    exact_pcs, denominator = build_exact_pc_denominator(
+        armport,
+        corrected,
+        sections,
+        shared_tail_index=shared_tail_index,
+        ownership_classifications=ownership_classifications,
+    )
     if args.decoder_consensus_manifest is not None:
         consensus = load_decoder_consensus(
             args.decoder_consensus_manifest,
@@ -609,11 +798,26 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             corrected,
             sections,
             decoder_consensus=consensus,
+            shared_tail_index=shared_tail_index,
+            ownership_classifications=ownership_classifications,
         )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     _write_jsonl(args.output_dir / "corrected-static-functions.jsonl", corrected)
     _write_jsonl_gzip(args.output_dir / "qualified-exact-pcs.jsonl.gz", exact_pcs)
+    module_id = str(armport[0].get("_raw", {}).get("module_id") or "")
+    _write_json(
+        args.output_dir / "sr-structural-scope.json",
+        {
+            "schema_version": 1,
+            "source_sha256": _sha256_file(args.source_elf),
+            "library": module_id.split(":", 1)[0] or args.source_elf.name,
+            "scope": "decoder_qualified_exact_pcs",
+            "eligible_source_instructions": [
+                [item["rva"], item["mode"], item["size"]] for item in exact_pcs
+            ],
+        },
+    )
     _write_json(args.output_dir / "reconciliation-report.json", reconciliation)
     _write_json(args.output_dir / "exact-pc-denominator.json", denominator)
     return {"reconciliation": reconciliation, "denominator": denominator}
@@ -626,6 +830,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--rejected", type=Path, required=True)
     parser.add_argument("--reference-elf", type=Path, required=True)
     parser.add_argument("--reference-funcbounds", type=Path, required=True)
+    parser.add_argument("--executable-ownership", type=Path, required=True)
     parser.add_argument("--decoder-consensus-manifest", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     return parser
