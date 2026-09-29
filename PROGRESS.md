@@ -1,3 +1,1040 @@
+## 2026-09-29: FASTPATH SR-A7 full campaign passes
+
+The cache-reuse campaign namespace
+`armport-workspace/runs/sr-a7-fp-campaign-20260929-v9/` passes the complete
+SR-A7 qualification: 94,462/94,462 exact PCs, 26,118/26,118 instances, and
+60/60 deterministic shards, with zero mismatches. It reused 59 complete cache
+records and executed one remaining shard after the repaired host templates
+passed replay. Wall time was 366.713 seconds, including 6.747 accumulated
+oracle seconds and 276.924 host-replay seconds. The final artifacts are the
+qualification plan, form ledger, mismatch stream (empty), and summary; no
+acceptance ledger was written because SR-A7 uses the canonical form ledger
+directly.
+
+SR-A7 is complete. The worker remained at the same qualified readiness and no
+APK change was needed for the host-only repairs. The next card is SR-A8,
+covering the statically held-out control-flow/control-transfer families.
+
+## 2026-09-29: FASTPATH SR-A7 reuse campaign stops at NEON conversion mode
+
+Campaign namespace
+`armport-workspace/runs/sr-a7-fp-campaign-20260929-v8/` reused 58 complete
+shard records and stopped before the final two shards with 2,851 mismatches at
+93,630/94,462 exact PCs. All mismatches belonged to `vcvt.f32.s32 q4,q4` and
+were vector-result differences caused by the NEON conversion template omitting
+the standard FPCR wrapper. It inherited guest rounding modes instead of the
+architectural NEON round-to-nearest/FZ/DN mode.
+
+The conversion now enters and restores the standard NEON FPCR mode around
+`scvtf`/`ucvtf`. Replaying all 2,851 preserved device mismatches against the
+repaired host produces exact matches 2,851/2,851. Thirteen focused FP tests and
+`git diff --check` pass. Campaign v8 remains stopped; the next attempt uses a
+new namespace with cache reuse.
+
+## 2026-09-29: FASTPATH SR-A7 reuse campaign stops at VST2 transfer width
+
+The cache-reuse campaign namespace
+`armport-workspace/runs/sr-a7-fp-campaign-20260929-v7/` reused 52 complete
+shard records and reached 58/60 shards before stopping at 93,624/94,462 exact
+PCs. The 70 mismatch records all belong to one A32 `vst2.32` writeback form,
+`{d2,d3,d4,d5}`, and compare only `memory_delta`. The host lowering used
+`st2 {v16.2s,v17.2s}`, which writes 16 bytes, while this four-D-register ARM
+form transfers 32 bytes.
+
+The paired structure lowering now uses `.4s` for both `ld2` and `st2` in the
+four-D-register form. Replaying all 70 preserved device mismatches against the
+repaired host produces exact matches 70/70. The campaign stopped before the
+remaining two shards and is not resumed; the next attempt uses a new namespace
+with cache reuse. No APK change is required.
+
+## 2026-09-29: FASTPATH SR-A7 retry infrastructure stop consolidated
+
+Three retry namespaces stopped on worker-side infrastructure: a `POST /v1/artifacts`
+transport timeout, a bounded `WORKER_EXECUTION_FAILURE`, and a
+post-restart `POST /v1/sr-oracle/jobs` transport timeout. They contained only
+predeclared plans and no merged evidence, campaign summary, or acceptance
+ledger, so those unusable run artifacts were removed. The shared SR cache was
+inspected: all 410 records are complete and protocol-valid (297 base records
+and 113 recovery records), so every reusable cache record was retained. The
+worker restart did not restore the endpoint; another fresh campaign requires a
+successful worker readiness check first.
+
+## 2026-09-29: FASTPATH SR-A7 campaign stops at negative-accumulate rounding
+
+The fresh full campaign namespace
+`armport-workspace/runs/sr-a7-fp-campaign-20260929-v2/` passed 50 shard
+boundaries and stopped at the first semantic mismatch in shard 51. It reached
+22,025/26,118 instances and 87,478/94,462 planned exact PCs, with zero cache
+hits and 43 mismatch records. No later shard, deterministic merge, or
+acceptance step ran. The mismatch is one `vnmls.f32` instance
+(`s14, s20, s16`), and every record has identical FPSCR/NZCV/outcome with only
+the result vector differing by one or three bytes. Eight concurrent forms were
+left at `needs_full_observations` when the gate stopped.
+
+The host template had implemented negative non-fused accumulates as
+`fsub` followed by `fneg`. ARM's established expanded sequence uses a sign
+adjustment before the second rounded operation: negate the destination first,
+use `fnmul` for `vmls`/`vnmla` or `fmul` for `vnmls`, then `fadd`. The same
+general repair now applies to scalar and NEON vector forms. `vfms` also emits
+the direct fused `fmsub` operation rather than `fnmadd`. Replaying all 43
+recorded failing vectors with the repaired host template matches the preserved
+device references 43/43 exactly. Twenty-nine focused SR tests, compilation,
+and `git diff --check` pass.
+
+Campaign v2 remains failed and is not resumed. The next action is a new fresh
+full SR-A7 campaign namespace; no APK reinstall is required because this is a
+host-template semantic repair.
+
+## 2026-09-29: FASTPATH SR-A7 full campaign stops at client alignment admission
+
+The fresh full SR-A7 campaign namespace
+`armport-workspace/runs/sr-a7-fp-campaign-20260929-v1/` stopped at its first
+local admission failure and published no merged qualification summary or
+promotion ledger. The deterministic plan was written, but an oracle-instance
+constructor rejected a 16-byte structure-memory alignment before that shard
+could be submitted. No later gate or acceptance step ran; any complete cache
+records produced by already in-flight work remain preserved under the stable
+cache contract.
+
+The static cohort contains 14 such instances covering 16 exact PCs. The vector
+profile, native generator, Android worker, and wire representation already
+admit 16-byte alignment; only the Python `SrOracleInstance` validation set had
+remained at `{1,2,4,8}`. It now admits `{1,2,4,8,16}` while continuing to
+reject 32. The device-oracle, FP qualification, and vector tests pass 18/18,
+and `git diff --check` passes. This is host-only validation, so no APK reinstall
+is required. Campaign v1 remains failed and must not be resumed; the next
+action is a new fresh full SR-A7 campaign namespace using the same stable
+result-cache path.
+
+## 2026-09-28: FASTPATH SR-A7 repaired canary passes without Capstone lane metadata
+
+The repaired fresh SR-A7 canary passes 563/563 planned exact PCs across all
+26/26 instances and 3/3 shards, with zero cache hits and zero mismatches. Wall
+time was 54.507 seconds; accumulated physical-oracle time was 27.514 seconds
+and host replay was 8.253 seconds. Evidence is in
+`armport-workspace/runs/sr-a7-fp-canary-20260928-v2/`. No full A7 campaign has
+run yet.
+
+All FP/NEON lane selection is now decoded from the exact A32 instruction bits.
+The template layer contains no use of Capstone `vector_index` metadata.
+Encoding-level decoders cover structure-element `vld1/vld2/vst1/vst2`,
+scalar-by-element NEON FP arithmetic, core/element `vmov`, and element-source
+`vdup`, with fail-closed class, datatype, register, lane, and alignment checks.
+The original `vld1.32 {d19[0]}, [lr:0x20]` now performs a four-byte lane load
+and preserves the sibling lane. The audit also found that vector f32
+`vadd/vsub/vmul` had selected integer AArch64 opcodes; they now emit
+`fadd/fsub/fmul`, which clears the earlier pending `vadd` digest mismatch.
+
+Positive tests cover each encoding family, including a two-register `vld2`
+lane generalization, and an invalid structure alignment is rejected as an
+unsupported near miss. The complete admission and assembly gates still cover
+94,462/94,462 exact PCs and all 31,443 emitted instances; 61 focused tests and
+`git diff --check` pass. This is a host-template repair, so no Android APK
+change or reinstall is required. The next gate is the fresh full SR-A7
+campaign over 26,118 instances, 3,065,328 vectors, and 60 shards.
+
+## 2026-09-28: FASTPATH SR-A7 canary stops at structure-lane translation
+
+The reinstalled worker passes readiness with zero active children and advertises
+two isolated oracle children, vector-generator revision 6, and execution-semantics
+revision 10. The ARM32 environment probe reports all 7,423 required regions
+fully mappable. A cache-bypassing million-index AArch64/ARMv7 cross-build run
+passes with identical output and zero cache hits.
+
+The fresh SR-A7 canary then stopped at its first semantic gate. It promoted
+559/563 planned exact PCs and 24/26 reached instances across two of three
+deterministically ordered shards, with zero cache hits. Twenty-two reached
+instances qualified, one remained at `needs_full_observations`, and one produced
+3,584 bounded mismatch records. No full campaign ran.
+
+The first proven failure is the one-PC A32 instruction
+`vld1.32 {d19[0]}, [lr:0x20]`. Capstone reports `vector_index=-1` for this
+lane-form encoding even though its decoded operand text names lane zero. The
+current general structure-memory emitter therefore treats the operand as a
+whole D-register transfer, loads eight bytes, and overwrites the untouched
+sibling 32-bit lane. Every recorded difference is confined to those four
+sibling-lane bytes. A separate one-PC `vadd` instance reached
+`needs_full_observations`, but campaign discipline leaves it undiagnosed until
+the first structure-lane defect is repaired and a new predeclared canary is
+run. The next repair must derive the lane semantically from the instruction
+encoding, preserve the other D-register elements, and include both a positive
+generalization test and an unsupported near-miss test before rerunning A7.
+
+## 2026-09-28: FASTPATH SR-A7 construction passes; qualification APK awaits install
+
+SR-A7 now emits, lints, and assembles the complete predeclared VFP/NEON
+cohort: 31,443 emitted instances cover 94,462/94,462 accepted exact PCs. Seven
+fallback-only instances trap and 12,059 fallback PCs remain outside the
+accepted denominator. The device plan contains 26,118 accepted instances,
+3,065,328 vectors, and 60 deterministic shards. Its representative canary
+covers 27 semantic strata with 26 instances, 563 exact PCs, and three shards,
+including scalar f32/f64, FP special-value vectors, all observed FPSCR modes,
+non-fused accumulate, compare/status transfer, conversions, core/vector
+moves, NEON vector/lane/integer shapes, scalar/literal/multiple/structure
+memory, alignment, writeback, and predication.
+
+The existing revision-6 vector generator already supplies the mandatory FP
+special values and FPSCR modes. Its memory-profile input validation now also
+accepts a 16-byte minimum alignment, without changing any previously admitted
+profile output, so the explicitly aligned VLD/VST structure forms receive
+legal mapped vectors rather than an implicit waiver. Fifty-four focused SR
+tests, the Android fixture contracts, the ARMv8.0 assembly gate, and the debug
+APK build pass. The APK at
+`/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug/app-debug.apk`
+awaits installation. After installation, the next required gates are worker
+readiness/environment, the million-index cross-build check, then the fresh
+three-shard A7 canary. No A7 device evidence has been promoted yet.
+
+## 2026-09-28: FASTPATH SR-A6 passes; isolated-oracle concurrency validated
+
+SR-A6 is complete. Local construction emits, lints, and assembles all 56,111
+accepted non-control memory/system instances at 291,131/291,131 exact PCs, and
+the 100,000,000-operation exclusive stress gate has zero lost updates. The
+fresh revision-6-vector/revision-10-semantics canary passes 1,020/1,020 exact
+PCs across 19/19 instances and 2/2 shards with zero mismatches and zero cache
+hits. The fresh full campaign passes 291,129/291,129 exact PCs across all
+56,110 instances and 84/84 shards. It qualifies 56,086 instances and applies
+the fail-closed `misaligned_multi_register` waiver to the remaining 24; all
+19,959 diagnostic mismatch records belong to that statically declared class.
+The two SVC PCs remain HLE-native, 7,678 control-transfer PCs remain routed to
+SR-A8, and 27,350 fallback PCs remain held out.
+
+The completed campaign took 3,452.3 seconds with fresh cache reads. Its timing
+split was 2,386.5 accumulated oracle seconds, 711.3 host-replay seconds, and
+354.4 seconds of planning, assembly, transfer, cache publication, and report
+overhead. The shared worker and qualifier now allow two independent fresh
+oracle children while preserving sequential vectors and instances inside each
+child, serialized host signal capture, and deterministic shard-order merge.
+Live post-install validation passes the 7,423-region environment gate, the
+million-index cross-build gate, and a fresh 1,020/1,020 canary. Its post-plan
+window fell from 32.9 to 21.2 seconds (1.55x), while host replay fell from 13.0
+to 6.3 seconds. End-to-end canary time fell from 101.3 to 86.3 seconds because
+the unchanged full-census planning scan dominates this deliberately small run.
+
+Concurrency is bound to one endpoint, provider, semantic capability, and
+worker restart generation. Job IDs are generation-scoped, and submission,
+status, and result responses must reproduce the request identity. A restart
+therefore stops the run instead of allowing cross-session evidence to merge;
+the session generation remains outside stable result-cache identity. Host
+memory-change storage now starts at the architectural one-instruction bound
+and retries from pristine pages on `ENOSPC`, reducing the typical allocation
+from about 40 MiB to 40 KiB without truncating evidence. Fifty-five focused
+tests, the Android contract vectors and debug APK build, `py_compile`, and
+`git diff --check` pass.
+
+## 2026-09-28: FASTPATH SR-A6 canary stops at isolated STREX monitor semantics
+
+The installed vector-generator revision-5 worker passed readiness, the
+7,423-region environment gate, and the million-index cross-build gate on a
+cache miss. Fresh A6 canary v6 executed all 19 cases and both shards, promoting
+1,014/1,020 exact PCs with 18 qualified cases. The only failure is the 6-PC
+A32 `strex` canary. On 512 explicit unmapped-fault vectors, physical ARMv7
+faulted before reporting monitor failure while the host CAS path returned
+failure without touching memory. On three mapped vectors whose logical monitor
+was valid, the host CAS succeeded but isolated physical `strex` failed because
+the oracle harness had not established a hardware monitor. No full campaign
+ran.
+
+The host template now probes the guest address before its logical-monitor
+fast-fail, preserving physical fault ordering. Execution-semantics revision 5
+adds a fail-closed device-only `ldrex` prelude immediately before admitted A32
+`strex` instances when the deterministic state names a valid monitor. The
+prelude uses the `strex` status register as scratch, verifies the exact encoding
+class, and is attached statically to all 53 admitted `strex` instances and the
+single canary representative. Generic instructions and vector revision 5 are
+unchanged. Forty-nine focused tests, the complete 291,129-PC planning audit,
+the offline ARMv7 build, Kotlin contract vectors, APK assembly, and packaged-
+native checks pass. The corrected APK awaits installation at
+`/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug/app-debug.apk`.
+SR-A6 remains unpassed.
+
+## 2026-09-28: FASTPATH SR-A6 revision-5 alignment repair awaits install
+
+The revision-4 worker passed readiness, the 7,423-region environment gate, and
+a fresh million-index AArch64/ARMv7 vector cross-build gate with zero
+differences. Corrected A6 canary v3 stopped at 631/1,020 exact PCs on the
+physical ARMv7 alignment behavior of an A32 `ldrd` whose base aliases its first
+destination. AArch64 ordinary loads accept the mapped misaligned addresses
+where the device raises `SIGBUS`. The existing `misaligned_multi_register`
+waiver is now fail-closed: every mismatch must be in an approved form and be a
+physical-device `SIGBUS` at a word-misaligned guest address. Bounded full
+records are retrieved one at a time, continuing after a valid waiver and
+stopping at the first real mismatch.
+
+Fresh canary v5 executed all 19 cases and both shards. Six multi-register cases
+were validly waived and 11 cases qualified. It stopped at 1,011/1,020 exact PCs:
+one `ldrex` case covering 3 PCs mismatched and one `strex` case covering 6 PCs
+remained pending. Their shared cause is the vector profile injecting scalar-
+legal misalignment into exclusive instructions, which require natural
+alignment. No full campaign ran.
+
+Vector-generator revision 5 carries a minimum legal alignment in each memory
+profile. Doubleword, multi-register, and exclusive forms now receive aligned
+mapped addresses plus explicit unmapped-fault vectors; scalar forms retain
+legal misalignment coverage. Generic integer vectors remain unchanged. The
+focused checkpoint passes 49 tests, and the offline ARMv7 native build, Kotlin
+contract vectors, APK build, and packaged-native byte checks pass. The new APK
+awaits installation at
+`/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug/app-debug.apk`.
+After installation, rerun readiness/environment, the mandatory million-index
+cross-build gate, and a fresh A6 canary. SR-A6 remains unpassed.
+
+## 2026-09-28: FASTPATH SR-A6 canary stops at cross-process memory-vector determinism
+
+SR-A6 local construction now emits, lints, and assembles 56,111 accepted
+non-control memory/system instances at 291,131/291,131 exact PCs. The
+predeclared executable qualification cohort contains 56,110 instances and
+291,129 exact PCs; another 7,678 exact PCs route statically to SR-A8, 2 SVC
+PCs remain HLE-native, and 27,350 fallback PCs stay held out. The mandatory
+host exclusive stress gate passes 100,000,000 operations with zero lost
+updates.
+
+The reinstalled revision-3-vector/revision-4-semantics worker passed readiness
+and the post-install environment gate with all 7,423 regions mappable. Fresh
+memory canary v1 stopped when several 4,096-vector mismatch records exceeded
+the worker's bounded JSON/hex result transport. The host now requests only the
+first complete mismatch record, caps native full evidence below the transport
+limit, and gives that changed immutable artifact its own cache identity while
+preserving all established identities. Fresh canary v2 then stopped at the
+required evidence-integrity gate: an A32 `ldrd` base/destination-alias case
+covering 125 exact PCs differed between digest-only and standalone full device
+processes. A narrowly scoped second full replay reproduced six fault-versus-
+nonfault changes beginning at vector 472, proving cross-process address-space
+nondeterminism from unconstrained random memory bases rather than a digest
+encoding defect. No canary evidence was promoted and the second shard and full
+campaign did not run.
+
+The reusable repair adds an explicit memory-vector profile at the existing
+oracle artifact boundary. The shared C transform constrains decoded base and
+index registers to the three declared data pages, schedules explicit unmapped
+fault vectors, handles aliased base/index shapes fail-closed through the null
+area, and handles PC-plus-register addressing without changing generic integer
+vectors. The all-census admission audit assigns profiles to all 46,940
+nonliteral memory instances in the executable cohort. Forty-seven focused
+tests pass, and the offline ARMv7 native build, Kotlin contract vectors, APK
+assembly, and packaged-native byte checks pass with vector-generator revision
+4. The corrected APK awaits installation at
+`/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug/app-debug.apk`.
+After installation, repeat readiness/environment and the million-index
+cross-build gate before rerunning the same predeclared A6 canary in a fresh
+namespace. SR-A6 remains unpassed.
+
+## 2026-09-28: FASTPATH SR-A5 passes complete physical-device qualification
+
+The cache-bypassing revision-4 post-repair canary passes 172/172 exact PCs
+across 19 instances and three shards with zero mismatches. Full campaign v3
+then passes all 68 predeclared shards: 52,666/52,666 instances and
+401,714/401,714 exact PCs qualify with zero mismatch records. It validated and
+reused 34 preserved cache records, executed the remaining 34 shards against
+the corrected physical ARMv7 worker, and appended only complete results under
+the stable cache contract. The canonical ledger contains 501 qualified forms;
+host execution took 209.555 seconds, device execution 814.233 seconds, and
+wall time 1,160.000 seconds.
+
+SR-A5 is passed. Evidence is in
+`armport-workspace/runs/sr-a5-integer-canary-20260928-v6/` and
+`armport-workspace/runs/sr-a5-integer-campaign-20260928-v3/`. SR-A6 is the
+next instruction-family card. Only its local census inventory has begun; no
+SR-A6 remote canary or campaign exists yet, so it is not expected to appear in
+the remote progress tracker.
+
+## 2026-09-28: FASTPATH SR-A5 revision-4 campaign stops at worker pipe transport
+
+The revision-4 worker passed a fresh 172/172 exact-PC canary. The full
+predeclared campaign then completed 34 of 68 contiguous shards, qualifying
+32,120 instances and 3,144,320 vectors at 324,856/401,714 exact PCs. All 34
+digest records parse and remain in the stable cache; there were no full-
+observation requests. Shard 35 stopped with `NATIVE_OUTPUT_INCOMPLETE` and
+published no reusable record, so no later shard ran and SR-A6 remains
+unstarted.
+
+The failure is in the worker pipe transport, not semantic evidence. The oracle
+reserves guest ranges before reading stdin, so an address-busy child can emit a
+complete status header and close while the parent is still writing a large
+batch. The parent previously classified that early input close as incomplete
+before the bounded reservation retry could inspect the status. The pipe pump
+now drains and validates the child response and admits only an exact,
+header-only `SR_ORACLE_ADDRESS_BUSY` result in this condition. Other early
+closes still fail closed. A fresh worker build and post-install canary are
+required before resuming SR-A5 in a new campaign namespace. The corrected
+ARMv7 native binaries, offline contract vectors, APK assembly, and packaged-
+native byte checks pass in the dedicated remote build container. The APK
+remains there for installation at
+`/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug/app-debug.apk`.
+
+## 2026-09-28: FASTPATH SR-A5 revision-3 canary stops at address reservation
+
+The preserved revision-2 evidence proves that the standalone 4,096-vector full
+record is internally valid and matches the AArch64 result for every vector,
+while the original large digest-only batch differs for exactly that instance.
+The child had repeated only vector zero and silently accepted a missing VFP
+signal frame as zero architectural state. Revision 3 now fails closed when the
+VFP frame is absent and executes every vector twice, comparing the complete
+observation before hashing it. The client requires the doubled replay count,
+and the capability revision prevents all revision-2 cache records from being
+admitted. Forty-two focused tests and the complete offline Android build and
+contract vectors pass.
+
+After installation, the physical worker advertises execution-semantics
+revision 3, vector-generator revision 2, both census bindings, native readiness,
+and job submission. Fresh canary v4 stopped on its first shard before any
+semantic execution because the child returned `SR_ORACLE_ADDRESS_BUSY`; no
+cache record or qualification ledger was published. The independent
+fresh-process environment probe reports `fully_mappable` across all 7,423
+regions with zero unmappable regions, so the readiness and job reservation
+paths currently disagree. The canary gate is 0/172 exact PCs, later shards did
+not run, and SR-A6 remains unstarted. The next SR-A5 action is to make whole-
+range reservation readiness and bounded infrastructure retry consistent, then
+use another fresh canary namespace.
+
+## 2026-09-28: FASTPATH SR-A5 repaired canary passes; campaign stops at evidence integrity
+
+SR-A5 now derives the architectural flag-write behavior for every supported
+A32 data-processing, shift-alias, and multiply form from encoding bit 20 rather
+than Capstone's lossy `update_flags` field. Future census form keys apply the
+same exact-byte rule without changing or rewriting either frozen input census.
+Positive ADC/SBC S and non-S checks, malformed-width rejection, and the owning
+census/template/qualification suites pass. The repeated static gate remains
+401,714/401,714 exact PCs with all 60,214 accepted non-PC-destination instances
+assembled.
+
+Fresh canary v3 passes 172/172 exact PCs across all 19 cases and three shards
+with zero mismatches. The full 68-shard campaign then stopped at its first
+required evidence-integrity gate. Shard 1 qualified 149,438 exact PCs across
+1,030 instances. In shard 2, digest-only evidence selected one ordinary non-S
+A32 `add` case for full observations, but the full replay's device digest did
+not equal the digest-only result for that same immutable case. Both cache
+records are preserved. Shard 2 does not promote, so the stopped campaign gate
+is 149,438/401,714 exact PCs; no full-family ledger was published. No later
+shard ran and SR-A6 was not started. The next action remains in SR-A5: isolate
+the device digest/full determinism defect without weakening the evidence gate,
+then rerun a fresh predeclared campaign namespace.
+
+## 2026-09-28: FASTPATH SR-A5 stops at integer device canary
+
+The ARMv7 worker admission contract now advertises and exact-matches both the
+canonical MBExp structural census and the existing fmodex accepted-only class.
+The fmodex fallback class remains held out. The rebuilt APK passes its offline
+native packaging and Kotlin contract vectors and the updated physical worker
+advertises the two bindings.
+
+The deterministic SR-A5 plan contains 52,666 accepted non-PC-destination
+integer instances covering 401,714 exact PCs. It assigns 64 vectors to every
+instance and 4,096 to one representative of every form, routes the 111
+PC-destination instances and their 418 exact PCs to SR-A8, and partitions the
+campaign into 68 library-bound shards. The predeclared canary covers 21
+semantic failure strata with 19 distinct instances.
+
+The first canary namespace stopped on a report-publication defect after
+execution; it is preserved. The repaired v2 namespace reused that unchanged
+device evidence and reached the semantic gate. Sixteen of the first seventeen
+executed instances qualified, promoting 155/172 planned canary exact PCs. One
+`adc` instance produced 3,843 NZCV-only mismatches. Its A32 encoding has S=0,
+but Capstone reports `update_flags=True`, causing the generator to emit `adcs`
+and overwrite NZCV that physical ARMv7 preserves. The first mismatch is vector
+zero and every observed difference is confined to NZCV.
+
+SR-A5 remains failed with full promotion at 0/401,714. Per the first-failed-gate
+rule, the remaining two canary shards, the 68-shard campaign, and SR-A6 were not
+run. The next action is a byte-derived, fail-closed A32 S-bit decoder with a
+positive flag-writing case and this non-S near miss, followed by a fresh
+predeclared SR-A5 canary namespace.
+
+## 2026-09-28: FASTPATH SR-A5 integer construction started
+
+SR-A5 now has exact-byte integer decoding and AArch64 templates for every
+integer mnemonic present in the canonical MBExp and fmodex censuses. The
+implementation covers the sixteen data-processing opcodes and operand shifts,
+`movw`/`movt`, multiply and multiply-accumulate forms, bitfield operations,
+reversals, and extending operations. It preserves the frozen guest register,
+PC-read, NZCV, Q, predication, and fail-closed PC-destination contracts.
+
+The reusable construction gate scanned all 60,326 integer instances. The
+SR-A5-owned accepted cohort emits, lints, and assembles at 401,714/401,714
+exact PCs across 60,214 instances. Another 418 accepted exact PCs in 111
+PC-destination instances are routed to SR-A8 as required. One malformed
+fallback-only word remains an explicit unsupported trap and is excluded from
+the accepted denominator. The focused SR suite passes 82 tests, including
+native AArch64 semantic checks for flags, predication, PC folding, shift edge
+amounts, bitfields, aliased long multiply, and sticky Q behavior.
+
+SR-A5 is not passed. The physical ARM32 oracle endpoint was unavailable at the
+first construction checkpoint, so device differential qualification and
+F-tier promotion remain 0/401,714. Per the card gate, the next action stays in
+SR-A5: predeclare the representative integer canary, run it against the real
+ARM32 worker, stop on its first mismatch, and only then launch the remaining
+integer qualification cohort.
+
+## 2026-09-28: FASTPATH SR-A4 passes corrected live gates
+
+The corrected physical worker reports `READY`, native ARM32 execution, vector
+generator revision 2, and execution-semantics revision 2. Its post-install
+environment probe again found all 7,423 regions mappable with zero unmappable
+regions, and a fresh capability-bound replay of the six A3 cases qualified 6/6
+with zero disagreements.
+
+The repaired million-index cross-build gate passes on a cache miss: the AArch64
+and ARMv7 semantic streams are identical and the device's first-vector replay is
+deterministic. Device oracle time was 44.292 seconds. The frozen A4 pilot then
+passed 20 forms × 1,000 vectors. All 20 forms remained fail-closed traps, with
+zero mismatch records, exact-PC promotion 0/28, and fallback held-out denominator
+zero. Its replay reused one stable-cache result and produced a byte-identical
+`form-ledger.json`; combined pilot oracle time was 3.150 seconds and host template
+execution time was zero because no A5 generator exists yet.
+
+SR-A4 is passed. Evidence is in
+`armport-workspace/runs/sr-a4-vector-cross-build-20260928-v3/`,
+`armport-workspace/runs/sr-a4-device-recheck-20260928-v2/`, and
+`armport-workspace/runs/sr-a4-pilot-20260928-v1/`. SR-A5 was not started.
+
+## 2026-09-28: SR-A4 live failure isolated and fixed; corrected APK needs install
+
+The first live failure was a host polling defect: the oracle request admits a
+300-second job and the client enforces a 330-second deadline, but one 20-second
+connection timeout escaped the polling loop. The submitted job completed within
+the overall deadline. Idempotent status/result reads now retry transport loss
+without extending that deadline; HTTP and protocol failures remain terminal.
+
+The repaired client then consumed the retained million-vector result and found
+a real semantic mismatch. A bounded 64-vector full-observation reduction found
+64/64 GE-only differences: expected GE 0 for 32 vectors and GE 1 for 32 vectors,
+while the device returned inherited GE 4 for all 64. The reversible EOR canary
+does not modify GE. The ARM32 launch trampoline used `msr cpsr_f`, which does
+not restore APSR GE[3:0]. It now uses `APSR_nzcvqg`; the assembled instruction
+is checked semantically and the packaged oracle contains the full flag write.
+Worker capabilities now bind execution-semantics revision 2, preventing the
+stable cache from reusing results produced by the faulty executor.
+
+The owning SR tests pass (25 tests), the offline ARM32 worker build and contract
+vectors pass, and the corrected APK matches the remote build artifact. APKs
+remain in the remote build container under
+`/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug/`;
+the redundant local mirror was removed.
+SR-A4 remains unpassed pending installation and rerun of the million-index gate;
+the 20-form pilot and SR-A5 were not started.
+
+## 2026-09-28: FASTPATH SR-A4 stops at million-index transport gate
+
+The installed revision-2 worker reports `READY`, native ARM32 execution through
+the A32 instance-batch profile, and a 4,096-byte page. The post-install device
+environment check passes with all 7,423 probed regions mappable and zero
+unmappable regions. A fresh capability-bound replay of the existing six-case
+A3 fixture cohort is `QUALIFIED`: 6/6 cases match with zero disagreements.
+
+The required million-index AArch64/ARMv7 cross-build run submitted one physical
+device job with no cache hit, then stopped after about 52 seconds when the
+client timed out polling that job. A bounded diagnostic query immediately
+afterward found the job completed and the worker responsive, but the gate run
+did not consume or compare its result and did not perform the required
+first-vector deterministic replay. The gate is therefore failed with reason
+`SR_ORACLE_CLIENT_POLL_TIMEOUT`, not treated as a semantic mismatch or a pass.
+Per campaign discipline it was not retried, the frozen 20-form × 1,000-vector
+pilot was not started, and SR-A4 remains unpassed. Its exact-PC result remains
+0/28 accepted PCs promoted (fallback denominator 0). No SR-A5 work started.
+Evidence is in `armport-workspace/runs/sr-a4-device-recheck-20260928-v1/` and
+`armport-workspace/runs/sr-a4-vector-cross-build-20260928-v1/`.
+
+## 2026-09-28: FASTPATH SR-A4 construction complete; live gate blocked on APK install
+
+SR-A4 now provides the shared revision-2 deterministic vector generator, its
+native AArch64 binding, the complete architectural observation comparator, and
+the digest-first qualification orchestrator. The vector profiles cover the
+integer and shift edges, all NZCV states, FP32/FP64 special values and ties,
+FPSCR rounding/FZ/DN modes, aligned and legal-misaligned addresses,
+page-crossing addresses, and an unmapped fault address. The qualifier keeps
+the fmodex fallback-only class held out, uses an append-only recovery cache,
+fetches full device records only after a digest mismatch, emits narrow
+mismatch records, and publishes a deterministic form ledger. `armport sr
+qualify-pilot` runs and replays the frozen 20-form A3 cohort; its predeclared
+accepted exact-PC denominator is 28 and its fallback denominator is zero.
+Because all current A-tier generators are fail-closed traps until SR-A5, this
+A4 pilot does not itself promote an exact PC.
+
+ARM32 and AArch64 control/fall-through capture now normalize signal scaffolding
+identically while retaining real fault kind/address/PC data. The oracle
+capability binds the vector-generator revision, and the Android build verifies
+that the exact instance-oracle child is packaged. The focused SR checkpoint
+passes 69 tests. The full A2 identity/trap regression again passes 100,000
+vectors per template with zero differences and byte-identical reruns. The
+offline ARM32 worker build and all Kotlin/native contract vectors pass.
+
+The rebuilt debug APK is staged at
+`armport-workspace/runs/sr-a4-worker-build-20260928/armport-worker-debug.apk`.
+It could not be installed from the build-only remote container: its AArch64
+ADB daemon aborts during startup, while its alternate ADB binary requires an
+unavailable x86-64 loader. The live endpoint therefore still advertises the
+A3 capability without a vector-generator revision. Per the fail-closed gate,
+the million-index AArch64/ARMv7 cross-build check and the live A4 pilot were not
+run, no form ledger was accepted, and SR-A4 is not marked passed. Install the
+staged APK on the existing physical ARM32 device, then run
+`tools/sr_vector_cross_build_selftest.py` followed by `armport sr
+qualify-pilot`; stop on either failure.
+
+The repository-wide test runner reached 930/955 before stopping at a non-SR
+paired-sample pipeline expectation: its fixture provider selected no verified
+function and returned `incomplete` rather than `partial_translation`. The
+isolated failure is outside the SR files changed here; no later FASTPATH family
+was started.
+
+## 2026-09-28: FASTPATH SR-A3 device gate passes
+
+The rebuilt ARM32 worker is live and reports native readiness `READY`; the
+SR-0.1 environment probe again found a fully mappable device range with zero
+unmappable regions. The current APK reproduced all six predeclared scalar
+fixture cases with zero disagreements.
+
+The accepted-only fmodex pilot ran 20 forms × 1,000 vectors. Both executions
+returned successful oracle output, their semantic records were byte-identical
+after excluding the intentionally measured elapsed-time field, and the first
+end-to-end run measured 430,345 vectors/minute. The pilot admitted zero
+fallback PCs. The 100,000-vectors/minute gate therefore passes. Evidence is in
+`armport-workspace/runs/sr-a3-pilot-20260928-v1/` and the current-build six-case
+qualification is in `armport-workspace/runs/sr-a3-six-case-20260928-v1/`.
+
+SR-A4 is next; the fallback-only class remains held out of the accepted exact-
+PC numerator and denominator until it has its own execution evidence.
+
+## 2026-09-27: FASTPATH SR-A1 and SR-A2 pass; SR-A3 device work started
+
+SR-A1 now provides the pure instruction-template interface, deterministic
+registry and fail-closed fallback, inverse-condition and CSEL wrappers,
+live-NZCV preservation, FP lane insert/extract helpers, and guest-window
+address formation. The universal trap uses the frozen trap-registry ordinal in
+`brk` and a plain trailing 32-bit instance number; it does not create a new
+identity per instance. Its lint rejects x18, host-frame/stack use, wrong-width
+guest or dedicated registers, scratch live across a host call, and target
+instructions rejected by GNU `as -march=armv8-a`. The canonical MBExp and
+fmodex censuses pass the gate: all 1,821 form records lint and batch-assemble,
+with zero lint or assembly failures.
+
+SR-A2 now has the Linux/AArch64 native form executor and the versioned,
+fixed-width state/observation ABI intended for the ARM32 child as well. It
+reserves the 4 GiB plus high-guard window once per batch, maps only declared
+guest pages inside that reservation, loads the complete pinned core/vector and
+thread-context state, executes the exact once-assembled bytes, captures
+fall-through, trap, fault, and named control landing outcomes, emits complete
+byte-level memory deltas, and restores mapped pages before every next vector.
+The memory regression proves two vectors see the same initial page. The
+control regression proves a direct-call landing reports its kind and guest
+target. The required identity and trap gate passes at 100,000 vectors apiece:
+zero differences and byte-identical independent reruns.
+
+SR-A3 implementation was active at its shared device boundary. The portable counter-based
+vector generator is C source shared byte-for-byte with the executor ABI, binds
+output to ISA, exact encoding, IT condition, seed, and index, and covers the
+integer edge table plus all sixteen NZCV states without vector transfer. The
+fixed-width batch ABI and host encoder/parser reject malformed extents,
+overlapping or out-of-range pages, duplicate instance IDs, incomplete Thumb IT
+context, non-control landing kinds, and failed child outputs that try to carry
+reusable evidence.
+
+The canonical fmodex census loads into the oracle with 21,662 accepted-only
+instances, 8,237 instances shared by accepted and fallback PCs, and 25,911
+fallback-only instances. All remain available for qualification, but their
+accounting stays split at 98,016 accepted PCs and 91,262 held-out fallback PCs;
+fallback results cannot enter the accepted numerator or denominator.
+
+The ARM32 exec child now cross-builds with NDK r23 on the corrected remote
+builder endpoint. It reserves both device-reproducible segments with the
+SR-0.1 verified-hint fallback, admits only exact locally assembled ARM/Thumb
+load-state trampoline bytes carried in the batch, places instance and IT bytes
+at original guest addresses, installs fall-through/control UDF landings, loads
+r0-r14, NZCVQ/GE, FPSCR, and d0-d31, captures core/VFP/fault state from the
+signal context, reports complete byte deltas, restores pages between vectors,
+and repeats every first vector to detect oracle nondeterminism. Its JNI launcher
+uses the existing bounded fork, timeout, cancellation, and reap boundary. New
+authenticated SR-oracle capability/readiness endpoints are separate from the
+qualified scalar capability, so that capability identity and its caches remain
+unchanged; the separate oracle job route now admits only the canonical
+fmodex accepted class and keeps fallback-lookup words held out. The rebuilt
+debug APK is ready; the live endpoint still needs that APK installed before
+the SR-oracle pilot and throughput gates can be recorded.
+
+The remote debug APK build and its Kotlin/native contract checks pass. At this
+checkpoint the endpoint was not yet available, so the live execution gates
+were deferred to the 2026-09-28 continuation above.
+
+## 2026-09-27: FASTPATH SR-0.3 and fmodex SR-0.4 complete
+
+SR-0.3 now passes through final reconciliation. The reconciler consumes and
+validates the complete executable-ownership partition, canonicalizes duplicate
+instruction PCs only inside `proved_shared_tail`, and still rejects every
+other duplicate. The 408 shared-tail PCs reduce 567 additional owner claims
+deterministically to the lowest inventory ordinal. The independent Rizin
+symbol reference now uses positive ELF `STT_FUNC` sizes as its boundary fact;
+Rizin-only starts without such a bound remain zero-size corroborating markers
+rather than invented analysis bounds. The final reconciliation has 2,071
+accepted functions, zero rejected functions, zero conflicts, and 189,278
+unique exact PCs. Its explicitly classified non-denominator residual remains
+308 deferred-trap bytes plus 1,692 `SR_UNOWNED` A32 bytes.
+
+Fresh decoder consensus at
+`armport-workspace/runs/decoder-consensus-fmodex-v1-20260927/` qualifies all
+189,278 exact PCs with zero failures: libVEX supplies 188,969 records and GNU
+ARM objdump supplies 309 fail-closed fallbacks. The canonical final
+reconciliation is
+`armport-workspace/runs/static-inventory-reconciliation-fmodex-v2-20260927/`;
+its decoder-bound denominator is complete and it publishes the SR structural
+scope used by the census.
+
+The canonical fmodex SR-0.4 census is
+`armport-workspace/runs/sr-0.4-census-fmodex-v2-20260927/`. It passes all gates:
+189,845 packet claims map one-to-one, the 567 shared-tail duplicate claims
+canonicalize to 189,278 structural PCs, and unknown or undecodable instances
+are zero. There are 55,810 instances, 953 forms, and only A32 PCs. Per the
+lead's policy, 91,262 aligned fallback-lookup words are qualified and counted
+as their own `fallback_lookup_qualified` class but excluded from the accepted
+exact-PC gate. The accepted gate is therefore 98,016/98,016, not
+189,278/189,278. Instance ownership totals reconcile exactly to the structural
+scope: 98,016 accepted plus 91,262 fallback-lookup PCs.
+
+The focused SR extraction, ownership, reconciliation, census, and config
+checkpoint passes 87 tests. Existing caches, accepted ledgers, historical run
+namespaces, and their identities were not rewritten. No download was used.
+
+## 2026-09-27: FASTPATH SR-0.3 ownership passes; reconciliation stops on shared PCs (superseded)
+
+The narrow fmodex repair is complete. The extractor now recognizes the exact
+unconditional ARMv4T `mov lr,pc` plus register/immediate `ldr pc` call pair,
+including AAPCS register aliases, and the one observed `movw` constant-index
+variant. Non-adjacent, predicated, writeback, dynamic-index, and changed-shape
+near misses remain rejected. The existing bounded A32 `cmp`/`addls pc,pc`
+branch-veneer proof already covered the GCC table family and retains its
+complete-entry and out-of-range near-miss checks. The exact five-instruction
+libgcc register restore is classified as `sr_resume`; a changed context layout
+remains unsupported.
+
+Because the v4 residual remained above the card's 2% threshold, the approved
+fixed-width fallback was applied only inside proved ARM-mode function extents.
+Every aligned word that independently decodes as one A32 instruction receives
+an exact per-function lookup entry; unsupported words retain an explicit trap.
+Ownerless gaps bracketed on both sides by accepted A32 extents are classified
+`sr_unowned_a32_bytes` without inventing a function owner. Independently
+reachable code takes precedence over another coarse extent's deferred claim,
+while genuine code/data and mixed-state conflicts still fail closed.
+
+Fresh scan v6 at
+`armport-workspace/runs/static-discovery-fmodex-scan-v6-20260927/` passes the
+SR-0.3 ownership gate: 2,071 accepted functions, zero rejected functions, zero
+unknown ISA candidates, zero ambiguous bytes, and zero unclassified bytes.
+The complete executable partition is 755,480 proved instruction, 8,172 proved
+embedded-data, 36 alignment, 1,632 shared-tail, 6,020 linker-owned PLT, 308
+deferred trap, and 1,692 explicitly SR_UNOWNED A32 bytes. Residual is 2,000 of
+767,320 `.text` bytes (0.260647%), below the 2% escalation threshold. The
+focused extractor/ownership checkpoint passes 65/65 tests.
+
+The first preliminary reconciliation then stopped before artifact publication.
+Its exact-PC builder found 408 duplicated PCs with 567 extra claims. All 408
+are exactly the 1,632-byte `proved_shared_tail` ownership region: 392 are
+pre-existing reachable shared-tail PCs and 16 add one fallback claim beside a
+reachable owner. There are no fallback-only duplicate PCs. The current
+reconciler does not consume the ownership ledger and therefore cannot prove
+that these duplicates represent one canonical native body.
+
+Per the first-failed-gate rule, independent decoder consensus did not start and
+no final reconciliation artifact was published. The next bounded repair is to
+bind reconciliation to `executable-ownership.json`, deduplicate an exact PC
+only when that ledger classifies it `proved_shared_tail`, and retain the
+canonical record deterministically. Any duplicate outside that class must
+still fail. Then rerun preliminary reconciliation in a new namespace before
+generating decoder evidence.
+
+## 2026-09-27: FASTPATH SR-0.3 canonical ownership gate stops
+
+The runtime-reference binding blocker is resolved without weakening its
+validation. An fmodex-bound pre-reference scan proved that the retained Mproj
+sidecar already closes ISA state for this source, so no runtime correspondence
+index is needed. The canonical fresh scan is retained at
+`armport-workspace/runs/static-discovery-fmodex-scan-v1-20260927/`; it is
+byte-identical to the pre-reference scan for functions, rejections, and the
+ownership ledger.
+
+The zero-unknown-ISA gate passes. The scan accepts 1,727 functions and rejects
+312, all with proved ARM state and the reason `unresolved indirect control flow
+is not supported`. The `.text` byte partition is 239,732 proved instruction,
+6,376 embedded data, 36 alignment, 1,568 shared tail, 369,132 deferred
+unreachable, 148,616 rejected, 1,796 unowned, and 64 ambiguous bytes. The five
+unowned ranges and seven ambiguous ranges are explicitly retained in the
+ownership ledger. The separate `.plt` has 6,020 linker-owned bytes.
+
+The required executable-byte classification gate fails on the 1,796 unowned
+and 64 ambiguous bytes. Rejected plus deferred residual is 517,748 of 767,320
+`.text` bytes (67.474848%), far above SR-0.3's 2% escalation threshold. Per the
+first-failed-gate rule, decoder consensus and reconciliation did not run, and
+SR-0.4 fmodex remains gated. No cache, accepted ledger, or historical run was
+rewritten.
+
+The next bounded repair remains in SR-0.3: classify the five unowned ranges,
+resolve the seven code/deferred ownership overlaps with general fail-closed
+rules, and rerun in a new namespace. The much larger indirect-control residual
+then requires the lead's explicit disposition because per-function repair is
+outside the current card and the residual exceeds its escalation threshold.
+
+## 2026-09-27: FASTPATH SR-0.3 stopped at runtime-reference binding
+
+SR-0.3 started with the required fresh `libfmodex.so` static-discovery
+invocation. All inputs were existing offline artifacts: the canonical source
+library, its retained Mproj ISA-state sidecar, and the local GCC 4.8 runtime
+archive. The scanner stopped before extraction with
+`runtime reference state/range mismatch` because the selected correspondence
+index was generated against MBExp section coordinates, not fmodex. The
+fail-closed validator correctly refused to reuse those rows for another ELF.
+
+No scan artifact or output namespace was published, and no decoder-consensus,
+reconciliation, SR-0.4 fmodex census, or later SR family ran. Existing caches
+and historical run artifacts were not changed. Per the first-failed-gate rule,
+SR-0.3 stops at this construction input gate.
+
+The next bounded step is an fmodex pre-reference scan using the bound ISA-state
+sidecar but no foreign runtime correspondence index. If it retains an
+unknown-state residual, generate an fmodex-specific correspondence index from
+that exact scan with the existing offline runtime archive, then rerun the
+canonical `static-discovery-fmodex-scan-v1-20260927` namespace. Only a scan
+that passes this binding may proceed to decoder consensus and reconciliation.
+
+## 2026-09-27: FASTPATH SR-0.4 full-scope MBExp census passes
+
+The lead selected full canonical structural coverage rather than lowering the
+instance-count gate to the accepted-packet subset. SR-0.4 now consumes both
+the accepted function packets and the identity-bound v43 exact-PC scope. The
+additional structural PCs are labeled `sr_unowned` in instance and form
+ownership counts; census inclusion cannot grant function ownership or native
+translation admission, so the two Curl regions still lower to `SR_UNOWNED` at
+module emission.
+
+The fresh v3 MBExp census passes every configured gate: 840,289/840,289
+canonical structural PCs, 838,886/838,886 accepted packet PCs, 167,002 base
+instances, zero unknown or undecodable instances, and 1,403 explicitly
+unowned PCs. Its ISA totals are ARM 797,469, T16 40,387, and T32 2,433. The P3
+join covers all 838,886 packet PCs; its absence on the 1,403 supplemental PCs
+is reported separately and creates no evidence. The census has 868 forms.
+
+An independent v4 run passed the same gates. `instances.jsonl.gz`,
+`forms.jsonl`, and `census-summary.json` are byte-identical between v3 and v4.
+The focused SR-0.1/SR-0.2/SR-0.4 component checkpoint passes 32/32 tests, the
+CLI/config checkpoint passes 7/7, and syntax plus whitespace checks pass. An
+aggregate artifact audit independently sums to 840,289 PCs: 838,886 owned and
+1,403 unowned.
+No existing cache, ledger, contract identity, or failed v1/v2 namespace was
+rewritten. The fmodex portion of SR-0.4 remains gated by SR-0.3 ownership
+closure, and Phase A has not started.
+
+## 2026-09-27: FASTPATH SR-0.4 stopped at inconsistent instance-count gate
+
+Implemented the SR-0.4 packet census in `src/armport/sr_forms.py` and exposed
+it as `armport sr census`. The new producer reads every encoding from the
+source ELF, reconstructs Thumb IT state from the ordered packet stream, builds
+the frozen form key including effective condition/S behavior, operand kinds,
+register aliasing, writeback, width/signedness, FP datatype, and PC/SP roles,
+and writes deterministic `instances.jsonl.gz`, `forms.jsonl`, and
+`census-summary.json` artifacts. It can also join the non-evidentiary P3 IR
+records into per-form opcode sets. One identity covers the census artifact
+boundary; instances and forms do not receive recursive identities.
+
+The first MBExp run in `sr-0.4-census-mbexp-v1-20260927` stopped at source
+decode admission because Capstone exposes legacy internal names for valid VFP
+architectural spellings. The rule now compares the packet mnemonic with the
+source-byte decoder's exact architectural spelling and derives the base
+mnemonic without those internal aliases. A VFP generalization regression was
+added; the failed v1 namespace was preserved.
+
+The repaired fresh run in `sr-0.4-census-mbexp-v2-20260927` maps exactly
+838,886/838,886 accepted packet PCs, with zero unknown or undecodable
+instances. The optional P3 join also matches all 838,886 packet PCs. The run
+nevertheless fails the required historical instance-count gate: the accepted
+packet corpus has 166,798 unique `(ISA, source bytes)` instances, not 167,002.
+
+The difference is explained exactly. The v43 whole-library structural scope
+has 840,289 PCs and 167,002 unique instances. Its additional 1,403 PCs are the
+two quarantined Curl owners, and they contribute 204 encodings not present in
+the accepted packets. Those regions have no accepted function packets and are
+explicitly `SR_UNOWNED`. Thus the current SR-0.4 text combines a packet-only
+838,886-PC coverage gate with the 167,002 count measured over the larger
+whole-library structural scope. No expected count was lowered and unowned code
+was not admitted implicitly. Per the first-failed-gate rule, SR-0.4 stops here
+pending the lead's choice: use the measured accepted-packet baseline of
+166,798, or explicitly expand the census input contract to the 840,289-PC
+structural scope while retaining its 1,403 PCs as unowned. Fmodex census and
+Phase A did not start.
+
+The focused SR-0.4 suite passes 6/6, including IT splitting/effective S-bit,
+alias and PC/SP form roles, fail-closed packet/source disagreement, VFP alias
+normalization, optional P3 joining, CLI routing, and byte-deterministic output.
+
+## 2026-09-27: FASTPATH SR-0.2 contract v1 frozen
+
+Added `src/armport/sr_contract.py` as the single identity-bound, deterministic
+SR contract artifact for all of FASTPATH §5. It freezes the core/vector
+register map and scratch sets, x18 prohibition, flag and FP policies, the
+segmented 32-bit window and safe reservation fallback, fixed guest-image bases
+and measured MBExp/fmodex spans, host frame, control and non-local transfer
+rules, trap registry and report shape, boundary classes, and APK output layout.
+The contract binds the SR-0.1 device result: initial FPSCR `0x60000000` and all
+7,423 required 64 KiB regions, accepting either proven `MAP_FIXED_NOREPLACE`
+or exact-address `verified_hint` mode. The support image keeps its fixed
+reservation but remains explicitly unmeasured until SR-C1 builds it.
+
+The contract uses one `sr_contract_id` over canonical content and no nested
+identities. Validation fails closed on register aliasing, any x18 assignment,
+unaligned or incomplete windows, overlapping measured image spans, incomplete
+trap/boundary registries, invalid frame slots, changed frozen-v1 content, and
+partial SR-0.1 evidence. The focused SR-0.2 suite passes 15/15, the combined
+SR-0.1/SR-0.2 suite passes 24/24, the execution-provider regression suite
+passes 39/39, actual SR-0.1 evidence binds successfully, and independent
+process serialization is byte-identical.
+
+The repository-wide compact suite stopped at 874/900 with two failures in the
+older pipeline suite. Per the first-failure rule only the first was inspected:
+it expects the obsolete exact stderr substring `"stage": "complete"`, while
+the pipeline now reports `"stage": "complete [16/16]"`. No pipeline code or
+tests were changed in this SR card, and the unrelated failure was not repaired
+or used to weaken the SR-0.2 gate.
+
+## 2026-09-27: FASTPATH SR-0.1 ready; unpacked game data is authoritative
+
+SR-0.1 now closes with `READY_FOR_SR_0_2`: the container, remote NDK r23
+builder, Genymotion arm64 runtime, and real 32-bit worker process are ready,
+with zero environment gaps. The ARM32 process records CPU part `0x805`, initial
+FPSCR `0x60000000`, and simultaneous reservation of all 7,423 required 64 KiB
+regions. This device's older kernel ignores `MAP_FIXED_NOREPLACE`; the probe
+detects that behavior with an occupied-page check and uses a non-destructive
+address hint that must return the exact requested start. The guest-required
+segments are `[0x00010000,0x01000000)` and `[0x10000000,0x2c000000)`. The
+unused interval between them remains available to the ARM32 host PIE.
+
+The original Warband OBB is not a dependency. Its contents were unpacked long
+ago into the project's existing offline inputs, and later milestones consume
+those unpacked data roots directly. OBB presence is not probed, is not an
+environment gap, and is not a milestone gate; legacy `obb_present` fields in
+the SR evidence schema are informational only. The focused SR suite passes
+9/9 tests, the execution-provider suite passes 39/39, the remote debug APK and
+fixture contract build pass, and whitespace/syntax checks pass.
+
+## 2026-09-27: P2 closed at the static marginal-PC gate
+
+The added-function P2 funnel is complete in
+`armport-workspace/runs/v43-added-funnel-20260927/proposal-v1/`. Its frozen
+eligible scope contains 1,404 functions and 317,425 exact PCs. Static
+accounting measured 249,663 owner-attributed marginal PCs, 28,133 constructed
+PCs, and 6,215 statically executable PCs, with zero units left in an unknown
+plan or dependency state. The predeclared minimum was 10,000 marginal exact
+PCs, so the terminal decision is `NO_GO_LOW_MARGINAL` at 6,215/10,000. No
+cohort, canary, full campaign, or acceptance was run, and canonical accepted
+Mproj coverage remains 184,660/840,289.
+
+The dominant residuals are construction not yet diagnosed (218,017 PCs),
+pre-helper pairing-method rejection (16,527), directed-recipe admission
+rejection (2,751), incomplete execution-plan path recipes (2,485), and memory
+contract requirements (1,361). These are recorded as static residual classes,
+not as a post-execution success filter or an implied unlock estimate.
+
+The prior 16 GiB report OOM is resolved without changing cache formats or
+identities. Baseline evidence workers now finish before ownership is loaded;
+the ownership index is released at its true last use; graph, closure, parsed
+cache, packet-sort scratch, and unreferenced anchors are released before
+admission; overlapping owners share equal PC tuples; and exact classification
+uses counts instead of retaining redundant PC buckets. Admission still accepts
+four general workers but reduces only its copy-heavy validation concurrency
+from live cgroup headroom. Both `report-v4` and the final proposal completed;
+the focused funnel suite passes 32/32 tests, with syntax and whitespace checks
+also passing.
+
+## 2026-09-27: P2 ownership RAM blocker cleared by shared-effect indexing
+
+Ownership construction now stores canonical candidate tuples, interns complete
+semantic effect variants across overlapping graph owners, and releases mutable
+owner maps as each immutable result tuple is finalized. This removes the prior
+per-owner deep-copy multiplier while preserving candidate/effect identities and
+fail-closed conflict handling. The packet fallback, raw fallback,
+materialization, and cache-write loops now publish bounded progress phases.
+
+The same 2,042-owner shard that previously died at the 16 GiB limit completed
+ownership materialization, wrote its scoped cache, and constructed all 2,042
+owners. Ownership completed at 340.183 seconds and the run reached the end of
+owner construction at 642.664 seconds, with no OOM or resource retry. The
+focused ownership/construction/funnel suite passes 37/37 tests, including an
+overlapping-owner effect-sharing regression.
+
+P2 is no longer blocked by ownership memory. The shard then stopped at the
+next independent fail-closed gate,
+`MPROJ_BOUNDARY_EXIT: external typed exit is not a contracted code entry`;
+no units, funnel decision, campaign, or acceptance were published. That
+boundary contract is the current P2 checkpoint and was not weakened as part of
+this memory optimization.
+
+## 2026-09-27: P3 Dynarmic IR census gates pass; CFG grouping remains
+
+Added the isolated `census_a32` operation without changing the admitted
+`translate_a32` contract or its accepted artifacts. The full v43 result is at
+`armport-workspace/runs/dynarmic-ir-census-v43-v3-20260927/`: all
+838,886/838,886 packet PCs have an `ok` or classified-failure record, with
+zero protocol errors and zero unclassified failures. All 10,679 accepted
+scalar-f32 PCs reproduce the frozen operation-graph shape with zero
+mismatches. The only census failure class is 7,889 fail-closed
+`IT_CONTEXT_MISMATCH` records. The bounded eight-worker run took 35.110
+seconds.
+
+The helper now exports unoptimized IR opcode/type/argument data, per-PC
+operation ranges, conditions, exception kinds, end locations, and complete
+terminal trees for ARM and Thumb input. This remains a static triage inventory:
+it executes no guest code, creates no evidence, adds no translation route, and
+changes no accepted coverage. The native lock file is unchanged; the existing
+bridge/translation suites and the new census protocol tests pass.
+
+One deliverable remains open: v3 uses bounded one-instruction blocks. This is
+a safe over-partition for exact-PC census accounting, but it is not the
+requested v43 CFG-leader grouping. The function packets expose the number of
+basic blocks but not their leader list, so closing P3 requires deterministic
+leader reconstruction (including alternate entries, local branch targets, and
+conditional fallthroughs) plus a fresh census namespace. Do not treat the
+passing census gates alone as completion of that structural requirement.
+
+## 2026-09-27: Earlier P2 ownership resource checkpoint (superseded)
+
+The fresh P2 namespace is
+`armport-workspace/runs/v43-added-funnel-20260927/`, with ownership output
+restricted to `armport-workspace/cache/v43-ownership/`. Graph, current-runtime
+resolver/fault metadata, and closure artifacts were regenerated successfully;
+closure accounts for 49,453 records with 49,414 at E2 and 39 declared resolver
+blockers. The v43 unit builder then repeatedly reached the container's 16 GiB
+memory ceiling while constructing the ownership index, including with the
+predeclared helper scope split to 8 deterministic owner shards. The smallest
+attempted shard contained 2,042 of 16,340 helper owners and still exited 137
+before producing a cache or units.
+
+Two general fail-closed scaling defects were corrected and covered by 37
+focused passing tests: scoped construction now retains only selected graph
+owners and binds that scope into new cache identities, and packet ownership is
+consumed as a projected single-pass stream with fallback indexing restricted
+to selected spans. These changes lowered retained unrelated state but did not
+clear the resource gate. At this checkpoint P2 was stopped at step 2 with
+`BLOCKED_OWNERSHIP_MEMORY`; the newer shared-effect implementation above has
+since cleared that blocker. No freeze, proposal, campaign, acceptance, or
+`NO_GO_LOW_MARGINAL` claim was made. Historical `ns4-*`, accepted v43, and
+coverage-scope artifacts were not written.
+
+## 2026-09-27: P1 cross-backend scoreboard and function census complete
+
+Published the identity-bound cross-backend union report at
+`armport-workspace/runs/coverage-union-v43-20260927/cross-backend-coverage.json`
+and the per-function census at
+`armport-workspace/runs/coverage-union-v43-20260927/function-completeness-v3/`.
+The MBExp union is 195,423/840,289 exact PCs; with FMOD it is
+209,591/884,480 (23.696522%). No backend key falls outside its structural set.
+The Mproj/Dynarmic function view has zero fully covered functions; four are at
+least 90% complete with 112 PCs uncovered. All acceptance fixtures, input
+identity checks, duplicate/conflict gates, and focused tests pass. Independent
+reruns are byte-identical and each tool completes in under one minute. Backend
+ledgers remain separate and no historical artifact was changed.
+
+## 2026-09-26: project symbol index regenerated
+
+Regenerated `project-symbol-index.txt` with
+`tools/generate_symbol_index.py` after the v43 acceptance checkpoint. The
+index covers 377 Python files. The generator completed successfully; it only
+reported existing invalid-escape `SyntaxWarning`s from the bundled Dynarmic
+`docopt.py` source.
+
 ## 2026-09-26: v43 campaign accepted and exact coverage regenerated
 
 The passed v43 full campaign was accepted through
@@ -7,7 +1044,8 @@ The prior v17 accepted ledger remains unchanged. The protected acceptance
 validated 2,871/2,871 units and 7,064/7,064 promoted exact PCs; those PCs were
 already present in the prior ledger, so the marginal gain is 0 and accepted
 Mproj coverage remains 184,660/840,289 (21.975773%) under the corrected v43
-denominator. The regenerated combined view is 198,828/884,480 (22.479649%),
+denominator. The regenerated Mproj-backend-only combined view is
+198,828/884,480 (22.479649%),
 with 99,004 accepted unit and evidence records. No product-frontier
 translation or linking was started.
 
