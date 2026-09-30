@@ -1,9 +1,11 @@
 package com.armport.remote.worker
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.Gravity
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -50,6 +52,35 @@ class MainActivity : Activity() {
                 }.start()
             }
         }
+        val accessibilityButton = Button(this).apply {
+            text = "Enable reference input controller"
+            setOnClickListener {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+        }
+        val countSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_item,
+                WorkerScheduling.presets.map { "$it native workers" }).also {
+                it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
+            setSelection(WorkerScheduling.presets.indexOf(application.workerCount()).coerceAtLeast(0))
+        }
+        val countButton = Button(this).apply {
+            text = "Apply worker count (idle only)"
+            setOnClickListener {
+                val count = WorkerScheduling.presets[countSpinner.selectedItemPosition]
+                isEnabled = false
+                Thread {
+                    val failure = application.configureWorkerCount(count)
+                    runOnUiThread {
+                        if (failure != null) Toast.makeText(this@MainActivity, failure, Toast.LENGTH_LONG).show()
+                        countSpinner.setSelection(WorkerScheduling.presets.indexOf(application.workerCount()).coerceAtLeast(0))
+                        statusView.text = application.statusText()
+                        isEnabled = true
+                    }
+                }.start()
+            }
+        }
         refreshInterfaceChoices()
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -59,6 +90,9 @@ class MainActivity : Activity() {
             addView(TextView(this@MainActivity).apply { text = "Listen on a private IPv4 interface:" })
             addView(interfaceSpinner)
             addView(applyButton)
+            addView(countSpinner)
+            addView(countButton)
+            addView(accessibilityButton)
         }
         setContentView(layout)
     }

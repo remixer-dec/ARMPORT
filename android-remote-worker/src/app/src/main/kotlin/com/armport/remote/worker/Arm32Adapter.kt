@@ -73,8 +73,24 @@ internal object Arm32Adapter {
     private external fun nativeSupportsArchitecturalCapture(fixturePath: String): Boolean
     private external fun nativeChildLifecycleSnapshot(): LongArray
     private external fun nativeSrEnvironmentProbe(fixturePath: String): ByteArray
+    private external fun nativeSrEhReference(fixturePath: String): ByteArray
     private external fun nativeOracleReadinessStatus(fixturePath: String): String
+    private external fun nativeFunctionReadinessStatus(fixturePath: String): String
+    private external fun nativeSupportReadinessStatus(fixturePath: String): String
+    private external fun nativeLoaderReadinessStatus(fixturePath: String): String
+    private external fun nativeExecuteLoader(
+        input: ByteArray, fixturePath: String, timeoutMs: Int, maximumOutputBytes: Int,
+        cancellation: AtomicBoolean,
+    ): ByteArray
+    private external fun nativeExecuteSupport(
+        input: ByteArray, fixturePath: String, timeoutMs: Int, maximumOutputBytes: Int,
+        cancellation: AtomicBoolean,
+    ): ByteArray
     private external fun nativeExecuteOracle(
+        input: ByteArray, fixturePath: String, timeoutMs: Int, maximumOutputBytes: Int,
+        cancellation: AtomicBoolean,
+    ): ByteArray
+    private external fun nativeExecuteFunction(
         input: ByteArray, fixturePath: String, timeoutMs: Int, maximumOutputBytes: Int,
         cancellation: AtomicBoolean,
     ): ByteArray
@@ -94,6 +110,8 @@ internal object Arm32Adapter {
         NativeChildLifecycle.parse(nativeChildLifecycleSnapshot())
     fun srEnvironmentProbe(fixturePath: String): ByteArray =
         nativeSrEnvironmentProbe(fixturePath)
+    fun srEhReference(fixturePath: String): ByteArray =
+        nativeSrEhReference(fixturePath)
 
     fun oracleReadinessStatus(fixturePath: String): String =
         nativeOracleReadinessStatus(fixturePath).also { code ->
@@ -102,6 +120,47 @@ internal object Arm32Adapter {
             }
         }
 
+    fun functionReadinessStatus(fixturePath: String): String =
+        nativeFunctionReadinessStatus(fixturePath).also { code ->
+            require(code in setOf(
+                "READY", "FUNCTION_PATH_INVALID", "FUNCTION_ADDRESS_BUSY", "FUNCTION_PROBE_FAILED",
+            )) { "native function readiness status is malformed" }
+        }
+
+    fun supportReadinessStatus(fixturePath: String): String =
+        nativeSupportReadinessStatus(fixturePath).also { code ->
+            require(code in setOf(
+                "READY", "SUPPORT_PATH_INVALID", "SUPPORT_ADDRESS_BUSY", "SUPPORT_PROBE_FAILED",
+            )) { "native support readiness status is malformed" }
+        }
+
+    fun loaderReadinessStatus(fixturePath: String): String =
+        nativeLoaderReadinessStatus(fixturePath).also { code ->
+            require(code in setOf(
+                "READY", "LOADER_PATH_INVALID", "LOADER_PROBE_FAILED",
+            )) { "native loader readiness status is malformed" }
+        }
+
+    fun executeLoader(
+        input: ByteArray,
+        fixturePath: String,
+        timeoutMs: Int,
+        maximumOutputBytes: Int,
+        cancellation: AtomicBoolean,
+    ): ByteArray = nativeExecuteLoader(
+        input, fixturePath, timeoutMs, maximumOutputBytes, cancellation,
+    )
+
+    fun executeSupport(
+        input: ByteArray,
+        fixturePath: String,
+        timeoutMs: Int,
+        maximumOutputBytes: Int,
+        cancellation: AtomicBoolean,
+    ): ByteArray = nativeExecuteSupport(
+        input, fixturePath, timeoutMs, maximumOutputBytes, cancellation,
+    )
+
     fun executeOracle(
         input: ByteArray,
         fixturePath: String,
@@ -109,6 +168,16 @@ internal object Arm32Adapter {
         maximumOutputBytes: Int,
         cancellation: AtomicBoolean,
     ): ByteArray = nativeExecuteOracle(
+        input, fixturePath, timeoutMs, maximumOutputBytes, cancellation,
+    )
+
+    fun executeFunction(
+        input: ByteArray,
+        fixturePath: String,
+        timeoutMs: Int,
+        maximumOutputBytes: Int,
+        cancellation: AtomicBoolean,
+    ): ByteArray = nativeExecuteFunction(
         input, fixturePath, timeoutMs, maximumOutputBytes, cancellation,
     )
 

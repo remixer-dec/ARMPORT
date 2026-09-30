@@ -61,7 +61,87 @@ private fun expectRejected(label: String, block: () -> Unit) {
     error("near-miss was admitted: $label")
 }
 
+private fun legacyBatchCapabilityIdentity(capability: JObject): String {
+    val body = capability.values - setOf(
+        "capability_identity", "worker_session_generation", "function_transport", "function_input_profiles",
+        "function_boundary_profiles",
+    )
+    val limits = body.getValue("limits") as JObject
+    val legacyLimits = JObject(
+        limits.values + ("max_concurrency" to jNumber(2L)),
+    )
+    var legacyValues = body + ("limits" to legacyLimits)
+    val censusBindings = body["census_bindings"]
+    if (censusBindings != null) {
+        check(censusBindings is JArray)
+        val productLibraries = setOf("libfmodex.so", "libMBExpMobile.so")
+        val productBindings = censusBindings.values.filter {
+            it is JObject && it.string("library") in productLibraries
+        }
+        check(productBindings.size == productLibraries.size)
+        check(productBindings.map { (it as JObject).string("library") }.toSet() ==
+            productLibraries)
+        legacyValues = legacyValues + ("census_bindings" to JArray(productBindings))
+    }
+    val legacyBody = JObject(legacyValues)
+    return sha256Hex(legacyBody.canonical().toByteArray(Charsets.US_ASCII))
+}
+
 fun main() {
+    val binaryMetadata = jObject(
+        "status" to jString("completed"), "request_identity" to jString("a".repeat(64)),
+        "job_id" to jString(functionJobId(7L,1L)), "output_bytes" to jNumber(9L*1024*1024),
+        "wall_time_ms" to jNumber(100), "queue_wait_ms" to jNumber(2),
+    )
+    val binaryHeaders = String(functionBinaryHeaders(binaryMetadata,9*1024*1024,true),Charsets.US_ASCII)
+    check(binaryHeaders.contains("Content-Length: 9437184\r\n"))
+    check(binaryHeaders.contains("Content-Type: application/octet-stream\r\n"))
+    check(binaryHeaders.contains("Connection: keep-alive\r\n"))
+    check(!binaryHeaders.contains("output_hex"))
+    expectRejected("binary result size mismatch") { functionBinaryHeaders(binaryMetadata,96,false) }
+    expectRejected("binary result oversize") { functionBinaryHeaders(binaryMetadata,65*1024*1024,false) }
+    expectRejected("binary header injection") { functionBinaryHeaders(
+        JObject(binaryMetadata.values+("job_id" to jString("bad\r\nheader"))),9*1024*1024,false) }
+    println("binary_result_vectors=PASS large_frame=1 exact_size=1 job_binding=1 header_injection_rejected=1")
+    checkReferenceCaptureStorage()
+    checkReferenceExit()
+    check(WorkerHttpConnections.retain("KEEP-ALIVE",1))
+    check(!WorkerHttpConnections.retain("close",1))
+    check(!WorkerHttpConnections.retain(null,1))
+    check(!WorkerHttpConnections.retain("keep-alive",WorkerHttpConnections.maxRequests))
+    val channels = WorkerHttpConnections()
+    repeat(8) { check(channels.acquire(4)) }
+    check(!channels.acquire(4))
+    channels.release()
+    check(channels.acquire(4))
+    repeat(8) { channels.release() }
+    println("http_channel_vectors=PASS opt_in=1 legacy_close=1 request_bound=1 control_reserve=1 release=1")
+    val recovery = FunctionResultRecovery("one",100)
+    recovery.completed(10)
+    check(recovery.protects(20))
+    expectRejected("recovery wrong nonce") { recovery.acknowledge("two",true) }
+    expectRejected("recovery unfinished") { recovery.acknowledge("one",false) }
+    check(recovery.protects(109))
+    check(!recovery.protects(110))
+    recovery.acknowledge("one",true)
+    recovery.acknowledge("one",true)
+    check(!recovery.protects(20))
+    check(!FunctionResultRecovery(null).protects(0))
+    println("result_recovery_vectors=PASS protected=1 wrong_nonce=1 unfinished=1 idempotent=1 expiry=1 legacy=1")
+    check(WorkerScheduling.maximum(2L * 1024 * 1024 * 1024, false) == 10)
+    check(WorkerScheduling.maximum(1024L * 1024 * 1024, false) == 4)
+    check(WorkerScheduling.maximum(2L * 1024 * 1024 * 1024, true) == 0)
+    for (count in WorkerScheduling.presets) WorkerScheduling.requireCount(count, 10, false)
+    expectRejected("worker busy") { WorkerScheduling.requireCount(4, 10, true) }
+    expectRejected("worker memory") { WorkerScheduling.requireCount(8, 4, false) }
+    expectRejected("worker unsupported") { WorkerScheduling.requireCount(3, 10, false) }
+    check(WorkerScheduling.startupCount(10,4) == 4)
+    check(WorkerScheduling.startupCount(8,6) == 6)
+    check(WorkerScheduling.startupCount(3,10) == 4)
+    check(WorkerScheduling.startupCount(8,0) == 1)
+    check(WorkerScheduling.connectionLimit(10) == 28)
+    check(WorkerScheduling.connectionLimit(4) == 16)
+    runFunctionTransportChecks()
     check(oracleJobId(7L, 1L) == "oracle-7-00000001")
     check(oracleJobId(8L, 1L) != oracleJobId(7L, 1L))
     check(runCatching { oracleJobId(0L, 1L) }.isFailure)
@@ -80,13 +160,23 @@ fun main() {
         WorkerConfig.oracleAddressReservationAttempts)
     check(oracleReady.obj("limits").number("max_concurrency") ==
         WorkerConfig.oracleMaxConcurrency)
+    check(WorkerConfig.oracleMaxConcurrency == 4L)
+    check(WorkerConfig.controlThreadCount >= WorkerConfig.nativeMaxConcurrency * 2L)
+    check(oracleReady.string("capability_identity") ==
+        legacyBatchCapabilityIdentity(oracleReady))
     check(oracleReady.number("worker_session_generation") == 7L)
-    check(oracleReady.array("census_bindings").values.size == 2)
+    check(oracleReady.array("census_bindings").values.size == 4)
     check(WorkerConfig.oracleCensusBindingAdmitted(
         oracleReady.array("census_bindings").values[0] as JObject,
     ))
     check(WorkerConfig.oracleCensusBindingAdmitted(
         oracleReady.array("census_bindings").values[1] as JObject,
+    ))
+    check(WorkerConfig.oracleCensusBindingAdmitted(
+        oracleReady.array("census_bindings").values[2] as JObject,
+    ))
+    check(WorkerConfig.oracleCensusBindingAdmitted(
+        oracleReady.array("census_bindings").values[3] as JObject,
     ))
     check(!WorkerConfig.oracleCensusBindingAdmitted(jObject(
         "census_identity" to jString("other"),
@@ -102,6 +192,109 @@ fun main() {
     check(!oracleBusy.bool("job_submission_available"))
     check(oracleBusy.string("readiness_code") == "ORACLE_ADDRESS_BUSY")
     println("oracle_capability_vectors=PASS native_ready=1 accepted_only=1")
+
+    check(functionJobId(7L, 1L) == "function-7-00000001")
+    check(functionJobId(8L, 1L) != functionJobId(7L, 1L))
+    check(runCatching { functionJobId(0L, 1L) }.isFailure)
+    val functionReady = WorkerConfig.functionCapabilities(
+        4096L, "armeabi-v7a/32-bit", "READY", 7L,
+    )
+    check(functionReady.string("provider_profile") == WorkerConfig.functionProviderProfile)
+    check(functionReady.bool("native_child_available"))
+    check(functionReady.bool("job_submission_available"))
+    check(functionReady.string("readiness_code") == "READY")
+    check(functionReady.obj("artifact_upload").bool("sequential_chunks"))
+    check(functionReady.obj("limits").number("max_batch_bytes") ==
+        WorkerConfig.functionMaxBatchBytes)
+    check(functionReady.obj("limits").number("max_concurrency") ==
+        WorkerConfig.functionMaxConcurrency)
+    check(functionReady.obj("limits").number("max_events_per_vector") == 32768L)
+    check(functionReady.number("execution_semantics_version") == 6L)
+    check(functionReady.obj("function_input_profiles").number("bounded_object_version") == 1L)
+    check(functionReady.obj("function_input_profiles").number("bounded_stack_arguments_version") == 1L)
+    check(functionReady.obj("function_boundary_profiles").number("noreturn_version") == 1L)
+    check(functionReady.obj("function_transport").number("binary_result_version") == 1L)
+    check(WorkerConfig.functionMaxConcurrency == 4L)
+    check(functionReady.string("capability_identity") ==
+        legacyBatchCapabilityIdentity(functionReady))
+    for (count in WorkerScheduling.presets) {
+        val configured = WorkerScheduling.capabilities(functionReady,count)
+        check(configured.obj("limits").number("max_concurrency") == count.toLong())
+        check(configured.string("capability_identity") == functionReady.string("capability_identity"))
+        check(configured.string("capability_identity") == legacyBatchCapabilityIdentity(configured))
+    }
+    println("worker_scheduling_vectors=PASS presets=6 busy_rejection=1 memory_rejection=1 stable_cache_identity=1")
+    check(functionReady.number("worker_session_generation") == 7L)
+    val functionBusy = WorkerConfig.functionCapabilities(
+        4096L, "armeabi-v7a/32-bit", "FUNCTION_ADDRESS_BUSY", 8L,
+    )
+    check(!functionBusy.bool("native_child_available"))
+    check(!functionBusy.bool("job_submission_available"))
+    println("function_capability_vectors=PASS native_ready=1 chunked_artifact=1")
+
+    check(supportJobId(7L, 1L) == "support-7-00000001")
+    check(supportJobId(8L, 1L) != supportJobId(7L, 1L))
+    check(runCatching { supportJobId(0L, 1L) }.isFailure)
+    val supportReady = WorkerConfig.supportCapabilities(
+        4096L, "armeabi-v7a/32-bit", "READY", 7L,
+    )
+    check(supportReady.string("provider_profile") == WorkerConfig.supportProviderProfile)
+    check(supportReady.number("support_abi_version") == WorkerConfig.supportAbiVersion)
+    check(supportReady.number("execution_semantics_version") ==
+        WorkerConfig.supportExecutionSemanticsVersion)
+    check(supportReady.bool("native_child_available"))
+    check(supportReady.bool("job_submission_available"))
+    check(supportReady.string("readiness_code") == "READY")
+    check(supportReady.obj("limits").number("max_batch_bytes") ==
+        WorkerConfig.supportMaxBatchBytes)
+    // A batch must fit /v1/artifacts hex transport inside one request.
+    check(WorkerConfig.supportMaxBatchBytes * 2L + 4096L < WorkerConfig.maxRequestBytes)
+    check(WorkerConfig.supportMaxBatchBytes <= WorkerConfig.maxArtifactBytes)
+    check(supportReady.obj("limits").number("max_address_reservation_attempts") ==
+        WorkerConfig.supportAddressReservationAttempts)
+    check(supportReady.string("capability_identity") ==
+        legacyBatchCapabilityIdentity(supportReady))
+    check(supportReady.number("worker_session_generation") == 7L)
+    check(supportReady.string("capability_identity") != functionReady.string("capability_identity"))
+    val supportBusy = WorkerConfig.supportCapabilities(
+        4096L, "armeabi-v7a/32-bit", "SUPPORT_ADDRESS_BUSY", 8L,
+    )
+    check(!supportBusy.bool("native_child_available"))
+    check(!supportBusy.bool("job_submission_available"))
+    check(supportBusy.string("readiness_code") == "SUPPORT_ADDRESS_BUSY")
+    println("support_capability_vectors=PASS native_ready=1 runtime_artifact=1")
+
+    check(loaderJobId(7L, 1L) == "loader-7-00000001")
+    check(loaderJobId(8L, 1L) != loaderJobId(7L, 1L))
+    check(runCatching { loaderJobId(0L, 1L) }.isFailure)
+    val loaderReady = WorkerConfig.loaderCapabilities(
+        4096L, "armeabi-v7a/32-bit", "READY", 7L,
+    )
+    check(loaderReady.string("provider_profile") == WorkerConfig.loaderProviderProfile)
+    check(loaderReady.number("loader_abi_version") == WorkerConfig.loaderAbiVersion)
+    check(loaderReady.number("execution_semantics_version") ==
+        WorkerConfig.loaderExecutionSemanticsVersion)
+    check(WorkerConfig.loaderExecutionSemanticsVersion == 2L)
+    check(loaderReady.bool("native_child_available"))
+    check(loaderReady.bool("job_submission_available"))
+    check(loaderReady.string("readiness_code") == "READY")
+    check(loaderReady.obj("limits").number("max_batch_bytes") ==
+        WorkerConfig.loaderMaxBatchBytes)
+    check(loaderReady.obj("limits").number("max_output_bytes") ==
+        WorkerConfig.loaderMaxOutputBytes)
+    check(WorkerConfig.loaderMaxOutputBytes * 2L + 16L * 1024L <=
+        WorkerConfig.maxResponseBytes)
+    check(loaderReady.string("capability_identity") ==
+        legacyBatchCapabilityIdentity(loaderReady))
+    check(loaderReady.number("worker_session_generation") == 7L)
+    check(loaderReady.string("capability_identity") != supportReady.string("capability_identity"))
+    check(loaderReady.array("packaged_images").values.size == 2)
+    val loaderFailed = WorkerConfig.loaderCapabilities(
+        4096L, "armeabi-v7a/32-bit", "LOADER_PROBE_FAILED", 8L,
+    )
+    check(!loaderFailed.bool("native_child_available"))
+    check(!loaderFailed.bool("job_submission_available"))
+    println("loader_capability_vectors=PASS native_ready=1 packaged_images=2")
 
     check(NativeReadiness.parse("READY") == NativeReadiness("READY", null))
     check(NativeReadiness.parse("POST_CRASH_CAPTURE_FAILED|BASELINE_TIMEOUT") ==
@@ -218,10 +411,19 @@ fun main() {
     }
     check(!WorkerLifecycleRules.canPublishResult("completed", false))
     check(WorkerLifecycleRules.canPublishResult("completed", true))
+    listOf("queued", "running", "cancel_requested").forEach {
+        check(!WorkerLifecycleRules.isTerminal(it))
+    }
+    listOf("completed", "failed", "cancelled").forEach {
+        check(WorkerLifecycleRules.isTerminal(it))
+    }
     expectRejected("invalid-result-publication-state") {
         WorkerLifecycleRules.canPublishResult("unknown", true)
     }
-    println("lifecycle_contract_vectors=PASS transitions=16 publication=12 invalid=3")
+    expectRejected("invalid-terminal-state") {
+        WorkerLifecycleRules.isTerminal("unknown")
+    }
+    println("lifecycle_contract_vectors=PASS transitions=16 publication=12 retention=6 invalid=4")
 
     fun clockDisposition(
         currentBoot: Long = 8,
@@ -273,4 +475,72 @@ fun main() {
         parseCanonicalJson(canonical, "vector", canonical.size - 1)
     }
     println("json_contract_vectors=PASS positive=1 near_miss=5")
+}
+
+private fun runFunctionTransportChecks() {
+    val leases = ArtifactAdmissionLeases(100L)
+    leases.acquire("batch","first",0L)
+    leases.acquire("batch","second",0L)
+    leases.acquire("batch","first",10L) // Idempotent retry, not a new pin.
+    check(leases.protects("batch",50L))
+    leases.release("batch","first")
+    check(leases.protects("batch",50L)) // Independent client still protected.
+    leases.release("batch","second")
+    check(!leases.protects("batch",50L))
+    leases.acquire("batch","abandoned",0L)
+    check(!leases.protects("batch",100L)) // Bounded abandoned admission.
+    leases.acquire("batch","slow-upload",0L)
+    leases.renew("batch",99L)
+    check(leases.protects("batch",110L))
+    leases.forget("batch")
+    check(!leases.protects("batch",110L))
+    for (i in 0 until 64) leases.acquire("bounded","client-$i",0L)
+    leases.acquire("bounded","client-0",1L) // Existing token is still idempotent at capacity.
+    expectRejected("excess artifact lease") { leases.acquire("bounded","overflow",1L) }
+    leases.acquire("bounded","after-expiry",101L)
+    check(leases.protects("bounded",101L))
+    println("function_artifact_lease_vectors=PASS overlap=1 idempotent=1 expiry=1 renewal=1 release=1")
+    val base = ByteArray(8192) { (it*7).toByte() }
+    val prefix = ByteArray(256) { (it*13).toByte() }
+    val result = prefix + base.copyOfRange(128,base.size)
+    val identity = java.security.MessageDigest.getInstance("SHA-256").digest(result)
+    val copyBytes = java.nio.ByteBuffer.allocate(84+prefix.size).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        .put("SRCOPY1\u0000".toByteArray()).put(identity)
+        .put(java.security.MessageDigest.getInstance("SHA-256").digest(base))
+        .putInt(128).putInt(prefix.size).putInt(result.size).put(prefix).array()
+    val copy = parseFunctionArtifactCopy(copyBytes)
+    val reconstructed = ByteArray(result.size)
+    reconstructFunctionArtifact(copy,base,reconstructed)
+    check(result.contentEquals(reconstructed))
+    requireFunctionArtifactIdentity(copy.identity,reconstructed)
+    expectRejected("corrupt copied bytes") {
+        reconstructed[0] = (reconstructed[0].toInt() xor 1).toByte()
+        requireFunctionArtifactIdentity(copy.identity,reconstructed)
+    }
+    expectRejected("missing base suffix") { reconstructFunctionArtifact(copy,base.copyOf(4096),ByteArray(result.size)) }
+    expectRejected("wrong destination size") { reconstructFunctionArtifact(copy,base,ByteArray(result.size-1)) }
+    for (field in listOf(72,76,80)) {
+        for (value in listOf(-1,Int.MAX_VALUE)) {
+            expectRejected("invalid copy extent") {
+                val bad = copyBytes.copyOf()
+                java.nio.ByteBuffer.wrap(bad).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(field,value)
+                val parsed = parseFunctionArtifactCopy(bad)
+                reconstructFunctionArtifact(parsed,base,ByteArray(result.size))
+            }
+        }
+    }
+    val chunkBytes = java.nio.ByteBuffer.allocate(48+prefix.size).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        .put("SRCHNK1\u0000".toByteArray()).put(identity).putInt(0).putInt(prefix.size).put(prefix).array()
+    val chunk = parseFunctionBinaryChunk(chunkBytes)
+    check(chunk.bytes.copyOfRange(chunk.contentOffset,chunk.bytes.size).contentEquals(prefix))
+    for (bad in listOf(chunkBytes.copyOf(47), chunkBytes.copyOf(chunkBytes.size-1),
+        chunkBytes.copyOf().also { it[0] = 0 })) {
+        expectRejected("invalid chunk framing") { parseFunctionBinaryChunk(bad) }
+    }
+    expectRejected("negative chunk offset") {
+        val bad = chunkBytes.copyOf()
+        java.nio.ByteBuffer.wrap(bad).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(40,-1)
+        parseFunctionBinaryChunk(bad)
+    }
+    println("function_transport_vectors=PASS copy=1 binary=1 identity_rejection=1 extent_rejection=12")
 }

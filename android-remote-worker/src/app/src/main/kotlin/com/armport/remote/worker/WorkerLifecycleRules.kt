@@ -42,6 +42,13 @@ internal object WorkerLifecycleRules {
         }
         return state == "completed" && hasCompleteResult
     }
+
+    fun isTerminal(state: String): Boolean {
+        if (state !in nonterminal && state !in terminal) {
+            throw ProtocolFailure("LIFECYCLE_TRANSITION_INVALID", "job state is invalid")
+        }
+        return state in terminal
+    }
 }
 
 internal enum class NativeExecutionMode(val nativeCode: Int) {

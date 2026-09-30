@@ -1,10 +1,14 @@
 #include <jni.h>
 #include "armport_fixture.h"
 #include "fixture_build_manifest.h"
+#include "function_batch_abi.h"
 #include "instance_oracle_abi.h"
+#include "loader_oracle_abi.h"
+#include "support_oracle_abi.h"
 
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <errno.h>
 #include <fcntl.h>
 #include <mutex>
@@ -179,23 +183,94 @@ pid_t spawn_sibling(const char* fixture_path, const char* name,
 
 struct OracleChildResult {
     int status = kIncomplete;
+    int child_status = 0;
+    bool child_reaped = false;
     std::vector<uint8_t> output;
 };
 
-OracleChildResult run_oracle_child(const uint8_t* input, size_t input_size,
-                                   const char* fixture_path, int timeout_ms,
-                                   size_t maximum_output, JNIEnv* env,
-                                   jobject cancellation, jmethodID cancelled_method) {
+enum class NativeBatchProtocol { kInstance, kFunction, kSupport, kLoader };
+
+size_t batch_minimum_output(NativeBatchProtocol protocol) {
+    switch (protocol) {
+        case NativeBatchProtocol::kInstance: return sizeof(sr_oracle_output_header_v1);
+        case NativeBatchProtocol::kFunction: return sizeof(sr_function_output_header_v1);
+        case NativeBatchProtocol::kSupport: return sizeof(sr_support_output_header_v1);
+        case NativeBatchProtocol::kLoader: return sizeof(sr_loader_output_header_v1);
+    }
+    return SIZE_MAX;
+}
+
+const char* batch_child_name(NativeBatchProtocol protocol) {
+    switch (protocol) {
+        case NativeBatchProtocol::kInstance: return "libarmport_instance_oracle.so";
+        case NativeBatchProtocol::kFunction: return "libarmport_function_oracle.so";
+        case NativeBatchProtocol::kSupport: return "libarmport_support_oracle.so";
+        case NativeBatchProtocol::kLoader: return "libarmport_loader_oracle.so";
+    }
+    return nullptr;
+}
+
+// The common prefix of every batch child's output header.
+struct BatchOutputPrefix {
+    uint32_t magic;
+    uint32_t abi_version;
+    uint32_t header_size;
+    uint32_t total_size;
+    uint32_t status;
+};
+
+bool batch_output_complete(NativeBatchProtocol protocol, const std::vector<uint8_t>& output,
+                           uint32_t* status) {
+    const size_t minimum = batch_minimum_output(protocol);
+    if (output.size() < minimum) return false;
+    BatchOutputPrefix prefix {};
+    memcpy(&prefix, output.data(), sizeof(prefix));
+    uint32_t magic = 0U;
+    uint32_t version = 0U;
+    switch (protocol) {
+        case NativeBatchProtocol::kInstance:
+            magic = SR_ORACLE_OUTPUT_MAGIC; version = SR_ORACLE_ABI_VERSION; break;
+        case NativeBatchProtocol::kFunction:
+            magic = SR_FUNCTION_OUTPUT_MAGIC; version = SR_FUNCTION_ABI_VERSION; break;
+        case NativeBatchProtocol::kSupport:
+            magic = SR_SUPPORT_ORACLE_OUTPUT_MAGIC; version = SR_SUPPORT_ORACLE_ABI_VERSION; break;
+        case NativeBatchProtocol::kLoader:
+            magic = SR_LOADER_ORACLE_OUTPUT_MAGIC; version = SR_LOADER_ORACLE_ABI_VERSION; break;
+    }
+    if (prefix.magic != magic || prefix.abi_version != version ||
+        prefix.header_size != minimum || prefix.total_size != output.size()) {
+        return false;
+    }
+    *status = prefix.status;
+    return true;
+}
+
+uint32_t batch_address_busy_status(NativeBatchProtocol protocol) {
+    switch (protocol) {
+        case NativeBatchProtocol::kInstance: return SR_ORACLE_ADDRESS_BUSY;
+        case NativeBatchProtocol::kFunction: return SR_FUNCTION_ADDRESS_BUSY;
+        case NativeBatchProtocol::kSupport: return SR_SUPPORT_ADDRESS_BUSY;
+        case NativeBatchProtocol::kLoader: return UINT32_MAX;
+    }
+    return UINT32_MAX;
+}
+
+OracleChildResult run_batch_child(const uint8_t* input, size_t input_size,
+                                  const char* fixture_path, int timeout_ms,
+                                  size_t maximum_output, JNIEnv* env,
+                                  jobject cancellation, jmethodID cancelled_method,
+                                  NativeBatchProtocol protocol) {
     OracleChildResult result;
     int input_pipe[2] = {-1, -1};
     int output_pipe[2] = {-1, -1};
-    if (timeout_ms <= 0 || maximum_output < sizeof(sr_oracle_output_header_v1) ||
+    const size_t minimum_output = batch_minimum_output(protocol);
+    if (timeout_ms <= 0 || maximum_output < minimum_output ||
         pipe2(input_pipe, O_CLOEXEC) != 0 || pipe2(output_pipe, O_CLOEXEC) != 0) {
         if (input_pipe[0] >= 0) { close(input_pipe[0]); close(input_pipe[1]); }
         return result;
     }
     const pid_t child = spawn_sibling(
-        fixture_path, "libarmport_instance_oracle.so", input_pipe[0], output_pipe[1]);
+        fixture_path, batch_child_name(protocol), input_pipe[0], output_pipe[1]);
     close(input_pipe[0]);
     close(output_pipe[1]);
     if (child < 0) {
@@ -267,17 +342,23 @@ OracleChildResult run_oracle_child(const uint8_t* input, size_t input_size,
             input_closed = true;
             input_broken = true;
         }
+        bool output_progress = false;
         if (!output_eof && (descriptors[1].revents & (POLLIN | POLLHUP)) != 0) {
             uint8_t buffer[8192];
             const ssize_t count = read(output_pipe[0], buffer, sizeof(buffer));
             if (count == 0) output_eof = true;
             else if (count > 0 && static_cast<size_t>(count) <= maximum_output - result.output.size()) {
                 result.output.insert(result.output.end(), buffer, buffer + count);
+                output_progress = true;
             } else if (count > 0 || (errno != EINTR && errno != EAGAIN)) {
                 failure = kIncomplete;
             }
         }
-        if (!output_eof && (descriptors[1].revents & (POLLERR | POLLNVAL)) != 0) {
+        // Android may report POLLERR together with POLLHUP while the pipe's
+        // final bytes are still readable.  A successful read is progress, not
+        // a transport failure; the next poll must be allowed to observe EOF.
+        if (!output_eof && !output_progress &&
+            (descriptors[1].revents & (POLLERR | POLLNVAL)) != 0) {
             failure = kIncomplete;
         }
         if (!reaped) {
@@ -294,14 +375,11 @@ OracleChildResult run_oracle_child(const uint8_t* input, size_t input_size,
         do { waited = waitpid(child, &child_status, 0); } while (waited < 0 && errno == EINTR);
         reaped = waited == child;
     }
-    sr_oracle_output_header_v1 header {};
+    uint32_t output_status = 0U;
     const bool complete_output = output_eof &&
-        result.output.size() >= sizeof(header) &&
-        (memcpy(&header, result.output.data(), sizeof(header)),
-         header.magic == SR_ORACLE_OUTPUT_MAGIC &&
-         header.abi_version == SR_ORACLE_ABI_VERSION &&
-         header.header_size == sizeof(header) &&
-         header.total_size == result.output.size());
+        batch_output_complete(protocol, result.output, &output_status);
+    const bool address_busy = complete_output &&
+        output_status == batch_address_busy_status(protocol);
     if (!reaped) result.status = kCrash;
     else if (failure != 0) result.status = failure;
     else if (!WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) result.status = kCrash;
@@ -311,11 +389,170 @@ OracleChildResult run_oracle_child(const uint8_t* input, size_t input_size,
     // complete, evidence-free status header.  Admit only that exact early
     // status so the bounded fresh-child retry can observe it.  Every other
     // early input close remains fail-closed.
-    else if (input_broken &&
-             (result.output.size() != sizeof(header) ||
-              header.status != SR_ORACLE_ADDRESS_BUSY)) result.status = kIncomplete;
+    else if (input_broken && (result.output.size() != minimum_output || !address_busy)) {
+        result.status = kIncomplete;
+    }
     else result.status = 0;
     if (reaped) record_child_reaped(result.status);
+    result.child_status = child_status;
+    result.child_reaped = reaped;
+    return result;
+}
+
+OracleChildResult run_oracle_child(const uint8_t* input, size_t input_size,
+                                   const char* fixture_path, int timeout_ms,
+                                   size_t maximum_output, JNIEnv* env,
+                                   jobject cancellation, jmethodID cancelled_method) {
+    return run_batch_child(input, input_size, fixture_path, timeout_ms, maximum_output,
+                           env, cancellation, cancelled_method,
+                           NativeBatchProtocol::kInstance);
+}
+
+OracleChildResult run_function_child(const uint8_t* input, size_t input_size,
+                                     const char* fixture_path, int timeout_ms,
+                                     size_t maximum_output, JNIEnv* env,
+                                     jobject cancellation, jmethodID cancelled_method) {
+    return run_batch_child(input, input_size, fixture_path, timeout_ms, maximum_output,
+                           env, cancellation, cancelled_method,
+                           NativeBatchProtocol::kFunction);
+}
+
+OracleChildResult run_support_child(const uint8_t* input, size_t input_size,
+                                    const char* fixture_path, int timeout_ms,
+                                    size_t maximum_output, JNIEnv* env,
+                                    jobject cancellation, jmethodID cancelled_method) {
+    return run_batch_child(input, input_size, fixture_path, timeout_ms, maximum_output,
+                           env, cancellation, cancelled_method,
+                           NativeBatchProtocol::kSupport);
+}
+
+OracleChildResult run_loader_child(const uint8_t* input, size_t input_size,
+                                   const char* fixture_path, int timeout_ms,
+                                   size_t maximum_output, JNIEnv* env,
+                                   jobject cancellation, jmethodID cancelled_method) {
+    OracleChildResult result = run_batch_child(
+        input, input_size, fixture_path, timeout_ms, maximum_output,
+        env, cancellation, cancelled_method, NativeBatchProtocol::kLoader);
+    // If a trapped signal arrives after a normal frame has been written, the
+    // signal-safe child handler appends one evidence-free status header.  Do
+    // not admit the preceding frame: validate both boundaries and surface only
+    // the trailing failure so its stage and signal remain observable.
+    if (result.output.size() >= 2U * sizeof(sr_loader_output_header_v1)) {
+        sr_loader_output_header_v1 primary{};
+        memcpy(&primary, result.output.data(), sizeof(primary));
+        if (primary.magic == SR_LOADER_ORACLE_OUTPUT_MAGIC &&
+            primary.abi_version == SR_LOADER_ORACLE_ABI_VERSION &&
+            primary.header_size == sizeof(primary) &&
+            primary.total_size >= sizeof(primary) &&
+            static_cast<size_t>(primary.total_size) + sizeof(primary) == result.output.size()) {
+            sr_loader_output_header_v1 diagnostic{};
+            memcpy(&diagnostic, result.output.data() + primary.total_size, sizeof(diagnostic));
+            const uint32_t zero_reserved[4] = {};
+            if (diagnostic.magic == SR_LOADER_ORACLE_OUTPUT_MAGIC &&
+                diagnostic.abi_version == SR_LOADER_ORACLE_ABI_VERSION &&
+                diagnostic.header_size == sizeof(diagnostic) &&
+                diagnostic.total_size == sizeof(diagnostic) &&
+                diagnostic.status == SR_LOADER_INTERNAL_ERROR &&
+                diagnostic.image_count == 0U && diagnostic.relocation_count == 0U &&
+                diagnostic.relro_bytes == 0U &&
+                memcmp(diagnostic.reserved, zero_reserved, sizeof(zero_reserved)) == 0) {
+                result.output.assign(
+                    result.output.begin() + primary.total_size, result.output.end());
+                result.status = 0;
+                return result;
+            }
+        }
+    }
+    uint32_t framed_status = 0U;
+    const bool exact_normal_frame = result.child_reaped &&
+        WIFEXITED(result.child_status) && WEXITSTATUS(result.child_status) == 0 &&
+        batch_output_complete(NativeBatchProtocol::kLoader, result.output, &framed_status);
+    // Once the producer is definitely reaped, an exact self-sized frame is
+    // complete even if Android reported an ambiguous terminal poll event.
+    // The host parser still validates the status-specific table contract.
+    if ((result.status == kIncomplete || result.status == kCrash) && exact_normal_frame) {
+        result.status = 0;
+        return result;
+    }
+    // Preserve a bounded, parseable diagnostic when the loader or one of its
+    // constructors terminates before the child can emit its normal record.
+    // This is still a failed device result; it only prevents the JNI layer
+    // from collapsing the reason into NATIVE_OUTPUT_INCOMPLETE.
+    if (result.status == kIncomplete || result.status == kCrash) {
+        sr_loader_output_header_v1 header{};
+        header.magic = SR_LOADER_ORACLE_OUTPUT_MAGIC;
+        header.abi_version = SR_LOADER_ORACLE_ABI_VERSION;
+        header.header_size = sizeof(header);
+        header.total_size = sizeof(header);
+        header.status = SR_LOADER_INTERNAL_ERROR;
+        header.images_offset = sizeof(header);
+        header.relocations_offset = sizeof(header);
+        header.relro_offset = sizeof(header);
+        BatchOutputPrefix prefix{};
+        uint32_t mismatch = 0U;
+        uint32_t payload = static_cast<uint32_t>(
+            std::min<size_t>(result.output.size(), UINT32_C(0x000fffff)));
+        if (result.output.size() < sizeof(sr_loader_output_header_v1)) {
+            mismatch = 1U;
+        } else {
+            memcpy(&prefix, result.output.data(), sizeof(prefix));
+            if (prefix.magic != SR_LOADER_ORACLE_OUTPUT_MAGIC) {
+                mismatch = 2U;
+                payload = prefix.magic & UINT32_C(0x000fffff);
+            } else if (prefix.abi_version != SR_LOADER_ORACLE_ABI_VERSION) {
+                mismatch = 3U;
+                payload = prefix.abi_version & UINT32_C(0x000fffff);
+            } else if (prefix.header_size != sizeof(sr_loader_output_header_v1)) {
+                mismatch = 4U;
+                payload = prefix.header_size & UINT32_C(0x000fffff);
+            } else if (prefix.total_size != result.output.size()) {
+                mismatch = 5U;
+                const size_t delta = prefix.total_size > result.output.size()
+                    ? prefix.total_size - result.output.size()
+                    : result.output.size() - prefix.total_size;
+                payload = static_cast<uint32_t>(std::min<size_t>(delta, UINT32_C(0x0007ffff)));
+                if (result.output.size() > prefix.total_size) payload |= UINT32_C(0x00080000);
+            } else {
+                mismatch = 6U;
+                payload = static_cast<uint32_t>(-result.status) & UINT32_C(0x000fffff);
+            }
+        }
+        header.status_detail = UINT32_C(0xa0000000) | (mismatch << 20U) | payload;
+        result.output.assign(reinterpret_cast<const uint8_t*>(&header),
+                             reinterpret_cast<const uint8_t*>(&header) + sizeof(header));
+        result.status = 0;
+    }
+    return result;
+}
+
+bool support_child_status_is(const OracleChildResult& result, uint32_t status) {
+    uint32_t output_status = 0U;
+    return result.status == 0 &&
+        batch_output_complete(NativeBatchProtocol::kSupport, result.output, &output_status) &&
+        output_status == status;
+}
+
+OracleChildResult run_support_child_with_reservation_retry(
+    const uint8_t* input, size_t input_size, const char* fixture_path,
+    int timeout_ms, size_t maximum_output, JNIEnv* env,
+    jobject cancellation, jmethodID cancelled_method) {
+    OracleChildResult result;
+    if (timeout_ms <= 0) return result;
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(timeout_ms);
+    for (uint32_t attempt = 0U;
+         attempt < SR_SUPPORT_ORACLE_MAX_ADDRESS_RESERVATION_ATTEMPTS; ++attempt) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) {
+            result.status = kTimeout;
+            return result;
+        }
+        result = run_support_child(
+            input, input_size, fixture_path, static_cast<int>(remaining), maximum_output,
+            env, cancellation, cancelled_method);
+        if (!support_child_status_is(result, SR_SUPPORT_ADDRESS_BUSY)) return result;
+    }
     return result;
 }
 
@@ -327,6 +564,19 @@ bool oracle_child_status_is(const OracleChildResult& result, uint32_t status) {
     memcpy(&header, result.output.data(), sizeof(header));
     return header.magic == SR_ORACLE_OUTPUT_MAGIC &&
         header.abi_version == SR_ORACLE_ABI_VERSION &&
+        header.header_size == sizeof(header) &&
+        header.total_size == result.output.size() &&
+        header.status == status;
+}
+
+bool function_child_status_is(const OracleChildResult& result, uint32_t status) {
+    if (result.status != 0 || result.output.size() < sizeof(sr_function_output_header_v1)) {
+        return false;
+    }
+    sr_function_output_header_v1 header {};
+    memcpy(&header, result.output.data(), sizeof(header));
+    return header.magic == SR_FUNCTION_OUTPUT_MAGIC &&
+        header.abi_version == SR_FUNCTION_ABI_VERSION &&
         header.header_size == sizeof(header) &&
         header.total_size == result.output.size() &&
         header.status == status;
@@ -352,6 +602,30 @@ OracleChildResult run_oracle_child_with_reservation_retry(
             input, input_size, fixture_path, static_cast<int>(remaining), maximum_output,
             env, cancellation, cancelled_method);
         if (!oracle_child_status_is(result, SR_ORACLE_ADDRESS_BUSY)) return result;
+    }
+    return result;
+}
+
+OracleChildResult run_function_child_with_reservation_retry(
+    const uint8_t* input, size_t input_size, const char* fixture_path,
+    int timeout_ms, size_t maximum_output, JNIEnv* env,
+    jobject cancellation, jmethodID cancelled_method) {
+    OracleChildResult result;
+    if (timeout_ms <= 0) return result;
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(timeout_ms);
+    for (uint32_t attempt = 0U;
+         attempt < SR_FUNCTION_MAX_ADDRESS_RESERVATION_ATTEMPTS; ++attempt) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) {
+            result.status = kTimeout;
+            return result;
+        }
+        result = run_function_child(
+            input, input_size, fixture_path, static_cast<int>(remaining), maximum_output,
+            env, cancellation, cancelled_method);
+        if (!function_child_status_is(result, SR_FUNCTION_ADDRESS_BUSY)) return result;
     }
     return result;
 }
@@ -405,8 +679,10 @@ pid_t spawn_helper(const char* mode, const char* fixture_path, int input_fd, int
     _exit(127);
 }
 
-std::string run_sr_environment_child(const char* fixture_path) {
-    const std::string executable = sibling_path(fixture_path, "libarmport_sr_env_child.so");
+// Runs one argument-free sibling probe child and returns its bounded stdout.
+std::string run_sibling_probe_child(const char* fixture_path, const char* name,
+                                    size_t maximum_output) {
+    const std::string executable = sibling_path(fixture_path, name);
     int output_pipe[2] = {-1, -1};
     if (executable.empty() || pipe2(output_pipe, O_CLOEXEC) != 0) return {};
     struct rlimit descriptor_limit {};
@@ -463,7 +739,7 @@ std::string run_sr_environment_child(const char* fixture_path) {
                 char buffer[1024];
                 const ssize_t count = read(output_pipe[0], buffer, sizeof(buffer));
                 if (count == 0) eof = true;
-                else if (count > 0 && output.size() + static_cast<size_t>(count) <= 16U * 1024U) {
+                else if (count > 0 && output.size() + static_cast<size_t>(count) <= maximum_output) {
                     output.append(buffer, static_cast<size_t>(count));
                 } else if (count > 0 || (errno != EINTR && errno != EAGAIN)) failed = true;
             }
@@ -485,6 +761,18 @@ std::string run_sr_environment_child(const char* fixture_path) {
     }
     if (failed || !eof || !reaped || !WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0) return {};
     return output;
+}
+
+std::string run_sr_environment_child(const char* fixture_path) {
+    return run_sibling_probe_child(fixture_path, "libarmport_sr_env_child.so", 16U * 1024U);
+}
+
+// SR-C4: hex-encoded log (at most 24 KiB of records) plus a short envelope.
+constexpr size_t kSrEhReferenceMaxOutput = 64U * 1024U;
+
+std::string run_sr_eh_reference_child(const char* fixture_path) {
+    return run_sibling_probe_child(fixture_path, "libarmport_eh_reference.so",
+                                   kSrEhReferenceMaxOutput);
 }
 
 ArmportChildResultV1 execute_child(const NativeInput& input, const char* fixture_path,
@@ -1064,6 +1352,27 @@ Java_com_armport_remote_worker_Arm32Adapter_nativeSrEnvironmentProbe(
     return result;
 }
 
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_armport_remote_worker_Arm32Adapter_nativeSrEhReference(
+    JNIEnv* env, jobject, jstring fixture_path) {
+    if (fixture_path == nullptr) {
+        throw_failure(env, "PROTOCOL_STATE_INVALID", "SR EH reference path is invalid");
+        return nullptr;
+    }
+    const char* path = env->GetStringUTFChars(fixture_path, nullptr);
+    const std::string output = path == nullptr ? std::string() : run_sr_eh_reference_child(path);
+    if (path != nullptr) env->ReleaseStringUTFChars(fixture_path, path);
+    if (output.empty() || output.size() > kSrEhReferenceMaxOutput) {
+        throw_failure(env, "NATIVE_OUTPUT_INVALID", "SR EH reference child failed");
+        return nullptr;
+    }
+    jbyteArray result = env->NewByteArray(static_cast<jsize>(output.size()));
+    if (result != nullptr) env->SetByteArrayRegion(
+        result, 0, static_cast<jsize>(output.size()),
+        reinterpret_cast<const jbyte*>(output.data()));
+    return result;
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_armport_remote_worker_Arm32Adapter_nativeOracleReadinessStatus(
     JNIEnv* env, jobject, jstring fixture_path) {
@@ -1082,6 +1391,180 @@ Java_com_armport_remote_worker_Arm32Adapter_nativeOracleReadinessStatus(
     if (output.status == SR_ORACLE_INPUT_INVALID) return env->NewStringUTF("READY");
     if (output.status == SR_ORACLE_ADDRESS_BUSY) return env->NewStringUTF("ORACLE_ADDRESS_BUSY");
     return env->NewStringUTF("ORACLE_PROBE_FAILED");
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_armport_remote_worker_Arm32Adapter_nativeFunctionReadinessStatus(
+    JNIEnv* env, jobject, jstring fixture_path) {
+    if (fixture_path == nullptr) return env->NewStringUTF("FUNCTION_PATH_INVALID");
+    const char* path = env->GetStringUTFChars(fixture_path, nullptr);
+    if (path == nullptr) return env->NewStringUTF("FUNCTION_PATH_INVALID");
+    const OracleChildResult result = run_function_child_with_reservation_retry(
+        nullptr, 0U, path, 2000, sizeof(sr_function_output_header_v1),
+        env, nullptr, nullptr);
+    env->ReleaseStringUTFChars(fixture_path, path);
+    if (result.status != 0 || result.output.size() != sizeof(sr_function_output_header_v1)) {
+        return env->NewStringUTF("FUNCTION_PROBE_FAILED");
+    }
+    sr_function_output_header_v1 output {};
+    memcpy(&output, result.output.data(), sizeof(output));
+    if (output.status == SR_FUNCTION_INPUT_INVALID) return env->NewStringUTF("READY");
+    if (output.status == SR_FUNCTION_ADDRESS_BUSY) {
+        return env->NewStringUTF("FUNCTION_ADDRESS_BUSY");
+    }
+    return env->NewStringUTF("FUNCTION_PROBE_FAILED");
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_armport_remote_worker_Arm32Adapter_nativeSupportReadinessStatus(
+    JNIEnv* env, jobject, jstring fixture_path) {
+    if (fixture_path == nullptr) return env->NewStringUTF("SUPPORT_PATH_INVALID");
+    const char* path = env->GetStringUTFChars(fixture_path, nullptr);
+    if (path == nullptr) return env->NewStringUTF("SUPPORT_PATH_INVALID");
+    // An empty batch proves exec, the contract reservation, and the output
+    // ABI: a healthy child reports SR_SUPPORT_INPUT_INVALID.
+    const OracleChildResult result = run_support_child_with_reservation_retry(
+        nullptr, 0U, path, 2000, sizeof(sr_support_output_header_v1),
+        env, nullptr, nullptr);
+    env->ReleaseStringUTFChars(fixture_path, path);
+    uint32_t status = 0U;
+    if (result.status != 0 ||
+        !batch_output_complete(NativeBatchProtocol::kSupport, result.output, &status) ||
+        result.output.size() != sizeof(sr_support_output_header_v1)) {
+        return env->NewStringUTF("SUPPORT_PROBE_FAILED");
+    }
+    if (status == SR_SUPPORT_INPUT_INVALID) return env->NewStringUTF("READY");
+    if (status == SR_SUPPORT_ADDRESS_BUSY) return env->NewStringUTF("SUPPORT_ADDRESS_BUSY");
+    return env->NewStringUTF("SUPPORT_PROBE_FAILED");
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_armport_remote_worker_Arm32Adapter_nativeLoaderReadinessStatus(
+    JNIEnv* env, jobject, jstring fixture_path) {
+    if (fixture_path == nullptr) return env->NewStringUTF("LOADER_PATH_INVALID");
+    const char* path = env->GetStringUTFChars(fixture_path, nullptr);
+    if (path == nullptr) return env->NewStringUTF("LOADER_PATH_INVALID");
+    // Empty stdin proves the child can be exec'd and speaks the output ABI.
+    const OracleChildResult result = run_loader_child(
+        nullptr, 0U, path, 2000, sizeof(sr_loader_output_header_v1),
+        env, nullptr, nullptr);
+    env->ReleaseStringUTFChars(fixture_path, path);
+    uint32_t status = 0U;
+    if (result.status != 0 ||
+        !batch_output_complete(NativeBatchProtocol::kLoader, result.output, &status) ||
+        result.output.size() != sizeof(sr_loader_output_header_v1)) {
+        return env->NewStringUTF("LOADER_PROBE_FAILED");
+    }
+    if (status == SR_LOADER_INPUT_INVALID) return env->NewStringUTF("READY");
+    return env->NewStringUTF("LOADER_PROBE_FAILED");
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_armport_remote_worker_Arm32Adapter_nativeExecuteLoader(
+    JNIEnv* env, jobject, jbyteArray input_bytes, jstring fixture_path,
+    jint timeout_ms, jint maximum_output_bytes, jobject cancellation) {
+    if (input_bytes == nullptr || fixture_path == nullptr || cancellation == nullptr ||
+        timeout_ms <= 0 ||
+        maximum_output_bytes < static_cast<jint>(sizeof(sr_loader_output_header_v1)) ||
+        maximum_output_bytes > static_cast<jint>(SR_LOADER_ORACLE_MAX_OUTPUT_BYTES)) {
+        throw_failure(env, "PROTOCOL_STATE_INVALID", "loader execution input is invalid");
+        return nullptr;
+    }
+    jclass cancellation_class = env->GetObjectClass(cancellation);
+    jmethodID cancelled_method = cancellation_class == nullptr ? nullptr :
+        env->GetMethodID(cancellation_class, "get", "()Z");
+    if (cancelled_method == nullptr) return nullptr;
+    const jsize length = env->GetArrayLength(input_bytes);
+    if (length < static_cast<jsize>(sizeof(sr_loader_input_header_v1)) ||
+        static_cast<size_t>(length) > 4096U) {
+        throw_failure(env, "RESOURCE_LIMIT", "loader batch exceeds its input limit");
+        return nullptr;
+    }
+    jbyte* bytes = env->GetByteArrayElements(input_bytes, nullptr);
+    const char* path = env->GetStringUTFChars(fixture_path, nullptr);
+    OracleChildResult result;
+    if (bytes != nullptr && path != nullptr) {
+        result = run_loader_child(
+            reinterpret_cast<const uint8_t*>(bytes), static_cast<size_t>(length),
+            path, timeout_ms, static_cast<size_t>(maximum_output_bytes),
+            env, cancellation, cancelled_method);
+    }
+    if (path != nullptr) env->ReleaseStringUTFChars(fixture_path, path);
+    if (bytes != nullptr) env->ReleaseByteArrayElements(input_bytes, bytes, JNI_ABORT);
+    if (env->ExceptionCheck()) return nullptr;
+    if (bytes == nullptr || path == nullptr) {
+        throw_failure(env, "PROTOCOL_STATE_INVALID", "loader execution input is invalid");
+    } else if (result.status == kTimeout) {
+        throw_failure(env, "EXECUTION_TIMEOUT", "loader child exceeded its deadline");
+    } else if (result.status == kCancelled) {
+        throw_failure(env, "CANCELLED", "loader child cancellation observed");
+    } else if (result.status == kIncomplete) {
+        throw_failure(env, "NATIVE_OUTPUT_INCOMPLETE", "loader output is incomplete");
+    } else if (result.status != 0) {
+        throw_failure(env, "WORKER_EXECUTION_FAILURE", "loader child crashed");
+    } else {
+        jbyteArray output = env->NewByteArray(static_cast<jsize>(result.output.size()));
+        if (output != nullptr) {
+            env->SetByteArrayRegion(output, 0, static_cast<jsize>(result.output.size()),
+                                    reinterpret_cast<const jbyte*>(result.output.data()));
+            return output;
+        }
+    }
+    return nullptr;
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_armport_remote_worker_Arm32Adapter_nativeExecuteSupport(
+    JNIEnv* env, jobject, jbyteArray input_bytes, jstring fixture_path,
+    jint timeout_ms, jint maximum_output_bytes, jobject cancellation) {
+    if (input_bytes == nullptr || fixture_path == nullptr || cancellation == nullptr ||
+        timeout_ms <= 0 ||
+        maximum_output_bytes < static_cast<jint>(sizeof(sr_support_output_header_v1)) ||
+        maximum_output_bytes > 1024 * 1024) {
+        throw_failure(env, "PROTOCOL_STATE_INVALID", "support execution input is invalid");
+        return nullptr;
+    }
+    jclass cancellation_class = env->GetObjectClass(cancellation);
+    jmethodID cancelled_method = cancellation_class == nullptr ? nullptr :
+        env->GetMethodID(cancellation_class, "get", "()Z");
+    if (cancelled_method == nullptr) return nullptr;
+    const jsize length = env->GetArrayLength(input_bytes);
+    if (length < static_cast<jsize>(sizeof(sr_support_input_header_v1)) ||
+        static_cast<size_t>(length) > 4U * 1024U * 1024U) {
+        throw_failure(env, "RESOURCE_LIMIT", "support batch exceeds its input limit");
+        return nullptr;
+    }
+    jbyte* bytes = env->GetByteArrayElements(input_bytes, nullptr);
+    const char* path = env->GetStringUTFChars(fixture_path, nullptr);
+    OracleChildResult result;
+    if (bytes != nullptr && path != nullptr) {
+        result = run_support_child_with_reservation_retry(
+            reinterpret_cast<const uint8_t*>(bytes), static_cast<size_t>(length),
+            path, timeout_ms, static_cast<size_t>(maximum_output_bytes),
+            env, cancellation, cancelled_method);
+    }
+    if (path != nullptr) env->ReleaseStringUTFChars(fixture_path, path);
+    if (bytes != nullptr) env->ReleaseByteArrayElements(input_bytes, bytes, JNI_ABORT);
+    if (env->ExceptionCheck()) return nullptr;
+    if (bytes == nullptr || path == nullptr) {
+        throw_failure(env, "PROTOCOL_STATE_INVALID", "support execution input is invalid");
+    } else if (result.status == kTimeout) {
+        throw_failure(env, "EXECUTION_TIMEOUT", "support child exceeded its deadline");
+    } else if (result.status == kCancelled) {
+        throw_failure(env, "CANCELLED", "support child cancellation observed");
+    } else if (result.status == kIncomplete) {
+        throw_failure(env, "NATIVE_OUTPUT_INCOMPLETE", "support output is incomplete");
+    } else if (result.status != 0) {
+        throw_failure(env, "WORKER_EXECUTION_FAILURE", "support child crashed");
+    } else {
+        jbyteArray output = env->NewByteArray(static_cast<jsize>(result.output.size()));
+        if (output != nullptr) {
+            env->SetByteArrayRegion(output, 0, static_cast<jsize>(result.output.size()),
+                                    reinterpret_cast<const jbyte*>(result.output.data()));
+            return output;
+        }
+    }
+    return nullptr;
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL
@@ -1125,7 +1608,71 @@ Java_com_armport_remote_worker_Arm32Adapter_nativeExecuteOracle(
     } else if (result.status == kIncomplete) {
         throw_failure(env, "NATIVE_OUTPUT_INCOMPLETE", "oracle output is incomplete");
     } else if (result.status != 0) {
-        throw_failure(env, "WORKER_EXECUTION_FAILURE", "oracle child crashed");
+        char label[96];
+        if (result.child_reaped && WIFSIGNALED(result.child_status)) {
+            snprintf(label, sizeof(label), "oracle child signal=%d",
+                     WTERMSIG(result.child_status));
+        } else if (result.child_reaped && WIFEXITED(result.child_status)) {
+            snprintf(label, sizeof(label), "oracle child exit=%d",
+                     WEXITSTATUS(result.child_status));
+        } else {
+            snprintf(label, sizeof(label), "oracle child not reaped");
+        }
+        throw_failure(env, "WORKER_EXECUTION_FAILURE", label);
+    } else {
+        jbyteArray output = env->NewByteArray(static_cast<jsize>(result.output.size()));
+        if (output != nullptr) {
+            env->SetByteArrayRegion(output, 0, static_cast<jsize>(result.output.size()),
+                                    reinterpret_cast<const jbyte*>(result.output.data()));
+            return output;
+        }
+    }
+    return nullptr;
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_armport_remote_worker_Arm32Adapter_nativeExecuteFunction(
+    JNIEnv* env, jobject, jbyteArray input_bytes, jstring fixture_path,
+    jint timeout_ms, jint maximum_output_bytes, jobject cancellation) {
+    if (input_bytes == nullptr || fixture_path == nullptr || cancellation == nullptr ||
+        timeout_ms <= 0 ||
+        maximum_output_bytes < static_cast<jint>(sizeof(sr_function_output_header_v1)) ||
+        maximum_output_bytes > 64 * 1024 * 1024) {
+        throw_failure(env, "PROTOCOL_STATE_INVALID", "function execution input is invalid");
+        return nullptr;
+    }
+    jclass cancellation_class = env->GetObjectClass(cancellation);
+    jmethodID cancelled_method = cancellation_class == nullptr ? nullptr :
+        env->GetMethodID(cancellation_class, "get", "()Z");
+    if (cancelled_method == nullptr) return nullptr;
+    const jsize length = env->GetArrayLength(input_bytes);
+    if (length < static_cast<jsize>(sizeof(sr_function_input_header_v1)) ||
+        static_cast<size_t>(length) > 128U * 1024U * 1024U) {
+        throw_failure(env, "RESOURCE_LIMIT", "function batch exceeds its input limit");
+        return nullptr;
+    }
+    jbyte* bytes = env->GetByteArrayElements(input_bytes, nullptr);
+    const char* path = env->GetStringUTFChars(fixture_path, nullptr);
+    OracleChildResult result;
+    if (bytes != nullptr && path != nullptr) {
+        result = run_function_child_with_reservation_retry(
+            reinterpret_cast<const uint8_t*>(bytes), static_cast<size_t>(length),
+            path, timeout_ms, static_cast<size_t>(maximum_output_bytes),
+            env, cancellation, cancelled_method);
+    }
+    if (path != nullptr) env->ReleaseStringUTFChars(fixture_path, path);
+    if (bytes != nullptr) env->ReleaseByteArrayElements(input_bytes, bytes, JNI_ABORT);
+    if (env->ExceptionCheck()) return nullptr;
+    if (bytes == nullptr || path == nullptr) {
+        throw_failure(env, "PROTOCOL_STATE_INVALID", "function execution input is invalid");
+    } else if (result.status == kTimeout) {
+        throw_failure(env, "EXECUTION_TIMEOUT", "function child exceeded its deadline");
+    } else if (result.status == kCancelled) {
+        throw_failure(env, "CANCELLED", "function child cancellation observed");
+    } else if (result.status == kIncomplete) {
+        throw_failure(env, "NATIVE_OUTPUT_INCOMPLETE", "function output is incomplete");
+    } else if (result.status != 0) {
+        throw_failure(env, "WORKER_EXECUTION_FAILURE", "function child crashed");
     } else {
         jbyteArray output = env->NewByteArray(static_cast<jsize>(result.output.size()));
         if (output != nullptr) {

@@ -19,6 +19,7 @@ else
   SHARED_NATIVE="$ROOT/shared-native"
 fi
 OUT="$ROOT/src/app/src/main/jniLibs/armeabi-v7a"
+C2_INPUT="${ARMPORT_C2_INPUT_ROOT:-$ROOT/c2-input}"
 NM="$TC/bin/llvm-nm"
 READELF="$TC/bin/llvm-readelf"
 FIXTURE="$OUT/libarmport_fixture.so"
@@ -37,8 +38,35 @@ MANIFEST="$CPP/fixture_build_manifest.h"
   echo "missing shared SR vector generator: $SHARED_NATIVE/sr_vectors/sr_vectors.c" >&2
   exit 1
 }
+[ -r "$SHARED_NATIVE/sr_function/function_batch_abi.h" ] || {
+  echo "missing shared SR function ABI: $SHARED_NATIVE/sr_function/function_batch_abi.h" >&2
+  exit 1
+}
+[ -r "$SHARED_NATIVE/sr_guest_support/support_oracle_abi.h" ] &&
+  [ -r "$SHARED_NATIVE/sr_guest_support/sr_guest_support_abi.h" ] || {
+  echo "missing shared SR support ABI: $SHARED_NATIVE/sr_guest_support" >&2
+  exit 1
+}
+[ -r "$SHARED_NATIVE/sr_image/loader_oracle_abi.h" ] || {
+  echo "missing shared SR loader ABI: $SHARED_NATIVE/sr_image/loader_oracle_abi.h" >&2
+  exit 1
+}
+for product_image in libfmodex.so libMBExpMobile.so; do
+  [ -r "$C2_INPUT/$product_image" ] || {
+    echo "missing SR-C2 product image: $C2_INPUT/$product_image" >&2
+    exit 1
+  }
+done
+# SR-C4 synthetic EH fixture (built and audited by tools/sr_c4_fixture_build.py).
+[ -r "$C2_INPUT/libsr_c4_eh_fixture.so" ] || {
+  echo "missing SR-C4 fixture image: $C2_INPUT/libsr_c4_eh_fixture.so" >&2
+  exit 1
+}
 mkdir -p "$OUT"
 mkdir -p "$ROOT/out"
+cp "$C2_INPUT/libfmodex.so" "$OUT/libfmodex.so"
+cp "$C2_INPUT/libMBExpMobile.so" "$OUT/libMBExpMobile.so"
+cp "$C2_INPUT/libsr_c4_eh_fixture.so" "$OUT/libsr_c4_eh_fixture.so"
 
 "$A64CC" -fPIE -pie -fuse-ld=lld -O2 -Wall -Wextra -Werror \
   "$CPP/sr_genymotion_probe.c" -Wl,-z,relro,-z,now,-z,noexecstack \
@@ -103,9 +131,44 @@ mv "$MANIFEST.pending" "$MANIFEST"
   -Wl,-z,relro,-z,now,-z,noexecstack \
   -o "$OUT/libarmport_instance_oracle.so"
 
+"$CXX" -std=c++17 -fPIE -pie -fuse-ld=lld -static-libstdc++ \
+  -O2 -fvisibility=hidden -Wall -Wextra -Werror \
+  -DANDROID -march=armv7-a -mfpu=neon -mfloat-abi=softfp \
+  -I"$CPP" -I"$SHARED_NATIVE/sr_function" -I"$SHARED_NATIVE/sr_oracle" \
+  -I"$SHARED_NATIVE/sr_vectors" \
+  -I"$SHARED_NATIVE/sr_form_exec" \
+  "$CPP/function_oracle.cpp" "$ROOT/out/sr_vectors_armv7.o" \
+  -Wl,-z,relro,-z,now,-z,noexecstack \
+  -o "$OUT/libarmport_function_oracle.so"
+
+"$CXX" -std=c++17 -fPIE -pie -fuse-ld=lld -static-libstdc++ \
+  -O2 -fvisibility=hidden -Wall -Wextra -Werror \
+  -DANDROID -march=armv7-a -mfpu=neon -mfloat-abi=softfp \
+  -I"$CPP" -I"$SHARED_NATIVE/sr_guest_support" \
+  "$CPP/support_oracle.cpp" "$CPP/sha256.cpp" -ldl \
+  -Wl,-z,relro,-z,now,-z,noexecstack \
+  -o "$OUT/libarmport_support_oracle.so"
+
+"$CXX" -std=c++17 -fPIE -pie -fuse-ld=lld -static-libstdc++ \
+  -O2 -fvisibility=hidden -Wall -Wextra -Werror \
+  -DANDROID -march=armv7-a -mfpu=neon -mfloat-abi=softfp \
+  -I"$CPP" -I"$SHARED_NATIVE/sr_image" \
+  "$CPP/loader_oracle.cpp" "$CPP/sha256.cpp" -ldl \
+  -Wl,-z,relro,-z,now,-z,noexecstack \
+  -o "$OUT/libarmport_loader_oracle.so"
+
+"$CXX" -std=c++17 -fPIE -pie -fuse-ld=lld -static-libstdc++ \
+  -O2 -fvisibility=hidden -Wall -Wextra -Werror \
+  -DANDROID -march=armv7-a -mfpu=neon -mfloat-abi=softfp \
+  -I"$CPP" "$CPP/eh_reference.cpp" "$CPP/sha256.cpp" -ldl \
+  -Wl,-z,relro,-z,now,-z,noexecstack \
+  -o "$OUT/libarmport_eh_reference.so"
+
 "$CXX" -std=c++17 -shared -fPIC -fuse-ld=lld -static-libstdc++ \
   -O2 -fvisibility=hidden -Wall -Wextra -Werror \
   -DANDROID -I"$CPP" -I"$SHARED_NATIVE/sr_oracle" \
+  -I"$SHARED_NATIVE/sr_function" -I"$SHARED_NATIVE/sr_guest_support" \
+  -I"$SHARED_NATIVE/sr_image" \
   -I"$SHARED_NATIVE/sr_vectors" -I"$SHARED_NATIVE/sr_form_exec" \
   "$CPP/native_worker.cpp" -ldl -llog \
   -Wl,-soname,libarmport_worker_native.so \
@@ -128,6 +191,8 @@ mapfile -t fixture_exports < <(
 }
 for native_binary in "$FIXTURE" "$OUT/libarmport_worker_child.so" \
   "$OUT/libarmport_sr_env_child.so" "$OUT/libarmport_instance_oracle.so" \
+  "$OUT/libarmport_function_oracle.so" "$OUT/libarmport_support_oracle.so" \
+  "$OUT/libarmport_loader_oracle.so" "$OUT/libarmport_eh_reference.so" \
   "$OUT/libarmport_worker_native.so"; do
   stack_flags="$("$READELF" -W -l "$native_binary" | awk '/GNU_STACK/{print $7; exit}')"
   case "$stack_flags" in

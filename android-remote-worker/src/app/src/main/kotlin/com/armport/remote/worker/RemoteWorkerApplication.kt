@@ -41,6 +41,7 @@ class RemoteWorkerApplication : Application() {
                 "${stats.readinessProbeReasonCode?.let { ": $it" } ?: ""}]\n\n" +
                 "Requests: ${stats.requests}\n" +
                 "Jobs accepted: ${stats.acceptedJobs}\n" +
+                "Native worker count: ${active.schedulingStatus().number("worker_count")}\n" +
                 "Queued / running: ${stats.queuedJobs} / ${stats.runningJobs}\n" +
                 "Completed: ${stats.completedJobs}\n" +
                 "Failed: ${stats.failedJobs}\n" +
@@ -50,6 +51,17 @@ class RemoteWorkerApplication : Application() {
 
     @Synchronized
     fun selectedInterfaceName(): String? = selectedNetworkInterface(filesDir)
+
+    @Synchronized
+    fun workerCount(): Int = server?.schedulingStatus()?.number("worker_count")?.toInt() ?: 4
+
+    @Synchronized
+    fun configureWorkerCount(count: Int): String? = try {
+        (server ?: error("worker unavailable")).configureWorkerCount(count)
+        null
+    } catch (failure: Exception) {
+        failure.message ?: "worker count could not be changed"
+    }
 
     @Synchronized
     fun configureInterface(interfaceName: String?): Boolean {

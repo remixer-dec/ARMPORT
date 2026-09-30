@@ -9,6 +9,8 @@ REMOTE_PORT="${ARMPORT_WORKER_PORT:-2222}"
 SSH_KEY="${ARMPORT_WORKER_SSH_KEY:-$HOME/.ssh/id_dropbear}"
 REMOTE_DIR=/workspace/armport-android-remote-worker
 BUILD_TYPE="${1:---debug}"
+C2_INPUT_ROOT="${ARMPORT_C2_INPUT_ROOT:-/workspace/android-mod-starter/src/app/src/main/jniLibs/armeabi-v7a}"
+C4_FIXTURE="${ARMPORT_C4_FIXTURE:-$SCRIPT_DIR/../armport-workspace/runs/sr-c4-synthetic-20261001-v1/libsr_c4_eh_fixture.so}"
 
 case "$BUILD_TYPE" in
   --debug|--release) ;;
@@ -16,6 +18,14 @@ case "$BUILD_TYPE" in
 esac
 [ "$#" -le 1 ] || { echo "usage: bash ./deploy-build.sh [--debug|--release]" >&2; exit 2; }
 [ -r "$SSH_KEY" ] || { echo "SSH key is unavailable: $SSH_KEY" >&2; exit 1; }
+for product_image in libfmodex.so libMBExpMobile.so; do
+  [ -r "$C2_INPUT_ROOT/$product_image" ] || {
+    echo "missing SR-C2 product image: $C2_INPUT_ROOT/$product_image" >&2
+    exit 1
+  }
+done
+
+[ -r "$C4_FIXTURE" ] || { echo "missing SR-C4 fixture image: $C4_FIXTURE" >&2; exit 1; }
 
 ssh_options=(-i "$SSH_KEY" -p "$REMOTE_PORT" -o BatchMode=yes)
 ssh "${ssh_options[@]}" "$REMOTE_HOST" "test -d '$REMOTE_DIR'" || {
@@ -36,11 +46,26 @@ tar -C "$SCRIPT_DIR/.." -cf - \
   native/sr_form_exec/sr_exec_abi.h \
   native/sr_vectors/sr_vectors.h \
   native/sr_vectors/sr_vectors.c \
+  native/sr_function/function_batch_abi.h \
+  native/sr_function/function_svc_intercept.h \
+  native/sr_guest_support/support_oracle_abi.h \
+  native/sr_guest_support/sr_guest_support_abi.h \
+  native/sr_image/loader_oracle_abi.h \
   native/sr_oracle/instance_oracle_abi.h \
   native/sr_oracle/instance_oracle_trampoline_bytes.h \
   native/sr_oracle/instance_oracle_trampoline.S | \
   ssh "${ssh_options[@]}" "$REMOTE_HOST" \
     "mkdir -p '$REMOTE_DIR/shared-native' && cd '$REMOTE_DIR/shared-native' && tar -xf - --strip-components=1"
+
+echo "Copying the ledger-matching SR-C2 product images"
+tar -C "$C2_INPUT_ROOT" -cf - libfmodex.so libMBExpMobile.so | \
+  ssh "${ssh_options[@]}" "$REMOTE_HOST" \
+    "mkdir -p '$REMOTE_DIR/c2-input' && cd '$REMOTE_DIR/c2-input' && tar -xf -"
+
+echo "Copying the audited SR-C4 fixture image"
+tar -C "$(dirname "$C4_FIXTURE")" -cf - "$(basename "$C4_FIXTURE")" | \
+  ssh "${ssh_options[@]}" "$REMOTE_HOST" \
+    "mkdir -p '$REMOTE_DIR/c2-input' && cd '$REMOTE_DIR/c2-input' && tar -xf -"
 
 echo "Building $BUILD_TYPE in $REMOTE_DIR (offline)"
 ssh "${ssh_options[@]}" "$REMOTE_HOST" \

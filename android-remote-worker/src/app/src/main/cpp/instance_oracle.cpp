@@ -1,6 +1,7 @@
 #include "instance_oracle_abi.h"
 #include "instance_oracle_trampoline_bytes.h"
 #include "sha256.h"
+#include "oracle_signal_stack.h"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +17,7 @@
 #include <sys/user.h>
 #include <time.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -33,8 +35,34 @@ constexpr uint32_t kMaximumInstances = 4096U;
 constexpr uint32_t kMaximumPages = 4096U;
 constexpr uint32_t kMaximumLandings = 4096U;
 constexpr uint64_t kMaximumVectors = 1000000U;
+constexpr uint32_t kMaximumCaptureAttempts = 3U;
 constexpr size_t kSignalStackBytes = 64U * 1024U;
 constexpr uint32_t kVfpMagic = UINT32_C(0x56465001);
+constexpr uint32_t kArmUdf = UINT32_C(0xe7f000f0);
+constexpr uint16_t kThumbUdf = UINT16_C(0xde00);
+/* Execution semantics 11: one 4-aligned word that is UDF #0xde0 in ARM state
+   and UDF #0xf0 in Thumb state, so a landing traps in either ISA and the
+   CPSR T bit reports which one the instance selected. */
+constexpr uint32_t kDualUdf = UINT32_C(0xe7f0def0);
+constexpr uint32_t kLandingIsaDual = UINT32_C(4);
+constexpr uint32_t kCpsrThumb = UINT32_C(0x20);
+constexpr uint32_t kControlProfileFirst = UINT32_C(4);
+constexpr uint32_t kControlProfileLast = UINT32_C(6);
+constexpr uint32_t kFailureVectorBits = 20U;
+constexpr uint32_t kFailureVectorMask = (UINT32_C(1) << kFailureVectorBits) - 1U;
+constexpr uint32_t kDifferenceCore = UINT32_C(1) << 0U;
+constexpr uint32_t kDifferenceFlags = UINT32_C(1) << 1U;
+constexpr uint32_t kDifferenceFpscr = UINT32_C(1) << 2U;
+constexpr uint32_t kDifferenceVectors = UINT32_C(1) << 3U;
+constexpr uint32_t kDifferenceOutcome = UINT32_C(1) << 4U;
+constexpr uint32_t kDifferenceSignal = UINT32_C(1) << 5U;
+constexpr uint32_t kDifferenceTrapBinding = UINT32_C(1) << 6U;
+constexpr uint32_t kDifferenceFaultAddress = UINT32_C(1) << 7U;
+constexpr uint32_t kDifferenceGuestPc = UINT32_C(1) << 8U;
+constexpr uint32_t kDifferenceControl = UINT32_C(1) << 9U;
+constexpr uint32_t kDifferenceMemory = UINT32_C(1) << 10U;
+
+stack_t g_signal_stack{};
 
 struct RangeSegment {
     uintptr_t start;
@@ -229,6 +257,18 @@ bool range_is_owned(uint32_t address, uint32_t size) {
     return false;
 }
 
+/* Execution semantics 11: sr_oracle_landing_v1.control_aux names the owning
+   instance ID (0 = every instance in the batch).  Only the executing
+   instance's landings are patched and matched, so one instance's landing can
+   never overwrite another instance's bytes or relabel its fall-through. */
+bool landing_applies(const sr_oracle_landing_v1& landing, uint32_t instance_id) {
+    return landing.control_aux == 0U || landing.control_aux == instance_id;
+}
+
+uint32_t landing_size(const sr_oracle_landing_v1& landing) {
+    return landing.isa == SR_VECTOR_ISA_A32 || landing.isa == kLandingIsaDual ? 4U : 2U;
+}
+
 const ArmVfpSignalFrame* find_vfp_frame(const ucontext_t* context) {
     const auto* cursor = reinterpret_cast<const uint8_t*>(context->uc_regspace);
     const auto* end = cursor + sizeof(context->uc_regspace);
@@ -289,10 +329,15 @@ void capture_signal(int signal_number, siginfo_t* info, void* raw_context) {
         g_observation->outcome = SR_EXEC_OUTCOME_FALLTHROUGH;
     } else if (signal_number == SIGILL) {
         for (size_t index = 0; index < g_landing_count; ++index) {
-            if ((g_landings[index].guest_address & ~UINT32_C(1)) == pc) {
-                g_observation->outcome = g_landings[index].outcome;
-                g_observation->control_target = g_landings[index].guest_address;
-                g_observation->control_aux = g_landings[index].control_aux;
+            const sr_oracle_landing_v1& landing = g_landings[index];
+            if (!landing_applies(landing, g_instance->instance_id)) continue;
+            if ((landing.guest_address & ~UINT32_C(1)) == pc) {
+                /* The reported target is the architectural interworking value:
+                   the landed address plus the ISA the hardware selected. */
+                g_observation->outcome = landing.outcome;
+                g_observation->control_target =
+                    pc | ((machine.arm_cpsr & kCpsrThumb) != 0U ? 1U : 0U);
+                g_observation->control_aux = 0U;
                 break;
             }
         }
@@ -313,7 +358,8 @@ bool install_signal_capture(std::array<struct sigaction, 5>* previous,
     stack_t signal_stack{};
     signal_stack.ss_sp = *signal_mapping;
     signal_stack.ss_size = kSignalStackBytes;
-    if (sigaltstack(&signal_stack, previous_stack) != 0) return false;
+    if (armport_arm_oracle_signal_stack(&signal_stack, previous_stack) != 0) return false;
+    g_signal_stack = signal_stack;
     static constexpr std::array<int, 5> signals{{SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE}};
     struct sigaction action{};
     action.sa_sigaction = capture_signal;
@@ -391,10 +437,36 @@ MappedPage* containing_page(std::vector<MappedPage>* pages, uint32_t address, ui
 
 bool patch_bytes(std::vector<MappedPage>* pages, uint32_t address,
                  const void* bytes, uint32_t size) {
-    MappedPage* page = containing_page(pages, address, size, SR_ORACLE_PAGE_EXECUTE);
-    if (page == nullptr) return false;
-    memcpy(page->baseline.data() + (address - page->record->guest_address), bytes, size);
+    if (size == 0U || address > UINT32_MAX - (size - 1U)) return false;
+    const auto* source = static_cast<const uint8_t*>(bytes);
+    uint32_t cursor = address;
+    uint32_t remaining = size;
+    while (remaining != 0U) {
+        MappedPage* page = containing_page(
+            pages, cursor, 1U, SR_ORACLE_PAGE_EXECUTE);
+        if (page == nullptr) return false;
+        const uint32_t offset = cursor - page->record->guest_address;
+        const uint32_t count = std::min(remaining, page->record->size - offset);
+        memcpy(page->baseline.data() + offset, source, count);
+        cursor += count;
+        source += count;
+        remaining -= count;
+    }
     return true;
+}
+
+void complete_guest_memory_accesses() {
+    /* A synchronous trap is a precise architectural cutpoint, but it is not
+       a data-memory barrier.  Drain a guest store before observing page bytes
+       or restoring those pages for the next capture. */
+    __asm__ __volatile__("dsb sy" ::: "memory");
+}
+
+void synchronize_restored_guest_pages() {
+    /* Publish restored data and instruction bytes before entering guest code.
+       The explicit barriers also keep a completed store from the preceding
+       capture from becoming visible after this capture's baseline restore. */
+    __asm__ __volatile__("dsb sy\n\tisb" ::: "memory");
 }
 
 bool is_word_strex(const sr_oracle_instance_v1& instance) {
@@ -417,8 +489,8 @@ bool prepare_instance_pages(const sr_oracle_instance_v1& instance,
     }
     if (!patch_bytes(pages, instance.guest_pc, instance.encoding, instance.encoding_size)) return false;
     *exclusive_entry = *entry = instance.guest_pc;
-    const uint32_t arm_udf = UINT32_C(0xe7f000f0);
-    const uint16_t thumb_udf = UINT16_C(0xde00);
+    const uint32_t arm_udf = kArmUdf;
+    const uint16_t thumb_udf = kThumbUdf;
     *fallthrough = instance.guest_pc + instance.encoding_size;
     if (instance.isa == SR_VECTOR_ISA_A32) {
         if (!patch_bytes(pages, *fallthrough, &arm_udf, sizeof(arm_udf))) return false;
@@ -455,15 +527,26 @@ bool prepare_instance_pages(const sr_oracle_instance_v1& instance,
         *exclusive_entry = instance.guest_pc - 4U;
         if (!patch_bytes(pages, *exclusive_entry, &store, sizeof(store))) return false;
     }
+    /* Bytes the instance itself owns: optional IT prefix, the instruction,
+       and its fall-through trap.  A landing may not overlap them. */
+    const uint32_t owned_start = instance.it_condition != UINT8_C(0xff)
+        ? instance.guest_pc - 2U : instance.guest_pc;
+    const uint32_t owned_end = *fallthrough +
+        (instance.isa == SR_VECTOR_ISA_A32 ? 4U : 2U);
     for (uint32_t index = 0; index < landing_count; ++index) {
         const sr_oracle_landing_v1& landing = landings[index];
         if (landing.outcome < SR_EXEC_OUTCOME_BRANCH ||
             landing.outcome > SR_EXEC_OUTCOME_DISPATCH) return false;
+        if (!landing_applies(landing, instance.instance_id)) continue;
         const uint32_t address = landing.guest_address & ~UINT32_C(1);
+        const uint32_t size = landing_size(landing);
+        if (address < owned_end && address + size > owned_start) return false;
         if (landing.isa == SR_VECTOR_ISA_A32) {
             if (!patch_bytes(pages, address, &arm_udf, sizeof(arm_udf))) return false;
         } else if (landing.isa == SR_VECTOR_ISA_T16 || landing.isa == SR_VECTOR_ISA_T32) {
             if (!patch_bytes(pages, address, &thumb_udf, sizeof(thumb_udf))) return false;
+        } else if (landing.isa == kLandingIsaDual && address % 4U == 0U) {
+            if (!patch_bytes(pages, address, &kDualUdf, sizeof(kDualUdf))) return false;
         } else {
             return false;
         }
@@ -471,21 +554,46 @@ bool prepare_instance_pages(const sr_oracle_instance_v1& instance,
     return true;
 }
 
-bool restore_instance_pages(std::vector<MappedPage>* pages) {
+bool restore_pages(std::vector<MappedPage>* pages, bool writable_only) {
+    complete_guest_memory_accesses();
     for (MappedPage& page : *pages) {
-        if (mprotect(page.address, page.record->size, PROT_READ | PROT_WRITE) != 0) return false;
+        if (writable_only &&
+            (page.record->permissions & SR_ORACLE_PAGE_WRITE) == 0U) continue;
+        /* Give every capture a new anonymous backing generation.  Rewriting a
+           long-lived mapping is ordered by the barriers above, but still lets
+           a damaged or stale page generation contaminate the paired replay.
+           MAP_FIXED is safe here because the complete guest ranges are owned
+           by this isolated child and every page was validated inside them. */
+        void* replacement = mmap(
+            page.address, page.record->size, PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (replacement == MAP_FAILED || replacement != page.address) return false;
         memcpy(page.address, page.baseline.data(), page.record->size);
         __builtin___clear_cache(reinterpret_cast<char*>(page.address),
                                 reinterpret_cast<char*>(page.address + page.record->size));
         if (mprotect(page.address, page.record->size,
                      page_protection(page.record->permissions)) != 0) return false;
     }
+    synchronize_restored_guest_pages();
     return true;
+}
+
+bool restore_instance_pages(std::vector<MappedPage>* pages) {
+    return restore_pages(pages, false);
+}
+
+bool restore_writable_pages(std::vector<MappedPage>* pages) {
+    return restore_pages(pages, true);
 }
 
 bool capture_memory_changes(std::vector<MappedPage>* pages,
                             std::vector<sr_exec_memory_change_v1>* changes) {
     for (MappedPage& page : *pages) {
+        /* A page without guest write permission cannot carry an architectural
+           memory delta.  It is activated from the immutable per-instance
+           baseline once below and then remains read/execute-only throughout
+           every paired replay. */
+        if ((page.record->permissions & SR_ORACLE_PAGE_WRITE) == 0U) continue;
         if (mprotect(page.address, page.record->size, PROT_READ | PROT_WRITE) != 0) return false;
         for (uint32_t offset = 0; offset < page.record->size; ++offset) {
             if (page.address[offset] == page.baseline[offset]) continue;
@@ -504,10 +612,12 @@ CapturedVector execute_vector(const sr_oracle_instance_v1& instance,
                               uint32_t entry, uint32_t exclusive_entry, uint32_t fallthrough,
                               OracleRun trampoline,
                               const sr_oracle_landing_v1* landings, uint32_t landing_count,
-                              std::vector<MappedPage>* pages, bool* valid) {
+                              std::vector<MappedPage>* pages, bool* valid,
+                              bool* incomplete_capture) {
     CapturedVector result;
+    *incomplete_capture = false;
     result.observation.fault_guest_address = SR_EXEC_INVALID_GUEST_ADDRESS;
-    if (!restore_instance_pages(pages)) {
+    if (!restore_writable_pages(pages)) {
         *valid = false;
         return result;
     }
@@ -540,6 +650,12 @@ CapturedVector execute_vector(const sr_oracle_instance_v1& instance,
     g_fallthrough = fallthrough;
     g_capture_valid = 1;
     if (sigsetjmp(g_recovery, 1) == 0) {
+        if (armport_arm_oracle_signal_stack(&g_signal_stack, nullptr) != 0) {
+            g_observation = nullptr;
+            g_instance = nullptr;
+            *valid = false;
+            return result;
+        }
         g_armed = 1;
         trampoline(&launch);
         g_armed = 0;
@@ -548,7 +664,10 @@ CapturedVector execute_vector(const sr_oracle_instance_v1& instance,
         *valid = false;
         return result;
     }
-    if (!g_capture_valid) *valid = false;
+    if (!g_capture_valid) {
+        *valid = false;
+        *incomplete_capture = true;
+    }
     if (seeded_success) {
         uint32_t word = 0U;
         memcpy(&word, instance.encoding, sizeof(word));
@@ -587,6 +706,7 @@ CapturedVector execute_vector(const sr_oracle_instance_v1& instance,
     }
     g_observation = nullptr;
     g_instance = nullptr;
+    complete_guest_memory_accesses();
     if (!capture_memory_changes(pages, &result.changes)) *valid = false;
     if (seeded_success) patch_bytes(pages, instance.guest_pc,
                                     instance.encoding, instance.encoding_size);
@@ -598,6 +718,68 @@ bool captured_equal(const CapturedVector& left, const CapturedVector& right) {
         left.changes.size() == right.changes.size() &&
         (left.changes.empty() || memcmp(left.changes.data(), right.changes.data(),
             left.changes.size() * sizeof(left.changes[0])) == 0);
+}
+
+uint32_t captured_difference_mask(const CapturedVector& left,
+                                  const CapturedVector& right) {
+    const sr_exec_observation_v1& a = left.observation;
+    const sr_exec_observation_v1& b = right.observation;
+    uint32_t mask = 0U;
+    if (memcmp(a.core, b.core, sizeof(a.core)) != 0) mask |= kDifferenceCore;
+    if (a.nzcv != b.nzcv || a.q_flag != b.q_flag || a.ge_bits != b.ge_bits) {
+        mask |= kDifferenceFlags;
+    }
+    if (a.fpscr != b.fpscr) mask |= kDifferenceFpscr;
+    if (memcmp(a.vectors, b.vectors, sizeof(a.vectors)) != 0) mask |= kDifferenceVectors;
+    if (a.outcome != b.outcome) mask |= kDifferenceOutcome;
+    if (a.signal_number != b.signal_number) mask |= kDifferenceSignal;
+    if (a.trap_code != b.trap_code || a.instance_id != b.instance_id) {
+        mask |= kDifferenceTrapBinding;
+    }
+    if (a.fault_guest_address != b.fault_guest_address) mask |= kDifferenceFaultAddress;
+    if (a.guest_pc != b.guest_pc) mask |= kDifferenceGuestPc;
+    if (a.control_target != b.control_target || a.control_aux != b.control_aux) {
+        mask |= kDifferenceControl;
+    }
+    if (a.memory_change_offset != b.memory_change_offset ||
+        a.memory_change_count != b.memory_change_count ||
+        left.changes.size() != right.changes.size() ||
+        (!left.changes.empty() && left.changes.size() == right.changes.size() &&
+         memcmp(left.changes.data(), right.changes.data(),
+                left.changes.size() * sizeof(left.changes[0])) != 0)) {
+        mask |= kDifferenceMemory;
+    }
+    return mask;
+}
+
+bool execute_complete_vector(const sr_oracle_instance_v1& instance,
+                             const sr_exec_state_v1& state,
+                             uint32_t vector_index,
+                             uint32_t entry, uint32_t exclusive_entry,
+                             uint32_t fallthrough, OracleRun trampoline,
+                             const sr_oracle_landing_v1* landings,
+                             uint32_t landing_count,
+                             std::vector<MappedPage>* pages,
+                             CapturedVector* result) {
+    for (uint32_t attempt = 0U; attempt < kMaximumCaptureAttempts; ++attempt) {
+        bool valid = true;
+        bool incomplete_capture = false;
+        CapturedVector candidate = execute_vector(
+            instance, state, vector_index, entry, exclusive_entry, fallthrough,
+            trampoline, landings, landing_count, pages, &valid,
+            &incomplete_capture);
+        if (valid) {
+            *result = std::move(candidate);
+            return true;
+        }
+        /* A kernel signal frame can exceptionally omit the VFP extension.
+           Such a capture contains no reusable architectural evidence.  The
+           next attempt restores the immutable page baseline and the complete
+           input state before executing again.  Every other capture failure
+           remains fail-closed without retry. */
+        if (!incomplete_capture) return false;
+    }
+    return false;
 }
 
 void digest_vector(ArmportSha256* digest, const sr_oracle_observation_record_v1& record,
@@ -612,6 +794,25 @@ void digest_vector(ArmportSha256* digest, const sr_oracle_observation_record_v1&
     }
 }
 
+bool is_control_vector_profile(const sr_oracle_instance_v1& instance) {
+    return instance.reserved0[0] >= kControlProfileFirst &&
+        instance.reserved0[0] <= kControlProfileLast;
+}
+
+/* Control profiles (semantics 11): reserved0[0] is the kind (4..6),
+   reserved0[1] register A, reserved1 bits 0..7 register B (0xff = none) and
+   bits 8..15 the ISA policy.  The shared C transform validates the rest. */
+bool valid_control_vector_profile(const sr_oracle_instance_v1& instance) {
+    if (!is_control_vector_profile(instance) ||
+        (instance.reserved1 >> 16U) != 0U) return false;
+    sr_exec_state_v1 probe{};
+    const uint32_t register_b = instance.reserved1 & UINT32_C(0xff);
+    return sr_apply_control_vector_profile_v1(
+        instance.reserved0[0], instance.reserved0[1],
+        register_b == UINT32_C(0xff) ? UINT32_MAX : register_b,
+        instance.reserved1 >> 8U & UINT32_C(0xff), 0U, &probe) == 0;
+}
+
 bool valid_memory_vector_profile(const sr_oracle_instance_v1& instance) {
     const uint32_t raw_kind = instance.reserved0[0];
     const uint32_t kind = raw_kind & UINT32_C(0x7f);
@@ -620,6 +821,7 @@ bool valid_memory_vector_profile(const sr_oracle_instance_v1& instance) {
     const uint32_t index = instance.reserved1 & UINT32_C(0xff);
     const uint32_t alignment = instance.reserved1 >> 8U & UINT32_C(0xff);
     const uint32_t value = instance.reserved1 >> 16U;
+    if (is_control_vector_profile(instance)) return valid_control_vector_profile(instance);
     if (kind == 0U) return !seed_exclusive && base == 0U && instance.reserved1 == 0U;
     if (kind < 1U || kind > 3U ||
         (kind == 3U ? base != UINT32_C(0xff) : base >= 15U) ||
@@ -645,7 +847,8 @@ bool output_fits(uint32_t maximum, size_t instance_count, size_t observation_cou
     return size <= maximum && size <= kMaximumOutputBytes && size <= UINT32_MAX;
 }
 
-bool emit_failure(uint32_t status, uint32_t instance_id, const timespec& begin) {
+bool emit_failure(uint32_t status, uint32_t instance_id, const timespec& begin,
+                  uint32_t failure_detail = 0U) {
     timespec end{};
     clock_gettime(CLOCK_MONOTONIC, &end);
     sr_oracle_output_header_v1 output{};
@@ -658,6 +861,7 @@ bool emit_failure(uint32_t status, uint32_t instance_id, const timespec& begin) 
     output.observations_offset = sizeof(output);
     output.memory_changes_offset = sizeof(output);
     output.failure_instance_id = instance_id;
+    output.reserved = failure_detail;
     output.elapsed_nanoseconds = elapsed_nanoseconds(begin, end);
     return write_all(STDOUT_FILENO, &output, sizeof(output));
 }
@@ -780,6 +984,7 @@ int main() {
     uint32_t vector_runs = 0U;
     uint32_t failure_status = SR_ORACLE_OK;
     uint32_t failure_instance = 0U;
+    uint32_t failure_detail = 0U;
     for (uint32_t instance_index = 0; instance_index < header.instance_count; ++instance_index) {
         const sr_oracle_instance_v1& instance = instances[instance_index];
         uint32_t entry = 0U;
@@ -788,6 +993,16 @@ int main() {
         if (!prepare_instance_pages(instance, landings, header.landing_count,
                                     &mapped_pages, &entry, &exclusive_entry, &fallthrough)) {
             failure_status = SR_ORACLE_INPUT_INVALID;
+            failure_instance = instance.instance_id;
+            break;
+        }
+        /* Applying a new instance changes instruction and landing bytes in
+           the immutable baseline.  Activate every page once here.  Individual
+           vectors then refresh only writable pages; RX pages cannot be
+           changed by guest execution and need neither remapping nor scanning
+           between deterministic paired captures. */
+        if (!restore_instance_pages(&mapped_pages)) {
+            failure_status = SR_ORACLE_MAPPING_FAILED;
             failure_instance = instance.instance_id;
             break;
         }
@@ -811,7 +1026,17 @@ int main() {
                 instance_valid = false;
                 break;
             }
-            if (instance.reserved0[0] != 0U &&
+            if (is_control_vector_profile(instance)) {
+                const uint32_t register_b = instance.reserved1 & UINT32_C(0xff);
+                if (sr_apply_control_vector_profile_v1(
+                        instance.reserved0[0], instance.reserved0[1],
+                        register_b == UINT32_C(0xff) ? UINT32_MAX : register_b,
+                        instance.reserved1 >> 8U & UINT32_C(0xff),
+                        vector_index, &state) != 0) {
+                    instance_valid = false;
+                    break;
+                }
+            } else if (instance.reserved0[0] != 0U &&
                 sr_apply_memory_vector_profile_v1(
                     instance.reserved0[0] & UINT8_C(0x7f),
                     (instance.reserved0[0] & UINT8_C(0x7f)) == 3U
@@ -824,22 +1049,39 @@ int main() {
                 instance_valid = false;
                 break;
             }
-            CapturedVector captured = execute_vector(
-                instance, state, vector_index, entry, exclusive_entry, fallthrough,
-                instance.isa == SR_VECTOR_ISA_A32 ? trampolines.arm : trampolines.thumb,
-                landings, header.landing_count,
-                &mapped_pages, &instance_valid);
+            const OracleRun trampoline = instance.isa == SR_VECTOR_ISA_A32
+                ? trampolines.arm : trampolines.thumb;
+            CapturedVector captured;
+            if (!execute_complete_vector(
+                    instance, state, vector_index, entry, exclusive_entry,
+                    fallthrough, trampoline, landings, header.landing_count,
+                    &mapped_pages, &captured)) {
+                failure_status = SR_ORACLE_INTERNAL_ERROR;
+                failure_instance = instance.instance_id;
+                instance_valid = false;
+                break;
+            }
             ++vector_runs;
-            if (!instance_valid) break;
-            CapturedVector repeated = execute_vector(
-                instance, state, vector_index, entry, exclusive_entry, fallthrough,
-                instance.isa == SR_VECTOR_ISA_A32 ? trampolines.arm : trampolines.thumb,
-                landings, header.landing_count,
-                &mapped_pages, &instance_valid);
+            CapturedVector repeated;
+            if (!execute_complete_vector(
+                    instance, state, vector_index, entry, exclusive_entry,
+                    fallthrough, trampoline, landings, header.landing_count,
+                    &mapped_pages, &repeated)) {
+                failure_status = SR_ORACLE_INTERNAL_ERROR;
+                failure_instance = instance.instance_id;
+                instance_valid = false;
+                break;
+            }
             ++vector_runs;
-            if (!instance_valid || !captured_equal(captured, repeated)) {
+            if (!captured_equal(captured, repeated)) {
                 failure_status = SR_ORACLE_NONDETERMINISTIC;
                 failure_instance = instance.instance_id;
+                /* Failure-only diagnostic: low 20 bits hold the one-based
+                   vector index and the upper bits classify differing fields.
+                   Neither complete capture is published as reusable evidence. */
+                const uint32_t difference = captured_difference_mask(captured, repeated);
+                failure_detail = (difference << kFailureVectorBits) |
+                    ((vector_index + 1U) & kFailureVectorMask);
                 instance_valid = false;
                 break;
             }
@@ -881,7 +1123,8 @@ int main() {
     release_trampolines(&trampolines);
     release_guest_ranges(reservations);
     if (failure_status != SR_ORACLE_OK) {
-        return emit_failure(failure_status, failure_instance, started) ? 0 : 74;
+        return emit_failure(failure_status, failure_instance, started,
+                            failure_detail) ? 0 : 74;
     }
     if (!output_fits(header.max_output_bytes, results.size(), observations.size(),
                      memory_changes.size())) {
