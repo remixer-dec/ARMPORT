@@ -1,15 +1,20 @@
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 
+from armport.io import write_jsonl
 from armport.sr_qualify import SrQualificationCase
 from armport.sr_qualify_mem import (
     MemoryQualificationPlan,
+    _canonical_memory_censuses,
     _memory_vector_profile,
     _patched_host_pages,
     select_memory_canary,
     shard_memory_cases,
 )
+from armport.sr_qualify_int import select_complete_campaign_shards
 from armport.sr_target_exec import SrMappedPage
 from armport.sr_template_core import TemplateInstance
 from armport.sr_template_core import TemplateContext
@@ -26,6 +31,32 @@ def _case(identifier: int, mnemonic: str, form: dict, *, pc: int = 0x10000) -> S
 
 
 class SrMemoryQualificationTests(unittest.TestCase):
+    def test_cache_canary_preserves_complete_campaign_shards(self) -> None:
+        cases = tuple(_case(index, "ldr", {}) for index in range(1, 7))
+        shards = ((cases[0], cases[1]), (cases[2], cases[3]), (cases[4], cases[5]))
+        selected, ordinals = select_complete_campaign_shards(shards, (2, 5))
+        self.assertEqual(ordinals, (1, 3))
+        self.assertEqual(
+            tuple(case.instance_id for shard in selected for case in shard),
+            (1, 2, 5, 6),
+        )
+
+    def test_census_order_is_canonical_and_duplicate_library_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fmod = root / "one.jsonl"
+            mbexp = root / "two.jsonl"
+            write_jsonl(fmod, [{"library": "libfmodex.so"}])
+            write_jsonl(mbexp, [{"library": "libMBExpMobile.so"}])
+            forward = _canonical_memory_censuses((fmod, mbexp))
+            reverse = _canonical_memory_censuses((mbexp, fmod))
+            self.assertEqual(forward, reverse)
+            self.assertEqual([library for library, _ in forward], sorted((
+                "libfmodex.so", "libMBExpMobile.so",
+            )))
+            with self.assertRaisesRegex(Exception, "duplicate canonical library"):
+                _canonical_memory_censuses((fmod, fmod, mbexp))
+
     def test_memory_profile_comes_from_decoded_base_and_index(self) -> None:
         context = TemplateContext.create(1, guest_pc=0x10001000)
         double = _memory_vector_profile(
@@ -57,10 +88,14 @@ class SrMemoryQualificationTests(unittest.TestCase):
             SrMappedPage(0x28002000, untouched, True, True),
         )
         result = _patched_host_pages(case, pages)
+        indexed = _patched_host_pages(
+            case, pages, {page.guest_address: page for page in pages},
+        )
         patched = result[0].contents
         self.assertEqual(patched[:4], bytes.fromhex("000091e5"))
         self.assertEqual(patched[4:8], bytes.fromhex("f000f0e7"))
         self.assertIs(result[1].contents, untouched)
+        self.assertEqual(indexed, result)
 
     def test_sharding_is_library_stable_and_bounded(self) -> None:
         cases = tuple(

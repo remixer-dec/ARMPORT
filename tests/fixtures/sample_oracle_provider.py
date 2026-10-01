@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-SELECTED_SYMBOL = "_ZN9datastore15GetCounterValueEPNSt6__ndk16atomicIjEE"
+SELECTED_SYMBOL = "Java_androidx_datastore_core_NativeSharedCounter_nativeGetCounterValue"
 
 
 def main() -> int:
@@ -118,6 +118,16 @@ def _extract_reassemblable_function(elf: Path, symbol: str) -> str:
         if match:
             mnemonic = match.group(1)
             operands = (match.group(2) or "").split("//", 1)[0].rstrip()
+            # Objdump prints a linked direct branch as
+            # ``1140 <symbol@plt>``. Preserve its symbolic dependency in the
+            # relocatable oracle object instead of baking in the paired
+            # image's original address.
+            if mnemonic in {"b", "bl"}:
+                target = re.fullmatch(
+                    r"[0-9a-f]+\s+<([^<>]+?)(?:@plt)?>", operands, re.I,
+                )
+                if target is not None:
+                    operands = target.group(1)
             lines.append(f"    {mnemonic}" + (f" {operands}" if operands else ""))
         elif lines and not line.strip():
             break

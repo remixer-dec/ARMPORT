@@ -1,0 +1,1857 @@
+"""SR-B3 function-level differential protocol and evidence gates.
+
+This module owns the pointer-free ARM32 worker wire format, semantic event
+comparison, deterministic pilot selection, and D-tier admission.  Native
+source/target runners are deliberately consumers of this contract; they do
+not get to reinterpret comparison or coverage policy.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import io
+import json
+import math
+import os
+import struct
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any, Final
+
+from .errors import InputError
+from .io import read_jsonl, stable_digest, write_json, write_jsonl
+from .sr_qualify import compare_observations
+from .sr_target_exec import SR_OBSERVATION_BYTES, SrObservation
+from .sr_vectors import SR_FUNCTION_VECTOR_GENERATOR_VERSION
+from .sr_memory_delta import PackedMemoryDelta, validate_memory_delta
+
+
+SR_FUNCTION_ABI_VERSION: Final = 1
+SR_FUNCTION_EXECUTION_SEMANTICS_VERSION: Final = 6
+SR_FUNCTION_INPUT_MAGIC: Final = 0x3146_5253  # SRF1
+SR_FUNCTION_OUTPUT_MAGIC: Final = 0x3152_4653  # SFR1
+SR_FUNCTION_INPUT_HEADER_BYTES: Final = 128
+SR_FUNCTION_OUTPUT_HEADER_BYTES: Final = 96
+SR_FUNCTION_PAGE_BYTES: Final = 16
+SR_FUNCTION_INTERCEPT_BYTES: Final = 16
+SR_FUNCTION_RESULT_BYTES: Final = 400
+SR_FUNCTION_EVENT_BYTES: Final = 120
+SR_FUNCTION_MEMORY_CHANGE_BYTES: Final = 8
+SR_FUNCTION_GENERATED_CONTENT: Final = 0xFFFF_FFFF
+SR_FUNCTION_GUARD_CONTENT: Final = 0xFFFF_FFFE
+SR_FUNCTION_MAX_BATCH_BYTES: Final = 128 * 1024 * 1024
+SR_FUNCTION_MAX_OUTPUT_BYTES: Final = 64 * 1024 * 1024
+SR_FUNCTION_HTTP_OUTPUT_BYTES: Final = (8 * 1024 * 1024 - 16 * 1024) // 2
+SR_FUNCTION_MAX_VECTORS: Final = 4096
+SR_FUNCTION_MAX_EVENTS_PER_VECTOR: Final = 32_768
+SR_FUNCTION_INPUT_PROFILES: Final = {"seeded": 0, "bounded-object-v1": 1, "bounded-arguments-v1": 2}
+# The v4 cache boundary separates sparse declared/guard-page reservations from
+# v3's ASLR-sensitive whole-range reservation. Older bytes remain intact and
+# are never overwritten; the shared cache directory itself stays stable.
+SR_FUNCTION_RESULT_CACHE_SCHEMA: Final = "sr_function_result_cache_v4"
+_BINARY_CHUNK = struct.Struct('<8s32sII')
+_ARTIFACT_COPY = struct.Struct('<8s32s32sIII')
+
+
+class SrFunctionArtifactBaseUnavailable(InputError):
+    """A transport optimization lost its retained base; exact full upload is safe."""
+
+
+class SrFunctionArtifactMissing(InputError):
+    """Submission created no job because its exact artifact was reclaimed."""
+
+SR_FUNCTION_PAGE_READ: Final = 1
+SR_FUNCTION_PAGE_WRITE: Final = 2
+SR_FUNCTION_PAGE_EXECUTE: Final = 4
+
+SR_FUNCTION_INTERCEPT_FUNCTION: Final = 1
+SR_FUNCTION_INTERCEPT_IMPORT: Final = 2
+SR_FUNCTION_INTERCEPT_SVC: Final = 3
+SR_FUNCTION_INTERCEPT_SENTINEL: Final = 4
+SR_FUNCTION_INTERCEPT_FUNCTION_NORETURN: Final = 5
+SR_FUNCTION_INTERCEPT_IMPORT_NORETURN: Final = 6
+
+SR_FUNCTION_EVENT_KINDS: Final = {
+    1: "call",
+    2: "tail_call",
+    3: "import",
+    4: "svc",
+    5: "return",
+}
+
+SR_FUNCTION_OK: Final = 0
+SR_FUNCTION_INPUT_INVALID: Final = 1
+SR_FUNCTION_ADDRESS_BUSY: Final = 2
+SR_FUNCTION_MAPPING_FAILED: Final = 3
+SR_FUNCTION_SIGNAL_SETUP_FAILED: Final = 4
+SR_FUNCTION_OUTPUT_LIMIT: Final = 5
+SR_FUNCTION_EVENT_LIMIT: Final = 6
+SR_FUNCTION_INTERNAL_ERROR: Final = 7
+
+_INPUT_HEADER = struct.Struct("<16I2Q12I")
+_OUTPUT_HEADER = struct.Struct("<16IQ6I")
+_PAGE = struct.Struct("<4I")
+_INTERCEPT = struct.Struct("<4I")
+_RESULT_PREFIX = struct.Struct("<Q4I")
+_EVENT = struct.Struct("<Q10I64s2I")
+_CHANGE = struct.Struct("<IB3x")
+_OBSERVATION = struct.Struct("<16I4I256s10I")
+
+if (
+    _INPUT_HEADER.size != SR_FUNCTION_INPUT_HEADER_BYTES
+    or _OUTPUT_HEADER.size != SR_FUNCTION_OUTPUT_HEADER_BYTES
+    or _PAGE.size != SR_FUNCTION_PAGE_BYTES
+    or _INTERCEPT.size != SR_FUNCTION_INTERCEPT_BYTES
+    or _RESULT_PREFIX.size + SR_OBSERVATION_BYTES != SR_FUNCTION_RESULT_BYTES
+    or _EVENT.size != SR_FUNCTION_EVENT_BYTES
+    or _CHANGE.size != SR_FUNCTION_MEMORY_CHANGE_BYTES
+    or _OBSERVATION.size != SR_OBSERVATION_BYTES
+):
+    raise RuntimeError("SR-B3 function ABI size mismatch")
+
+
+@dataclass(frozen=True, slots=True)
+class SrFunctionPage:
+    guest_address: int
+    contents: bytes | None
+    size: int | None = None
+    permissions: int = SR_FUNCTION_PAGE_READ | SR_FUNCTION_PAGE_WRITE
+    guard: bool = False
+
+    def __post_init__(self) -> None:
+        size = len(self.contents) if self.contents is not None else self.size
+        if (
+            size is None
+            or size <= 0
+            or self.guest_address % 4096
+            or size % 4096
+            or self.guest_address > 0x1_0000_0000 - size
+        ):
+            raise InputError("SR_FUNCTION_PAGE: mapping is invalid")
+        if self.guard:
+            if self.contents is not None or self.permissions != 0:
+                raise InputError("SR_FUNCTION_PAGE: guard must be inaccessible and content-free")
+            if self.guest_address < 0x0001_0000:
+                raise InputError("SR_FUNCTION_PAGE: guard is below the reservable guest range")
+            return
+        if self.permissions not in range(1, 8):
+            raise InputError("SR_FUNCTION_PAGE: mapping permissions are invalid")
+        end = self.guest_address + size
+        in_low = 0x0001_0000 <= self.guest_address and end <= 0x0100_0000
+        in_high = 0x1000_0000 <= self.guest_address and end <= 0x2C00_0000
+        if not (in_low or in_high):
+            raise InputError("SR_FUNCTION_PAGE: mapping is outside reproducible ranges")
+        if self.contents is not None and self.size not in {None, len(self.contents)}:
+            raise InputError("SR_FUNCTION_PAGE: content size differs")
+
+    @property
+    def byte_count(self) -> int:
+        return len(self.contents) if self.contents is not None else int(self.size)
+
+
+@dataclass(frozen=True, slots=True)
+class SrFunctionIntercept:
+    guest_address: int
+    isa: int
+    intercept_kind: int
+    target: int
+
+    def __post_init__(self) -> None:
+        if self.isa not in {1, 2}:
+            raise InputError("SR_FUNCTION_INTERCEPT: ISA is invalid")
+        if self.intercept_kind not in {
+            SR_FUNCTION_INTERCEPT_FUNCTION,
+            SR_FUNCTION_INTERCEPT_IMPORT,
+            SR_FUNCTION_INTERCEPT_SVC,
+            SR_FUNCTION_INTERCEPT_SENTINEL,
+            SR_FUNCTION_INTERCEPT_FUNCTION_NORETURN,
+            SR_FUNCTION_INTERCEPT_IMPORT_NORETURN,
+        }:
+            raise InputError("SR_FUNCTION_INTERCEPT: kind is invalid")
+        alignment = 4 if self.isa == 1 else 2
+        if (
+            not 0 <= self.guest_address <= 0xFFFF_FFFF
+            or (self.guest_address & ~1) % alignment
+            or not 0 <= self.target <= 0xFFFF_FFFF
+        ):
+            raise InputError("SR_FUNCTION_INTERCEPT: address or target is invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class SrFunctionBatch:
+    function_id: int
+    function_entry: int
+    function_low: int
+    function_high: int
+    return_sentinel: int
+    vector_seed: int
+    first_vector_index: int
+    vector_count: int
+    pages: tuple[SrFunctionPage, ...]
+    intercepts: tuple[SrFunctionIntercept, ...]
+    call_returns: tuple[int, ...]
+    stack_low: int
+    stack_high: int
+    heap_low: int
+    heap_high: int
+    max_events_per_vector: int = 512
+    max_output_bytes: int = SR_FUNCTION_HTTP_OUTPUT_BYTES
+    input_profile: str = "seeded"
+
+    def __post_init__(self) -> None:
+        if self.input_profile not in SR_FUNCTION_INPUT_PROFILES:
+            raise InputError("SR_FUNCTION_BATCH: unsupported input profile")
+        scalar32 = (
+            self.function_id, self.function_entry, self.function_low,
+            self.function_high, self.return_sentinel, self.stack_low,
+            self.stack_high, self.heap_low, self.heap_high,
+        )
+        if any(not 0 <= value <= 0xFFFF_FFFF for value in scalar32):
+            raise InputError("SR_FUNCTION_BATCH: scalar address does not fit uint32")
+        if not self.function_id or not self.function_low <= (self.function_entry & ~1) < self.function_high:
+            raise InputError("SR_FUNCTION_BATCH: function range is invalid")
+        if not 0 <= self.vector_seed <= 0xFFFF_FFFF_FFFF_FFFF or not (
+            0 <= self.first_vector_index <= 0xFFFF_FFFF_FFFF_FFFF
+        ):
+            raise InputError("SR_FUNCTION_BATCH: vector counter is invalid")
+        if not 1 <= self.vector_count <= SR_FUNCTION_MAX_VECTORS or (
+            self.first_vector_index > 0xFFFF_FFFF_FFFF_FFFF - (self.vector_count - 1)
+        ):
+            raise InputError("SR_FUNCTION_BATCH: vector range is invalid")
+        if not 1 <= self.max_events_per_vector <= SR_FUNCTION_MAX_EVENTS_PER_VECTOR:
+            raise InputError("SR_FUNCTION_BATCH: event limit is invalid")
+        if not SR_FUNCTION_OUTPUT_HEADER_BYTES <= self.max_output_bytes <= SR_FUNCTION_MAX_OUTPUT_BYTES:
+            raise InputError("SR_FUNCTION_BATCH: output limit is invalid")
+        if (
+            self.stack_low >= self.stack_high
+            or self.heap_low >= self.heap_high
+            or self.stack_low % 16
+            or self.stack_high % 16
+        ):
+            raise InputError("SR_FUNCTION_BATCH: generated memory ranges are invalid")
+        _validate_sorted_pages(self.pages)
+        if tuple(sorted(self.intercepts, key=lambda item: (item.guest_address & ~1, item.isa))) != self.intercepts:
+            raise InputError("SR_FUNCTION_BATCH: intercepts are not in address order")
+        keys = [(item.guest_address & ~1, item.isa) for item in self.intercepts]
+        if len(keys) != len(set(keys)):
+            raise InputError("SR_FUNCTION_BATCH: intercept address is duplicated")
+        if tuple(sorted(set(self.call_returns))) != self.call_returns or any(
+            not 0 <= value <= 0xFFFF_FFFF for value in self.call_returns
+        ):
+            raise InputError("SR_FUNCTION_BATCH: call return set is invalid")
+        sentinel = [
+            item for item in self.intercepts
+            if item.intercept_kind == SR_FUNCTION_INTERCEPT_SENTINEL
+        ]
+        if len(sentinel) != 1 or (sentinel[0].guest_address & ~1) != (self.return_sentinel & ~1):
+            raise InputError("SR_FUNCTION_BATCH: return sentinel intercept is missing")
+
+
+@dataclass(frozen=True, slots=True)
+class SrFunctionEvent:
+    vector_index: int
+    event_index: int
+    kind: str
+    target: int | str
+    resume_address: int
+    arguments: tuple[int, int, int, int]
+    sp: int
+    nzcv: int
+    stack: bytes
+    memory_delta: Sequence[tuple[int, int]] = ()
+
+    def __post_init__(self) -> None:
+        if self.kind not in set(SR_FUNCTION_EVENT_KINDS.values()):
+            raise InputError("SR_FUNCTION_EVENT: kind is invalid")
+        if len(self.arguments) != 4 or any(not 0 <= value <= 0xFFFF_FFFF for value in self.arguments):
+            raise InputError("SR_FUNCTION_EVENT: arguments are invalid")
+        if len(self.stack) != 64 or not 0 <= self.nzcv < 16:
+            raise InputError("SR_FUNCTION_EVENT: stack or flags are invalid")
+        _validate_memory_delta(self.memory_delta, "SR_FUNCTION_EVENT")
+
+
+@dataclass(frozen=True, slots=True)
+class SrFunctionVectorResult:
+    vector_index: int
+    status: int
+    events: tuple[SrFunctionEvent, ...]
+    final: SrObservation
+
+
+@dataclass(frozen=True, slots=True)
+class SrFunctionBatchResult:
+    status: int
+    elapsed_nanoseconds: int
+    vector_runs: int
+    failure_vector_index: int
+    results: tuple[SrFunctionVectorResult, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SrFunctionDifference:
+    vector_index: int
+    event_index: int | None
+    field: str
+    reference: object
+    target: object
+
+
+@dataclass(frozen=True, slots=True)
+class SrFunctionCandidate:
+    library: str
+    function_id: str
+    entry: int
+    exact_pcs: int
+    code_size: int
+    basic_blocks: int
+    has_switch: bool = False
+    has_fp: bool = False
+    has_indirect: bool = False
+    has_exclusive: bool = False
+    owns_eh: bool = False
+    exact_pc_values: tuple[int, ...] = ()
+
+    @property
+    def strata(self) -> tuple[str, ...]:
+        size = (
+            "size_tiny" if self.code_size <= 32 else
+            "size_small" if self.code_size <= 128 else
+            "size_medium" if self.code_size <= 512 else
+            "size_large" if self.code_size < 16 * 1024 else "size_giant"
+        )
+        shapes = [size]
+        shapes.extend(label for enabled, label in (
+            (self.has_switch, "switch"),
+            (self.has_fp, "fp"),
+            (self.has_indirect, "indirect"),
+            (self.has_exclusive, "exclusive"),
+            (self.owns_eh, "eh"),
+        ) if enabled)
+        return tuple(shapes)
+
+
+def encode_function_batch(batch: SrFunctionBatch) -> bytes:
+    intercept_bytes = b"".join(
+        _INTERCEPT.pack(item.guest_address, item.isa, item.intercept_kind, item.target)
+        for item in batch.intercepts
+    )
+    return_bytes = b"".join(struct.pack("<I", value) for value in batch.call_returns)
+    pages_offset = SR_FUNCTION_INPUT_HEADER_BYTES
+    intercepts_offset = pages_offset + len(batch.pages) * SR_FUNCTION_PAGE_BYTES
+    returns_offset = intercepts_offset + len(intercept_bytes)
+    data_offset = returns_offset + len(return_bytes)
+    data = bytearray()
+    rewritten_pages = bytearray()
+    content_offsets: dict[bytes, int] = {}
+    for page in batch.pages:
+        content_offset = (
+            SR_FUNCTION_GUARD_CONTENT if page.guard
+            else SR_FUNCTION_GENERATED_CONTENT
+        )
+        if page.contents is not None:
+            known = content_offsets.get(page.contents)
+            if known is None:
+                known = data_offset + len(data)
+                content_offsets[page.contents] = known
+                data.extend(page.contents)
+            content_offset = known
+        rewritten_pages.extend(_PAGE.pack(
+            page.guest_address, page.byte_count, page.permissions, content_offset
+        ))
+    total_size = data_offset + len(data)
+    if total_size > SR_FUNCTION_MAX_BATCH_BYTES:
+        raise InputError("SR_FUNCTION_BATCH: encoded batch exceeds limit")
+    header = _INPUT_HEADER.pack(
+        SR_FUNCTION_INPUT_MAGIC,
+        SR_FUNCTION_ABI_VERSION,
+        SR_FUNCTION_INPUT_HEADER_BYTES,
+        total_size,
+        SR_FUNCTION_INPUT_PROFILES[batch.input_profile],
+        SR_FUNCTION_VECTOR_GENERATOR_VERSION,
+        SR_FUNCTION_EXECUTION_SEMANTICS_VERSION,
+        batch.function_id,
+        batch.function_entry,
+        batch.function_low,
+        batch.function_high,
+        batch.return_sentinel,
+        batch.vector_count,
+        len(batch.pages),
+        len(batch.intercepts),
+        len(batch.call_returns),
+        batch.vector_seed,
+        batch.first_vector_index,
+        pages_offset,
+        intercepts_offset,
+        returns_offset,
+        data_offset,
+        batch.stack_low,
+        batch.stack_high,
+        batch.heap_low,
+        batch.heap_high,
+        batch.max_events_per_vector,
+        batch.max_output_bytes,
+        0,
+        0,
+    )
+    return header + bytes(rewritten_pages) + intercept_bytes + return_bytes + bytes(data)
+
+
+def update_function_batch_coordinates(
+    encoded: bytearray,
+    *,
+    vector_seed: int,
+    first_vector_index: int,
+    vector_count: int,
+) -> None:
+    """Update only generator coordinates in an already validated batch.
+
+    Page, intercept, and content tables are immutable across coverage attempts;
+    mutating these fixed header fields avoids repeatedly rebuilding the large
+    image payload.
+    """
+
+    if len(encoded) < SR_FUNCTION_INPUT_HEADER_BYTES:
+        raise InputError("SR_FUNCTION_BATCH: encoded template is truncated")
+    header = _INPUT_HEADER.unpack_from(encoded)
+    if header[0] != SR_FUNCTION_INPUT_MAGIC or header[3] != len(encoded):
+        raise InputError("SR_FUNCTION_BATCH: encoded template binding is invalid")
+    if (
+        not 0 <= vector_seed <= 0xFFFF_FFFF_FFFF_FFFF
+        or not 0 <= first_vector_index <= 0xFFFF_FFFF_FFFF_FFFF
+        or not 1 <= vector_count <= SR_FUNCTION_MAX_VECTORS
+        or first_vector_index > 0xFFFF_FFFF_FFFF_FFFF - (vector_count - 1)
+    ):
+        raise InputError("SR_FUNCTION_BATCH: generator coordinates are invalid")
+    struct.pack_into("<I", encoded, 12 * 4, vector_count)
+    struct.pack_into("<Q", encoded, 16 * 4, vector_seed)
+    struct.pack_into("<Q", encoded, 16 * 4 + 8, first_vector_index)
+
+
+def add_target_fault_guards(
+    batch: SrFunctionBatch,
+    discovery: SrFunctionBatchResult,
+    *,
+    page_addresses: frozenset[int] | None = None,
+) -> SrFunctionBatch:
+    """Materialize target-discovered undeclared pages as source guards.
+
+    The AArch64 runner owns a complete 4 GiB PROT_NONE guest window, whereas
+    the native ARM32 child necessarily has its own loader, stack, and runtime
+    mappings in that numerical address space.  A translated access which
+    faults on an undeclared page therefore identifies a page that must be
+    reserved explicitly in a fresh ARM32 child.  This is a deterministic
+    input-boundary transformation; it does not inspect comparison results or
+    admit functions based on whether they happened to pass.
+    """
+
+    if discovery.status != SR_FUNCTION_OK or discovery.vector_runs != batch.vector_count:
+        raise InputError("SR_FUNCTION_GUARD: target discovery did not complete")
+    if len(discovery.results) != batch.vector_count:
+        raise InputError("SR_FUNCTION_GUARD: target discovery result count differs")
+
+    pages = list(batch.pages)
+    declared = page_addresses
+    if declared is None:
+        declared = frozenset(
+            address
+            for page in pages
+            for address in range(
+                page.guest_address,
+                page.guest_address + page.byte_count,
+                4096,
+            )
+        )
+    additions: set[int] = set()
+    for result in discovery.results:
+        final = result.final
+        address = final.fault_guest_address
+        if final.outcome != 3 or address == 0xFFFF_FFFF:
+            continue
+        page_address = address & ~0xFFF
+        # Semantics v4 reserves only declared and target-discovered spans in
+        # the ARM32 child.  Therefore every undeclared target fault page,
+        # including one inside a normal guest-image range, needs an explicit
+        # guard.  The kernel-owned low null region remains naturally guarded.
+        if page_address < 0x0001_0000 or page_address in declared:
+            continue
+        additions.add(page_address)
+    if not additions:
+        return batch
+    pages.extend(
+        SrFunctionPage(address, None, size=4096, permissions=0, guard=True)
+        for address in sorted(additions)
+    )
+    return replace(batch, pages=tuple(sorted(pages, key=lambda page: page.guest_address)))
+
+
+def parse_function_output(
+    data: bytes,
+    *,
+    import_names: Mapping[int, str] | None = None,
+) -> SrFunctionBatchResult:
+    if type(data) is not bytes:
+        data = bytes(data)  # Snapshot mutable caller buffers before validation.
+    if len(data) < SR_FUNCTION_OUTPUT_HEADER_BYTES:
+        raise InputError("SR_FUNCTION_OUTPUT: header is truncated")
+    values = _OUTPUT_HEADER.unpack_from(data)
+    (
+        magic, abi, header_size, total_size, status, result_count,
+        event_count, change_count, vector_runs, results_offset, events_offset,
+        changes_offset, failure_low, failure_high, _reserved0, _reserved1,
+        elapsed_nanoseconds, *_reserved,
+    ) = values
+    failure_vector = failure_low | failure_high << 32
+    if (
+        magic != SR_FUNCTION_OUTPUT_MAGIC
+        or abi != SR_FUNCTION_ABI_VERSION
+        or header_size != SR_FUNCTION_OUTPUT_HEADER_BYTES
+        or total_size != len(data)
+        or results_offset != SR_FUNCTION_OUTPUT_HEADER_BYTES
+        or events_offset != results_offset + result_count * SR_FUNCTION_RESULT_BYTES
+        or changes_offset != events_offset + event_count * SR_FUNCTION_EVENT_BYTES
+        or total_size != changes_offset + change_count * SR_FUNCTION_MEMORY_CHANGE_BYTES
+    ):
+        raise InputError("SR_FUNCTION_OUTPUT: layout is invalid")
+    # Each event/final subrange validates ordering exactly once. Keep the
+    # existing immutable wire bytes rather than expanding every byte delta.
+    changes = memoryview(data)[changes_offset:]
+    event_values: list[SrFunctionEvent] = []
+    for index in range(event_count):
+        raw = _EVENT.unpack_from(data, events_offset + index * SR_FUNCTION_EVENT_BYTES)
+        vector_index = raw[0]
+        event_index, kind_code, target_value, resume = raw[1:5]
+        args = tuple(raw[5:9])
+        sp, nzcv, stack, change_offset, event_change_count = raw[9:14]
+        if kind_code not in SR_FUNCTION_EVENT_KINDS:
+            raise InputError("SR_FUNCTION_OUTPUT: event kind is invalid")
+        event_changes = _slice_changes(changes, change_offset, event_change_count)
+        target: int | str = target_value
+        if kind_code == 3 and import_names is not None:
+            if target_value not in import_names:
+                raise InputError("SR_FUNCTION_OUTPUT: import target is unknown")
+            target = import_names[target_value]
+        event_values.append(SrFunctionEvent(
+            vector_index=vector_index,
+            event_index=event_index,
+            kind=SR_FUNCTION_EVENT_KINDS[kind_code],
+            target=target,
+            resume_address=resume,
+            arguments=args,  # type: ignore[arg-type]
+            sp=sp,
+            nzcv=nzcv,
+            stack=stack,
+            memory_delta=event_changes,
+        ))
+    results: list[SrFunctionVectorResult] = []
+    for index in range(result_count):
+        offset = results_offset + index * SR_FUNCTION_RESULT_BYTES
+        vector_index, result_status, event_offset, result_events, final_change_offset = (
+            _RESULT_PREFIX.unpack_from(data, offset)
+        )
+        observation = _parse_observation(
+            data,
+            offset + _RESULT_PREFIX.size,
+            changes,
+            final_change_offset,
+        )
+        selected = tuple(event_values[event_offset:event_offset + result_events])
+        if len(selected) != result_events or any(
+            item.vector_index != vector_index or item.event_index != ordinal
+            for ordinal, item in enumerate(selected)
+        ):
+            raise InputError("SR_FUNCTION_OUTPUT: result event range is invalid")
+        results.append(SrFunctionVectorResult(vector_index, result_status, selected, observation))
+    if len({item.vector_index for item in results}) != len(results):
+        raise InputError("SR_FUNCTION_OUTPUT: duplicate vector result")
+    return SrFunctionBatchResult(
+        status=status,
+        elapsed_nanoseconds=elapsed_nanoseconds,
+        vector_runs=vector_runs,
+        failure_vector_index=failure_vector,
+        results=tuple(results),
+    )
+
+
+def compare_function_results(
+    reference: SrFunctionVectorResult,
+    target: SrFunctionVectorResult,
+) -> tuple[SrFunctionDifference, ...]:
+    if reference.vector_index != target.vector_index:
+        return (SrFunctionDifference(
+            reference.vector_index, None, "vector_index",
+            reference.vector_index, target.vector_index,
+        ),)
+    differences: list[SrFunctionDifference] = []
+    if reference.status != target.status:
+        differences.append(SrFunctionDifference(
+            reference.vector_index, None, "status", reference.status, target.status
+        ))
+    if len(reference.events) != len(target.events):
+        differences.append(SrFunctionDifference(
+            reference.vector_index, None, "event_count",
+            len(reference.events), len(target.events),
+        ))
+    for event_index, (expected, actual) in enumerate(zip(reference.events, target.events)):
+        fields = (
+            ("kind", expected.kind, actual.kind),
+            ("target", expected.target, actual.target),
+            ("resume_address", expected.resume_address, actual.resume_address),
+            ("r0-r3", expected.arguments, actual.arguments),
+            ("sp", expected.sp, actual.sp),
+            ("nzcv", expected.nzcv, actual.nzcv),
+            ("stack_64", expected.stack, actual.stack),
+            ("memory_delta", expected.memory_delta, actual.memory_delta),
+        )
+        differences.extend(
+            SrFunctionDifference(reference.vector_index, event_index, field, left, right)
+            for field, left, right in fields if left != right
+        )
+    differences.extend(
+        SrFunctionDifference(
+            reference.vector_index, None, f"final.{item.field}", item.reference, item.target
+        )
+        for item in compare_observations(reference.final, target.final)
+    )
+    return tuple(differences)
+
+
+def select_stratified_pilot(
+    candidates: Sequence[SrFunctionCandidate],
+    *,
+    count: int = 300,
+) -> tuple[SrFunctionCandidate, ...]:
+    """Select a deterministic multi-shape pilot, then fill by exact-PC mass."""
+
+    if not 1 <= count <= len(candidates):
+        raise InputError("SR_FUNCTION_PILOT: requested count is invalid")
+    keys = [(item.library, item.function_id) for item in candidates]
+    if len(keys) != len(set(keys)):
+        raise InputError("SR_FUNCTION_PILOT: duplicate candidate")
+    ordered = sorted(candidates, key=lambda item: (
+        -item.exact_pcs, -item.basic_blocks, item.library, item.entry, item.function_id,
+    ))
+    by_stratum: dict[str, list[SrFunctionCandidate]] = defaultdict(list)
+    for item in ordered:
+        by_stratum[f"library:{item.library}"].append(item)
+        for stratum in item.strata:
+            by_stratum[stratum].append(item)
+    selected: list[SrFunctionCandidate] = []
+    seen: set[tuple[str, str]] = set()
+    strata = sorted(by_stratum)
+    cursors = {name: 0 for name in strata}
+    while len(selected) < count and strata:
+        next_strata: list[str] = []
+        for name in strata:
+            values = by_stratum[name]
+            cursor = cursors[name]
+            while cursor < len(values) and (values[cursor].library, values[cursor].function_id) in seen:
+                cursor += 1
+            if cursor < len(values):
+                item = values[cursor]
+                cursors[name] = cursor + 1
+                key = (item.library, item.function_id)
+                if key not in seen:
+                    seen.add(key)
+                    selected.append(item)
+                    if len(selected) == count:
+                        break
+                if cursors[name] < len(values):
+                    next_strata.append(name)
+        strata = next_strata
+    if len(selected) < count:
+        for item in ordered:
+            key = (item.library, item.function_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            selected.append(item)
+            if len(selected) == count:
+                break
+    return tuple(sorted(selected, key=lambda item: (item.library, item.entry, item.function_id)))
+
+
+def load_function_candidates(
+    *,
+    library: str,
+    packets: Path,
+    emit_library_dir: Path,
+    packet_records: Sequence[Mapping[str, Any]] | None = None,
+    mapped_pc_values: Mapping[str, Sequence[int]] | None = None,
+) -> tuple[SrFunctionCandidate, ...]:
+    """Join packet shapes to B1 primary entries and exact mapped-PC counts."""
+
+    entries: dict[str, int] = {}
+    for record in read_jsonl(emit_library_dir / "entries.jsonl"):
+        if record.get("kind") != "primary_function_entry":
+            continue
+        function_id = str(record.get("function", ""))
+        if not function_id or function_id in entries:
+            raise InputError("SR_FUNCTION_CANDIDATES: primary entry is duplicated")
+        entries[function_id] = int(record["guest"])
+    pc_counts: Counter[str] = Counter()
+    exact_pc_values: dict[str, tuple[int,...]] = {}
+    if mapped_pc_values is None:
+        grouped: dict[str,set[int]] = defaultdict(set)
+        for record in read_jsonl(emit_library_dir / "sr-map.jsonl.gz"):
+            function_id = str(record.get("function", ""))
+            guest_pc = record.get("guest_pc")
+            if type(guest_pc) is not int or not 0 <= guest_pc <= 0xFFFF_FFFF:
+                raise InputError("SR_FUNCTION_CANDIDATES: mapped guest PC is invalid")
+            pc_counts[function_id] += 1
+            grouped[function_id].add(guest_pc)
+        exact_pc_values = {key:tuple(sorted(values)) for key,values in grouped.items()}
+    else:
+        # Reuse canonical tuples directly. Do not rebuild a dictionary and set
+        # entry for each of a million PCs just to consume an existing index.
+        for function_id,values in mapped_pc_values.items():
+            if type(function_id) is not str or not function_id:
+                raise InputError('SR_FUNCTION_CANDIDATES: indexed function identifier is invalid')
+            values = tuple(values)
+            previous,canonical = -1,True
+            for pc in values:
+                if type(pc) is not int or not 0 <= pc <= 0xffffffff:
+                    raise InputError('SR_FUNCTION_CANDIDATES: mapped guest PC is invalid')
+                canonical &= pc > previous
+                previous = pc
+            pc_counts[function_id] = len(values)
+            exact_pc_values[function_id] = values if canonical else tuple(sorted(set(values)))
+    candidates: list[SrFunctionCandidate] = []
+    packet_ids: set[str] = set()
+    for packet in read_jsonl(packets) if packet_records is None else packet_records:
+        function_id = str(packet.get("function_id", ""))
+        if not function_id or function_id in packet_ids:
+            raise InputError("SR_FUNCTION_CANDIDATES: packet function is duplicated")
+        packet_ids.add(function_id)
+        instructions = tuple(packet.get("instructions", ()))
+        mnemonics = {
+            str(instruction.get("mnemonic", "")).lower()
+            for instruction in instructions
+        }
+        evidence = packet.get("extraction_evidence") or {}
+        try:
+            entry = entries[function_id]
+            exact_pcs = pc_counts[function_id]
+        except KeyError as failure:
+            raise InputError(
+                f"SR_FUNCTION_CANDIDATES: B1 evidence missing for {function_id}"
+            ) from failure
+        if exact_pcs != len(instructions):
+            raise InputError(
+                f"SR_FUNCTION_CANDIDATES: mapped-PC count differs for {function_id}"
+            )
+        candidates.append(SrFunctionCandidate(
+            library=library,
+            function_id=function_id,
+            entry=entry,
+            exact_pcs=exact_pcs,
+            code_size=int(packet.get("code_size", 0)),
+            basic_blocks=int(packet.get("basic_blocks", 0)),
+            has_switch=bool(packet.get("has_switch")),
+            has_fp=bool(packet.get("has_simd")) or any(
+                mnemonic.startswith(("v", "f")) for mnemonic in mnemonics
+            ),
+            has_indirect=bool(packet.get("has_indirect_control_flow")),
+            has_exclusive=any("ldrex" in mnemonic or "strex" in mnemonic for mnemonic in mnemonics),
+            owns_eh=bool(evidence.get("unwind")),
+            exact_pc_values=exact_pc_values[function_id],
+        ))
+    if packet_ids != set(entries) or packet_ids != set(pc_counts):
+        raise InputError("SR_FUNCTION_CANDIDATES: B1 function sets do not match packets")
+    return tuple(candidates)
+
+
+def admit_s_tier_candidates(
+    candidates: Sequence[SrFunctionCandidate],
+    records: Sequence[Mapping[str, Any]],
+) -> tuple[SrFunctionCandidate, ...]:
+    """Bind the executable B3 cohort to the complete published S-tier set."""
+
+    by_key = {(item.library, item.function_id): item for item in candidates}
+    if len(by_key) != len(candidates):
+        raise InputError("SR_FUNCTION_COHORT: duplicate candidate")
+    admitted: list[SrFunctionCandidate] = []
+    seen: set[tuple[str, str]] = set()
+    for record in records:
+        key = (str(record.get("library", "")), str(record.get("function_id", "")))
+        if key in seen:
+            raise InputError("SR_FUNCTION_COHORT: duplicate S-tier function")
+        seen.add(key)
+        candidate = by_key.get(key)
+        if candidate is None:
+            raise InputError("SR_FUNCTION_COHORT: S-tier function is outside candidates")
+        if (
+            record.get("structural_status") != "PASS"
+            or record.get("byte_identity_status") != "PASS"
+            or record.get("entry") != candidate.entry
+            or record.get("exact_pcs") != candidate.exact_pcs
+        ):
+            raise InputError("SR_FUNCTION_COHORT: S-tier binding differs from candidate")
+        admitted.append(candidate)
+    if not admitted:
+        raise InputError("SR_FUNCTION_COHORT: S-tier cohort is empty")
+    return tuple(sorted(admitted, key=lambda item: (
+        item.library, item.entry, item.function_id,
+    )))
+
+
+def pilot_promotion_report(
+    pilot: Sequence[SrFunctionCandidate],
+    all_candidates: Sequence[SrFunctionCandidate],
+) -> dict[str, Any]:
+    all_keys = {(item.library, item.function_id) for item in all_candidates}
+    pilot_keys = {(item.library, item.function_id) for item in pilot}
+    if len(pilot_keys) != len(pilot) or not pilot_keys <= all_keys:
+        raise InputError("SR_FUNCTION_PILOT: cohort is not a subset of candidates")
+    has_exact_sets = [bool(item.exact_pc_values) for item in all_candidates]
+    if any(has_exact_sets) and not all(has_exact_sets):
+        raise InputError("SR_FUNCTION_PILOT: exact-PC sets are incomplete")
+    if all(has_exact_sets):
+        denominator_values = {
+            (item.library, pc)
+            for item in all_candidates for pc in item.exact_pc_values
+        }
+        numerator_values = {
+            (item.library, pc)
+            for item in pilot for pc in item.exact_pc_values
+        }
+        if not numerator_values <= denominator_values:
+            raise InputError("SR_FUNCTION_PILOT: exact-PC cohort is outside candidates")
+        denominator = len(denominator_values)
+        numerator = len(numerator_values)
+    else:
+        # Synthetic callers without canonical map records retain the legacy
+        # non-overlapping-count behavior. Real campaigns always load sets.
+        denominator = sum(item.exact_pcs for item in all_candidates)
+        numerator = sum(item.exact_pcs for item in pilot)
+    strata = Counter(value for item in pilot for value in item.strata)
+    return {
+        "functions": {"selected": len(pilot), "total": len(all_candidates)},
+        "exact_pc": {
+            "numerator": numerator,
+            "denominator": denominator,
+            "ratio": round(numerator / denominator, 9) if denominator else 0.0,
+        },
+        "mapped_pc_copies": {
+            "numerator": sum(item.exact_pcs for item in pilot),
+            "denominator": sum(item.exact_pcs for item in all_candidates),
+        },
+        "strata": dict(sorted(strata.items())),
+        "libraries": dict(sorted(Counter(item.library for item in pilot).items())),
+    }
+
+
+def function_evidence_record(
+    candidate: SrFunctionCandidate,
+    *,
+    vectors: int,
+    compared_vectors: int,
+    covered_blocks: int,
+    total_blocks: int,
+    differences: Sequence[SrFunctionDifference],
+    uncovered_blocks: Sequence[int] = (),
+) -> dict[str, Any]:
+    if vectors <= 0 or not 0 <= compared_vectors <= vectors:
+        raise InputError("SR_FUNCTION_EVIDENCE: vector counts are invalid")
+    if total_blocks <= 0 or not 0 <= covered_blocks <= total_blocks:
+        raise InputError("SR_FUNCTION_EVIDENCE: block counts are invalid")
+    uncovered = tuple(sorted(set(uncovered_blocks)))
+    if any(not 0 <= value <= 0xFFFF_FFFF for value in uncovered):
+        raise InputError("SR_FUNCTION_EVIDENCE: uncovered block is invalid")
+    coverage = covered_blocks / total_blocks
+    comparison_passed = compared_vectors == vectors and not differences
+    coverage_admitted = coverage >= 0.9 or bool(uncovered)
+    return {
+        "schema_version": 1,
+        "library": candidate.library,
+        "function_id": candidate.function_id,
+        "entry": candidate.entry,
+        "exact_pcs": candidate.exact_pcs,
+        "vectors": vectors,
+        "compared_vectors": compared_vectors,
+        "event_differences": len(differences),
+        "coverage": {
+            "covered_blocks": covered_blocks,
+            "total_blocks": total_blocks,
+            "ratio": round(coverage, 9),
+            "uncovered_blocks": list(uncovered),
+            "explicit_uncovered_list": bool(uncovered),
+        },
+        "decision": "PASS" if comparison_passed and coverage_admitted else "FAIL",
+        "reason": (
+            "passed" if comparison_passed and coverage >= 0.9 else
+            "passed_with_explicit_uncovered_blocks" if comparison_passed and uncovered else
+            "differential_mismatch" if differences else
+            "coverage_below_threshold_without_uncovered_list"
+        ),
+    }
+
+
+def validate_function_plan(
+    records: Sequence[Mapping[str, Any]], summary: Mapping[str, Any],
+    candidates: Mapping[tuple[str, str], SrFunctionCandidate], *, scope: str = "frozen_pilot",
+    packet_records: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+) -> tuple[SrFunctionCandidate, ...]:
+    """Bind one immutable predeclared plan to the current mapped-PC sets."""
+    promotion = summary.get("pilot", {})
+    policy = promotion.get('cohort_policy')
+    if policy is not None:
+        from .sr_curl_deferral import POLICY, PRIVATE_POLICY, is_curl_owner, is_curl_namespace, private_curl_helpers
+        counts=('original_functions','eligible_functions','deferred_functions',
+                'original_exact_pcs','eligible_exact_pcs','deferred_exact_pcs','shared_exact_pcs')
+        if not isinstance(policy, dict) or any(type(policy.get(k)) is not int or policy[k] < 0 for k in counts):
+            raise InputError('SR_FUNCTION_PLAN: curl deferral counts invalid')
+        helpers = frozenset()
+        if policy.get('name') == PRIVATE_POLICY:
+            if packet_records is None:
+                raise InputError('SR_FUNCTION_PLAN: private curl packet proof required')
+            helpers = private_curl_helpers(packet_records)
+            expected_helpers = [dict(library=library, function_id=function_id) for library, function_id in sorted(helpers)]
+            if policy.get('private_helpers') != expected_helpers:
+                raise InputError('SR_FUNCTION_PLAN: private curl ownership proof differs')
+            if any(is_curl_namespace(str(r.get('function_id', '')).rsplit(':', 1)[-1])
+                   or (r.get('library'), r.get('function_id')) in helpers for r in records):
+                raise InputError('SR_FUNCTION_PLAN: private curl deferral differs')
+        if (not isinstance(policy, dict) or policy.get('name') not in {POLICY, PRIVATE_POLICY}
+            or policy.get('original_equivalence') is not False
+            or any(is_curl_owner(str(r.get('function_id', ''))) for r in records)
+            or policy.get('eligible_functions') != summary.get('cohort', {}).get('functions')
+            or policy.get('eligible_exact_pcs') != promotion.get('exact_pc', {}).get('denominator')
+            or policy['original_functions'] != policy['eligible_functions'] + policy['deferred_functions']
+            or policy['original_exact_pcs'] != policy['eligible_exact_pcs'] + policy['deferred_exact_pcs'] - policy['shared_exact_pcs']
+            or policy['shared_exact_pcs'] > min(policy['eligible_exact_pcs'],policy['deferred_exact_pcs'])):
+            raise InputError('SR_FUNCTION_PLAN: curl deferral policy differs')
+    if (summary.get("decision") != "READY" or not records
+        or summary.get("artifact_identity") != stable_digest({"pilot": list(records), "cohort": promotion})):
+        raise InputError("SR_FUNCTION_PLAN: frozen artifact binding differs")
+    selected = []
+    seen = set()
+    for record in records:
+        key = (str(record.get("library", "")), str(record.get("function_id", "")))
+        candidate = candidates.get(key)
+        if key in seen or candidate is None or not candidate.exact_pc_values:
+            raise InputError("SR_FUNCTION_PLAN: duplicate, absent, or unbound function")
+        seen.add(key)
+        if (record.get("entry") != candidate.entry
+            or record.get("exact_pcs") != len(candidate.exact_pc_values)
+            or record.get("mapped_pc_copies") != candidate.exact_pcs):
+            raise InputError("SR_FUNCTION_PLAN: current candidate binding differs")
+        selected.append(candidate)
+    numerator = len({(item.library, pc) for item in selected for pc in item.exact_pc_values})
+    exact = promotion.get("exact_pc", {})
+    if (promotion.get("functions", {}).get("selected") != len(records)
+        or exact.get("numerator") != numerator
+        or type(exact.get("denominator")) is not int or exact["denominator"] < numerator):
+        raise InputError("SR_FUNCTION_PLAN: exact-PC declaration differs")
+    if scope == "frozen_pilot":
+        if len(records) != 300 or summary.get("scope", "frozen_pilot") != scope:
+            raise InputError("SR_FUNCTION_PLAN: stratified pilot is incomplete")
+    elif scope in {"all_s_tier", "all_non_curl"}:
+        if (scope == 'all_non_curl') != (policy is not None):
+            raise InputError('SR_FUNCTION_PLAN: deferred scope cannot claim complete S-tier')
+        if (summary.get("scope") != scope
+            or len(records) != summary.get("cohort", {}).get("functions")
+            or promotion.get("functions", {}).get("total") != len(records)
+            or numerator != exact["denominator"]):
+            raise InputError("SR_FUNCTION_PLAN: complete S-tier cohort is required")
+    else:
+        raise InputError("SR_FUNCTION_PLAN: unknown scope")
+    return tuple(selected)
+
+
+def publish_d_tier(
+    records: Sequence[Mapping[str, Any]],
+    output_dir: Path,
+    *, exact_pc_gate: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Publish D-tier only from a complete all-pass function cohort."""
+
+    output_dir = output_dir.resolve()
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise InputError(f"SR_FUNCTION_OUTPUT: output namespace is not empty: {output_dir}")
+    if not records or any(record.get("decision") != "PASS" for record in records):
+        raise InputError("SR_FUNCTION_D_TIER: every predeclared function must pass")
+    keys = [(str(record["library"]), str(record["function_id"])) for record in records]
+    if len(keys) != len(set(keys)):
+        raise InputError("SR_FUNCTION_D_TIER: duplicate function evidence")
+    ordered = sorted((dict(record) for record in records), key=lambda item: (
+        item["library"], item["entry"], item["function_id"],
+    ))
+    mapped_pcs = sum(int(record["exact_pcs"]) for record in ordered)
+    if exact_pc_gate is not None:
+        exact = exact_pc_gate.get("exact_pc", {})
+        if (exact_pc_gate.get("decision") != "PASS" or exact_pc_gate.get("scope") != "all_s_tier"
+            or exact_pc_gate.get("functions") != len(ordered)
+            or exact_pc_gate.get("canonical_evidence_identity") != stable_digest({"records": ordered})
+            or type(exact.get("numerator")) is not int
+            or not 0 < exact["numerator"] <= mapped_pcs
+            or exact.get("denominator") != exact["numerator"]):
+            raise InputError("SR_FUNCTION_D_TIER: complete canonical exact-PC gate is required")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    write_jsonl(output_dir / "sr-d-tier-functions.jsonl", ordered)
+    exact_pcs = exact_pc_gate["exact_pc"]["numerator"] if exact_pc_gate else mapped_pcs
+    summary = {
+        "schema_version": 1,
+        "decision": "PASS",
+        "functions": len(ordered),
+        "exact_pcs": exact_pcs,
+        "mapped_pc_copies": mapped_pcs,
+        "vectors": sum(int(record["vectors"]) for record in ordered),
+        "coverage_below_90_with_explicit_list": sum(
+            1 for record in ordered if record["coverage"]["ratio"] < 0.9
+        ),
+        "artifact_identity": stable_digest({"records": ordered}),
+    }
+    write_json(output_dir / "sr-b3-summary.json", summary)
+    return summary
+
+
+def measure_function_campaign_exact_pc_gate(
+    plan: Sequence[Mapping[str, Any]], plan_summary: Mapping[str, Any],
+    evidence: Sequence[Mapping[str, Any]], run_summary: Mapping[str, Any],
+    candidates: Mapping[tuple[str, str], SrFunctionCandidate], *, scope: str,
+    packet_records: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Measure promotion only after validating the whole frozen campaign.
+
+    No successful-prefix filtering is permitted. Exact PCs are the union of
+    immutable candidate map sets, not the sum of overlapping owner counts.
+    Canonical merging is independent of remote completion/record order.
+    """
+    selected = validate_function_plan(plan, plan_summary, candidates, scope=scope, packet_records=packet_records)
+    completed_flag = "predeclared_pilot_completed" if scope == "frozen_pilot" else "predeclared_cohort_completed"
+    if (run_summary.get("decision") != "PASS" or run_summary.get("scope") != scope
+        or run_summary.get(completed_flag) is not True
+        or run_summary.get("stop_reason") != "completed"
+        or run_summary.get("functions_planned") != len(plan)
+        or run_summary.get("functions_completed") != len(plan)
+        or run_summary.get("differential_differences") != 0
+        or run_summary.get("cache_hits") != 0
+        or run_summary.get("cache_read_policy", "fresh") != "fresh"
+        or run_summary.get("plan_identity", plan_summary["artifact_identity"]) != plan_summary["artifact_identity"]
+        or run_summary.get("artifact_identity") != stable_digest({"evidence": list(evidence)})):
+        raise InputError("SR_FUNCTION_ACCEPT: complete fresh identity-bound campaign is required")
+    by_key = {}
+    for record in evidence:
+        key = (str(record.get("library", "")), str(record.get("function_id", "")))
+        if key in by_key:
+            raise InputError("SR_FUNCTION_ACCEPT: duplicate function evidence")
+        by_key[key] = record
+    if set(by_key) != {(item.library, item.function_id) for item in selected}:
+        raise InputError("SR_FUNCTION_ACCEPT: evidence differs from the predeclared cohort")
+    for candidate in selected:
+        record = by_key[(candidate.library, candidate.function_id)]
+        if (run_summary.get("input_contract") is not None
+                and record.get("input_contract") != run_summary["input_contract"]):
+            raise InputError("SR_FUNCTION_ACCEPT: predeclared input contract differs")
+        vectors = record.get("vectors")
+        coverage = record.get("coverage", {})
+        covered, total = coverage.get("covered_blocks"), coverage.get("total_blocks")
+        uncovered = coverage.get("uncovered_blocks", [])
+        if (record.get("decision") != "PASS" or record.get("entry") != candidate.entry
+            or record.get("exact_pcs") != candidate.exact_pcs
+            or type(vectors) is not int or vectors <= 0
+            or record.get("compared_vectors") != vectors or record.get("event_differences") != 0
+            or type(covered) is not int or type(total) is not int
+            or not 0 <= covered <= total or total <= 0):
+            raise InputError("SR_FUNCTION_ACCEPT: function comparison/coverage binding differs")
+        ratio = covered / total
+        if (not isinstance(uncovered, list) or any(type(pc) is not int or not 0 <= pc <= 0xFFFFFFFF for pc in uncovered)
+            or len(uncovered) != len(set(uncovered))
+            or uncovered and len(uncovered) != total - covered
+            or ratio < 0.9 and not uncovered
+            or not isinstance(coverage.get("ratio"), (int, float))
+            or not math.isfinite(coverage["ratio"])
+            or abs(coverage["ratio"] - ratio) > 1e-9):
+            raise InputError("SR_FUNCTION_ACCEPT: complete coverage or explicit uncovered list is required")
+    ordered = sorted((dict(record) for record in evidence), key=lambda item: (
+        item["library"], item["entry"], item["function_id"],
+    ))
+    vectors = sum(int(item["vectors"]) for item in ordered)
+    if run_summary.get("vectors") != vectors:
+        raise InputError("SR_FUNCTION_ACCEPT: vector aggregate differs")
+    pcs = {(item.library, pc) for item in selected for pc in item.exact_pc_values}
+    planned = int(plan_summary["pilot"]["exact_pc"]["numerator"])
+    if len(pcs) != planned:
+        raise InputError("SR_FUNCTION_ACCEPT: exact-PC promotion differs")
+    gate = {
+        "decision": "PASS", "scope": scope, "functions": len(ordered), "vectors": vectors,
+        "exact_pc": {"numerator": len(pcs), "denominator": planned, "ratio": 1.0},
+        "static_exact_pc": dict(plan_summary["pilot"]["exact_pc"]),
+        "mapped_pc_copies": sum(int(item["exact_pcs"]) for item in ordered),
+        "canonical_evidence_identity": stable_digest({"records": ordered}),
+    }
+    if run_summary.get("input_contract") is not None:
+        gate["input_contract"] = dict(run_summary["input_contract"])
+    return gate
+
+
+def prerequisite_report(
+    *,
+    s_tier: Path,
+    f_tier: Path,
+    images: Sequence[Path],
+    boundary_objects: Path,
+    target_runner: Path,
+) -> dict[str, Any]:
+    inputs = {
+        "s_tier": s_tier,
+        "f_tier": f_tier,
+        "boundary_objects": boundary_objects,
+        "target_runner": target_runner,
+        **{f"image_{index}": path for index, path in enumerate(images)},
+    }
+    missing = [label for label, path in inputs.items() if not path.is_file()]
+    empty = [label for label, path in inputs.items() if path.is_file() and path.stat().st_size == 0]
+    return {
+        "decision": "READY" if not missing and not empty else "BLOCKED",
+        "required_inputs": len(inputs),
+        "present_inputs": len(inputs) - len(missing) - len(empty),
+        "missing_categories": missing,
+        "empty_categories": empty,
+    }
+
+
+class SrFunctionTransportError(InputError):
+    """No valid response was received; remote commit state may be unknown."""
+
+
+class SrFunctionHttpClient:
+    """Authenticated B3 source runner using one blocking wait, never polling."""
+
+    def __init__(
+        self,
+        endpoint: str,
+        token: str,
+        cache_dir: Path,
+        *,
+        cache_read_policy: str = "reuse",
+        cache_max_bytes: int = 512 * 1024**2,
+        cache_reserve_bytes: int = 1024 * 1024**2,
+        control_timeout_seconds: float = 3.0,
+    ):
+        if not endpoint or not token:
+            raise InputError("SR_FUNCTION_CLIENT: endpoint and token are required")
+        if cache_read_policy not in {"reuse", "fresh"}:
+            raise InputError("SR_FUNCTION_CLIENT: cache-read policy is invalid")
+        if not isinstance(control_timeout_seconds,(int,float)) or not math.isfinite(control_timeout_seconds) or not 1 <= control_timeout_seconds <= 60:
+            raise InputError('SR_FUNCTION_CLIENT: control timeout must be 1..60 seconds')
+        self.control_timeout_seconds = float(control_timeout_seconds)
+        self.endpoint = endpoint.rstrip("/")
+        self.token = token
+        self.cache_dir = cache_dir.resolve()
+        self.cache_read_policy = cache_read_policy
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        from .sr_work_cache import BoundedWorkCache
+        self.cache_store = BoundedWorkCache(self.cache_dir, max_bytes=cache_max_bytes,
+                                          reserve_bytes=cache_reserve_bytes)
+        self._artifact_base_lock = threading.Lock()
+        self._artifact_base = None
+        self._http_metrics_lock = threading.Lock()
+        self._http_metrics = {}
+        self._active_function_jobs = set()
+        self._active_jobs_lock = threading.Lock()
+        self._campaign_stopped = threading.Event()
+        from .sr_http_transport import WorkerHttpTransport
+        self._http_transport = WorkerHttpTransport(self.endpoint)
+        self.capabilities = self._request_recoverable("GET", "/v1/sr-function/capabilities")
+        self._http_transport.keepalive = self.capabilities.get('function_transport',{}).get('http_keepalive_version') == 1
+        if (
+            self.capabilities.get("provider_profile") != "a32_function_batch_v1"
+            or self.capabilities.get("function_abi_version") != SR_FUNCTION_ABI_VERSION
+            or self.capabilities.get("vector_generator_version") !=
+                SR_FUNCTION_VECTOR_GENERATOR_VERSION
+            or self.capabilities.get("execution_semantics_version") !=
+                SR_FUNCTION_EXECUTION_SEMANTICS_VERSION
+            or not self.capabilities.get("job_submission_available")
+        ):
+            raise InputError("SR_FUNCTION_CLIENT: worker capability is stale or unavailable")
+        limits = self.capabilities.get("limits")
+        upload = self.capabilities.get("artifact_upload")
+        if (
+            not isinstance(limits, dict)
+            or not isinstance(upload, dict)
+            or not upload.get("sequential_chunks")
+            or not upload.get("artifact_boundary_sha256")
+            or limits.get("max_address_reservation_attempts") != 3
+        ):
+            raise InputError("SR_FUNCTION_CLIENT: worker execution contract is incomplete")
+
+    @property
+    def max_concurrency(self) -> int:
+        value = self.capabilities["limits"].get("max_concurrency")
+        if type(value) is not int or not 1 <= value <= 64:
+            raise InputError("SR_FUNCTION_CLIENT: advertised concurrency is invalid")
+        return value
+
+    def execute(
+        self,
+        batch: bytes,
+        *,
+        run_label: str,
+        progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
+        raw_result: bool = False,
+        force_fresh: bool = False,
+        max_wall_time_ms: int | None = None,
+    ) -> tuple[SrFunctionBatchResult | bytes, bool, float]:
+        if not run_label or any(character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for character in run_label):
+            raise InputError("SR_FUNCTION_CLIENT: run label is invalid")
+        policy = 'fresh' if force_fresh else self.cache_read_policy
+        if len(batch) < SR_FUNCTION_INPUT_HEADER_BYTES:
+            raise InputError("SR_FUNCTION_CLIENT: batch is truncated")
+        header = _INPUT_HEADER.unpack_from(batch)
+        if header[0] != SR_FUNCTION_INPUT_MAGIC or header[3] != len(batch):
+            raise InputError("SR_FUNCTION_CLIENT: batch binding is invalid")
+        if header[4] not in SR_FUNCTION_INPUT_PROFILES.values():
+            raise InputError("SR_FUNCTION_CLIENT: unsupported input profile")
+        if header[4] and self.capabilities.get("function_input_profiles", {}).get("bounded_object_version") != 1:
+            raise InputError("SR_FUNCTION_CLIENT: bounded-object fixture requires an updated worker")
+        if header[4] == 2 and self.capabilities.get('function_input_profiles',{}).get('bounded_stack_arguments_version') != 1:
+            raise InputError('SR_FUNCTION_CLIENT: bounded stack arguments require an updated worker')
+        if self.capabilities.get('function_boundary_profiles', {}).get('noreturn_version') != 1:
+            if any(_INTERCEPT.unpack_from(batch, header[19] + i * SR_FUNCTION_INTERCEPT_BYTES)[2] in {5, 6}
+                   for i in range(header[14])):
+                raise InputError('SR_FUNCTION_CLIENT: noreturn boundaries require an updated worker')
+        native_output_limit = header[27]
+        limits = self.capabilities["limits"]
+        if (native_output_limit > SR_FUNCTION_HTTP_OUTPUT_BYTES and
+            self.capabilities.get('function_transport',{}).get('binary_result_version') != 1):
+            raise InputError('SR_FUNCTION_CLIENT: large output budget requires negotiated binary results')
+        if (
+            len(batch) > limits.get("max_batch_bytes", 0)
+            or native_output_limit > limits.get("max_output_bytes", 0)
+        ):
+            raise InputError("SR_FUNCTION_CLIENT: batch exceeds worker capability")
+        wall_time_ms = min(300_000,limits['max_wall_time_ms']) if max_wall_time_ms is None else max_wall_time_ms
+        if type(wall_time_ms) is not int or not 1 <= wall_time_ms <= min(300_000,limits['max_wall_time_ms']):
+            raise InputError('SR_FUNCTION_CLIENT: wall-time budget exceeds worker capability')
+        artifact_identity = hashlib.sha256(batch).hexdigest()
+        cache_key = stable_digest({
+            "schema": SR_FUNCTION_RESULT_CACHE_SCHEMA,
+            "function_abi_version": SR_FUNCTION_ABI_VERSION,
+            "vector_generator_version": SR_FUNCTION_VECTOR_GENERATOR_VERSION,
+            "execution_semantics_version": SR_FUNCTION_EXECUTION_SEMANTICS_VERSION,
+            "capability_identity": self.capabilities.get("capability_identity"),
+            "batch_identity": artifact_identity,
+        })
+        cache_path = self.cache_dir / "accepted" / cache_key[:2] / cache_key
+        if policy == "reuse" and cache_path.is_file():
+            raw = cache_path.read_bytes()
+            result = parse_function_output(raw)
+            if result.status != SR_FUNCTION_OK:
+                raise InputError("SR_FUNCTION_CLIENT: accepted cache contains a rejected result")
+            self._validate_completed_batch(result, header)
+            self._observe_cache_sample(cache_key,len(raw))
+            return raw if raw_result else result, True, 0.0
+        # Reuse is explicit at the validated cache boundary. A miss must spawn
+        # a new child, not silently recover an older run's retained submission.
+        submission_label = self._submission_label(run_label,force_fresh=True)
+        started = time.monotonic()
+        _fn_progress(progress_callback, phase="upload", progress=0.0, completed=0, total=len(batch))
+        leased = self.capabilities.get('function_transport',{}).get('artifact_admission_lease_version') == 1
+        admission_nonce = submission_label if leased else None
+        self._upload_artifact(batch, artifact_identity, progress_callback,admission_nonce=admission_nonce)
+        uploaded = time.monotonic()
+        upload_seconds = uploaded-started
+        body: dict[str, Any] = {
+            "schema_version": SR_FUNCTION_ABI_VERSION,
+            "provider_profile": "a32_function_batch_v1",
+            "provider_identity": self.capabilities["provider_identity"],
+            "capability_identity": self.capabilities["capability_identity"],
+            "worker_session_generation": self.capabilities["worker_session_generation"],
+            "batch_artifact": {
+                "kind": "function_batch",
+                "identity": artifact_identity,
+                "size_bytes": len(batch),
+            },
+            "limits": {
+                "max_batch_bytes": len(batch),
+                "max_output_bytes": native_output_limit,
+                "max_wall_time_ms": wall_time_ms,
+            },
+            # Fresh validation must spawn a new child, not just bypass the
+            # host cache and receive a retained idempotent job from an earlier
+            # campaign. The nonce belongs only to this submission/recovery
+            # contract; immutable batch and cache identities stay unchanged.
+            "run_label": submission_label,
+        }
+        if leased:
+            body['artifact_admission_nonce'] = admission_nonce
+        recovery_lease = self.capabilities.get('function_transport',{}).get('result_recovery_lease_version') == 1
+        if recovery_lease:
+            body['result_recovery_nonce'] = submission_label
+        body["request_identity"] = stable_digest(body)
+        for attempt in range(3):
+            try:
+                submission = self._request_recoverable("POST", "/v1/sr-function/jobs", body)
+                break
+            except SrFunctionArtifactMissing:
+                if attempt == 2:
+                    raise
+                # This rejection proves no job was created. Reconstruct only
+                # the same immutable bytes and resubmit the SAME request body.
+                recovery_upload_started = time.monotonic()
+                self._upload_artifact(batch,artifact_identity,progress_callback,admission_nonce=admission_nonce)
+                upload_seconds += time.monotonic()-recovery_upload_started
+        job_id = submission.get("job_id")
+        if (
+            submission.get("request_identity") != body["request_identity"]
+            or not isinstance(job_id, str)
+            or not job_id
+        ):
+            raise InputError("SR_FUNCTION_CLIENT: job submission binding is invalid")
+        _fn_progress(progress_callback, phase="device", progress=50.0, completed=0, total=1)
+        terminal = self._wait_for_function_job(
+            "POST",
+            f"/v1/sr-function/jobs/{job_id}/wait",
+            {"timeout_ms": body["limits"]["max_wall_time_ms"] + 5000},
+            timeout=(body["limits"]["max_wall_time_ms"] + 15_000) / 1000,
+        )
+        if (
+            terminal.get("request_identity") != body["request_identity"]
+            or terminal.get("job_id") != job_id
+            or terminal.get("status") != "completed"
+            or not (isinstance(terminal.get("output_hex"), str)
+                    or isinstance(terminal.get("output_binary"), bytes))
+        ):
+            reason = terminal.get("reason_code", "FUNCTION_JOB_FAILED")
+            raise InputError(f"SR_FUNCTION_CLIENT: job did not complete: {reason}")
+        try:
+            raw = terminal.get("output_binary")
+            if raw is None:
+                raw = bytes.fromhex(terminal["output_hex"])
+        except ValueError as failure:
+            raise InputError("SR_FUNCTION_CLIENT: result encoding is invalid") from failure
+        if terminal.get("output_bytes") != len(raw) or len(raw) > native_output_limit:
+            raise InputError("SR_FUNCTION_CLIENT: result size binding is invalid")
+        try:
+            result = parse_function_output(raw)
+            if result.status == SR_FUNCTION_OK:
+                self._validate_completed_batch(result, header)
+        except InputError:
+            _preserve_rejected_result(self.cache_dir, cache_key, raw)
+            raise
+        if result.status == SR_FUNCTION_OK:
+            self._observe_cache_sample(cache_key,len(raw))
+            store = getattr(self, 'cache_store', None)
+            publication = store.publish(cache_path, raw) if store is not None else (
+                'stored' if _atomic_bytes_once(cache_path, raw) else 'exists')
+            if publication == 'exists':
+                try:
+                    cached = parse_function_output(cache_path.read_bytes())
+                except (OSError, InputError) as failure:
+                    _preserve_rejected_result(self.cache_dir, cache_key, raw)
+                    raise InputError(
+                        "SR_FUNCTION_CLIENT: accepted cache entry is unreadable"
+                    ) from failure
+                if replace(cached, elapsed_nanoseconds=0) != replace(
+                    result, elapsed_nanoseconds=0
+                ):
+                    _preserve_rejected_result(self.cache_dir, cache_key, raw)
+                    raise InputError(
+                        "SR_FUNCTION_CLIENT: fresh replay differs from accepted cache"
+                    )
+        else:
+            _preserve_rejected_result(self.cache_dir, cache_key, raw)
+        if recovery_lease:
+            acknowledged = self._request_recoverable('POST',f'/v1/sr-function/jobs/{job_id}/ack',
+                dict(request_identity=body['request_identity'],result_recovery_nonce=submission_label))
+            if acknowledged.get('state') not in ('acknowledged','absent'):
+                raise InputError('SR_FUNCTION_CLIENT: result recovery acknowledgment differs')
+        finished = time.monotonic()
+        _fn_progress(progress_callback, phase="complete", progress=100.0, completed=1, total=1,
+                     upload_seconds=upload_seconds,
+                     recovery_seconds=finished-started-upload_seconds,
+                     worker_queue_ms=terminal.get('queue_wait_ms'),
+                     worker_child_ms=terminal.get('wall_time_ms'))
+        return raw if raw_result else result, False, time.monotonic() - started
+
+    def _wait_for_function_job(self, method, path, value, *, timeout):
+        jobs = getattr(self, '_active_function_jobs', None)
+        if jobs is None:  # Compatibility with injected diagnostic providers.
+            return self._request_recoverable(method, path, value, timeout=timeout)
+        job = path.split('/')[-2]
+        with self._active_jobs_lock:
+            stopped = self._campaign_stopped.is_set()
+            if not stopped:
+                jobs.add(job)
+        if stopped:
+            # Submission can finish concurrently with the stop snapshot. Its
+            # bound job still belongs to us and must not be left executing.
+            self._cancel_function_job(job)
+            raise SrFunctionTransportError('SR_FUNCTION_CLIENT: campaign stopped before job wait')
+        try:
+            return self._request_recoverable(method, path, value, timeout=timeout)
+        finally:
+            with self._active_jobs_lock:
+                jobs.discard(job)
+
+    def cancel_pending_function_jobs(self):
+        """Cancel only request-bound jobs submitted by this failed campaign."""
+        with self._active_jobs_lock:
+            self._campaign_stopped.set()
+            jobs = tuple(sorted(self._active_function_jobs))
+        self._http_transport.abort_active()
+        with ThreadPoolExecutor(max_workers=max(1, min(8, len(jobs)))) as executor:
+            return dict(Counter(executor.map(self._cancel_function_job, jobs)))
+
+    def _cancel_function_job(self, job):
+        try:
+            self._request('POST', f'/v1/sr-function/jobs/{job}/cancel', {},
+                          timeout=3.0, connect_timeout=3.0)
+            return 'cancel_requested'
+        except Exception:
+            return 'cancel_unconfirmed'
+
+    def _submission_label(self, run_label: str, *, force_fresh: bool = False) -> str:
+        if force_fresh or self.cache_read_policy == "fresh":
+            return f"{run_label[:31]}-{uuid.uuid4().hex}"
+        if len(run_label) > 64:
+            raise InputError("SR_FUNCTION_CLIENT: run label exceeds worker limit")
+        return run_label
+
+    def _observe_cache_sample(self, key: str, size: int) -> None:
+        samples = getattr(self,'cache_size_samples',None)
+        if samples is not None:
+            with self._artifact_base_lock:
+                samples[key] = size  # Existing key, no new identities or nested hashes.
+
+    @staticmethod
+    def _validate_completed_batch(result: SrFunctionBatchResult, header: tuple[int, ...]) -> None:
+        count, first = header[12], header[17]
+        if (
+            result.vector_runs != count or len(result.results) != count
+            or any(item.status != SR_FUNCTION_OK or item.vector_index != first + index
+                   for index, item in enumerate(result.results))
+        ):
+            raise InputError("SR_FUNCTION_CLIENT: successful result is not the complete requested batch")
+
+    def _upload_artifact(
+        self,
+        batch: bytes,
+        identity: str,
+        progress_callback: Callable[[Mapping[str, Any]], object] | None,
+        *, admission_nonce: str | None = None,
+    ) -> None:
+        begin = {
+            "identity": identity,
+            "size_bytes": len(batch),
+        }
+        if self.capabilities.get('function_transport',{}).get('artifact_admission_lease_version') == 1:
+            begin['admission_nonce'] = admission_nonce or uuid.uuid4().hex
+        state = self._request_recoverable("POST", "/v1/sr-function/artifacts/begin", begin)
+        next_offset = state.get("next_offset")
+        if type(next_offset) is not int or not 0 <= next_offset <= len(batch):
+            raise InputError("SR_FUNCTION_CLIENT: upload offset is invalid")
+        chunk_bytes = self.capabilities["artifact_upload"].get("max_chunk_bytes")
+        if type(chunk_bytes) is not int or not 1 <= chunk_bytes <= 3 * 1024 * 1024:
+            raise InputError("SR_FUNCTION_CLIENT: upload chunk capability is invalid")
+        while next_offset < len(batch):
+            transport = self.capabilities.get('function_transport', {})
+            if next_offset == 0 and transport.get('artifact_copy_version') == 1:
+                with self._artifact_base_lock:
+                    base = self._artifact_base
+                content_offset = _INPUT_HEADER.unpack_from(batch)[21]
+                if (base is not None and 128 <= content_offset <= chunk_bytes
+                    and len(batch)-content_offset >= 4096
+                    and batch[content_offset:] == base[1][base[2]:]):
+                    payload = _ARTIFACT_COPY.pack(b'SRCOPY1\0', bytes.fromhex(identity),
+                        bytes.fromhex(base[0]),base[2],content_offset,len(batch)) + batch[:content_offset]
+                    for attempt in range(3):
+                        try:
+                            state = self._request('POST','/v1/sr-function/artifacts/copy',payload)
+                        except SrFunctionArtifactBaseUnavailable:
+                            break  # Same exact artifact, use the existing full-upload contract.
+                        except SrFunctionTransportError:
+                            if attempt == 2:
+                                raise
+                            self._transport_recovery('artifact-copy',attempt+1)
+                            state = self._request_recoverable('POST','/v1/sr-function/artifacts/begin',begin)
+                        advanced = state.get('next_offset')
+                        if (state.get('size_bytes') != len(batch) or type(advanced) is not int
+                            or advanced not in (0,len(batch))
+                            or state.get('state') != ('complete' if advanced == len(batch) else 'uploading')):
+                            raise InputError('SR_FUNCTION_CLIENT: copied artifact binding differs')
+                        if advanced == len(batch):
+                            next_offset = advanced
+                            break
+                    if next_offset == len(batch):
+                        break
+            chunk = batch[next_offset:next_offset + chunk_bytes]
+            # A lost final-chunk response cannot be recovered by resending the
+            # chunk: the worker has already removed the completed upload. The
+            # identity-bound begin operation reports its committed offset for
+            # both incomplete and complete artifacts, without changing bytes.
+            for attempt in range(3):
+                try:
+                    if transport.get('binary_chunk_version') == 1:
+                        state = self._request('POST','/v1/sr-function/artifacts/chunk-binary',
+                            _BINARY_CHUNK.pack(b'SRCHNK1\0',bytes.fromhex(identity),next_offset,len(chunk)) + chunk)
+                    else:
+                        state = self._request("POST", "/v1/sr-function/artifacts/chunk", {
+                            "identity": identity, "offset": next_offset, "content_hex": chunk.hex(),
+                        })
+                    break
+                except SrFunctionTransportError:
+                    if attempt == 2:
+                        raise
+                    self._transport_recovery("artifact-chunk", attempt + 1)
+                    state = self._request_recoverable(
+                        "POST", "/v1/sr-function/artifacts/begin", begin,
+                    )
+                    committed = state.get("next_offset")
+                    if (
+                        state.get("size_bytes") != len(batch)
+                        or type(committed) is not int
+                        or committed not in {next_offset, next_offset + len(chunk)}
+                        or state.get("state") != (
+                            "complete" if committed == len(batch) else "uploading"
+                        )
+                    ):
+                        raise InputError("SR_FUNCTION_CLIENT: recovered upload binding differs")
+                    if committed == next_offset + len(chunk):
+                        break
+            advanced = state.get("next_offset")
+            if type(advanced) is not int or advanced != next_offset + len(chunk):
+                raise InputError("SR_FUNCTION_CLIENT: upload did not advance exactly once")
+            next_offset = advanced
+            _fn_progress(
+                progress_callback,
+                phase="upload",
+                progress=50.0 * next_offset / len(batch),
+                completed=next_offset,
+                total=len(batch),
+            )
+        if self.capabilities.get('function_transport',{}).get('artifact_copy_version') == 1:
+            content_offset = _INPUT_HEADER.unpack_from(batch)[21]
+            if 128 <= content_offset <= len(batch):
+                with self._artifact_base_lock:
+                    self._artifact_base = (identity,batch,content_offset)
+        if state.get("state") != "complete":
+            raise InputError("SR_FUNCTION_CLIENT: artifact upload is incomplete")
+
+    @staticmethod
+    def _transport_recovery(operation: str, attempt: int) -> None:
+        print(f"sr-function-transport operation={operation} recovery={attempt}/2", flush=True)
+        time.sleep(0.25 * attempt)
+
+    def _request_recoverable(
+        self, method: str, path: str, value: object | None = None,
+        *, timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Retry only protocol-proved idempotent operations, never reexecution.
+
+        The same submission bytes name the same retained job. Wait reads that
+        job's immutable result. HTTP/protocol/native failures are not retried.
+        A restarted worker rejects the original session binding fail-closed.
+        """
+        if not (
+            method == "GET" and path in {"/v1/sr-function/capabilities", "/v1/sr-worker/scheduling"}
+            or method == "POST" and path in {
+                "/v1/sr-function/artifacts/begin", "/v1/sr-function/jobs",
+                "/v1/sr-worker/scheduling",
+            }
+            or method == "POST" and path.startswith("/v1/sr-function/jobs/")
+            and path.endswith(("/wait", "/ack"))
+        ):
+            raise InputError("SR_FUNCTION_CLIENT: operation has no recovery contract")
+        if timeout is None:
+            timeout = getattr(self,'control_timeout_seconds',3.0)
+        for attempt in range(3):
+            stopped = getattr(self, '_campaign_stopped', None)
+            if stopped is not None and stopped.is_set():
+                raise SrFunctionTransportError('SR_FUNCTION_CLIENT: campaign stopped')
+            try:
+                # Dial recovery is bounded and independent of the long native
+                # wait/read deadline. A lost SYN must not occupy a slot for 315s.
+                dial = min(getattr(self,'control_timeout_seconds',3.0)*2**attempt,30.0)
+                return self._request(method, path, value, timeout=timeout,connect_timeout=dial)
+            except SrFunctionTransportError:
+                if attempt == 2:
+                    raise
+                self._transport_recovery(path.rsplit("/", 1)[-1], attempt + 1)
+        raise AssertionError("unreachable")
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        value: object | None = None,
+        *,
+        timeout: float = 20.0,
+        connect_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        started = time.monotonic()
+        error = None
+        try:
+            return self._request_raw(method,path,value,timeout=timeout,connect_timeout=connect_timeout)
+        except BaseException as failure:
+            error = type(failure.__cause__ or failure).__name__
+            raise
+        finally:
+            lock = getattr(self,'_http_metrics_lock',None)
+            if lock is not None:
+                elapsed = time.monotonic()-started
+                operation = path.rsplit('/',1)[-1]
+                with lock:
+                    row = self._http_metrics.setdefault(operation,dict(count=0,seconds=0.0,max_seconds=0.0,
+                        errors=0,error_types={},binary_request_bytes=0))
+                    row['count'] += 1
+                    row['seconds'] += elapsed
+                    row['max_seconds'] = max(row['max_seconds'],elapsed)
+                    row['errors'] += int(error is not None)
+                    if error is not None:
+                        row['error_types'][error] = row['error_types'].get(error,0)+1
+                    row['binary_request_bytes'] += len(value) if isinstance(value,bytes) else 0
+                    transport = getattr(self,'_http_transport',None)
+                    metrics = getattr(transport.local,'metrics',{}) if transport is not None else {}
+                    row['connect_seconds'] = row.get('connect_seconds',0.0)+metrics.get('connect_seconds',0.0)
+                    row['connection_reuse_hits'] = row.get('connection_reuse_hits',0)+int(metrics.get('reused',False))
+                    if error and metrics:
+                        phases = row.setdefault('transport_error_phases',{})
+                        phase = metrics.get('phase','unknown')
+                        phases[phase] = phases.get(phase,0)+1
+
+    def http_snapshot(self, *, reset: bool = False):
+        with self._http_metrics_lock:
+            rows = {key:dict(row,error_types=dict(row['error_types']),
+                **({'transport_error_phases':dict(row['transport_error_phases'])} if 'transport_error_phases' in row else {}))
+                for key,row in self._http_metrics.items()}
+            if reset:
+                self._http_metrics.clear()
+            return rows
+
+    def _request_raw(self, method: str, path: str, value: object | None = None,
+                     *, timeout: float = 20.0, connect_timeout: float | None = None) -> dict[str, Any]:
+        binary = isinstance(value,bytes)
+        binary_result = (method == 'POST' and path.startswith('/v1/sr-function/jobs/')
+                         and path.endswith('/wait') and getattr(self,'capabilities',{}).get(
+                             'function_transport',{}).get('binary_result_version') == 1)
+        body = value if binary else b"" if value is None else json.dumps(
+            value, ensure_ascii=True, sort_keys=True, separators=(",", ":")
+        ).encode("ascii")
+        request = urllib.request.Request(
+            self.endpoint + path,
+            data=body if method != "GET" else None,
+            method=method,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/octet-stream" if binary else "application/json",
+                "Content-Length": str(len(body)),
+                "Accept": "application/octet-stream" if binary_result else "application/json",
+            },
+        )
+        try:
+            transport = getattr(self,'_http_transport',None)
+            if transport is not None and transport.direct:
+                status,headers,raw = transport.request(method,path,body,dict(request.header_items()),
+                    connect_timeout=min(timeout,connect_timeout if connect_timeout is not None else self.control_timeout_seconds),
+                    response_timeout=timeout,
+                    **({'max_response_bytes':SR_FUNCTION_MAX_OUTPUT_BYTES} if binary_result else {}))
+                if status >= 400:
+                    raise urllib.error.HTTPError(self.endpoint+path,status,'worker request failed',headers,io.BytesIO(raw))
+            else:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    headers = response.headers
+                    length = headers.get('Content-Length')
+                    limit = SR_FUNCTION_MAX_OUTPUT_BYTES if binary_result else 8 * 1024**2
+                    if length is None or not length.isdecimal() or not 0 <= int(length) <= limit:
+                        raise InputError('SR_FUNCTION_CLIENT: invalid response framing')
+                    raw = response.read()
+                    if len(raw) != int(length):
+                        raise http.client.IncompleteRead(raw,int(length)-len(raw))
+            parsed = decode_function_http_result(raw,headers,binary_allowed=binary_result)
+        except urllib.error.HTTPError as failure:
+            transport = getattr(self,'_http_transport',None)
+            if transport is not None:
+                transport.close_current()
+            label = failure.read().decode("utf-8", "replace")[:160]
+            if path in ('/v1/sr-function/artifacts/copy','/v1/sr-function/jobs'):
+                try:
+                    reason = json.loads(label).get('reason_code')
+                except (ValueError,AttributeError):
+                    reason = None
+                if reason == 'ARTIFACT_BASE_REQUIRED':
+                    raise SrFunctionArtifactBaseUnavailable('retained artifact base unavailable') from failure
+                if path.endswith('/jobs') and reason == 'ARTIFACT_BYTES_REQUIRED':
+                    raise SrFunctionArtifactMissing('retained batch artifact unavailable') from failure
+            raise InputError(
+                f"SR_FUNCTION_CLIENT: {method} {path} failed with HTTP {failure.code}: {label}"
+            ) from failure
+        except (OSError,http.client.HTTPException) as failure:
+            reason = getattr(failure, "reason", failure)
+            raise SrFunctionTransportError(
+                f"SR_FUNCTION_CLIENT: {method} {path} transport {type(reason).__name__}"
+            ) from failure
+        except json.JSONDecodeError as failure:
+            transport = getattr(self,'_http_transport',None)
+            if transport is not None:
+                transport.close_current()
+            raise InputError(f"SR_FUNCTION_CLIENT: {method} {path} failed") from failure
+        except InputError:
+            transport = getattr(self,'_http_transport',None)
+            if transport is not None:
+                transport.close_current()
+            raise
+        if not isinstance(parsed, dict):
+            transport = getattr(self,'_http_transport',None)
+            if transport is not None:
+                transport.close_current()
+            raise InputError("SR_FUNCTION_CLIENT: response is not an object")
+        return parsed
+
+    def close_idle_connections(self):
+        transport = getattr(self,'_http_transport',None)
+        if transport is not None:
+            transport.close_idle()
+
+
+def decode_function_http_result(raw, headers, *, binary_allowed=False):
+    """One job-bound binary wait frame; no new identity or semantic encoding."""
+    content_type = headers.get('Content-Type','').split(';',1)[0].strip().lower()
+    if content_type != 'application/octet-stream':
+        if len(raw) > 8 * 1024**2:
+            raise InputError('SR_FUNCTION_CLIENT: JSON response exceeds transport bound')
+        parsed = json.loads(raw)
+        if binary_allowed and isinstance(parsed,dict) and parsed.get('status') == 'completed':
+            raise InputError('SR_FUNCTION_CLIENT: completed binary wait returned JSON')
+        return parsed
+    if not binary_allowed or not SR_FUNCTION_OUTPUT_HEADER_BYTES <= len(raw) <= SR_FUNCTION_MAX_OUTPUT_BYTES:
+        raise InputError('SR_FUNCTION_CLIENT: unnegotiated or oversized binary result')
+    names = ('X-Armport-Request-Identity','X-Armport-Job-Id',
+             'X-Armport-Wall-Time-Ms','X-Armport-Queue-Wait-Ms')
+    values = []
+    for name in names:
+        if hasattr(headers,'get_all') and len(headers.get_all(name,[])) != 1:
+            raise InputError('SR_FUNCTION_CLIENT: binary result binding header is absent or duplicated')
+        value = headers.get(name)
+        if not isinstance(value,str) or not value:
+            raise InputError('SR_FUNCTION_CLIENT: binary result binding header is absent')
+        values.append(value)
+    if any(not value.isascii() or not value.isdecimal() for value in values[2:]):
+        raise InputError('SR_FUNCTION_CLIENT: binary result timing header is invalid')
+    return dict(request_identity=values[0],job_id=values[1],status='completed',
+                output_bytes=len(raw),output_binary=raw,
+                wall_time_ms=int(values[2]),queue_wait_ms=int(values[3]))
+
+
+def _fn_progress(
+    callback: Callable[[Mapping[str, Any]], object] | None,
+    **event: Any,
+) -> None:
+    if callback is not None:
+        callback({"stage": "sr-b3-function", **event})
+
+
+def _atomic_bytes_once(path: Path, data: bytes) -> bool:
+    """Publish immutable bytes once without replacing an existing cache entry."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent,
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            return False
+        return True
+    except BaseException:
+        raise
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def _preserve_rejected_result(cache_dir: Path, cache_key: str, data: bytes) -> Path:
+    rejected_dir = cache_dir / "rejected" / cache_key[:2] / cache_key
+    ordinal = 1
+    while True:
+        path = rejected_dir / f"attempt-{ordinal:06d}.bin"
+        if _atomic_bytes_once(path, data):
+            return path
+        ordinal += 1
+
+
+def _validate_sorted_pages(pages: Sequence[SrFunctionPage]) -> None:
+    if not pages:
+        raise InputError("SR_FUNCTION_BATCH: no pages supplied")
+    previous_end = 0
+    generated_ranges = 0
+    for page in pages:
+        if page.guest_address < previous_end:
+            raise InputError("SR_FUNCTION_BATCH: pages overlap or are unsorted")
+        previous_end = page.guest_address + page.byte_count
+        if page.contents is None:
+            generated_ranges += 1
+    if generated_ranges < 2:
+        raise InputError("SR_FUNCTION_BATCH: generated stack and heap pages are required")
+
+
+def _validate_memory_delta(delta: Sequence[tuple[int, int]], label: str) -> None:
+    validate_memory_delta(delta, label)
+
+
+def _slice_changes(
+    changes: Sequence[tuple[int, int]], offset: int, count: int
+) -> Sequence[tuple[int, int]]:
+    if isinstance(changes, memoryview):
+        if offset < 0 or count < 0 or offset + count > len(changes) // 8:
+            raise InputError('SR_FUNCTION_OUTPUT: memory change range is invalid')
+        return PackedMemoryDelta(changes[offset*8:(offset+count)*8])
+    selected = tuple(changes[offset:offset + count])
+    if len(selected) != count:
+        raise InputError("SR_FUNCTION_OUTPUT: memory change range is invalid")
+    _validate_memory_delta(selected, "SR_FUNCTION_OUTPUT")
+    return selected
+
+
+def _parse_observation(
+    data: bytes,
+    offset: int,
+    changes: Sequence[tuple[int, int]],
+    expected_change_offset: int,
+) -> SrObservation:
+    values = _OBSERVATION.unpack_from(data, offset)
+    core = tuple(values[:16])
+    nzcv, fpscr, q_flag, ge_bits = values[16:20]
+    vectors = values[20]
+    tail = values[21:]
+    (
+        outcome, signal_number, trap_code, instance_id, fault_address,
+        guest_pc, change_offset, change_count, control_target, control_aux,
+    ) = tail
+    if change_offset != expected_change_offset:
+        raise InputError("SR_FUNCTION_OUTPUT: final memory offset differs")
+    return SrObservation(
+        core=core,
+        nzcv=nzcv,
+        fpscr=fpscr,
+        q_flag=q_flag,
+        ge_bits=ge_bits,
+        vectors=vectors,
+        outcome=outcome,
+        signal_number=signal_number,
+        trap_code=trap_code,
+        instance_id=instance_id,
+        fault_guest_address=fault_address,
+        guest_pc=guest_pc,
+        memory_delta=_slice_changes(changes, change_offset, change_count),
+        control_target=control_target,
+        control_aux=control_aux,
+    )

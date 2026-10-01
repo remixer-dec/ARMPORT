@@ -24,6 +24,8 @@ from .sr_template_core import (
     wrap_condition_skip,
 )
 from .sr_templates_int import _decode
+from .sr_decode import UnsupportedEncoding
+from .sr_memory_alignment import memory_alignment_guard, structure_memory_alignment
 from .sr_templates_mem import (
     _add_signed,
     _address,
@@ -736,7 +738,7 @@ def _emit_scalar_memory(decoded: Any, instance: TemplateInstance, context: Templ
     if address is None:
         return None
     load = decoded.mnemonic == "vldr"
-    lines = [*address.lines]
+    lines = [*address.lines, *memory_alignment_guard(4, context)]
     if load:
         lines.extend((f"ldr {register[0]}16, [{address.host}]", *_insert_scalar(register, 16)))
     else:
@@ -785,7 +787,8 @@ def _emit_multi_memory(decoded: Any, instance: TemplateInstance, context: Templa
     if base is None or writeback and destination is None:
         return None
     delta = -total if mode == "db" else 0
-    lines = [*base_lines, *_add_signed("w8", base, delta), "add x12, x28, w8, uxtw"]
+    lines = [*base_lines, *_add_signed("w8", base, delta), "add x12, x28, w8, uxtw",
+             *memory_alignment_guard(4, context)]
     for index, name in enumerate(names):
         offset = index * widths[0]
         if load:
@@ -836,7 +839,23 @@ def _emit_structure_memory(decoded: Any, instance: TemplateInstance, context: Te
         return None
     transfer = len(names) * (element_bits // 8) if lane >= 0 else len(names) * 8
     load = decoded.mnemonic.startswith("vld")
-    lines = [*base_lines, "add x12, x28, " + base + ", uxtw"]
+    try:
+        if lane_descriptor is not None:
+            # The lane descriptor above independently validates all selector
+            # bits, including the supported vld2/vst2 lane forms not admitted
+            # by the AD-1 general decoder. A nonzero hint aligns the complete
+            # single-lane structure, not each individual element.
+            word = _a32_word(instance)
+            assert word is not None
+            lane_shift = {8: 1, 16: 2, 32: 3}[element_bits]
+            hint = (word >> 4) & ((1 << lane_shift) - 1)
+            alignment = transfer if hint else 1
+        else:
+            alignment = structure_memory_alignment(instance.encoding, instance.isa, decoded.mnemonic)
+    except (UnsupportedEncoding, ValueError):
+        return None
+    lines = [*base_lines, "add x12, x28, " + base + ", uxtw",
+             *memory_alignment_guard(alignment, context)]
     if lane >= 0:
         scalar = {8: "b", 16: "h", 32: "s", 64: "d"}[element_bits]
         for offset, name in enumerate(names):

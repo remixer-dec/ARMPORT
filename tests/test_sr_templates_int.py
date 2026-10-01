@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from armport.sr_target_exec import (
@@ -14,7 +16,7 @@ from armport.sr_target_exec import (
 )
 from armport.sr_template_core import TemplateContext, TemplateInstance
 from armport.sr_template_lint import assemble_template_batch, lint_template_text
-from armport.sr_templates_int import emit_integer, integer_template_registry
+from armport.sr_templates_int import _decoder, emit_integer, integer_template_registry
 
 
 def _instance(
@@ -100,6 +102,24 @@ class SrIntegerTemplateTests(unittest.TestCase):
             _instance("0000a0", "adc"), TemplateContext.create(8)
         )
         self.assertEqual(emitted.trap_code, "SR_UNSUPPORTED_INSTANCE")
+
+    def test_capstone_decoders_are_cached_per_thread(self) -> None:
+        barrier = threading.Barrier(2)
+
+        def decoders_for_thread(_: int):
+            arm = _decoder(False)
+            thumb = _decoder(True)
+            barrier.wait()
+            return arm, _decoder(False), thumb, _decoder(True)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(decoders_for_thread, range(2))
+        self.assertIs(first[0], first[1])
+        self.assertIs(first[2], first[3])
+        self.assertIs(second[0], second[1])
+        self.assertIs(second[2], second[3])
+        self.assertIsNot(first[0], second[0])
+        self.assertIsNot(first[2], second[2])
 
     def test_logical_s_rebuilds_nzc_and_preserves_v(self) -> None:
         core = [0] * 15

@@ -55,6 +55,10 @@ _ARM_V8_ARCH_VALUES = {14, 15, 16, 17, 18, 19, 20, 21, 22}
 
 
 def _known_noreturn_call(target_name: str | None) -> bool:
+    return known_noreturn_call(target_name)
+
+
+def known_noreturn_call(target_name: str | None) -> bool:
     """Return whether an exact ABI/runtime call contract does not return."""
 
     return bool(
@@ -548,6 +552,17 @@ def _decode_reachable_known_mode(
         )
         for entry in reversed(symbol.alternate_entries)
     ]
+    # LSDA landing pads are entered by the personality routine with the frame's
+    # interworking bit, so they are control-flow roots in the function's state.
+    landing_pads = tuple((symbol.unwind or {}).get("landing_pads", ()))
+    for pad in landing_pads:
+        if not (symbol.address < pad < end):
+            fail(f"landing pad 0x{pad:x} is outside the candidate range")
+    control_targets.update(pad for pad in landing_pads if symbol.address < pad < end)
+    worklist.extend(
+        (pad, mode, "lsda_landing_pad")
+        for pad in reversed(landing_pads) if symbol.address < pad < end
+    )
     worklist.append((symbol.address, mode, "function_entry"))
     # A failed path blocks admission, but other independently reached paths
     # still carry useful exact entry/state evidence. Never sweep past the
@@ -639,7 +654,11 @@ def _decode_reachable_known_mode(
                 if mapped_mode != path_mode:
                     fail("reachable code crosses an unexplained ISA-state boundary")
                     break
-            if not claim(address, size, "code", "reachable_control_flow"):
+            if not claim(
+                address, size, "code",
+                "lsda_landing_pad" if path_source == "lsda_landing_pad"
+                else "reachable_control_flow",
+            ):
                 break
             decoded_any = True
             last_decoded_instruction = instruction
@@ -1173,6 +1192,20 @@ def _decode_reachable_known_mode(
                                     "instruction_offset": address - symbol.address,
                                     "target_register": target_register,
                                     "proof": "terminal_aapcs_argument_register",
+                                }
+                            )
+                            stopped = True
+                            break
+                        if target_register in {"r12", "ip"}:
+                            # AAPCS reserves ip for exactly this: clang's
+                            # indirect (virtual) tail call loads the target
+                            # into ip after the epilogue and leaves with bx ip.
+                            other_exits.add(address)
+                            terminal_indirect_branches.append(
+                                {
+                                    "instruction_offset": address - symbol.address,
+                                    "target_register": "r12",
+                                    "proof": "terminal_aapcs_ip_register",
                                 }
                             )
                             stopped = True

@@ -1,0 +1,185 @@
+"""Product data supplied to the otherwise product-independent SR link pipeline.
+
+The bundled profile is a compatibility adapter for legacy v1 artifacts, not
+a library-name switch in the implementation. New configurations supply a
+profile explicitly. No existing artifact or cache identity is migrated.
+"""
+
+from __future__ import annotations
+
+import re
+import shlex
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from .errors import InputError
+from .io import read_json
+
+LEGACY_PROFILE = Path(__file__).resolve().parents[2] / "native/sr_module/products/mbexp.json"
+_BASENAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*\.so$")
+_TAG = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_HOST_LIBRARY = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*$")
+GL_UPLOAD_SYMBOLS = ("glTexImage2D", "glCompressedTexImage2D", "glTexSubImage2D",
+                     "glBufferData", "glBufferSubData")
+
+
+def safe_library_name(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]", "_", name)
+
+
+def validate_product_profile(profile: Mapping[str, Any]) -> None:
+    def fail(reason: str) -> None:
+        raise InputError(f"SR_PRODUCT_PROFILE: {reason}")
+
+    if not isinstance(profile, Mapping) or profile.get("schema") != "armport_sr_product_v1":
+        fail("schema differs")
+    libraries, images = profile.get("libraries"), profile.get("images")
+    if not isinstance(libraries, list) or not libraries or not isinstance(images, list) or not images:
+        fail("libraries and images must be nonempty lists")
+    names: set[str] = set()
+    tags: set[str] = set()
+    safe_names: set[str] = set()
+    for item in libraries:
+        if not isinstance(item, dict):
+            fail("invalid library record")
+        name, tag = item.get("name"), item.get("tag")
+        if not isinstance(name, str) or not _BASENAME.fullmatch(name):
+            fail("invalid library basename")
+        if not isinstance(tag, str) or not _TAG.fullmatch(tag):
+            fail("invalid library tag")
+        safe = safe_library_name(name)
+        if name in names or tag in tags or safe in safe_names:
+            fail("duplicate library, tag, or generated directory")
+        names.add(name)
+        tags.add(tag)
+        safe_names.add(safe)
+        for field in ("dependencies", "android_libraries"):
+            values = item.get(field)
+            if (not isinstance(values, list) or any(not isinstance(v, str) for v in values)
+                    or len(set(values)) != len(values)):
+                fail(f"invalid {field}")
+        if any(not _HOST_LIBRARY.fullmatch(v) for v in item["android_libraries"]):
+            fail("invalid Android dependency")
+        legacy_map = item.get("legacy_version_script")
+        if legacy_map is not None and (not isinstance(legacy_map, str) or not _HOST_LIBRARY.fullmatch(legacy_map)):
+            fail("invalid legacy version script")
+    for item in libraries:
+        if any(dep not in names or dep == item["name"] for dep in item["dependencies"]):
+            fail("unknown or self dependency")
+    if (not isinstance(profile.get("runtime_owner"), str) or profile["runtime_owner"] not in names
+            or not isinstance(profile.get("boundary_owner"), str) or profile["boundary_owner"] not in names):
+        fail("unknown runtime or boundary owner")
+    lookups = profile.get("lookup_owners")
+    if (not isinstance(lookups, list) or any(not isinstance(v, str) or v not in names for v in lookups)
+            or len(set(lookups)) != len(lookups)):
+        fail("invalid lookup owners")
+    if profile["runtime_owner"] in lookups:
+        fail("runtime owner cannot also define lookup veneers")
+    base = profile.get("boundary_base")
+    if type(base) is not int or base < 0 or base >= 2**32:
+        fail("invalid boundary base")
+    image_names: set[str] = set()
+    owners: set[str] = set()
+    for item in images:
+        if not isinstance(item, dict):
+            fail("invalid image record")
+        name, owner, base = item.get("name"), item.get("owner"), item.get("guest_base")
+        if (not isinstance(name, str) or not _HOST_LIBRARY.fullmatch(name)
+                or name in image_names or not isinstance(owner, str) or owner not in names
+                or type(base) is not int or not 0 <= base < 2**32 or base % 65536):
+            fail("invalid image ownership or layout")
+        image_names.add(name)
+        owners.add(owner)
+    if owners != names:
+        fail("each library must own an image")
+    if len({v["guest_base"] for v in images}) != len(images):
+        fail("duplicate image bases")
+    gl = profile.get("gl_uploads", {})
+    if not isinstance(gl, dict) or set(gl) - names:
+        fail("invalid GL importer set")
+    for values in gl.values():
+        if (not isinstance(values, list) or any(not isinstance(v, str) or v not in GL_UPLOAD_SYMBOLS for v in values)
+                or len(set(values)) != len(values)):
+            fail("invalid GL upload scope")
+    product_link_order(profile)  # Cycles cannot become loader/linker ordering accidents.
+    dependencies = {v["name"]: v["dependencies"] for v in libraries}
+    for name in names:
+        if name != profile["runtime_owner"] and profile["runtime_owner"] not in dependencies[name]:
+            fail("each non-runtime library must directly link to the runtime owner")
+
+
+def product_link_order(profile: Mapping[str, Any]) -> tuple[str, ...]:
+    dependencies = {item["name"]: set(item["dependencies"]) for item in profile["libraries"]}
+    result: list[str] = []
+    while dependencies:
+        ready = sorted(name for name, deps in dependencies.items() if not deps)
+        if not ready:
+            raise InputError("SR_PRODUCT_PROFILE: cyclic product dependencies")
+        for name in ready:
+            result.append(name)
+            del dependencies[name]
+        for deps in dependencies.values():
+            deps.difference_update(ready)
+    return tuple(result)
+
+
+def load_product_profile(path: Path = LEGACY_PROFILE) -> dict[str, Any]:
+    profile = read_json(path)
+    validate_product_profile(profile)
+    return profile
+
+
+def profile_from_manifest(manifest: Mapping[str, Any], profile: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    if profile is not None and manifest.get("product") is not None and manifest["product"] != profile:
+        raise InputError("SR_PRODUCT_PROFILE: override differs from immutable embedded profile")
+    value = dict(profile) if profile is not None else manifest.get("product")
+    if value is None:
+        # Old immutable kits predate an embedded profile. Explicit overrides
+        # are accepted; the bundled adapter preserves their original contract.
+        if manifest.get("schema") != "armport_sr_c5_link_kit_v1":
+            raise InputError("SR_PRODUCT_PROFILE: manifest has no product profile")
+        value = load_product_profile()
+    validate_product_profile(value)
+    if set(manifest.get("libraries", ())) != {v["name"] for v in value["libraries"]}:
+        raise InputError("SR_PRODUCT_PROFILE: manifest library set differs")
+    return value
+
+
+def render_android_product_config(profile: Mapping[str, Any], *, legacy_layout: bool = False) -> str:
+    """Emit a trusted shell input for NDK hosts without a Python interpreter."""
+
+    validate_product_profile(profile)
+    records = {item["name"]: item for item in profile["libraries"]}
+    lines = ["# Generated from the validated product profile.", "sr_build_product() {"]
+    for name in product_link_order(profile):
+        item = records[name]
+        version_script = f"libraries/{safe_library_name(name)}/exports.map"
+        if legacy_layout:
+            version_script = item.get("legacy_version_script")
+            if not version_script:
+                raise InputError("SR_PRODUCT_PROFILE: legacy kit requires version-script paths")
+        args = (name, item["tag"], safe_library_name(name),
+                " ".join(item["dependencies"]),
+                " ".join(f"-l{dep}" for dep in item["android_libraries"]),
+                str(int(name == profile["runtime_owner"])),
+                str(int(name in profile["lookup_owners"])),
+                str(int(name == profile["boundary_owner"])), version_script)
+        lines.append("    sr_link_owner " + " ".join(shlex.quote(v) for v in args))
+    lines += ["}", f"sr_product_library_count={len(records)}", ""]
+    return "\n".join(lines)
+
+
+def render_product_version_script(profile: Mapping[str, Any], name: str, *,
+                                  native_exports: list[str] | None = None) -> str:
+    validate_product_profile(profile)
+    exports = ["sr_f_*", "sr_c5_m0_*"]
+    if name == profile["runtime_owner"]:
+        exports.append("sr_rt_*")
+    if name == profile["runtime_owner"] or name in profile["lookup_owners"]:
+        exports += ["sr_window_base", "sr_guest_base", "sr_guest_to_host", "sr_host_to_guest"]
+    for symbol in sorted(set(native_exports or ())):
+        if not _TAG.fullmatch(symbol):
+            raise InputError("SR_PRODUCT_PROFILE: invalid native export symbol")
+        exports.append(symbol)
+    return "SR_PRODUCT_1 {\n    global:\n" + "".join(f"        {v};\n" for v in exports) + "    local: *;\n};\n"

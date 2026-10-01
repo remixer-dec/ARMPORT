@@ -21,6 +21,7 @@ from .sr_template_core import (
     wrap_condition_skip,
 )
 from .sr_templates_int import _decode
+from .sr_memory_alignment import memory_alignment_guard
 
 
 _ALIASES = {
@@ -182,7 +183,7 @@ def _emit_double(decoded: Any, instance: TemplateInstance, context: TemplateCont
     address = _address(ins, operands[2], operands[3:], instance, context)
     if address is None:
         return None
-    lines = [*first_lines, *second_lines, *address.lines]
+    lines = [*first_lines, *second_lines, *address.lines, *memory_alignment_guard(4, context)]
     if loading:
         lines.extend((f"ldr w4, [{address.host}]", f"ldr w5, [{address.host}, #4]"))
     else:
@@ -248,6 +249,7 @@ def _emit_multiple(decoded: Any, instance: TemplateInstance, context: TemplateCo
     lines = [*base_lines]
     lines.extend(_add_signed("w8", base, start))
     lines.append("add x12, x28, w8, uxtw")
+    lines.extend(memory_alignment_guard(4, context))
     for index, operand in enumerate(registers):
         offset = index * 4
         address = "[x12]" if offset == 0 else f"[x12, #{offset}]"
@@ -288,7 +290,7 @@ def _emit_ldrex(decoded: Any, instance: TemplateInstance, context: TemplateConte
     if address is None:
         return None
     load = {1: "ldarb w4", 2: "ldarh w4", 4: "ldar w4", 8: "ldar x4"}[width]
-    lines = [*address.lines, f"{load}, [{address.host}]".replace(" w4,", " w4,").replace(" x4,", " x4,")]
+    lines = [*address.lines, *memory_alignment_guard(width, context), f"{load}, [{address.host}]".replace(" w4,", " w4,").replace(" x4,", " x4,")]
     # The string above deliberately keeps the width-bearing destination next to
     # the opcode while sharing the remainder of the lowering.
     lines.extend((
@@ -338,6 +340,7 @@ def _emit_strex(decoded: Any, instance: TemplateInstance, context: TemplateConte
     else:
         new_value = str(values[0][1])
     lines.extend(address.lines)
+    lines.extend(memory_alignment_guard(width, context))
     # ARMv7 performs address translation and permission checks even when the
     # local monitor cannot authorize the store.  Touch one byte first so an
     # unmapped guest address faults before the logical monitor fast-fail path.
@@ -356,14 +359,18 @@ def _emit_strex(decoded: Any, instance: TemplateInstance, context: TemplateConte
         f"{retry}:",
     ))
     load = {1: "ldaxrb w11", 2: "ldaxrh w11", 4: "ldaxr w11", 8: "ldaxr x11"}[width]
-    store = {1: "stlxrb w12", 2: "stlxrh w12", 4: "stlxr w12", 8: "stlxr w12"}[width]
+    # The address lives in x12.  ST(L)XR always writes its status register,
+    # including on a spurious failure, so using w12 for status would destroy
+    # the retry address before the next LDAXR.  Keep status in independent
+    # contract scratch instead.
+    store = {1: "stlxrb w16", 2: "stlxrh w16", 4: "stlxr w16", 8: "stlxr w16"}[width]
     compare = "x11, x13" if width == 8 else "w11, w13"
     lines.extend((
         f"{load}, [{address.host}]",
         f"cmp {compare}",
         f"b.ne {fail}",
         f"{store}, {new_value}, [{address.host}]",
-        f"cbnz w12, {retry}",
+        f"cbnz w16, {retry}",
         "mov w4, #0",
         f"b {done}",
         f"{fail}:",

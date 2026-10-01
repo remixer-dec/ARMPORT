@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from armport.errors import InputError
+from armport.errors import InputError, ToolchainError
 from armport.sr_target_exec import (
     AssembledTemplate,
     NativeTargetExecutor,
@@ -14,6 +14,7 @@ from armport.sr_target_exec import (
     SrLandingPad,
     SrMappedPage,
     assemble_template,
+    assemble_template_identity,
     build_native_executor,
     deterministic_selftest_state,
 )
@@ -27,6 +28,30 @@ from armport.sr_template_core import (
 
 
 class SrTargetExecutorTests(unittest.TestCase):
+    def test_identity_assembly_admits_only_declared_external_calls(self) -> None:
+        runtime_call = TemplateResult(lines=("mov w16, wzr", "bl sr_svc"))
+        with self.assertRaisesRegex(ToolchainError, "unresolved template relocation"):
+            assemble_template(runtime_call)
+        identity = assemble_template_identity(
+            runtime_call, allowed_external_calls=("sr_svc",),
+        )
+        call = int.from_bytes(identity.code[4:8], "little")
+        self.assertEqual(call & 0xFC00_0000, 0x9400_0000)
+
+        near_misses = (
+            TemplateResult(lines=("bl unknown_runtime",)),
+            TemplateResult(lines=("bl sr_svc + 4",)),
+            TemplateResult(lines=(".word sr_svc",)),
+        )
+        for result in near_misses:
+            with self.subTest(lines=result.lines):
+                with self.assertRaisesRegex(
+                    ToolchainError, "unresolved template relocation",
+                ):
+                    assemble_template_identity(
+                        result, allowed_external_calls=("sr_svc",),
+                    )
+
     def test_state_schema_rejects_wrong_vector_width(self) -> None:
         with self.assertRaisesRegex(InputError, "256 bytes"):
             SrExecutionState((0,) * 15, 0, 0, 0, 0, b"\0" * 255)

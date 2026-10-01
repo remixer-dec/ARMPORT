@@ -198,6 +198,38 @@ class SrDeviceOracleTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "reusable evidence"):
             parse_oracle_output(bad)
 
+    def test_nondeterminism_failure_preserves_vector_coordinate(self) -> None:
+        detail = ((1 << 0 | 1 << 3) << 20) | 9
+        failed = struct.pack(
+            "<12IQII",
+            SR_ORACLE_OUTPUT_MAGIC, 1, 64, 64, 6,
+            0, 0, 0, 0, 64, 64, 64, 10, 77, detail,
+        )
+        parsed = parse_oracle_output(failed)
+        self.assertEqual(parsed.failure_instance_id, 77)
+        self.assertEqual(parsed.failure_vector_index, 8)
+        self.assertEqual(parsed.failure_difference_categories, ("core", "vectors"))
+
+    def test_nondeterminism_failure_rejects_unknown_difference_category(self) -> None:
+        detail = (1 << 31) | 9
+        failed = struct.pack(
+            "<12IQII",
+            SR_ORACLE_OUTPUT_MAGIC, 1, 64, 64, 6,
+            0, 0, 0, 0, 64, 64, 64, 10, 77, detail,
+        )
+        with self.assertRaisesRegex(InputError, "nondeterminism diagnostic"):
+            parse_oracle_output(failed)
+
+    def test_legacy_nondeterminism_coordinate_remains_compatible(self) -> None:
+        failed = struct.pack(
+            "<12IQII",
+            SR_ORACLE_OUTPUT_MAGIC, 1, 64, 64, 6,
+            0, 0, 0, 0, 64, 64, 64, 10, 77, 82,
+        )
+        parsed = parse_oracle_output(failed)
+        self.assertEqual(parsed.failure_vector_index, 81)
+        self.assertEqual(parsed.failure_difference_categories, ())
+
     def test_digest_only_success_parses_without_exposing_digest_in_diagnostics(self) -> None:
         digest = bytes(range(32))
         result = struct.pack("<6I32s", 9, SR_ORACLE_OK, 0, 1, 0, 0, digest)

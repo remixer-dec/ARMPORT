@@ -1,0 +1,1499 @@
+"""SR-B1 function emitter.
+
+One AArch64 assembly file per guest function.  Every guest instruction PC of a
+function packet becomes a ``.Lg_<rva>`` label followed by its instance
+template; control instances are the SR-A8 value part followed by a transfer
+bound here from packet facts:
+
+* direct branch inside the function      -> ``b .Lg_<target>``
+* proved AAPCS tail to a function entry  -> restore frame, ``b sr_f_<target>``
+* any other cross-function direct branch -> continuation ``b sr_fc_<target>``
+  (the target runs under the current host frame, so a shared epilogue
+  fragment's return is checked against this activation's expected return)
+* direct call                            -> ``bl sr_f_<target>`` / ``bl sr_thunk_<import>``
+* proved owner-local subroutine call     -> private return record and local branch;
+  a restored guest stack can return through an active local call or the owner
+* register call or ``mov lr, pc`` idiom  -> ``bl sr_dispatch_call``
+* recognized return                      -> expected-return check, restore frame, ``ret``
+* recovered jump table                   -> flag-free compare chain over the table
+  targets on the guest target the value part computed, miss ``SR_JT_RANGE``
+* libgcc core-register restore           -> ``b sr_resume``
+* other register jump                    -> return if it matches this activation's
+  saved guest return, otherwise restore frame and ``b sr_dispatch_jump``
+* call to a ``returns_twice`` import      -> ``bl sr_setjmp``; the return PC
+  becomes a landing pad of the caller
+
+SR-C4: a function that owns landing pads (from its LSDA, or the return PC of
+a ``sigsetjmp`` call) is a *catch owner*.  Its entry stubs register a host
+catch record (``struct sr_shadow_record``, 48 bytes directly below the frame
+record) on the thread's shadow stack, every frame exit unlinks it first, and
+a per-function pad table maps each interworking pad target to its ``.Lg_``
+label.  ``sr_resume`` restores ``sp``/``x29`` from the record and branches to
+the pad.  Functions without pads are emitted exactly as before.
+
+Nothing is special-cased per function or per PC; every rule reads packet
+facts.  The emitter never consults Capstone detail fields for control; values
+come from ``sr_decode`` (AD-1).
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Final
+
+from elftools.elf.elffile import ELFFile
+from elftools.elf.relocation import RelocationSection
+from elftools.elf.sections import SymbolTableSection
+
+from .errors import InputError, ToolchainError
+from .extract import _collect_plt_symbols
+from .io import read_json, read_jsonl, stable_digest, write_json
+from .sr_contract import get_sr_contract, validate_sr_contract
+from .sr_decode import UnsupportedEncoding
+from .sr_eh import analyze_exception_tables, bind_landing_pads, pad_records
+from .sr_forms import _CONDITION_NAMES, _next_it_state
+from .sr_peephole import (
+    count_instructions,
+    optimize_template,
+    require_peephole_version,
+)
+from .sr_template_core import (
+    TemplateContext,
+    TemplateInstance,
+    TemplateRegistry,
+    TemplateResult,
+    emit_unsupported_trap,
+    trap_immediate,
+)
+from .sr_template_lint import lint_template_text
+from .sr_symbolizer import build_function_table, write_symbolizer_artifact
+from .sr_templates_ctl import (
+    ControlTemplate,
+    ControlUnsupported,
+    bind_control,
+    control_template,
+    decode_instance,
+    harness_binding,
+    register_residual_generators,
+)
+
+
+SR_EMIT_SCHEMA_VERSION: Final = 1
+# AArch64 conditional and compare-and-branch instructions reach only +/-1 MiB.
+# Use their inverted-skip long forms once a function owns this much guest code.
+# The rule is fixed before emission and therefore cannot vary with assembler
+# diagnostics, worker count, or output layout.
+LONG_BRANCH_GUEST_BYTES: Final = 16 * 1024
+FRAME_LINES: Final = (
+    "nop",
+    "stp x29, x30, [sp, #-32]!",
+    "mov x29, sp",
+    "str w10, [x29, #16]",
+)
+RETURN_CHECK: Final = (
+    "ldr w17, [x29, #16]",
+    "eor w17, w17, w16",
+)
+# Catch-point registration (SR-C4).  The record lives at [x29, #-48]; its
+# layout is the runtime ABI ``struct sr_shadow_record`` and x15 + 48 is the
+# context's shadow-stack head.  Only x17 is used, so NZCV and every guest
+# register stay intact; the record links the previous head and becomes the
+# new head last, so a signal never observes a half-built record as head.
+SHADOW_RECORD_BYTES: Final = 48
+SHADOW_KIND_CATCH: Final = 1
+CATCH_POP_LINES: Final = (
+    "ldur x17, [x29, #-48]",
+    "str x17, [x15, #48]",
+    "mov sp, x29",
+)
+# Guest symbols lowered inline by the caller (contract returns_twice); the
+# value is the signal-mask flag bionic passes for the alias, None = keep r1.
+_SETJMP_MASK: Final = {"sigsetjmp": None, "setjmp": 1, "_setjmp": 0}
+_ISA_CODES: Final = {"A32": 1, "T16": 2, "T32": 3}
+_SKIP_LABEL: Final = re.compile(r"\.Lsr_cond_skip_[0-9a-f]{8}")
+_SYMBOL_SAFE: Final = re.compile(r"^[A-Za-z_.$][A-Za-z0-9_.$]*$")
+
+
+def catch_push_lines(descriptor: str) -> tuple[str, ...]:
+    return (
+        f"sub sp, sp, #{SHADOW_RECORD_BYTES}",
+        "ldr x17, [x15, #48]",
+        "str x17, [sp]",
+        f"mov w17, #{SHADOW_KIND_CATCH}",
+        "stp w17, w27, [sp, #8]",
+        f"adrp x17, {descriptor}",
+        f"add x17, x17, :lo12:{descriptor}",
+        "str x17, [sp, #16]",
+        "mov x17, sp",
+        "stp x17, x29, [sp, #24]",
+        "str xzr, [sp, #40]",
+        "str x17, [x15, #48]",
+    )
+
+
+def _progress(
+    callback: Callable[[Mapping[str, Any]], object] | None,
+    *,
+    started: float,
+    stage: str,
+    phase: str,
+    progress: float,
+    completed: int = 0,
+    total: int = 0,
+    cpus_active: int = 1,
+    cpus_total: int = 1,
+) -> None:
+    if callback is None:
+        return
+    elapsed = time.monotonic() - started
+    eta = elapsed * (100.0 - progress) / progress if progress > 0 else 0.0
+    callback({
+        "stage": stage,
+        "phase": phase,
+        "progress": progress,
+        "uptime": elapsed,
+        "eta": max(0.0, eta),
+        "items_completed": completed,
+        "items_total": total,
+        "cpus_active": cpus_active,
+        "cpus_total": max(1, cpus_total),
+    })
+
+
+def _progress_due(completed: int, total: int) -> bool:
+    """Limit remote updates to about twenty per phase plus both boundaries."""
+
+    if completed in {0, total}:
+        return True
+    return completed % max(1, (total + 19) // 20) == 0
+
+
+@dataclass(frozen=True, slots=True)
+class EmitLibrary:
+    name: str
+    source: Path
+    packets: Path
+    census: Path
+    image_base: int
+    executable_ownership: Path | None = None
+
+
+@dataclass(slots=True)
+class _Pc:
+    rva: int
+    isa: str
+    size: int
+    encoding: bytes
+    it_cond: str | None
+    ownership: str
+
+
+@dataclass(slots=True)
+class _Function:
+    ordinal: int
+    function_id: str
+    symbol: str
+    start: int
+    mode: str
+    pcs: list[_Pc]
+    entries: list[tuple[int, str, str]]  # (rva, mode, kind)
+    returns: set[int] = field(default_factory=set)
+    call_branches: set[int] = field(default_factory=set)
+    indirect_call_idioms: set[int] = field(default_factory=set)
+    jump_tables: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    tail_edges: dict[int, str] = field(default_factory=dict)
+    terminal_indirect: dict[int, str] = field(default_factory=dict)
+    # SR-C4 landing pads: rva -> "lsda" | "setjmp".
+    catch_pads: dict[int, str] = field(default_factory=dict)
+
+    @property
+    def catch_owner(self) -> bool:
+        return bool(self.catch_pads)
+
+
+# --------------------------------------------------------------------------
+# Loading
+# --------------------------------------------------------------------------
+
+
+def load_library_functions(library: EmitLibrary) -> tuple[list[_Function], dict[int, str], dict[int, tuple[int, int]]]:
+    """Read packets exactly as the SR-0.4 census enumerated their PCs."""
+
+    with library.source.open("rb") as handle:
+        elf = ELFFile(handle)
+        sections = {
+            index: (int(section["sh_addr"]), section.data())
+            for index, section in enumerate(elf.iter_sections())
+        }
+        plt = _collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
+    functions: list[_Function] = []
+    for ordinal, packet in enumerate(read_jsonl(library.packets)):
+        evidence = packet["extraction_evidence"]
+        boundary = evidence["boundary"]
+        section_address, section_data = sections[int(boundary["section_index"])]
+        base_offset = int(boundary["section_offset"])
+        start = section_address + base_offset
+        mode = "thumb" if str(packet.get("source_isa", "")).startswith("thumb") else "arm"
+        fallback = evidence.get("aligned_a32_residual_lookup") or {}
+        fallback_ranges = tuple(
+            (int(item["offset"]), int(item["offset"]) + int(item["size"]))
+            for item in fallback.get("ranges", ())
+        )
+        pcs: list[_Pc] = []
+        previous_end: int | None = None
+        it_state = 0
+        for instruction in sorted(packet["instructions"], key=lambda item: int(item["offset"])):
+            offset = int(instruction["offset"])
+            size = int(instruction["size"])
+            if previous_end is not None and offset != previous_end:
+                it_state = 0
+            raw = section_data[base_offset + offset:base_offset + offset + size]
+            it_cond = _CONDITION_NAMES[it_state >> 4] if it_state else None
+            isa = "A32" if mode == "arm" else ("T16" if size == 2 else "T32")
+            ownership = (
+                "fallback_lookup_qualified"
+                if any(low <= offset and offset + size <= high for low, high in fallback_ranges)
+                else "owned_packet"
+            )
+            pcs.append(_Pc(start + offset, isa, size, bytes(raw), it_cond, ownership))
+            previous_end = offset + size
+            it_state = _next_it_state(it_state, raw, size, mode)
+        entries = []
+        for entry in evidence["ownership"]["entries"]:
+            entries.append((start + int(entry["offset"]), str(entry["mode"]), str(entry["kind"])))
+        entries.sort(key=lambda item: (item[2] != "primary_function_entry", item[0]))
+        function = _Function(
+            ordinal=ordinal,
+            function_id=str(packet["function_id"]),
+            symbol=str(packet.get("symbol") or ""),
+            start=start,
+            mode=mode,
+            pcs=pcs,
+            entries=entries,
+        )
+        exits = evidence["control_exit_summary"]
+        function.returns = {start + int(value) for value in exits["return_instruction_offsets"]}
+        function.returns |= {
+            start + int(item["instruction_offset"]) for item in evidence.get("stack_returns", ())
+        }
+        for idiom in evidence.get("direct_call_idioms", ()):
+            branch = start + int(idiom["branch_instruction_offset"])
+            if idiom["kind"] == "a32_mov_lr_pc_branch_call":
+                function.call_branches.add(branch)
+            elif idiom["kind"] == "a32_mov_lr_pc_indirect_load_call":
+                function.indirect_call_idioms.add(branch)
+            else:
+                raise InputError(f"SR_EMIT_IDIOM: unknown call idiom {idiom['kind']!r}")
+        for table in evidence.get("jump_tables", ()):
+            function.jump_tables[start + int(table["instruction_offset"])] = tuple(
+                int(value) for value in table["targets"]
+            )
+        for edge in evidence.get("direct_tail_edges", ()):
+            function.tail_edges[start + int(edge["instruction_offset"])] = str(edge["status"])
+        for branch in evidence.get("terminal_indirect_branches", ()):
+            function.terminal_indirect[start + int(branch["instruction_offset"])] = str(branch["proof"])
+        functions.append(function)
+    shared = _shared_tail_ranges(library, sections)
+    return functions, plt, shared
+
+
+def _shared_tail_ranges(
+    library: EmitLibrary, sections: Mapping[int, tuple[int, bytes]]
+) -> dict[int, tuple[int, int]]:
+    if library.executable_ownership is None:
+        return {}
+    value = read_json(library.executable_ownership)
+    ranges: dict[int, tuple[int, int]] = {}
+    for section in value.get("sections", ()):
+        address = sections[int(section["section_index"])][0]
+        for region in section.get("regions", ()):
+            if region.get("classification") == "proved_shared_tail":
+                start = address + int(region["offset"])
+                ranges[start] = (start, start + int(region["size"]))
+    return ranges
+
+
+def load_census_instances(path: Path) -> dict[tuple[str, str, str | None], dict[str, Any]]:
+    return {
+        (record["instance_key"]["isa"], record["instance_key"]["encoding"],
+         record["instance_key"]["it_cond"]): record
+        for record in read_jsonl(path)
+    }
+
+
+# --------------------------------------------------------------------------
+# Resolution
+# --------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class _Resolver:
+    library: EmitLibrary
+    functions: list[_Function]
+    plt: Mapping[int, str]
+    shared: Mapping[int, tuple[int, int]]
+    owners: dict[int, list[int]] = field(default_factory=dict)
+    pc_isa: dict[int, str] = field(default_factory=dict)
+    entries: dict[int, tuple[int, str]] = field(default_factory=dict)
+    extra_entries: dict[int, set[int]] = field(default_factory=lambda: defaultdict(set))
+    continuations: dict[int, set[int]] = field(default_factory=lambda: defaultdict(set))
+
+    def build(self) -> None:
+        for function in self.functions:
+            for pc in function.pcs:
+                self.owners.setdefault(pc.rva, []).append(function.ordinal)
+                self.pc_isa[pc.rva] = pc.isa
+        # A secondary entry that is another packet's primary entry (a proved
+        # shared tail entered by fall-through) is owned by that primary: one
+        # dispatchable symbol per guest entry.
+        primaries = {function.entries[0][0]: function.ordinal for function in self.functions}
+        if len(primaries) != len(self.functions):
+            raise InputError("SR_EMIT_ENTRY: two packets share a primary entry")
+        for function in self.functions:
+            kept = [function.entries[0]]
+            for rva, mode, kind in function.entries[1:]:
+                owner = primaries.get(rva)
+                if owner is not None and owner != function.ordinal:
+                    continue
+                kept.append((rva, mode, kind))
+            function.entries = kept
+            for rva, mode, _ in function.entries:
+                if rva in self.entries and self.entries[rva][0] != function.ordinal:
+                    raise InputError(f"SR_EMIT_ENTRY: duplicate entry 0x{rva:x}")
+                self.entries[rva] = (function.ordinal, mode)
+        for rva, ordinals in self.owners.items():
+            if len(ordinals) > 1 and not self.in_shared_tail(rva):
+                raise InputError(f"SR_EMIT_DUPLICATE_PC: 0x{rva:x} outside proved shared tails")
+
+    def in_shared_tail(self, rva: int) -> bool:
+        return any(low <= rva < high for low, high in self.shared.values())
+
+    def guest(self, rva: int) -> int:
+        return (self.library.image_base + rva) & 0xFFFF_FFFF
+
+    def sole_owner(self, rva: int) -> int | None:
+        """The function that defines entry/continuation symbols for a PC.
+
+        A proved shared-tail PC has several owners whose copies are the same
+        instance templates; the lowest packet ordinal is the deterministic
+        definer.  Any other multiply owned PC was rejected by ``build``.
+        """
+
+        owners = self.owners.get(rva, ())
+        if len(owners) == 1:
+            return owners[0]
+        if owners and self.in_shared_tail(rva):
+            return min(owners)
+        return None
+
+
+def entry_symbol(guest: int) -> str:
+    return f"sr_f_{guest:08x}"
+
+
+def continuation_symbol(guest: int) -> str:
+    return f"sr_fc_{guest:08x}"
+
+
+def thunk_symbol(name: str) -> str:
+    if not _SYMBOL_SAFE.match(name):
+        raise InputError(f"SR_EMIT_IMPORT: import name is not an assembler symbol: {name!r}")
+    return f"sr_thunk_{name}"
+
+
+def local_subroutine_targets(resolver: _Resolver, function: _Function) -> set[int]:
+    """Prove a closed owner for private, non-AAPCS static subroutine calls.
+
+    Only calls into uniquely owned code outside declared function entries
+    qualify. Non-call exits must remain local, declared returns or local jump
+    tables. Catch/resume owners retain their separate frame contract. This
+    proof depends on source control flow, never symbols or instruction positions.
+    """
+    if function.catch_owner or function.terminal_indirect:
+        return set()
+    labels = {pc.rva for pc in function.pcs}
+    targets = set()
+    contract = get_sr_contract()
+    for pc in function.pcs:
+        instance = TemplateInstance(pc.isa, pc.encoding, pc.it_cond, {})
+        guest = resolver.guest(pc.rva)
+        try:
+            decoded = decode_instance(instance, guest)
+            if decoded.control is None:
+                continue
+            template = control_template(instance, TemplateContext(guest, contract, guest_pc=guest))
+        except (UnsupportedEncoding, ControlUnsupported):
+            return set()
+        if template.elided:
+            continue
+        is_call = template.links or pc.rva in function.call_branches or pc.rva in function.indirect_call_idioms
+        if template.static_target is not None:
+            target = ((template.static_target & ~1) - resolver.library.image_base) & 0xffffffff
+            isa = resolver.pc_isa.get(target)
+            same_mode = isa is not None and ((isa != 'A32') == bool(template.static_target & 1))
+            if is_call:
+                if (same_mode and target in labels and target not in resolver.entries
+                        and resolver.sole_owner(target) == function.ordinal):
+                    targets.add(target)
+            elif not same_mode or target not in labels:
+                return set()
+        elif not is_call:
+            if pc.rva in function.returns:
+                continue
+            if pc.rva not in function.jump_tables or not set(function.jump_tables[pc.rva]) <= labels:
+                return set()
+    return targets
+
+
+# --------------------------------------------------------------------------
+# Emission
+# --------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class _Emitted:
+    text: str
+    records: list[dict[str, Any]]
+    symbol: str
+    counters: Counter[str]
+
+
+class _FunctionEmitter:
+    def __init__(
+        self,
+        resolver: _Resolver,
+        function: _Function,
+        census: Mapping[tuple[str, str, str | None], Mapping[str, Any]],
+        registry: TemplateRegistry,
+        contract: Mapping[str, Any],
+        peephole_version: str | None = None,
+    ):
+        self.resolver = resolver
+        self.function = function
+        self.census = census
+        self.registry = registry
+        self.contract = contract
+        self.peephole_version = peephole_version
+        self.labels = {pc.rva for pc in function.pcs}
+        self.trailer: list[str] = []
+        self.counters: Counter[str] = Counter()
+        self.long_branches = sum(pc.size for pc in function.pcs) >= LONG_BRANCH_GUEST_BYTES
+        self.local_subroutines = local_subroutine_targets(resolver, function)
+
+    def discover(self) -> None:
+        """Resolve control transfers only, recording entries other functions need."""
+
+        for pc in self.function.pcs:
+            guest = self.resolver.guest(pc.rva)
+            census = self.census.get((pc.isa, pc.encoding.hex(), pc.it_cond))
+            if census is None:
+                raise InputError(f"SR_EMIT_CENSUS: PC 0x{pc.rva:x} instance is absent from the census")
+            instance = TemplateInstance.from_census_record(census)
+            try:
+                template = control_template(instance, TemplateContext(guest, self.contract, guest_pc=guest))
+            except (UnsupportedEncoding, ControlUnsupported):
+                continue
+            self.transfer(pc, guest, template)
+            if (
+                template.elided and template.links and template.condition is None
+                and pc.rva + pc.size not in self.labels
+            ):
+                self.static_transfer(pc, guest, template)
+
+    def trap_lines(self, code: str, guest: int) -> tuple[str, ...]:
+        return (f"brk #{trap_immediate(code, self.contract)}", f".word 0x{guest:08x}")
+
+    def emit(self) -> _Emitted:
+        resolver = self.resolver
+        function = self.function
+        primary_rva = function.entries[0][0]
+        symbol = entry_symbol(resolver.guest(primary_rva))
+        lines = [".arch armv8-a", ".text", ".p2align 2"]
+        stub_entries = [(rva, mode) for rva, mode, _ in function.entries]
+        stub_entries += [
+            (rva, "thumb" if resolver.pc_isa[rva] != "A32" else "arm")
+            for rva in sorted(resolver.extra_entries.get(function.ordinal, ()))
+            if rva not in resolver.entries
+        ]
+        descriptor = f".Lsr_eh_{primary_rva:08x}"
+        catch_lines = catch_push_lines(descriptor) if function.catch_owner else ()
+        for index, (rva, mode) in enumerate(stub_entries):
+            if rva not in self.labels:
+                raise InputError(f"SR_EMIT_ENTRY: entry 0x{rva:x} is not an instruction PC")
+            name = entry_symbol(resolver.guest(rva))
+            lines += [f".globl {name}", f".type {name}, %function", f"{name}:", *FRAME_LINES,
+                      *(("str w27, [x29, #20]",) if self.local_subroutines else ()),
+                      *catch_lines, f"b .Lg_{rva:08x}"]
+            if index:
+                lines.append(f".size {name}, .-{name}")
+        records: list[dict[str, Any]] = []
+        continuation = resolver.continuations.get(function.ordinal, set())
+        pcs = function.pcs
+        for index, pc in enumerate(pcs):
+            guest = resolver.guest(pc.rva)
+            lines.append(f".Lg_{pc.rva:08x}:")
+            if pc.rva in continuation:
+                name = continuation_symbol(guest)
+                lines += [f".globl {name}", f"{name}:"]
+            body, record = self.emit_pc(pc, guest)
+            lines += body
+            lines.append(f".Lge_{pc.rva:08x}:")
+            records.append(record)
+            following = pcs[index + 1].rva if index + 1 < len(pcs) else None
+            if following != pc.rva + pc.size:
+                # The guest would fall into bytes this function does not own.
+                lines += self.trap_lines("SR_UNOWNED", resolver.guest(pc.rva + pc.size))
+        lines += self.trailer
+        lines.append(f".size {symbol}, .-{symbol}")
+        if function.catch_owner:
+            lines += self.pad_table(descriptor)
+        lines += [".section .sr_map,\"a\",%progbits", ".p2align 2"]
+        for record in records:
+            rva = record["rva"]
+            lines += [
+                f".word 0x{record['guest_pc']:08x}",
+                f".byte {_ISA_CODES[record['isa']]}, {record['size']}, 0, 0",
+                f".word .Lg_{rva:08x} - {symbol}",
+                f".word .Lge_{rva:08x} - {symbol}",
+                f".word 0x{record['template_hash'][:8]}",
+            ]
+        lines.append('.section .note.GNU-stack,"",%progbits')
+        return _Emitted("\n".join(lines) + "\n", records, symbol, self.counters)
+
+    def pad_table(self, descriptor: str) -> list[str]:
+        """``struct sr_eh_function`` and its ``struct sr_eh_pad`` array."""
+
+        function = self.function
+        resolver = self.resolver
+        thumb = int(function.mode == "thumb")
+        low = min(pc.rva for pc in function.pcs)
+        high = max(pc.rva + pc.size for pc in function.pcs)
+        pads = sorted(function.catch_pads)
+        for pad in pads:
+            if pad not in self.labels:
+                raise InputError(f"SR_EMIT_PAD: 0x{pad:x} is not an instruction PC")
+        return [
+            '.section .data.rel.ro.sr_eh,"aw",%progbits',
+            ".p2align 3",
+            f"{descriptor}:",
+            f".word 0x{resolver.guest(low):08x}, 0x{resolver.guest(high):08x}, {len(pads)}, 0",
+            f".xword {descriptor}_pads",
+            f"{descriptor}_pads:",
+            *(line for pad in pads for line in (
+                f".word 0x{resolver.guest(pad) | thumb:08x}, 0",
+                f".xword .Lg_{pad:08x}",
+            )),
+            ".text",
+        ]
+
+    def emit_pc(self, pc: _Pc, guest: int) -> tuple[list[str], dict[str, Any]]:
+        key = (pc.isa, pc.encoding.hex(), pc.it_cond)
+        census = self.census.get(key)
+        if census is None:
+            raise InputError(f"SR_EMIT_CENSUS: PC 0x{pc.rva:x} instance is absent from the census")
+        instance = TemplateInstance.from_census_record(census)
+        context = TemplateContext(guest, self.contract, guest_pc=guest)
+        record: dict[str, Any] = {
+            "function": self.function.function_id,
+            "rva": pc.rva,
+            "guest_pc": guest,
+            "isa": pc.isa,
+            "size": pc.size,
+            "encoding": pc.encoding.hex(),
+            "ownership": pc.ownership,
+            "shared_tail": len(self.resolver.owners.get(pc.rva, ())) > 1,
+        }
+        template: ControlTemplate | None = None
+        try:
+            decoded = decode_instance(instance, guest)
+            if decoded.control is not None:
+                template = control_template(instance, context)
+        except (UnsupportedEncoding, ControlUnsupported):
+            template = None
+            decoded = None
+        if decoded is not None and decoded.control is not None and template is not None:
+            harness = harness_binding(template, guest)[0]
+            transfer, kind = self.transfer(pc, guest, template)
+            result = bind_control(
+                template,
+                transfer,
+                skip_label=f".Lsr_cond_skip_{guest:08x}",
+                # A non-local conditional target has no assembly-time distance
+                # guarantee even in a small function. Large functions use the
+                # long form for local targets as well.
+                long_form=self.long_branches or kind != "local",
+            )
+            if (
+                template.elided and template.links and template.condition is None
+                and pc.rva + pc.size not in self.labels
+            ):
+                # bl to the next instruction where this packet ends: the
+                # fall-through is another function's entry, so bind it as the
+                # call it is instead of falling into the packet-end trap.
+                call, kind = self.static_transfer(pc, guest, template)
+                if kind != "call":
+                    raise InputError(
+                        f"SR_EMIT_FALLTHROUGH_CALL: 0x{pc.rva:x} next instruction is not an entry"
+                    )
+                kind = "call_fallthrough_entry"
+                result = replace(result, lines=(*template.value, *call), control_kind="call")
+            identity = harness
+            record["instruction"] = decoded.mnemonic
+        else:
+            if decoded is not None and decoded.control is not None:
+                result = emit_unsupported_trap(instance, context)
+            else:
+                result = self.registry.emit(instance, context)
+            identity = result
+            kind = "trap:" + result.trap_code if result.trap_code else "template"
+            record["instruction"] = (
+                decoded.mnemonic if decoded is not None
+                else str(instance.form_key.get("base_mnemonic", "unknown"))
+            )
+        if self.peephole_version is not None and (
+            decoded is None or decoded.control is None
+        ):
+            outcome = optimize_template(
+                result, instance, context, version=self.peephole_version,
+            )
+            result = outcome.result
+            identity = outcome.result
+            record["peephole"] = {
+                "version": self.peephole_version,
+                "rewritten": outcome.changed,
+                "rules": list(outcome.rules),
+                "shape": outcome.shape,
+                "instructions_before": outcome.instructions_before,
+                "instructions_after": outcome.instructions_after,
+                "pc_derived_immediates": list(outcome.pc_derived_immediates),
+            }
+        elif self.peephole_version is not None:
+            instruction_count = count_instructions(result.lines)
+            record["peephole"] = {
+                "version": self.peephole_version,
+                "rewritten": False,
+                "rules": [],
+                "shape": "control",
+                "instructions_before": instruction_count,
+                "instructions_after": instruction_count,
+                "pc_derived_immediates": [],
+            }
+        issues = lint_template_text(identity, contract=self.contract)
+        if issues:
+            raise InputError(
+                f"SR_EMIT_LINT: 0x{pc.rva:x}: {issues[0].reason_code}: {issues[0].label}"
+            )
+        self.counters[kind] += 1
+        record["transfer"] = kind
+        record["template_hash"] = template_identity_hash(identity, guest)
+        return list(result.lines), record
+
+    # -- transfers ---------------------------------------------------------
+
+    def transfer(self, pc: _Pc, guest: int, template: ControlTemplate) -> tuple[tuple[str, ...], str]:
+        if template.elided:
+            return (), "elided"
+        if template.static_target is not None:
+            return self.static_transfer(pc, guest, template)
+        return self.dynamic_transfer(pc, guest, template)
+
+    def static_transfer(self, pc: _Pc, guest: int, template: ControlTemplate) -> tuple[tuple[str, ...], str]:
+        resolver = self.resolver
+        assert template.static_target is not None
+        target_guest = template.static_target & ~1
+        target_rva = (target_guest - resolver.library.image_base) & 0xFFFF_FFFF
+        target_thumb = bool(template.static_target & 1)
+        target_isa_ok = resolver.pc_isa.get(target_rva) is not None and (
+            (resolver.pc_isa[target_rva] != "A32") == target_thumb
+        )
+        is_call = template.links or pc.rva in self.function.call_branches
+        instruction = "bl" if is_call else "b"
+        if target_rva in resolver.plt and not target_thumb:
+            imported = resolver.plt[target_rva]
+            if imported in _SETJMP_MASK:
+                return self.setjmp_transfer(pc, guest, imported, is_call)
+            name = thunk_symbol(imported)
+            if is_call:
+                return (f"bl {name}",), "call_import"
+            return (*self.frame_exit(), "ldp x29, x30, [sp], #32", f"b {name}"), "tail_import"
+        if not target_isa_ok:
+            code = "SR_UNOWNED" if target_rva not in resolver.pc_isa else "SR_ISA_MISMATCH"
+            label = self.trap_stub(code, guest)
+            return (f"{instruction} {label}",), f"trap:{code}"
+        if is_call:
+            if target_rva not in resolver.entries:
+                owner = resolver.sole_owner(target_rva)
+                if owner is None:
+                    label = self.trap_stub("SR_UNOWNED", guest)
+                    return (f"bl {label}",), "trap:SR_UNOWNED"
+                resolver.extra_entries[owner].add(target_rva)
+            if target_rva in self.local_subroutines:
+                resume = f".Lsr_local_call_return_{pc.rva:08x}"
+                return (
+                    "sub sp, sp, #16",
+                    "stp w10, w27, [sp]",
+                    f"adrp x17, {resume}",
+                    f"add x17, x17, :lo12:{resume}",
+                    "str x17, [sp, #8]",
+                    f"b .Lg_{target_rva:08x}",
+                    f"{resume}:",
+                ), "local_call"
+            return (f"bl {entry_symbol(resolver.guest(target_rva))}",), "call"
+        if target_rva in self.labels:
+            return (f"b .Lg_{target_rva:08x}",), "local"
+        status = self.function.tail_edges.get(pc.rva)
+        if status == "function_entry" and target_rva in resolver.entries:
+            return (
+                *self.frame_exit(),
+                "ldp x29, x30, [sp], #32",
+                f"b {entry_symbol(resolver.guest(target_rva))}",
+            ), "tail"
+        owner = resolver.sole_owner(target_rva)
+        if owner is None:
+            label = self.trap_stub("SR_UNOWNED", guest)
+            return (f"b {label}",), "trap:SR_UNOWNED"
+        resolver.continuations[owner].add(target_rva)
+        # A continuation runs under this host frame and leaves through the
+        # target's ordinary epilogue, which knows no catch record.
+        return (
+            *self.frame_exit(),
+            f"b {continuation_symbol(resolver.guest(target_rva))}",
+        ), "continuation"
+
+    def setjmp_transfer(
+        self, pc: _Pc, guest: int, imported: str, is_call: bool,
+    ) -> tuple[tuple[str, ...], str]:
+        if not is_call:
+            # A returns_twice tail call would register its catch point in a
+            # frame that no longer exists.
+            return (f"b {self.trap_stub('SR_IMPORT_UNIMPLEMENTED', guest)}",), \
+                "trap:SR_IMPORT_UNIMPLEMENTED"
+        pad = pc.rva + pc.size
+        if pad not in self.labels:
+            raise InputError(
+                f"SR_EMIT_SETJMP: return PC 0x{pad:x} of 0x{pc.rva:x} is not an instruction "
+                f"of {self.function.function_id}"
+            )
+        if self.resolver.in_shared_tail(pc.rva) or self.resolver.in_shared_tail(pad):
+            raise InputError(f"SR_EMIT_SETJMP: 0x{pc.rva:x} is in a shared tail")
+        previous = self.function.catch_pads.setdefault(pad, "setjmp")
+        if previous != "setjmp":
+            raise InputError(f"SR_EMIT_SETJMP: 0x{pad:x} is already an LSDA landing pad")
+        mask = _SETJMP_MASK[imported]
+        return (
+            *(() if mask is None else (f"mov w1, #{mask}",)),
+            "bl sr_setjmp",
+        ), "setjmp"
+
+    def frame_exit(self) -> tuple[str, ...]:
+        return CATCH_POP_LINES if self.function.catch_owner else ()
+
+    def dynamic_transfer(self, pc: _Pc, guest: int, template: ControlTemplate) -> tuple[tuple[str, ...], str]:
+        function = self.function
+        if template.links or pc.rva in function.indirect_call_idioms:
+            return ("bl sr_dispatch_call",), "dispatch_call"
+        if pc.rva in function.returns:
+            if self.local_subroutines:
+                return self.local_subroutine_return(pc, guest), "local_subroutine_return"
+            label = f".Lsr_ret_mismatch_{pc.rva:08x}"
+            if self.long_branches:
+                ok = f".Lsr_ret_ok_{pc.rva:08x}"
+                return (
+                    *RETURN_CHECK,
+                    f"cbz w17, {ok}",
+                    *self.trap_lines("SR_RET_MISMATCH", guest),
+                    f"{ok}:",
+                    *self.frame_exit(),
+                    "ldp x29, x30, [sp], #32",
+                    "ret",
+                ), "return"
+            self.trailer += [f"{label}:", *self.trap_lines("SR_RET_MISMATCH", guest)]
+            return (
+                *RETURN_CHECK,
+                f"cbnz w17, {label}",
+                *self.frame_exit(),
+                "ldp x29, x30, [sp], #32",
+                "ret",
+            ), "return"
+        if pc.rva in function.jump_tables:
+            return self.jump_table(pc, guest, function.jump_tables[pc.rva]), "jump_table"
+        proof = function.terminal_indirect.get(pc.rva)
+        if proof == "exact_libgcc_a32_restore_core_regs_v1":
+            return ("b sr_resume",), "resume"
+        # A coalesced packet or a cross-owner continuation can contain an
+        # epilogue absent from the primary entry's static return facts. The
+        # exact saved guest return binds it to this host activation; every
+        # other target still passes through the normal dispatch admission.
+        # Compare without changing guest NZCV, including the ISA low bit.
+        other = f".Lsr_jump_dispatch_{pc.rva:08x}"
+        return (
+            *RETURN_CHECK,
+            f"cbnz w17, {other}",
+            *self.frame_exit(),
+            "ldp x29, x30, [sp], #32",
+            "ret",
+            f"{other}:",
+            *self.frame_exit(),
+            "ldp x29, x30, [sp], #32",
+            "b sr_dispatch_jump",
+        ), "dispatch_jump_or_return"
+
+    def local_subroutine_return(self, pc: _Pc, guest: int) -> tuple[str, ...]:
+        """Return only through a dynamically active, stack-matched local call.
+
+        Private records occupy aligned 16-byte slots below the owner's ordinary
+        32-byte frame. Root return drops them only after restoring guest SP;
+        an inner/ancestor local return must match both its saved guest link and
+        guest SP. Every host destination was captured by the emitted call site.
+        All checks preserve guest NZCV and registers.
+        """
+        root = f".Lsr_local_root_return_{pc.rva:08x}"
+        scan = f".Lsr_local_return_scan_{pc.rva:08x}"
+        next_record = f".Lsr_local_return_next_{pc.rva:08x}"
+        fail = f".Lsr_local_return_mismatch_{pc.rva:08x}"
+        return (
+            *RETURN_CHECK,
+            "mov x12, sp",
+            f"cbnz w17, {scan}",
+            "eor x17, x12, x29",
+            f"cbz x17, {root}",
+            "ldr w17, [x29, #20]",
+            "eor w17, w17, w27",
+            f"cbnz w17, {fail}",
+            f"{root}:",
+            "mov sp, x29",
+            "ldp x29, x30, [sp], #32",
+            "ret",
+            f"{scan}:",
+            "sub x17, x29, x12",
+            f"cbz x17, {fail}",
+            f"tbnz x17, #63, {fail}",
+            "ldr w17, [x12]",
+            "eor w17, w17, w16",
+            f"cbnz w17, {next_record}",
+            "ldr w17, [x12, #4]",
+            "eor w17, w17, w27",
+            f"cbnz w17, {next_record}",
+            "ldr x17, [x12, #8]",
+            "add sp, x12, #16",
+            "br x17",
+            f"{next_record}:",
+            "add x12, x12, #16",
+            f"b {scan}",
+            f"{fail}:",
+            *self.trap_lines("SR_RET_MISMATCH", guest),
+        )
+
+    def jump_table(self, pc: _Pc, guest: int, targets: Sequence[int]) -> tuple[str, ...]:
+        resolver = self.resolver
+        thumb = self.function.mode == "thumb"
+        lines: list[str] = []
+        for index, target in enumerate(sorted(set(targets))):
+            if target not in self.labels:
+                raise InputError(
+                    f"SR_EMIT_JUMP_TABLE: target 0x{target:x} is outside function "
+                    f"{self.function.function_id}"
+                )
+            value = resolver.guest(target) | int(thumb)
+            lines += [
+                f"movz w17, #0x{value & 0xFFFF:x}",
+                f"movk w17, #0x{value >> 16:x}, lsl #16",
+                "sub w13, w16, w17",
+            ]
+            if self.long_branches:
+                next_label = f".Lsr_jt_next_{pc.rva:08x}_{index:04x}"
+                lines += [
+                    f"cbnz w13, {next_label}",
+                    f"b .Lg_{target:08x}",
+                    f"{next_label}:",
+                ]
+            else:
+                lines.append(f"cbz w13, .Lg_{target:08x}")
+        if self.long_branches:
+            lines += self.trap_lines("SR_JT_RANGE", guest)
+        else:
+            lines.append(f"b {self.trap_stub('SR_JT_RANGE', guest)}")
+        return tuple(lines)
+
+    def trap_stub(self, code: str, guest: int) -> str:
+        label = f".Lsr_trap_{code.lower()}_{guest:08x}"
+        if f"{label}:" not in self.trailer:
+            self.trailer += [f"{label}:", *self.trap_lines(code, guest)]
+        return label
+
+
+def template_identity_hash(result: TemplateResult, instance_id: int) -> str:
+    """Hash template text independent of the instance/PC identity it embeds."""
+
+    marker = f"{instance_id:08x}"
+    lines = []
+    previous = ""
+    for line in result.lines:
+        text = _SKIP_LABEL.sub(".Lsr_cond_skip_ID", line)
+        if previous.startswith("brk #") and line == f".word 0x{marker}":
+            text = ".word ID"
+        lines.append(text)
+        previous = line
+    return hashlib.sha256(("\n".join(lines) + "\n").encode("utf-8")).hexdigest()
+
+
+def product_registry() -> TemplateRegistry:
+    from .sr_templates_fp import register_fp_generators
+    from .sr_templates_int import register_integer_generators
+    from .sr_templates_mem import register_memory_generators
+
+    registry = TemplateRegistry()
+    register_integer_generators(registry)
+    register_memory_generators(registry)
+    register_fp_generators(registry)
+    register_residual_generators(registry)
+    return registry
+
+
+_B4_TOP_SHAPES: Final = frozenset({
+    "ldr_rn_imm", "mov_reg", "add_imm", "str_rn_imm",
+    "ldr_literal_pc_imm",
+})
+
+
+def _peephole_summary(
+    records: Sequence[Mapping[str, Any]], version: str,
+) -> dict[str, Any]:
+    """Aggregate SR-B4 by exact guest PC, never by duplicated owner copy."""
+
+    exact: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
+    pc_copies_rewritten = 0
+    rewritten_functions: set[str] = set()
+    for record in records:
+        item = record.get("peephole")
+        if not isinstance(item, Mapping):
+            raise InputError("SR_B4_REPORT: an emitted range has no peephole disposition")
+        if item.get("rewritten") is True:
+            pc_copies_rewritten += 1
+            rewritten_functions.add(str(record["function"]))
+        exact[int(record["rva"])].append(record)
+
+    rewrite_identity_fields = (
+        "version", "rewritten", "rules", "shape", "pc_derived_immediates",
+    )
+    for owners in exact.values():
+        first = owners[0]["peephole"]
+        if any(
+            any(owner["peephole"].get(field) != first.get(field)
+                for field in rewrite_identity_fields)
+            for owner in owners[1:]
+        ):
+            raise InputError("SR_B4_REPORT: shared owners have different rewrites")
+
+    rules: Counter[str] = Counter()
+    families: Counter[str] = Counter()
+    shapes: dict[str, Counter[str]] = defaultdict(Counter)
+    rewritten_exact = 0
+    pc_derived = 0
+    before = after = 0
+    top_before = top_after = top_pcs = 0
+    for owners in exact.values():
+        record = owners[0]
+        item = record["peephole"]
+        # A shared control PC can bind different function-local exits while
+        # retaining the same instruction-template identity.  B4 never rewrites
+        # control ranges.  Count the longest owner conservatively for an exact
+        # PC instead of pretending those function tails have equal size.
+        old = max(int(owner["peephole"]["instructions_before"]) for owner in owners)
+        new = max(int(owner["peephole"]["instructions_after"]) for owner in owners)
+        shape = str(item["shape"])
+        family = str(record.get("instruction", "unknown"))
+        changed = item.get("rewritten") is True
+        before += old
+        after += new
+        families[family] += 1
+        shape_counts = shapes.setdefault(shape, Counter())
+        shape_counts["exact_pcs"] += 1
+        shape_counts["instructions_before"] += old
+        shape_counts["instructions_after"] += new
+        if changed:
+            rewritten_exact += 1
+            shape_counts["rewritten_exact_pcs"] += 1
+        if item.get("pc_derived_immediates"):
+            pc_derived += 1
+        for rule in item.get("rules", ()):
+            rules[str(rule)] += 1
+        if shape in _B4_TOP_SHAPES:
+            top_pcs += 1
+            top_before += old
+            top_after += new
+
+    shape_report = {}
+    for name, values in sorted(shapes.items()):
+        count = values["exact_pcs"]
+        shape_report[name] = {
+            **dict(values),
+            "average_before": values["instructions_before"] / count,
+            "average_after": values["instructions_after"] / count,
+        }
+    top_average = top_after / top_pcs if top_pcs else 0.0
+    return {
+        "schema_version": 1,
+        "version": version,
+        "range_scope": "one_guest_instruction",
+        "promotion": {
+            "exact_pcs": rewritten_exact,
+            "exact_pc_denominator": len(exact),
+            "pc_copies": pc_copies_rewritten,
+            "pc_copy_denominator": len(records),
+            "functions": len(rewritten_functions),
+        },
+        "instructions": {
+            "before": before,
+            "after": after,
+            "saved": before - after,
+            "average_before": before / len(exact) if exact else 0.0,
+            "average_after": after / len(exact) if exact else 0.0,
+        },
+        "rules_exact_pcs": dict(sorted(rules.items())),
+        "families_exact_pcs": dict(sorted(families.items())),
+        "shapes": shape_report,
+        "pc_derived_immediate_exact_pcs": pc_derived,
+        "top_five_gate": {
+            "decision": "PASS" if top_pcs and top_average <= 2.0 else "FAIL",
+            "exact_pcs": top_pcs,
+            "instructions_before": top_before,
+            "instructions_after": top_after,
+            "average_before": top_before / top_pcs if top_pcs else 0.0,
+            "average_after": top_average,
+            "maximum_average": 2.0,
+        },
+    }
+
+
+# --------------------------------------------------------------------------
+# Library driver
+# --------------------------------------------------------------------------
+
+
+def emit_library(
+    library: EmitLibrary,
+    output_dir: Path,
+    *,
+    assemble: bool = True,
+    workers: int | None = None,
+    assembler: str = "aarch64-linux-gnu-as",
+    diagnostic_map: bool = False,
+    peephole_version: str | None = None,
+    progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
+) -> dict[str, Any]:
+    started = time.monotonic()
+    stage = f"sr-b1-{library.name}"
+    worker_count = workers or os.cpu_count() or 1
+    _progress(progress_callback, started=started, stage=stage, phase="load",
+              progress=0.0)
+    functions, plt, shared = load_library_functions(library)
+    eh_analysis = attach_landing_pads(library, functions)
+    census = load_census_instances(library.census)
+    resolver = _Resolver(library, functions, plt, shared)
+    resolver.build()
+    contract = get_sr_contract()
+    validate_sr_contract(contract)
+    registry = product_registry()
+    library_dir = output_dir / library.name
+    function_dir = library_dir / "functions"
+    function_dir.mkdir(parents=True, exist_ok=False)
+
+    # Pass 1 discovers call-target and continuation entries that other
+    # functions need; pass 2 emits every function with the complete sets.
+    total_functions = len(functions)
+    _progress(progress_callback, started=started, stage=stage, phase="discover",
+              progress=5.0, total=total_functions)
+    for completed, function in enumerate(functions, 1):
+        _FunctionEmitter(resolver, function, census, registry, contract).discover()
+        if _progress_due(completed, total_functions):
+            _progress(progress_callback, started=started, stage=stage, phase="discover",
+                      progress=5.0 + 15.0 * completed / total_functions,
+                      completed=completed, total=total_functions)
+    extra_snapshot = {key: set(value) for key, value in resolver.extra_entries.items()}
+    continuation_snapshot = {key: set(value) for key, value in resolver.continuations.items()}
+    catch_snapshot = {function.ordinal: dict(function.catch_pads) for function in functions}
+
+    emitted: list[_Emitted] = []
+    _progress(progress_callback, started=started, stage=stage, phase="emit",
+              progress=20.0, total=total_functions)
+    for completed, function in enumerate(functions, 1):
+        emitted.append(_FunctionEmitter(
+            resolver, function, census, registry, contract,
+            peephole_version=peephole_version,
+        ).emit())
+        if _progress_due(completed, total_functions):
+            _progress(progress_callback, started=started, stage=stage, phase="emit",
+                      progress=20.0 + 20.0 * completed / total_functions,
+                      completed=completed, total=total_functions)
+    if (
+        {key: set(value) for key, value in resolver.extra_entries.items()} != extra_snapshot
+        or {key: set(value) for key, value in resolver.continuations.items()} != continuation_snapshot
+        or {function.ordinal: dict(function.catch_pads) for function in functions} != catch_snapshot
+    ):
+        raise InputError("SR_EMIT_FIXPOINT: entry discovery did not converge in two passes")
+
+    sources: list[Path] = []
+    counters: Counter[str] = Counter()
+    map_records: list[dict[str, Any]] = []
+    _progress(progress_callback, started=started, stage=stage, phase="write",
+              progress=40.0, total=total_functions)
+    for completed, item in enumerate(emitted, 1):
+        path = function_dir / f"{item.symbol}.s"
+        path.write_text(item.text, encoding="utf-8")
+        sources.append(path)
+        counters.update(item.counters)
+        for record in item.records:
+            map_records.append({**record, "symbol": item.symbol})
+        if _progress_due(completed, total_functions):
+            _progress(progress_callback, started=started, stage=stage, phase="write",
+                      progress=40.0 + 10.0 * completed / total_functions,
+                      completed=completed, total=total_functions)
+
+    assembly = {"assembled": 0, "failures": []}
+    if assemble:
+        assembly = _assemble_all(
+            sources,
+            assembler=assembler,
+            workers=workers,
+            progress_callback=lambda completed, total: _progress(
+                progress_callback,
+                started=started,
+                stage=stage,
+                phase="assemble",
+                progress=50.0 + 40.0 * completed / max(1, total),
+                completed=completed,
+                total=total,
+                cpus_active=worker_count,
+                cpus_total=worker_count,
+            ) if _progress_due(completed, total) else None,
+        )
+        if not assembly["failures"]:
+            _attach_host_ranges(
+                function_dir,
+                map_records,
+                progress_callback=lambda completed, total: _progress(
+                    progress_callback,
+                    started=started,
+                    stage=stage,
+                    phase="map",
+                    progress=90.0 + 9.0 * completed / max(1, total),
+                    completed=completed,
+                    total=total,
+                ) if _progress_due(completed, total) else None,
+            )
+            stripped_maps = 0 if diagnostic_map else _strip_instruction_map_sections(function_dir)
+        else:
+            stripped_maps = 0
+    else:
+        stripped_maps = 0
+
+    entries = []
+    for function in functions:
+        for rva, mode, kind in function.entries:
+            entries.append({"guest": resolver.guest(rva), "rva": rva, "mode": mode,
+                            "kind": kind, "symbol": entry_symbol(resolver.guest(rva)),
+                            "function": function.function_id})
+        for rva in sorted(resolver.extra_entries.get(function.ordinal, ())):
+            if rva in resolver.entries:
+                continue
+            entries.append({"guest": resolver.guest(rva), "rva": rva,
+                            "mode": "arm" if resolver.pc_isa[rva] == "A32" else "thumb",
+                            "kind": "call_target_entry",
+                            "symbol": entry_symbol(resolver.guest(rva)),
+                            "function": function.function_id})
+        for rva in sorted(resolver.continuations.get(function.ordinal, ())):
+            entries.append({"guest": resolver.guest(rva), "rva": rva,
+                            "mode": "arm" if resolver.pc_isa[rva] == "A32" else "thumb",
+                            "kind": "continuation",
+                            "symbol": continuation_symbol(resolver.guest(rva)),
+                            "function": function.function_id})
+    entries.sort(key=lambda item: (item["guest"], item["kind"]))
+    landing_pads = pad_records(
+        library.name, library.image_base,
+        (function for function in functions if function.catch_owner),
+        {function.ordinal: item.symbol
+         for function, item in zip(functions, emitted, strict=True)},
+    )
+    with (library_dir / "landing-pads.jsonl").open("w", encoding="utf-8") as handle:
+        for row in landing_pads:
+            handle.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
+    _write_jsonl_gz(library_dir / "sr-map.jsonl.gz", map_records)
+    with (library_dir / "entries.jsonl").open("w", encoding="utf-8") as handle:
+        for entry in entries:
+            handle.write(json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n")
+    function_table = build_function_table(
+        map_records, entries, validate_nonoverlap=False,
+    )
+    write_json(library_dir / "function-table.json", {
+        "schema": "armport_sr_function_table_v1",
+        "schema_version": 1,
+        "library": library.name,
+        "address_basis": "function_object_relative",
+        "functions": function_table,
+    })
+    coverage = _coverage_gate(resolver, functions, map_records)
+    summary = {
+        "schema_version": SR_EMIT_SCHEMA_VERSION,
+        "library": library.name,
+        "image_base": library.image_base,
+        "functions": len(functions),
+        "packet_pcs": sum(len(function.pcs) for function in functions),
+        "mapped_pcs": len(map_records),
+        "unique_guest_pcs": len({record["rva"] for record in map_records}),
+        "shared_tail_copies": sum(1 for record in map_records if record["shared_tail"]),
+        "fallback_lookup_pcs": sum(1 for record in map_records if record["ownership"] != "owned_packet"),
+        "entries": Counter(entry["kind"] for entry in entries),
+        "transfers": dict(sorted(counters.items())),
+        "imports_referenced": len({
+            line.split()[-1] for item in emitted for line in item.text.splitlines()
+            if "sr_thunk_" in line and line.lstrip().startswith(("bl ", "b "))
+        }),
+        "assembly": {"assembled": assembly["assembled"], "failures": len(assembly["failures"]),
+                     "first_failures": assembly["failures"][:5]},
+        "instruction_map": {
+            "product": "embedded" if diagnostic_map else "stripped",
+            "objects_stripped": stripped_maps,
+        },
+        "coverage": coverage,
+        "non_local_control": {
+            **eh_analysis.summary(),
+            "catch_owners": sum(function.catch_owner for function in functions),
+            "pads": dict(sorted(Counter(row["source"] for row in landing_pads).items())),
+        },
+        "source_digest": stable_digest({
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sources
+        }),
+    }
+    if peephole_version is not None:
+        summary["peephole"] = _peephole_summary(map_records, peephole_version)
+    summary["entries"] = dict(sorted(summary["entries"].items()))
+    summary["decision"] = (
+        "PASS" if coverage["status"] == "passed" and not assembly["failures"]
+        and (assembly["assembled"] == len(sources) or not assemble) else "FAIL"
+    )
+    if (
+        peephole_version is not None
+        and summary["peephole"]["top_five_gate"]["decision"] != "PASS"
+    ):
+        summary["decision"] = "FAIL"
+    write_json(library_dir / "emit-summary.json", summary)
+    _progress(progress_callback, started=started, stage=stage, phase="complete",
+              progress=100.0, completed=total_functions, total=total_functions)
+    return summary
+
+
+def attach_landing_pads(library: EmitLibrary, functions: Sequence[_Function]):
+    """Bind the LSDA landing pads of one library to its packets (SR-C4)."""
+
+    analysis = analyze_exception_tables(library.source)
+    for ordinal, pads in bind_landing_pads(analysis, functions).items():
+        function = functions[ordinal]
+        if function.ordinal != ordinal:
+            raise InputError("SR_EMIT_PAD: packet ordinals are not positional")
+        function.catch_pads.update({pad: "lsda" for pad in pads})
+    return analysis
+
+
+def _coverage_gate(
+    resolver: _Resolver, functions: Sequence[_Function], records: Sequence[Mapping[str, Any]]
+) -> dict[str, Any]:
+    per_pc: dict[int, list[str]] = defaultdict(list)
+    for record in records:
+        per_pc[record["rva"]].append(record["function"])
+    expected = {pc.rva for function in functions for pc in function.pcs}
+    duplicates_outside_shared = [
+        rva for rva, owners in per_pc.items()
+        if len(owners) > 1 and not resolver.in_shared_tail(rva)
+    ]
+    repeated_in_one_function = [
+        rva for rva, owners in per_pc.items() if len(owners) != len(set(owners))
+    ]
+    missing = expected - set(per_pc)
+    status = "passed" if not (duplicates_outside_shared or repeated_in_one_function or missing) else "failed"
+    return {
+        "status": status,
+        "packet_pcs": len(expected),
+        "mapped_unique_pcs": len(per_pc),
+        "missing": len(missing),
+        "duplicates_outside_shared_tail": len(duplicates_outside_shared),
+        "repeated_within_function": len(repeated_in_one_function),
+    }
+
+
+def _assemble_one(arguments: tuple[str, str, str]) -> tuple[str, str | None]:
+    assembler, source, output = arguments
+    completed = subprocess.run(
+        [assembler, "-march=armv8-a", "-o", output, source],
+        check=False, capture_output=True, text=True,
+    )
+    if completed.returncode:
+        detail = next((line for line in completed.stderr.splitlines() if "Error" in line),
+                      completed.stderr.strip()[:200])
+        return source, detail
+    return source, None
+
+
+def _assemble_all(
+    sources: Sequence[Path],
+    *,
+    assembler: str,
+    workers: int | None,
+    progress_callback: Callable[[int, int], object] | None = None,
+) -> dict[str, Any]:
+    executable = shutil.which(assembler)
+    if executable is None:
+        raise ToolchainError(f"SR_EMIT_ASSEMBLER_MISSING: {assembler}")
+    jobs = [(executable, str(path), str(path.with_suffix(".o"))) for path in sources]
+    failures: list[dict[str, str]] = []
+    if progress_callback is not None:
+        progress_callback(0, len(jobs))
+    with ThreadPoolExecutor(max_workers=workers or os.cpu_count() or 1) as pool:
+        futures = [pool.submit(_assemble_one, job) for job in jobs]
+        for completed, future in enumerate(as_completed(futures), 1):
+            source, detail = future.result()
+            if detail is not None:
+                failures.append({"source": Path(source).name, "error": detail})
+            if progress_callback is not None:
+                progress_callback(completed, len(jobs))
+    failures.sort(key=lambda item: item["source"])
+    return {"assembled": len(jobs) - len(failures), "failures": failures}
+
+
+def _strip_instruction_map_sections(function_dir: Path) -> int:
+    """Remove the full map from product objects after host ranges are bound."""
+
+    objcopy = next(
+        (shutil.which(name) for name in (
+            "aarch64-linux-gnu-objcopy", "llvm-objcopy", "objcopy",
+        ) if shutil.which(name) is not None),
+        None,
+    )
+    if objcopy is None:
+        raise ToolchainError("SR_C7_STRIP: no objcopy is available")
+    objects = sorted(function_dir.glob("*.o"))
+    for path in objects:
+        completed = subprocess.run(
+            [objcopy, "--remove-section=.sr_map", str(path)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if completed.returncode:
+            detail = completed.stderr.strip().splitlines()[-1:] or ["objcopy failed"]
+            raise ToolchainError(f"SR_C7_STRIP: {path.name}: {detail[0]}")
+    return len(objects)
+
+
+def _attach_host_ranges(
+    function_dir: Path,
+    records: list[dict[str, Any]],
+    *,
+    progress_callback: Callable[[int, int], object] | None = None,
+) -> None:
+    """Read each object's .sr_map section and bind host offsets to the records."""
+
+    by_symbol: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        by_symbol[record["symbol"]].append(record)
+    if progress_callback is not None:
+        progress_callback(0, len(by_symbol))
+    for completed, (symbol, items) in enumerate(by_symbol.items(), 1):
+        with (function_dir / f"{symbol}.o").open("rb") as handle:
+            elf = ELFFile(handle)
+            section = elf.get_section_by_name(".sr_map")
+            if section is None:
+                raise ToolchainError(f"SR_EMIT_MAP: {symbol}.o has no .sr_map")
+            for section_index, candidate in enumerate(elf.iter_sections()):
+                if isinstance(candidate, RelocationSection) and candidate.num_relocations():
+                    if elf.get_section(candidate["sh_info"]).name == ".sr_map":
+                        raise ToolchainError(f"SR_EMIT_MAP: {symbol}.o map needs relocation")
+            data = section.data()
+        if len(data) != 20 * len(items):
+            raise ToolchainError(f"SR_EMIT_MAP: {symbol}.o map size differs")
+        for index, record in enumerate(items):
+            chunk = data[20 * index:20 * index + 20]
+            guest = int.from_bytes(chunk[0:4], "little")
+            if guest != record["guest_pc"]:
+                raise ToolchainError(f"SR_EMIT_MAP: {symbol}.o map order differs")
+            record["host_start"] = int.from_bytes(chunk[8:12], "little")
+            record["host_end"] = int.from_bytes(chunk[12:16], "little")
+        if progress_callback is not None:
+            progress_callback(completed, len(by_symbol))
+
+
+def _write_jsonl_gz(path: Path, records: Iterable[Mapping[str, Any]]) -> None:
+    with gzip.GzipFile(path, "wb", mtime=0) as raw:
+        for record in records:
+            raw.write((json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8"))
+
+
+def run_sr_emit(
+    libraries: Sequence[EmitLibrary],
+    output_dir: Path,
+    *,
+    workers: int | None = None,
+    link_kit_build_id: str | None = None,
+    linked_images: Mapping[str, Path] | None = None,
+    diagnostic_map: bool = False,
+    peephole_version: str | None = None,
+    progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
+) -> dict[str, Any]:
+    if peephole_version is not None:
+        require_peephole_version(peephole_version)
+    output_dir = output_dir.resolve()
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise InputError(f"SR_EMIT_OUTPUT: output namespace is not empty: {output_dir}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    library_values = tuple(libraries)
+    _progress(progress_callback, started=started, stage="sr-b1-emit", phase="planning",
+              progress=0.0, total=len(library_values))
+    summaries = []
+    for index, library in enumerate(library_values):
+        def report_library(event: Mapping[str, Any], *, offset: int = index) -> object | None:
+            if progress_callback is None:
+                return None
+            value = dict(event)
+            local = float(value.get("progress", 0.0))
+            value["total_progress_all_tasks"] = (
+                (offset + local / 100.0) * 100.0 / len(library_values)
+            )
+            return progress_callback(value)
+
+        summaries.append(emit_library(
+            library,
+            output_dir,
+            workers=workers,
+            diagnostic_map=diagnostic_map,
+            peephole_version=peephole_version,
+            progress_callback=report_library,
+        ))
+    report = {
+        "schema_version": SR_EMIT_SCHEMA_VERSION,
+        "libraries": summaries,
+        "decision": "PASS" if all(item["decision"] == "PASS" for item in summaries) else "FAIL",
+    }
+    if report["decision"] == "PASS" and link_kit_build_id is not None:
+        report["symbolizer"] = write_symbolizer_artifact(
+            {item["library"]: output_dir / item["library"] for item in summaries},
+            output_dir / "link-kit",
+            build_id=link_kit_build_id,
+            linked_images=linked_images,
+        )
+    write_json(output_dir / "sr-emit-summary.json", report)
+    _progress(progress_callback, started=started, stage="sr-b1-emit", phase="complete",
+              progress=100.0, completed=len(library_values), total=len(library_values))
+    return report

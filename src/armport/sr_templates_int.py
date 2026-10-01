@@ -8,8 +8,8 @@ stand in for value-bearing instruction fields.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Any
 
 from capstone import CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_LITTLE_ENDIAN, CS_MODE_THUMB, Cs
@@ -95,13 +95,31 @@ class _Decoded:
     condition: str | None
 
 
-@lru_cache(maxsize=2)
+_DECODER_LOCAL = threading.local()
+
+
 def _decoder(thumb: bool) -> Cs:
+    """Return an ISA decoder owned by the calling thread.
+
+    Capstone handles and the instruction-detail objects they produce are not a
+    cross-thread replay boundary.  Qualification shards decode concurrently,
+    and a process-global cached handle allowed one shard's ``disasm`` call to
+    disturb another shard while it was still consuming operand details.
+    """
+
+    decoders = getattr(_DECODER_LOCAL, "decoders", None)
+    if decoders is None:
+        decoders = {}
+        _DECODER_LOCAL.decoders = decoders
+    cached = decoders.get(thumb)
+    if cached is not None:
+        return cached
     decoder = Cs(
         CS_ARCH_ARM,
         (CS_MODE_THUMB if thumb else CS_MODE_ARM) | CS_MODE_LITTLE_ENDIAN,
     )
     decoder.detail = True
+    decoders[thumb] = decoder
     return decoder
 
 

@@ -1,0 +1,292 @@
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from armport.errors import InputError
+from armport.sr_module import (
+    ModuleBoundary,
+    ModuleLibrary,
+    ModuleTrampoline,
+    _g2g_requires_dispatch,
+    _is_weak_absent_binding,
+    _module_progress,
+    _render_m0_stubs,
+    load_product_module_inputs,
+    render_library_tables,
+)
+from armport.sr_product import load_product_profile
+
+
+def _write_json(path: Path, value: object) -> None:
+    path.write_text(json.dumps(value, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _emit(root: Path, name: str, guest: int) -> Path:
+    directory = root / name
+    directory.mkdir()
+    symbol = f"sr_f_{guest:08x}"
+    (directory / "entries.jsonl").write_text(
+        json.dumps({
+            "function": name,
+            "guest": guest,
+            "kind": "primary_function_entry",
+            "mode": "arm",
+            "rva": guest & 0x0fff_ffff,
+            "symbol": symbol,
+        }, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    _write_json(directory / "function-table.json", {"functions": [{
+        "symbol": symbol,
+        "host_start": 0,
+        "host_end": 12,
+        "guest_entry": guest,
+    }]})
+    return directory
+
+
+class SrModuleTableTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('aarch64-linux-gnu-as'), 'AArch64 assembler required')
+    def test_runtime_map_uses_actual_host_order_across_guest_images(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            first=_emit(root,'first',0x14001000)
+            second=_emit(root,'second',0x16001000)
+            source=root/'translated.s'
+            source.write_text('.text\n.globl sr_f_16001000\n.type sr_f_16001000,%function\n'
+                'sr_f_16001000: nop\nnop\nret\n.size sr_f_16001000,.-sr_f_16001000\n'
+                '.globl sr_f_14001000\n.type sr_f_14001000,%function\n'
+                'sr_f_14001000: nop\nnop\nret\n.size sr_f_14001000,.-sr_f_14001000\n')
+            translated=root/'translated.o'
+            subprocess.run(['aarch64-linux-gnu-as','-o',translated,source],check=True,capture_output=True)
+            library=ModuleLibrary('libfixture.so',first,(),emit_dirs=(second,))
+            assembly,_=render_library_tables(library,build_id='test',expected_libraries=('libfixture.so',),
+                text_begin='begin',text_end='end',translated=translated)
+            rows=assembly.split('sr_library_tables_functions:\n')[1].split('sr_library_tables_ranges:')[0]
+            self.assertLess(rows.index('sr_f_16001000'),rows.index('sr_f_14001000'))
+            # An object missing a declared owner cannot supply a partial map.
+            source.write_text('.text\n.globl unrelated\n.type unrelated,%function\nunrelated: ret\n')
+            subprocess.run(['aarch64-linux-gnu-as','-o',translated,source],check=True,capture_output=True)
+            with self.assertRaisesRegex(InputError,'mapped function absent'):
+                render_library_tables(library,build_id='test',expected_libraries=('libfixture.so',),
+                    text_begin='begin',text_end='end',translated=translated)
+
+    def test_module_progress_reports_later_stage_phase(self) -> None:
+        events: list[dict[str, object]] = []
+        _module_progress(
+            events.append,
+            started=0.0,
+            phase="linux-m0",
+            progress=75.0,
+            completed=1,
+            total=2,
+        )
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["stage"], "sr-c5-module")
+        self.assertEqual(events[0]["phase"], "linux-m0")
+        self.assertEqual(events[0]["items_completed"], 1)
+        self.assertEqual(events[0]["items_total"], 2)
+
+        events.clear()
+        _module_progress(
+            events.append,
+            started=0.0,
+            stage="sr-c5-android-audit",
+            phase="libraries",
+            progress=50.0,
+        )
+        self.assertEqual(events[0]["stage"], "sr-c5-android-audit")
+
+    def test_m0_stubs_record_imports_and_model_heap_contracts(self) -> None:
+        assembly, names = _render_m0_stubs("libMBExpMobile.so", {"trampolines": [
+            {"image": "libMBExpMobile.so", "symbol": "malloc",
+             "thunk_symbol": "sr_thunk_malloc"},
+            {"image": "libMBExpMobile.so", "symbol": "calloc",
+             "thunk_symbol": "sr_thunk_calloc"},
+            {"image": "libMBExpMobile.so", "symbol": "mallocx",
+             "thunk_symbol": "sr_thunk_mallocx"},
+            {"image": "libMBExpMobile.so", "symbol": "abort",
+             "thunk_symbol": "sr_thunk_abort"},
+            {"image": "libfmodex.so", "symbol": "free",
+             "thunk_symbol": "sr_thunk_free"},
+        ]})
+        self.assertEqual(names, ("malloc", "calloc", "mallocx", "abort"))
+        self.assertIn("sr_c5_m0_stub_hits_libMBExpMobile_so", assembly)
+        self.assertIn("strb w16, [x17, #0]", assembly)
+        self.assertIn("bl sr_rt_heap_malloc", assembly)
+        self.assertIn("bl sr_rt_heap_calloc", assembly)
+        self.assertIn("stp q4, q5, [sp, #32]", assembly)
+        self.assertIn("sr_thunk_mallocx:\n", assembly)
+        self.assertIn("sr_thunk_mallocx:\n    adrp", assembly)
+        self.assertIn("mov w0, wzr", assembly)
+        self.assertIn("sr_thunk_abort:\n", assembly)
+        self.assertIn("brk #2", assembly)
+        self.assertNotIn("sr_thunk_free:", assembly)
+
+    def test_m0_stub_with_invalid_symbol_fails_closed(self) -> None:
+        with self.assertRaisesRegex(InputError, "invalid thunk symbol"):
+            _render_m0_stubs("libfmodex.so", {"trampolines": [{
+                "image": "libfmodex.so", "symbol": "bad",
+                "thunk_symbol": "not valid",
+            }]})
+
+    def test_m0_hit_bitmap_handles_offsets_beyond_store_immediate(self) -> None:
+        assembly, names = _render_m0_stubs("libanother.so", {"trampolines": [
+            {"image": "libanother.so", "symbol": f"unused_{index}",
+             "thunk_symbol": f"sr_thunk_unused_{index}"}
+            for index in range(4097)
+        ]})
+        self.assertEqual(len(names), 4097)
+        self.assertIn("strb w16, [x17, #4095]", assembly)
+        self.assertNotIn("strb w16, [x17, #4096]", assembly)
+        self.assertIn("movz x16, #4096\n    movk x16, #0, lsl #16\n    add x17, x17, x16", assembly)
+
+    def test_m0_empty_import_owner_needs_no_hit_bitmap(self) -> None:
+        assembly, names = _render_m0_stubs("libempty.so", {"trampolines": []})
+        self.assertEqual(names, ())
+        self.assertNotIn(".zero 0", assembly)
+        self.assertNotIn("sr_c5_m0_stub_hits", assembly)
+
+    def test_build_config_resolves_paths_from_its_own_directory(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sr-module-config-") as temporary:
+            root = Path(temporary)
+            config = root / "config.json"
+            _write_json(config, {
+                "schema": "armport_sr_c5_build_config_v1",
+                "emit_root": "inputs/emit",
+                "support_emit_dir": "inputs/support-emit",
+                "prelink_dir": "inputs/prelink",
+                "mb_source": "inputs/mb.so",
+                "fmod_source": "inputs/fmod.so",
+                "support_source": "inputs/support.so",
+                "boundary_ledger": "inputs/ledger.json",
+                "thunk_kit": "inputs/thunks",
+                "build_id": "test-build",
+            })
+            loaded = load_product_module_inputs(config)
+        self.assertEqual(loaded.images["libMBExpMobile.so"]["emit_dir"], root / "inputs/emit/libMBExpMobile.so")
+        self.assertEqual(loaded.build_id, "test-build")
+
+    def test_build_config_schema_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sr-module-config-") as temporary:
+            config = Path(temporary) / "config.json"
+            _write_json(config, {"schema": "unexpected"})
+            with self.assertRaisesRegex(InputError, "schema differs"):
+                load_product_module_inputs(config)
+
+    def test_reverse_g2g_uses_dispatch_without_adding_a_dependency(self) -> None:
+        self.assertFalse(_g2g_requires_dispatch(
+            "libMBExpMobile.so", "libfmodex.so", load_product_profile(),
+        ))
+        self.assertFalse(_g2g_requires_dispatch(
+            "libfmodex.so", "libfmodex.so", load_product_profile(),
+        ))
+        self.assertFalse(_g2g_requires_dispatch(
+            "libMBExpMobile.so", "sr_guest_support", load_product_profile(),
+        ))
+        self.assertTrue(_g2g_requires_dispatch(
+            "libfmodex.so", "libMBExpMobile.so", load_product_profile(),
+        ))
+
+    def test_unknown_g2g_product_edge_fails_closed(self) -> None:
+        with self.assertRaisesRegex(InputError, "unsupported product edge"):
+            _g2g_requires_dispatch("libfmodex.so", "libunexpected.so", load_product_profile())
+
+    def test_explicit_null_weak_import_is_a_supported_trap_stub(self) -> None:
+        self.assertTrue(_is_weak_absent_binding(
+            {"class": "WEAK_ABSENT", "guest_address": 0}, label="lib:weak",
+        ))
+        self.assertFalse(_is_weak_absent_binding(
+            {"class": "HLE_DIRECT", "guest_address": 0x800000}, label="lib:ordinary",
+        ))
+
+    def test_non_null_weak_absent_binding_fails_closed(self) -> None:
+        with self.assertRaisesRegex(InputError, "not null-bound"):
+            _is_weak_absent_binding(
+                {"class": "WEAK_ABSENT", "guest_address": 4}, label="lib:bad",
+            )
+
+    def test_product_owner_combines_emissions_boundary_and_trampolines(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sr-module-") as temporary:
+            root = Path(temporary)
+            fmod = _emit(root, "fmod", 0x14001000)
+            support = _emit(root, "support", 0x16001000)
+            boundary = root / "boundary.bin"
+            boundary.write_bytes(b"boundary")
+            library = ModuleLibrary(
+                "libfmodex.so",
+                fmod,
+                (),
+                emit_dirs=(support,),
+                boundary=ModuleBoundary(boundary, 0x00010000),
+                trampolines=(
+                    ModuleTrampoline(0x00800008, "sr_thunk_malloc"),
+                    ModuleTrampoline(0x00800018, "sr_thunk_memcpy"),
+                ),
+            )
+            assembly, summary = render_library_tables(
+                library,
+                build_id="test-build",
+                expected_libraries=("libMBExpMobile.so", "libfmodex.so"),
+                text_begin="sr_text_begin",
+                text_end="sr_text_end",
+            )
+
+        self.assertEqual(summary["dispatch_functions"], 2)
+        self.assertEqual(summary["dispatch_trampolines"], 2)
+        self.assertEqual(summary["function_map"], 2)
+        self.assertEqual(summary["boundary_bytes"], 8)
+        self.assertIn(".protected sr_f_14001000", assembly)
+        self.assertIn(".protected sr_f_16001000", assembly)
+        self.assertIn(".word 0x00800008", assembly)
+        self.assertIn(".word sr_thunk_malloc - sr_library_tables_anchor", assembly)
+        self.assertIn(".word 0x16001000", assembly)
+        self.assertIn("sr_library_tables_boundary_bytes:", assembly)
+
+    def test_trampoline_collision_with_function_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sr-module-") as temporary:
+            emit = _emit(Path(temporary), "image", 0x10001000)
+            library = ModuleLibrary(
+                "libMBExpMobile.so",
+                emit,
+                (),
+                trampolines=(ModuleTrampoline(0x10001000, "sr_thunk_bad"),),
+            )
+            with self.assertRaisesRegex(InputError, "duplicate entry"):
+                render_library_tables(
+                    library,
+                    build_id="test-build",
+                    expected_libraries=("libMBExpMobile.so",),
+                    text_begin="sr_text_begin",
+                    text_end="sr_text_end",
+                )
+
+    def test_overlapping_importer_slots_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sr-module-") as temporary:
+            emit = _emit(Path(temporary), "image", 0x10001000)
+            library = ModuleLibrary(
+                "libMBExpMobile.so",
+                emit,
+                (),
+                trampolines=(
+                    ModuleTrampoline(0x00800000, "sr_thunk_a", size=16),
+                    ModuleTrampoline(0x00800008, "sr_thunk_b"),
+                ),
+            )
+            with self.assertRaisesRegex(InputError, "guest ranges overlap"):
+                render_library_tables(
+                    library,
+                    build_id="test-build",
+                    expected_libraries=("libMBExpMobile.so",),
+                    text_begin="sr_text_begin",
+                    text_end="sr_text_end",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

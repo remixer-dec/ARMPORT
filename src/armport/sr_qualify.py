@@ -36,7 +36,6 @@ from .sr_target_exec import (
     NativeTargetExecutor,
     SrLandingPad,
     SrMappedPage,
-    SrMappedPage,
     SrObservation,
     assemble_template,
     build_native_executor,
@@ -50,6 +49,7 @@ from .sr_template_core import (
 from .sr_vectors import (
     NativeVectorGenerator,
     SR_VECTOR_GENERATOR_VERSION,
+    SrControlVectorProfile,
     SrMemoryVectorProfile,
     SrVectorInstance,
     build_native_vector_generator,
@@ -57,8 +57,9 @@ from .sr_vectors import (
 
 
 SR_QUALIFICATION_SCHEMA_VERSION: Final = 1
-SR_ORACLE_EXECUTION_SEMANTICS_VERSION: Final = 10
+SR_ORACLE_EXECUTION_SEMANTICS_VERSION: Final = 11
 SR_ORACLE_ADDRESS_RESERVATION_ATTEMPTS: Final = 3
+SR_ORACLE_TRANSPORT_ATTEMPTS: Final = 3
 SR_ORACLE_HTTP_RESPONSE_BYTES: Final = 8 * 1024 * 1024
 # Oracle results are returned as hexadecimal JSON text.  Leave a bounded
 # envelope allowance so the encoded response cannot exceed the worker's HTTP
@@ -68,6 +69,23 @@ SR_OUTCOME_SIGNAL: Final = 3
 PAGE_SIZE: Final = 4096
 PILOT_CENSUS_IDENTITY: Final = "sr-0.4-census-fmodex-v2-accepted"
 PILOT_ACCEPTED_PC_COUNT: Final = 98_016
+_CACHE_IDENTITY_CONCURRENCY: Final = 2
+_CACHE_IDENTITY_PRODUCT_BINDINGS: Final = (
+    {
+        "census_identity": "sr-0.4-census-fmodex-v2-accepted",
+        "library": "libfmodex.so",
+        "qualification_class": "accepted",
+        "accepted_pc_count": 98_016,
+        "fallback_pc_count": 0,
+    },
+    {
+        "census_identity": "sr-0.4-census-mbexp-v4-canonical-structural",
+        "library": "libMBExpMobile.so",
+        "qualification_class": "accepted",
+        "accepted_pc_count": 840_289,
+        "fallback_pc_count": 0,
+    },
+)
 
 SAFE_PILOT_MNEMONICS: Final = frozenset({
     "adc", "add", "and", "asr", "bic", "clz", "cmn", "cmp", "eor",
@@ -86,6 +104,53 @@ class _SrOracleTransportError(InputError):
     """A retryable connection failure at the authenticated oracle boundary."""
 
 
+def _cache_compatible_capability_identity(capabilities: Mapping[str, Any]) -> str:
+    """Recover the established product-only cache boundary, fail closed.
+
+    Older installed workers included every independently admitted census in
+    their published identity. Those additions do not change execution of the
+    two product censuses, but the published identity must still authenticate
+    either that complete legacy body or the repaired product-only body before
+    cache-only replay can reuse the established identity.
+    """
+
+    published = capabilities.get("capability_identity")
+    if not isinstance(published, str) or not published:
+        raise InputError("SR_ORACLE_CLIENT: capability identity is invalid")
+    advertised = capabilities.get("census_bindings")
+    if advertised is None:
+        return published
+    if not isinstance(advertised, list) or not all(
+        isinstance(item, dict) for item in advertised
+    ):
+        raise InputError("SR_ORACLE_CLIENT: census capability identity is invalid")
+    product_libraries = {
+        str(item["library"]) for item in _CACHE_IDENTITY_PRODUCT_BINDINGS
+    }
+    selected = tuple(
+        item for item in advertised if item.get("library") in product_libraries
+    )
+    if selected != _CACHE_IDENTITY_PRODUCT_BINDINGS:
+        raise InputError("SR_ORACLE_CLIENT: product census identity boundary differs")
+
+    body = {
+        key: value for key, value in capabilities.items()
+        if key not in {"capability_identity", "worker_session_generation"}
+    }
+    limits = body.get("limits")
+    if not isinstance(limits, dict):
+        raise InputError("SR_ORACLE_CLIENT: capability identity limits are invalid")
+    identity_limits = dict(limits)
+    identity_limits["max_concurrency"] = _CACHE_IDENTITY_CONCURRENCY
+    legacy_body = {**body, "limits": identity_limits}
+    product_body = {**legacy_body, "census_bindings": list(selected)}
+    legacy_identity = stable_digest(legacy_body)
+    product_identity = stable_digest(product_body)
+    if published not in {legacy_identity, product_identity}:
+        raise InputError("SR_ORACLE_CLIENT: capability identity body differs")
+    return product_identity
+
+
 @dataclass(frozen=True, slots=True)
 class SrOracleCensusBinding:
     """One device-admitted census class carried on every oracle request."""
@@ -95,6 +160,10 @@ class SrOracleCensusBinding:
     accepted_pc_count: int
     fallback_pc_count: int = 0
     qualification_class: str = "accepted"
+    # Host-side relocation from the source ELF's link address to the fixed
+    # guest window. It is deliberately absent from the worker binding record:
+    # the encoded batch already commits every relocated PC and mapped page.
+    link_address_bias: int = 0
 
     def __post_init__(self) -> None:
         if (
@@ -103,8 +172,17 @@ class SrOracleCensusBinding:
             or self.qualification_class != "accepted"
             or self.accepted_pc_count <= 0
             or self.fallback_pc_count != 0
+            or not 0 <= self.link_address_bias <= 0xFFFF_FFFF
         ):
             raise InputError("SR_ORACLE_BINDING: census binding is invalid")
+
+    def guest_pc(self, link_pc: int) -> int:
+        if type(link_pc) is not int or not 0 <= link_pc <= 0xFFFF_FFFF:
+            raise InputError("SR_ORACLE_BINDING: census PC is invalid")
+        value = link_pc + self.link_address_bias
+        if value > 0xFFFF_FFFF:
+            raise InputError("SR_ORACLE_BINDING: relocated census PC overflows")
+        return value
 
     def to_record(self) -> dict[str, object]:
         return {
@@ -114,6 +192,36 @@ class SrOracleCensusBinding:
             "accepted_pc_count": self.accepted_pc_count,
             "fallback_pc_count": self.fallback_pc_count,
         }
+
+
+def canonical_census_bindings(
+    censuses: Sequence[Path],
+    bindings: Mapping[str, SrOracleCensusBinding],
+    *,
+    reason_prefix: str,
+) -> tuple[tuple[str, Path], ...]:
+    """Bind an explicit non-empty census cohort to admitted worker classes.
+
+    Campaign scope is the supplied cohort, so admitting a new image cannot
+    silently enlarge an already accepted campaign. Unknown, duplicate, empty,
+    and mixed-library census inputs still fail closed.
+    """
+
+    by_library: dict[str, Path] = {}
+    for path in censuses:
+        if not path.is_file():
+            raise InputError(f"{reason_prefix}: census is missing: {path}")
+        first = next(read_jsonl(path), None)
+        library = first.get("library") if isinstance(first, Mapping) else None
+        if library not in bindings:
+            raise InputError(f"{reason_prefix}: census has no canonical library binding")
+        name = str(library)
+        if name in by_library:
+            raise InputError(f"{reason_prefix}: duplicate canonical library census")
+        by_library[name] = path
+    if not by_library:
+        raise InputError(f"{reason_prefix}: at least one canonical census is required")
+    return tuple((name, by_library[name]) for name in sorted(by_library))
 
 
 PILOT_CENSUS_BINDING: Final = SrOracleCensusBinding(
@@ -146,10 +254,12 @@ class SrQualificationCase:
     host_landings: tuple[SrLandingPad, ...] = ()
     memory_vector_profile: SrMemoryVectorProfile | None = None
     seed_device_exclusive_monitor: bool = False
+    control_vector_profile: SrControlVectorProfile | None = None
 
     def oracle_instance(self) -> SrOracleInstance:
         isa = {"A32": 1, "T16": 2, "T32": 3}[self.template_instance.isa]
         profile = self.memory_vector_profile
+        control = self.control_vector_profile
         return SrOracleInstance(
             instance_id=self.instance_id,
             guest_pc=self.guest_pc,
@@ -168,6 +278,10 @@ class SrQualificationCase:
             memory_index_value=0 if profile is None else profile.index_value,
             memory_minimum_alignment=1 if profile is None else profile.minimum_alignment,
             seed_exclusive_monitor=self.seed_device_exclusive_monitor,
+            control_profile_kind=0 if control is None else control.profile_kind,
+            control_register_a=0 if control is None else control.register_a,
+            control_register_b=None if control is None else control.register_b,
+            control_isa_policy=0 if control is None else control.isa_policy_code,
         )
 
     def vector_instance(self) -> SrVectorInstance:
@@ -308,6 +422,7 @@ def qualify_oracle_result(
         states = vector_generator.generate(
             case.vector_instance(), case.vector_seed, 0, case.vector_count,
             memory_profile=case.memory_vector_profile,
+            control_profile=case.control_vector_profile,
         )
         assembled = (
             assembled_templates.get(case.instance_id)
@@ -582,7 +697,7 @@ class SrOracleHttpClient:
     ):
         if not endpoint or not token:
             raise InputError("SR_ORACLE_CLIENT: endpoint and token are required")
-        if cache_read_policy not in {"reuse", "fresh"}:
+        if cache_read_policy not in {"reuse", "fresh", "cache-only"}:
             raise InputError("SR_ORACLE_CLIENT: cache-read policy is invalid")
         self.endpoint = endpoint.rstrip("/")
         self.token = token
@@ -591,7 +706,10 @@ class SrOracleHttpClient:
         self.cache_read_policy = cache_read_policy
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.capabilities = self._request("GET", "/v1/sr-oracle/capabilities")
-        if not self.capabilities.get("job_submission_available"):
+        if (
+            not self.capabilities.get("job_submission_available")
+            and cache_read_policy != "cache-only"
+        ):
             raise InputError("SR_ORACLE_CLIENT: device oracle is not ready")
         if self.capabilities.get("vector_generator_version") != SR_VECTOR_GENERATOR_VERSION:
             raise InputError("SR_ORACLE_CLIENT: vector-generator capability is stale")
@@ -611,6 +729,24 @@ class SrOracleHttpClient:
         advertised = self.capabilities.get("census_bindings")
         if advertised is not None and self.census_binding.to_record() not in advertised:
             raise InputError("SR_ORACLE_CLIENT: census binding is not admitted by the device")
+        published_identity = self.capabilities.get("capability_identity")
+        if cache_read_policy == "cache-only":
+            compatible_identity = _cache_compatible_capability_identity(
+                self.capabilities
+            )
+            # Fresh evidence is written under the authenticated identity
+            # published by the live worker.  Older product evidence predates
+            # independent census additions and uses the authenticated
+            # product-only projection.  Cache-only replay may read either
+            # immutable boundary, but never submits or rewrites a record.
+            self.cache_capability_identity = compatible_identity
+            self.cache_capability_identities = tuple(dict.fromkeys((
+                published_identity,
+                compatible_identity,
+            )))
+        else:
+            self.cache_capability_identity = published_identity
+            self.cache_capability_identities = (published_identity,)
 
     @property
     def max_concurrency(self) -> int:
@@ -634,6 +770,14 @@ class SrOracleHttpClient:
             if full_observations
             else 64 * 1024 * 1024
         )
+        advertised_limits = self.capabilities.get("limits")
+        advertised_output_limit = (
+            advertised_limits.get("max_output_bytes")
+            if isinstance(advertised_limits, dict)
+            else None
+        )
+        if type(advertised_output_limit) is int and advertised_output_limit >= 64:
+            native_output_limit = min(native_output_limit, advertised_output_limit)
         batch = encode_oracle_batch(
             tuple(case.oracle_instance() for case in cases),
             tuple(pages),
@@ -646,7 +790,6 @@ class SrOracleHttpClient:
             "oracle_abi_version": self.capabilities.get("oracle_abi_version"),
             "vector_generator_version": SR_VECTOR_GENERATOR_VERSION,
             "execution_semantics_version": SR_ORACLE_EXECUTION_SEMANTICS_VERSION,
-            "capability_identity": self.capabilities.get("capability_identity"),
             "full_observations": full_observations,
             "instances": [
                 {
@@ -674,6 +817,18 @@ class SrOracleHttpClient:
                         if case.seed_device_exclusive_monitor
                         else {}
                     ),
+                    **(
+                        {}
+                        if case.control_vector_profile is None
+                        else {
+                            "control_vector_profile": {
+                                "kind": case.control_vector_profile.kind,
+                                "register_a": case.control_vector_profile.register_a,
+                                "register_b": case.control_vector_profile.register_b,
+                                "isa_policy": case.control_vector_profile.isa_policy,
+                            }
+                        }
+                    ),
                 }
                 for case in cases
             ],
@@ -690,7 +845,7 @@ class SrOracleHttpClient:
                     "guest_address": landing.guest_address,
                     "isa": landing.isa,
                     "outcome": landing.outcome,
-                    "control_aux": landing.control_aux,
+                    "owner_instance_id": landing.owner_instance_id,
                 }
                 for landing in landings
             ],
@@ -701,20 +856,47 @@ class SrOracleHttpClient:
         # cache boundary.
         if full_observations and native_output_limit != 64 * 1024 * 1024:
             key_body["max_output_bytes"] = native_output_limit
-        cache_key = stable_digest(key_body)
-        cached = (
-            self._load_cache(cache_key, cases, full_observations)
-            if self.cache_read_policy == "reuse"
-            else None
-        )
-        if cached is not None:
-            return cached, True, 0.0
+        identity_key_bodies = tuple({
+            **key_body,
+            "capability_identity": identity,
+        } for identity in self.cache_capability_identities)
+        cache_key = stable_digest(identity_key_bodies[0])
+        if self.cache_read_policy in {"reuse", "cache-only"}:
+            cache_keys = []
+            for candidate_body in identity_key_bodies:
+                candidate_key = stable_digest(candidate_body)
+                cache_keys.append(candidate_key)
+                if full_observations and native_output_limit != 64 * 1024 * 1024:
+                    # The transport-bound full artifact was added after
+                    # earlier full-result records were published. Preserve
+                    # that legacy identity as a read-only fallback; binding
+                    # validation still authenticates the requested batch.
+                    legacy_body = dict(candidate_body)
+                    legacy_body.pop("max_output_bytes", None)
+                    legacy_key = stable_digest(legacy_body)
+                    if legacy_key != candidate_key:
+                        cache_keys.append(legacy_key)
+            for candidate_key in cache_keys:
+                cached = self._load_cache(candidate_key, cases, full_observations)
+                if cached is not None:
+                    return cached, True, 0.0
+        if self.cache_read_policy == "cache-only":
+            raise InputError(
+                "SR_ORACLE_CACHE_ONLY: required device result is missing"
+            )
 
         started = time.monotonic()
-        raw = self._submit(batch, run_label, cache_key)
+        raw = self._submit(
+            batch, run_label, cache_key,
+            max_output_bytes=native_output_limit,
+        )
         elapsed = time.monotonic() - started
         parsed = parse_oracle_output(raw)
-        _validate_oracle_binding(cases, parsed, require_full=full_observations)
+        try:
+            _validate_oracle_binding(cases, parsed, require_full=full_observations)
+        except InputError:
+            self._append_cache(cache_key, raw, rejected=True)
+            raise
         self._append_cache(cache_key, raw)
         return parsed, False, elapsed
 
@@ -734,14 +916,16 @@ class SrOracleHttpClient:
             return parsed
         return None
 
-    def _append_cache(self, cache_key: str, raw: bytes) -> None:
-        base = self.cache_dir / f"{cache_key}.bin"
+    def _append_cache(self, cache_key: str, raw: bytes, *, rejected: bool = False) -> None:
+        parent = self.cache_dir / "rejected" if rejected else self.cache_dir
+        parent.mkdir(parents=True, exist_ok=True)
+        base = parent / f"{cache_key}.bin"
         if not base.exists():
             target = base
         else:
             ordinal = 1
             while True:
-                target = self.cache_dir / f"{cache_key}.recovery-{ordinal:04d}.bin"
+                target = parent / f"{cache_key}.recovery-{ordinal:04d}.bin"
                 if not target.exists():
                     break
                 ordinal += 1
@@ -761,8 +945,28 @@ class SrOracleHttpClient:
                 pass
             raise
 
-    def _submit(self, batch: bytes, run_label: str, cache_key: str) -> bytes:
-        artifact_identity = f"sr-a4-oracle-{cache_key}"
+    def _submit(
+        self,
+        batch: bytes,
+        run_label: str,
+        cache_key: str,
+        *,
+        max_output_bytes: int | None = None,
+    ) -> bytes:
+        if max_output_bytes is None:
+            advertised_limits = self.capabilities.get("limits")
+            advertised_output_limit = (
+                advertised_limits.get("max_output_bytes")
+                if isinstance(advertised_limits, dict)
+                else None
+            )
+            max_output_bytes = 64 * 1024 * 1024
+            if type(advertised_output_limit) is int and advertised_output_limit >= 64:
+                max_output_bytes = min(max_output_bytes, advertised_output_limit)
+        # The uploaded bytes are an immutable transport artifact.  Bind its
+        # identity to the actual batch so a previously rejected upload with
+        # the same semantic cache key cannot conflict after a limit change.
+        artifact_identity = f"sr-a4-oracle-{hashlib.sha256(batch).hexdigest()}"
         artifact = {
             "reference": {
                 "kind": "runtime_artifact",
@@ -772,7 +976,7 @@ class SrOracleHttpClient:
             },
             "content_hex": batch.hex(),
         }
-        self._request("POST", "/v1/artifacts", artifact)
+        self._request_idempotent("POST", "/v1/artifacts", artifact)
         body: dict[str, Any] = {
             "schema_version": 1,
             "provider_profile": "a32_instance_batch_v1",
@@ -789,13 +993,13 @@ class SrOracleHttpClient:
             ).to_record(),
             "limits": {
                 "max_batch_bytes": len(batch),
-                "max_output_bytes": 64 * 1024 * 1024,
+                "max_output_bytes": max_output_bytes,
                 "max_wall_time_ms": 300_000,
             },
             "run_label": run_label,
         }
         body["request_identity"] = stable_digest(body)
-        submission = self._request("POST", "/v1/sr-oracle/jobs", body)
+        submission = self._request_idempotent("POST", "/v1/sr-oracle/jobs", body)
         request_identity = body["request_identity"]
         job_id = submission.get("job_id")
         if (
@@ -804,48 +1008,53 @@ class SrOracleHttpClient:
             or not job_id
         ):
             raise InputError("SR_ORACLE_CLIENT: job submission binding is invalid")
-        deadline = time.monotonic() + 330
-        while time.monotonic() < deadline:
-            status = self._bounded_job_get(
-                f"/v1/sr-oracle/jobs/{job_id}", deadline=deadline,
-            )
-            if (
-                status.get("request_identity") != request_identity
-                or status.get("job_id") != job_id
-            ):
-                raise InputError("SR_ORACLE_CLIENT: job status binding is invalid")
-            if status.get("state") in {"completed", "failed", "cancelled"}:
-                if status.get("state") != "completed":
-                    reason = status.get("reason_code", "ORACLE_JOB_FAILED")
-                    raise InputError(f"SR_ORACLE_CLIENT: job failed with {reason}")
-                result = self._bounded_job_get(
-                    f"/v1/sr-oracle/jobs/{job_id}/result", deadline=deadline,
-                )
-                if (
-                    result.get("request_identity") != request_identity
-                    or result.get("job_id") != job_id
-                    or result.get("status") != "completed"
-                    or not isinstance(result.get("output_hex"), str)
-                ):
-                    raise InputError("SR_ORACLE_CLIENT: job result binding is invalid")
-                return bytes.fromhex(result["output_hex"])
-            time.sleep(0.1)
-        raise InputError("SR_ORACLE_CLIENT: job exceeded the bounded polling deadline")
+        terminal = self._request_idempotent(
+            "POST",
+            f"/v1/sr-oracle/jobs/{job_id}/wait",
+            {"timeout_ms": body["limits"]["max_wall_time_ms"] + 5000},
+            timeout=(body["limits"]["max_wall_time_ms"] + 15_000) / 1000,
+        )
+        if (
+            terminal.get("request_identity") != request_identity
+            or terminal.get("job_id") != job_id
+            or terminal.get("status") != "completed"
+            or not isinstance(terminal.get("output_hex"), str)
+        ):
+            reason = terminal.get("reason_code", "ORACLE_JOB_FAILED")
+            label = terminal.get("short_label")
+            detail = f" ({label[:120]})" if isinstance(label, str) else ""
+            raise InputError(f"SR_ORACLE_CLIENT: job did not complete: {reason}{detail}")
+        try:
+            raw = bytes.fromhex(terminal["output_hex"])
+        except ValueError as failure:
+            raise InputError("SR_ORACLE_CLIENT: result encoding is invalid") from failure
+        if terminal.get("output_bytes") != len(raw):
+            raise InputError("SR_ORACLE_CLIENT: result size binding is invalid")
+        return raw
 
-    def _bounded_job_get(self, path: str, *, deadline: float) -> dict[str, Any]:
-        """Retry an idempotent job read without extending the frozen deadline."""
+    def _request_idempotent(
+        self,
+        method: str,
+        path: str,
+        value: object | None = None,
+        *,
+        timeout: float = 20.0,
+    ) -> dict[str, Any]:
+        """Recover a lost response without changing or polling the request.
 
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise InputError("SR_ORACLE_CLIENT: job exceeded the bounded polling deadline")
+        These POSTs are immutable and request-identity bound by the worker.
+        Repeating one after transport loss therefore recovers the retained
+        response (or the same active job); protocol failures are deliberately
+        not retried.
+        """
+
+        for attempt in range(SR_ORACLE_TRANSPORT_ATTEMPTS):
             try:
-                return self._request("GET", path, timeout=min(20.0, remaining))
+                return self._request(method, path, value, timeout=timeout)
             except _SrOracleTransportError:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise InputError("SR_ORACLE_CLIENT: job exceeded the bounded polling deadline")
-                time.sleep(min(0.1, remaining))
+                if attempt + 1 == SR_ORACLE_TRANSPORT_ATTEMPTS:
+                    raise
+        raise AssertionError("unreachable transport retry state")
 
     def _request(
         self,
@@ -1027,7 +1236,14 @@ def _validate_oracle_binding(
     allow_partial_observations: bool = False,
 ) -> None:
     if result.status != SR_ORACLE_OK:
-        raise InputError(f"SR_QUALIFY_EVIDENCE: oracle status is {result.status}")
+        detail = f" instance={result.failure_instance_id}"
+        if result.failure_vector_index is not None:
+            detail += f" vector={result.failure_vector_index}"
+        if result.failure_difference_categories:
+            detail += " differences=" + ",".join(result.failure_difference_categories)
+        raise InputError(
+            f"SR_QUALIFY_EVIDENCE: oracle status is {result.status}{detail}"
+        )
     expected = {case.instance_id: case.vector_count for case in cases}
     actual = {item.instance_id: item.observation_count for item in result.instances}
     if actual != expected:
@@ -1230,6 +1446,6 @@ def _shared_oracle_landings(
     unique: dict[tuple[int, int, int, int], SrOracleLanding] = {}
     for case in cases:
         for landing in case.oracle_landings:
-            key = (landing.guest_address, landing.isa, landing.outcome, landing.control_aux)
+            key = (landing.guest_address, landing.isa, landing.outcome, landing.owner_instance_id)
             unique[key] = landing
     return tuple(unique[key] for key in sorted(unique))

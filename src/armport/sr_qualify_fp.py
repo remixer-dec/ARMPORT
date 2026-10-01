@@ -24,12 +24,14 @@ from .sr_device_oracle import (
     SR_ORACLE_PAGE_WRITE,
     SrOraclePage,
 )
+from .sr_peephole import PeepholeTemplateRegistry, qualification_summary
 from .sr_qualify import (
     SrOracleHttpClient,
     SrQualificationCase,
     SrQualificationExecution,
     SrQualificationRun,
     build_form_ledger,
+    canonical_census_bindings,
     publish_qualification_run,
     qualify_with_oracle_client,
     require_same_oracle_worker_session,
@@ -37,8 +39,11 @@ from .sr_qualify import (
 from .sr_qualify_int import (
     FMODEX_INTEGER_BINDING,
     MBEXP_INTEGER_BINDING,
+    C4_FIXTURE_INTEGER_BINDING,
+    SUPPORT_INTEGER_BINDING,
     _assemble_cases,
     _condition_code,
+    select_complete_campaign_shards,
 )
 from .sr_qualify_mem import (
     DATA_PAGES,
@@ -47,6 +52,7 @@ from .sr_qualify_mem import (
     MAX_SHARD_VECTORS,
     _GuestImage,
     _core_register_number,
+    _data_page_contents,
     _instruction_pages,
     _patched_host_pages,
 )
@@ -60,7 +66,10 @@ from .sr_vectors import NativeVectorGenerator, SrMemoryVectorProfile, build_nati
 
 FP_BINDINGS: Final = {
     binding.library: binding
-    for binding in (MBEXP_INTEGER_BINDING, FMODEX_INTEGER_BINDING)
+    for binding in (
+        MBEXP_INTEGER_BINDING, FMODEX_INTEGER_BINDING, SUPPORT_INTEGER_BINDING,
+        C4_FIXTURE_INTEGER_BINDING,
+    )
 }
 INSTANCE_VECTORS: Final = 80
 FORM_REPRESENTATIVE_VECTORS: Final = 4_096
@@ -87,11 +96,11 @@ def build_fp_qualification_plan(censuses: Sequence[Path]) -> FpQualificationPlan
     raw_cases: list[SrQualificationCase] = []
     fallback_pc = 0
     ordinal = 0
-    seen_libraries: set[str] = set()
     registry = fp_template_registry()
-    for path in censuses:
-        if not path.is_file():
-            raise InputError(f"SR_A7_PLAN: census is missing: {path}")
+    selected = canonical_census_bindings(
+        censuses, FP_BINDINGS, reason_prefix="SR_A7_PLAN",
+    )
+    for expected_library, path in selected:
         for record in read_jsonl(path):
             form = record.get("form_key")
             if not isinstance(form, dict):
@@ -100,9 +109,8 @@ def build_fp_qualification_plan(censuses: Sequence[Path]) -> FpQualificationPlan
             if mnemonic not in FP_MNEMONICS:
                 continue
             library = str(record.get("library", ""))
-            if library not in FP_BINDINGS:
-                raise InputError("SR_A7_PLAN: FP record has an unbound library")
-            seen_libraries.add(library)
+            if library != expected_library:
+                raise InputError("SR_A7_PLAN: census mixes admitted libraries")
             ownership = record.get("ownership_pc_counts")
             pc_count = record.get("pc_count")
             if not isinstance(ownership, dict) or type(pc_count) is not int:
@@ -118,8 +126,9 @@ def build_fp_qualification_plan(censuses: Sequence[Path]) -> FpQualificationPlan
             if not isinstance(exemplars, list) or not exemplars or type(exemplars[0]) is not int:
                 raise InputError("SR_A7_PLAN: exemplar is malformed")
             ordinal += 1
+            guest_pc = FP_BINDINGS[expected_library].guest_pc(exemplars[0])
             instance = TemplateInstance.from_census_record(record)
-            context = TemplateContext.create(ordinal, guest_pc=exemplars[0])
+            context = TemplateContext.create(ordinal, guest_pc=guest_pc)
             emitted = registry.emit(instance, context)
             if emitted.trap_code is not None:
                 raise InputError("SR_A7_PLAN: accepted FP instance emits a trap")
@@ -136,7 +145,7 @@ def build_fp_qualification_plan(censuses: Sequence[Path]) -> FpQualificationPlan
             condition = _condition_code(instance.it_cond)
             raw_cases.append(SrQualificationCase(
                 instance_id=ordinal,
-                guest_pc=exemplars[0],
+                guest_pc=guest_pc,
                 vector_seed=(0xA700_0000_0000_0000 + ordinal * 0x10001) & 0xFFFF_FFFF_FFFF_FFFF,
                 vector_count=INSTANCE_VECTORS,
                 template_instance=instance,
@@ -147,9 +156,6 @@ def build_fp_qualification_plan(censuses: Sequence[Path]) -> FpQualificationPlan
                 it_mask=8 if condition is not None else 0,
                 memory_vector_profile=profile,
             ))
-    if seen_libraries != set(FP_BINDINGS):
-        raise InputError("SR_A7_PLAN: both canonical libraries are required")
-
     representative_forms: set[str] = set()
     cases: list[SrQualificationCase] = []
     for case in raw_cases:
@@ -164,6 +170,8 @@ def build_fp_qualification_plan(censuses: Sequence[Path]) -> FpQualificationPlan
 
 def select_fp_canary(
     plan: FpQualificationPlan,
+    *,
+    require_all_strata: bool = True,
 ) -> tuple[tuple[SrQualificationCase, ...], Mapping[str, int]]:
     """Select representatives for every present A7 failure and execution shape."""
 
@@ -199,10 +207,11 @@ def select_fp_canary(
     selected: dict[int, SrQualificationCase] = {}
     labels: dict[str, int] = {}
     for label, predicate in predicates:
-        matches = [case for case in plan.cases if predicate(case)]
-        if not matches:
-            raise InputError(f"SR_A7_CANARY: required stratum is absent: {label}")
-        case = matches[0]
+        case = next((item for item in plan.cases if predicate(item)), None)
+        if case is None:
+            if require_all_strata:
+                raise InputError(f"SR_A7_CANARY: required stratum is absent: {label}")
+            continue
         selected[case.instance_id] = replace(case, vector_count=CANARY_VECTORS)
         labels[label] = case.instance_id
     return tuple(selected[key] for key in sorted(selected)), dict(sorted(labels.items()))
@@ -213,18 +222,25 @@ def shard_fp_cases(cases: Sequence[SrQualificationCase]) -> tuple[tuple[SrQualif
     current: list[SrQualificationCase] = []
     vectors = 0
     library: str | None = None
-    pages: set[int] = set()
-    ordered = sorted(cases, key=lambda c: (c.template_instance.library, min(_case_pages(c)), c.instance_id))
+    base_pages = set(DATA_PAGES)
+    pages: set[int] = set(base_pages)
+    pages_by_id = {case.instance_id: _case_pages(case) for case in cases}
+    ordered = sorted(
+        cases,
+        key=lambda c: (
+            c.template_instance.library, min(pages_by_id[c.instance_id]), c.instance_id,
+        ),
+    )
     for case in ordered:
-        case_pages = _case_pages(case)
+        case_pages = pages_by_id[case.instance_id]
         if current and (
             case.template_instance.library != library
             or len(current) >= MAX_SHARD_INSTANCES
             or vectors + case.vector_count > MAX_SHARD_VECTORS
-            or len(pages | case_pages | set(DATA_PAGES)) > MAX_SHARD_PAGES
+            or len(pages | case_pages) > MAX_SHARD_PAGES
         ):
             shards.append(tuple(current))
-            current, vectors, pages = [], 0, set()
+            current, vectors, pages = [], 0, set(base_pages)
         library = case.template_instance.library
         current.append(case)
         vectors += case.vector_count
@@ -237,24 +253,60 @@ def shard_fp_cases(cases: Sequence[SrQualificationCase]) -> tuple[tuple[SrQualif
 def run_fp_qualification(
     *, endpoint: str, token: str, censuses: Sequence[Path], images: Mapping[str, Path],
     cache_dir: Path, output_dir: Path, phase: str, cache_read_policy: str = "reuse",
+    peephole_version: str | None = None,
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
     workers: int | None = None,
 ) -> dict[str, Any]:
     if phase not in {"canary", "campaign"}:
         raise InputError("SR_A7_RUN: phase must be canary or campaign")
-    if set(images) != set(FP_BINDINGS):
-        raise InputError("SR_A7_RUN: source images must bind both canonical libraries")
+    if peephole_version is not None and cache_read_policy != "cache-only":
+        raise InputError("SR_B4_HOST_ONLY: peephole replay requires cache-only evidence")
+    selected = dict(canonical_census_bindings(
+        censuses, FP_BINDINGS, reason_prefix="SR_A7_RUN",
+    ))
+    if set(images) != set(selected):
+        raise InputError("SR_A7_RUN: source images must match the admitted census cohort")
     run_namespace = output_dir.name
     if len(run_namespace) > 48 or re.fullmatch(r"[A-Za-z0-9._-]+", run_namespace) is None:
         raise InputError("SR_A7_RUN: output namespace is not a valid oracle run label")
     started = time.monotonic()
     _progress(progress_callback, stage=f"sr-a7-fp-{phase}", phase="planning", progress=0.0)
     plan = build_fp_qualification_plan(censuses)
-    cases, strata = select_fp_canary(plan) if phase == "canary" else (plan.cases, {})
-    shards = shard_fp_cases(cases)
+    campaign_shards = shard_fp_cases(plan.cases)
+    campaign_shard_ordinals: tuple[int, ...] = ()
+    if phase == "canary":
+        representatives, strata = select_fp_canary(
+            plan,
+            require_all_strata=set(selected) == {
+                "libMBExpMobile.so", "libfmodex.so",
+            },
+        )
+        if peephole_version is not None:
+            shards, campaign_shard_ordinals = select_complete_campaign_shards(
+                campaign_shards,
+                tuple(case.instance_id for case in representatives),
+            )
+            cases = tuple(case for shard in shards for case in shard)
+        else:
+            cases = representatives
+            shards = shard_fp_cases(cases)
+    else:
+        cases, strata = plan.cases, {}
+        shards = campaign_shards
     planned_vectors = sum(case.vector_count for case in cases)
+    base_registry = fp_template_registry()
+    peephole = (
+        qualification_summary(cases, base_registry, version=peephole_version)
+        if peephole_version is not None else None
+    )
+    if peephole is not None:
+        peephole["evidence_policy"] = "cache-only"
+    registry = (
+        PeepholeTemplateRegistry(base_registry, peephole_version)
+        if peephole_version is not None else base_registry
+    )
     output_dir.mkdir(parents=True, exist_ok=False)
-    write_json(output_dir / "qualification-plan.json", {
+    plan_record = {
         "schema": "sr_a7_fp_qualification_plan_v1",
         "phase": phase,
         "instances": len(cases),
@@ -263,11 +315,70 @@ def run_fp_qualification(
         "shards": len(shards),
         "held_out_fallback_pc": plan.held_out_fallback_pc,
         "strata": strata,
-        "libraries": [FP_BINDINGS[name].to_record() for name in sorted(FP_BINDINGS)],
-    })
+        "libraries": [FP_BINDINGS[name].to_record() for name in sorted(selected)],
+    }
+    if peephole is not None:
+        plan_record["peephole"] = peephole
+        if phase == "canary":
+            plan_record["cache_identity_cohort"] = {
+                "policy": "complete_campaign_shards_v1",
+                "campaign_shard_ordinals": list(campaign_shard_ordinals),
+                "representative_instances": sorted(strata.values()),
+            }
+    write_json(output_dir / "qualification-plan.json", plan_record)
 
-    guest_images = {name: _GuestImage(path) for name, path in images.items()}
-    registry = fp_template_registry()
+    # A census cohort may contain no FP/NEON instances (the SR-C1 support
+    # image is one such cohort). Publish the statically proved empty family
+    # as a zero-denominator campaign without contacting the device.
+    if not cases:
+        run = SrQualificationRun(
+            ledger=build_form_ledger((), ()),
+            mismatches=(),
+            status_counts={},
+            host_seconds=0.0,
+        )
+        report = publish_qualification_run(
+            output_dir,
+            run,
+            cache_hits=0,
+            cache_misses=0,
+            oracle_seconds=0.0,
+            gate_name=f"sr-a7-fp-{phase}",
+            precreated_output=True,
+        )
+        report.update({
+            "planned_instances": 0,
+            "planned_exact_pc": 0,
+            "planned_shards": 0,
+            "executed_shards": 0,
+            "held_out_fallback_pc": plan.held_out_fallback_pc,
+            "workers": 0,
+            "wall_seconds": time.monotonic() - started,
+            "empty_family": True,
+        })
+        if peephole is not None:
+            report["peephole"] = peephole
+        write_json(output_dir / "qualification-summary.json", report)
+        _progress(
+            progress_callback,
+            stage=f"sr-a7-fp-{phase}",
+            phase="complete",
+            progress=100.0,
+            items_completed=0,
+            items_total=0,
+            cache_hits=0,
+            cache_misses=0,
+            cpus_active=0,
+            cpus_total=1,
+        )
+        return report
+
+    guest_images = {
+        name: _GuestImage(
+            path, link_address_bias=FP_BINDINGS[name].link_address_bias,
+        )
+        for name, path in images.items()
+    }
     records: list[dict[str, Any]] = []
     mismatches: list[dict[str, Any]] = []
     status_counts: Counter[str] = Counter()
@@ -309,13 +420,17 @@ def run_fp_qualification(
                         writable=bool(page.permissions & SR_ORACLE_PAGE_WRITE),
                     ) for page in pages
                 )
+                base_host_page_index = {
+                    page.guest_address: page for page in base_host_pages
+                }
                 assembled = _assemble_cases(shard, registry)
                 return qualify_with_oracle_client(
                     clients[library], shard, registry=registry, vector_generator=vectors,
                     target_executor=executor, pages=pages,
                     run_label=f"{run_namespace}-s{shard_index:04d}",
                     assembled_templates=assembled,
-                    host_pages_for_case=lambda case, base=base_host_pages: _patched_host_pages(case, base),
+                    host_pages_for_case=lambda case, base=base_host_pages,
+                    index=base_host_page_index: _patched_host_pages(case, base, index),
                     host_lock=host_lock,
                 )
 
@@ -384,6 +499,8 @@ def run_fp_qualification(
         "workers": worker_count,
         "wall_seconds": time.monotonic() - started,
     })
+    if peephole is not None:
+        report["peephole"] = peephole
     if stopped or len(executed_cases) != len(cases):
         report["decision"] = "STOP"
     write_json(output_dir / "qualification-summary.json", report)
@@ -406,7 +523,7 @@ def _fp_pages(cases: Sequence[SrQualificationCase], image: _GuestImage) -> tuple
     pages = []
     for address in sorted(all_pages):
         if address in DATA_PAGES:
-            contents = bytes((offset * 37 + (address >> 12)) & 0xFF for offset in range(4096))
+            contents = _data_page_contents(address)
             permissions = SR_ORACLE_PAGE_READ | SR_ORACLE_PAGE_WRITE
         else:
             contents = image.page(address)

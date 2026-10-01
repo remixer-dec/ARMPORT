@@ -197,13 +197,13 @@ class SrQualificationTests(unittest.TestCase):
             "worker_session_generation": 1,
             "limits": {
                 "max_address_reservation_attempts": 3,
-                "max_concurrency": 2,
+                "max_concurrency": 4,
             },
         }
         with tempfile.TemporaryDirectory() as temporary:
             with patch.object(SrOracleHttpClient, "_request", return_value=capabilities):
                 client = SrOracleHttpClient("http://device", "token", Path(temporary))
-            self.assertEqual(client.max_concurrency, 2)
+            self.assertEqual(client.max_concurrency, 4)
             client.capabilities["limits"]["max_concurrency"] = 0
             with self.assertRaisesRegex(InputError, "advertised concurrency is invalid"):
                 _ = client.max_concurrency
@@ -283,6 +283,276 @@ class SrQualificationTests(unittest.TestCase):
         submit.assert_called_once()
         append.assert_called_once()
 
+    def test_cache_only_policy_stops_without_submitting_device_work(self) -> None:
+        capabilities = {
+            "job_submission_available": False,
+            "vector_generator_version": SR_VECTOR_GENERATOR_VERSION,
+            "execution_semantics_version": sr_qualify.SR_ORACLE_EXECUTION_SEMANTICS_VERSION,
+            "oracle_abi_version": 1,
+            "provider_identity": "worker",
+            "capability_identity": "revision-4",
+            "worker_session_generation": 1,
+            "limits": {"max_address_reservation_attempts": 3},
+        }
+        instance = TemplateInstance(
+            "A32", bytes.fromhex("0000a0e1"), None,
+            {"isa": "A32", "base_mnemonic": "nop"}, "fixture.so",
+        )
+        case = SrQualificationCase(
+            1, 0x00100000, 7, 16, instance, instance.form_key, 1, 0,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(SrOracleHttpClient, "_request", return_value=capabilities):
+                client = SrOracleHttpClient(
+                    "http://device", "token", Path(temporary),
+                    cache_read_policy="cache-only",
+                )
+            with (
+                patch.object(client, "_load_cache", return_value=None) as load,
+                patch.object(client, "_submit") as submit,
+            ):
+                with self.assertRaisesRegex(InputError, "required device result is missing"):
+                    client.execute((case,), (), full_observations=False, run_label="host-only")
+        load.assert_called_once()
+        submit.assert_not_called()
+
+    def test_cache_only_policy_returns_an_existing_record(self) -> None:
+        capabilities = {
+            "job_submission_available": False,
+            "vector_generator_version": SR_VECTOR_GENERATOR_VERSION,
+            "execution_semantics_version": sr_qualify.SR_ORACLE_EXECUTION_SEMANTICS_VERSION,
+            "oracle_abi_version": 1,
+            "provider_identity": "worker",
+            "capability_identity": "revision-4",
+            "worker_session_generation": 1,
+            "limits": {"max_address_reservation_attempts": 3},
+        }
+        instance = TemplateInstance(
+            "A32", bytes.fromhex("0000a0e1"), None,
+            {"isa": "A32", "base_mnemonic": "nop"}, "fixture.so",
+        )
+        case = SrQualificationCase(
+            1, 0x00100000, 7, 16, instance, instance.form_key, 1, 0,
+        )
+        result = SrOracleBatchResult(
+            status=SR_ORACLE_OK,
+            elapsed_nanoseconds=1,
+            vector_runs=16,
+            failure_instance_id=0,
+            instances=(SrOracleInstanceResult(1, 0, 16, 0, bytes(32)),),
+            observations=(),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(SrOracleHttpClient, "_request", return_value=capabilities):
+                client = SrOracleHttpClient(
+                    "http://device", "token", Path(temporary),
+                    cache_read_policy="cache-only",
+                )
+            with (
+                patch.object(client, "_load_cache", return_value=result) as load,
+                patch.object(client, "_submit") as submit,
+            ):
+                observed, cache_hit, elapsed = client.execute(
+                    (case,), (), full_observations=False, run_label="host-only",
+                )
+        self.assertIs(observed, result)
+        self.assertTrue(cache_hit)
+        self.assertEqual(elapsed, 0.0)
+        load.assert_called_once()
+        submit.assert_not_called()
+
+    def test_cache_only_uses_authenticated_product_capability_boundary(self) -> None:
+        product_bindings = [
+            dict(item) for item in sr_qualify._CACHE_IDENTITY_PRODUCT_BINDINGS
+        ]
+        support_binding = {
+            "census_identity": "sr-0.4-census-support-v1-accepted",
+            "library": "libsr_guest_support.so",
+            "qualification_class": "accepted",
+            "accepted_pc_count": 278,
+            "fallback_pc_count": 0,
+        }
+        body = {
+            "job_submission_available": True,
+            "vector_generator_version": SR_VECTOR_GENERATOR_VERSION,
+            "execution_semantics_version": sr_qualify.SR_ORACLE_EXECUTION_SEMANTICS_VERSION,
+            "oracle_abi_version": 1,
+            "provider_identity": "worker",
+            "limits": {
+                "max_address_reservation_attempts": 3,
+                "max_concurrency": 4,
+            },
+            "census_bindings": product_bindings + [support_binding],
+        }
+        identity_body = {
+            **body,
+            "limits": {**body["limits"], "max_concurrency": 2},
+        }
+        capabilities = {
+            **body,
+            "capability_identity": sr_qualify.stable_digest(identity_body),
+            "worker_session_generation": 1,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(SrOracleHttpClient, "_request", return_value=capabilities):
+                client = SrOracleHttpClient(
+                    "http://device", "token", Path(temporary),
+                    cache_read_policy="cache-only",
+                )
+        product_body = {**identity_body, "census_bindings": product_bindings}
+        self.assertEqual(
+            client.cache_capability_identity,
+            sr_qualify.stable_digest(product_body),
+        )
+        self.assertEqual(
+            client.cache_capability_identities,
+            (
+                capabilities["capability_identity"],
+                sr_qualify.stable_digest(product_body),
+            ),
+        )
+
+        capabilities["capability_identity"] = "tampered"
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(SrOracleHttpClient, "_request", return_value=capabilities):
+                with self.assertRaisesRegex(InputError, "identity body differs"):
+                    SrOracleHttpClient(
+                        "http://device", "token", Path(temporary),
+                        cache_read_policy="cache-only",
+                    )
+
+    def test_cache_only_reads_fresh_live_identity_before_compatible_identity(self) -> None:
+        product_bindings = [
+            dict(item) for item in sr_qualify._CACHE_IDENTITY_PRODUCT_BINDINGS
+        ]
+        support_binding = {
+            "census_identity": "sr-0.4-census-support-v1-accepted",
+            "library": "libsr_guest_support.so",
+            "qualification_class": "accepted",
+            "accepted_pc_count": 278,
+            "fallback_pc_count": 0,
+        }
+        body = {
+            "job_submission_available": True,
+            "vector_generator_version": SR_VECTOR_GENERATOR_VERSION,
+            "execution_semantics_version": sr_qualify.SR_ORACLE_EXECUTION_SEMANTICS_VERSION,
+            "oracle_abi_version": 1,
+            "provider_identity": "worker",
+            "limits": {
+                "max_address_reservation_attempts": 3,
+                "max_concurrency": 4,
+            },
+            "census_bindings": product_bindings + [support_binding],
+        }
+        identity_body = {
+            **body,
+            "limits": {**body["limits"], "max_concurrency": 2},
+        }
+        capabilities = {
+            **body,
+            "capability_identity": sr_qualify.stable_digest(identity_body),
+            "worker_session_generation": 1,
+        }
+        instance = TemplateInstance(
+            "A32", bytes.fromhex("0000a0e1"), None,
+            {"isa": "A32", "base_mnemonic": "nop"}, "fixture.so",
+        )
+        case = SrQualificationCase(
+            1, 0x00100000, 7, 16, instance, instance.form_key, 1, 0,
+        )
+        result = SrOracleBatchResult(
+            status=SR_ORACLE_OK,
+            elapsed_nanoseconds=1,
+            vector_runs=16,
+            failure_instance_id=0,
+            instances=(SrOracleInstanceResult(1, 0, 16, 0, bytes(32)),),
+            observations=(),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(SrOracleHttpClient, "_request", return_value=capabilities):
+                client = SrOracleHttpClient(
+                    "http://device", "token", Path(temporary),
+                    cache_read_policy="cache-only",
+                )
+            with (
+                patch.object(client, "_load_cache", return_value=result) as load,
+                patch.object(client, "_submit") as submit,
+            ):
+                observed, hit, elapsed = client.execute(
+                    (case,), (), full_observations=False, run_label="fresh-live",
+                )
+        self.assertIs(observed, result)
+        self.assertTrue(hit)
+        self.assertEqual(elapsed, 0.0)
+        load.assert_called_once()
+        submit.assert_not_called()
+
+    def test_cache_only_falls_back_to_compatible_identity(self) -> None:
+        product_bindings = [
+            dict(item) for item in sr_qualify._CACHE_IDENTITY_PRODUCT_BINDINGS
+        ]
+        support_binding = {
+            "census_identity": "sr-0.4-census-support-v1-accepted",
+            "library": "libsr_guest_support.so",
+            "qualification_class": "accepted",
+            "accepted_pc_count": 278,
+            "fallback_pc_count": 0,
+        }
+        body = {
+            "job_submission_available": True,
+            "vector_generator_version": SR_VECTOR_GENERATOR_VERSION,
+            "execution_semantics_version": sr_qualify.SR_ORACLE_EXECUTION_SEMANTICS_VERSION,
+            "oracle_abi_version": 1,
+            "provider_identity": "worker",
+            "limits": {
+                "max_address_reservation_attempts": 3,
+                "max_concurrency": 4,
+            },
+            "census_bindings": product_bindings + [support_binding],
+        }
+        identity_body = {
+            **body,
+            "limits": {**body["limits"], "max_concurrency": 2},
+        }
+        capabilities = {
+            **body,
+            "capability_identity": sr_qualify.stable_digest(identity_body),
+            "worker_session_generation": 1,
+        }
+        instance = TemplateInstance(
+            "A32", bytes.fromhex("0000a0e1"), None,
+            {"isa": "A32", "base_mnemonic": "nop"}, "fixture.so",
+        )
+        case = SrQualificationCase(
+            1, 0x00100000, 7, 16, instance, instance.form_key, 1, 0,
+        )
+        result = SrOracleBatchResult(
+            status=SR_ORACLE_OK,
+            elapsed_nanoseconds=1,
+            vector_runs=16,
+            failure_instance_id=0,
+            instances=(SrOracleInstanceResult(1, 0, 16, 0, bytes(32)),),
+            observations=(),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(SrOracleHttpClient, "_request", return_value=capabilities):
+                client = SrOracleHttpClient(
+                    "http://device", "token", Path(temporary),
+                    cache_read_policy="cache-only",
+                )
+            with (
+                patch.object(client, "_load_cache", side_effect=(None, result)) as load,
+                patch.object(client, "_submit") as submit,
+            ):
+                observed, hit, elapsed = client.execute(
+                    (case,), (), full_observations=False, run_label="compatible",
+                )
+        self.assertIs(observed, result)
+        self.assertTrue(hit)
+        self.assertEqual(elapsed, 0.0)
+        self.assertEqual(load.call_count, 2)
+        submit.assert_not_called()
+
     def test_full_observation_request_is_transport_bounded(self) -> None:
         capabilities = {
             "job_submission_available": True,
@@ -317,6 +587,52 @@ class SrQualificationTests(unittest.TestCase):
             ):
                 client.execute((case,), (), full_observations=True, run_label="full")
         self.assertEqual(encode.call_args.kwargs["max_output_bytes"], SR_ORACLE_FULL_OUTPUT_BYTES)
+
+    def test_full_cache_reads_legacy_key_without_transport_limit(self) -> None:
+        capabilities = {
+            "job_submission_available": True,
+            "vector_generator_version": SR_VECTOR_GENERATOR_VERSION,
+            "execution_semantics_version": sr_qualify.SR_ORACLE_EXECUTION_SEMANTICS_VERSION,
+            "oracle_abi_version": 1,
+            "provider_identity": "worker",
+            "capability_identity": "revision-4",
+            "worker_session_generation": 1,
+            "limits": {
+                "max_address_reservation_attempts": 3,
+                "max_output_bytes": 4_186_112,
+            },
+        }
+        case = SrQualificationCase(
+            1, 0x00100000, 7, 16,
+            TemplateInstance(
+                "A32", bytes.fromhex("0000a0e1"), None,
+                {"isa": "A32", "base_mnemonic": "nop"}, "fixture.so",
+            ),
+            {"isa": "A32", "base_mnemonic": "nop"}, 1, 0,
+        )
+        result = SrOracleBatchResult(
+            SR_ORACLE_OK, 1, 32, 0,
+            (SrOracleInstanceResult(1, 0, 16, 0, bytes(32)),),
+            tuple(SrOracleObservation(1, index, _observation()) for index in range(16)),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(SrOracleHttpClient, "_request", return_value=capabilities):
+                client = SrOracleHttpClient(
+                    "http://device", "token", Path(temporary),
+                    cache_read_policy="cache-only",
+                )
+            with (
+                patch.object(client, "_load_cache", side_effect=(None, result)) as load,
+                patch.object(client, "_submit") as submit,
+            ):
+                observed, hit, elapsed = client.execute(
+                    (case,), (), full_observations=True, run_label="legacy-full",
+                )
+        self.assertIs(observed, result)
+        self.assertTrue(hit)
+        self.assertEqual(elapsed, 0.0)
+        self.assertEqual(load.call_count, 2)
+        submit.assert_not_called()
 
     def test_first_digest_mismatch_is_the_only_full_evidence_request(self) -> None:
         cases = tuple(
@@ -459,7 +775,7 @@ class SrQualificationTests(unittest.TestCase):
                 (case,), replace(complete, vector_runs=17), require_full=False
             )
 
-    def test_oracle_job_poll_retries_transport_loss_within_deadline(self) -> None:
+    def test_oracle_job_uses_one_blocking_wait(self) -> None:
         class Client(SrOracleHttpClient):
             def __init__(self) -> None:
                 self.capabilities = {
@@ -467,10 +783,11 @@ class SrQualificationTests(unittest.TestCase):
                     "capability_identity": "revision-2",
                     "worker_session_generation": 1,
                 }
-                self.status_calls = 0
+                self.calls: list[tuple[str, str]] = []
                 self.request_identity = ""
 
             def _request(self, method, path, value=None, *, timeout=20.0):
+                self.calls.append((method, path))
                 if method == "POST" and path == "/v1/artifacts":
                     return {}
                 if method == "POST" and path == "/v1/sr-oracle/jobs":
@@ -479,28 +796,21 @@ class SrQualificationTests(unittest.TestCase):
                         "job_id": "oracle-1-00000001",
                         "request_identity": self.request_identity,
                     }
-                if path == "/v1/sr-oracle/jobs/oracle-1-00000001":
-                    self.status_calls += 1
-                    if self.status_calls == 1:
-                        raise sr_qualify._SrOracleTransportError("temporary loss")
-                    return {
-                        "state": "completed", "job_id": "oracle-1-00000001",
-                        "request_identity": self.request_identity,
-                    }
-                if path == "/v1/sr-oracle/jobs/oracle-1-00000001/result":
+                if path.endswith("/wait"):
                     return {
                         "status": "completed", "job_id": "oracle-1-00000001",
-                        "request_identity": self.request_identity, "output_hex": "0102",
+                        "request_identity": self.request_identity,
+                        "output_hex": "0102", "output_bytes": 2,
                     }
                 raise AssertionError((method, path))
 
         client = Client()
-        with patch("armport.sr_qualify.time.sleep"):
-            output = client._submit(b"batch", "test-run", "cache-key")
+        output = client._submit(b"batch", "test-run", "cache-key")
         self.assertEqual(output, b"\x01\x02")
-        self.assertEqual(client.status_calls, 2)
+        self.assertEqual(sum(path.endswith("/wait") for _, path in client.calls), 1)
+        self.assertFalse(any(method == "GET" and "/jobs/" in path for method, path in client.calls))
 
-    def test_oracle_job_poll_does_not_retry_protocol_failure(self) -> None:
+    def test_oracle_job_wait_does_not_retry_protocol_failure(self) -> None:
         class Client(SrOracleHttpClient):
             def __init__(self) -> None:
                 self.capabilities = {
@@ -508,7 +818,7 @@ class SrQualificationTests(unittest.TestCase):
                     "capability_identity": "revision-2",
                     "worker_session_generation": 1,
                 }
-                self.status_calls = 0
+                self.wait_calls = 0
                 self.request_identity = ""
 
             def _request(self, method, path, value=None, *, timeout=20.0):
@@ -520,13 +830,105 @@ class SrQualificationTests(unittest.TestCase):
                         "job_id": "oracle-1-00000001",
                         "request_identity": self.request_identity,
                     }
-                self.status_calls += 1
+                self.wait_calls += 1
                 raise InputError("protocol failure")
 
         client = Client()
         with self.assertRaisesRegex(InputError, "protocol failure"):
             client._submit(b"batch", "test-run", "cache-key")
-        self.assertEqual(client.status_calls, 1)
+        self.assertEqual(client.wait_calls, 1)
+
+    def test_oracle_child_failure_keeps_bounded_signal_diagnostic(self) -> None:
+        client = object.__new__(SrOracleHttpClient)
+        client.capabilities = {
+            "provider_identity": "worker", "capability_identity": "revision-2",
+            "worker_session_generation": 1,
+        }
+        identity = None
+
+        def request(method, path, value=None, **kwargs):
+            nonlocal identity
+            if path == "/v1/artifacts":
+                return {}
+            if path == "/v1/sr-oracle/jobs":
+                identity = value["request_identity"]
+                return {"job_id": "oracle-1-00000001", "request_identity": identity}
+            return {
+                "status": "failed", "job_id": "oracle-1-00000001",
+                "request_identity": identity, "reason_code": "WORKER_EXECUTION_FAILURE",
+                "short_label": "oracle child signal=11",
+            }
+
+        with patch.object(client, "_request_idempotent", side_effect=request) as requests:
+            with self.assertRaisesRegex(InputError, r"WORKER_EXECUTION_FAILURE \(oracle child signal=11\)"):
+                client._submit(b"batch", "source-diagnostic", "unused")
+        self.assertEqual(requests.call_count, 3)
+
+    def test_oracle_job_recovers_lost_blocking_wait_response_by_identity(self) -> None:
+        class Client(SrOracleHttpClient):
+            def __init__(self) -> None:
+                self.capabilities = {
+                    "provider_identity": "worker",
+                    "capability_identity": "revision-2",
+                    "worker_session_generation": 1,
+                }
+                self.wait_calls = 0
+                self.request_identity = ""
+
+            def _request(self, method, path, value=None, *, timeout=20.0):
+                if path == "/v1/artifacts":
+                    return {}
+                if path == "/v1/sr-oracle/jobs":
+                    self.request_identity = value["request_identity"]
+                    return {
+                        "job_id": "oracle-1-00000001",
+                        "request_identity": self.request_identity,
+                    }
+                self.wait_calls += 1
+                if self.wait_calls == 1:
+                    raise sr_qualify._SrOracleTransportError("lost response")
+                return {
+                    "status": "completed", "job_id": "oracle-1-00000001",
+                    "request_identity": self.request_identity,
+                    "output_hex": "0102", "output_bytes": 2,
+                }
+
+        client = Client()
+        self.assertEqual(client._submit(b"batch", "test-run", "cache-key"), b"\x01\x02")
+        self.assertEqual(client.wait_calls, 2)
+
+    def test_oracle_job_recovers_lost_submission_response_by_identity(self) -> None:
+        class Client(SrOracleHttpClient):
+            def __init__(self) -> None:
+                self.capabilities = {
+                    "provider_identity": "worker",
+                    "capability_identity": "revision-2",
+                    "worker_session_generation": 1,
+                }
+                self.submit_calls = 0
+                self.request_identity = ""
+
+            def _request(self, method, path, value=None, *, timeout=20.0):
+                if path == "/v1/artifacts":
+                    return {}
+                if path == "/v1/sr-oracle/jobs":
+                    self.submit_calls += 1
+                    self.request_identity = value["request_identity"]
+                    if self.submit_calls == 1:
+                        raise sr_qualify._SrOracleTransportError("lost response")
+                    return {
+                        "job_id": "oracle-1-00000001",
+                        "request_identity": self.request_identity,
+                    }
+                return {
+                    "status": "completed", "job_id": "oracle-1-00000001",
+                    "request_identity": self.request_identity,
+                    "output_hex": "0102", "output_bytes": 2,
+                }
+
+        client = Client()
+        self.assertEqual(client._submit(b"batch", "test-run", "cache-key"), b"\x01\x02")
+        self.assertEqual(client.submit_calls, 2)
 
     def test_oracle_job_rejects_cross_session_submission_response(self) -> None:
         class Client(SrOracleHttpClient):

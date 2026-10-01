@@ -26,6 +26,23 @@ SR_ORACLE_OUTPUT_LIMIT: Final = 5
 SR_ORACLE_NONDETERMINISTIC: Final = 6
 SR_ORACLE_INTERNAL_ERROR: Final = 7
 
+SR_ORACLE_FAILURE_VECTOR_BITS: Final = 20
+SR_ORACLE_FAILURE_VECTOR_MASK: Final = (1 << SR_ORACLE_FAILURE_VECTOR_BITS) - 1
+SR_ORACLE_DIFFERENCE_CATEGORIES: Final = (
+    "core",
+    "flags",
+    "fpscr",
+    "vectors",
+    "outcome",
+    "signal",
+    "trap_binding",
+    "fault_address",
+    "guest_pc",
+    "control",
+    "memory",
+)
+SR_ORACLE_DIFFERENCE_MASK: Final = (1 << len(SR_ORACLE_DIFFERENCE_CATEGORIES)) - 1
+
 SR_ORACLE_PAGE_READ: Final = 1
 SR_ORACLE_PAGE_WRITE: Final = 2
 SR_ORACLE_PAGE_EXECUTE: Final = 4
@@ -33,6 +50,9 @@ SR_ORACLE_PAGE_EXECUTE: Final = 4
 SR_VECTOR_ISA_A32: Final = 1
 SR_VECTOR_ISA_T16: Final = 2
 SR_VECTOR_ISA_T32: Final = 3
+# Execution semantics 11: a landing word that traps in both ARM and Thumb state.
+SR_LANDING_ISA_DUAL: Final = 4
+SR_CONTROL_PROFILE_KINDS: Final = frozenset({4, 5, 6})
 
 _INPUT_HEADER = struct.Struct("<16I")
 _INSTANCE = struct.Struct("<4I4s4BQII")
@@ -74,6 +94,10 @@ class SrOracleInstance:
     memory_index_value: int = 0
     memory_minimum_alignment: int = 1
     seed_exclusive_monitor: bool = False
+    control_profile_kind: int = 0
+    control_register_a: int = 0
+    control_register_b: int | None = None
+    control_isa_policy: int = 0
 
     def __post_init__(self) -> None:
         expected_size = 2 if self.isa == SR_VECTOR_ISA_T16 else 4
@@ -129,6 +153,22 @@ class SrOracleInstance:
             int.from_bytes(self.encoding, "little") & 0x0FF0_0FF0
         ) != 0x0180_0F90:
             raise InputError("SR_ORACLE_INSTANCE: exclusive monitor seed requires STREX")
+        if self.control_profile_kind == 0:
+            if self.control_register_a or self.control_register_b is not None or (
+                self.control_isa_policy
+            ):
+                raise InputError("SR_ORACLE_INSTANCE: inactive control profile is not empty")
+        else:
+            if self.control_profile_kind not in SR_CONTROL_PROFILE_KINDS:
+                raise InputError("SR_ORACLE_INSTANCE: control profile kind is invalid")
+            if self.memory_profile_kind or self.seed_exclusive_monitor:
+                raise InputError("SR_ORACLE_INSTANCE: memory and control profiles are exclusive")
+            if not 0 <= self.control_register_a < 15 or (
+                self.control_register_b is not None and not 0 <= self.control_register_b < 15
+            ) or self.control_isa_policy not in {0, 1, 2}:
+                raise InputError("SR_ORACLE_INSTANCE: control profile registers are invalid")
+            if (self.control_profile_kind == 6) != (self.control_register_b is not None):
+                raise InputError("SR_ORACLE_INSTANCE: only a sum profile names register B")
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,20 +194,35 @@ class SrOraclePage:
 
 @dataclass(frozen=True, slots=True)
 class SrOracleLanding:
+    """A device landing trap.
+
+    ``owner_instance_id`` travels in the wire ``control_aux`` slot: 0 applies
+    the landing to every instance of the batch, otherwise only to that
+    instance (execution semantics 11).
+    """
+
     guest_address: int
     isa: int
     outcome: int
-    control_aux: int = 0
+    owner_instance_id: int = 0
 
     def __post_init__(self) -> None:
-        if self.isa not in {SR_VECTOR_ISA_A32, SR_VECTOR_ISA_T16, SR_VECTOR_ISA_T32}:
+        if self.isa not in {
+            SR_VECTOR_ISA_A32, SR_VECTOR_ISA_T16, SR_VECTOR_ISA_T32, SR_LANDING_ISA_DUAL,
+        }:
             raise InputError("SR_ORACLE_LANDING: ISA is invalid")
         if self.outcome not in {4, 5, 6, 7}:
             raise InputError("SR_ORACLE_LANDING: outcome is not a control kind")
         address = self.guest_address & ~1
-        alignment = 4 if self.isa == SR_VECTOR_ISA_A32 else 2
+        alignment = 4 if self.isa in {SR_VECTOR_ISA_A32, SR_LANDING_ISA_DUAL} else 2
         if not 0 <= self.guest_address <= 0xFFFF_FFFF or address % alignment:
             raise InputError("SR_ORACLE_LANDING: address is invalid for ISA")
+        if not 0 <= self.owner_instance_id <= 0xFFFF_FFFF:
+            raise InputError("SR_ORACLE_LANDING: owner instance is not uint32")
+
+    @property
+    def size(self) -> int:
+        return 4 if self.isa in {SR_VECTOR_ISA_A32, SR_LANDING_ISA_DUAL} else 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +249,8 @@ class SrOracleBatchResult:
     failure_instance_id: int
     instances: tuple[SrOracleInstanceResult, ...]
     observations: tuple[SrOracleObservation, ...]
+    failure_vector_index: int | None = None
+    failure_difference_categories: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,20 +407,16 @@ def encode_oracle_batch(
             item.encoding.ljust(4, b"\0"),
             0xFF if item.it_condition is None else item.it_condition,
             item.it_mask,
-            item.memory_profile_kind | (0x80 if item.seed_exclusive_monitor else 0),
-            item.memory_base_register,
+            _profile_kind_byte(item),
+            item.control_register_a if item.control_profile_kind else item.memory_base_register,
             item.vector_seed,
             item.vector_count,
-            (
-                (0xFF if item.memory_index_register is None else item.memory_index_register)
-                | (item.memory_minimum_alignment << 8)
-                | (item.memory_index_value << 16)
-            ) if item.memory_profile_kind else 0,
+            _profile_word(item),
         )
         for item in instances
     )
     landing_bytes = b"".join(
-        _LANDING.pack(item.guest_address, item.isa, item.outcome, item.control_aux)
+        _LANDING.pack(item.guest_address, item.isa, item.outcome, item.owner_instance_id)
         for item in landings
     )
     return b"".join((
@@ -375,6 +428,25 @@ def encode_oracle_batch(
         thumb_trampoline,
         content,
     ))
+
+
+def _profile_kind_byte(item: SrOracleInstance) -> int:
+    if item.control_profile_kind:
+        return item.control_profile_kind
+    return item.memory_profile_kind | (0x80 if item.seed_exclusive_monitor else 0)
+
+
+def _profile_word(item: SrOracleInstance) -> int:
+    if item.control_profile_kind:
+        register_b = 0xFF if item.control_register_b is None else item.control_register_b
+        return register_b | (item.control_isa_policy << 8)
+    if item.memory_profile_kind:
+        return (
+            (0xFF if item.memory_index_register is None else item.memory_index_register)
+            | (item.memory_minimum_alignment << 8)
+            | (item.memory_index_value << 16)
+        )
+    return 0
 
 
 def parse_oracle_output(data: bytes) -> SrOracleBatchResult:
@@ -406,9 +478,16 @@ def parse_oracle_output(data: bytes) -> SrOracleBatchResult:
         or header_size != _OUTPUT_HEADER.size
         or total_size != len(data)
         or status not in range(SR_ORACLE_INTERNAL_ERROR + 1)
-        or reserved != 0
+        or (reserved != 0 and status != SR_ORACLE_NONDETERMINISTIC)
     ):
         raise InputError("SR_ORACLE_OUTPUT: header contract is invalid")
+    failure_vector = reserved & SR_ORACLE_FAILURE_VECTOR_MASK
+    difference_mask = reserved >> SR_ORACLE_FAILURE_VECTOR_BITS
+    if status == SR_ORACLE_NONDETERMINISTIC and reserved != 0 and (
+        not 1 <= failure_vector <= 1_000_000
+        or difference_mask & ~SR_ORACLE_DIFFERENCE_MASK
+    ):
+        raise InputError("SR_ORACLE_OUTPUT: nondeterminism diagnostic is invalid")
     expected_results_end = results_offset + instance_count * _INSTANCE_RESULT.size
     expected_observations_end = observations_offset + observation_count * _OBSERVATION_RECORD.size
     expected_changes_end = changes_offset + memory_change_count * _MEMORY_CHANGE.size
@@ -500,4 +579,14 @@ def parse_oracle_output(data: bytes) -> SrOracleBatchResult:
         failure_instance_id=failure_instance_id,
         instances=tuple(instance_results),
         observations=tuple(observations),
+        failure_vector_index=(
+            failure_vector - 1
+            if status == SR_ORACLE_NONDETERMINISTIC and reserved != 0
+            else None
+        ),
+        failure_difference_categories=tuple(
+            category
+            for bit, category in enumerate(SR_ORACLE_DIFFERENCE_CATEGORIES)
+            if difference_mask & (1 << bit)
+        ),
     )

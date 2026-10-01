@@ -298,6 +298,8 @@ def _interfunction_alignment_evidence(raw: bytes) -> str | None:
         (bytes.fromhex("00bf"), "thumb_nop_linker_interfunction_alignment"),
         (bytes.fromhex("00f020e3"), "a32_nop_linker_interfunction_alignment"),
         (bytes.fromhex("0000a0e1"), "a32_nop_linker_interfunction_alignment"),
+        # lld fills ARM executable gaps with its 0xd4d4d4d4 trap pattern.
+        (bytes.fromhex("d4d4"), "lld_trap_linker_interfunction_alignment"),
     ):
         if len(raw) % len(pattern) == 0 and raw == pattern * (
             len(raw) // len(pattern)

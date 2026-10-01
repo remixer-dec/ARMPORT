@@ -194,6 +194,7 @@ def scan_elf(
             mappings=mappings,
         )
         _apply_external_isa_state_evidence(candidates, external_isa_states)
+        _attach_landing_pads(path, candidates, exidx_seeds, rejected, module_id)
         runtime_states = {}
         if runtime_reference is not None:
             from .extract_runtime import validate_runtime_matches
@@ -2447,7 +2448,17 @@ def _admit_reachable_with_deferred_unreachable(
     scoped_candidate = bool(
         (
             symbol.identity_source == "hidden"
-            and symbol.boundary_source == "next_entry_point"
+            and (
+                symbol.boundary_source == "next_entry_point"
+                or (
+                    symbol.boundary_source == "rejected_direct_call_extent"
+                    and "direct_call" in symbol.seed_sources
+                )
+                or (
+                    symbol.boundary_source == "native_activity_callback_deferred_extent"
+                    and "native_activity_callback_pointer" in symbol.seed_sources
+                )
+            )
         )
         or "hash_bound_mproj_guest_pc" in symbol.seed_sources
         or any(
@@ -2711,6 +2722,40 @@ def _admit_aligned_a32_residual_lookup(
         evidence=evidence,
         error=None,
     )
+
+
+def _attach_landing_pads(
+    path: Path,
+    candidates: dict[tuple[int, int], _Symbol],
+    exidx_seeds: list[_Seed],
+    rejected: list[dict[str, Any]],
+    module_id: str,
+) -> None:
+    """Record each generic-model function's LSDA landing pads on its unwind evidence.
+
+    The pads are control-flow roots for recursive descent (the personality
+    resumes there); without them, pad code after a normal return is an
+    unexplained range.  An LSDA that cannot be proved adds no roots, so the
+    affected bytes stay unexplained and fail closed.
+    """
+
+    from .sr_eh import analyze_exception_tables
+
+    try:
+        analysis = analyze_exception_tables(path)
+    except InputError as failure:
+        rejected.append(_rejection(
+            module_id, None, "unsupported_decode", f"landing-pad analysis failed: {failure}",
+        ))
+        return
+    seeded = {(seed.section_index, seed.address): seed for seed in exidx_seeds}
+    for key, candidate in candidates.items():
+        item = analysis.functions.get(candidate.address)
+        if item is None or key not in seeded or candidate.unwind is None:
+            continue
+        if candidate.unwind.get("kind") != "extab":
+            continue
+        candidate.unwind = {**candidate.unwind, "landing_pads": list(item.pads)}
 
 
 def _extract_function(

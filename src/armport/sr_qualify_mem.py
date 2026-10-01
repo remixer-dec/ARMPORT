@@ -12,6 +12,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final
 
@@ -26,6 +27,7 @@ from .sr_device_oracle import (
     SR_ORACLE_PAGE_WRITE,
     SrOraclePage,
 )
+from .sr_peephole import PeepholeTemplateRegistry, qualification_summary
 from .sr_qualify import (
     SrOracleCensusBinding,
     SrOracleHttpClient,
@@ -33,6 +35,7 @@ from .sr_qualify import (
     SrQualificationExecution,
     SrQualificationRun,
     build_form_ledger,
+    canonical_census_bindings,
     publish_qualification_run,
     qualify_with_oracle_client,
     require_same_oracle_worker_session,
@@ -40,8 +43,11 @@ from .sr_qualify import (
 from .sr_qualify_int import (
     FMODEX_INTEGER_BINDING,
     MBEXP_INTEGER_BINDING,
+    C4_FIXTURE_INTEGER_BINDING,
+    SUPPORT_INTEGER_BINDING,
     _assemble_cases,
     _condition_code,
+    select_complete_campaign_shards,
 )
 from .sr_target_exec import NativeTargetExecutor, SrMappedPage, build_native_executor
 from .sr_template_core import TemplateContext, TemplateInstance
@@ -58,7 +64,10 @@ from .sr_vectors import SrMemoryVectorProfile
 
 MEMORY_BINDINGS: Final = {
     binding.library: binding
-    for binding in (MBEXP_INTEGER_BINDING, FMODEX_INTEGER_BINDING)
+    for binding in (
+        MBEXP_INTEGER_BINDING, FMODEX_INTEGER_BINDING, SUPPORT_INTEGER_BINDING,
+        C4_FIXTURE_INTEGER_BINDING,
+    )
 }
 INSTANCE_VECTORS: Final = 80
 FORM_REPRESENTATIVE_VECTORS: Final = 4_096
@@ -88,12 +97,13 @@ class MemoryQualificationPlan:
 
 
 class _GuestImage:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, link_address_bias: int = 0):
         self.path = path.resolve()
         if not self.path.is_file():
             raise InputError(f"SR_A6_IMAGE: source ELF is missing: {self.path}")
         self._stream = self.path.open("rb")
         self._elf = ELFFile(self._stream)
+        self._link_address_bias = link_address_bias
         self._segments = tuple(
             segment for segment in self._elf.iter_segments()
             if segment["p_type"] == "PT_LOAD"
@@ -106,7 +116,7 @@ class _GuestImage:
         result = bytearray(4096)
         page_end = address + 4096
         for segment in self._segments:
-            start = int(segment["p_vaddr"])
+            start = int(segment["p_vaddr"]) + self._link_address_bias
             file_end = start + int(segment["p_filesz"])
             overlap_start = max(address, start)
             overlap_end = min(page_end, file_end)
@@ -126,11 +136,8 @@ def build_memory_qualification_plan(censuses: Sequence[Path]) -> MemoryQualifica
     raw_cases: list[SrQualificationCase] = []
     routed_instances = routed_pc = hle_instances = hle_pc = fallback_pc = 0
     ordinal = 0
-    seen_libraries: set[str] = set()
     registry = memory_template_registry()
-    for path in censuses:
-        if not path.is_file():
-            raise InputError(f"SR_A6_PLAN: census is missing: {path}")
+    for expected_library, path in _canonical_memory_censuses(censuses):
         for record in read_jsonl(path):
             form = record.get("form_key")
             if not isinstance(form, dict):
@@ -139,9 +146,8 @@ def build_memory_qualification_plan(censuses: Sequence[Path]) -> MemoryQualifica
             if mnemonic not in MEMORY_MNEMONICS:
                 continue
             library = str(record.get("library", ""))
-            if library not in MEMORY_BINDINGS:
-                raise InputError("SR_A6_PLAN: memory record has an unbound library")
-            seen_libraries.add(library)
+            if library != expected_library:
+                raise InputError("SR_A6_PLAN: census mixes canonical libraries")
             ownership = record.get("ownership_pc_counts")
             pc_count = record.get("pc_count")
             if not isinstance(ownership, dict) or type(pc_count) is not int:
@@ -161,8 +167,9 @@ def build_memory_qualification_plan(censuses: Sequence[Path]) -> MemoryQualifica
             if not isinstance(exemplars, list) or not exemplars or type(exemplars[0]) is not int:
                 raise InputError("SR_A6_PLAN: exemplar is malformed")
             ordinal += 1
+            guest_pc = MEMORY_BINDINGS[expected_library].guest_pc(exemplars[0])
             instance = TemplateInstance.from_census_record(record)
-            context = TemplateContext.create(ordinal, guest_pc=exemplars[0])
+            context = TemplateContext.create(ordinal, guest_pc=guest_pc)
             emitted = registry.emit(instance, context)
             if emitted.trap_code is not None:
                 raise InputError("SR_A6_PLAN: accepted memory instance emits a trap")
@@ -183,7 +190,7 @@ def build_memory_qualification_plan(censuses: Sequence[Path]) -> MemoryQualifica
             condition = _condition_code(instance.it_cond)
             raw_cases.append(SrQualificationCase(
                 instance_id=ordinal,
-                guest_pc=exemplars[0],
+                guest_pc=guest_pc,
                 vector_seed=(0xA600_0000_0000_0000 + ordinal * 0x10001) & 0xFFFF_FFFF_FFFF_FFFF,
                 vector_count=INSTANCE_VECTORS,
                 template_instance=instance,
@@ -195,9 +202,6 @@ def build_memory_qualification_plan(censuses: Sequence[Path]) -> MemoryQualifica
                 memory_vector_profile=memory_profile,
                 seed_device_exclusive_monitor=mnemonic.startswith("strex"),
             ))
-    if seen_libraries != set(MEMORY_BINDINGS):
-        raise InputError("SR_A6_PLAN: both canonical libraries are required")
-
     representative_forms: set[str] = set()
     cases: list[SrQualificationCase] = []
     for case in raw_cases:
@@ -212,8 +216,20 @@ def build_memory_qualification_plan(censuses: Sequence[Path]) -> MemoryQualifica
     )
 
 
+def _canonical_memory_censuses(
+    censuses: Sequence[Path],
+) -> tuple[tuple[str, Path], ...]:
+    """Bind census paths to libraries and remove CLI-order from plan identity."""
+
+    return canonical_census_bindings(
+        censuses, MEMORY_BINDINGS, reason_prefix="SR_A6_PLAN",
+    )
+
+
 def select_memory_canary(
     plan: MemoryQualificationPlan,
+    *,
+    require_all_strata: bool = True,
 ) -> tuple[tuple[SrQualificationCase, ...], Mapping[str, int]]:
     predicates: tuple[tuple[str, Callable[[SrQualificationCase], bool]], ...] = (
         ("word_load", lambda c: _mnemonic(c) == "ldr" and not _literal(c)),
@@ -239,10 +255,11 @@ def select_memory_canary(
     selected: dict[int, SrQualificationCase] = {}
     labels: dict[str, int] = {}
     for label, predicate in predicates:
-        matches = [case for case in plan.cases if predicate(case)]
-        if not matches:
-            raise InputError(f"SR_A6_CANARY: required stratum is absent: {label}")
-        case = matches[0]
+        case = next((item for item in plan.cases if predicate(item)), None)
+        if case is None:
+            if require_all_strata:
+                raise InputError(f"SR_A6_CANARY: required stratum is absent: {label}")
+            continue
         selected[case.instance_id] = replace(case, vector_count=CANARY_VECTORS)
         labels[label] = case.instance_id
     return tuple(selected[key] for key in sorted(selected)), dict(sorted(labels.items()))
@@ -253,18 +270,25 @@ def shard_memory_cases(cases: Sequence[SrQualificationCase]) -> tuple[tuple[SrQu
     current: list[SrQualificationCase] = []
     vectors = 0
     library: str | None = None
-    pages: set[int] = set()
-    ordered = sorted(cases, key=lambda c: (c.template_instance.library, min(_case_pages(c)), c.instance_id))
+    base_pages = set(DATA_PAGES)
+    pages: set[int] = set(base_pages)
+    pages_by_id = {case.instance_id: _case_pages(case) for case in cases}
+    ordered = sorted(
+        cases,
+        key=lambda c: (
+            c.template_instance.library, min(pages_by_id[c.instance_id]), c.instance_id,
+        ),
+    )
     for case in ordered:
-        case_pages = _case_pages(case)
+        case_pages = pages_by_id[case.instance_id]
         if current and (
             case.template_instance.library != library
             or len(current) >= MAX_SHARD_INSTANCES
             or vectors + case.vector_count > MAX_SHARD_VECTORS
-            or len(pages | case_pages | set(DATA_PAGES)) > MAX_SHARD_PAGES
+            or len(pages | case_pages) > MAX_SHARD_PAGES
         ):
             shards.append(tuple(current))
-            current, vectors, pages = [], 0, set()
+            current, vectors, pages = [], 0, set(base_pages)
         library = case.template_instance.library
         current.append(case)
         vectors += case.vector_count
@@ -277,24 +301,58 @@ def shard_memory_cases(cases: Sequence[SrQualificationCase]) -> tuple[tuple[SrQu
 def run_memory_qualification(
     *, endpoint: str, token: str, censuses: Sequence[Path], images: Mapping[str, Path],
     cache_dir: Path, output_dir: Path, phase: str, cache_read_policy: str = "reuse",
+    peephole_version: str | None = None,
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
     workers: int | None = None,
 ) -> dict[str, Any]:
     if phase not in {"canary", "campaign"}:
         raise InputError("SR_A6_RUN: phase must be canary or campaign")
-    if set(images) != set(MEMORY_BINDINGS):
-        raise InputError("SR_A6_RUN: source images must bind both canonical libraries")
+    if peephole_version is not None and cache_read_policy != "cache-only":
+        raise InputError("SR_B4_HOST_ONLY: peephole replay requires cache-only evidence")
+    selected = dict(_canonical_memory_censuses(censuses))
+    if set(images) != set(selected):
+        raise InputError("SR_A6_RUN: source images must match the admitted census cohort")
     run_namespace = output_dir.name
     if len(run_namespace) > 48 or re.fullmatch(r"[A-Za-z0-9._-]+", run_namespace) is None:
         raise InputError("SR_A6_RUN: output namespace is not a valid oracle run label")
     started = time.monotonic()
     _progress(progress_callback, stage=f"sr-a6-memory-{phase}", phase="planning", progress=0.0)
     plan = build_memory_qualification_plan(censuses)
-    cases, strata = select_memory_canary(plan) if phase == "canary" else (plan.cases, {})
-    shards = shard_memory_cases(cases)
+    campaign_shards = shard_memory_cases(plan.cases)
+    campaign_shard_ordinals: tuple[int, ...] = ()
+    if phase == "canary":
+        representatives, strata = select_memory_canary(
+            plan,
+            require_all_strata=set(selected) == {
+                "libMBExpMobile.so", "libfmodex.so",
+            },
+        )
+        if peephole_version is not None:
+            shards, campaign_shard_ordinals = select_complete_campaign_shards(
+                campaign_shards,
+                tuple(case.instance_id for case in representatives),
+            )
+            cases = tuple(case for shard in shards for case in shard)
+        else:
+            cases = representatives
+            shards = shard_memory_cases(cases)
+    else:
+        cases, strata = plan.cases, {}
+        shards = campaign_shards
     planned_vectors = sum(case.vector_count for case in cases)
+    base_registry = memory_template_registry()
+    peephole = (
+        qualification_summary(cases, base_registry, version=peephole_version)
+        if peephole_version is not None else None
+    )
+    if peephole is not None:
+        peephole["evidence_policy"] = "cache-only"
+    registry = (
+        PeepholeTemplateRegistry(base_registry, peephole_version)
+        if peephole_version is not None else base_registry
+    )
     output_dir.mkdir(parents=True, exist_ok=False)
-    write_json(output_dir / "qualification-plan.json", {
+    plan_record = {
         "schema": "sr_a6_memory_qualification_plan_v1",
         "phase": phase, "instances": len(cases), "vectors": planned_vectors,
         "exact_pc_denominator": sum(case.accepted_pc_count for case in cases),
@@ -302,11 +360,24 @@ def run_memory_qualification(
         "routed_a8_exact_pc": plan.routed_a8_exact_pc,
         "hle_native_instances": plan.hle_instances, "hle_native_exact_pc": plan.hle_exact_pc,
         "held_out_fallback_pc": plan.held_out_fallback_pc, "strata": strata,
-        "libraries": [MEMORY_BINDINGS[name].to_record() for name in sorted(MEMORY_BINDINGS)],
-    })
+        "libraries": [MEMORY_BINDINGS[name].to_record() for name in sorted(selected)],
+    }
+    if peephole is not None:
+        plan_record["peephole"] = peephole
+        if phase == "canary":
+            plan_record["cache_identity_cohort"] = {
+                "policy": "complete_campaign_shards_v1",
+                "campaign_shard_ordinals": list(campaign_shard_ordinals),
+                "representative_instances": sorted(strata.values()),
+            }
+    write_json(output_dir / "qualification-plan.json", plan_record)
 
-    guest_images = {name: _GuestImage(path) for name, path in images.items()}
-    registry = memory_template_registry()
+    guest_images = {
+        name: _GuestImage(
+            path, link_address_bias=MEMORY_BINDINGS[name].link_address_bias,
+        )
+        for name, path in images.items()
+    }
     records: list[dict[str, Any]] = []
     mismatches: list[dict[str, Any]] = []
     status_counts: Counter[str] = Counter()
@@ -350,6 +421,9 @@ def run_memory_qualification(
                         writable=bool(page.permissions & SR_ORACLE_PAGE_WRITE),
                     ) for page in pages
                 )
+                base_host_page_index = {
+                    page.guest_address: page for page in base_host_pages
+                }
                 assembled = _assemble_cases(shard, registry)
                 return qualify_with_oracle_client(
                     clients[library], shard, registry=registry, vector_generator=vectors,
@@ -361,7 +435,8 @@ def run_memory_qualification(
                         if _mnemonic(case) in MISALIGNED_MULTI_MNEMONICS
                     },
                     assembled_templates=assembled,
-                    host_pages_for_case=lambda case, base=base_host_pages: _patched_host_pages(case, base),
+                    host_pages_for_case=lambda case, base=base_host_pages,
+                    index=base_host_page_index: _patched_host_pages(case, base, index),
                     host_lock=host_lock,
                 )
 
@@ -437,6 +512,8 @@ def run_memory_qualification(
         "workers": worker_count,
         "wall_seconds": time.monotonic() - started,
     })
+    if peephole is not None:
+        report["peephole"] = peephole
     if stopped or len(executed_cases) != len(cases):
         report["decision"] = "STOP"
     write_json(output_dir / "qualification-summary.json", report)
@@ -459,7 +536,7 @@ def _memory_pages(cases: Sequence[SrQualificationCase], image: _GuestImage) -> t
     pages = []
     for address in sorted(all_pages):
         if address in DATA_PAGES:
-            contents = bytes((offset * 37 + (address >> 12)) & 0xFF for offset in range(4096))
+            contents = _data_page_contents(address)
             permissions = SR_ORACLE_PAGE_READ | SR_ORACLE_PAGE_WRITE
         else:
             contents = image.page(address)
@@ -471,9 +548,15 @@ def _memory_pages(cases: Sequence[SrQualificationCase], image: _GuestImage) -> t
 
 
 def _patched_host_pages(
-    case: SrQualificationCase, pages: Sequence[SrMappedPage]
+    case: SrQualificationCase,
+    pages: Sequence[SrMappedPage],
+    page_index: Mapping[int, SrMappedPage] | None = None,
 ) -> tuple[SrMappedPage, ...]:
-    source = {page.guest_address: page for page in pages}
+    source = (
+        page_index
+        if page_index is not None
+        else {page.guest_address: page for page in pages}
+    )
     patched: dict[int, bytearray] = {}
 
     def apply(address: int, value: bytes) -> None:
@@ -482,7 +565,10 @@ def _patched_host_pages(
         if page is None:
             raise InputError("SR_A6_PAGES: instruction patch crosses an unmapped page")
         target = patched.setdefault(page_address, bytearray(page.contents))
-        _patch({page_address: target}, address, value)
+        offset = address - page_address
+        if offset + len(value) > len(target):
+            raise InputError("SR_A6_PAGES: instruction patch crosses an unmapped page")
+        target[offset:offset + len(value)] = value
 
     apply(case.guest_pc, case.template_instance.encoding)
     if case.template_instance.isa == "A32":
@@ -493,11 +579,14 @@ def _patched_host_pages(
             it = 0xBF00 | (case.it_condition_code << 4) | case.it_mask
             apply(case.guest_pc - 2, it.to_bytes(2, "little"))
     return tuple(
-        SrMappedPage(
-            page.guest_address,
-            bytes(patched[page.guest_address]) if page.guest_address in patched else page.contents,
-            page.readable,
-            page.writable,
+        (
+            SrMappedPage(
+                page.guest_address,
+                bytes(patched[page.guest_address]),
+                page.readable,
+                page.writable,
+            )
+            if page.guest_address in patched else page
         )
         for page in pages
     )
@@ -510,6 +599,15 @@ def _patch(pages: Mapping[int, bytearray], address: int, value: bytes) -> None:
     if page is None or offset + len(value) > len(page):
         raise InputError("SR_A6_PAGES: instruction patch crosses an unmapped page")
     page[offset:offset + len(value)] = value
+
+
+@lru_cache(maxsize=len(DATA_PAGES))
+def _data_page_contents(address: int) -> bytes:
+    if address not in DATA_PAGES:
+        raise InputError("SR_A6_PAGES: data-page address is outside the fixed pool")
+    return bytes(
+        (offset * 37 + (address >> 12)) & 0xFF for offset in range(4096)
+    )
 
 
 def _instruction_pages(case: SrQualificationCase) -> set[int]:

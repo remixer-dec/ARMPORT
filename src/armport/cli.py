@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import threading
 from pathlib import Path
@@ -23,7 +24,7 @@ from .errors import (
     ToolchainError,
 )
 from .extract import scan_elf
-from .io import read_json, read_jsonl, stable_digest, write_json, write_jsonl
+from .io import read_json, read_jsonl, sha256_file, stable_digest, write_json, write_jsonl
 from .inventory import assess_module_eligibility, inventory_elf
 from .layout import plan_layouts, validate_and_freeze_layouts
 from .link import link_shared_library
@@ -34,8 +35,25 @@ from .provider import CommandProvider, HttpJsonProvider, ModelProvider, Recordin
 from .project_service import serve_dashboard
 from .progress_reporting import ProgressReporter
 from .release import command_identity
+from .sr_boundary import (
+    BoundaryImage,
+    compile_prototype_proof,
+    write_boundary_artifacts,
+)
+from .sr_contract import get_sr_contract
 from .sr_forms import run_sr_form_census
+from .sr_function import EmitLibrary, run_sr_emit
+from .sr_image import SrGuestImageSpec, run_sr_image
+from .sr_module import build_product_link_kit, load_product_module_inputs
 from .sr_qualify import run_sr_a4_pilot
+from .sr_symbolizer import load_symbolizer_artifact, symbolize_pc
+from .sr_support import c1_gate_report, derive_support_requirements, write_support_plan
+from .sr_unsupported import (
+    AddressRange,
+    RuntimeUnsupportedDetector,
+    runtime_unsupported_report,
+    scan_unsupported_elf,
+)
 from .target_profile import (
     DEPENDENCY_RESOLUTION_SCHEMA_VERSION,
     load_target_profile,
@@ -304,6 +322,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     sr = commands.add_parser("sr", help="whole-image static recompilation tools")
     sr_commands = sr.add_subparsers(dest="sr_command", required=True)
+    sr_compare = sr_commands.add_parser("trace-compare", help="offline per-thread SR-E2 divergence finder")
+    sr_compare.add_argument("--plan", type=Path, required=True)
+    sr_compare.add_argument("--reference", type=Path, required=True)
+    sr_compare.add_argument("--candidate", type=Path, required=True)
+    sr_compare.add_argument("--context", type=Path, help="trace-bound guest PC/backtrace sidecar")
+    sr_compare.add_argument("--require-context", action="store_true",
+                            help="require production PC/backtrace evidence for every candidate call")
+    sr_compare.add_argument("--thread-map", action="append", default=[], metavar="REF:SR")
+    sr_compare.add_argument("--report", type=Path, required=True)
     sr_census = sr_commands.add_parser(
         "census", help="build the SR instruction-instance and form census"
     )
@@ -327,6 +354,112 @@ def build_parser() -> argparse.ArgumentParser:
     sr_census.add_argument("--expected-packet-pcs", type=_nonnegative_int)
     sr_census.add_argument("--expected-structural-pcs", type=_nonnegative_int)
     sr_census.add_argument("--expected-base-instances", type=_nonnegative_int)
+    sr_emit = sr_commands.add_parser(
+        "emit", help="emit and assemble one AArch64 file per guest function (SR-B1)"
+    )
+    sr_emit.add_argument(
+        "--library",
+        action="append",
+        required=True,
+        metavar="NAME:SOURCE:PACKETS:CENSUS[:OWNERSHIP]",
+        help="library inputs; the image base comes from the SR contract",
+    )
+    sr_emit.add_argument("-o", "--output-dir", type=Path, required=True)
+    sr_emit.add_argument("--workers", type=int, help="parallel assembler processes")
+    sr_emit.add_argument(
+        "--remote-progress",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="mirror best-effort progress remotely (default: enabled)",
+    )
+    sr_emit.add_argument(
+        "--progress-server",
+        default=os.environ.get("LOG_SERVER", "http://192.168.64.1:8765"),
+        help="best-effort remote progress base URL",
+    )
+    sr_emit.add_argument(
+        "--build-id",
+        dest="link_kit_build_id",
+        help="emit the build-ID-bound offline symbolizer artifact into link-kit/",
+    )
+    sr_emit.add_argument(
+        "--linked-image",
+        action="append",
+        default=[],
+        metavar="NAME:ELF",
+        help="final linked ELF used to rebase function-relative map offsets",
+    )
+    sr_emit.add_argument(
+        "--diagnostic-map",
+        action="store_true",
+        help="retain the full per-instruction map in assembled objects",
+    )
+    sr_emit.add_argument(
+        "--peephole",
+        choices=("v1",),
+        help="apply the range-local SR-B4 post-processing pass",
+    )
+    sr_build = sr_commands.add_parser(
+        "build", help="assemble the SR-C5 two-library product link kit"
+    )
+    sr_build.add_argument("config", type=Path, help="SR-C5 build-config JSON")
+    sr_build.add_argument("-o", "--output-dir", type=Path, required=True)
+    sr_build.add_argument(
+        "--remote-progress",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="mirror best-effort progress remotely (default: enabled)",
+    )
+    sr_build.add_argument(
+        "--progress-server",
+        default=os.environ.get("LOG_SERVER", "http://192.168.64.1:8765"),
+        help="best-effort remote progress base URL",
+    )
+    sr_symbolize = sr_commands.add_parser(
+        "symbolize", help="resolve a product trap PC with a link-kit map (SR-C7)"
+    )
+    sr_symbolize.add_argument("--map", dest="map_path", type=Path)
+    sr_symbolize.add_argument("--map-dir", type=Path)
+    sr_symbolize.add_argument("--build-id")
+    sr_symbolize.add_argument("--library")
+    sr_symbolize.add_argument("--pc", type=lambda value: int(value, 0))
+    sr_symbolize.add_argument("--load-base", type=lambda value: int(value, 0), default=0)
+    sr_symbolize.add_argument(
+        "--input", type=Path,
+        help="fatal log or trap report; accepts library= and host-offset= fields",
+    )
+    sr_hook_map = sr_commands.add_parser(
+        "hook-map", help="map ARM32 hook offsets to recompiled entries per build ID (SR-M1)"
+    )
+    sr_hook_map.add_argument("--emit-library", type=Path, required=True,
+                             help="SR-B1 library directory (entries.jsonl)")
+    sr_hook_map.add_argument("--linked", type=Path, required=True,
+                             help="linked library carrying the sr_f_* symbols")
+    sr_hook_map.add_argument("--build-id", required=True)
+    sr_hook_map.add_argument("-o", "--output", type=Path, required=True)
+    sr_image = sr_commands.add_parser(
+        "image", help="plan or prelink fixed-address ARM32 guest images (SR-C2)"
+    )
+    sr_image.add_argument(
+        "--image",
+        action="append",
+        required=True,
+        metavar="NAME:SOURCE:BASE",
+        help="guest image and fixed base (BASE accepts 0x notation)",
+    )
+    sr_image.add_argument("--boundary-ledger", type=Path)
+    sr_image.add_argument("-o", "--output-dir", type=Path, required=True)
+    sr_image.add_argument(
+        "--remote-progress",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="mirror best-effort progress remotely (default: enabled)",
+    )
+    sr_image.add_argument(
+        "--progress-server",
+        default=os.environ.get("LOG_SERVER", "http://192.168.64.1:8765"),
+        help="best-effort remote progress base URL",
+    )
     sr_qualify = sr_commands.add_parser(
         "qualify-pilot", help="run the SR-A4 orchestrator over the frozen A3 pilot"
     )
@@ -335,7 +468,242 @@ def build_parser() -> argparse.ArgumentParser:
     sr_qualify.add_argument("--census", type=Path, required=True)
     sr_qualify.add_argument("--cache", type=Path, required=True)
     sr_qualify.add_argument("-o", "--output-dir", type=Path, required=True)
+    sr_boundary = sr_commands.add_parser(
+        "boundary", help="build the complete SR-D1 boundary ledger and prototype proof"
+    )
+    sr_boundary.add_argument(
+        "--image", action="append", required=True, metavar="NAME:SOURCE",
+        help="guest image whose imports are boundary-ledger inputs",
+    )
+    sr_boundary.add_argument("-o", "--output", type=Path, required=True)
+    sr_boundary.add_argument("--proof-output", type=Path, required=True)
+    sr_boundary.add_argument("--guest-api", type=_positive_int, default=15)
+    sr_boundary.add_argument("--host-api", type=_positive_int, default=24)
+    sr_boundary.add_argument("--guest-compiler", type=Path)
+    sr_boundary.add_argument("--host-compiler", type=Path)
+    sr_boundary.add_argument(
+        "--ndk-root", type=Path,
+        help="NDK r23 root; uses its base clang with explicit API-bearing targets",
+    )
+    sr_g2 = sr_commands.add_parser(
+        "unsupported-scan", help="fail-closed SR-G2 ELF and runtime feature detection"
+    )
+    sr_g2.add_argument("elf", type=Path, nargs="+")
+    sr_g2.add_argument("-o", "--output-dir", type=Path, required=True)
+    sr_g2.add_argument(
+        "--owned-ranges", type=Path,
+        help=(
+            "JSON object with executable_ranges and owned_entries arrays; "
+            "optional elf_owned_entries maps image basenames to relative ranges"
+        ),
+    )
+    sr_g2.add_argument("--runtime-events", type=Path, help="optional runtime event JSONL")
+    sr_g2.add_argument("--translated-image", action="append", default=[])
+    sr_support_plan = sr_commands.add_parser(
+        "support-plan",
+        help="derive the SR-C1 support-image export set from the boundary ledger",
+    )
+    sr_support_plan.add_argument("--boundary-ledger", type=Path, required=True)
+    sr_support_plan.add_argument(
+        "--image", action="append", required=True, metavar="NAME:SOURCE",
+        help="product guest image named as in the ledger sources",
+    )
+    sr_support_plan.add_argument("-o", "--output-dir", type=Path, required=True)
+    sr_support_gate = sr_commands.add_parser(
+        "support-gate", help="aggregate the SR-C1 gate from its component artifacts"
+    )
+    sr_support_gate.add_argument("--build-report", type=Path, required=True)
+    sr_support_gate.add_argument("--equivalence-report", type=Path)
+    sr_support_gate.add_argument("--ownership", type=Path,
+                                 help="executable-ownership.json of the support-image scan")
+    sr_support_gate.add_argument("--census", type=Path, help="census-summary.json")
+    sr_support_gate.add_argument("--f-tier", type=Path, help="sr-a9-summary.json")
+    sr_support_gate.add_argument("--structural", type=Path, help="sr-b2-summary.json")
+    sr_support_gate.add_argument("-o", "--output", type=Path, required=True)
     return parser
+
+
+def _emit_library_spec(value: str) -> "EmitLibrary":
+    parts = value.split(":")
+    if len(parts) not in {4, 5} or not all(parts):
+        raise InputError(f"SR_EMIT_LIBRARY: expected NAME:SOURCE:PACKETS:CENSUS[:OWNERSHIP]: {value}")
+    images = {item["name"]: item["base"] for item in get_sr_contract()["window"]["guest_images"]}
+    if "sr_guest_support" in images:
+        images["libsr_guest_support.so"] = images["sr_guest_support"]
+    if parts[0] not in images:
+        raise InputError(f"SR_EMIT_LIBRARY: library has no contract image base: {parts[0]}")
+    return EmitLibrary(
+        name=parts[0],
+        source=Path(parts[1]),
+        packets=Path(parts[2]),
+        census=Path(parts[3]),
+        image_base=int(images[parts[0]]),
+        executable_ownership=Path(parts[4]) if len(parts) == 5 else None,
+    )
+
+
+def _sr_linked_images(values: list[str]) -> dict[str, Path]:
+    result: dict[str, Path] = {}
+    for value in values:
+        name, separator, image = value.partition(":")
+        if not separator or not name or not image or name in result:
+            raise InputError(f"SR_C7_LINK: expected unique NAME:ELF: {value}")
+        result[name] = Path(image)
+    return result
+
+
+def _sr_image_spec(value: str) -> SrGuestImageSpec:
+    parts = value.split(":", 2)
+    if len(parts) != 3 or not all(parts):
+        raise InputError(f"SR_IMAGE_SPEC: expected NAME:SOURCE:BASE: {value}")
+    try:
+        base = int(parts[2], 0)
+    except ValueError as failure:
+        raise InputError(f"SR_IMAGE_SPEC: invalid guest base: {parts[2]}") from failure
+    return SrGuestImageSpec(parts[0], Path(parts[1]), base)
+
+
+def _sr_boundary_image(value: str) -> BoundaryImage:
+    parts = value.split(":", 1)
+    if len(parts) != 2 or not all(parts):
+        raise InputError(f"SR_BOUNDARY_IMAGE: expected NAME:SOURCE: {value}")
+    return BoundaryImage(parts[0], Path(parts[1]))
+
+
+def _sr_g2_ranges(
+    path: Path | None,
+) -> tuple[list[AddressRange], list[AddressRange], dict[str, list[AddressRange]]]:
+    if path is None:
+        return [], [], {}
+    value = read_json(path)
+    if "ranges" in value:
+        if set(value) != {"ranges"}:
+            raise InputError("SR_G2_RANGE: legacy ranges cannot be mixed with named sets")
+        ranges = _sr_g2_range_list(value["ranges"], "ranges")
+        return ranges, ranges, {"*": ranges}
+    required = {"executable_ranges", "owned_entries"}
+    keys = frozenset(value)
+    if keys not in {frozenset(required), frozenset({*required, "elf_owned_entries"})}:
+        raise InputError(
+            "SR_G2_RANGE: expected executable_ranges, owned_entries, and optional "
+            "elf_owned_entries"
+        )
+    static_ranges: dict[str, list[AddressRange]] = {}
+    static_value = value.get("elf_owned_entries", {})
+    if not isinstance(static_value, dict):
+        raise InputError("SR_G2_RANGE: elf_owned_entries must be an object")
+    for image, records in static_value.items():
+        if not isinstance(image, str) or not image or Path(image).name != image:
+            raise InputError("SR_G2_RANGE: invalid elf_owned_entries image name")
+        static_ranges[image] = _sr_g2_range_list(
+            records, f"elf_owned_entries[{image}]"
+        )
+    return (
+        _sr_g2_range_list(value["executable_ranges"], "executable_ranges"),
+        _sr_g2_range_list(value["owned_entries"], "owned_entries"),
+        static_ranges,
+    )
+
+
+def _sr_g2_range_list(value: Any, name: str) -> list[AddressRange]:
+    if not isinstance(value, list):
+        raise InputError(f"SR_G2_RANGE: {name} must be a list")
+    result: list[AddressRange] = []
+    try:
+        for record in value:
+            if not isinstance(record, dict):
+                raise TypeError
+            result.append(AddressRange(
+                _sr_g2_address(record["start"]),
+                _sr_g2_address(record["end"]),
+                record["label"],
+                record.get("isa", "BOTH"),
+            ))
+    except (KeyError, TypeError, ValueError) as failure:
+        raise InputError(f"SR_G2_RANGE: malformed {name} range") from failure
+    return result
+
+
+def _sr_g2_address(value: Any) -> int:
+    if isinstance(value, bool):
+        raise TypeError
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        return int(value, 0)
+    raise TypeError
+
+
+def _sr_symbolize_field(text: str, field: str) -> str | None:
+    match = re.search(rf"(?:^|\s){re.escape(field)}=([^\s]+)", text)
+    return None if match is None else match.group(1)
+
+
+def _sr_symbolize_int(value: str, field: str) -> int:
+    if value == "unknown":
+        raise InputError(f"SR_C7_SYMBOLIZE: {field} is unknown")
+    try:
+        return int(value, 0)
+    except ValueError as failure:
+        raise InputError(f"SR_C7_SYMBOLIZE: invalid {field}: {value}") from failure
+
+
+def _sr_symbolize(args: argparse.Namespace) -> int:
+    text = ""
+    if args.input is not None:
+        try:
+            text = args.input.read_text(encoding="utf-8")
+        except OSError as failure:
+            raise InputError(f"SR_C7_SYMBOLIZE: cannot read input: {args.input}") from failure
+
+    build_id = args.build_id or _sr_symbolize_field(text, "build-id")
+    map_path = args.map_path
+    if map_path is None:
+        if args.map_dir is None or not build_id:
+            raise InputError("SR_C7_SYMBOLIZE: provide --map or --map-dir with --build-id")
+        map_path = args.map_dir / f"sr-map-{build_id}.json.gz"
+    artifact = load_symbolizer_artifact(map_path)
+    if build_id is not None and artifact.get("build_id") != build_id:
+        raise InputError("SR_C7_SYMBOLIZE: requested build ID does not match the map")
+
+    frames: list[tuple[str, int, bool]] = []
+    if text:
+        for line in text.splitlines():
+            offset = _sr_symbolize_field(line, "host-offset")
+            if offset is None:
+                continue
+            library = args.library or _sr_symbolize_field(line, "library")
+            if not library:
+                raise InputError("SR_C7_SYMBOLIZE: trap input has no library")
+            runtime_offset = "SR-REPORT" in line
+            try:
+                pc = int(offset, 16) if runtime_offset else _sr_symbolize_int(offset, "host offset")
+            except ValueError as failure:
+                raise InputError("SR_C7_SYMBOLIZE: invalid runtime host offset") from failure
+            frames.append((library, pc, runtime_offset))
+    elif args.pc is not None:
+        if not args.library:
+            raise InputError("SR_C7_SYMBOLIZE: --library is required with --pc")
+        frames.append((args.library, args.pc, False))
+    else:
+        raise InputError("SR_C7_SYMBOLIZE: provide --pc or --input")
+
+    results = [
+        symbolize_pc(
+            artifact,
+            library=library,
+            pc=pc,
+            load_base=args.load_base,
+            runtime_anchor_relative=runtime_offset,
+        )
+        for library, pc, runtime_offset in frames
+    ]
+    if len(results) == 1:
+        print(json.dumps(results[0], sort_keys=True))
+    else:
+        print(json.dumps({"schema": "armport_sr_symbolized_trace_v1", "frames": results},
+                         sort_keys=True))
+    return EXIT_SUCCESS
 
 
 def main(arguments: list[str] | None = None) -> int:
@@ -385,6 +753,295 @@ def main(arguments: list[str] | None = None) -> int:
             )
             return EXIT_SUCCESS
         if args.command == "sr":
+            if args.sr_command == "support-plan":
+                if args.output_dir.exists() and any(args.output_dir.iterdir()):
+                    raise InputError(
+                        f"SR_SUPPORT_OUTPUT: output namespace is not empty: {args.output_dir}"
+                    )
+                images = dict(
+                    (item.name, item.path)
+                    for item in (_sr_boundary_image(value) for value in args.image)
+                )
+                requirements = derive_support_requirements(
+                    read_json(args.boundary_ledger), images,
+                )
+                write_support_plan(requirements, args.output_dir)
+                print(
+                    f"sr-support-plan decision=PASS required={len(requirements.symbols)} "
+                    f"images={len(requirements.product_images)}"
+                )
+                return EXIT_SUCCESS
+            if args.sr_command == "support-gate":
+                if args.output.exists():
+                    raise InputError(f"SR_SUPPORT_OUTPUT: gate report exists: {args.output}")
+                report = c1_gate_report(
+                    build_report=read_json(args.build_report),
+                    equivalence_report=(
+                        None if args.equivalence_report is None
+                        else read_json(args.equivalence_report)
+                    ),
+                    ownership=None if args.ownership is None else read_json(args.ownership),
+                    census_summary=None if args.census is None else read_json(args.census),
+                    f_tier_summary=(
+                        None if args.f_tier is None else read_json(args.f_tier)
+                    ),
+                    structural_summary=(
+                        None if args.structural is None else read_json(args.structural)
+                    ),
+                )
+                write_json(args.output, report)
+                components = " ".join(
+                    f"{name}={item['status']}" for name, item in report["components"].items()
+                )
+                print(f"sr-support-gate decision={report['decision']} {components}")
+                return EXIT_SUCCESS if report["decision"] != "FAIL" else EXIT_INCOMPLETE
+            if args.sr_command == "boundary":
+                report = write_boundary_artifacts(
+                    [_sr_boundary_image(value) for value in args.image],
+                    args.output,
+                    args.proof_output,
+                    guest_api=args.guest_api,
+                    host_api=args.host_api,
+                )
+                proof_decision = "GENERATED"
+                if args.ndk_root is not None and (
+                    args.guest_compiler is not None or args.host_compiler is not None
+                ):
+                    raise InputError(
+                        "SR_BOUNDARY_PROOF: --ndk-root and explicit compilers are exclusive"
+                    )
+                guest_target = None
+                host_target = None
+                sysroot = None
+                if args.ndk_root is not None:
+                    toolchain = args.ndk_root / "toolchains/llvm/prebuilt/linux-aarch64"
+                    args.guest_compiler = toolchain / "bin/clang"
+                    args.host_compiler = toolchain / "bin/clang"
+                    guest_target = f"armv7a-linux-androideabi{args.guest_api}"
+                    host_target = f"aarch64-linux-android{args.host_api}"
+                    sysroot = toolchain / "sysroot"
+                if (args.guest_compiler is None) != (args.host_compiler is None):
+                    raise InputError(
+                        "SR_BOUNDARY_PROOF: guest and host compilers must be supplied together"
+                    )
+                if args.guest_compiler is not None:
+                    compile_prototype_proof(
+                        args.proof_output,
+                        guest_compiler=args.guest_compiler,
+                        host_compiler=args.host_compiler,
+                        guest_target=guest_target,
+                        host_target=host_target,
+                        sysroot=sysroot,
+                    )
+                    proof_decision = "PASS"
+                summary = report["summary"]
+                imports = summary["kind_counts"].get("import", 0)
+                print(
+                    f"sr-boundary decision=PASS imports={imports} "
+                    f"entries={summary['entries']} proofs="
+                    f"{summary['prototype_proof_counts'].get('assignment', 0)} "
+                    f"unimplemented={summary['import_unimplemented']} "
+                    f"compile={proof_decision}"
+                )
+                return EXIT_SUCCESS
+            if args.sr_command == "unsupported-scan":
+                executable_ranges, owned_entries, static_owned = _sr_g2_ranges(
+                    args.owned_ranges
+                )
+                if args.output_dir.exists() and not args.output_dir.is_dir():
+                    raise InputError(
+                        f"SR_G2_OUTPUT: output path is not a directory: {args.output_dir}"
+                    )
+                if args.output_dir.exists() and any(args.output_dir.iterdir()):
+                    raise InputError(
+                        f"SR_G2_OUTPUT: output namespace is not empty: {args.output_dir}"
+                    )
+                names = [source.name for source in args.elf]
+                if len(names) != len(set(names)):
+                    raise InputError("SR_G2_OUTPUT: input basenames are not unique")
+                unknown_static = set(static_owned) - set(names) - {"*"}
+                if unknown_static:
+                    raise InputError(
+                        "SR_G2_RANGE: elf_owned_entries names an input not being scanned"
+                    )
+                reports = [
+                    scan_unsupported_elf(
+                        source,
+                        owned_code=static_owned.get(
+                            source.name, static_owned.get("*", [])
+                        ),
+                    )
+                    for source in args.elf
+                ]
+                runtime_report = None
+                if args.runtime_events is not None:
+                    if not args.runtime_events.is_file():
+                        raise InputError(
+                            f"SR_G2_RUNTIME: event stream does not exist: {args.runtime_events}"
+                        )
+                    translated = args.translated_image or names
+                    detector = RuntimeUnsupportedDetector(
+                        translated_images=translated,
+                        executable_ranges=executable_ranges,
+                        owned_entries=owned_entries,
+                    )
+                    event_source_id = sha256_file(args.runtime_events)
+                    runtime_report = runtime_unsupported_report(
+                        detector,
+                        read_jsonl(args.runtime_events),
+                        source=args.runtime_events.name,
+                        source_sha256=event_source_id,
+                    )
+                    if sha256_file(args.runtime_events) != event_source_id:
+                        raise InputError("SR_G2_RUNTIME: event stream changed during scan")
+                args.output_dir.mkdir(parents=True, exist_ok=True)
+                for source, report in zip(args.elf, reports, strict=True):
+                    write_json(args.output_dir / f"{source.name}.unsupported.json", report)
+                if runtime_report is not None:
+                    write_json(
+                        args.output_dir / "runtime-unsupported.json", runtime_report
+                    )
+                decisions = [item["decision"] for item in reports]
+                if runtime_report is not None:
+                    decisions.append(runtime_report["decision"])
+                decision = (
+                    "TRAP_REQUIRED" if "TRAP_REQUIRED" in decisions
+                    else "RUNTIME_GUARD_REQUIRED"
+                    if "RUNTIME_GUARD_REQUIRED" in decisions
+                    else "PASS"
+                )
+                static_count = sum(len(item["findings"]) for item in reports)
+                runtime_count = (
+                    0 if runtime_report is None else len(runtime_report["findings"])
+                )
+                guard_count = len({
+                    guard for report in reports for guard in report["runtime_guards"]
+                })
+                print(
+                    f"sr-unsupported decision={decision} images={len(reports)} "
+                    f"static_findings={static_count} runtime_findings={runtime_count} "
+                    f"guards={guard_count}"
+                )
+                return EXIT_SUCCESS if decision == "PASS" else EXIT_INCOMPLETE
+            if args.sr_command == "emit":
+                reporter = (
+                    ProgressReporter(script_name="sr-emit", server=args.progress_server)
+                    if args.remote_progress else None
+                )
+                report = run_sr_emit(
+                    [_emit_library_spec(value) for value in args.library],
+                    args.output_dir,
+                    workers=args.workers,
+                    link_kit_build_id=args.link_kit_build_id,
+                    linked_images=_sr_linked_images(args.linked_image),
+                    diagnostic_map=args.diagnostic_map,
+                    peephole_version=args.peephole,
+                    progress_callback=None if reporter is None else reporter.report,
+                )
+                for item in report["libraries"]:
+                    print(
+                        f"sr-emit library={item['library']} decision={item['decision']} "
+                        f"functions={item['functions']} pcs={item['mapped_pcs']}/"
+                        f"{item['packet_pcs']} assembled={item['assembly']['assembled']} "
+                        f"failures={item['assembly']['failures']}"
+                    )
+                    if "peephole" in item:
+                        gate = item["peephole"]["top_five_gate"]
+                        promotion = item["peephole"]["promotion"]
+                        print(
+                            f"sr-b4 library={item['library']} gate={gate['decision']} "
+                            f"exact_pc={promotion['exact_pcs']}/"
+                            f"{promotion['exact_pc_denominator']} "
+                            f"top_five_average={gate['average_after']:.3f}"
+                        )
+                if "symbolizer" in report:
+                    item = report["symbolizer"]
+                    print(
+                        f"sr-c7-symbolizer decision={item['decision']} "
+                        f"libraries={item['libraries']} functions={item['functions']} "
+                        f"instructions={item['instructions']} "
+                        f"product_instruction_map={item['product_instruction_map']}"
+                    )
+                return EXIT_SUCCESS if report["decision"] == "PASS" else EXIT_INCOMPLETE
+            if args.sr_command == "build":
+                reporter = (
+                    ProgressReporter(script_name="sr-c5-build", server=args.progress_server)
+                    if args.remote_progress else None
+                )
+                report = build_product_link_kit(
+                    load_product_module_inputs(args.config),
+                    args.output_dir,
+                    progress_callback=None if reporter is None else reporter.report,
+                )
+                functions = sum(int(value) for value in report["translated_objects"].values())
+                dispatch = sum(int(value["dispatch"]) for value in report["tables"].values())
+                trampolines = sum(int(value) for value in report["trampoline_slots"].values())
+                print(
+                    f"sr-c5-assembly decision=PASS libraries={len(report['libraries'])} "
+                    f"functions={functions} dispatch={dispatch} trampolines={trampolines} "
+                    f"thunk_mode={report['thunk_mode']} linux={report['linux']['decision']}"
+                )
+                return EXIT_SUCCESS
+            if args.sr_command == "symbolize":
+                return _sr_symbolize(args)
+            if args.sr_command == "trace-compare":
+                from .sr_replay import compare_traces
+
+                mapping = None
+                if args.thread_map:
+                    mapping = {}
+                    for item in args.thread_map:
+                        try:
+                            ref, candidate = map(int, item.split(":"))
+                        except ValueError as exc:
+                            raise InputError("SR_E2_THREADS: expected REF:SR") from exc
+                        if ref in mapping:
+                            raise InputError("SR_E2_THREADS: duplicate reference thread")
+                        mapping[ref] = candidate
+                report = compare_traces(args.plan, args.reference, args.candidate,
+                                        thread_map=mapping, context_path=args.context,
+                                        require_context=args.require_context)
+                write_json(args.report, report)
+                first = report["first_divergence"]
+                print(f"sr-e2-compare decision={report['decision']} "
+                      f"matched={report['matched_records']}/{report['reference_records']} "
+                      f"threads={report['thread_count']}")
+                if first is not None:
+                    pc = "unknown" if first["guest_pc"] is None else f"0x{first['guest_pc']:08x}"
+                    frames = ",".join(f"0x{p:08x}" for p in first["guest_backtrace"]) or "unavailable"
+                    print(f"first-divergence thread={first['candidate_thread']} "
+                          f"sequence={first['sequence']} reason={first['reason']} "
+                          f"guest_pc={pc} backtrace={frames}")
+                return EXIT_SUCCESS if report["decision"] == "PASS" else EXIT_INCOMPLETE
+            if args.sr_command == "hook-map":
+                from .sr_hook import build_hook_map
+
+                hook_map = build_hook_map(args.emit_library, args.linked,
+                                          build_id=args.build_id)
+                write_json(args.output, hook_map)
+                print(f"sr-hook-map library={hook_map['library']} "
+                      f"entries={hook_map['entries']} build_id={hook_map['build_id']}")
+                return EXIT_SUCCESS
+            if args.sr_command == "image":
+                reporter = (
+                    ProgressReporter(script_name="sr-image", server=args.progress_server)
+                    if args.remote_progress else None
+                )
+                report = run_sr_image(
+                    [_sr_image_spec(value) for value in args.image],
+                    args.output_dir,
+                    boundary_ledger=args.boundary_ledger,
+                    progress_callback=None if reporter is None else reporter.report,
+                )
+                plan = report["plan"]
+                print(
+                    f"sr-image decision={report['decision']} images={plan['images']} "
+                    f"relocations={plan['relocations']} "
+                    f"required_symbols={plan['required_boundary_symbols']}"
+                )
+                return (
+                    EXIT_SUCCESS if report["decision"] == "PASS" else EXIT_INCOMPLETE
+                )
             if args.sr_command == "qualify-pilot":
                 token = os.environ.get(args.auth_token_env)
                 if not token:

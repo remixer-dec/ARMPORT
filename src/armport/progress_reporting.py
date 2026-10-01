@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -21,7 +22,6 @@ from urllib.request import Request, urlopen
 _DEFAULT_TIMEOUT_SECONDS = 0.5
 _HEALTH_RETRY_SECONDS = 30.0
 _DEFAULT_LOG_SERVERS = (
-    "http://192.168.172.208:8765",
     "http://192.168.64.1:8765",
     "http://host.docker.internal:8765",
 )
@@ -159,6 +159,15 @@ def make_progress_payload(
     raw_phase = _value(source, "phase")
     if raw_phase is None and "." in raw_stage:
         raw_stage, raw_phase = raw_stage.split(".", 1)
+    # Keep machine stages unchanged in their owners. The remote title prefers
+    # the outer function/cohort position over inner vector or batch counters.
+    if re.match(r"(?i)^sr-[a-z][0-9]+[a-z]?(?:-|\s|$)", raw_stage):
+        current_item = _value(source, "stage_current", "items_completed", "completed")
+        total_items = _value(source, "stage_total", "items_total", "total")
+        if total_items is None and raw_phase == "planning":
+            current_item, total_items = 0, 1
+        if total_items is not None and not re.search(r"\[\d+/\d+\]$", raw_stage):
+            raw_stage += f" [{_integer(current_item)}/{_integer(total_items)}]"
     elapsed = _value(source, "uptime", "uptime_seconds", "elapsed_seconds")
     if elapsed is None and started_at is not None and now is not None:
         elapsed = now - started_at

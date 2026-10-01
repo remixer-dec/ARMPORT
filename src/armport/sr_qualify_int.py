@@ -19,12 +19,14 @@ from .sr_device_oracle import (
     SR_ORACLE_PAGE_READ,
     SR_ORACLE_PAGE_WRITE,
 )
+from .sr_peephole import PeepholeTemplateRegistry, qualification_summary
 from .sr_qualify import (
     SrOracleCensusBinding,
     SrOracleHttpClient,
     SrQualificationCase,
     SrQualificationRun,
     build_form_ledger,
+    canonical_census_bindings,
     publish_qualification_run,
     qualify_with_oracle_client,
 )
@@ -50,9 +52,25 @@ FMODEX_INTEGER_BINDING: Final = SrOracleCensusBinding(
     "libfmodex.so",
     98_016,
 )
+SUPPORT_INTEGER_BINDING: Final = SrOracleCensusBinding(
+    "sr-0.4-census-support-v1-accepted",
+    "libsr_guest_support.so",
+    278,
+    link_address_bias=0x1600_0000,
+)
+# SR-C4 synthetic EH fixture; it occupies the MBExp slot in its own test link.
+C4_FIXTURE_INTEGER_BINDING: Final = SrOracleCensusBinding(
+    "sr-0.4-census-c4-fixture-v1-accepted",
+    "libsr_c4_eh_fixture.so",
+    2_730,
+    link_address_bias=0x1000_0000,
+)
 INTEGER_BINDINGS: Final = {
     binding.library: binding
-    for binding in (MBEXP_INTEGER_BINDING, FMODEX_INTEGER_BINDING)
+    for binding in (
+        MBEXP_INTEGER_BINDING, FMODEX_INTEGER_BINDING, SUPPORT_INTEGER_BINDING,
+        C4_FIXTURE_INTEGER_BINDING,
+    )
 }
 INSTANCE_VECTORS: Final = 64
 FORM_REPRESENTATIVE_VECTORS: Final = 4_096
@@ -84,11 +102,11 @@ def build_integer_qualification_plan(
     routed_pc = 0
     fallback_pc = 0
     ordinal = 0
-    seen_libraries: set[str] = set()
     registry = integer_template_registry()
-    for path in censuses:
-        if not path.is_file():
-            raise InputError(f"SR_A5_PLAN: census is missing: {path}")
+    selected = canonical_census_bindings(
+        censuses, INTEGER_BINDINGS, reason_prefix="SR_A5_PLAN",
+    )
+    for expected_library, path in selected:
         for record in read_jsonl(path):
             form = record.get("form_key")
             if not isinstance(form, dict):
@@ -97,9 +115,8 @@ def build_integer_qualification_plan(
             if mnemonic not in INTEGER_MNEMONICS:
                 continue
             library = record.get("library")
-            if library not in INTEGER_BINDINGS:
-                raise InputError("SR_A5_PLAN: integer record has an unbound library")
-            seen_libraries.add(str(library))
+            if library != expected_library:
+                raise InputError("SR_A5_PLAN: census mixes admitted libraries")
             ownership = record.get("ownership_pc_counts")
             pc_count = record.get("pc_count")
             if not isinstance(ownership, dict) or type(pc_count) is not int:
@@ -119,11 +136,12 @@ def build_integer_qualification_plan(
             if not isinstance(exemplars, list) or not exemplars or type(exemplars[0]) is not int:
                 raise InputError("SR_A5_PLAN: integer exemplar is malformed")
             ordinal += 1
+            guest_pc = INTEGER_BINDINGS[expected_library].guest_pc(exemplars[0])
             instance = TemplateInstance.from_census_record(record)
             condition = _condition_code(instance.it_cond)
             case = SrQualificationCase(
                 instance_id=ordinal,
-                guest_pc=exemplars[0],
+                guest_pc=guest_pc,
                 vector_seed=(0xA500_0000_0000_0000 + ordinal * 0x10001)
                 & 0xFFFF_FFFF_FFFF_FFFF,
                 vector_count=INSTANCE_VECTORS,
@@ -135,7 +153,7 @@ def build_integer_qualification_plan(
                 it_mask=8 if condition is not None else 0,
             )
             emitted = registry.emit(
-                instance, TemplateContext.create(ordinal, guest_pc=exemplars[0])
+                instance, TemplateContext.create(ordinal, guest_pc=guest_pc)
             )
             if emitted.trap_code is not None:
                 raise InputError("SR_A5_PLAN: accepted integer instance emits a trap")
@@ -143,9 +161,6 @@ def build_integer_qualification_plan(
             if issues:
                 raise InputError(f"SR_A5_PLAN: {issues[0].reason_code}")
             raw_cases.append(case)
-    if seen_libraries != set(INTEGER_BINDINGS):
-        raise InputError("SR_A5_PLAN: both canonical libraries are required")
-
     representative_forms: set[str] = set()
     cases: list[SrQualificationCase] = []
     for case in raw_cases:
@@ -162,6 +177,8 @@ def build_integer_qualification_plan(
 
 def select_integer_canary(
     plan: IntegerQualificationPlan,
+    *,
+    require_all_strata: bool = True,
 ) -> tuple[tuple[SrQualificationCase, ...], Mapping[str, int]]:
     """Select one deterministic case for every present semantic failure shape."""
 
@@ -198,7 +215,9 @@ def select_integer_canary(
     for label, predicate in predicates:
         matches = [case for case in plan.cases if predicate(case)]
         if not matches:
-            raise InputError(f"SR_A5_CANARY: required stratum is absent: {label}")
+            if require_all_strata:
+                raise InputError(f"SR_A5_CANARY: required stratum is absent: {label}")
+            continue
         case = matches[0]
         selected[case.instance_id] = replace(case, vector_count=CANARY_VECTORS)
         labels[label] = case.instance_id
@@ -251,6 +270,37 @@ def shard_integer_cases(
     return tuple(shards)
 
 
+def select_complete_campaign_shards(
+    campaign_shards: Sequence[Sequence[SrQualificationCase]],
+    required_instance_ids: Sequence[int],
+) -> tuple[tuple[tuple[SrQualificationCase, ...], ...], tuple[int, ...]]:
+    """Expand static canary representatives to their immutable campaign shards.
+
+    Device result-cache identities bind the complete ordered instance batch.
+    A cache-only canary must therefore replay whole campaign shards instead of
+    resharding its representative instances into a new batch identity.
+    """
+
+    required = set(required_instance_ids)
+    if not required:
+        raise InputError("SR_A5_CANARY: no campaign-shard representatives")
+    selected: list[tuple[SrQualificationCase, ...]] = []
+    ordinals: list[int] = []
+    covered: set[int] = set()
+    for ordinal, values in enumerate(campaign_shards, 1):
+        shard = tuple(values)
+        identities = {case.instance_id for case in shard}
+        matches = identities & required
+        if not matches:
+            continue
+        selected.append(shard)
+        ordinals.append(ordinal)
+        covered.update(matches)
+    if covered != required:
+        raise InputError("SR_A5_CANARY: representative is absent from campaign shards")
+    return tuple(selected), tuple(ordinals)
+
+
 def run_integer_qualification(
     *,
     endpoint: str,
@@ -260,10 +310,16 @@ def run_integer_qualification(
     output_dir: Path,
     phase: str,
     cache_read_policy: str = "reuse",
+    peephole_version: str | None = None,
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
 ) -> dict[str, Any]:
     if phase not in {"canary", "campaign"}:
         raise InputError("SR_A5_RUN: phase must be canary or campaign")
+    if peephole_version is not None and cache_read_policy != "cache-only":
+        raise InputError("SR_B4_HOST_ONLY: peephole replay requires cache-only evidence")
+    selected = canonical_census_bindings(
+        censuses, INTEGER_BINDINGS, reason_prefix="SR_A5_RUN",
+    )
     started = time.monotonic()
     _emit_integer_progress(
         progress_callback,
@@ -276,14 +332,40 @@ def run_integer_qualification(
         cache_misses=0,
     )
     plan = build_integer_qualification_plan(censuses)
+    campaign_shard_ordinals: tuple[int, ...] = ()
     if phase == "canary":
-        cases, strata = select_integer_canary(plan)
+        representatives, strata = select_integer_canary(
+            plan,
+            require_all_strata=set(dict(selected)) == {
+                "libMBExpMobile.so", "libfmodex.so",
+            },
+        )
+        if peephole_version is not None:
+            shards, campaign_shard_ordinals = select_complete_campaign_shards(
+                shard_integer_cases(plan.cases),
+                tuple(case.instance_id for case in representatives),
+            )
+            cases = tuple(case for shard in shards for case in shard)
+        else:
+            cases = representatives
+            shards = shard_integer_cases(cases)
     else:
         cases, strata = plan.cases, {}
-    shards = shard_integer_cases(cases)
+        shards = shard_integer_cases(cases)
     planned_vectors = sum(case.vector_count for case in cases)
+    base_registry = integer_template_registry()
+    peephole = (
+        qualification_summary(cases, base_registry, version=peephole_version)
+        if peephole_version is not None else None
+    )
+    if peephole is not None:
+        peephole["evidence_policy"] = "cache-only"
+    registry = (
+        PeepholeTemplateRegistry(base_registry, peephole_version)
+        if peephole_version is not None else base_registry
+    )
     output_dir.mkdir(parents=True, exist_ok=False)
-    write_json(output_dir / "qualification-plan.json", {
+    plan_record = {
         "schema": "sr_a5_integer_qualification_plan_v1",
         "phase": phase,
         "instances": len(cases),
@@ -294,10 +376,18 @@ def run_integer_qualification(
         "routed_a8_exact_pc": plan.routed_a8_exact_pc,
         "held_out_fallback_pc": plan.held_out_fallback_pc,
         "strata": strata,
-        "libraries": [INTEGER_BINDINGS[name].to_record() for name in sorted(INTEGER_BINDINGS)],
-    })
+        "libraries": [INTEGER_BINDINGS[name].to_record() for name, _ in selected],
+    }
+    if peephole is not None:
+        plan_record["peephole"] = peephole
+        if phase == "canary":
+            plan_record["cache_identity_cohort"] = {
+                "policy": "complete_campaign_shards_v1",
+                "campaign_shard_ordinals": list(campaign_shard_ordinals),
+                "representative_instances": sorted(strata.values()),
+            }
+    write_json(output_dir / "qualification-plan.json", plan_record)
 
-    registry = integer_template_registry()
     records: list[dict[str, Any]] = []
     mismatches: list[dict[str, Any]] = []
     status_counts: Counter[str] = Counter()
@@ -418,6 +508,8 @@ def run_integer_qualification(
     ))
     report["planned_shards"] = len(shards)
     report["wall_seconds"] = time.monotonic() - started
+    if peephole is not None:
+        report["peephole"] = peephole
     if stopped or len(executed_cases) != len(cases):
         report["decision"] = "STOP"
     write_json(output_dir / "qualification-summary.json", report)

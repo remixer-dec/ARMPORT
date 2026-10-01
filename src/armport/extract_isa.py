@@ -228,6 +228,8 @@ def _mode_evidence_sources(
             sources.add("ehabi_boundary_only")
         elif source == "pc_relative_thumb_code_pointer":
             sources.add("pc_relative_code_pointer_low_bit")
+        elif source == "native_activity_callback_pointer":
+            sources.add("native_activity_callback_pointer_low_bit")
     if any(
         proof.method == "hash_bound_mproj_guest_pc_v1"
         for proof in isa_state_proofs
@@ -295,6 +297,7 @@ def _entry_mode_proof(
         "ehabi_relocation_symbol_low_bit",
         "hash_bound_mproj_guest_pc",
         "pc_relative_code_pointer_low_bit",
+        "native_activity_callback_pointer_low_bit",
         "runtime_object_link_replay",
         "runtime_object_unwind_correspondence",
         "state_preserving_direct_branch_stub",

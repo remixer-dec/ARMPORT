@@ -1,0 +1,916 @@
+"""SR-D5 APK export census and owner-local reverse-thunk generation.
+
+The APK is the authority for Java loading and native declarations; the ARM32
+ELFs are the authority for definitions and RVAs.  D1 supplies the reviewed
+prototype contract and D4 supplies the marshalling boundary.  The generated
+plan binds those inputs once, at the artifact boundary.
+"""
+
+from __future__ import annotations
+
+import copy
+import io
+import re
+import shutil
+import struct
+import subprocess
+import zipfile
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any, Final
+
+from elftools.elf.elffile import ELFFile
+
+from .errors import InputError, ToolchainError
+from .io import read_json, stable_digest, write_json
+from .sr_boundary import load_boundary_ledger
+from .sr_marshal import load_marshal_plan
+from .sr_thunkgen import load_thunk_plan
+
+
+SR_EXPORT_PLAN_SCHEMA: Final = "armport_sr_export_plan_v1"
+SR_EXPORT_PLAN_VERSION: Final = 1
+_ACC_NATIVE = 0x0100
+_JNI_SLOTS: Final = (21, 22, 23, 25, 230)
+# A declared ABI contract, independent of guest PCs. Method calls use the
+# descriptor captured at lookup and are converted to the host JNI A variants.
+_ACTIVITY_JNI_SLOTS: Final = (4, 6, 15, 16, 17, 21, 22, 23, 25, 31, 33,
+                            34, 35, 36, 144, 145, 167, 168, 169, 170,
+                            230, 260, 261, 262, 263)
+_ACTIVITY_FIELD_JNI_SLOTS: Final = tuple(sorted((*_ACTIVITY_JNI_SLOTS, *range(94, 113))))
+_ACTIVITY_ARRAY_JNI_SLOTS: Final = tuple(sorted((*_ACTIVITY_FIELD_JNI_SLOTS, 171, *range(199, 215))))
+_ACTIVITY_VOID_JNI_SLOTS: Final = tuple(sorted((*_ACTIVITY_ARRAY_JNI_SLOTS, 61, 62, 63)))
+_DEX_NAME = re.compile(r"^classes(?:[2-9][0-9]*)?\.dex$")
+_LIBRARY_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
+
+
+def _u16(data: bytes, offset: int) -> int:
+    if offset < 0 or offset + 2 > len(data):
+        raise InputError("SR_D5_DEX: truncated uint16")
+    return struct.unpack_from("<H", data, offset)[0]
+
+
+def _u32(data: bytes, offset: int) -> int:
+    if offset < 0 or offset + 4 > len(data):
+        raise InputError("SR_D5_DEX: truncated uint32")
+    return struct.unpack_from("<I", data, offset)[0]
+
+
+def _uleb128(data: bytes, offset: int) -> tuple[int, int]:
+    value = 0
+    for shift in range(0, 35, 7):
+        if offset >= len(data):
+            raise InputError("SR_D5_DEX: truncated uleb128")
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 0x7f) << shift
+        if byte < 0x80:
+            return value, offset
+    raise InputError("SR_D5_DEX: oversized uleb128")
+
+
+def _mutf8(data: bytes, offset: int) -> str:
+    _, offset = _uleb128(data, offset)
+    units: list[int] = []
+    while True:
+        if offset >= len(data):
+            raise InputError("SR_D5_DEX: unterminated string")
+        first = data[offset]
+        offset += 1
+        if first == 0:
+            break
+        if first < 0x80:
+            units.append(first)
+        elif first & 0xe0 == 0xc0:
+            if offset >= len(data) or data[offset] & 0xc0 != 0x80:
+                raise InputError("SR_D5_DEX: malformed MUTF-8")
+            units.append(((first & 0x1f) << 6) | (data[offset] & 0x3f))
+            offset += 1
+        elif first & 0xf0 == 0xe0:
+            if (offset + 1 >= len(data) or data[offset] & 0xc0 != 0x80 or
+                    data[offset + 1] & 0xc0 != 0x80):
+                raise InputError("SR_D5_DEX: malformed MUTF-8")
+            units.append(((first & 0x0f) << 12) | ((data[offset] & 0x3f) << 6) |
+                         (data[offset + 1] & 0x3f))
+            offset += 2
+        else:
+            raise InputError("SR_D5_DEX: malformed MUTF-8")
+    raw = b"".join(struct.pack(">H", item) for item in units)
+    try:
+        return raw.decode("utf-16-be", "surrogatepass")
+    except UnicodeDecodeError as exc:
+        raise InputError("SR_D5_DEX: malformed UTF-16 string") from exc
+
+
+def _instruction_width(insns: Sequence[int], pc: int) -> int:
+    word = insns[pc]
+    opcode = word & 0xff
+    if opcode == 0:
+        payload = word >> 8
+        if payload == 0:
+            return 1
+        if payload == 1:  # packed-switch-payload
+            return 4 + 2 * insns[pc + 1]
+        if payload == 2:  # sparse-switch-payload
+            return 2 + 4 * insns[pc + 1]
+        if payload == 3:  # fill-array-data-payload
+            width = insns[pc + 1]
+            count = insns[pc + 2] | (insns[pc + 3] << 16)
+            return 4 + (width * count + 1) // 2
+        raise InputError("SR_D5_DEX: unknown payload")
+    if opcode in {0x02, 0x05, 0x08, 0x13, 0x15, 0x16, 0x19, 0x1a, 0x1c,
+                  0x1f, 0x20, 0x22, 0x23, 0x29, 0xfe, 0xff}:
+        return 2
+    if (0x2d <= opcode <= 0x3d or 0x44 <= opcode <= 0x6d or
+            0x90 <= opcode <= 0xaf or 0xd0 <= opcode <= 0xe2):
+        return 2
+    if opcode in {0x03, 0x06, 0x09, 0x14, 0x17, 0x1b, 0x24, 0x25, 0x26,
+                  0x2a, 0x2b, 0x2c} or 0x6e <= opcode <= 0x78 or opcode in {0xfc, 0xfd}:
+        return 3
+    if opcode in {0xfa, 0xfb}:
+        return 4
+    if opcode == 0x18:
+        return 5
+    return 1
+
+
+def _clear_destination(constants: dict[int, str], opcode: int, word: int,
+                       operands: Sequence[int]) -> None:
+    destination: int | None = None
+    if 0x0a <= opcode <= 0x0d or opcode in {0x12, 0x1c, 0x22}:
+        destination = (word >> 8) & (0x0f if opcode == 0x12 else 0xff)
+    elif opcode in {0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1f, 0x21}:
+        destination = (word >> 8) & 0xff
+    elif opcode in {0x20, 0x23} or 0x2d <= opcode <= 0x31:
+        destination = (word >> 8) & 0x0f
+    elif 0x44 <= opcode <= 0x58 or 0x7b <= opcode <= 0x8f or 0xb0 <= opcode <= 0xcf:
+        destination = (word >> 8) & 0x0f
+    elif 0x60 <= opcode <= 0x66 or 0x90 <= opcode <= 0xaf or 0xd0 <= opcode <= 0xe2:
+        destination = (word >> 8) & 0xff
+    if destination is not None:
+        constants.pop(destination, None)
+    if opcode in {0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c} or 0x32 <= opcode <= 0x3d:
+        constants.clear()
+
+
+def _scan_code_loads(data: bytes, code_offset: int, strings: Sequence[str],
+                     methods: Sequence[tuple[str, str, str]],
+                     load_method_ids: frozenset[int], caller: str) -> list[dict[str, Any]]:
+    size = _u32(data, code_offset + 12)
+    start = code_offset + 16
+    if start + 2 * size > len(data):
+        raise InputError("SR_D5_DEX: code item exceeds file")
+    insns = [_u16(data, start + 2 * index) for index in range(size)]
+    constants: dict[int, str] = {}
+    result: list[dict[str, Any]] = []
+    pc = 0
+    while pc < len(insns):
+        word = insns[pc]
+        opcode = word & 0xff
+        width = _instruction_width(insns, pc)
+        if width <= 0 or pc + width > len(insns):
+            raise InputError("SR_D5_DEX: malformed instruction width")
+        operands = insns[pc + 1:pc + width]
+        if opcode == 0x1a:
+            index = operands[0]
+            if index >= len(strings):
+                raise InputError("SR_D5_DEX: string index exceeds table")
+            constants[(word >> 8) & 0xff] = strings[index]
+        elif opcode == 0x1b:
+            index = operands[0] | (operands[1] << 16)
+            if index >= len(strings):
+                raise InputError("SR_D5_DEX: jumbo string index exceeds table")
+            constants[(word >> 8) & 0xff] = strings[index]
+        elif opcode in {0x01, 0x07}:  # move[/object] vA, vB
+            target, source = (word >> 8) & 0x0f, (word >> 12) & 0x0f
+            if source in constants:
+                constants[target] = constants[source]
+            else:
+                constants.pop(target, None)
+        elif opcode in {0x02, 0x08}:  # move/from16
+            target, source = (word >> 8) & 0xff, operands[0]
+            if source in constants:
+                constants[target] = constants[source]
+            else:
+                constants.pop(target, None)
+        elif opcode in {0x03, 0x09}:  # move/16
+            target, source = operands[0], operands[1]
+            if source in constants:
+                constants[target] = constants[source]
+            else:
+                constants.pop(target, None)
+        elif opcode in {0x71, 0x77}:
+            method_index = operands[0]
+            if method_index in load_method_ids:
+                if opcode == 0x71:
+                    count = (word >> 12) & 0x0f
+                    packed = operands[1]
+                    registers = [(packed >> (4 * item)) & 0x0f for item in range(4)]
+                    registers.append((word >> 8) & 0x0f)
+                else:
+                    count = (word >> 8) & 0xff
+                    registers = list(range(operands[1], operands[1] + count))
+                if count != 1 or registers[0] not in constants:
+                    raise InputError(
+                        f"SR_D5_DEX_LOAD: unresolved System.loadLibrary argument in {caller}"
+                    )
+                name = constants[registers[0]]
+                if not _LIBRARY_NAME.fullmatch(name) or "/" in name:
+                    raise InputError(f"SR_D5_DEX_LOAD: invalid library name in {caller}")
+                result.append({"caller": caller, "code_unit": pc, "name": name})
+        else:
+            _clear_destination(constants, opcode, word, operands)
+        pc += width
+    return result
+
+
+def _scan_dex(data: bytes, name: str) -> dict[str, Any]:
+    if len(data) < 0x70 or not data.startswith(b"dex\n") or data[7] != 0:
+        raise InputError(f"SR_D5_DEX: invalid header: {name}")
+    if _u32(data, 0x20) != len(data) or _u32(data, 0x28) != 0x12345678:
+        raise InputError(f"SR_D5_DEX: size or endian tag differs: {name}")
+    string_count, string_offset = _u32(data, 0x38), _u32(data, 0x3c)
+    type_count, type_offset = _u32(data, 0x40), _u32(data, 0x44)
+    proto_count, proto_offset = _u32(data, 0x48), _u32(data, 0x4c)
+    method_count, method_offset = _u32(data, 0x58), _u32(data, 0x5c)
+    class_count, class_offset = _u32(data, 0x60), _u32(data, 0x64)
+    strings = [_mutf8(data, _u32(data, string_offset + 4 * index))
+               for index in range(string_count)]
+    types = [strings[_u32(data, type_offset + 4 * index)] for index in range(type_count)]
+    protos: list[str] = []
+    for index in range(proto_count):
+        _, return_index, parameters = struct.unpack_from(
+            "<III", data, proto_offset + 12 * index
+        )
+        if return_index >= len(types):
+            raise InputError("SR_D5_DEX: return type exceeds table")
+        arguments: list[str] = []
+        if parameters:
+            count = _u32(data, parameters)
+            arguments = [types[_u16(data, parameters + 4 + 2 * item)]
+                         for item in range(count)]
+        protos.append("(" + "".join(arguments) + ")" + types[return_index])
+    methods: list[tuple[str, str, str]] = []
+    for index in range(method_count):
+        class_index, proto_index, name_index = struct.unpack_from(
+            "<HHI", data, method_offset + 8 * index
+        )
+        if class_index >= len(types) or proto_index >= len(protos) or name_index >= len(strings):
+            raise InputError("SR_D5_DEX: method index exceeds table")
+        methods.append((types[class_index], strings[name_index], protos[proto_index]))
+    load_ids = frozenset(
+        index for index, item in enumerate(methods)
+        if item == ("Ljava/lang/System;", "loadLibrary", "(Ljava/lang/String;)V")
+    )
+    native: list[dict[str, Any]] = []
+    loads: list[dict[str, Any]] = []
+    for class_index in range(class_count):
+        class_data = _u32(data, class_offset + 32 * class_index + 24)
+        if class_data == 0:
+            continue
+        counts = []
+        for _ in range(4):
+            value, class_data = _uleb128(data, class_data)
+            counts.append(value)
+        for _ in range(counts[0] + counts[1]):
+            _, class_data = _uleb128(data, class_data)
+            _, class_data = _uleb128(data, class_data)
+        for kind, count in zip(("direct", "virtual"), counts[2:], strict=True):
+            method_index = 0
+            for _ in range(count):
+                difference, class_data = _uleb128(data, class_data)
+                method_index += difference
+                flags, class_data = _uleb128(data, class_data)
+                code, class_data = _uleb128(data, class_data)
+                if method_index >= len(methods):
+                    raise InputError("SR_D5_DEX: encoded method exceeds table")
+                owner, method_name, descriptor = methods[method_index]
+                label = f"{owner}->{method_name}{descriptor}"
+                if flags & _ACC_NATIVE:
+                    if code != 0:
+                        raise InputError(f"SR_D5_DEX_NATIVE: native method has code: {label}")
+                    native.append({"class": owner, "name": method_name,
+                                   "descriptor": descriptor, "dispatch": kind})
+                elif code != 0 and load_ids:
+                    loads.extend(_scan_code_loads(
+                        data, code, strings, methods, load_ids, label
+                    ))
+    return {"name": name, "native_methods": native, "load_library_calls": loads}
+
+
+def scan_apk_dex(apk: Path) -> dict[str, Any]:
+    try:
+        with zipfile.ZipFile(apk) as archive:
+            names = sorted(name for name in archive.namelist()
+                           if _DEX_NAME.fullmatch(Path(name).name) and "/" not in name)
+            if not names:
+                raise InputError("SR_D5_APK: no classes*.dex")
+            files = [_scan_dex(archive.read(name), name) for name in names]
+    except (zipfile.BadZipFile, KeyError, OSError) as exc:
+        raise InputError(f"SR_D5_APK: cannot read {apk}") from exc
+    native = [dict(item, dex=file["name"]) for file in files
+              for item in file["native_methods"]]
+    loads = [dict(item, dex=file["name"]) for file in files
+             for item in file["load_library_calls"]]
+    return {"dex_files": names, "native_methods": native, "load_library_calls": loads}
+
+
+def _jni_escape(value: str) -> str:
+    result: list[str] = []
+    for character in value:
+        if character.isascii() and character.isalnum():
+            result.append(character)
+        elif character in {"/", "."}:
+            result.append("_")
+        elif character == "_":
+            result.append("_1")
+        elif character == ";":
+            result.append("_2")
+        elif character == "[":
+            result.append("_3")
+        else:
+            encoded = character.encode("utf-16-be", "surrogatepass")
+            result.extend(f"_0{int.from_bytes(encoded[index:index + 2], 'big'):04x}"
+                          for index in range(0, len(encoded), 2))
+    return "".join(result)
+
+
+def _jni_names(method: Mapping[str, Any]) -> tuple[str, str]:
+    owner = str(method["class"])
+    if not owner.startswith("L") or not owner.endswith(";"):
+        raise InputError("SR_D5_DEX_NATIVE: malformed class descriptor")
+    descriptor = str(method["descriptor"])
+    close = descriptor.find(")")
+    if not descriptor.startswith("(") or close < 0:
+        raise InputError("SR_D5_DEX_NATIVE: malformed method descriptor")
+    short = "Java_" + _jni_escape(owner[1:-1]) + "_" + _jni_escape(str(method["name"]))
+    return short, short + "__" + _jni_escape(descriptor[1:close])
+
+
+def _apk_libraries(apk: Path) -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    with zipfile.ZipFile(apk) as archive:
+        for name in sorted(archive.namelist()):
+            prefix = "lib/armeabi-v7a/"
+            if not name.startswith(prefix) or "/" in name[len(prefix):] or not name.endswith(".so"):
+                continue
+            library = name[len(prefix):]
+            raw = archive.read(name)
+            try:
+                elf = ELFFile(io.BytesIO(raw))
+            except Exception as exc:
+                raise InputError(f"SR_D5_ELF: invalid {library}") from exc
+            if elf["e_machine"] != "EM_ARM" or elf["e_type"] != "ET_DYN":
+                raise InputError(f"SR_D5_ELF: expected ARM ET_DYN: {library}")
+            dynamic = elf.get_section_by_name(".dynsym")
+            if dynamic is None:
+                raise InputError(f"SR_D5_ELF: missing dynamic symbols: {library}")
+            exports: dict[str, int] = {}
+            for symbol in dynamic.iter_symbols():
+                if (symbol.name and symbol["st_shndx"] != "SHN_UNDEF" and
+                        symbol["st_info"]["type"] == "STT_FUNC" and
+                        symbol["st_info"]["bind"] in {"STB_GLOBAL", "STB_WEAK"} and
+                        symbol["st_other"]["visibility"] == "STV_DEFAULT"):
+                    exports[symbol.name] = int(symbol["st_value"])
+            result[library] = {"archive_path": name, "exports": exports}
+    if not result:
+        raise InputError("SR_D5_APK: no armeabi-v7a libraries")
+    return result
+
+
+def build_export_plan(apk: Path, ledger: Mapping[str, Any],
+                      marshal_plan: Mapping[str, Any],
+                      thunk_plan: Mapping[str, Any], *, activity_jni: bool = False,
+                      activity_jni_fields: bool = False,
+                      activity_jni_arrays: bool = False,
+                      activity_jni_void: bool = False) -> dict[str, Any]:
+    if activity_jni_fields and not activity_jni:
+        raise InputError("SR_D5_PLAN: field JNI contract requires activity JNI")
+    if activity_jni_arrays and not (activity_jni and activity_jni_fields):
+        raise InputError("SR_D5_PLAN: array JNI contract requires activity and field JNI")
+    if activity_jni_void and not (activity_jni and activity_jni_fields and activity_jni_arrays):
+        raise InputError("SR_D5_PLAN: void JNI contract requires activity, field and array JNI")
+    census = scan_apk_dex(apk)
+    libraries = _apk_libraries(apk)
+    loaded_names = sorted({str(item["name"]) for item in census["load_library_calls"]})
+    loaded_libraries = sorted(f"lib{name}.so" for name in loaded_names)
+    missing_loaded = set(loaded_libraries) - set(libraries)
+    if missing_loaded:
+        raise InputError("SR_D5_LOAD_LIBRARY: loaded library is absent from APK: " +
+                         ", ".join(sorted(missing_loaded)))
+
+    definitions: dict[str, list[tuple[str, int]]] = {}
+    for library in loaded_libraries:
+        for symbol, value in libraries[library]["exports"].items():
+            definitions.setdefault(symbol, []).append((library, value))
+    native_bindings: list[dict[str, Any]] = []
+    for method in census["native_methods"]:
+        short, long_name = _jni_names(method)
+        candidates = definitions.get(short, []) + definitions.get(long_name, [])
+        if len(candidates) != 1:
+            raise InputError(
+                f"SR_D5_NATIVE_DEFINITION: {method['class']}->{method['name']} has "
+                f"{len(candidates)} loaded-library definitions"
+            )
+        owner, _ = candidates[0]
+        native_bindings.append({**method, "symbol": short if definitions.get(short) else long_name,
+                                "owner": owner})
+
+    relevant: dict[str, tuple[str, int]] = {}
+    for symbol, candidates in definitions.items():
+        if symbol == "ANativeActivity_onCreate" or symbol.startswith("Java_"):
+            if len(candidates) != 1:
+                raise InputError(f"SR_D5_EXPORT_OWNER: duplicate definition: {symbol}")
+            relevant[symbol] = candidates[0]
+    ledger_exports = {str(item["symbol"]): item for item in ledger["entries"]
+                      if item["kind"] == "export"}
+    if set(relevant) != set(ledger_exports):
+        missing = sorted(set(relevant) - set(ledger_exports))
+        stale = sorted(set(ledger_exports) - set(relevant))
+        raise InputError(
+            f"SR_D5_EXPORT_SET: ledger/APK differ; missing={len(missing)} stale={len(stale)}"
+        )
+    if "ANativeActivity_onCreate" not in relevant:
+        raise InputError("SR_D5_NATIVE_ACTIVITY: entry is absent")
+
+    reverse = []
+    for symbol in sorted(relevant):
+        owner, value = relevant[symbol]
+        entry = ledger_exports[symbol]
+        reverse.append({
+            "symbol": symbol,
+            "owner": owner,
+            "elf_rva": value & ~1,
+            "isa": "thumb" if value & 1 else "arm",
+            "prototype": entry["prototype"],
+            "parameters": copy.deepcopy(entry["parameters"]),
+            "return_class": entry["return_class"],
+            "entry_kind": "activity" if symbol == "ANativeActivity_onCreate" else "jni",
+        })
+
+    next_slot = (int(thunk_plan["data_backing_end"]) + 7) & ~7
+    jni_trampolines = []
+    slots = (_ACTIVITY_VOID_JNI_SLOTS if activity_jni_void else
+             _ACTIVITY_ARRAY_JNI_SLOTS if activity_jni_arrays else
+             _ACTIVITY_FIELD_JNI_SLOTS if activity_jni_fields else
+             _ACTIVITY_JNI_SLOTS if activity_jni else _JNI_SLOTS)
+    for slot in slots:
+        jni_trampolines.append({
+            "slot": slot, "guest_address": next_slot,
+            "thunk_symbol": f"sr_d5_jni_thunk_{slot}", "owner": "libfmodex.so",
+        })
+        next_slot += 8
+    body: dict[str, Any] = {
+        "schema": SR_EXPORT_PLAN_SCHEMA,
+        "schema_version": SR_EXPORT_PLAN_VERSION,
+        "boundary_ledger_id": ledger["boundary_ledger_id"],
+        "marshal_plan_id": marshal_plan["marshal_plan_id"],
+        "thunk_plan_id": thunk_plan["thunk_plan_id"],
+        "apk": apk.name,
+        "dex_files": census["dex_files"],
+        "load_library_calls": census["load_library_calls"],
+        "loaded_libraries": loaded_libraries,
+        "native_methods": native_bindings,
+        "reverse_entries": reverse,
+        "jni_trampolines": jni_trampolines,
+        "slot_end": next_slot,
+        "summary": {
+            "dex_files": len(census["dex_files"]),
+            "load_library_calls": len(census["load_library_calls"]),
+            "loaded_libraries": len(loaded_libraries),
+            "dex_native_methods": len(census["native_methods"]),
+            "exported_entries": len(reverse),
+            "reverse_thunks": len(reverse),
+            "jni_trampolines": len(jni_trampolines),
+        },
+    }
+    if activity_jni:
+        body["activity_jni"] = True
+    if activity_jni_fields:
+        body["activity_jni_fields"] = True
+    if activity_jni_arrays:
+        body["activity_jni_arrays"] = True
+    if activity_jni_void:
+        body["activity_jni_void"] = True
+    body["export_plan_id"] = stable_digest(body)
+    validate_export_plan(body, ledger=ledger, marshal_plan=marshal_plan,
+                         thunk_plan=thunk_plan)
+    return body
+
+
+def validate_export_plan(plan: Mapping[str, Any], *,
+                         ledger: Mapping[str, Any] | None = None,
+                         marshal_plan: Mapping[str, Any] | None = None,
+                         thunk_plan: Mapping[str, Any] | None = None) -> None:
+    if plan.get("schema") != SR_EXPORT_PLAN_SCHEMA or plan.get("schema_version") != 1:
+        raise InputError("SR_D5_PLAN: invalid schema")
+    reverse = plan.get("reverse_entries")
+    trampolines = plan.get("jni_trampolines")
+    if not isinstance(reverse, list) or not isinstance(trampolines, list):
+        raise InputError("SR_D5_PLAN: records are missing")
+    symbols = [str(item.get("symbol")) for item in reverse]
+    if symbols != sorted(set(symbols)) or not symbols:
+        raise InputError("SR_D5_PLAN: reverse entries are not sorted and unique")
+    owners = set(plan.get("loaded_libraries", []))
+    if any(item.get("owner") not in owners or item.get("entry_kind") not in {"activity", "jni"}
+           or not isinstance(item.get("elf_rva"), int) or item["elf_rva"] < 0
+           for item in reverse):
+        raise InputError("SR_D5_PLAN: reverse entry differs")
+    slots = [int(item.get("slot", -1)) for item in trampolines]
+    addresses = [int(item.get("guest_address", -1)) for item in trampolines]
+    if "activity_jni" in plan and plan["activity_jni"] is not True:
+        raise InputError("SR_D5_PLAN: invalid activity JNI contract")
+    if "activity_jni_fields" in plan and (plan["activity_jni_fields"] is not True or
+                                         plan.get("activity_jni") is not True):
+        raise InputError("SR_D5_PLAN: invalid field JNI contract")
+    if "activity_jni_arrays" in plan and (plan["activity_jni_arrays"] is not True or
+                                         plan.get("activity_jni_fields") is not True or
+                                         plan.get("activity_jni") is not True):
+        raise InputError("SR_D5_PLAN: invalid array JNI contract")
+    if "activity_jni_void" in plan and (plan["activity_jni_void"] is not True or
+                                       plan.get("activity_jni_arrays") is not True or
+                                       plan.get("activity_jni_fields") is not True or
+                                       plan.get("activity_jni") is not True):
+        raise InputError("SR_D5_PLAN: invalid void JNI contract")
+    expected_slots = (_ACTIVITY_VOID_JNI_SLOTS if plan.get("activity_jni_void") is True else
+                      _ACTIVITY_ARRAY_JNI_SLOTS if plan.get("activity_jni_arrays") is True else
+                      _ACTIVITY_FIELD_JNI_SLOTS if plan.get("activity_jni_fields") is True else
+                      _ACTIVITY_JNI_SLOTS if plan.get("activity_jni") is True else _JNI_SLOTS)
+    if slots != list(expected_slots) or len(set(addresses)) != len(addresses) or any(
+            address < 0 or address % 8 for address in addresses):
+        raise InputError("SR_D5_PLAN: JNI trampoline coverage differs")
+    expected_summary = {
+        "dex_files": len(plan.get("dex_files", [])),
+        "load_library_calls": len(plan.get("load_library_calls", [])),
+        "loaded_libraries": len(owners),
+        "dex_native_methods": len(plan.get("native_methods", [])),
+        "exported_entries": len(reverse),
+        "reverse_thunks": len(reverse),
+        "jni_trampolines": len(trampolines),
+    }
+    if plan.get("summary") != expected_summary:
+        raise InputError("SR_D5_PLAN: summary differs")
+    identity = plan.get("export_plan_id")
+    body = {key: copy.deepcopy(value) for key, value in plan.items()
+            if key != "export_plan_id"}
+    if identity != stable_digest(body):
+        raise InputError("SR_D5_PLAN: artifact identity differs")
+    if ledger is not None:
+        expected = {str(item["symbol"]) for item in ledger["entries"]
+                    if item["kind"] == "export"}
+        if set(symbols) != expected or plan.get("boundary_ledger_id") != ledger.get("boundary_ledger_id"):
+            raise InputError("SR_D5_PLAN: D1 export coverage differs")
+    if marshal_plan is not None and plan.get("marshal_plan_id") != marshal_plan.get("marshal_plan_id"):
+        raise InputError("SR_D5_PLAN: D4 binding differs")
+    if thunk_plan is not None:
+        if plan.get("thunk_plan_id") != thunk_plan.get("thunk_plan_id"):
+            raise InputError("SR_D5_PLAN: D2 binding differs")
+        if addresses and min(addresses) < int(thunk_plan["data_backing_end"]):
+            raise InputError("SR_D5_PLAN: JNI trampolines overlap D2 boundary data")
+        if plan.get("slot_end") != (max(addresses) + 8 if addresses else
+                                    int(thunk_plan["data_backing_end"])):
+            raise InputError("SR_D5_PLAN: slot end differs")
+
+
+def load_export_plan(path: Path) -> dict[str, Any]:
+    plan = read_json(path)
+    validate_export_plan(plan)
+    return plan
+
+
+def _safe_name(value: str) -> str:
+    result = re.sub(r"[^A-Za-z0-9_]", "_", value)
+    return "_" + result if result and result[0].isdigit() else result
+
+
+def _reverse_assembly(entries: Sequence[Mapping[str, Any]]) -> str:
+    lines = [
+        '#include "sr_runtime.h"', "", "    .arch armv8-a", "    .text", "    .p2align 2", "",
+        "    .macro SR_D5_REVERSE name, bridge", "    .global \\name",
+        "    .type \\name, %function", "\\name:", "    sub sp, sp, #112",
+        "    stp x29, x30, [sp, #0]", "    stp x19, x20, [sp, #16]",
+        "    stp x21, x22, [sp, #32]", "    stp x23, x24, [sp, #48]",
+        "    stp x25, x26, [sp, #64]", "    stp x27, x28, [sp, #80]",
+        "    mov x29, sp", "    bl \\bridge", "    ldp x27, x28, [sp, #80]",
+        "    ldp x25, x26, [sp, #64]", "    ldp x23, x24, [sp, #48]",
+        "    ldp x21, x22, [sp, #32]", "    ldp x19, x20, [sp, #16]",
+        "    ldp x29, x30, [sp, #0]", "    add sp, sp, #112", "    ret",
+        "    .size \\name, .-\\name", "    .endm", "",
+    ]
+    for item in entries:
+        lines.append(f"    SR_D5_REVERSE {item['symbol']}, sr_d5_bridge_{_safe_name(str(item['symbol']))}")
+    lines.extend(("", '    .section .note.GNU-stack,"",%progbits', ""))
+    return "\n".join(lines)
+
+
+def _exports_c(owner: str, entries: Sequence[Mapping[str, Any]],
+               trampolines: Sequence[Mapping[str, Any]]) -> str:
+    slots = ", ".join(
+        f"{{ {item['slot']}u, UINT32_C(0x{item['guest_address']:08x}) }}"
+        for item in trampolines
+    )
+    lines = [
+        "/* Generated SR-D5 owner-local reverse bridges. */",
+        '#include "sr_export.h"', "#include <stddef.h>", "#include <stdint.h>", "",
+        "extern const struct sr_runtime_tables sr_library_tables __attribute__((visibility(\"hidden\")));",
+        f"static const struct sr_d5_jni_slot sr_d5_slots[] __attribute__((unused)) = {{ {slots} }};" if slots else
+        "static const struct sr_d5_jni_slot sr_d5_slots[] __attribute__((unused)) = {{0, 0}};",
+        "",
+    ]
+    for item in entries:
+        symbol = str(item["symbol"])
+        bridge = f"sr_d5_bridge_{_safe_name(symbol)}"
+        rva = int(item["elf_rva"])
+        if item["entry_kind"] == "activity":
+            activity_jni = any(record["slot"] >= 256 for record in trampolines)
+            api = "sr_rt_export_activity_jni" if activity_jni else "sr_rt_export_activity"
+            lines.extend([
+                f"__attribute__((visibility(\"hidden\"))) void {bridge}(",
+                "    void *activity, void *saved_state, size_t saved_state_size) {",
+                f"  {api}(&sr_library_tables, UINT32_C(0x{rva:08x}),",
+                ("                        activity, saved_state, saved_state_size," if activity_jni else
+                 "                        activity, saved_state, saved_state_size);"),
+                *([f"                        sr_d5_slots, {len(trampolines)}u);"] if activity_jni else []),
+                "}", "",
+            ])
+        else:
+            kind = "SR_D5_JNI_PROCESS" if symbol.endswith("fmodProcess") else "SR_D5_JNI_INFO"
+            third = "void *value" if kind == "SR_D5_JNI_PROCESS" else "int32_t value"
+            lines.extend([
+                f"__attribute__((visibility(\"hidden\"))) int32_t {bridge}(",
+                f"    void *env, void *object, {third}) {{",
+                f"  return sr_rt_export_jni(&sr_library_tables, UINT32_C(0x{rva:08x}),",
+                f"      {kind}, env, object, (uintptr_t)value, sr_d5_slots,",
+                f"      {len(trampolines)}u);",
+                "}", "",
+            ])
+    lines.append(f"static const char sr_d5_export_owner[] __attribute__((unused)) = \"{owner}\";")
+    return "\n".join(lines) + "\n"
+
+
+def _jni_assembly(trampolines: Sequence[Mapping[str, Any]]) -> str:
+    lines = [
+        '#include "sr_runtime.h"', "", "    .arch armv8-a", "    .text", "    .p2align 2", "",
+        "    .macro SR_D5_JNI_THUNK name, helper", "    .global \\name", "    .hidden \\name",
+        "    .type \\name, %function", "\\name:", "    sub sp, sp, #160",
+        "    stp x29, x30, [sp, #64]", "    stp x15, x10, [sp, #80]",
+        "    stp q4, q5, [sp, #96]", "    stp q6, q7, [sp, #128]", "    mov x29, sp",
+        "    stp w0, w1, [sp, #0]", "    stp w2, w3, [sp, #8]", "    str w27, [sp, #16]",
+        "    str wzr, [sp, #20]", "    str wzr, [sp, #24]", "    str wzr, [sp, #28]",
+        "    str x15, [sp, #32]", "    str x28, [sp, #40]", "    str w27, [x15, #SR_CTX_GUEST_SP]",
+        "    mov x0, sp", "    bl \\helper", "    ldr w17, [sp, #28]",
+        "    ldp w0, w1, [sp, #20]", "    ldp q4, q5, [sp, #96]",
+        "    ldp q6, q7, [sp, #128]", "    ldp x15, x10, [sp, #80]",
+        "    ldp x29, x30, [sp, #64]", "    add sp, sp, #160", "    cbz w17, 1f",
+        "    brk #SR_TRAP_HANDLE_INVALID", "1:", "    ret", "    .size \\name, .-\\name",
+        "    .endm", "",
+    ]
+    for item in trampolines:
+        lines.append(f"    SR_D5_JNI_THUNK {item['thunk_symbol']}, sr_d5_jni_hostcall_{item['slot']}")
+    lines.extend(("", '    .section .note.GNU-stack,"",%progbits', ""))
+    return "\n".join(lines)
+
+
+def _jni_c(trampolines: Sequence[Mapping[str, Any]]) -> str:
+    lines = ["/* Generated SR-D5 JNI table-slot bridges. */", '#include "sr_export.h"', ""]
+    for item in trampolines:
+        lines.extend([
+            f"__attribute__((visibility(\"hidden\"))) void sr_d5_jni_hostcall_{item['slot']}(",
+            "    struct sr_marshal_frame *frame) {",
+            f"  sr_rt_export_jni_dispatch(frame, {item['slot']}u);", "}", "",
+        ])
+    return "\n".join(lines)
+
+
+def _trampoline_c(owner: str, records: Sequence[Mapping[str, Any]]) -> str:
+    name = _safe_name(owner)
+    lines = [
+        "/* Generated SR-D5 virtual JNI trampoline records for SR-C5 merge. */",
+        "#include <stdint.h>",
+        "struct sr_generated_trampoline { uint32_t guest; uint32_t size; void (*host)(void); };",
+    ]
+    for item in records:
+        lines.append(f"extern void {item['thunk_symbol']}(void) __attribute__((visibility(\"hidden\")));")
+    lines.append(f"const struct sr_generated_trampoline sr_d5_trampolines_{name}[] __attribute__((visibility(\"hidden\"))) = {{")
+    for item in records:
+        lines.append(f"  {{ UINT32_C(0x{item['guest_address']:08x}), 8, {item['thunk_symbol']} }},")
+    lines.extend(("};", f"const uint32_t sr_d5_trampoline_count_{name} __attribute__((visibility(\"hidden\"))) = {len(records)};", ""))
+    return "\n".join(lines)
+
+
+def generate_export_kit(apk: Path, ledger_path: Path, d4_kit: Path,
+                        output: Path, *, activity_jni: bool = False,
+                        activity_jni_fields: bool = False,
+                        activity_jni_arrays: bool = False,
+                        activity_jni_void: bool = False) -> dict[str, Any]:
+    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+        raise InputError(f"SR_D5_OUTPUT: output namespace is not empty: {output}")
+    ledger = load_boundary_ledger(ledger_path)
+    marshal_plan = load_marshal_plan(d4_kit / "marshal-plan.json")
+    thunk_plan = load_thunk_plan(d4_kit / "thunk-plan.json")
+    plan = build_export_plan(apk, ledger, marshal_plan, thunk_plan, activity_jni=activity_jni,
+                             activity_jni_fields=activity_jni_fields,
+                             activity_jni_arrays=activity_jni_arrays,
+                             activity_jni_void=activity_jni_void)
+    output.mkdir(parents=True)
+    shutil.copyfile(d4_kit / "marshal-plan.json", output / "marshal-plan.json")
+    shutil.copyfile(d4_kit / "thunk-plan.json", output / "thunk-plan.json")
+    include = output / "include"
+    include.mkdir()
+    root = Path(__file__).resolve().parents[2]
+    shutil.copyfile(root / "native/sr_runtime/sr_runtime.h", include / "sr_runtime.h")
+    shutil.copyfile(root / "native/sr_marshal/sr_marshal.h", include / "sr_marshal.h")
+    shutil.copyfile(root / "native/sr_export/sr_export.h", include / "sr_export.h")
+    shutil.copyfile(root / "native/sr_export/build-android.sh", output / "build-android.sh")
+    (output / "build-android.sh").chmod(0o755)
+    for owner in plan["loaded_libraries"]:
+        directory = output / _safe_name(owner)
+        directory.mkdir()
+        entries = [item for item in plan["reverse_entries"] if item["owner"] == owner]
+        trampolines = [item for item in plan["jni_trampolines"] if item["owner"] == owner]
+        (directory / "sr_exports.c").write_text(
+            _exports_c(owner, entries, plan["jni_trampolines"]), encoding="utf-8"
+        )
+        (directory / "sr_exports.S").write_text(
+            _reverse_assembly(entries), encoding="utf-8"
+        )
+        if trampolines:
+            (directory / "sr_jni_calls.c").write_text(_jni_c(trampolines), encoding="utf-8")
+            (directory / "sr_jni_thunks.S").write_text(
+                _jni_assembly(trampolines), encoding="utf-8"
+            )
+            (directory / "sr_jni_trampolines.c").write_text(
+                _trampoline_c(owner, trampolines), encoding="utf-8"
+            )
+    write_json(output / "export-plan.json", plan)
+    (output / "summary.tsv").write_text(
+        "schema\tarmport_sr_d5_gate_v1\n decision\tGENERATED\n".replace("\n ", "\n") +
+        "".join(f"{key}\t{value}\n" for key, value in plan["summary"].items()),
+        encoding="utf-8",
+    )
+    return plan
+
+
+def compile_export_kit(output: Path, *, compiler: Path | None = None,
+                       target: str = "linux-aarch64") -> dict[str, Any]:
+    plan = load_export_plan(output / "export-plan.json")
+    selected = str(compiler) if compiler is not None else shutil.which("gcc")
+    if not selected:
+        raise ToolchainError("SR_D5_COMPILER_MISSING")
+    root = Path(__file__).resolve().parents[2]
+    native = root / "native/sr_export"
+    objects = output / f"objects-{_safe_name(target)}"
+    if objects.exists():
+        raise InputError(f"SR_D5_OUTPUT: compile namespace exists: {objects}")
+    objects.mkdir()
+    sources = sorted(output.glob("*/*.c")) + sorted(output.glob("*/*.S"))
+    sources.append(native / "sr_export_bridge.c")
+    commands = []
+    for index, source in enumerate(sources):
+        object_path = objects / f"{index:03d}-{source.parent.name}-{source.stem}.o"
+        command = [selected, "-D_GNU_SOURCE", "-march=armv8-a", "-fPIC",
+                   "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror", "-pthread",
+                   "-I", str(output / "include"), "-c", str(source), "-o", str(object_path)]
+        if source.suffix == ".c":
+            command[1:1] = ["-std=c11", "-O2", "-fno-builtin"]
+        completed = subprocess.run(command, capture_output=True, text=True, check=False)
+        commands.append({"source": source.name, "returncode": completed.returncode})
+        if completed.returncode:
+            detail = next((line.strip() for line in completed.stderr.splitlines() if line.strip()),
+                          "D5 source compile failed")
+            raise ToolchainError(f"SR_D5_COMPILE_FAILED: {source.name}: {detail}")
+    report = {"schema": "armport_sr_d5_compile_v1", "decision": "PASS",
+              "target": target, "sources": len(sources), "objects": len(commands),
+              "exports": plan["summary"]["exported_entries"], "commands": commands}
+    write_json(output / f"compile-{_safe_name(target)}.json", report)
+    return report
+
+
+def _dynamic_exports(path: Path) -> set[str]:
+    with path.open("rb") as stream:
+        elf = ELFFile(stream)
+        symbols = elf.get_section_by_name(".dynsym")
+        if symbols is None:
+            return set()
+        return {
+            symbol.name for symbol in symbols.iter_symbols()
+            if symbol.name and symbol["st_shndx"] != "SHN_UNDEF" and
+            symbol["st_info"]["bind"] in {"STB_GLOBAL", "STB_WEAK"} and
+            symbol["st_other"]["visibility"] == "STV_DEFAULT"
+        }
+
+
+def _plt_symbols(path: Path) -> set[str]:
+    result: set[str] = set()
+    with path.open("rb") as stream:
+        elf = ELFFile(stream)
+        for section in elf.iter_sections():
+            if section.name not in {".rela.plt", ".rel.plt"}:
+                continue
+            symbols = elf.get_section(section["sh_link"])
+            result.update(symbols.get_symbol(item["r_info_sym"]).name
+                          for item in section.iter_relocations())
+    return result
+
+
+def run_export_linux_gate(kit: Path, output: Path, *,
+                          compiler: Path | None = None) -> dict[str, Any]:
+    """Link two proof DSOs and enter every export through a fake JNI env."""
+
+    plan = load_export_plan(kit / "export-plan.json")
+    selected = str(compiler) if compiler is not None else shutil.which("gcc")
+    if not selected:
+        raise ToolchainError("SR_D5_COMPILER_MISSING")
+    if output.exists():
+        raise InputError(f"SR_D5_OUTPUT: gate namespace exists: {output}")
+    output.mkdir(parents=True)
+    root = Path(__file__).resolve().parents[2]
+    fixture = root / "native/sr_export/tests"
+    marshal_native = root / "native/sr_marshal"
+    export_native = root / "native/sr_export"
+    include = kit / "include"
+    flags = [selected, "-std=c11", "-D_GNU_SOURCE", "-march=armv8-a", "-O2",
+             "-fno-builtin", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra",
+             "-Werror", "-I", str(include), "-pthread"]
+    fmod = kit / _safe_name("libfmodex.so")
+    mb = kit / _safe_name("libMBExpMobile.so")
+    fmod_sources = [fmod / "sr_exports.c", fmod / "sr_exports.S",
+                    fmod / "sr_jni_calls.c", fmod / "sr_jni_thunks.S",
+                    fmod / "sr_jni_trampolines.c", fixture / "export_fixture_table.c",
+                    fixture / "export_fixture_bridge.c", fixture / "export_fixture_guest.S"]
+    commands = [
+        [*flags, "-shared", *(str(item) for item in fmod_sources),
+         "-Wl,-z,max-page-size=16384", "-Wl,-soname,libfmodex.so",
+         "-o", str(output / "libfmodex.so")],
+        [*flags, "-shared", str(mb / "sr_exports.c"), str(mb / "sr_exports.S"),
+         str(fixture / "export_fixture_table.c"), "-L", str(output),
+         "-Wl,--no-as-needed", "-Wl,-rpath,$ORIGIN", "-l:libfmodex.so",
+         "-Wl,-z,max-page-size=16384", "-Wl,-soname,libMBExpMobile.so",
+         "-o", str(output / "libMBExpMobile.so")],
+        [selected, "-std=c11", "-D_GNU_SOURCE", "-march=armv8-a", "-O2",
+         "-Wall", "-Wextra", "-Werror", str(fixture / "export_fixture_runner.c"),
+         "-ldl", "-o", str(output / "sr-d5-linux-gate")],
+        [*flags, str(export_native / "sr_export_bridge.c"),
+         str(marshal_native / "sr_marshal_handle.c"),
+         str(marshal_native / "sr_marshal_activity.c"),
+         str(marshal_native / "sr_marshal_jni.c"),
+         str(fixture / "export_bridge_linux_tests.c"),
+         "-o", str(output / "sr-d5-runtime-bridge-gate")],
+    ]
+    for command in commands:
+        completed = subprocess.run(command, capture_output=True, text=True, check=False)
+        if completed.returncode:
+            detail = next((line.strip() for line in completed.stderr.splitlines() if line.strip()),
+                          "D5 Linux gate build failed")
+            raise ToolchainError(f"SR_D5_GATE_BUILD_FAILED: {detail}")
+    executed = subprocess.run([str(output / "sr-d5-linux-gate"), str(output)],
+                              capture_output=True, text=True, check=False)
+    if executed.returncode or "SR-D5 export gate PASS" not in executed.stdout:
+        detail = (executed.stderr or executed.stdout).strip()[:1000]
+        raise ToolchainError(f"SR_D5_GATE_FAILED: {detail}")
+    executed = subprocess.run([str(output / "sr-d5-runtime-bridge-gate")],
+                              capture_output=True, text=True, check=False)
+    if executed.returncode or "SR-D5 runtime bridge gate PASS" not in executed.stdout:
+        detail = (executed.stderr or executed.stdout).strip()[:1000]
+        raise ToolchainError(f"SR_D5_RUNTIME_GATE_FAILED: {detail}")
+
+    expected: dict[str, set[str]] = {}
+    for item in plan["reverse_entries"]:
+        expected.setdefault(str(item["owner"]), set()).add(str(item["symbol"]))
+    providers = 0
+    importer_edges = 0
+    alignment_violations = 0
+    for library in plan["loaded_libraries"]:
+        path = output / library
+        exports = _dynamic_exports(path)
+        relevant = {item for item in exports
+                    if item == "ANativeActivity_onCreate" or item.startswith("Java_")}
+        if relevant != expected.get(library, set()):
+            raise InputError(f"SR_D5_GATE_EXPORT_SET: {library}")
+        providers += int("sr_rt_export_jni" in exports)
+        if library == "libMBExpMobile.so":
+            importer_edges = len(_plt_symbols(path) & {
+                "sr_rt_export_activity", "sr_rt_export_activity_jni", "sr_rt_export_jni"
+            })
+        with path.open("rb") as stream:
+            elf = ELFFile(stream)
+            alignment_violations += sum(
+                segment["p_type"] == "PT_LOAD" and int(segment["p_align"]) < 16384
+                for segment in elf.iter_segments()
+            )
+    if providers != 1 or importer_edges != 1 or alignment_violations:
+        raise InputError("SR_D5_GATE_LINKAGE: ownership or alignment differs")
+    report = {
+        "schema": "armport_sr_d5_linux_gate_v1", "decision": "PASS",
+        "libraries": 2, "exports_entered": len(plan["reverse_entries"]),
+        "jni_entries": sum(item["entry_kind"] == "jni"
+                           for item in plan["reverse_entries"]),
+        "activity_entries": sum(item["entry_kind"] == "activity"
+                                for item in plan["reverse_entries"]),
+        "runtime_bridge_cases": 6,
+        "jni_trampolines": len(plan["jni_trampolines"]),
+        "bridge_providers": providers, "importer_bridge_edges": importer_edges,
+        "load_alignment_violations": alignment_violations,
+    }
+    write_json(output / "linux-gate.json", report)
+    return report

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import tempfile
+import signal
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from armport.sr_target_exec import (
@@ -17,6 +20,8 @@ from armport.sr_template_core import TemplateContext, TemplateInstance
 from armport.sr_template_lint import lint_template_text
 from armport.sr_template_lint import assemble_template_batch
 from armport.sr_templates_mem import emit_memory, memory_template_registry
+from armport.sr_templates_fp import emit_fp
+from armport.sr_memory_alignment import memory_alignment_guard, structure_memory_alignment
 
 
 def _instance(encoding: str, mnemonic: str, *, isa: str = "A32") -> TemplateInstance:
@@ -49,8 +54,9 @@ class SrMemoryTemplateTests(unittest.TestCase):
         exclusive_width: int = 0,
         exclusive_valid: int = 0,
         tpidruro: int = 0,
+        generator=emit_memory,
     ):
-        emitted = emit_memory(instance, TemplateContext.create(7, guest_pc=0x10001000))
+        emitted = generator(instance, TemplateContext.create(7, guest_pc=0x10001000))
         self.assertIsNone(emitted.trap_code)
         self.assertFalse(lint_template_text(emitted))
         base = deterministic_selftest_state(1)
@@ -67,6 +73,52 @@ class SrMemoryTemplateTests(unittest.TestCase):
             assemble_template(emitted), (state,), guest_pc=0x10001000,
             guest_instruction_size=len(instance.encoding), pages=pages,
         )[0]
+
+    def test_mandatory_alignment_faults_precede_all_guest_memory_side_effects(self) -> None:
+        cases = (("000a92ed", "vldr", emit_fp), ("000a82ed", "vstr", emit_fp),
+                 ("000b92ed", "vldr", emit_fp), ("000b82ed", "vstr", emit_fp),
+                 ("020ab2ec", "vldmia", emit_fp), ("020aa2ec", "vstmia", emit_fp),
+                 ("d000c2e1", "ldrd", emit_memory), ("f000c2e1", "strd", emit_memory),
+                 ("0300b2e8", "ldm", emit_memory), ("0300a2e8", "stm", emit_memory),
+                 ("9f0f92e1", "ldrex", emit_memory), ("903f82e1", "strex", emit_memory))
+        for encoding, mnemonic, generator in cases:
+            for offset in (1, 2, 3):
+                with self.subTest(mnemonic=mnemonic, offset=offset):
+                    core = [0x11223344] * 15
+                    core[2] = 0x20000 + offset
+                    result = self._execute(_instance(encoding, mnemonic), tuple(core),
+                                           page=bytes(4096), generator=generator)
+                    self.assertEqual((result.outcome, result.signal_number, result.fault_guest_address),
+                                     (3, signal.SIGBUS, core[2]))
+                    self.assertEqual(result.core[:15], tuple(core))
+                    self.assertEqual(result.nzcv, 0xA)
+                    self.assertEqual(result.memory_delta, ())
+
+    def test_vfp_word_alignment_allows_half_aligned_double_and_conditional_skip(self) -> None:
+        core = [0] * 15
+        core[2] = 0x20004
+        aligned = self._execute(_instance("000b92ed", "vldr"), tuple(core), page=bytes(4096), generator=emit_fp)
+        self.assertEqual(aligned.outcome, 1)  # VFP double transfer requires four, not eight.
+        core[2] = 0x20001
+        skipped = self._execute(_instance("000a920d", "vldr"), tuple(core), page=bytes(4096), generator=emit_fp)
+        self.assertEqual(skipped.outcome, 1)  # EQ is false for the initial Z=0.
+        thumb = self._execute(_instance("92ed000a", "vldr", isa="T32"), tuple(core), page=bytes(4096), generator=emit_fp)
+        self.assertEqual((thumb.signal_number, thumb.fault_guest_address), (signal.SIGBUS, core[2]))
+
+    def test_neon_only_encoded_hints_require_alignment_including_32_bytes(self) -> None:
+        core = [0] * 15
+        core[2] = 0x20001
+        unhinted = self._execute(_instance("8d6222f4", "vld1"), tuple(core), page=bytes(4096), generator=emit_fp)
+        self.assertEqual(unhinted.outcome, 1)
+        core[2] = 0x20010
+        hinted = self._execute(_instance("bd6222f4", "vld1"), tuple(core), page=bytes(4096), generator=emit_fp)
+        self.assertEqual((hinted.signal_number, hinted.fault_guest_address), (signal.SIGBUS, core[2]))
+        context = TemplateContext.create(1)
+        self.assertEqual(memory_alignment_guard(1, context), ())
+        with self.assertRaises(ValueError):
+            memory_alignment_guard(3, context)
+        with self.assertRaises(ValueError):
+            structure_memory_alignment(bytes.fromhex("bd6222f4"), "A32", "vst1")
 
     def test_scalar_preindex_load_and_postindex_store_execute(self) -> None:
         address = 0x0002_0000
@@ -102,6 +154,29 @@ class SrMemoryTemplateTests(unittest.TestCase):
             pages=(SrMappedPage(page_address, bytes(contents)),),
         )[0]
         self.assertEqual((observed.core[0], observed.nzcv), (0xA1B2C3D4, 3))
+
+    def test_literal_load_construction_is_thread_isolated_and_fail_closed(self) -> None:
+        affected = _instance("700a9fe5", "ldr")
+        context = TemplateContext.create(23690, guest_pc=0x00137848)
+        barrier = threading.Barrier(2)
+
+        def emit_many(_: int):
+            barrier.wait()
+            return tuple(emit_memory(affected, context) for _ in range(250))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = tuple(pool.map(emit_many, range(2)))
+        self.assertTrue(all(
+            result.trap_code is None
+            for thread_results in results
+            for result in thread_results
+        ))
+
+        near_miss = _instance("700a9fe5", "str")
+        self.assertEqual(
+            emit_memory(near_miss, context).trap_code,
+            "SR_UNSUPPORTED_INSTANCE",
+        )
 
     def test_double_and_multiple_forms_assemble_with_aliases(self) -> None:
         cases = (
@@ -151,6 +226,27 @@ class SrMemoryTemplateTests(unittest.TestCase):
         unmapped = self._execute(_instance("932f81e1", "strex"), tuple(core))
         self.assertEqual((unmapped.outcome, unmapped.signal_number), (3, 11))
         self.assertEqual(unmapped.fault_guest_address, 0x01000000)
+
+    def test_store_exclusive_retry_keeps_address_separate_from_status(self) -> None:
+        cases = (
+            _instance("932f81e1", "strex"),
+            _instance("923fa1e1", "strexd"),
+            _instance("932fc1e1", "strexb"),
+            _instance("932fe1e1", "strexh"),
+        )
+        for index, case in enumerate(cases):
+            with self.subTest(mnemonic=case.form_key["base_mnemonic"]):
+                emitted = emit_memory(case, TemplateContext.create(80 + index))
+                store = next(line for line in emitted.lines if line.startswith("stlx"))
+                self.assertTrue(store.startswith(("stlxr w16", "stlxrb w16", "stlxrh w16")))
+                self.assertIn("[x12]", store)
+                self.assertTrue(any(line.startswith("cbnz w16,") for line in emitted.lines))
+                self.assertFalse(any(line.startswith("stlxr w12") for line in emitted.lines))
+
+        malformed = emit_memory(
+            _instance("832f81e1", "strex"), TemplateContext.create(84)
+        )
+        self.assertEqual(malformed.trap_code, "SR_UNSUPPORTED_INSTANCE")
 
     def test_barrier_tpidruro_and_svc_lowering(self) -> None:
         cases = (
