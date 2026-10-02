@@ -21,6 +21,12 @@ enum sr_exec_outcome {
 };
 
 #define SR_EXEC_LANDING_BRK_BASE UINT32_C(0x8000)
+/* A dynamic landing reports the guest interworking target held in w16
+   (bit 0 set for Thumb) instead of a static data word. */
+#define SR_EXEC_DYNAMIC_LANDING_BRK_BASE UINT32_C(0x8010)
+/* A translated architectural alignment fault. x12 is the effective host
+   address; the next word identifies the faulting guest instruction. */
+#define SR_EXEC_ALIGNMENT_BRK UINT32_C(0x8020)
 
 enum sr_exec_page_permissions {
     SR_EXEC_PAGE_READ = 1,

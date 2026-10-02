@@ -83,16 +83,33 @@ static void capture_signal_state(int signal_number, siginfo_t* info, void* raw_c
             const uint32_t immediate = (instruction >> 5U) & UINT32_C(0xffff);
             uint32_t data_word = 0U;
             memcpy(&data_word, (const void*)(host_pc + 4U), sizeof(data_word));
-            if (immediate >= SR_EXEC_LANDING_BRK_BASE &&
-                immediate <= SR_EXEC_LANDING_BRK_BASE + SR_EXEC_OUTCOME_DISPATCH) {
-                output->outcome = immediate - SR_EXEC_LANDING_BRK_BASE;
-                output->control_target = data_word;
+            const bool static_landing =
+                immediate >= SR_EXEC_LANDING_BRK_BASE + SR_EXEC_OUTCOME_BRANCH &&
+                immediate <= SR_EXEC_LANDING_BRK_BASE + SR_EXEC_OUTCOME_DISPATCH;
+            const bool dynamic_landing =
+                immediate >= SR_EXEC_DYNAMIC_LANDING_BRK_BASE + SR_EXEC_OUTCOME_BRANCH &&
+                immediate <= SR_EXEC_DYNAMIC_LANDING_BRK_BASE + SR_EXEC_OUTCOME_DISPATCH;
+            if (immediate == SR_EXEC_ALIGNMENT_BRK &&
+                registers[12] >= g_window && registers[12] - g_window <= UINT32_MAX) {
+                output->outcome = SR_EXEC_OUTCOME_SIGNAL;
+                output->signal_number = SIGBUS;
+                output->fault_guest_address = (uint32_t)(registers[12] - g_window);
+                output->guest_pc = data_word;
+                output->core[15] = data_word;
+            } else if (static_landing || dynamic_landing) {
+                /* The control target is the architectural interworking value
+                   (bit 0 selects Thumb); r15 is the landed instruction
+                   address, exactly as the ARM32 signal context reports it. */
+                const uint32_t target = dynamic_landing ? (uint32_t)registers[16] : data_word;
+                output->outcome = immediate -
+                    (dynamic_landing ? SR_EXEC_DYNAMIC_LANDING_BRK_BASE : SR_EXEC_LANDING_BRK_BASE);
+                output->control_target = target;
                 if (host_pc + 12U <= g_code_end) {
                     memcpy(&output->control_aux, (const void*)(host_pc + 8U),
                            sizeof(output->control_aux));
                 }
-                output->core[15] = data_word;
-                output->guest_pc = data_word & ~UINT32_C(1);
+                output->core[15] = target & ~UINT32_C(1);
+                output->guest_pc = target & ~UINT32_C(1);
                 output->signal_number = 0U;
                 output->fault_guest_address = SR_EXEC_INVALID_GUEST_ADDRESS;
             } else {
@@ -160,13 +177,16 @@ static int capture_and_restore_pages(
     struct sr_exec_memory_change_v1* changes,
     size_t capacity,
     size_t* count) {
-    const long page_size_value = sysconf(_SC_PAGESIZE);
-    if (page_size_value <= 0 || *count > UINT32_MAX) return EOVERFLOW;
+    if (*count > UINT32_MAX) return EOVERFLOW;
     observation->memory_change_offset = (uint32_t)*count;
     for (size_t page_index = 0; page_index < page_count; ++page_index) {
         const struct sr_exec_page_v1* page = &pages[page_index];
         uint8_t* mapped = (uint8_t*)(window + page->guest_address);
-        bool changed = false;
+        /* Most memory templates are loads, and a store ordinarily changes
+           only one of the shard's mapped pages.  Avoid a byte-at-a-time scan
+           for every unchanged page while preserving exact delta ordering for
+           the uncommon changed page. */
+        if (memcmp(mapped, page->bytes, page->size) == 0) continue;
         for (size_t offset = 0; offset < page->size; ++offset) {
             if (mapped[offset] == page->bytes[offset]) continue;
             if (*count >= capacity || *count > UINT32_MAX) return ENOSPC;
@@ -174,16 +194,13 @@ static int capture_and_restore_pages(
             changes[*count].value = mapped[offset];
             memset(changes[*count].reserved, 0, sizeof(changes[*count].reserved));
             ++*count;
-            changed = true;
         }
-        if (changed) {
-            if (mprotect(mapped, page->size, PROT_READ | PROT_WRITE) != 0) return errno;
-            memcpy(mapped, page->bytes, page->size);
-            int protection = 0;
-            if ((page->permissions & SR_EXEC_PAGE_READ) != 0U) protection |= PROT_READ;
-            if ((page->permissions & SR_EXEC_PAGE_WRITE) != 0U) protection |= PROT_WRITE;
-            if (mprotect(mapped, page->size, protection) != 0) return errno;
-        }
+        if (mprotect(mapped, page->size, PROT_READ | PROT_WRITE) != 0) return errno;
+        memcpy(mapped, page->bytes, page->size);
+        int protection = 0;
+        if ((page->permissions & SR_EXEC_PAGE_READ) != 0U) protection |= PROT_READ;
+        if ((page->permissions & SR_EXEC_PAGE_WRITE) != 0U) protection |= PROT_WRITE;
+        if (mprotect(mapped, page->size, protection) != 0) return errno;
     }
     if (*count - observation->memory_change_offset > UINT32_MAX) return EOVERFLOW;
     observation->memory_change_count =
