@@ -1,0 +1,68 @@
+#ifndef ARMPORT_SR_HOOK_H
+#define ARMPORT_SR_HOOK_H
+
+/*
+ * SR-M1 reference hook trampoline for recompiled functions (FASTPATH §14).
+ *
+ * A hook replaces a recompiled entry (an sr_f_* function or alternate entry)
+ * by rewriting the entry patch site, the reserved `nop` at its first
+ * instruction, into a branch.  Hooks use the ARM32 calling convention of the
+ * original, independent of its prototype:
+ *
+ *   - arguments: r0-r3 as the four uint32_t parameters; further arguments on
+ *     the ARM32 stack, read with sr_hook_stack_argument();
+ *   - 64-bit values as register pairs, floats as their bit patterns (softfp);
+ *   - pointers as 32-bit game addresses: sr_hook_pointer() turns one into a
+ *     host pointer inside the 4 GiB window;
+ *   - the result is returned as (r1 << 32) | r0.
+ *
+ * `original` calls the next older hook, or the recompiled original after its
+ * patch site, with the ARM32 stack unchanged.  The trampoline preserves the
+ * per-thread context (x15), all 128 bits of V4-V7 (ARM32 d8-d15), and FPCR
+ * across the hook; x19-x28 are preserved by the AArch64 ABI.  An exception
+ * or longjmp that would unwind out of the original into the hook traps
+ * SR_EH_ACROSS_HOST: the hook is host code.
+ *
+ * Nothing is generated per prototype.  Each installed hook owns two fixed
+ * 16-byte stubs near its target that load the hook record and branch to the
+ * shared trampoline code.
+ */
+
+#include <stdint.h>
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+typedef uint64_t (*sr_hook_function)(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3);
+
+struct sr_hook;
+
+/* Install `replacement` at the recompiled entry for guest address `guest`
+   (interworking: bit 0 = Thumb).  A guest address is hookable exactly when
+   the runtime's dispatch table lists it as a function or alternate entry.
+   On success *original receives the callable that continues the chain. */
+int sr_hook_install_guest(uint32_t guest, sr_hook_function replacement,
+                          sr_hook_function *original, struct sr_hook **handle);
+
+/* The same, for a known recompiled entry address (an sr_f_* symbol).  The
+   address must start with the SR entry frame: patch site, stp, mov, str. */
+int sr_hook_install(void *entry, sr_hook_function replacement,
+                    sr_hook_function *original, struct sr_hook **handle);
+
+/* Remove one hook from its chain.  Its stubs stay mapped, because another
+   thread may still be executing them; they then continue to `original`. */
+int sr_hook_uninstall(struct sr_hook *handle);
+
+/* ARM32 stack argument `index` (0 = the fifth argument) of the innermost
+   hooked call on this thread, or 0 when no hook is active. */
+uint32_t sr_hook_stack_argument(uint32_t index);
+
+/* Host address of a 32-bit game address (NULL for 0). */
+void *sr_hook_pointer(uint32_t guest);
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif
