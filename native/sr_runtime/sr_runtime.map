@@ -1,0 +1,6 @@
+SR_RT_2 {
+    global:
+        sr_rt_*;
+    local:
+        *;
+};

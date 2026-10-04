@@ -1,0 +1,11 @@
+SR_MB_1 {
+    global:
+        sr_f_*;
+        sr_c5_m0_*;
+        sr_window_base;
+        sr_guest_base;
+        sr_guest_to_host;
+        sr_host_to_guest;
+    local:
+        *;
+};

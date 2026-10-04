@@ -1,0 +1,25 @@
+{
+  "schema": "armport_sr_product_v1",
+  "runtime_owner": "libfmodex.so",
+  "boundary_owner": "libfmodex.so",
+  "boundary_base": 65536,
+  "lookup_owners": ["libMBExpMobile.so"],
+  "libraries": [
+    {"name": "libMBExpMobile.so", "tag": "mb", "dependencies": ["libfmodex.so"], "android_libraries": ["m", "log", "dl", "android", "EGL", "GLESv2"], "legacy_version_script": "libMBExpMobile.map"},
+    {"name": "libfmodex.so", "tag": "fmod", "dependencies": [], "android_libraries": ["m", "log", "dl"], "legacy_version_script": "libfmodex.map"}
+  ],
+  "images": [
+    {"name": "libMBExpMobile.so", "owner": "libMBExpMobile.so", "guest_base": 268435456},
+    {"name": "sr_guest_support", "owner": "libfmodex.so", "guest_base": 369098752},
+    {"name": "libfmodex.so", "owner": "libfmodex.so", "guest_base": 335544320}
+  ],
+  "legacy_inputs": {
+    "libMBExpMobile.so": {"source": "mb_source", "emit_root": "emit_root", "emit_child": "libMBExpMobile.so"},
+    "libfmodex.so": {"source": "fmod_source", "emit_root": "emit_root", "emit_child": "libfmodex.so"},
+    "sr_guest_support": {"source": "support_source", "emit_root": "support_emit_dir", "emit_child": ""}
+  },
+  "gl_uploads": {
+    "libMBExpMobile.so": ["glTexImage2D", "glCompressedTexImage2D", "glBufferData"],
+    "libfmodex.so": []
+  }
+}

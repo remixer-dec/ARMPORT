@@ -1,0 +1,158 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 3 ] && [ "$#" -ne 4 ]; then
+    echo "usage: build-android.sh LINK_KIT NDK_ROOT NEW_OUTPUT_DIR [PRODUCT_CONFIG]" >&2
+    exit 64
+fi
+
+kit=$1
+ndk_root=$2
+output=$3
+product_config=${4:-$kit/product-build.conf}
+if [ ! -f "$product_config" ]; then
+    echo "SR_C5_ANDROID_PRODUCT_CONFIG_MISSING" >&2
+    exit 2
+fi
+toolchain=$ndk_root/toolchains/llvm/prebuilt/linux-aarch64/bin
+clang=$toolchain/aarch64-linux-android24-clang
+archiver=$toolchain/llvm-ar
+
+if [ ! -x "$clang" ] || [ ! -x "$archiver" ]; then
+    echo "SR_C5_ANDROID_TOOLCHAIN_MISSING" >&2
+    exit 2
+fi
+revision=$(sed -n 's/^Pkg\.Revision[[:space:]]*=[[:space:]]*//p' \
+    "$ndk_root/source.properties" | head -n 1)
+case "$revision" in
+    23.*) ;;
+    *) echo "SR_C5_ANDROID_NDK_NOT_R23" >&2; exit 2 ;;
+esac
+if [ -e "$output" ]; then
+    echo "SR_C5_ANDROID_OUTPUT_EXISTS" >&2
+    exit 2
+fi
+
+mkdir -p "$output/objects/runtime" "$output/libraries"
+flags="-D_GNU_SOURCE -march=armv8-a -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror"
+if [ -f "$kit/trace-integration.json" ]; then
+    flags="$flags -DSR_E2_TRACE_REQUIRED"
+fi
+sr_compile() {
+    "$clang" $flags -I"$kit/include" -I"$kit/runtime" "$@"
+}
+
+set --
+for source in sr_log.c sr_window.c sr_heap.c sr_thread.c sr_dispatch.c \
+              sr_ehabi.c sr_trap.c sr_init.c sr_runtime_layout.c; do
+    object=$output/objects/runtime/${source%.c}.o
+    sr_compile -std=c11 -fno-builtin -pthread -c "$kit/runtime/$source" -o "$object"
+    set -- "$@" "$object"
+done
+if [ -f "$kit/native-integration.json" ]; then
+    for source in sr_hle_core.c sr_hle_format.c sr_hle_syscall.c sr_hle_thread.c sr_hle_width.c \
+                  sr_marshal_activity.c sr_marshal_bridge.c sr_marshal_handle.c sr_marshal_jni.c \
+                  sr_marshal_wide.c sr_marshal_file.c sr_export_bridge.c; do
+        object=$output/objects/runtime/${source%.c}.o
+        sr_compile -std=c11 -fno-builtin -pthread -c "$kit/runtime/$source" -o "$object"
+        set -- "$@" "$object"
+    done
+fi
+# Diagnostic integration is explicit and all-or-nothing. Normal kits retain
+# their existing source/link path; adapters never silently promote a stub.
+if [ -f "$kit/trace-integration.json" ]; then
+    for source in sr_e2_trace.c sr_e2_variadic.c sr_e2_memory_effects.c sr_e2_file_effects.c sr_e2_cursor.c \
+                  sr_e2_recorder.c sr_e1_observe.c sr_e2_payload_capture.c sr_e2_report.c sr_e2_api_bytes.c \
+                  sr_e2_api.c sr_e2_api_effects.c; do
+        object=$output/objects/runtime/${source%.c}.o
+        sr_compile -std=c11 -fno-builtin -pthread -c "$kit/runtime/$source" -o "$object"
+        set -- "$@" "$object"
+    done
+fi
+entry=$output/objects/runtime/sr_entry.o
+sr_compile -c "$kit/runtime/sr_entry.S" -o "$entry"
+set -- "$@" "$entry"
+"$archiver" rcsD "$output/libsr_runtime.a" "$@"
+
+sr_compile -c "$kit/runtime/sr_stubs.S" -o "$output/objects/sr_stubs.o"
+sr_compile -std=c11 -fno-builtin -pthread -c \
+    "$kit/runtime/sr_library_ctor.c" -o "$output/objects/sr_library_ctor.o"
+sr_compile -c "$kit/runtime/sr_lookup_forwarders.S" \
+    -o "$output/objects/sr_lookup_forwarders.o"
+sr_compile -std=c11 -fno-builtin -pthread -c \
+    "$kit/shared/sr_thunk_support.c" -o "$output/objects/sr_thunk_support.o"
+sr_compile -std=c11 -fno-builtin -pthread -c \
+    "$kit/shared/sr_boundary_data.c" -o "$output/objects/sr_boundary_data.o"
+
+common="-shared -nostdlib++ -fuse-ld=lld -Wl,--no-undefined -Wl,-z,relro -Wl,-z,now -Wl,-z,max-page-size=16384 -Wl,--build-id=none"
+sr_link_owner() {
+    name=$1
+    tag=$2
+    directory=$kit/libraries/$3
+    dependencies=$4
+    host_libraries=$5
+    runtime_owner=$6
+    lookup_owner=$7
+    boundary_owner=$8
+    version_script=$kit/$9
+    owner=$3
+    mkdir -p "$output/objects/$owner"
+    sr_compile -std=c11 -fno-builtin -c "$directory/sr_thunks.c" \
+        -o "$output/objects/$owner/sr_thunks_c.o"
+    sr_compile -c "$directory/sr_thunks.S" \
+        -o "$output/objects/$owner/sr_thunks_s.o"
+    sr_compile -std=c11 -fno-builtin -c "$directory/sr_trampolines.c" \
+        -o "$output/objects/$owner/sr_trampolines.o"
+    set -- "$directory/text-begin.o" "$directory/translated.o" "$directory/direct-imports.o" \
+        "$output/objects/$owner/sr_thunks_c.o" "$output/objects/$owner/sr_thunks_s.o" \
+        "$output/objects/$owner/sr_trampolines.o" \
+        "$directory/text-end.o" "$directory/tables.o" \
+        "$output/objects/sr_stubs.o" "$output/objects/sr_library_ctor.o"
+    if [ -f "$kit/trace-integration.json" ] && [ -f "$directory/sr_e2_calls.c" ]; then
+        sr_compile -std=c11 -fno-builtin -c "$directory/sr_e2_calls.c" \
+            -o "$output/objects/$owner/sr_e2_calls.o"
+        set -- "$@" "$output/objects/$owner/sr_e2_calls.o"
+    fi
+    if [ -f "$kit/native-integration.json" ]; then
+        for source in sr_marshal_calls.c sr_exports.c sr_exports.S sr_jni_calls.c sr_jni_thunks.S; do
+            [ -f "$directory/$source" ] || continue
+            object=$output/objects/$owner/$(printf '%s' "$source" | tr . _).o
+            case "$source" in
+                *.c) sr_compile -std=c11 -fno-builtin -pthread -c "$directory/$source" -o "$object";;
+                *) sr_compile -c "$directory/$source" -o "$object";;
+            esac
+            set -- "$@" "$object"
+        done
+    fi
+    if [ "$runtime_owner" -eq 1 ]; then
+        set -- "$@" -Wl,--whole-archive "$output/libsr_runtime.a" -Wl,--no-whole-archive
+    fi
+    if [ "$boundary_owner" -eq 1 ]; then
+        set -- "$@" "$output/objects/sr_thunk_support.o" "$output/objects/sr_boundary_data.o"
+    fi
+    if [ "$lookup_owner" -eq 1 ]; then
+        set -- "$@" "$output/objects/sr_lookup_forwarders.o"
+    fi
+    for dependency in $dependencies; do
+        set -- "$@" "-l:$dependency"
+    done
+    "$clang" $common "-Wl,-soname,$name" "-Wl,--version-script=$version_script" \
+        "-Wl,--defsym=sr_${tag}_text_end_size=sr_${tag}_text_end-sr_${tag}_text_begin" \
+        -L"$output/libraries" -Wl,--no-as-needed "$@" $host_libraries \
+        -o "$output/libraries/$name"
+}
+
+# Generated locally from a validated profile. It contains data-only calls to
+# sr_link_owner in dependency order; no product names live in this runner.
+. "$product_config"
+sr_build_product
+
+{
+    printf 'schema\tarmport_sr_c5_android_build_v1\n'
+    printf 'decision\tPASS\n'
+    printf 'ndk_revision\t%s\n' "$revision"
+    printf 'target\taarch64-linux-android24\n'
+    printf 'libraries\t%s\n' "$sr_product_library_count"
+} > "$output/build-record.tsv"
+
+printf 'SR-C5 Android link PASS: libraries=%s target=aarch64-linux-android24\n' "$sr_product_library_count"

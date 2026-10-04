@@ -1,0 +1,147 @@
+#ifndef ARMPORT_SR_RUNTIME_INTERNAL_H
+#define ARMPORT_SR_RUNTIME_INTERNAL_H
+
+#include "sr_runtime.h"
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define SR_HIDDEN __attribute__((visibility("hidden")))
+#define SR_WINDOW_BYTES (UINT64_C(1) << 32)
+#define SR_WINDOW_RESERVATION (SR_WINDOW_BYTES + SR_WINDOW_HIGH_GUARD)
+#define SR_GRANULES ((uint32_t)(SR_WINDOW_BYTES / SR_WINDOW_GRANULE))
+
+/* ---- Global state ---------------------------------------------------------- */
+
+struct sr_dispatch_cache_record {
+    uint32_t guest;
+    uint32_t reserved;
+    uintptr_t host;
+};
+
+struct sr_runtime_state {
+    uint8_t *window;                     /* W, 64 KiB aligned */
+    const struct sr_runtime_tables *registrations[SR_RUNTIME_MAX_LIBRARIES];
+    const struct sr_dispatch_cache_record *dispatch_records[SR_RUNTIME_MAX_LIBRARIES];
+    atomic_uint registration_count;
+    uint32_t initial_fpscr;
+    atomic_int initialized;
+    /* One bit per 64 KiB guest granule: committed readable / writable.  Read
+       lock-free (also from signal handlers); written under window_lock. */
+    _Atomic uint64_t readable[SR_GRANULES / 64];
+    _Atomic uint64_t writable[SR_GRANULES / 64];
+    pthread_mutex_t window_lock;
+    atomic_uint_least64_t committed_bytes;
+};
+
+SR_HIDDEN extern struct sr_runtime_state sr_state;
+
+/* ---- Window ------------------------------------------------------------------ */
+
+SR_HIDDEN int sr_window_reserve(void);
+SR_HIDDEN void *sr_guest_pointer(uint32_t guest);
+SR_HIDDEN int sr_window_map_image(const struct sr_image_descriptor *image);
+SR_HIDDEN int sr_window_map_boundary(uint32_t guest_base, const uint8_t *bytes, uint32_t size);
+SR_HIDDEN int sr_window_install_eh_boundary(void);
+/* Bounds-checked guest reads for diagnostics; safe in signal handlers. */
+SR_HIDDEN bool sr_guest_read_u32(uint32_t address, uint32_t *value);
+SR_HIDDEN bool sr_guest_address_in_window(uintptr_t host, uint32_t *guest);
+
+/* ---- Subsystems ---------------------------------------------------------------- */
+
+SR_HIDDEN int sr_heap_initialize(void);
+SR_HIDDEN int sr_thread_initialize(void);
+SR_HIDDEN struct sr_thread_context *sr_thread_context_peek(void);
+SR_HIDDEN bool sr_thread_context_registered(const struct sr_thread_context *context);
+SR_HIDDEN int sr_dispatch_initialize(void);
+SR_HIDDEN int sr_dispatch_prepare_records(const struct sr_runtime_tables *tables,
+                                          uint32_t registration_index);
+SR_HIDDEN extern _Atomic uintptr_t sr_dispatch_cache[SR_DISPATCH_CACHE_ENTRIES];
+SR_HIDDEN const struct sr_runtime_tables *sr_tables_for_guest(uint32_t guest);
+SR_HIDDEN const struct sr_runtime_tables *sr_tables_for_host(uintptr_t host_pc);
+SR_HIDDEN const struct sr_dispatch_entry *sr_dispatch_find(
+    uint32_t guest_without_isa, const struct sr_runtime_tables **owner);
+SR_HIDDEN uintptr_t sr_dispatch_host(const struct sr_runtime_tables *tables,
+                                     const struct sr_dispatch_entry *entry);
+SR_HIDDEN const struct sr_host_map_entry *sr_host_map_find(
+    uintptr_t host_pc, const struct sr_runtime_tables **owner);
+SR_HIDDEN uintptr_t sr_host_map_start(const struct sr_runtime_tables *tables,
+                                      const struct sr_host_map_entry *entry);
+SR_HIDDEN const struct sr_image_descriptor *sr_image_containing(uint32_t guest);
+SR_HIDDEN int sr_validate_tables(const struct sr_runtime_tables *tables);
+
+/* Called from sr_entry.S. */
+SR_HIDDEN uint64_t sr_dispatch_resolve(uint32_t target, uint64_t kind,
+                                       struct sr_guest_spill *spill);
+SR_HIDDEN uint64_t sr_resume_prepare(struct sr_thread_context *context);
+SR_HIDDEN __attribute__((noreturn)) void sr_resume_from_context(struct sr_thread_context *context);
+SR_HIDDEN void sr_svc_dispatch(struct sr_guest_spill *spill);
+SR_HIDDEN void sr_enter_guest(struct sr_thread_context *context, uintptr_t host_entry,
+                              uint32_t *registers, uint32_t guest_sp, void *window);
+
+/* Entry-stub range (sr_entry.S), counted as runtime-owned code for traps. */
+extern const uint8_t sr_entry_text_begin[];
+extern const uint8_t sr_entry_text_end[];
+extern const uint8_t sr_dispatch_slow[];
+extern const uint8_t sr_eh_boundary_end[];
+
+/* ---- Traps --------------------------------------------------------------------- */
+
+/* Guest-visible state at a trap, however it was captured. */
+struct sr_guest_snapshot {
+    uint32_t r[16];                  /* r15 = guest pc (0 when unknown) */
+    uint32_t nzcv;
+    uint32_t fpscr;
+    uint32_t q_flag;
+    uint32_t ge_bits;
+    uint8_t q[16][16];
+    uint64_t host_pc;
+    uint64_t host_fp;
+    uint64_t host_sp;
+    uint32_t guest_pc_known;
+    uint32_t vectors_known;
+    uint32_t guest_pc_source;
+    uint32_t fault_known;
+    uint32_t fault_is_guest;
+    uint32_t reserved;
+    uint64_t fault_address;
+    const struct sr_thread_context *context;
+    const struct sr_runtime_tables *tables;
+};
+
+#define SR_PC_UNKNOWN 0U
+#define SR_PC_HOST_MAP 1U
+#define SR_PC_BRK_WORD 2U
+#define SR_PC_SPILL_MAP 3U
+
+SR_HIDDEN void sr_trap_install(void);
+SR_HIDDEN void sr_snapshot_from_spill(struct sr_guest_snapshot *snapshot,
+                                      const struct sr_guest_spill *spill, uintptr_t host_pc,
+                                      uintptr_t host_fp, uintptr_t host_sp);
+/* Prints the §5.6 report and aborts. */
+SR_HIDDEN __attribute__((noreturn)) void sr_trap_fatal(uint32_t code, const char *reason,
+                                                      uint32_t detail,
+                                                      const struct sr_guest_snapshot *snapshot);
+SR_HIDDEN const char *sr_trap_name(uint32_t code);
+
+/* Guest EHABI backtrace from .ARM.exidx; returns frames written. */
+SR_HIDDEN int sr_ehabi_backtrace(const uint32_t registers[16], uint32_t *frames, int capacity);
+
+/* ---- Async-signal-safe text ------------------------------------------------------ */
+
+struct sr_text {
+    char buffer[512];
+    size_t length;
+};
+
+SR_HIDDEN void sr_text_reset(struct sr_text *text);
+SR_HIDDEN void sr_text_string(struct sr_text *text, const char *value);
+SR_HIDDEN void sr_text_hex(struct sr_text *text, uint64_t value, int digits);
+SR_HIDDEN void sr_text_decimal(struct sr_text *text, uint64_t value);
+/* Writes one line to stderr (and logcat on Android) without allocation. */
+SR_HIDDEN void sr_emit_line(const struct sr_text *text, int fatal);
+
+#endif

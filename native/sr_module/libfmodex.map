@@ -1,0 +1,12 @@
+SR_RT_2 {
+    global:
+        sr_rt_*;
+};
+
+SR_FMOD_1 {
+    global:
+        sr_f_*;
+        sr_c5_m0_*;
+    local:
+        *;
+} SR_RT_2;
