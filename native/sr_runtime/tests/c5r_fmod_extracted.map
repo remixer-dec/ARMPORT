@@ -1,0 +1,7 @@
+SR_C5R_FMOD_1 {
+    global:
+        Java_org_fmod_FMODAudioDevice_*;
+        sr_f_*;
+    local:
+        *;
+};

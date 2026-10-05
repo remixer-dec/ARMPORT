@@ -1,0 +1,11 @@
+SR_RT_2 {
+    global:
+        sr_rt_*;
+};
+
+SR_C5R_SUPPORT_1 {
+    global:
+        sr_f_c5r_support;
+    local:
+        *;
+} SR_RT_2;

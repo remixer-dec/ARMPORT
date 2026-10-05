@@ -1,0 +1,964 @@
+#include "sr_runtime_internal.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "CHECK failed: %s:%d: %s\n", __FILE__, __LINE__, #condition); \
+        return 1; \
+    } \
+} while (0)
+
+#define IMAGE_BYTES SR_WINDOW_GRANULE
+#define IMAGE1_BASE UINT32_C(0x10000000)
+#define IMAGE2_BASE UINT32_C(0x10010000)
+#define INIT_LOG (IMAGE1_BASE + UINT32_C(0x200))
+
+int main(int argc, char **argv);
+
+extern const uint8_t runtime_guest_text_begin[];
+extern const uint8_t runtime_guest_text_end[];
+extern const uint8_t runtime_guest_library_b_begin[];
+
+#define DECLARE_GUEST(name) \
+    extern const uint8_t name[]; \
+    extern const uint8_t name##_end[]
+DECLARE_GUEST(runtime_guest_arm);
+DECLARE_GUEST(runtime_guest_thumb);
+DECLARE_GUEST(runtime_guest_trampoline);
+DECLARE_GUEST(runtime_guest_dispatch_caller);
+DECLARE_GUEST(runtime_guest_bad_return);
+DECLARE_GUEST(runtime_guest_fault);
+DECLARE_GUEST(runtime_guest_alignment_fault);
+DECLARE_GUEST(runtime_guest_dispatch_miss);
+DECLARE_GUEST(runtime_guest_dispatch_mismatch);
+DECLARE_GUEST(runtime_guest_svc);
+DECLARE_GUEST(runtime_guest_resume_a);
+DECLARE_GUEST(runtime_guest_resume_b);
+DECLARE_GUEST(runtime_guest_eh_cross);
+DECLARE_GUEST(runtime_guest_init1);
+DECLARE_GUEST(runtime_guest_init2);
+DECLARE_GUEST(runtime_guest_init3);
+DECLARE_GUEST(runtime_guest_init4);
+DECLARE_GUEST(runtime_guest_cross_to_b);
+DECLARE_GUEST(runtime_guest_setjmp_owner);
+DECLARE_GUEST(runtime_guest_setjmp_middle);
+DECLARE_GUEST(runtime_guest_longjmp_caller);
+DECLARE_GUEST(runtime_guest_eh_boundary);
+DECLARE_GUEST(runtime_guest_b_add);
+DECLARE_GUEST(runtime_guest_cross_to_a);
+DECLARE_GUEST(runtime_guest_b_bad_return);
+
+struct guest_definition {
+    uint32_t guest;
+    uint16_t isa;
+    uint16_t kind;
+    const uint8_t *start;
+    const uint8_t *end;
+};
+
+static const struct guest_definition guest_definitions[] = {
+    {0x10001000, SR_ISA_ARM, SR_DISPATCH_FUNCTION, runtime_guest_arm, runtime_guest_arm_end},
+    {0x10002000, SR_ISA_THUMB, SR_DISPATCH_FUNCTION, runtime_guest_thumb, runtime_guest_thumb_end},
+    {0x10003000, SR_ISA_ARM | SR_ISA_THUMB, SR_DISPATCH_TRAMPOLINE,
+     runtime_guest_trampoline, runtime_guest_trampoline_end},
+    {0x10004000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_dispatch_caller, runtime_guest_dispatch_caller_end},
+    {0x10005000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_bad_return, runtime_guest_bad_return_end},
+    {0x10006000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_fault, runtime_guest_fault_end},
+    {0x10006040, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_alignment_fault, runtime_guest_alignment_fault_end},
+    {0x10007000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_dispatch_miss, runtime_guest_dispatch_miss_end},
+    {0x10008000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_dispatch_mismatch, runtime_guest_dispatch_mismatch_end},
+    {0x10009000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_svc, runtime_guest_svc_end},
+    {0x1000a000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_resume_a, runtime_guest_resume_a_end},
+    {0x1000b000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_resume_b, runtime_guest_resume_b_end},
+    {0x1000c000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_eh_cross, runtime_guest_eh_cross_end},
+    {0x1000d000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_init1, runtime_guest_init1_end},
+    {0x1000e000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_init2, runtime_guest_init2_end},
+    {0x1000f000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_init3, runtime_guest_init3_end},
+    {0x1000f800, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_cross_to_b, runtime_guest_cross_to_b_end},
+    {0x1000f900, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_setjmp_owner, runtime_guest_setjmp_owner_end},
+    {0x1000fa00, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_setjmp_middle, runtime_guest_setjmp_middle_end},
+    {0x1000fb00, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_longjmp_caller, runtime_guest_longjmp_caller_end},
+    {0x1000fc00, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_eh_boundary, runtime_guest_eh_boundary_end},
+    {0x10011000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_init4, runtime_guest_init4_end},
+    {0x10012000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_b_add, runtime_guest_b_add_end},
+    {0x10013000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_cross_to_a, runtime_guest_cross_to_a_end},
+    {0x10014000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_b_bad_return, runtime_guest_b_bad_return_end},
+};
+
+static uint8_t image1[IMAGE_BYTES];
+static uint8_t image2[IMAGE_BYTES];
+static const uint8_t boundary_bytes[64] = {0x53, 0x52, 0x43, 0x33};
+static struct sr_dispatch_entry dispatch_entries[sizeof(guest_definitions) /
+                                                  sizeof(guest_definitions[0])];
+static struct sr_host_map_entry host_map[sizeof(guest_definitions) /
+                                         sizeof(guest_definitions[0])];
+static struct sr_function_map_entry function_map[sizeof(guest_definitions) /
+                                                  sizeof(guest_definitions[0])];
+static struct sr_image_descriptor images[2];
+static struct sr_runtime_tables tables;
+static const char *const one_library[] = {"runtime-test.so"};
+static const struct sr_guest_range one_ranges[] = {
+    {SR_GUEST_BOUNDARY_LO, SR_GUEST_BOUNDARY_LO + SR_WINDOW_GRANULE},
+    {IMAGE1_BASE, IMAGE2_BASE + IMAGE_BYTES},
+};
+static const char *const product_libraries[] = {"libMBExpMobile.so", "libfmodex.so"};
+static const char *const mb_dependencies[] = {"libfmodex.so"};
+static const struct sr_guest_range fmod_ranges[] = {
+    {SR_GUEST_BOUNDARY_LO, SR_GUEST_BOUNDARY_LO + SR_WINDOW_GRANULE},
+    {IMAGE1_BASE, IMAGE1_BASE + IMAGE_BYTES},
+};
+static const struct sr_guest_range mb_ranges[] = {
+    {IMAGE2_BASE, IMAGE2_BASE + IMAGE_BYTES},
+};
+static struct sr_dispatch_entry fmod_dispatch[sizeof(guest_definitions) /
+                                               sizeof(guest_definitions[0])];
+static struct sr_dispatch_entry mb_dispatch[sizeof(guest_definitions) /
+                                             sizeof(guest_definitions[0])];
+static struct sr_host_map_entry fmod_host_map[sizeof(guest_definitions) /
+                                              sizeof(guest_definitions[0])];
+static struct sr_host_map_entry mb_host_map[sizeof(guest_definitions) /
+                                            sizeof(guest_definitions[0])];
+static struct sr_function_map_entry fmod_function_map[sizeof(guest_definitions) /
+                                                       sizeof(guest_definitions[0])];
+static struct sr_function_map_entry mb_function_map[sizeof(guest_definitions) /
+                                                     sizeof(guest_definitions[0])];
+static struct sr_runtime_tables fmod_tables;
+static struct sr_runtime_tables mb_tables;
+
+static void store_u32(uint8_t *bytes, uint32_t offset, uint32_t value) {
+    memcpy(bytes + offset, &value, sizeof(value));
+}
+
+static int configure_runtime(bool initializers, bool readonly_image) {
+    memset(image1, 0, sizeof(image1));
+    memset(image2, 0, sizeof(image2));
+    memset(dispatch_entries, 0, sizeof(dispatch_entries));
+    memset(host_map, 0, sizeof(host_map));
+    memset(function_map, 0, sizeof(function_map));
+    memset(images, 0, sizeof(images));
+    memset(&tables, 0, sizeof(tables));
+    const intptr_t anchor = (intptr_t)runtime_guest_text_begin;
+    for (uint32_t index = 0; index < sizeof(guest_definitions) / sizeof(guest_definitions[0]);
+         ++index) {
+        const struct guest_definition *definition = &guest_definitions[index];
+        const intptr_t offset = (intptr_t)definition->start - anchor;
+        const uintptr_t size = (uintptr_t)(definition->end - definition->start);
+        if (offset < INT32_MIN || offset > INT32_MAX || size == 0 || size > UINT32_MAX) return 1;
+        dispatch_entries[index] = (struct sr_dispatch_entry){
+            .guest = definition->guest,
+            .isa_mask = definition->isa,
+            .kind = definition->kind,
+            .host_offset = (int32_t)offset,
+        };
+        host_map[index] = (struct sr_host_map_entry){
+            .host_offset = (int32_t)offset,
+            .host_size = (uint32_t)size,
+            .guest_pc = definition->guest,
+            .isa = definition->isa == SR_ISA_THUMB ? 2 : 1,
+            .guest_size = 4,
+        };
+        function_map[index] = (struct sr_function_map_entry){
+            .host_offset = (int32_t)offset,
+            .host_size = (uint32_t)size,
+            .guest_entry = definition->guest,
+        };
+        if (index != 0 && host_map[index - 1].host_offset >= host_map[index].host_offset) return 1;
+    }
+    if (initializers) {
+        store_u32(image1, 0x100, 0);
+        store_u32(image1, 0x104, 0x1000e000);
+        store_u32(image1, 0x108, UINT32_MAX);
+        store_u32(image1, 0x10c, 0x1000f000);
+        store_u32(image2, 0x100, 0x10011000);
+    }
+    images[0] = (struct sr_image_descriptor){
+        .name = "image-one",
+        .bytes = image1,
+        .byte_count = sizeof(image1),
+        .guest_base = IMAGE1_BASE,
+        .span = IMAGE_BYTES,
+        .init_function = initializers ? 0x1000d000 : 0,
+        .init_array = initializers ? IMAGE1_BASE + 0x100 : 0,
+        .init_array_count = initializers ? 4 : 0,
+        .readonly_low = readonly_image ? IMAGE1_BASE : 0,
+        .readonly_high = readonly_image ? IMAGE1_BASE + IMAGE_BYTES : 0,
+    };
+    images[1] = (struct sr_image_descriptor){
+        .name = "image-two",
+        .bytes = image2,
+        .byte_count = sizeof(image2),
+        .guest_base = IMAGE2_BASE,
+        .span = IMAGE_BYTES,
+        .init_array = initializers ? IMAGE2_BASE + 0x100 : 0,
+        .init_array_count = initializers ? 1 : 0,
+    };
+    tables = (struct sr_runtime_tables){
+        .abi_version = SR_RUNTIME_ABI_VERSION,
+        .library_name = one_library[0],
+        .build_id = "sr-c6-runtime-test",
+        .expected_library_count = 1,
+        .expected_libraries = one_library,
+        .guest_range_count = sizeof(one_ranges) / sizeof(one_ranges[0]),
+        .guest_ranges = one_ranges,
+        .image_count = 2,
+        .images = images,
+        .boundary_bytes = boundary_bytes,
+        .boundary_guest_base = SR_GUEST_BOUNDARY_LO,
+        .boundary_size = sizeof(boundary_bytes),
+        .dispatch_count = sizeof(dispatch_entries) / sizeof(dispatch_entries[0]),
+        .dispatch = dispatch_entries,
+        .host_map = host_map,
+        .host_map_count = sizeof(host_map) / sizeof(host_map[0]),
+        .function_map = function_map,
+        .function_map_count = sizeof(function_map) / sizeof(function_map[0]),
+        .translated_text_offset = 0,
+        .translated_text_size = (uint32_t)(runtime_guest_text_end - runtime_guest_text_begin),
+        .host_anchor = runtime_guest_text_begin,
+        .contract_id = "sr-c3-test-v1",
+    };
+    return 0;
+}
+
+static int setup_runtime(bool signals, bool initializers, bool readonly_image) {
+    (void)signals;
+    if (configure_runtime(initializers, readonly_image) != 0) return 1;
+    sr_log_set_level(SR_LOG_ERROR);
+    return sr_rt_register(&tables);
+}
+
+static int configure_two_libraries(bool reverse_registration, bool build_mismatch) {
+    if (configure_runtime(true, false) != 0) return 1;
+    const intptr_t fmod_anchor = (intptr_t)runtime_guest_text_begin;
+    const intptr_t mb_anchor = (intptr_t)runtime_guest_library_b_begin;
+    uint32_t fmod_count = 0;
+    uint32_t mb_count = 0;
+    for (uint32_t index = 0; index < sizeof(guest_definitions) / sizeof(guest_definitions[0]);
+         ++index) {
+        const struct guest_definition *definition = &guest_definitions[index];
+        const bool is_mb = definition->guest >= IMAGE2_BASE;
+        struct sr_dispatch_entry *dispatch = is_mb ? &mb_dispatch[mb_count] :
+                                                     &fmod_dispatch[fmod_count];
+        struct sr_host_map_entry *map = is_mb ? &mb_host_map[mb_count] :
+                                               &fmod_host_map[fmod_count];
+        struct sr_function_map_entry *function = is_mb ? &mb_function_map[mb_count] :
+                                                         &fmod_function_map[fmod_count];
+        const intptr_t anchor = is_mb ? mb_anchor : fmod_anchor;
+        const intptr_t offset = (intptr_t)definition->start - anchor;
+        *dispatch = dispatch_entries[index];
+        dispatch->host_offset = (int32_t)offset;
+        *map = host_map[index];
+        map->host_offset = (int32_t)offset;
+        *function = function_map[index];
+        function->host_offset = (int32_t)offset;
+        if (is_mb) ++mb_count;
+        else ++fmod_count;
+    }
+    fmod_tables = (struct sr_runtime_tables){
+        .abi_version = SR_RUNTIME_ABI_VERSION,
+        .library_name = "libfmodex.so",
+        .build_id = "sr-c6-two-library",
+        .expected_library_count = 2,
+        .expected_libraries = product_libraries,
+        .guest_range_count = sizeof(fmod_ranges) / sizeof(fmod_ranges[0]),
+        .guest_ranges = fmod_ranges,
+        .image_count = 1,
+        .images = &images[0],
+        .boundary_bytes = boundary_bytes,
+        .boundary_guest_base = SR_GUEST_BOUNDARY_LO,
+        .boundary_size = sizeof(boundary_bytes),
+        .dispatch_count = fmod_count,
+        .dispatch = fmod_dispatch,
+        .host_map = fmod_host_map,
+        .host_map_count = fmod_count,
+        .function_map = fmod_function_map,
+        .function_map_count = fmod_count,
+        .translated_text_offset = 0,
+        .translated_text_size = (uint32_t)(runtime_guest_library_b_begin -
+                                           runtime_guest_text_begin),
+        .host_anchor = runtime_guest_text_begin,
+        .contract_id = "sr-c6-test-v2",
+    };
+    mb_tables = (struct sr_runtime_tables){
+        .abi_version = SR_RUNTIME_ABI_VERSION,
+        .library_name = "libMBExpMobile.so",
+        .build_id = "sr-c6-two-library",
+        .expected_library_count = 2,
+        .expected_libraries = product_libraries,
+        .dependency_count = 1,
+        .dependencies = mb_dependencies,
+        .guest_range_count = sizeof(mb_ranges) / sizeof(mb_ranges[0]),
+        .guest_ranges = mb_ranges,
+        .image_count = 1,
+        .images = &images[1],
+        .dispatch_count = mb_count,
+        .dispatch = mb_dispatch,
+        .host_map = mb_host_map,
+        .host_map_count = mb_count,
+        .function_map = mb_function_map,
+        .function_map_count = mb_count,
+        .translated_text_offset = 0,
+        .translated_text_size = (uint32_t)(runtime_guest_text_end -
+                                           runtime_guest_library_b_begin),
+        .host_anchor = runtime_guest_library_b_begin,
+        .contract_id = "sr-c6-test-v2",
+    };
+    if (build_mismatch) mb_tables.build_id = "sr-c6-wrong-build";
+    sr_log_set_level(SR_LOG_ERROR);
+    if (reverse_registration) {
+        if (sr_rt_register(&mb_tables) != 0) return 1;
+        if (sr_rt_enter(&mb_tables) != EAGAIN) return 1;
+        return sr_rt_register(&fmod_tables);
+    }
+    if (sr_rt_register(&fmod_tables) != 0) return 1;
+    return sr_rt_register(&mb_tables);
+}
+
+static int initialize_configured(bool signals) {
+    (void)signals;
+    sr_log_set_level(SR_LOG_ERROR);
+    return sr_rt_register(&tables);
+}
+
+static int call_guest(uint32_t target, uint32_t first, uint32_t second, uint32_t *result) {
+    struct sr_guest_call call = {.target = target, .arguments = {first, second, 0, 0}};
+    const int status = sr_call_guest(&call);
+    if (result != NULL) *result = call.result[0];
+    return status;
+}
+
+static int test_window(void) {
+    CHECK(configure_runtime(false, true) == 0);
+    struct sr_runtime_tables invalid = tables;
+    invalid.dispatch_count = 1;
+    struct sr_dispatch_entry bad = dispatch_entries[0];
+    bad.guest |= 1U;
+    invalid.dispatch = &bad;
+    CHECK(sr_validate_tables(&invalid) == EINVAL);
+    struct sr_dispatch_entry trampoline = dispatch_entries[2];
+    trampoline.kind = SR_DISPATCH_TRAMPOLINE;
+    trampoline.host_offset = (int32_t)((intptr_t)&sr_validate_tables -
+                                       (intptr_t)tables.host_anchor);
+    invalid = tables;
+    invalid.dispatch_count = 1;
+    invalid.dispatch = &trampoline;
+    CHECK(sr_validate_tables(&invalid) == 0);
+    trampoline.kind = SR_DISPATCH_FUNCTION;
+    CHECK(sr_validate_tables(&invalid) == EINVAL);
+    CHECK(setup_runtime(false, false, true) == 0);
+    CHECK(((uintptr_t)sr_window_base() & (SR_WINDOW_GRANULE - 1U)) == 0);
+    CHECK(sr_guest_base("image-one") == IMAGE1_BASE);
+    CHECK(sr_guest_base("missing") == 0);
+    CHECK(*(uint8_t *)sr_guest_pointer(IMAGE1_BASE) == image1[0]);
+    CHECK(*(uint8_t *)sr_guest_pointer(SR_GUEST_BOUNDARY_LO) == boundary_bytes[0]);
+    CHECK(sr_window_readable(IMAGE1_BASE, IMAGE_BYTES));
+    CHECK(!sr_window_writable(IMAGE1_BASE, IMAGE_BYTES));
+    CHECK(sr_window_commit(SR_GUEST_STAGING_LO, SR_GUEST_STAGING_LO + SR_WINDOW_GRANULE,
+                           SR_PROT_READ_WRITE) == 0);
+    CHECK(sr_window_writable(SR_GUEST_STAGING_LO, SR_WINDOW_GRANULE));
+    memset(sr_guest_pointer(SR_GUEST_STAGING_LO), 0xa5, SR_WINDOW_GRANULE);
+    CHECK(sr_window_release(SR_GUEST_STAGING_LO,
+                            SR_GUEST_STAGING_LO + SR_WINDOW_GRANULE) == 0);
+    CHECK(!sr_window_readable(SR_GUEST_STAGING_LO, 1));
+    CHECK(sr_window_commit(0, SR_WINDOW_GRANULE, SR_PROT_READ_WRITE) == EINVAL);
+    CHECK(sr_window_commit(SR_GUEST_STAGING_LO + 1,
+                           SR_GUEST_STAGING_LO + SR_WINDOW_GRANULE, SR_PROT_READ) == EINVAL);
+    CHECK(sr_window_commit(SR_GUEST_HEAP_HI, SR_GUEST_HEAP_HI + SR_WINDOW_GRANULE,
+                           SR_PROT_READ) == EINVAL);
+    return 0;
+}
+
+static int test_heap_basic(void) {
+    CHECK(setup_runtime(false, false, false) == 0);
+    uint32_t zero1 = sr_heap_malloc(0);
+    uint32_t zero2 = sr_heap_malloc(0);
+    CHECK(zero1 != 0 && zero2 != 0 && zero1 != zero2);
+    CHECK((zero1 & 15U) == 0 && zero1 >= SR_GUEST_HEAP_LO && zero1 < SR_GUEST_HEAP_HI);
+    CHECK(sr_heap_usable_size(zero1) >= 16);
+    uint32_t cleared = sr_heap_calloc(17, 31);
+    CHECK(cleared != 0);
+    const uint32_t cleared_size = sr_heap_usable_size(cleared);
+    for (uint32_t index = 0; index < cleared_size; ++index) {
+        CHECK(((uint8_t *)sr_guest_pointer(cleared))[index] == 0);
+    }
+    errno = 0;
+    CHECK(sr_heap_calloc(UINT64_MAX, 2) == 0 && errno == ENOMEM);
+    uint32_t value = sr_heap_malloc(100);
+    CHECK(value != 0);
+    memset(sr_guest_pointer(value), 0x5a, 100);
+    uint32_t grown = sr_heap_realloc(value, 12000);
+    CHECK(grown != 0);
+    for (uint32_t index = 0; index < 100; ++index) {
+        CHECK(((uint8_t *)sr_guest_pointer(grown))[index] == 0x5a);
+    }
+    const uint32_t before_shrink = grown;
+    const uint32_t usable = sr_heap_usable_size(grown);
+    grown = sr_heap_realloc(grown, usable / 2 + 1U);
+    CHECK(grown == before_shrink);
+    CHECK(sr_heap_realloc(grown, 0) == 0);
+    uint32_t aligned = sr_heap_memalign(3000, 1000);
+    CHECK(aligned != 0 && (aligned & 4095U) == 0);
+    uint32_t page_aligned = sr_heap_memalign(65536, 1000000);
+    CHECK(page_aligned != 0 && (page_aligned & 65535U) == 0);
+    uint32_t result = 0xfeedface;
+    CHECK(sr_heap_posix_memalign(&result, 0, 10) == EINVAL && result == 0xfeedface);
+    CHECK(sr_heap_posix_memalign(&result, 3, 10) == EINVAL && result == 0xfeedface);
+    CHECK(sr_heap_posix_memalign(&result, 2, 10) == EINVAL && result == 0xfeedface);
+    CHECK(sr_heap_posix_memalign(&result, 4096, 123) == 0 && (result & 4095U) == 0);
+    struct sr_heap_validation validation;
+    CHECK(sr_heap_validate(&validation) == 0 && validation.failure == 0);
+    sr_heap_free(zero1);
+    sr_heap_free(zero2);
+    sr_heap_free(cleared);
+    sr_heap_free(aligned);
+    sr_heap_free(page_aligned);
+    sr_heap_free(result);
+    struct sr_heap_stats stats;
+    sr_heap_get_stats(&stats);
+    CHECK(stats.live_allocations == 0);
+    CHECK(sr_heap_validate(&validation) == 0);
+    return 0;
+}
+
+struct stress_allocation {
+    uint32_t address;
+    uint32_t usable;
+    uint8_t pattern;
+};
+
+struct registry_check {
+    const struct stress_allocation *allocations;
+    uint32_t capacity;
+    uint32_t count;
+    uint8_t *seen;
+    int failure;
+};
+
+static void registry_visit(uint32_t address, uint32_t usable, void *opaque) {
+    struct registry_check *check = opaque;
+    for (uint32_t index = 0; index < check->capacity; ++index) {
+        if (check->allocations[index].address == address) {
+            if (check->allocations[index].usable != usable || check->seen[index]) check->failure = 1;
+            check->seen[index] = 1;
+            ++check->count;
+            return;
+        }
+    }
+    check->failure = 1;
+}
+
+static uint32_t random_next(uint32_t *state) {
+    uint32_t value = *state;
+    value ^= value << 13;
+    value ^= value >> 17;
+    value ^= value << 5;
+    *state = value;
+    return value;
+}
+
+static int verify_pattern(const struct stress_allocation *allocation, uint32_t limit) {
+    const uint8_t *bytes = sr_guest_pointer(allocation->address);
+    if (limit > allocation->usable) limit = allocation->usable;
+    for (uint32_t index = 0; index < limit; ++index) {
+        if (bytes[index] != allocation->pattern) return 1;
+    }
+    return 0;
+}
+
+static int validate_registry(struct stress_allocation *allocations, uint32_t capacity) {
+    uint8_t seen[256] = {0};
+    if (capacity > sizeof(seen)) return 1;
+    struct registry_check check = {allocations, capacity, 0, seen, 0};
+    uint32_t expected = 0;
+    for (uint32_t index = 0; index < capacity; ++index) expected += allocations[index].address != 0;
+    sr_heap_for_each(registry_visit, &check);
+    if (check.failure || check.count != expected) return 1;
+    for (uint32_t index = 0; index < capacity; ++index) {
+        if ((allocations[index].address != 0) != (seen[index] != 0)) return 1;
+    }
+    return 0;
+}
+
+static uint32_t stress_size(uint32_t *random) {
+    const uint32_t bucket = random_next(random) % 100U;
+    if (bucket < 70) return random_next(random) % 8192U + 1U;
+    if (bucket < 95) return random_next(random) % (256U * 1024U) + 1U;
+    return random_next(random) % (512U * 1024U) + 1U;
+}
+
+static int test_heap_stress(void) {
+    CHECK(setup_runtime(false, false, false) == 0);
+    struct stress_allocation allocations[256] = {{0}};
+    uint32_t random = 0x51a7c3d9U;
+    uint32_t large = sr_heap_malloc(8U * 1024U * 1024U);
+    CHECK(large != 0);
+    memset(sr_guest_pointer(large), 0x9d, 8U * 1024U * 1024U);
+    sr_heap_free(large);
+    for (uint32_t operation = 1; operation <= 200000; ++operation) {
+        const uint32_t slot = random_next(&random) % 256U;
+        struct stress_allocation *allocation = &allocations[slot];
+        if (allocation->address == 0) {
+            const uint32_t size = stress_size(&random);
+            const uint32_t selector = random_next(&random) % 4U;
+            uint32_t address;
+            if (selector == 0) address = sr_heap_calloc(1, size);
+            else if (selector == 1) address = sr_heap_memalign(1U << (4U + random_next(&random) % 9U), size);
+            else address = sr_heap_malloc(size);
+            CHECK(address != 0);
+            allocation->address = address;
+            allocation->usable = sr_heap_usable_size(address);
+            allocation->pattern = (uint8_t)(random_next(&random) | 1U);
+            memset(sr_guest_pointer(address), allocation->pattern, allocation->usable);
+        } else if ((random_next(&random) & 1U) == 0) {
+            CHECK(verify_pattern(allocation, allocation->usable) == 0);
+            sr_heap_free(allocation->address);
+            memset(allocation, 0, sizeof(*allocation));
+        } else {
+            CHECK(verify_pattern(allocation, allocation->usable) == 0);
+            const uint32_t size = stress_size(&random);
+            const uint32_t preserved = size < allocation->usable ? size : allocation->usable;
+            const uint32_t address = sr_heap_realloc(allocation->address, size);
+            CHECK(address != 0);
+            allocation->address = address;
+            CHECK(verify_pattern(allocation, preserved) == 0);
+            allocation->usable = sr_heap_usable_size(address);
+            allocation->pattern = (uint8_t)(random_next(&random) | 1U);
+            memset(sr_guest_pointer(address), allocation->pattern, allocation->usable);
+        }
+        if (operation % 5000U == 0) {
+            struct sr_heap_validation validation;
+            CHECK(sr_heap_validate(&validation) == 0);
+            CHECK(validate_registry(allocations, 256) == 0);
+        }
+    }
+    for (uint32_t index = 0; index < 256; ++index) {
+        if (allocations[index].address != 0) {
+            CHECK(verify_pattern(&allocations[index], allocations[index].usable) == 0);
+            sr_heap_free(allocations[index].address);
+        }
+    }
+    struct sr_heap_stats stats;
+    struct sr_heap_validation validation;
+    sr_heap_get_stats(&stats);
+    CHECK(stats.live_allocations == 0);
+    CHECK(sr_heap_validate(&validation) == 0);
+    return 0;
+}
+
+static _Atomic int threaded_heap_failure;
+
+static void *heap_thread(void *opaque) {
+    uint32_t random = (uint32_t)(uintptr_t)opaque * UINT32_C(0x9e3779b9) + 1U;
+    struct stress_allocation allocations[32] = {{0}};
+    for (uint32_t operation = 0; operation < 25000; ++operation) {
+        struct stress_allocation *allocation = &allocations[random_next(&random) % 32U];
+        if (allocation->address == 0) {
+            const uint32_t size = random_next(&random) % 8192U + 1U;
+            allocation->address = sr_heap_malloc(size);
+            if (allocation->address == 0) { atomic_store(&threaded_heap_failure, 1); break; }
+            allocation->usable = sr_heap_usable_size(allocation->address);
+            allocation->pattern = (uint8_t)(random_next(&random) | 1U);
+            memset(sr_guest_pointer(allocation->address), allocation->pattern, allocation->usable);
+        } else {
+            if (verify_pattern(allocation, allocation->usable) != 0) {
+                atomic_store(&threaded_heap_failure, 1);
+                break;
+            }
+            sr_heap_free(allocation->address);
+            memset(allocation, 0, sizeof(*allocation));
+        }
+    }
+    for (uint32_t index = 0; index < 32; ++index) {
+        if (allocations[index].address != 0) sr_heap_free(allocations[index].address);
+    }
+    return NULL;
+}
+
+static int test_heap_threads(void) {
+    CHECK(setup_runtime(false, false, false) == 0);
+    pthread_t threads[8];
+    for (uintptr_t index = 0; index < 8; ++index) {
+        CHECK(pthread_create(&threads[index], NULL, heap_thread, (void *)(index + 1U)) == 0);
+    }
+    for (uint32_t index = 0; index < 8; ++index) CHECK(pthread_join(threads[index], NULL) == 0);
+    CHECK(atomic_load(&threaded_heap_failure) == 0);
+    struct sr_heap_stats stats;
+    struct sr_heap_validation validation;
+    sr_heap_get_stats(&stats);
+    CHECK(stats.live_allocations == 0);
+    CHECK(sr_heap_validate(&validation) == 0);
+    return 0;
+}
+
+struct context_result {
+    pthread_barrier_t *barrier;
+    uint32_t ordinal;
+    uint32_t guard;
+    uint32_t low;
+    uint32_t high;
+    uint32_t tls;
+    uint64_t errno_slot;
+    uint32_t fpscr;
+    int failure;
+};
+
+static void *context_thread(void *opaque) {
+    struct context_result *result = opaque;
+    struct sr_thread_context *context = sr_thread_context_current();
+    if (context == NULL) result->failure = 1;
+    else {
+        result->ordinal = context->thread_ordinal;
+        result->guard = context->guard_low;
+        result->low = context->stack_low;
+        result->high = context->stack_high;
+        result->tls = (uint32_t)context->tpidruro;
+        result->errno_slot = context->errno_slot_address;
+        result->fpscr = context->fpscr_image;
+    }
+    pthread_barrier_wait(result->barrier);
+    pthread_barrier_wait(result->barrier);
+    return NULL;
+}
+
+static int test_contexts(void) {
+    CHECK(setup_runtime(false, false, false) == 0);
+    pthread_barrier_t barrier;
+    CHECK(pthread_barrier_init(&barrier, NULL, 9) == 0);
+    pthread_t threads[8];
+    struct context_result results[8] = {{0}};
+    for (uint32_t index = 0; index < 8; ++index) {
+        results[index].barrier = &barrier;
+        CHECK(pthread_create(&threads[index], NULL, context_thread, &results[index]) == 0);
+    }
+    pthread_barrier_wait(&barrier);
+    CHECK(sr_thread_context_live_count() == 8);
+    CHECK(sr_thread_validate() == 0);
+    for (uint32_t index = 0; index < 8; ++index) {
+        CHECK(!results[index].failure);
+        CHECK(results[index].guard + SR_WINDOW_GRANULE == results[index].low);
+        CHECK(!sr_window_readable(results[index].guard, SR_WINDOW_GRANULE));
+        CHECK(sr_window_writable(results[index].low, results[index].high - results[index].low));
+        CHECK(results[index].tls == results[index].high);
+        CHECK(results[index].errno_slot == (uint64_t)results[index].tls + 8U);
+        CHECK(results[index].fpscr == SR_INITIAL_FPSCR);
+        uint32_t self = 0;
+        CHECK(sr_guest_read_u32(results[index].tls, &self) && self == results[index].tls);
+        for (uint32_t other = 0; other < index; ++other) {
+            CHECK(results[index].ordinal != results[other].ordinal);
+            CHECK(results[index].guard != results[other].guard);
+        }
+    }
+    pthread_barrier_wait(&barrier);
+    for (uint32_t index = 0; index < 8; ++index) CHECK(pthread_join(threads[index], NULL) == 0);
+    CHECK(sr_thread_context_live_count() == 0);
+    struct sr_thread_context *explicit = sr_thread_context_create(256U * 1024U);
+    CHECK(explicit != NULL && explicit->stack_granules == 4);
+    sr_thread_context_release(explicit);
+    CHECK(sr_thread_context_live_count() == 0);
+    pthread_barrier_destroy(&barrier);
+    return 0;
+}
+
+static int test_dispatch(void) {
+    CHECK(setup_runtime(false, false, false) == 0);
+    uint32_t result = 0;
+    CHECK(call_guest(0x10001000, 7, 11, &result) == SR_CALL_OK && result == 18);
+    CHECK(call_guest(0x10002001, 0xf0, 0x5a, &result) == SR_CALL_OK && result == 0xaa);
+    CHECK(call_guest(0x10002000, 0, 0, NULL) == SR_CALL_ISA_MISMATCH);
+    CHECK(call_guest(0x12340000, 0, 0, NULL) == SR_CALL_INDIRECT_MISS);
+    CHECK(call_guest(0x10003000, 0, 0, NULL) == SR_CALL_INDIRECT_MISS);
+    CHECK(call_guest(0x10004000, 5, 0, &result) == SR_CALL_OK && result == 12);
+    CHECK(call_guest(0x10004000, 9, 0, &result) == SR_CALL_OK && result == 16);
+    const uint32_t target = 0x10003000;
+    const uint32_t cache_index = ((target >> 1) ^ (target >> 13)) & SR_DISPATCH_CACHE_MASK;
+    const struct sr_dispatch_cache_record *cached =
+        (const struct sr_dispatch_cache_record *)atomic_load(&sr_dispatch_cache[cache_index]);
+    CHECK(cached != NULL && cached->guest == target);
+    CHECK(cached->host == (uintptr_t)sr_guest_to_host(target));
+    CHECK(sr_guest_to_host(0x10001000) == (void *)runtime_guest_arm);
+    CHECK(sr_guest_to_host(0x10002000) == NULL);
+    CHECK(sr_guest_to_host(0x10002001) == (void *)runtime_guest_thumb);
+    CHECK(sr_guest_to_host(0x10003000) != NULL && sr_guest_to_host(0x10003001) != NULL);
+    CHECK(sr_guest_to_host(0xdead0000) == NULL);
+    CHECK(sr_host_to_guest(runtime_guest_arm + 4) == 0x10001000);
+    CHECK(sr_host_to_guest((const void *)main) == 0);
+    return 0;
+}
+
+static int test_ehabi(void) {
+    CHECK(configure_runtime(false, false) == 0);
+    const uint32_t exidx = IMAGE1_BASE + 0x400U;
+    store_u32(image1, 0x400, (IMAGE1_BASE + 0x1000U) - exidx);
+    store_u32(image1, 0x404, UINT32_C(0x80a8b0b0)); /* pop {r4, lr}; finish */
+    store_u32(image1, 0x408, (IMAGE1_BASE + 0x1f00U) - (exidx + 8U));
+    store_u32(image1, 0x40c, 1); /* EXIDX_CANTUNWIND */
+    images[0].exidx = exidx;
+    images[0].exidx_count = 2;
+    CHECK(initialize_configured(false) == 0);
+    CHECK(sr_window_commit(SR_GUEST_STAGING_LO, SR_GUEST_STAGING_LO + SR_WINDOW_GRANULE,
+                           SR_PROT_READ_WRITE) == 0);
+    uint32_t *stack = sr_guest_pointer(SR_GUEST_STAGING_LO);
+    stack[0] = 0x44444444;
+    stack[1] = IMAGE1_BASE + 0x2001U;
+    uint32_t registers[16] = {0};
+    registers[13] = SR_GUEST_STAGING_LO;
+    registers[15] = IMAGE1_BASE + 0x1004U;
+    uint32_t frames[4] = {0};
+    CHECK(sr_ehabi_backtrace(registers, frames, 4) == 2);
+    CHECK(frames[0] == IMAGE1_BASE + 0x1004U);
+    CHECK(frames[1] == IMAGE1_BASE + 0x2001U);
+    return 0;
+}
+
+static int test_resume(void) {
+    CHECK(setup_runtime(false, false, false) == 0);
+    uint32_t result = 0;
+    CHECK(call_guest(0x1000a000, 0, 0, &result) == SR_CALL_OK);
+    CHECK(result == 43);
+    struct sr_thread_context *context = sr_thread_context_current();
+    CHECK(context != NULL && context->shadow_stack_pointer == 0);
+    return 0;
+}
+
+/* ---- SR-C4 non-local control --------------------------------------------- */
+
+#define JMPBUF_GUEST SR_GUEST_STAGING_LO
+
+void runtime_test_longjmp_c(struct sr_thread_context *context, uint32_t env, uint32_t value);
+uint32_t runtime_test_reenter_c(uint32_t env, uint32_t mode);
+
+/* Runs inside guest code (called from the stand-in thunk): mimic a handler
+   that blocked SIGUSR1, then leave through the runtime longjmp. */
+void runtime_test_longjmp_c(struct sr_thread_context *context, uint32_t env, uint32_t value) {
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &blocked, NULL);
+    sr_rt_longjmp(context, env, value);
+}
+
+uint32_t runtime_test_reenter_c(uint32_t env, uint32_t mode) {
+    struct sr_thread_context *context = sr_thread_context_current();
+    struct sr_shadow_record delivery = {.kind = SR_SHADOW_SIGNAL};
+    if (mode == 2) sr_shadow_push(context, &delivery);
+    uint32_t ignored = 0;
+    (void)call_guest(0x1000fb00, env, 0, &ignored);
+    return ignored;
+}
+
+static int sigusr1_blocked(void) {
+    sigset_t current;
+    pthread_sigmask(SIG_SETMASK, NULL, &current);
+    return sigismember(&current, SIGUSR1);
+}
+
+static int run_setjmp_case(uint32_t mode, uint32_t *value, uint32_t *checksum) {
+    struct sr_guest_call call = {.target = 0x1000f900, .arguments = {JMPBUF_GUEST, mode, 0, 0}};
+    const int status = sr_call_guest(&call);
+    *value = call.result[0];
+    *checksum = call.result[1];
+    return status;
+}
+
+static int test_setjmp_longjmp(uint32_t mode) {
+    CHECK(setup_runtime(false, false, false) == 0);
+    CHECK(sr_window_commit(SR_GUEST_STAGING_LO, SR_GUEST_STAGING_LO + SR_WINDOW_GRANULE,
+                           SR_PROT_READ_WRITE) == 0);
+    sigset_t unblocked;
+    sigemptyset(&unblocked);
+    sigaddset(&unblocked, SIGUSR1);
+    pthread_sigmask(SIG_UNBLOCK, &unblocked, NULL);
+    uint32_t value = 0;
+    uint32_t checksum = 0;
+    CHECK(run_setjmp_case(mode, &value, &checksum) == SR_CALL_OK);
+    CHECK(value == 7);
+    CHECK(checksum == (0x11U ^ 0x22U ^ 0x33U ^ 0x44U ^ 0x55U ^ 0x88U ^ 0x1234U));
+    CHECK(!sigusr1_blocked());
+    const uint32_t *buffer = sr_guest_pointer(JMPBUF_GUEST);
+    CHECK(buffer[0] == SR_JMPBUF_MAGIC && buffer[1] == 1U);
+    CHECK(buffer[SR_JMPBUF_LR / 4] == 0x1000f980U);
+    struct sr_thread_context *context = sr_thread_context_current();
+    CHECK(context != NULL && context->shadow_stack_pointer == 0);
+    CHECK(context->entry_depth == 0);
+    /* The same buffer resumes again: setjmp's second return is repeatable. */
+    CHECK(run_setjmp_case(mode, &value, &checksum) == SR_CALL_OK && value == 7);
+    CHECK(context->shadow_stack_pointer == 0 && context->entry_depth == 0);
+    return 0;
+}
+
+static int test_eh_boundary(void) {
+    CHECK(setup_runtime(false, false, false) == 0);
+    const uint32_t *words = sr_guest_pointer(SR_GUEST_RUNTIME_EH_BASE);
+    CHECK(sr_window_readable(SR_GUEST_RUNTIME_EH_BASE, 16));
+    CHECK(!sr_window_writable(SR_GUEST_RUNTIME_EH_BASE, 16));
+    const uint32_t base = SR_GUEST_RUNTIME_EH_BASE;
+    const uint32_t fnstart = base + (uint32_t)((int32_t)(words[0] << 1) >> 1);
+    const uint32_t table = base + 4U + (uint32_t)((int32_t)(words[1] << 1) >> 1);
+    const uint32_t personality = table + (uint32_t)((int32_t)(words[2] << 1) >> 1);
+    CHECK(fnstart == SR_EH_BOUNDARY_RANGE_LO && table == base + 8U);
+    CHECK(personality == SR_EH_BOUNDARY_PERSONALITY && (words[3] >> 24) == 0);
+    /* A forced unwind (backtrace) ends at the boundary. */
+    uint32_t result = 0;
+    CHECK(call_guest(0x1000fc00, SR_EH_US_FORCE_UNWIND, 0, &result) == SR_CALL_OK);
+    CHECK(result == SR_EH_URC_END_OF_STACK);
+    return 0;
+}
+
+static int svc_handler(struct sr_thread_context *context, uint32_t immediate,
+                       struct sr_guest_spill *spill) {
+    if (context == NULL || immediate != 7) return 1;
+    spill->x[0] = (uint32_t)spill->x19_x28[3] + 1U;
+    return 0;
+}
+
+static int test_svc_handler(void) {
+    CHECK(setup_runtime(false, false, false) == 0);
+    sr_runtime_set_svc_handler(svc_handler);
+    uint32_t result = 0;
+    CHECK(call_guest(0x10009000, 0, 0, &result) == SR_CALL_OK && result == 42);
+    return 0;
+}
+
+static void *initializer_thread(void *opaque) {
+    int *result = opaque;
+    *result = sr_rt_enter(&tables);
+    return NULL;
+}
+
+static int test_init(void) {
+    CHECK(setup_runtime(false, true, false) == 0);
+    pthread_t threads[4];
+    int results[4] = {-1, -1, -1, -1};
+    for (uint32_t index = 0; index < 4; ++index) {
+        CHECK(pthread_create(&threads[index], NULL, initializer_thread, &results[index]) == 0);
+    }
+    for (uint32_t index = 0; index < 4; ++index) {
+        CHECK(pthread_join(threads[index], NULL) == 0 && results[index] == 0);
+    }
+    uint32_t *log = sr_guest_pointer(INIT_LOG);
+    CHECK(log[0] == 4);
+    for (uint32_t index = 0; index < 4; ++index) CHECK(log[index + 1] == index + 1);
+    CHECK(sr_rt_run_guest_initializers(&tables) == 0 && log[0] == 4);
+    CHECK(sr_thread_context_live_count() == 0);
+    return 0;
+}
+
+static int test_two_libraries(bool reverse_registration) {
+    CHECK(configure_two_libraries(reverse_registration, false) == 0);
+    CHECK(sr_rt_enter(&mb_tables) == 0);
+    uint32_t *log = sr_guest_pointer(INIT_LOG);
+    CHECK(log[0] == 4);
+    for (uint32_t index = 0; index < 4; ++index) CHECK(log[index + 1] == index + 1);
+    uint32_t result = 0;
+    CHECK(call_guest(0x1000f800, 5, 0, &result) == SR_CALL_OK && result == 36);
+    CHECK(call_guest(0x10013000, 5, 0, &result) == SR_CALL_OK && result == 12);
+    CHECK(sr_guest_to_host(0x10012000) == (void *)runtime_guest_b_add);
+    CHECK(sr_host_to_guest(runtime_guest_b_add + 4) == 0x10012000);
+    return 0;
+}
+
+static int test_duplicate_registration(void) {
+    CHECK(configure_runtime(false, false) == 0);
+    sr_log_set_level(SR_LOG_ERROR);
+    CHECK(sr_rt_register(&tables) == 0);
+    (void)sr_rt_register(&tables);
+    return 2;
+}
+
+static int test_build_mismatch(void) {
+    (void)configure_two_libraries(false, true);
+    return 2;
+}
+
+static int two_library_trap(uint32_t target) {
+    CHECK(configure_two_libraries(false, false) == 0);
+    uint32_t ignored = 0;
+    (void)call_guest(target, 0, 0, &ignored);
+    return 2;
+}
+
+static int trap_case(uint32_t target) {
+    CHECK(setup_runtime(true, false, false) == 0);
+    uint32_t ignored = 0;
+    (void)call_guest(target, 0, 0, &ignored);
+    return 2;
+}
+
+static int test_host_crash(void) {
+    CHECK(setup_runtime(true, false, false) == 0);
+    volatile uint32_t *null_pointer = (volatile uint32_t *)0;
+    *null_pointer = 1;
+    return 2;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 64;
+    if (strcmp(argv[1], "window") == 0) return test_window();
+    if (strcmp(argv[1], "heap_basic") == 0) return test_heap_basic();
+    if (strcmp(argv[1], "heap_stress") == 0) return test_heap_stress();
+    if (strcmp(argv[1], "heap_threads") == 0) return test_heap_threads();
+    if (strcmp(argv[1], "contexts") == 0) return test_contexts();
+    if (strcmp(argv[1], "dispatch") == 0) return test_dispatch();
+    if (strcmp(argv[1], "ehabi") == 0) return test_ehabi();
+    if (strcmp(argv[1], "resume") == 0) return test_resume();
+    if (strcmp(argv[1], "svc_handler") == 0) return test_svc_handler();
+    if (strcmp(argv[1], "init") == 0) return test_init();
+    if (strcmp(argv[1], "two_libraries_ab") == 0) return test_two_libraries(false);
+    if (strcmp(argv[1], "two_libraries_ba") == 0) return test_two_libraries(true);
+    if (strcmp(argv[1], "duplicate_registration") == 0) return test_duplicate_registration();
+    if (strcmp(argv[1], "build_mismatch") == 0) return test_build_mismatch();
+    if (strcmp(argv[1], "trap_library_a") == 0) return two_library_trap(0x10005000);
+    if (strcmp(argv[1], "trap_library_b") == 0) return two_library_trap(0x10014000);
+    if (strcmp(argv[1], "trap_dispatch_miss") == 0) return trap_case(0x10007000);
+    if (strcmp(argv[1], "trap_dispatch_isa") == 0) return trap_case(0x10008000);
+    if (strcmp(argv[1], "trap_return") == 0) return trap_case(0x10005000);
+    if (strcmp(argv[1], "trap_guest_fault") == 0) return trap_case(0x10006000);
+    if (strcmp(argv[1], "trap_alignment_fault") == 0) return trap_case(0x10006040);
+    if (strcmp(argv[1], "trap_svc") == 0) return trap_case(0x10009000);
+    if (strcmp(argv[1], "trap_eh_cross") == 0) return trap_case(0x1000c000);
+    if (strcmp(argv[1], "host_crash") == 0) return test_host_crash();
+    if (strcmp(argv[1], "setjmp_longjmp") == 0) return test_setjmp_longjmp(0);
+    if (strcmp(argv[1], "setjmp_signal_boundary") == 0) return test_setjmp_longjmp(2);
+    if (strcmp(argv[1], "eh_boundary") == 0) return test_eh_boundary();
+    if (strcmp(argv[1], "trap_longjmp_cross") == 0) {
+        uint32_t value = 0;
+        uint32_t checksum = 0;
+        CHECK(setup_runtime(true, false, false) == 0);
+        CHECK(sr_window_commit(SR_GUEST_STAGING_LO, SR_GUEST_STAGING_LO + SR_WINDOW_GRANULE,
+                               SR_PROT_READ_WRITE) == 0);
+        (void)run_setjmp_case(1, &value, &checksum);
+        return 2;
+    }
+    if (strcmp(argv[1], "trap_eh_boundary") == 0) return trap_case(0x1000fc00);
+    return 64;
+}

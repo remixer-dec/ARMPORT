@@ -1,0 +1,12 @@
+SR_C5R_MB_1 {
+    global:
+        ANativeActivity_onCreate;
+        sr_c5r_activity_result;
+        sr_f_*;
+        sr_window_base;
+        sr_guest_base;
+        sr_guest_to_host;
+        sr_host_to_guest;
+    local:
+        *;
+};
