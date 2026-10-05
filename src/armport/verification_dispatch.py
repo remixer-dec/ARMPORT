@@ -118,7 +118,6 @@ def validate_verification_evidence(
     records: Iterable[object],
     direct_specifications: Iterable[object] = (),
     wide_specifications: Iterable[object] = (),
-    dynarmic_specifications: Iterable[object] = (),
     promoted_dependencies: Iterable[str] = (),
 ) -> dict[str, object]:
     """Validate one complete collection through its declared backend."""
@@ -134,7 +133,6 @@ def validate_verification_evidence(
         specifications = tuple(direct_specifications)
         if (
             tuple(wide_specifications)
-            or tuple(dynarmic_specifications)
             or any(
                 not isinstance(item, DirectRuleQualificationSpecification)
                 for item in specifications
@@ -162,7 +160,6 @@ def validate_verification_evidence(
         specifications = tuple(wide_specifications)
         if (
             tuple(direct_specifications)
-            or tuple(dynarmic_specifications)
             or any(not isinstance(item, WideQualificationSpecification)
                    for item in specifications)
             or any(not isinstance(item, WideQualificationEvidence) for item in values)
@@ -173,28 +170,6 @@ def validate_verification_evidence(
         return validate_wide_evidence(
             specifications=specifications, evidence=values,
             promoted_dependencies=promoted_dependencies,
-        )
-    if backend == "dynarmic_a32":
-        from .dynarmic_verification_adapter import (
-            DynarmicQualificationEvidence,
-            DynarmicQualificationSpecification,
-            validate_dynarmic_evidence,
-        )
-
-        specifications = tuple(dynarmic_specifications)
-        if (
-            tuple(direct_specifications)
-            or tuple(wide_specifications)
-            or any(not isinstance(item, DynarmicQualificationSpecification) for item in specifications)
-            or any(not isinstance(item, DynarmicQualificationEvidence) for item in values)
-        ):
-            raise VerificationBoundaryError(
-                "VERIFICATION_DISPATCH_TYPE", "records are in the wrong backend branch"
-            )
-        return validate_dynarmic_evidence(
-            specifications=specifications,
-            evidence=values,
-            promoted_dependencies=tuple(promoted_dependencies),
         )
     raise VerificationBoundaryError(
         "VERIFICATION_DISPATCH_BACKEND", "verification backend label is unknown"
@@ -207,7 +182,6 @@ def measure_verification_exact_pc_gate(
     records: Iterable[object],
     direct_specifications: Iterable[object] = (),
     wide_specifications: Iterable[object] = (),
-    dynarmic_specifications: Iterable[object] = (),
     promoted_dependencies: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Measure exact source promotion after backend validation."""
@@ -222,7 +196,6 @@ def measure_verification_exact_pc_gate(
         specifications = tuple(direct_specifications)
         if (
             tuple(wide_specifications)
-            or tuple(dynarmic_specifications)
             or not specifications
             or any(
                 not isinstance(item, DirectRuleQualificationSpecification)
@@ -264,7 +237,6 @@ def measure_verification_exact_pc_gate(
         specifications = tuple(wide_specifications)
         if (
             tuple(direct_specifications)
-            or tuple(dynarmic_specifications)
             or not specifications
             or any(not isinstance(item, WideQualificationSpecification) for item in specifications)
             or any(not isinstance(item, WideQualificationEvidence) for item in values)
@@ -280,40 +252,6 @@ def measure_verification_exact_pc_gate(
             predeclared_source_sets=(
                 item.admitted_source_instruction_keys for item in specifications
             ),
-            promoted_source_sets=(item.source_instruction_keys for item in promoted.values()),
-        )
-        return {
-            "artifacts": len(specifications),
-            "promoted_artifacts": len(promoted),
-            "exact_pcs": denominator,
-            "promoted_exact_pcs": numerator,
-            "forward_percent": round(numerator * 100 / denominator if denominator else 0.0, 6),
-        }
-    if backend == "dynarmic_a32":
-        from .dynarmic_verification_adapter import (
-            DynarmicQualificationEvidence,
-            DynarmicQualificationSpecification,
-        )
-
-        specifications = tuple(dynarmic_specifications)
-        if (
-            tuple(direct_specifications)
-            or tuple(wide_specifications)
-            or not specifications
-            or any(not isinstance(item, DynarmicQualificationSpecification) for item in specifications)
-            or any(not isinstance(item, DynarmicQualificationEvidence) for item in values)
-        ):
-            raise VerificationBoundaryError(
-                "VERIFICATION_DISPATCH_TYPE", "records are in the wrong backend branch"
-            )
-        promoted = validate_verification_evidence(
-            backend=backend,
-            records=values,
-            dynarmic_specifications=specifications,
-            promoted_dependencies=promoted_dependencies,
-        )
-        numerator, denominator = measure_exact_source_gate(
-            predeclared_source_sets=(item.source_instruction_keys for item in specifications),
             promoted_source_sets=(item.source_instruction_keys for item in promoted.values()),
         )
         return {

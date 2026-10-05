@@ -32,9 +32,6 @@ _SECTION_KEYS = {
         "target_style",
         "route",
         "address_profile",
-        "dynarmic_helper",
-        "dynarmic_lock",
-        "dynarmic_limits",
         "jobs",
         "model_jobs",
         "model_request_limit",
@@ -159,11 +156,6 @@ def load_run_config(path: Path) -> LoadedRunConfig:
         settings["address_profile"] = resolve_address_profile(
             translation["address_profile"]
         )
-    for key in ("dynarmic_helper", "dynarmic_lock", "dynarmic_limits"):
-        if key in translation:
-            settings[key] = _path(
-                translation[key], base, f"config.translation.{key}"
-            )
     if "jobs" in translation:
         settings["jobs"] = _positive_int(
             translation["jobs"], "config.translation.jobs"

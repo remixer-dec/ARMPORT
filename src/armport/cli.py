@@ -105,22 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--translation-route",
         type=_translation_route,
-        help="ordered comma-separated engine names (available: rules, llm, edge, dynarmic_a32)",
-    )
-    run.add_argument(
-        "--dynarmic-helper",
-        type=Path,
-        help="explicit path to the optional Dynarmic helper",
-    )
-    run.add_argument(
-        "--dynarmic-lock",
-        type=Path,
-        help="explicit approved Dynarmic build metadata",
-    )
-    run.add_argument(
-        "--dynarmic-limits",
-        type=Path,
-        help="optional strict bridge-limits JSON record",
+        help="ordered comma-separated engine names (available: rules, llm, edge)",
     )
     run.add_argument("--jobs", type=_positive_int)
     run.add_argument("--model-jobs", type=_positive_int)
@@ -241,15 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--translation-route",
         type=_translation_route,
         default=["llm"],
-        help="ordered comma-separated engine names (available: rules, llm, edge, dynarmic_a32)",
-    )
-    translate.add_argument("--dynarmic-helper", type=Path)
-    translate.add_argument("--dynarmic-lock", type=Path)
-    translate.add_argument("--dynarmic-limits", type=Path)
-    translate.add_argument(
-        "--dynarmic-source",
-        type=Path,
-        help="explicit source ELF whose packet bytes are translated",
+        help="ordered comma-separated engine names (available: rules, llm, edge)",
     )
     translate.add_argument("--target-profile", type=Path)
     translate.add_argument("--target-reference-elf", type=Path)
@@ -433,9 +410,6 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             target_style=option("target_style", "unknown_production"),
             address_profile=option("address_profile", None),
             translation_route=route,
-            dynarmic_helper=option("dynarmic_helper", None),
-            dynarmic_lock=option("dynarmic_lock", None),
-            dynarmic_limits=option("dynarmic_limits", None),
             target_profile_path=option("target_profile", None),
             target_reference_elf=option("target_reference_elf", None),
             jobs=option("jobs", 1),
@@ -601,28 +575,6 @@ def _translate(args: argparse.Namespace) -> dict[str, Any]:
                 "wide_data64 target profile dependency resolution is not closed"
             )
         context["dependency_resolution"] = dependency_resolution
-    dynarmic_engine = None
-    if (
-        "dynarmic_a32" in args.translation_route
-        and args.address_profile != "wide_data64"
-    ):
-        if not args.dynarmic_helper or not args.dynarmic_source or not args.dynarmic_lock:
-            raise InputError(
-                "dynarmic_a32 route requires --dynarmic-helper, --dynarmic-source, and --dynarmic-lock"
-            )
-        from .dynarmic_branch import DynarmicTranslationEngine
-        from .dynarmic_bridge import BridgeLimits
-
-        dynarmic_engine = DynarmicTranslationEngine(
-            helper_command=args.dynarmic_helper,
-            source_elf=args.dynarmic_source,
-            build_metadata=args.dynarmic_lock,
-            limits=(
-                BridgeLimits.from_mapping(read_json(args.dynarmic_limits))
-                if args.dynarmic_limits
-                else None
-            ),
-        )
     if args.layouts:
         frozen = validate_and_freeze_layouts(read_json(args.layouts), candidates)
     else:
@@ -651,11 +603,6 @@ def _translate(args: argparse.Namespace) -> dict[str, Any]:
         force=args.force,
         artifact_dir=args.output_dir,
         engines={
-            **(
-                {"dynarmic_a32": dynarmic_engine}
-                if dynarmic_engine is not None
-                else {}
-            ),
         }
         or None,
     )
@@ -932,9 +879,6 @@ def _material_config_overrides(args: argparse.Namespace) -> list[str]:
         "loader_command",
         "loader_timeout",
         "max_instructions",
-        "dynarmic_helper",
-        "dynarmic_lock",
-        "dynarmic_limits",
         "prototypes",
         "provider_command",
         "provider_timeout",

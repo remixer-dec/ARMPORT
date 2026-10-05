@@ -134,7 +134,7 @@ def address_profile_capability(
     """Apply the profile gate even when an engine overrides capability checks."""
 
     if request.address_profile == "wide_data64" and (
-        engine.name in {"dynarmic_a32", "llm", "edge"}
+        engine.name in {"llm", "edge"}
         or not (
             "wide_data64" in engine.capabilities
             or (

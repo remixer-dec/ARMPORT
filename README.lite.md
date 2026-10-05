@@ -92,11 +92,10 @@ release result.
 
 ## Translation backends
 
-The active routes are `rules`, `llm`, `edge`, and the optional
-`dynarmic_a32` qualification route. Dynarmic requires an explicit helper,
-source ELF, and approved build metadata. The retired Mproj translator and its
-standalone integration workflow are no longer available in the CLI or pipeline.
+The active routes are `rules`, `llm`, and `edge`. The Mproj and Dynarmic
+translation backends and their standalone integration workflows are retired.
 
 Use `--translation-route rules` for local rule translation, or add `llm` and
-`edge` when a configured provider is available. Every route stops on unsupported
-semantics and reports the reason in the run artifacts.
+`edge` when a configured provider is available. Existing Dynarmic IR census and
+accepted-ledger artifacts can still be imported by the reporting tools. Every
+active route stops on unsupported semantics and records the reason.

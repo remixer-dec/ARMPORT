@@ -87,9 +87,6 @@ class RunOptions:
     target_style: str = "unknown_production"
     address_profile: str | None = None
     translation_route: list[str] = field(default_factory=lambda: ["llm"])
-    dynarmic_helper: Path | None = None
-    dynarmic_lock: Path | None = None
-    dynarmic_limits: Path | None = None
     target_profile_path: Path | None = None
     target_reference_elf: Path | None = None
     jobs: int = 1
@@ -452,28 +449,6 @@ def run_pipeline(
     context["native_ownership_plan"] = native_ownership_plan
     context["target_profile"] = _target_profile_context(target_profile)
     context["dependency_resolution"] = dependency_resolution
-    dynarmic_engine = None
-    if (
-        "dynarmic_a32" in options.translation_route
-        and selected_address_profile != "wide_data64"
-    ):
-        if options.dynarmic_helper is None or options.dynarmic_lock is None:
-            raise InputError(
-                "dynarmic_a32 route requires explicit dynarmic_helper and dynarmic_lock"
-            )
-        from .dynarmic_branch import DynarmicTranslationEngine
-        from .dynarmic_bridge import BridgeLimits
-
-        dynarmic_engine = DynarmicTranslationEngine(
-            helper_command=options.dynarmic_helper,
-            source_elf=options.input_elf,
-            build_metadata=options.dynarmic_lock,
-            limits=(
-                BridgeLimits.from_mapping(read_json(options.dynarmic_limits))
-                if options.dynarmic_limits
-                else None
-            ),
-        )
     write_json(paths["module_context"], context)
     write_json(paths["layout_candidates"], candidates)
 
@@ -659,14 +634,7 @@ def run_pipeline(
         model_request_limit=options.model_request_limit,
         resource_policy=options.translation_resource_budget,
         force=options.force,
-        engines={
-            **(
-                {"dynarmic_a32": dynarmic_engine}
-                if dynarmic_engine is not None
-                else {}
-            ),
-        }
-        or None,
+        engines=None,
         progress=function_production_progress,
     )
     production = run_function_production_jobs(
@@ -1806,10 +1774,9 @@ def _configuration_digest(
             # identities remain stable after the optional bridge is retired.
             "mproj_cache_sha256": None,
             "mproj_pretranslator_sha256": None,
-            # Helper bytes and approved build metadata belong to the optional
-            # engine identity, not the shared scan/extract configuration. This
-            # keeps changes confined to Dynarmic translation results.
-            "dynarmic_selected": "dynarmic_a32" in options.translation_route,
+            # Keep the retired backend's absent-value field for stable default
+            # release identities.
+            "dynarmic_selected": False,
             "model_request_limit": options.model_request_limit,
             "max_instructions": options.max_instructions,
             "android_toolchain": not options.allow_non_android_toolchain,

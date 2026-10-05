@@ -29,23 +29,6 @@ class _UnusedProvider(ModelProvider):
         raise AssertionError(f"provider should not receive {request['task']}")
 
 
-class _ForbiddenWideEngine(TranslationEngine):
-    version = "fixture-compat32-only-v1"
-    capabilities = ("full_function",)
-
-    def __init__(self, name: str) -> None:
-        self.name = name
-        self.invoked = False
-
-    def check_capability(self, request: EngineRequest) -> EngineCapability:
-        self.invoked = True
-        raise AssertionError("wide request reached a compatibility helper")
-
-    def translate(self, request: EngineRequest) -> EngineResult:
-        self.invoked = True
-        raise AssertionError("wide request reached a compatibility helper")
-
-
 class _DecliningProvider(ModelProvider):
     def __init__(self) -> None:
         self.calls = 0
@@ -213,8 +196,6 @@ class MilestoneGTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            mproj = _ForbiddenWideEngine("mproj")
-            dynarmic = _ForbiddenWideEngine("dynarmic_a32")
             manifests, _ = translate_functions(
                 [source],
                 provider=_UnusedProvider(),
@@ -224,15 +205,12 @@ class MilestoneGTests(unittest.TestCase):
                 generated_dir=root / "generated",
                 manifest_dir=root / "manifests",
                 artifact_dir=root,
-                translation_route=["mproj", "dynarmic_a32", "rules", "llm"],
+                translation_route=["rules", "llm"],
                 address_profile="wide_data64",
-                engines={"mproj": mproj, "dynarmic_a32": dynarmic},
             )
-            self.assertFalse(mproj.invoked)
-            self.assertFalse(dynarmic.invoked)
             self.assertEqual(
                 [item["reason_codes"] for item in manifests[0]["engine_attempts"]],
-                [["ADDRESS_PROFILE_UNSUPPORTED"]] * 4,
+                [["ADDRESS_PROFILE_UNSUPPORTED"]] * 2,
             )
             self.assertFalse(list((root / "generated").glob("*.S")))
             self.assertEqual(

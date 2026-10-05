@@ -123,7 +123,7 @@ class VerificationDispatchTests(unittest.TestCase):
             VerificationBoundaryError, "VERIFICATION_DISPATCH_TYPE"
         ):
             validate_verification_evidence(
-                backend="dynarmic_a32", records=(object(),)
+                backend="direct_rule", records=(object(),)
             )
 
 

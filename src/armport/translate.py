@@ -218,19 +218,6 @@ class LlmTranslationEngine(TranslationEngine):
         )
 
 
-class _UnavailableWideEngine(TranslationEngine):
-    """Represent an optional producer without loading its compat32 helper."""
-
-    version = "address-profile-decline-v1"
-    capabilities: tuple[str, ...] = ()
-
-    def __init__(self, name: str) -> None:
-        self.name = name
-
-    def translate(self, request: EngineRequest) -> EngineResult:
-        raise AssertionError("unsupported address profile reached an engine")
-
-
 def translate_functions(
     packets: Sequence[dict[str, Any]],
     *,
@@ -267,9 +254,6 @@ def translate_functions(
         registry["edge"] = EdgeTranslationEngine(provider)
     if engines:
         registry.update(engines)
-    if selected_address_profile == "wide_data64":
-        for name in ("dynarmic_a32",):
-            registry.setdefault(name, _UnavailableWideEngine(name))
     missing_engines = [name for name in route if name not in registry]
     if missing_engines:
         raise InputError(

@@ -29,7 +29,6 @@ from .rule_engine import RuleTranslationEngine
 from .target_profile import wide_call_adapters_for_resolution
 from .translate import (
     LlmTranslationEngine,
-    _UnavailableWideEngine,
     _layout_state_for_packet,
     _related_prototypes,
     _translate_one,
@@ -235,9 +234,6 @@ def build_function_production_jobs(
         registry["edge"] = EdgeTranslationEngine(bounded_provider)
     if engines:
         registry.update(engines)
-    if selected_profile == "wide_data64":
-        for name in ("dynarmic_a32",):
-            registry.setdefault(name, _UnavailableWideEngine(name))
     missing = [name for name in route if name not in registry]
     if missing:
         raise InputError("translation engine is not available: " + missing[0])
