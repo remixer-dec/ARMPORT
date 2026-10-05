@@ -51,12 +51,6 @@ from .module_builder import (
     plan_module_reconstruction,
     write_module_support,
 )
-from .mproj_bridge import (
-    build_mproj_guest_isa_state_evidence,
-    parse_mproj_cache,
-    prepare_mproj_bridge,
-    run_mproj_pretranslator,
-)
 from .ownership import (
     build_executable_ownership,
     plan_native_ownership_lowering,
@@ -93,8 +87,6 @@ class RunOptions:
     target_style: str = "unknown_production"
     address_profile: str | None = None
     translation_route: list[str] = field(default_factory=lambda: ["llm"])
-    mproj_cache: Path | None = None
-    mproj_pretranslator: Path | None = None
     dynarmic_helper: Path | None = None
     dynarmic_lock: Path | None = None
     dynarmic_limits: Path | None = None
@@ -184,9 +176,6 @@ def run_pipeline(
         "function_shards": root / "function-shards.json",
         "function_shard_root": root / "function-shards",
         "partial_translation_report": root / "partial-translation-report.json",
-        "mproj_import": root / "mproj-import.json",
-        "mproj_isa_state": root / "mproj-isa-state.json",
-        "mproj_generated_cache": root / "mproj-cache" / f"{options.input_elf.name}.mproj",
         "generated": root / "generated",
         "manifests": root / "manifests",
         "objects": root / "objects",
@@ -216,43 +205,16 @@ def run_pipeline(
     paths["partial_translation_report"].unlink(missing_ok=True)
     paths["function_production_report"].unlink(missing_ok=True)
     paths["pipeline_scalability"].unlink(missing_ok=True)
-    paths["mproj_import"].unlink(missing_ok=True)
-    paths["mproj_isa_state"].unlink(missing_ok=True)
     if "wide_capability_report" in paths:
         paths["wide_capability_report"].unlink(missing_ok=True)
     input_digest = sha256_file(options.input_elf)
-    if options.mproj_cache and options.mproj_pretranslator:
-        raise InputError(
-            "choose either an existing Mproj cache or a pretranslator, not both"
-        )
-    mproj_execution: dict[str, Any] | None = None
-    effective_mproj_cache = options.mproj_cache
-    if (
-        options.mproj_pretranslator is not None
-        and selected_address_profile != "wide_data64"
-    ):
-        mproj_execution = run_mproj_pretranslator(
-            binary=options.mproj_pretranslator,
-            source_path=options.input_elf,
-            output_path=paths["mproj_generated_cache"],
-        )
-        effective_mproj_cache = paths["mproj_generated_cache"]
-    mproj_isa_state: dict[str, Any] | None = None
-    if effective_mproj_cache is not None:
-        mproj_isa_state = build_mproj_guest_isa_state_evidence(
-            cache=parse_mproj_cache(effective_mproj_cache),
-            source_path=options.input_elf,
-        )
-        write_json(paths["mproj_isa_state"], mproj_isa_state)
     state_key = stable_digest(
         {
             "input": input_digest,
             "input_path": str(options.input_elf.resolve()),
             "schema": 20,
             "runtime_identity_id": runtime_identity["identity_id"],
-            "mproj_isa_state_evidence_id": (
-                mproj_isa_state.get("evidence_id") if mproj_isa_state else None
-            ),
+            "mproj_isa_state_evidence_id": None,
             "target_style": options.target_style,
             "max_instructions": options.max_instructions,
             "prototype_digest": (
@@ -333,7 +295,6 @@ def run_pipeline(
     else:
         functions, rejected_decode = scan_elf(
             options.input_elf,
-            isa_state_evidence=mproj_isa_state,
             progress=timings.update,
         )
         functions.sort(key=lambda item: str(item["function_id"]))
@@ -491,24 +452,6 @@ def run_pipeline(
     context["native_ownership_plan"] = native_ownership_plan
     context["target_profile"] = _target_profile_context(target_profile)
     context["dependency_resolution"] = dependency_resolution
-    context.pop("mproj_evidence", None)
-    mproj_engine = None
-    if (
-        "mproj" in options.translation_route
-        and selected_address_profile != "wide_data64"
-    ):
-        mproj_engine = prepare_mproj_bridge(
-            source_path=options.input_elf,
-            packets=analyzed,
-            cache_path=effective_mproj_cache,
-            pretranslator_path=None,
-            generated_cache_path=paths["mproj_generated_cache"],
-            report_path=paths["mproj_import"],
-            target_profile=target_profile,
-            producer_execution=mproj_execution,
-        )
-    if mproj_engine is not None:
-        context["mproj_evidence"] = mproj_engine.evidence()
     dynarmic_engine = None
     if (
         "dynarmic_a32" in options.translation_route
@@ -717,7 +660,6 @@ def run_pipeline(
         resource_policy=options.translation_resource_budget,
         force=options.force,
         engines={
-            **({"mproj": mproj_engine} if mproj_engine is not None else {}),
             **(
                 {"dynarmic_a32": dynarmic_engine}
                 if dynarmic_engine is not None
@@ -1860,10 +1802,10 @@ def _configuration_digest(
             "target": options.target,
             "target_style": options.target_style,
             "translation_route": options.translation_route,
-            "mproj_cache_sha256": _optional_file_digest(options.mproj_cache),
-            "mproj_pretranslator_sha256": _optional_file_digest(
-                options.mproj_pretranslator
-            ),
+            # Keep the legacy absent-value fields so existing default-release
+            # identities remain stable after the optional bridge is retired.
+            "mproj_cache_sha256": None,
+            "mproj_pretranslator_sha256": None,
             # Helper bytes and approved build metadata belong to the optional
             # engine identity, not the shared scan/extract configuration. This
             # keeps changes confined to Dynarmic translation results.

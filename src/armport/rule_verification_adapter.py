@@ -1395,11 +1395,11 @@ def _validate_producer_contract(
             "layout_facts": request.layout_facts,
             "known_prototypes": related_prototypes,
             "import_lowerings": related_lowerings,
-            "behavior_differences": function_evidence(
-                request.module_context.get("behavior_differences")
-            ),
             "mproj_evidence": function_evidence(
                 request.module_context.get("mproj_evidence")
+            ),
+            "behavior_differences": function_evidence(
+                request.module_context.get("behavior_differences")
             ),
             "target_style": request.target_style,
             "target": request.target,

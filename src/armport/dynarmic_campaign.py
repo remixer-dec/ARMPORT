@@ -1,7 +1,7 @@
 """Canonical campaign and acceptance adapter for the Dynarmic pilot.
 
 This module extends the existing verification lifecycle at the Dynarmic
-backend boundary.  It does not turn Dynarmic records into Mproj units and it
+backend boundary.  It keeps Dynarmic records separate from other backends and it
 does not add a second source-coverage ledger.  A campaign is executable only
 when its complete statically admitted source cohort is bound to target
 boundaries before execution.
@@ -15,16 +15,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .mproj_integration_artifacts import artifact_reference
-from .mproj_integration_contracts import (
+from .integration_artifacts import artifact_reference
+from .integration_contracts import (
     ArtifactCatalog,
     CountMetric,
     GateResult,
-    MprojIntegrationContractError,
+    IntegrationContractError,
     StageContext,
     StageDescription,
 )
-from .mproj_integration_stage_base import StageCandidate
+from .integration_stages import StageCandidate
 from .dynarmic_verification_adapter import (
     DYNARMIC_BACKEND,
     DYNARMIC_PROFILE,
@@ -470,7 +470,7 @@ class DynarmicCampaignResult:
 
 @dataclass(frozen=True, slots=True)
 class DynarmicAcceptedCampaign:
-    """A separate Dynarmic acceptance record; it never mutates Mproj ledgers."""
+    """A separate Dynarmic acceptance record; it never mutates another backend ledger."""
 
     campaign_id: str
     state_identity: str
@@ -684,7 +684,7 @@ class DynarmicCampaignIntegrationAdapter:
 
     This adapter is intentionally constructed with a plan and materialized
     boundaries.  It is not registered in the Mproj default factory, so a
-    normal Mproj integration cannot silently select this backend.
+    normal shared integration cannot silently select this backend.
     """
 
     name = "dynarmic-campaign"
@@ -759,7 +759,7 @@ class DynarmicCampaignIntegrationAdapter:
             read_json(state_path), reread
         )
         if reread.as_record() != result.as_record():
-            raise MprojIntegrationContractError("Dynarmic campaign artifact reread differs")
+            raise IntegrationContractError("Dynarmic campaign artifact reread differs")
         gate = _campaign_gate(result)
         artifacts = tuple(
             sorted(
@@ -786,12 +786,12 @@ class DynarmicCampaignIntegrationAdapter:
         _output_catalog: ArtifactCatalog,
     ) -> GateResult:
         if not isinstance(candidate, StageCandidate):
-            raise MprojIntegrationContractError("Dynarmic candidate has wrong type")
+            raise IntegrationContractError("Dynarmic candidate has wrong type")
         roles = tuple(sorted(item.role for item in candidate.artifacts))
         if roles != tuple(sorted(self.produced_roles)):
-            raise MprojIntegrationContractError("Dynarmic artifact roles differ")
+            raise IntegrationContractError("Dynarmic artifact roles differ")
         if candidate.gate.result_artifact_roles != tuple(sorted(self.produced_roles)):
-            raise MprojIntegrationContractError("Dynarmic gate artifact roles differ")
+            raise IntegrationContractError("Dynarmic gate artifact roles differ")
         return candidate.gate
 
     def summarize(self, gate: GateResult) -> str:
@@ -808,7 +808,7 @@ def create_dynarmic_campaign_adapter(
     plan: DynarmicCampaignPlan,
     boundaries: Mapping[str, DynarmicVerificationBoundary],
 ) -> DynarmicCampaignIntegrationAdapter:
-    """Construct the opt-in Dynarmic stage without changing Mproj defaults."""
+    """Construct the opt-in Dynarmic stage without changing other backend defaults."""
 
     return DynarmicCampaignIntegrationAdapter(plan, boundaries)
 

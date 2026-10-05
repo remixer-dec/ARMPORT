@@ -1,8 +1,0 @@
-/system/lib(64)?(/.*)?\.mproj u:object_r:system_lib_file:s0
-/system/lib(64)?/bootstrap(/.*)?\.mproj u:object_r:system_bootstrap_lib_file:s0
-/system/bin(/.*)?\.mproj u:object_r:system_lib_file:s0
-/system/bin/bootstrap(/.*)?\.mproj u:object_r:system_bootstrap_lib_file:s0
-
-/system/bin/mproj_translator u:object_r:system_lib_file:s0
-
-/dev/mproj32 u:object_r:mproj32_device:s0

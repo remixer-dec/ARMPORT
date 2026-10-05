@@ -26,7 +26,7 @@ from armport.dynarmic_verification_adapter import (
 )
 from armport.verification_boundary import VerificationBoundaryError
 from armport.io import read_json
-from armport.mproj_integration_contracts import ArtifactCatalog, StageContext
+from armport.integration_contracts import ArtifactCatalog, StageContext
 
 
 def _specification() -> DynarmicQualificationSpecification:
@@ -285,7 +285,7 @@ class DynarmicCampaignPlanTests(unittest.TestCase):
             completed = subprocess.run(
                 [
                     sys.executable,
-                    str(Path(__file__).resolve().parents[1] / "tools" / "mproj_unit_campaign_accept.py"),
+                    str(Path(__file__).resolve().parents[1] / "tools" / "dynarmic_campaign_accept.py"),
                     "--backend", "dynarmic_a32",
                     "--campaign-result", str(paths["dynarmic.campaign"]),
                     "--campaign-state", str(paths["dynarmic.state"]),

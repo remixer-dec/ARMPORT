@@ -116,7 +116,6 @@ def validate_verification_evidence(
     *,
     backend: str,
     records: Iterable[object],
-    mproj_units: Iterable[object] = (),
     direct_specifications: Iterable[object] = (),
     wide_specifications: Iterable[object] = (),
     dynarmic_specifications: Iterable[object] = (),
@@ -125,31 +124,6 @@ def validate_verification_evidence(
     """Validate one complete collection through its declared backend."""
 
     values = tuple(records)
-    if backend == "mproj":
-        from .mproj_verification_ir import (
-            MprojVerificationUnit,
-            MprojVerificationUnitEvidence,
-            validate_mproj_verification_unit_evidence,
-        )
-
-        units = tuple(mproj_units)
-        if (
-            tuple(direct_specifications)
-            or tuple(wide_specifications)
-            or tuple(dynarmic_specifications)
-            or tuple(promoted_dependencies)
-            or any(not isinstance(item, MprojVerificationUnit) for item in units)
-            or any(
-                not isinstance(item, MprojVerificationUnitEvidence) for item in values
-            )
-        ):
-            raise VerificationBoundaryError(
-                "VERIFICATION_DISPATCH_TYPE", "records are in the wrong backend branch"
-            )
-        return validate_mproj_verification_unit_evidence(
-            units=units,
-            evidence=values,
-        )
     if backend == "direct_rule":
         from .rule_verification_adapter import (
             DirectRuleQualificationEvidence,
@@ -159,8 +133,7 @@ def validate_verification_evidence(
 
         specifications = tuple(direct_specifications)
         if (
-            tuple(mproj_units)
-            or tuple(wide_specifications)
+            tuple(wide_specifications)
             or tuple(dynarmic_specifications)
             or any(
                 not isinstance(item, DirectRuleQualificationSpecification)
@@ -188,8 +161,7 @@ def validate_verification_evidence(
 
         specifications = tuple(wide_specifications)
         if (
-            tuple(mproj_units)
-            or tuple(direct_specifications)
+            tuple(direct_specifications)
             or tuple(dynarmic_specifications)
             or any(not isinstance(item, WideQualificationSpecification)
                    for item in specifications)
@@ -211,8 +183,7 @@ def validate_verification_evidence(
 
         specifications = tuple(dynarmic_specifications)
         if (
-            tuple(mproj_units)
-            or tuple(direct_specifications)
+            tuple(direct_specifications)
             or tuple(wide_specifications)
             or any(not isinstance(item, DynarmicQualificationSpecification) for item in specifications)
             or any(not isinstance(item, DynarmicQualificationEvidence) for item in values)
@@ -234,7 +205,6 @@ def measure_verification_exact_pc_gate(
     *,
     backend: str,
     records: Iterable[object],
-    mproj_units: Iterable[object] = (),
     direct_specifications: Iterable[object] = (),
     wide_specifications: Iterable[object] = (),
     dynarmic_specifications: Iterable[object] = (),
@@ -243,31 +213,6 @@ def measure_verification_exact_pc_gate(
     """Measure exact source promotion after backend validation."""
 
     values = tuple(records)
-    if backend == "mproj":
-        from .mproj_verification_ir import (
-            MprojVerificationUnit,
-            MprojVerificationUnitEvidence,
-            measure_mproj_verification_unit_exact_pc_gate,
-        )
-
-        units = tuple(mproj_units)
-        if (
-            tuple(direct_specifications)
-            or tuple(wide_specifications)
-            or tuple(dynarmic_specifications)
-            or tuple(promoted_dependencies)
-            or any(not isinstance(item, MprojVerificationUnit) for item in units)
-            or any(
-                not isinstance(item, MprojVerificationUnitEvidence) for item in values
-            )
-        ):
-            raise VerificationBoundaryError(
-                "VERIFICATION_DISPATCH_TYPE", "records are in the wrong backend branch"
-            )
-        return measure_mproj_verification_unit_exact_pc_gate(
-            units=units,
-            evidence=values,
-        )
     if backend == "direct_rule":
         from .rule_verification_adapter import (
             DirectRuleQualificationEvidence,
@@ -276,8 +221,7 @@ def measure_verification_exact_pc_gate(
 
         specifications = tuple(direct_specifications)
         if (
-            tuple(mproj_units)
-            or tuple(wide_specifications)
+            tuple(wide_specifications)
             or tuple(dynarmic_specifications)
             or not specifications
             or any(
@@ -319,8 +263,7 @@ def measure_verification_exact_pc_gate(
 
         specifications = tuple(wide_specifications)
         if (
-            tuple(mproj_units)
-            or tuple(direct_specifications)
+            tuple(direct_specifications)
             or tuple(dynarmic_specifications)
             or not specifications
             or any(not isinstance(item, WideQualificationSpecification) for item in specifications)
@@ -354,8 +297,7 @@ def measure_verification_exact_pc_gate(
 
         specifications = tuple(dynarmic_specifications)
         if (
-            tuple(mproj_units)
-            or tuple(direct_specifications)
+            tuple(direct_specifications)
             or tuple(wide_specifications)
             or not specifications
             or any(not isinstance(item, DynarmicQualificationSpecification) for item in specifications)

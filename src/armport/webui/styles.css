@@ -131,7 +131,6 @@ button.quiet { background: transparent; }
 .engine-rules { background: var(--cyan) !important; }
 .engine-llm { background: var(--blue) !important; }
 .engine-edge { background: var(--violet) !important; }
-.engine-mproj { background: var(--amber) !important; }
 .engine-other { background: #596273 !important; }
 .mix-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; }
 .mix-list > div { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; padding: 10px; background: rgba(255, 255, 255, .025); border-radius: 9px; }

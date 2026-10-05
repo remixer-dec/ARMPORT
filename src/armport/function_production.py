@@ -17,7 +17,7 @@ from .address_profile import resolve_address_profile
 from .edge_engine import EdgeTranslationEngine
 from .errors import InputError
 from .io import read_json, safe_name, stable_digest, write_json
-from .mproj_integration_scheduler import (
+from .integration_scheduler import (
     DEFAULT_ESTIMATED_WORKER_BYTES,
     InsufficientIntegrationMemory,
     ResourceBudget,
@@ -236,7 +236,7 @@ def build_function_production_jobs(
     if engines:
         registry.update(engines)
     if selected_profile == "wide_data64":
-        for name in ("mproj", "dynarmic_a32"):
+        for name in ("dynarmic_a32",):
             registry.setdefault(name, _UnavailableWideEngine(name))
     missing = [name for name in route if name not in registry]
     if missing:

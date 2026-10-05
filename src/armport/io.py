@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
-from .mproj_unicorn_resources import _measured
+from .emulator_resources import _measured
 
 
 JSONL_INDEX_SCHEMA_VERSION = 1

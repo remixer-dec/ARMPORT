@@ -150,24 +150,12 @@ class PipelineTests(unittest.TestCase):
             output = root / "out"
             write_arm_elf(source)
 
-            with (
-                patch(
-                    "armport.pipeline.prepare_mproj_bridge",
-                    side_effect=AssertionError("Mproj must stay out of compat32 rules"),
-                ) as mproj,
-                patch(
-                    "armport.pipeline.run_mproj_pretranslator",
-                    side_effect=AssertionError(
-                        "Mproj pretranslation must stay out of compat32 rules"
-                    ),
-                ) as mproj_pretranslator,
-                patch(
-                    "armport.pipeline._build_wide_runtime",
-                    side_effect=AssertionError(
-                        "wide runtime must stay out of compat32 rules"
-                    ),
-                ) as wide_runtime,
-            ):
+            with patch(
+                "armport.pipeline._build_wide_runtime",
+                side_effect=AssertionError(
+                    "wide runtime must stay out of compat32 rules"
+                ),
+            ) as wide_runtime:
                 summary = run_pipeline(
                     RunOptions(
                         input_elf=source,
@@ -182,8 +170,6 @@ class PipelineTests(unittest.TestCase):
 
             self.assertEqual(summary["status"], "linked")
             self.assertEqual(summary["wide_runtime"]["status"], "not_applicable")
-            self.assertEqual(mproj.call_count, 0)
-            self.assertEqual(mproj_pretranslator.call_count, 0)
             self.assertEqual(wide_runtime.call_count, 0)
             self.assertFalse((output / "wide-data-plan.json").exists())
             self.assertFalse((output / "wide-runtime.o").exists())

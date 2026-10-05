@@ -106,7 +106,7 @@ createApp({
     });
     const verifiedTotal = computed(() => Object.values(verifiedByEngine.value).reduce((left, right) => left + right, 0));
     const methodMix = computed(() => {
-      const ordered = ["rules", "llm", "edge", "mproj"];
+      const ordered = ["rules", "llm", "edge"];
       const names = [...ordered.filter((name) => name in verifiedByEngine.value), ...Object.keys(verifiedByEngine.value).filter((name) => !ordered.includes(name))];
       return names.map((name) => ({
         name: ordered.includes(name) ? name : "other",

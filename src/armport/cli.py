@@ -27,7 +27,6 @@ from .inventory import assess_module_eligibility, inventory_elf
 from .layout import plan_layouts, validate_and_freeze_layouts
 from .link import link_shared_library
 from .module_builder import plan_module_reconstruction
-from .mproj_bridge import prepare_mproj_bridge
 from .ownership import build_executable_ownership
 from .pipeline import RunOptions, run_pipeline
 from .provider import CommandProvider, HttpJsonProvider, ModelProvider, RecordingProvider
@@ -106,17 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--translation-route",
         type=_translation_route,
-        help="ordered comma-separated engine names (available: rules, llm, edge, mproj, dynarmic_a32)",
-    )
-    run.add_argument(
-        "--mproj-cache",
-        type=Path,
-        help="optional existing MX64/v15 cache for the input ELF",
-    )
-    run.add_argument(
-        "--mproj-pretranslator",
-        type=Path,
-        help="optional host-native Mproj pretranslator used to create a cache",
+        help="ordered comma-separated engine names (available: rules, llm, edge, dynarmic_a32)",
     )
     run.add_argument(
         "--dynarmic-helper",
@@ -252,15 +241,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--translation-route",
         type=_translation_route,
         default=["llm"],
-        help="ordered comma-separated engine names (available: rules, llm, edge, mproj, dynarmic_a32)",
+        help="ordered comma-separated engine names (available: rules, llm, edge, dynarmic_a32)",
     )
-    translate.add_argument(
-        "--mproj-source",
-        type=Path,
-        help="original ARM ELF used to validate a stand-alone Mproj import",
-    )
-    translate.add_argument("--mproj-cache", type=Path)
-    translate.add_argument("--mproj-pretranslator", type=Path)
     translate.add_argument("--dynarmic-helper", type=Path)
     translate.add_argument("--dynarmic-lock", type=Path)
     translate.add_argument("--dynarmic-limits", type=Path)
@@ -451,8 +433,6 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             target_style=option("target_style", "unknown_production"),
             address_profile=option("address_profile", None),
             translation_route=route,
-            mproj_cache=option("mproj_cache", None),
-            mproj_pretranslator=option("mproj_pretranslator", None),
             dynarmic_helper=option("dynarmic_helper", None),
             dynarmic_lock=option("dynarmic_lock", None),
             dynarmic_limits=option("dynarmic_limits", None),
@@ -582,10 +562,6 @@ def _translate(args: argparse.Namespace) -> dict[str, Any]:
         raise InputError(
             "standalone translate address profile differs from the analysis artifact"
         )
-    if (args.mproj_cache or args.mproj_pretranslator) and not args.mproj_source:
-        raise InputError(
-            "--mproj-source is required with --mproj-cache or --mproj-pretranslator"
-        )
     target_profile = (
         load_target_profile(args.target_profile) if args.target_profile else None
     )
@@ -625,21 +601,6 @@ def _translate(args: argparse.Namespace) -> dict[str, Any]:
                 "wide_data64 target profile dependency resolution is not closed"
             )
         context["dependency_resolution"] = dependency_resolution
-    mproj_engine = None
-    if args.mproj_source and args.address_profile != "wide_data64":
-        mproj_engine = prepare_mproj_bridge(
-            source_path=args.mproj_source,
-            packets=packets,
-            cache_path=args.mproj_cache,
-            pretranslator_path=args.mproj_pretranslator,
-            generated_cache_path=(
-                args.output_dir / "mproj-cache" / f"{args.mproj_source.name}.mproj"
-            ),
-            report_path=args.output_dir / "mproj-import.json",
-            target_profile=target_profile,
-        )
-        if mproj_engine is not None:
-            context["mproj_evidence"] = mproj_engine.evidence()
     dynarmic_engine = None
     if (
         "dynarmic_a32" in args.translation_route
@@ -690,7 +651,6 @@ def _translate(args: argparse.Namespace) -> dict[str, Any]:
         force=args.force,
         artifact_dir=args.output_dir,
         engines={
-            **({"mproj": mproj_engine} if mproj_engine is not None else {}),
             **(
                 {"dynarmic_a32": dynarmic_engine}
                 if dynarmic_engine is not None
@@ -972,8 +932,6 @@ def _material_config_overrides(args: argparse.Namespace) -> list[str]:
         "loader_command",
         "loader_timeout",
         "max_instructions",
-        "mproj_cache",
-        "mproj_pretranslator",
         "dynarmic_helper",
         "dynarmic_lock",
         "dynarmic_limits",

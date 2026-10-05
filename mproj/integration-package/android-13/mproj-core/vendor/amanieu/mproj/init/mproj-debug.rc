@@ -1,5 +1,0 @@
-# Create directories for Mproj-generated log files
-on post-fs-data
-    mkdir /data/mproj 0755
-    mkdir /data/mproj/log 0777
-    mkdir /data/mproj/pretrans_log 0777

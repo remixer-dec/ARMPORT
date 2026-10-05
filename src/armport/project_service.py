@@ -94,7 +94,6 @@ _DOWNLOAD_ARTIFACTS = {
     "failures": "failures.jsonl",
     "module_inventory": "module_inventory.json",
     "module_plan": "module_plan.json",
-    "mproj_import": "mproj-import.json",
     "job": JOB_FILENAME,
     "project_events": JOB_EVENTS_FILENAME,
 }

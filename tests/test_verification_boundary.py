@@ -6,7 +6,7 @@ from dataclasses import replace
 
 from armport.compatibility import build_wide_capability_report
 from armport.io import stable_digest
-from armport.mproj_unicorn_resources import checked_memory_interval
+from armport.emulator_resources import checked_memory_interval
 from armport.translation_engine import TranslationRegion
 from armport.verification_dispatch import validate_verification_evidence
 from armport.verification_boundary import (

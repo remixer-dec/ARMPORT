@@ -16,7 +16,7 @@ from armport.analyze import analyze_functions
 from armport.extract import scan_elf
 from armport.io import stable_digest
 from armport.layout import validate_and_freeze_layouts
-from armport.mproj_unicorn_resources import ExecutionPageGeometry
+from armport.emulator_resources import ExecutionPageGeometry
 from armport.object_verify import inspect_function_object
 from armport.rule_engine import RuleTranslationEngine
 from armport.rule_verification_adapter import (

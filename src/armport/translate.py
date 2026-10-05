@@ -268,7 +268,7 @@ def translate_functions(
     if engines:
         registry.update(engines)
     if selected_address_profile == "wide_data64":
-        for name in ("mproj", "dynarmic_a32"):
+        for name in ("dynarmic_a32",):
             registry.setdefault(name, _UnavailableWideEngine(name))
     missing_engines = [name for name in route if name not in registry]
     if missing_engines:
@@ -998,11 +998,11 @@ def _translation_source_digest(
         "layout_facts": layout_facts,
         "known_prototypes": _related_prototypes(packet, module_context),
         "import_lowerings": _related_import_lowerings(packet, module_context),
-        "behavior_differences": _function_evidence(
-            module_context.get("behavior_differences"), str(packet["function_id"])
-        ),
         "mproj_evidence": _function_evidence(
             module_context.get("mproj_evidence"), str(packet["function_id"])
+        ),
+        "behavior_differences": _function_evidence(
+            module_context.get("behavior_differences"), str(packet["function_id"])
         ),
         "target_style": target_style,
         "target": target,

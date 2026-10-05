@@ -198,11 +198,11 @@ def build_edge_case_file(request: EngineRequest) -> dict[str, Any]:
             "isa": "aarch64",
             "abi": "AAPCS64",
         },
-        "behavior_differences": _scoped_evidence(
-            request.module_context.get("behavior_differences"), function_id
-        ),
         "mproj_evidence": _scoped_evidence(
             request.module_context.get("mproj_evidence"), function_id
+        ),
+        "behavior_differences": _scoped_evidence(
+            request.module_context.get("behavior_differences"), function_id
         ),
     }
     return {**case, "case_id": "edge-case-" + stable_digest(case)[:20]}

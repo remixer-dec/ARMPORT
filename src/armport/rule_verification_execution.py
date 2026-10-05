@@ -34,7 +34,7 @@ from unicorn import (
 )
 from unicorn import arm64_const, arm_const
 
-from .mproj_unicorn_resources import ExecutionPageGeometry
+from .emulator_resources import ExecutionPageGeometry
 from .rule_verification_adapter import (
     DIRECT_RULE_SOURCE_EXECUTOR_VERSION,
     DIRECT_RULE_TARGET_EXECUTOR_VERSION,
