@@ -1,0 +1,1455 @@
+#!/usr/bin/env python3
+"""Run the frozen SR-B3 function pilot with coverage-guided inputs."""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import multiprocessing
+import os
+import sys
+import time
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Callable, Sequence
+from types import SimpleNamespace
+
+from armport.errors import InputError
+from armport.io import read_jsonl, stable_digest, write_json, write_jsonl
+from armport.progress_reporting import ProgressReporter
+from armport.sr_b3 import (
+    SrTargetBoundary,
+    SrTargetMapIndex,
+    SrTargetTransfer,
+    bind_target_pc_map,
+    build_source_intercept_index,
+    build_real_batch,
+    plan_function_stack,
+    load_prelinked_pages,
+    load_target_boundaries,
+    load_target_map_index,
+    load_target_references,
+    source_fault_alignments,
+    packet_index,
+    resolve_target_boundary,
+    source_call_returns,
+)
+
+
+DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
+from armport.sr_coverage_fn import (
+    SrCoverageBlock,
+    SrCoverageCounters,
+    SrCoverageInputBatch,
+    SrCoverageUnavailable,
+    retain_rejected_coverage_input,
+    coverage_guided_inputs,
+)
+from armport.sr_target_fn import NativeFunctionTargetRunner, SrProductFunctionImage, SrTargetIntercept, SrTargetNativeEntry
+from armport.sr_vectors import SR_FUNCTION_VECTOR_GENERATOR_VERSION
+from armport.sr_work_cache import work_environment_identity, BoundedWorkCache
+from armport.sr_preparation_cache import map_index as cached_map_index
+from armport.sr_ledger import (
+    capture_function_build_binding, read_ledger_libraries, verify_function_build_binding,
+)
+from armport.sr_verify_fn import (
+    SR_FUNCTION_INTERCEPT_FUNCTION,
+    SR_FUNCTION_INTERCEPT_SVC,
+    SR_FUNCTION_MAX_EVENTS_PER_VECTOR,
+    SR_FUNCTION_HTTP_OUTPUT_BYTES,
+    SR_FUNCTION_MAX_OUTPUT_BYTES,
+    SrFunctionCandidate,
+    SrFunctionIntercept,
+    SrFunctionHttpClient,
+    add_target_fault_guards,
+    compare_function_results,
+    encode_function_batch,
+    function_evidence_record,
+    load_function_candidates,
+    update_function_batch_coordinates,
+    validate_function_plan,
+)
+
+
+def parser() -> argparse.ArgumentParser:
+    value = argparse.ArgumentParser(description=__doc__)
+    value.add_argument("--endpoint", default="http://192.168.172.153:49321")
+    value.add_argument("--auth-token-env", default="ARMPORT_TOKEN")
+    value.add_argument("--cache", type=Path, required=True)
+    policy = value.add_mutually_exclusive_group()
+    policy.add_argument("--cache-read-policy", choices=("reuse", "fresh"), default="reuse",
+                        help="reuse validated work by default; fresh is required for acceptance/replay")
+    policy.add_argument("--uncached", dest="cache_read_policy", action="store_const", const="fresh",
+                        help="bypass every cache read and force fresh Android children")
+    value.add_argument("--cache-max-mib", type=int, default=512,
+                       help="total immutable cache-write budget; 0 disables optional writes")
+    value.add_argument("--cache-reserve-mib", type=int, default=1024,
+                       help="minimum free disk headroom for optional cache writes")
+    value.add_argument('--control-timeout-seconds',type=float,default=3.0,
+                       help='idempotent metadata request timeout; does not shorten native execution/uploads')
+    value.add_argument("--pilot", type=Path, required=True)
+    value.add_argument("--ledger-build-config", type=Path,
+                       help="optional F1 library bindings captured before execution; required for F1 D columns")
+    value.add_argument("--cohort-mode", choices=("pilot", "all-s-tier"), default="pilot",
+                       help="execute the frozen 300-function pilot or a frozen complete S-tier plan")
+    value.add_argument("--prelinked-dir", type=Path, required=True)
+    value.add_argument("--support-emit", type=Path, required=True,
+                       help="SR-C1 support emit directory for G2G boundary entries")
+    value.add_argument(
+        "--target-runner", type=Path,
+        help="current generic target runner; defaults to the first target-link artifact",
+    )
+    value.add_argument(
+        "--library", action="append", required=True,
+        metavar="NAME:PACKETS:EMIT:TARGET_LINK:COVERAGE",
+    )
+    value.add_argument("-o", "--output-dir", type=Path, required=True)
+    value.add_argument("--coverage-budget-seconds", type=float, default=60.0)
+    value.add_argument("--coverage-max-batches", type=int, default=4096)
+    value.add_argument('--coverage-call-timeout-seconds',type=float,default=300.0,
+                       help='parent-owned deadline for isolated native coverage calls; retains exact failed input')
+    value.add_argument('--max-output-bytes', type=int, default=SR_FUNCTION_HTTP_OUTPUT_BYTES,
+                       help='predeclare the bounded native result budget; large results require negotiated binary wait')
+    value.add_argument("--input-profile", choices=("seeded", "bounded-object-v1", "bounded-arguments-v1"), default="seeded",
+                       help="predeclare input fixtures for the entire cohort; legacy seeded bytes remain unchanged")
+    value.add_argument('--noreturn-boundaries', action='store_true',
+                       help='stop at extraction-proved opaque noreturn callees, without fabricating returns')
+    value.add_argument('--native-helper-plan', type=Path,
+                       help='opt in to bounded native loop helpers from this complete validated function plan')
+    value.add_argument('--import-veneers', action='store_true',
+                       help='preserve source-proved import PLT effects at opaque boundaries')
+    value.add_argument('--synthetic-call-links', action='store_true',
+                       help='admit source-proved A32 PC-to-LR links at direct branch boundaries')
+    value.add_argument(
+        "--workers", type=int,
+        help="concurrent remote ARM32 children (default: advertised maximum)",
+    )
+    value.add_argument("--preparation-workers", type=int, default=min(4, os.cpu_count() or 1),
+                       help="isolated local coverage processes; 1 retains serial preparation")
+    value.add_argument("--function-workers", type=int, default=1,
+                       help="pipeline independent functions in up to this many isolated local processes")
+    value.add_argument(
+        "--progress-server", default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER),
+        help="best-effort remote progress base URL",
+    )
+    value.add_argument("--no-remote-progress", action="store_true")
+    value.add_argument(
+        "--max-events-per-vector", type=int,
+        default=SR_FUNCTION_MAX_EVENTS_PER_VECTOR,
+    )
+    value.add_argument("--start", type=int, default=0,
+                       help="diagnostic start offset into the frozen pilot")
+    value.add_argument("--limit", type=int,
+                       help="diagnostic limit; use 300 for the predeclared pilot")
+    return value
+
+
+def spec(raw: str) -> tuple[str, Path, Path, Path, Path]:
+    fields = raw.split(":", 4)
+    if len(fields) != 5 or not fields[0]:
+        raise SystemExit("library spec needs NAME:PACKETS:EMIT:TARGET_LINK:COVERAGE")
+    return fields[0], *(Path(value) for value in fields[1:])
+
+
+def load_blocks(path: Path) -> dict[str, tuple[SrCoverageBlock, ...]]:
+    grouped: dict[str, list[SrCoverageBlock]] = defaultdict(list)
+    with gzip.open(path, "rt", encoding="utf-8") as handle:
+        for line in handle:
+            record = json.loads(line)
+            function_id = str(record.get("function", ""))
+            if not function_id:
+                raise SystemExit("SR_FUNCTION_PILOT: coverage function is missing")
+            grouped[function_id].append(SrCoverageBlock(
+                function_id=function_id,
+                function_symbol=str(record["function_symbol"]),
+                counter_symbol=str(record["counter_symbol"]),
+                counter_index=int(record["counter_index"]),
+                guest_pc=int(record["guest_pc"]),
+                rva=int(record["rva"]),
+            ))
+    values = {}
+    for function_id, records in grouped.items():
+        ordered = tuple(sorted(records, key=lambda item: item.counter_index))
+        if tuple(item.counter_index for item in ordered) != tuple(range(len(ordered))):
+            raise SystemExit("SR_FUNCTION_PILOT: coverage block indices are not canonical")
+        values[function_id] = ordered
+    return values
+
+
+def target_bindings(
+    image: SrProductFunctionImage,
+    candidate: SrFunctionCandidate,
+    packet: dict[str, Any],
+    source: tuple[SrFunctionIntercept, ...],
+    boundaries: tuple[SrTargetBoundary, ...],
+    transfers: tuple[SrTargetTransfer, ...],
+    prelinked_dir: Path,
+    emit_library_dir: Path,
+    *,
+    references: frozenset[str] | None = None,
+    source_roles=None,
+    source_svc_sites=None,
+    import_veneers=None,
+) -> tuple[int, tuple[SrTargetIntercept, ...]]:
+    function_id = candidate.function_id
+    primary = image.primary_by_function.get(function_id)
+    if primary is None:
+        raise InputError("SR_FUNCTION_TARGET_BINDING: active primary is not unique")
+    if references is None:
+        references = load_target_references(emit_library_dir, primary.symbol)
+    missing_functions = {
+        symbol for symbol in references if symbol.startswith("sr_f_")
+    } - image.entries_by_symbol.keys()
+    if missing_functions:
+        raise InputError("SR_FUNCTION_TARGET_BINDING: referenced function entry is absent")
+    if source_roles is None:
+        source_roles = {(item.intercept_kind, item.target) for item in source}
+    if source_svc_sites is None:
+        source_svc_sites = {
+        item.guest_address & ~1: item for item in source
+        if item.intercept_kind == SR_FUNCTION_INTERCEPT_SVC
+    }
+    bindings: list[SrTargetIntercept] = []
+
+    def append_if_admitted(binding: SrTargetIntercept) -> None:
+        if binding.kind in {1,2} and import_veneers:
+            effect = import_veneers.get(binding.host_address)
+            if effect is not None:
+                binding = replace(binding,veneer_r12=effect)
+        terminal_kind = {1: 5, 2: 6}.get(binding.kind)
+        if terminal_kind is not None and (terminal_kind, binding.target) in source_roles:
+            binding = replace(binding, kind=terminal_kind)
+        if binding.dynamic_target or (binding.kind, binding.target) in source_roles:
+            bindings.append(binding)
+
+    for symbol in sorted(references):
+        item = image.entries_by_symbol.get(symbol)
+        if item is None or item.function_id == function_id:
+            continue
+        target = item.guest_address | (1 if item.isa == 2 else 0)
+        append_if_admitted(SrTargetIntercept(
+            item.host_address, item.guest_address,
+            SR_FUNCTION_INTERCEPT_FUNCTION, target,
+        ))
+    for boundary in boundaries:
+        if boundary.stub_symbol not in references:
+            continue
+        append_if_admitted(SrTargetIntercept(
+            image.symbol_address(boundary.stub_symbol),
+            boundary.target & ~1,
+            boundary.intercept_kind,
+            boundary.target,
+        ))
+    for symbol in ("sr_dispatch_call", "sr_dispatch_jump"):
+        if symbol not in references:
+            continue
+        bindings.append(SrTargetIntercept(
+            image.symbol_address(symbol), 0,
+            SR_FUNCTION_INTERCEPT_FUNCTION, 0,
+            dynamic_target=True,
+        ))
+
+    instruction_by_offset = {
+        int(item["offset"]): item for item in packet.get("instructions", ())
+    }
+    for transfer in transfers:
+        if transfer.owner_symbol != primary.symbol:
+            raise InputError("SR_FUNCTION_TARGET_BINDING: transfer owner differs")
+        if transfer.transfer == "resume":
+            # Non-local unwind resumption has no event-level source abstraction.
+            # Its trap intentionally remains unbound and therefore fail-closed.
+            continue
+        if transfer.transfer == "svc":
+            if "sr_svc" not in references:
+                raise InputError("SR_FUNCTION_TARGET_BINDING: SVC target is absent")
+            resume = transfer.guest_pc + transfer.source_size
+            source_item = source_svc_sites.get(transfer.guest_pc)
+            if source_item is None:
+                raise InputError("SR_FUNCTION_TARGET_BINDING: SVC source site is absent")
+            if transfer.source_size != (4 if source_item.isa == 1 else 2):
+                raise InputError("SR_FUNCTION_TARGET_BINDING: SVC source size differs")
+            if source_item.isa != 1:
+                resume |= 1
+            bindings.append(SrTargetIntercept(
+                image.symbol_address("sr_svc"), transfer.guest_pc,
+                SR_FUNCTION_INTERCEPT_SVC, transfer.guest_pc,
+                resume_address=resume,
+                caller_return_address=primary.host_address + transfer.host_return_offset,
+            ))
+            continue
+        offset = transfer.guest_pc - candidate.entry
+        instruction = instruction_by_offset.get(offset)
+        labels = {
+            str(operand.get("label", ""))
+            for operand in (() if instruction is None else instruction.get("operands", ()))
+            if operand.get("type") == "target" and operand.get("label")
+        }
+        if len(labels) != 1:
+            raise InputError("SR_FUNCTION_TARGET_BINDING: setjmp target is ambiguous")
+        if "sr_setjmp" not in references:
+            raise InputError("SR_FUNCTION_TARGET_BINDING: setjmp runtime target is absent")
+        resolution = resolve_target_boundary(prelinked_dir, labels.pop())
+        if resolution is None:
+            raise InputError("SR_FUNCTION_TARGET_BINDING: setjmp target is weak-absent")
+        kind, target = resolution
+        append_if_admitted(SrTargetIntercept(
+            image.symbol_address("sr_setjmp"), target & ~1, kind, target,
+        ))
+    ordered = tuple(sorted(
+        bindings, key=lambda item: (item.host_address, item.caller_return_address),
+    ))
+    if len({(item.host_address, item.caller_return_address) for item in ordered}) != len(ordered):
+        raise InputError("SR_FUNCTION_TARGET_BINDING: target traps are aliased")
+    return primary.host_address, ordered
+
+
+def active_native_owners(context, library, owner):
+    index = context.get('native_helpers')
+    return index.owners(library, owner) if index is not None else (owner,)
+
+
+def composed_source_intercepts(context, library, owners):
+    return context['source_index'].for_functions(tuple(
+        (owner, context['candidates'][(library, owner)].entry, context['packets'][owner])
+        for owner in owners))
+
+
+def composed_call_returns(context, library, owners):
+    from armport.sr_b3 import SYNTHETIC_CALL_LINK_POLICY
+    policy = context.get('input_contract', {}).get('synthetic_call_link_policy')
+    if policy not in (None, SYNTHETIC_CALL_LINK_POLICY):
+        raise InputError('SR_FUNCTION_CALL_RETURNS: unsupported synthetic-link policy')
+    return tuple(sorted({address for owner in owners for address in source_call_returns(
+        context['candidates'][(library, owner)], context['packets'][owner],
+        synthetic_call_links=policy == SYNTHETIC_CALL_LINK_POLICY)}))
+
+
+def composed_target_bindings(context, image, library, root, owners, source, prelinked, emit):
+    image.configure(root, native_owners=owners)
+    bindings = {}
+    source_roles = {(item.intercept_kind, item.target) for item in source}
+    source_svc_sites = {item.guest_address & ~1: item for item in source
+                        if item.intercept_kind == SR_FUNCTION_INTERCEPT_SVC}
+    references = context.setdefault('native_reference_index', {})
+    for owner in owners:
+        key = (library, owner)
+        if key not in references:
+            references[key] = load_target_references(emit, image.primary_by_function[owner].symbol)
+        veneers = None
+        if context.get('import_veneers') is not None:
+            effects = context['import_veneers'].for_owner(library,context['candidates'][key],context['packets'][owner])
+            veneers = {image.symbol_address(b.stub_symbol):effects[b.boundary_symbol]
+                       for b in context['target_boundaries'][library]
+                       if b.boundary_symbol in effects and b.stub_symbol in references[key]}
+        _, items = target_bindings(image, context['candidates'][(library, owner)],
+            context['packets'][owner], source, context['target_boundaries'][library],
+            context['target_maps'][library].transfers.get(owner, ()), prelinked, emit,
+            references=references[key], source_roles=source_roles, source_svc_sites=source_svc_sites,
+            import_veneers=veneers)
+        for item in items:
+            key = (item.host_address, item.caller_return_address)
+            if key in bindings and bindings[key] != item:
+                raise InputError('SR_NATIVE_HELPERS: target trap roles conflict')
+            bindings[key] = item
+    native_entries = ()
+    if context.get('native_helpers') is not None:
+        native_entries = tuple(sorted((SrTargetNativeEntry(
+            entry.host_address, entry.guest_address & ~1, entry.isa)
+            for owner in owners for entry in image.entries_by_function[owner]),
+            key=lambda item: (item.guest_address, item.isa)))
+    return (image.primary_by_function[root].host_address,
+            tuple(bindings[key] for key in sorted(bindings)), native_entries)
+
+
+def compare_batches(reference, actual) -> int:
+    differences = 0
+    if reference.status != actual.status or reference.vector_runs != actual.vector_runs:
+        differences += 1
+    for expected, observed in zip(reference.results, actual.results):
+        differences += len(compare_function_results(expected, observed))
+    if len(reference.results) != len(actual.results):
+        differences += 1
+    return differences
+
+
+def check_coverage_result(result, batch, encoded, output: Path, state: dict[str, Any], *, failure_context=None) -> None:
+    """Retain the first exact preparation failure instead of losing its ABI status."""
+    if result.status == 0 and result.vector_runs == batch.vector_count:
+        return
+    details = {
+        "stage": "coverage_target", "status": result.status,
+        "vector_runs": result.vector_runs, "expected_vectors": batch.vector_count,
+        "failure_vector_index": result.failure_vector_index,
+        "vector_seed": batch.vector_seed, "first_vector_index": batch.first_vector_index,
+    }
+    state["target_failure"] = details
+    if failure_context is not None:
+        details["failure_context"] = failure_context
+    output.mkdir(parents=True, exist_ok=True)
+    (output / "failure-coverage-input.bin").write_bytes(encoded)
+    write_json(output / "failure-coverage.json", details)
+    raise InputError(
+        f"coverage target execution failed: status={result.status} "
+        f"vectors={result.vector_runs}/{batch.vector_count}"
+    )
+
+
+def screen_coverage_resource_input(result, batch, encoded, output, state, client, *, attempt, failure_context=None):
+    """Reject only independently reproduced resource-unexecutable guide inputs.
+
+    Source OK, framework errors, transport errors and unlike failures remain
+    failed gates. Rejected bytes are retained; no partial coverage is promoted.
+    """
+    if result.status not in (5, 6):
+        check_coverage_result(result, batch, encoded, output, state, failure_context=failure_context)
+        return None
+    try:
+        source, hit, seconds = client.execute(bytes(encoded),
+            run_label=f'sr-b3-guide-admission-{attempt}',force_fresh=True)
+    except InputError as exc:
+        context = dict(failure_context or {},source_error_type=type(exc).__name__,source_error=str(exc))
+        check_coverage_result(result,batch,encoded,output,state,failure_context=context)
+    matched = (not hit and source.status == result.status
+               and source.vector_runs == result.vector_runs
+               and 0 <= source.vector_runs < batch.vector_count
+               and source.failure_vector_index == result.failure_vector_index
+               and source.failure_vector_index == batch.first_vector_index + source.vector_runs)
+    if not matched:
+        context = dict(failure_context or {},source_status=source.status,
+                       source_vector_runs=source.vector_runs,source_failure_vector_index=source.failure_vector_index,
+                       source_cache_hit=hit)
+        check_coverage_result(result, batch, encoded, output, state, failure_context=context)
+    rejected = output/'coverage-rejections'
+    rejected.mkdir(parents=True,exist_ok=True)
+    label = f'b{attempt:05d}'
+    retained = retain_rejected_coverage_input(rejected,attempt,encoded,
+        state.setdefault('coverage_rejection_templates',{}))
+    write_json(rejected/f'{label}.json',dict(policy='original-arm-resource-input-admission-v1',
+        decision='REJECTED_INPUT',status=result.status,source_status=source.status,cache_hit=hit,
+        source_seconds=seconds,vector_runs=source.vector_runs,failure_vector_index=source.failure_vector_index,
+        vector_seed=batch.vector_seed,first_vector_index=batch.first_vector_index,
+        vector_count=batch.vector_count,exact_pcs_promoted=0,**retained))
+    return SrCoverageUnavailable(result.status)
+
+
+_coverage_worker_context: dict[str, Any] = {}
+_coverage_worker_active: Any = None
+
+
+def initialize_coverage_worker(context: dict[str, Any]) -> None:
+    global _coverage_worker_context, _coverage_worker_active
+    _coverage_worker_context = context
+    _coverage_worker_active = None
+
+
+def execute_coverage_worker(key: tuple[str, str], batch: SrCoverageInputBatch):
+    """Reuse an inherited image/template; IPC carries coordinates, not image bytes.
+
+    Each process exclusively owns its patch state, counters and native signal
+    handlers. Only the current function is prepared; no later gate is started.
+    """
+    global _coverage_worker_active
+    ctx = _coverage_worker_context
+    if _coverage_worker_active is None or _coverage_worker_active[0] != key:
+        library, function_id = key
+        candidate = ctx["candidates"][key]
+        packet = ctx["packets"][function_id]
+        owners = active_native_owners(ctx, library, function_id)
+        intercepts = composed_source_intercepts(ctx, library, owners)
+        image = ctx["images"][library]
+        entry, bindings, native_entries = composed_target_bindings(
+            ctx, image, library, function_id, owners, intercepts,
+            ctx['prelinked_dir'], ctx['specs'][library][2])
+        template = build_real_batch(
+            candidate, packet, pages=ctx["pages"], intercepts=intercepts,
+            vector_seed=batch.vector_seed, first_vector_index=batch.first_vector_index,
+            vector_count=batch.vector_count, max_events_per_vector=ctx["max_events"],
+            stack_bytes=ctx["stack_bytes"],
+            input_profile=ctx.get("input_profile", "seeded"),
+        )
+        template = replace(template, call_returns=composed_call_returns(ctx, library, owners),
+                           max_output_bytes=ctx['max_output_bytes'])
+        counters = SrCoverageCounters(image.native_library, ctx["blocks"][key])
+        _coverage_worker_active = (key, bytearray(encode_function_batch(template)), entry, bindings, counters, native_entries)
+    _, encoded, entry, bindings, counters, native_entries = _coverage_worker_active
+    counters.reset()
+    update_function_batch_coordinates(encoded, vector_seed=batch.vector_seed,
+                                      first_vector_index=batch.first_vector_index,
+                                      vector_count=batch.vector_count)
+    result = ctx["runner"].execute(encoded, function_entry=entry, intercepts=bindings, native_entries=native_entries)
+    return (result.status, result.vector_runs, result.failure_vector_index, counters.covered(),
+            ctx["runner"].last_failure_context)
+
+
+def first_comparison_difference(reference, actual) -> dict[str, Any]:
+    """Keep a bounded, hash-free diagnostic for the first failing field."""
+    for expected, observed in zip(reference.results, actual.results):
+        differences = compare_function_results(expected, observed)
+        if differences:
+            item = differences[0]
+            diagnostic = {
+                "vector_index": item.vector_index,
+                "event_index": item.event_index,
+                "field": item.field,
+                "reference": repr(item.reference)[:512],
+                "target": repr(item.target)[:512],
+                "source_guest_pc": expected.final.guest_pc,
+                "target_guest_pc": observed.final.guest_pc,
+                "source_fault_address": expected.final.fault_guest_address,
+                "target_fault_address": observed.final.fault_guest_address,
+            }
+            if item.field in {'memory_delta', 'final.memory_delta'}:
+                from itertools import zip_longest
+                for index, (left, right) in enumerate(zip_longest(item.reference, item.target)):
+                    if left != right:
+                        diagnostic['memory_difference'] = dict(
+                            index=index, reference=left, target=right)
+                        break
+            return diagnostic
+    return {"field": "batch_structure"}
+
+
+def execute_remote_batches(
+    executor: ThreadPoolExecutor,
+    client: SrFunctionHttpClient,
+    jobs: Sequence[tuple[bytes, str]],
+    *,
+    progress_callback: Callable[[int, int], object] | None = None,
+    max_pending: int = 4,
+    force_fresh: bool = False,
+) -> tuple[tuple[Any, bool, float], ...]:
+    """Execute bounded remote jobs concurrently and return canonical order."""
+
+    outcomes: list[tuple[Any, bool, float] | None] = [None] * len(jobs)
+    if type(max_pending) is not int or max_pending <= 0:
+        raise InputError("SR_FUNCTION_PILOT: remote window must be positive")
+    completed = 0
+    if progress_callback is not None:
+        progress_callback(0, len(jobs))
+    # Bound submission lead, not merely thread count: one delayed recovery
+    # must not let the other threads cycle hundreds of terminal jobs through
+    # the worker's retention window before that job's result is recovered.
+    for start in range(0, len(jobs), max_pending):
+        futures = {
+            executor.submit(client.execute, encoded, run_label=label,
+                            **({'force_fresh': True} if force_fresh else {})): start + index
+            for index, (encoded, label) in enumerate(jobs[start:start + max_pending])
+        }
+        try:
+            for future in as_completed(futures):
+                outcomes[futures[future]] = future.result()
+                completed += 1
+                if progress_callback is not None:
+                    progress_callback(completed, len(jobs))
+        except BaseException:
+            for pending in futures:
+                pending.cancel()
+            raise
+    if any(item is None for item in outcomes):
+        raise InputError("SR_FUNCTION_PILOT: remote result set is incomplete")
+    return tuple(item for item in outcomes if item is not None)
+
+
+def summarize_scope(*, start: int, planned: int, completed: int, stop_reason: str,
+                    cohort_mode: str = "pilot", cohort_size: int = 300) -> dict[str, Any]:
+    full = start == 0 and planned == cohort_size
+    full_pilot = full and cohort_mode == "pilot"
+    selected_completed = completed == planned and stop_reason == "completed"
+    return {
+        "scope": ("frozen_pilot" if full_pilot else "all_s_tier" if full else "diagnostic_slice"),
+        "decision": "PASS" if selected_completed else "FAIL",
+        "predeclared_pilot_completed": bool(full_pilot and selected_completed),
+        "predeclared_cohort_completed": bool(full and selected_completed),
+    }
+
+
+_inherited_pilot_context: dict[str, Any] | None = None
+
+
+def timed_call(timings, name, call, *args, **kwargs):
+    started = time.monotonic()
+    try:
+        return call(*args,**kwargs)
+    finally:
+        timings[name] += time.monotonic()-started
+
+
+def load_pilot_context(args, token: str) -> dict[str, Any]:
+    """Load/validate once; isolated function shards inherit this frozen context."""
+    if _inherited_pilot_context is not None:
+        return _inherited_pilot_context
+    setup_timings = defaultdict(float)
+    preparation_cache_hits = 0
+    work_cache = BoundedWorkCache(args.cache,max_bytes=args.cache_max_mib*1024**2,
+                                  reserve_bytes=args.cache_reserve_mib*1024**2)
+    specs = [spec(raw) for raw in args.library]
+    spec_by_library = {item[0]: item for item in specs}
+    if len(spec_by_library) != len(specs):
+        raise SystemExit("SR_FUNCTION_PILOT: duplicate library specification")
+    packets_by_path: dict[Path, tuple[dict[str, Any], ...]] = {}
+    packets = timed_call(setup_timings,'packet_index_seconds',packet_index,
+                         [item[1] for item in specs], by_path=packets_by_path)
+    stack_plan = timed_call(setup_timings,'stack_plan_seconds',plan_function_stack,tuple(packets.values()))
+    input_contract = {
+        "schema_version": 1,
+        "vector_generator_version": SR_FUNCTION_VECTOR_GENERATOR_VERSION,
+        "heap_stack_profile": "seeded",
+        "callee_results": "scalar-edges-and-random-v2",
+        "call_return_policy": "decoded-link-branches-v2",
+        "stack_fixture": stack_plan,
+        "seed_policy": "b300000000000000-plus-frozen-ordinal",
+        "max_events_per_vector": args.max_events_per_vector,
+        "coverage_budget_seconds": args.coverage_budget_seconds,
+        "coverage_max_batches": args.coverage_max_batches,
+        "coverage_scheduler": {"policy": "canonical-waves-v1", "window": args.preparation_workers},
+        "coverage_input_admission": "original-arm-resource-input-admission-v1",
+    }
+    input_profile = getattr(args, "input_profile", "seeded")
+    if getattr(args,'max_output_bytes',SR_FUNCTION_HTTP_OUTPUT_BYTES) != SR_FUNCTION_HTTP_OUTPUT_BYTES:
+        input_contract['max_output_bytes'] = args.max_output_bytes
+    if input_profile != "seeded":
+        input_contract.update(input_profile=input_profile, heap_stack_profile="zero-heap-seeded-stack-v1")
+    if input_profile == 'bounded-arguments-v1':
+        input_contract['stack_argument_policy'] = 'aapcs-entry-sp-64-byte-scalar-edges-v1'
+    if getattr(args, 'noreturn_boundaries', False):
+        input_contract['noreturn_boundary_policy'] = 'extraction-proved-opaque-call-terminal-v1'
+    if getattr(args, 'synthetic_call_links', False):
+        from armport.sr_b3 import SYNTHETIC_CALL_LINK_POLICY
+        input_contract['synthetic_call_link_policy'] = SYNTHETIC_CALL_LINK_POLICY
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    write_json(args.output_dir / "input-contract.json", input_contract)
+    pages = timed_call(setup_timings,'prelinked_pages_seconds',load_prelinked_pages,
+                      args.prelinked_dir, stack_bytes=stack_plan["stack_bytes"])
+    page_contents = {
+        page.guest_address: page.contents
+        for page in pages if page.contents is not None
+    }
+    page_addresses = frozenset(
+        address
+        for page in pages
+        for address in range(
+            page.guest_address, page.guest_address + page.byte_count, 4096,
+        )
+    )
+    client = SrFunctionHttpClient(args.endpoint, token, args.cache,
+        cache_read_policy=args.cache_read_policy, cache_max_bytes=args.cache_max_mib*1024**2,
+        cache_reserve_bytes=args.cache_reserve_mib*1024**2,
+        control_timeout_seconds=args.control_timeout_seconds)
+    runner = NativeFunctionTargetRunner(
+        args.target_runner or specs[0][3] / "function-target-runner.so"
+    )
+    output_budget = getattr(args,'max_output_bytes',SR_FUNCTION_HTTP_OUTPUT_BYTES)
+    if output_budget > client.capabilities['limits']['max_output_bytes']:
+        raise InputError('SR_FUNCTION_PILOT: output budget exceeds worker capability')
+    if (output_budget > SR_FUNCTION_HTTP_OUTPUT_BYTES and
+        client.capabilities.get('function_transport',{}).get('binary_result_version') != 1):
+        raise InputError('SR_FUNCTION_PILOT: large output budget requires binary-result worker update')
+    if input_profile != "seeded" and (
+        client.capabilities.get("function_input_profiles", {}).get("bounded_object_version") != 1
+        or runner.input_profile_version != 1
+    ):
+        raise InputError("SR_FUNCTION_PILOT: bounded-object fixture requires updated source and target runners")
+    if input_profile == 'bounded-arguments-v1' and (
+        client.capabilities.get('function_input_profiles',{}).get('bounded_stack_arguments_version') != 1
+        or runner.stack_argument_profile_version != 1
+    ):
+        raise InputError('SR_FUNCTION_PILOT: bounded stack arguments require updated source and target runners')
+    if getattr(args, 'noreturn_boundaries', False) and (
+        client.capabilities.get('function_boundary_profiles', {}).get('noreturn_version') != 1
+        or runner.noreturn_boundary_version != 1
+    ):
+        raise InputError('SR_FUNCTION_PILOT: noreturn boundaries require updated source and target runners')
+
+    candidates: dict[tuple[str, str], SrFunctionCandidate] = {}
+    product_images: dict[str, SrProductFunctionImage] = {}
+    coverage_images: dict[str, SrProductFunctionImage] = {}
+    coverage_blocks: dict[tuple[str, str], tuple[SrCoverageBlock, ...]] = {}
+    target_boundaries: dict[str, tuple[SrTargetBoundary, ...]] = {}
+    target_maps: dict[str, SrTargetMapIndex] = {}
+    emit_dirs: list[Path] = []
+    for name, packet_path, emit, target_link, coverage in specs:
+        emit_dirs.append(emit)
+        target_maps[name],hit = timed_call(setup_timings,'target_map_index_seconds',cached_map_index,
+            emit,work_cache,args.cache_read_policy,load_target_map_index)
+        preparation_cache_hits += int(hit)
+        def library_candidates():
+            return tuple(load_function_candidates(
+            library=name,
+            packets=packet_path,
+            emit_library_dir=emit,
+            packet_records=packets_by_path[packet_path],
+            mapped_pc_values=target_maps[name].mapped_pc_values,
+            ))
+        for candidate in timed_call(setup_timings,'candidate_validation_seconds',library_candidates):
+            candidates[(name, candidate.function_id)] = candidate
+        product_images[name] = timed_call(setup_timings,'product_image_load_seconds',SrProductFunctionImage,
+            target_link / "product-intercept.so", emit / "entries.jsonl", runner,
+        )
+        coverage_images[name] = timed_call(setup_timings,'coverage_image_load_seconds',SrProductFunctionImage,
+            coverage / "coverage-intercept.so", emit / "entries.jsonl", runner,
+        )
+        target_boundaries[name] = timed_call(setup_timings,'target_boundaries_seconds',load_target_boundaries,
+                                            args.prelinked_dir,target_link)
+        for function_id, blocks in timed_call(setup_timings,'coverage_map_load_seconds',load_blocks,
+                                             coverage / "coverage-map.jsonl.gz").items():
+            coverage_blocks[(name, function_id)] = blocks
+    noreturn_functions, noreturn_imports = frozenset(), frozenset()
+    if getattr(args, 'noreturn_boundaries', False):
+        from armport.sr_b3 import source_noreturn_contract
+        noreturn_functions, noreturn_imports = source_noreturn_contract(packets.values())
+    source_index = timed_call(setup_timings,'source_intercept_index_seconds',build_source_intercept_index,
+        emit_dirs, args.prelinked_dir,
+        boundary_emit_dirs=(args.support_emit,),
+        noreturn_functions=noreturn_functions, noreturn_imports=noreturn_imports,
+    )
+
+    pilot_records = list(read_jsonl(args.pilot / "pilot-functions.jsonl"))
+    plan_summary = json.loads((args.pilot / "pilot-summary.json").read_text())
+    validate_function_plan(pilot_records, plan_summary, candidates,
+                           scope="frozen_pilot" if args.cohort_mode == "pilot" else plan_summary.get('scope', 'all_s_tier'),
+                           packet_records={name: packets_by_path[path] for name, path, *_ in specs})
+    native_helpers = None
+    helper_plan = getattr(args, 'native_helper_plan', None)
+    if helper_plan is not None:
+        from armport.sr_native_helpers import NativeHelperIndex, NATIVE_HELPER_POLICY, MAX_NATIVE_OWNERS
+        if runner._set_native_entries is None:
+            raise InputError('SR_NATIVE_HELPERS: target runner requires native entry support')
+        helper_records = list(read_jsonl(helper_plan / 'pilot-functions.jsonl'))
+        helper_summary = json.loads((helper_plan / 'pilot-summary.json').read_text())
+        helper_scope = helper_summary.get('scope')
+        if helper_scope not in {'all_s_tier', 'all_non_curl'}:
+            raise InputError('SR_NATIVE_HELPERS: complete statically qualified plan required')
+        validate_function_plan(helper_records, helper_summary, candidates, scope=helper_scope,
+            packet_records={name: packets_by_path[path] for name, path, *_ in specs})
+        native_helpers = NativeHelperIndex(
+            ((r['library'], r['function_id']) for r in helper_records), packets)
+        # Freeze every closure before any execution, including bound failures.
+        for record in pilot_records:
+            native_helpers.owners(record['library'], record['function_id'])
+        input_contract['native_helper_composition'] = dict(policy=NATIVE_HELPER_POLICY,
+            max_owners=MAX_NATIVE_OWNERS, plan=helper_summary['artifact_identity'])
+        write_json(args.output_dir / 'input-contract.json', input_contract)
+    import_veneers = None
+    if getattr(args,'import_veneers',False):
+        from armport.sr_import_veneers import ImportVeneerIndex, IMPORT_VENEER_POLICY
+        if runner.import_veneer_version != 1:
+            raise InputError('SR_IMPORT_VENEER: updated target runner required')
+        import_veneers = ImportVeneerIndex(page_contents,target_boundaries)
+        active = {(record['library'],owner) for record in pilot_records
+                  for owner in (native_helpers.owners(record['library'],record['function_id'])
+                                if native_helpers else (record['function_id'],))}
+        for library,owner in sorted(active):
+            import_veneers.for_owner(library,candidates[(library,owner)],packets[owner])
+        input_contract['import_veneer_policy'] = IMPORT_VENEER_POLICY
+        write_json(args.output_dir / 'input-contract.json',input_contract)
+    # One streamed immutable environment boundary per run, not per nested record.
+    paths = {f"prelinked/{p.name}": p for p in args.prelinked_dir.iterdir() if p.is_file()}
+    paths['runner'] = args.target_runner or specs[0][3]/'function-target-runner.so'
+    paths['support-entries'] = args.support_emit/'entries.jsonl'
+    root = Path(__file__).resolve().parents[1]
+    for name in ('sr_b3', 'sr_verify_fn', 'sr_target_fn', 'sr_coverage_fn', 'sr_work_cache',
+                 'sr_b3_pipeline', 'sr_vectors', 'sr_qualify', 'sr_target_exec', 'sr_preparation_cache', 'sr_http_transport', 'sr_memory_delta'):
+        paths[f'implementation/{name}'] = root/'src/armport'/f'{name}.py'
+    paths['implementation/pilot'] = Path(__file__)
+    if native_helpers is not None:
+        paths['implementation/native-helpers'] = root/'src/armport/sr_native_helpers.py'
+    if import_veneers is not None:
+        paths['implementation/import-veneers'] = root/'src/armport/sr_import_veneers.py'
+    if plan_summary['pilot'].get('cohort_policy') is not None:
+        paths['implementation/deferral-policy'] = root/'src/armport/sr_curl_deferral.py'
+    for name, packet_path, emit, target_link, coverage in specs:
+        for label,path in (('packets',packet_path),('entries',emit/'entries.jsonl'),
+                           ('map',emit/'sr-map.jsonl.gz'),('product',target_link/'product-intercept.so'),
+                           ('intercepts',target_link/'intercepts.S'),
+                           ('coverage',coverage/'coverage-intercept.so'),
+                           ('coverage-map',coverage/'coverage-map.jsonl.gz')):
+            paths[f'{name}/{label}'] = path
+    work_environment = timed_call(setup_timings,'work_environment_binding_seconds',work_environment_identity,paths)
+    ledger_libraries = None
+    ledger_build_binding = None
+    if getattr(args, "ledger_build_config", None) is not None:
+        ledger_libraries = read_ledger_libraries(args.ledger_build_config)
+        if ({item.library.name for item in ledger_libraries} != set(spec_by_library)
+                or any(item.library.packets.resolve() != spec_by_library[item.library.name][1].resolve()
+                       or item.emitted.resolve() != spec_by_library[item.library.name][2].resolve()
+                       for item in ledger_libraries)):
+            raise InputError("SR_LEDGER_D_BUILD: configured libraries differ from the actual B3 inputs")
+        ledger_build_binding = capture_function_build_binding(ledger_libraries, work_environment)
+    return {
+        "specs": specs,
+        "spec_by_library": spec_by_library,
+        "packets": packets,
+        "stack_plan": stack_plan,
+        "input_contract": input_contract,
+        "pages": pages,
+        "page_contents": page_contents,
+        "page_addresses": page_addresses,
+        "client": client,
+        "runner": runner,
+        "candidates": candidates,
+        "product_images": product_images,
+        "coverage_images": coverage_images,
+        "coverage_blocks": coverage_blocks,
+        "target_boundaries": target_boundaries,
+        "target_maps": target_maps,
+        "source_index": source_index,
+        "native_helpers": native_helpers,
+        "import_veneers": import_veneers,
+        "pilot_records": pilot_records,
+        "plan_summary": plan_summary,
+        "work_cache": client.cache_store,
+        "work_environment": work_environment,
+        "ledger_libraries": ledger_libraries,
+        "ledger_build_binding": ledger_build_binding,
+        "ledger_environment_paths": paths if ledger_libraries is not None else None,
+        "capability_identity": client.capabilities['capability_identity'],
+        "setup_timings": dict(setup_timings),
+        "preparation_cache_hits": preparation_cache_hits,
+    }
+
+
+def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
+    for name, default in (('cache_read_policy','reuse'),('cache_max_mib',512),('cache_reserve_mib',1024),('control_timeout_seconds',3.0),('max_output_bytes',SR_FUNCTION_HTTP_OUTPUT_BYTES)):
+        if not hasattr(args,name):
+            setattr(args,name,default)
+    token = os.environ.get(args.auth_token_env)
+    if not token:
+        raise SystemExit(f"missing {args.auth_token_env}")
+    if args.output_dir.exists() and any(args.output_dir.iterdir()):
+        raise SystemExit(f"output namespace is not empty: {args.output_dir}")
+    state["owns_output"] = True
+    if args.coverage_budget_seconds <= 0 or args.coverage_max_batches <= 0:
+        raise SystemExit("coverage budget and batch limit must be positive")
+    if type(args.max_output_bytes) is not int or not 96 <= args.max_output_bytes <= SR_FUNCTION_MAX_OUTPUT_BYTES:
+        raise SystemExit('output budget must be 96..67108864 bytes')
+    if args.workers is not None and args.workers <= 0:
+        raise SystemExit("workers must be positive")
+    if args.cache_max_mib < 0 or args.cache_reserve_mib < 0:
+        raise SystemExit("cache budget and headroom must be nonnegative")
+    if not 1 <= args.preparation_workers <= 64:
+        raise SystemExit("preparation workers must be 1..64")
+    if not 1 <= args.function_workers <= 64:
+        raise SystemExit("function workers must be 1..64")
+    if not 0 < args.coverage_call_timeout_seconds <= 300:
+        raise SystemExit('coverage call deadline must be >0 and <=300 seconds')
+    if args.function_workers > 1 and args.preparation_workers != 1:
+        raise SystemExit("function pipelining requires one preparation stream per isolated function")
+    if not 1 <= args.max_events_per_vector <= SR_FUNCTION_MAX_EVENTS_PER_VECTOR:
+        raise SystemExit(
+            f"max events per vector must be between 1 and {SR_FUNCTION_MAX_EVENTS_PER_VECTOR}"
+        )
+    if not (args.support_emit / "entries.jsonl").is_file():
+        raise SystemExit("SR_FUNCTION_PILOT: support emit entries are missing")
+    if args.start < 0 or args.limit is not None and args.limit <= 0:
+        raise SystemExit("start must be nonnegative and limit must be positive")
+
+    reporter = None if args.no_remote_progress else ProgressReporter(
+        script_name="sr-function-pilot", server=args.progress_server,
+    )
+    run_started = time.monotonic()
+    worker_capacity = 1
+
+    def report(
+        phase: str,
+        completed: int,
+        total: int,
+        *,
+        active_workers: int = 0,
+        overall_completed: int = 0,
+        overall_total: int = 300,
+    ) -> None:
+        state["phase"] = phase
+        if reporter is None:
+            return
+        elapsed = max(0.0, time.monotonic() - run_started)
+        overall = 100.0 * overall_completed / max(1, overall_total)
+        phase_progress = 100.0 * completed / max(1, total)
+        reporter.report({
+            "stage": "sr-b3-pilot" if args.cohort_mode == "pilot" else "sr-b3-functions",
+            "stage_current": state.get("function_ordinal", 0),
+            "stage_total": state.get("cohort_size", 300 if args.cohort_mode == "pilot" else 0),
+            "phase": phase,
+            "progress": phase_progress,
+            "total_progress_all_tasks": overall,
+            "items_completed": completed,
+            "items_total": total,
+            "uptime": elapsed,
+            "eta": (
+                elapsed * (overall_total - overall_completed) / overall_completed
+                if overall_completed else 0.0
+            ),
+            "cpus_active": active_workers,
+            "cpus_total": args.preparation_workers if phase == "coverage" else worker_capacity,
+        })
+
+    report("setup", 0, 1)
+    context = load_pilot_context(args, token)
+    specs = context["specs"]
+    spec_by_library = context["spec_by_library"]
+    packets = context["packets"]
+    stack_plan = context["stack_plan"]
+    input_contract = context["input_contract"]
+    pages = context["pages"]
+    page_contents = context["page_contents"]
+    page_addresses = context["page_addresses"]
+    client = context["client"]
+    runner = context["runner"]
+    candidates = context["candidates"]
+    product_images = context["product_images"]
+    coverage_images = context["coverage_images"]
+    coverage_blocks = context["coverage_blocks"]
+    target_boundaries = context["target_boundaries"]
+    target_maps = context["target_maps"]
+    source_index = context["source_index"]
+    pilot_records = context["pilot_records"]
+    plan_summary = context["plan_summary"]
+    state["input_contract"] = input_contract
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    write_json(args.output_dir / "input-contract.json", input_contract)
+    remote_workers = client.max_concurrency if args.workers is None else args.workers
+    if remote_workers > client.max_concurrency:
+        raise SystemExit("workers must not exceed the remote function max_concurrency")
+    worker_capacity = remote_workers
+    state["remote_workers"] = remote_workers
+    cohort_size = len(pilot_records)
+    if args.limit is None:
+        args.limit = cohort_size - args.start
+    if args.start >= cohort_size or args.start + args.limit > cohort_size:
+        raise SystemExit("diagnostic slice is outside the frozen cohort")
+    selected_records = tuple(enumerate(pilot_records))[args.start:args.start + args.limit]
+    state["functions_planned"] = len(selected_records)
+    state["cohort_size"] = cohort_size
+    report("setup", 1, 1, overall_total=len(selected_records))
+    state["setup_seconds"] = round(time.monotonic() - run_started, 3)
+    if args.function_workers > 1:
+        from armport.sr_b3_pipeline import run_function_pipeline
+        return run_function_pipeline(args, state, context, selected_records, remote_workers,
+                                     run_pilot=run_pilot, report=report)
+    preparation_pool = None
+    if args.preparation_workers > 1:
+        preparation_pool = ProcessPoolExecutor(
+            max_workers=args.preparation_workers, mp_context=multiprocessing.get_context("fork"),
+            initializer=initialize_coverage_worker,
+            initargs=({"candidates": candidates, "packets": packets, "source_index": source_index,
+                       "images": coverage_images, "target_boundaries": target_boundaries,
+                       "target_maps": target_maps, "prelinked_dir": args.prelinked_dir,
+                       "native_helpers": context.get('native_helpers'),
+                       "import_veneers": context.get('import_veneers'),
+                       "specs": spec_by_library, "pages": pages, "blocks": coverage_blocks,
+                       "runner": runner, "max_events": args.max_events_per_vector,
+                       "max_output_bytes": args.max_output_bytes,
+                       "stack_bytes": stack_plan["stack_bytes"],
+                       "input_profile": getattr(args, "input_profile", "seeded")},),
+        )
+    state["preparation_pool"] = preparation_pool
+    state["preparation_workers"] = args.preparation_workers
+    evidence: list[dict[str, Any]] = state["evidence"]
+    start = time.monotonic()
+    stop_reason = "completed"
+    stopped_at: str | None = None
+    failure_details: dict[str, Any] | None = None
+    cache_hits = 0
+    work_hits = 0
+    source_hits = 0
+    phase_timings = defaultdict(float)
+    work_cache = context['work_cache']
+    executor = ThreadPoolExecutor(
+        max_workers=remote_workers, thread_name_prefix="sr-b3-remote",
+    )
+    state["remote_executor"] = executor
+    for ordinal, record in selected_records:
+        state["function_ordinal"] = ordinal + 1
+        library = str(record.get("library", ""))
+        function_id = str(record.get("function_id", ""))
+        state["function_id"] = function_id
+        state["phase"] = "construction"
+        candidate = candidates.get((library, function_id))
+        if candidate is None:
+            stop_reason = "pilot_function_not_found"
+            stopped_at = function_id
+            break
+        packet = packets[function_id]
+        blocks = coverage_blocks.get((library, function_id), ())
+        if not blocks:
+            stop_reason = "coverage_blocks_missing"
+            stopped_at = function_id
+            break
+
+        primary_symbol = product_images[library].primary_by_function[function_id].symbol
+        references = load_target_references(spec_by_library[library][2], primary_symbol)
+        work_binding = dict(environment=context['work_environment'],
+            capability=context['capability_identity'], plan=plan_summary['artifact_identity'],
+            input_contract=input_contract,ordinal=ordinal,library=library,function_id=function_id,
+            references=sorted(references))
+        cached = work_cache.load(work_binding) if args.cache_read_policy == 'reuse' else None
+        if cached is not None:
+            if (cached.get('function_id') != function_id or cached.get('library') != library
+                or cached.get('entry') != candidate.entry or cached.get('exact_pcs') != candidate.exact_pcs
+                or cached.get('input_contract') != input_contract
+                or cached.get('coverage',{}).get('total_blocks') != len(blocks)
+                or cached.get('event_differences') != 0 or cached.get('vectors',0) <= 0
+                or cached.get('compared_vectors') != cached.get('vectors')):
+                raise InputError('SR_WORK_CACHE: complete function binding differs; bytes preserved')
+            evidence.append(cached)
+            cache_hits += 1
+            work_hits += 1
+            report('validated-work-reuse',len(evidence),len(selected_records),
+                   overall_completed=len(evidence),overall_total=len(selected_records))
+            print(f'sr-b3-pilot function={ordinal+1}/{cohort_size} cache=validated-work decision=PASS',flush=True)
+            continue
+        hits_before = cache_hits
+        function_started = time.monotonic()
+        function_cpu = time.process_time()
+
+        owners = active_native_owners(context, library, function_id)
+        intercepts = composed_source_intercepts(context, library, owners)
+        coverage_image = coverage_images[library]
+        coverage_entry, coverage_intercepts, coverage_native_entries = composed_target_bindings(
+            context, coverage_image, library, function_id, owners, intercepts,
+            args.prelinked_dir, spec_by_library[library][2])
+        counters = SrCoverageCounters(coverage_image.native_library, blocks)
+        initial = SrCoverageInputBatch(
+            0xB3_00_0000_0000_0000 + ordinal, 0, 1,
+        )
+        coverage_batch = build_real_batch(
+            candidate, packet, pages=pages, intercepts=intercepts,
+            vector_seed=initial.vector_seed,
+            first_vector_index=initial.first_vector_index,
+            vector_count=initial.vector_count,
+            max_events_per_vector=args.max_events_per_vector,
+            stack_bytes=stack_plan["stack_bytes"],
+            input_profile=getattr(args, "input_profile", "seeded"),
+        )
+        coverage_batch = replace(coverage_batch, call_returns=composed_call_returns(context, library, owners),
+                                 max_output_bytes=args.max_output_bytes)
+        coverage_encoded = bytearray(encode_function_batch(coverage_batch))
+        phase_timings['construction_seconds'] += time.monotonic()-function_started
+
+        def execute_coverage(batch: SrCoverageInputBatch):
+            nonlocal coverage_attempts
+            state["phase"] = "coverage"
+            counters.reset()
+            update_function_batch_coordinates(
+                coverage_encoded,
+                vector_seed=batch.vector_seed,
+                first_vector_index=batch.first_vector_index,
+                vector_count=batch.vector_count,
+            )
+            checkpoint = context.get('coverage_checkpoint')
+            if checkpoint is not None:
+                checkpoint(ordinal,coverage_encoded)
+            try:
+                result = runner.execute(
+                    coverage_encoded,
+                    function_entry=coverage_entry, intercepts=coverage_intercepts,
+                    native_entries=coverage_native_entries,
+                )
+            finally:
+                if checkpoint is not None:
+                    context['coverage_checkpoint_end']()
+            unavailable = screen_coverage_resource_input(result, batch, coverage_encoded,args.output_dir,state,
+                client,attempt=coverage_attempts,failure_context=runner.last_failure_context)
+            coverage_attempts += 1
+            if coverage_attempts == 1 or coverage_attempts % 64 == 0:
+                report(
+                    "coverage", coverage_attempts, args.coverage_max_batches,
+                    overall_completed=len(evidence), overall_total=len(selected_records),
+                )
+            return unavailable if unavailable is not None else counters.covered()
+
+        coverage_attempts = 0
+        def execute_coverage_wave(wave: Sequence[SrCoverageInputBatch]):
+            nonlocal coverage_attempts
+            state["phase"] = "coverage"
+            report("coverage", coverage_attempts, args.coverage_max_batches,
+                   active_workers=len(wave), overall_completed=len(evidence),
+                   overall_total=len(selected_records))
+            futures = [preparation_pool.submit(execute_coverage_worker, (library, function_id), batch)
+                       for batch in wave]
+            observations = []
+            for batch, future in zip(wave, futures, strict=True):
+                status, runs, failure_index, observed, failure_context = future.result()
+                update_function_batch_coordinates(coverage_encoded, vector_seed=batch.vector_seed,
+                                                  first_vector_index=batch.first_vector_index,
+                                                  vector_count=batch.vector_count)
+                unavailable = screen_coverage_resource_input(SimpleNamespace(status=status,vector_runs=runs,
+                    failure_vector_index=failure_index),batch,coverage_encoded,args.output_dir,state,client,
+                    attempt=coverage_attempts,failure_context=failure_context)
+                coverage_attempts += 1
+                observations.append(unavailable if unavailable is not None else observed)
+            return tuple(observations)
+
+        guidance = coverage_guided_inputs(
+            len(blocks), execute_coverage,
+            vector_seed=initial.vector_seed,
+            batch_vectors=1,
+            budget_seconds=args.coverage_budget_seconds,
+            max_batches=args.coverage_max_batches,
+            execute_many=execute_coverage_wave if preparation_pool is not None else None,
+            execution_window=args.preparation_workers,
+        )
+        report("coverage", guidance.attempted_batches, guidance.attempted_batches,
+               overall_completed=len(evidence), overall_total=len(selected_records))
+        phase_timings['coverage_guidance_seconds'] += guidance.elapsed_seconds
+        phase_timings['coverage_batches'] += guidance.attempted_batches
+        phase_started = time.monotonic()
+        state["phase"] = "target-preparation"
+        if not guidance.selected and guidance.rejected_batches:
+            raise InputError('coverage input admission exhausted without an executable source input')
+        selected = guidance.selected or (initial,)
+
+        product_image = product_images[library]
+        product_entry, product_intercepts, product_native_entries = composed_target_bindings(
+            context, product_image, library, function_id, owners, intercepts,
+            args.prelinked_dir, spec_by_library[library][2])
+        product_pc_map = tuple(sorted((item for owner in owners for item in bind_target_pc_map(
+            target_maps[library], product_image.primary_by_function[owner].symbol,
+            product_image.primary_by_function[owner].host_address,
+            source_fault_alignments(packets[owner], candidates[(library, owner)].entry,
+                                    page_contents=page_contents))), key=lambda item: item.host_start))
+        prepared: list[tuple[SrCoverageInputBatch, bytes, Any, tuple[int, ...]]] = []
+        forward: list[tuple[bytes, Any]] = []
+        differences = 0
+        vectors = 0
+        failure: dict[str, Any] | None = None
+        for batch in selected:
+            portable = replace(
+                coverage_batch,
+                vector_seed=batch.vector_seed,
+                first_vector_index=batch.first_vector_index,
+                vector_count=batch.vector_count,
+            )
+            update_function_batch_coordinates(coverage_encoded, vector_seed=batch.vector_seed,
+                                              first_vector_index=batch.first_vector_index,
+                                              vector_count=batch.vector_count)
+            discovery_encoded = bytes(coverage_encoded)
+            discovery = runner.execute(
+                discovery_encoded, function_entry=product_entry,
+                intercepts=product_intercepts, pc_map=product_pc_map,
+                native_entries=product_native_entries,
+            )
+            if discovery.status != 0 or discovery.vector_runs != batch.vector_count:
+                failure = {
+                    "stage": "target_guard_discovery",
+                    "status": discovery.status,
+                    "vector_runs": discovery.vector_runs,
+                    "expected_vectors": batch.vector_count,
+                    "failure_vector_index": discovery.failure_vector_index,
+                }
+                break
+            guarded = add_target_fault_guards(
+                portable, discovery, page_addresses=page_addresses,
+            )
+            guard_pages = tuple(
+                page.guest_address for page in guarded.pages if page.guard
+            )
+            encoded = discovery_encoded if guarded is portable else encode_function_batch(guarded)
+            target = discovery if guarded is portable else runner.execute(
+                encoded, function_entry=product_entry,
+                intercepts=product_intercepts, pc_map=product_pc_map,
+                native_entries=product_native_entries,
+            )
+            if target.status != 0 or target.vector_runs != batch.vector_count:
+                failure = {
+                    "stage": "target_forward",
+                    "status": target.status,
+                    "vector_runs": target.vector_runs,
+                    "expected_vectors": batch.vector_count,
+                    "failure_vector_index": target.failure_vector_index,
+                }
+                break
+            prepared.append((batch, encoded, target, guard_pages))
+
+        if failure is None:
+            phase_timings['target_preparation_seconds'] += time.monotonic()-phase_started
+            phase_started = time.monotonic()
+            state["phase"] = "source-forward"
+            outcomes = execute_remote_batches(
+                executor,
+                client,
+                tuple(
+                    (
+                        encoded,
+                        f"sr-b3-pilot-f{ordinal:03d}-v{batch.first_vector_index:08x}",
+                    )
+                    for batch, encoded, _, _ in prepared
+                ),
+                max_pending=remote_workers,
+                progress_callback=lambda done, total: report(
+                    "source-forward", done, total,
+                    active_workers=min(remote_workers, max(0, total - done)),
+                    overall_completed=len(evidence),
+                    overall_total=len(selected_records),
+                ),
+            )
+            for (batch, encoded, target, guard_pages), (source, hit, _) in zip(
+                prepared, outcomes, strict=True,
+            ):
+                cache_hits += int(hit)
+                source_hits += int(hit)
+                if source.status != 0 or source.vector_runs != batch.vector_count:
+                    failure = {
+                        "stage": "source_forward",
+                        "status": source.status,
+                        "vector_runs": source.vector_runs,
+                        "expected_vectors": batch.vector_count,
+                        "failure_vector_index": source.failure_vector_index,
+                        "guard_pages": len(guard_pages),
+                        "guard_addresses": guard_pages,
+                        "vector_seed": batch.vector_seed,
+                        "first_vector_index": batch.first_vector_index,
+                        "vector_count": batch.vector_count,
+                    }
+                    args.output_dir.mkdir(parents=True, exist_ok=True)
+                    (args.output_dir / "failure-input.bin").write_bytes(encoded)
+                    break
+                batch_differences = compare_batches(source, target)
+                differences += batch_differences
+                if batch_differences:
+                    failure = {
+                        "stage": "forward_comparison",
+                        "status": source.status,
+                        "reason": "differential_mismatch",
+                        "differences": batch_differences,
+                        "first_difference": first_comparison_difference(source, target),
+                        "vector_seed": batch.vector_seed,
+                        "first_vector_index": batch.first_vector_index,
+                        "vector_count": batch.vector_count,
+                    }
+                    args.output_dir.mkdir(parents=True, exist_ok=True)
+                    (args.output_dir / "failure-input.bin").write_bytes(encoded)
+                    break
+                vectors += source.vector_runs
+                forward.append((encoded, source))
+
+        if failure is None:
+            phase_timings['source_forward_wait_compare_seconds'] += time.monotonic()-phase_started
+            phase_started = time.monotonic()
+            state["phase"] = "source-reverse"
+            reverse = tuple(reversed(forward))
+            replays = execute_remote_batches(
+                executor,
+                client,
+                tuple(
+                    (encoded, f"sr-b3-pilot-r{ordinal:03d}-v{index:08x}")
+                    for index, (encoded, _) in enumerate(reverse)
+                ),
+                max_pending=remote_workers,
+                force_fresh=True,
+                progress_callback=lambda done, total: report(
+                    "source-reverse", done, total,
+                    active_workers=min(remote_workers, max(0, total - done)),
+                    overall_completed=len(evidence),
+                    overall_total=len(selected_records),
+                ),
+            )
+            for (_, expected), (replay, hit, _) in zip(reverse, replays, strict=True):
+                cache_hits += int(hit)
+                source_hits += int(hit)
+                if replay.status != 0 or replay.vector_runs != expected.vector_runs:
+                    failure = {
+                        "stage": "source_reverse",
+                        "status": replay.status,
+                        "vector_runs": replay.vector_runs,
+                        "expected_vectors": expected.vector_runs,
+                        "failure_vector_index": replay.failure_vector_index,
+                    }
+                    break
+                replay_differences = compare_batches(expected, replay)
+                differences += replay_differences
+                if replay_differences:
+                    failure = {
+                        "stage": "reverse_comparison",
+                        "status": replay.status,
+                        "reason": "reverse_replay_mismatch",
+                        "differences": replay_differences,
+                    }
+                    break
+
+        phase_timings['source_reverse_wait_compare_seconds'] += time.monotonic()-phase_started
+        phase_timings['local_cpu_seconds'] += time.process_time()-function_cpu
+        if failure is not None:
+            failure_details = failure
+            stop_reason = failure.get(
+                "reason", f"{failure['stage']}_status_{failure['status']}",
+            )
+            stopped_at = function_id
+            print(
+                f"sr-b3-pilot function={ordinal + 1}/{cohort_size} library={library} "
+                f"vectors={vectors} status={failure['status']} stage={failure['stage']} decision=FAIL",
+                flush=True,
+            )
+            break
+
+        uncovered = tuple(blocks[index].guest_pc for index in guidance.uncovered_blocks)
+        item = function_evidence_record(
+            candidate,
+            vectors=vectors,
+            compared_vectors=vectors,
+            covered_blocks=len(guidance.covered_blocks),
+            total_blocks=len(blocks),
+            differences=(),
+            uncovered_blocks=uncovered,
+        )
+        item["event_differences"] = differences
+        item["coverage_rejected_inputs"] = guidance.rejected_batches
+        item["input_contract"] = input_contract
+        if differences:
+            item["decision"] = "FAIL"
+            item["reason"] = "differential_mismatch"
+        evidence.append(item)
+        report(
+            "functions", len(evidence), len(selected_records),
+            overall_completed=len(evidence), overall_total=len(selected_records),
+        )
+        print(
+            f"sr-b3-pilot function={ordinal + 1}/{cohort_size} library={library} "
+            f"vectors={vectors} coverage={len(guidance.covered_blocks)}/{len(blocks)} "
+            f"differences={differences} decision={item['decision']}",
+            flush=True,
+        )
+        if item["decision"] != "PASS":
+            stop_reason = str(item["reason"])
+            stopped_at = function_id
+            break
+        if cache_hits == hits_before:
+            work_cache.store(work_binding,item,fresh_forward_reverse=True)
+
+    executor.shutdown(wait=True)
+    if preparation_pool is not None:
+        preparation_pool.shutdown(wait=True, cancel_futures=True)
+    if _inherited_pilot_context is None:
+        for image in (*coverage_images.values(), *product_images.values()):
+            image.restore()
+
+    scope = summarize_scope(
+        start=args.start,
+        planned=len(selected_records),
+        completed=len(evidence),
+        stop_reason=stop_reason,
+        cohort_mode=args.cohort_mode, cohort_size=cohort_size,
+    )
+    if scope['scope'] == 'all_s_tier':
+        scope['scope'] = plan_summary.get('scope', scope['scope'])
+    decision = str(scope["decision"])
+    verify_function_build_binding(context)
+    summary = {
+        "schema_version": 1,
+        "decision": decision,
+        "scope": scope["scope"],
+        "predeclared_pilot_completed": scope["predeclared_pilot_completed"],
+        "predeclared_cohort_completed": scope["predeclared_cohort_completed"],
+        "plan_identity": plan_summary["artifact_identity"],
+        "input_contract": input_contract,
+        "functions_completed": len(evidence),
+        "functions_planned": len(selected_records),
+        "exact_pcs": sum(int(item["exact_pcs"]) for item in evidence),
+        "vectors": sum(int(item["vectors"]) for item in evidence),
+        "differential_differences": (
+            sum(int(item["event_differences"]) for item in evidence)
+            + int((failure_details or {}).get("differences", 0))
+        ),
+        "coverage_below_90_with_explicit_list": sum(
+            item["coverage"]["ratio"] < 0.9 for item in evidence
+        ),
+        "stop_reason": stop_reason,
+        "stopped_at": stopped_at,
+        "failure": failure_details,
+        "remote_workers": remote_workers,
+        "preparation_workers": args.preparation_workers,
+        "setup_seconds": state["setup_seconds"],
+        "setup_timings": context.get('setup_timings',{}),
+        "preparation_cache_hits": context.get('preparation_cache_hits',0),
+        "cache_hits": cache_hits,
+        "source_cache_hits": source_hits,
+        "validated_work_hits": work_hits,
+        "cache_read_policy": args.cache_read_policy,
+        "cache_storage": work_cache.snapshot(),
+        "phase_timings": dict(phase_timings),
+        "http_operations": getattr(client,'http_snapshot',lambda:{})(),
+        "elapsed_seconds": round(time.monotonic() - start, 3),
+        "artifact_identity": stable_digest({"evidence": evidence}),
+    }
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    if context.get("ledger_build_binding") is not None:
+        summary["ledger_build_binding"] = context["ledger_build_binding"]
+    write_jsonl(args.output_dir / "pilot-evidence.jsonl", evidence)
+    write_json(args.output_dir / "pilot-summary.json", summary)
+    report(
+        "complete", len(evidence), len(selected_records),
+        overall_completed=len(evidence), overall_total=len(selected_records),
+    )
+    label = "sr-b3-pilot" if scope["scope"] == "frozen_pilot" else "sr-b3-diagnostic"
+    print(
+        f"{label}={decision} functions={len(evidence)}/{len(selected_records)} "
+        f"vectors={summary['vectors']} differences={summary['differential_differences']} "
+        f"reason={stop_reason}"
+    )
+    return 0 if decision == "PASS" else 2
+
+
+def main() -> int:
+    args = parser().parse_args()
+    state: dict[str, Any] = {"evidence": [], "phase": "setup"}
+    started = time.monotonic()
+    try:
+        return run_pilot(args, state)
+    except (Exception, SystemExit) as failure:
+        if isinstance(failure, SystemExit) and not state.get("owns_output"):
+            raise
+        # Preserve completed records on transport/setup failures too. Never
+        # turn a missing remote result into reusable successful evidence.
+        evidence = state["evidence"]
+        planned = state.get("functions_planned", args.limit or 300)
+        causes = []
+        cause = failure.__cause__
+        while cause is not None and len(causes) < 4:
+            causes.append(type(cause).__name__)
+            cause = cause.__cause__
+        summary = {
+            "schema_version": 1, "decision": "FAIL",
+            "scope": ("all_s_tier" if getattr(args, "cohort_mode", "pilot") == "all-s-tier"
+                      else "frozen_pilot" if args.start == 0 and planned == 300 else "diagnostic_slice"),
+            "predeclared_pilot_completed": False,
+            "predeclared_cohort_completed": False,
+            "input_contract": state.get("input_contract"),
+            "functions_completed": len(evidence), "functions_planned": planned,
+            "exact_pcs": sum(int(item["exact_pcs"]) for item in evidence),
+            "vectors": sum(int(item["vectors"]) for item in evidence),
+            "differential_differences": sum(int(item["event_differences"]) for item in evidence),
+            "coverage_below_90_with_explicit_list": sum(item["coverage"]["ratio"] < 0.9 for item in evidence),
+            "stop_reason": "runner_exception", "stopped_at": state.get("function_id"),
+            "failure": {"stage": state["phase"], "error_type": type(failure).__name__, "message": str(failure), "cause_types": causes},
+            "remote_workers": state.get("remote_workers", args.workers),
+            "preparation_workers": state.get("preparation_workers"),
+            "setup_seconds": state.get("setup_seconds"),
+            "cache_hits": 0,  # Fresh policy cannot return cache hits.
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "artifact_identity": stable_digest({"evidence": evidence}),
+        }
+        if state.get("target_failure"):
+            summary["failure"].update(state["target_failure"])
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        write_jsonl(args.output_dir / "pilot-evidence.jsonl", evidence)
+        write_json(args.output_dir / "pilot-summary.json", summary)
+        if not args.no_remote_progress:
+            ProgressReporter(script_name="sr-function-pilot", server=args.progress_server).report(
+                stage="sr-b3-pilot", phase="failed:" + state["phase"],
+                stage_current=state.get("function_ordinal", 0),
+                stage_total=state.get("cohort_size", planned),
+                items_completed=len(evidence), items_total=planned,
+            )
+        print(f"sr-b3-pilot=FAIL functions={len(evidence)}/{planned} phase={state['phase']} reason={type(failure).__name__}")
+        return 2
+    finally:
+        for name in ("preparation_pool", "remote_executor"):
+            executor = state.get(name)
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

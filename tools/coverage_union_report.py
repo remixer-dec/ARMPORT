@@ -27,6 +27,7 @@ from armport.coverage_union import (  # noqa: E402
     union_of,
 )
 from armport.io import read_json, write_json  # noqa: E402
+from armport.sr_ledger import load_sr_ledger  # noqa: E402
 
 
 def _library_report(backends, structural, *, denominator=None):
@@ -59,8 +60,19 @@ def main(arguments=None):
     parser.add_argument("--verified-rules", type=Path, required=True)
     parser.add_argument("--fmod-scope", type=Path, required=True)
     parser.add_argument("--fmod-mproj-units", type=Path, required=True)
+    parser.add_argument("--sr-ledger", type=Path, help="optional SR-F1 manifest; acceptance is F AND S")
+    parser.add_argument("--sr-mbexp-library", default="libMBExpMobile.so")
+    parser.add_argument("--sr-fmod-library", help="include this SR library using an explicit full FMOD structural set")
+    parser.add_argument("--fmod-structural", type=Path)
+    parser.add_argument("--fmod-source", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(arguments)
+    if args.sr_ledger and args.output.exists():
+        parser.error("SR scoreboard publication requires a new output path")
+    if args.sr_fmod_library and not (args.sr_ledger and args.fmod_structural and args.fmod_source):
+        parser.error("SR FMOD requires --sr-ledger, --fmod-structural and --fmod-source")
+    if (args.fmod_structural or args.fmod_source) and not args.sr_fmod_library:
+        parser.error("explicit FMOD structural/source inputs require --sr-fmod-library")
 
     mbexp_packets = load_packets(args.mbexp_packets)
     mbexp_sections = executable_sections(args.mbexp_source)
@@ -71,6 +83,14 @@ def main(arguments=None):
         "dynarmic_a32": load_dynarmic_accepted(args.dynarmic, mbexp_structural),
         "rules_verified": load_verified_rules(args.verified_rules, mbexp_packet_index),
     }
+    sr_columns = {}
+    if args.sr_ledger:
+        tiers = load_sr_ledger(
+            args.sr_ledger, library=args.sr_mbexp_library, structural=mbexp_structural,
+            source_sha256=input_identity(args.mbexp_source)["sha256"],
+        )
+        mbexp_backends["sr_a32"] = tiers["accepted"]
+        sr_columns["mbexp"] = {tier: len(tiers[tier]) for tier in ("F", "S", "D", "A")}
 
     fmod_scope = read_json(args.fmod_scope)
     fmod_denominator = len(fmod_scope.get("eligible_source_instructions", []))
@@ -80,6 +100,17 @@ def main(arguments=None):
     # the only backend membership set available for this scoreboard.
     fmod_structural = set(fmod_mproj)
     fmod_backends = {"mproj": fmod_mproj}
+    if args.sr_fmod_library:
+        # The historical FMOD denominator has no instruction sizes. Never
+        # silently enlarge it or infer sizes from another backend's evidence.
+        fmod_structural = load_structural_exact_pcs(args.fmod_structural)
+        fmod_denominator = len(fmod_structural)
+        tiers = load_sr_ledger(
+            args.sr_ledger, library=args.sr_fmod_library, structural=fmod_structural,
+            source_sha256=input_identity(args.fmod_source)["sha256"],
+        )
+        fmod_backends["sr_a32"] = tiers["accepted"]
+        sr_columns["fmod"] = {tier: len(tiers[tier]) for tier in ("F", "S", "D", "A")}
 
     libraries = {
         "mbexp": _library_report(mbexp_backends, mbexp_structural),
@@ -87,6 +118,11 @@ def main(arguments=None):
             fmod_backends, fmod_structural, denominator=fmod_denominator
         ),
     }
+    for name, tiers in sr_columns.items():
+        libraries[name]["sr_a32_tiers"] = tiers
+        libraries[name]["sr_acceptance_rule"] = "F_AND_S"
+    if args.sr_fmod_library:
+        libraries["fmod"]["structural_scope"] = "explicit_exact_pc_stream"
     combined_exact = sum(item["union_exact_pcs"] for item in libraries.values())
     combined_denominator = sum(
         item["denominator_exact_pcs"] for item in libraries.values()
@@ -94,7 +130,7 @@ def main(arguments=None):
     inputs = {
         key: input_identity(value)
         for key, value in sorted(vars(args).items())
-        if key != "output"
+        if key != "output" and isinstance(value, Path)
     }
     report = {
         "schema_version": 1,

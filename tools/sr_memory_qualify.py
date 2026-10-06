@@ -11,7 +11,7 @@ from armport.progress_reporting import ProgressReporter
 from armport.sr_qualify_mem import run_memory_qualification
 
 
-DEFAULT_PROGRESS_SERVER = "http://192.168.172.208:8765"
+DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 
 
 def _image(value: str) -> tuple[str, Path]:
@@ -30,7 +30,10 @@ def main() -> int:
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--phase", choices=("canary", "campaign"), required=True)
-    parser.add_argument("--cache-read-policy", choices=("reuse", "fresh"), default="reuse")
+    parser.add_argument(
+        "--cache-read-policy", choices=("reuse", "fresh", "cache-only"), default="reuse",
+    )
+    parser.add_argument("--peephole", choices=("v1",))
     parser.add_argument(
         "--workers", type=int,
         help="concurrent isolated oracle children (default: advertised maximum)",
@@ -50,10 +53,17 @@ def main() -> int:
     report = run_memory_qualification(
         endpoint=args.endpoint, token=token, censuses=args.census, images=images,
         cache_dir=args.cache, output_dir=args.output_dir, phase=args.phase,
-        cache_read_policy=args.cache_read_policy, progress_callback=reporter.report,
+        cache_read_policy=args.cache_read_policy, peephole_version=args.peephole,
+        progress_callback=reporter.report,
         workers=args.workers,
     )
     exact = report["exact_pc"]
+    peephole = report.get("peephole")
+    b4 = (
+        f" b4_exact={peephole['rewritten']['exact_pcs']}/"
+        f"{peephole['exact_pc_denominator']}"
+        if peephole is not None else ""
+    )
     print(
         f"sr-a6-{args.phase}={report['decision']} "
         f"exact_pc={exact['accepted_numerator']}/{report['planned_exact_pc']} "
@@ -61,6 +71,7 @@ def main() -> int:
         f"shards={report['executed_shards']}/{report['planned_shards']} "
         f"hle_exact_pc={report['hle_native_exact_pc']} "
         f"cache_hits={report['cache']['hits']} mismatches={report['mismatch_records']}"
+        f"{b4}"
     )
     return 0 if report["decision"] == "PASS" else 1
 

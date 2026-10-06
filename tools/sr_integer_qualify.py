@@ -11,7 +11,7 @@ from armport.progress_reporting import ProgressReporter
 from armport.sr_qualify_int import run_integer_qualification
 
 
-DEFAULT_PROGRESS_SERVER = "http://192.168.172.208:8765"
+DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 
 
 def main() -> int:
@@ -24,10 +24,11 @@ def main() -> int:
     parser.add_argument("--phase", choices=("canary", "campaign"), required=True)
     parser.add_argument(
         "--cache-read-policy",
-        choices=("reuse", "fresh"),
+        choices=("reuse", "fresh", "cache-only"),
         default="reuse",
-        help="reuse identity-valid records or require fresh device execution",
+        help="reuse records, require fresh device execution, or require cache hits only",
     )
+    parser.add_argument("--peephole", choices=("v1",))
     parser.add_argument(
         "--progress-server",
         default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER),
@@ -49,15 +50,23 @@ def main() -> int:
         output_dir=args.output_dir,
         phase=args.phase,
         cache_read_policy=args.cache_read_policy,
+        peephole_version=args.peephole,
         progress_callback=reporter.report,
     )
     exact = report["exact_pc"]
+    peephole = report.get("peephole")
+    b4 = (
+        f" b4_exact={peephole['rewritten']['exact_pcs']}/"
+        f"{peephole['exact_pc_denominator']}"
+        if peephole is not None else ""
+    )
     print(
         f"sr-a5-{args.phase}={report['decision']} "
         f"exact_pc={exact['accepted_numerator']}/{report['planned_exact_pc']} "
         f"instances={report['instances']}/{report['planned_instances']} "
         f"shards={report['executed_shards']}/{report['planned_shards']} "
         f"cache_hits={report['cache']['hits']} mismatches={report['mismatch_records']}"
+        f"{b4}"
     )
     return 0 if report["decision"] == "PASS" else 1
 

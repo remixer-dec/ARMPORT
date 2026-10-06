@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Run the SR-B3 ARM32 source-child contract canary without status polling."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import struct
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from armport.progress_reporting import ProgressReporter
+from armport.sr_verify_fn import (
+    SR_FUNCTION_INTERCEPT_FUNCTION,
+    SR_FUNCTION_INTERCEPT_IMPORT,
+    SR_FUNCTION_INTERCEPT_SENTINEL,
+    SR_FUNCTION_INTERCEPT_SVC,
+    SR_FUNCTION_PAGE_EXECUTE,
+    SR_FUNCTION_PAGE_READ,
+    SrFunctionBatch,
+    SrFunctionHttpClient,
+    SrFunctionIntercept,
+    SrFunctionPage,
+    encode_function_batch,
+)
+
+
+DEFAULT_ENDPOINT = "http://192.168.172.153:49321"
+DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
+FUNCTION_PAGE = 0x1400_1000
+TARGET = 0x1400_1800
+SENTINEL = 0x0001_0000
+IMPORT = FUNCTION_PAGE + 0x1000
+STACK = 0x1801_0000
+HEAP = 0x2800_0000
+
+
+def parser() -> argparse.ArgumentParser:
+    value = argparse.ArgumentParser(description=__doc__)
+    value.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
+    value.add_argument("--auth-token-env", default="ARMPORT_TOKEN")
+    value.add_argument("--cache", type=Path, required=True)
+    value.add_argument("-o", "--output-dir", type=Path, required=True)
+    value.add_argument(
+        "--workers", type=int, default=1,
+        help="concurrent fresh function children (default: 1)",
+    )
+    value.add_argument(
+        "--progress-server",
+        default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER),
+    )
+    value.add_argument(
+        "--remote-progress", action=argparse.BooleanOptionalAction, default=True,
+    )
+    return value
+
+
+def page(address: int, code: bytes = b"") -> SrFunctionPage:
+    contents = bytearray(4096)
+    contents[:len(code)] = code
+    return SrFunctionPage(
+        address,
+        bytes(contents),
+        permissions=SR_FUNCTION_PAGE_READ | SR_FUNCTION_PAGE_EXECUTE,
+    )
+
+
+def branch_word(source: int, target: int, *, link: bool) -> bytes:
+    displacement = target - (source + 8)
+    if displacement % 4 or not -(1 << 25) <= displacement < (1 << 25):
+        raise ValueError("synthetic branch is out of range")
+    word = (0xEB000000 if link else 0xEA000000) | ((displacement >> 2) & 0xFFFFFF)
+    return struct.pack("<I", word)
+
+
+def batch(
+    function_id: int,
+    code: bytes,
+    intercepts: tuple[SrFunctionIntercept, ...],
+    call_returns: tuple[int, ...] = (),
+) -> bytes:
+    pages = [page(SENTINEL)]
+    if any(item.guest_address == IMPORT for item in intercepts):
+        pages.append(page(IMPORT))
+    pages.extend((
+        page(FUNCTION_PAGE, code),
+        SrFunctionPage(STACK, None, size=4096),
+        SrFunctionPage(HEAP, None, size=4096),
+    ))
+    return encode_function_batch(SrFunctionBatch(
+        function_id=function_id,
+        function_entry=FUNCTION_PAGE,
+        function_low=FUNCTION_PAGE,
+        function_high=FUNCTION_PAGE + len(code),
+        return_sentinel=SENTINEL,
+        vector_seed=0xB300_0000_0000_0000 + function_id,
+        first_vector_index=0,
+        vector_count=8,
+        pages=tuple(sorted(pages, key=lambda item: item.guest_address)),
+        intercepts=tuple(sorted(intercepts, key=lambda item: (item.guest_address, item.isa))),
+        call_returns=call_returns,
+        stack_low=STACK,
+        stack_high=STACK + 4096,
+        heap_low=HEAP,
+        heap_high=HEAP + 4096,
+        max_events_per_vector=8,
+    ))
+
+
+def canaries() -> tuple[tuple[str, bytes, tuple[str, ...]], ...]:
+    sentinel = SrFunctionIntercept(
+        SENTINEL, 1, SR_FUNCTION_INTERCEPT_SENTINEL, SENTINEL,
+    )
+    target = SrFunctionIntercept(
+        TARGET, 1, SR_FUNCTION_INTERCEPT_FUNCTION, TARGET,
+    )
+    imported = SrFunctionIntercept(
+        IMPORT, 1, SR_FUNCTION_INTERCEPT_IMPORT, IMPORT,
+    )
+    svc = SrFunctionIntercept(
+        FUNCTION_PAGE + 4, 1, SR_FUNCTION_INTERCEPT_SVC, FUNCTION_PAGE + 4,
+    )
+    add_return = bytes.fromhex("010080e21eff2fe1")
+    call_code = (
+        bytes.fromhex("00402de9")
+        + branch_word(FUNCTION_PAGE + 4, TARGET, link=True)
+        + bytes.fromhex("010080e20080bde8")
+    )
+    tail_code = branch_word(FUNCTION_PAGE, TARGET, link=False)
+    svc_import_code = (
+        bytes.fromhex("00402de9000000ef")
+        + branch_word(FUNCTION_PAGE + 8, IMPORT, link=True)
+        + bytes.fromhex("0080bde8")
+    )
+    return (
+        ("return", batch(1, add_return, (sentinel,)), ("return",)),
+        (
+            "call",
+            batch(2, call_code, (sentinel, target), (FUNCTION_PAGE + 8,)),
+            ("call", "return"),
+        ),
+        ("tail", batch(3, tail_code, (sentinel, target)), ("tail_call", "return")),
+        (
+            "svc-import",
+            batch(
+                4,
+                svc_import_code,
+                (sentinel, imported, svc),
+                (FUNCTION_PAGE + 12,),
+            ),
+            ("svc", "import", "return"),
+        ),
+    )
+
+
+def main() -> int:
+    args = parser().parse_args()
+    token = os.environ.get(args.auth_token_env)
+    if not token:
+        raise SystemExit(f"missing {args.auth_token_env}")
+    if args.output_dir.exists() and any(args.output_dir.iterdir()):
+        raise SystemExit(f"output namespace is not empty: {args.output_dir}")
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    reporter = (
+        ProgressReporter(script_name="sr-function-worker-canary", server=args.progress_server)
+        if args.remote_progress else None
+    )
+    client = SrFunctionHttpClient(
+        args.endpoint, token, args.cache, cache_read_policy="fresh",
+    )
+    if not 1 <= args.workers <= client.max_concurrency:
+        raise SystemExit(
+            f"--workers must be between 1 and advertised maximum {client.max_concurrency}"
+    )
+    values = canaries()
+    progress_lock = threading.Lock()
+    case_progress = [0.0] * len(values)
+
+    def execute_canary(value: tuple[int, tuple[str, bytes, tuple[str, ...]]]):
+        index, (label, encoded, expected) = value
+
+        def progress(event, *, offset=index):
+            if reporter is None:
+                return None
+            value = dict(event)
+            value["stage"] = f"sr-b3-canary:{label}:{value.get('phase', '')}"
+            with progress_lock:
+                case_progress[offset] = max(
+                    case_progress[offset], float(value.get("progress", 0.0)),
+                )
+                value["total_progress_all_tasks"] = sum(case_progress) / len(values)
+                return reporter.report(value)
+
+        result, hit, seconds = client.execute(
+            encoded, run_label=f"sr-b3-{label}", progress_callback=progress,
+        )
+        sequences = {tuple(event.kind for event in item.events) for item in result.results}
+        decision = result.status == 0 and result.vector_runs == 8 and sequences == {expected}
+        return {
+            "label": label,
+            "decision": "PASS" if decision else "FAIL",
+            "vectors": result.vector_runs,
+            "event_sequences": len(sequences),
+            "cache_hit": hit,
+            "seconds": round(seconds, 6),
+        }
+
+    indexed = tuple(enumerate(values))
+    if args.workers == 1:
+        summaries = [execute_canary(value) for value in indexed]
+    else:
+        with ThreadPoolExecutor(
+            max_workers=args.workers, thread_name_prefix="sr-b3-device",
+        ) as pool:
+            summaries = list(pool.map(execute_canary, indexed))
+    decision = "PASS" if all(
+        item["decision"] == "PASS" for item in summaries
+    ) else "FAIL"
+    from armport.io import write_json
+    write_json(args.output_dir / "canary-summary.json", {
+        "schema_version": 1,
+        "decision": decision,
+        "cases": summaries,
+        "vectors": sum(item["vectors"] for item in summaries),
+        "cache_hits": sum(bool(item["cache_hit"]) for item in summaries),
+        "workers": args.workers,
+    })
+    print(
+        f"sr-b3-worker-canary={decision} cases={sum(item['decision'] == 'PASS' for item in summaries)}/4 "
+        f"vectors={sum(item['vectors'] for item in summaries)} cache_hits="
+        f"{sum(bool(item['cache_hit']) for item in summaries)} workers={args.workers}"
+    )
+    return 0 if decision == "PASS" else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

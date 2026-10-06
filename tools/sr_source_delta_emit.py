@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Re-emit a source-entry delta and its static callers; preserve other objects.
+
+This is construction for live diagnosis, never an exact-PC promotion or replay
+acceptance. Existing packet entries and outgoing entry stubs are retained.
+"""
+import argparse
+import shutil
+from collections import Counter
+from pathlib import Path
+
+from armport.errors import InputError
+from armport.extract import _a32_immediate_control_target, _thumb_immediate_control_target
+from armport.io import read_json, read_jsonl, write_json, write_jsonl
+from armport.sr_contract import get_sr_contract
+from armport.sr_function import (EmitLibrary, _Resolver, _FunctionEmitter,
+    _assemble_all, _attach_host_ranges, _strip_instruction_map_sections,
+    _write_jsonl_gz, _coverage_gate, _peephole_summary,
+    attach_landing_pads, entry_symbol, continuation_symbol,
+    load_library_functions, load_census_instances, build_function_table, pad_records, product_registry,
+    local_subroutine_targets)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('source','packets','census','ownership','baseline','output'):
+        parser.add_argument('--'+name, type=Path, required=True)
+    parser.add_argument('--library', required=True)
+    parser.add_argument('--guest-base', type=lambda s:int(s,0), required=True)
+    parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--repair-indirect-returns', action='store_true',
+        help='Statically select every old owner with an unclassified indirect jump')
+    parser.add_argument('--repair-local-subroutines', action='store_true',
+        help='Statically select closed owners with private local subroutine calls')
+    args = parser.parse_args()
+    if args.output.exists():
+        raise InputError('SR_ENTRY_DELTA: fresh output required')
+    baseline_summary = read_json(args.baseline/'emit-summary.json')
+    if baseline_summary.get('decision') != 'PASS' or baseline_summary['assembly']['failures']:
+        raise InputError('SR_ENTRY_DELTA: baseline emission failed')
+    library = EmitLibrary(args.library,args.source,args.packets,args.census,args.guest_base,args.ownership)
+    functions, plt, shared = load_library_functions(library)
+    attach_landing_pads(library,functions)
+    resolver = _Resolver(library,functions,plt,shared);resolver.build()
+    census=load_census_instances(args.census)
+    old_entries=list(read_jsonl(args.baseline/'entries.jsonl'))
+    old_map=list(read_jsonl(args.baseline/'sr-map.jsonl.gz'))
+    by_id={f.function_id:f for f in functions}
+    old_ids={r['function'] for r in old_map}
+    if not old_ids <= set(by_id):
+        raise InputError('SR_ENTRY_DELTA: existing source owners removed')
+    # Source instruction bytes must match the old map before its objects can
+    # be reused. Entries added into previously deferred bytes are separate owners.
+    source_pcs={f.function_id:{p.rva:p for p in f.pcs} for f in functions}
+    for row in old_map:
+        pc=source_pcs[row['function']].get(row['rva'])
+        if pc is None or (pc.isa,pc.size,pc.encoding.hex()) != (row['isa'],row['size'],row['encoding']):
+            raise InputError('SR_ENTRY_DELTA: existing source instruction changed')
+    added={f.ordinal for f in functions if f.function_id not in old_ids}
+    selected=set(added)
+    if args.repair_indirect_returns:
+        selected.update(by_id[r['function']].ordinal for r in old_map
+                        if r.get('transfer') == 'dispatch_jump')
+    if args.repair_local_subroutines:
+        selected.update(f.ordinal for f in functions if local_subroutine_targets(resolver,f))
+    new_targets={(rva,mode) for f in functions if f.ordinal in added for rva,mode,_ in f.entries}
+    for f in functions:
+        for pc in f.pcs:
+            target=(_a32_immediate_control_target(pc.encoding,pc.rva) if pc.isa=='A32'
+                    else _thumb_immediate_control_target(pc.encoding,pc.rva))
+            if target is not None and (target[0],'thumb' if target[1] else 'arm') in new_targets:
+                selected.add(f.ordinal)
+    for row in old_entries:
+        owner=by_id[row['function']].ordinal
+        if row['kind']=='call_target_entry':resolver.extra_entries[owner].add(row['rva'])
+        elif row['kind']=='continuation':resolver.continuations[owner].add(row['rva'])
+    registry,contract=product_registry(),get_sr_contract()
+    original_extra={k:set(v) for k,v in resolver.extra_entries.items()}
+    original_cont={k:set(v) for k,v in resolver.continuations.items()}
+    discovered=set()
+    while selected-discovered:
+        for ordinal in sorted(selected-discovered):
+            _FunctionEmitter(resolver,functions[ordinal],census,registry,contract).discover()
+            discovered.add(ordinal)
+        # A newly required entry into an old owner requires that owner's re-emission.
+        for table,original in ((resolver.extra_entries,original_extra),(resolver.continuations,original_cont)):
+            selected.update(k for k,v in table.items() if v-original.get(k,set()))
+    args.output.mkdir(parents=True);directory=args.output/'functions';directory.mkdir()
+    fresh=[];sources=[]
+    snapshot=({k:set(v) for k,v in resolver.extra_entries.items()},{k:set(v) for k,v in resolver.continuations.items()})
+    for ordinal in sorted(selected):
+        item=_FunctionEmitter(resolver,functions[ordinal],census,registry,contract,peephole_version='v1').emit()
+        source=directory/(item.symbol+'.s');source.write_text(item.text);sources.append(source)
+        fresh.extend({**row,'symbol':item.symbol} for row in item.records)
+    if snapshot!=({k:set(v) for k,v in resolver.extra_entries.items()},{k:set(v) for k,v in resolver.continuations.items()}):
+        raise InputError('SR_ENTRY_DELTA: entry fixpoint changed during emission')
+    assembly=_assemble_all(sources,assembler='aarch64-linux-gnu-as',workers=args.workers)
+    if assembly['failures']:
+        raise InputError('SR_ENTRY_DELTA: assembly failed')
+    _attach_host_ranges(directory,fresh);_strip_instruction_map_sections(directory)
+    selected_ids={functions[i].function_id for i in selected}
+    retained=[r for r in old_map if r['function'] not in selected_ids]
+    rows=retained+fresh
+    coverage=_coverage_gate(resolver,functions,rows)
+    if coverage['status']!='passed':
+        print('source-entry-delta coverage',coverage)
+        raise InputError('SR_ENTRY_DELTA: construction coverage failed')
+    for source in (args.baseline/'functions').iterdir():
+        if source.suffix in ('.s','.o') and not (directory/source.name).exists():
+            shutil.copy2(source,directory/source.name)
+    entries=[r for r in old_entries if r['function'] not in selected_ids]
+    for ordinal in sorted(selected):
+        f=functions[ordinal]
+        for rva,mode,kind in f.entries:
+            entries.append(dict(guest=resolver.guest(rva),rva=rva,mode=mode,kind=kind,symbol=entry_symbol(resolver.guest(rva)),function=f.function_id))
+        for rva in sorted(resolver.extra_entries.get(ordinal,())):
+            if rva not in resolver.entries:
+                entries.append(dict(guest=resolver.guest(rva),rva=rva,mode='arm' if resolver.pc_isa[rva]=='A32' else 'thumb',kind='call_target_entry',symbol=entry_symbol(resolver.guest(rva)),function=f.function_id))
+        for rva in sorted(resolver.continuations.get(ordinal,())):
+            entries.append(dict(guest=resolver.guest(rva),rva=rva,mode='arm' if resolver.pc_isa[rva]=='A32' else 'thumb',kind='continuation',symbol=continuation_symbol(resolver.guest(rva)),function=f.function_id))
+    entries.sort(key=lambda r:(r['guest'],r['kind']))
+    rows.sort(key=lambda r:(by_id[r['function']].ordinal,r['rva']))
+    write_jsonl(args.output/'entries.jsonl',entries);_write_jsonl_gz(args.output/'sr-map.jsonl.gz',rows)
+    old_pads=list(read_jsonl(args.baseline/'landing-pads.jsonl'))
+    pads=[r for r in old_pads if r['function'] not in selected_ids]
+    pads+=pad_records(args.library,args.guest_base,(functions[i] for i in sorted(selected) if functions[i].catch_owner),
+        {i:entry_symbol(resolver.guest(functions[i].entries[0][0])) for i in selected})
+    write_jsonl(args.output/'landing-pads.jsonl',pads)
+    write_json(args.output/'function-table.json',dict(schema='armport_sr_function_table_v1',schema_version=1,
+        library=args.library,address_basis='function_object_relative',functions=build_function_table(rows,entries,validate_nonoverlap=False)))
+    if len(list(directory.glob('*.o')))!=len(functions):
+        raise InputError('SR_ENTRY_DELTA: object count differs')
+    summary=dict(schema_version=1,library=args.library,image_base=args.guest_base,decision='PASS',
+        functions=len(functions),assembly=dict(assembled=assembly['assembled'],
+            retained_objects=len(functions)-len(selected),failures=0),coverage=coverage,
+        peephole=_peephole_summary(rows,'v1'),diagnostic_map=False,
+        reemitted_functions=len(selected),retained_functions=len(functions)-len(selected),
+        changed_owner_exact_pcs=len({r['guest_pc'] for r in fresh}),accepted_exact_pcs=0,
+        transfers=dict(Counter(r.get('transfer','') for r in rows)))
+    if summary['peephole']['top_five_gate']['decision']!='PASS':
+        summary['decision']='FAIL'
+        write_json(args.output/'emit-summary.json',summary)
+        raise InputError('SR_ENTRY_DELTA: peephole gate failed')
+    write_json(args.output/'emit-summary.json',summary)
+    print(f"source-entry-delta=PASS functions={len(functions)} reemitted={len(selected)} retained={len(functions)-len(selected)} changed_owner_pcs={summary['changed_owner_exact_pcs']} promotion=0")
+
+
+if __name__=='__main__':main()

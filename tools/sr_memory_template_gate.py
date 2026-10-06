@@ -16,7 +16,7 @@ from armport.sr_template_lint import assemble_template_batch, lint_template_text
 from armport.sr_templates_mem import MEMORY_MNEMONICS, emit_memory
 
 
-DEFAULT_PROGRESS_SERVER = "http://192.168.172.208:8765"
+DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 
 
 _CONTROL_LOADS = frozenset({
