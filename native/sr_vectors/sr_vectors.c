@@ -224,3 +224,261 @@ int sr_apply_memory_vector_profile_v1(
     }
     return 0;
 }
+
+int sr_apply_memory_vector_profile_batch_v1(
+    uint32_t profile_kind,
+    uint32_t base_register,
+    uint32_t index_register,
+    uint32_t index_value,
+    uint32_t minimum_alignment,
+    uint64_t first_index,
+    uint32_t count,
+    struct sr_exec_state_v1* states) {
+    if (count != 0U && states == NULL) return -1;
+    if (count != 0U && UINT64_MAX - first_index < (uint64_t)count - 1U) return -1;
+    for (uint32_t offset = 0U; offset < count; ++offset) {
+        if (sr_apply_memory_vector_profile_v1(
+                profile_kind,
+                base_register,
+                index_register,
+                index_value,
+                minimum_alignment,
+                first_index + offset,
+                &states[offset]) != 0) return -1;
+    }
+    return 0;
+}
+
+static uint32_t control_isa_bit(uint32_t isa_policy, uint64_t selector) {
+    if (isa_policy == SR_CONTROL_ISA_THUMB) return 1U;
+    if (isa_policy == SR_CONTROL_ISA_MIXED) return (uint32_t)(selector & UINT64_C(1));
+    return 0U;
+}
+
+int sr_apply_control_vector_profile_v1(
+    uint32_t profile_kind,
+    uint32_t register_a,
+    uint32_t register_b,
+    uint32_t isa_policy,
+    uint64_t vector_index,
+    struct sr_exec_state_v1* state) {
+    if (state == NULL || register_a >= 15U || isa_policy > SR_CONTROL_ISA_MIXED) return -1;
+    /* Targets are either 4-aligned (ARM) or 4-aligned plus one (Thumb), so a
+       BXWritePC never sees the UNPREDICTABLE bits[1:0] == 0b10 pattern. */
+    if (profile_kind == SR_CONTROL_PROFILE_REGISTER_TARGET) {
+        if (register_b != UINT32_MAX) return -1;
+        const uint64_t slots = SR_VECTOR_CONTROL_LANDING_SLOTS;
+        state->core[register_a] = SR_VECTOR_CONTROL_LANDING_BASE +
+            UINT32_C(4) * (uint32_t)(vector_index % slots) +
+            control_isa_bit(isa_policy, vector_index / slots);
+        return 0;
+    }
+    if (profile_kind == SR_CONTROL_PROFILE_TABLE_INDEX) {
+        if (register_b != UINT32_MAX || isa_policy != SR_CONTROL_ISA_ARM) return -1;
+        state->core[register_a] =
+            (uint32_t)(vector_index % SR_VECTOR_CONTROL_INDEX_VALUES);
+        return 0;
+    }
+    if (profile_kind == SR_CONTROL_PROFILE_SUM_TARGET) {
+        if (register_b >= 15U || register_b == register_a) return -1;
+        const uint64_t half = SR_VECTOR_CONTROL_LANDING_SLOTS / 2U;
+        state->core[register_a] = SR_VECTOR_CONTROL_LANDING_BASE +
+            UINT32_C(4) * (uint32_t)(vector_index % half);
+        state->core[register_b] =
+            UINT32_C(4) * (uint32_t)((vector_index / half) % half) +
+            control_isa_bit(isa_policy, vector_index / (half * half));
+        return 0;
+    }
+    return -1;
+}
+
+int sr_fill_function_memory_v1(
+    uint64_t seed,
+    uint64_t vector_index,
+    uint32_t guest_address,
+    uint8_t* output,
+    uint32_t size) {
+    if (size != 0U && output == NULL) return -1;
+    uint64_t counter = seed ^ mix64(vector_index) ^
+        mix64((uint64_t)guest_address << 1U) ^ UINT64_C(0x66756e6374696f6e);
+    uint32_t word = 0U;
+    for (uint32_t offset = 0U; offset < size; ++offset) {
+        if ((offset & 3U) == 0U) word = next32(&counter);
+        output[offset] = (uint8_t)(word >> ((offset & 3U) * 8U));
+    }
+    return 0;
+}
+
+int sr_generate_function_vector_v1(
+    uint32_t function_entry,
+    uint64_t seed,
+    uint64_t vector_index,
+    uint32_t stack_low,
+    uint32_t stack_high,
+    uint32_t heap_low,
+    uint32_t heap_high,
+    uint32_t return_sentinel,
+    struct sr_exec_state_v1* output) {
+    static const uint32_t integer_edges[] = {
+        UINT32_C(0), UINT32_C(1), UINT32_C(0xffffffff),
+        UINT32_C(0x7fffffff), UINT32_C(0x80000000),
+        UINT32_C(0x0000ffff), UINT32_C(0x00010000),
+        UINT32_C(31), UINT32_C(32), UINT32_C(33), UINT32_C(255),
+    };
+    if (output == NULL || stack_low >= stack_high || heap_low >= heap_high ||
+        stack_high - stack_low < UINT32_C(256) ||
+        heap_high - heap_low < UINT32_C(256) ||
+        (stack_low & 15U) != 0U || (stack_high & 15U) != 0U ||
+        return_sentinel == 0U) return -1;
+    memset(output, 0, sizeof(*output));
+    uint64_t counter = seed ^ mix64(vector_index) ^
+        mix64((uint64_t)function_entry << 1U) ^ UINT64_C(0x42335f766563746f);
+    for (uint32_t index = 0U; index < 15U; ++index) {
+        output->core[index] = next32(&counter);
+    }
+    for (uint32_t offset = 0U; offset < sizeof(output->vectors); offset += 4U) {
+        const uint32_t value = next32(&counter);
+        memcpy(output->vectors + offset, &value, sizeof(value));
+    }
+    /* Edge values occupy the first vectors.  Every vector also carries heap
+       and stack pointers in rotating argument registers, so random inputs do
+       not reduce the campaign to immediate faults. */
+    if (vector_index < sizeof(integer_edges) / sizeof(integer_edges[0])) {
+        for (uint32_t index = 0U; index < 13U; ++index) {
+            output->core[index] = integer_edges[
+                (vector_index + index) %
+                (sizeof(integer_edges) / sizeof(integer_edges[0]))];
+        }
+    }
+    const uint32_t heap_span = heap_high - heap_low - UINT32_C(128);
+    const uint32_t stack_span = stack_high - stack_low - UINT32_C(128);
+    const uint32_t heap_pointer = (heap_low + UINT32_C(64) +
+        (uint32_t)(mix64(vector_index ^ seed) % heap_span)) & ~UINT32_C(3);
+    const uint32_t stack_pointer_value = (stack_low + UINT32_C(64) +
+        (uint32_t)(mix64(vector_index + seed) % stack_span)) & ~UINT32_C(3);
+    output->core[(uint32_t)(vector_index % UINT64_C(4))] = heap_pointer;
+    output->core[(uint32_t)((vector_index + UINT64_C(1)) % UINT64_C(4))] =
+        stack_pointer_value;
+    output->core[13] = (stack_high - UINT32_C(128)) & ~UINT32_C(7);
+    output->core[14] = return_sentinel;
+    output->nzcv = (uint32_t)(vector_index & UINT64_C(15));
+    output->fpscr = UINT32_C(0x60000000) |
+        (uint32_t)((vector_index & UINT64_C(15)) << 22U);
+    output->q_flag = (uint32_t)((vector_index >> 4U) & UINT64_C(1));
+    output->ge_bits = (uint32_t)((vector_index >> 5U) & UINT64_C(15));
+    return 0;
+}
+
+int sr_generate_function_vector_profile_v1(
+    uint32_t profile, uint32_t function_entry, uint64_t seed, uint64_t vector_index,
+    uint32_t stack_low, uint32_t stack_high, uint32_t heap_low, uint32_t heap_high,
+    uint32_t return_sentinel, struct sr_exec_state_v1* output) {
+    if (profile != 0U && profile != SR_FUNCTION_INPUT_BOUNDED_OBJECT &&
+        profile != SR_FUNCTION_INPUT_BOUNDED_ARGUMENTS) return -1;
+    const int result = sr_generate_function_vector_v1(
+        function_entry, seed, vector_index, stack_low, stack_high,
+        heap_low, heap_high, return_sentinel, output);
+    if (result != 0 || profile == 0U) return result;
+    /* Object-first ABI fixture: an aligned zero-initialized object plus small
+       scalar arguments. No inferred C++ layout, function name, PC or result
+       is involved. Counts cannot accidentally become rotating stack pointers.
+       The broad seeded fixture remains independently selectable. */
+    static const uint32_t edges[] = {0U, 1U, 2U, 7U, 8U, 15U, 16U, 31U,
+                                    32U, 63U, 127U, 255U};
+    const uint64_t counter = mix64(seed ^ mix64(vector_index));
+    output->core[0] = (heap_low + 64U +
+        (uint32_t)(counter % (heap_high - heap_low - 128U))) & ~UINT32_C(15);
+    for (uint32_t reg = 1U; reg < 4U; ++reg) {
+        output->core[reg] = edges[(vector_index % 12U + reg - 1U) % 12U];
+    }
+    return 0;
+}
+
+int sr_fill_function_memory_profile_v1(
+    uint32_t profile, uint64_t seed, uint64_t vector_index, uint32_t guest_address,
+    uint8_t* output, uint32_t size, uint32_t heap_low, uint32_t heap_high) {
+    if (profile == 0U) return sr_fill_function_memory_v1(
+        seed, vector_index, guest_address, output, size);
+    if ((profile != SR_FUNCTION_INPUT_BOUNDED_OBJECT && profile != SR_FUNCTION_INPUT_BOUNDED_ARGUMENTS) || heap_low >= heap_high ||
+        (size != 0U && output == NULL) || guest_address > UINT32_MAX - size) return -1;
+    const uint32_t end = guest_address + size;
+    if (guest_address < heap_high && heap_low < end) {
+        if (guest_address < heap_low || end > heap_high) return -1;
+        if (size != 0U) memset(output, 0, size);
+        return 0;
+    }
+    return sr_fill_function_memory_v1(seed, vector_index, guest_address, output, size);
+}
+
+int sr_bound_function_stack_arguments_v1(
+    uint32_t profile, uint64_t vector_index, uint32_t initial_sp,
+    uint32_t guest_address, uint8_t* output, uint32_t size) {
+    if (profile == 0U || profile == SR_FUNCTION_INPUT_BOUNDED_OBJECT) return 0;
+    if (profile != SR_FUNCTION_INPUT_BOUNDED_ARGUMENTS || (initial_sp & 7U) != 0U ||
+        (uint64_t)initial_sp + 64U > UINT64_C(0x100000000) ||
+        (uint64_t)guest_address + size > UINT64_C(0x100000000) ||
+        (size != 0U && output == NULL)) return -1;
+    static const uint32_t edges[] = {0U,1U,2U,7U,8U,15U,16U,31U,32U,63U,127U,255U};
+    const uint64_t end = (uint64_t)guest_address + size;
+    const uint64_t argument_end = (uint64_t)initial_sp + 64U;
+    const uint64_t low = guest_address > initial_sp ? guest_address : initial_sp;
+    const uint64_t high = end < argument_end ? end : argument_end;
+    for (uint64_t address = low; address < high; ++address) {
+        const uint32_t offset = (uint32_t)(address - initial_sp);
+        const uint32_t value = vector_index == 0U ? 0U :
+            edges[((vector_index - 1U) % 12U + offset / 4U) % 12U];
+        output[address - guest_address] = (uint8_t)(value >> ((offset & 3U) * 8U));
+    }
+    return 0;
+}
+
+int sr_apply_abstract_callee_v1(
+    uint64_t seed,
+    uint64_t vector_index,
+    uint32_t event_index,
+    uint32_t event_kind,
+    uint32_t target,
+    struct sr_exec_state_v1* state) {
+    if (state == NULL || event_kind < SR_FUNCTION_EVENT_CALL ||
+        event_kind > SR_FUNCTION_EVENT_RETURN ||
+        event_kind == SR_FUNCTION_EVENT_RETURN) return -1;
+    uint64_t counter = seed ^ mix64(vector_index) ^
+        mix64(((uint64_t)event_index << 32U) | target) ^
+        mix64(event_kind) ^ UINT64_C(0x42335f63616c6c65);
+    state->core[0] = next32(&counter);
+    state->core[1] = next32(&counter);
+    /* Function-generator v2: full-width random results alone almost never
+       exercise boolean/sentinel exits (P(r0 == 1) = 2^-32). Mix meaningful
+       scalar edges with random results for EVERY callee shape. Keep consuming
+       both random words so caller-saved garbage retains its independent stream.
+       This schedules inputs, not success: loops without such exits still hit
+       the unchanged event bound and fail closed on both architectures. */
+    static const uint64_t result_edges[] = {
+        UINT64_C(0), UINT64_C(1), UINT64_C(0xffffffffffffffff),
+        UINT64_C(0x00000000ffffffff), UINT64_C(0x8000000000000000),
+        UINT64_C(0x7fffffffffffffff),
+    };
+    const uint32_t result_phase = (uint32_t)(mix64(
+        seed ^ mix64(vector_index) ^ mix64(target) ^ mix64(event_kind)) & UINT64_C(7));
+    const uint32_t result_slot = (event_index + result_phase) & UINT32_C(7);
+    if (result_slot < sizeof(result_edges) / sizeof(result_edges[0])) {
+        const uint64_t value = result_edges[result_slot];
+        state->core[0] = (uint32_t)value;
+        state->core[1] = (uint32_t)(value >> 32U);
+    }
+    state->core[2] = next32(&counter);
+    state->core[3] = next32(&counter);
+    state->core[12] = next32(&counter);
+    state->core[14] = next32(&counter);
+    state->nzcv = next32(&counter) & UINT32_C(15);
+    /* AAPCS-VFP caller-saved D0-D7 and D16-D31.  D8-D15 are preserved. */
+    for (uint32_t offset = 0U; offset < 64U; offset += 4U) {
+        const uint32_t value = next32(&counter);
+        memcpy(state->vectors + offset, &value, sizeof(value));
+    }
+    for (uint32_t offset = 128U; offset < sizeof(state->vectors); offset += 4U) {
+        const uint32_t value = next32(&counter);
+        memcpy(state->vectors + offset, &value, sizeof(value));
+    }
+    return 0;
+}
