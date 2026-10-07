@@ -105,6 +105,8 @@ fun main() {
     println("binary_result_vectors=PASS large_frame=1 exact_size=1 job_binding=1 header_injection_rejected=1")
     checkReferenceCaptureStorage()
     checkReferenceExit()
+    checkReferencePackage()
+    checkReferenceGlStatus()
     check(WorkerHttpConnections.retain("KEEP-ALIVE",1))
     check(!WorkerHttpConnections.retain("close",1))
     check(!WorkerHttpConnections.retain(null,1))

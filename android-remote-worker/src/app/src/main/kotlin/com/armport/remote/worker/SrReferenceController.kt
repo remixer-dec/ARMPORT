@@ -9,6 +9,8 @@ import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.os.Process
+import android.graphics.Point
+import android.view.WindowManager
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -26,9 +28,11 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipFile
 
-private const val SR_REFERENCE_PACKAGE = "com.taleworlds.mbwarband"
+private const val SR_REFERENCE_PACKAGE = "com.armport.reference.warband"
+private const val SR_REFERENCE_LEGACY_PACKAGE = "com.taleworlds.mbwarband"
 private const val SR_REFERENCE_ACTIVITY = "com.taleworlds.mbwarband.MBNativeActivity"
 private const val SR_REFERENCE_TOKEN_EXTRA = "com.armport.sr.REFERENCE_TOKEN"
+private const val SR_REFERENCE_GL_EXTRA = "com.armport.sr.GL_DIAGNOSTICS"
 private const val SR_REFERENCE_CONTROL_PORT = 49322
 private const val SR_REFERENCE_MAX_ACTIONS = 256
 private const val SR_REFERENCE_MAX_TRACE_CHUNK = 256 * 1024
@@ -36,14 +40,17 @@ private val SR_REFERENCE_LOOPBACK = InetAddress.getByAddress(byteArrayOf(127, 0,
 private class SrReferenceHandshakeFailure(val reason: String) : IllegalStateException(reason)
 private data class SrReferenceCapture(
     val trace: File, val payloads: File, val status: String,
-    val complete: Boolean, val errors: Long,
+    val complete: Boolean, val errors: Long, val gl: File? = null,
 )
 
 private data class SrReferenceSession(
     val id: String,
+    val packageName: String,
     val scenario: String,
     val token: String,
     val startedElapsedMs: Long,
+    val glRequested: Boolean = false,
+    var glStatus: SrReferenceGlStatus? = null,
     var state: String = "starting",
     var actionsSubmitted: Int = 0,
     var actionsCompleted: Int = 0,
@@ -54,6 +61,7 @@ private data class SrReferenceSession(
     var gameProcessEnded: Boolean = false,
     var gameProcess: SrReferenceProcess? = null,
     var stopStage: String? = null,
+    var frozenStatus: String? = null,
 )
 
 internal class SrReferenceController(context: Context) : AutoCloseable {
@@ -64,18 +72,33 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
     private val random = SecureRandom()
     private var session: SrReferenceSession? = null
 
+    private fun referencePackage(): String = selectReferencePackage { name ->
+        runCatching { applicationContext.packageManager.getApplicationInfo(name, 0) }.isSuccess
+    }
+
+    @Suppress("DEPRECATION")
+    private fun landscapeDisplay(): JObject {
+        val size = Point()
+        applicationContext.getSystemService(WindowManager::class.java).defaultDisplay.getRealSize(size)
+        return jObject("width" to jNumber(maxOf(size.x, size.y).toLong()),
+            "height" to jNumber(minOf(size.x, size.y).toLong()))
+    }
+
     fun active(): Boolean = synchronized(lock) {
         session?.state in setOf("starting", "running", "replaying", "stopping")
     }
 
     fun capabilities(): JObject = jObject(
-        "accessibility_ready" to jBool(SrReferenceAccessibilityService.isReady()),
+        "accessibility_ready" to jBool(SrReferenceAccessibilityService.refresh(applicationContext)),
         "max_actions" to jNumber(SR_REFERENCE_MAX_ACTIONS.toLong()),
         "max_trace_chunk_bytes" to jNumber(SR_REFERENCE_MAX_TRACE_CHUNK.toLong()),
-        "package" to jString(SR_REFERENCE_PACKAGE),
+        "package" to jString(referencePackage()),
+        "coexisting_reference_package" to jString(SR_REFERENCE_PACKAGE),
+        "landscape_display" to landscapeDisplay(),
         "schema_version" to jNumber(1),
         "trace_collection" to jString("target_loopback_proxy"),
         "post_payload_collection" to jBool(true),
+        "gl_diagnostic_collection" to jBool(true),
         "async_session_control" to jBool(true),
         "stop_preserves_capture_and_exits_game" to jBool(true),
         "game_exit_verification" to jString("authenticated_pid_absence"),
@@ -84,11 +107,11 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
 
     // Read-only preflight: never launch, grant permissions, or inspect game data.
     @Suppress("DEPRECATION")
-    private fun installationStatus(): JObject {
+    private fun installationStatus(packageName: String = referencePackage()): JObject {
         val manager = applicationContext.packageManager
-        val application = runCatching { manager.getApplicationInfo(SR_REFERENCE_PACKAGE, 0) }.getOrNull()
+        val application = runCatching { manager.getApplicationInfo(packageName, 0) }.getOrNull()
         val activity = runCatching {
-            manager.getActivityInfo(ComponentName(SR_REFERENCE_PACKAGE, SR_REFERENCE_ACTIVITY), PackageManager.GET_META_DATA)
+            manager.getActivityInfo(ComponentName(packageName, SR_REFERENCE_ACTIVITY), PackageManager.GET_META_DATA)
         }.getOrNull()
         val library = activity?.metaData?.getString("android.app.lib_name")
         val apk = application?.sourceDir?.let(::File)
@@ -102,20 +125,21 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
             "native_library" to (library?.let(::jString) ?: JNull),
             "native_library_packaged" to (libraryPackaged?.let(::jBool) ?: JNull),
             "read_external_storage_granted" to jBool(application != null &&
-                manager.checkPermission("android.permission.READ_EXTERNAL_STORAGE", SR_REFERENCE_PACKAGE) == PackageManager.PERMISSION_GRANTED),
+                manager.checkPermission("android.permission.READ_EXTERNAL_STORAGE", packageName) == PackageManager.PERMISSION_GRANTED),
             "write_external_storage_granted" to jBool(application != null &&
-                manager.checkPermission("android.permission.WRITE_EXTERNAL_STORAGE", SR_REFERENCE_PACKAGE) == PackageManager.PERMISSION_GRANTED),
+                manager.checkPermission("android.permission.WRITE_EXTERNAL_STORAGE", packageName) == PackageManager.PERMISSION_GRANTED),
         )
     }
 
     fun status(): JObject {
+        val accessibilityReady = SrReferenceAccessibilityService.refresh(applicationContext)
         val current = synchronized(lock) { session }
             ?: return jObject(
-                "accessibility_ready" to jBool(SrReferenceAccessibilityService.isReady()),
+                "accessibility_ready" to jBool(accessibilityReady),
                 "session" to JNull,
                 "reference_installation" to installationStatus(),
             )
-        val target = current.capture?.status ?: if (current.state == "running" || current.state == "replaying")
+        val target = current.capture?.status ?: current.frozenStatus ?: if (current.state == "running" || current.state == "replaying")
             runCatching { targetCommand(current, "STATUS") }.getOrNull() else null
         return synchronized(lock) { sessionObject(current, target) }
     }
@@ -123,7 +147,11 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
     fun start(body: ByteArray): JObject {
         val request = parseCanonicalJson(body, "SR reference session", WorkerConfig.maxRequestBytes.toInt())
         val suppliedId = request.values.containsKey("session_id")
-        request.exactKeys(if (suppliedId) setOf("scenario", "session_id") else setOf("scenario"))
+        val fields = mutableSetOf("scenario")
+        if (suppliedId) fields.add("session_id")
+        val glRequested = request.values.containsKey("gl_diagnostics") && request.bool("gl_diagnostics")
+        if (request.values.containsKey("gl_diagnostics")) fields.add("gl_diagnostics")
+        request.exactKeys(fields)
         val scenario = request.string("scenario", 64)
         if (!scenario.matches(Regex("[A-Za-z0-9._-]+"))) {
             throw ProtocolFailure("PROTOCOL_FIELD_INVALID", "scenario label is invalid")
@@ -131,9 +159,11 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
         val tokenBytes = ByteArray(32).also(random::nextBytes)
         val current = SrReferenceSession(
             id = if (suppliedId) request.string("session_id", 64) else "reference-%08d".format(nextSession.getAndIncrement()),
+            packageName = referencePackage(),
             scenario = scenario,
             token = tokenBytes.hex(),
             startedElapsedMs = SystemClock.elapsedRealtime(),
+            glRequested = glRequested,
         )
         if (!current.id.matches(Regex("reference-[A-Za-z0-9_-]+"))) {
             throw ProtocolFailure("PROTOCOL_FIELD_INVALID", "reference session identity is invalid")
@@ -155,20 +185,26 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
                 Thread.sleep(1_000L)
             }
             val activityManager = applicationContext.getSystemService(ActivityManager::class.java)
-            activityManager.killBackgroundProcesses(SR_REFERENCE_PACKAGE)
+            activityManager.killBackgroundProcesses(current.packageName)
             Thread.sleep(750L)
             val launch = Intent().apply {
-                component = ComponentName(SR_REFERENCE_PACKAGE, SR_REFERENCE_ACTIVITY)
+                component = ComponentName(current.packageName, SR_REFERENCE_ACTIVITY)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                 putExtra(SR_REFERENCE_TOKEN_EXTRA, current.token)
+                putExtra(SR_REFERENCE_GL_EXTRA, current.glRequested)
             }
             synchronized(lock) { current.startupStage = "activity_launch" }
             applicationContext.startActivity(launch)
             synchronized(lock) { current.startupStage = "target_handshake" }
             targetStart(current)
-            val gameUid = applicationContext.packageManager.getApplicationInfo(SR_REFERENCE_PACKAGE, 0).uid
+            val gameUid = applicationContext.packageManager.getApplicationInfo(current.packageName, 0).uid
             val process = parseReferenceProcess(targetCommand(current, "PROCESS"), gameUid, Process.myPid())
             synchronized(lock) { current.gameProcess = process }
+            if (current.glRequested) {
+                val gl = parseReferenceGlStatus(targetCommand(current, "GL_STATUS"))
+                check(gl.enabled && !gl.complete && gl.errors == 0L) { "GL diagnostic reference required" }
+                synchronized(lock) { current.glStatus = gl }
+            }
             synchronized(lock) { current.startupStage = "target_status" }
             val target = targetCommand(current, "STATUS")
             if (target.trim().split(' ').size != 5) throw IllegalStateException("capture status is invalid")
@@ -241,23 +277,38 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
                     throw IllegalStateException("freeze status is invalid")
                 val traceBytes = fields[1].toLong()
                 if (traceBytes !in 64..(512L * 1024 * 1024)) throw IllegalStateException("trace size is invalid")
+                synchronized(lock) { current.frozenStatus = target }
                 val directory = File(applicationContext.filesDir, "sr-reference/${current.id}")
                 if (!directory.mkdirs()) throw IllegalStateException("fresh capture directory required")
                 val trace = File(directory, "capture.trace")
                 val payloads = File(directory, "capture.payload")
                 synchronized(lock) { current.stopStage = "retain_trace" }
                 retainReferenceStream(trace, traceBytes, 512L * 1024 * 1024, SR_REFERENCE_MAX_TRACE_CHUNK) {
-                    offset, length -> targetRead(current, offset, length, false)
+                    offset, length -> targetRead(current, offset, length, "trace")
                 }
                 synchronized(lock) { current.stopStage = "retain_payloads" }
                 val payload = retainReferenceStream(payloads, null, 64L * 1024 * 1024, SR_REFERENCE_MAX_TRACE_CHUNK) {
-                    offset, length -> targetRead(current, offset, length, true)
+                    offset, length -> targetRead(current, offset, length, "payloads")
+                }
+                var glFile: File? = null
+                if (current.glRequested) {
+                    synchronized(lock) { current.stopStage = "retain_gl" }
+                    val gl = parseReferenceGlStatus(targetCommand(current, "GL_STATUS"))
+                    synchronized(lock) { current.glStatus = gl }
+                    check(gl.enabled) { "GL diagnostics not enabled" }
+                    glFile = File(directory, "capture.gl")
+                    val retained = retainReferenceStream(glFile, null, 64L * 1024 * 1024, SR_REFERENCE_MAX_TRACE_CHUNK) {
+                        offset, length -> targetRead(current, offset, length, "gl")
+                    }
+                    val retainedStatus = retainedReferenceGlStatus(gl, retained)
+                    synchronized(lock) { current.glStatus = retainedStatus }
                 }
                 synchronized(lock) {
-                    current.capture = SrReferenceCapture(trace, payloads, target, payload.complete, payload.errors)
+                    current.capture = SrReferenceCapture(trace, payloads, target, payload.complete, payload.errors, glFile)
                 }
             }
-            // Both frozen streams are durable BEFORE the only game-process exit.
+            // All requested frozen bytes, including rejected prefixes, are
+            // durable BEFORE the only game-process exit. No acceptance here.
             synchronized(lock) { current.stopStage = "game_exit" }
             val process = current.gameProcess ?: throw IllegalStateException("reference process identity unavailable")
             if (targetCommand(current, "EXIT") != "OK") throw IllegalStateException("game exit rejected")
@@ -283,7 +334,7 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
         request.exactKeys(if (hasStream) setOf("length", "offset", "session_id", "stream")
                           else setOf("length", "offset", "session_id"))
         val stream = if (hasStream) request.string("stream", 8) else "trace"
-        if (stream != "trace" && stream != "payloads")
+        if (stream !in setOf("trace", "payloads", "gl"))
             throw ProtocolFailure("PROTOCOL_FIELD_INVALID", "unknown capture stream")
         val offset = request.number("offset")
         val length = request.number("length", 1L)
@@ -299,19 +350,24 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
         }
         val capture = current.capture ?: throw ProtocolFailure("SR_REFERENCE_STATE_INVALID", "capture was not retained")
         val payloads = stream == "payloads"
-        val file = if (payloads) capture.payloads else capture.trace
+        val file = when (stream) {
+            "payloads" -> capture.payloads
+            "gl" -> capture.gl ?: throw ProtocolFailure("SR_REFERENCE_STATE_INVALID", "GL diagnostics were not requested")
+            else -> capture.trace
+        }
         val total = file.length()
         val count = minOf(length, (total - offset).coerceAtLeast(0)).toInt()
         val bytes = ByteArray(count)
         RandomAccessFile(file, "r").use { input -> input.seek(offset); input.readFully(bytes) }
-        val chunk = SrReferenceChunk(bytes, total, capture.complete, capture.errors)
+        val glStatus = if (stream == "gl") current.glStatus else null
+        val chunk = SrReferenceChunk(bytes, total, glStatus?.complete ?: capture.complete, glStatus?.errors ?: capture.errors)
         val fields = linkedMapOf<String, JValue>(
             "data_hex" to jString(chunk.bytes.hex()),
             "length" to jNumber(chunk.bytes.size.toLong()),
             "offset" to jNumber(offset),
             "session_id" to jString(current.id),
         )
-        if (stream == "payloads") {
+        if (stream != "trace") {
             fields["total_bytes"] = jNumber(chunk.total)
             fields["complete"] = jBool(chunk.complete)
             fields["capture_errors"] = jNumber(chunk.errors)
@@ -418,17 +474,21 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
             )
         } else JNull
         return jObject(
-            "accessibility_ready" to jBool(SrReferenceAccessibilityService.isReady()),
+            "accessibility_ready" to jBool(SrReferenceAccessibilityService.refresh(applicationContext)),
             "actions_completed" to jNumber(current.actionsCompleted.toLong()),
             "actions_submitted" to jNumber(current.actionsSubmitted.toLong()),
             "failure" to (current.failure?.let(::jString) ?: JNull),
             "failure_reason" to (current.failureReason?.let(::jString) ?: JNull),
             "startup_stage" to jString(current.startupStage),
-            "reference_installation" to installationStatus(),
+            "reference_installation" to installationStatus(current.packageName),
             "scenario" to jString(current.scenario),
             "session_id" to jString(current.id),
             "state" to jString(current.state),
             "game_process_ended" to jBool(current.gameProcessEnded),
+            "gl_diagnostics" to (current.glStatus?.let { gl -> jObject(
+                "enabled" to jBool(gl.enabled), "bytes" to jNumber(gl.bytes),
+                "complete" to jBool(gl.complete), "capture_errors" to jNumber(gl.errors),
+            ) } ?: JNull),
             "stop_stage" to (current.stopStage?.let(::jString) ?: JNull),
             "trace" to trace,
         )
@@ -491,12 +551,13 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
         }
     }
 
-    private fun targetRead(current: SrReferenceSession, offset: Long, length: Int, payloads: Boolean): SrReferenceChunk {
+    private fun targetRead(current: SrReferenceSession, offset: Long, length: Int, stream: String): SrReferenceChunk {
         Socket().use { socket ->
             socket.connect(InetSocketAddress(SR_REFERENCE_LOOPBACK, SR_REFERENCE_CONTROL_PORT), 2_000)
             socket.soTimeout = 10_000
             val output = BufferedOutputStream(socket.getOutputStream())
-            val command = if (payloads) "READ_PAYLOADS" else "READ"
+            val payloads = stream != "trace"
+            val command = when(stream) { "payloads" -> "READ_PAYLOADS"; "gl" -> "READ_GL"; else -> "READ" }
             output.write("${current.token} $command $offset $length\n".toByteArray(Charsets.US_ASCII))
             output.flush()
             val input = BufferedInputStream(socket.getInputStream())

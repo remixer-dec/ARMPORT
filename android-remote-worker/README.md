@@ -76,6 +76,14 @@ Both updated APKs are required for asynchronous control/automatic game exit.
 Worker rebuilds preserve the reference APK in the canonical remote debug handoff
 directory; no alternate installation path is used.
 
+V1's plain reference is a separate `com.armport.reference.warband` package
+(`sr-v1-plain-reference-payload.apk`) with the unchanged engine-facing Java
+class and original ARM32 libraries. Install it beside the parallel game and
+grant storage access. Updated workers prefer this package when installed and
+freeze that selection for the session; otherwise legacy reference routing
+remains available. Capabilities report the selected package. Worker builds
+preserve every non-worker APK in the canonical handoff using hardlinks.
+
 The SR oracle endpoints report the independent `a32_instance_batch_v1`
 native-child probe. Once that probe is `READY`, the worker exposes the separate
 `/v1/sr-oracle/jobs` route. Admission requires the frozen fmodex accepted-only
@@ -561,3 +569,17 @@ directory for each qualification/recovery pair; do not reuse expired jobs after
 a longer break.
 A missing or incompatible device remains unavailable or unverified; it does
 not qualify an AArch64 target or 16-KB Android behavior.
+
+Reference sessions may opt into a separate original-game GL diagnostic stream
+with `gl_diagnostics: true`. This requires the diagnostic reference APK; the
+worker rejects a missing/inactive stream. Frozen GL bytes are retained durably
+before game EXIT and retrieved through the existing chunk endpoint with
+`stream: "gl"`. The 64 MiB limit and stable finalized metadata are checked;
+failed prefixes remain available as rejected artifacts. Existing sessions and
+E1/payload formats remain compatible. Building these APKs does not install them.
+
+Owner handoff naming: keep `sr-v1-plain-reference-gl-v2.apk` as the fixed
+reference APK filename in the canonical remote debug directory. Do not introduce
+a new user-facing filename for another V1 revision. Preserve old immutable
+package/evidence bytes internally before replacing a handoff. The owner confirms
+manual installation; do not infer it from a successful build.

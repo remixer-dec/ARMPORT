@@ -34,25 +34,33 @@ ANDROID_NDK_ROOT="${ANDROID_NDK_ROOT:-/workspace/android-ndk-r23}" \
 # ── Android build ─────────────────────────────────────────────────────────────
 # AGP owns the debug output directory and may remove extra APKs there. Preserve
 # the manually installed reference handoff across worker rebuilds, byte-for-byte.
-REFERENCE_HANDOFF="$ANDROID_SRC/app/build/outputs/apk/debug/sr-e2-reference.apk"
-if [ "$BUILD_TYPE" = "debug" ] && [ -f "$REFERENCE_HANDOFF" ]; then
-  REFERENCE_BACKUP="$(mktemp /tmp/armport-worker-reference.XXXXXX.apk)"
-  if ! cp "$REFERENCE_HANDOFF" "$REFERENCE_BACKUP"; then
-    rm -f "$REFERENCE_BACKUP"
-    exit 1
-  fi
+HANDOFF_DIR="$ANDROID_SRC/app/build/outputs/apk/debug"
+if [ "$BUILD_TYPE" = "debug" ] && [ -d "$HANDOFF_DIR" ]; then
+  # Preserve all immutable non-worker APK handoffs without duplicating bytes.
+  REFERENCE_BACKUP="$(mktemp -d "$SCRIPT_DIR/.handoff-backup.XXXXXX")"
+  for handoff in "$HANDOFF_DIR"/*.apk; do
+    [ -f "$handoff" ] || continue
+    case "$(basename "$handoff")" in app-*.apk) continue ;; esac
+    ln "$handoff" "$REFERENCE_BACKUP/$(basename "$handoff")"
+  done
   restore_reference_handoff() {
     build_status=$?
-    if [ ! -e "$REFERENCE_HANDOFF" ]; then
-      if ! cp "$REFERENCE_BACKUP" "$REFERENCE_HANDOFF" || ! cmp -s "$REFERENCE_BACKUP" "$REFERENCE_HANDOFF"; then
-        echo "reference-handoff=RESTORE_FAILED backup=$REFERENCE_BACKUP" >&2
-        return 1
+    mkdir -p "$HANDOFF_DIR"
+    for saved in "$REFERENCE_BACKUP"/*.apk; do
+      [ -f "$saved" ] || continue
+      target="$HANDOFF_DIR/$(basename "$saved")"
+      if [ ! -e "$target" ]; then
+        if ! ln "$saved" "$target" || ! cmp -s "$saved" "$target"; then
+          echo "reference-handoff=RESTORE_FAILED backup=$REFERENCE_BACKUP" >&2
+          return 1
+        fi
+      elif ! cmp -s "$saved" "$target"; then
+        echo "reference-handoff=EXISTING_ARTIFACT_PRESERVED backup=$REFERENCE_BACKUP" >&2
+        continue
       fi
-    elif ! cmp -s "$REFERENCE_BACKUP" "$REFERENCE_HANDOFF"; then
-      # A concurrent reference build owns its new bytes; never overwrite it.
-      echo "reference-handoff=EXISTING_ARTIFACT_PRESERVED"
-    fi
-    rm -f "$REFERENCE_BACKUP"
+      rm "$saved"
+    done
+    rmdir "$REFERENCE_BACKUP" 2>/dev/null || true
     return "$build_status"
   }
   trap restore_reference_handoff EXIT

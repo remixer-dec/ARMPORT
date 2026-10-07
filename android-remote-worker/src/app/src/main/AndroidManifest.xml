@@ -9,6 +9,7 @@
 
     <queries>
         <package android:name="com.taleworlds.mbwarband" />
+        <package android:name="com.armport.reference.warband" />
     </queries>
 
     <application
