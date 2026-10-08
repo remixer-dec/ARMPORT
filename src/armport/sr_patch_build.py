@@ -392,7 +392,7 @@ def apply_linked_mod(*, link_kit: Path, symbolizer: Path, linked: Mapping[str, P
                 expected, replacement = _bytes(row["expected"], "source preimage"), _bytes(row["replacement"], "source replacement")
                 rva = _uint(row["rva"], "source RVA", 32)
                 if row["kind"] == "literal":
-                    binding.ownership.prove(rva, len(expected))
+                    binding.ownership.prove_bytes(rva, len(expected))
                 source_edits.append((source.offset(rva, len(expected), execute=row["kind"] == "instruction"), expected, replacement))
                 if rva + len(expected) > binding.byte_count or binding.data[rva:rva + len(expected)] != expected:
                     raise InputError("SR_MOD_IMAGE_REBUILD_REQUIRED: source patch is outside the copied unrelocated prefix")

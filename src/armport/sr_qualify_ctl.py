@@ -55,6 +55,7 @@ from .sr_qualify import (
     SrQualificationRun,
     build_form_ledger,
     canonical_census_bindings,
+    qualification_census_records,
     publish_qualification_run,
     qualify_with_oracle_client,
     require_same_oracle_worker_session,
@@ -142,7 +143,7 @@ class ControlQualificationPlan:
         return sum(case.accepted_pc_count for case in self.cases)
 
 
-def build_control_qualification_plan(censuses: Sequence[Path]) -> ControlQualificationPlan:
+def build_control_qualification_plan(censuses: Sequence[Path], *, baseline_censuses: Sequence[Path] | None = None) -> ControlQualificationPlan:
     """Predeclare every accepted control and residual census instance."""
 
     registry = control_harness_registry()
@@ -154,84 +155,85 @@ def build_control_qualification_plan(censuses: Sequence[Path]) -> ControlQualifi
     unsupported_fallback_only = 0
     fallback_pc = 0
     ordinal = 0
-    for expected_library, path in _canonical_control_censuses(censuses):
-        for record in read_jsonl(path):
-            form = record.get("form_key")
-            if not isinstance(form, dict):
-                raise InputError("SR_A8_PLAN: census record has no form key")
-            family = str(form.get("base_mnemonic", "")).lower()
-            instance = TemplateInstance.from_census_record(record)
-            exemplars = record.get("exemplar_pcs")
-            if not isinstance(exemplars, list) or not exemplars or type(exemplars[0]) is not int:
-                raise InputError("SR_A8_PLAN: exemplar is malformed")
-            guest_pc = CONTROL_BINDINGS[expected_library].guest_pc(exemplars[0])
-            try:
-                decoded = decode_instance(instance, guest_pc)
-            except UnsupportedEncoding:
-                continue
-            residual = decoded.control is None and family in _RESIDUAL_AND_TRAP
-            if decoded.control is None and not residual:
-                continue
-            library = str(record.get("library", ""))
-            if library != expected_library:
-                raise InputError("SR_A8_PLAN: census mixes canonical libraries")
-            ownership = record.get("ownership_pc_counts")
-            pc_count = record.get("pc_count")
-            if not isinstance(ownership, dict) or type(pc_count) is not int:
-                raise InputError("SR_A8_PLAN: ownership is malformed")
-            fallback = ownership.get("fallback_lookup_qualified", 0)
-            if type(fallback) is not int or not 0 <= fallback <= pc_count:
-                raise InputError("SR_A8_PLAN: fallback ownership is malformed")
-            accepted = pc_count - fallback
-            fallback_pc += fallback
-            if accepted == 0:
-                if decoded.control is not None and not _supported(instance, guest_pc):
-                    unsupported_fallback_only += 1
-                continue
-            ordinal += 1
-            context = TemplateContext.create(ordinal, guest_pc=guest_pc)
-            emitted = registry.emit(instance, context)
-            if emitted.trap_code is not None:
-                if decoded.control is not None:
-                    raise InputError(
-                        f"SR_A8_PLAN: accepted control instance traps: {family} "
-                        f"{instance.encoding.hex()}"
-                    )
-                traps.append({
-                    "library": library, "isa": instance.isa,
-                    "encoding": instance.encoding.hex(), "family": family,
-                    "exemplar_pc": guest_pc, "accepted_pc_count": accepted,
-                    "reason": emitted.trap_code,
-                })
-                ordinal -= 1
-                continue
-            issues = lint_template_text(emitted)
-            if issues:
-                raise InputError(f"SR_A8_PLAN: {issues[0].reason_code}")
-            routed[family] += 1
-            template = None if residual else control_template(instance, context)
-            case_plan = _case_plan(instance, template, decoded, guest_pc, ordinal)
-            condition = _condition_code(instance.it_cond)
-            pads = () if template is None else harness_binding(template, ordinal)[1]
-            case = SrQualificationCase(
-                instance_id=ordinal,
-                guest_pc=guest_pc,
-                vector_seed=(0xA800_0000_0000_0000 + ordinal * 0x10001) & 0xFFFF_FFFF_FFFF_FFFF,
-                vector_count=INSTANCE_VECTORS,
-                template_instance=instance,
-                form_key=dict(form),
-                accepted_pc_count=accepted,
-                fallback_pc_count=fallback,
-                it_condition_code=condition,
-                it_mask=8 if condition is not None else 0,
-                oracle_landings=case_plan.oracle_landings,
-                host_landings=pads,
-                memory_vector_profile=case_plan.memory_profile,
-                control_vector_profile=case_plan.control_profile,
-            )
-            cases.append(case)
-            shapes[ordinal] = case_plan.shape
-            extra_pages[ordinal] = case_plan.pages
+    for expected_library, record in qualification_census_records(
+        censuses, CONTROL_BINDINGS, reason_prefix="SR_A8_PLAN", baseline_censuses=baseline_censuses,
+    ):
+        form = record.get("form_key")
+        if not isinstance(form, dict):
+            raise InputError("SR_A8_PLAN: census record has no form key")
+        family = str(form.get("base_mnemonic", "")).lower()
+        instance = TemplateInstance.from_census_record(record)
+        exemplars = record.get("exemplar_pcs")
+        if not isinstance(exemplars, list) or not exemplars or type(exemplars[0]) is not int:
+            raise InputError("SR_A8_PLAN: exemplar is malformed")
+        guest_pc = CONTROL_BINDINGS[expected_library].guest_pc(exemplars[0])
+        try:
+            decoded = decode_instance(instance, guest_pc)
+        except UnsupportedEncoding:
+            continue
+        residual = decoded.control is None and family in _RESIDUAL_AND_TRAP
+        if decoded.control is None and not residual:
+            continue
+        library = str(record.get("library", ""))
+        if library != expected_library:
+            raise InputError("SR_A8_PLAN: census mixes canonical libraries")
+        ownership = record.get("ownership_pc_counts")
+        pc_count = record.get("pc_count")
+        if not isinstance(ownership, dict) or type(pc_count) is not int:
+            raise InputError("SR_A8_PLAN: ownership is malformed")
+        fallback = ownership.get("fallback_lookup_qualified", 0)
+        if type(fallback) is not int or not 0 <= fallback <= pc_count:
+            raise InputError("SR_A8_PLAN: fallback ownership is malformed")
+        accepted = pc_count - fallback
+        fallback_pc += fallback
+        if accepted == 0:
+            if decoded.control is not None and not _supported(instance, guest_pc):
+                unsupported_fallback_only += 1
+            continue
+        ordinal += 1
+        context = TemplateContext.create(ordinal, guest_pc=guest_pc)
+        emitted = registry.emit(instance, context)
+        if emitted.trap_code is not None:
+            if decoded.control is not None:
+                raise InputError(
+                    f"SR_A8_PLAN: accepted control instance traps: {family} "
+                    f"{instance.encoding.hex()}"
+                )
+            traps.append({
+                "library": library, "isa": instance.isa,
+                "encoding": instance.encoding.hex(), "family": family,
+                "exemplar_pc": guest_pc, "accepted_pc_count": accepted,
+                "reason": emitted.trap_code,
+            })
+            ordinal -= 1
+            continue
+        issues = lint_template_text(emitted)
+        if issues:
+            raise InputError(f"SR_A8_PLAN: {issues[0].reason_code}")
+        routed[family] += 1
+        template = None if residual else control_template(instance, context)
+        case_plan = _case_plan(instance, template, decoded, guest_pc, ordinal)
+        condition = _condition_code(instance.it_cond)
+        pads = () if template is None else harness_binding(template, ordinal)[1]
+        case = SrQualificationCase(
+            instance_id=ordinal,
+            guest_pc=guest_pc,
+            vector_seed=(0xA800_0000_0000_0000 + ordinal * 0x10001) & 0xFFFF_FFFF_FFFF_FFFF,
+            vector_count=INSTANCE_VECTORS,
+            template_instance=instance,
+            form_key=dict(form),
+            accepted_pc_count=accepted,
+            fallback_pc_count=fallback,
+            it_condition_code=condition,
+            it_mask=8 if condition is not None else 0,
+            oracle_landings=case_plan.oracle_landings,
+            host_landings=pads,
+            memory_vector_profile=case_plan.memory_profile,
+            control_vector_profile=case_plan.control_profile,
+        )
+        cases.append(case)
+        shapes[ordinal] = case_plan.shape
+        extra_pages[ordinal] = case_plan.pages
     representative_forms: set[str] = set()
     planned: list[SrQualificationCase] = []
     for case in cases:

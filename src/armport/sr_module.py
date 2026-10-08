@@ -919,7 +919,7 @@ def build_product_link_kit(
         _copy_file(runtime / name, include / name)
     runtime_kit = kit / "runtime"
     for name in (
-        "sr_log.c", "sr_window.c", "sr_heap.c", "sr_thread.c", "sr_dispatch.c",
+        "sr_log.c", "sr_live.c", "sr_window.c", "sr_heap.c", "sr_thread.c", "sr_dispatch.c",
         "sr_ehabi.c", "sr_trap.c", "sr_init.c", "sr_runtime_layout.c", "sr_entry.S",
         "sr_stubs.S", "sr_library_ctor.c", "sr_lookup_forwarders.S", "sr_runtime.h",
         "sr_runtime_internal.h",
@@ -941,6 +941,7 @@ def build_product_link_kit(
         "libraries": list(product_libraries),
         "product": dict(product),
         "translated_objects": object_counts,
+        "translated_text_only": True,
         "tables": summaries,
         "direct_imports": direct_counts,
         "trampoline_slots": {
@@ -973,6 +974,50 @@ def build_product_link_kit(
         total=len(product_libraries),
     )
     return {**manifest, "linux": linux}
+
+
+def _audit_translated_text_bounds(elf: ELFFile, translated: Path, tag: str) -> None:
+    """Prove that generated-code markers exclude every native function.
+
+    Read accepted object symbols as the authority rather than guessing native
+    ownership from names or interpreting bytes after an unowned BRK.
+    """
+    table = elf.get_section_by_name('.symtab')
+    if table is None or not translated.is_file():
+        raise InputError('SR_MODULE_TEXT_BOUNDS: missing linked or accepted symbols')
+    symbols = list(table.iter_symbols())
+    def marker(suffix: str) -> int:
+        matches = [int(s['st_value']) for s in symbols
+                   if s.name == f'sr_{tag}_text_{suffix}' and s['st_shndx'] != 'SHN_UNDEF']
+        if len(matches) != 1:
+            raise InputError('SR_MODULE_TEXT_BOUNDS: marker absent or ambiguous')
+        return matches[0]
+    low, high = marker('begin'), marker('end')
+    if low >= high:
+        raise InputError('SR_MODULE_TEXT_BOUNDS: empty translated extent')
+    with translated.open('rb') as stream:
+        source = ELFFile(stream)
+        source_symbols = source.get_section_by_name('.symtab')
+        if source_symbols is None:
+            raise InputError('SR_MODULE_TEXT_BOUNDS: accepted object symbols absent')
+        accepted = {s.name for s in source_symbols.iter_symbols()
+                    if s['st_info']['type'] == 'STT_FUNC' and isinstance(s['st_shndx'], int)
+                    and source.get_section(s['st_shndx'])['sh_flags'] & 4}
+    found = set()
+    for symbol in symbols:
+        if symbol['st_info']['type'] != 'STT_FUNC' or not isinstance(symbol['st_shndx'], int):
+            continue
+        start = int(symbol['st_value']); end = start + int(symbol['st_size'])
+        inside = low <= start < high
+        overlaps = inside or (start < high and end > low)
+        if symbol.name in accepted:
+            if not inside or end > high:
+                raise InputError('SR_MODULE_TEXT_BOUNDS: accepted function outside translated extent')
+            found.add(symbol.name)
+        elif overlaps:
+            raise InputError('SR_MODULE_TEXT_BOUNDS: native function inside translated extent')
+    if found != accepted:
+        raise InputError('SR_MODULE_TEXT_BOUNDS: accepted function missing from linked image')
 
 
 def audit_product_link(
@@ -1026,6 +1071,14 @@ def audit_product_link(
             reasons[str(item["code"])] += 1
         with path.open("rb") as handle:
             elf = ELFFile(handle)
+            if manifest.get('translated_text_only'):
+                try:
+                    _audit_translated_text_bounds(
+                        elf, manifest_path.parent / 'libraries' / safe_library_name(library_name) / 'translated.o',
+                        records[library_name]['tag'],
+                    )
+                except InputError:
+                    reasons['translated_text_extent'] += 1
             sections = {section.name for section in elf.iter_sections()}
             if ".sr_map" in sections:
                 reasons["instruction_map_shipped"] += 1
@@ -1327,7 +1380,7 @@ def build_linux_flavor(link_kit: Path, output: Path) -> dict[str, Any]:
 
     runtime_objects: list[Path] = []
     for name in (
-        "sr_log.c", "sr_window.c", "sr_heap.c", "sr_thread.c", "sr_dispatch.c",
+        "sr_log.c", "sr_live.c", "sr_window.c", "sr_heap.c", "sr_thread.c", "sr_dispatch.c",
         "sr_ehabi.c", "sr_trap.c", "sr_init.c", "sr_runtime_layout.c", "sr_entry.S",
     ):
         target = objects / f"runtime-{Path(name).stem}.o"
@@ -1415,8 +1468,9 @@ def build_linux_flavor(link_kit: Path, output: Path) -> dict[str, Any]:
             "-Wl,--build-id=none", f"-Wl,-soname,{library_name}",
             f"-Wl,--version-script={version_script}",
             str(directory / "text-begin.o"), str(directory / "translated.o"),
+            str(directory / "text-end.o"),
             str(directory / "direct-imports.o"), *map(str, owner_objects[safe]),
-            str(directory / "text-end.o"), str(directory / "tables.o"),
+            str(directory / "tables.o"),
             str(control_objects[safe]), str(common_objects["sr_stubs.S"]),
             str(common_objects["sr_library_ctor.c"]),
         ]

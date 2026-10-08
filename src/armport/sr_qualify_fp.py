@@ -24,7 +24,8 @@ from .sr_device_oracle import (
     SR_ORACLE_PAGE_WRITE,
     SrOraclePage,
 )
-from .sr_peephole import PeepholeTemplateRegistry, qualification_summary
+from .sr_range_optimizer import _legacy_optimizer_keywords
+from .sr_range_optimizer import RangeOptimizerTemplateRegistry, qualification_summary
 from .sr_qualify import (
     SrOracleHttpClient,
     SrQualificationCase,
@@ -32,6 +33,7 @@ from .sr_qualify import (
     SrQualificationRun,
     build_form_ledger,
     canonical_census_bindings,
+    qualification_census_records,
     publish_qualification_run,
     qualify_with_oracle_client,
     require_same_oracle_worker_session,
@@ -90,72 +92,70 @@ class FpQualificationPlan:
         return sum(case.accepted_pc_count for case in self.cases)
 
 
-def build_fp_qualification_plan(censuses: Sequence[Path]) -> FpQualificationPlan:
+def build_fp_qualification_plan(censuses: Sequence[Path], *, baseline_censuses: Sequence[Path] | None = None) -> FpQualificationPlan:
     """Predeclare every accepted A7 instance before any device execution."""
 
     raw_cases: list[SrQualificationCase] = []
     fallback_pc = 0
     ordinal = 0
     registry = fp_template_registry()
-    selected = canonical_census_bindings(
-        censuses, FP_BINDINGS, reason_prefix="SR_A7_PLAN",
-    )
-    for expected_library, path in selected:
-        for record in read_jsonl(path):
-            form = record.get("form_key")
-            if not isinstance(form, dict):
-                raise InputError("SR_A7_PLAN: census record has no form key")
-            mnemonic = str(form.get("base_mnemonic", "")).lower()
-            if mnemonic not in FP_MNEMONICS:
-                continue
-            library = str(record.get("library", ""))
-            if library != expected_library:
-                raise InputError("SR_A7_PLAN: census mixes admitted libraries")
-            ownership = record.get("ownership_pc_counts")
-            pc_count = record.get("pc_count")
-            if not isinstance(ownership, dict) or type(pc_count) is not int:
-                raise InputError("SR_A7_PLAN: ownership is malformed")
-            fallback = ownership.get("fallback_lookup_qualified", 0)
-            if type(fallback) is not int or not 0 <= fallback <= pc_count:
-                raise InputError("SR_A7_PLAN: fallback ownership is malformed")
-            accepted = pc_count - fallback
-            fallback_pc += fallback
-            if accepted == 0:
-                continue
-            exemplars = record.get("exemplar_pcs")
-            if not isinstance(exemplars, list) or not exemplars or type(exemplars[0]) is not int:
-                raise InputError("SR_A7_PLAN: exemplar is malformed")
-            ordinal += 1
-            guest_pc = FP_BINDINGS[expected_library].guest_pc(exemplars[0])
-            instance = TemplateInstance.from_census_record(record)
-            context = TemplateContext.create(ordinal, guest_pc=guest_pc)
-            emitted = registry.emit(instance, context)
-            if emitted.trap_code is not None:
-                raise InputError("SR_A7_PLAN: accepted FP instance emits a trap")
-            issues = lint_template_text(emitted)
-            if issues:
-                raise InputError(f"SR_A7_PLAN: {issues[0].reason_code}")
-            profile = _fp_memory_vector_profile(instance, context)
-            if (
-                mnemonic in FP_MEMORY_MNEMONICS
-                and fp_literal_guest_address(instance, context) is None
-                and profile is None
-            ):
-                raise InputError("SR_A7_PLAN: FP memory instance has no deterministic vector profile")
-            condition = _condition_code(instance.it_cond)
-            raw_cases.append(SrQualificationCase(
-                instance_id=ordinal,
-                guest_pc=guest_pc,
-                vector_seed=(0xA700_0000_0000_0000 + ordinal * 0x10001) & 0xFFFF_FFFF_FFFF_FFFF,
-                vector_count=INSTANCE_VECTORS,
-                template_instance=instance,
-                form_key=dict(form),
-                accepted_pc_count=accepted,
-                fallback_pc_count=fallback,
-                it_condition_code=condition,
-                it_mask=8 if condition is not None else 0,
-                memory_vector_profile=profile,
-            ))
+    for expected_library, record in qualification_census_records(
+        censuses, FP_BINDINGS, reason_prefix="SR_A7_PLAN", baseline_censuses=baseline_censuses,
+    ):
+        form = record.get("form_key")
+        if not isinstance(form, dict):
+            raise InputError("SR_A7_PLAN: census record has no form key")
+        mnemonic = str(form.get("base_mnemonic", "")).lower()
+        if mnemonic not in FP_MNEMONICS:
+            continue
+        library = str(record.get("library", ""))
+        if library != expected_library:
+            raise InputError("SR_A7_PLAN: census mixes admitted libraries")
+        ownership = record.get("ownership_pc_counts")
+        pc_count = record.get("pc_count")
+        if not isinstance(ownership, dict) or type(pc_count) is not int:
+            raise InputError("SR_A7_PLAN: ownership is malformed")
+        fallback = ownership.get("fallback_lookup_qualified", 0)
+        if type(fallback) is not int or not 0 <= fallback <= pc_count:
+            raise InputError("SR_A7_PLAN: fallback ownership is malformed")
+        accepted = pc_count - fallback
+        fallback_pc += fallback
+        if accepted == 0:
+            continue
+        exemplars = record.get("exemplar_pcs")
+        if not isinstance(exemplars, list) or not exemplars or type(exemplars[0]) is not int:
+            raise InputError("SR_A7_PLAN: exemplar is malformed")
+        ordinal += 1
+        guest_pc = FP_BINDINGS[expected_library].guest_pc(exemplars[0])
+        instance = TemplateInstance.from_census_record(record)
+        context = TemplateContext.create(ordinal, guest_pc=guest_pc)
+        emitted = registry.emit(instance, context)
+        if emitted.trap_code is not None:
+            raise InputError("SR_A7_PLAN: accepted FP instance emits a trap")
+        issues = lint_template_text(emitted)
+        if issues:
+            raise InputError(f"SR_A7_PLAN: {issues[0].reason_code}")
+        profile = _fp_memory_vector_profile(instance, context)
+        if (
+            mnemonic in FP_MEMORY_MNEMONICS
+            and fp_literal_guest_address(instance, context) is None
+            and profile is None
+        ):
+            raise InputError("SR_A7_PLAN: FP memory instance has no deterministic vector profile")
+        condition = _condition_code(instance.it_cond)
+        raw_cases.append(SrQualificationCase(
+            instance_id=ordinal,
+            guest_pc=guest_pc,
+            vector_seed=(0xA700_0000_0000_0000 + ordinal * 0x10001) & 0xFFFF_FFFF_FFFF_FFFF,
+            vector_count=INSTANCE_VECTORS,
+            template_instance=instance,
+            form_key=dict(form),
+            accepted_pc_count=accepted,
+            fallback_pc_count=fallback,
+            it_condition_code=condition,
+            it_mask=8 if condition is not None else 0,
+            memory_vector_profile=profile,
+        ))
     representative_forms: set[str] = set()
     cases: list[SrQualificationCase] = []
     for case in raw_cases:
@@ -250,16 +250,17 @@ def shard_fp_cases(cases: Sequence[SrQualificationCase]) -> tuple[tuple[SrQualif
     return tuple(shards)
 
 
+@_legacy_optimizer_keywords
 def run_fp_qualification(
     *, endpoint: str, token: str, censuses: Sequence[Path], images: Mapping[str, Path],
     cache_dir: Path, output_dir: Path, phase: str, cache_read_policy: str = "reuse",
-    peephole_version: str | None = None,
+    range_optimizer_version: str | None = None,
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
     workers: int | None = None,
 ) -> dict[str, Any]:
     if phase not in {"canary", "campaign"}:
         raise InputError("SR_A7_RUN: phase must be canary or campaign")
-    if peephole_version is not None and cache_read_policy != "cache-only":
+    if range_optimizer_version is not None and cache_read_policy != "cache-only":
         raise InputError("SR_B4_HOST_ONLY: peephole replay requires cache-only evidence")
     selected = dict(canonical_census_bindings(
         censuses, FP_BINDINGS, reason_prefix="SR_A7_RUN",
@@ -281,7 +282,7 @@ def run_fp_qualification(
                 "libMBExpMobile.so", "libfmodex.so",
             },
         )
-        if peephole_version is not None:
+        if range_optimizer_version is not None:
             shards, campaign_shard_ordinals = select_complete_campaign_shards(
                 campaign_shards,
                 tuple(case.instance_id for case in representatives),
@@ -295,15 +296,15 @@ def run_fp_qualification(
         shards = campaign_shards
     planned_vectors = sum(case.vector_count for case in cases)
     base_registry = fp_template_registry()
-    peephole = (
-        qualification_summary(cases, base_registry, version=peephole_version)
-        if peephole_version is not None else None
+    range_optimizer = (
+        qualification_summary(cases, base_registry, version=range_optimizer_version)
+        if range_optimizer_version is not None else None
     )
-    if peephole is not None:
-        peephole["evidence_policy"] = "cache-only"
+    if range_optimizer is not None:
+        range_optimizer["evidence_policy"] = "cache-only"
     registry = (
-        PeepholeTemplateRegistry(base_registry, peephole_version)
-        if peephole_version is not None else base_registry
+        RangeOptimizerTemplateRegistry(base_registry, range_optimizer_version)
+        if range_optimizer_version is not None else base_registry
     )
     output_dir.mkdir(parents=True, exist_ok=False)
     plan_record = {
@@ -317,8 +318,8 @@ def run_fp_qualification(
         "strata": strata,
         "libraries": [FP_BINDINGS[name].to_record() for name in sorted(selected)],
     }
-    if peephole is not None:
-        plan_record["peephole"] = peephole
+    if range_optimizer is not None:
+        plan_record["peephole"] = range_optimizer
         if phase == "canary":
             plan_record["cache_identity_cohort"] = {
                 "policy": "complete_campaign_shards_v1",
@@ -356,8 +357,8 @@ def run_fp_qualification(
             "wall_seconds": time.monotonic() - started,
             "empty_family": True,
         })
-        if peephole is not None:
-            report["peephole"] = peephole
+        if range_optimizer is not None:
+            report["peephole"] = range_optimizer
         write_json(output_dir / "qualification-summary.json", report)
         _progress(
             progress_callback,
@@ -499,8 +500,8 @@ def run_fp_qualification(
         "workers": worker_count,
         "wall_seconds": time.monotonic() - started,
     })
-    if peephole is not None:
-        report["peephole"] = peephole
+    if range_optimizer is not None:
+        report["peephole"] = range_optimizer
     if stopped or len(executed_cases) != len(cases):
         report["decision"] = "STOP"
     write_json(output_dir / "qualification-summary.json", report)

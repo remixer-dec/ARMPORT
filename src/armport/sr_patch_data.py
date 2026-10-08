@@ -108,10 +108,21 @@ class DataOwnershipIndex:
     def prove(self, rva: int, size: int) -> None:
         if type(rva) is not int or rva < 0 or size != 4 or rva % 4:
             raise InputError("SR_PATCH_LITERAL_WORD: expected an aligned four-byte word")
+        self.prove_bytes(rva, size)
+
+    def prove_bytes(self, rva: int, size: int) -> None:
+        """Prove a complete bounded byte span, including unaligned strings.
+
+        Byte-sized data is not an instruction or a pointer relocation. The
+        same positive ownership and exclusion gates apply at every size.
+        """
+        if (type(rva) is not int or rva < 0 or type(size) is not int
+                or not 0 < size <= 65536 or rva + size > 1 << 32):
+            raise InputError('SR_PATCH_DATA_SPAN: invalid bounded byte span')
         high = rva + size
         index = bisect_left(self.starts, rva + 1) - 1
         if (index < 0 or self.data[index][1] < high or self.code.overlaps(rva, high)):
-            raise InputError("SR_PATCH_DATA_OWNERSHIP_REQUIRED: literal word is not wholly proved data")
+            raise InputError("SR_PATCH_DATA_OWNERSHIP_REQUIRED: literal span is not wholly proved data")
         if self.relocations.overlaps(rva, high):
             raise InputError("SR_PATCH_LITERAL_RELOCATION: literal word overlaps a relocation target")
 
@@ -201,16 +212,17 @@ class LiteralBinding:
         self.binding = binding
 
     def edit(self, *, rva: int, before: bytes, after: bytes, source, linked) -> dict:
-        if len(before) != 4 or len(after) != 4:
-            raise InputError("SR_PATCH_LITERAL_WORD: literal replacements preserve a four-byte word")
-        self.ownership.prove(rva, 4)
-        if rva + 4 > self.byte_count:
-            raise InputError("SR_PATCH_LITERAL_REBUILD_REQUIRED: word extends beyond the copied image prefix")
-        if source.read(rva, 4) != before or self.data[rva:rva + 4] != before:
-            raise InputError("SR_PATCH_PREIMAGE: literal source or prelinked word differs")
+        if not before or len(before) != len(after):
+            raise InputError("SR_PATCH_DATA_SPAN: literal replacements preserve their byte span")
+        size = len(before)
+        self.ownership.prove_bytes(rva, size)
+        if rva + size > self.byte_count:
+            raise InputError("SR_PATCH_LITERAL_REBUILD_REQUIRED: span extends beyond the copied image prefix")
+        if source.read(rva, size) != before or self.data[rva:rva + size] != before:
+            raise InputError("SR_PATCH_PREIMAGE: literal source or prelinked span differs")
         address = self.address + rva
         return {"kind": "literal", "rva": rva, "function": None, "arm64_offset": address,
-                "file_offset": linked.offset(address, 4), "expected": before.hex(), "replacement": after.hex()}
+                "file_offset": linked.offset(address, size), "expected": before.hex(), "replacement": after.hex()}
 
     def unchanged(self) -> bool:
         from .sr_module import _tree_identity

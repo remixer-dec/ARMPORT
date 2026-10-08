@@ -9,6 +9,7 @@ changes explicitly request wider re-emission instead of guessing.
 from __future__ import annotations
 
 import io
+import gzip
 from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -29,8 +30,8 @@ from .sr_ledger import (
     validate_emission_summary,
 )
 from .sr_patch_data import LiteralBinding, LiteralImage
-from .sr_peephole import PeepholeTemplateRegistry
-from .sr_symbolizer import load_symbolizer_artifact
+from .sr_range_optimizer import RangeOptimizerTemplateRegistry
+from .json_stream import selected_json
 from .sr_target_exec import assemble_template
 from .sr_template_core import TemplateContext, TemplateInstance
 from .sr_templates_ctl import decode_instance
@@ -138,6 +139,39 @@ def require_same_instruction_boundary(isa: str, before: bytes, after: bytes) -> 
             raise InputError("SR_PATCH_REEMIT_FUNCTION_REQUIRED: Thumb instruction width changes")
 
 
+class _UniqueSymbolIndex(dict):
+    """Local names may repeat across compilation units; named use must be unique."""
+    def __init__(self):
+        super().__init__()
+        self.ambiguous = set()
+
+    def add(self, name, value):
+        if name in self.ambiguous: return False
+        old = dict.get(self, name)
+        if old is not None and old != value:
+            self.ambiguous.add(name)
+            dict.pop(self, name)
+            return False
+        dict.__setitem__(self, name, value)
+        return True
+
+    def reject(self, name):
+        self.ambiguous.add(name)
+        dict.pop(self, name, None)
+
+    def get(self, name, default=None):
+        if name in self.ambiguous: raise InputError("SR_PATCH_SYMBOL: requested linked symbol is ambiguous")
+        return dict.get(self, name, default)
+
+    def __getitem__(self, name):
+        if name in self.ambiguous: raise InputError("SR_PATCH_SYMBOL: requested linked symbol is ambiguous")
+        return dict.__getitem__(self, name)
+
+    def __contains__(self, name):
+        if name in self.ambiguous: raise InputError("SR_PATCH_SYMBOL: requested linked symbol is ambiguous")
+        return dict.__contains__(self, name)
+
+
 class _Elf:
     def __init__(self, path: Path, *, machine: str, bits: int):
         self.data = path.read_bytes()
@@ -146,8 +180,9 @@ class _Elf:
                 or self.elf["e_machine"] != machine or self.elf["e_type"] != "ET_DYN"):
             raise InputError("SR_PATCH_ELF: expected a little-endian shared library")
         self.loads = [segment for segment in self.elf.iter_segments() if segment["p_type"] == "PT_LOAD"]
-        self.symbols = {}
-        self.symbol_types = {}
+        self.symbols = _UniqueSymbolIndex()
+        self.symbol_types = _UniqueSymbolIndex()
+        self.function_ranges = set()
         self.relocations = defaultdict(list)
         for section in self.elf.iter_sections():
             if isinstance(section, RelocationSection):
@@ -159,12 +194,11 @@ class _Elf:
                 if not symbol.name or symbol["st_shndx"] == "SHN_UNDEF":
                     continue
                 value = int(symbol["st_value"]), int(symbol["st_size"])
-                old = self.symbols.setdefault(symbol.name, value)
-                if old != value:
-                    raise InputError("SR_PATCH_SYMBOL: ambiguous linked symbol")
                 kind = symbol["st_info"]["type"]
-                if self.symbol_types.setdefault(symbol.name, kind) != kind:
-                    raise InputError("SR_PATCH_SYMBOL: ambiguous linked symbol type")
+                if kind == 'STT_FUNC' and value[1]: self.function_ranges.add((value[0], value[0]+value[1]))
+                if not self.symbols.add(symbol.name, value) or not self.symbol_types.add(symbol.name, kind):
+                    self.symbols.reject(symbol.name)
+                    self.symbol_types.reject(symbol.name)
         self.relocation_targets = sorted(self.relocations)
 
     def offset(self, address: int, length: int, *, execute: bool = False) -> int:
@@ -239,9 +273,9 @@ class QualificationIndex:
                     raise InputError("SR_PATCH_QUALIFICATION: duplicate original exact PC")
                 self.originals[row["rva"]] = row
 
-    def compile(self, *, encoding: bytes, guest_pc: int, peephole: str | None,
+    def compile(self, *, encoding: bytes, guest_pc: int, range_optimizer: str | None,
                 isa: str = "A32", it_cond: str | None = None) -> bytes:
-        cache_key = isa, encoding, it_cond, guest_pc, peephole
+        cache_key = isa, encoding, it_cond, guest_pc, range_optimizer
         if cache_key in self.compiled:
             return self.compiled[cache_key]
         key = isa, encoding.hex(), it_cond
@@ -257,8 +291,8 @@ class QualificationIndex:
         if decoded.mnemonic == "it" or decoded.control is not None or decoded.unpredictable is not None:
             raise InputError("SR_PATCH_REEMIT_FUNCTION_REQUIRED: replacement changes control flow")
         registry = product_registry()
-        if peephole is not None:
-            registry = PeepholeTemplateRegistry(registry, peephole)
+        if range_optimizer is not None:
+            registry = RangeOptimizerTemplateRegistry(registry, range_optimizer)
         result = registry.emit(instance, context)
         if result.trap_code is not None or result.control_kind != "fallthrough":
             raise InputError("SR_PATCH_UNSUPPORTED: replacement is not a supported fall-through template")
@@ -271,24 +305,50 @@ class QualificationIndex:
 
 
 def _linked_map(emitted: Path, symbolizer: Path, linked: _Elf, *,
-                library: str, build_id: str, guest_base: int) -> tuple[dict, dict]:
-    artifact = load_symbolizer_artifact(symbolizer)
-    libraries = [value for value in artifact["libraries"] if value.get("library") == library]
-    if artifact.get("build_id") != build_id or len(libraries) != 1:
+                library: str, build_id: str, guest_base: int,
+                requested_rvas: frozenset[int] | None = None) -> tuple[dict, dict]:
+    # Scope is declared before conversion, never inferred from successful edits.
+    # Keep every instruction of every source owner of a requested coordinate.
+    selected = None
+    if requested_rvas is not None:
+        selected = {row['function'] for row in read_jsonl(emitted / 'sr-map.jsonl.gz')
+                    if exact_key(row)[0] in requested_rvas}
+    headers, libraries, kits = {}, {}, defaultdict(dict)
+    patterns = [('schema',), ('schema_version',), ('build_id',),
+                ('libraries', '*', 'library'), ('libraries', '*', 'address_basis'),
+                ('libraries', '*', 'instructions', '*')]
+    with gzip.open(symbolizer, 'rt', encoding='utf-8') as stream:
+        for path, value in selected_json(stream, patterns):
+            if len(path) == 1:
+                headers[path[0]] = value
+            elif len(path) == 3:
+                libraries.setdefault(path[1], {})[path[2]] = value
+            else:
+                if not isinstance(value, dict):
+                    raise InputError('SR_PATCH_MAP: invalid instruction record')
+                if selected is not None and value.get('function') not in selected:
+                    continue
+                key = value.get('function'), value.get('guest_pc')
+                kit = kits[path[1]]
+                if key in kit:
+                    raise InputError('SR_PATCH_MAP: duplicate link-kit owner')
+                kit[key] = value
+    if (headers.get('schema') != 'armport_sr_symbolizer_v1'
+            or headers.get('schema_version') != 1):
+        raise InputError('SR_C7_SYMBOLIZE: unsupported map artifact')
+    indices = [index for index, value in libraries.items() if value.get('library') == library]
+    if headers.get("build_id") != build_id or len(indices) != 1:
         raise InputError("SR_PATCH_BUILD: link-kit build or library differs")
-    view = libraries[0]
+    index = indices[0]
+    view = libraries[index]
     if view.get("address_basis") != "linked_elf_virtual_address":
         raise InputError("SR_PATCH_BUILD: a linked C7 map is required")
-    kit = {}
-    for row in view["instructions"]:
-        key = row["function"], row["guest_pc"]
-        if key in kit:
-            raise InputError("SR_PATCH_MAP: duplicate link-kit owner")
-        kit[key] = row
-    del artifact, view, libraries
+    kit = kits[index]
     owners, by_function = defaultdict(list), {}
     ranges = []
     for raw in read_jsonl(emitted / "sr-map.jsonl.gz"):
+        if selected is not None and raw['function'] not in selected:
+            continue
         row = dict(raw)
         rva, _, size = exact_key(row)
         if row["guest_pc"] != guest_base + rva:
@@ -351,7 +411,9 @@ def plan_instruction_patches(*, library: str, build_id: str, guest_base: int,
     emission = validate_emission_summary(emitted, library=library, image_base=guest_base)
     census_report = validate_census_source(census, library=library, source_sha256=identities["source"])
     owners, by_function = _linked_map(emitted, symbolizer, linked_elf,
-                                     library=library, build_id=build_id, guest_base=guest_base)
+                                     library=library, build_id=build_id, guest_base=guest_base,
+                                     requested_rvas=(None if any(p.get('kind') == 'literal' for p in patches)
+                                        else frozenset(_uint(p.get('rva'), 'ARM32 offset', 32) for p in patches)))
     contexts = {}
     if packets is not None:
         if census_report.get("inputs", {}).get("packets", {}).get("sha256") != identities["packets"]:
@@ -441,8 +503,7 @@ def plan_instruction_patches(*, library: str, build_id: str, guest_base: int,
 
     # An interval index checks each reserved island against all linked function
     # symbols, including prologues and trailers absent from instruction maps.
-    functions = sorted((value, value + size) for name, (value, size) in linked_elf.symbols.items()
-                       if linked_elf.symbol_types[name] == "STT_FUNC" and size)
+    functions = sorted(linked_elf.function_ranges)
     starts = [low for low, _ in functions]
     prefix_ends = []
     for _, high in functions:
@@ -498,8 +559,8 @@ def plan_instruction_patches(*, library: str, build_id: str, guest_base: int,
                                                              code=original_code))
             if not original_matches:
                 raise InputError("SR_PATCH_PREIMAGE: original range differs from qualified bytes")
-            peephole = row.get("peephole", {}).get("version")
-            code = qualification.compile(encoding=after, guest_pc=row["guest_pc"], peephole=peephole,
+            range_optimizer = row.get("peephole", {}).get("version")
+            code = qualification.compile(encoding=after, guest_pc=row["guest_pc"], range_optimizer=range_optimizer,
                                          isa=isa, it_cond=it_cond)
             island = None
             if len(code) > high - low:

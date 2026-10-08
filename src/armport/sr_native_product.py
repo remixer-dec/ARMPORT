@@ -32,6 +32,7 @@ from .sr_thunkgen import load_thunk_plan, validate_thunk_plan
 
 
 NATIVE_SOURCES = (
+    "sr_hle/sr_opensl.c", "sr_hle/sr_opensl.S",
     "sr_hle/sr_hle_core.c", "sr_hle/sr_hle_format.c", "sr_hle/sr_hle_syscall.c",
     "sr_hle/sr_hle_thread.c", "sr_hle/sr_hle_width.c",
     "sr_marshal/sr_marshal_activity.c", "sr_marshal/sr_marshal_bridge.c",
@@ -39,13 +40,23 @@ NATIVE_SOURCES = (
     "sr_marshal/sr_marshal_wide.c", "sr_marshal/sr_marshal_file.c", "sr_export/sr_export_bridge.c",
 )
 NATIVE_HEADERS = ("sr_hle/sr_hle.h", "sr_hle/sr_hle_internal.h",
+                  "sr_hle/sr_opensl.h", "sr_hle/sr_opensl_abi.h",
                   "sr_marshal/sr_marshal.h", "sr_export/sr_export.h")
 RUNTIME_SOURCES = (
-    "sr_log.c", "sr_window.c", "sr_heap.c", "sr_thread.c", "sr_dispatch.c",
+    "sr_log.c", "sr_live.c", "sr_window.c", "sr_heap.c", "sr_thread.c", "sr_dispatch.c",
     "sr_ehabi.c", "sr_trap.c", "sr_init.c", "sr_runtime_layout.c", "sr_entry.S",
     "sr_stubs.S", "sr_library_ctor.c", "sr_lookup_forwarders.S", "sr_runtime.h",
     "sr_runtime_internal.h",
 )
+
+
+def native_source_inventory(root: Path) -> dict[str, Path]:
+    paths = {'runtime/'+Path(name).name: root/'native'/name for name in NATIVE_SOURCES}
+    paths.update({'include/'+Path(name).name: root/'native'/name for name in NATIVE_HEADERS})
+    paths.update({'runtime/'+name: root/'native/sr_runtime'/name for name in RUNTIME_SOURCES})
+    paths.update({'include/'+name: root/'native/sr_runtime'/name
+                  for name in ('sr_runtime.h', 'sr_runtime_internal.h')})
+    return paths
 
 
 def _jni_tables(source: str, records: list[dict[str, Any]]) -> tuple[str, int]:
@@ -157,8 +168,16 @@ def _diagnostic_map(source: str, translated: Path, emit_dirs: list[Path], work: 
 
 
 def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
-                             apk: Path, output: Path, *, module_config: Path | None = None) -> dict[str, Any]:
+                             apk: Path, output: Path, *, module_config: Path | None = None,
+                             framebuffer_trace: bool = False,
+                             configuration: str | None = None) -> dict[str, Any]:
     """Generate a fresh D3/D4/D5 product boundary, never an execution admission."""
+    if configuration not in (None, "product", "diagnostic"):
+        raise InputError("SR_NATIVE_CONFIGURATION: expected product or diagnostic")
+    if configuration == "diagnostic" and module_config is None:
+        raise InputError("SR_NATIVE_CONFIGURATION: diagnostic requires bound emission inputs")
+    if configuration == "product" and framebuffer_trace:
+        raise InputError("SR_NATIVE_CONFIGURATION: framebuffer tracing requires diagnostic configuration")
     base = read_json(link_kit / "manifest.json")
     if (base.get("schema") != "armport_sr_c5_link_kit_v1" or base.get("thunk_mode") != "full" or
             base.get("artifact_identity") != _tree_identity(link_kit, exclude=("manifest.json",))):
@@ -197,7 +216,8 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
         work = Path(temporary)
         marshal = generate_marshal_kit(ledger_path, thunk_kit, work / "d4", pointer_slots=True,
                                        error_strings=True, live_observations=True, file_views=True,
-                                       shader_sources=True, gl_buffer_offsets=True)
+                                       shader_sources=True, gl_buffer_offsets=True,
+                                       framebuffer_trace=framebuffer_trace)
         exports = generate_export_kit(apk, ledger_path, work / "d4", work / "d5",
                                       activity_jni=True, activity_jni_fields=True,
                                       activity_jni_arrays=True, activity_jni_void=True)
@@ -210,7 +230,7 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
             directory = link_kit / "libraries" / safe_library_name(image)
             text, added = _jni_tables((directory / "tables.S").read_text(), records)
             mapped = 0
-            if inputs:
+            if inputs and configuration != "product":
                 emit_dirs = [inputs.images[r["name"]]["emit_dir"] for r in inputs.product["images"]
                              if r["owner"] == image]
                 text, mapped = _diagnostic_map(text, directory / "translated.o", emit_dirs,
@@ -249,6 +269,9 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
             shutil.copyfile(root / "native" / relative, output / "runtime" / Path(relative).name)
         for relative in NATIVE_HEADERS:
             shutil.copyfile(root / "native" / relative, output / "include" / Path(relative).name)
+        if framebuffer_trace:
+            shutil.copyfile(root / "native/sr_marshal/sr_gl_capture.h", output / "include/sr_gl_capture.h")
+        shutil.copytree(root / "native/sr_hle/opensl", output / "include/opensl")
         # The accepted kit binds translated objects; a new native product must
         # compile current runtime sources alongside its current boundary code.
         for name in RUNTIME_SOURCES:
@@ -268,8 +291,17 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
         "reverse_exports": len(exports["reverse_entries"]), "jni_slots": len(exports["jni_trampolines"]),
         "exact_instruction_map_rows": sum(r[2] for r in tables.values()),
         "translated_objects": "PRESERVED", "provider_admission": "NOT_RUN", "guest_execution": "NOT_RUN"}
-    write_json(output / "native-integration.json", report)
     manifest.update(product=profile, native_boundary=True, diagnostic_context=bool(inputs))
+    if configuration is not None:
+        manifest.update(build_configuration=configuration,
+                        diagnostic_context=configuration == "diagnostic")
+        report['build_configuration'] = configuration
+        from armport.sr_product_layout import write_layout_assets
+        write_layout_assets(output, base['libraries'])
+        manifest['stable_translation_layout'] = True
+    write_json(output / "native-integration.json", report)
+    if framebuffer_trace:
+        manifest['framebuffer_trace'] = 'guest_host_post_call_status_v1'
     manifest["artifact_identity"] = _tree_identity(output)
     write_json(output / "manifest.json", manifest)
     return report

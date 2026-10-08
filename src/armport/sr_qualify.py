@@ -231,6 +231,62 @@ PILOT_CENSUS_BINDING: Final = SrOracleCensusBinding(
 )
 
 
+def qualification_census_records(
+    censuses: Sequence[Path], bindings: Mapping[str, SrOracleCensusBinding], *,
+    reason_prefix: str, baseline_censuses: Sequence[Path] | None = None,
+):
+    """Preserve a frozen baseline's order and append new source instances.
+
+    Legacy planning remains streaming and unchanged. Explicit extension plans
+    retain the old ordinal-derived IDs, seeds, landing contracts and form
+    representatives. Removed or reclassified baseline instances fail closed.
+    Counts and exemplars come from the current census, never the baseline.
+    """
+    selected = canonical_census_bindings(censuses, bindings, reason_prefix=reason_prefix)
+    if baseline_censuses is None:
+        for library, path in selected:
+            for record in read_jsonl(path):
+                yield library, record
+        return
+
+    def key(library, record):
+        instance = TemplateInstance.from_census_record(record)
+        if instance.library != library:
+            raise InputError(f"{reason_prefix}: census mixes admitted libraries")
+        return json.dumps([library, instance.isa, instance.encoding.hex(), instance.it_cond,
+                           dict(instance.form_key)], sort_keys=True, separators=(",", ":"))
+
+    current = {}
+    for library, path in selected:
+        for record in read_jsonl(path):
+            identity = key(library, record)
+            if identity in current:
+                raise InputError(f"{reason_prefix}: duplicate current source instance")
+            current[identity] = (library, record)
+    baseline = canonical_census_bindings(baseline_censuses, bindings, reason_prefix=reason_prefix)
+    if not {library for library, _ in baseline} <= {library for library, _ in selected}:
+        raise InputError(f"{reason_prefix}: baseline library is outside current cohort")
+    seen = set()
+    # Validate the entire baseline before yielding an extension plan.
+    order = []
+    for library, path in baseline:
+        for record in read_jsonl(path):
+            identity = key(library, record)
+            if identity in seen or identity not in current:
+                raise InputError(f"{reason_prefix}: missing, reclassified or repeated baseline instance")
+            seen.add(identity)
+            old_accepted = record['pc_count'] - record['ownership_pc_counts'].get('fallback_lookup_qualified', 0)
+            new_record = current[identity][1]
+            new_accepted = new_record['pc_count'] - new_record['ownership_pc_counts'].get('fallback_lookup_qualified', 0)
+            if bool(old_accepted) != bool(new_accepted):
+                raise InputError(f"{reason_prefix}: baseline executable admission changed")
+            order.append(identity)
+    for identity in order:
+        yield current.pop(identity)
+    # Insertion order is canonical library order followed by census order.
+    yield from current.values()
+
+
 @dataclass(frozen=True, slots=True)
 class SrObservationDifference:
     field: str

@@ -11,6 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 import re
 
+from .sr_range_optimizer import _legacy_optimizer_keywords
 from .errors import InputError
 from .io import read_json, read_jsonl, sha256_file, stable_digest, write_json
 from .sr_contract import SR_CONTRACT_ID
@@ -104,12 +105,18 @@ def prepare_patch_rebuild(*, library: EmitLibrary, emitted: Path, build_id: str,
         if len(expected) != len(replacement):
             raise InputError("SR_PATCH_REBUILD_LAYOUT: replacements must preserve their source byte span")
         if kind == "instruction":
-            original = instructions.get(rva)
-            if original is None or original[1] != len(expected) or original[2] != expected.hex():
-                raise InputError("SR_PATCH_UNOWNED: declaration is not one complete original instruction")
-            affected.update(owners[rva])
+            end, cursor = rva + len(expected), rva
+            while cursor < end:
+                original = instructions.get(cursor)
+                if original is None or cursor + original[1] > end:
+                    raise InputError("SR_PATCH_UNOWNED: declaration is not a complete contiguous instruction span")
+                relative = cursor - rva
+                if bytes.fromhex(original[2]) != expected[relative:relative + original[1]]:
+                    raise InputError("SR_PATCH_PREIMAGE: instruction span differs from source owners")
+                affected.update(owners[cursor])
+                cursor += original[1]
         else:
-            data.prove(rva, len(expected))
+            data.prove_bytes(rva, len(expected))
             affected.update(function.function_id for function in functions)
         offset = source.offset(rva, len(expected), execute=kind == "instruction")
         if source.data[offset:offset + len(expected)] != expected:
@@ -148,9 +155,10 @@ def prepare_patch_rebuild(*, library: EmitLibrary, emitted: Path, build_id: str,
     return report
 
 
+@_legacy_optimizer_keywords
 def reemit_patch_rebuild(*, request: Path, library: EmitLibrary, structural: Path, a9: Path, output: Path,
                         assembler: str = "aarch64-linux-gnu-as", workers: int | None = None,
-                        peephole: str | None = None) -> dict:
+                        range_optimizer: str | None = None) -> dict:
     """Re-emit the complete mod library after its fresh source admission.
 
     B2 is mandatory and stops on its first failure. This constructs objects;
@@ -208,7 +216,7 @@ def reemit_patch_rebuild(*, request: Path, library: EmitLibrary, structural: Pat
         raise InputError("SR_PATCH_REBUILD_QUALIFICATION_REQUIRED: qualify the complete rebuilt source cohort before emission")
     output.mkdir(parents=True)
     emission = emit_library(spec, output / "emitted", assemble=True, workers=workers,
-                            assembler=assembler, peephole_version=peephole)
+                            assembler=assembler, range_optimizer_version=range_optimizer)
     if emission.get("decision") != "PASS":
         raise InputError("SR_PATCH_REBUILD_EMISSION: whole-library construction failed; STOP")
     b2 = verify_structural_library(spec, output / "emitted" / spec.name, output / "structural-revalidation",
