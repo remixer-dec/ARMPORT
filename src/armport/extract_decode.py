@@ -1773,6 +1773,13 @@ def _decode_reachable_known_mode(
         )
     )
     entries.sort(key=lambda item: (item.address, item.kind))
+    if error is None:
+        jump_tables.extend(recover_owned_a32_branch_veneer_tables(
+            entries=entries, body=body, function_start=symbol.address,
+            function_end=end, capstone=capstone, arm_const=arm_const,
+            entry_addresses=[symbol.address, *(e.address for e in symbol.alternate_entries)],
+            existing=jump_tables))
+        jump_tables.sort(key=lambda t: t['instruction_offset'])
     regions = _evidence_regions(roles, role_evidence)
     local_noreturn_entries = _prove_local_noreturn_entries(
         entries=entries,
@@ -2715,11 +2722,16 @@ def _bounded_a32_add_jump_table(
     A32 reads PC as the dispatch address plus eight, so index zero enters the
     first four-byte veneer after the default instruction.  Every veneer must
     be one unconditional direct branch to an in-range, non-table target.  The
-    caller separately rejects any alternate entry into the compare,
-    dispatcher, default veneer, or case veneers.
+    caller separately rejects alternate entries into the dispatcher that
+    bypass its adjacent compare. Fixed veneers do not consume the guard.
     """
 
-    if len(preceding) != 1 or preceding[0].instruction is None:
+    if (
+        instruction.id != arm_const.ARM_INS_ADD
+        or instruction.cc != arm_const.ARM_CC_LS
+        or instruction.update_flags
+        or len(preceding) != 1 or preceding[0].instruction is None
+    ):
         return None
     compare = preceding[0].instruction
     if (
@@ -2810,6 +2822,47 @@ def _bounded_a32_add_jump_table(
         "bounds_proof": "adjacent_cmp_and_addls_same_index_register",
         "target_proof": "complete_in_range_unconditional_a32_branch_veneers",
     }
+
+
+def recover_owned_a32_branch_veneer_tables(
+    *, entries, body, function_start, function_end, capstone, arm_const,
+    entry_addresses=(), incoming_addresses=(), existing=(),
+):
+    """Refresh bounded control facts after owned code has been materialized.
+
+    Residual/runtime mapping passes can add instructions after reachable-CFG
+    analysis. Ownership alone supplies no control proof. Reuse the strict
+    CMP/ADDLS rule, require every veneer and resolved target to be owned A32
+    code, and reject joins at the flag-consuming dispatcher. Reentry at CMP
+    or a fixed veneer is safe; it does not bypass a flag producer.
+    """
+    owned = {e.address: e for e in entries
+             if e.kind == 'instruction' and e.mode == 'arm' and e.size == 4}
+    incoming = set(entry_addresses) | set(incoming_addresses)
+    for e in entries:
+        if e.kind == 'instruction' and e.instruction is not None:
+            target = _direct_control_target(e.instruction, capstone, arm_const)
+            if target is not None:
+                incoming.add(target & ~1)
+    known = {function_start + t['instruction_offset'] for t in existing}
+    recovered = []
+    for address, e in sorted(owned.items()):
+        ins = e.instruction
+        if (address in known or address in incoming or ins is None
+                or ins.id != arm_const.ARM_INS_ADD or ins.cc != arm_const.ARM_CC_LS):
+            continue
+        compare = owned.get(address-4)
+        if compare is None:
+            continue
+        table = _bounded_a32_add_jump_table(instruction=ins, preceding=[compare],
+            body=body, function_start=function_start, function_end=function_end,
+            capstone=capstone, arm_const=arm_const)
+        if table is None:
+            continue
+        required = [table['default_target'], *table['targets'], *table['resolved_targets']]
+        if all(target in owned for target in required):
+            recovered.append(table)
+    return recovered
 
 
 def _control_target_mode(

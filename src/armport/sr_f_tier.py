@@ -45,7 +45,8 @@ from .sr_decode import UnsupportedEncoding
 from .sr_function import EmitLibrary, load_library_functions, product_registry
 from .sr_function import template_identity_hash
 from .sr_memory_alignment import SR_MEMORY_ALIGNMENT_BRK
-from .sr_peephole import PeepholeTemplateRegistry, require_peephole_version
+from .sr_range_optimizer import _legacy_optimizer_keywords
+from .sr_range_optimizer import RangeOptimizerTemplateRegistry, require_range_optimizer_version
 from .sr_qualify import _template_hash
 from .sr_qualify_ctl import build_control_qualification_plan
 from .sr_qualify_fp import build_fp_qualification_plan
@@ -336,13 +337,14 @@ def _campaign_mismatches(
     return tuple(result)
 
 
+@_legacy_optimizer_keywords
 def _validate_campaign(
     family: str,
     path: Path,
     cases: Sequence[Any],
     registry: TemplateRegistry,
     *,
-    peephole_version: str | None = None,
+    range_optimizer_version: str | None = None,
 ) -> _CampaignResult:
     if not path.is_dir():
         raise InputError(f"SR_A9_INPUT: {family.upper()} campaign is missing")
@@ -354,9 +356,9 @@ def _validate_campaign(
         raise InputError(f"SR_A9_CAMPAIGN: {family.upper()} is not an accepted full campaign")
     if plan.get("phase") != "campaign":
         raise InputError(f"SR_A9_CAMPAIGN: {family.upper()} is not a campaign plan")
-    if peephole_version is not None and (
-        summary.get("peephole", {}).get("version") != peephole_version
-        or plan.get("peephole", {}).get("version") != peephole_version
+    if range_optimizer_version is not None and (
+        summary.get("peephole", {}).get("version") != range_optimizer_version
+        or plan.get("peephole", {}).get("version") != range_optimizer_version
         or summary.get("peephole", {}).get("evidence_policy") != "cache-only"
         or plan.get("peephole", {}).get("evidence_policy") != "cache-only"
     ):
@@ -828,8 +830,11 @@ def _binding_prefix(instance: TemplateInstance, guest_pc: int) -> TemplateResult
         template = control_template(instance, TemplateContext.create(guest_pc, guest_pc=guest_pc))
     except ControlUnsupported:
         return None
-    if template.elided:
-        return None
+    if template.elided and not template.links:
+        # B to the next guest PC has no value effects. The harness NOP is
+        # only a placeholder; an owner boundary needs a separately proved
+        # product transfer. BL still has its conditional link-register value.
+        return b""
     return bind_control(template, (), skip_label=f".Lsr_cond_skip_{guest_pc:08x}") if template.value else b""
 
 
@@ -1311,6 +1316,7 @@ def _require_complete_p3_triage(records: Sequence[Mapping[str, Any]]) -> None:
         raise InputError(f"SR_A9_P3: {missing} mismatch instances lack a P3 IR hint")
 
 
+@_legacy_optimizer_keywords
 def publish_f_tier(
     *,
     censuses: Sequence[Path],
@@ -1319,9 +1325,10 @@ def publish_f_tier(
     exact_scopes: Mapping[str, Path],
     output_dir: Path,
     p3_ir: Sequence[Path] = (),
-    peephole_version: str | None = None,
+    range_optimizer_version: str | None = None,
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
     workers: int | None = None,
+    baseline_censuses: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
     """Validate A5-A8 and atomically publish the canonical SR-A9 artifacts."""
 
@@ -1335,40 +1342,40 @@ def publish_f_tier(
     if output_dir.exists():
         raise InputError("SR_A9_OUTPUT: output namespace already exists")
     worker_count = _exact_pc_worker_count(workers)
-    if peephole_version is not None:
-        require_peephole_version(peephole_version)
+    if range_optimizer_version is not None:
+        require_range_optimizer_version(range_optimizer_version)
     _report(progress_callback, started=started, phase="campaign validation", progress=0.0, completed=0, total=4)
 
-    integer = build_integer_qualification_plan(canonical)
+    integer = build_integer_qualification_plan(canonical, baseline_censuses=baseline_censuses)
     _report(progress_callback, started=started, phase="campaign validation", progress=7.0, completed=1, total=4)
-    memory = build_memory_qualification_plan(canonical)
+    memory = build_memory_qualification_plan(canonical, baseline_censuses=baseline_censuses)
     _report(progress_callback, started=started, phase="campaign validation", progress=14.0, completed=2, total=4)
-    fp = build_fp_qualification_plan(canonical)
+    fp = build_fp_qualification_plan(canonical, baseline_censuses=baseline_censuses)
     _report(progress_callback, started=started, phase="campaign validation", progress=21.0, completed=3, total=4)
-    control = build_control_qualification_plan(canonical)
+    control = build_control_qualification_plan(canonical, baseline_censuses=baseline_censuses)
     _report(progress_callback, started=started, phase="campaign validation", progress=28.0, completed=4, total=4)
 
     integer_registry = integer_template_registry()
     memory_registry = memory_template_registry()
     fp_registry = fp_template_registry()
     product = product_registry()
-    if peephole_version is not None:
-        integer_registry = PeepholeTemplateRegistry(integer_registry, peephole_version)
-        memory_registry = PeepholeTemplateRegistry(memory_registry, peephole_version)
-        fp_registry = PeepholeTemplateRegistry(fp_registry, peephole_version)
-        product = PeepholeTemplateRegistry(product, peephole_version)
+    if range_optimizer_version is not None:
+        integer_registry = RangeOptimizerTemplateRegistry(integer_registry, range_optimizer_version)
+        memory_registry = RangeOptimizerTemplateRegistry(memory_registry, range_optimizer_version)
+        fp_registry = RangeOptimizerTemplateRegistry(fp_registry, range_optimizer_version)
+        product = RangeOptimizerTemplateRegistry(product, range_optimizer_version)
     campaign_results = (
         _validate_campaign(
             "a5", campaigns["a5"], integer.cases, integer_registry,
-            peephole_version=peephole_version,
+            range_optimizer_version=range_optimizer_version,
         ),
         _validate_campaign(
             "a6", campaigns["a6"], memory.cases, memory_registry,
-            peephole_version=peephole_version,
+            range_optimizer_version=range_optimizer_version,
         ),
         _validate_campaign(
             "a7", campaigns["a7"], fp.cases, fp_registry,
-            peephole_version=peephole_version,
+            range_optimizer_version=range_optimizer_version,
         ),
         _validate_campaign("a8", campaigns["a8"], control.cases, control_harness_registry()),
     )
@@ -1486,8 +1493,8 @@ def publish_f_tier(
             },
             "wall_seconds": time.monotonic() - started,
         }
-        if peephole_version is not None:
-            report_body["peephole_version"] = peephole_version
+        if range_optimizer_version is not None:
+            report_body["peephole_version"] = range_optimizer_version
         report = {**report_body, "report_id": stable_digest(report_body)}
         write_json(temporary / "sr-a9-summary.json", report)
         os.replace(temporary, output_dir)

@@ -434,6 +434,8 @@ def scan_elf(
         }
 
         decode_step = max(1, len(ranged) // 100)
+        from .sr_callback_recovery import CallbackRecoveryIndex
+        callback_index = CallbackRecoveryIndex(elf, module_id)
         for decode_index, symbol in enumerate(ranged, 1):
             # Discovery decodes intentionally use only names known at that
             # round. Re-decode once against the complete fixed-point symbol
@@ -508,6 +510,7 @@ def scan_elf(
                 )
                 continue
             packet_document = packet.to_dict()
+            callback_index.add_packet(packet_document)
             if packet_sink is None:
                 functions.append(packet_document)
             else:
@@ -519,12 +522,19 @@ def scan_elf(
                         "items_completed": decode_index,
                         "items_total": len(ranged),
                         "progress": 50.0 + (
-                            decode_index * 50.0 / len(ranged)
+                            decode_index * 49.0 / len(ranged)
                         ),
                         "functions": len(functions),
                         "rejected_decode": len(rejected),
                     }
                 )
+
+        report_scan({'phase': 'callback_branch_recovery', 'progress': 99.0})
+        for packet_document in callback_index.recover():
+            if packet_sink is None:
+                functions.append(packet_document)
+            else:
+                packet_sink(packet_document)
 
         report_scan(
             {
@@ -2713,11 +2723,19 @@ def _admit_aligned_a32_residual_lookup(
             if isinstance(item, dict) and item.get("kind") == "deferred_unreachable"
         )
         coverage["complete"] = remaining == 0
+    entries = sorted([*decoded.entries, *additions], key=lambda item: (item.address, item.kind))
+    # Residual admission runs after reachable CFG analysis. Refresh semantic
+    # facts for its new code instead of serializing byte ownership alone.
+    from capstone import arm as arm_const
+    tables = evidence.setdefault('jump_tables', [])
+    tables.extend(_extract_decode.recover_owned_a32_branch_veneer_tables(
+        entries=entries, body=body, function_start=symbol.address,
+        function_end=symbol.address+symbol.size, capstone=capstone, arm_const=arm_const,
+        entry_addresses=[symbol.address, *(e.address for e in symbol.alternate_entries)],
+        existing=tables))
+    tables.sort(key=lambda t: t['instruction_offset'])
     return _DecodedFunction(
-        entries=sorted(
-            [*decoded.entries, *additions],
-            key=lambda item: (item.address, item.kind),
-        ),
+        entries=entries,
         targets=decoded.targets,
         evidence=evidence,
         error=None,

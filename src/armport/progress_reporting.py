@@ -338,9 +338,57 @@ class ProgressReporter:
         try:
             payload_values = dict(event or {})
             payload_values.update(values)
+            context_path = os.environ.get("ARMPORT_PROGRESS_CONTEXT")
+            if context_path:
+                import json
+                context = json.loads(Path(context_path).read_text())
+                if context.get("event_path") and not payload_values.pop("_heartbeat", False):
+                    snapshot = Path(context["event_path"])
+                    temporary = snapshot.with_name(snapshot.name + f".{os.getpid()}.tmp")
+                    temporary.write_text(json.dumps({"completed_stages":context["completed_stages"],
+                        "at":self.clock(), "event":payload_values}))
+                    temporary.replace(snapshot)
+                completed = int(context["completed_stages"])
+                count = int(context["total_stages"])
+                if count <= 0 or not 0 <= completed <= count:
+                    raise ValueError("invalid orchestration progress counts")
+                current = _progress_from_values(payload_values)
+                phase = _text(payload_values.get("phase"), default="running")
+                phase_key = (context["campaign"], completed, context["task"], phase)
+                if getattr(self, "_campaign_phase", None) != phase_key:
+                    first = not hasattr(self, "_campaign_phase")
+                    self._campaign_phase = phase_key
+                    self._campaign_phase_started = float(context["stage_started_at"]) if first else self.clock()
+                fraction = current / 100.0
+                if "phase_ranges" in context:
+                    base, span = context["phase_ranges"].get(phase, (0, 0))
+                    if not 0 <= base <= base + span <= 1:
+                        raise ValueError("invalid orchestration phase interval")
+                    fraction = base + span * fraction
+                units_done = _value(payload_values, "items_completed", "completed")
+                units_total = _value(payload_values, "items_total", "total")
+                if units_total is not None and _finite_number(units_total) > 0:
+                    phase += f" [{_integer(units_done)}/{_integer(units_total)} items]"
+                elapsed = max(0.0, self.clock() - self._campaign_phase_started)
+                eta = _value(payload_values, "eta", "eta_seconds", "estimated_remaining_seconds")
+                if eta is None:
+                    eta = elapsed * (100.0 - current) / current if current > 0 else None
+                if current >= 100:
+                    eta = 0.0
+                eta_label = "current task ETA pending" if eta is None else "current task ETA estimate"
+                remaining = _nonnegative_number(context.get("remaining_stages_seconds"))
+                payload_values.update(
+                    script_name=context["campaign"],
+                    stage=f"{context['campaign']} [{completed}/{count} stages complete]",
+                    phase=f"{context['task']}: {phase}; {eta_label}",
+                    progress=current,
+                    uptime=elapsed,
+                    eta=0.0 if eta is None else _nonnegative_number(eta) + remaining,
+                    total_progress_all_tasks=100.0 * (completed + fraction) / count,
+                )
             payload = make_progress_payload(
                 payload_values,
-                script_name=self.script_name,
+                script_name=payload_values.get("script_name", self.script_name),
                 started_at=self.started_at,
                 now=self.clock(),
             )

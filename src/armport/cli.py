@@ -327,6 +327,7 @@ def build_parser() -> argparse.ArgumentParser:
     sr_compare.add_argument("--reference", type=Path, required=True)
     sr_compare.add_argument("--candidate", type=Path, required=True)
     sr_compare.add_argument("--context", type=Path, help="trace-bound guest PC/backtrace sidecar")
+    sr_compare.add_argument("--output-mask", type=Path, help="immutable paired-source nondeterministic output mask")
     sr_compare.add_argument("--require-context", action="store_true",
                             help="require production PC/backtrace evidence for every candidate call")
     sr_compare.add_argument("--thread-map", action="append", default=[], metavar="REF:SR")
@@ -395,10 +396,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="retain the full per-instruction map in assembled objects",
     )
     sr_emit.add_argument(
-        "--peephole",
-        choices=("v1",),
+        "--range-optimizer", dest="range_optimizer",
+        choices=("v1", "v2"),
         help="apply the range-local SR-B4 post-processing pass",
     )
+    sr_emit.add_argument("--peephole", dest='range_optimizer', choices=('v1', 'v2'), help=argparse.SUPPRESS)
+    sr_emit.add_argument(
+        "--range-optimizer-size-gate-library", dest="range_optimizer_size_gate_library", action="append",
+        help="predeclare the size cohort; supplied game libraries remain required (default: all)",
+    )
+    sr_emit.add_argument("--peephole-size-gate-library", dest='range_optimizer_size_gate_library', action='append', help=argparse.SUPPRESS)
     sr_build = sr_commands.add_parser(
         "build", help="assemble the SR-C5 two-library product link kit"
     )
@@ -424,6 +431,8 @@ def build_parser() -> argparse.ArgumentParser:
     sr_symbolize.add_argument("--library")
     sr_symbolize.add_argument("--pc", type=lambda value: int(value, 0))
     sr_symbolize.add_argument("--load-base", type=lambda value: int(value, 0), default=0)
+    sr_symbolize.add_argument("--guest-lr", type=lambda value: int(value, 0),
+                              help="guest return address for a native thunk report")
     sr_symbolize.add_argument(
         "--input", type=Path,
         help="fatal log or trap report; accepts library= and host-offset= fields",
@@ -695,6 +704,7 @@ def _sr_symbolize(args: argparse.Namespace) -> int:
             pc=pc,
             load_base=args.load_base,
             runtime_anchor_relative=runtime_offset,
+            guest_lr=args.guest_lr,
         )
         for library, pc, runtime_offset in frames
     ]
@@ -935,7 +945,8 @@ def main(arguments: list[str] | None = None) -> int:
                     link_kit_build_id=args.link_kit_build_id,
                     linked_images=_sr_linked_images(args.linked_image),
                     diagnostic_map=args.diagnostic_map,
-                    peephole_version=args.peephole,
+                    range_optimizer_version=args.range_optimizer,
+                    range_optimizer_size_gate_libraries=args.range_optimizer_size_gate_library,
                     progress_callback=None if reporter is None else reporter.report,
                 )
                 for item in report["libraries"]:
@@ -950,6 +961,7 @@ def main(arguments: list[str] | None = None) -> int:
                         promotion = item["peephole"]["promotion"]
                         print(
                             f"sr-b4 library={item['library']} gate={gate['decision']} "
+                            f"required={item['peephole'].get('size_gate_required', True)} "
                             f"exact_pc={promotion['exact_pcs']}/"
                             f"{promotion['exact_pc_denominator']} "
                             f"top_five_average={gate['average_after']:.3f}"
@@ -1000,7 +1012,7 @@ def main(arguments: list[str] | None = None) -> int:
                         mapping[ref] = candidate
                 report = compare_traces(args.plan, args.reference, args.candidate,
                                         thread_map=mapping, context_path=args.context,
-                                        require_context=args.require_context)
+                                        require_context=args.require_context, output_mask_path=args.output_mask)
                 write_json(args.report, report)
                 first = report["first_divergence"]
                 print(f"sr-e2-compare decision={report['decision']} "

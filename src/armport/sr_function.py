@@ -64,10 +64,11 @@ from .sr_contract import get_sr_contract, validate_sr_contract
 from .sr_decode import UnsupportedEncoding
 from .sr_eh import analyze_exception_tables, bind_landing_pads, pad_records
 from .sr_forms import _CONDITION_NAMES, _next_it_state
-from .sr_peephole import (
+from .sr_range_optimizer import _legacy_optimizer_keywords
+from .sr_range_optimizer import (
     count_instructions,
     optimize_template,
-    require_peephole_version,
+    require_range_optimizer_version,
 )
 from .sr_template_core import (
     TemplateContext,
@@ -237,14 +238,21 @@ def load_library_functions(library: EmitLibrary) -> tuple[list[_Function], dict[
             index: (int(section["sh_addr"]), section.data())
             for index, section in enumerate(elf.iter_sections())
         }
+        executable_sections = {index for index, section in enumerate(elf.iter_sections())
+                               if int(section['sh_flags']) & 4}
         plt = _collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
     functions: list[_Function] = []
+    noncode_ranges = []
     for ordinal, packet in enumerate(read_jsonl(library.packets)):
         evidence = packet["extraction_evidence"]
         boundary = evidence["boundary"]
         section_address, section_data = sections[int(boundary["section_index"])]
         base_offset = int(boundary["section_offset"])
         start = section_address + base_offset
+        noncode_ranges.extend((start + int(region['offset']),
+                               start + int(region['offset']) + int(region['size']))
+                              for region in evidence.get('regions', ())
+                              if region['kind'] in ('data', 'padding'))
         mode = "thumb" if str(packet.get("source_isa", "")).startswith("thumb") else "arm"
         fallback = evidence.get("aligned_a32_residual_lookup") or {}
         fallback_ranges = tuple(
@@ -306,6 +314,15 @@ def load_library_functions(library: EmitLibrary) -> tuple[list[_Function], dict[
             function.terminal_indirect[start + int(branch["instruction_offset"])] = str(branch["proof"])
         functions.append(function)
     shared = _shared_tail_ranges(library, sections)
+    from .sr_call_idioms import bind_source_indirect_calls, reject_source_call_entry_joins
+    packet_calls = {f.ordinal: set(f.indirect_call_idioms) for f in functions}
+    bind_source_indirect_calls(functions)
+    from .sr_callback_entries import bind_callback_entries
+    bind_callback_entries(functions, plt, sections, executable_sections=executable_sections,
+                          noncode_ranges=noncode_ranges)
+    reject_source_call_entry_joins(functions, packet_calls)
+    from .sr_jump_tables import bind_source_jump_tables
+    bind_source_jump_tables(functions)
     return functions, plt, shared
 
 
@@ -325,12 +342,19 @@ def _shared_tail_ranges(
     return ranges
 
 
-def load_census_instances(path: Path) -> dict[tuple[str, str, str | None], dict[str, Any]]:
-    return {
+def load_census_instances(path: Path, delta_path: Path | None = None) -> dict[tuple[str, str, str | None], dict[str, Any]]:
+    instances = {
         (record["instance_key"]["isa"], record["instance_key"]["encoding"],
          record["instance_key"]["it_cond"]): record
         for record in read_jsonl(path)
     }
+    if delta_path is not None:
+        # Historical census identities bind existing caches and emitted maps.
+        # Fresh extraction can add encodings, but never redefine known keys.
+        for record in read_jsonl(delta_path):
+            key = record['instance_key']
+            instances.setdefault((key['isa'], key['encoding'], key['it_cond']), record)
+    return instances
 
 
 # --------------------------------------------------------------------------
@@ -436,7 +460,7 @@ def local_subroutine_targets(resolver: _Resolver, function: _Function) -> set[in
             template = control_template(instance, TemplateContext(guest, contract, guest_pc=guest))
         except (UnsupportedEncoding, ControlUnsupported):
             return set()
-        if template.elided:
+        if template.elided and pc.rva + pc.size in labels:
             continue
         is_call = template.links or pc.rva in function.call_branches or pc.rva in function.indirect_call_idioms
         if template.static_target is not None:
@@ -471,6 +495,7 @@ class _Emitted:
 
 
 class _FunctionEmitter:
+    @_legacy_optimizer_keywords
     def __init__(
         self,
         resolver: _Resolver,
@@ -478,14 +503,14 @@ class _FunctionEmitter:
         census: Mapping[tuple[str, str, str | None], Mapping[str, Any]],
         registry: TemplateRegistry,
         contract: Mapping[str, Any],
-        peephole_version: str | None = None,
+        range_optimizer_version: str | None = None,
     ):
         self.resolver = resolver
         self.function = function
         self.census = census
         self.registry = registry
         self.contract = contract
-        self.peephole_version = peephole_version
+        self.range_optimizer_version = range_optimizer_version
         self.labels = {pc.rva for pc in function.pcs}
         self.trailer: list[str] = []
         self.counters: Counter[str] = Counter()
@@ -626,10 +651,17 @@ class _FunctionEmitter:
         if decoded is not None and decoded.control is not None and template is not None:
             harness = harness_binding(template, guest)[0]
             transfer, kind = self.transfer(pc, guest, template)
+            boundary_branch = (
+                template.elided and not template.links
+                and pc.rva + pc.size not in self.labels
+            )
             result = bind_control(
-                template,
+                # Both outcomes of B{cond} to next reach the same source PC.
+                # Across owners that PC needs an explicit host transfer.
+                replace(template, condition=None) if boundary_branch else template,
                 transfer,
                 skip_label=f".Lsr_cond_skip_{guest:08x}",
+                elide_fallthrough=not boundary_branch,
                 # A non-local conditional target has no assembly-time distance
                 # guarantee even in a small function. Large functions use the
                 # long form for local targets as well.
@@ -662,16 +694,16 @@ class _FunctionEmitter:
                 decoded.mnemonic if decoded is not None
                 else str(instance.form_key.get("base_mnemonic", "unknown"))
             )
-        if self.peephole_version is not None and (
+        if self.range_optimizer_version is not None and (
             decoded is None or decoded.control is None
         ):
             outcome = optimize_template(
-                result, instance, context, version=self.peephole_version,
+                result, instance, context, version=self.range_optimizer_version,
             )
             result = outcome.result
             identity = outcome.result
             record["peephole"] = {
-                "version": self.peephole_version,
+                "version": self.range_optimizer_version,
                 "rewritten": outcome.changed,
                 "rules": list(outcome.rules),
                 "shape": outcome.shape,
@@ -679,10 +711,10 @@ class _FunctionEmitter:
                 "instructions_after": outcome.instructions_after,
                 "pc_derived_immediates": list(outcome.pc_derived_immediates),
             }
-        elif self.peephole_version is not None:
+        elif self.range_optimizer_version is not None:
             instruction_count = count_instructions(result.lines)
             record["peephole"] = {
-                "version": self.peephole_version,
+                "version": self.range_optimizer_version,
                 "rewritten": False,
                 "rules": [],
                 "shape": "control",
@@ -703,7 +735,7 @@ class _FunctionEmitter:
     # -- transfers ---------------------------------------------------------
 
     def transfer(self, pc: _Pc, guest: int, template: ControlTemplate) -> tuple[tuple[str, ...], str]:
-        if template.elided:
+        if template.elided and (template.links or pc.rva + pc.size in self.labels):
             return (), "elided"
         if template.static_target is not None:
             return self.static_transfer(pc, guest, template)
@@ -968,7 +1000,7 @@ _B4_TOP_SHAPES: Final = frozenset({
 })
 
 
-def _peephole_summary(
+def _range_optimizer_summary(
     records: Sequence[Mapping[str, Any]], version: str,
 ) -> dict[str, Any]:
     """Aggregate SR-B4 by exact guest PC, never by duplicated owner copy."""
@@ -1083,6 +1115,7 @@ def _peephole_summary(
 # --------------------------------------------------------------------------
 
 
+@_legacy_optimizer_keywords
 def emit_library(
     library: EmitLibrary,
     output_dir: Path,
@@ -1091,7 +1124,8 @@ def emit_library(
     workers: int | None = None,
     assembler: str = "aarch64-linux-gnu-as",
     diagnostic_map: bool = False,
-    peephole_version: str | None = None,
+    range_optimizer_version: str | None = None,
+    range_optimizer_size_gate_required: bool = True,
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
@@ -1132,7 +1166,7 @@ def emit_library(
     for completed, function in enumerate(functions, 1):
         emitted.append(_FunctionEmitter(
             resolver, function, census, registry, contract,
-            peephole_version=peephole_version,
+            range_optimizer_version=range_optimizer_version,
         ).emit())
         if _progress_due(completed, total_functions):
             _progress(progress_callback, started=started, stage=stage, phase="emit",
@@ -1277,15 +1311,17 @@ def emit_library(
             path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sources
         }),
     }
-    if peephole_version is not None:
-        summary["peephole"] = _peephole_summary(map_records, peephole_version)
+    if range_optimizer_version is not None:
+        summary["peephole"] = _range_optimizer_summary(map_records, range_optimizer_version)
+        summary["peephole"]["size_gate_required"] = range_optimizer_size_gate_required
     summary["entries"] = dict(sorted(summary["entries"].items()))
     summary["decision"] = (
         "PASS" if coverage["status"] == "passed" and not assembly["failures"]
         and (assembly["assembled"] == len(sources) or not assemble) else "FAIL"
     )
     if (
-        peephole_version is not None
+        range_optimizer_version is not None
+        and range_optimizer_size_gate_required
         and summary["peephole"]["top_five_gate"]["decision"] != "PASS"
     ):
         summary["decision"] = "FAIL"
@@ -1440,6 +1476,25 @@ def _write_jsonl_gz(path: Path, records: Iterable[Mapping[str, Any]]) -> None:
             raw.write((json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8"))
 
 
+def validate_range_optimizer_size_scope(
+    library_names: Sequence[str], scope: Sequence[str] | None,
+) -> frozenset[str]:
+    """Predeclare size gates while retaining both supplied game libraries."""
+    names = frozenset(library_names)
+    if len(names) != len(library_names):
+        raise InputError("SR_B4_SCOPE: duplicate emission library")
+    if scope is None:
+        return names
+    selected = frozenset(scope)
+    required_games = names & {"libMBExpMobile.so", "libfmodex.so"}
+    if not selected or len(selected) != len(scope) or not selected <= names:
+        raise InputError("SR_B4_SCOPE: size cohort must name distinct emitted libraries")
+    if not required_games <= selected:
+        raise InputError("SR_B4_SCOPE: supplied game libraries cannot leave the size cohort")
+    return selected
+
+
+@_legacy_optimizer_keywords
 def run_sr_emit(
     libraries: Sequence[EmitLibrary],
     output_dir: Path,
@@ -1448,17 +1503,23 @@ def run_sr_emit(
     link_kit_build_id: str | None = None,
     linked_images: Mapping[str, Path] | None = None,
     diagnostic_map: bool = False,
-    peephole_version: str | None = None,
+    range_optimizer_version: str | None = None,
+    range_optimizer_size_gate_libraries: Sequence[str] | None = None,
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
 ) -> dict[str, Any]:
-    if peephole_version is not None:
-        require_peephole_version(peephole_version)
+    if range_optimizer_version is not None:
+        require_range_optimizer_version(range_optimizer_version)
+    elif range_optimizer_size_gate_libraries is not None:
+        raise InputError("SR_B4_SCOPE: size cohort requires a range optimizer version")
+    library_values = tuple(libraries)
+    size_scope = validate_range_optimizer_size_scope(
+        tuple(library.name for library in library_values), range_optimizer_size_gate_libraries,
+    )
     output_dir = output_dir.resolve()
     if output_dir.exists() and any(output_dir.iterdir()):
         raise InputError(f"SR_EMIT_OUTPUT: output namespace is not empty: {output_dir}")
     output_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
-    library_values = tuple(libraries)
     _progress(progress_callback, started=started, stage="sr-b1-emit", phase="planning",
               progress=0.0, total=len(library_values))
     summaries = []
@@ -1478,7 +1539,8 @@ def run_sr_emit(
             output_dir,
             workers=workers,
             diagnostic_map=diagnostic_map,
-            peephole_version=peephole_version,
+            range_optimizer_version=range_optimizer_version,
+            range_optimizer_size_gate_required=library.name in size_scope,
             progress_callback=report_library,
         ))
     report = {
@@ -1497,3 +1559,12 @@ def run_sr_emit(
     _progress(progress_callback, started=started, stage="sr-b1-emit", phase="complete",
               progress=100.0, completed=len(library_values), total=len(library_values))
     return report
+
+
+def __getattr__(name):
+    # Historical run scripts import these helpers by their former names.
+    aliases = {'_peephole_summary': _range_optimizer_summary,
+               'validate_peephole_size_scope': validate_range_optimizer_size_scope}
+    if name in aliases:
+        return aliases[name]
+    raise AttributeError(name)

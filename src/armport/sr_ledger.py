@@ -22,7 +22,7 @@ from .io import read_json, read_jsonl, sha256_file, stable_digest, write_gzip_js
 from .sr_contract import SR_CONTRACT_ID
 from .sr_function import EmitLibrary, product_registry
 from .sr_f_tier import _product_identity
-from .sr_peephole import PeepholeTemplateRegistry
+from .sr_range_optimizer import RangeOptimizerTemplateRegistry
 from .sr_template_core import TemplateInstance
 from .sr_verify_struct import verify_structural_library
 
@@ -351,7 +351,7 @@ def publish_sr_ledger(*, a9: Path, libraries: Sequence[LedgerLibrary], output: P
             selected_registry = registry
             if version is not None:
                 if version not in optimized:
-                    optimized[version] = PeepholeTemplateRegistry(registry, version)
+                    optimized[version] = RangeOptimizerTemplateRegistry(registry, version)
                 selected_registry = optimized[version]
             # Re-render identities only; this performs no assembly or execution.
             current = _product_identity(instance, row["guest_pc"], selected_registry)

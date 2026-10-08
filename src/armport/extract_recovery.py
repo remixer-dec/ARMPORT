@@ -189,7 +189,19 @@ def refresh_recovered_scope(scope, exact, packet, *, address, source_identity, i
     before = {(int(r['rva']), str(r['mode']), int(r['size'])) for r in exact}
     if len(before) != len(exact) or before != {tuple(r) for r in scope['eligible_source_instructions']}:
         raise InputError('DIRECT_CALL_SCOPE: exact-PC stream differs from frozen scope')
-    proof = packet['extraction_evidence'].get('direct_call_recovery', {})
+    proof = packet['extraction_evidence'].get('direct_call_recovery')
+    if proof is None:
+        proof = packet['extraction_evidence'].get('activity_callback_recovery', {})
+        stores = proof.get('stores', ())
+        mode = proof.get('mode')
+        pointer = address | (mode == 'thumb')
+        if (proof.get('method') != 'native_activity_source_abi_pointer_stores_v1'
+                or proof.get('source_symbol') != 'ANativeActivity_onCreate'
+                or not isinstance(stores, list) or not stores
+                or any(not isinstance(row, dict) or type(row.get('pointer')) is not int
+                       or row['pointer'] != pointer or type(row.get('slot')) is not int
+                       or not 0 <= row['slot'] < 16 for row in stores)):
+            raise InputError('DIRECT_CALL_SCOPE: callback entry lacks source ABI store proof')
     if proof.get('address') != address or proof.get('mode') not in {'arm', 'thumb'}:
         raise InputError('DIRECT_CALL_SCOPE: packet is not a proved recovered entry')
     mode = proof['mode']

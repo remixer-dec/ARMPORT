@@ -24,9 +24,9 @@ class CoverageUnionError(ValueError):
 
 def normalize_isa(value: str) -> str:
     normalized = str(value).strip().lower()
-    if normalized in {"thumb", "thumb1", "thumb2"}:
+    if normalized in {"thumb", "thumb1", "thumb2", "t16", "t32"}:
         return "thumb"
-    if normalized == "arm":
+    if normalized in {"arm", "a32"}:
         return "arm"
     raise CoverageUnionError(f"unsupported ISA state {value!r}")
 
