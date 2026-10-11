@@ -24,6 +24,44 @@ from armport.sr_symbolizer import (
 
 
 class SrSymbolizerTests(unittest.TestCase):
+    def test_native_thunk_elf_extent_and_exact_arm_or_thumb_return_site(self):
+        assembler=shutil.which('aarch64-linux-gnu-as')
+        linker=shutil.which('aarch64-linux-gnu-gcc')
+        if not assembler or not linker: self.skipTest('AArch64 toolchain unavailable')
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); library=self._library(root/'input')
+            with gzip.open(library/'sr-map.jsonl.gz','rt') as stream: records=[json.loads(line) for line in stream]
+            records[0]['instruction']='bl'
+            records[-1]['instruction']='blx'
+            with gzip.GzipFile(library/'sr-map.jsonl.gz','wb',mtime=0) as stream:
+                for row in records: stream.write((json.dumps(row)+'\n').encode())
+            source=root/'native.s';obj=root/'native.o';image=root/'libfixture.so'
+            source.write_text('.text\n.globl sr_f_1000\n.type sr_f_1000,%function\n'
+                              'sr_f_1000: .rept 3\nnop\n.endr\n.size sr_f_1000,.-sr_f_1000\n'
+                              '.globl sr_f_2000\n.type sr_f_2000,%function\n'
+                              'sr_f_2000: .rept 5\nnop\n.endr\n.size sr_f_2000,.-sr_f_2000\n'
+                              '.globl sr_thunk_test\n.type sr_thunk_test,%function\n'
+                              'sr_thunk_test: brk #8\nret\n.size sr_thunk_test,.-sr_thunk_test\n'
+                              '.data\n.globl sr_library_tables_anchor\nsr_library_tables_anchor: .xword 0\n'
+                              '.section .note.GNU-stack,"",%progbits\n')
+            subprocess.run([assembler,'-o',obj,source],check=True,capture_output=True)
+            subprocess.run([linker,'-shared','-nostdlib',obj,'-o',image],check=True,capture_output=True)
+            report=write_symbolizer_artifact({'libfixture.so':library},root/'kit',build_id='native-thunk',linked_images={'libfixture.so':image})
+            artifact=load_symbolizer_artifact(Path(report['artifact']));lm=artifact['libraries'][0]
+            thunk=next(r for r in lm['native_symbols'] if r['symbol']=='sr_thunk_test')
+            for lr,pc in ((0x1004,0x1000),(0x2003,0x2000)):
+                found=symbolize_pc(artifact,library='libfixture.so',pc=thunk['host_start'],guest_lr=lr)
+                self.assertEqual((found['source'],found['native_symbol'],found['guest_pc']),('linked_native_symbol','sr_thunk_test',pc))
+                self.assertEqual(found['guest_call_site_status'],'MAPPED_RETURN_SITE')
+            with self.assertRaises(InputError): symbolize_pc(artifact,library='libfixture.so',pc=thunk['host_start'],guest_lr=0x1008)
+            with self.assertRaises(InputError): symbolize_pc(artifact,library='libfixture.so',pc=thunk['host_end'])
+            log=root/'fatal.txt';offset=thunk['host_start']-lm['runtime_table_anchor']
+            log.write_text(f'SR-REPORT pc library=libfixture.so host-offset={offset:x}\n')
+            out=io.StringIO()
+            with redirect_stdout(out): result=cli_main(['sr','symbolize','--map',report['artifact'],'--input',str(log),'--guest-lr','0x1004'])
+            self.assertEqual(result,0)
+            self.assertEqual(json.loads(out.getvalue())['guest_pc'],0x1000)
+
     def test_linked_trap_trailer_requires_owned_guest_pc_and_known_brk(self):
         assembler=shutil.which('aarch64-linux-gnu-as')
         linker=shutil.which('aarch64-linux-gnu-gcc')

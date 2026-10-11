@@ -1,15 +1,55 @@
 from __future__ import annotations
 
 import signal
+import gzip
+import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from armport.sr_runtime import build_sr_duplicate_runtime_test, build_sr_runtime_tests
+from armport.sr_symbolizer import write_symbolizer_artifact, load_symbolizer_artifact
+from tools.sr_live_capture import LogStream
 
 
 class SrRuntimeTests(unittest.TestCase):
+    def test_real_native_thunk_trap_reports_image_offset_and_preserves_guest_lr(self):
+        completed=self.run_case('trap_native_thunk')
+        self.assertEqual(completed.returncode,-signal.SIGABRT,completed.stderr)
+        self.assertIn('name=SR_HANDLE_INVALID',completed.stderr)
+        self.assertRegex(completed.stderr,r'SR-REPORT pc guest=unknown isa=unknown source=unknown library=runtime-test.so host-offset=-?[0-9a-f]+')
+        self.assertIn('r14=0x10004004',completed.stderr)
+        self.assertNotIn('source=brk-word',completed.stderr)
+        # Feed the actual runtime report through the automatic collector path.
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary); library=root/'runtime-test.so'; library.mkdir()
+            row=dict(function='diagnostic:caller',symbol='runtime_guest_dispatch_caller',
+                     host_start=0,host_end=4,guest_pc=0x10004000,isa='A32',size=4,
+                     encoding='000000eb',instruction='bl')
+            with gzip.open(library/'sr-map.jsonl.gz','wt') as stream:
+                stream.write(json.dumps(row)+'\n')
+            (library/'entries.jsonl').write_text(json.dumps(dict(function=row['function'],guest=row['guest_pc'],kind='primary_function_entry'))+'\n')
+            report=write_symbolizer_artifact({'runtime-test.so':library},root/'map',
+                build_id='L1-trap-test',linked_images={'runtime-test.so':self.binary})
+            capture=LogStream(root/'capture',42,load_symbolizer_artifact(Path(report['artifact'])))
+            for line in completed.stderr.splitlines():
+                if line.startswith('SR-REPORT '):
+                    capture.feed(f'{capture.sequence+1}\t10-07 12:00:00.000 42 43 E armport-sr: {line}\n'.encode())
+            capture.finish(1)
+            results=json.loads((root/'capture'/'symbolized-fatals.json').read_text())
+            self.assertEqual(len(results),1)
+            self.assertEqual(results[0]['native_symbol'],'runtime_test_native_thunk')
+            self.assertEqual(results[0]['guest_pc'],0x10004000)
+            self.assertEqual(results[0]['guest_call_site_status'],'MAPPED_RETURN_SITE')
+
+    def test_native_image_ambiguity_and_non_elf_anchor_fail_closed(self):
+        completed=self.run_case('trap_native_thunk_ambiguous')
+        self.assertEqual(completed.returncode,-signal.SIGABRT,completed.stderr)
+        self.assertIn('library=runtime host-offset=unknown',completed.stderr)
+        self.assertIn('guest=unknown',completed.stderr)
+        self.assertEqual(self.run_case('native_image_bad_anchor').returncode,0)
+
     @classmethod
     def setUpClass(cls) -> None:
         cls._temporary = tempfile.TemporaryDirectory(prefix="armport-sr-runtime-")
@@ -71,6 +111,10 @@ class SrRuntimeTests(unittest.TestCase):
         completed = self.run_case("init")
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
+    def test_initializers_before_mod_call_preserve_later_data(self) -> None:
+        completed = self.run_case("init_from_call")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
     def test_two_library_registration_fmod_then_mbexp(self) -> None:
         completed = self.run_case("two_libraries_ab")
         self.assertEqual(completed.returncode, 0, completed.stderr)
@@ -128,7 +172,15 @@ class SrRuntimeTests(unittest.TestCase):
         self.assert_trap("trap_return", "SR_RET_MISMATCH", "source=brk-word")
 
     def test_guest_fault_report(self) -> None:
-        self.assert_trap("trap_guest_fault", "SR_FATAL_GUEST_FAULT", "guest=0x00000010")
+        completed = self.run_case("trap_guest_fault")
+        self.assertEqual(completed.returncode, -signal.SIGABRT, completed.stderr)
+        self.assertIn("name=SR_FATAL_GUEST_FAULT", completed.stderr)
+        self.assertIn("guest=0x00000010", completed.stderr)
+        self.assertIn("SR-REPORT memory r0 base=0x00000000 offset=0 unreadable", completed.stderr)
+        memory = [line for line in completed.stderr.splitlines()
+                  if line.startswith("SR-REPORT memory ")]
+        self.assertLessEqual(len(memory), 12)
+        self.assertIn("SR-REPORT end", completed.stderr)
 
     def test_architectural_alignment_marker_is_a_guest_fault_not_unsupported_trap(self) -> None:
         completed = self.run_case("trap_alignment_fault")

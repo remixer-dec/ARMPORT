@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from armport.errors import InputError
-from armport.io import read_json, sha256_file, stable_digest, write_gzip_jsonl, write_json, write_jsonl
+from armport.io import read_json, read_jsonl, sha256_file, stable_digest, write_gzip_jsonl, write_json, write_jsonl
 from armport.sr_contract import SR_CONTRACT_ID
 from armport.sr_function import EmitLibrary
 from armport.sr_patch_rebuild import prepare_patch_rebuild, reemit_patch_rebuild
@@ -97,6 +97,43 @@ class SrPatchRebuildTests(unittest.TestCase):
                 with self.assertRaises(InputError):
                     self.prepare(library, emitted, elf, functions, declarations, root / "request")
                 self.assertFalse((root / "request").exists())
+
+    def test_instruction_spans_preserve_every_owner_and_reject_partial_boundaries(self):
+        for length in (8, 20, 24, 22):
+            with self.subTest(length=length), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                library, emitted, elf, functions, declarations, scope = self.fixture(root)
+                original = library.source.read_bytes() + bytes(16)
+                library.source.write_bytes(original)
+                elf.data = original
+                elf.elf.iter_sections = lambda: iter([Section(sh_addr=0, sh_size=32,
+                    sh_flags=6, sh_type='SHT_PROGBITS')])
+                body = {'sections': [{'section_index': 0, 'section': '.text', 'size': 32,
+                    'regions': [{'offset': 0, 'size': 32, 'classification': 'proved_instruction_bytes'}]}]}
+                write_json(library.executable_ownership, {**body, 'ledger_id': stable_digest(body)})
+                self.write_census(library, scope)
+                rows = list(read_jsonl(emitted/'sr-map.jsonl.gz'))
+                pcs = []
+                for rva in range(12, 32, 4):
+                    pcs.append(SimpleNamespace(rva=rva, isa='A32', size=4,
+                        encoding=original[rva:rva+4], it_cond=None))
+                    rows.append(dict(function='tail', rva=rva, guest_pc=library.image_base+rva,
+                        isa='A32', size=4, encoding=original[rva:rva+4].hex()))
+                functions.append(SimpleNamespace(function_id='tail', pcs=pcs))
+                write_gzip_jsonl(emitted/'sr-map.jsonl.gz', rows)
+                declarations = [dict(rva=8, expected=original[8:8+length].hex(),
+                                     replacement=('00f020e3' * 6)[:length*2])]
+                if length % 4:
+                    with self.assertRaisesRegex(InputError, 'complete contiguous instruction span'):
+                        self.prepare(library, emitted, elf, functions, declarations, root/'request')
+                    self.assertFalse((root/'request').exists())
+                else:
+                    result = self.prepare(library, emitted, elf, functions, declarations, root/'request')
+                    self.assertEqual(result['affected_owner_functions'], ['first', 'shared', 'tail'])
+                    self.assertEqual(library.source.read_bytes(), original)
+                    patched = (root/'request/mod-source.so').read_bytes()
+                    self.assertEqual(patched[:8], original[:8])
+                    self.assertEqual(patched[8+length:], original[8+length:])
 
     def reemit_fixture(self, root, *, fresh_census=True, status="qualified", encoding="00f020e3"):
         library, emitted, elf, functions, declarations, scope = self.fixture(root)

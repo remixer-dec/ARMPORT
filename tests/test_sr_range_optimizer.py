@@ -3,12 +3,12 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 
-from armport.sr_peephole import (
-    PeepholeTemplateRegistry,
+from armport.sr_range_optimizer import (
+    RangeOptimizerTemplateRegistry,
     optimize_template,
     qualification_summary,
 )
-from armport.sr_function import _peephole_summary
+from armport.sr_function import _range_optimizer_summary
 from armport.sr_template_core import (
     TemplateContext,
     TemplateInstance,
@@ -37,7 +37,7 @@ def _optimize(lines: tuple[str, ...], word: int, mnemonic: str):
     )
 
 
-class PeepholeRuleTests(unittest.TestCase):
+class RangeOptimizerRuleTests(unittest.TestCase):
     def test_registry_preserves_control_templates_byte_for_byte(self) -> None:
         class Registry:
             @staticmethod
@@ -48,7 +48,7 @@ class PeepholeRuleTests(unittest.TestCase):
 
         instance = _instance(0xE12FFF1E, "bx")
         original = Registry.emit(instance, TemplateContext.create(1, guest_pc=PC))
-        rewritten = PeepholeTemplateRegistry(Registry(), "v1").emit(
+        rewritten = RangeOptimizerTemplateRegistry(Registry(), "v1").emit(
             instance, TemplateContext.create(1, guest_pc=PC),
         )
         self.assertEqual(rewritten, original)
@@ -210,7 +210,7 @@ class PeepholeRuleTests(unittest.TestCase):
             (_instance(0xE3500004, "cmp"), integer_template_registry()),
         )
         results = tuple(
-            PeepholeTemplateRegistry(registry, "v1").emit(instance, context)
+            RangeOptimizerTemplateRegistry(registry, "v1").emit(instance, context)
             for instance, registry in cases
         )
         self.assertTrue(all(not lint_template_text(result) for result in results))
@@ -228,7 +228,7 @@ class PeepholeRuleTests(unittest.TestCase):
             {"rva": 4, "function": "b", "instruction": "mov", "peephole": disposition},
             {"rva": 8, "function": "a", "instruction": "mov", "peephole": disposition},
         ]
-        report = _peephole_summary(records, "v1")
+        report = _range_optimizer_summary(records, "v1")
         self.assertEqual(report["promotion"]["exact_pcs"], 2)
         self.assertEqual(report["promotion"]["exact_pc_denominator"], 2)
         self.assertEqual(report["promotion"]["pc_copies"], 3)
@@ -255,7 +255,7 @@ class PeepholeRuleTests(unittest.TestCase):
                 },
             },
         ]
-        report = _peephole_summary(records, "v1")
+        report = _range_optimizer_summary(records, "v1")
         self.assertEqual(report["instructions"]["before"], 11)
         self.assertEqual(report["instructions"]["after"], 8)
 

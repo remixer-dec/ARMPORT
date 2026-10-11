@@ -244,11 +244,15 @@ class SrProductIntegrationTests(unittest.TestCase):
             for name in product_link_order(profile):
                 audit_source = root / (safe_library_name(name) + "-audit.S")
                 runtime_code = ".global sr_rt_fixture\n.type sr_rt_fixture, %function\nsr_rt_fixture: ret\n" if name == profile["runtime_owner"] else ""
-                code = ".text\n"
+                tag = records[name]['tag']
+                code = f".text\n.global sr_{tag}_text_begin\nsr_{tag}_text_begin:\n"
                 for image in profile["images"]:
                     if image["owner"] == name:
                         symbol = f"sr_f_{image['guest_base'] + 0x1000:08x}"
                         code += f".global {symbol}\n.protected {symbol}\n.type {symbol}, %function\n{symbol}: ret\n"
+                # The audit checks the declared translated extent even in
+                # these no-TLS fixtures. Keep native provider code outside it.
+                code += f".global sr_{tag}_text_end\nsr_{tag}_text_end:\n"
                 audit_source.write_text(code + runtime_code + '.section .note.GNU-stack,"",%progbits\n')
                 subprocess.run(["gcc", "-nostdlib", "-shared", "-Wl,-z,max-page-size=16384",
                                 f"-Wl,-soname,{name}", str(audit_source), "-L", str(audit_libraries),

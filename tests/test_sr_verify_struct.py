@@ -18,11 +18,201 @@ from armport.sr_verify_struct import (
     _missing_f_tier_disposition,
     _qualified_bytes_match,
     _s_tier_exact_records,
+    _audit_binding_object_bytes,
 )
 from armport.io import write_gzip_jsonl
 
 
 class SrStructuralVerifierTests(unittest.TestCase):
+    def test_boundary_branch_source_semantics_and_complete_tail_proof(self):
+        from unicorn import Uc, UC_ARCH_ARM, UC_ARCH_ARM64, UC_MODE_ARM, UC_MODE_THUMB
+        from unicorn import arm_const, arm64_const
+        from elftools.elf.elffile import ELFFile
+        from armport.sr_function import CATCH_POP_LINES
+        shapes = (("A32", "ffffffea"), ("A32", "ffffff0a"),
+                  ("A32", "ffffff1a"), ("T16", "ffe7"), ("T16", "ffd0"))
+        for base in (0x11001000,0x14004800):
+            for isa, raw in shapes:
+                encoding=bytes.fromhex(raw); size=len(encoding); rva=0x100
+                pc=SimpleNamespace(rva=rva,isa=isa,size=size,encoding=encoding,it_cond=None)
+                f=SimpleNamespace(function_id='fixture',pcs=[pc],call_branches=set(),
+                    indirect_call_idioms=set(),returns=set(),jump_tables={},terminal_indirect={},
+                    tail_edges={rva:'function_entry'},catch_owner=False)
+                record={'rva':rva,'guest_pc':base,'transfer':'tail'}
+                symbol=f'sr_f_{base+size:08x}'; entries={symbol}
+                expected=('ldp x29, x30, [sp], #32',f'b {symbol}')
+                self.assertEqual(_expected_product_control_lines(f,record,entries),expected)
+                self.assertEqual(_expected_product_control_lines(f,record,entries,
+                    tail_targets={rva+size:isa}),expected)
+                self.assertIsNone(_expected_product_control_lines(f,record,entries,tail_targets={}))
+                self.assertIsNone(_expected_product_control_lines(f,record,entries,
+                    tail_targets={rva+size:'T16' if isa=='A32' else 'A32'}))
+                for flags in (0,0x40000000,0x90000000,0xf0000000):
+                    source=Uc(UC_ARCH_ARM,UC_MODE_ARM if isa=='A32' else UC_MODE_THUMB)
+                    source.mem_map(base & ~0xfff,0x2000); source.mem_write(base,encoding)
+                    source.reg_write(arm_const.UC_ARM_REG_CPSR,flags|0x10|(0x20 if isa!='A32' else 0))
+                    source.reg_write(arm_const.UC_ARM_REG_R0,0x12345678)
+                    source.reg_write(arm_const.UC_ARM_REG_LR,0x34567890)
+                    source.emu_start(base|int(isa!='A32'),base+size,count=1)
+                    self.assertEqual(source.reg_read(arm_const.UC_ARM_REG_PC),base+size)
+                    self.assertEqual(source.reg_read(arm_const.UC_ARM_REG_CPSR)&0xf0000000,flags)
+                    self.assertEqual(source.reg_read(arm_const.UC_ARM_REG_LR),0x34567890)
+                    self.assertEqual(source.reg_read(arm_const.UC_ARM_REG_R0),0x12345678)
+                    with tempfile.TemporaryDirectory() as temporary:
+                        asm=Path(temporary)/'body.s'; obj=Path(temporary)/'body.o'
+                        asm.write_text('.text\n'+'\n'.join((*expected,f'{symbol}:','nop'))+'\n')
+                        subprocess.run(['aarch64-linux-gnu-as','-o',str(obj),str(asm)],check=True,capture_output=True)
+                        with obj.open('rb') as stream:
+                            code=ELFFile(stream).get_section_by_name('.text').data()
+                    target=Uc(UC_ARCH_ARM64,UC_MODE_ARM);target.mem_map(0x1000,0x1000);target.mem_map(0x8000,0x1000)
+                    target.mem_write(0x1000,code);target.mem_write(0x8000,(0x8877).to_bytes(8,'little')+(0x6655).to_bytes(8,'little'))
+                    target.reg_write(arm64_const.UC_ARM64_REG_SP,0x8000)
+                    target.reg_write(arm64_const.UC_ARM64_REG_NZCV,flags)
+                    target.reg_write(arm64_const.UC_ARM64_REG_X0,0x12345678)
+                    target.reg_write(arm64_const.UC_ARM64_REG_X10,0x34567890)
+                    target.emu_start(0x1000,0x1008,count=2)
+                    self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_PC),0x1008)
+                    self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_SP),0x8020)
+                    self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_X29),0x8877)
+                    self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_X30),0x6655)
+                    self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_NZCV),flags)
+                    self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_X0),0x12345678)
+                    self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_X10),0x34567890)
+                body=f'.Lg_{rva:08x}:\n'+ '\n'.join(expected)+f'\n.Lge_{rva:08x}:\n'
+                v=_Violations(); self.assertEqual(_audit_transfer_rules(f,(record,),body,v,
+                    product_entries=entries,require_product_bindings=True),{rva});self.assertEqual(v.total,0)
+                for broken in (body.replace(symbol,f'sr_f_{base+size+4:08x}'),
+                               body.replace('#32','#16'),body.replace('b sr_f','bl sr_f'),
+                               body.replace('ldp x29, x30, [sp], #32','nop')):
+                    v=_Violations();self.assertFalse(_audit_transfer_rules(f,(record,),broken,v,
+                        product_entries=entries,require_product_bindings=True));self.assertGreater(v.total,0)
+                self.assertIsNone(_expected_product_control_lines(f,record,set()))
+                f.tail_edges={};self.assertIsNone(_expected_product_control_lines(f,record,entries))
+                f.tail_edges={rva:'function_entry'};f.catch_owner=True
+                self.assertEqual(_expected_product_control_lines(f,record,entries),(*CATCH_POP_LINES,*expected))
+
+    def test_empty_tail_prefix_requires_proof_and_object_tampering_is_rejected(self):
+        from elftools.elf.elffile import ELFFile
+        qualified={'template_hash':'fixture','qualified_bytes':'1f2003d5','byte_mask':'ffffffff',
+                   'binding_prefix_bytes':'','binding_prefix_mask':''}
+        record={'template_hash':'fixture','transfer':'tail'}
+        product=bytes.fromhex('fd7bc2a800000014')
+        self.assertFalse(_qualified_bytes_match(product,qualified,record))
+        self.assertTrue(_qualified_bytes_match(product,qualified,record,product_binding_verified=True))
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);source=root/'tail.s';obj=root/'tail.o'
+            source.write_text('.text\nldp x29,x30,[sp],#32\nb sr_f_14001004\n')
+            subprocess.run(['aarch64-linux-gnu-as','-o',str(obj),str(source)],check=True,capture_output=True)
+            v=_Violations();_audit_binding_object_bytes(source,obj,root,v,'fixture');self.assertEqual(v.total,0)
+            with obj.open('rb') as handle:
+                elf=ELFFile(handle);text_offset=elf.get_section_by_name('.text')['sh_offset'];rel_offset=elf.get_section_by_name('.rela.text')['sh_offset']
+            for offset in (text_offset,rel_offset+16):
+                altered=bytearray(obj.read_bytes());altered[offset]^=4;bad=root/'bad.o';bad.write_bytes(altered)
+                v=_Violations();_audit_binding_object_bytes(source,bad,root,v,'fixture')
+                self.assertEqual(v.counts['product_binding_object_bytes'],1)
+
+    def test_object_guest_pc_is_bound_to_original_source_coordinate(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            owner,emitted,source,obj,entries,private=self._product_fixture(root,0x1000,[0xe12fff1e],{0x1000})
+            records=[{**record,'guest_pc':record['guest_pc']+0x4000} for record in emitted.records]
+            v=_Violations();_audit_object(obj,records,entries,v,owner.function_id,owner,0x10000000)
+            self.assertEqual(v.counts['source_guest_pc_binding'],1)
+
+    def test_test_bit_branch_uses_only_its_fourteen_bit_displacement(self):
+        for bit in (0, 15, 31, 32, 63):
+            for displacement in (-8, 4, 24):
+                word = (0x36000000 | ((bit & 32) << 26) | ((bit & 31) << 19)
+                        | (((displacement//4) & 0x3fff) << 5) | 17)
+                self.assertEqual(_direct_branch_target(word, 100), 100+displacement)
+                self.assertEqual(_direct_branch_target(word | 0x01000000, 100), 100+displacement)
+
+    def _product_fixture(self, root, start, words, returns):
+        from armport.sr_contract import get_sr_contract
+        from armport.sr_decode import decode
+        from armport.sr_function import (EmitLibrary, _Function, _Pc, _Resolver, _FunctionEmitter,
+                                        _attach_host_ranges, product_registry, local_subroutine_targets)
+        pcs = [_Pc(start+4*i, 'A32', 4, word.to_bytes(4,'little'), None, 'owned_packet')
+               for i,word in enumerate(words)]
+        owner = _Function(0, 'fixture:owner', 'owner', start, 'arm', pcs,
+                          [(start, 'arm', 'primary_function_entry')], returns=returns)
+        resolver = _Resolver(EmitLibrary('fixture',Path('x'),Path('x'),Path('x'),0x10000000), [owner], {}, {})
+        resolver.build()
+        census = {(pc.isa,pc.encoding.hex(),None): {
+            'instance_key': {'isa':pc.isa,'encoding':pc.encoding.hex(),'it_cond':None},
+            'form_key':{'base_mnemonic':decode(pc.isa,pc.encoding,0x10000000+pc.rva).mnemonic}}
+                  for pc in pcs}
+        emitter = _FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract())
+        emitter.discover()
+        emitted = _FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract()).emit()
+        for record in emitted.records:
+            record.update(symbol=emitted.symbol,function=owner.function_id)
+        source = root/(emitted.symbol+'.s'); source.write_text(emitted.text)
+        obj = source.with_suffix('.o')
+        subprocess.run(['aarch64-linux-gnu-as','-march=armv8-a','-o',str(obj),str(source)],check=True,capture_output=True)
+        _attach_host_ranges(root, emitted.records)
+        entries = [{'symbol':f'sr_f_{0x10000000+rva:08x}'}
+                   for rva in (start,*sorted(resolver.extra_entries[0]))]
+        return owner, emitted, source, obj, entries, frozenset(local_subroutine_targets(resolver,owner))
+
+    def test_private_call_activation_is_proved_and_object_bytes_cannot_be_substituted(self):
+        from elftools.elf.elffile import ELFFile
+        import struct
+        for start,call in ((0x1000,0xeb000000),(0x4800,0x0b000000)):
+            with self.subTest(start=start,call=call), tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary)
+                owner, emitted, source, obj, entries, private = self._product_fixture(
+                    root,start,[call,0xe12fff1e,0xe12fff1e],{start+4,start+8})
+                self.assertEqual(private,{start+8})
+                v=_Violations()
+                _audit_object(obj,emitted.records,entries,v,owner.function_id,owner,0x10000000,
+                              local_subroutines=True)
+                proved=_audit_transfer_rules(owner,emitted.records,emitted.text,v,
+                                            require_product_bindings=True,local_subroutines=private)
+                self.assertEqual(proved,{start,start+4,start+8})
+                _audit_binding_object_bytes(source,obj,root,v,owner.function_id)
+                self.assertEqual(v.total,0, v.first)
+                unproved_frame=_Violations()
+                _audit_object(obj,emitted.records,entries,unproved_frame,owner.function_id,owner,0x10000000)
+                self.assertIn('entry_frame',unproved_frame.counts)
+                with obj.open('rb') as handle:
+                    elf=ELFFile(handle); relocation_offset=elf.get_section_by_name('.rela.text')['sh_offset']
+                altered=bytearray(obj.read_bytes())
+                addend=struct.unpack_from('<q',altered,relocation_offset+16)[0]
+                struct.pack_into('<q',altered,relocation_offset+16,addend+4)
+                bad_capture=root/'bad-capture.o';bad_capture.write_bytes(altered)
+                wrong_capture=_Violations()
+                _audit_object(bad_capture,emitted.records,entries,wrong_capture,owner.function_id,owner,0x10000000,
+                              local_subroutines=True)
+                self.assertIn('external_branch',wrong_capture.counts)
+                unsupported=_Violations()
+                _audit_transfer_rules(owner,emitted.records,emitted.text,unsupported,
+                                      require_product_bindings=True)
+                self.assertGreater(unsupported.total,0)
+                wrong_sp=_Violations()
+                _audit_transfer_rules(owner,emitted.records,emitted.text.replace('eor w17, w17, w27','eor w17, w17, w26'),wrong_sp,
+                                      require_product_bindings=True,local_subroutines=private)
+                self.assertIn('product_transfer_binding',wrong_sp.counts)
+                with obj.open('rb') as stream:
+                    offset=ELFFile(stream).get_section_by_name('.text')['sh_offset']
+                raw=bytearray(obj.read_bytes());raw[offset:offset+4]=bytes.fromhex('00008052');obj.write_bytes(raw)
+                changed=_Violations();_audit_binding_object_bytes(source,obj,root,changed,owner.function_id)
+                self.assertIn('product_binding_object_bytes',changed.counts)
+
+    def test_unrecorded_return_requires_exact_activation_and_dispatch_binding(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            owner, emitted, source, obj, entries, private = self._product_fixture(root,0x2000,[0xe12fff13],set())
+            v=_Violations()
+            _audit_object(obj,emitted.records,entries,v,owner.function_id,owner,0x10000000)
+            proved=_audit_transfer_rules(owner,emitted.records,emitted.text,v,require_product_bindings=True)
+            _audit_binding_object_bytes(source,obj,root,v,owner.function_id)
+            self.assertEqual(v.total,0,v.first);self.assertEqual(proved,{0x2000})
+            wrong=_Violations()
+            _audit_transfer_rules(owner,emitted.records,emitted.text.replace('eor w17, w17, w16','eor w17, w17, w15'),wrong,
+                                  require_product_bindings=True)
+            self.assertIn('product_transfer_binding',wrong.counts)
+
     def _assemble(self, root: Path, *, patch: str = "nop", external: str = "") -> Path:
         assembler = shutil.which("aarch64-linux-gnu-as")
         if assembler is None:

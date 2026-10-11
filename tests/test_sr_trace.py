@@ -150,7 +150,8 @@ class SrTracePlanTests(unittest.TestCase):
         self.assertTrue(all(item["trace_policy"] == "passthrough" for item in gles))
         self.assertTrue(all(item["sample_limit"] == 0 for item in gles))
         runtime = (ROOT / "native/sr_trace/sr_e1_trace.c").read_text()
-        self.assertIn("trace_policy==SR_E1_TRACE_PASSTHROUGH)continue", runtime)
+        self.assertIn("trace_policy==SR_E1_TRACE_PASSTHROUGH)", runtime)
+        self.assertIn("if(!sr_e1_gl_active() || !sr_e1_gl_symbol(name))continue", runtime)
 
     def test_nonlocal_control_entries_are_validated_passthroughs(self) -> None:
         plan = build_trace_plan(LEDGER, IMAGES)
@@ -259,6 +260,32 @@ class SrTracePlanTests(unittest.TestCase):
 
 
 class SrTraceGateTests(unittest.TestCase):
+    def test_plain_v1_gate_requires_fifteen_minute_m5_and_all_declared_scenarios(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); plan_path = root / "plan.json"; write_json(plan_path, _plan())
+            runs = [root / "run1", root / "run2"]
+            required = ("M1", "M3", "M4", "M5")
+            for run in runs:
+                run.mkdir()
+                for scenario in required:
+                    _trace(run / f"{scenario}.trace", span=901_000_000_000 if scenario == "M5" else 61_000_000_000)
+            self.assertEqual(reference_gate(plan_path, runs, required_scenarios=required)["decision"], "PASS")
+            _trace(runs[1] / "M5.trace", span=899_000_000_000)
+            self.assertEqual(reference_gate(plan_path, runs, required_scenarios=required)["reason_counts"], {"m5_short": 1})
+            (runs[1] / "M5.trace").unlink()
+            self.assertEqual(reference_gate(plan_path, runs, required_scenarios=required)["reason_counts"], {"m5_missing": 1})
+
+    def test_plain_v1_gate_rejects_missing_m5_input_and_invalid_scenario_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); plan_path = root / "plan.json"; write_json(plan_path, _plan())
+            runs = [root / "run1", root / "run2"]
+            for run in runs:
+                run.mkdir(); _trace(run / "M5.trace", span=901_000_000_000, input_call=False)
+            self.assertEqual(reference_gate(plan_path, runs, required_scenarios=("M5",))["reason_counts"], {"m5_no_input": 2})
+            for required in ((), ("M1", "M1"), ("M6",)):
+                with self.assertRaises(TraceError):
+                    reference_gate(plan_path, runs, required_scenarios=required)
+
     def test_pointer_normalisation_removes_aslr_without_hiding_scalars(self) -> None:
         def record(pointer: int, scalar: int) -> dict:
             return {
