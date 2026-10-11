@@ -27,6 +27,8 @@ from armport.sr_function import (
 from armport.sr_template_core import TemplateContext, TemplateInstance, TemplateResult
 from armport.sr_templates_ctl import control_template
 from armport.sr_decode import decode
+from armport.sr_call_idioms import bind_source_indirect_calls, reject_source_call_entry_joins
+from armport.sr_jump_tables import bind_source_jump_tables
 from elftools.elf.elffile import ELFFile
 from unicorn import Uc, UcError, UC_HOOK_CODE, UC_ARCH_ARM, UC_ARCH_ARM64, UC_MODE_ARM
 from unicorn import arm_const, arm64_const
@@ -46,6 +48,21 @@ def _function(ordinal: int, start: int, words: list[int], **facts) -> _Function:
     for name, value in facts.items():
         setattr(function, name, value)
     return function
+
+
+def _inline_switch(start, index_register=0, maximum=1):
+    count = maximum+1
+    first_body = start+12+4*count
+    default = first_body+8*count
+    def branch(pc, target):
+        return 0xea000000 | (((target-pc-8)//4)&0xffffff)
+    words = [0xe3500000 | index_register << 16 | maximum,
+             0x908ff100 | index_register, branch(start+8,default)]
+    words += [branch(start+12+4*i,first_body+8*i) for i in range(count)]
+    for i in range(count):words += [0xe3a01000 | (10+i),0xe12fff1e]
+    words += [0xe3a01063,0xe12fff1e]
+    returns = {first_body+8*i+4 for i in range(count)} | {default+4}
+    return _function(0,start,words,returns=returns)
 
 
 class TransferRuleTests(unittest.TestCase):
@@ -75,6 +92,24 @@ class TransferRuleTests(unittest.TestCase):
     def test_local_branch(self) -> None:
         (lines, kind), _ = self._transfer(self.fn0, 0x1000, 0xEA000000)
         self.assertEqual((lines, kind), (("b .Lg_00001008",), "local"))
+
+    def test_thumb_branch_to_next_binds_across_owner_but_elides_locally(self):
+        for joined in (False, True):
+            first = _Function(0,'thumb0','thumb0',0x5000,'thumb',
+                [_Pc(0x5000,'T16',2,bytes.fromhex('ffe7'),None,'owned_packet')],
+                [(0x5000,'thumb','primary_function_entry')])
+            following = _Pc(0x5002,'T16',2,bytes.fromhex('7047'),None,'owned_packet')
+            body = _Function(1,'thumb1','thumb1',0x5002,'thumb',[following],
+                             [(0x5002,'thumb','primary_function_entry')],returns={0x5002})
+            if joined: first.pcs.append(following)
+            functions = [first] if joined else [first,body]
+            resolver = _Resolver(self.library,functions,{},{}); resolver.build()
+            census = {('T16','ffe7',None):dict(instance_key=dict(
+                isa='T16',encoding='ffe7',it_cond=None),form_key=dict(base_mnemonic='b'))}
+            emitter = _FunctionEmitter(resolver,first,census,product_registry(),self.contract)
+            lines,record = emitter.emit_pc(first.pcs[0],BASE+0x5000)
+            self.assertEqual(record['transfer'],'elided' if joined else 'continuation')
+            self.assertEqual(lines,['nop'] if joined else ['b sr_fc_10005002'])
 
     def test_proved_tail_restores_frame(self) -> None:
         self.fn0.tail_edges[0x1004] = "function_entry"
@@ -191,6 +226,82 @@ class TransferRuleTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('aarch64-linux-gnu-as'), 'AArch64 assembler required')
 class CoalescedReturnExecutionTests(unittest.TestCase):
+    def test_source_owned_inline_jump_table_matches_arm(self):
+        for register,maximum in ((0,0),(2,1),(12,3)):
+            for start in (0x1000,0x2600):
+                owner = _inline_switch(start,register,maximum)
+                original_entries = list(owner.entries)
+                self.assertEqual(bind_source_jump_tables([owner]),1)
+                self.assertEqual(owner.jump_tables[start+4],
+                    tuple(start+12+4*i for i in range(maximum+1)))
+                self.assertEqual(owner.entries,original_entries)
+                self.assertEqual(bind_source_jump_tables([owner]),0)
+                resolver = _Resolver(EmitLibrary('x',Path('x'),Path('x'),Path('x'),BASE),
+                                     [owner],{},{});resolver.build()
+                text,symbols = self.assemble([owner],resolver)
+                for index in (*range(maximum+1),maximum+1,0xffffffff):
+                    inputs=[0x76543210+i for i in range(13)];inputs[register]=index
+                    self.compare_arm([owner],start,text,symbols,inputs)
+
+    def test_source_inline_jump_table_rejects_unproved_guard_targets_and_joins(self):
+        for mutation in ('condition','shift','index','flags','cmp_condition','gap',
+                         'missing_veneer','missing_body','wrong_isa','veneer_call',
+                         'veneer_condition','outside','entry_join','incoming_join'):
+            owner = _inline_switch(0x1000)
+            pcs={p.rva:p for p in owner.pcs}
+            if mutation=='condition':pcs[0x1004].encoding=_word(0xe08ff100)
+            elif mutation=='shift':pcs[0x1004].encoding=_word(0x908ff080)
+            elif mutation=='index':pcs[0x1004].encoding=_word(0x908ff102)
+            elif mutation=='flags':pcs[0x1004].encoding=_word(0x909ff100)
+            elif mutation=='cmp_condition':pcs[0x1000].encoding=_word(0x03500001)
+            elif mutation=='gap':owner.pcs.remove(pcs[0x1000])
+            elif mutation=='missing_veneer':owner.pcs.remove(pcs[0x100c])
+            elif mutation=='missing_body':owner.pcs.remove(pcs[0x1014])
+            elif mutation=='wrong_isa':pcs[0x1014].isa='T32'
+            elif mutation=='veneer_call':pcs[0x100c].encoding=_word(0xeb000000)
+            elif mutation=='veneer_condition':pcs[0x100c].encoding=_word(0x0a000000)
+            elif mutation=='outside':pcs[0x100c].encoding=_word(0xea000080)
+            elif mutation=='entry_join':owner.entries.append((0x1004,'arm','secondary'))
+            elif mutation=='incoming_join':pcs[0x1028].encoding=_word(0xeafffff5)
+            with self.subTest(mutation=mutation):
+                self.assertEqual(bind_source_jump_tables([owner]),0)
+                self.assertFalse(owner.jump_tables)
+
+    def test_branch_to_next_across_owners_matches_arm(self):
+        for condition in (0xe, 0x0, 0x1):
+            for start in (0x1000, 0x2800):
+                for proved_tail in (False, True):
+                    caller = _function(0, start, [0xe2400003,
+                        (condition << 28) | 0x0affffff])
+                    body = _function(1, start+8, [0xe2800009, 0xe12fff1e],
+                                     returns={start+12})
+                    if proved_tail:
+                        caller.tail_edges[start+4] = 'function_entry'
+                    resolver = _Resolver(EmitLibrary('x',Path('x'),Path('x'),Path('x'),BASE),
+                                         [caller,body],{},{}); resolver.build()
+                    text,symbols = self.assemble([caller,body],resolver)
+                    for value in (0, 19, 0xfffffffd):
+                        self.compare_arm([caller,body],start,text,symbols,[value])
+
+    def test_branch_to_next_missing_or_wrong_isa_target_fails_closed(self):
+        for wrong_isa in (False, True):
+            caller = _function(0, 0x1000, [0xeaffffff])
+            functions = [caller]
+            if wrong_isa:
+                body = _function(1, 0x1004, [0xe12fff1e])
+                body.pcs[0].isa = 'T32'
+                body.mode = 'thumb'; body.entries = [(0x1004,'thumb','primary_function_entry')]
+                functions.append(body)
+            resolver = _Resolver(EmitLibrary('x',Path('x'),Path('x'),Path('x'),BASE),
+                                 functions,{},{}); resolver.build()
+            census = {('A32',caller.pcs[0].encoding.hex(),None):dict(
+                instance_key=dict(isa='A32',encoding=caller.pcs[0].encoding.hex(),it_cond=None),
+                form_key=dict(base_mnemonic='b'))}
+            emitted = _FunctionEmitter(resolver,caller,census,product_registry(),get_sr_contract()).emit()
+            self.assertEqual(emitted.records[0]['transfer'],
+                             'trap:SR_ISA_MISMATCH' if wrong_isa else 'trap:SR_UNOWNED')
+            self.assertIn('b .Lsr_trap_',emitted.text)
+
     def assemble(self, functions, resolver):
         census = {}
         for f in functions:
@@ -215,7 +326,8 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
                 objects.append(str(obj))
             source = root/'end.s'; obj = root/'end.o'
             source.write_text('.text\n.globl finish\nfinish: nop\n'
-                              '.globl sr_dispatch_jump\nsr_dispatch_jump: b finish\n')
+                              '.globl sr_dispatch_jump\nsr_dispatch_jump: b finish\n'
+                              '.globl sr_dispatch_call\nsr_dispatch_call: b finish\n')
             subprocess.run(['aarch64-linux-gnu-as','-o',str(obj),str(source)],
                            check=True, capture_output=True)
             subprocess.run(['aarch64-linux-gnu-ld','-Ttext=0x500000','-o',str(root/'out'),
@@ -235,7 +347,7 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
         target.reg_write(arm64_const.UC_ARM64_REG_NZCV, 0xa0000000)
         return target
 
-    def compare_arm(self, functions, entry, text, symbols, inputs, *, image_base=BASE):
+    def compare_arm(self, functions, entry, text, symbols, inputs, *, image_base=BASE, memory=()):
         source=Uc(UC_ARCH_ARM,UC_MODE_ARM); source.mem_map(image_base,0x100000)
         source.mem_map(0x8000,0x1000)
         for function in functions:
@@ -246,6 +358,14 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
         target=self.target(text)
         target.reg_write(arm64_const.UC_ARM64_REG_X10,image_base+0x800)
         target.reg_write(arm64_const.UC_ARM64_REG_X30,symbols['finish'])
+        for address, data in memory:
+            source.mem_write(address, data)
+            target.mem_write(address, data)
+        def dispatch(uc, pc, size, user):
+            if pc == symbols['sr_dispatch_call']:
+                guest = uc.reg_read(arm64_const.UC_ARM64_REG_X16)
+                uc.reg_write(arm64_const.UC_ARM64_REG_PC, symbols[f'sr_f_{guest:08x}'])
+        target.hook_add(UC_HOOK_CODE, dispatch)
         for i in range(13):
             value=inputs[i] if i<len(inputs) else 0x76543210+i
             source.reg_write(getattr(arm_const,f'UC_ARM_REG_R{i}'),value)
@@ -264,6 +384,52 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
         self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_NZCV),
                          source.reg_read(arm_const.UC_ARM_REG_CPSR)&0xf0000000)
         return source_pcs
+
+    def test_source_proved_virtual_call_keeps_continuation_and_frame_matches_arm(self):
+        for base_register, displacement in ((1,0),(2,12),(12,-4)):
+            load=0xe510f000 | (base_register << 16) | abs(displacement)
+            if displacement >= 0:
+                load |= 1 << 23
+            caller=_function(0,0x1000,[0xe92d4010,0xe1a04000,0xe1a0e00f,
+                load,0xe0800004,0xe8bd8010],returns={0x1014})
+            callee=_function(1,0x2000,[0xe2800007,0xe12fff1e],returns={0x2004})
+            functions=[caller,callee]
+            self.assertEqual(bind_source_indirect_calls(functions),1)
+            self.assertEqual(caller.indirect_call_idioms,{0x100c})
+            self.assertEqual(bind_source_indirect_calls(functions),0)
+            resolver=_Resolver(self.library_for_calls(),functions,{},{});resolver.build()
+            text,symbols=self.assemble(functions,resolver)
+            for value in (0,19,0xfffffffd):
+                inputs=[value]+[0]*12;inputs[base_register]=0x8d00
+                pcs=self.compare_arm(functions,0x1000,text,symbols,inputs,
+                    memory=[(0x8d00+displacement,_word(BASE+0x2000))])
+                self.assertIn(BASE+0x1010,pcs)
+
+    def library_for_calls(self):
+        return EmitLibrary('fixture',Path('x'),Path('x'),Path('x'),BASE)
+
+    def test_source_call_proof_rejects_conditional_indexed_writeback_join_and_gap(self):
+        for load in (0x1593f000,0xe5b3f004,0xe59ff000,0xe793f001):
+            caller=_function(0,0x1000,[0xe1a00000,0xe1a0e00f,load,0xe12fff1e])
+            self.assertEqual(bind_source_indirect_calls([caller]),0)
+        caller=_function(0,0x1000,[0xe1a0e00f,0xe1a00000,0xe593f000,0xe12fff1e])
+        self.assertEqual(bind_source_indirect_calls([caller]),0)
+        caller=_function(0,0x1000,[0xe1a00000,0xe1a0e00f,0xe593f000,0xe12fff1e])
+        caller.entries.append((0x1008,'arm','other_entry'))
+        self.assertEqual(bind_source_indirect_calls([caller]),0)
+        caller.entries.pop()
+        incoming=_function(1,0x2000,[0xeafffc00])  # b 0x1008
+        self.assertEqual(bind_source_indirect_calls([caller,incoming]),0)
+        caller.pcs.pop()
+        self.assertEqual(bind_source_indirect_calls([caller]),0)
+
+    def test_callback_entry_join_revokes_only_new_source_call_proof(self):
+        for entry in (0x1004,0x1008):
+            caller=_function(0,0x1000,[0xe1a00000,0xe1a0e00f,0xe593f000,0xe12fff1e])
+            self.assertEqual(bind_source_indirect_calls([caller]),1)
+            caller.entries.append((entry,'arm','abi_callback_entry'))
+            self.assertEqual(reject_source_call_entry_joins([caller],{0:set()}),1)
+            self.assertEqual(caller.indirect_call_idioms,set())
 
     def test_private_conditional_call_normal_return_and_outer_stack_return_match_arm(self):
         caller=_function(0,0x1000,[0xe92d4000,0xeb0003fd,0xe280000a,0xe8bd8000],returns={0x100c})
@@ -327,8 +493,21 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
         packets=root/'static-discovery-fmodex-scan-v6-20260927/functions.jsonl'
         if not source.exists() or not packets.exists():self.skipTest('source artifacts unavailable')
         ownership=packets.parent/'executable-ownership.json'
-        library=EmitLibrary('libfmodex.so',source,packets,Path('x'),0x14000000,ownership)
-        functions,plt,shared=load_library_functions(library)
+        # Historical packets omit a source-proved hidden callback. Refresh
+        # this integration fixture through the production recovery path;
+        # never bypass the loader's missing executable callback gate.
+        from elftools.elf.elffile import ELFFile
+        from armport.io import read_jsonl, write_jsonl
+        from armport.sr_callback_recovery import recover_callback_branches
+        packet_rows=list(read_jsonl(packets))
+        with source.open('rb') as handle:
+            recovered=recover_callback_branches(ELFFile(handle),
+                module_id=packet_rows[0]['module_id'],packets=packet_rows)
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture_packets=Path(temporary)/'functions.jsonl'
+            write_jsonl(fixture_packets,packet_rows+recovered)
+            library=EmitLibrary('libfmodex.so',source,fixture_packets,Path('x'),0x14000000,ownership)
+            functions,plt,shared=load_library_functions(library)
         attach_landing_pads(library,functions)
         resolver=_Resolver(library,functions,plt,shared);resolver.build()
         owner=next(f for f in functions if f.start==0xcc04c)

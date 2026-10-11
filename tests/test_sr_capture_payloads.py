@@ -7,6 +7,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 from pathlib import Path
 
@@ -24,6 +25,20 @@ spec.loader.exec_module(control)
 
 
 class SrCapturePayloadTests(unittest.TestCase):
+    def test_plain_reference_coexists_and_is_visible_to_the_worker(self):
+        worker = ET.parse(ROOT / "android-remote-worker/src/app/src/main/AndroidManifest.xml").getroot()
+        reference = ET.parse(ROOT / "native/sr_trace/AndroidManifest.plain-reference.xml").getroot()
+        android = "{http://schemas.android.com/apk/res/android}"
+        package = reference.attrib["package"]
+        self.assertNotEqual(package, "com.taleworlds.mbwarband")
+        self.assertNotIn(android + "sharedUserId", reference.attrib)
+        visible = {item.attrib[android + "name"] for item in worker.findall("queries/package")}
+        self.assertIn(package, visible)
+        self.assertIn("com.taleworlds.mbwarband", visible)
+        activity = reference.find("application/activity")
+        self.assertEqual(activity.attrib[android + "name"], "com.taleworlds.mbwarband.MBNativeActivity")
+        self.assertEqual(activity.find("meta-data").attrib[android + "value"], "sr_e1_trace")
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -263,10 +278,24 @@ class SrCapturePayloadTests(unittest.TestCase):
 
     def test_worker_rebuild_preserves_reference_apk_in_the_canonical_handoff_directory(self):
         script = (ROOT / "android-remote-worker/build.sh").read_text()
-        self.assertIn('trap restore_reference_handoff EXIT', script)
-        self.assertIn('cmp -s "$REFERENCE_BACKUP" "$REFERENCE_HANDOFF"', script)
         self.assertLess(script.index("NON_CANONICAL_BUILD_ROOT"), script.index("REFERENCE_BACKUP="))
         self.assertLess(script.index('trap restore_reference_handoff EXIT'), script.index(':app:assembleDebug'))
+        block = script[script.index('HANDOFF_DIR='):script.index('export ANDROID_HOME=')]
+        for status in (0, 7):
+            root = self.root / f"build-{status}"
+            handoff = root / "src/app/build/outputs/apk/debug"
+            handoff.mkdir(parents=True)
+            expected = {"sr-e2-reference.apk": b"legacy", "sr-v1-plain-reference-payload.apk": b"plain", "sr-x0-v3.apk": b"X0"}
+            for name, data in expected.items(): (handoff / name).write_bytes(data)
+            (handoff / "app-debug.apk").write_bytes(b"old worker")
+            # Simulate AGP cleaning the directory during either a successful
+            # or failed build. Immutable handoffs must survive both outcomes.
+            run = subprocess.run(["bash", "-c", 'set -euo pipefail\nSCRIPT_DIR=$1\nANDROID_SRC=$1/src\nBUILD_TYPE=debug\n' + block +
+                '\nrm -rf "$HANDOFF_DIR"\nexit "$2"\n', "test", str(root), str(status)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, status, run.stdout + run.stderr)
+            for name, data in expected.items(): self.assertEqual((handoff / name).read_bytes(), data)
+            self.assertFalse((handoff / "app-debug.apk").exists())
+            self.assertEqual(list(root.glob('.handoff-backup.*')), [])
 
     def test_native_stream_materializes_exact_existing_digest_contract(self):
         result = materialize_payloads(self.raw(), self.plan, self.trace, self.root / "bytes.json")

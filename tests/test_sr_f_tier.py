@@ -61,6 +61,28 @@ def _evidence(
 
 
 class SrFTierTests(unittest.TestCase):
+    def test_fallthrough_branch_prefix_excludes_placeholder_but_keeps_link_value(self):
+        from armport.sr_f_tier import _binding_prefix
+        from armport.sr_target_exec import assemble_template
+        registry = product_registry()
+        for base in (0x11001000, 0x14004800):
+            for isa, raw in (("A32", "ffffffea"), ("A32", "ffffff0a"),
+                             ("T16", "ffe7"), ("T16", "ffd0")):
+                instance = TemplateInstance(isa, bytes.fromhex(raw), None, {"base_mnemonic":"b"})
+                with self.subTest(base=base,isa=isa,raw=raw):
+                    self.assertEqual(_binding_prefix(instance,base), b"")
+                    encoded = _qualified_encoding(instance, base, registry, {})
+                    self.assertTrue(encoded[0])
+                    self.assertEqual(encoded[2:], (b"", b""))
+            link = TemplateInstance("A32", bytes.fromhex("ffffffeb"), None, {"base_mnemonic":"bl"})
+            prefix = _binding_prefix(link,base)
+            self.assertIsInstance(prefix, TemplateResult)
+            self.assertTrue(assemble_template(prefix).code)
+            unsupported = TemplateInstance("T32",bytes.fromhex("00f000b8"),None,{"base_mnemonic":"b"})
+            self.assertIsNone(_binding_prefix(unsupported,base))
+            integer = TemplateInstance("A32", bytes.fromhex("000080e0"),None,{"base_mnemonic":"add"})
+            self.assertIsNone(_binding_prefix(integer,base))
+
     def test_grouped_encoding_matches_standalone_across_execution_shapes(self) -> None:
         shapes = (
             ("add", "A32", "000080e0"), ("add", "A32", "00008010"),

@@ -8,11 +8,88 @@ import shlex
 import os
 
 from tools.sr_game_data_ftp import (ui_texture_inventory, shared_texture_inventory,
-                                  source_texture_dataset_identity)
+                                  source_texture_dataset_identity, audio_root,
+                                  audio_inventory, source_audio_dataset_identity)
 from tools.sr_game_data_device import read_manifest, generate_batches, generate_publication
 
 
 class UiTextureDataTests(unittest.TestCase):
+    def test_audio_scope_includes_languages_and_stock_modules_only(self):
+        for path, root in (("main/Sounds/languages/ru/voice.ogg", "main/Sounds"),
+                           ("main/music/song.ogg", "main/music"),
+                           ("patch/Modules/Native/Sounds/.nomedia", "patch/Modules/Native/Sounds"),
+                           ("main/Modules/N_ative/Music/song.ogg", "main/Modules/N_ative/Music")):
+            self.assertEqual(audio_root(path), root)
+        for path in ("patch/Modules/Other/Sounds/x.ogg", "patch/Modules/Native/Other/Sounds/x.ogg",
+                     "main/Sounds/../escape.ogg", "main//Sounds/x.ogg", "/main/Sounds/x.ogg"):
+            with self.assertRaises(ValueError):
+                audio_root(path)
+        visited = []
+        class Ftp:
+            def mlsd(self, path):
+                visited.append(path)
+                entries = {"main": [("Sounds", {"type": "dir"})],
+                           "main/Sounds": [("a.ogg", {"type": "file", "size": "3"})],
+                           "patch": [("Modules", {"type": "dir"})],
+                           "patch/Modules": [("Other", {"type": "dir"}), ("Native", {"type": "dir"})],
+                           "patch/Modules/Native": [("Music", {"type": "dir"})],
+                           "patch/Modules/Native/Music": [("b.ogg", {"type": "file", "size": "3"})]}
+                return entries[path]
+            def retrbinary(self, command, receive, blocksize):
+                receive(b"abc")
+        ftp = Ftp(); rows = audio_inventory(ftp)
+        self.assertEqual([r[0] for r in rows], ["main/Sounds/a.ogg", "patch/Modules/Native/Music/b.ogg"])
+        self.assertNotIn("patch/Modules/Other", visited)
+        expected = hashlib.sha256(b"armport-audio-dataset-v1\0main/Sounds/a.ogg\0" +
+            b"3\0abcpatch/Modules/Native/Music/b.ogg\0" + b"3\0abc").hexdigest()
+        self.assertEqual(source_audio_dataset_identity(ftp, rows), expected)
+        class Short(Ftp):
+            def retrbinary(self, command, receive, blocksize): receive(b"ab")
+        with self.assertRaisesRegex(ValueError, "size changed"):
+            source_audio_dataset_identity(Short(), rows)
+
+    def test_audio_manifest_rejects_third_party_and_duplicate_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            p = Path(temporary) / "inventory.tsv"
+            for names in (["patch/Modules/Native/Sounds/.nomedia"],
+                          ["patch/Modules/Other/Sounds/x.ogg"],
+                          ["main/Sounds/a.ogg", "main/Sounds/a.ogg"]):
+                p.write_text("path\tbytes\tmodified\tcategory\n" + "".join(
+                    f"{n}\t0\tfixed\taudio\n" for n in names))
+                if len(names) == 1 and "Native" in names[0]:
+                    self.assertEqual(len(read_manifest(p, "audio")), 1)
+                else:
+                    with self.assertRaises(ValueError): read_manifest(p, "audio")
+
+    def test_audio_publication_rejects_same_size_corruption_then_renames_allowed_roots(self):
+        rows = [{"path": "main/Sounds/languages/ru/a.ogg", "bytes": "3"},
+                {"path": "patch/Modules/Native/Music/b.ogg", "bytes": "3"}]
+        identity = hashlib.sha256(b"armport-audio-dataset-v1\0main/Sounds/languages/ru/a.ogg\0" +
+            b"3\0abcpatch/Modules/Native/Music/b.ogg\0" + b"3\0def").hexdigest()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); stage = root / "stage"; media = root / "media"
+            media.mkdir(); unrelated = media / "patch/Modules/Other/Sounds/keep.ogg"
+            unrelated.parent.mkdir(parents=True); unrelated.write_bytes(b"keep")
+            for row, data in zip(rows, (b"abd", b"def")):
+                p = stage / row["path"]; p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(data)
+            script = generate_publication(rows, "/data/local/tmp/audio-stage", identity, "audio")
+            script = script.replace("stage=/data/local/tmp/audio-stage", "stage=" + shlex.quote(str(stage)))
+            script = script.replace("media=/data/media/0/mnb", "media=" + shlex.quote(str(media)))
+            binaries = root / "bin"; binaries.mkdir()
+            for name in ("chown", "restorecon"):
+                p = binaries / name; p.write_text("#!/bin/sh\nexit 0\n"); p.chmod(0o755)
+            env = dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ["PATH"])
+            bad = subprocess.run(["bash"], input=script, text=True, capture_output=True, env=env)
+            self.assertNotEqual(bad.returncode, 0); self.assertFalse((stage / "published.txt").exists())
+            self.assertTrue((stage / rows[0]["path"]).exists()); self.assertEqual(unrelated.read_bytes(), b"keep")
+            (stage / rows[0]["path"]).write_bytes(b"abc")
+            good = subprocess.run(["bash"], input=script, text=True, capture_output=True, env=env)
+            self.assertEqual(good.returncode, 0, good.stderr)
+            for row, data in zip(rows, (b"abc", b"def")):
+                self.assertEqual((media / row["path"]).read_bytes(), data)
+                self.assertFalse((stage / row["path"]).exists())
+            self.assertEqual(unrelated.read_bytes(), b"keep")
+
     def test_shared_ui_subset_never_visits_modules_or_bulk_texture_trees(self):
         visited = []
 

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import copy
 import os
+import platform
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -26,6 +28,30 @@ from armport.sr_thunkgen import load_thunk_plan
 APK = Path("armport-workspace/inputs/mnb_noobb_3.1-5ec62d1760c8.apk")
 LEDGER = Path("armport-workspace/configs/sr-boundary-ledger-v1.json")
 D4 = Path("armport-workspace/runs/sr-d4-marshal-20261001-v1/full-v1")
+
+
+class SrExportRuntimeTests(unittest.TestCase):
+    @unittest.skipUnless(platform.machine() == "aarch64" and shutil.which("gcc"),
+                         "native ARM64 compiler required")
+    def test_jni_thread_handoff_and_reference_lifetimes(self) -> None:
+        # Runtime ABI checks do not require proprietary APK/translation inputs.
+        root = Path(__file__).resolve().parents[1]
+        native = root / "native"
+        with tempfile.TemporaryDirectory(prefix="sr-jni-runtime-") as temporary:
+            binary = Path(temporary) / "jni-runtime"
+            command = ["gcc", "-std=c11", "-D_GNU_SOURCE", "-march=armv8-a", "-O2",
+                       "-Wall", "-Wextra", "-Werror", "-pthread"]
+            for component in ("sr_runtime", "sr_marshal", "sr_export"):
+                command += ["-I", str(native / component)]
+            command += [str(native / source) for source in (
+                "sr_export/sr_export_bridge.c", "sr_marshal/sr_marshal_handle.c",
+                "sr_marshal/sr_marshal_activity.c", "sr_marshal/sr_marshal_jni.c",
+                "sr_export/tests/export_bridge_linux_tests.c")]
+            compiled = subprocess.run([*command, "-o", str(binary)], capture_output=True, text=True)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            checked = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertIn("SR-D5 runtime bridge gate PASS", checked.stdout)
 
 
 class SrExportTests(unittest.TestCase):

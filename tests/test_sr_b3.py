@@ -40,6 +40,16 @@ from tools import sr_function_alignment_canary as alignment_runner
 
 
 class SrB3PreparationTests(unittest.TestCase):
+    def test_shipped_product_bindings_require_the_complete_static_library_set(self):
+        libraries = {'libMBExpMobile.so', 'libfmodex.so'}
+        valid = ['libMBExpMobile.so=/build/mb.so', 'libfmodex.so=/build/fm.so']
+        self.assertEqual(set(pilot_runner.shipped_product_paths(valid, libraries)), libraries)
+        self.assertEqual(pilot_runner.shipped_product_paths([], libraries), {})
+        for values in (valid[:1], valid+valid[:1], ['=missing'], ['libMBExpMobile.so='],
+                       valid+['libsr_guest_support.so=/build/support.so']):
+            with self.subTest(values=len(values)), self.assertRaises(InputError):
+                pilot_runner.shipped_product_paths(values, libraries)
+
     def test_source_reproduced_resource_input_is_preserved_but_never_promoted(self):
         from unittest.mock import Mock
         from armport.sr_coverage_fn import SrCoverageUnavailable

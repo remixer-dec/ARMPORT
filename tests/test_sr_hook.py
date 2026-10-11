@@ -35,6 +35,14 @@ class SrHookTrampolineTests(unittest.TestCase):
         completed = self.run_case("threads")
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
+    def test_external_backend_preserves_arm32_contract_and_restores_entry(self) -> None:
+        completed = self.run_case("external_backend")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_external_backend_works_when_entire_near_branch_range_is_occupied(self) -> None:
+        completed = self.run_case("external_backend_far")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
     def test_unhooked_exception_reaches_its_catch_pad(self) -> None:
         completed = self.run_case("eh_unhooked")
         self.assertEqual(completed.returncode, 0, completed.stderr)

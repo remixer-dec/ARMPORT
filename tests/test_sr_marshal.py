@@ -60,6 +60,88 @@ class SrMarshalTests(unittest.TestCase):
              "DeleteLocalRef", "NewLocalRef"},
         )
 
+    def test_framebuffer_diagnostics_preserve_legacy_and_execute_real_abi(self):
+        from armport.sr_marshal import _marshal_calls_c, _GL_FRAMEBUFFER_CALLS
+        old = build_marshal_plan(self.ledger, self.thunks)
+        new = build_marshal_plan(self.ledger, self.thunks, framebuffer_trace=True)
+        self.assertNotIn('framebuffer_trace', old)
+        self.assertEqual(old, build_marshal_plan(self.ledger, self.thunks))
+        self.assertLessEqual(_GL_FRAMEBUFFER_CALLS, {e['symbol'] for e in new['operations']})
+        malformed = copy.deepcopy(self.ledger)
+        entry = next(e for e in malformed['entries'] if e['symbol'] == 'glTexImage2D')
+        entry['parameters'][-1]['class'] = 'int32'
+        with self.assertRaisesRegex(InputError, 'diagnostic ABI differs'):
+            build_marshal_plan(malformed, self.thunks, framebuffer_trace=True)
+        selected = [e for e in self.ledger['entries'] if e['kind'] == 'import' and
+                    e['symbol'] in {'glTexImage2D', 'glFramebufferTexture2D'}]
+        source = _marshal_calls_c('independent', selected, framebuffer_trace=True)
+        self.assertNotIn('glGetError', source)
+        harness = r'''
+#include "sr_marshal.h"
+#include <assert.h>
+#include <errno.h>
+#include <string.h>
+static unsigned char memory[1024];
+static unsigned calls, probes; static int synced;
+int sr_rt_window_readable(uint32_t a,uint32_t n) { return a <= 1024 && n <= 1024-a; }
+void *sr_rt_marshal_guest_pointer(struct sr_marshal_frame *f,uint32_t a,int w,int s) {
+ (void)w;(void)s; if (!a) return 0;
+ if (!sr_rt_window_readable(a,1)) { f->status=SR_TRAP_WINDOW_RANGE; return 0; }
+ return f->window+a;
+}
+int sr_rt_capture_host_errno(void) { return errno; }
+void sr_rt_marshal_sync_errno(struct sr_marshal_frame *f,int e) { (void)f;synced=e; }
+uint32_t glCheckFramebufferStatus(uint32_t t) {
+ assert(t==0x8d40); ++probes; errno=EDOM; return 0x8cd6;
+}
+void glTexImage2D(uint32_t t,int32_t l,int32_t i,int32_t w,int32_t h,int32_t b,
+ uint32_t fmt,uint32_t type,const void *p) {
+ assert(t==0x0de1 && l==-1 && i==0x1907 && w==512 && h==256 && b==0);
+ assert(fmt==0x1907 && type==0x8363 && (p==memory+600 || p==0));
+ ++calls; errno=EAGAIN;
+}
+void glFramebufferTexture2D(uint32_t t,uint32_t a,uint32_t tt,uint32_t tex,int32_t l) {
+ assert(t==0x8d40 && a==0x8ce0 && tt==0x0de1 && tex==0xfedcba98 && l==-3);
+ ++calls; errno=EINTR;
+}
+void sr_marshal_hostcall_glTexImage2D(struct sr_marshal_frame *);
+void sr_marshal_hostcall_glFramebufferTexture2D(struct sr_marshal_frame *);
+int main(void) {
+ struct sr_marshal_frame f={.core={0x0de1,UINT32_MAX,0x1907,512},.guest_sp=128,.window=memory};
+ uint32_t stack[]={256,0,0x1907,0x8363,600}; memcpy(memory+128,stack,sizeof(stack));
+ sr_marshal_hostcall_glTexImage2D(&f); assert(!f.status && calls==1 && probes==1 && synced==EAGAIN && errno==EAGAIN);
+ stack[4]=0; memcpy(memory+128,stack,sizeof(stack));
+ sr_marshal_hostcall_glTexImage2D(&f); assert(calls==2 && probes==2);
+ f.guest_sp=1022; sr_marshal_hostcall_glTexImage2D(&f);
+ assert(f.status && calls==2 && probes==2);
+ f=(struct sr_marshal_frame){.core={0x8d40,0x8ce0,0x0de1,0xfedcba98},.guest_sp=128,.window=memory};
+ stack[0]=(uint32_t)-3; memcpy(memory+128,stack,4);
+ sr_marshal_hostcall_glFramebufferTexture2D(&f);
+ assert(!f.status && calls==3 && probes==3 && synced==EINTR && errno==EINTR);
+ return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='sr-l2-bridge-') as temporary:
+            root = Path(temporary); (root/'calls.c').write_text(source); (root/'test.c').write_text(harness)
+            subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                '-DSR_GL_DIAGNOSTIC_TEST', '-Inative/sr_marshal', '-Inative/sr_runtime',
+                str(root/'calls.c'), str(root/'test.c'), '-o', str(root/'gate')], check=True, capture_output=True)
+            result = subprocess.run([str(root/'gate')], check=True, capture_output=True, text=True)
+            # An importer with no GL calls (the real FMOD shape) must still
+            # compile with diagnostics enabled and -Werror. No unused TLS state.
+            nongl = next(e for e in self.ledger['entries'] if e['symbol'] == 'clock_gettime')
+            (root/'nongl.c').write_text(_marshal_calls_c('nongl', [nongl], framebuffer_trace=True))
+            subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                '-DSR_GL_DIAGNOSTIC_TEST', '-Inative/sr_marshal', '-Inative/sr_runtime',
+                '-c', str(root/'nongl.c'), '-o', str(root/'nongl.o')], check=True, capture_output=True)
+        rows = result.stdout.splitlines()
+        self.assertEqual(len(rows), 3)
+        self.assertIn('seq=1', rows[0]); self.assertIn('seq=3', rows[2])
+        self.assertIn('guest=00000de1,ffffffff,00001907,00000200,00000100,00000000,00001907,00008363,00000258', rows[0])
+        self.assertIn('host=0000000000000de1,00000000ffffffff', rows[0])
+        self.assertIn('check_status=00008cd6', rows[0])
+        self.assertIn('guest=00008d40,00008ce0,00000de1,fedcba98,fffffffd', rows[2])
+
     def test_pointer_slot_contract_preserves_old_plan_and_executes_conversions(self) -> None:
         previous = build_marshal_plan(self.ledger, self.thunks)
         plan = build_marshal_plan(self.ledger, self.thunks, pointer_slots=True)
@@ -159,6 +241,52 @@ class SrMarshalTests(unittest.TestCase):
             report=run_sr_marshal_linux_gate(Path(temporary),shader_entries=entries)
         self.assertEqual(report['decision'],'PASS')
         self.assertIn('shader_string_array_bridge',report['families'])
+
+    def test_caller_scoped_special_imports_use_live_native_got_and_preserve_plans(self):
+        import re
+        from armport.sr_marshal import (_SPECIAL_OPERATIONS, _marshal_calls_c,
+                                       _special_import_body, refresh_special_import_calls)
+        entries = [e for e in self.ledger['entries']
+                   if e['kind'] == 'import' and e['symbol'] in _SPECIAL_OPERATIONS]
+        self.assertEqual({e['symbol'] for e in entries}, set(_SPECIAL_OPERATIONS))
+        header = Path('native/sr_marshal/sr_marshal.h').read_text()
+        self.assertEqual(set(re.findall(r'X\([A-Z_]+, (\w+)\)', header)), set(_SPECIAL_OPERATIONS))
+        native = '\n'.join(Path(p).read_text() for p in (
+            'native/sr_marshal/sr_marshal_bridge.c', 'native/sr_hle/sr_hle_core.c',
+            'native/sr_hle/sr_hle_thread.c', 'native/sr_hle/sr_hle_width.c'))
+        calls = set(re.findall(r'SR_HOST_CALL\((\w+)\)', native))
+        calls.update(re.findall(r'sr_hle_import_target\(\s*"(\w+)"', native))
+        self.assertEqual(calls, set(_SPECIAL_OPERATIONS))
+        plan = build_marshal_plan(self.ledger, self.thunks, shader_sources=True)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_json(root/'marshal-plan.json', plan)
+            frozen = (root/'marshal-plan.json').read_bytes()
+            for image in self.thunks['libraries']:
+                directory = root/'libraries'/image.replace('.', '_')
+                directory.mkdir(parents=True)
+                selected = {r['symbol'] for r in plan['slots'] if r['image'] == image}
+                source = _marshal_calls_c(image, [e for e in entries if e['symbol'] in selected])
+                for symbol in selected & set(_SPECIAL_OPERATIONS):
+                    operation = _SPECIAL_OPERATIONS[symbol]
+                    body = _special_import_body(symbol, operation)
+                    legacy = ('__attribute__((visibility("hidden")))\n'
+                              f'void sr_marshal_hostcall_{symbol}(struct sr_marshal_frame *f) {{\n'
+                              f'  sr_rt_marshal_dispatch(f, {operation});\n}}\n')
+                    source = source.replace(body, legacy)
+                (directory/'sr_marshal_calls.c').write_text(source)
+            count = refresh_special_import_calls(root)
+            self.assertEqual(count, sum(r['symbol'] in _SPECIAL_OPERATIONS for r in plan['slots']))
+            self.assertEqual(refresh_special_import_calls(root), count)
+            self.assertEqual((root/'marshal-plan.json').read_bytes(), frozen)
+            path = root/'libraries/libMBExpMobile_so/sr_marshal_calls.c'
+            path.write_text(path.read_text().replace(':got:glShaderSource', ':got:wrongSymbol'))
+            with self.assertRaisesRegex(InputError, 'unsupported generated body glShaderSource'):
+                refresh_special_import_calls(root)
+            report = run_sr_marshal_linux_gate(root/'native', caller_entries=entries,
+                shader_entries=[e for e in entries if e['symbol'] == 'glShaderSource'])
+        self.assertEqual(report['decision'], 'PASS')
+        self.assertIn('caller_scoped_special_imports', report['families'])
 
     def test_gl_buffer_offsets_preserve_old_plan_and_native_context_semantics(self) -> None:
         options = dict(pointer_slots=True, error_strings=True, file_views=True, shader_sources=True)

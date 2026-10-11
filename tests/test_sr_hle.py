@@ -15,7 +15,7 @@ class SrHleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="sr-d3-hle-") as temporary:
             report = run_sr_hle_linux_gate(Path(temporary))
         self.assertEqual(report["decision"], "PASS")
-        self.assertEqual(report["cases"], 15)
+        self.assertEqual(report["cases"], 17)
         self.assertIn("guest_va_list", report["families"])
         self.assertIn("mutex_side_table", report["families"])
 
