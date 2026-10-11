@@ -47,7 +47,9 @@ class SrNativeAdapterTests(unittest.TestCase):
                                      "-o", str(binary)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             for mode in ("replay", "record", "unadmitted", "duplicate-map", "bad-sequence", "partial-map",
-                         "metadata", "unbound", "arguments", "reentry", "phase", "input", "missing"):
+                         "metadata", "unbound", "arguments", "reentry", "phase", "input", "missing",
+                         "freeze-record", "freeze-replay", "activity-scope", "activity-wrong-event",
+                         "activity-replay", "runtime-metadata"):
                 with self.subTest(mode=mode):
                     run = subprocess.run([str(binary), mode], capture_output=True, text=True, timeout=10)
                     self.assertEqual(run.returncode, 0, run.stdout + run.stderr)

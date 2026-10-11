@@ -23,6 +23,16 @@ APK = ROOT / "armport-workspace/inputs/mnb_noobb_3.1-5ec62d1760c8.apk"
 
 
 class SrNativeProductTests(unittest.TestCase):
+    def test_explicit_configuration_rejects_unsupported_or_diagnostic_product_mix(self):
+        missing = Path('/missing-configuration-fixture')
+        for options, reason in [
+            ({'configuration': 'unknown'}, 'expected product or diagnostic'),
+            ({'configuration': 'diagnostic'}, 'requires bound emission inputs'),
+            ({'configuration': 'product', 'framebuffer_trace': True}, 'requires diagnostic configuration'),
+        ]:
+            with self.subTest(options=options), self.assertRaisesRegex(InputError, reason):
+                integrate_native_product(missing, missing, missing, missing, missing, **options)
+
     def test_linked_context_checks_every_row_and_runtime_pointer_binding(self):
         with tempfile.TemporaryDirectory(prefix="sr-context-link-") as tmp:
             root = Path(tmp); kit = root / "kit"; libs = root / "libraries"; libs.mkdir()

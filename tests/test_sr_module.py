@@ -9,6 +9,7 @@ from pathlib import Path
 
 from armport.errors import InputError
 from armport.sr_module import (
+    _audit_translated_text_bounds,
     ModuleBoundary,
     ModuleLibrary,
     ModuleTrampoline,
@@ -51,6 +52,38 @@ def _emit(root: Path, name: str, guest: int) -> Path:
 
 
 class SrModuleTableTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('gcc'), 'native compiler required')
+    def test_linked_generated_text_excludes_native_thunk_and_preserves_guest_trap_literal(self):
+        from elftools.elf.elffile import ELFFile
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sources = {
+                'begin': '.text\n.global sr_fixture_text_begin\nsr_fixture_text_begin:\n',
+                'translated': '.text\n.global translated_guest\n.type translated_guest,%function\n'
+                              'translated_guest: nop\nret\n.size translated_guest,.-translated_guest\n'
+                              '.global translated_trap\ntranslated_trap: brk #9\n.word 0x10001000\n',
+                'native': '.text\n.global native_thunk\n.type native_thunk,%function\n'
+                          'native_thunk: brk #9\nret\n.size native_thunk,.-native_thunk\n',
+                'end': '.text\n.global sr_fixture_text_end\nsr_fixture_text_end:\n',
+            }
+            for name, text in sources.items():
+                (root/(name+'.S')).write_text(text)
+                subprocess.run(['gcc','-c',root/(name+'.S'),'-o',root/(name+'.o')],check=True,capture_output=True)
+            for label, order in [('broad',['begin','translated','native','end']),
+                                 ('tight',['begin','translated','end','native'])]:
+                binary=root/(label+'.so')
+                subprocess.run(['gcc','-shared','-nostdlib',*(root/(n+'.o') for n in order),'-o',binary],check=True,capture_output=True)
+                with binary.open('rb') as stream:
+                    elf=ELFFile(stream)
+                    if label=='broad':
+                        with self.assertRaisesRegex(InputError,'native function inside'):
+                            _audit_translated_text_bounds(elf,root/'translated.o','fixture')
+                    else:
+                        _audit_translated_text_bounds(elf,root/'translated.o','fixture')
+                        symbols={s.name:int(s['st_value']) for s in elf.get_section_by_name('.symtab').iter_symbols()}
+                        self.assertLess(symbols['translated_trap'],symbols['sr_fixture_text_end'])
+                        self.assertGreaterEqual(symbols['native_thunk'],symbols['sr_fixture_text_end'])
+
     @unittest.skipUnless(shutil.which('aarch64-linux-gnu-as'), 'AArch64 assembler required')
     def test_runtime_map_uses_actual_host_order_across_guest_images(self):
         with tempfile.TemporaryDirectory() as temporary:

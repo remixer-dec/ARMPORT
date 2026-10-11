@@ -83,6 +83,18 @@ class SrPatchDataTests(unittest.TestCase):
         self.assertFalse(index.overlaps(10, 20))
         self.assertFalse(index.overlaps(100, 104))
 
+    def test_data_bytes_preserve_ownership_exclusions_without_word_alignment(self):
+        self.index().prove_bytes(0x105, 1)
+        self.index().prove_bytes(0x105, 3)
+        for rva, size in ((0x103, 2), (0x107, 2)):
+            with self.subTest(rva=rva), self.assertRaisesRegex(InputError, 'OWNERSHIP_REQUIRED'):
+                self.index().prove_bytes(rva, size)
+        with self.assertRaisesRegex(InputError, 'RELOCATION'):
+            self.index(relocation=0x104).prove_bytes(0x105, 1)
+        for rva, size in ((True, 1), (0x105, 0), (0x105, 65537), (-1, 1)):
+            with self.subTest(rva=rva, size=size), self.assertRaisesRegex(InputError, 'DATA_SPAN'):
+                self.index().prove_bytes(rva, size)
+
 
 class SrPatchLiteralBindingTests(unittest.TestCase):
     def fixture(self, root, *, trimmed=False):
@@ -154,6 +166,20 @@ class SrPatchLiteralBindingTests(unittest.TestCase):
             self.assertEqual(edit["arm64_offset"], 0x3008)
             self.assertEqual(edit["file_offset"], 48)
             self.assertEqual(edit["replacement"], "ffffffff")
+
+    def test_unaligned_byte_edit_checks_actual_image_extent_and_preimage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image, kwargs, data = self.fixture(Path(tmp))
+            bound = self.bind(image, kwargs)
+            edit = bound.edit(rva=9, before=data[9:10], after=b'/',
+                              source=kwargs['source'], linked=kwargs['linked'])
+            self.assertEqual(edit['file_offset'], 49)
+            self.assertEqual(edit['expected'], data[9:10].hex())
+            self.assertEqual(edit['replacement'], '2f')
+            with self.assertRaisesRegex(InputError, 'PREIMAGE'):
+                bound.edit(rva=9, before=b'x', after=b'/', source=kwargs['source'], linked=kwargs['linked'])
+            with self.assertRaisesRegex(InputError, 'OWNERSHIP_REQUIRED'):
+                bound.edit(rva=11, before=data[11:13], after=b'//', source=kwargs['source'], linked=kwargs['linked'])
 
     def test_other_linked_image_bytes_must_match_even_when_the_requested_word_matches(self):
         with tempfile.TemporaryDirectory() as tmp:

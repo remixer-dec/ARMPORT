@@ -10,10 +10,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from armport.errors import InputError
-from armport.io import write_gzip_jsonl
+from armport.io import read_jsonl, write_gzip_jsonl
 from armport.sr_function import product_registry, template_identity_hash
 from armport.sr_patch import (
-    NOP, QualificationIndex, _Elf, _linked_map, branch_bytes, local_branch_matches, place_replacement,
+    NOP, QualificationIndex, _Elf, _UniqueSymbolIndex, _linked_map, branch_bytes, local_branch_matches, place_replacement,
     require_same_instruction_boundary, write_patch_plan,
 )
 from armport.sr_template_core import TemplateContext, TemplateInstance
@@ -135,8 +135,8 @@ class SrPatchQualificationTests(unittest.TestCase):
         index = self.fixture()
         with patch("armport.sr_patch.assemble_template", return_value=SimpleNamespace(
                 code=NOP + bytes.fromhex("c0035fd6"), template_size=4)) as assembler:
-            first = index.compile(encoding=bytes.fromhex("00f020e3"), guest_pc=0x1000, peephole=None)
-            second = index.compile(encoding=bytes.fromhex("00f020e3"), guest_pc=0x1000, peephole=None)
+            first = index.compile(encoding=bytes.fromhex("00f020e3"), guest_pc=0x1000, range_optimizer=None)
+            second = index.compile(encoding=bytes.fromhex("00f020e3"), guest_pc=0x1000, range_optimizer=None)
             self.assertEqual(first, NOP)
             self.assertEqual(second, first)
             self.assertEqual(assembler.call_count, 1)
@@ -145,10 +145,10 @@ class SrPatchQualificationTests(unittest.TestCase):
         index = self.fixture()
         with patch("armport.sr_patch.assemble_template") as assembler:
             with self.assertRaisesRegex(InputError, "QUALIFICATION_REQUIRED"):
-                index.compile(encoding=bytes.fromhex("010080e2"), guest_pc=0x1000, peephole=None)
+                index.compile(encoding=bytes.fromhex("010080e2"), guest_pc=0x1000, range_optimizer=None)
             index.templates[("A32", "00f020e3", None)] = {"stale"}
             with self.assertRaisesRegex(InputError, "QUALIFICATION_REQUIRED"):
-                index.compile(encoding=bytes.fromhex("00f020e3"), guest_pc=0x1000, peephole=None)
+                index.compile(encoding=bytes.fromhex("00f020e3"), guest_pc=0x1000, range_optimizer=None)
             assembler.assert_not_called()
 
     def test_control_replacement_cannot_borrow_a_fallthrough_qualification(self):
@@ -158,7 +158,7 @@ class SrPatchQualificationTests(unittest.TestCase):
         index.templates[key] = {"irrelevant"}
         with patch("armport.sr_patch.assemble_template") as assembler:
             with self.assertRaisesRegex(InputError, "REEMIT_FUNCTION_REQUIRED"):
-                index.compile(encoding=bytes.fromhex(key[1]), guest_pc=0x1000, peephole=None)
+                index.compile(encoding=bytes.fromhex(key[1]), guest_pc=0x1000, range_optimizer=None)
             assembler.assert_not_called()
 
     def test_thumb_qualification_requires_the_exact_it_context(self):
@@ -167,10 +167,10 @@ class SrPatchQualificationTests(unittest.TestCase):
                 index = self.fixture(bytes.fromhex("00bf"), "T16", condition)
                 with patch("armport.sr_patch.assemble_template", return_value=SimpleNamespace(code=NOP, template_size=4)) as assembler:
                     self.assertEqual(index.compile(encoding=bytes.fromhex("00bf"), isa="T16", it_cond=condition,
-                                                   guest_pc=0x1000, peephole=None), NOP)
+                                                   guest_pc=0x1000, range_optimizer=None), NOP)
                     with self.assertRaisesRegex(InputError, "QUALIFICATION_REQUIRED"):
                         index.compile(encoding=bytes.fromhex("00bf"), isa="T16", it_cond="ne" if condition != "ne" else "eq",
-                                      guest_pc=0x1000, peephole=None)
+                                      guest_pc=0x1000, range_optimizer=None)
                     self.assertEqual(assembler.call_count, 1)
 
     def test_thumb_it_and_width_near_misses_require_new_extraction(self):
@@ -184,6 +184,18 @@ class SrPatchQualificationTests(unittest.TestCase):
 
 
 class SrPatchMapTests(unittest.TestCase):
+    def test_duplicate_unrelated_locals_do_not_reject_unique_named_patch_symbols(self):
+        index = _UniqueSymbolIndex()
+        self.assertTrue(index.add('local', (16,4)))
+        self.assertFalse(index.add('local', (32,4)))
+        self.assertFalse(index.add('local', (16,4)))
+        self.assertTrue(index.add('owner', (64,8)))
+        self.assertTrue(index.add('owner', (64,8)))
+        self.assertEqual(index.get('owner'),(64,8))
+        self.assertEqual(list(index.items()),[('owner',(64,8))])
+        for lookup in (lambda:index.get('local'),lambda:index['local'],lambda:'local' in index):
+            with self.assertRaisesRegex(InputError,'requested.*ambiguous'):lookup()
+
     def fixture(self, root):
         emitted = root / "emitted"
         emitted.mkdir()
@@ -234,6 +246,35 @@ class SrPatchMapTests(unittest.TestCase):
                 self.write_map(path, body)
                 with self.assertRaises(InputError):
                     self.load(emitted, path, elf)
+
+    def test_predeclared_scope_keeps_both_owners_and_checks_their_entire_functions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            emitted, path, elf, body = self.fixture(Path(tmp))
+            rows = list(read_jsonl(emitted / 'sr-map.jsonl.gz'))
+            unrelated = {**rows[0], 'function': 'unrequested', 'symbol': 'sr_other',
+                         'rva': 0x180, 'guest_pc': 0x10000180,
+                         'host_start': 0, 'host_end': 0}
+            rows.append(unrelated)
+            elf.symbols['sr_other'] = (0x4000, 32)
+            body['libraries'][0]['instructions'].append(
+                {**unrelated, 'host_start': 0x4000, 'host_end': 0x4000})
+            write_gzip_jsonl(emitted / 'sr-map.jsonl.gz', rows)
+            self.write_map(path, body)
+            owners, functions = _linked_map(emitted, path, elf, library='libfixture.so',
+                build_id='fixture-build', guest_base=0x10000000,
+                requested_rvas=frozenset({0x100}))
+            self.assertEqual(len(owners[0x100]), 2)
+            self.assertEqual(set(functions), {('first', 0x100), ('second', 0x100)})
+            with self.assertRaisesRegex(InputError, 'empty or merged'):
+                self.load(emitted, path, elf)
+            # An unpatched row in a selected owner still requires exact C7 binding.
+            sibling = {**rows[0], 'rva': 0x104, 'guest_pc': 0x10000104,
+                       'host_start': 24, 'host_end': 28}
+            write_gzip_jsonl(emitted / 'sr-map.jsonl.gz', rows+[sibling])
+            with self.assertRaisesRegex(InputError, 'linked and emitter maps differ'):
+                _linked_map(emitted, path, elf, library='libfixture.so',
+                    build_id='fixture-build', guest_base=0x10000000,
+                    requested_rvas=frozenset({0x100}))
 
 if __name__ == "__main__":
     unittest.main()
