@@ -16,6 +16,30 @@ from .helpers import write_arm_elf
 
 
 class DirectCallRecoveryTests(unittest.TestCase):
+    def test_callback_scope_requires_matching_source_abi_store_proof(self):
+        for address, mode, slot in ((16, 'arm', 0), (28, 'thumb', 15)):
+            body = dict(source_sha256='source', eligible_source_instructions=[[0, 'arm', 4]])
+            scope = {**body, 'scope_id': stable_digest(body)}
+            exact = [dict(rva=0, mode='arm', size=4)]
+            proof = dict(address=address, mode=mode, method='native_activity_source_abi_pointer_stores_v1',
+                         source_symbol='ANativeActivity_onCreate', stores=[dict(slot=slot, pointer=address | (mode == 'thumb'))])
+            packet = dict(section='.text', instructions=[dict(offset=0, size=4 if mode == 'arm' else 2)],
+                          extraction_evidence=dict(activity_callback_recovery=proof,
+                                                   boundary=dict(section_index=1, section_offset=address)))
+            updated, rows = refresh_recovered_scope(scope, exact, packet, address=address,
+                                                    source_identity='source', inventory_ordinal=2)
+            self.assertEqual(rows[0], exact[0])
+            self.assertEqual(len(updated['eligible_source_instructions']), 2)
+            for mutation in ('missing_stores', 'wrong_pointer', 'invalid_slot', 'unproved_method'):
+                bad = copy.deepcopy(packet)
+                p = bad['extraction_evidence']['activity_callback_recovery']
+                if mutation == 'missing_stores': p['stores'] = []
+                elif mutation == 'wrong_pointer': p['stores'][0]['pointer'] ^= 1
+                elif mutation == 'invalid_slot': p['stores'][0]['slot'] = 16
+                else: p['method'] = 'guess'
+                with self.subTest(mode=mode, mutation=mutation), self.assertRaisesRegex(InputError, 'ABI store proof'):
+                    refresh_recovered_scope(scope, exact, bad, address=address, source_identity='source', inventory_ordinal=2)
+
     def test_scope_replaces_only_overlapping_old_interpretations(self):
         body = dict(source_sha256='source', eligible_source_instructions=[
             [0, 'arm', 4], [16, 'thumb', 2], [18, 'thumb', 2], [24, 'thumb', 2]])

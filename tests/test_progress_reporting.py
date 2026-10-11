@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import unittest
+import json
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
 from armport.progress_reporting import ProgressReporter, make_progress_payload
@@ -14,6 +17,59 @@ class _Response:
 
 
 class ProgressReporterTests(unittest.TestCase):
+    def _campaign_payload(self, event, **context_values):
+        captured = []
+        def opener(request, *, timeout):
+            if request.data:
+                captured.append(json.loads(request.data))
+            return _Response()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'context.json'
+            context = dict(campaign='O2', task='native build',
+                completed_stages=2, total_stages=8, stage_started_at=2,
+                remaining_stages_seconds=40)
+            context.update(context_values)
+            path.write_text(json.dumps(context))
+            with patch.dict('os.environ', {'ARMPORT_PROGRESS_CONTEXT':str(path)}):
+                reporter = ProgressReporter(script_name='sr-c5', clock=lambda:12, opener=opener)
+                self.assertTrue(reporter.report(event))
+        return captured[-1]
+
+    def test_campaign_keeps_label_and_distinct_overall_progress_with_work_counts(self):
+        payload = self._campaign_payload(dict(stage='sr-c5', phase='objects',
+            items_completed=25, items_total=100))
+        self.assertEqual(payload['script_name'], 'O2')
+        self.assertEqual(payload['stage'], 'O2 [2/8 stages complete]')
+        self.assertEqual(payload['progress'], 25)
+        self.assertEqual(payload['total_progress_all_tasks'], 28.125)
+        self.assertIn('[25/100 items]', payload['phase'])
+        self.assertEqual(payload['eta'], 70)
+
+    def test_campaign_unknown_rate_is_pending_instead_of_fake_eta(self):
+        payload = self._campaign_payload(dict(stage='sr-c5', phase='remote-link', progress=0))
+        self.assertIn('ETA pending', payload['phase'])
+        self.assertEqual(payload['eta'], 0)
+        self.assertEqual(payload['total_progress_all_tasks'], 25)
+
+    def test_campaign_completed_current_stage_has_only_future_stage_eta(self):
+        payload = self._campaign_payload(dict(progress=100, eta=123))
+        self.assertEqual(payload['eta'], 40)
+        self.assertEqual(payload['total_progress_all_tasks'], 37.5)
+
+    def test_campaign_subtasks_do_not_complete_the_whole_stage_early(self):
+        intervals={'frontend':(0,1/3),'product':(1/3,1/3),'diagnostic':(2/3,1/3)}
+        left=self._campaign_payload(dict(phase='frontend',progress=100), phase_ranges=intervals)
+        right=self._campaign_payload(dict(phase='product',progress=0), phase_ranges=intervals)
+        self.assertEqual(left['total_progress_all_tasks'],right['total_progress_all_tasks'])
+        self.assertLess(left['total_progress_all_tasks'],37.5)
+
+    def test_completed_campaign_reports_full_stage_count(self):
+        payload=self._campaign_payload(dict(progress=100,eta=0),completed_stages=8,
+            remaining_stages_seconds=0)
+        self.assertEqual(payload['stage'],'O2 [8/8 stages complete]')
+        self.assertEqual(payload['total_progress_all_tasks'],100)
+        self.assertEqual(payload['eta'],0)
+
     def test_sr_title_has_measured_item_position(self) -> None:
         result = make_progress_payload({"stage": "sr-a9-f-tier-publication", "phase": "exact-PC publication",
                                         "items_completed": 128, "items_total": 1024, "progress": 51.25})

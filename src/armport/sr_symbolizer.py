@@ -15,6 +15,7 @@ recover a guest PC and instruction from a host PC.
 from __future__ import annotations
 
 import gzip
+from bisect import bisect_left
 import json
 import re
 from collections import defaultdict
@@ -365,6 +366,8 @@ def write_symbolizer_artifact(
                 raise InputError(f"SR_C7_MAP: ambiguous runtime table anchor: {name}")
             if anchors:
                 library_record["runtime_table_anchor"] = anchors.pop()
+            library_record["native_symbols"] = _linked_native_symbols(
+                linked_images[name], excluded={item["symbol"] for item in function_table})
         library_records.append(library_record)
         size_rows.append((name, len(normalized), len(function_table)))
 
@@ -458,6 +461,7 @@ def symbolize_pc(
     pc: int,
     load_base: int = 0,
     runtime_anchor_relative: bool = False,
+    guest_lr: int | None = None,
 ) -> dict[str, Any]:
     """Resolve one absolute or load-relative host PC from a link-kit map."""
 
@@ -494,6 +498,33 @@ def symbolize_pc(
             isa=stub["isa"], instruction=stub["instruction"], encoding=stub["encoding"],
             source="linked_out_of_line_brk", trap_code=stub["trap_code"])
     owners = [item for item in functions if item["host_start"] <= host_offset < item["host_end"]]
+    if not owners:
+        native = [item for item in library_map.get("native_symbols", [])
+                  if item["host_start"] <= host_offset < item["host_end"]]
+        spans = {(item["host_start"], item["host_end"]) for item in native}
+        if len(spans) != 1:
+            raise InputError("SR_C7_SYMBOLIZE: native PC is outside or ambiguous in linked ELF symbols")
+        result = dict(schema="armport_sr_symbolized_pc_v1", build_id=artifact["build_id"],
+                      library=library, host_pc=pc, host_offset=host_offset,
+                      source="linked_native_symbol", native_symbol=sorted(item["symbol"] for item in native)[0],
+                      native_aliases=sorted(item["symbol"] for item in native), guest_pc=None,
+                      guest_call_site_status="UNAVAILABLE")
+        if guest_lr is not None:
+            if type(guest_lr) is not int or not 0 < guest_lr <= 0xffffffff:
+                raise InputError("SR_C7_SYMBOLIZE: invalid guest return address")
+            return_pc = guest_lr & ~1
+            calls = [item for item in library_map.get("instructions", [])
+                     if item.get("instruction") in {"bl", "blx"}
+                     and item.get("isa", "").startswith("T") == bool(guest_lr & 1)
+                     and item.get("guest_pc", -1) + item.get("size", 0) == return_pc]
+            unique = {(item["guest_pc"], item["function"], item["symbol"]) for item in calls}
+            if len(unique) != 1:
+                raise InputError("SR_C7_SYMBOLIZE: guest return address has no unique mapped call instruction")
+            call = calls[0]
+            result.update(guest_pc=call["guest_pc"], function=call["function"],
+                          function_symbol=call["symbol"], instruction=call["instruction"],
+                          isa=call["isa"], guest_lr=guest_lr, guest_call_site_status="MAPPED_RETURN_SITE")
+        return result
     if len(owners) != 1:
         raise InputError(
             "SR_C7_SYMBOLIZE: PC is outside or ambiguous in the function table"
@@ -523,6 +554,40 @@ def symbolize_pc(
         "encoding": instruction.get("encoding"),
     }
     return result
+
+
+def _linked_native_symbols(image: Path, *, excluded: set[str] | None = None) -> list[dict[str, Any]]:
+    """Exact executable STT_FUNC extents; never infer zero-size/nearest owners."""
+    rows = set()
+    with image.open("rb") as handle:
+        elf = ELFFile(handle)
+        for table in elf.iter_sections():
+            if not isinstance(table, SymbolTableSection):
+                continue
+            for symbol in table.iter_symbols():
+                index = symbol["st_shndx"]
+                if symbol["st_info"]["type"] != "STT_FUNC" or not isinstance(index, int):
+                    continue
+                section = elf.get_section(index)
+                start, size = int(symbol["st_value"]), int(symbol["st_size"])
+                if (size <= 0 or not int(section["sh_flags"]) & 4
+                        or not int(section["sh_addr"]) <= start < start + size <= int(section["sh_addr"]) + int(section["sh_size"])):
+                    continue
+                rows.add((start, start + size, symbol.name))
+    # A gap/trailer in translated code remains fail-closed even when a native
+    # alias names the same bytes. Native attribution never fills source-map holes.
+    rejected = []
+    for start, end in sorted((start, end) for start, end, symbol in rows if symbol in (excluded or set())):
+        if rejected and start <= rejected[-1][1]:
+            rejected[-1] = (rejected[-1][0], max(end, rejected[-1][1]))
+        else:
+            rejected.append((start, end))
+    rejected_ends = [end for start, end in rejected]
+    def overlaps(start, end):
+        index = bisect_left(rejected_ends, start + 1)
+        return index < len(rejected) and rejected[index][0] < end
+    return [dict(host_start=start, host_end=end, symbol=symbol) for start, end, symbol in sorted(rows)
+            if not overlaps(start, end)]
 
 
 def instruction_label(isa: str, encoding: bytes, address: int) -> str:

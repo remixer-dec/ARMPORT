@@ -585,6 +585,41 @@ def write_replay_capture_kit(base_plan: Path, symbols: Sequence[str], output_dir
     return _write_trace_plan_kit(plan, output_dir)
 
 
+def write_format_capture_extension(base_plan: Path, output_dir: Path, *, entry_errno_seed: int) -> dict[str, Any]:
+    """Fresh, complete format-call contract with an explicit shared entry input.
+
+    Retain sampling and every unrelated contract from the immutable baseline.
+    Legacy traces are never relabelled as complete format captures.
+    """
+    import copy
+    if type(entry_errno_seed) is not int or not 0 <= entry_errno_seed <= 4095 or output_dir.exists():
+        raise TraceError('SR_E2_FORMAT_EXTENSION: fresh output and valid explicit errno seed required')
+    plan = copy.deepcopy(load_trace_plan(base_plan))
+    old = plan.get('replay_capture', {})
+    names = sorted(set(old.get('complete_symbols', ())) | {
+        m['symbol'] for m in plan['imports'] if m['symbol'] in _REPLAY_CAPTURE_VARIADICS})
+    plan['replay_capture'] = dict(base_trace_plan_id=plan['trace_plan_id'], complete_symbols=names,
+        post_payloads=True, pre_format_payloads=True, entry_errno_seed=entry_errno_seed,
+        extent_semantics='typed-checked-v1', buffer_semantics='complete-region-api-v4',
+        sampling_semantics='baseline-v1',
+        always_symbols=sorted(m['symbol'] for m in plan['imports'] if m['trace_policy'] == TRACE_POLICY_ALWAYS))
+    for meta in plan['imports']:
+        if meta['symbol'] not in names:
+            continue
+        if meta['symbol'] in _REPLAY_CAPTURE_BUFFER_RULES:
+            meta['buffers'] = [rule.as_record() for rule in _REPLAY_CAPTURE_BUFFER_RULES[meta['symbol']]]
+        original = meta
+        if meta.get('variadic'):
+            original = dict(meta, parameters=[p for p in meta['parameters'] if p['word'] < meta['variadic']['first_word']] +
+                [dict(meta['parameters'][-1], word=meta['variadic']['first_word'])])
+        parameters, variadic = replay_capture_parameters(original, plan['replay_capture'])
+        if variadic:
+            meta['parameters'], meta['variadic'] = parameters, variadic
+    plan['summary']['buffer_rules'] = sum(len(m['buffers']) for m in plan['imports'])
+    plan['trace_plan_id'] = stable_digest({k: v for k, v in plan.items() if k != 'trace_plan_id'})
+    return _write_trace_plan_kit(plan, output_dir)
+
+
 def _write_trace_plan_kit(plan: dict[str, Any], output_dir: Path) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     write_json(output_dir / "trace-plan.json", plan)
@@ -661,6 +696,15 @@ def _write_trace_plan_kit(plan: dict[str, Any], output_dir: Path) -> dict[str, A
         for m in imports) + "};\n")
     if plan.get("replay_capture"):
         c.append("const uint32_t sr_e1_payload_capture = 1u;\n")
+        profile = plan['replay_capture']
+        if profile.get('pre_format_payloads') is True:
+            c.append('const uint32_t sr_e1_format_payload_capture = 1u;\n')
+        if 'entry_errno_seed' in profile:
+            seed = profile['entry_errno_seed']
+            if type(seed) is not int or not 0 <= seed <= 4095:
+                raise TraceError('SR_E2_FORMAT_EXTENSION: invalid entry errno seed')
+            c.extend(['const uint32_t sr_e1_entry_errno_seed_enabled = 1u;',
+                      f'const int32_t sr_e1_entry_errno_seed = {seed};'])
     (output_dir / "sr_e1_generated.c").write_text("\n".join(c), encoding="utf-8")
     return plan
 
@@ -850,15 +894,24 @@ def _compare_runs(first: Path, second: Path, plan: Mapping[str, Any]) -> dict[st
     }
 
 
-def reference_gate(plan_path: Path, run_roots: Sequence[Path]) -> dict[str, Any]:
-    """Gate two complete M1-M4 reference run roots and derive nondeterminism."""
+def reference_gate(plan_path: Path, run_roots: Sequence[Path], *,
+                   required_scenarios: Sequence[str] = SCENARIO_NAMES) -> dict[str, Any]:
+    """Gate two independently captured, predeclared reference scenario sets.
+
+    Legacy callers keep the M1-M4 contract. V1 explicitly declares M1/M3/M4/M5;
+    selecting a subset never closes the complete V1 card.
+    """
     if len(run_roots) != 2:
         raise TraceError("SR_E1_GATE_RUNS: exactly two run roots are required")
+    required_scenarios = tuple(required_scenarios)
+    if (not required_scenarios or len(set(required_scenarios)) != len(required_scenarios) or
+            any(name not in (*SCENARIO_NAMES, "M5") for name in required_scenarios)):
+        raise TraceError("SR_E1_GATE_SCENARIOS: invalid predeclared scenario set")
     plan = load_trace_plan(plan_path)
     scenarios: dict[str, Any] = {}
     reasons: Counter[str] = Counter()
     nondeterminism: dict[str, Any] = {}
-    for scenario in ("M1", "M2", "M3", "M4"):
+    for scenario in required_scenarios:
         paths = [root / f"{scenario}.trace" for root in run_roots]
         if any(not path.is_file() for path in paths):
             reasons[f"{scenario.lower()}_missing"] += 1
@@ -875,14 +928,16 @@ def reference_gate(plan_path: Path, run_roots: Sequence[Path]) -> dict[str, Any]
                 reasons[f"{scenario.lower()}_lifecycle"] += 1
             if scenario == "M1" and report["threads"] < 2:
                 reasons["m1_no_app_thread"] += 1
-            if scenario in {"M2", "M3", "M4"} and report["swap_count"] < 1:
+            if scenario in {"M2", "M3", "M4", "M5"} and report["swap_count"] < 1:
                 reasons[f"{scenario.lower()}_no_swap"] += 1
-            if scenario == "M3":
+            if scenario in {"M3", "M5"}:
                 observed = _observed_names(paths[run_index], plan)
                 if not observed.intersection({"AInputQueue_getEvent", "AInputQueue_finishEvent", "AMotionEvent_getAction"}):
-                    reasons["m3_no_input"] += 1
+                    reasons[f"{scenario.lower()}_no_input"] += 1
             if scenario == "M4" and report["swap_span_seconds"] < 60.0:
                 reasons["m4_short"] += 1
+            if scenario == "M5" and report["swap_span_seconds"] < 900.0:
+                reasons["m5_short"] += 1
     decision = "PASS" if not reasons else "FAIL"
     return {
         "schema": "armport-sr-e1-reference-gate", "schema_version": 1, "decision": decision,

@@ -94,6 +94,9 @@ def _ledger_binding(plan: dict[str, Any], thunk_plan: dict[str, Any],
     entries = [{e["symbol"]: e for e in ledger["entries"] if e["kind"] == "import"}
                for ledger in (reference, target)]
     complete = set(plan.get("replay_capture", {}).get("complete_symbols", ()))
+    profile = plan.get('replay_capture', {})
+    if profile.get('sampling_semantics') == 'baseline-v1':
+        complete = set(profile['always_symbols'])
     slots = {(r["image"], r["symbol"]): r for r in thunk_plan["trampolines"]}
     for meta in plan["imports"]:
         symbol = meta["symbol"]

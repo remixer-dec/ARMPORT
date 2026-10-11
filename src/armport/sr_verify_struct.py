@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import re
 import struct
+import shutil
+import subprocess
+import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final
 
@@ -34,8 +37,10 @@ from .sr_function import (
     continuation_symbol,
     entry_symbol,
     load_library_functions,
+    local_subroutine_targets,
+    _Resolver,
 )
-from .sr_template_core import TemplateContext, TemplateInstance
+from .sr_template_core import TemplateContext, TemplateInstance, trap_immediate
 from .sr_templates_ctl import ControlUnsupported, bind_control, control_template
 
 
@@ -65,9 +70,10 @@ _CATCH_PUSH_WORDS: Final = (
     (0xF90019F1, 0xFFFFFFFF),
 )
 _EH_SECTION: Final = ".data.rel.ro.sr_eh"
-_CATCH_EXITS: Final = frozenset({"return", "tail", "tail_import", "dispatch_jump", "continuation"})
+_CATCH_EXITS: Final = frozenset({"return", "tail", "tail_import", "dispatch_jump", "dispatch_jump_or_return", "continuation"})
 _PRODUCT_PREFIX_TRANSFERS: Final = frozenset(
-    {"call", "dispatch_call", "dispatch_jump", "local", "continuation"}
+    {"call", "dispatch_call", "dispatch_jump", "local", "continuation",
+     "dispatch_jump_or_return", "local_call", "local_subroutine_return", "tail"}
 )
 _R_AARCH64_JUMP26: Final = 282
 _R_AARCH64_CALL26: Final = 283
@@ -183,8 +189,10 @@ def verify_structural_library(
     if any(not path.exists() for path in required):
         raise InputError("SR_B2_INPUT: B1 artifact is incomplete")
     f_records = _load_f_tier(f_tier, library.name) if f_tier is not None else None
-    functions, _, _ = load_library_functions(library)
+    functions, plt, shared = load_library_functions(library)
     attach_landing_pads(library, functions)
+    resolver = _Resolver(library, functions, plt, shared)
+    resolver.build()
     map_contract = _instruction_map_contract(
         emit_library, library.name, len(functions),
     )
@@ -195,6 +203,7 @@ def verify_structural_library(
         raise InputError("SR_B2_INPUT: packet function IDs are duplicated")
     entries_by_function: dict[str, list[dict[str, Any]]] = defaultdict(list)
     product_entries: set[str] = set()
+    tail_targets = {rva: resolver.pc_isa[rva] for rva in resolver.entries}
     for record in read_jsonl(emit_library / "entries.jsonl"):
         function = str(record.get("function", ""))
         if not function:
@@ -242,16 +251,25 @@ def verify_structural_library(
         for index, record in enumerate(records[:-1]):
             if record.get("transfer") == "setjmp":
                 function.catch_pads.setdefault(int(records[index + 1]["rva"]), "setjmp")
+        private_targets = (frozenset(local_subroutine_targets(resolver, function))
+                           if any(record.get('transfer') in {'local_call', 'local_subroutine_return'}
+                                  for record in records) else frozenset())
         text, spans = _audit_object(
             object_path, records, entries_by_function.get(function_id, ()),
             violations, function_id, function, library.image_base,
             instruction_map_product=map_contract.product,
+            local_subroutines=bool(private_targets),
         )
         product_bindings = _audit_transfer_rules(
             function, records, source, violations,
             product_entries=product_entries,
             require_product_bindings=True,
+            local_subroutines=private_targets,
+            tail_targets=tail_targets,
         )
+        if any(record.get('transfer') in {'local_call', 'local_subroutine_return',
+                                         'dispatch_jump_or_return', 'tail'} for record in records):
+            _audit_binding_object_bytes(source_path, object_path, output_dir, violations, function_id)
         function_byte_complete = f_records is not None
         if f_records is not None:
             for pc, record in zip(function.pcs, records, strict=False):
@@ -419,6 +437,7 @@ def _audit_object(
     image_base: int = 0,
     *,
     instruction_map_product: str = "embedded",
+    local_subroutines: bool = False,
 ) -> tuple[bytes, tuple[tuple[int, int], ...]]:
     catch_owner = bool(function is not None and function.catch_owner)
     with path.open("rb") as handle:
@@ -473,6 +492,12 @@ def _audit_object(
                 if (catch_owner and eh_index is not None and symbol["st_shndx"] == eh_index
                         and symbol["st_info"]["type"] == "STT_SECTION"):
                     continue
+                if (local_subroutines and symbol['st_shndx'] == text_index
+                        and symbol['st_info']['type'] == 'STT_SECTION'
+                        and _private_capture_relocation(text, records, relocation_offset,
+                                                        int(relocation['r_info_type']),
+                                                        int(relocation['r_addend']))):
+                    continue
                 if not _ALLOWED_EXTERNAL.fullmatch(symbol.name):
                     violations.add("external_branch", function_id, symbol.name or "<anonymous>")
         data_offsets = _mapping_data_offsets(symtab, len(text))
@@ -488,6 +513,10 @@ def _audit_object(
     spans: list[tuple[int, int]] = []
     previous_end = 0
     for index, record in enumerate(records):
+        if function is not None and record.get("guest_pc") != (
+            image_base + int(record["rva"])
+        ) & 0xFFFF_FFFF:
+            violations.add("source_guest_pc_binding", function_id, f"record={index}")
         start = int(record.get("host_start", -1))
         end = int(record.get("host_end", -1))
         if start < previous_end or start < 0 or end <= start or end > len(text) or start % 4 or end % 4:
@@ -531,7 +560,8 @@ def _audit_object(
             violations.add("entry_symbol", function_id, str(symbol_name))
             continue
         offset = int(symbol["st_value"])
-        push = _CATCH_PUSH_WORDS if catch_owner else ()
+        push = (((0xB90017BB, 0xFFFFFFFF),) if local_subroutines else ()) + (
+            _CATCH_PUSH_WORDS if catch_owner else ())
         stub_bytes = 4 * (len(_ENTRY_WORDS) + len(push) + 1)
         if offset + stub_bytes > len(text):
             violations.add("entry_frame", function_id, str(symbol_name))
@@ -628,7 +658,7 @@ def _direct_branch_target(word: int, offset: int) -> int | None:
     if word & 0x7E00_0000 == 0x3400_0000:  # cbz / cbnz
         return offset + _sign_extend((word >> 5) & 0x7_FFFF, 19) * 4
     if word & 0x7E00_0000 == 0x3600_0000:  # tbz / tbnz
-        return offset + _sign_extend((word >> 5) & 0x3_FFFF, 14) * 4
+        return offset + _sign_extend((word >> 5) & 0x3FFF, 14) * 4
     return None
 
 
@@ -645,6 +675,56 @@ def _source_body(source: str, rva: int) -> str:
     if start < 0 or end < 0:
         return ""
     return source[start + len(start_marker):end]
+
+
+def _private_capture_relocation(text, records, offset, kind, addend):
+    """Only a private call's captured resume at its own mapped end is local data."""
+    record = next((record for record in records if record.get('transfer') == 'local_call'
+                   and int(record['host_start']) <= offset < int(record['host_end'])), None)
+    if record is None or addend != int(record['host_end']) or offset+4 > len(text):
+        return False
+    word = int.from_bytes(text[offset:offset+4], 'little')
+    return ((kind == 275 and word & 0x9F00001F == 0x90000011)
+            or (kind == 277 and word & 0xFFC003FF == 0x91000231))
+
+
+def _binding_object_facts(path):
+    with path.open('rb') as stream:
+        elf = ELFFile(stream)
+        text = elf.get_section_by_name('.text').data()
+        relocations = []
+        for section in elf.iter_sections():
+            if not isinstance(section, RelocationSection) or elf.get_section(section['sh_info']).name != '.text':
+                continue
+            symbols = elf.get_section(section['sh_link'])
+            for relocation in section.iter_relocations():
+                symbol = symbols.get_symbol(relocation['r_info_sym'])
+                target = symbol['st_shndx']
+                target = elf.get_section(target).name if type(target) is int else target
+                relocations.append((int(relocation['r_offset']), int(relocation['r_info_type']),
+                                    symbol.name, target, int(relocation['r_addend'])))
+        return text, tuple(relocations)
+
+
+def _audit_binding_object_bytes(source, product, workspace, violations, function_id):
+    """Bind independently checked product assembly to every actual object byte.
+
+    The source transfer sequence is reconstructed from source semantics below.
+    Reassembly checks the object too, including local capture relocation addends;
+    accepting a source text pattern alone cannot admit altered machine code.
+    """
+    assembler = shutil.which('aarch64-linux-gnu-as') or shutil.which('as')
+    if not assembler:
+        violations.add('product_binding_assembly', function_id, 'assembler unavailable')
+        return
+    with tempfile.TemporaryDirectory(prefix='binding-check-', dir=workspace) as temporary:
+        expected = Path(temporary)/'expected.o'
+        result = subprocess.run([assembler, '-march=armv8-a', '-o', str(expected), str(source)],
+                                capture_output=True)
+        if result.returncode:
+            violations.add('product_binding_assembly', function_id, 'assembly failed')
+        elif _binding_object_facts(expected) != _binding_object_facts(product):
+            violations.add('product_binding_object_bytes', function_id, 'text or relocation differs')
 
 
 def _audit_product_transfer_relocations(
@@ -671,7 +751,14 @@ def _audit_product_transfer_relocations(
             item for item in relocations if start <= item[0] < end
         ]
         valid = False
-        if transfer == "local":
+        if transfer == 'local_call':
+            valid = (len(local_relocations) == 2
+                     and local_relocations[0][1] == 275 and local_relocations[1][1] == 277
+                     and local_relocations[1][0] == local_relocations[0][0]+4
+                     and all(not item[2] for item in local_relocations))
+        elif transfer == 'local_subroutine_return':
+            valid = not local_relocations
+        elif transfer == "local":
             targets = [
                 _direct_branch_target(
                     int.from_bytes(text[offset:offset + 4], "little"), offset,
@@ -686,7 +773,9 @@ def _audit_product_transfer_relocations(
                 "call": (_R_AARCH64_CALL26, None, 0x9400_0000),
                 "dispatch_call": (_R_AARCH64_CALL26, "sr_dispatch_call", 0x9400_0000),
                 "dispatch_jump": (_R_AARCH64_JUMP26, "sr_dispatch_jump", 0x1400_0000),
+                "dispatch_jump_or_return": (_R_AARCH64_JUMP26, "sr_dispatch_jump", 0x1400_0000),
                 "continuation": (_R_AARCH64_JUMP26, None, 0x1400_0000),
+                "tail": (_R_AARCH64_JUMP26, None, 0x1400_0000),
             }[transfer]
             if len(local_relocations) == 1:
                 offset, kind, symbol = local_relocations[0]
@@ -695,7 +784,7 @@ def _audit_product_transfer_relocations(
                     re.fullmatch(r"sr_fc_[0-9a-f]{8}", symbol) is not None
                     if transfer == "continuation" else symbol == expected[1]
                 )
-                if transfer == "call":
+                if transfer in {"call", "tail"}:
                     symbol_ok = re.fullmatch(r"sr_f_[0-9a-f]{8}", symbol) is not None
                 valid = (
                     kind == expected[0]
@@ -712,6 +801,8 @@ def _expected_product_control_lines(
     function: Any,
     record: Mapping[str, Any],
     product_entries: set[str] | frozenset[str],
+    local_subroutines: frozenset[int] = frozenset(),
+    tail_targets: Mapping[int, str] | None = None,
 ) -> tuple[str, ...] | None:
     """Rebuild one prefix-only binding from decoded semantics and packet facts."""
 
@@ -729,14 +820,15 @@ def _expected_product_control_lines(
         )
     except (UnsupportedEncoding, ControlUnsupported):
         return None
-    if template.elided:
-        return None
-
     labels = {item.rva for item in function.pcs}
+    boundary_branch = (template.elided and not template.links
+                       and pc.rva + pc.size not in labels)
+    if template.elided and not boundary_branch:
+        return None
     long_function = sum(item.size for item in function.pcs) >= LONG_BRANCH_GUEST_BYTES
     transfer_lines: tuple[str, ...]
     long_form = True
-    if transfer in {"call", "local", "continuation"}:
+    if transfer in {"call", "local", "continuation", "local_call", "tail"}:
         if template.static_target is None:
             return None
         target_guest = template.static_target & ~1
@@ -744,13 +836,36 @@ def _expected_product_control_lines(
         target_rva = (target_guest - image_base) & 0xFFFF_FFFF
         target_pc = next((item for item in function.pcs if item.rva == target_rva), None)
         is_call = template.links or rva in function.call_branches
-        if transfer == "call":
+        if transfer == 'local_call':
+            if not is_call or target_pc is None or target_rva not in local_subroutines or (
+                (target_pc.isa != 'A32') != bool(template.static_target & 1)
+            ):
+                return None
+            resume = f'.Lsr_local_call_return_{rva:08x}'
+            transfer_lines = ('sub sp, sp, #16', 'stp w10, w27, [sp]',
+                              f'adrp x17, {resume}', f'add x17, x17, :lo12:{resume}',
+                              'str x17, [sp, #8]', f'b .Lg_{target_rva:08x}', f'{resume}:')
+        elif transfer == "call":
             symbol = entry_symbol(target_guest)
             if not is_call or symbol not in product_entries:
                 return None
             transfer_lines = (f"bl {symbol}",)
         elif is_call:
             return None
+        elif transfer == "tail":
+            symbol = entry_symbol(target_guest)
+            if (target_pc is not None or symbol not in product_entries
+                    or function.tail_edges.get(rva) != "function_entry"):
+                return None
+            if tail_targets is not None and (
+                target_rva not in tail_targets
+                or (tail_targets[target_rva] != "A32") != bool(template.static_target & 1)
+            ):
+                return None
+            transfer_lines = (
+                *(() if not function.catch_owner else CATCH_POP_LINES),
+                "ldp x29, x30, [sp], #32", f"b {symbol}",
+            )
         elif transfer == "local":
             if target_pc is None or (
                 (target_pc.isa != "A32") != bool(template.static_target & 1)
@@ -773,7 +888,7 @@ def _expected_product_control_lines(
         ):
             return None
         transfer_lines = ("bl sr_dispatch_call",)
-    elif transfer == "dispatch_jump":
+    elif transfer in {'dispatch_jump', 'dispatch_jump_or_return'}:
         if (
             template.static_target is not None
             or template.links
@@ -784,19 +899,50 @@ def _expected_product_control_lines(
                 == "exact_libgcc_a32_restore_core_regs_v1"
         ):
             return None
-        transfer_lines = (
+        exit_lines = (
             *(() if not function.catch_owner else CATCH_POP_LINES),
             "ldp x29, x30, [sp], #32",
-            "b sr_dispatch_jump",
         )
+        if transfer == 'dispatch_jump_or_return':
+            other = f'.Lsr_jump_dispatch_{rva:08x}'
+            transfer_lines = ('ldr w17, [x29, #16]', 'eor w17, w17, w16',
+                              f'cbnz w17, {other}', *exit_lines, 'ret', f'{other}:',
+                              *exit_lines, 'b sr_dispatch_jump')
+        else:
+            transfer_lines = (*exit_lines, 'b sr_dispatch_jump')
+    elif transfer == 'local_subroutine_return':
+        if (not local_subroutines or rva not in function.returns or function.catch_owner
+                or template.static_target is not None or template.links):
+            return None
+        transfer_lines = _expected_private_return_lines(rva, guest)
     else:
         return None
     return bind_control(
-        template,
+        replace(template, condition=None) if boundary_branch else template,
         transfer_lines,
         skip_label=f".Lsr_cond_skip_{guest:08x}",
+        elide_fallthrough=not boundary_branch,
         long_form=long_form,
     ).lines
+
+
+def _expected_private_return_lines(rva, guest):
+    # Independently specified activation ABI: root frame and each private
+    # record must match the complete guest link (ISA bit included) and SP.
+    root = f'.Lsr_local_root_return_{rva:08x}'
+    scan = f'.Lsr_local_return_scan_{rva:08x}'
+    next_record = f'.Lsr_local_return_next_{rva:08x}'
+    fail = f'.Lsr_local_return_mismatch_{rva:08x}'
+    return ('ldr w17, [x29, #16]', 'eor w17, w17, w16', 'mov x12, sp',
+            f'cbnz w17, {scan}', 'eor x17, x12, x29', f'cbz x17, {root}',
+            'ldr w17, [x29, #20]', 'eor w17, w17, w27', f'cbnz w17, {fail}',
+            f'{root}:', 'mov sp, x29', 'ldp x29, x30, [sp], #32', 'ret',
+            f'{scan}:', 'sub x17, x29, x12', f'cbz x17, {fail}', f'tbnz x17, #63, {fail}',
+            'ldr w17, [x12]', 'eor w17, w17, w16', f'cbnz w17, {next_record}',
+            'ldr w17, [x12, #4]', 'eor w17, w17, w27', f'cbnz w17, {next_record}',
+            'ldr x17, [x12, #8]', 'add sp, x12, #16', 'br x17',
+            f'{next_record}:', 'add x12, x12, #16', f'b {scan}', f'{fail}:',
+            f"brk #{trap_immediate('SR_RET_MISMATCH', get_sr_contract())}", f'.word 0x{guest:08x}')
 
 
 def _product_body_lines(
@@ -821,6 +967,8 @@ def _audit_transfer_rules(
     *,
     product_entries: set[str] | frozenset[str] = frozenset(),
     require_product_bindings: bool = False,
+    local_subroutines: frozenset[int] = frozenset(),
+    tail_targets: Mapping[int, str] | None = None,
 ) -> frozenset[int]:
     by_rva = {int(record["rva"]): record for record in records}
     verified_product_bindings: set[int] = set()
@@ -831,7 +979,7 @@ def _audit_transfer_rules(
         body = _source_body(source, rva)
         if require_product_bindings and transfer in _PRODUCT_PREFIX_TRANSFERS:
             expected = _expected_product_control_lines(
-                function, record, product_entries,
+                function, record, product_entries, local_subroutines, tail_targets,
             )
             actual = _product_body_lines(body, record)
             if expected is None or actual != expected:
@@ -859,7 +1007,8 @@ def _audit_transfer_rules(
             "ldp x29, x30, [sp], #32", "ret",
         )
         check = "cbnz w17," in body or "cbz w17," in body
-        if (record is None or record.get("transfer") != "return" or not check
+        expected_return = 'local_subroutine_return' if local_subroutines else 'return'
+        if (record is None or record.get("transfer") != expected_return or not check
                 or any(value not in body for value in required)):
             violations.add("return_binding", function.function_id, f"rva=0x{rva:x}")
     for rva, status in function.tail_edges.items():
@@ -1018,7 +1167,7 @@ def _qualified_bytes_match(
         for actual, wanted, selected in zip(product, expected, mask, strict=True)
     ):
         return True
-    prefix_transfers = {"return", "tail", "tail_import", "jump_table", "setjmp"}
+    prefix_transfers = {"return", "tail_import", "jump_table", "setjmp"}
     if catch_owner:
         # Catch exits unlink the record inside the transfer binding, which
         # _audit_transfer_rules checks line by line.

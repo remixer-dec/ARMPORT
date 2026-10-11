@@ -146,8 +146,17 @@ class SrProductFunctionImage:
         library: Path,
         entries_path: Path,
         runner: "NativeFunctionTargetRunner",
+        *,
+        shipped_intercepts: Sequence[str] | None = None,
     ) -> None:
-        self._library = ctypes.CDLL(str(library.resolve()), mode=ctypes.RTLD_LOCAL)
+        self._shipped = None
+        if shipped_intercepts is None:
+            self._library = ctypes.CDLL(str(library.resolve()), mode=ctypes.RTLD_LOCAL)
+        else:
+            from .sr_shipped_elf import ShippedElfImage
+            self._shipped = ShippedElfImage(library, required_symbols=shipped_intercepts)
+            self._shipped.install_intercepts(shipped_intercepts, runner)
+            self._library = None
         self._runner = runner
         entries = []
         continuations = 0
@@ -215,6 +224,8 @@ class SrProductFunctionImage:
     def symbol_address(self, name: str) -> int:
         if not name or not name.replace("_", "a").replace(".", "a").replace("$", "a").isalnum():
             raise InputError("SR_FUNCTION_TARGET_IMAGE: symbol name is invalid")
+        if self._shipped is not None:
+            return self._shipped.symbol_address(name)
         try:
             symbol = getattr(self._library, name)
         except AttributeError as failure:
@@ -232,6 +243,8 @@ class SrProductFunctionImage:
     def native_library(self) -> ctypes.CDLL:
         """Expose the loaded image for typed, coverage-only data symbols."""
 
+        if self._library is None:
+            raise InputError('SR_FUNCTION_TARGET_IMAGE: shipped product has no coverage instrumentation')
         return self._library
 
     def configure(self, function_id: str, *, native_owners: Sequence[str] = ()) -> dict[str, int]:
@@ -258,6 +271,8 @@ class SrProductFunctionImage:
         if patches:
             self._runner.patch_entries(patches)
         self._active_function_ids = active_ids
+        if self._shipped is not None:
+            self._shipped.assert_owner_bytes(tuple(item.host_address for item in active_entries))
         active = len(active_entries)
         return {
             "function_entries": len(self.entries),
@@ -275,6 +290,8 @@ class SrProductFunctionImage:
             if item.function_id not in self._active_function_ids
         ))
         self._active_function_ids = None
+        if self._shipped is not None:
+            self._shipped.assert_translated_bytes()
 
 
 def build_native_function_target(

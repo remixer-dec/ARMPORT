@@ -133,9 +133,9 @@ def materialize_payloads(raw: Path, plan: Mapping[str, Any], trace: Path, output
                 if any((thread, sequence, argument, phase, reserved, length)) or stream.read(1):
                     raise TraceError("SR_E2_PAYLOAD_CAPTURE: malformed final marker/trailing bytes")
                 break
-            key = (thread, sequence, argument, "post")
+            key = (thread, sequence, argument, "pre" if phase == 1 else "post")
             total += length
-            if (magic != RAW_ROW_MAGIC or not thread or argument >= 24 or phase != 2 or reserved or
+            if (magic != RAW_ROW_MAGIC or not thread or argument >= 24 or phase not in (1, 2) or reserved or
                     key in data or total > MAX_PAYLOAD_BYTES):
                 raise TraceError("SR_E2_PAYLOAD_CAPTURE: invalid/duplicate/oversized native row")
             value = stream.read(length)
@@ -143,6 +143,10 @@ def materialize_payloads(raw: Path, plan: Mapping[str, Any], trace: Path, output
                 raise TraceError("SR_E2_PAYLOAD_CAPTURE: truncated native bytes")
             data[key] = value
     expected = {key for key in _buffers(records) if key[3] == "post"}
+    if plan.get('replay_capture', {}).get('pre_format_payloads') is True:
+        formats = {m['symbol']: m['variadic']['format_argument'] for m in plan['imports'] if m.get('variadic')}
+        expected.update((r['thread'], r['sequence'], formats[r['name']], 'pre')
+                        for r in records if r['name'] in formats)
     if set(data) != expected:
         raise TraceError("SR_E2_PAYLOAD_CAPTURE: native post-buffer coverage incomplete/orphaned")
     _validate(data, records)

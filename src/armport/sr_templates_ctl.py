@@ -16,7 +16,7 @@ Targets are architectural interworking values: bit 0 is set for a Thumb
 target.  BXWritePC/LoadWritePC (and ARM-state ALUWritePC) keep the value
 unchanged; Thumb BranchWritePC forces bit 0.  A transfer whose static target
 is the instruction's own fall-through (``b``/``bl`` to the next instruction)
-is elided in every binding.
+may be elided when the binding owns that fall-through.
 """
 
 from __future__ import annotations
@@ -222,10 +222,11 @@ def bind_control(
     *,
     skip_label: str,
     long_form: bool = False,
+    elide_fallthrough: bool = True,
 ) -> TemplateResult:
     """Compose the value part with one binding's transfer lines."""
 
-    transfer = () if template.elided else tuple(transfer)
+    transfer = () if template.elided and elide_fallthrough else tuple(transfer)
     body = (*template.value, *transfer)
     condition = template.condition
     if condition is None:

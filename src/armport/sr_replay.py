@@ -197,7 +197,7 @@ class _Pointers:
 
 
 def _difference(left: Mapping[str, Any], right: Mapping[str, Any], pointers: _Pointers,
-                *, results: bool = True) -> str | None:
+                *, results: bool = True, output_mask: Mapping[str, Any] | None = None) -> str | None:
     if (left["kind"], left["name"]) != (right["kind"], right["name"]):
         return "call_order"
     if len(left["arguments"]) != len(right["arguments"]):
@@ -215,6 +215,15 @@ def _difference(left: Mapping[str, Any], right: Mapping[str, Any], pointers: _Po
     if not results:
         a_buffers = [b for b in a_buffers if b["phase"] == "pre"]
         b_buffers = [b for b in b_buffers if b["phase"] == "pre"]
+    elif output_mask:
+        # Keep argument, phase, flags and length. Only source-proven varying
+        # POST contents may differ; PRE data and missing buffers remain errors.
+        masked = set(output_mask['post_buffers'])
+        def compared_buffer(b):
+            return {k: v for k, v in b.items() if not
+                    (k == 'sha256' and b['phase'] == 'post' and b['argument'] in masked)}
+        a_buffers = [compared_buffer(b) for b in a_buffers]
+        b_buffers = [compared_buffer(b) for b in b_buffers]
     if a_buffers != b_buffers:
         return "buffers"
     if results:
@@ -223,9 +232,11 @@ def _difference(left: Mapping[str, Any], right: Mapping[str, Any], pointers: _Po
         if _pointer_class(left["return_class"]):
             if not pointers.equal(left["return_class"], left["result"][0], right["result"][0]):
                 return "pointer_alias"
-        elif left["result"] != right["result"]:
+        elif (len(left['result']) != len(right['result']) or
+              any(a != b for i, (a, b) in enumerate(zip(left['result'], right['result']))
+                  if not output_mask or i not in output_mask['result_words'])):
             return "result"
-        if left["errno"] != right["errno"]:
+        if left["errno"] != right["errno"] and not (output_mask and output_mask['errno']):
             return "errno"
     # Timestamp is capture timing, not a guest-return value. Clock API results
     # and their output buffers still compare exactly.
@@ -262,10 +273,24 @@ def load_context(path: Path | None, trace: Path, records: Sequence[Mapping[str, 
 
 def compare_traces(plan_path: Path, reference: Path, candidate: Path, *,
                    thread_map: Mapping[int, int] | None = None, context_path: Path | None = None,
-                   require_context: bool = False) -> dict[str, Any]:
+                   require_context: bool = False, output_mask_path: Path | None = None,
+                   reference_payload_path: Path | None = None, candidate_payload_path: Path | None = None) -> dict[str, Any]:
     plan = load_trace_plan(plan_path)
     left, right = read_trace(reference, plan), read_trace(candidate, plan)
     contexts = load_context(context_path, candidate, right)
+    if plan.get('replay_capture', {}).get('pre_format_payloads') is True:
+        from .sr_replay_payloads import load_payloads
+        from .sr_variadic import resolve_format_arguments
+        if reference_payload_path is None or candidate_payload_path is None:
+            raise TraceError('SR_E2_FORMAT_INPUT: both authenticated payload artifacts required')
+        left_data = load_payloads(reference_payload_path, plan, sha256_file(reference), left)
+        right_data = load_payloads(candidate_payload_path, plan, sha256_file(candidate), right)
+        left = resolve_format_arguments(left, plan, left_data)
+        right = resolve_format_arguments(right, plan, right_data)
+    masks = {}
+    if output_mask_path is not None:
+        from .sr_trace_nondeterminism import load_output_mask
+        masks = load_output_mask(output_mask_path, plan_path, reference)
     if require_context:
         # Production qualification may not turn unavailable locations into a
         # successful report. Structural events have no executing guest frame.
@@ -290,7 +315,8 @@ def compare_traces(plan_path: Path, reference: Path, candidate: Path, *,
     matched = 0
     for t, s in keys:
         a, b = left_index.get((t, s)), right_index.get((mapping[t], s))
-        reason = "missing_record" if a is None or b is None else _difference(a, b, pointers)
+        reason = "missing_record" if a is None or b is None else _difference(
+            a, b, pointers, output_mask=masks.get(a['name']) if a['kind'] == 'call' else None)
         if reason is None:
             matched += 1
             continue
@@ -305,9 +331,13 @@ def compare_traces(plan_path: Path, reference: Path, candidate: Path, *,
                      "reason": reason, **location, "reference": _diagnostic(a), "candidate": _diagnostic(b)}
             if reason == "buffers":
                 first["buffer_content_equal"] = False
-    return {"schema": "armport_sr_e2_compare_v1", "decision": "PASS" if first is None else "FAIL",
+    report = {"schema": "armport_sr_e2_compare_v1", "decision": "PASS" if first is None else "FAIL",
             "reference_records": len(left), "candidate_records": len(right), "matched_records": matched,
             "thread_count": len(mapping), "first_divergence": first, "thread_divergences": per_thread}
+    if output_mask_path is not None:
+        report['nondeterminism'] = dict(policy='source_bound_outputs_only', imports=sorted(masks),
+                                       inputs_aliases_extents_order='STRICT')
+    return report
 
 
 def scalar_replay_reason(meta: Mapping[str, Any]) -> str | None:

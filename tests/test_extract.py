@@ -1249,6 +1249,36 @@ class ExtractTests(unittest.TestCase):
         )
         self.assertIs(thumb, decoded)
 
+    def test_residual_materialization_refreshes_bounded_table_facts(self) -> None:
+        from armport.extract_models import _Entry
+        for joined in (False,True):
+            # The cold table is absent from reachable facts, then materialized.
+            prefix = '000000ea' if joined else '1eff2fe1'
+            text = bytes.fromhex(prefix+'010050e300f18f90030000ea000000ea000000ea'
+                                  '1eff2fe11eff2fe11eff2fe1')
+            capstone, _arm_const, elf_types = _load_dependencies()
+            decoder=capstone.Cs(capstone.CS_ARCH_ARM,capstone.CS_MODE_ARM)
+            decoder.detail=True
+            reachable=next(decoder.disasm(text[:4],0))
+            decoded=_DecodedFunction(entries=[_Entry(0,4,'instruction','arm',reachable)],
+                targets=set(),error=None,evidence=dict(jump_tables=[],regions=[
+                    dict(offset=0,size=4,kind='code'),dict(offset=4,size=len(text)-4,
+                    kind='deferred_unreachable')]))
+            with tempfile.TemporaryDirectory() as temporary:
+                source=Path(temporary)/'residual-switch.o'
+                write_arm_elf(source,text=text)
+                with source.open('rb') as handle:
+                    result=_admit_aligned_a32_residual_lookup(elf=elf_types[0](handle),
+                        symbol=_Symbol('hidden',1,0,len(text),False,False),decoded=decoded,
+                        mappings=[],capstone=capstone,architecture=None)
+            self.assertIsNone(result.error)
+            self.assertEqual(decoded.evidence['jump_tables'],[])
+            tables=result.evidence['jump_tables']
+            self.assertEqual(len(tables),0 if joined else 1)
+            if tables:
+                self.assertEqual(tables[0]['instruction_offset'],8)
+                self.assertEqual(tables[0]['targets'],[16,20])
+
     def test_aligned_a32_residual_keeps_undecodable_word_as_trap(self) -> None:
         decoded = _DecodedFunction(
             entries=[],

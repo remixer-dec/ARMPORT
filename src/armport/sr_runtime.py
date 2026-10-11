@@ -11,6 +11,7 @@ from .errors import ToolchainError
 
 _RUNTIME_CORE_SOURCES = (
     "sr_log.c",
+    "sr_live.c",
     "sr_window.c",
     "sr_heap.c",
     "sr_thread.c",

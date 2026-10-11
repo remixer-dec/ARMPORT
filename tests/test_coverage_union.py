@@ -28,6 +28,9 @@ class CoverageUnionTests(unittest.TestCase):
         self.assertEqual(normalize_isa("thumb1"), "thumb")
         self.assertEqual(normalize_isa("thumb2"), "thumb")
         self.assertEqual(normalize_isa("ARM"), "arm")
+        self.assertEqual(normalize_isa("A32"), "arm")
+        self.assertEqual(normalize_isa("T16"), "thumb")
+        self.assertEqual(normalize_isa("T32"), "thumb")
         with self.assertRaises(CoverageUnionError):
             normalize_isa("aarch64")
 
