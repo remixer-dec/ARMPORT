@@ -23,7 +23,7 @@ from armport.sr_f_tier import (
     _render_exact_pc_work, _render_exact_pc_worker_batch,
 )
 from armport.sr_function import product_registry
-from armport.sr_peephole import PeepholeTemplateRegistry
+from armport.sr_range_optimizer import RangeOptimizerTemplateRegistry
 from armport.sr_template_core import TemplateInstance
 
 
@@ -76,7 +76,7 @@ def main() -> int:
     work = tuple(_ExactPcWork(r["library"], r["rva"], r["isa"], r["size"],
                             (bases[r["library"]] + r["rva"]) & 0xFFFFFFFF, i)
                  for i, r in enumerate(frozen))
-    registry = PeepholeTemplateRegistry(product_registry(), "v1")
+    registry = RangeOptimizerTemplateRegistry(product_registry(), "v1")
     cache = _EncodingCache()
     started = time.monotonic()
     with patch("armport.sr_target_exec.subprocess.run", wraps=subprocess.run) as launches:

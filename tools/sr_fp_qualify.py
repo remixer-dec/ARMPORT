@@ -33,7 +33,8 @@ def main() -> int:
     parser.add_argument(
         "--cache-read-policy", choices=("reuse", "fresh", "cache-only"), default="reuse",
     )
-    parser.add_argument("--peephole", choices=("v1",))
+    parser.add_argument("--range-optimizer", dest="range_optimizer", choices=("v1", "v2"))
+    parser.add_argument("--peephole", dest='range_optimizer', choices=('v1', 'v2'), help=argparse.SUPPRESS)
     parser.add_argument(
         "--workers", type=int,
         help="concurrent isolated oracle children (default: advertised maximum)",
@@ -53,16 +54,16 @@ def main() -> int:
     report = run_fp_qualification(
         endpoint=args.endpoint, token=token, censuses=args.census, images=images,
         cache_dir=args.cache, output_dir=args.output_dir, phase=args.phase,
-        cache_read_policy=args.cache_read_policy, peephole_version=args.peephole,
+        cache_read_policy=args.cache_read_policy, range_optimizer_version=args.range_optimizer,
         progress_callback=reporter.report,
         workers=args.workers,
     )
     exact = report["exact_pc"]
-    peephole = report.get("peephole")
+    range_optimizer = report.get("peephole")
     b4 = (
-        f" b4_exact={peephole['rewritten']['exact_pcs']}/"
-        f"{peephole['exact_pc_denominator']}"
-        if peephole is not None else ""
+        f" b4_exact={range_optimizer['rewritten']['exact_pcs']}/"
+        f"{range_optimizer['exact_pc_denominator']}"
+        if range_optimizer is not None else ""
     )
     print(
         f"sr-a7-{args.phase}={report['decision']} "

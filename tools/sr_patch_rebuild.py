@@ -42,7 +42,7 @@ def main() -> int:
                                      library=library, structural=path("structural"),
                                      a9=path("a9"), output=args.output,
                                      assembler=config.get("assembler", "aarch64-linux-gnu-as"),
-                                     workers=config.get("workers"), peephole=config.get("peephole"))
+                                     workers=config.get("workers"), range_optimizer=config.get("peephole"))
         print(f"sr-m2-rebuild={report['decision']} functions={report['functions']} promotion=0")
     return 0
 

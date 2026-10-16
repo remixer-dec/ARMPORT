@@ -96,6 +96,8 @@ def parser() -> argparse.ArgumentParser:
     value.add_argument("--cohort-mode", choices=("pilot", "all-s-tier"), default="pilot",
                        help="execute the frozen 300-function pilot or a frozen complete S-tier plan")
     value.add_argument("--prelinked-dir", type=Path, required=True)
+    value.add_argument('--shipped-product-library', action='append', default=[],
+                       help='NAME=final Android DSO; preserve its linked instruction bytes and relative layout')
     value.add_argument("--support-emit", type=Path, required=True,
                        help="SR-C1 support emit directory for G2G boundary entries")
     value.add_argument(
@@ -152,6 +154,18 @@ def spec(raw: str) -> tuple[str, Path, Path, Path, Path]:
     if len(fields) != 5 or not fields[0]:
         raise SystemExit("library spec needs NAME:PACKETS:EMIT:TARGET_LINK:COVERAGE")
     return fields[0], *(Path(value) for value in fields[1:])
+
+
+def shipped_product_paths(values, libraries):
+    result = {}
+    for value in values:
+        name, separator, path = value.partition('=')
+        if not separator or not name or not path or name in result:
+            raise InputError('SR_FUNCTION_SHIPPED_PRODUCT: invalid or duplicate library binding')
+        result[name] = Path(path)
+    if result and set(result) != set(libraries):
+        raise InputError('SR_FUNCTION_SHIPPED_PRODUCT: bind every declared library exactly once')
+    return result
 
 
 def load_blocks(path: Path) -> dict[str, tuple[SrCoverageBlock, ...]]:
@@ -589,6 +603,7 @@ def load_pilot_context(args, token: str) -> dict[str, Any]:
     spec_by_library = {item[0]: item for item in specs}
     if len(spec_by_library) != len(specs):
         raise SystemExit("SR_FUNCTION_PILOT: duplicate library specification")
+    shipped_products = shipped_product_paths(getattr(args, 'shipped_product_library', []), spec_by_library)
     packets_by_path: dict[Path, tuple[dict[str, Any], ...]] = {}
     packets = timed_call(setup_timings,'packet_index_seconds',packet_index,
                          [item[1] for item in specs], by_path=packets_by_path)
@@ -685,8 +700,15 @@ def load_pilot_context(args, token: str) -> dict[str, Any]:
             ))
         for candidate in timed_call(setup_timings,'candidate_validation_seconds',library_candidates):
             candidates[(name, candidate.function_id)] = candidate
+        shipped_options = {}
+        if name in shipped_products:
+            shipped_options['shipped_intercepts'] = tuple(sorted({
+                line.removeprefix('.global ').strip()
+                for line in (target_link/'intercepts.S').read_text().splitlines()
+                if line.startswith('.global sr_')}))
         product_images[name] = timed_call(setup_timings,'product_image_load_seconds',SrProductFunctionImage,
-            target_link / "product-intercept.so", emit / "entries.jsonl", runner,
+            shipped_products.get(name, target_link / "product-intercept.so"),
+            emit / "entries.jsonl", runner, **shipped_options,
         )
         coverage_images[name] = timed_call(setup_timings,'coverage_image_load_seconds',SrProductFunctionImage,
             coverage / "coverage-intercept.so", emit / "entries.jsonl", runner,
@@ -754,6 +776,8 @@ def load_pilot_context(args, token: str) -> dict[str, Any]:
                  'sr_b3_pipeline', 'sr_vectors', 'sr_qualify', 'sr_target_exec', 'sr_preparation_cache', 'sr_http_transport', 'sr_memory_delta'):
         paths[f'implementation/{name}'] = root/'src/armport'/f'{name}.py'
     paths['implementation/pilot'] = Path(__file__)
+    if shipped_products:
+        paths['implementation/shipped-elf'] = root/'src/armport/sr_shipped_elf.py'
     if native_helpers is not None:
         paths['implementation/native-helpers'] = root/'src/armport/sr_native_helpers.py'
     if import_veneers is not None:
@@ -762,7 +786,7 @@ def load_pilot_context(args, token: str) -> dict[str, Any]:
         paths['implementation/deferral-policy'] = root/'src/armport/sr_curl_deferral.py'
     for name, packet_path, emit, target_link, coverage in specs:
         for label,path in (('packets',packet_path),('entries',emit/'entries.jsonl'),
-                           ('map',emit/'sr-map.jsonl.gz'),('product',target_link/'product-intercept.so'),
+                           ('map',emit/'sr-map.jsonl.gz'),('product',shipped_products.get(name,target_link/'product-intercept.so')),
                            ('intercepts',target_link/'intercepts.S'),
                            ('coverage',coverage/'coverage-intercept.so'),
                            ('coverage-map',coverage/'coverage-map.jsonl.gz')):

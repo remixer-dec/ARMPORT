@@ -36,6 +36,19 @@ def parser() -> argparse.ArgumentParser:
     cohort.add_argument("--reference-gate", type=Path)
     replay_kit.add_argument("--scenario", choices=("M1", "M2", "M3", "M4"), default="M1")
     replay_kit.add_argument("--output-dir", type=Path, required=True)
+    gl_kit = commands.add_parser("gl-diagnostic-kit", help="opt-in original GL argument/status sidecar; E1/E2 unchanged")
+    gl_kit.add_argument("--base-dir", type=Path, required=True)
+    gl_kit.add_argument("--image-root", type=Path, required=True)
+    gl_kit.add_argument("--output-dir", type=Path, required=True)
+    gl_inspect = commands.add_parser("gl-inspect", help="strictly inspect separate diagnostic bytes")
+    gl_inspect.add_argument("--plan", type=Path, required=True)
+    gl_inspect.add_argument("capture", type=Path)
+    gl_inspect.add_argument("--output", type=Path, required=True)
+    gl_resources = commands.add_parser("gl-resources", help="reconstruct ARM32 alpha framebuffer resource evidence")
+    gl_resources.add_argument("--plan", type=Path, required=True)
+    gl_resources.add_argument("capture", type=Path)
+    gl_resources.add_argument("--output-dir", type=Path, required=True)
+    gl_resources.add_argument("--summary-only", action="store_true", help="retain binary oracle and resource report without duplicating all calls")
     payloads = commands.add_parser("payloads", help="validate finalized native bytes and bind to a trace")
     payloads.add_argument("--raw", type=Path, required=True)
     payloads.add_argument("--plan", type=Path, required=True)
@@ -57,13 +70,31 @@ def parser() -> argparse.ArgumentParser:
     gate.add_argument("--plan", type=Path, required=True)
     gate.add_argument("--run", type=Path, action="append", required=True)
     gate.add_argument("--output", type=Path, required=True)
+    gate.add_argument("--scenario", action="append", choices=("M1", "M2", "M3", "M4", "M5"),
+                      help="predeclared scenario set; default retains legacy M1-M4 gate")
     return result
 
 
 def main() -> int:
     args = parser().parse_args()
     try:
-        if args.command == "payloads":
+        if args.command == "gl-diagnostic-kit":
+            from armport.sr_gl_reference import write_gl_diagnostic_kit
+            result = write_gl_diagnostic_kit(args.base_dir,
+                {name: args.image_root / name for name in ("libMBExpMobile.so", "libfmodex.so")}, args.output_dir)
+            print(f"sr-gl-kit=PASS calls=12 post_queries=7 extra_relocations={result['expected_extra_relocations']} E1_E2=unchanged")
+        elif args.command == "gl-resources":
+            from armport.sr_gl_reference import analyze_gl_resources
+            result = analyze_gl_resources(args.capture, load_trace_plan(args.plan), args.output_dir, retain_calls=not args.summary_only)
+            print(f"sr-gl-resources={result['decision']} calls={result['calls']} candidates={result['resource_candidates']} attached={result['attached_candidates']} reasons=" +
+                  ','.join(result['reason_counts']) + " classification=REFERENCE_ONLY promotion=NONE")
+            return 0 if result['decision'] == 'PASS' else 2
+        elif args.command == "gl-inspect":
+            from armport.sr_gl_reference import inspect_gl_diagnostic
+            result = inspect_gl_diagnostic(args.capture, load_trace_plan(args.plan))
+            write_json(args.output, result)
+            print(f"sr-gl-inspect=PASS calls={result['calls']} threads={result['threads']} classification=NOT_RUN")
+        elif args.command == "payloads":
             from armport.sr_replay_payloads import materialize_payloads
             result = materialize_payloads(args.raw, load_trace_plan(args.plan), args.trace, args.output)
             print(f"sr-e2-payloads=PASS buffers={result['buffers']} bytes={result['bytes']}")
@@ -98,7 +129,8 @@ def main() -> int:
             actions = ",".join(f"{name}:{count}" for name, count in sorted(report["action_counts"].items()))
             print(f"sr-e1-scenarios=PASS actions={actions} waits={waits} resolution={report['coordinate_space']['width']}x{report['coordinate_space']['height']}")
         else:
-            report = reference_gate(args.plan, args.run)
+            report = reference_gate(args.plan, args.run, **(
+                {"required_scenarios": args.scenario} if args.scenario else {}))
             write_json(args.output, report)
             reasons = report["reason_counts"] or {"none": 0}
             print(f"sr-e1-gate={report['decision']} scenarios={len(report['scenarios'])} reasons=" + ",".join(f"{key}:{value}" for key, value in reasons.items()))

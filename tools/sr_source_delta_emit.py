@@ -6,6 +6,7 @@ acceptance. Existing packet entries and outgoing entry stubs are retained.
 """
 import argparse
 import shutil
+import os
 from collections import Counter
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from armport.io import read_json, read_jsonl, write_json, write_jsonl
 from armport.sr_contract import get_sr_contract
 from armport.sr_function import (EmitLibrary, _Resolver, _FunctionEmitter,
     _assemble_all, _attach_host_ranges, _strip_instruction_map_sections,
-    _write_jsonl_gz, _coverage_gate, _peephole_summary,
+    _write_jsonl_gz, _coverage_gate, _range_optimizer_summary,
     attach_landing_pads, entry_symbol, continuation_symbol,
     load_library_functions, load_census_instances, build_function_table, pad_records, product_registry,
     local_subroutine_targets)
@@ -28,6 +29,8 @@ def main():
     parser.add_argument('--library', required=True)
     parser.add_argument('--guest-base', type=lambda s:int(s,0), required=True)
     parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--census-delta', type=Path,
+        help='add new encoding keys while preserving every baseline census record')
     parser.add_argument('--repair-indirect-returns', action='store_true',
         help='Statically select every old owner with an unclassified indirect jump')
     parser.add_argument('--repair-local-subroutines', action='store_true',
@@ -42,7 +45,7 @@ def main():
     functions, plt, shared = load_library_functions(library)
     attach_landing_pads(library,functions)
     resolver = _Resolver(library,functions,plt,shared);resolver.build()
-    census=load_census_instances(args.census)
+    census=load_census_instances(args.census,args.census_delta)
     old_entries=list(read_jsonl(args.baseline/'entries.jsonl'))
     old_map=list(read_jsonl(args.baseline/'sr-map.jsonl.gz'))
     by_id={f.function_id:f for f in functions}
@@ -58,6 +61,24 @@ def main():
             raise InputError('SR_ENTRY_DELTA: existing source instruction changed')
     added={f.ordinal for f in functions if f.function_id not in old_ids}
     selected=set(added)
+    declared_old = {(r['function'], r['rva'], r['mode']) for r in old_entries
+                    if r['kind'] != 'continuation'}
+    selected.update(f.ordinal for f in functions
+                    if any((f.function_id, rva, mode) not in declared_old
+                           for rva, mode, _ in f.entries))
+    # Refresh old indirect-jump objects when independent source proof now
+    # establishes a call. Selection is static, before construction/execution.
+    selected.update(by_id[r['function']].ordinal for r in old_map
+                    if r.get('transfer') in ('dispatch_jump', 'dispatch_jump_or_return')
+                    and r['rva'] in by_id[r['function']].indirect_call_idioms)
+    selected.update(by_id[r['function']].ordinal for r in old_map
+                    if r.get('transfer') in ('dispatch_jump', 'dispatch_jump_or_return')
+                    and r['rva'] in by_id[r['function']].jump_tables)
+    # Old B-to-next templates were elided even at owner boundaries. Rebind
+    # every such owner before execution; discovery includes target owners.
+    selected.update(by_id[r['function']].ordinal for r in old_map
+                    if r.get('transfer') == 'elided'
+                    and r['rva'] + r['size'] not in source_pcs[r['function']])
     if args.repair_indirect_returns:
         selected.update(by_id[r['function']].ordinal for r in old_map
                         if r.get('transfer') == 'dispatch_jump')
@@ -89,7 +110,7 @@ def main():
     fresh=[];sources=[]
     snapshot=({k:set(v) for k,v in resolver.extra_entries.items()},{k:set(v) for k,v in resolver.continuations.items()})
     for ordinal in sorted(selected):
-        item=_FunctionEmitter(resolver,functions[ordinal],census,registry,contract,peephole_version='v1').emit()
+        item=_FunctionEmitter(resolver,functions[ordinal],census,registry,contract,range_optimizer_version='v1').emit()
         source=directory/(item.symbol+'.s');source.write_text(item.text);sources.append(source)
         fresh.extend({**row,'symbol':item.symbol} for row in item.records)
     if snapshot!=({k:set(v) for k,v in resolver.extra_entries.items()},{k:set(v) for k,v in resolver.continuations.items()}):
@@ -107,7 +128,7 @@ def main():
         raise InputError('SR_ENTRY_DELTA: construction coverage failed')
     for source in (args.baseline/'functions').iterdir():
         if source.suffix in ('.s','.o') and not (directory/source.name).exists():
-            shutil.copy2(source,directory/source.name)
+            os.link(source,directory/source.name)
     entries=[r for r in old_entries if r['function'] not in selected_ids]
     for ordinal in sorted(selected):
         f=functions[ordinal]
@@ -133,7 +154,7 @@ def main():
     summary=dict(schema_version=1,library=args.library,image_base=args.guest_base,decision='PASS',
         functions=len(functions),assembly=dict(assembled=assembly['assembled'],
             retained_objects=len(functions)-len(selected),failures=0),coverage=coverage,
-        peephole=_peephole_summary(rows,'v1'),diagnostic_map=False,
+        range_optimizer=_range_optimizer_summary(rows,'v1'),diagnostic_map=False,
         reemitted_functions=len(selected),retained_functions=len(functions)-len(selected),
         changed_owner_exact_pcs=len({r['guest_pc'] for r in fresh}),accepted_exact_pcs=0,
         transfers=dict(Counter(r.get('transfer','') for r in rows)))

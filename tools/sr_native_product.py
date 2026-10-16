@@ -11,9 +11,14 @@ def main():
     for name in ("link-kit", "thunk-kit", "ledger", "apk", "output"):
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--module-config", type=Path, help="Exact accepted emission inputs for diagnostic PC/backtrace maps")
+    p.add_argument("--framebuffer-trace", action="store_true", help="L2 diagnostic guest/host GL arguments and post-call completeness probes")
+    p.add_argument("--configuration", choices=("product", "diagnostic"),
+                   help="Explicit O1 mode; product omits the embedded instruction map")
     a = p.parse_args()
     try:
-        r = integrate_native_product(a.link_kit, a.thunk_kit, a.ledger, a.apk, a.output, module_config=a.module_config)
+        r = integrate_native_product(a.link_kit, a.thunk_kit, a.ledger, a.apk, a.output,
+                                     module_config=a.module_config, framebuffer_trace=a.framebuffer_trace,
+                                     configuration=a.configuration)
         print("sr-native-product decision=%s marshal_slots=%d reverse_exports=%d jni_slots=%d "
               "translated_objects=PRESERVED execution=NOT_RUN" %
               (r["decision"], r["marshal_slots"], r["reverse_exports"], r["jni_slots"]))

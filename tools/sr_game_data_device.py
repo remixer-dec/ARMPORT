@@ -15,12 +15,14 @@ import re
 from urllib.parse import quote
 
 if __package__:
-    from .sr_game_data_ftp import TEXTURE_SUFFIXES
+    from .sr_game_data_ftp import TEXTURE_SUFFIXES, audio_root
 else:
-    from sr_game_data_ftp import TEXTURE_SUFFIXES
+    from sr_game_data_ftp import TEXTURE_SUFFIXES, audio_root
 
 
-def read_manifest(path):
+def read_manifest(path, phase="shared_textures"):
+    if phase not in ("shared_textures", "audio"):
+        raise ValueError("Unsupported dataset phase")
     with Path(path).open(newline="") as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
     if not rows:
@@ -28,6 +30,12 @@ def read_manifest(path):
     names = set()
     for row in rows:
         name = row["path"]
+        if phase == "audio":
+            audio_root(name)
+            if row["category"] != "audio" or name in names or int(row["bytes"]) < 0:
+                raise ValueError("Invalid or duplicate audio manifest row")
+            names.add(name)
+            continue
         parts = PurePosixPath(name).parts
         if (len(parts) != 3 or parts[:2] not in (("main", "Textures"), ("patch", "Textures"))
                 or name != "/".join(parts) or any(c in name for c in "\\\r\n\t\0")
@@ -68,11 +76,20 @@ def generate_batches(rows, host, port, device_stage, batch_size=20):
         yield f"batch-{batch_index:03d}.sh", "\n".join(lines) + "\n"
 
 
-def generate_publication(rows, device_stage, identity):
+def generate_publication(rows, device_stage, identity, phase="shared_textures"):
     # Reuse the generator's fail-closed stage-path validation.
     next(generate_batches(rows, "127.0.0.1", 2121, device_stage))
     if not re.fullmatch("[a-f0-9]{64}", identity):
         raise ValueError("Complete source dataset identity is missing")
+    if phase == "audio":
+        roots = sorted({audio_root(r["path"]) for r in rows})
+        domain, label, module_policy = "armport-audio-dataset-v1", "audio", "modules=Native,N_ative_only"
+    elif phase == "shared_textures":
+        roots = ["main/Textures", "patch/Textures"]
+        domain, label, module_policy = "armport-shared-texture-dataset-v1", "texture", "modules_visited=0"
+    else:
+        raise ValueError("Unsupported dataset phase")
+    quoted_roots = " ".join(shlex.quote(r) for r in roots)
     count = len(rows)
     size = sum(int(r["bytes"]) for r in rows)
     stage = shlex.quote(device_stage)
@@ -83,13 +100,13 @@ expected={identity}
 test ! -e "$stage/published.txt"
 test "$(stat -c %d "$stage")" = "$(stat -c %d "$media")"
 dataset_paths() {{
- for root in main patch; do
-  if test -d "$1/$root/Textures"; then find "$1/$root/Textures" -type f; fi
+ for root in {quoted_roots}; do
+  if test -d "$1/$root"; then find "$1/$root" -type f; fi
  done
 }}
 hash_dataset() {{
  base=$1
- printf 'armport-shared-texture-dataset-v1\\000'
+ printf '{domain}\\000'
  dataset_paths "$base" | LC_ALL=C sort | while IFS= read -r file; do
   relative=${{file#"$base/"}}
   bytes=$(stat -c %s "$file")
@@ -101,25 +118,26 @@ test "$(dataset_paths "$stage" | wc -l)" -eq {count}
 actual=$(hash_dataset "$stage" | sha256sum | cut -d ' ' -f 1)
 printf '%s\\n' "$actual" > "$stage/target-dataset-identity.txt"
 test "$actual" = "$expected"
-echo texture_dataset=VERIFIED files={count} bytes={size}
-for root in main patch; do
- test ! -e "$media/$root/.Textures-before-${{stage##*/}}"
+echo {label}_dataset=VERIFIED files={count} bytes={size}
+for root in {quoted_roots}; do
+ test ! -e "$media/${{root%/*}}/.${{root##*/}}-before-${{stage##*/}}"
 done
 # Root on the emulator can rename within the backing filesystem of /sdcard.
 # Fail if that contract is unavailable; never fall back to another 2 GiB copy.
-for root in main patch; do
- if test -d "$stage/$root/Textures"; then
-  chown -R 1023:1023 "$stage/$root/Textures"
-  find "$stage/$root/Textures" -type d -exec chmod 2775 {{}} +
-  find "$stage/$root/Textures" -type f -exec chmod 0664 {{}} +
+for root in {quoted_roots}; do
+ if test -d "$stage/$root"; then
+  chown -R 1023:1023 "$stage/$root"
+  find "$stage/$root" -type d -exec chmod 2775 {{}} +
+  find "$stage/$root" -type f -exec chmod 0664 {{}} +
  fi
 done
-for root in main patch; do
- if test -d "$stage/$root/Textures"; then
-  destination=$media/$root/Textures
-  backup=$media/$root/.Textures-before-${{stage##*/}}
+for root in {quoted_roots}; do
+ if test -d "$stage/$root"; then
+  destination=$media/$root
+  backup=$media/${{root%/*}}/.${{root##*/}}-before-${{stage##*/}}
+  mkdir -p "${{destination%/*}}"
   if test -e "$destination"; then mv "$destination" "$backup"; fi
-  if ! mv "$stage/$root/Textures" "$destination"; then
+  if ! mv "$stage/$root" "$destination"; then
    if test -e "$backup"; then mv "$backup" "$destination"; fi
    exit 1
   fi
@@ -128,7 +146,7 @@ for root in main patch; do
 done
 test "$(dataset_paths "$media" | wc -l)" -eq {count}
 test "$(hash_dataset "$media" | sha256sum | cut -d ' ' -f 1)" = "$expected"
-printf 'texture_dataset=PUBLISHED files={count} bytes={size} modules_visited=0 originals=PRESERVED\\n' > "$stage/published.txt"
+printf '{label}_dataset=PUBLISHED files={count} bytes={size} {module_policy} originals=PRESERVED\\n' > "$stage/published.txt"
 cat "$stage/published.txt"
 '''
 
@@ -136,6 +154,7 @@ cat "$stage/published.txt"
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--manifest", type=Path, required=True)
+    p.add_argument("--phase", choices=("shared_textures", "audio"), default="shared_textures")
     p.add_argument("--host", required=True)
     p.add_argument("--port", type=int, default=2121)
     p.add_argument("--device-stage", required=True)
@@ -143,19 +162,19 @@ def main():
     p.add_argument("--publication-script", type=Path)
     p.add_argument("--source-identity", type=Path)
     args = p.parse_args()
-    rows = read_manifest(args.manifest)
+    rows = read_manifest(args.manifest, args.phase)
     if bool(args.publication_script) != bool(args.source_identity):
         p.error("publication requires both --publication-script and --source-identity")
     if args.publication_script:
-        script = generate_publication(rows, args.device_stage, args.source_identity.read_text().strip())
+        script = generate_publication(rows, args.device_stage, args.source_identity.read_text().strip(), args.phase)
         with args.publication_script.open("x") as stream: stream.write(script)
-        print(f"texture_publication=READY files={len(rows)} originals=PRESERVED")
+        print(f"{args.phase}_publication=READY files={len(rows)} originals=PRESERVED")
         return
     args.output.mkdir(parents=True, exist_ok=False)
     batches = list(generate_batches(rows, args.host, args.port, args.device_stage))
     for name, script in batches:
         (args.output / name).write_text(script)
-    print(f"texture_plan=READY files={len(rows)} bytes={sum(int(r['bytes']) for r in rows)} batches={len(batches)} modules_visited=0")
+    print(f"{args.phase}_plan=READY files={len(rows)} bytes={sum(int(r['bytes']) for r in rows)} batches={len(batches)}")
 
 
 if __name__ == "__main__":

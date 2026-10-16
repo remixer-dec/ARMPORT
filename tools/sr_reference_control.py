@@ -153,11 +153,13 @@ def wait_reference_state(client: Client, session_id: str, state: str, initial: d
             value = None  # Keep waiting for THIS operation; never submit a replacement.
 
 
-def start_reference(client: Client, scenario: str, *, monotonic=time.monotonic, sleep=time.sleep) -> dict[str, Any]:
+def start_reference(client: Client, scenario: str, *, gl_diagnostics: bool = False, monotonic=time.monotonic, sleep=time.sleep) -> dict[str, Any]:
     session_id = "reference-" + uuid.uuid4().hex
     try:
         try:
-            started = client.request("POST", "/v1/sr-reference/sessions", {"scenario": scenario, "session_id": session_id})
+            request = {"scenario": scenario, "session_id": session_id}
+            if gl_diagnostics: request["gl_diagnostics"] = True
+            started = client.request("POST", "/v1/sr-reference/sessions", request)
         except TransportError:
             started = None
         return wait_reference_state(client, session_id, "running", started, monotonic=monotonic, sleep=sleep)
@@ -177,7 +179,7 @@ def stop_reference(client: Client, session_id: str, *, monotonic=time.monotonic,
     return wait_reference_state(client, session_id, "stopped", stopped, monotonic=monotonic, sleep=sleep)
 
 
-def observe_reference(client: Client, scenario: str, seconds: float, *, max_stop_lateness: float = 0.1,
+def observe_reference(client: Client, scenario: str, seconds: float, *, max_stop_lateness: float = 0.1, gl_diagnostics: bool = False,
                       monotonic=time.monotonic, sleep=time.sleep) -> dict[str, Any]:
     """Start and freeze in one process, including cleanup on interruption.
 
@@ -195,7 +197,9 @@ def observe_reference(client: Client, scenario: str, seconds: float, *, max_stop
             caps.get("async_session_control") is not True or caps.get("stop_preserves_capture_and_exits_game") is not True or
             caps.get("game_exit_verification") != "authenticated_pid_absence"):
         raise ControlError("accessible worker with asynchronous capture/retention and verified game-process exit required")
-    session = start_reference(client, scenario, monotonic=monotonic, sleep=sleep)
+    if gl_diagnostics and caps.get("gl_diagnostic_collection") is not True:
+        raise ControlError("worker GL diagnostic retention required")
+    session = start_reference(client, scenario, gl_diagnostics=gl_diagnostics, monotonic=monotonic, sleep=sleep)
     if not isinstance(session, dict) or not isinstance(session.get("session_id"), str) or not session["session_id"]:
         raise ControlError("START response lacks a session identity; check worker status")
     session_id = session["session_id"]
@@ -226,7 +230,11 @@ def observe_reference(client: Client, scenario: str, seconds: float, *, max_stop
              type(trace.get("bytes")) is int and 64 <= trace["bytes"] <= 512 * 1024 * 1024 and
              type(trace.get("capture_errors")) is int and trace["capture_errors"] == 0 and
              finished.get("game_process_ended") is True)
+    gl = finished.get("gl_diagnostics") or {}
+    if gl_diagnostics:
+        capture_valid = capture_valid and gl.get("enabled") is True and gl.get("complete") is True and gl.get("capture_errors") == 0
     return {
+        "gl_diagnostics": gl if gl_diagnostics else None,
         "schema": "armport_sr_reference_observation_v1",
         "decision": "PASS" if window_valid and capture_valid else "STOP",
         "gate": "reference_capture_finalization" if window_valid else "reference_observation_window",
@@ -243,7 +251,9 @@ def observe_reference(client: Client, scenario: str, seconds: float, *, max_stop
     }
 
 
-def pull_trace(client: Client, session_id: str, output: Path, *, payloads: bool = False) -> int:
+def pull_trace(client: Client, session_id: str, output: Path, *, payloads: bool = False, gl_diagnostics: bool = False) -> int:
+    if payloads and gl_diagnostics:
+        raise ControlError("choose exactly one retained stream")
     status = client.request("GET", "/v1/sr-reference/status")
     session = status.get("session") if "session" in status else status
     if not isinstance(session, dict) or session.get("session_id") != session_id:
@@ -254,7 +264,14 @@ def pull_trace(client: Client, session_id: str, output: Path, *, payloads: bool 
     if trace.get("full") or trace.get("capture_errors"):
         raise ControlError("capture is full or reports errors; reusable retrieval rejected")
     expected = int(trace.get("bytes", -1))
-    if not 64 <= expected <= 512 * 1024 * 1024:
+    if gl_diagnostics:
+        gl = session.get("gl_diagnostics") or {}
+        if gl.get("enabled") is not True or gl.get("complete") is not True or gl.get("capture_errors") != 0:
+            raise ControlError("GL diagnostic capture is absent or incomplete")
+        expected = gl.get("bytes", -1)
+        if type(expected) is not int or not 48 <= expected <= 64 * 1024 * 1024:
+            raise ControlError("GL diagnostic size is invalid")
+    if not (48 if gl_diagnostics else 64) <= expected <= 512 * 1024 * 1024:
         raise ControlError("trace size is unavailable")
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
@@ -271,14 +288,14 @@ def pull_trace(client: Client, session_id: str, output: Path, *, payloads: bool 
                     "offset": written,
                     "session_id": session_id,
                 }
-                if payloads:
-                    request["stream"] = "payloads"
+                if payloads or gl_diagnostics:
+                    request["stream"] = "gl" if gl_diagnostics else "payloads"
                 response = client.request("POST", "/v1/sr-reference/trace", request)
-                if payloads:
+                if payloads or gl_diagnostics:
                     total = response.get("total_bytes")
-                    if (type(total) is not int or not 72 <= total <= 64 * 1024 * 1024 or
+                    if (type(total) is not int or not (48 if gl_diagnostics else 72) <= total <= 64 * 1024 * 1024 or
                             response.get("complete") is not True or response.get("capture_errors") != 0 or
-                            (not first and total != expected)):
+                            ((gl_diagnostics or not first) and total != expected)):
                         raise ControlError("payload capture is incomplete, changed, oversized, or failed")
                     expected = total
                 first = False
@@ -354,6 +371,46 @@ def diagnose_rejected_trace(client: Client, session_id: str, output: Path, plan_
             f"declared_post_bytes={post_bytes} last_call={last_call} reasons={labels}{timing} reusable=0")
 
 
+def pull_rejected_gl(client: Client, session_id: str, output: Path) -> int:
+    """Retain frozen rejected GL bytes; never route them into success retrieval."""
+    if not output.name.endswith('.rejected.gl'):
+        raise ControlError('diagnostic output must end in .rejected.gl')
+    value = client.request('GET', '/v1/sr-reference/status')
+    session = value.get('session') if 'session' in value else value
+    if not isinstance(session, dict) or session.get('session_id') != session_id:
+        raise ControlError('requested session is not retained')
+    trace = session.get('trace') or {}
+    gl = session.get('gl_diagnostics') or {}
+    if (session.get('state') != 'stopped' or trace.get('paused') is not True or gl.get('enabled') is not True or
+            gl.get('complete') not in (True, False) or type(gl.get('capture_errors')) is not int or gl['capture_errors'] < 0 or
+            not (trace.get('capture_errors') or trace.get('full') or gl['capture_errors'] or not gl['complete'])):
+        raise ControlError('diagnostics require a stopped rejected GL capture')
+    expected = gl.get('bytes')
+    if type(expected) is not int or not 48 <= expected <= 64 * 1024 * 1024:
+        raise ControlError('rejected GL size is invalid')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    partial = output.with_name(output.name + '.partial')
+    written = 0
+    with partial.open('xb') as stream:
+        while written < expected:
+            length = min(MAX_CHUNK, expected - written)
+            response = client.request('POST', '/v1/sr-reference/trace',
+                                     dict(stream='gl', session_id=session_id, offset=written, length=length))
+            data = bytes.fromhex(str(response.get('data_hex', '')))
+            if (response.get('session_id') != session_id or response.get('offset') != written or
+                    response.get('length') != len(data) or not 0 < len(data) <= length or
+                    response.get('total_bytes') != expected or response.get('complete') is not gl['complete'] or
+                    response.get('capture_errors') != gl['capture_errors']):
+                raise ControlError('rejected GL transfer contract changed; prefix preserved')
+            stream.write(data)
+            written += len(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.link(partial, output)
+    partial.unlink()
+    return written
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
@@ -363,8 +420,10 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("status")
     start = commands.add_parser("start")
     start.add_argument("--scenario", required=True)
+    start.add_argument("--gl-diagnostics", action="store_true")
     observe = commands.add_parser("observe", help="start, observe, and always stop without model round trips")
     observe.add_argument("--scenario", required=True)
+    observe.add_argument("--gl-diagnostics", action="store_true")
     observe.add_argument("--seconds", type=float, required=True)
     observe.add_argument("--max-stop-lateness", type=float, default=0.1,
                          help="allowed host stop-dispatch lateness, seconds (default: 0.1)")
@@ -381,10 +440,14 @@ def parser() -> argparse.ArgumentParser:
     pull.add_argument("--session", required=True)
     pull.add_argument("--output", type=Path, required=True)
     pull.add_argument("--payloads", action="store_true", help="retrieve finalized native post-call bytes")
+    pull.add_argument("--gl-diagnostics", action="store_true", help="retrieve separate original GL diagnostic bytes")
     diagnose = commands.add_parser("diagnose", help="preserve and summarize rejected trace bytes only")
     diagnose.add_argument("--session", required=True)
     diagnose.add_argument("--output", type=Path, required=True)
     diagnose.add_argument("--plan", type=Path, required=True)
+    diagnose_gl = commands.add_parser('diagnose-gl', help='retain rejected GL bytes without success admission')
+    diagnose_gl.add_argument('--session', required=True)
+    diagnose_gl.add_argument('--output', type=Path, required=True)
     return result
 
 
@@ -408,12 +471,14 @@ def main() -> int:
     elif args.command == "status":
         print(compact_status(client.request("GET", "/v1/sr-reference/status")))
     elif args.command == "start":
-        print(compact_status(start_reference(client, args.scenario)))
+        print(compact_status(start_reference(client, args.scenario, gl_diagnostics=args.gl_diagnostics)))
+    elif args.command == 'diagnose-gl':
+        print('sr-reference-gl-diagnostic=REJECTED bytes=%d reusable=0' % pull_rejected_gl(client, args.session, args.output))
     elif args.command == "observe":
         # Reserve the report before launching; existing evidence is never overwritten.
         with args.report.open("x", encoding="utf-8") as stream:
             try:
-                result = observe_reference(client, args.scenario, args.seconds, max_stop_lateness=args.max_stop_lateness)
+                result = observe_reference(client, args.scenario, args.seconds, max_stop_lateness=args.max_stop_lateness, gl_diagnostics=args.gl_diagnostics)
             except BaseException as error:
                 json.dump({"decision": "STOP", "gate": "reference_control", "reason": str(error)[:600],
                            "replay_admission": "NOT_RUN"}, stream, sort_keys=True, indent=2)
@@ -453,7 +518,7 @@ def main() -> int:
     elif args.command == "stop":
         print(compact_status(stop_reference(client, args.session)))
     elif args.command == "pull":
-        count = pull_trace(client, args.session, args.output, payloads=args.payloads)
+        count = pull_trace(client, args.session, args.output, payloads=args.payloads, gl_diagnostics=args.gl_diagnostics)
         print(f"sr-reference-{'payloads' if args.payloads else 'trace'}=PASS bytes={count} output={args.output}")
     elif args.command == "diagnose":
         print(diagnose_rejected_trace(client, args.session, args.output, args.plan))

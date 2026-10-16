@@ -107,6 +107,60 @@ def category(path):
     return "core"
 
 
+def audio_root(path):
+    """Allow shared audio and the declared stock modules, including subfolders."""
+    parts = PurePosixPath(path).parts
+    if (path != "/".join(parts) or any(c in path for c in "\\\r\n\t\0")
+            or any(p in (".", "..") for p in parts) or not parts
+            or parts[0] not in ("main", "patch")):
+        raise ValueError("Unsafe audio manifest path")
+    if len(parts) >= 3 and parts[1].lower() in ("sounds", "music"):
+        return "/".join(parts[:2])
+    if (len(parts) >= 5 and parts[1] == "Modules" and parts[2] in ALLOWED_MODULES
+            and parts[3].lower() in ("sounds", "music")):
+        return "/".join(parts[:4])
+    raise ValueError("Audio path is outside shared/stock-module roots")
+
+
+def audio_inventory(ftp):
+    files, _, _ = inventory(ftp)
+    rows = [r for r in files if r[3] == "audio"]
+    if not rows:
+        raise ValueError("Audio dataset is absent")
+    for path, size, _, _ in rows:
+        audio_root(path)
+        if size < 0:
+            raise ValueError("Invalid audio input size")
+    return rows
+
+
+def source_audio_dataset_identity(ftp, rows, progress=print):
+    """Stream one immutable audio transfer boundary without a local asset copy."""
+    digest = hashlib.sha256(b"armport-audio-dataset-v1\0")
+    total = 0
+    for index, (path, size, _, group) in enumerate(rows, 1):
+        audio_root(path)
+        if group != "audio" or size < 0:
+            raise ValueError("Invalid audio dataset row")
+        digest.update(f"{path}\0{size}\0".encode("utf-8"))
+        count = 0
+        def receive(data):
+            nonlocal count
+            count += len(data)
+            if count > size:
+                raise ValueError("Source audio grew during verification")
+            digest.update(data)
+        ftp.retrbinary("RETR " + path, receive, blocksize=262144)
+        if count != size:
+            raise ValueError("Source audio size changed during verification")
+        total += count
+        if index % 50 == 0:
+            progress(f"source_audio files={index}/{len(rows)} mib={total / 1048576:.1f}")
+    if audio_inventory(ftp) != rows:
+        raise ValueError("Source audio inventory changed during verification")
+    return digest.hexdigest()
+
+
 def inventory(ftp):
     files, skipped, found = [], Counter(), set()
     pending = ["main", "patch"]
@@ -149,14 +203,16 @@ def main():
     parser.add_argument("--inventory-only", action="store_true", help="write a manifest without local data copies")
     parser.add_argument("--source-identity", action="store_true", help="stream and bind the complete shared texture dataset")
     args = parser.parse_args()
-    if args.source_identity and (args.phase != "shared_textures" or not args.inventory_only):
-        parser.error("--source-identity requires --phase shared_textures --inventory-only")
+    if args.source_identity and (args.phase not in ("shared_textures", "audio") or not args.inventory_only):
+        parser.error("--source-identity requires --phase shared_textures/audio --inventory-only")
     args.output.mkdir(parents=True, exist_ok=True)
     with FTP() as ftp:
         ftp.connect(args.host, args.port, timeout=30)
         ftp.login()
         if args.phase == "shared_textures":
             files, skipped, missing = shared_texture_inventory(ftp), Counter(), []
+        elif args.phase == "audio":
+            files, skipped, missing = audio_inventory(ftp), Counter(), []
         elif args.phase == "ui_textures":
             files, skipped, missing = ui_texture_inventory(ftp), Counter(), []
         else:
@@ -174,7 +230,8 @@ def main():
         else:
             print(f"missing_modules={','.join(missing) or 'none'} excluded_module_entries={skipped['other_module_entries']} texture_entries_omitted={skipped['texture_entries']}", flush=True)
         if args.source_identity:
-            identity = source_texture_dataset_identity(ftp, files,
+            identity_function = source_audio_dataset_identity if args.phase == "audio" else source_texture_dataset_identity
+            identity = identity_function(ftp, files,
                 progress=lambda message: print(message, flush=True))
             (args.output / "source-dataset-identity.txt").write_text(identity + "\n")
             print(f"source_dataset=VERIFIED files={len(files)} bytes={sum(r[1] for r in files)}", flush=True)

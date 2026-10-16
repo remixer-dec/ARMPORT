@@ -58,6 +58,23 @@ class AdbMcp:
         if len(data) > 16 * 1024 * 1024: raise ValueError("Decoded artifact exceeds budget")
         return data
 
+    def shell(self, command):
+        result = self.request("tools/call", {"name": "execute_adb_shell_command",
+                                           "arguments": {"command": command}})
+        return "".join(c["text"] for c in result.get("content", []) if c.get("type") == "text")
+
+    def pull_chunk(self, remote, offset, length=1024 * 1024):
+        """Read exactly the requested append-only prefix without a text artifact."""
+        if type(offset) is not int or type(length) is not int or offset < 0 or not 0 < length <= 1024 * 1024:
+            raise ValueError("Invalid MCP binary chunk range")
+        path = shlex.quote(remote)
+        encoded = self.shell(f'test -f {path} && test "$(stat -c %s {path})" -ge {offset + length} '
+                             f'&& dd if={path} bs=65536 skip={offset} count={length} iflag=skip_bytes,count_bytes 2>/dev/null | base64')
+        data = base64.b64decode("".join(encoded.split()), validate=True)
+        if len(data) != length:
+            raise ValueError("MCP binary chunk is incomplete")
+        return data
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)

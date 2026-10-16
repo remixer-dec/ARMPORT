@@ -28,7 +28,8 @@ def main() -> int:
         default="reuse",
         help="reuse records, require fresh device execution, or require cache hits only",
     )
-    parser.add_argument("--peephole", choices=("v1",))
+    parser.add_argument("--range-optimizer", dest="range_optimizer", choices=("v1", "v2"))
+    parser.add_argument("--peephole", dest='range_optimizer', choices=('v1', 'v2'), help=argparse.SUPPRESS)
     parser.add_argument(
         "--progress-server",
         default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER),
@@ -50,15 +51,15 @@ def main() -> int:
         output_dir=args.output_dir,
         phase=args.phase,
         cache_read_policy=args.cache_read_policy,
-        peephole_version=args.peephole,
+        range_optimizer_version=args.range_optimizer,
         progress_callback=reporter.report,
     )
     exact = report["exact_pc"]
-    peephole = report.get("peephole")
+    range_optimizer = report.get("peephole")
     b4 = (
-        f" b4_exact={peephole['rewritten']['exact_pcs']}/"
-        f"{peephole['exact_pc_denominator']}"
-        if peephole is not None else ""
+        f" b4_exact={range_optimizer['rewritten']['exact_pcs']}/"
+        f"{range_optimizer['exact_pc_denominator']}"
+        if range_optimizer is not None else ""
     )
     print(
         f"sr-a5-{args.phase}={report['decision']} "

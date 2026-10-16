@@ -38,13 +38,15 @@ def _bindings(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--census", type=Path, action="append", required=True)
+    parser.add_argument("--baseline-census", type=Path, action="append", help="preserve the frozen qualification IDs and seeds")
     parser.add_argument("--campaign", type=_binding, action="append", required=True)
     parser.add_argument("--source", type=_binding, action="append", required=True)
     parser.add_argument("--packets", type=_binding, action="append", required=True)
     parser.add_argument("--ownership", type=_binding, action="append", required=True)
     parser.add_argument("--exact-pcs", type=_binding, action="append", required=True)
     parser.add_argument("--p3-ir", type=Path, action="append", default=[])
-    parser.add_argument("--peephole", choices=("v1",))
+    parser.add_argument("--range-optimizer", dest="range_optimizer", choices=("v1", "v2"))
+    parser.add_argument("--peephole", dest='range_optimizer', choices=('v1', 'v2'), help=argparse.SUPPRESS)
     parser.add_argument(
         "--workers", type=int,
         help="exact-PC publication workers (default: up to 4 host CPUs)",
@@ -100,9 +102,10 @@ def main() -> int:
         exact_scopes=exact_pcs,
         output_dir=args.output_dir,
         p3_ir=tuple(args.p3_ir),
-        peephole_version=args.peephole,
+        range_optimizer_version=args.range_optimizer,
         progress_callback=None if reporter is None else reporter.report,
         workers=args.workers,
+        baseline_censuses=args.baseline_census,
     )
     exact = report["exact_pc"]
     print(
