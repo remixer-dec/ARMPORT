@@ -102,3 +102,43 @@ PYTHONPATH=src python3 tools/sr_reference_trace.py validate \
 Capture accepts `--serial` when the ADB host has more than one device. The
 capture runner validates the complete route before force-stopping the game and
 rejects an empty or non-SR-E1 trace immediately after pulling it.
+
+### Original-game GL argument/status diagnostic (V1 / LIVE L2)
+
+`tools/sr_reference_trace.py gl-diagnostic-kit` copies a frozen finalized-payload
+kit unchanged and adds an opt-in private configuration. The generated kit
+predeclares the extra original-ELF relocation count and validates the selected
+AAPCS layouts. Without this configuration, GL entries remain passthroughs.
+The separate `SRE1GL1` stream records all twelve requested GL/EGL calls,
+thread sequence, context, marker phase, scalar arguments and defined results.
+Seven selected mutations perform a labeled post-call
+`glCheckFramebufferStatus(GL_FRAMEBUFFER)` diagnostic query. Queries preserve
+`errno`; they never consume `glGetError` or dereference texture pixels.
+No E1/E2 wire schema or existing plan/cache identity changes.
+
+Use `sr_reference_control.py start/observe --gl-diagnostics` with the updated
+worker to require diagnostics explicitly; legacy session requests still work.
+FREEZE fsyncs the bounded 64 MiB stream, the worker retains it before EXIT, and
+`pull --gl-diagnostics` requires finalized stable metadata. `gl-inspect` checks
+the separate stream strictly and reports compact counts. Native object IDs and
+addresses still require context/resource normalization before cross-device
+comparison. A successful diagnostic inspection does not classify warnings or
+promote any exact PCs.
+
+The ARM32 GL resource analyzer retains every selected call in serialized
+post-call order, with the original thread sequence, timestamp, phase and
+errno. It normalizes context-local texture/framebuffer names and pointer
+nullness, links allocation and parameter history to COLOR_ATTACHMENT0, and
+reports the requested 2048x2048 level-0 GL_ALPHA/GL_UNSIGNED_BYTE resource.
+Context sharing and object deletion/reuse are unobserved; independent scene
+confirmation and complete target evidence are still required for parity.
+
+```sh
+PYTHONPATH=src python3 tools/sr_reference_trace.py gl-resources \
+  --plan TRACE_PLAN --output-dir FRESH_ANALYSIS CAPTURE.gl
+```
+
+Use `tools/sr_reference_gl_capture.py` for bounded navigation calibration
+with owner scene confirmation. Its interactive route is diagnostic; formal
+paired captures must replay one shared predeclared timed route. The owner
+confirms displayed scenes, while the worker performs all navigation gestures.

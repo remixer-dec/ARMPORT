@@ -24,8 +24,9 @@
  * SR_EH_ACROSS_HOST: the hook is host code.
  *
  * Nothing is generated per prototype.  Each installed hook owns two fixed
- * 16-byte stubs near its target that load the hook record and branch to the
- * shared trampoline code.
+ * 32-byte stubs on a page dedicated to this install, loading its hook record
+ * and branching to shared trampoline code. The direct branch backend needs
+ * a nearby page; an external backend owns its own branch-range handling.
  */
 
 #include <stdint.h>
@@ -50,6 +51,18 @@ int sr_hook_install_guest(uint32_t guest, sr_hook_function replacement,
 int sr_hook_install(void *entry, sr_hook_function replacement,
                     sr_hook_function *original, struct sr_hook **handle);
 
+/* Adapt an external inline-hook backend (e.g. ShadowHook UNIQUE) to the
+   same ARM32 contract. Backend installation must occur while this target
+   is quiescent; it returns a relocated guest-convention original, never
+   a C-callable original. The bridge supplies the C-callable `original`.
+   Backend code/stubs must remain valid for any already executing calls. */
+typedef void *(*sr_hook_backend_install)(void *entry, void *bridge, void **original);
+typedef int (*sr_hook_backend_uninstall)(void *backend_handle);
+int sr_hook_install_backend(void *entry, sr_hook_function replacement,
+                            sr_hook_function *original, struct sr_hook **handle,
+                            sr_hook_backend_install install,
+                            sr_hook_backend_uninstall uninstall);
+
 /* Remove one hook from its chain.  Its stubs stay mapped, because another
    thread may still be executing them; they then continue to `original`. */
 int sr_hook_uninstall(struct sr_hook *handle);
@@ -57,6 +70,10 @@ int sr_hook_uninstall(struct sr_hook *handle);
 /* ARM32 stack argument `index` (0 = the fifth argument) of the innermost
    hooked call on this thread, or 0 when no hook is active. */
 uint32_t sr_hook_stack_argument(uint32_t index);
+/* Checked access for typed adapters. Original-call adapters restore all words
+   they temporarily write. Both require an active hook record. */
+int sr_hook_stack_read(uint32_t index, uint32_t *value);
+int sr_hook_stack_write(uint32_t index, uint32_t value);
 
 /* Host address of a 32-bit game address (NULL for 0). */
 void *sr_hook_pointer(uint32_t guest);

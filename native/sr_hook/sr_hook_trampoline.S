@@ -23,6 +23,7 @@
      32  x28, x17 (record)
      48  q4-q7
      112 fpcr
+     120 w10, the ARM32 return address (sr_mod_hook_guest_return)
      128 hook shadow record (48 bytes): link, kind/guest sp, function,
          host sp/fp, reserved = record */
     .global sr_hook_entry_common
@@ -37,6 +38,7 @@ sr_hook_entry_common:
     stp q6, q7, [sp, #80]
     mrs x16, fpcr
     str x16, [sp, #112]
+    str w10, [sp, #120]
     add x16, sp, #128
     ldr x14, [x15, #SR_CTX_SHADOW_STACK]
     str x14, [x16]
@@ -47,6 +49,9 @@ sr_hook_entry_common:
     stp x14, x29, [x16, #24]
     str x17, [x16, #40]
     str x16, [x15, #SR_CTX_SHADOW_STACK]
+    /* Publish the live ARM32 sp as import thunks do: guest calls from the
+       hook body (sr_call_guest) must build frames below it. */
+    str w27, [x15, #SR_CTX_GUEST_SP]
     ldr x16, [x17, #SR_HOOK_FUNCTION]
     blr x16
     ldp x15, x27, [sp, #16]

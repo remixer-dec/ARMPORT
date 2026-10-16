@@ -2,6 +2,8 @@
 
 #include "sr_runtime_internal.h"
 
+#include <errno.h>
+#include <link.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +20,71 @@ static struct sigaction sr_previous[SR_SIGNAL_COUNT];
 static atomic_bool sr_handlers_installed;
 static atomic_flag sr_reporting = ATOMIC_FLAG_INIT;
 
+#define SR_NATIVE_EXECUTABLE_RANGES 8
+struct sr_native_image {
+    const struct sr_runtime_tables *tables;
+    uintptr_t low[SR_NATIVE_EXECUTABLE_RANGES], high[SR_NATIVE_EXECUTABLE_RANGES];
+    uint32_t count, matches;
+    int error;
+};
+static struct sr_native_image sr_native_images[SR_RUNTIME_MAX_LIBRARIES];
+static atomic_uint sr_native_image_count;
+
+static int sr_index_native_image(struct dl_phdr_info *info, size_t size, void *opaque) {
+    (void)size;
+    struct sr_native_image *image = opaque;
+    const uintptr_t anchor = (uintptr_t)image->tables->host_anchor;
+    bool owns_anchor = false;
+    for (uint32_t index = 0; index < info->dlpi_phnum; ++index) {
+        const ElfW(Phdr) *header = &info->dlpi_phdr[index];
+        if (header->p_type != PT_LOAD) continue;
+        if (header->p_vaddr > UINTPTR_MAX - info->dlpi_addr) continue;
+        const uintptr_t low = info->dlpi_addr + header->p_vaddr;
+        if (header->p_memsz <= UINTPTR_MAX - low && anchor >= low &&
+            anchor - low < header->p_memsz) owns_anchor = true;
+    }
+    if (!owns_anchor) return 0;
+    if (++image->matches != 1) { image->error = EINVAL; return 0; }
+    for (uint32_t index = 0; index < info->dlpi_phnum; ++index) {
+        const ElfW(Phdr) *header = &info->dlpi_phdr[index];
+        if (header->p_type != PT_LOAD || !(header->p_flags & PF_X) || !header->p_memsz) continue;
+        if (image->count == SR_NATIVE_EXECUTABLE_RANGES ||
+            header->p_vaddr > UINTPTR_MAX - info->dlpi_addr) { image->error = EOVERFLOW; break; }
+        const uintptr_t low = info->dlpi_addr + header->p_vaddr;
+        if (header->p_memsz > UINTPTR_MAX - low) { image->error = EOVERFLOW; break; }
+        image->low[image->count] = low;
+        image->high[image->count++] = low + header->p_memsz;
+    }
+    return 0;
+}
+
+int sr_trap_register_native_image(const struct sr_runtime_tables *tables) {
+    const uint32_t count = atomic_load_explicit(&sr_native_image_count, memory_order_relaxed);
+    if (count == SR_RUNTIME_MAX_LIBRARIES) return ENOSPC;
+    struct sr_native_image image = {.tables = tables};
+    dl_iterate_phdr(sr_index_native_image, &image);
+    if (image.error) return image.error;
+    if (image.matches != 1 || image.count == 0) return EINVAL;
+    sr_native_images[count] = image;
+    atomic_store_explicit(&sr_native_image_count, count + 1U, memory_order_release);
+    return 0;
+}
+
+static const struct sr_runtime_tables *sr_native_tables_for_host(uintptr_t pc) {
+    const uint32_t count = atomic_load_explicit(&sr_native_image_count, memory_order_acquire);
+    const struct sr_runtime_tables *owner = NULL;
+    for (uint32_t index = 0; index < count; ++index) {
+        const struct sr_native_image *image = &sr_native_images[index];
+        for (uint32_t range = 0; range < image->count; ++range) {
+            if (pc < image->low[range] || pc >= image->high[range]) continue;
+            if (owner != NULL && owner != image->tables) return NULL;
+            owner = image->tables;
+            break;
+        }
+    }
+    return owner;
+}
+
 struct sr_context_header {
     uint32_t magic;
     uint32_t size;
@@ -31,14 +98,15 @@ static bool sr_pc_in_entry(uintptr_t pc) {
     return pc >= (uintptr_t)sr_entry_text_begin && pc < (uintptr_t)sr_entry_text_end;
 }
 
-static bool sr_decode_brk(uintptr_t pc, uint32_t *immediate, uint32_t *word) {
+static bool sr_decode_brk(uintptr_t pc, bool owns_guest_word,
+                          uint32_t *immediate, uint32_t *word) {
     if ((pc & 3U) != 0) return false;
     const uint32_t instruction = *(const volatile uint32_t *)pc;
     if ((instruction & UINT32_C(0xffe0001f)) != UINT32_C(0xd4200000)) return false;
     const uint32_t value = (instruction >> 5) & 0xffffU;
     if (value != SR_MEMORY_ALIGNMENT_BRK && (value < 1 || value > SR_TRAP_CODE_COUNT)) return false;
     *immediate = value;
-    *word = *(const volatile uint32_t *)(pc + 4U);
+    *word = owns_guest_word ? *(const volatile uint32_t *)(pc + 4U) : 0;
     return true;
 }
 
@@ -183,6 +251,7 @@ static void sr_emit_pc(const struct sr_guest_snapshot *snapshot) {
     const struct sr_runtime_tables *tables = snapshot->tables;
     if (tables == NULL && snapshot->host_pc != 0) {
         tables = sr_tables_for_host(snapshot->host_pc);
+        if (tables == NULL) tables = sr_native_tables_for_host(snapshot->host_pc);
     }
     if (tables != NULL) {
         sr_text_string(&text, " library=");
@@ -275,6 +344,31 @@ static void sr_emit_ehabi(const struct sr_guest_snapshot *snapshot) {
     sr_emit_line(&text, 1);
 }
 
+/* Read only bounded, registered guest memory; never dereference guest values as
+ * host pointers or allocate while reporting a signal. */
+static void sr_emit_guest_words(const char *label, uint32_t base, uint32_t count) {
+    for (uint32_t first = 0; first < count; first += 4) {
+        struct sr_text text;
+        sr_line_start(&text, "memory");
+        sr_text_string(&text, " ");
+        sr_text_string(&text, label);
+        sr_field_hex(&text, "base", base, 8);
+        sr_field_decimal(&text, "offset", first * 4);
+        for (uint32_t index = first; index < first + 4 && index < count; ++index) {
+            uint32_t value;
+            const uint64_t address = (uint64_t)base + index * 4;
+            if (address > UINT32_MAX || !sr_guest_read_u32((uint32_t)address, &value)) {
+                sr_text_string(&text, " unreadable");
+                sr_emit_line(&text, 1);
+                return;
+            }
+            sr_text_string(&text, " 0x");
+            sr_text_hex(&text, value, 8);
+        }
+        sr_emit_line(&text, 1);
+    }
+}
+
 static void sr_emit_frame_chain(const struct sr_guest_snapshot *snapshot) {
     struct sr_text text;
     sr_line_start(&text, "frame-chain");
@@ -341,6 +435,11 @@ __attribute__((noreturn)) void sr_trap_fatal(uint32_t code, const char *reason,
     sr_emit_pc(snapshot);
     sr_emit_registers(snapshot);
     sr_emit_fault(snapshot);
+    if (code == SR_FATAL_GUEST_FAULT && snapshot->guest_pc_known) {
+        sr_emit_guest_words("r0", snapshot->r[0], 8);
+        sr_emit_guest_words("r4", snapshot->r[4], 8);
+        sr_emit_guest_words("sp", snapshot->r[13], 32);
+    }
     sr_emit_ehabi(snapshot);
     sr_emit_frame_chain(snapshot);
     sr_emit_shadow(snapshot);
@@ -374,8 +473,9 @@ static void sr_signal_handler(int signal_number, siginfo_t *info, void *opaque) 
     const uintptr_t pc = (uintptr_t)context->uc_mcontext.pc;
     uint32_t immediate = 0;
     uint32_t brk_word = 0;
+    const bool owns_guest_word = sr_pc_in_generated(pc) || sr_pc_in_entry(pc);
     const bool contract_brk = signal_number == SIGTRAP &&
-        sr_decode_brk(pc, &immediate, &brk_word);
+        sr_decode_brk(pc, owns_guest_word, &immediate, &brk_word);
     if (!sr_pc_in_generated(pc) && !sr_pc_in_entry(pc) && !contract_brk) {
         sr_chain_signal(signal_number, info, opaque);
         return;
@@ -383,7 +483,8 @@ static void sr_signal_handler(int signal_number, siginfo_t *info, void *opaque) 
 
     struct sr_guest_snapshot snapshot;
     sr_snapshot_ucontext(&snapshot, context, pc);
-    if (contract_brk) {
+    /* Native thunk BRKs have instructions, not ARM32 literals, after them. */
+    if (contract_brk && owns_guest_word) {
         snapshot.r[15] = brk_word;
         snapshot.guest_pc_known = 1;
         snapshot.guest_pc_source = SR_PC_BRK_WORD;
@@ -412,7 +513,8 @@ static void sr_signal_handler(int signal_number, siginfo_t *info, void *opaque) 
             snapshot.fault_address = guest_address;
             sr_trap_fatal(SR_FATAL_GUEST_FAULT, "guest alignment fault", SIGBUS, &snapshot);
         }
-        sr_trap_fatal(immediate, "translated BRK trap", brk_word, &snapshot);
+        sr_trap_fatal(immediate, "translated BRK trap",
+                      snapshot.guest_pc_known ? brk_word : 0, &snapshot);
     }
     if (signal_number == SIGSEGV || signal_number == SIGBUS) {
         sr_trap_fatal(SR_FATAL_GUEST_FAULT, "guest memory fault", signal_number, &snapshot);

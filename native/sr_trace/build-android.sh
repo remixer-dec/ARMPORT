@@ -20,7 +20,7 @@ mkdir -p "$OUTPUT"
   -march=armv7-a -mfpu=neon -mfloat-abi=softfp \
   -fvisibility=hidden -Wall -Wextra -Werror \
   -I"$ROOT" -I"$GENERATED" \
-  "$ROOT/sr_e1_trace.c" "$ROOT/sr_e1_observe.c" "$ROOT/sr_e2_payload_capture.c" \
+  "$ROOT/sr_e1_trace.c" "$ROOT/sr_e1_observe.c" "$ROOT/sr_e2_payload_capture.c" "$ROOT/sr_e1_gl_diagnostic.c" \
   "$GENERATED/sr_e1_generated.c" "$GENERATED/sr_e1_generated.S" \
   -ldl -landroid -llog \
   -Wl,--version-script,"$ROOT/sr_e1.exports.map" \

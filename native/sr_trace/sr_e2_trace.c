@@ -10,7 +10,7 @@
 /* Standalone ABI fixtures have no runtime map. Production kits resolve this
    to the existing runtime's canonical mapping, without synthetic PCs. */
 extern uint32_t sr_rt_host_to_guest(const void *) __attribute__((weak));
-static void capture_context(struct sr_e2_call *call) {
+void sr_e2_capture_context(struct sr_e2_call *call) {
     if (!sr_rt_host_to_guest) return;
     int saved_errno = errno;
     struct sr_e2_context *out = &call->context;
@@ -43,6 +43,7 @@ static void capture_context(struct sr_e2_call *call) {
 static _Atomic unsigned sr_e2_binding;
 static const struct sr_e2_backend *sr_e2_backend;
 static const struct sr_e2_adapter_backend *sr_e2_adapters;
+static unsigned sr_e2_deferred_context;
 static _Thread_local uint64_t sr_e2_sequence;
 static _Thread_local unsigned sr_e2_in_callback;
 static _Thread_local unsigned sr_e2_adapter_failed;
@@ -60,13 +61,21 @@ int sr_rt_trace_bind(const struct sr_e2_backend *backend) {
     return 0;
 }
 
-int sr_rt_trace_bind_adapters(const struct sr_e2_adapter_backend *backend) {
+static int bind_adapters(const struct sr_e2_adapter_backend *backend, unsigned deferred) {
     if (!backend || !backend->admitted || !backend->before || !backend->after) return -1;
     unsigned empty = 0;
     if (!atomic_compare_exchange_strong(&sr_e2_binding, &empty, 1)) return -1;
     sr_e2_adapters = backend;
+    sr_e2_deferred_context = deferred;
     atomic_store_explicit(&sr_e2_binding, 2, memory_order_release);
     return 0;
+}
+
+int sr_rt_trace_bind_adapters(const struct sr_e2_adapter_backend *backend) {
+    return bind_adapters(backend, 0);
+}
+int sr_e2_bind_deferred_adapters(const struct sr_e2_adapter_backend *backend) {
+    return bind_adapters(backend, 1);
 }
 
 static int sr_e2_validate_writes(const struct sr_e2_adapter_replacement *out,
@@ -134,7 +143,7 @@ __attribute__((visibility("hidden"))) void sr_e2_invoke_words(struct sr_e2_frame
         f->status = SR_TRAP_WINDOW_RANGE; return;
     }
     memcpy(&call.guest_errno, f->window + incoming_slot, 4);
-    capture_context(&call);
+    if (!sr_e2_deferred_context) sr_e2_capture_context(&call);
     if (canonical) memcpy(call.words, canonical, sizeof(call.words));
     else {
     unsigned core = meta->word_count < 4 ? meta->word_count : 4;

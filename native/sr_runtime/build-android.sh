@@ -29,7 +29,7 @@ fi
 mkdir -p "$output/objects"
 source_root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 flags="-std=c11 -D_GNU_SOURCE -march=armv8-a -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror -pthread -I$source_root"
-sources="sr_log.c sr_window.c sr_heap.c sr_thread.c sr_dispatch.c sr_ehabi.c sr_trap.c sr_init.c sr_runtime_layout.c"
+sources="sr_log.c sr_live.c sr_window.c sr_heap.c sr_thread.c sr_dispatch.c sr_ehabi.c sr_trap.c sr_init.c sr_runtime_layout.c"
 objects=
 for source in $sources; do
     object=$output/objects/${source%.c}.o
@@ -76,4 +76,4 @@ forwarders_identity=$(sha256sum "$output/libsr_lookup_forwarders.a" | cut -d' ' 
     printf 'version_script\tsr_runtime.map\n'
 } > "$output/build-record.tsv"
 
-printf 'SR runtime Android build complete: runtime_objects=%s stub_objects=%s forwarder_objects=%s target=aarch64-linux-android24\n' 10 2 1
+printf 'SR runtime Android build complete: runtime_objects=%s stub_objects=%s forwarder_objects=%s target=aarch64-linux-android24\n' 11 2 1

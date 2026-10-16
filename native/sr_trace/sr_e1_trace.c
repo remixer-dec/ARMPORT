@@ -6,6 +6,7 @@
 #include "sr_e1_variadic.h"
 #include "sr_trace_digest.h"
 #include "sr_e2_payload_capture.h"
+#include "sr_e1_gl_diagnostic.h"
 
 #include <android/native_activity.h>
 #include <android/log.h>
@@ -89,9 +90,12 @@ struct sr_e1_pending {
     uint64_t sequence;
     uintptr_t return_lr;
     uint8_t traced;
+    uint8_t gl_symbol;
+    uint64_t gl_sequence;
     uint8_t flags;
     uint8_t pre_count;
     struct sr_e1_buffer_record pre[SR_E1_MAX_BUFFERS];
+    uint8_t *pre_snapshots[SR_E1_MAX_BUFFERS];
     struct sr_e1_variadic_layout variadic;
 };
 
@@ -100,6 +104,7 @@ struct sr_e1_tls {
     uint64_t sequence;
     uint32_t depth;
     uint32_t in_logger;
+    uint64_t gl_sequence;
     struct sr_e1_pending pending[SR_E1_MAX_DEPTH];
 };
 
@@ -117,11 +122,23 @@ static _Atomic uint32_t sr_e1_next_thread = 1;
 static _Atomic uint32_t sr_e1_capture_errors = 0;
 static _Atomic uint32_t sr_e1_sample_counts[1024];
 static uint32_t sr_e1_patched_relocations;
+static uint32_t sr_e1_gl_patched_relocations;
+extern const uint32_t sr_e1_gl_enabled __attribute__((weak, visibility("hidden")));
+extern const uint32_t sr_e1_gl_expected_relocations __attribute__((weak, visibility("hidden")));
+static struct sr_e1_gl_capture sr_e1_gl = {.fd=-1};
+static uint32_t sr_e1_gl_phase;
+/* Build support alone never opts a long E1/E2 session into bounded GL capture.
+   This launch policy is fixed before imports are patched or the game starts. */
+static bool sr_e1_gl_requested;
+static bool sr_e1_gl_active(void) { return sr_e1_gl_requested && &sr_e1_gl_enabled && sr_e1_gl_enabled==1u; }
 static uint32_t sr_e1_observed_relocations;
 static __thread struct sr_e1_tls sr_e1_tls;
 static pthread_mutex_t sr_e1_write_lock = PTHREAD_MUTEX_INITIALIZER;
 static int sr_e1_trace_fd = -1;
 extern const uint32_t sr_e1_payload_capture __attribute__((weak, visibility("hidden")));
+extern const uint32_t sr_e1_format_payload_capture __attribute__((weak, visibility("hidden")));
+extern const uint32_t sr_e1_entry_errno_seed_enabled __attribute__((weak, visibility("hidden")));
+extern const int32_t sr_e1_entry_errno_seed __attribute__((weak, visibility("hidden")));
 extern const uint8_t sr_e1_result_types[] __attribute__((weak, visibility("hidden")));
 static struct sr_e2_payload_capture sr_e1_payloads = {.fd = -1};
 static bool sr_e1_capture_payloads;
@@ -322,7 +339,19 @@ static void sr_e1_emit(const struct sr_e1_pending *pending, uint64_t result, int
     bool ok = !atomic_load(&sr_e1_trace_full) && remaining >= size && remaining - size >= error_record_size &&
               sr_e1_write_record_locked(bytes, size);
     if (ok && sr_e1_capture_payloads) {
+        for (uint32_t i = 0; i < pending->pre_count; ++i) {
+            const struct sr_e1_meta *meta = &sr_e1_metas[pending->index];
+            if (!(&sr_e1_format_payload_capture && sr_e1_format_payload_capture == 1u &&
+                    meta->variadic_mode && pending->pre[i].argument == meta->format_argument)) continue;
+            if (pending->pre[i].flags || !sr_e2_payload_append_phase(&sr_e1_payloads, pending->thread,
+                    pending->sequence, pending->pre[i].argument, 1, pending->pre_snapshots[i], pending->pre[i].length)) {
+                atomic_fetch_add(&sr_e1_capture_errors, 1);
+                sr_e1_emit_event_locked(SR_E1_EVENT_ERROR, UINT32_C(0x5041594c));
+                ok = false; break;
+            }
+        }
         for (uint32_t i = 0; i < post_count; ++i) {
+            if (!ok) break;
             if (post[i].flags || !sr_e2_payload_append(&sr_e1_payloads, pending->thread, pending->sequence,
                                                       post[i].argument, snapshots[i], post[i].length)) {
                 atomic_fetch_add(&sr_e1_capture_errors, 1);
@@ -353,9 +382,11 @@ static void sr_e1_mark_trace_full_locked(void) {
 }
 
 static void sr_e1_emit_event(uint32_t event, uint32_t value) {
+    int saved = errno;
     pthread_mutex_lock(&sr_e1_write_lock);
     if (!atomic_load(&sr_e1_trace_full) || event == SR_E1_EVENT_ERROR) sr_e1_emit_event_locked(event, value);
     pthread_mutex_unlock(&sr_e1_write_lock);
+    errno = saved;
 }
 
 void *sr_e1_before(uint32_t index, const uint32_t *saved, const uint32_t *incoming_sp) {
@@ -372,12 +403,15 @@ void *sr_e1_before(uint32_t index, const uint32_t *saved, const uint32_t *incomi
     }
     const struct sr_e1_meta *meta=&sr_e1_metas[index];
     bool trace=sr_e1_should_trace(index);bool monitor=!trace&&sr_e1_should_monitor(meta->symbol);
-    if(!trace&&!monitor){
+    pending->gl_symbol=sr_e1_gl_active()?sr_e1_gl_symbol(meta->symbol):0;
+    if(!trace&&!monitor&&!pending->gl_symbol){
         errno=entry_errno; return sr_e1_targets_storage[index];
     }
     sr_e1_tls.in_logger=1;
     pending->traced=trace?1u:2u;
-    if(trace){pending->thread=sr_e1_thread();pending->sequence=sr_e1_tls.sequence++;}
+    if(trace || pending->gl_symbol) pending->thread=sr_e1_thread();
+    if(trace) pending->sequence=sr_e1_tls.sequence++;
+    if(pending->gl_symbol) pending->gl_sequence=sr_e1_tls.gl_sequence++;
     uint32_t max_word=0;
     for (uint32_t arg=0;arg<meta->argument_count;++arg) {
         uint32_t end=meta->argument_word[arg]+meta->argument_width[arg]; if(end>max_word)max_word=end;
@@ -399,7 +433,11 @@ void *sr_e1_before(uint32_t index, const uint32_t *saved, const uint32_t *incomi
     for (uint32_t n=0;trace&&n<meta->buffer_count;++n) {
         const struct sr_e1_buffer_rule *rule=&meta->buffers[n];
         if (rule->phase==SR_E1_PHASE_PRE && pending->pre_count<SR_E1_MAX_BUFFERS) {
-            if (!sr_e1_capture_buffer(pending,rule,0,&pending->pre[pending->pre_count],NULL)) { pending->flags|=1u; atomic_fetch_add(&sr_e1_capture_errors,1); }
+            bool format_payload = sr_e1_capture_payloads && meta->variadic_mode &&
+                &sr_e1_format_payload_capture && sr_e1_format_payload_capture == 1u &&
+                rule->argument == meta->format_argument;
+            if (!sr_e1_capture_buffer(pending,rule,0,&pending->pre[pending->pre_count],
+                    format_payload ? &pending->pre_snapshots[pending->pre_count] : NULL)) { pending->flags|=1u; atomic_fetch_add(&sr_e1_capture_errors,1); }
             else ++pending->pre_count;
         }
     }
@@ -419,11 +457,24 @@ uintptr_t sr_e1_after(uint32_t index, const uint32_t *saved) {
     struct sr_e1_pending *pending=&sr_e1_tls.pending[--sr_e1_tls.depth];
     if (pending->index!=index) sr_e1_fail(22);
     uintptr_t return_lr=pending->return_lr;
-    if(!pending->traced){errno=target_errno;return return_lr;}
+    if(!pending->traced && !pending->gl_symbol){errno=target_errno;return return_lr;}
     sr_e1_tls.in_logger=1;
     const struct sr_e1_meta *meta=&sr_e1_metas[index];
     uint64_t result=(uint64_t)saved[0];
     if (meta->result_words == 2u) result|=(uint64_t)saved[1]<<32;
+    if(pending->gl_symbol){
+        struct sr_e1_gl_row row={.symbol=pending->gl_symbol,.thread=pending->thread,
+            .sequence=pending->gl_sequence,.timestamp_ns=sr_e1_now(),
+            .word_count=meta->argument_count,.result=saved[0],.error_number=target_errno};
+        for(uint32_t arg=0;arg<meta->argument_count && arg<9;++arg)
+            row.words[arg]=sr_e1_arg_word(pending,arg);
+        pthread_mutex_lock(&sr_e1_write_lock);
+        row.phase=sr_e1_gl_phase;
+        if(!atomic_load(&sr_e1_trace_paused) && !atomic_load(&sr_e1_trace_full) &&
+           !sr_e1_gl_append(&sr_e1_gl,&row)) atomic_fetch_add(&sr_e1_capture_errors,1);
+        pthread_mutex_unlock(&sr_e1_write_lock);
+    }
+    if(!pending->traced){sr_e1_tls.in_logger=0;errno=target_errno;return return_lr;}
     if(pending->traced==2u){sr_e1_anomaly(pending,result,target_errno);sr_e1_tls.in_logger=0;errno=target_errno;return return_lr;}
     struct sr_e1_buffer_record post[SR_E1_MAX_BUFFERS]; uint32_t post_count=0;
     uint8_t *snapshots[SR_E1_MAX_BUFFERS] = {0};
@@ -448,6 +499,7 @@ uintptr_t sr_e1_after(uint32_t index, const uint32_t *saved) {
         } else ++post_count;
     }
     sr_e1_emit(pending,result,target_errno,post,snapshots,post_count,meta->timestamp?sr_e1_now():0);
+    for (uint32_t i = 0; i < SR_E1_MAX_BUFFERS; ++i) free(pending->pre_snapshots[i]);
     for (uint32_t i = 0; i < post_count; ++i) free(snapshots[i]);
     sr_e1_tls.in_logger=0; errno=target_errno; return return_lr;
 }
@@ -507,7 +559,10 @@ static bool sr_e1_patch_rel(const struct sr_e1_image *image, const Elf32_Rel *re
         void *target=*(void **)slot;if(!target||!sr_e1_executable_target(target))return false;
         if(sr_e1_targets_storage[index]&&sr_e1_targets_storage[index]!=target)return false;sr_e1_targets_storage[index]=target;
         sr_e1_memberships[index]|=image->bit;++sr_e1_observed_relocations;
-        if(sr_e1_metas[index].trace_policy==SR_E1_TRACE_PASSTHROUGH)continue;
+        if(sr_e1_metas[index].trace_policy==SR_E1_TRACE_PASSTHROUGH) {
+            if(!sr_e1_gl_active() || !sr_e1_gl_symbol(name))continue;
+            ++sr_e1_gl_patched_relocations;
+        }
         uintptr_t page=slot&~((uintptr_t)page_size-1u);int original=sr_e1_protection(image,slot);
         if(mprotect((void *)page,(size_t)page_size,PROT_READ|PROT_WRITE)!=0)return false;
         *(void **)slot=sr_e1_metas[index].wrapper;
@@ -532,10 +587,19 @@ static bool sr_e1_patch_image(const struct sr_e1_image *image) {
 }
 
 static bool sr_e1_all_memberships(void) {
+    if(sr_e1_gl_active()) for(uint32_t i=0;i<sr_e1_meta_count;++i) {
+        const struct sr_e1_meta *m=&sr_e1_metas[i];
+        if(!sr_e1_gl_symbol(m->symbol))continue;
+        if(m->argument_count>9 || m->variadic_mode)return false;
+        for(uint32_t a=0;a<m->argument_count;++a)
+            if(m->argument_word[a]!=a || m->argument_width[a]!=1)return false;
+    }
     uint32_t count=0;for(uint32_t i=0;i<sr_e1_meta_count;++i){if((sr_e1_memberships[i]&sr_e1_metas[i].image_mask)!=sr_e1_metas[i].image_mask)return false;
         if(sr_e1_memberships[i]&SR_E1_IMAGE_MB)++count;if(sr_e1_memberships[i]&SR_E1_IMAGE_FMOD)++count;}
     return count==sr_e1_expected_memberships&&sr_e1_observed_relocations==sr_e1_expected_relocations&&
-        sr_e1_patched_relocations==sr_e1_expected_interposed_relocations;
+        sr_e1_patched_relocations==sr_e1_expected_interposed_relocations+sr_e1_gl_patched_relocations &&
+        (!sr_e1_gl_active() || (&sr_e1_gl_expected_relocations &&
+         sr_e1_gl_patched_relocations==sr_e1_gl_expected_relocations));
 }
 
 static bool sr_e1_open_trace(const ANativeActivity *activity) {
@@ -556,6 +620,18 @@ static bool sr_e1_open_trace(const ANativeActivity *activity) {
                          (unsigned long long)sr_e1_start_ns);
         if (n <= 0 || (size_t)n >= sizeof(payload_path) ||
             !sr_e2_payload_open(&sr_e1_payloads, payload_path, sr_e1_ledger_id)) {
+            pthread_mutex_unlock(&sr_e1_write_lock); return false;
+        }
+    }
+    if(sr_e1_gl_active()) {
+        char gl_path[1024];
+        int n=snprintf(gl_path,sizeof(gl_path),"%s/sr-e1-gl.bin",directory);
+        void *egl=dlopen("libEGL.so",RTLD_NOW|RTLD_LOCAL);
+        void *gles=dlopen("libGLESv2.so",RTLD_NOW|RTLD_LOCAL);
+        struct sr_e1_gl_api api={
+            .current_context=egl?(void *(*)(void))dlsym(egl,"eglGetCurrentContext"):NULL,
+            .framebuffer_status=gles?(uint32_t (*)(uint32_t))dlsym(gles,"glCheckFramebufferStatus"):NULL};
+        if(n<=0 || (size_t)n>=sizeof(gl_path) || !sr_e1_gl_open(&sr_e1_gl,gl_path,sr_e1_ledger_id,api)) {
             pthread_mutex_unlock(&sr_e1_write_lock); return false;
         }
     }
@@ -663,6 +739,7 @@ static void sr_e1_control_client(int client) {
         if(!value_text||errno||!end||*end||value>UINT32_MAX||strtok_r(NULL," ",&save)){(void)sr_e1_socket_write(client,"ERR COMMAND\n",12);return;}
         pthread_mutex_lock(&sr_e1_write_lock);
         if(!atomic_load(&sr_e1_trace_paused)&&!atomic_load(&sr_e1_trace_full))sr_e1_emit_event_locked(SR_E1_EVENT_MARK,(uint32_t)value);
+        sr_e1_gl_phase=(uint32_t)value;
         sr_e1_reset_sample_windows();
         pthread_mutex_unlock(&sr_e1_write_lock);
         (void)sr_e1_socket_write(client,"OK\n",3);return;
@@ -674,11 +751,20 @@ static void sr_e1_control_client(int client) {
         if (sr_e1_capture_payloads && !sr_e1_payloads.finished && !atomic_load(&sr_e1_capture_errors) &&
             !atomic_load(&sr_e1_trace_full) && !sr_e2_payload_finish(&sr_e1_payloads))
             atomic_fetch_add(&sr_e1_capture_errors, 1);
+        if(sr_e1_gl_active() && !sr_e1_gl_finish(&sr_e1_gl)) atomic_fetch_add(&sr_e1_capture_errors,1);
         pthread_mutex_unlock(&sr_e1_write_lock);
         char output[128];sr_e1_control_status(output);(void)sr_e1_socket_write(client,output,strlen(output));return;
     }
+    if(!strcmp(command,"GL_STATUS")&&!strtok_r(NULL," ",&save)){
+        char output[96];pthread_mutex_lock(&sr_e1_write_lock);
+        int n=snprintf(output,sizeof(output),"OK %u %llu %u %u\n",sr_e1_gl_active(),
+            (unsigned long long)sr_e1_gl.bytes,sr_e1_gl.complete,sr_e1_gl.failed);
+        pthread_mutex_unlock(&sr_e1_write_lock);
+        if(n>0 && (size_t)n<sizeof(output))(void)sr_e1_socket_write(client,output,(size_t)n);return;
+    }
+    bool gl_read = !strcmp(command,"READ_GL");
     bool payload_read = !strcmp(command,"READ_PAYLOADS");
-    if(!strcmp(command,"READ") || payload_read){
+    if(!strcmp(command,"READ") || payload_read || gl_read){
         char *offset_text=strtok_r(NULL," ",&save);char *length_text=strtok_r(NULL," ",&save);char *offset_end=NULL,*length_end=NULL;errno=0;
         unsigned long long offset=offset_text?strtoull(offset_text,&offset_end,10):0;unsigned long length=length_text?strtoul(length_text,&length_end,10):0;
         if(!offset_text||!length_text||errno||!offset_end||*offset_end||!length_end||*length_end||!length||length>SR_E1_CONTROL_MAX_READ||strtok_r(NULL," ",&save)||!atomic_load(&sr_e1_trace_paused)){
@@ -686,14 +772,14 @@ static void sr_e1_control_client(int client) {
         }
         uint8_t *bytes=(uint8_t *)malloc(length);if(!bytes){(void)sr_e1_socket_write(client,"ERR MEMORY\n",11);return;}
         pthread_mutex_lock(&sr_e1_write_lock);
-        uint64_t total = payload_read ? sr_e1_payloads.bytes : sr_e1_trace_bytes;
-        int fd = payload_read ? sr_e1_payloads.fd : sr_e1_trace_fd;
-        unsigned complete = sr_e1_capture_payloads && sr_e1_payloads.finished;
-        unsigned errors = atomic_load(&sr_e1_capture_errors) + (unsigned)sr_e1_payloads.failed;
+        uint64_t total = gl_read ? sr_e1_gl.bytes : payload_read ? sr_e1_payloads.bytes : sr_e1_trace_bytes;
+        int fd = gl_read ? sr_e1_gl.fd : payload_read ? sr_e1_payloads.fd : sr_e1_trace_fd;
+        unsigned complete = gl_read ? sr_e1_gl.complete : sr_e1_capture_payloads && sr_e1_payloads.finished;
+        unsigned errors = atomic_load(&sr_e1_capture_errors) + (gl_read ? (unsigned)sr_e1_gl.failed : (unsigned)sr_e1_payloads.failed);
         uint64_t available=offset<total?total-offset:0;if(available>length)available=length;
         ssize_t count=available&&fd>=0?pread(fd,bytes,(size_t)available,(off_t)offset):0;pthread_mutex_unlock(&sr_e1_write_lock);
         if(count<0){free(bytes);(void)sr_e1_socket_write(client,"ERR READ\n",9);return;}
-        char header[96];int header_length=payload_read ?
+        char header[96];int header_length=(payload_read || gl_read) ?
             snprintf(header,sizeof(header),"OK %zd %llu %u %u\n",count,(unsigned long long)total,complete,errors) :
             snprintf(header,sizeof(header),"OK %zd\n",count);
         if(header_length>0&&(size_t)header_length<sizeof(header)&&sr_e1_socket_write(client,header,(size_t)header_length)&&count>0)(void)sr_e1_socket_write(client,bytes,(size_t)count);
@@ -722,6 +808,12 @@ static bool sr_e1_start_control_server(ANativeActivity *activity) {
     jmethodID get_intent=(*env)->GetMethodID(env,activity_class,"getIntent","()Landroid/content/Intent;");
     jobject intent=get_intent?(*env)->CallObjectMethod(env,activity->clazz,get_intent):NULL;
     jclass intent_class=intent?(*env)->GetObjectClass(env,intent):NULL;
+    jmethodID get_boolean=intent_class?(*env)->GetMethodID(env,intent_class,"getBooleanExtra","(Ljava/lang/String;Z)Z"):NULL;
+    jstring gl_key=(*env)->NewStringUTF(env,"com.armport.sr.GL_DIAGNOSTICS");
+    if(!get_boolean || !gl_key || (*env)->ExceptionCheck(env))sr_e1_fail(30);
+    sr_e1_gl_requested=(*env)->CallBooleanMethod(env,intent,get_boolean,gl_key,JNI_FALSE)==JNI_TRUE;
+    if((*env)->ExceptionCheck(env))sr_e1_fail(30);
+    (*env)->DeleteLocalRef(env,gl_key);
     jmethodID get_extra=intent_class?(*env)->GetMethodID(env,intent_class,"getStringExtra","(Ljava/lang/String;)Ljava/lang/String;"):NULL;
     jstring key=(*env)->NewStringUTF(env,"com.armport.sr.REFERENCE_TOKEN");
     jstring value=(intent&&get_extra&&key)?(jstring)(*env)->CallObjectMethod(env,intent,get_extra,key):NULL;
@@ -744,6 +836,7 @@ typedef void (*sr_e1_on_create_fn)(ANativeActivity *, void *, size_t);
 
 __attribute__((visibility("default")))
 void ANativeActivity_onCreate(ANativeActivity *activity, void *saved_state, size_t saved_state_size) {
+    int incoming_errno = errno;
     if(sr_e1_meta_count>1024u)sr_e1_fail(10);
     bool capture=sr_e1_start_control_server(activity);
     Dl_info self;if(!dladdr((void *)&ANativeActivity_onCreate,&self)||!self.dli_fname)sr_e1_fail(2);
@@ -752,13 +845,17 @@ void ANativeActivity_onCreate(ANativeActivity *activity, void *saved_state, size
     memcpy(path,self.dli_fname,directory);strcpy(path+directory,"libMBExpMobile.so");
     void *reference=dlopen(path,RTLD_NOW|RTLD_LOCAL);if(!reference)sr_e1_fail(4);
     sr_e1_on_create_fn original=(sr_e1_on_create_fn)dlsym(reference,"ANativeActivity_onCreate");if(!original)sr_e1_fail(9);
-    if(!capture){original(activity,saved_state,saved_state_size);return;}
+    if(!capture){errno=incoming_errno;original(activity,saved_state,saved_state_size);return;}
     if(!sr_e1_open_trace(activity))sr_e1_fail(1);
     struct sr_e1_find find;memset(&find,0,sizeof(find));find.mb.bit=SR_E1_IMAGE_MB;find.fmod.bit=SR_E1_IMAGE_FMOD;dl_iterate_phdr(sr_e1_find_image,&find);
     if(!find.mb.phdr||!find.fmod.phdr)sr_e1_fail(5);
     if(!sr_e1_patch_image(&find.mb))sr_e1_fail(6);
     if(!sr_e1_patch_image(&find.fmod))sr_e1_fail(7);
     if(!sr_e1_all_memberships())sr_e1_fail(8);
-    sr_e1_emit_event(SR_E1_EVENT_ENTER,0);original(activity,saved_state,saved_state_size);sr_e1_emit_event(SR_E1_EVENT_EXIT,0);
+    errno = &sr_e1_entry_errno_seed_enabled && sr_e1_entry_errno_seed_enabled == 1u ?
+        sr_e1_entry_errno_seed : incoming_errno;
+    sr_e1_emit_event(SR_E1_EVENT_ENTER, &sr_e1_entry_errno_seed_enabled && sr_e1_entry_errno_seed_enabled == 1u ?
+        (uint32_t)sr_e1_entry_errno_seed : 0);
+    original(activity,saved_state,saved_state_size);sr_e1_emit_event(SR_E1_EVENT_EXIT,0);
     uint32_t errors=atomic_load(&sr_e1_capture_errors);if(errors)sr_e1_emit_event(SR_E1_EVENT_ERROR,errors);
 }

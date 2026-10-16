@@ -2,8 +2,43 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static _Thread_local struct sr_host_import_scope host_import;
+
+void sr_hle_import_enter(struct sr_host_import_scope *scope) {
+    struct sr_host_import_scope previous = host_import;
+    host_import = *scope;
+    host_import.claimed = false;
+    *scope = previous;
+}
+
+void sr_hle_import_leave(struct sr_host_import_scope *scope) {
+    host_import = *scope;
+}
+
+void *sr_hle_import_target(const char *symbol, void *fallback) {
+    if (!host_import.claimed && host_import.symbol &&
+            strcmp(host_import.symbol, symbol) == 0) {
+        host_import.claimed = true;
+        if (host_import.target) return host_import.target;
+    }
+    return fallback;
+}
+
+void sr_hle_log(int level, const char *format, ...) {
+    const int saved = errno;
+    char message[512];
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(message, sizeof(message), format, arguments);
+    va_end(arguments);
+    sr_rt_log(level, "%s", message);
+    errno = saved;
+}
 
 void sr_hle_fail(struct sr_hle_frame *frame, uint32_t trap) {
     if (frame != NULL && frame->status == SR_HLE_OK) frame->status = trap;
@@ -149,12 +184,12 @@ int32_t sr_hle_strtol32(struct sr_hle_frame *frame, uint32_t text_guest,
            without ERANGE; only a magnitude above ULONG_MAX overflows. */
         const char *sign = text;
         while (*sign == ' ' || (*sign >= '\t' && *sign <= '\r')) ++sign;
-        unsigned long long value = strtoull(text, &end, base);
+        unsigned long value = SR_HOST_CALL(strtoul)(text, &end, base);
         const uint64_t magnitude = *sign == '-' && end != text ? 0 - (uint64_t)value : value;
         raw = *sign == '-' && end != text ? (uint32_t)(0u - (uint32_t)magnitude) : value;
         overflow = errno == ERANGE || magnitude > UINT32_MAX;
     } else {
-        long long value = strtoll(text, &end, base);
+        long value = SR_HOST_CALL(strtol)(text, &end, base);
         raw = (uint64_t)value;
         overflow = errno == ERANGE || value < INT32_MIN || value > INT32_MAX;
     }

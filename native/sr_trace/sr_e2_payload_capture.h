@@ -12,5 +12,7 @@ struct sr_e2_payload_capture {
 int sr_e2_payload_open(struct sr_e2_payload_capture *, const char *, const uint8_t ledger[32]);
 int sr_e2_payload_append(struct sr_e2_payload_capture *, uint32_t thread, uint64_t sequence,
                          uint8_t argument, const void *bytes, uint32_t length);
+int sr_e2_payload_append_phase(struct sr_e2_payload_capture *, uint32_t thread, uint64_t sequence,
+                               uint8_t argument, uint8_t phase, const void *bytes, uint32_t length);
 int sr_e2_payload_finish(struct sr_e2_payload_capture *);
 #endif

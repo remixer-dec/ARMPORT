@@ -336,6 +336,36 @@ runtime_guest_cross_to_a_end:
 runtime_guest_b_bad_return_end:
     .size runtime_guest_b_bad_return, .-runtime_guest_b_bad_return
 
+    SR_BEGIN runtime_guest_hostcall_caller
+    mov w16, w0
+    mov w0, w1
+    movz w10, #0x5020
+    movk w10, #0x1001, lsl #16
+    bl sr_dispatch_call
+    SR_RETURN 0x10015020
+runtime_guest_hostcall_caller_end:
+    .size runtime_guest_hostcall_caller, .-runtime_guest_hostcall_caller
+
+    // Same guest-register/plain-ret convention as native import thunks.
+    SR_BEGIN runtime_guest_import_native
+    add w0, w0, w1
+    add w0, w0, w2
+    add w0, w0, w3
+    add x9, x28, w27, uxtw
+    ldp w2, w3, [x9]
+    add w0, w0, w2
+    add w0, w0, w3
+    mov w1, #0x5678
+    ldp x29, x30, [sp], #32
+    ret
+runtime_guest_import_native_end:
+    .size runtime_guest_import_native, .-runtime_guest_import_native
+
+    SR_BEGIN runtime_guest_import_landing
+    ret
+runtime_guest_import_landing_end:
+    .size runtime_guest_import_landing, .-runtime_guest_import_landing
+
     .global runtime_guest_text_end
     .hidden runtime_guest_text_end
 runtime_guest_text_end:
@@ -391,3 +421,19 @@ runtime_test_reenter:
     .size runtime_test_reenter, .-runtime_test_reenter
 
     .section .note.GNU-stack,"",%progbits
+
+    .text
+    .global runtime_test_invoke_native_thunk
+    .global sr_library_tables_anchor
+    .set sr_library_tables_anchor, runtime_guest_text_begin
+    .type runtime_test_invoke_native_thunk, %function
+runtime_test_invoke_native_thunk:
+    mov w10, w0
+    b runtime_test_native_thunk
+    .size runtime_test_invoke_native_thunk, .-runtime_test_invoke_native_thunk
+    .global runtime_test_native_thunk
+    .type runtime_test_native_thunk, %function
+runtime_test_native_thunk:
+    brk #SR_TRAP_HANDLE_INVALID
+    ret
+    .size runtime_test_native_thunk, .-runtime_test_native_thunk

@@ -294,6 +294,7 @@ int sr_rt_register(const struct sr_runtime_tables *tables) {
         if (result == 0) {
             sr_trap_install();
             atomic_store_explicit(&sr_state.initialized, 1, memory_order_release);
+            sr_live_start();
         }
     }
     if (result == 0) {
@@ -304,6 +305,7 @@ int sr_rt_register(const struct sr_runtime_tables *tables) {
         result = sr_window_map_image(&tables->images[index]);
     }
     if (result == 0) result = sr_dispatch_prepare_records(tables, count);
+    if (result == 0) result = sr_trap_register_native_image(tables);
     if (result != 0) {
         pthread_mutex_unlock(&sr_initialize_lock);
         return result;
@@ -432,8 +434,17 @@ int sr_call_guest(struct sr_guest_call *call) {
     const struct sr_runtime_tables *tables = NULL;
     const struct sr_dispatch_entry *entry = sr_dispatch_find(call->target & ~1U, &tables);
     if (entry == NULL || (entry->kind != SR_DISPATCH_FUNCTION &&
-                          entry->kind != SR_DISPATCH_CODE_POINTER)) {
+                          entry->kind != SR_DISPATCH_CODE_POINTER &&
+                          entry->kind != SR_DISPATCH_TRAMPOLINE)) {
         return SR_CALL_INDIRECT_MISS;
+    }
+    // Entering a library's code first completes its initializers, as a reverse
+    // entry does (sr_rt_enter): a mod host may call in before the first entry.
+    const int slot = sr_registration_index(tables);
+    if (slot >= 0 &&
+        __atomic_load_n(&sr_initializers.state[slot], __ATOMIC_ACQUIRE) != SR_INITIALIZERS_DONE &&
+        sr_run_guest_initializers(tables, false) != 0) {
+        return SR_CALL_NO_CONTEXT;
     }
     const uint16_t required = (call->target & 1U) != 0 ? SR_ISA_THUMB : SR_ISA_ARM;
     if ((entry->isa_mask & required) == 0) return SR_CALL_ISA_MISMATCH;

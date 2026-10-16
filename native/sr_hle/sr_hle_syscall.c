@@ -1,4 +1,5 @@
 #include "sr_hle_internal.h"
+#include "sr_opensl.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -6,10 +7,12 @@
 #include <linux/futex.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -17,13 +20,81 @@
 
 static pthread_mutex_t dl_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *dl_handles[SR_DL_HANDLES];
+static bool dl_opensl[SR_DL_HANDLES];
 
-static uint32_t dl_handle_insert(void *pointer) {
+static pthread_mutex_t private_files_lock = PTHREAD_MUTEX_INITIALIZER;
+static int private_directory = -1;
+static atomic_uint snapshot_sequence;
+
+int sr_rt_hle_set_private_directory(const char *path) {
+    if (path==NULL || path[0]!='/') return EINVAL;
+    int fd=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
+    if (fd<0) return errno;
+    struct stat info;
+    int error=fstat(fd,&info)<0 ? errno : info.st_uid!=getuid() ? EACCES : 0;
+    pthread_mutex_lock(&private_files_lock);
+    if (error==0 && private_directory>=0) {
+        struct stat existing;
+        if (fstat(private_directory,&existing)<0) error=errno;
+        else if (existing.st_dev!=info.st_dev || existing.st_ino!=info.st_ino) error=EBUSY;
+    } else if (error==0) {
+        private_directory=fd;fd=-1;
+    }
+    pthread_mutex_unlock(&private_files_lock);
+    if (fd>=0) close(fd);
+    return error;
+}
+
+static int write_snapshot(int fd,const char *bytes,size_t size) {
+    size_t written=0;
+    while (written<size) {
+        ssize_t count=write(fd,bytes+written,size-written);
+        if (count<0 && errno==EINTR) continue;
+        if (count<=0) { if (count==0) errno=EIO;return -1; }
+        written+=(size_t)count;
+    }
+    return 0;
+}
+
+static int open_private_snapshot(int flags,const char *bytes,size_t size) {
+    pthread_mutex_lock(&private_files_lock);
+    int directory=private_directory>=0 ? fcntl(private_directory,F_DUPFD_CLOEXEC,0) : -1;
+    int error=private_directory<0 ? ENOTSUP : errno;
+    pthread_mutex_unlock(&private_files_lock);
+    if (directory<0) { errno=error;return -1; }
+    char name[64];int backing=-1;
+    for (unsigned attempt=0;attempt<32;attempt++) {
+        unsigned seq=atomic_fetch_add_explicit(&snapshot_sequence,1,memory_order_relaxed);
+        snprintf(name,sizeof(name),".sr-snapshot-%u-%u",(unsigned)getpid(),seq);
+        backing=openat(directory,name,O_CREAT|O_EXCL|O_NOFOLLOW|O_RDWR|O_CLOEXEC,0600);
+        if (backing>=0 || errno!=EEXIST) break;
+    }
+    if (backing<0) { error=errno;close(directory);errno=error;return -1; }
+    int result=write_snapshot(backing,bytes,size)<0 ? -1 : openat(directory,name,flags|O_NOFOLLOW);
+    error=errno;
+    if (result>=0) {
+        struct stat original,reader;
+        if (fstat(backing,&original)<0 || fstat(result,&reader)<0) {
+            error=errno;close(result);result=-1;
+        } else if (original.st_dev!=reader.st_dev || original.st_ino!=reader.st_ino) {
+            error=EIO;close(result);result=-1;
+        }
+    }
+    if (unlinkat(directory,name,0)<0 && result>=0) {
+        error=errno;close(result);result=-1;
+    }
+    close(backing);close(directory);errno=error;
+    return result;
+}
+
+static uint32_t dl_handle_insert(void *pointer, bool opensl) {
     if (pointer == NULL) return 0;
     pthread_mutex_lock(&dl_lock);
     uint32_t result = 0;
     for (uint32_t slot = 1; slot < SR_DL_HANDLES; ++slot) {
-        if (dl_handles[slot] == NULL) { dl_handles[slot] = pointer; result = slot; break; }
+        if (dl_handles[slot] == NULL) {
+            dl_handles[slot] = pointer; dl_opensl[slot] = opensl; result = slot; break;
+        }
     }
     pthread_mutex_unlock(&dl_lock);
     return result;
@@ -33,7 +104,7 @@ static void *dl_handle_get(uint32_t handle, bool remove) {
     if (handle == 0 || handle >= SR_DL_HANDLES) return NULL;
     pthread_mutex_lock(&dl_lock);
     void *result = dl_handles[handle];
-    if (remove) dl_handles[handle] = NULL;
+    if (remove) { dl_handles[handle] = NULL; dl_opensl[handle] = false; }
     pthread_mutex_unlock(&dl_lock);
     return result;
 }
@@ -42,8 +113,12 @@ void sr_hle_dlopen(struct sr_hle_frame *frame) {
     char *path = sr_hle_string(frame, frame->core[0]);
     if (path == NULL) return;
     void *host = dlopen(path, (int)frame->core[1]);
-    uint32_t handle = dl_handle_insert(host);
+    const char *base = strrchr(path, '/'); base = base != NULL ? base+1 : path;
+    uint32_t handle = dl_handle_insert(host, strcmp(base,"libOpenSLES.so")==0);
     if (host != NULL && handle == 0) { dlclose(host); errno = EMFILE; }
+    if (handle==0 || strcmp(base,"libOpenSLES.so")==0)
+        sr_hle_log(handle ? SR_LOG_INFO : SR_LOG_ERROR,
+                   "HLE dlopen path=%s handle=%u",path,handle);
     sr_hle_finish(frame, handle);
     sr_hle_sync_errno(frame, errno);
 }
@@ -62,6 +137,19 @@ void sr_hle_dlsym(struct sr_hle_frame *frame) {
     if (host == NULL) { sr_hle_fail(frame, SR_TRAP_HANDLE_INVALID); return; }
     if (name == NULL) return;
     void *symbol = dlsym(host, name);
+    if (symbol==NULL)
+        sr_hle_log(SR_LOG_ERROR,"HLE dlsym missing: symbol=%s",name);
+    pthread_mutex_lock(&dl_lock);
+    bool opensl = frame->core[0] < SR_DL_HANDLES && dl_opensl[frame->core[0]];
+    pthread_mutex_unlock(&dl_lock);
+    if (opensl && symbol != NULL) {
+        uint32_t bridged = 0;
+        int status = sr_hle_opensl_symbol(host,name,symbol,&bridged);
+        if (status != 0) {
+            if (status < 0) { sr_hle_fail(frame,SR_TRAP_HANDLE_INVALID); return; }
+            sr_hle_finish(frame,bridged);sr_hle_sync_errno(frame,errno);return;
+        }
+    }
     uint32_t guest = symbol != NULL ? sr_rt_host_to_guest(symbol) : 0;
     if (symbol != NULL && guest == 0) { sr_hle_fail(frame, SR_TRAP_HANDLE_INVALID); return; }
     sr_hle_finish(frame, guest);
@@ -76,12 +164,57 @@ static int open_needs_mode(int flags) {
     return result;
 }
 
+/* CPU discovery belongs to the guest ISA. The SR runtime implements ARMv7,
+ * VFPv3 and NEON; host AArch64 feature spellings describe a different ABI.
+ * A read-only regular fd preserves read/seek/dup/close semantics. Some Android
+ * app sandboxes deny memfd creation or /proc/self/fd reopening; use an unlinked
+ * app-private snapshot there. Never fall back to a host ISA description.
+ */
+static int open_guest_cpuinfo(int flags) {
+    static const char description[] =
+        "processor\t: 0\n"
+        "Processor\t: ARMv7 Processor (v7l)\n"
+        "CPU architecture: 7\n"
+        "Features\t: vfp vfpv3 neon\n\n";
+    if ((flags & O_ACCMODE) != O_RDONLY || open_needs_mode(flags) || (flags & O_TRUNC)) {
+        errno = EACCES; return -1;
+    }
+    if (flags & O_DIRECTORY) { errno = ENOTDIR; return -1; }
+#ifdef SYS_memfd_create
+    int backing = (int)syscall(SYS_memfd_create, "sr-armv7-cpuinfo", 1U);
+    if (backing>=0) {
+        int result=-1;
+        if (write_snapshot(backing,description,sizeof(description)-1)>=0) {
+            char path[64];
+            snprintf(path, sizeof(path), "/proc/self/fd/%d", backing);
+            result = open(path, flags);
+        }
+        int saved = errno;
+        close(backing);
+        errno = saved;
+        if (result>=0) return result;
+    }
+#else
+    errno=ENOSYS;
+#endif
+    int original_error=errno;
+    if (original_error!=EACCES && original_error!=EPERM && original_error!=ENOSYS &&
+        original_error!=ENOTSUP && original_error!=ENOENT && original_error!=ELOOP) return -1;
+    int result=open_private_snapshot(flags,description,sizeof(description)-1);
+    if (result<0 && errno==ENOTSUP) errno=original_error;
+    return result;
+}
+
 void sr_hle_open(struct sr_hle_frame *frame) {
     char *path = sr_hle_string(frame, frame->core[0]);
     if (path == NULL) return;
     int flags = (int)frame->core[1];
-    int result = open_needs_mode(flags) ? open(path, flags, (mode_t)frame->core[2]) :
+    int result = strcmp(path, "/proc/cpuinfo") == 0 ? open_guest_cpuinfo(flags) :
+                 open_needs_mode(flags) ? open(path, flags, (mode_t)frame->core[2]) :
                                          open(path, flags);
+    if (strcmp(path,"/proc/cpuinfo")==0)
+        sr_hle_log(result<0 ? SR_LOG_ERROR : SR_LOG_INFO,
+                   "HLE guest cpuinfo: result=%d errno=%d",result,result<0 ? errno : 0);
     sr_hle_finish(frame, (uint32_t)result); sr_hle_sync_errno(frame, errno);
 }
 

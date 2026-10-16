@@ -13,6 +13,41 @@ static uint32_t sr_dispatch_cache_index(uint32_t target) {
     return ((target >> 1) ^ (target >> 13)) & SR_DISPATCH_CACHE_MASK;
 }
 
+/* Dynamic ABI adapters use distinct, permanently retained guest heap tokens.
+ * Records are immutable after release publication, including cache readers.
+ * No source dispatch entry, ISA gate or existing cache identity is changed. */
+#define SR_HOSTCALL_LIMIT 256U
+static struct sr_dispatch_cache_record sr_hostcalls[SR_HOSTCALL_LIMIT];
+static atomic_uint sr_hostcall_count;
+static pthread_mutex_t sr_hostcall_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static const struct sr_dispatch_cache_record *sr_hostcall_find(uint32_t target) {
+    unsigned count = atomic_load_explicit(&sr_hostcall_count, memory_order_acquire);
+    for (unsigned i = 0; i < count; ++i)
+        if (sr_hostcalls[i].guest == target) return &sr_hostcalls[i];
+    return NULL;
+}
+
+uint32_t sr_rt_register_hostcall(void (*adapter)(void)) {
+    if (adapter == NULL || !atomic_load_explicit(&sr_state.initialized, memory_order_acquire))
+        return 0;
+    pthread_mutex_lock(&sr_hostcall_lock);
+    unsigned count = atomic_load_explicit(&sr_hostcall_count, memory_order_relaxed);
+    for (unsigned i = 0; i < count; ++i) {
+        if (sr_hostcalls[i].host == (uintptr_t)adapter) {
+            uint32_t guest = sr_hostcalls[i].guest;
+            pthread_mutex_unlock(&sr_hostcall_lock); return guest;
+        }
+    }
+    uint32_t guest = count < SR_HOSTCALL_LIMIT ? sr_rt_heap_calloc(1, 4) : 0;
+    if (guest != 0) {
+        sr_hostcalls[count] = (struct sr_dispatch_cache_record){.guest=guest, .host=(uintptr_t)adapter};
+        atomic_store_explicit(&sr_hostcall_count, count+1, memory_order_release);
+    }
+    pthread_mutex_unlock(&sr_hostcall_lock);
+    return guest;
+}
+
 const struct sr_runtime_tables *sr_tables_for_guest(uint32_t guest) {
     const uint32_t count = atomic_load_explicit(&sr_state.registration_count,
                                                 memory_order_acquire);
@@ -168,6 +203,12 @@ uint64_t sr_dispatch_resolve(uint32_t target, uint64_t kind,
                              struct sr_guest_spill *spill) {
     struct sr_guest_snapshot snapshot;
     const struct sr_runtime_tables *tables = NULL;
+    const struct sr_dispatch_cache_record *adapter = sr_hostcall_find(target);
+    if (adapter != NULL && kind <= 1) {
+        atomic_store_explicit(&sr_dispatch_cache[sr_dispatch_cache_index(target)],
+                              (uintptr_t)adapter, memory_order_release);
+        return adapter->host;
+    }
     if ((target & ~1U) == SR_EH_BOUNDARY_PERSONALITY && kind == 0) {
         /* The guest unwinder reached the host-boundary index entry: r0 is
            the personality's _Unwind_State.  A backtrace ends here; an
@@ -203,6 +244,8 @@ uint64_t sr_dispatch_resolve(uint32_t target, uint64_t kind,
 }
 
 void *sr_guest_to_host(uint32_t guest_address) {
+    const struct sr_dispatch_cache_record *adapter = sr_hostcall_find(guest_address);
+    if (adapter != NULL) return (void *)adapter->host;
     const struct sr_runtime_tables *tables = NULL;
     const struct sr_dispatch_entry *entry = sr_dispatch_find(guest_address & ~1U, &tables);
     if (entry == NULL) return NULL;

@@ -42,14 +42,18 @@ int sr_e2_payload_open(struct sr_e2_payload_capture *capture, const char *path, 
 }
 int sr_e2_payload_append(struct sr_e2_payload_capture *capture, uint32_t thread, uint64_t sequence,
                          uint8_t argument, const void *bytes, uint32_t length) {
+    return sr_e2_payload_append_phase(capture, thread, sequence, argument, 2, bytes, length);
+}
+int sr_e2_payload_append_phase(struct sr_e2_payload_capture *capture, uint32_t thread, uint64_t sequence,
+                               uint8_t argument, uint8_t phase, const void *bytes, uint32_t length) {
     if (!capture || capture->fd < 0 || capture->failed || capture->finished) return 0;
-    if (!thread || argument >= 24 || (length && !bytes) ||
+    if (!thread || argument >= 24 || (phase != 1 && phase != 2) || (length && !bytes) ||
         capture->data_bytes + length > SR_E2_PAYLOAD_DATA_LIMIT ||
         capture->bytes + sizeof(struct payload_row) + length + sizeof(struct payload_row) > SR_E2_PAYLOAD_FILE_LIMIT) {
         capture->failed = 1; return 0;
     }
     struct payload_row row = {.thread = thread, .sequence = sequence, .argument = argument,
-                             .phase = 2, .length = length, .magic = SR_E2_PAYLOAD_ROW};
+                             .phase = phase, .length = length, .magic = SR_E2_PAYLOAD_ROW};
     if (!emit(capture, &row, sizeof(row)) || !emit(capture, bytes, length)) return 0;
     capture->data_bytes += length;
     return 1;

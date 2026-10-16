@@ -8,6 +8,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
@@ -120,7 +122,13 @@ static uint64_t replace_hook(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)
 
 static uint64_t chain_hook_a(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
     ++calls_a;
-    fifth_seen = sr_hook_stack_argument(0);
+    const uint32_t fifth_local = sr_hook_stack_argument(0);
+    fifth_seen = fifth_local;
+    uint32_t checked = 0;
+    if (!sr_hook_stack_read(0, &checked) || checked != fifth_local ||
+        !sr_hook_stack_write(0, fifth_local) ||
+        sr_hook_stack_read(UINT32_MAX, &checked) || sr_hook_stack_read(0, NULL) ||
+        sr_hook_stack_write(UINT32_MAX, 0)) return UINT64_MAX;
     clobber_caller_saved();
     const uint64_t result = original_a(r0, r1, r2, r3);
     clobber_caller_saved();
@@ -238,10 +246,119 @@ static int test_eh_through_hook(int hooked) {
     return 2;
 }
 
+/* Independent minimal backend: it knows only native entry patching, not
+   ARM32 arguments/state. That ABI adaptation belongs to the shared bridge. */
+static uint8_t *backend_entry;
+static int backend_uninstall_error;
+static uint8_t backend_saved[16];
+static int backend_patch(const void *bytes) {
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    void *low = (void *)((uintptr_t)backend_entry & ~(uintptr_t)(page - 1));
+    if (mprotect(low, page, PROT_READ | PROT_WRITE | PROT_EXEC)) return errno;
+    memcpy(backend_entry, bytes, sizeof(backend_saved));
+    __builtin___clear_cache((char *)backend_entry, (char *)backend_entry + sizeof(backend_saved));
+    return mprotect(low, page, PROT_READ | PROT_EXEC) ? errno : 0;
+}
+static void *backend_install(void *entry, void *bridge, void **original) {
+    backend_entry = entry;
+    /* Independent absolute native patch and relocated entry frame. It has
+       no ARM32 ABI knowledge and does not need a nearby bridge. */
+    uint32_t jump[4] = {0x58000051U, 0xd61f0220U, 0, 0}; /* ldr x17,#8; br x17 */
+    memcpy(jump + 2, &bridge, sizeof(bridge));
+    memcpy(backend_saved, entry, sizeof(backend_saved));
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    uint8_t *relocated = mmap(NULL, page, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (relocated == MAP_FAILED) return NULL;
+    memcpy(relocated, backend_saved, sizeof(backend_saved));
+    void *continuation = backend_entry + sizeof(backend_saved);
+    uint32_t back[4] = {0x58000051U, 0xd61f0220U, 0, 0};
+    memcpy(back + 2, &continuation, sizeof(continuation));
+    memcpy(relocated + sizeof(backend_saved), back, sizeof(back));
+    __builtin___clear_cache((char *)relocated, (char *)relocated + 32);
+    if (mprotect(relocated, page, PROT_READ | PROT_EXEC)) return NULL;
+    *original = relocated;
+    if (backend_patch(jump)) return NULL;
+    return backend_entry;
+}
+static int backend_uninstall(void *handle) {
+    if (handle != backend_entry) return EINVAL;
+    return backend_uninstall_error ? backend_uninstall_error : backend_patch(backend_saved);
+}
+
+/* Fill only unmapped gaps in the direct B's neighborhood. PROT_NONE and
+   NORESERVE consume no physical memory; existing VMAs remain untouched. */
+static int reserve_branch_neighborhood(const uint8_t *entry) {
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t reach = 128U * 1024U * 1024U;
+    const uintptr_t low = ((uintptr_t)entry - reach) & ~(page - 1);
+    const uintptr_t high = ((uintptr_t)entry + reach + page) & ~(page - 1);
+    uintptr_t occupied[512][2];
+    size_t count = 0;
+    FILE *maps = fopen("/proc/self/maps", "r");
+    CHECK(maps != NULL);
+    char line[512];
+    while (fgets(line, sizeof(line), maps)) {
+        unsigned long begin, end;
+        if (sscanf(line, "%lx-%lx", &begin, &end) != 2) continue;
+        if (end <= low || begin >= high) continue;
+        CHECK(count < 512);
+        occupied[count][0] = begin < low ? low : begin;
+        occupied[count++][1] = end > high ? high : end;
+    }
+    fclose(maps);
+    uintptr_t cursor = low;
+    for (size_t i = 0; i <= count; ++i) {
+        uintptr_t end = i < count ? occupied[i][0] : high;
+        if (end > cursor) {
+            void *mapped = mmap((void *)cursor, end - cursor, PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+            CHECK(mapped == (void *)cursor);
+        }
+        if (i < count && occupied[i][1] > cursor) cursor = occupied[i][1];
+    }
+    return 0;
+}
+
+static int test_external_backend(int blocked_near) {
+    CHECK(setup() == 0);
+    uint8_t *entry = sr_rt_guest_entry(SUM5);
+    uint32_t base[2], value[2];
+    CHECK(call(CALLER, 1, 2, 3, 4, base) == SR_CALL_OK);
+    if (blocked_near) CHECK(reserve_branch_neighborhood(entry) == 0);
+    struct sr_hook *handle = NULL;
+    CHECK(sr_hook_install_backend(entry + 4, chain_hook_a, &original_a, &handle,
+                                  backend_install, backend_uninstall) == EINVAL);
+    CHECK(handle == NULL);
+    CHECK(sr_hook_install_backend(entry, chain_hook_a, &original_a, &handle,
+                                  backend_install, backend_uninstall) == 0);
+    CHECK(call(CALLER, 1, 2, 3, 4, value) == SR_CALL_OK);
+    CHECK(value[0] == base[0] && value[1] == base[1]);
+    CHECK(calls_a == 1 && fifth_seen == 1);
+    backend_uninstall_error = EBUSY;
+    CHECK(sr_hook_uninstall(handle) == EBUSY);
+    CHECK(call(CALLER, 5, 6, 7, 8, value) == SR_CALL_OK && value[0] == 31);
+    backend_uninstall_error = 0;
+    CHECK(sr_hook_uninstall(handle) == 0);
+    CHECK(sr_hook_uninstall(handle) == EINVAL);
+    uint32_t nop;
+    memcpy(&nop, entry, 4);
+    CHECK(nop == 0xd503201fU);
+    sr_hook_function unused;
+    CHECK(sr_hook_install_backend(entry, replace_hook, &unused, &handle,
+                                  backend_install, backend_uninstall) == 0);
+    CHECK(call(CALLER, 1, 2, 3, 4, value) == SR_CALL_OK);
+    CHECK(value[0] == 1011 && value[1] == base[1]);
+    CHECK(sr_hook_uninstall(handle) == 0);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 64;
     if (strcmp(argv[1], "hooks") == 0) return test_hooks();
     if (strcmp(argv[1], "threads") == 0) return test_threads();
+    if (strcmp(argv[1], "external_backend") == 0) return test_external_backend(0);
+    if (strcmp(argv[1], "external_backend_far") == 0) return test_external_backend(1);
     if (strcmp(argv[1], "eh_unhooked") == 0) return test_eh_through_hook(0);
     if (strcmp(argv[1], "trap_eh_hooked") == 0) return test_eh_through_hook(1);
     return 64;

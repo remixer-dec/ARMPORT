@@ -35,28 +35,40 @@ fi
 
 mkdir -p "$output/objects/runtime" "$output/libraries"
 flags="-D_GNU_SOURCE -march=armv8-a -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror"
+library_flags=$flags
+if [ -f "$kit/launcher-integration.json" ]; then
+    # The combined host wraps native built-in fclose calls. Runtime close
+    # implementations must still reach libc, never recurse into that wrapper.
+    flags="$flags -DSR_EMBEDDED_WINDOW -Dfclose=__real_fclose"
+fi
 if [ -f "$kit/trace-integration.json" ]; then
     flags="$flags -DSR_E2_TRACE_REQUIRED"
+fi
+if [ -f "$kit/record-only-integration.json" ]; then
+    flags="$flags -DSR_E2_RECORD_FILE_LIMIT=67108864"
 fi
 sr_compile() {
     "$clang" $flags -I"$kit/include" -I"$kit/runtime" "$@"
 }
 
 set --
-for source in sr_log.c sr_window.c sr_heap.c sr_thread.c sr_dispatch.c \
+for source in sr_log.c sr_live.c sr_window.c sr_heap.c sr_thread.c sr_dispatch.c \
               sr_ehabi.c sr_trap.c sr_init.c sr_runtime_layout.c; do
     object=$output/objects/runtime/${source%.c}.o
     sr_compile -std=c11 -fno-builtin -pthread -c "$kit/runtime/$source" -o "$object"
     set -- "$@" "$object"
 done
 if [ -f "$kit/native-integration.json" ]; then
-    for source in sr_hle_core.c sr_hle_format.c sr_hle_syscall.c sr_hle_thread.c sr_hle_width.c \
+    for source in sr_hle_core.c sr_hle_format.c sr_hle_syscall.c sr_hle_thread.c sr_hle_width.c sr_opensl.c \
                   sr_marshal_activity.c sr_marshal_bridge.c sr_marshal_handle.c sr_marshal_jni.c \
                   sr_marshal_wide.c sr_marshal_file.c sr_export_bridge.c; do
         object=$output/objects/runtime/${source%.c}.o
         sr_compile -std=c11 -fno-builtin -pthread -c "$kit/runtime/$source" -o "$object"
         set -- "$@" "$object"
     done
+    object=$output/objects/runtime/sr_opensl_thunks.o
+    sr_compile -c "$kit/runtime/sr_opensl.S" -o "$object"
+    set -- "$@" "$object"
 fi
 # Diagnostic integration is explicit and all-or-nothing. Normal kits retain
 # their existing source/link path; adapters never silently promote a stub.
@@ -69,10 +81,24 @@ if [ -f "$kit/trace-integration.json" ]; then
         set -- "$@" "$object"
     done
 fi
+if [ -f "$kit/record-only-integration.json" ]; then
+    for source in sr_e2_record_only.c sr_e2_record_contracts.c; do
+        object=$output/objects/runtime/${source%.c}.o
+        sr_compile -std=c11 -fno-builtin -pthread -c "$kit/runtime/$source" -o "$object"
+        set -- "$@" "$object"
+    done
+fi
 entry=$output/objects/runtime/sr_entry.o
 sr_compile -c "$kit/runtime/sr_entry.S" -o "$entry"
 set -- "$@" "$entry"
 "$archiver" rcsD "$output/libsr_runtime.a" "$@"
+if [ -f "$kit/launcher-integration.json" ]; then
+    # The launcher hides C++ archive symbols with --exclude-libs. Link the
+    # runtime as a relocatable object so its explicit SR_API exports survive.
+    "$toolchain/ld.lld" -r -o "$output/sr_runtime.o" \
+        --whole-archive "$output/libsr_runtime.a" --no-whole-archive
+    flags=$library_flags
+fi
 
 sr_compile -c "$kit/runtime/sr_stubs.S" -o "$output/objects/sr_stubs.o"
 sr_compile -std=c11 -fno-builtin -pthread -c \
@@ -85,6 +111,14 @@ sr_compile -std=c11 -fno-builtin -pthread -c \
     "$kit/shared/sr_boundary_data.c" -o "$output/objects/sr_boundary_data.o"
 
 common="-shared -nostdlib++ -fuse-ld=lld -Wl,--no-undefined -Wl,-z,relro -Wl,-z,now -Wl,-z,max-page-size=16384 -Wl,--build-id=none"
+if [ "${SR_RUNTIME_ONLY:-0}" = 1 ]; then
+    printf 'SR native runtime archive ready\n'
+    exit 0
+fi
+sr_use_provider() {
+    [ -f "${SR_NATIVE_PROVIDER:-}" ] || { echo 'SR_NATIVE_PROVIDER_MISSING' >&2; exit 2; }
+    cp "$SR_NATIVE_PROVIDER" "$output/libraries/$1"
+}
 sr_link_owner() {
     name=$1
     tag=$2
@@ -103,11 +137,20 @@ sr_link_owner() {
         -o "$output/objects/$owner/sr_thunks_s.o"
     sr_compile -std=c11 -fno-builtin -c "$directory/sr_trampolines.c" \
         -o "$output/objects/$owner/sr_trampolines.o"
-    set -- "$directory/text-begin.o" "$directory/translated.o" "$directory/direct-imports.o" \
+    # Only the accepted translated object owns ARM32 literals after BRKs.
+    # Keep native thunks and helpers outside the generated-code markers.
+    set -- "$directory/text-begin.o" "$directory/translated.o" "$directory/text-end.o" \
+        "$directory/direct-imports.o" \
         "$output/objects/$owner/sr_thunks_c.o" "$output/objects/$owner/sr_thunks_s.o" \
         "$output/objects/$owner/sr_trampolines.o" \
-        "$directory/text-end.o" "$directory/tables.o" \
+        "$directory/tables.o" \
         "$output/objects/sr_stubs.o" "$output/objects/sr_library_ctor.o"
+    if [ -f "$kit/translation-layout.json" ]; then
+        sr_compile -c "$directory/sr_translation_veneers.S" \
+            -o "$output/objects/$owner/sr_translation_veneers.o"
+        set -- "$@" "$output/objects/$owner/sr_translation_veneers.o" \
+            "@$directory/sr_translation_wrap.rsp" "-Wl,-T,$kit/sr_translation_layout.ld"
+    fi
     if [ -f "$kit/trace-integration.json" ] && [ -f "$directory/sr_e2_calls.c" ]; then
         sr_compile -std=c11 -fno-builtin -c "$directory/sr_e2_calls.c" \
             -o "$output/objects/$owner/sr_e2_calls.o"
@@ -125,6 +168,7 @@ sr_link_owner() {
         done
     fi
     if [ "$runtime_owner" -eq 1 ]; then
+        [ ! -f "$kit/launcher-integration.json" ] || { echo 'SR_DUPLICATE_RUNTIME_OWNER' >&2; exit 2; }
         set -- "$@" -Wl,--whole-archive "$output/libsr_runtime.a" -Wl,--no-whole-archive
     fi
     if [ "$boundary_owner" -eq 1 ]; then

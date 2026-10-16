@@ -10,6 +10,8 @@ static uint8_t window[4096];
 static const uint8_t bytes[] = "abcdef";
 static const char *mode;
 static unsigned completed, events, entered, live_calls, successful_finish;
+static unsigned context_maps;
+uint32_t sr_rt_host_to_guest(const void *p) { ++context_maps; return (uintptr_t)p == 0x100 ? 0x1010 : 0; }
 static struct sr_e2_cursor *session;
 static const struct sr_e2_cursor_import imports[] = {
     {{0, "caller_supplied_copy", 3, 1, 0}, 4, SR_E1_TRACE_ALWAYS, 0, 1},
@@ -36,6 +38,7 @@ static int complete(const struct sr_e2_call *c, const struct sr_e2_reference_row
                     const struct sr_e2_memory_view *memory, void *opaque) {
     (void)opaque;
     ++completed;
+    if (c->context.guest_pc != 0x1010 || c->context.count != 1 || c->context.frames[0] != 0x1010) return 0;
     if (!c->meta->index) return c->result[0] == c->words[0] && !c->result[1] &&
         c->guest_errno == 37 && !memcmp(memory->window + c->words[0], bytes, 6);
     return c->result[0] == c->words[0] + 1 && (!r || c->result[0] == r->call->result[0]);
@@ -74,7 +77,8 @@ int main(int argc, char **argv) {
         {23, 0, 0, 0, &calls[3], bytes},
     };
     struct sr_e2_thread_map map[] = {{23, 3}, {17, 2}};
-    int recording = !strcmp(mode, "record");
+    int scoped = !strcmp(mode, "activity-scope") || !strcmp(mode, "activity-wrong-event");
+    int recording = !strcmp(mode, "record") || !strcmp(mode, "freeze-record") || scoped;
     if (!strcmp(mode, "duplicate-map")) map[0].guest = 2;
     if (!strcmp(mode, "bad-sequence")) rows[3].sequence = 99;
     if (!strcmp(mode, "partial-map")) map[0].reference = 24;
@@ -91,6 +95,35 @@ int main(int argc, char **argv) {
         puts("native-cursor unbound PASS"); return 0;
     }
     CHECK(sr_rt_trace_cursor_bind(session) == 0 && sr_rt_trace_ready());
+    if (!strcmp(mode, "runtime-metadata")) {
+        struct sr_e2_meta wrong = imports[1].meta;
+        wrong.result_words = 0;
+        struct sr_thread_context context = {.thread_ordinal = 2, .errno_slot_address = 64};
+        struct sr_e2_frame invalid = {.core = {10}, .context = &context, .window = window};
+        sr_rt_trace_invoke(&invalid, &wrong, 0x104, 0x1004, 0, live);
+        struct sr_e2_divergence failure;
+        CHECK(invalid.status && !live_calls && context_maps == 1);
+        CHECK(sr_rt_trace_cursor_divergence(session, &failure) == 1);
+        CHECK(!strcmp(failure.reason, "metadata_or_binding") && failure.has_candidate);
+        CHECK(failure.candidate.context.guest_pc == 0x1010 && failure.candidate.context.count == 1);
+        puts("native-cursor runtime-metadata context PASS"); return 0;
+    }
+    if (!strcmp(mode, "activity-replay")) {
+        CHECK(sr_e2_cursor_arm_activity(session) == -1);
+        CHECK(invoke(2, 1, 10).status && !live_calls);
+        puts("native-cursor activity-replay rejected PASS"); return 0;
+    }
+    if (scoped) {
+        CHECK(!sr_e2_cursor_arm_activity(session));
+        CHECK(!invoke(2, 1, 90).status && !invoke(3, 0, 512).status);
+        CHECK(!context_maps && !completed && !entered);
+        if (!strcmp(mode, "activity-wrong-event")) {
+            CHECK(sr_rt_trace_cursor_event(session, 2, 0xfffffffe, 0) == -1);
+            CHECK(invoke(2, 1, 10).status);
+            puts("native-cursor activity-event rejected PASS"); return 0;
+        }
+    }
+    if (!strcmp(mode, "freeze-replay")) CHECK(sr_rt_trace_cursor_freeze_recording(session, 100) == -1);
     CHECK(sr_rt_trace_cursor_event(session, 2, 0xffffffff, 0) == 0);
     if (!strcmp(mode, "missing")) {
         CHECK(sr_rt_trace_cursor_finish(session) == -1 && !successful_finish);
@@ -105,7 +138,9 @@ int main(int argc, char **argv) {
         puts("native-cursor terminal PASS"); return 0;
     }
     CHECK(!f.status && completed == 1);
+    CHECK(context_maps == 1);
     CHECK(!invoke(2, 1, 99).status && completed == 1); /* sample cap */
+    CHECK(context_maps == 1); /* no unwind for ignored calls */
     if (!strcmp(mode, "phase")) {
         CHECK(sr_rt_trace_cursor_event(session, 2, 0xfffffffc, 2) == -1);
         CHECK(sr_rt_trace_cursor_finish(session) == -1 && !successful_finish);
@@ -113,6 +148,7 @@ int main(int argc, char **argv) {
     }
     CHECK(sr_rt_trace_cursor_event(session, 2, 0xfffffffc, 1) == 0);
     CHECK(!invoke(2, 1, 20).status && completed == 2); /* reset parity */
+    CHECK(context_maps == 2);
     memcpy(window + 256, bytes, 6);
     if (!strcmp(mode, "input")) window[256] ^= 1;
     f = invoke(2, 0, 512);
@@ -124,6 +160,13 @@ int main(int argc, char **argv) {
     CHECK(!f.status && f.result[0] == 512 && completed == 3);
     CHECK(sr_rt_trace_cursor_event(session, 2, 0xfffffffe, 0) == 0);
     CHECK(!invoke(3, 0, 768).status && completed == 4);
+    if (!strcmp(mode, "freeze-record")) {
+        CHECK(!sr_rt_trace_cursor_freeze_recording(session, 100) && successful_finish);
+        CHECK(!invoke(3, 0, 768).status && completed == 4);
+        CHECK(context_maps == 4); /* frozen calls stay live without collection */
+        CHECK(sr_rt_trace_cursor_freeze_recording(session, 100) == -1);
+        puts("native-cursor frozen-record PASS"); return 0;
+    }
     CHECK(sr_rt_trace_cursor_finish(session) == 0 && successful_finish && events == 3);
     CHECK(entered == (recording ? 4u : 0u));
     CHECK(sr_rt_trace_cursor_finish(session) == -1);

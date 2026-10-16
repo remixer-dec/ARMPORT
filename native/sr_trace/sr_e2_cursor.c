@@ -4,6 +4,8 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <time.h>
 
 #define CURSOR_MAX_DEPTH 128u
 #define CURSOR_MAX_ROWS 1000000u
@@ -24,6 +26,7 @@ struct cursor_thread {
 struct sr_e2_cursor {
     struct sr_e2_adapter_backend backend;
     pthread_mutex_t lock;
+    pthread_cond_t drained;
     const struct sr_e2_cursor_import *imports;
     const struct sr_e2_reference_row *reference;
     const struct sr_e2_cursor_hooks *hooks;
@@ -34,6 +37,9 @@ struct sr_e2_cursor {
     size_t import_count, row_count, thread_count, emitted;
     _Atomic int bound, failed;
     int finished;
+    int draining, frozen;
+    int activity_scope; /* 0 unrestricted, 1 awaiting real entry, 2 entered */
+    uint32_t activity_entry_value;
     _Atomic(const char *) error;
 };
 static _Thread_local struct sr_e2_cursor *active;
@@ -47,21 +53,26 @@ static int fail_call(struct sr_e2_cursor *s, const char *reason, const struct sr
                      const struct sr_e2_reference_row *r) {
     if (!s->divergence.reason) {
         s->divergence.reason = s->error ? s->error : reason;
-        if (c) { s->divergence.candidate = *c; s->divergence.has_candidate = 1; }
+        if (c) {
+            s->divergence.candidate = *c;
+            if (!c->context.count) sr_e2_capture_context(&s->divergence.candidate);
+            s->divergence.has_candidate = 1;
+        }
         if (r && r->call) { s->divergence.reference = *r->call; s->divergence.has_reference = 1; }
     }
     return fail(s, reason);
 }
-static int lock(struct sr_e2_cursor *s) {
+static int lock_mode(struct sr_e2_cursor *s, int allow_frozen) {
     if (!s) return 0;
     if (active) { fail(active, "callback_reentry"); return fail(s, "callback_reentry"); }
     pthread_mutex_lock(&s->lock);
     active = s;
-    if (s->failed || s->finished) {
+    if (s->failed || (s->finished && !(allow_frozen && s->frozen))) {
         fail(s, "terminal_session"); active = NULL; pthread_mutex_unlock(&s->lock); return 0;
     }
     return 1;
 }
+static int lock(struct sr_e2_cursor *s) { return lock_mode(s, 0); }
 static void unlock(struct sr_e2_cursor *s) { active = NULL; pthread_mutex_unlock(&s->lock); }
 static struct cursor_thread *thread(struct sr_e2_cursor *s, uint32_t guest) {
     /* One small sorted index, built once; no rescanning reference rows. */
@@ -84,9 +95,10 @@ static int admitted(const struct sr_e2_meta *m, void *opaque) {
 static enum sr_e2_action before(const struct sr_e2_call *incoming, const struct sr_e2_memory_view *memory,
                                struct sr_e2_adapter_replacement *out, void *opaque) {
     struct sr_e2_cursor *s = opaque;
-    if (!lock(s)) return SR_E2_ERROR;
+    if (!lock_mode(s, 1)) return SR_E2_ERROR;
     enum sr_e2_action action = SR_E2_ERROR;
     if (!s->bound || !metadata(s, incoming->meta)) { fail_call(s, "metadata_or_binding", incoming, NULL); goto done; }
+    if (s->draining || s->frozen || s->activity_scope == 1) { action = SR_E2_IGNORE; goto done; }
     const struct sr_e2_cursor_import *m = &s->imports[incoming->meta->index];
     if (m->policy == SR_E1_TRACE_PASSTHROUGH ||
         (m->policy == SR_E1_TRACE_SAMPLE && s->samples[m->meta.index] >= m->sample_limit)) {
@@ -100,6 +112,7 @@ static enum sr_e2_action before(const struct sr_e2_call *incoming, const struct 
     if (t->depth == CURSOR_MAX_DEPTH || t->sequence == UINT64_MAX) { fail_call(s, "depth_or_sequence", incoming, NULL); goto done; }
     struct sr_e2_call call = *incoming;
     call.sequence = t->sequence;
+    sr_e2_capture_context(&call);
     const struct sr_e2_reference_row *r = NULL;
     if (s->reference) {
         if (t->next == t->count) { fail_call(s, "extra_call", &call, NULL); goto done; }
@@ -141,6 +154,7 @@ static int after(const struct sr_e2_call *incoming, const struct sr_e2_memory_vi
         fail_call(s, "completion_order", &call, t->rows[t->depth - 1]); goto done;
     }
     call.sequence = pending->sequence;
+    call.context = pending->context;
     /* Input words cannot silently change across completion. */
     if (memcmp(call.words, pending->words, sizeof(call.words))) { fail_call(s, "completion_arguments", &call, t->rows[t->depth - 1]); goto done; }
     if (s->emitted == CURSOR_MAX_ROWS) { fail_call(s, "record_limit", &call, t->rows[t->depth - 1]); goto done; }
@@ -149,6 +163,7 @@ static int after(const struct sr_e2_call *incoming, const struct sr_e2_memory_vi
                                    t->rows[t->depth - 1]); ok = 0; goto done; }
     --t->depth; ++s->emitted;
 done:
+    pthread_cond_broadcast(&s->drained);
     unlock(s); return ok;
 }
 static int thread_compare(const void *a, const void *b) {
@@ -210,6 +225,7 @@ struct sr_e2_cursor *sr_rt_trace_cursor_open(const struct sr_e2_cursor_import *i
     }
     qsort(s->threads, threads, sizeof(*s->threads), thread_compare);
     if (pthread_mutex_init(&s->lock, NULL)) goto rejected;
+    if (pthread_cond_init(&s->drained, NULL)) { pthread_mutex_destroy(&s->lock); goto rejected; }
     s->imports = imports; s->import_count = count; s->reference = rows; s->row_count = row_count;
     s->thread_count = threads; s->hooks = hooks;
     s->backend = (struct sr_e2_adapter_backend){admitted, before, after, s};
@@ -244,14 +260,31 @@ int sr_rt_trace_cursor_bind(struct sr_e2_cursor *s) {
     if (s->bound) fail(s, "binding");
     else {
         s->bound = 1;
-        if (sr_rt_trace_bind_adapters(&s->backend)) { s->bound = 0; fail(s, "binding"); }
+        if (sr_e2_bind_deferred_adapters(&s->backend)) { s->bound = 0; fail(s, "binding"); }
         else result = 0;
     }
+    unlock(s); return result;
+}
+int sr_e2_cursor_arm_activity(struct sr_e2_cursor *s) {
+    return sr_e2_cursor_arm_activity_value(s, 0);
+}
+int sr_e2_cursor_arm_activity_value(struct sr_e2_cursor *s, uint32_t value) {
+    if (!lock(s)) return -1;
+    int result = -1;
+    size_t pending = 0;
+    for (size_t i = 0; i < s->thread_count; ++i) pending += s->threads[i].depth;
+    if (s->reference || s->emitted || pending || s->activity_scope || s->draining)
+        fail(s, "activity_scope_binding");
+    else { s->activity_scope = 1; s->activity_entry_value = value; result = 0; }
     unlock(s); return result;
 }
 int sr_rt_trace_cursor_event(struct sr_e2_cursor *s, uint32_t guest, uint32_t event, uint32_t value) {
     if (!lock(s)) return -1;
     int result = -1;
+    if ((s->activity_scope == 1 && (event != EVENT_ENTER || value != s->activity_entry_value)) ||
+        (s->activity_scope == 2 && event == EVENT_ENTER)) {
+        fail(s, "activity_scope_event"); goto done;
+    }
     struct cursor_thread *t = thread(s, guest);
     if (!s->bound || !t || t->depth || t->sequence == UINT64_MAX || s->emitted == CURSOR_MAX_ROWS ||
         (event != EVENT_ENTER && event != EVENT_EXIT && event != EVENT_MARK)) {
@@ -268,22 +301,50 @@ int sr_rt_trace_cursor_event(struct sr_e2_cursor *s, uint32_t guest, uint32_t ev
         fail(s, "record_event"); goto done;
     }
     ++t->sequence; ++t->next; ++s->emitted;
+    if (s->activity_scope == 1) s->activity_scope = 2;
     if (event == EVENT_MARK) memset(s->samples, 0, s->import_count * sizeof(*s->samples));
     result = 0;
 done:
     unlock(s); return result;
 }
-int sr_rt_trace_cursor_finish(struct sr_e2_cursor *s) {
-    if (!s) return -1;
-    if (active) { fail(active, "callback_reentry"); fail(s, "callback_reentry"); return -1; }
-    pthread_mutex_lock(&s->lock); active = s;
-    if (s->finished) { unlock(s); return -1; }
+static int finish_locked(struct sr_e2_cursor *s) {
+    if (s->finished) return -1;
     if (!s->bound || !s->emitted) fail(s, "unbound_or_empty");
     for (size_t i = 0; i < s->thread_count; ++i)
         if (s->threads[i].depth || (s->reference && s->threads[i].next != s->threads[i].count)) fail(s, "incomplete_reference");
     if (!s->hooks->finish(!s->failed, s->hooks->opaque)) fail(s, "record_finish");
     s->finished = 1;
-    int result = s->failed ? -1 : 0;
+    return s->failed ? -1 : 0;
+}
+int sr_rt_trace_cursor_finish(struct sr_e2_cursor *s) {
+    if (!s) return -1;
+    if (active) { fail(active, "callback_reentry"); fail(s, "callback_reentry"); return -1; }
+    pthread_mutex_lock(&s->lock); active = s;
+    int result = finish_locked(s);
+    unlock(s); return result;
+}
+int sr_rt_trace_cursor_freeze_recording(struct sr_e2_cursor *s, uint32_t timeout_ms) {
+    if (!s || active || !timeout_ms || timeout_ms > 60000) return -1;
+    struct timespec deadline;
+    if (clock_gettime(CLOCK_REALTIME, &deadline)) return -1;
+    deadline.tv_sec += timeout_ms / 1000;
+    deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) { ++deadline.tv_sec; deadline.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&s->lock);
+    if (s->reference || !s->bound || s->finished || s->draining || s->failed) {
+        pthread_mutex_unlock(&s->lock); return -1;
+    }
+    s->draining = 1;
+    for (;;) {
+        size_t pending = 0;
+        for (size_t i = 0; i < s->thread_count; ++i) pending += s->threads[i].depth;
+        if (!pending || s->failed) break;
+        int error = pthread_cond_timedwait(&s->drained, &s->lock, &deadline);
+        if (error) { fail(s, error == ETIMEDOUT ? "record_freeze_timeout" : "record_freeze_wait"); break; }
+    }
+    active = s;
+    int result = finish_locked(s);
+    s->frozen = result == 0;
     unlock(s); return result;
 }
 const char *sr_rt_trace_cursor_error(const struct sr_e2_cursor *s) { return s && s->error ? s->error : "none"; }

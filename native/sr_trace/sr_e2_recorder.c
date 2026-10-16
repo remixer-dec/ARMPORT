@@ -14,18 +14,27 @@
 
 #define BUCKETS 1024u
 #define MAX_PENDING 16384u
+#ifndef SR_E2_RECORD_FILE_LIMIT
+#define SR_E2_RECORD_FILE_LIMIT SR_E1_MAX_TRACE_BYTES
+#endif
 struct buffer_record { uint8_t argument, phase; uint32_t length; uint8_t digest[32]; };
 struct pending {
     struct pending *next;
     struct sr_e2_call call;
     unsigned count;
     struct buffer_record pre[SR_E1_MAX_BUFFERS];
+    uint8_t *pre_snapshots[SR_E1_MAX_BUFFERS];
     struct sr_e1_variadic_layout variadic;
 };
+extern const uint32_t sr_e2_record_format_payloads __attribute__((weak, visibility("hidden")));
+static void free_pending(struct pending *p) {
+    for (unsigned i = 0; i < SR_E1_MAX_BUFFERS; ++i) free(p->pre_snapshots[i]);
+    free(p);
+}
 struct sr_e2_recorder {
     int fd, context_fd, finished, cursor_opened;
     const char *error;
-    uint64_t bytes, emitted;
+    uint64_t bytes, emitted, context_bytes;
     unsigned pending_count;
     struct pending *pending[BUCKETS];
     struct sr_e2_payload_capture payload;
@@ -41,7 +50,7 @@ static void put64(uint8_t *p, uint64_t n) { for (unsigned i = 0; i < 8; ++i) p[i
 static int fail(struct sr_e2_recorder *s, const char *reason) { if (!s->error) s->error = reason; return 0; }
 static int emit(struct sr_e2_recorder *s, const void *data, size_t n) {
     const uint8_t *p = data;
-    if (s->bytes > SR_E1_MAX_TRACE_BYTES - n) return fail(s, "trace_limit");
+    if (n > SR_E2_RECORD_FILE_LIMIT || s->bytes > SR_E2_RECORD_FILE_LIMIT - n) return fail(s, "trace_limit");
     while (n) {
         ssize_t written = write(s->fd, p, n);
         if (written < 0 && errno == EINTR) continue;
@@ -53,11 +62,13 @@ static int emit(struct sr_e2_recorder *s, const void *data, size_t n) {
 }
 static int emit_context(struct sr_e2_recorder *s, const void *data, size_t n) {
     const uint8_t *p = data;
+    if (n > SR_E2_RECORD_FILE_LIMIT || s->context_bytes > SR_E2_RECORD_FILE_LIMIT - n)
+        return fail(s, "context_limit");
     while (n) {
         ssize_t written = write(s->context_fd, p, n);
         if (written < 0 && errno == EINTR) continue;
         if (written <= 0) return fail(s, "context_write");
-        p += written; n -= written;
+        p += written; n -= written; s->context_bytes += written;
     }
     return 1;
 }
@@ -174,20 +185,25 @@ static int enter_impl(const struct sr_e2_call *c, const struct sr_e2_memory_view
         uint32_t canonical[24];
         if (!sr_e1_variadic_collect(&contract->capture, read_call_word, (void *)c, memory->window,
                                    canonical, &entry->variadic) || memcmp(canonical, c->words, sizeof(canonical))) {
-            free(entry); return fail(s, "record_variadic_layout");
+            free_pending(entry); return fail(s, "record_variadic_layout");
         }
     }
     for (unsigned i = 0; i < contract->capture.buffer_count; ++i) {
         const struct sr_e1_buffer_rule *r = &contract->capture.buffers[i];
-        if (r->phase == SR_E1_PHASE_PRE && !capture(contract, c, memory, r, &entry->pre[entry->count++], NULL)) {
-            free(entry); return fail(s, "record_pre_buffer");
+        if (r->phase != SR_E1_PHASE_PRE) continue;
+        int format_payload = &sr_e2_record_format_payloads && sr_e2_record_format_payloads == 1u &&
+            contract->capture.variadic_mode && r->argument == contract->capture.format_argument;
+        if (!capture(contract, c, memory, r, &entry->pre[entry->count],
+                format_payload ? &entry->pre_snapshots[entry->count] : NULL)) {
+            free_pending(entry); return fail(s, "record_pre_buffer");
         }
+        ++entry->count;
     }
     for (unsigned i = 0; i < entry->variadic.count; ++i) {
         const struct sr_e1_variadic_buffer *b = &entry->variadic.buffers[i];
         if (b->phase == SR_E1_PHASE_PRE &&
             !capture_variadic(&contract->capture, c, memory, b, &entry->pre[entry->count++], NULL)) {
-            free(entry); return fail(s, "record_variadic_input");
+            free_pending(entry); return fail(s, "record_variadic_input");
         }
     }
     *p = entry; ++s->pending_count; return 1;
@@ -256,12 +272,18 @@ static int complete_impl(const struct sr_e2_call *c, const struct sr_e2_referenc
         ++count;
     }
     if (ok) ok = emit_call(s, c, *p, post, count);
+    for (unsigned i = 0; ok && i < (*p)->count; ++i)
+        if (&sr_e2_record_format_payloads && sr_e2_record_format_payloads == 1u &&
+                contract->capture.variadic_mode && (*p)->pre[i].argument == contract->capture.format_argument &&
+                !sr_e2_payload_append_phase(&s->payload, c->thread, c->sequence,
+                (*p)->pre[i].argument, 1, (*p)->pre_snapshots[i], (*p)->pre[i].length))
+            ok = fail(s, "format_payload_append");
     for (unsigned i = 0; ok && i < count; ++i)
         if (!sr_e2_payload_append(&s->payload, c->thread, c->sequence, post[i].argument, snapshots[i], post[i].length))
             ok = fail(s, "payload_append");
     if (ok) ok = context_call(s, c);
     for (unsigned i = 0; i < SR_E1_MAX_BUFFERS; ++i) free(snapshots[i]);
-    if (ok) { struct pending *done = *p; *p = done->next; free(done); --s->pending_count; }
+    if (ok) { struct pending *done = *p; *p = done->next; free_pending(done); --s->pending_count; }
     return ok;
 }
 static int complete(const struct sr_e2_call *c, const struct sr_e2_reference_row *r,

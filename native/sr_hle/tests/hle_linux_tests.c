@@ -1,13 +1,18 @@
-#include "sr_hle.h"
+#include "sr_hle_internal.h"
 
 #include <errno.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -24,6 +29,29 @@ static struct sr_thread_context context;
 static sr_svc_handler installed_svc;
 static pthread_mutex_t heap_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Deliberately clobber errno: HLE diagnostic calls must preserve it. */
+void sr_rt_log(int level, const char *format, ...) {
+    (void)level;(void)format;errno=EBUSY;
+}
+
+/* Reproduce an app sandbox denying anonymous-fd reopening, without changing
+ * the HLE implementation or the kernel's permissions during the test. */
+static int test_reject_proc_fd;
+int open(const char *path,int flags,...) {
+    mode_t mode=0;
+    if ((flags&O_CREAT) || (flags&O_TMPFILE)==O_TMPFILE) {
+        va_list args;va_start(args,flags);mode=va_arg(args,mode_t);va_end(args);
+    }
+    if (test_reject_proc_fd && strncmp(path,"/proc/self/fd/",14)==0) {
+        errno=EACCES;return -1;
+    }
+    return (int)syscall(SYS_openat,AT_FDCWD,path,flags,mode);
+}
+#if defined(__GLIBC__)
+/* glibc fortifies two-argument open calls through a separate entry. */
+int __open_2(const char *path,int flags) { return open(path,flags); }
+#endif
+
 int sr_rt_window_readable(uint32_t address, uint32_t size) {
     return address != 0 && address <= MEMORY_SIZE && size <= MEMORY_SIZE - address;
 }
@@ -32,11 +60,24 @@ int sr_rt_window_writable(uint32_t address, uint32_t size) {
 }
 void *sr_rt_window_base(void) { return memory; }
 uint32_t sr_rt_host_to_guest(const void *host) { return host != NULL ? 0x12340000 : 0; }
+uint32_t sr_rt_register_hostcall(void (*adapter)(void)) {
+    return adapter != NULL ? sr_rt_heap_calloc(1,4) : 0;
+}
+void *sr_rt_guest_entry(uint32_t guest) {
+    return guest == 0x2000 || guest == 0x2004 || guest == 0x10001 ? (void *)(uintptr_t)guest : NULL;
+}
 void sr_rt_set_svc_handler(sr_svc_handler handler) { installed_svc = handler; }
 __attribute__((noreturn)) void sr_rt_signal_unsupported(uint32_t signal_number) {
     (void)signal_number; abort();
 }
 struct sr_thread_context *sr_rt_thread_context_current(void) { return &context; }
+static uint32_t thread_stack_requested;
+static int thread_context_failure;
+struct sr_thread_context *sr_rt_thread_context_create(uint32_t size) {
+    if (thread_context_failure) { errno = ENOMEM; return NULL; }
+    thread_stack_requested = size;
+    return &context;
+}
 
 uint32_t sr_rt_heap_malloc(uint64_t size) {
     if (size == 0) size = 1;
@@ -82,11 +123,13 @@ void sr_rt_longjmp(struct sr_thread_context *owner, uint32_t env, uint32_t value
     siglongjmp(longjmp_return, 1);
 }
 
+static void test_observe_callback(const struct sr_guest_call *call);
 int sr_rt_call_guest(struct sr_guest_call *call) {
     if (shadow_pushes != shadow_pops && shadow_kind == SR_SHADOW_SIGNAL) {
         ++calls_while_signal_marked;
     }
     if (call == NULL || call->target == 0) return SR_CALL_INDIRECT_MISS;
+    if (call->target==0x2000 || call->target==0x2004) test_observe_callback(call);
     call->result[0] = call->target == 0x10003 ? sr_rt_hle_pthread_self() : call->arguments[0] + 1;
     call->result[1] = 0;
     return SR_CALL_OK;
@@ -108,6 +151,9 @@ static void put_u32(uint32_t at, uint32_t value) { memcpy(memory + at, &value, 4
 static void put_u64(uint32_t at, uint64_t value) { memcpy(memory + at, &value, 8); }
 
 static int test_allocator_errno(void) {
+    errno=EDOM;
+    sr_hle_log(SR_LOG_ERROR,"diagnostic errno preservation: %u",7U);
+    CHECK(errno==EDOM);
     struct sr_hle_frame f = frame();
     f.core[0] = 48; sr_hle_malloc(&f);
     CHECK(f.status == 0 && f.result[0] >= 0x100000);
@@ -281,14 +327,37 @@ static int test_pthread_create(void) {
     uint32_t self = sr_rt_hle_pthread_self();
     CHECK(self && self == sr_rt_hle_pthread_self() && errno == EDOM);
     CHECK(sr_rt_hle_thread_current(self) != NULL);
+    CHECK(sr_hle_attr_init(0x2330) == 0);
+    CHECK(sr_hle_attr_setstacksize(0x2330, 8192) == 0);
     struct sr_hle_frame f = frame();
-    f.core[0] = 0x2300; f.core[2] = 0x10001; f.core[3] = 41;
+    f.core[0] = 0x2300; f.core[1] = 0x2330;
+    f.core[2] = 0x10001; f.core[3] = 41;
     sr_hle_pthread_create(&f);
     uint32_t handle; memcpy(&handle, memory + 0x2300, 4);
     CHECK(f.status == 0 && f.result[0] == 0 && handle != 0);
     uint32_t result = 0;
     CHECK(sr_hle_pthread_kill(handle, 0) == 0);
     CHECK(sr_hle_pthread_join(handle, &result) == 0 && result == 42);
+    CHECK(thread_stack_requested == 8192 + SR_GUEST_TLS_BYTES);
+    CHECK(sr_hle_attr_setstacksize(0x2330, 8U * 1024U * 1024U) == 0);
+    f = frame(); f.core[0] = 0x2300; f.core[1] = 0x2330;
+    f.core[2] = 0x10001; f.core[3] = 41;
+    sr_hle_pthread_create(&f);
+    uint32_t sized; memcpy(&sized, memory + 0x2300, 4);
+    CHECK(f.result[0] == 0 && sr_hle_pthread_join(sized, &result) == 0);
+    CHECK(thread_stack_requested == 8U * 1024U * 1024U + SR_GUEST_TLS_BYTES);
+    uint32_t service_token = 0;
+    CHECK(sr_rt_hle_thread_create(&service_token, 0x10001, 8U * 1024U * 1024U, 41) == 0);
+    CHECK(sr_hle_pthread_join(service_token, &result) == 0 && result == 42);
+    CHECK(thread_stack_requested == 8U * 1024U * 1024U + SR_GUEST_TLS_BYTES);
+    CHECK(sr_rt_hle_thread_create(&service_token, 0xdeadbeef, 0, 41) == EINVAL);
+    CHECK(sr_rt_hle_thread_create(&service_token, 0x10001, UINT32_MAX, 41) == EINVAL);
+    thread_context_failure = 1;
+    service_token = 0xabcdef;
+    CHECK(sr_rt_hle_thread_create(&service_token, 0x10001, 0, 41) == ENOMEM);
+    CHECK(service_token == 0xabcdef);
+    thread_context_failure = 0;
+    CHECK(sr_hle_attr_destroy(0x2330) == 0);
     CHECK(sr_hle_pthread_join(handle, &result) == ESRCH);
     f = frame(); f.core[0] = 0x2300; f.core[2] = 0x10003;
     sr_hle_pthread_create(&f);
@@ -359,6 +428,12 @@ static int test_width_functions(void) {
 
 static int test_attr_cond_side_tables(void) {
     CHECK(sr_hle_attr_init(0x2a00) == 0);
+    CHECK(sr_hle_attr_setstacksize(0x2a00, 8192) == 0);
+    CHECK(sr_hle_attr_setstacksize(0x2a00, 12288) == 0);
+    CHECK(sr_hle_attr_setstacksize(0x2a00, 16384) == 0);
+    CHECK(sr_hle_attr_setstacksize(0x2a00, 0) == EINVAL);
+    CHECK(sr_hle_attr_setstacksize(0x2a00, 8191) == EINVAL);
+    CHECK(sr_hle_attr_setstacksize(0, 8192) == EINVAL);
     CHECK(sr_hle_attr_setstacksize(0x2a00, SR_THREAD_STACK_DEFAULT) == 0);
     CHECK(sr_hle_attr_setdetachstate(0x2a00, PTHREAD_CREATE_DETACHED) == 0);
     CHECK(sr_hle_attr_destroy(0x2a00) == 0);
@@ -406,6 +481,67 @@ static int test_signal_and_handle_near_misses(void) {
     return 0;
 }
 
+static int test_guest_cpuinfo(void) {
+    struct sr_hle_frame f = frame();
+    f.core[0] = put_string(0x2800, "/proc/cpuinfo");
+    f.core[1] = O_RDONLY | O_CLOEXEC;
+    sr_hle_open(&f);
+    CHECK(f.status == 0 && (int32_t)f.result[0] >= 0);
+    int fd = (int)f.result[0];
+    CHECK(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+    CHECK((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY);
+    char text[256] = {0};
+    CHECK(read(fd, text, 9) == 9);
+    CHECK(lseek(fd, 0, SEEK_SET) == 0);
+    CHECK(read(fd, text, sizeof(text)-1) > 0);
+    CHECK(strstr(text, "CPU architecture: 7\n") && strstr(text, "vfp vfpv3 neon\n"));
+    CHECK(!strstr(text, "asimd"));
+    int alias = dup(fd); CHECK(alias >= 0); close(fd);
+    CHECK(lseek(alias, 0, SEEK_SET) == 0 && read(alias, text, 9) == 9); close(alias);
+    test_reject_proc_fd=1;
+    f=frame();f.core[0]=0x2800;f.core[1]=O_RDONLY;
+    sr_hle_open(&f);
+    if ((int32_t)f.result[0]!=-1 || errno!=EACCES)
+        fprintf(stderr,"denied-proc result=%d errno=%d\n",(int32_t)f.result[0],errno);
+    CHECK((int32_t)f.result[0]==-1 && errno==EACCES);
+    char directory[]="/tmp/sr-cpuinfo-XXXXXX";
+    CHECK(mkdtemp(directory)!=NULL);
+    CHECK(sr_rt_hle_set_private_directory(directory)==0);
+    CHECK(sr_rt_hle_set_private_directory(directory)==0);
+    CHECK(sr_rt_hle_set_private_directory("relative/path")==EINVAL);
+    for (unsigned i=0;i<2;i++) {
+        int flags=O_RDONLY | (i ? O_CLOEXEC : 0);
+        f=frame();f.core[0]=0x2800;f.core[1]=(uint32_t)flags;
+        sr_hle_open(&f);CHECK(f.status==0 && (int32_t)f.result[0]>=0);
+        fd=(int)f.result[0];
+        CHECK((fcntl(fd,F_GETFL)&O_ACCMODE)==O_RDONLY);
+        CHECK(!!(fcntl(fd,F_GETFD)&FD_CLOEXEC)==!!i);
+        struct stat info;CHECK(fstat(fd,&info)==0 && S_ISREG(info.st_mode) && info.st_nlink==0);
+        CHECK(write(fd,"x",1)==-1 && errno==EBADF);
+        memset(text,0,sizeof(text));CHECK(read(fd,text,sizeof(text)-1)>0);
+        CHECK(strstr(text,"CPU architecture: 7\n") && strstr(text,"vfp vfpv3 neon\n"));
+        alias=dup(fd);CHECK(alias>=0);close(fd);
+        CHECK(lseek(alias,0,SEEK_SET)==0 && read(alias,text,9)==9);close(alias);
+    }
+    DIR *entries=opendir(directory);CHECK(entries!=NULL);
+    struct dirent *item;
+    while ((item=readdir(entries))!=NULL) CHECK(!strcmp(item->d_name,".") || !strcmp(item->d_name,".."));
+    closedir(entries);CHECK(rmdir(directory)==0);
+    test_reject_proc_fd=0;
+    f = frame(); f.core[0] = 0x2800; f.core[1] = O_WRONLY;
+    sr_hle_open(&f); CHECK((int32_t)f.result[0] == -1 && errno == EACCES);
+    f = frame(); f.core[0] = 0x2800; f.core[1] = O_RDONLY | O_DIRECTORY;
+    sr_hle_open(&f); CHECK((int32_t)f.result[0] == -1 && errno == ENOTDIR);
+    f = frame(); f.core[0] = put_string(0x2800, "/proc/cpuinfo/sr-near-miss");
+    sr_hle_open(&f); CHECK((int32_t)f.result[0] == -1 && errno == ENOTDIR);
+    f = frame(); f.core[0] = put_string(0x2800, "/dev/null");
+    sr_hle_open(&f); CHECK((int32_t)f.result[0] >= 0);
+    CHECK(read((int)f.result[0], text, sizeof(text)) == 0); close((int)f.result[0]);
+    return 0;
+}
+
+#include "opensl_contract_tests.inc"
+
 int main(void) {
     memset(memory, 0, sizeof(memory)); memset(&context, 0, sizeof(context));
     context.errno_slot_address = 0x100;
@@ -414,12 +550,12 @@ int main(void) {
         test_strtol_overflow, test_mutex_recursive_and_near_miss, test_tls_values,
         test_pthread_create, test_syscall_table, test_width_structs,
         test_width_functions, test_attr_cond_side_tables, test_dispatch_near_miss,
-        test_signal_and_handle_near_misses};
+        test_signal_and_handle_near_misses, test_guest_cpuinfo, test_opensl_contract};
     for (size_t index = 0; index < sizeof(tests) / sizeof(tests[0]); ++index)
         if (tests[index]() != 0) return 1;
 #ifdef __ANDROID__
     if (test_android_logging()) return 1;
 #endif
-    puts("SR-D3 Linux HLE gate PASS cases=15");
+    puts("SR-D3 Linux HLE gate PASS cases=17");
     return 0;
 }

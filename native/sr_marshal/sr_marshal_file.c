@@ -47,6 +47,18 @@ static struct file_view *find(uint32_t guest) {
     return NULL;
 }
 
+/* Caller holds file_lock. A stream may have both an old opaque token and a
+   checked FILE view; destruction invalidates every representation. */
+static void forget(struct sr_marshal_frame *frame, void *host) {
+    for (unsigned i = 0; i < SR_MARSHAL_HANDLE_CAPACITY; ++i) {
+        if (files[i].host != host) continue;
+        if (frame && frame->window && sr_rt_window_writable(files[i].guest, SR_MARSHAL_FILE_BYTES))
+            memset(frame->window + files[i].guest, 0, SR_MARSHAL_FILE_BYTES);
+        files[i].host = NULL;
+    }
+    sr_marshal_handle_forget(host, SR_HANDLE_FILE);
+}
+
 static int validate(struct sr_marshal_frame *frame, const struct file_view *entry) {
     if (frame == NULL || frame->window == NULL ||
         !sr_rt_window_readable(entry->guest, SR_MARSHAL_FILE_BYTES) ||
@@ -87,26 +99,70 @@ static int bind(struct sr_marshal_frame *frame, uint32_t guest, FILE *host, int 
     reject(frame, SR_TRAP_HANDLE_INVALID); return -1;
 }
 
-uint32_t sr_rt_marshal_file_create(struct sr_marshal_frame *frame, void *host) {
-    if (host == NULL) return 0;
+static uint32_t create(struct sr_marshal_frame *frame, void *host, int owned) {
     uint32_t guest = sr_rt_heap_malloc(SR_MARSHAL_FILE_BYTES);
     if (guest == 0 || frame == NULL || frame->window == NULL ||
         !sr_rt_window_writable(guest, SR_MARSHAL_FILE_BYTES)) {
         if (guest) sr_rt_heap_free(guest);
-        fclose(host); reject(frame, SR_TRAP_WINDOW_RANGE); return 0;
+        if (owned) fclose(host);
+        reject(frame, SR_TRAP_WINDOW_RANGE); return 0;
     }
-    pthread_mutex_lock(&file_lock);
     int status = bind(frame, guest, host, 0);
-    pthread_mutex_unlock(&file_lock);
-    if (status != 0) { sr_rt_heap_free(guest); fclose(host); return 0; }
+    if (status != 0) {
+        sr_rt_heap_free(guest);
+        if (owned) fclose(host);
+        return 0;
+    }
     return guest;
+}
+
+uint32_t sr_rt_marshal_file_create(struct sr_marshal_frame *frame, void *host) {
+    if (host == NULL) return 0;
+    pthread_mutex_lock(&file_lock);
+    uint32_t guest = create(frame, host, 1);
+    pthread_mutex_unlock(&file_lock);
+    return guest;
+}
+
+uint32_t sr_rt_marshal_file_borrow(struct sr_marshal_frame *frame, void *host) {
+    if (host == NULL) return 0;
+    pthread_mutex_lock(&file_lock);
+    uint32_t guest = 0;
+    for (unsigned i = 0; i < SR_MARSHAL_HANDLE_CAPACITY; ++i) {
+        if (files[i].host != host) continue;
+        if (validate(frame, &files[i]) == 0) {
+            refresh(frame, &files[i]); guest = files[i].guest;
+        }
+        pthread_mutex_unlock(&file_lock);
+        return guest;
+    }
+    /* Old opaque FILE tokens retain their identity. New native streams need
+       a checked FILE view because game code may inspect descriptor/status. */
+    guest = sr_marshal_handle_find(host, SR_HANDLE_FILE);
+    if (!guest) guest = create(frame, host, 0);
+    pthread_mutex_unlock(&file_lock);
+    return guest;
+}
+
+int sr_rt_marshal_file_close(void *host) {
+    if (host != NULL) {
+        struct sr_marshal_frame frame = {.window=sr_rt_window_base()};
+        pthread_mutex_lock(&file_lock);
+        forget(&frame, host);
+        pthread_mutex_unlock(&file_lock);
+    }
+    /* fclose destroys the stream even when its final flush fails. */
+    return fclose(host);
 }
 
 void *sr_rt_marshal_file_resolve(struct sr_marshal_frame *frame, uint32_t guest) {
     if (guest == 0) return NULL;
     /* Retain the existing opaque handle contract for old callers/tests. */
-    if ((guest & UINT32_C(0xff000000)) == SR_MARSHAL_HANDLE_MAGIC)
-        return sr_rt_marshal_handle_resolve(frame, guest, SR_HANDLE_FILE);
+    if ((guest & UINT32_C(0xff000000)) == SR_MARSHAL_HANDLE_MAGIC) {
+        void *host = sr_marshal_handle_resolve(guest, SR_HANDLE_FILE);
+        if (host == NULL) reject(frame, SR_TRAP_HANDLE_INVALID);
+        return host;
+    }
     pthread_mutex_lock(&file_lock);
     struct file_view *entry = find(guest);
     FILE *host = entry != NULL && validate(frame, entry) == 0 ? entry->host : NULL;
@@ -125,16 +181,23 @@ void sr_rt_marshal_file_sync(struct sr_marshal_frame *frame, uint32_t guest) {
 }
 
 int sr_rt_marshal_file_release(struct sr_marshal_frame *frame, uint32_t guest) {
-    if ((guest & UINT32_C(0xff000000)) == SR_MARSHAL_HANDLE_MAGIC)
-        return sr_rt_marshal_handle_release(frame, guest, SR_HANDLE_FILE);
+    if ((guest & UINT32_C(0xff000000)) == SR_MARSHAL_HANDLE_MAGIC) {
+        void *host = sr_marshal_handle_resolve(guest, SR_HANDLE_FILE);
+        if (host == NULL || sr_marshal_handle_release(guest, SR_HANDLE_FILE) != 0) {
+            reject(frame, SR_TRAP_HANDLE_INVALID); return -1;
+        }
+        pthread_mutex_lock(&file_lock);
+        forget(frame, host);
+        pthread_mutex_unlock(&file_lock);
+        return 0;
+    }
     pthread_mutex_lock(&file_lock);
     struct file_view *entry = find(guest);
     int status = -1;
     if (entry != NULL && validate(frame, entry) == 0) {
         /* Keep the small guest allocation as a tombstone, but reuse the
            registry slot. Closed addresses are never returned by a later open. */
-        entry->host = NULL;
-        memset(frame->window + guest, 0, SR_MARSHAL_FILE_BYTES);
+        forget(frame, entry->host);
         status = 0;
     } else reject(frame, SR_TRAP_HANDLE_INVALID);
     pthread_mutex_unlock(&file_lock);

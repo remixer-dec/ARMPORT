@@ -23,6 +23,7 @@
 #define INIT_LOG (IMAGE1_BASE + UINT32_C(0x200))
 
 int main(int argc, char **argv);
+extern void runtime_test_invoke_native_thunk(uint32_t guest_lr);
 
 extern const uint8_t runtime_guest_text_begin[];
 extern const uint8_t runtime_guest_text_end[];
@@ -34,7 +35,10 @@ extern const uint8_t runtime_guest_library_b_begin[];
 DECLARE_GUEST(runtime_guest_arm);
 DECLARE_GUEST(runtime_guest_thumb);
 DECLARE_GUEST(runtime_guest_trampoline);
+DECLARE_GUEST(runtime_guest_import_native);
+DECLARE_GUEST(runtime_guest_import_landing);
 DECLARE_GUEST(runtime_guest_dispatch_caller);
+DECLARE_GUEST(runtime_guest_hostcall_caller);
 DECLARE_GUEST(runtime_guest_bad_return);
 DECLARE_GUEST(runtime_guest_fault);
 DECLARE_GUEST(runtime_guest_alignment_fault);
@@ -114,6 +118,12 @@ static const struct guest_definition guest_definitions[] = {
      runtime_guest_cross_to_a, runtime_guest_cross_to_a_end},
     {0x10014000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
      runtime_guest_b_bad_return, runtime_guest_b_bad_return_end},
+    {0x10015000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_hostcall_caller, runtime_guest_hostcall_caller_end},
+    {0x10015800, SR_ISA_ARM, SR_DISPATCH_TRAMPOLINE,
+     runtime_guest_import_native, runtime_guest_import_native_end},
+    {0x10015900, SR_ISA_ARM, SR_DISPATCH_LANDING,
+     runtime_guest_import_landing, runtime_guest_import_landing_end},
 };
 
 static uint8_t image1[IMAGE_BYTES];
@@ -685,6 +695,12 @@ static int test_contexts(void) {
     CHECK(explicit != NULL && explicit->stack_granules == 4);
     sr_thread_context_release(explicit);
     CHECK(sr_thread_context_live_count() == 0);
+    explicit = sr_thread_context_create(8U * 1024U * 1024U + SR_GUEST_TLS_BYTES);
+    CHECK(explicit != NULL && explicit->stack_high - explicit->stack_low >= 8U * 1024U * 1024U);
+    CHECK(!sr_window_readable(explicit->guard_low, SR_WINDOW_GRANULE));
+    CHECK(sr_thread_validate() == 0);
+    sr_thread_context_release(explicit);
+    CHECK(sr_thread_context_live_count() == 0);
     pthread_barrier_destroy(&barrier);
     return 0;
 }
@@ -696,7 +712,18 @@ static int test_dispatch(void) {
     CHECK(call_guest(0x10002001, 0xf0, 0x5a, &result) == SR_CALL_OK && result == 0xaa);
     CHECK(call_guest(0x10002000, 0, 0, NULL) == SR_CALL_ISA_MISMATCH);
     CHECK(call_guest(0x12340000, 0, 0, NULL) == SR_CALL_INDIRECT_MISS);
-    CHECK(call_guest(0x10003000, 0, 0, NULL) == SR_CALL_INDIRECT_MISS);
+    CHECK(call_guest(0x10003000, 13, 0, &result) == SR_CALL_OK && result == 20);
+    CHECK(call_guest(0x10003001, 29, 0, &result) == SR_CALL_OK && result == 36);
+    CHECK(sr_rt_guest_entry(0x10003000) == NULL); // callable import is not hookable
+    CHECK(call_guest(0x10003004, 0, 0, NULL) == SR_CALL_INDIRECT_MISS);
+    const uint32_t stack_arguments[]={5,6};
+    struct sr_guest_call import_call={.target=0x10015800,.arguments={1,2,3,4},
+        .stack_argument_count=2,.stack_arguments=stack_arguments};
+    CHECK(sr_call_guest(&import_call)==SR_CALL_OK);
+    CHECK(import_call.result[0]==21 && import_call.result[1]==0x5678);
+    CHECK(call_guest(0x10015801,0,0,NULL)==SR_CALL_ISA_MISMATCH);
+    CHECK(sr_guest_to_host(0x10015900)!=NULL); // lookup-only landing is never callable
+    CHECK(call_guest(0x10015900,0,0,NULL)==SR_CALL_INDIRECT_MISS);
     CHECK(call_guest(0x10004000, 5, 0, &result) == SR_CALL_OK && result == 12);
     CHECK(call_guest(0x10004000, 9, 0, &result) == SR_CALL_OK && result == 16);
     const uint32_t target = 0x10003000;
@@ -712,6 +739,16 @@ static int test_dispatch(void) {
     CHECK(sr_guest_to_host(0xdead0000) == NULL);
     CHECK(sr_host_to_guest(runtime_guest_arm + 4) == 0x10001000);
     CHECK(sr_host_to_guest((const void *)main) == 0);
+    uint32_t adapter=sr_rt_register_hostcall((void (*)(void))runtime_guest_trampoline);
+    CHECK(adapter!=0 && (adapter&3)==0);
+    CHECK(sr_rt_register_hostcall((void (*)(void))runtime_guest_trampoline)==adapter);
+    CHECK(sr_rt_register_hostcall(NULL)==0);
+    CHECK(sr_guest_to_host(adapter)==(void *)runtime_guest_trampoline);
+    CHECK(sr_guest_to_host(adapter|1)==NULL);
+    CHECK(sr_rt_guest_entry(adapter)==NULL);
+    CHECK(call_guest(adapter,1,2,NULL)==SR_CALL_INDIRECT_MISS);
+    CHECK(call_guest(0x10015000,adapter,12,&result)==SR_CALL_OK && result==19);
+    CHECK(call_guest(0x10015000,adapter,30,&result)==SR_CALL_OK && result==37);
     return 0;
 }
 
@@ -849,6 +886,23 @@ static int test_svc_handler(void) {
     return 0;
 }
 
+static int test_init_from_call(void) {
+    CHECK(setup_runtime(false, true, false) == 0);
+    uint32_t *log = sr_guest_pointer(INIT_LOG);
+    CHECK(log[0] == 0);
+    CHECK(sr_thread_context_current() != NULL);
+    uint32_t result = 0;
+    CHECK(call_guest(0x10001000, 5, 0, &result) == SR_CALL_OK);
+    CHECK(log[0] == 4);
+    for (uint32_t index = 0; index < 4; ++index) CHECK(log[index + 1] == index + 1);
+    /* A mod's data written after this call must survive later reverse entry. */
+    log[1] = 99;
+    CHECK(sr_rt_enter(&tables) == 0 && log[0] == 4 && log[1] == 99);
+    CHECK(call_guest(0x10001000, 7, 0, &result) == SR_CALL_OK);
+    CHECK(log[0] == 4 && log[1] == 99);
+    return 0;
+}
+
 static void *initializer_thread(void *opaque) {
     int *result = opaque;
     *result = sr_rt_enter(&tables);
@@ -921,8 +975,26 @@ static int test_host_crash(void) {
     return 2;
 }
 
+static int test_native_thunk_trap(bool ambiguous) {
+    CHECK((ambiguous ? configure_two_libraries(false, false) :
+           setup_runtime(true, false, false)) == 0);
+    CHECK(sr_host_to_guest((const void *)runtime_test_invoke_native_thunk) == 0);
+    runtime_test_invoke_native_thunk(0x10004004);
+    return 2;
+}
+
+static int test_native_image_bad_anchor(void) {
+    CHECK(configure_runtime(false, false) == 0);
+    const struct sr_runtime_tables invalid = {.host_anchor = &invalid};
+    CHECK(sr_trap_register_native_image(&invalid) == EINVAL);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 64;
+    if (strcmp(argv[1], "trap_native_thunk") == 0) return test_native_thunk_trap(false);
+    if (strcmp(argv[1], "trap_native_thunk_ambiguous") == 0) return test_native_thunk_trap(true);
+    if (strcmp(argv[1], "native_image_bad_anchor") == 0) return test_native_image_bad_anchor();
     if (strcmp(argv[1], "window") == 0) return test_window();
     if (strcmp(argv[1], "heap_basic") == 0) return test_heap_basic();
     if (strcmp(argv[1], "heap_stress") == 0) return test_heap_stress();
@@ -933,6 +1005,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "resume") == 0) return test_resume();
     if (strcmp(argv[1], "svc_handler") == 0) return test_svc_handler();
     if (strcmp(argv[1], "init") == 0) return test_init();
+    if (strcmp(argv[1], "init_from_call") == 0) return test_init_from_call();
     if (strcmp(argv[1], "two_libraries_ab") == 0) return test_two_libraries(false);
     if (strcmp(argv[1], "two_libraries_ba") == 0) return test_two_libraries(true);
     if (strcmp(argv[1], "duplicate_registration") == 0) return test_duplicate_registration();

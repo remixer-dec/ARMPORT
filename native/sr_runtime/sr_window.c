@@ -6,6 +6,16 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef SR_EMBEDDED_WINDOW
+#include <link.h>
+
+extern uint8_t sr_embedded_window_base[], sr_embedded_native_start[], sr_embedded_native_end[];
+extern uint8_t sr_embedded_ro_end[], sr_embedded_rx_start[], sr_embedded_rx_end[];
+extern uint8_t sr_embedded_relro_start[], sr_embedded_relro_end[], sr_embedded_rw_start[];
+static uintptr_t sr_granule_down(uintptr_t value) { return value & ~(uintptr_t)(SR_WINDOW_GRANULE - 1); }
+static uintptr_t sr_granule_up(uintptr_t value) { return sr_granule_down(value + SR_WINDOW_GRANULE - 1); }
+static int sr_window_reserve_embedded(void);
+#endif
 
 struct sr_runtime_state sr_state = {
     .window_lock = PTHREAD_MUTEX_INITIALIZER,
@@ -13,6 +23,9 @@ struct sr_runtime_state sr_state = {
 
 int sr_window_reserve(void) {
     if (sr_state.window != NULL) return 0;
+#ifdef SR_EMBEDDED_WINDOW
+    return sr_window_reserve_embedded();
+#else
     /* Over-reserve one granule so the base can be 64 KiB aligned: guest
        granules then coincide with host 4 KiB and 16 KiB page boundaries. */
     const size_t size = (size_t)SR_WINDOW_RESERVATION + SR_WINDOW_GRANULE;
@@ -26,6 +39,7 @@ int sr_window_reserve(void) {
     if (tail != 0) munmap((uint8_t *)aligned + SR_WINDOW_RESERVATION, tail);
     sr_state.window = (uint8_t *)aligned;
     return 0;
+#endif
 }
 
 void *sr_window_base(void) {
@@ -38,6 +52,12 @@ void *sr_guest_pointer(uint32_t guest) {
 
 /* Commit only between the null guard and the high guard. */
 static bool sr_window_range_valid(uint32_t low, uint32_t high) {
+#ifdef SR_EMBEDDED_WINDOW
+    /* Guest heap/image services must never replace the owner's code or data. */
+    const uintptr_t native_low = sr_granule_down((uintptr_t)sr_embedded_native_start) - (uintptr_t)sr_state.window;
+    const uintptr_t native_high = sr_granule_up((uintptr_t)sr_embedded_native_end) - (uintptr_t)sr_state.window;
+    if (low < native_high && native_low < high) return false;
+#endif
     return sr_state.window != NULL && low < high && low % SR_WINDOW_GRANULE == 0 &&
         high % SR_WINDOW_GRANULE == 0 && low >= SR_GUEST_BOUNDARY_LO &&
         high <= SR_GUEST_HEAP_HI;
@@ -70,6 +90,78 @@ static void sr_update_granules(uint32_t low, uint32_t high, bool readable, bool 
         sr_set_bit(sr_state.writable, granule, writable);
     }
 }
+
+#ifdef SR_EMBEDDED_WINDOW
+struct sr_embedded_image {
+    const ElfW(Phdr) *headers;
+    size_t count;
+    uintptr_t bias;
+    unsigned matches;
+};
+
+static int sr_find_embedded_image(struct dl_phdr_info *info, size_t size, void *argument) {
+    (void)size;
+    struct sr_embedded_image *image = argument;
+    if (info->dlpi_addr + SR_WINDOW_GRANULE != (uintptr_t)sr_embedded_window_base) return 0;
+    image->headers = info->dlpi_phdr;
+    image->count = info->dlpi_phnum;
+    image->bias = info->dlpi_addr;
+    ++image->matches;
+    return 0;
+}
+
+static int sr_window_reserve_embedded(void) {
+    struct sr_embedded_image image = {0};
+    dl_iterate_phdr(sr_find_embedded_image, &image);
+    const uintptr_t raw = (uintptr_t)sr_embedded_window_base;
+    const uintptr_t base = sr_granule_up(raw);
+    const uintptr_t low = sr_granule_down((uintptr_t)sr_embedded_native_start);
+    const uintptr_t high = sr_granule_up((uintptr_t)sr_embedded_native_end);
+    if (image.matches != 1 || (uintptr_t)sr_embedded_native_start - raw != 0x01010000 ||
+        high <= low || low < base + SR_GUEST_BOUNDARY_HI ||
+        high - base >= SR_GUEST_IMAGES_LO) return ENOEXEC;
+    uintptr_t extent = 0;
+    for (size_t i = 0; i < image.count; ++i) {
+        const ElfW(Phdr) *p = &image.headers[i];
+        if (p->p_type != PT_LOAD) continue;
+        if (p->p_vaddr > UINTPTR_MAX - p->p_memsz) return ENOEXEC;
+        if (p->p_vaddr + p->p_memsz > extent) extent = p->p_vaddr + p->p_memsz;
+    }
+    if (extent != 2 * SR_WINDOW_GRANULE + SR_WINDOW_RESERVATION) return ENOEXEC;
+    static const struct {
+        const uint8_t *start, *end;
+        int protection;
+    } spans[] = {
+        {sr_embedded_native_start, sr_embedded_ro_end, PROT_READ},
+        {sr_embedded_rx_start, sr_embedded_rx_end, PROT_READ | PROT_EXEC},
+        {sr_embedded_relro_start, sr_embedded_relro_end, PROT_READ},
+        {sr_embedded_rw_start, sr_embedded_native_end, PROT_READ | PROT_WRITE},
+    };
+    uintptr_t previous = low;
+    for (size_t i = 0; i < sizeof(spans) / sizeof(spans[0]); ++i) {
+        uintptr_t start = sr_granule_down((uintptr_t)spans[i].start);
+        uintptr_t end = sr_granule_up((uintptr_t)spans[i].end);
+        if (start < previous || start >= end || end > high) return ENOEXEC;
+        previous = end;
+    }
+    if (mprotect((void *)base, low - base, PROT_NONE) ||
+        mprotect((void *)high, base + SR_WINDOW_RESERVATION - high, PROT_NONE)) return errno;
+    sr_state.window = (uint8_t *)base;
+    /* Permission changes retain execution throughout. Padded transitions
+     * let us preserve RELRO even when Android's load bias is only 4/16 KiB
+     * aligned, while the guest window itself remains 64 KiB aligned. */
+    previous = low;
+    for (size_t i = 0; i < sizeof(spans) / sizeof(spans[0]); ++i) {
+        uintptr_t start = sr_granule_down((uintptr_t)spans[i].start);
+        uintptr_t end = sr_granule_up((uintptr_t)spans[i].end);
+        if (i && previous < start && mprotect((void *)previous, start - previous, PROT_NONE)) return errno;
+        if (mprotect((void *)start, end - start, spans[i].protection)) return errno;
+        sr_update_granules(start - base, end - base, true, (spans[i].protection & PROT_WRITE) != 0);
+        previous = end;
+    }
+    return 0;
+}
+#endif
 
 int sr_window_commit(uint32_t guest_low, uint32_t guest_high, int protection) {
     int host_protection;

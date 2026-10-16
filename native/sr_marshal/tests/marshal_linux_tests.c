@@ -55,6 +55,30 @@ static int test_handles(void) {
     }
     CHECK(sr_marshal_stdio_handle(0) != 0 && sr_marshal_stdio_handle(1) != 0 &&
           sr_marshal_stdio_handle(2) != 0 && sr_marshal_stdio_handle(3) == 0);
+    /* Repeat borrowing across callers, not merely writes to one proxy field. */
+    sr_marshal_handles_reset();
+    uint32_t display = sr_marshal_handle_create(&first, SR_HANDLE_EGL_DISPLAY, SR_LIFETIME_BORROWED);
+    for (unsigned index = 0; index < 100000; ++index)
+        CHECK(sr_marshal_handle_create(&first, SR_HANDLE_EGL_DISPLAY, SR_LIFETIME_BORROWED) == display);
+    CHECK(sr_marshal_handle_live_count() == 4);
+    uint32_t surface = sr_marshal_handle_create(&first, SR_HANDLE_EGL_SURFACE, SR_LIFETIME_BORROWED);
+    CHECK(surface && surface != display);
+    uint32_t owner = sr_marshal_handle_create(&first, SR_HANDLE_EGL_DISPLAY, SR_LIFETIME_OWNED);
+    CHECK(owner && owner != display);
+    CHECK(sr_marshal_handle_release(owner, SR_HANDLE_EGL_DISPLAY) == 0);
+    CHECK(!sr_marshal_handle_resolve(display, SR_HANDLE_EGL_DISPLAY));
+    CHECK(sr_marshal_handle_resolve(surface, SR_HANDLE_EGL_SURFACE) == &first);
+    uint32_t next = sr_marshal_handle_create(&first, SR_HANDLE_EGL_DISPLAY, SR_LIFETIME_OWNED);
+    CHECK(next && next != display && next != owner);
+    CHECK(sr_marshal_handle_create(&first, SR_HANDLE_EGL_DISPLAY, SR_LIFETIME_BORROWED) == next);
+    CHECK(sr_marshal_handle_create(stdin, SR_HANDLE_FILE, SR_LIFETIME_BORROWED) == sr_marshal_stdio_handle(0));
+    CHECK(sr_marshal_handle_release(sr_marshal_stdio_handle(0), SR_HANDLE_FILE) != 0);
+    /* Owning references remain distinct, including FILE resources. */
+    uint32_t owned1 = sr_marshal_handle_create(&second, SR_HANDLE_FILE, SR_LIFETIME_OWNED);
+    uint32_t owned2 = sr_marshal_handle_create(&second, SR_HANDLE_FILE, SR_LIFETIME_OWNED);
+    CHECK(owned1 && owned2 && owned1 != owned2);
+    CHECK(sr_marshal_handle_release(owned1, SR_HANDLE_FILE) == 0);
+    CHECK(sr_marshal_handle_resolve(owned2, SR_HANDLE_FILE) == &second);
     return 0;
 }
 
@@ -63,12 +87,21 @@ static int test_jni_lifetimes(void) {
     sr_marshal_local_frame_push();
     uint32_t local = sr_marshal_handle_create(&object, SR_HANDLE_JOBJECT,
                                               SR_LIFETIME_JNI_LOCAL);
+    uint32_t local2 = sr_marshal_handle_create(&object, SR_HANDLE_JOBJECT, SR_LIFETIME_JNI_LOCAL);
     uint32_t global = sr_marshal_handle_global(local, SR_HANDLE_JOBJECT);
-    CHECK(local != 0 && global != 0);
+    uint32_t global2 = sr_marshal_handle_global(local, SR_HANDLE_JOBJECT);
+    CHECK(local && local2 && global && global2 && local != local2 && global != global2);
+    uint32_t borrow = sr_marshal_handle_create(&object, SR_HANDLE_JOBJECT, SR_LIFETIME_BORROWED);
+    CHECK(borrow && borrow != local && borrow != global);
     sr_marshal_local_frame_pop();
     CHECK(sr_marshal_handle_resolve(local, SR_HANDLE_JOBJECT) == NULL);
+    CHECK(sr_marshal_handle_resolve(local2, SR_HANDLE_JOBJECT) == NULL);
     CHECK(sr_marshal_handle_resolve(global, SR_HANDLE_JOBJECT) == &object);
+    CHECK(sr_marshal_handle_resolve(global2, SR_HANDLE_JOBJECT) == &object);
+    CHECK(sr_marshal_handle_resolve(borrow, SR_HANDLE_JOBJECT) == &object);
     CHECK(sr_marshal_handle_release(global, SR_HANDLE_JOBJECT) == 0);
+    CHECK(sr_marshal_handle_resolve(global2, SR_HANDLE_JOBJECT) == &object);
+    CHECK(sr_marshal_handle_resolve(borrow, SR_HANDLE_JOBJECT) == &object);
     return 0;
 }
 

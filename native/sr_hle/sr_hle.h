@@ -25,6 +25,14 @@ _Static_assert(sizeof(struct sr_hle_frame) == 48, "SR-D2/D3 thunk frame ABI");
 #define SR_HLE_OK 0U
 #define SR_HLE_FORMAT_UNSUPPORTED SR_TRAP_IMPORT_UNIMPLEMENTED
 
+/* Optional host setup before guest entry. Pins an app-owned directory for
+ * unlinked, read-only snapshots when Android denies anonymous-file reopening. */
+__attribute__((visibility("hidden")))
+int sr_rt_hle_set_private_directory(const char *path);
+
+SR_API int sr_rt_hle_thread_create(uint32_t *token, uint32_t entry,
+                                    uint32_t stack_size, uint32_t argument);
+
 enum sr_hle_operation {
     SR_HLE_OP_ANDROID_LOG_PRINT = 1,
     SR_HLE_OP_ERRNO = 2,

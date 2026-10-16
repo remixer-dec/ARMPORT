@@ -1,0 +1,444 @@
+/* Typed ARM32 OpenSL ES boundary to Android's native ARM64 implementation.
+ * Guest interfaces contain 32-bit adapter tokens; host interfaces stay in a
+ * side table. PCM buffers remain in the stable guest window until consumed.
+ * Unsupported interfaces and pointer-bearing formats fail before host calls.
+ */
+#include "sr_hle_internal.h"
+#include "sr_opensl.h"
+#include "sr_opensl_abi.h"
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SL_BRIDGE_HANDLES 1024U
+#define SL_BRIDGE_ARRAY 32U
+enum { K_OBJECT, K_ENGINE, K_QUEUE, K_CONFIG, K_PLAY, K_RECORD, K_COUNT };
+#define SL_ENUM(name,n) OP_##name=n,
+enum { SR_SL_OPERATIONS(SL_ENUM) };
+#define SL_NAME(name,n) [n]=#name,
+static const char *const operation_names[] = { SR_SL_OPERATIONS(SL_NAME) };
+#define SL_DECLARE(name,n) extern void sr_sl_##name(void);
+SR_SL_OPERATIONS(SL_DECLARE)
+#define SL_ADDRESS(name,n) [n]=sr_sl_##name,
+static void (*const adapters[])(void) = { SR_SL_OPERATIONS(SL_ADDRESS) };
+typedef SLresult (*create_engine_fn)(SLObjectItf *,SLuint32,const SLEngineOption *,
+                                     SLuint32,const SLInterfaceID *,const SLboolean *);
+static _Atomic(create_engine_fn) create_engine;
+struct sl_id { const char *name; unsigned kind; SLInterfaceID host; uint32_t value, symbol;
+               struct SLInterfaceID_ bytes; };
+static struct sl_id ids[] = {
+    {.name="SL_IID_ENGINE",.kind=K_ENGINE},
+    {.name="SL_IID_ANDROIDSIMPLEBUFFERQUEUE",.kind=K_QUEUE},
+    {.name="SL_IID_ANDROIDCONFIGURATION",.kind=K_CONFIG},
+    {.name="SL_IID_PLAY",.kind=K_PLAY}, {.name="SL_IID_RECORD",.kind=K_RECORD},
+};
+struct sl_interface {
+    unsigned kind;
+    uint32_t guest;
+    const void *host;
+    struct sl_interface *root;
+    atomic_bool alive;
+};
+struct sl_callback {
+    struct sl_interface *interface;
+    uint32_t target, context;
+};
+/* Cookies remain immutable while native callbacks may still be in flight.
+   Retaining bounded tombstones also protects late callbacks after Destroy. */
+static unsigned callback_count;
+#define SL_BRIDGE_CALLBACKS 4096U
+static struct sl_interface *handles[SL_BRIDGE_HANDLES];
+static unsigned handle_count;
+static uint32_t tables[K_COUNT];
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void unsupported(struct sr_hle_frame *f) { sr_hle_fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED); }
+static uint32_t argument(struct sr_hle_frame *f, unsigned n) {
+    if (n>=4 && (f->guest_sp==0 || f->guest_sp>UINT32_MAX-(n-4)*4)) {
+        sr_hle_fail(f,SR_TRAP_WINDOW_RANGE);return 0;
+    }
+    struct sr_hle_cursor c={.frame=f,.word=n}; return sr_hle_cursor_u32(&c);
+}
+static struct sl_interface *lookup(struct sr_hle_frame *f,uint32_t guest,unsigned kind) {
+    struct sl_interface *result=NULL;
+    pthread_mutex_lock(&lock);
+    for (unsigned i=0;i<handle_count;i++)
+        if (handles[i]->guest==guest && handles[i]->kind==kind &&
+            atomic_load_explicit(&handles[i]->root->alive,memory_order_acquire)) {
+            result=handles[i]; break;
+        }
+    pthread_mutex_unlock(&lock);
+    if (result==NULL) sr_hle_fail(f,SR_TRAP_HANDLE_INVALID);
+    return result;
+}
+static uint32_t *output(struct sr_hle_frame *f,uint32_t guest) {
+    uint32_t *value=sr_hle_guest(f,guest,4,true);
+    if (value==NULL) sr_hle_fail(f,SR_TRAP_WINDOW_RANGE);
+    return value;
+}
+
+/* Offsets come from the official host declarations. Each corresponding guest
+   function pointer occupies exactly four bytes regardless of the host width. */
+#define METHOD(type,field,op) [offsetof(struct type,field)/sizeof(void *)]=OP_##op+1
+static const unsigned object_methods[sizeof(struct SLObjectItf_)/sizeof(void *)] = {
+    METHOD(SLObjectItf_,Realize,realize), METHOD(SLObjectItf_,Resume,resume),
+    METHOD(SLObjectItf_,GetState,object_state), METHOD(SLObjectItf_,GetInterface,interface),
+    METHOD(SLObjectItf_,AbortAsyncOperation,abort), METHOD(SLObjectItf_,Destroy,destroy),
+};
+static const unsigned engine_methods[sizeof(struct SLEngineItf_)/sizeof(void *)] = {
+    METHOD(SLEngineItf_,CreateAudioPlayer,player), METHOD(SLEngineItf_,CreateAudioRecorder,recorder),
+    METHOD(SLEngineItf_,CreateOutputMix,mix),
+};
+static const unsigned queue_methods[sizeof(struct SLAndroidSimpleBufferQueueItf_)/sizeof(void *)] = {
+    METHOD(SLAndroidSimpleBufferQueueItf_,Enqueue,enqueue),
+    METHOD(SLAndroidSimpleBufferQueueItf_,Clear,clear),
+    METHOD(SLAndroidSimpleBufferQueueItf_,GetState,queue_state),
+    METHOD(SLAndroidSimpleBufferQueueItf_,RegisterCallback,queue_callback),
+};
+static const unsigned config_methods[sizeof(struct SLAndroidConfigurationItf_)/sizeof(void *)] = {
+    METHOD(SLAndroidConfigurationItf_,SetConfiguration,config_set),
+    METHOD(SLAndroidConfigurationItf_,GetConfiguration,config_get),
+};
+#define TRANSPORT_METHODS(type,prefix,first,second,third) \
+ METHOD(type,first,prefix##_set), METHOD(type,second,prefix##_get), \
+ METHOD(type,third,prefix##_duration), METHOD(type,GetPosition,prefix##_position), \
+ METHOD(type,RegisterCallback,prefix##_callback), METHOD(type,SetCallbackEventsMask,prefix##_mask_set), \
+ METHOD(type,GetCallbackEventsMask,prefix##_mask_get), METHOD(type,SetMarkerPosition,prefix##_marker_set), \
+ METHOD(type,ClearMarkerPosition,prefix##_marker_clear), METHOD(type,GetMarkerPosition,prefix##_marker_get), \
+ METHOD(type,SetPositionUpdatePeriod,prefix##_period_set), METHOD(type,GetPositionUpdatePeriod,prefix##_period_get)
+static const unsigned play_methods[sizeof(struct SLPlayItf_)/sizeof(void *)] = {
+    TRANSPORT_METHODS(SLPlayItf_,play,SetPlayState,GetPlayState,GetDuration)
+};
+static const unsigned record_methods[sizeof(struct SLRecordItf_)/sizeof(void *)] = {
+    METHOD(SLRecordItf_,SetRecordState,record_set), METHOD(SLRecordItf_,GetRecordState,record_get),
+    METHOD(SLRecordItf_,SetDurationLimit,record_duration_set), METHOD(SLRecordItf_,GetPosition,record_position),
+    METHOD(SLRecordItf_,RegisterCallback,record_callback), METHOD(SLRecordItf_,SetCallbackEventsMask,record_mask_set),
+    METHOD(SLRecordItf_,GetCallbackEventsMask,record_mask_get), METHOD(SLRecordItf_,SetMarkerPosition,record_marker_set),
+    METHOD(SLRecordItf_,ClearMarkerPosition,record_marker_clear), METHOD(SLRecordItf_,GetMarkerPosition,record_marker_get),
+    METHOD(SLRecordItf_,SetPositionUpdatePeriod,record_period_set), METHOD(SLRecordItf_,GetPositionUpdatePeriod,record_period_get),
+};
+struct method_table { const unsigned *methods; size_t count; };
+#define TABLE(name) {name##_methods,sizeof(name##_methods)/sizeof(unsigned)}
+static const struct method_table methods[K_COUNT] = {
+    TABLE(object),TABLE(engine),TABLE(queue),TABLE(config),TABLE(play),TABLE(record)
+};
+
+/* lock is held only for side-table publication, never across native calls or
+   guest callbacks. Tokens and callback metadata are retained as tombstones so
+   stale handles can never become a different live object. */
+static uint32_t publish(struct sr_hle_frame *f,const void *host,unsigned kind,struct sl_interface *root) {
+    if (host==NULL) { sr_hle_fail(f,SR_TRAP_HANDLE_INVALID); return 0; }
+    pthread_mutex_lock(&lock);
+    for (unsigned i=0;i<handle_count;i++)
+        if (handles[i]->host==host && handles[i]->kind==kind && handles[i]->root==root && root!=NULL) {
+            uint32_t guest=handles[i]->guest; pthread_mutex_unlock(&lock); return guest;
+        }
+    if (handle_count==SL_BRIDGE_HANDLES) {
+        pthread_mutex_unlock(&lock); unsupported(f); return 0;
+    }
+    if (tables[kind]==0) {
+        size_t count=methods[kind].count;
+        uint32_t table=sr_rt_heap_calloc(count,4);
+        if (table==0) { pthread_mutex_unlock(&lock); unsupported(f); return 0; }
+        uint32_t *words=(uint32_t *)((uint8_t *)sr_rt_window_base()+table);
+        for (size_t i=0;i<count;i++) {
+            unsigned op=methods[kind].methods[i]; op=op ? op-1 : OP_unsupported;
+            words[i]=sr_rt_register_hostcall(adapters[op]);
+            if (words[i]==0) {
+                sr_rt_heap_free(table); pthread_mutex_unlock(&lock); unsupported(f); return 0;
+            }
+        }
+        tables[kind]=table;
+    }
+    struct sl_interface *value=calloc(1,sizeof(*value));
+    uint32_t guest=value!=NULL ? sr_rt_heap_calloc(1,4) : 0;
+    if (guest==0) { free(value); pthread_mutex_unlock(&lock); unsupported(f); return 0; }
+    value->host=host;value->kind=kind;value->guest=guest;value->root=root!=NULL ? root : value;
+    atomic_init(&value->alive,true);
+    memcpy((uint8_t *)sr_rt_window_base()+guest,&tables[kind],4);
+    handles[handle_count++]=value;
+    pthread_mutex_unlock(&lock);
+    return guest;
+}
+
+int sr_hle_opensl_symbol(void *provider,const char *name,void *symbol,uint32_t *guest) {
+    (void)provider;
+    if (symbol==NULL) return 0;
+    pthread_mutex_lock(&lock);
+    if (strcmp(name,"slCreateEngine")==0) {
+        create_engine_fn old=atomic_load_explicit(&create_engine,memory_order_relaxed);
+        if (old!=NULL && old!=(create_engine_fn)symbol) {
+            pthread_mutex_unlock(&lock); return -1;
+        }
+        atomic_store_explicit(&create_engine,(create_engine_fn)symbol,memory_order_release);
+        *guest=sr_rt_register_hostcall(sr_sl_create);
+        pthread_mutex_unlock(&lock); return *guest!=0 ? 1 : -1;
+    }
+    for (unsigned i=0;i<sizeof(ids)/sizeof(ids[0]);i++) if (strcmp(ids[i].name,name)==0) {
+        SLInterfaceID iid=*(const SLInterfaceID *)symbol;
+        if (iid==NULL || (ids[i].host!=NULL && memcmp(ids[i].host,iid,sizeof(*iid))!=0)) {
+            pthread_mutex_unlock(&lock); return -1;
+        }
+        if (ids[i].symbol==0) {
+            uint32_t bytes=sr_rt_heap_calloc(1,sizeof(*iid)+4);
+            if (bytes==0) { pthread_mutex_unlock(&lock); return -1; }
+            ids[i].value=bytes;ids[i].symbol=bytes+sizeof(*iid);
+            uint8_t *window=sr_rt_window_base();
+            memcpy(window+bytes,iid,sizeof(*iid));memcpy(window+ids[i].symbol,&bytes,4);
+        }
+        memcpy(&ids[i].bytes,iid,sizeof(*iid));ids[i].host=&ids[i].bytes;*guest=ids[i].symbol;
+        pthread_mutex_unlock(&lock); return 1;
+    }
+    pthread_mutex_unlock(&lock);return 0;
+}
+
+static SLInterfaceID interface_id(struct sr_hle_frame *f,uint32_t guest,unsigned *kind) {
+    const void *bytes=sr_hle_guest(f,guest,sizeof(struct SLInterfaceID_),false);
+    if (bytes==NULL) { sr_hle_fail(f,SR_TRAP_WINDOW_RANGE);return NULL; }
+    SLInterfaceID result=NULL;
+    pthread_mutex_lock(&lock);
+    for (unsigned i=0;i<sizeof(ids)/sizeof(ids[0]);i++)
+        if (ids[i].host!=NULL && memcmp(bytes,ids[i].host,sizeof(struct SLInterfaceID_))==0) {
+            result=ids[i].host;if (kind!=NULL) *kind=ids[i].kind;break;
+        }
+    pthread_mutex_unlock(&lock);
+    if (result==NULL) unsupported(f);
+    return result;
+}
+static bool requested(struct sr_hle_frame *f,uint32_t count,uint32_t addresses,uint32_t required,
+                       SLInterfaceID *host_ids,SLboolean *host_required) {
+    if (count>SL_BRIDGE_ARRAY) { unsupported(f);return false; }
+    if (count==0) return true;
+    const uint32_t *in=sr_hle_guest(f,addresses,count*4,false);
+    const uint32_t *flags=sr_hle_guest(f,required,count*4,false);
+    if (in==NULL || flags==NULL) { sr_hle_fail(f,SR_TRAP_WINDOW_RANGE);return false; }
+    for (unsigned i=0;i<count;i++) {
+        host_ids[i]=interface_id(f,in[i],NULL);host_required[i]=flags[i];
+        if (host_ids[i]==NULL) return false;
+    }
+    return true;
+}
+struct sl_data {
+    SLDataSource description;
+    union { SLDataLocator_OutputMix mix; SLDataLocator_IODevice io;
+            SLDataLocator_BufferQueue queue; } locator;
+    uint32_t format[8];
+};
+static bool data_description(struct sr_hle_frame *f,uint32_t guest,struct sl_data *d) {
+    const uint32_t *in=sr_hle_guest(f,guest,8,false);
+    if (in==NULL) { sr_hle_fail(f,SR_TRAP_WINDOW_RANGE);return false; }
+    uint32_t locator_address=in[0],format_address=in[1];
+    const uint32_t *tag=sr_hle_guest(f,locator_address,4,false);
+    if (tag==NULL) { sr_hle_fail(f,SR_TRAP_WINDOW_RANGE);return false; }
+    const uint32_t *locator;
+    if (*tag==SL_DATALOCATOR_OUTPUTMIX) {
+        locator=sr_hle_guest(f,locator_address,8,false);
+        if (locator==NULL) return false;
+        struct sl_interface *mix=lookup(f,locator[1],K_OBJECT);
+        if (mix==NULL) return false;
+        d->locator.mix=(SLDataLocator_OutputMix){*tag,(SLObjectItf)mix->host};
+    } else if (*tag==SL_DATALOCATOR_BUFFERQUEUE || *tag==SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE) {
+        locator=sr_hle_guest(f,locator_address,8,false);
+        if (locator==NULL) return false;
+        d->locator.queue=(SLDataLocator_BufferQueue){*tag,locator[1]};
+    } else if (*tag==SL_DATALOCATOR_IODEVICE) {
+        locator=sr_hle_guest(f,locator_address,16,false);
+        if (locator==NULL) return false;
+        SLObjectItf device=NULL;
+        if (locator[3]!=0) {
+            struct sl_interface *object=lookup(f,locator[3],K_OBJECT);
+            if (object==NULL) return false;
+            device=(SLObjectItf)object->host;
+        }
+        d->locator.io=(SLDataLocator_IODevice){*tag,locator[1],locator[2],device};
+    } else { unsupported(f);return false; }
+    d->description.pLocator=&d->locator;
+    d->description.pFormat=NULL;
+    if (format_address!=0) {
+        const uint32_t *format=sr_hle_guest(f,format_address,4,false);
+        if (format==NULL) return false;
+        unsigned size=*format==SL_DATAFORMAT_PCM ? 28 : *format==SL_ANDROID_DATAFORMAT_PCM_EX ? 32 : 0;
+        if (size==0) { unsupported(f);return false; }
+        format=sr_hle_guest(f,format_address,size,false);
+        if (format==NULL) return false;
+        memcpy(d->format,format,size);d->description.pFormat=d->format;
+    }
+    return true;
+}
+
+static void callback_guest(struct sl_callback *cookie,uint32_t event,bool event_argument) {
+    struct sl_interface *value=cookie->interface;
+    struct sr_guest_call call={0};
+    bool alive=atomic_load_explicit(&value->root->alive,memory_order_acquire);
+    call.target=cookie->target;call.arguments[0]=value->guest;call.arguments[1]=cookie->context;
+    if (!alive || call.target==0) return;
+    if (event_argument) call.arguments[2]=event;
+    int status=sr_rt_call_guest(&call);
+    if (status!=SR_CALL_OK) {
+        sr_hle_log(SR_LOG_ERROR,"OpenSL callback failed: handle=0x%08x target=0x%08x status=%d",
+                   value->guest,call.target,status);
+        abort();
+    }
+}
+static void queue_callback(SLAndroidSimpleBufferQueueItf self,void *ctx) {
+    (void)self;callback_guest(ctx,0,false);
+}
+static void play_callback(SLPlayItf self,void *ctx,SLuint32 event) {
+    (void)self;callback_guest(ctx,event,true);
+}
+static void record_callback(SLRecordItf self,void *ctx,SLuint32 event) {
+    (void)self;callback_guest(ctx,event,true);
+}
+static SLresult register_callback(struct sr_hle_frame *f,struct sl_interface *value) {
+    uint32_t callback=f->core[1];
+    if (callback!=0 && sr_rt_guest_entry(callback)==NULL) {
+        sr_hle_fail(f,SR_TRAP_HANDLE_INVALID);return 0;
+    }
+    struct sl_callback *cookie=NULL;
+    if (callback!=0) {
+        pthread_mutex_lock(&lock);
+        if (callback_count<SL_BRIDGE_CALLBACKS) cookie=malloc(sizeof(*cookie));
+        if (cookie!=NULL) ++callback_count;
+        pthread_mutex_unlock(&lock);
+        if (cookie==NULL) return SL_RESULT_MEMORY_FAILURE;
+        *cookie=(struct sl_callback){value,callback,f->core[2]};
+    }
+    SLresult result;
+    if (value->kind==K_QUEUE) {
+        SLAndroidSimpleBufferQueueItf host=(SLAndroidSimpleBufferQueueItf)value->host;
+        result=(*host)->RegisterCallback(host,callback ? queue_callback : NULL,cookie);
+    } else if (value->kind==K_PLAY) {
+        SLPlayItf host=(SLPlayItf)value->host;
+        result=(*host)->RegisterCallback(host,callback ? play_callback : NULL,cookie);
+    } else {
+        SLRecordItf host=(SLRecordItf)value->host;
+        result=(*host)->RegisterCallback(host,callback ? record_callback : NULL,cookie);
+    }
+    if (result!=SL_RESULT_SUCCESS && cookie!=NULL) {
+        free(cookie);pthread_mutex_lock(&lock);--callback_count;pthread_mutex_unlock(&lock);
+    }
+    return result;
+}
+
+void sr_hle_opensl_dispatch(struct sr_hle_frame *f,uint32_t op) {
+    if (f==NULL || f->status!=SR_HLE_OK) return;
+    uint32_t a=f->core[0],b=f->core[1],c=f->core[2],d=f->core[3];
+    SLresult result=0;
+    if (op==OP_create || op==OP_player || op==OP_recorder || op==OP_mix) {
+        uint32_t *out=output(f,op==OP_create ? a : b);
+        if (out==NULL) return;
+        SLInterfaceID list[SL_BRIDGE_ARRAY];SLboolean required[SL_BRIDGE_ARRAY];
+        unsigned n=op==OP_create ? d : op==OP_mix ? c : argument(f,4);
+        uint32_t list_guest=argument(f,op==OP_mix ? 3 : op==OP_create ? 4 : 5);
+        uint32_t flags_guest=argument(f,op==OP_mix ? 4 : op==OP_create ? 5 : 6);
+        if (f->status!=SR_HLE_OK || !requested(f,n,list_guest,flags_guest,list,required)) return;
+        SLObjectItf object=NULL;
+        if (op==OP_create) {
+            create_engine_fn create=atomic_load_explicit(&create_engine,memory_order_acquire);
+            if (b>SL_BRIDGE_ARRAY || create==NULL) { unsupported(f);return; }
+            const SLEngineOption *options=b ? sr_hle_guest(f,c,b*sizeof(SLEngineOption),false) : NULL;
+            if (b && options==NULL) { sr_hle_fail(f,SR_TRAP_WINDOW_RANGE);return; }
+            result=create(&object,b,options,n,list,required);
+        } else {
+            struct sl_interface *value=lookup(f,a,K_ENGINE);
+            if (value==NULL) return;
+            SLEngineItf engine=(SLEngineItf)value->host;
+            if (op==OP_mix) result=(*engine)->CreateOutputMix(engine,&object,n,list,required);
+            else {
+                struct sl_data source={0},sink={0};
+                if (!data_description(f,c,&source) || !data_description(f,d,&sink)) return;
+                if (op==OP_player)
+                    result=(*engine)->CreateAudioPlayer(engine,&object,&source.description,(SLDataSink *)&sink.description,n,list,required);
+                else result=(*engine)->CreateAudioRecorder(engine,&object,&source.description,(SLDataSink *)&sink.description,n,list,required);
+            }
+        }
+        if (result==SL_RESULT_SUCCESS) {
+            uint32_t guest=publish(f,object,K_OBJECT,NULL);
+            if (guest!=0) memcpy(out,&guest,4);
+            else if (object!=NULL) (*object)->Destroy(object);
+        }
+    } else if (op>=OP_realize && op<=OP_abort) {
+        struct sl_interface *value=lookup(f,a,K_OBJECT);
+        if (value==NULL) return;
+        SLObjectItf host=(SLObjectItf)value->host;
+        if (op==OP_realize) result=(*host)->Realize(host,b);
+        else if (op==OP_resume) result=(*host)->Resume(host,b);
+        else if (op==OP_object_state) {
+            uint32_t *out=output(f,b);if (out==NULL) return;
+            result=(*host)->GetState(host,out);
+        } else if (op==OP_interface) {
+            uint32_t *out=output(f,c);if (out==NULL) return;
+            unsigned kind;SLInterfaceID iid=interface_id(f,b,&kind);if (iid==NULL) return;
+            const void *interface=NULL;result=(*host)->GetInterface(host,iid,&interface);
+            if (result==SL_RESULT_SUCCESS) {
+                uint32_t guest=publish(f,interface,kind,value);
+                if (guest!=0) memcpy(out,&guest,4);
+            }
+        } else if (op==OP_destroy) {
+            atomic_store_explicit(&value->alive,false,memory_order_release);
+            (*host)->Destroy(host);
+        } else (*host)->AbortAsyncOperation(host);
+    } else if (op>=OP_enqueue && op<=OP_queue_callback) {
+        struct sl_interface *value=lookup(f,a,K_QUEUE);if (value==NULL) return;
+        SLAndroidSimpleBufferQueueItf host=(SLAndroidSimpleBufferQueueItf)value->host;
+        if (op==OP_enqueue) {
+            const void *buffer=sr_hle_guest(f,b,c,false);
+            if (buffer==NULL) { sr_hle_fail(f,SR_TRAP_WINDOW_RANGE);return; }
+            result=(*host)->Enqueue(host,buffer,c);
+        } else if (op==OP_clear) result=(*host)->Clear(host);
+        else if (op==OP_queue_state) {
+            void *out=sr_hle_guest(f,b,sizeof(SLAndroidSimpleBufferQueueState),true);
+            if (out==NULL) { sr_hle_fail(f,SR_TRAP_WINDOW_RANGE);return; }
+            result=(*host)->GetState(host,out);
+        } else result=register_callback(f,value);
+    } else if (op==OP_config_set || op==OP_config_get) {
+        struct sl_interface *value=lookup(f,a,K_CONFIG);if (value==NULL) return;
+        char *key=sr_hle_string(f,b);
+        if (key==NULL) { sr_hle_fail(f,SR_TRAP_WINDOW_RANGE);return; }
+        if (strcmp(key,"androidPlaybackStreamType") && strcmp(key,"androidRecordingPreset") &&
+            strcmp(key,"androidPerformanceMode")) { unsupported(f);return; }
+        SLAndroidConfigurationItf host=(SLAndroidConfigurationItf)value->host;
+        if (op==OP_config_set) {
+            const void *input=sr_hle_guest(f,c,d,false);
+            if (input==NULL) { sr_hle_fail(f,SR_TRAP_WINDOW_RANGE);return; }
+            result=(*host)->SetConfiguration(host,(const SLchar *)key,input,d);
+        } else {
+            uint32_t *size=output(f,c);if (size==NULL) return;
+            void *out=d ? sr_hle_guest(f,d,*size,true) : NULL;
+            if (f->status!=SR_HLE_OK) return;
+            result=(*host)->GetConfiguration(host,(const SLchar *)key,size,out);
+        }
+    } else if (op>=OP_play_set && op<=OP_record_period_get) {
+        bool record=op>=OP_record_set;
+        unsigned index=op-(record ? OP_record_set : OP_play_set);
+        struct sl_interface *value=lookup(f,a,record ? K_RECORD : K_PLAY);if (value==NULL) return;
+        SLPlayItf play=(SLPlayItf)value->host;SLRecordItf rec=(SLRecordItf)value->host;
+        uint32_t *out=NULL;
+        if (index==1 || (index==2 && !record) || index==3 || index==6 || index==9 || index==11) {
+            out=output(f,b);if (out==NULL) return;
+        }
+#define TRANSPORT_CALL(field,...) (record ? (*rec)->field(rec,__VA_ARGS__) : (*play)->field(play,__VA_ARGS__))
+        switch (index) {
+        case 0: result=record ? (*rec)->SetRecordState(rec,b) : (*play)->SetPlayState(play,b);break;
+        case 1: result=record ? (*rec)->GetRecordState(rec,out) : (*play)->GetPlayState(play,out);break;
+        case 2: result=record ? (*rec)->SetDurationLimit(rec,b) : (*play)->GetDuration(play,out);break;
+        case 3: result=TRANSPORT_CALL(GetPosition,out);break;
+        case 4: result=register_callback(f,value);break;
+        case 5: result=TRANSPORT_CALL(SetCallbackEventsMask,b);break;
+        case 6: result=TRANSPORT_CALL(GetCallbackEventsMask,out);break;
+        case 7: result=TRANSPORT_CALL(SetMarkerPosition,b);break;
+        case 8: result=record ? (*rec)->ClearMarkerPosition(rec) : (*play)->ClearMarkerPosition(play);break;
+        case 9: result=TRANSPORT_CALL(GetMarkerPosition,out);break;
+        case 10: result=TRANSPORT_CALL(SetPositionUpdatePeriod,b);break;
+        case 11: result=TRANSPORT_CALL(GetPositionUpdatePeriod,out);break;
+        default: unsupported(f);return;
+        }
+    } else { unsupported(f);return; }
+    /* Setup is low frequency; successful queue/transport calls stay silent. */
+    if (result!=SL_RESULT_SUCCESS || op<=OP_mix)
+        sr_hle_log(result ? SR_LOG_ERROR : SR_LOG_INFO,
+                   "OpenSL op=%s handle=0x%08x result=%u",
+                   operation_names[op],a,(unsigned)result);
+    sr_hle_finish(f,result);
+}

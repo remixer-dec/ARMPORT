@@ -118,6 +118,9 @@ struct sr_guest_snapshot {
 #define SR_PC_SPILL_MAP 3U
 
 SR_HIDDEN void sr_trap_install(void);
+/* Build the native executable-range index under the registration lock, before
+   publication. Signal handlers only read this immutable index. */
+SR_HIDDEN int sr_trap_register_native_image(const struct sr_runtime_tables *tables);
 SR_HIDDEN void sr_snapshot_from_spill(struct sr_guest_snapshot *snapshot,
                                       const struct sr_guest_spill *spill, uintptr_t host_pc,
                                       uintptr_t host_fp, uintptr_t host_sp);

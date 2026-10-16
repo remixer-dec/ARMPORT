@@ -66,13 +66,26 @@ struct sr_marshal_frame {
     uint8_t *window;
 };
 
+#if defined(__cplusplus)
+static_assert(sizeof(struct sr_marshal_frame) == 48, "SR-D2/D4 thunk frame ABI");
+#else
 _Static_assert(sizeof(struct sr_marshal_frame) == 48, "SR-D2/D4 thunk frame ABI");
+#endif
 
 /* Reset is used before runtime publication and by the isolated Linux gate. */
 void sr_marshal_handles_reset(void);
 uint32_t sr_marshal_handle_create(void *host, enum sr_marshal_handle_kind kind,
                                   enum sr_marshal_lifetime lifetime);
+/* Owned backing references keep guest JNI scope independently of native JNI
+ * local tables. Cleanup runs once, outside the handle lock, on retirement. */
+typedef void (*sr_marshal_handle_cleanup)(void *context, void *host);
+uint32_t sr_marshal_handle_create_managed(void *host, enum sr_marshal_handle_kind kind,
+    enum sr_marshal_lifetime lifetime, sr_marshal_handle_cleanup cleanup, void *context);
+int sr_marshal_handle_release_jni(uint32_t guest, enum sr_marshal_handle_kind kind,
+    enum sr_marshal_lifetime lifetime, sr_marshal_handle_cleanup fallback, void *context);
 void *sr_marshal_handle_resolve(uint32_t guest, enum sr_marshal_handle_kind kind);
+uint32_t sr_marshal_handle_find(void *host, enum sr_marshal_handle_kind kind);
+void sr_marshal_handle_forget(void *host, enum sr_marshal_handle_kind kind);
 int sr_marshal_handle_release(uint32_t guest, enum sr_marshal_handle_kind kind);
 uint32_t sr_marshal_handle_global(uint32_t local, enum sr_marshal_handle_kind kind);
 void sr_marshal_local_frame_push(void);
@@ -85,6 +98,8 @@ size_t sr_marshal_handle_live_count(void);
  * Guest mutation of the view is rejected at the next boundary. */
 #define SR_MARSHAL_FILE_BYTES 84U
 SR_API uint32_t sr_rt_marshal_file_create(struct sr_marshal_frame *, void *host);
+SR_API uint32_t sr_rt_marshal_file_borrow(struct sr_marshal_frame *, void *host);
+SR_API int sr_rt_marshal_file_close(void *host);
 SR_API void *sr_rt_marshal_file_resolve(struct sr_marshal_frame *, uint32_t guest);
 SR_API void sr_rt_marshal_file_sync(struct sr_marshal_frame *, uint32_t guest);
 SR_API int sr_rt_marshal_file_release(struct sr_marshal_frame *, uint32_t guest);
@@ -212,69 +227,75 @@ enum sr_marshal_callback_kind {
     SR_CALLBACK_QSORT = 3,
 };
 
+#define SR_MARSHAL_IMPORTS(X) \
+    X(ACCEPT, accept) \
+    X(BIND, bind) \
+    X(CLOCK_GETTIME, clock_gettime) \
+    X(CONNECT, connect) \
+    X(EGL_GET_CONFIGS, eglGetConfigs) \
+    X(FGETS, fgets) \
+    X(FREAD, fread) \
+    X(FWRITE, fwrite) \
+    X(GETTIMEOFDAY, gettimeofday) \
+    X(FREEADDRINFO, freeaddrinfo) \
+    X(GETADDRINFO, getaddrinfo) \
+    X(GETHOSTBYADDR, gethostbyaddr) \
+    X(GETHOSTBYNAME, gethostbyname) \
+    X(GETPEERNAME, getpeername) \
+    X(GETPWUID, getpwuid) \
+    X(GETSOCKNAME, getsockname) \
+    X(MBRTOWC, mbrtowc) \
+    X(GMTIME_R, gmtime_r) \
+    X(PTHREAD_ATTR_DESTROY, pthread_attr_destroy) \
+    X(PTHREAD_ATTR_INIT, pthread_attr_init) \
+    X(PTHREAD_ATTR_SETDETACHSTATE, pthread_attr_setdetachstate) \
+    X(PTHREAD_ATTR_SETSTACKSIZE, pthread_attr_setstacksize) \
+    X(PTHREAD_COND_BROADCAST, pthread_cond_broadcast) \
+    X(PTHREAD_COND_DESTROY, pthread_cond_destroy) \
+    X(PTHREAD_COND_INIT, pthread_cond_init) \
+    X(PTHREAD_COND_SIGNAL, pthread_cond_signal) \
+    X(PTHREAD_COND_TIMEDWAIT, pthread_cond_timedwait) \
+    X(PTHREAD_COND_WAIT, pthread_cond_wait) \
+    X(PTHREAD_GETSPECIFIC, pthread_getspecific) \
+    X(PTHREAD_JOIN, pthread_join) \
+    X(PTHREAD_KEY_CREATE, pthread_key_create) \
+    X(PTHREAD_KEY_DELETE, pthread_key_delete) \
+    X(PTHREAD_KILL, pthread_kill) \
+    X(PTHREAD_MUTEX_DESTROY, pthread_mutex_destroy) \
+    X(PTHREAD_MUTEX_INIT, pthread_mutex_init) \
+    X(PTHREAD_MUTEX_LOCK, pthread_mutex_lock) \
+    X(PTHREAD_MUTEX_TRYLOCK, pthread_mutex_trylock) \
+    X(PTHREAD_MUTEX_UNLOCK, pthread_mutex_unlock) \
+    X(PTHREAD_MUTEXATTR_INIT, pthread_mutexattr_init) \
+    X(PTHREAD_MUTEXATTR_SETTYPE, pthread_mutexattr_settype) \
+    X(PTHREAD_ONCE, pthread_once) \
+    X(PTHREAD_SETSPECIFIC, pthread_setspecific) \
+    X(POLL, poll) \
+    X(QSORT, qsort) \
+    X(RECVMSG, recvmsg) \
+    X(SELECT, select) \
+    X(SEM_DESTROY, sem_destroy) \
+    X(SEM_INIT, sem_init) \
+    X(SEM_POST, sem_post) \
+    X(SEM_WAIT, sem_wait) \
+    X(SENDMSG, sendmsg) \
+    X(SETVBUF, setvbuf) \
+    X(STRFTIME, strftime) \
+    X(WRITEV, writev) \
+    X(WCRTOMB, wcrtomb) \
+    X(WCSFTIME, wcsftime) \
+    X(LSEEK, lseek) \
+    X(STRTOL, strtol) \
+    X(STRTOUL, strtoul) \
+    X(TIME, time) \
+    X(PTHREAD_SELF, pthread_self) \
+    X(GL_SHADER_SOURCE, glShaderSource)
+
 enum sr_marshal_operation {
-    SR_MARSHAL_OP_ACCEPT = 1,
-    SR_MARSHAL_OP_BIND,
-    SR_MARSHAL_OP_CLOCK_GETTIME,
-    SR_MARSHAL_OP_CONNECT,
-    SR_MARSHAL_OP_EGL_GET_CONFIGS,
-    SR_MARSHAL_OP_FGETS,
-    SR_MARSHAL_OP_FREAD,
-    SR_MARSHAL_OP_FWRITE,
-    SR_MARSHAL_OP_GETTIMEOFDAY,
-    SR_MARSHAL_OP_FREEADDRINFO,
-    SR_MARSHAL_OP_GETADDRINFO,
-    SR_MARSHAL_OP_GETHOSTBYADDR,
-    SR_MARSHAL_OP_GETHOSTBYNAME,
-    SR_MARSHAL_OP_GETPEERNAME,
-    SR_MARSHAL_OP_GETPWUID,
-    SR_MARSHAL_OP_GETSOCKNAME,
-    SR_MARSHAL_OP_MBRTOWC,
-    SR_MARSHAL_OP_GMTIME_R,
-    SR_MARSHAL_OP_PTHREAD_ATTR_DESTROY,
-    SR_MARSHAL_OP_PTHREAD_ATTR_INIT,
-    SR_MARSHAL_OP_PTHREAD_ATTR_SETDETACHSTATE,
-    SR_MARSHAL_OP_PTHREAD_ATTR_SETSTACKSIZE,
-    SR_MARSHAL_OP_PTHREAD_COND_BROADCAST,
-    SR_MARSHAL_OP_PTHREAD_COND_DESTROY,
-    SR_MARSHAL_OP_PTHREAD_COND_INIT,
-    SR_MARSHAL_OP_PTHREAD_COND_SIGNAL,
-    SR_MARSHAL_OP_PTHREAD_COND_TIMEDWAIT,
-    SR_MARSHAL_OP_PTHREAD_COND_WAIT,
-    SR_MARSHAL_OP_PTHREAD_GETSPECIFIC,
-    SR_MARSHAL_OP_PTHREAD_JOIN,
-    SR_MARSHAL_OP_PTHREAD_KEY_CREATE,
-    SR_MARSHAL_OP_PTHREAD_KEY_DELETE,
-    SR_MARSHAL_OP_PTHREAD_KILL,
-    SR_MARSHAL_OP_PTHREAD_MUTEX_DESTROY,
-    SR_MARSHAL_OP_PTHREAD_MUTEX_INIT,
-    SR_MARSHAL_OP_PTHREAD_MUTEX_LOCK,
-    SR_MARSHAL_OP_PTHREAD_MUTEX_TRYLOCK,
-    SR_MARSHAL_OP_PTHREAD_MUTEX_UNLOCK,
-    SR_MARSHAL_OP_PTHREAD_MUTEXATTR_INIT,
-    SR_MARSHAL_OP_PTHREAD_MUTEXATTR_SETTYPE,
-    SR_MARSHAL_OP_PTHREAD_ONCE,
-    SR_MARSHAL_OP_PTHREAD_SETSPECIFIC,
-    SR_MARSHAL_OP_POLL,
-    SR_MARSHAL_OP_QSORT,
-    SR_MARSHAL_OP_RECVMSG,
-    SR_MARSHAL_OP_SELECT,
-    SR_MARSHAL_OP_SEM_DESTROY,
-    SR_MARSHAL_OP_SEM_INIT,
-    SR_MARSHAL_OP_SEM_POST,
-    SR_MARSHAL_OP_SEM_WAIT,
-    SR_MARSHAL_OP_SENDMSG,
-    SR_MARSHAL_OP_SETVBUF,
-    SR_MARSHAL_OP_STRFTIME,
-    SR_MARSHAL_OP_WRITEV,
-    SR_MARSHAL_OP_WCRTOMB,
-    SR_MARSHAL_OP_WCSFTIME,
-    SR_MARSHAL_OP_LSEEK,
-    SR_MARSHAL_OP_STRTOL,
-    SR_MARSHAL_OP_STRTOUL,
-    SR_MARSHAL_OP_TIME,
-    SR_MARSHAL_OP_PTHREAD_SELF,
-    SR_MARSHAL_OP_GL_SHADER_SOURCE,
+    SR_MARSHAL_OP_ZERO = 0,
+#define SR_MARSHAL_ENUM(name, symbol) SR_MARSHAL_OP_##name,
+    SR_MARSHAL_IMPORTS(SR_MARSHAL_ENUM)
+#undef SR_MARSHAL_ENUM
 };
 
 /* Process-owner bridge used by generated per-importer host-call bodies. */
@@ -309,6 +330,10 @@ SR_API void *sr_rt_marshal_callback_bind(struct sr_marshal_frame *frame,
 SR_API void sr_rt_marshal_sync_errno(struct sr_marshal_frame *frame, int value);
 SR_API void sr_rt_marshal_dispatch(struct sr_marshal_frame *frame,
                                    uint32_t operation);
+/* Generated importer reads its native GOT on every invocation. The target
+ * receives host ABI arguments, and is never a guest pointer or trampoline. */
+SR_API void sr_rt_marshal_dispatch_import(struct sr_marshal_frame *frame,
+                                          uint32_t operation, void *target);
 
 #if defined(__cplusplus)
 }

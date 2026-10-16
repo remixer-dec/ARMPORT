@@ -10,7 +10,7 @@
 
 int sr_hle_lseek32(struct sr_hle_frame *frame, int descriptor, int32_t offset,
                    int whence, int32_t *result) {
-    off_t host = lseek(descriptor, offset, whence);
+    off_t host = SR_HOST_CALL(lseek)(descriptor, offset, whence);
     if (host == (off_t)-1) { sr_hle_sync_errno(frame, errno); return -1; }
     if (host < INT32_MIN || host > INT32_MAX) {
         errno = EOVERFLOW; sr_hle_sync_errno(frame, errno); return -1;
@@ -20,7 +20,7 @@ int sr_hle_lseek32(struct sr_hle_frame *frame, int descriptor, int32_t offset,
 }
 
 int sr_hle_time32(struct sr_hle_frame *frame, uint32_t result_guest, int32_t *result) {
-    time_t now = time(NULL);
+    time_t now = SR_HOST_CALL(time)(NULL);
     if (now == (time_t)-1) { sr_hle_sync_errno(frame, errno); return -1; }
     if (now < INT32_MIN || now > INT32_MAX) {
         errno = EOVERFLOW; sr_hle_sync_errno(frame, errno); return -1;
@@ -40,7 +40,7 @@ double sr_hle_difftime32(int32_t later, int32_t earlier) {
 
 int sr_hle_clock_gettime32(struct sr_hle_frame *frame, int clock_id, uint32_t result_guest) {
     struct timespec value;
-    if (clock_gettime(clock_id, &value) != 0) { sr_hle_sync_errno(frame, errno); return -1; }
+    if (SR_HOST_CALL(clock_gettime)(clock_id, &value) != 0) { sr_hle_sync_errno(frame, errno); return -1; }
     int status = sr_hle_timespec_from_host(frame, result_guest, &value);
     if (status != 0) { errno = status; sr_hle_sync_errno(frame, errno); return -1; }
     return 0;
@@ -48,7 +48,7 @@ int sr_hle_clock_gettime32(struct sr_hle_frame *frame, int clock_id, uint32_t re
 
 int sr_hle_gettimeofday32(struct sr_hle_frame *frame, uint32_t result_guest) {
     struct timeval value;
-    if (gettimeofday(&value, NULL) != 0) { sr_hle_sync_errno(frame, errno); return -1; }
+    if (SR_HOST_CALL(gettimeofday)(&value, NULL) != 0) { sr_hle_sync_errno(frame, errno); return -1; }
     int status = sr_hle_timeval_from_host(frame, result_guest, value.tv_sec, value.tv_usec);
     if (status != 0) { errno = status; sr_hle_sync_errno(frame, errno); return -1; }
     return 0;
@@ -77,7 +77,7 @@ int sr_hle_select32(struct sr_hle_frame *frame, int count, uint32_t read_guest,
         timeout = (struct timeval){.tv_sec = (time_t)seconds, .tv_usec = (suseconds_t)microseconds};
         timeout_pointer = &timeout;
     }
-    int result = select(count, read_set, write_set, except_set, timeout_pointer);
+    int result = SR_HOST_CALL(select)(count, read_set, write_set, except_set, timeout_pointer);
     if (result >= 0) {
         if (read_guest != 0) memcpy(frame->window + read_guest, &reads, sizeof(reads));
         if (write_guest != 0) memcpy(frame->window + write_guest, &writes, sizeof(writes));
@@ -93,7 +93,7 @@ int sr_hle_gmtime_r32(struct sr_hle_frame *frame, uint32_t time_guest, uint32_t 
     if (source == NULL) return -1;
     time_t value = *source;
     struct tm result;
-    if (gmtime_r(&value, &result) == NULL) { sr_hle_sync_errno(frame, errno); return -1; }
+    if (SR_HOST_CALL(gmtime_r)(&value, &result) == NULL) { sr_hle_sync_errno(frame, errno); return -1; }
     int status = sr_hle_tm_from_host(frame, tm_guest, &result);
     if (status != 0) { errno = status; sr_hle_sync_errno(frame, errno); return -1; }
     return 0;
@@ -107,6 +107,6 @@ uint32_t sr_hle_strftime32(struct sr_hle_frame *frame, uint32_t output_guest,
     struct tm value;
     if (output == NULL || format == NULL || sr_hle_tm_to_host(frame, tm_guest, &value) != 0)
         return 0;
-    size_t result = strftime(output, capacity, format, &value);
+    size_t result = SR_HOST_CALL(strftime)(output, capacity, format, &value);
     return result > UINT32_MAX ? 0 : (uint32_t)result;
 }

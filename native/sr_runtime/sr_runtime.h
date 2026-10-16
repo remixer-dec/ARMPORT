@@ -184,6 +184,9 @@ extern "C" {
 #define sr_runtime_set_svc_handler sr_rt_set_svc_handler
 #define sr_log sr_rt_log
 #define sr_log_set_level sr_rt_log_set_level
+#define sr_live_start sr_rt_live_start
+#define sr_live_swap sr_rt_live_swap
+#define sr_live_sample sr_rt_live_sample
 
 /* ---- Generated tables (SR-C5) --------------------------------------------- */
 
@@ -295,6 +298,9 @@ SR_API void *sr_rt_guest_to_host(uint32_t guest_address);
    addresses (SR-M1). */
 SR_API void *sr_rt_guest_entry(uint32_t guest_address);
 SR_API uint32_t sr_rt_host_to_guest(const void *host_pc);
+/* Register an ABI adapter, never a raw host API pointer. The returned ARM
+   callable token has immutable process lifetime and cannot alias source code. */
+SR_API uint32_t sr_rt_register_hostcall(void (*adapter)(void));
 
 /* ---- Window ---------------------------------------------------------------- */
 
@@ -503,6 +509,11 @@ struct sr_guest_spill {
 
 SR_API void sr_log(int level, const char *format, ...) __attribute__((format(printf, 2, 3)));
 SR_API void sr_log_set_level(int level);
+
+/* Observations count successful native swaps; sample heartbeat also covers stalls. */
+SR_API void sr_live_start(void);
+SR_API void sr_live_swap(uint32_t display, uint32_t surface, int succeeded);
+SR_API void sr_live_sample(void);
 
 /* ---- Entry stubs (sr_entry.S): referenced by translated code ------------------- */
 

@@ -77,6 +77,11 @@ struct sr_e2_adapter_backend {
 
 SR_API int sr_rt_trace_bind(const struct sr_e2_backend *backend);
 SR_API int sr_rt_trace_bind_adapters(const struct sr_e2_adapter_backend *backend);
+/* Internal cursor binding: selection and context capture share its lock.
+   Existing external backends retain eager context and their stable ABI. */
+__attribute__((visibility("hidden"))) int sr_e2_bind_deferred_adapters(
+    const struct sr_e2_adapter_backend *backend);
+__attribute__((visibility("hidden"))) void sr_e2_capture_context(struct sr_e2_call *call);
 SR_API int sr_rt_trace_ready(void);
 SR_API void sr_rt_trace_invoke(struct sr_e2_frame *frame, const struct sr_e2_meta *meta,
                                uint64_t host_return, uint32_t guest_return, uint64_t caller_fp,

@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <errno.h>
+#include <time.h>
 
 #define CHECK(value) do { if (!(value)) { \
     fprintf(stderr, "SR-D5 bridge check failed at line %d\n", __LINE__); return 1; \
@@ -16,6 +18,17 @@
 static uint8_t *window;
 static uint32_t heap_next = UINT32_C(0x00900000);
 static unsigned callback_calls;
+static unsigned record_activity_events;
+static unsigned private_directory_calls;
+int sr_rt_hle_set_private_directory(const char *path) {
+    CHECK(path!=NULL && strcmp(path,"/test/internal")==0);
+    ++private_directory_calls;return 0;
+}
+void sr_rt_log(int level,const char *format,...) { (void)level;(void)format; }
+int sr_rt_trace_record_activity(uint32_t event) {
+    if (event != (record_activity_events == 0 ? UINT32_MAX : UINT32_MAX-1)) return -1;
+    ++record_activity_events; return 0;
+}
 static unsigned local_ref_calls;
 static unsigned delete_ref_calls;
 static unsigned method_calls, lookup_calls, utf_releases;
@@ -23,8 +36,56 @@ static uint32_t activity_env, activity_vm;
 static uint32_t window_token, queue_token;
 static int native_window, native_queue;
 static int class_object, method_object, field_object, returned_object;
-static void *host_env;
+static void *host_env, *host_vm;
+static _Thread_local void *thread_env;
+static _Thread_local int detached;
+static _Thread_local int local_class;
+static unsigned global_retains, global_releases, pause_calls;
+static uint32_t activity_self;
+static int pause_id;
+static void *current_env(void) { return thread_env ? thread_env : host_env; }
 static int activity_jni_checks(uint32_t activity);
+static pthread_mutex_t creation_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t creation_cond = PTHREAD_COND_INITIALIZER;
+static pthread_t creation_worker;
+static uint32_t creation_activity, creation_running;
+static int creation_entered, creation_done, creation_waited, creation_observed;
+static void *creation_query(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&creation_lock);
+    creation_entered = 1;
+    pthread_cond_signal(&creation_cond);
+    pthread_mutex_unlock(&creation_lock);
+    creation_waited = sr_rt_export_activity_wait_created(creation_activity);
+    pthread_mutex_lock(&creation_lock);
+    creation_observed = creation_running;
+    creation_done = 1;
+    pthread_cond_signal(&creation_cond);
+    pthread_mutex_unlock(&creation_lock);
+    return NULL;
+}
+static int exercise_creation(uint32_t activity) {
+    /* Independent source lifecycle: worker ready before creator publishes
+       running. The bridge must wait without modifying the source value. */
+    CHECK(sr_rt_export_activity_wait_created(activity) == 0); /* creator */
+    CHECK(sr_rt_export_activity_wait_created(0) == -EINVAL);
+    CHECK(sr_rt_export_activity_wait_created(0x80000) == 0); /* unrelated */
+    creation_activity = activity;
+    CHECK(pthread_create(&creation_worker, NULL, creation_query, NULL) == 0);
+    pthread_mutex_lock(&creation_lock);
+    while (!creation_entered) pthread_cond_wait(&creation_cond, &creation_lock);
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_nsec += 50000000;
+    if (deadline.tv_nsec >= 1000000000) { ++deadline.tv_sec; deadline.tv_nsec -= 1000000000; }
+    int error = 0;
+    while (!creation_done && !error)
+        error = pthread_cond_timedwait(&creation_cond, &creation_lock, &deadline);
+    CHECK(error == ETIMEDOUT && !creation_done && creation_running == 0);
+    creation_running = 1;
+    pthread_mutex_unlock(&creation_lock);
+    return 0;
+}
 static int instance_field_checks(uint32_t clazz, uint32_t object, uint32_t method);
 static unsigned field_reads, field_writes, field_lookups;
 union field_value {
@@ -118,6 +179,8 @@ int sr_rt_call_guest(struct sr_guest_call *call) {
         return SR_CALL_OK;
     }
     if (call->target == IMAGE_BASE + 0x300) {
+        CHECK(record_activity_events == 1);
+        if (exercise_creation(call->arguments[0])) return SR_CALL_INDIRECT_MISS;
         if (activity_jni_checks(call->arguments[0]) != 0) return SR_CALL_INDIRECT_MISS;
         uint32_t callbacks;
         memcpy(&callbacks, window + call->arguments[0], 4);
@@ -167,8 +230,27 @@ static void fake_delete_local(void *env, void *object) {
     (void)env; (void)object; ++delete_ref_calls;
 }
 
+static void *fake_new_global(void *env, void *object) {
+    if (env != current_env()) abort();
+    ++global_retains;
+    return object == &local_class ? &class_object : object;
+}
+static void fake_delete_global(void *env, void *object) {
+    if (env != current_env() || object == &local_class) abort();
+    if (sr_marshal_handle_live_count() < 3) abort(); /* cleanup is outside the lock */
+    ++global_releases;
+}
+static void *fake_object_class(void *env, void *object) {
+    if (env != current_env() || object == NULL) abort();
+    return &local_class; /* This reference is only valid on the creating thread. */
+}
+static int32_t fake_get_vm(void *env, void **vm) {
+    if (env != current_env()) abort();
+    *vm = host_vm; return 0;
+}
+
 static void *fake_find_class(void *env, const char *name) {
-    if (env != host_env) abort();
+    if (env != current_env()) abort();
     if (strcmp(name, "[Ljava/lang/Object;") == 0) return &array_classes[8];
     if (name[0] == '[' && name[1] != 0 && name[2] == 0) {
         const char *type = strchr(array_types, name[1]);
@@ -178,17 +260,17 @@ static void *fake_find_class(void *env, const char *name) {
     return &class_object;
 }
 static uint8_t fake_instance(void *env, void *object, void *clazz) {
-    if (env != host_env) abort();
+    if (env != current_env()) abort();
     for (unsigned i = 0; i < 9; ++i)
         if (clazz == &array_classes[i]) return object == &arrays[i];
     abort();
 }
 static uint8_t fake_exception(void *env) {
-    if (env != host_env) abort();
+    if (env != current_env()) abort();
     return java_exception;
 }
 static int32_t fake_array_length(void *env, void *object) {
-    if (env != host_env || java_exception) abort();
+    if (env != current_env() || java_exception) abort();
     for (unsigned i = 0; i < 9; ++i) if (object == &arrays[i]) {
         ++array_lengths; return arrays[i].length;
     }
@@ -196,14 +278,14 @@ static int32_t fake_array_length(void *env, void *object) {
 }
 #define ARRAY_HOST_REGION(index, native_type, label) \
     static void fake_array_get_##label(void *env, void *object, int32_t start, int32_t count, native_type *buf) { \
-        if (env != host_env || object != &arrays[index] || java_exception || \
+        if (env != current_env() || object != &arrays[index] || java_exception || \
             (uintptr_t)buf % _Alignof(native_type)) abort(); \
         ++array_reads; \
         if (start < 0 || count < 0 || (int64_t)start + count > arrays[index].length) { java_exception = 1; return; } \
         memcpy(buf, arrays[index].data.bytes + start * sizeof(native_type), count * sizeof(native_type)); \
     } \
     static void fake_array_set_##label(void *env, void *object, int32_t start, int32_t count, native_type *buf) { \
-        if (env != host_env || object != &arrays[index] || java_exception || \
+        if (env != current_env() || object != &arrays[index] || java_exception || \
             (uintptr_t)buf % _Alignof(native_type)) abort(); \
         ++array_writes; \
         if (start < 0 || count < 0 || (int64_t)start + count > arrays[index].length) { java_exception = 1; return; } \
@@ -219,22 +301,25 @@ ARRAY_HOST_REGION(6, float, f)
 ARRAY_HOST_REGION(7, double, d)
 #undef ARRAY_HOST_REGION
 static void *fake_lookup(void *env, void *clazz, const char *name, const char *descriptor) {
-    if (env != host_env || clazz != &class_object || *name == 0 || *descriptor == 0) abort();
+    if (env != current_env() || clazz != &class_object || *name == 0 || *descriptor == 0) abort();
     ++lookup_calls;
+    if (strcmp(name, "pause_app") == 0) return &pause_id;
     if (strcmp(name, "void_empty") == 0) return &void_empty_id;
     if (strcmp(name, "void_args") == 0) return &void_args_id;
     return strcmp(name, "FIELD") == 0 ? &field_object : &method_object;
 }
 union test_jvalue { uint64_t bits; int32_t i; int64_t j; float f; double d; void *l; };
 static void *fake_call_a(void *env, void *object, void *method, const union test_jvalue *args) {
-    if (env != host_env || object == NULL || method != &method_object) abort();
+    if (env != current_env() || object == NULL || method != &method_object) abort();
     if (args[0].i != -123 || args[1].j != INT64_C(0x1234567887654321) ||
         args[2].f != 1.25f || args[3].d != -2.5 || args[4].l != &class_object) abort();
     ++method_calls;
     return &returned_object;
 }
 static void fake_void_a(void *env, void *object, void *method, const union test_jvalue *args) {
-    if (env != host_env || object != &returned_object) abort();
+    if (env != current_env()) abort();
+    if (method == &pause_id) { if (object == NULL) abort(); ++pause_calls; return; }
+    if (object != &returned_object) abort();
     if (method == &void_args_id) {
         if (args[0].i != -123 || args[1].j != INT64_C(0x1234567887654321) ||
             args[2].f != 1.25f || args[3].d != -2.5 || args[4].l != &class_object) abort();
@@ -243,11 +328,11 @@ static void fake_void_a(void *env, void *object, void *method, const union test_
     if (method == &void_empty_id) java_exception = 1;
 }
 static void *fake_static_field(void *env, void *clazz, void *field) {
-    if (env != host_env || clazz != &class_object || field != &field_object) abort();
+    if (env != current_env() || clazz != &class_object || field != &field_object) abort();
     return &returned_object;
 }
 static void *fake_field_lookup(void *env, void *clazz, const char *name, const char *sig) {
-    if (env != host_env || clazz != &class_object) abort();
+    if (env != current_env() || clazz != &class_object) abort();
     ++field_lookups;
     if (strcmp(name, "missing") == 0) return NULL;
     const char *type = strchr(field_types, *sig == '[' ? 'L' : *sig);
@@ -256,11 +341,11 @@ static void *fake_field_lookup(void *env, void *clazz, const char *name, const c
 }
 #define FIELD_HOST_ACCESS(index, member, native_type) \
     static native_type fake_get_##member(void *env, void *object, void *field) { \
-        if (env != host_env || object != &returned_object || field != &field_ids[index]) abort(); \
+        if (env != current_env() || object != &returned_object || field != &field_ids[index]) abort(); \
         ++field_reads; return field_values[index].member; \
     } \
     static void fake_set_##member(void *env, void *object, void *field, native_type value) { \
-        if (env != host_env || object != &returned_object || field != &field_ids[index]) abort(); \
+        if (env != current_env() || object != &returned_object || field != &field_ids[index]) abort(); \
         ++field_writes; field_values[index].member = value; \
     }
 FIELD_HOST_ACCESS(0, l, void *)
@@ -275,25 +360,27 @@ FIELD_HOST_ACCESS(8, d, double)
 #undef FIELD_HOST_ACCESS
 static const char *fake_utf(void *env, void *string, uint8_t *copy) {
     (void)copy;
-    if (env != host_env || string != &returned_object) abort();
+    if (env != current_env() || string != &returned_object) abort();
     return "independent UTF bytes";
 }
 static void fake_release_utf(void *env, void *string, const char *bytes) {
-    if (env != host_env || string != &returned_object || strcmp(bytes, "independent UTF bytes") != 0) abort();
+    if (env != current_env() || string != &returned_object || strcmp(bytes, "independent UTF bytes") != 0) abort();
     ++utf_releases;
 }
 static int32_t fake_get_env(void *vm, void **env, int32_t version) {
     (void)vm;
     if (version != 0x10006) { *env = NULL; return -3; }
-    *env = host_env;
+    if (detached) { *env = NULL; return -2; }
+    *env = current_env();
     return 0;
 }
 static int32_t fake_attach(void *vm, void **env, void *args) {
     (void)vm; (void)args;
-    *env = host_env;
+    detached = 0;
+    *env = current_env();
     return 0;
 }
-static int32_t fake_detach(void *vm) { (void)vm; return 0; }
+static int32_t fake_detach(void *vm) { (void)vm; detached = 1; return 0; }
 
 static uint32_t get32(uint32_t address) { uint32_t value; memcpy(&value, window + address, 4); return value; }
 static void put64(uint32_t address, uint64_t value) { memcpy(window + address, &value, 8); }
@@ -472,6 +559,7 @@ static int instance_field_checks(uint32_t clazz, uint32_t object, uint32_t metho
 }
 
 static int activity_jni_checks(uint32_t activity) {
+    activity_self = get32(activity + 12);
     activity_env = get32(activity + 8);
     activity_vm = get32(activity + 4);
     CHECK(sr_rt_window_readable(activity_env, 4) && sr_rt_window_readable(activity_vm, 4));
@@ -573,16 +661,65 @@ static int activity_jni_checks(uint32_t activity) {
     return 0;
 }
 
+/* Both attached threads receive the same guest facade, but native JNI must
+ * always see the actual caller's environment and global reference backing. */
+static void *jni_consumer(void *arg) {
+    uint32_t clazz = *(uint32_t *)arg;
+    void **table = *(void ***)host_env;
+    thread_env = &table; detached = 1;
+    struct sr_marshal_frame f = {.window=window, .core={activity_env, clazz, 0x78000, 0x78100}};
+    sr_rt_export_jni_dispatch(&f, 33);
+    if (f.status != SR_TRAP_HANDLE_INVALID) return (void *)1;
+    f.status=0; f.core[0]=activity_vm; f.core[1]=0x78200; f.core[2]=0;
+    sr_rt_export_jni_dispatch(&f, 263);
+    if (f.status || f.result[0] || get32(0x78200)!=activity_env) return (void *)1;
+    strcpy((char *)window+0x78000,"pause_app"); strcpy((char *)window+0x78100,"()V");
+    f.core[0]=activity_env+4; f.core[1]=clazz; f.core[2]=0x78000; f.core[3]=0x78100;
+    sr_rt_export_jni_dispatch(&f,33);
+    if (f.status!=SR_TRAP_HANDLE_INVALID) return (void *)1;
+    f.status=0; f.core[0]=activity_env;
+    sr_rt_export_jni_dispatch(&f,33);
+    if (f.status || !f.result[0]) return (void *)1;
+    f.core[1]=activity_self; f.core[2]=f.result[0];
+    sr_rt_export_jni_dispatch(&f,61);
+    if (f.status || pause_calls!=1) return (void *)1;
+    f.core[0]=activity_vm;
+    sr_rt_export_jni_dispatch(&f,261);
+    if (f.status || f.result[0]) return (void *)1;
+    return NULL;
+}
+
 static void *jni_worker(void *arg) {
     (void)arg;
+    void **table = *(void ***)host_env;
+    thread_env = &table; detached = 1;
     struct sr_marshal_frame f = {.window = window, .core = {activity_vm, 0x75000, 0}};
     sr_rt_export_jni_dispatch(&f, 260);
     if (f.status != 0 || f.result[0] != 0) return (void *)1;
     uint32_t env = get32(0x75000);
-    if (env == 0 || env == activity_env) return (void *)1;
+    if (env == 0 || env != activity_env) return (void *)1;
     f.core[0] = env; f.core[1] = 0x70000;
     sr_rt_export_jni_dispatch(&f, 6); if (f.status != 0) return (void *)1;
+    f.core[1]=activity_self; sr_rt_export_jni_dispatch(&f,31);
+    if (f.status || !f.result[0]) return (void *)1;
+    uint32_t clazz=f.result[0];
+    f.core[1]=clazz; sr_rt_export_jni_dispatch(&f,21);
+    if (f.status || !f.result[0]) return (void *)1;
+    uint32_t global=f.result[0];
+    f.core[1]=global; sr_rt_export_jni_dispatch(&f,23);
+    if (f.status!=SR_TRAP_HANDLE_INVALID) return (void *)1;
+    f.status=0; sr_rt_export_jni_dispatch(&f,22);
+    if (f.status || sr_marshal_handle_resolve(global,SR_HANDLE_JCLASS)!=NULL) return (void *)1;
+    pthread_t consumer; void *result;
+    if (pthread_create(&consumer,NULL,jni_consumer,&clazz) ||
+        pthread_join(consumer,&result) || result) return (void *)1;
+    if (sr_marshal_handle_resolve(clazz,SR_HANDLE_JCLASS)!=&class_object) return (void *)1;
+    /* Local/global deletes cannot retire the other kind of reference. */
+    f.core[1]=clazz; sr_rt_export_jni_dispatch(&f,22);
+    if (f.status!=SR_TRAP_HANDLE_INVALID) return (void *)1;
+    f.status=0;
     f.core[0] = activity_vm; sr_rt_export_jni_dispatch(&f, 261);
+    if (sr_marshal_handle_resolve(clazz,SR_HANDLE_JCLASS)!=NULL) return (void *)1;
     if (f.status != 0 || f.result[0] != 0) return (void *)1;
     f.core[0] = env; f.core[1] = 0x70000;
     sr_rt_export_jni_dispatch(&f, 6);
@@ -621,7 +758,16 @@ int main(void) {
     CHECK(window != NULL);
     sr_marshal_handles_reset();
     void *jni[232] = {0};
+    jni[21] = (void *)fake_new_global;
+    jni[22] = (void *)fake_delete_global;
     jni[23] = (void *)fake_delete_local;
+    jni[31] = (void *)fake_object_class;
+    jni[219] = (void *)fake_get_vm;
+    void *vm_functions[8] = {0};
+    vm_functions[4] = vm_functions[7] = (void *)fake_attach;
+    vm_functions[5] = (void *)fake_detach; vm_functions[6] = (void *)fake_get_env;
+    void **vm_table = vm_functions;
+    host_vm = &vm_table;
     jni[25] = (void *)fake_new_local;
     jni[230] = (void *)fake_address;
     jni[231] = (void *)fake_capacity;
@@ -631,7 +777,7 @@ int main(void) {
     struct fake_buffer buffer = {{0, 1, 2, 3, 4}};
     CHECK(sr_rt_export_jni(&tables, 0x100, SR_D5_JNI_INFO, env, &buffer, 7,
                            slots, 5) == 107);
-    CHECK(local_ref_calls == 1 && delete_ref_calls == 1);
+    CHECK(local_ref_calls == 1 && delete_ref_calls == 1 && global_retains == 1 && global_releases == 1);
     CHECK(sr_rt_export_jni(&tables, 0x200, SR_D5_JNI_PROCESS, env, &buffer,
                            (uintptr_t)&buffer, slots, 5) == 202);
     CHECK(buffer.bytes[3] == (uint8_t)(3 ^ 0x5a));
@@ -639,7 +785,7 @@ int main(void) {
 
     struct host_callbacks callbacks = {0};
     jni[6] = (void *)fake_find_class;
-    jni[21] = (void *)fake_new_local;
+
     jni[33] = (void *)fake_lookup;
     jni[34] = jni[35] = jni[36] = (void *)fake_call_a;
     jni[61] = jni[62] = jni[63] = (void *)fake_void_a;
@@ -662,10 +808,6 @@ int main(void) {
         (void *)fake_array_set_c, (void *)fake_array_set_s, (void *)fake_array_set_i,
         (void *)fake_array_set_j, (void *)fake_array_set_f, (void *)fake_array_set_d};
     for (unsigned i = 0; i < 8; ++i) { jni[199 + i] = region_get[i]; jni[207 + i] = region_set[i]; }
-    void *vm_functions[8] = {0};
-    vm_functions[4] = vm_functions[7] = (void *)fake_attach;
-    vm_functions[5] = (void *)fake_detach; vm_functions[6] = (void *)fake_get_env;
-    void **vm_table = vm_functions;
     struct host_activity activity = {
         .callbacks = &callbacks, .vm = &vm_table, .env = env,
         .clazz = &buffer, .asset_manager = &callbacks,
@@ -675,6 +817,12 @@ int main(void) {
     const uint8_t saved[] = {1, 2, 3, 4};
     sr_rt_export_activity_jni(&tables, 0x300, &activity, saved, sizeof(saved),
                               activity_slots, sizeof(activity_slots) / sizeof(activity_slots[0]));
+    CHECK(record_activity_events == 2);
+    CHECK(private_directory_calls==1);
+    CHECK(pthread_join(creation_worker, NULL) == 0);
+    CHECK(creation_waited == 1 && creation_observed == 1);
+    creation_running = 0; /* later source shutdown must remain stopped */
+    CHECK(sr_rt_export_activity_wait_created(creation_activity) == 0 && creation_running == 0);
     CHECK(activity.instance == window + 0x123400);
     CHECK(callbacks.onStart != NULL);
     callbacks.onStart(&activity);
@@ -707,7 +855,8 @@ int main(void) {
     ((void (*)(struct host_activity *))callbacks.slots[4])(&activity);
     CHECK(sr_marshal_handle_resolve(window_token, SR_HANDLE_ANATIVE_WINDOW) == NULL);
     CHECK(sr_marshal_handle_resolve(queue_token, SR_HANDLE_AINPUT_QUEUE) == NULL);
+    CHECK(global_retains == global_releases && pause_calls == 1);
     free(window);
-    puts("SR-D5 runtime bridge gate PASS: cases=6");
+    puts("SR-D5 runtime bridge gate PASS: cases=7 (includes cross-thread JNI handoff)");
     return 0;
 }

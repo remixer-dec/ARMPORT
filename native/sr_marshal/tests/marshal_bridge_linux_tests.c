@@ -32,7 +32,9 @@ int sr_rt_window_writable(uint32_t address, uint32_t size) {
 }
 void *sr_rt_window_base(void) { return memory; }
 struct sr_thread_context *sr_rt_thread_context_current(void) { return &context; }
+struct sr_thread_context *sr_rt_thread_context_create(uint32_t size) { (void)size; return &context; }
 int sr_rt_capture_host_errno(void) { return errno; }
+void sr_rt_log(int level, const char *format, ...) { (void)level; (void)format; }
 
 uint32_t sr_rt_heap_malloc(uint64_t size) {
     if (size == 0) size = 1;
@@ -59,7 +61,7 @@ int sr_rt_call_guest(struct sr_guest_call *call) {
     return SR_CALL_OK;
 }
 
-uint32_t eglGetConfigs(void *display, void **configs, int32_t capacity, int32_t *count) {
+SR_API uint32_t eglGetConfigs(void *display, void **configs, int32_t capacity, int32_t *count) {
     if (display == NULL || count == NULL) return 0;
     *count = 2;
     if (configs != NULL && capacity > 0) configs[0] = (void *)(uintptr_t)0xabc0;
@@ -279,6 +281,14 @@ static int test_file_views(void) {
     CHECK(f.status==0 && view && sr_rt_window_readable(view,SR_MARSHAL_FILE_BYTES));
     f=frame(); FILE *host=sr_rt_marshal_file_resolve(&f,view);
     CHECK(f.status==0 && host!=NULL);
+    /* Mod resource codecs use the generic family API, while translated
+       stdio creates FILE views. Both directions must preserve this address. */
+    f=frame(); CHECK(sr_rt_marshal_handle_resolve(&f,view,SR_HANDLE_FILE)==host && !f.status);
+    for (unsigned i=0; i<100; ++i) {
+        f=frame(); CHECK(sr_rt_marshal_handle_create(&f,host,SR_HANDLE_FILE,SR_LIFETIME_BORROWED)==view && !f.status);
+    }
+    f=frame(); CHECK(sr_rt_marshal_handle_resolve(&f,0,SR_HANDLE_FILE)==NULL && !f.status);
+    CHECK(sr_rt_marshal_handle_create(&f,NULL,SR_HANDLE_FILE,SR_LIFETIME_BORROWED)==0 && !f.status);
     int16_t descriptor; memcpy(&descriptor,memory+view+14,2);
     CHECK(descriptor==fileno(host));
     /* Independent libc read using the descriptor the source LDRSH observes. */
@@ -317,6 +327,31 @@ static int test_file_views(void) {
     CHECK(f.status==0 && f.result[0]==0);
     f=frame(); CHECK(sr_rt_marshal_file_resolve(&f,view)==NULL && f.status==SR_TRAP_HANDLE_INVALID);
     unlink(path);
+
+    /* Native producers obtain checked views too. Closing in native mod code
+       retires views and old opaque aliases before libc recycles FILE*. */
+    host=tmpfile(); CHECK(host!=NULL);
+    f=frame(); view=sr_rt_marshal_handle_create(&f,host,SR_HANDLE_FILE,SR_LIFETIME_BORROWED);
+    CHECK(view && !f.status && sr_rt_window_readable(view,SR_MARSHAL_FILE_BYTES));
+    uint32_t alias=sr_marshal_handle_create(host,SR_HANDLE_FILE,SR_LIFETIME_OWNED);
+    CHECK(alias && sr_rt_marshal_file_close(host)==0);
+    CHECK(sr_marshal_handle_resolve(alias,SR_HANDLE_FILE)==NULL);
+    f=frame(); CHECK(sr_rt_marshal_handle_resolve(&f,view,SR_HANDLE_FILE)==NULL && f.status==SR_TRAP_HANDLE_INVALID);
+    host=tmpfile(); CHECK(host!=NULL);
+    alias=sr_marshal_handle_create(host,SR_HANDLE_FILE,SR_LIFETIME_OWNED);
+    f=frame(); CHECK(sr_rt_marshal_handle_create(&f,host,SR_HANDLE_FILE,SR_LIFETIME_BORROWED)==alias && !f.status);
+    CHECK(sr_rt_marshal_file_close(host)==0 && sr_marshal_handle_resolve(alias,SR_HANDLE_FILE)==NULL);
+    /* Older generated consumers release through the generic family API. */
+    for (unsigned legacy=0; legacy<2; ++legacy) {
+        host=tmpfile(); CHECK(host!=NULL);
+        f=frame(); view=sr_rt_marshal_handle_create(&f,host,SR_HANDLE_FILE,SR_LIFETIME_BORROWED);
+        CHECK(view && !f.status);
+        alias=sr_marshal_handle_create(host,SR_HANDLE_FILE,SR_LIFETIME_OWNED);
+        CHECK(alias && fclose(host)==0);
+        f=frame(); CHECK(sr_rt_marshal_handle_release(&f,legacy ? alias : view,SR_HANDLE_FILE)==0 && !f.status);
+        f=frame(); CHECK(sr_rt_marshal_handle_resolve(&f,view,SR_HANDLE_FILE)==NULL && f.status==SR_TRAP_HANDLE_INVALID);
+        CHECK(sr_marshal_handle_resolve(alias,SR_HANDLE_FILE)==NULL);
+    }
 
     /* fdopen exposes the same independently allocated OS descriptor. */
     source_fd=open("/dev/null",O_RDONLY); CHECK(source_fd>=0);
@@ -360,6 +395,8 @@ static int test_file_views(void) {
     int high_fd=fcntl(source_fd,F_DUPFD,INT16_MAX+1); close(source_fd);
     if (high_fd>=0) {
         host=fdopen(high_fd,"r"); CHECK(host!=NULL);
+        f=frame(); CHECK(sr_rt_marshal_handle_create(&f,host,SR_HANDLE_FILE,SR_LIFETIME_BORROWED)==0 && f.status==SR_TRAP_HANDLE_INVALID);
+        CHECK(fcntl(high_fd,F_GETFD)>=0); /* Failed borrowing never closes the caller's stream. */
         f=frame(); CHECK(sr_rt_marshal_file_create(&f,host)==0 && f.status==SR_TRAP_HANDLE_INVALID);
         CHECK(fcntl(high_fd,F_GETFD)==-1 && errno==EBADF);
     }
@@ -460,7 +497,7 @@ static size_t shader_bytes_size;
 
 /* Independent native ABI callee: it accepts real pointer-width arrays and
  * applies the GL length rules directly, without guest marshalling helpers. */
-void glShaderSource(uint32_t shader, int32_t count, const char *const *strings, const int32_t *lengths) {
+SR_API void glShaderSource(uint32_t shader, int32_t count, const char *const *strings, const int32_t *lengths) {
     if (shader != 19) abort();
     ++shader_calls; shader_count=count; shader_has_lengths=lengths!=NULL; shader_bytes_size=0;
     for (int32_t i=0;i<count;++i) {
@@ -649,6 +686,10 @@ int main(void) {
 #endif
 #ifdef SR_TEST_ERROR_STRINGS
     CHECK(test_error_strings() == 0);
+#endif
+#ifdef SR_TEST_CALLER_IMPORTS
+    extern void sr_test_caller_imports(uint8_t *, struct sr_thread_context *);
+    sr_test_caller_imports(memory, &context);
 #endif
     puts("SR-D4 Linux marshal bridge gate PASS");
     return 0;

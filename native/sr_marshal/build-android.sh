@@ -36,7 +36,7 @@ fmod=$kit/libfmodex_so
 mbexp=$kit/libMBExpMobile_so
 "$clang" -std=c11 $flags -shared -fuse-ld=lld \
     "$fmod/sr_thunks.c" "$fmod/sr_thunks.S" "$fmod/sr_trampolines.c" "$fmod/sr_marshal_calls.c" \
-    "$hle/sr_hle_core.c" "$hle/sr_hle_format.c" "$hle/sr_hle_syscall.c" "$hle/sr_hle_thread.c" "$hle/sr_hle_width.c" \
+    "$hle/sr_hle_core.c" "$hle/sr_hle_format.c" "$hle/sr_hle_syscall.c" "$hle/sr_hle_thread.c" "$hle/sr_hle_width.c" "$hle/sr_opensl.c" "$hle/sr_opensl.S" \
     "$marshal/sr_marshal_activity.c" "$marshal/sr_marshal_bridge.c" "$marshal/sr_marshal_handle.c" \
     "$marshal/sr_marshal_jni.c" "$marshal/sr_marshal_wide.c" "$marshal/sr_marshal_file.c" \
     -pthread -ldl -Wl,-soname,libfmodex.so -Wl,-z,max-page-size=16384 -Wl,--build-id=none \

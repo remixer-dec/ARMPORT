@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Isolated package; engine-facing Java class and fullscreen frontend are preserved. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.armport.reference.warband" android:versionCode="71"
+    android:versionName="1.071-sr-plain-reference" android:installLocation="auto">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="29" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+    <application android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+        android:label="ARMport Warband reference" android:allowBackup="false"
+        android:hardwareAccelerated="true" android:extractNativeLibs="true"
+        android:requestLegacyExternalStorage="true">
+        <activity android:name="com.taleworlds.mbwarband.MBNativeActivity"
+            android:exported="true" android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|uiMode|density|navigation|keyboard">
+            <meta-data android:name="android.app.lib_name" android:value="sr_e1_trace" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

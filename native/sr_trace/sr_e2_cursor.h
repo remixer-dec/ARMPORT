@@ -46,6 +46,11 @@ SR_API struct sr_e2_cursor *sr_rt_trace_cursor_open(
     const struct sr_e2_cursor_hooks *);
 /* Validates the ENTIRE predeclared table before publishing a backend. */
 SR_API int sr_rt_trace_cursor_bind(struct sr_e2_cursor *);
+/* Record-only activity scope, armed before any guest execution. Constructors
+   execute live without consuming samples; only a real ENTER starts recording.
+   Reference replay cannot use this scope to evade any required rows. */
+__attribute__((visibility("hidden"))) int sr_e2_cursor_arm_activity(struct sr_e2_cursor *);
+__attribute__((visibility("hidden"))) int sr_e2_cursor_arm_activity_value(struct sr_e2_cursor *, uint32_t);
 /* Whole-table static execution policy, installed before bind. Selected APIs
    with real callbacks/blocking/resource effects may execute the original live
    thunk and MUST verify their actual completion in hooks->complete. A bit is
@@ -68,5 +73,9 @@ SR_API int sr_rt_trace_cursor_event(struct sr_e2_cursor *, uint32_t guest_thread
                                    uint32_t event, uint32_t value);
 /* Guest threads must be quiescent. Backend storage outlives the process. */
 SR_API int sr_rt_trace_cursor_finish(struct sr_e2_cursor *);
+/* Record-only cutoff: new calls pass through; already recorded calls drain
+   before finalization. Timeout/failure preserves a rejected capture. Replay
+   sessions cannot use this API to evade missing-call or completion checks. */
+SR_API int sr_rt_trace_cursor_freeze_recording(struct sr_e2_cursor *, uint32_t timeout_ms);
 SR_API const char *sr_rt_trace_cursor_error(const struct sr_e2_cursor *);
 #endif

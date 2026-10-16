@@ -18,6 +18,12 @@
 #define SR_D5_CALLBACK_BYTES 64U
 #define SR_D5_JNI_BYTES 1024U
 
+/* Only a record-only diagnostic owner supplies this lifecycle observer. */
+extern int sr_rt_trace_record_activity(uint32_t) __attribute__((weak));
+/* Export-only hosts need no HLE provider. Integrated hosts pin their private
+ * storage before initializers or guest worker threads can open virtual files. */
+extern int sr_rt_hle_set_private_directory(const char *) __attribute__((weak));
+
 struct sr_d5_host_activity;
 
 struct sr_d5_host_callbacks {
@@ -90,18 +96,46 @@ struct sr_d5_activity_state {
     uint32_t queue_handle;
     struct sr_activity_callback_state callbacks;
     int live;
+    int creating;
+    pthread_t creator;
 };
 
 static struct sr_d5_activity_state sr_d5_activities[SR_D5_ACTIVITY_CAPACITY];
 static pthread_mutex_t sr_d5_activity_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sr_d5_activity_created = PTHREAD_COND_INITIALIZER;
+
+int sr_rt_export_activity_wait_created(uint32_t guest_activity) {
+    if (guest_activity == 0) return -EINVAL;
+    pthread_mutex_lock(&sr_d5_activity_lock);
+    struct sr_d5_activity_state *state = NULL;
+    for (unsigned i = 0; i < SR_D5_ACTIVITY_CAPACITY; ++i) {
+        if (sr_d5_activities[i].live && sr_d5_activities[i].guest_activity == guest_activity) {
+            state = &sr_d5_activities[i];
+            break;
+        }
+    }
+    int waited = 0;
+    if (state != NULL && state->creating && !pthread_equal(state->creator, pthread_self())) {
+        while (state->live && state->guest_activity == guest_activity && state->creating) {
+            int error = pthread_cond_wait(&sr_d5_activity_created, &sr_d5_activity_lock);
+            if (error != 0) { waited = -error; break; }
+            waited = 1;
+        }
+        if (!state->live || state->guest_activity != guest_activity) waited = -ECANCELED;
+    }
+    pthread_mutex_unlock(&sr_d5_activity_lock);
+    return waited;
+}
 
 struct sr_d5_jni_state {
     void *env;
+    void *vm;
     uint32_t guest_env;
     uint32_t guest_vm;
     uint32_t allocation;
     uint32_t direct_token;
     uint32_t direct_guest;
+    unsigned attached;
 };
 
 static _Thread_local struct sr_d5_jni_state sr_d5_jni;
@@ -309,6 +343,7 @@ static int sr_d5_activity_invoke(struct sr_d5_activity_state *state,
     uint32_t arguments[4] = {state->guest_activity, argument, 0, 0};
     struct sr_d5_jni_state previous = sr_d5_jni;
     sr_d5_jni = (struct sr_d5_jni_state){.env = state->host->env,
+        .vm = state->host->vm,
         .guest_env = state->guest_env, .guest_vm = state->guest_vm};
     sr_marshal_local_frame_push();
     int status = sr_d5_call_target(state->tables, target, arguments, result);
@@ -367,6 +402,7 @@ static void sr_d5_callback_simple(struct sr_d5_host_activity *activity, unsigned
         sr_rt_heap_free(state->allocation);
         pthread_mutex_lock(&sr_d5_activity_lock);
         memset(state, 0, sizeof(*state));
+        pthread_cond_broadcast(&sr_d5_activity_created);
         pthread_mutex_unlock(&sr_d5_activity_lock);
     }
 }
@@ -417,6 +453,10 @@ void sr_rt_export_activity_jni(const struct sr_runtime_tables *tables,
                            const void *saved_state, size_t saved_state_size,
                            const struct sr_d5_jni_slot *slots, uint32_t slot_count) {
     struct sr_d5_host_activity *activity = activity_pointer;
+    if (activity!=NULL && activity->internal_data!=NULL && sr_rt_hle_set_private_directory) {
+        int error=sr_rt_hle_set_private_directory(activity->internal_data);
+        if (error) sr_rt_log(SR_LOG_WARN,"HLE private snapshot directory unavailable: error=%d",error);
+    }
     if (activity == NULL || activity->callbacks == NULL || saved_state_size > UINT32_MAX ||
         (saved_state_size != 0 && saved_state == NULL) || sr_rt_enter(tables) != 0)
         sr_d5_fail();
@@ -433,6 +473,10 @@ void sr_rt_export_activity_jni(const struct sr_runtime_tables *tables,
        attachment allocation and must not be freed by a nested VM call. */
     sr_d5_jni.allocation = 0;
     if (sr_d5_activity_guest_copy(state) != 0) sr_d5_fail();
+    pthread_mutex_lock(&sr_d5_activity_lock);
+    state->creator = pthread_self();
+    state->creating = 1;
+    pthread_mutex_unlock(&sr_d5_activity_lock);
     sr_marshal_local_frame_push();
     uint32_t guest_state = 0;
     if (saved_state_size != 0) {
@@ -445,7 +489,9 @@ void sr_rt_export_activity_jni(const struct sr_runtime_tables *tables,
         state->guest_activity, guest_state, (uint32_t)saved_state_size, 0,
     };
     uint32_t result[2];
+    if (sr_rt_trace_record_activity && sr_rt_trace_record_activity(UINT32_C(0xffffffff))) sr_d5_fail();
     if (sr_d5_call(tables, target_rva, arguments, result) != 0) sr_d5_fail();
+    if (sr_rt_trace_record_activity && sr_rt_trace_record_activity(UINT32_C(0xfffffffe))) sr_d5_fail();
 #if defined(__ANDROID__)
     /* Record the actual guest return, rather than treating am start as proof. */
     __android_log_write(ANDROID_LOG_INFO, "armport-sr", "NativeActivity guest onCreate returned");
@@ -454,12 +500,51 @@ void sr_rt_export_activity_jni(const struct sr_runtime_tables *tables,
     sr_d5_jni = previous;
     if (guest_state != 0) sr_rt_heap_free(guest_state);
     sr_d5_activity_refresh(state);
+    pthread_mutex_lock(&sr_d5_activity_lock);
+    state->creating = 0;
+    pthread_cond_broadcast(&sr_d5_activity_created);
+    pthread_mutex_unlock(&sr_d5_activity_lock);
 }
 
 static void *sr_d5_jni_function(void *env, uint32_t slot) {
     if (env == NULL) return NULL;
     void *const *table = *(void *const *const *)env;
     return table == NULL ? NULL : table[slot];
+}
+
+/* A guest JNI reference can be retained by game code and used on another
+ * attached game thread. Its backing must not be a slot in the creating host
+ * thread's local table. Guest local/global lifetimes remain distinct. */
+static void sr_d5_jni_delete_global(void *vm, void *object) {
+    void *env = NULL;
+    int32_t (*get_env)(void *, void **, int32_t) = sr_d5_jni_function(vm, 6);
+    int32_t (*attach)(void *, void **, void *) = sr_d5_jni_function(vm, 4);
+    int32_t (*detach)(void *) = sr_d5_jni_function(vm, 5);
+    if (get_env == NULL) sr_d5_fail();
+    int32_t status = get_env(vm, &env, 0x10006);
+    int temporary = status == -2; /* JNI_EDETACHED, e.g. local cleanup at detach. */
+    if (temporary && (attach == NULL || detach == NULL || attach(vm, &env, NULL) != 0))
+        sr_d5_fail();
+    if ((!temporary && status != 0) || env == NULL) sr_d5_fail();
+    void (*destroy)(void *, void *) = sr_d5_jni_function(env, 22);
+    if (destroy == NULL) sr_d5_fail();
+    destroy(env, object);
+    if (temporary && detach(vm) != 0) sr_d5_fail();
+}
+
+static uint32_t sr_d5_jni_local(void *object, enum sr_marshal_handle_kind kind) {
+    if (object == NULL) return 0;
+    void *env = sr_d5_jni.env;
+    void *(*retain)(void *, void *) = sr_d5_jni_function(env, 21);
+    void (*release)(void *, void *) = sr_d5_jni_function(env, 23);
+    if (retain == NULL || release == NULL || sr_d5_jni.vm == NULL) return 0;
+    void *backing = retain(env, object);
+    release(env, object);
+    if (backing == NULL) return 0;
+    uint32_t token = sr_marshal_handle_create_managed(backing, kind, SR_LIFETIME_JNI_LOCAL,
+        sr_d5_jni_delete_global, sr_d5_jni.vm);
+    if (token == 0) sr_d5_jni_delete_global(sr_d5_jni.vm, backing);
+    return token;
 }
 
 static void *sr_d5_jni_resolve(uint32_t token,
@@ -484,6 +569,9 @@ static void *sr_d5_jni_resolve(uint32_t token,
 static int sr_d5_jni_prepare(void *env, const struct sr_d5_jni_slot *slots,
                              uint32_t slot_count, uint32_t *allocation,
                              uint32_t *env_object) {
+    void *vm = NULL;
+    int32_t (*get_vm)(void *, void **) = sr_d5_jni_function(env, 219);
+    if (get_vm == NULL || get_vm(env, &vm) != 0 || vm == NULL) return EINVAL;
     uint32_t env_slots[SR_JNI_TABLE_SLOTS] = {0};
     uint32_t vm_slots[SR_JAVA_VM_TABLE_SLOTS] = {0};
     for (uint32_t index = 0; index < slot_count; ++index) {
@@ -508,7 +596,7 @@ static int sr_d5_jni_prepare(void *env, const struct sr_d5_jni_slot *slots,
         *allocation = 0;
         return status;
     }
-    sr_d5_jni = (struct sr_d5_jni_state){.env = env, .guest_env = layout.env_object,
+    sr_d5_jni = (struct sr_d5_jni_state){.env = env, .vm = vm, .guest_env = layout.env_object,
         .guest_vm = layout.vm_object, .allocation = *allocation};
     *env_object = layout.env_object;
     return 0;
@@ -745,7 +833,7 @@ static int sr_d5_instance_field(struct sr_marshal_frame *frame, uint32_t slot,
             ((void (*)(void *, void *, void *, void *))function)(env, object, field->host, value);
         } else {
             void *value = ((void *(*)(void *, void *, void *))function)(env, object, field->host);
-            frame->result[0] = sr_marshal_handle_create(value, SR_HANDLE_JOBJECT, SR_LIFETIME_JNI_LOCAL);
+            frame->result[0] = sr_d5_jni_local(value, SR_HANDLE_JOBJECT);
             if (value != NULL && frame->result[0] == 0) return ENOMEM;
         }
         return 0;
@@ -927,16 +1015,16 @@ static int sr_d5_jni_extra(struct sr_marshal_frame *frame, uint32_t slot) {
         const char *text = sr_d5_guest_string(token);
         if (text == NULL) return EINVAL;
         void *result = ((void *(*)(void *, const char *))function)(env, text);
-        frame->result[0] = sr_marshal_handle_create(result,
-            slot == 6 ? SR_HANDLE_JCLASS : SR_HANDLE_JSTRING, SR_LIFETIME_JNI_LOCAL);
+        frame->result[0] = sr_d5_jni_local(result,
+            slot == 6 ? SR_HANDLE_JCLASS : SR_HANDLE_JSTRING);
         return result != NULL && frame->result[0] == 0 ? ENOMEM : 0;
     }
     case 15: case 31: {
         if (slot == 31 && (token == 0 || object == NULL)) return EINVAL;
         void *result = slot == 15 ? ((void *(*)(void *))function)(env) :
             ((void *(*)(void *, void *))function)(env, object);
-        frame->result[0] = sr_marshal_handle_create(result,
-            slot == 31 ? SR_HANDLE_JCLASS : SR_HANDLE_JOBJECT, SR_LIFETIME_JNI_LOCAL);
+        frame->result[0] = sr_d5_jni_local(result,
+            slot == 31 ? SR_HANDLE_JCLASS : SR_HANDLE_JOBJECT);
         return result != NULL && frame->result[0] == 0 ? ENOMEM : 0;
     }
     case 33: case 94: case 144: {
@@ -976,7 +1064,7 @@ static int sr_d5_jni_extra(struct sr_marshal_frame *frame, uint32_t slot) {
         }
         void *result = ((void *(*)(void *, void *, void *, const union sr_d5_jvalue *))a_function)(
             env, object, method->host, values);
-        frame->result[0] = sr_marshal_handle_create(result, SR_HANDLE_JOBJECT, SR_LIFETIME_JNI_LOCAL);
+        frame->result[0] = sr_d5_jni_local(result, SR_HANDLE_JOBJECT);
         return result != NULL && frame->result[0] == 0 ? ENOMEM : 0;
     }
     case 145: {
@@ -984,7 +1072,7 @@ static int sr_d5_jni_extra(struct sr_marshal_frame *frame, uint32_t slot) {
         const struct sr_d5_field *field = sr_d5_field_resolve(frame->core[2], 'L', 1);
         if (clazz == NULL || field == NULL) return EINVAL;
         void *result = ((void *(*)(void *, void *, void *))function)(env, clazz, field->host);
-        frame->result[0] = sr_marshal_handle_create(result, SR_HANDLE_JOBJECT, SR_LIFETIME_JNI_LOCAL);
+        frame->result[0] = sr_d5_jni_local(result, SR_HANDLE_JOBJECT);
         return result != NULL && frame->result[0] == 0 ? ENOMEM : 0;
     }
     case 168:
@@ -1041,8 +1129,7 @@ static int sr_d5_vm_dispatch(struct sr_marshal_frame *frame, uint32_t slot) {
     if (function == NULL) return EINVAL;
     if (slot == 261) {
         frame->result[0] = ((int32_t (*)(void *))function)(vm);
-        if (frame->result[0] == 0 && sr_d5_jni.allocation != 0 && sr_d5_jni.guest_vm == state->guest_vm) {
-            sr_rt_heap_free(sr_d5_jni.allocation);
+        if (frame->result[0] == 0 && sr_d5_jni.attached && sr_d5_jni.guest_vm == state->guest_vm) {
             sr_marshal_local_frame_pop();
             sr_d5_jni = (struct sr_d5_jni_state){0};
         }
@@ -1073,10 +1160,11 @@ static int sr_d5_vm_dispatch(struct sr_marshal_frame *frame, uint32_t slot) {
     if (env == NULL) return EINVAL;
     if (sr_d5_jni.env != env || sr_d5_jni.guest_vm != state->guest_vm) {
         if (sr_d5_jni.env != NULL) return EINVAL;
-        uint32_t allocation, guest_env;
-        if (sr_d5_jni_prepare(env, state->jni_slots, state->jni_slot_count, &allocation, &guest_env) != 0)
-            return ENOMEM;
-        sr_d5_jni.guest_vm = state->guest_vm;
+        /* The guest table is a VM-scoped facade, never a native JNIEnv pointer.
+         * Share its stable address; dispatch uses this thread's native env.
+         * Unattached threads and foreign/forged guest tables still reject. */
+        sr_d5_jni = (struct sr_d5_jni_state){.env = env, .vm = vm,
+            .guest_env = state->guest_env, .guest_vm = state->guest_vm, .attached = 1};
         sr_marshal_local_frame_push();
     }
     sr_d5_put32(sr_d5_window() + output, 0, sr_d5_jni.guest_env);
@@ -1090,15 +1178,23 @@ void sr_rt_export_jni_dispatch(struct sr_marshal_frame *frame, uint32_t slot) {
         return;
     }
     if (frame == NULL || sr_d5_jni.env == NULL) {
+        if (frame != NULL) sr_rt_log(6, "JNI reject: slot=%u reason=thread-not-attached env=0x%08x", slot, frame->core[0]);
         if (frame != NULL) frame->status = SR_TRAP_HANDLE_INVALID;
         return;
     }
     if (frame->core[0] != sr_d5_jni.guest_env) {
+        sr_rt_log(6, "JNI reject: slot=%u reason=environment-mismatch env=0x%08x expected=0x%08x",
+            slot, frame->core[0], sr_d5_jni.guest_env);
         frame->status = SR_TRAP_HANDLE_INVALID;
         return;
     }
     if (slot != 21 && slot != 22 && slot != 23 && slot != 25 && slot != 230) {
-        if (sr_d5_jni_extra(frame, slot) != 0) frame->status = SR_TRAP_HANDLE_INVALID;
+        int error = sr_d5_jni_extra(frame, slot);
+        if (error != 0) {
+            sr_rt_log(6, "JNI reject: slot=%u reason=argument-contract error=%d token=0x%08x",
+                slot, error, frame->core[1]);
+            frame->status = SR_TRAP_HANDLE_INVALID;
+        }
         return;
     }
     uint32_t token = frame->core[1];
@@ -1124,8 +1220,11 @@ void sr_rt_export_jni_dispatch(struct sr_marshal_frame *frame, uint32_t slot) {
         void *result = function(sr_d5_jni.env, object);
         enum sr_marshal_lifetime lifetime = slot == SR_JNI_SLOT_NEW_GLOBAL_REF ?
             SR_LIFETIME_JNI_GLOBAL : SR_LIFETIME_JNI_LOCAL;
-        frame->result[0] = result == NULL ? 0 : sr_marshal_handle_create(
-            result, object_kind, lifetime);
+        frame->result[0] = slot == SR_JNI_SLOT_NEW_LOCAL_REF ? sr_d5_jni_local(result, object_kind) :
+            sr_marshal_handle_create_managed(result, object_kind, lifetime,
+                sr_d5_jni_delete_global, sr_d5_jni.vm);
+        if (result != NULL && frame->result[0] == 0 && slot == SR_JNI_SLOT_NEW_GLOBAL_REF)
+            sr_d5_jni_delete_global(sr_d5_jni.vm, result);
         if (result != NULL && frame->result[0] == 0)
             frame->status = SR_TRAP_HANDLE_INVALID;
         return;
@@ -1137,8 +1236,10 @@ void sr_rt_export_jni_dispatch(struct sr_marshal_frame *frame, uint32_t slot) {
             frame->status = SR_TRAP_HANDLE_INVALID;
             return;
         }
-        function(sr_d5_jni.env, object);
-        if (token != 0 && sr_marshal_handle_release(token, object_kind) != 0)
+        enum sr_marshal_lifetime lifetime = slot == SR_JNI_SLOT_DELETE_GLOBAL_REF ?
+            SR_LIFETIME_JNI_GLOBAL : SR_LIFETIME_JNI_LOCAL;
+        if (token != 0 && sr_marshal_handle_release_jni(token, object_kind, lifetime,
+                function, sr_d5_jni.env) != 0)
             frame->status = SR_TRAP_HANDLE_INVALID;
         frame->result[0] = 0;
         frame->result[1] = 0;
