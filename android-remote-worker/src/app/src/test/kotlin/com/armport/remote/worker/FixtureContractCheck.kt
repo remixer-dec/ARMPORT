@@ -64,7 +64,7 @@ private fun expectRejected(label: String, block: () -> Unit) {
 private fun legacyBatchCapabilityIdentity(capability: JObject): String {
     val body = capability.values - setOf(
         "capability_identity", "worker_session_generation", "function_transport", "function_input_profiles",
-        "function_boundary_profiles",
+        "function_boundary_profiles", "function_memory_guards",
     )
     val limits = body.getValue("limits") as JObject
     val legacyLimits = JObject(
@@ -215,6 +215,7 @@ fun main() {
     check(functionReady.obj("function_input_profiles").number("bounded_object_version") == 1L)
     check(functionReady.obj("function_input_profiles").number("bounded_stack_arguments_version") == 1L)
     check(functionReady.obj("function_boundary_profiles").number("noreturn_version") == 1L)
+    check(functionReady.obj("function_memory_guards").number("kernel_range_version") == 1L)
     check(functionReady.obj("function_transport").number("binary_result_version") == 1L)
     check(WorkerConfig.functionMaxConcurrency == 4L)
     check(functionReady.string("capability_identity") ==

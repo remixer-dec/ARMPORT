@@ -430,6 +430,11 @@ internal object WorkerConfig {
             "function_boundary_profiles" to jObject(
                 "noreturn_version" to jNumber(1),
             ),
+            // Only inputs declaring kernel-range guards select these semantics.
+            // Unaffected batches retain their existing capability/cache identity.
+            "function_memory_guards" to jObject(
+                "kernel_range_version" to jNumber(1),
+            ),
             "function_transport" to jObject(
                 "http_keepalive_version" to jNumber(1),
                 "binary_chunk_version" to jNumber(1),

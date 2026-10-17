@@ -344,14 +344,31 @@ OracleChildResult run_batch_child(const uint8_t* input, size_t input_size,
         }
         bool output_progress = false;
         if (!output_eof && (descriptors[1].revents & (POLLIN | POLLHUP)) != 0) {
-            uint8_t buffer[8192];
-            const ssize_t count = read(output_pipe[0], buffer, sizeof(buffer));
-            if (count == 0) output_eof = true;
-            else if (count > 0 && static_cast<size_t>(count) <= maximum_output - result.output.size()) {
-                result.output.insert(result.output.end(), buffer, buffer + count);
-                output_progress = true;
-            } else if (count > 0 || (errno != EINTR && errno != EAGAIN)) {
-                failure = kIncomplete;
+            // Drain a bounded group of ready bytes per wakeup. FP batches can
+            // carry large vector/event snapshots; one 8 KiB read previously
+            // repeated poll, JNI cancellation and waitpid for every fragment.
+            // Nonblocking reads and the syscall bound preserve cancellation
+            // and wall-deadline checks even under a continuous producer.
+            uint8_t buffer[16384];
+            for (unsigned reads = 0U; reads < 16U; ++reads) {
+                const ssize_t count = read(output_pipe[0], buffer, sizeof(buffer));
+                if (count == 0) {
+                    output_eof = true;
+                    break;
+                }
+                if (count > 0) {
+                    if (static_cast<size_t>(count) > maximum_output - result.output.size()) {
+                        failure = kIncomplete;
+                        break;
+                    }
+                    result.output.insert(result.output.end(), buffer, buffer + count);
+                    output_progress = true;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                } else if (errno != EINTR) {
+                    failure = kIncomplete;
+                    break;
+                }
             }
         }
         // Android may report POLLERR together with POLLHUP while the pipe's

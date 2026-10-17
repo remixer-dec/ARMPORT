@@ -667,6 +667,15 @@ class ExecutionWorkerServer(
                     "reason_code" to jString(failure.reasonCode),
                     "short_label" to jString(failure.shortLabel),
                 )) }
+            } catch (failure: OutOfMemoryError) {
+                // The listener can remain ready after a request thread runs out
+                // of heap. Return an explicit resource failure where possible,
+                // rather than silently dropping an authenticated upload.
+                android.util.Log.e("ARMportWorker", "HTTP request allocation failed", failure)
+                runCatching { writeResponse(connection, 503, jObject(
+                    "reason_code" to jString("RESOURCE_LIMIT"),
+                    "short_label" to jString("worker request heap allocation failed"),
+                )) }
             } catch (_: Exception) {
                 runCatching { writeResponse(connection, 400, jObject(
                     "reason_code" to jString("PROTOCOL_REQUEST_INVALID"),
@@ -1010,13 +1019,50 @@ class ExecutionWorkerServer(
         retainedById.remove(job.jobId)
         if (oracleJobs.values.none { it.artifactKey == job.artifactKey } &&
             functionJobs.values.none { it.artifactKey == job.artifactKey } &&
-            supportJobs.values.none { it.artifactKey == job.artifactKey }) {
+            supportJobs.values.none { it.artifactKey == job.artifactKey } &&
+            loaderJobs.values.none { it.artifactKey == job.artifactKey }) {
             artifactBytes -= artifacts.remove(job.artifactKey)?.size ?: 0
             artifactDeadlines.remove(job.artifactKey)
             artifactAdmissionLeases.forget(job.artifactKey)
         }
         return true
     }
+
+    /** Count actual retained arrays once, including results and expired artifacts
+     * still owned by a job. Artifact-map accounting alone misses both cases.
+     * The scan is bounded by the existing per-family retention limits.
+     */
+    private fun retainedNativePayloadBytesLocked(): Long {
+        val arrays = java.util.IdentityHashMap<ByteArray, Boolean>()
+        var bytes = 0L
+        fun include(array: ByteArray?) {
+            if (array != null && arrays.put(array, true) == null) bytes += array.size.toLong()
+        }
+        artifacts.values.forEach { include(it) }
+        functionUploads.values.forEach { include(it.bytes) }
+        sequenceOf(oracleJobs, functionJobs, supportJobs, loaderJobs).forEach { retained ->
+            retained.values.forEach { job ->
+                include(job.batchBytes)
+                include(job.binaryOutput)
+                include(job.requestBytes)
+                // Legacy oracle families retain a hex string instead of raw
+                // output. Budget UTF-16 storage conservatively without encoding
+                // or copying it just to measure its size.
+                val hex = job.result?.values?.get("output_hex") as? JString
+                if (hex != null) bytes += hex.value.length.toLong() * 2
+            }
+        }
+        return bytes
+    }
+
+    private fun nativePayloadBudgetBytes(): Long =
+        minOf(WorkerConfig.maxRetainedArtifactBytes, Runtime.getRuntime().maxMemory() / 2)
+
+    private fun reclaimTerminalNativeJobLocked(): Boolean =
+        reclaimOldestTerminalOracleJobLocked(functionJobs, functionJobsById) ||
+        reclaimOldestTerminalOracleJobLocked(oracleJobs, oracleJobsById) ||
+        reclaimOldestTerminalOracleJobLocked(supportJobs, supportJobsById) ||
+        reclaimOldestTerminalOracleJobLocked(loaderJobs, loaderJobsById)
 
     private fun oracleStatus(jobId: String): JObject = synchronized(lock) {
         val job = findOracleJobLocked(jobId)
@@ -1085,6 +1131,11 @@ class ExecutionWorkerServer(
             "presets" to jArray(WorkerScheduling.presets.map { jNumber(it.toLong()) }),
             "cpu_count" to jNumber(cpus.toLong()),
             "available_memory_bytes" to jNumber(memory.availMem),
+            "java_heap_max_bytes" to jNumber(Runtime.getRuntime().maxMemory()),
+            "java_heap_used_bytes" to jNumber(Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()),
+            "retained_native_payload_bytes" to jNumber(retainedNativePayloadBytesLocked()),
+            "native_payload_budget_bytes" to jNumber(nativePayloadBudgetBytes()),
+            "incomplete_function_uploads" to jNumber(functionUploads.size.toLong()),
             "low_memory" to jBool(memory.lowMemory),
             "max_admissible_workers" to jNumber(WorkerScheduling.maximum(memory.availMem, memory.lowMemory).toLong()),
             "cpu_count_is_advisory" to jBool(true),
@@ -1179,14 +1230,18 @@ class ExecutionWorkerServer(
             if (functionUploads.size >= MAX_RETAINED_JOBS * 2) {
                 throw ProtocolFailure("RESOURCE_LIMIT","too many incomplete function artifacts")
             }
-            while (artifactBytes + uploadBytes + size > WorkerConfig.maxRetainedArtifactBytes &&
-                reclaimOldestTerminalOracleJobLocked(functionJobs, functionJobsById)) {
+            while ((artifactBytes + uploadBytes + size > WorkerConfig.maxRetainedArtifactBytes ||
+                    retainedNativePayloadBytesLocked() + size > nativePayloadBudgetBytes()) &&
+                reclaimTerminalNativeJobLocked()) {
                 // Artifact admission precedes job submission, so reclaim the
                 // oldest terminal function job here as well as at submission.
                 // Queued and running jobs are never eligible for reclamation.
             }
             if (artifactBytes + uploadBytes + size > WorkerConfig.maxRetainedArtifactBytes) {
                 throw ProtocolFailure("RESOURCE_LIMIT", "function artifact retention capacity is full")
+            }
+            if (retainedNativePayloadBytesLocked() + size > nativePayloadBudgetBytes()) {
+                throw ProtocolFailure("RESOURCE_LIMIT", "function artifact exceeds parent heap headroom")
             }
             functionUploads[identity] = FunctionArtifactUpload(
                 size, ByteArray(size), 0,

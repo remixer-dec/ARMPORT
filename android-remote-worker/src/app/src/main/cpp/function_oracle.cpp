@@ -1,5 +1,6 @@
 #include "function_batch_abi.h"
 #include "function_svc_intercept.h"
+#include "function_memory_guards.h"
 #include "instance_oracle_trampoline_bytes.h"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <setjmp.h>
 #include <signal.h>
@@ -35,10 +37,6 @@ constexpr uint32_t kMaximumPages = 32768U;
 constexpr uint32_t kMaximumIntercepts = 65536U;
 constexpr uint32_t kMaximumVectors = 4096U;
 constexpr uint32_t kMaximumEventsPerVector = 32768U;
-// Linux ARM32 leaves the top 64 KiB outside the user address space. A target
-// page span wholly above this limit is already unaddressable and needs no
-// mmap; lower portions of a straddling guard are still reserved explicitly.
-constexpr uint64_t kArm32UserAddressLimit = UINT64_C(0xffff0000);
 constexpr size_t kSignalStackBytes = 64U * 1024U;
 constexpr uint32_t kVfpMagic = UINT32_C(0x56465001);
 constexpr uint32_t kArmUdf = UINT32_C(0xe7f000f0);
@@ -74,6 +72,8 @@ struct MappedPage {
     std::vector<uint8_t> shadow;
     bool generated;
     bool dirty;
+    bool initialized;
+    bool modified;
 };
 
 struct PageReservations {
@@ -106,6 +106,45 @@ static volatile sig_atomic_t g_capture_isa;
 static sr_exec_observation_v1 g_observation;
 static MappedPage* g_mapped_pages;
 static size_t g_mapped_page_count;
+static const uint32_t* g_guest_page_index;
+static uint32_t* g_dirty_pages;
+static size_t g_dirty_page_count;
+
+// A demand-zero 4 MiB address index needs physical storage only for populated
+// regions. Slots name whole descriptors, including multi-page descriptors;
+// unmapped and guard addresses stay zero. No allocation occurs in a handler.
+class PageLookup {
+ public:
+    bool build(const std::vector<MappedPage>& pages) {
+        slots_ = static_cast<uint32_t*>(mmap(nullptr, kIndexBytes, PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        if (slots_ == MAP_FAILED) return false;
+        dirty_.resize(pages.size());
+        for (size_t index = 0U; index < pages.size(); ++index) {
+            const auto& page = *pages[index].record;
+            const uint64_t end = static_cast<uint64_t>(page.guest_address) + page.size;
+            for (uint64_t address = page.guest_address; address < end; address += 4096U) {
+                slots_[address >> 12U] = static_cast<uint32_t>(index + 1U);
+            }
+        }
+        g_guest_page_index = slots_;
+        g_dirty_pages = dirty_.data();
+        g_dirty_page_count = 0U;
+        return true;
+    }
+
+    ~PageLookup() {
+        g_guest_page_index = nullptr;
+        g_dirty_pages = nullptr;
+        g_dirty_page_count = 0U;
+        if (slots_ != MAP_FAILED) munmap(slots_, kIndexBytes);
+    }
+
+ private:
+    static constexpr size_t kIndexBytes = (size_t(1) << 20U) * sizeof(uint32_t);
+    uint32_t* slots_ = static_cast<uint32_t*>(MAP_FAILED);
+    std::vector<uint32_t> dirty_;
+};
 
 template <typename T>
 const T* array_at(const std::vector<uint8_t>& bytes, uint32_t offset, uint32_t count) {
@@ -178,6 +217,20 @@ bool range_is_owned(uint32_t address, uint32_t size) {
     return false;
 }
 
+bool reserve_kernel_guard(uint64_t start, uint64_t end) {
+    std::ifstream maps("/proc/self/maps");
+    if (!armport_function::enforce_kernel_guard(start, end, maps,
+            [](uint64_t low, uint64_t high) {
+                return mprotect(reinterpret_cast<void*>(static_cast<uintptr_t>(low)),
+                                static_cast<size_t>(high - low), PROT_NONE) == 0;
+            })) return false;
+    // A successful mprotect is insufficient evidence if the map cannot be
+    // reread or an accessible intersection remains. Never execute on a guess.
+    std::ifstream verified("/proc/self/maps");
+    return armport_function::enforce_kernel_guard(start, end, verified,
+        [](uint64_t, uint64_t) { return false; });
+}
+
 PageReservationResult reserve_batch_pages(
     const sr_function_page_v1* pages, uint32_t page_count,
     PageReservations* reservations) {
@@ -191,11 +244,20 @@ PageReservationResult reserve_batch_pages(
     uint64_t span_end = 0U;
 
     const auto flush = [&]() -> PageReservationResult {
-        if (span_end <= span_start || span_start >= kArm32UserAddressLimit) {
+        if (span_end <= span_start) {
             span_start = span_end = 0U;
             return PageReservationResult::kReady;
         }
-        const uint64_t mappable_end = std::min(span_end, kArm32UserAddressLimit);
+        const uint64_t kernel_start = armport_function::kKernelRangeStart;
+        if (span_end > kernel_start &&
+            !reserve_kernel_guard(std::max(span_start, kernel_start), span_end)) {
+            return PageReservationResult::kBusy;
+        }
+        if (span_start >= kernel_start) {
+            span_start = span_end = 0U;
+            return PageReservationResult::kReady;
+        }
+        const uint64_t mappable_end = std::min(span_end, kernel_start);
         void* mapping = reserve_exact(
             static_cast<uintptr_t>(span_start),
             static_cast<size_t>(mappable_end - span_start), fixed_noreplace);
@@ -245,17 +307,19 @@ int tracked_page_protection(uint32_t permissions) {
 bool admit_tracked_write(int signal_number, const siginfo_t* info) {
     if (signal_number != SIGSEGV || info == nullptr) return false;
     const uintptr_t fault = reinterpret_cast<uintptr_t>(info->si_addr);
-    for (size_t index = 0; index < g_mapped_page_count; ++index) {
-        MappedPage& page = g_mapped_pages[index];
-        if ((page.record->permissions & SR_FUNCTION_PAGE_WRITE) == 0U || page.dirty ||
-            fault < reinterpret_cast<uintptr_t>(page.address) ||
-            fault >= reinterpret_cast<uintptr_t>(page.address) + page.record->size) continue;
-        if (mprotect(page.address, page.record->size,
-                     page_protection(page.record->permissions)) != 0) return false;
-        page.dirty = true;
-        return true;
-    }
-    return false;
+    const uint32_t indexed = g_guest_page_index[fault >> 12U];
+    if (indexed == 0U || indexed > g_mapped_page_count) return false;
+    MappedPage& page = g_mapped_pages[indexed - 1U];
+    if ((page.record->permissions & SR_FUNCTION_PAGE_WRITE) == 0U || page.dirty ||
+        fault < reinterpret_cast<uintptr_t>(page.address) ||
+        fault >= reinterpret_cast<uintptr_t>(page.address) + page.record->size ||
+        g_dirty_page_count >= g_mapped_page_count) return false;
+    if (mprotect(page.address, page.record->size,
+                 page_protection(page.record->permissions)) != 0) return false;
+    page.dirty = true;
+    page.modified = true;
+    g_dirty_pages[g_dirty_page_count++] = indexed - 1U;
+    return true;
 }
 
 bool map_trampoline(OracleTrampoline* result) {
@@ -402,8 +466,10 @@ bool map_pages(const std::vector<uint8_t>& input,
         }
         uint8_t* address = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(page.guest_address));
         if (mprotect(address, page.size, PROT_READ | PROT_WRITE) != 0) return false;
+        const bool writable = (page.permissions & SR_FUNCTION_PAGE_WRITE) != 0U;
         MappedPage item{&page, address, std::vector<uint8_t>(page.size),
-                        std::vector<uint8_t>(page.size), generated, false};
+                        std::vector<uint8_t>(writable ? page.size : 0U),
+                        generated, false, false, false};
         if (!generated) {
             memcpy(item.baseline.data(), input.data() + page.content_offset, page.size);
         }
@@ -414,12 +480,13 @@ bool map_pages(const std::vector<uint8_t>& input,
 
 MappedPage* containing_page(std::vector<MappedPage>* pages, uint32_t address,
                             uint32_t size, uint32_t permissions) {
-    for (MappedPage& page : *pages) {
-        if ((page.record->permissions & permissions) != permissions) continue;
-        if (address >= page.record->guest_address &&
-            static_cast<uint64_t>(address) + size <=
-                static_cast<uint64_t>(page.record->guest_address) + page.record->size) return &page;
-    }
+    const uint32_t indexed = g_guest_page_index[address >> 12U];
+    if (indexed == 0U || indexed > pages->size()) return nullptr;
+    MappedPage& page = (*pages)[indexed - 1U];
+    if ((page.record->permissions & permissions) == permissions &&
+        address >= page.record->guest_address &&
+        static_cast<uint64_t>(address) + size <=
+            static_cast<uint64_t>(page.record->guest_address) + page.record->size) return &page;
     return nullptr;
 }
 
@@ -489,7 +556,11 @@ bool generated_range_valid(const sr_function_input_header_v1& header,
 
 bool restore_vector_pages(const sr_function_input_header_v1& header,
                           uint64_t vector_index, uint32_t initial_sp, std::vector<MappedPage>* pages) {
+    g_dirty_page_count = 0U;
     for (MappedPage& page : *pages) {
+        // Read-only/static pages retain the patched baseline and protection.
+        // Generated input and every page that admitted a write are reset.
+        if (page.initialized && !page.generated && !page.modified) continue;
         if (mprotect(page.address, page.record->size, PROT_READ | PROT_WRITE) != 0) return false;
         if (page.generated && sr_fill_function_memory_profile_v1(
                 header.flags, header.vector_seed, vector_index, page.record->guest_address,
@@ -499,19 +570,29 @@ bool restore_vector_pages(const sr_function_input_header_v1& header,
                 header.flags,vector_index,initial_sp,page.record->guest_address,
                 page.baseline.data(),page.record->size) != 0) return false;
         memcpy(page.address, page.baseline.data(), page.record->size);
-        page.shadow = page.baseline;
+        if ((page.record->permissions & SR_FUNCTION_PAGE_WRITE) != 0U) {
+            memcpy(page.shadow.data(), page.baseline.data(), page.record->size);
+        }
         page.dirty = false;
-        __builtin___clear_cache(reinterpret_cast<char*>(page.address),
-                                reinterpret_cast<char*>(page.address + page.record->size));
+        if ((page.record->permissions & SR_FUNCTION_PAGE_EXECUTE) != 0U) {
+            __builtin___clear_cache(reinterpret_cast<char*>(page.address),
+                                    reinterpret_cast<char*>(page.address + page.record->size));
+        }
         if (mprotect(page.address, page.record->size,
                      tracked_page_protection(page.record->permissions)) != 0) return false;
+        page.initialized = true;
+        page.modified = false;
     }
     return true;
 }
 
 bool capture_changes(std::vector<MappedPage>* pages,
                      std::vector<sr_exec_memory_change_v1>* changes) {
-    for (MappedPage& page : *pages) {
+    // Signal handlers append once per dirty descriptor. Sort outside the
+    // handler to preserve ascending guest-address/event serialization exactly.
+    std::sort(g_dirty_pages, g_dirty_pages + g_dirty_page_count);
+    for (size_t index = 0U; index < g_dirty_page_count; ++index) {
+        MappedPage& page = (*pages)[g_dirty_pages[index]];
         if ((page.record->permissions & SR_FUNCTION_PAGE_WRITE) == 0U || !page.dirty) continue;
         const bool add_read =
             (page.record->permissions & SR_FUNCTION_PAGE_READ) == 0U;
@@ -520,23 +601,24 @@ bool capture_changes(std::vector<MappedPage>* pages,
             return false;
         }
         if (memcmp(page.address, page.shadow.data(), page.record->size) != 0) {
-            for (uint32_t offset = 0U; offset < page.record->size; ++offset) {
-                if (page.address[offset] == page.shadow[offset]) continue;
-                sr_exec_memory_change_v1 change{};
-                change.guest_address = page.record->guest_address + offset;
-                change.value = page.address[offset];
-                changes->push_back(change);
-                page.shadow[offset] = page.address[offset];
+            for (uint32_t block = 0U; block < page.record->size; block += 64U) {
+                const uint32_t end = block + std::min(64U, page.record->size - block);
+                if (memcmp(page.address + block, page.shadow.data() + block, end - block) == 0) continue;
+                for (uint32_t offset = block; offset < end; ++offset) {
+                    if (page.address[offset] == page.shadow[offset]) continue;
+                    sr_exec_memory_change_v1 change{};
+                    change.guest_address = page.record->guest_address + offset;
+                    change.value = page.address[offset];
+                    changes->push_back(change);
+                    page.shadow[offset] = page.address[offset];
+                }
             }
-        }
-        if (add_read && mprotect(page.address, page.record->size,
-                                page_protection(page.record->permissions)) != 0) {
-            return false;
         }
         page.dirty = false;
         if (mprotect(page.address, page.record->size,
                      tracked_page_protection(page.record->permissions)) != 0) return false;
     }
+    g_dirty_page_count = 0U;
     return true;
 }
 
@@ -850,8 +932,10 @@ int main() {
     }
     std::vector<MappedPage> mapped;
     std::vector<uint8_t> svc_conditions;
+    PageLookup page_lookup;
     if (!map_pages(input, pages, header.page_count, header.data_offset, &mapped) ||
         !generated_range_valid(header, mapped) ||
+        !page_lookup.build(mapped) ||
         !prepare_intercepts(header, intercepts, &mapped, &svc_conditions)) {
         return emit_failure(SR_FUNCTION_MAPPING_FAILED, 0U, started) ? 0 : 74;
     }
