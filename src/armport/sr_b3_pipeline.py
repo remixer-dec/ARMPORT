@@ -7,16 +7,20 @@ creates an accepted subset, and prevents later campaign promotion.
 from __future__ import annotations
 
 import copy
+import faulthandler
+import gc
 import json
 import multiprocessing
 import mmap
 import os
 import queue
 import signal
+import shutil
 import struct
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from pathlib import Path
 
 from .errors import InputError
@@ -46,19 +50,47 @@ def function_capacity(requested: int, memory_bytes: int, *, cpus: int | None = N
     return min(requested, cpus or os.cpu_count() or 1, by_memory)
 
 
+@contextmanager
+def shared_fork_heap():
+    """Keep the immutable planning graph shared across function workers.
+
+    A child collection otherwise dirties the inherited GC headers and copies
+    that graph into every worker. Freeze before forking, not after the copy.
+    The parent gets its original GC policy back; children collect new cycles.
+    An existing caller-owned permanent generation is never unfrozen here.
+    """
+    enabled = gc.isenabled()
+    owned_freeze = gc.get_freeze_count() == 0
+    gc.disable()
+    if owned_freeze:
+        gc.freeze()
+    try:
+        yield
+    finally:
+        if owned_freeze:
+            gc.unfreeze()
+        if enabled:
+            gc.enable()
+
+
 class RemoteProxy:
-    def __init__(self, slot, requests, responses, stopped, capacity, arena):
+    def __init__(self, slot, requests, responses, stopped, capacity, arena, *, fault_source_isas):
         self.slot, self.requests, self.responses = slot, requests, responses
         self.stopped, self.max_concurrency = stopped, capacity
         self.arena = arena
+        # Comparison is local to each shard. Preserve the validated immutable
+        # source ownership index when replacing its HTTP client with this proxy.
+        self.fault_source_isas = fault_source_isas
 
-    def execute(self, encoded, *, run_label, progress_callback=None, force_fresh=False):
+    def execute(self, encoded, *, run_label, progress_callback=None, force_fresh=False,
+                recover_missing_job=False):
         if not 0 < len(encoded) <= SR_FUNCTION_MAX_BATCH_BYTES:
             raise InputError('SR_FUNCTION_PIPELINE: shared batch exceeds its bound')
         offset = self.slot*SR_FUNCTION_MAX_BATCH_BYTES
         self.arena[offset:offset+len(encoded)] = encoded
         # Only a small atomic queue frame, never a multi-MiB feeder message.
-        request = (self.slot, len(encoded), run_label, True) if force_fresh else (self.slot, len(encoded), run_label)
+        request = (self.slot, len(encoded), run_label, bool(force_fresh),
+                   bool(recover_missing_job))
         while not self.stopped.is_set():
             try:
                 self.requests.put(request, timeout=0.1)
@@ -112,6 +144,15 @@ class CoverageInvocationWatchdog:
         with self.metadata.get_lock():
             self.metadata[slot*3] = 0
 
+    def snapshot(self):
+        """Report live native invocations without copying their input pages."""
+        now = time.monotonic()
+        with self.metadata.get_lock():
+            started = [self.metadata[slot*3] for slot in range(self.capacity)
+                       if self.metadata[slot*3]]
+        return dict(active=len(started),
+                    oldest_seconds=round(max(0.0, now-min(started)) if started else 0.0, 1))
+
     def expired(self, timeout):
         now = time.monotonic()
         with self.metadata.get_lock():
@@ -157,7 +198,11 @@ class RemoteBroker:
 
     def execute(self, request):
         slot, encoded, label = request[:3]
-        options = {'force_fresh': True} if len(request) == 4 and request[3] else {}
+        options = {}
+        if len(request) >= 4 and request[3]:
+            options['force_fresh'] = True
+        if len(request) >= 5 and request[4]:
+            options['recover_missing_job'] = True
         if self.arena is not None:
             if type(encoded) is not int or not 0 < encoded <= SR_FUNCTION_MAX_BATCH_BYTES:
                 raise InputError('SR_FUNCTION_PIPELINE: invalid shared batch extent')
@@ -291,10 +336,20 @@ class RemoteBroker:
 
 _run_pilot = None
 _shard_args = None
+_shard_slot = None
+_active_ordinals = None
 
 
-def initialize_shard(run_pilot, args, context, requests, responses, stopped, next_slot, capacity, arena, worker_pids=None, watchdog=None):
-    global _run_pilot, _shard_args
+def initialize_shard(run_pilot, args, context, requests, responses, stopped, next_slot, capacity, arena, worker_pids=None, watchdog=None, active_ordinals=None):
+    global _run_pilot, _shard_args, _shard_slot, _active_ordinals
+    # Native target crashes otherwise surface only as BrokenProcessPool. Emit
+    # Python stacks for fatal signals to the existing worker log, and retain
+    # the current frozen ordinal in shared memory for parent-side diagnosis.
+    faulthandler.enable(all_threads=True)
+    # The planning graph was frozen in the parent before fork. Freeze the few
+    # initializer objects too, then retain GC for per-function temporary cycles.
+    gc.freeze()
+    gc.enable()
     _run_pilot, _shard_args = run_pilot, args
     # Cancelled producers must not wait for an undrained multi-megabyte pipe
     # after the broker stops. Normal successful work already waits for recovery.
@@ -302,10 +357,12 @@ def initialize_shard(run_pilot, args, context, requests, responses, stopped, nex
     with next_slot.get_lock():
         slot = next_slot.value
         next_slot.value += 1
+    _shard_slot, _active_ordinals = slot, active_ordinals
     if worker_pids is not None:
         worker_pids[slot] = os.getpid()
     inherited = dict(context)
-    inherited['client'] = RemoteProxy(slot, requests, responses[slot], stopped, capacity,arena)
+    inherited['client'] = RemoteProxy(slot, requests, responses[slot], stopped, capacity,arena,
+                                    fault_source_isas=context['client'].fault_source_isas)
     if watchdog is not None:
         inherited['coverage_checkpoint'] = lambda ordinal,encoded:watchdog.begin(slot,ordinal,encoded)
         inherited['coverage_checkpoint_end'] = lambda:watchdog.end(slot)
@@ -313,7 +370,7 @@ def initialize_shard(run_pilot, args, context, requests, responses, stopped, nex
     run_pilot.__globals__['_inherited_pilot_context'] = inherited
 
 
-def execute_shard(ordinal):
+def _execute_shard_body(ordinal):
     args = copy.copy(_shard_args)
     args.start, args.limit = ordinal, 1
     args.workers, args.function_workers, args.preparation_workers = 1, 1, 1
@@ -338,13 +395,101 @@ def execute_shard(ordinal):
             executor = state.get(name)
             if executor is not None:
                 executor.shutdown(wait=True, cancel_futures=True)
-    return dict(ordinal=ordinal, decision=decision, evidence=state['evidence'], failure=failure,
+    result = dict(ordinal=ordinal, decision=decision, evidence=state['evidence'], failure=failure,
                 stop_reason=summary.get('stop_reason','shard_exception'),
                 cache_hits=summary.get('cache_hits',0),
                 source_cache_hits=summary.get('source_cache_hits',0),
                 validated_work_hits=summary.get('validated_work_hits',0),
                 phase_timings=summary.get('phase_timings',{}),
                 cache_storage=summary.get('cache_storage',{}))
+    if decision == 'PASS' and getattr(args, 'stage_checkpoint_cache', None) is not None:
+        shutil.rmtree(args.output_dir, ignore_errors=True)
+    return result
+
+
+def execute_shard(ordinal):
+    """Track the ordinal around the isolated function body, including signals."""
+    slot, active = _shard_slot, _active_ordinals
+    if active is not None and slot is not None:
+        with active.get_lock():
+            active[slot] = ordinal
+    try:
+        return _execute_shard_body(ordinal)
+    finally:
+        if active is not None and slot is not None:
+            with active.get_lock():
+                active[slot] = -1
+
+
+def worker_pool_failure_snapshot(pool, worker_pids, active_ordinals, pilot_records):
+    """Capture worker exit state before pool teardown erases the evidence."""
+    active_by_pid = {}
+    if active_ordinals is not None:
+        with active_ordinals.get_lock():
+            slots = list(active_ordinals[:])
+        for pid, ordinal in zip(worker_pids, slots):
+            if pid > 0 and ordinal >= 0:
+                active_by_pid[pid] = ordinal
+    # ProcessPoolExecutor has no public exit-code snapshot. Read this private
+    # mapping only after a worker failure and before shutdown; scheduling and
+    # worker ownership do not depend on it.
+    processes = getattr(pool, '_processes', None) or {}
+    rows = []
+    for process in processes.values():
+        pid, code = process.pid, process.exitcode
+        row = dict(pid=pid, exit_code=code, active_ordinal=active_by_pid.get(pid))
+        ordinal = row['active_ordinal']
+        if ordinal is not None and 0 <= ordinal < len(pilot_records):
+            row['function_id'] = pilot_records[ordinal].get('function_id')
+            row['library'] = pilot_records[ordinal].get('library')
+        if code is not None and code < 0:
+            try:
+                row['exit_signal'] = signal.Signals(-code).name
+            except ValueError:
+                row['exit_signal'] = str(-code)
+        rows.append(row)
+    return dict(workers=rows, observed=len(rows))
+
+
+def stage_checkpoint_binding(args, context, selected):
+    if getattr(args, 'stage_checkpoint_cache', None) is None:
+        return None
+    ordinals = [ordinal for ordinal, _ in selected]
+    if ordinals != list(range(ordinals[0], ordinals[0] + len(ordinals))):
+        raise InputError('SR_STAGE_CHECKPOINT: selected cohort is not contiguous')
+    return dict(schema='sr-stage-checkpoint-binding-v1',
+        environment=context['work_environment'],
+        capability=context['capability_identity'],
+        plan=context['plan_summary']['artifact_identity'],
+        input_contract=context['input_contract'],
+        cohort_mode=args.cohort_mode,
+        execution_pass=args.execution_pass,
+        first_ordinal=ordinals[0],
+        functions=len(ordinals))
+
+
+def validate_checkpoint_prefix(record, selected, context):
+    if record is None:
+        return []
+    evidence = record['evidence']
+    if len(evidence) > len(selected) or record.get('complete') and len(evidence) != len(selected):
+        raise InputError('SR_STAGE_CHECKPOINT: prefix extent differs')
+    from .sr_work_cache import validate_reusable_evidence
+    for item, (_, planned) in zip(evidence, selected, strict=False):
+        validate_reusable_evidence(item)
+        library = str(planned.get('library', ''))
+        function_id = str(planned.get('function_id', ''))
+        candidate = context['candidates'].get((library, function_id))
+        blocks = context['coverage_blocks'].get((library, function_id), ())
+        if (candidate is None or not blocks
+                or item.get('library') != library
+                or item.get('function_id') != function_id
+                or item.get('entry') != candidate.entry
+                or item.get('exact_pcs') != candidate.exact_pcs
+                or item.get('input_contract') != context['input_contract']
+                or item.get('coverage', {}).get('total_blocks') != len(blocks)):
+            raise InputError('SR_STAGE_CHECKPOINT: canonical prefix binding differs')
+    return list(evidence)
 
 
 def terminate_owned_workers(worker_pids):
@@ -390,26 +535,63 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
     arena = mmap.mmap(-1,capacity*SR_FUNCTION_MAX_BATCH_BYTES)
     broker = RemoteBroker(context['client'], requests, responses, stopped, remote_workers,arena)
     worker_pids = mp.Array('i', capacity)
+    active_ordinals = mp.Array('i', capacity)
+    for slot in range(capacity):
+        active_ordinals[slot] = -1
     watchdog = CoverageInvocationWatchdog(mp,capacity)
+    checkpoint_cache = None
+    checkpoint_binding = stage_checkpoint_binding(args, context, selected)
+    checkpoint_record = None
+    if checkpoint_binding is not None:
+        from .sr_stage_checkpoint import StageCheckpointCache
+        checkpoint_cache = StageCheckpointCache(args.stage_checkpoint_cache)
+        checkpoint_record = checkpoint_cache.load(checkpoint_binding)
+    resumed_evidence = validate_checkpoint_prefix(checkpoint_record, selected, context)
+    resumed = len(resumed_evidence)
+    checkpoint_lookup = dict(enabled=checkpoint_cache is not None,
+        decision='HIT' if checkpoint_record is not None else 'MISS' if checkpoint_cache is not None else 'DISABLED',
+        reason='exact_binding' if checkpoint_record is not None else 'no_matching_binding',
+        restored_functions=resumed, functions_planned=len(selected),
+        next_function_ordinal=selected[0][0]+resumed+1 if resumed < len(selected) else None,
+        execution_pass=getattr(args, 'execution_pass', None))
+    write_json(args.output_dir/'stage-checkpoint-lookup.json', checkpoint_lookup)
+    print('sr-stage-checkpoint decision=%s restored=%d/%d reason=%s' % (
+        checkpoint_lookup['decision'], resumed, len(selected), checkpoint_lookup['reason']), flush=True)
     pool = ProcessPoolExecutor(max_workers=capacity, mp_context=mp,
         initializer=initialize_shard,
-        initargs=(run_pilot,args,context,requests,responses,stopped,mp.Value('i',0),remote_workers,arena,worker_pids,watchdog))
-    pending = deque(ordinal for ordinal,_ in selected)
+        initargs=(run_pilot,args,context,requests,responses,stopped,mp.Value('i',0),remote_workers,arena,worker_pids,watchdog,active_ordinals))
+    pending = deque(ordinal for ordinal,_ in selected[resumed:])
     active = {}
     completed = {}
+    phase_totals = {}
+    result_totals = dict(cache_hits=0, source_cache_hits=0, validated_work_hits=0,
+                         writes=0, skipped_writes=0, work_hits=0)
     evidence = state['evidence']
+    evidence.extend(resumed_evidence)
     first = selected[0][0]
-    merge_next = first
+    merge_next = first + resumed
     started = time.monotonic()
     last_report = 0.0
     failure = None
     stop_reason = 'completed'
     failed_ordinal = None
+    previous_handlers = {}
+    terminal_checkpoint_publication = None
+    checkpoint_saved = resumed
+    checkpoint_boundary = resumed * 10 // len(selected) + 1
+    checkpoint_progress = dict(interval_percent=10, saved_functions=resumed,
+                               publications=0, budget_skips=0)
+    if checkpoint_cache is not None and threading.current_thread() is threading.main_thread():
+        def checkpoint_signal(signum, _frame):
+            raise InputError('SR_FUNCTION_PIPELINE: interrupted by signal %d' % signum)
+        for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            previous_handlers[signum] = signal.signal(signum, checkpoint_signal)
     try:
         # Fork every process before starting the broker's HTTP threads.
-        while pending and len(active) < capacity:
-            ordinal = pending.popleft()
-            active[pool.submit(execute_shard,ordinal)] = ordinal
+        with shared_fork_heap():
+            while pending and len(active) < capacity:
+                ordinal = pending.popleft()
+                active[pool.submit(execute_shard,ordinal)] = ordinal
         broker.thread.start()
         while active:
             if broker.failure is not None:
@@ -420,8 +602,12 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
                 try:
                     result = future.result()
                 except Exception as exc:
-                    result = dict(ordinal=ordinal, decision='FAIL', failure=dict(
-                        stage='function_worker',error_type=type(exc).__name__,message=str(exc)))
+                    worker_failure = dict(stage='function_worker',error_type=type(exc).__name__,
+                                           message=str(exc))
+                    if type(exc).__name__ == 'BrokenProcessPool':
+                        worker_failure['worker_pool'] = worker_pool_failure_snapshot(
+                            pool, worker_pids, active_ordinals, context['pilot_records'])
+                    result = dict(ordinal=ordinal, decision='FAIL', failure=worker_failure)
                 if result['decision'] != 'PASS':
                     failure = result.get('failure') or dict(stage='function_gate',reason=result.get('stop_reason'))
                     failed_ordinal = ordinal
@@ -429,8 +615,14 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
                     stopped.set()
                     break
                 completed[ordinal] = result
+                for name, seconds in result.get('phase_timings', {}).items():
+                    phase_totals[name] = phase_totals.get(name, 0.0) + seconds
+                for name in ('cache_hits', 'source_cache_hits', 'validated_work_hits'):
+                    result_totals[name] += result.get(name, 0)
+                for name in ('writes', 'skipped_writes', 'work_hits'):
+                    result_totals[name] += result.get('cache_storage', {}).get(name, 0)
                 while merge_next in completed:
-                    evidence.extend(completed[merge_next]['evidence'])
+                    evidence.extend(completed.pop(merge_next)['evidence'])
                     merge_next += 1
             if failure is not None:
                 break
@@ -440,7 +632,8 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
                 header = struct.unpack_from('<16I2Q12I',encoded)
                 failure = dict(stage='coverage_target_watchdog',reason='NATIVE_CALL_DEADLINE',
                                elapsed_seconds=seconds,vector_seed=header[16],first_vector_index=header[17],
-                               vector_count=header[12])
+                               vector_count=header[12],input_profile_id=header[4],
+                               deadline_seconds=getattr(args,'coverage_call_timeout_seconds',300.0))
                 root = args.output_dir/'shards'/f'f{failed_ordinal+1:05d}'
                 root.mkdir(parents=True,exist_ok=True)
                 (root/'failure-coverage-input.bin').write_bytes(encoded)
@@ -450,6 +643,26 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
                 stop_reason = 'coverage_native_call_deadline'
                 stopped.set()
                 break
+            # Persist only whole, canonically ordered, forward/reverse checked
+            # functions. Each 10% chunk is compressed once; previous bytes and
+            # legacy terminal prefixes are immutable and remain readable.
+            while (checkpoint_cache is not None and checkpoint_boundary <= 10
+                   and len(evidence) * 10 >= len(selected) * checkpoint_boundary):
+                boundary_end = (len(selected) * checkpoint_boundary + 9) // 10
+                if boundary_end > checkpoint_saved:
+                    from .sr_ledger import verify_function_build_binding
+                    verify_function_build_binding(context)
+                    publication = checkpoint_cache.store_chunk(
+                        checkpoint_binding, checkpoint_saved,
+                        evidence[checkpoint_saved:boundary_end])
+                    if publication == 'budget':
+                        checkpoint_progress['budget_skips'] += 1
+                        checkpoint_boundary = 11  # Do not retry a full quota every scheduler tick.
+                        break
+                    checkpoint_saved = boundary_end
+                    checkpoint_progress['saved_functions'] = checkpoint_saved
+                    checkpoint_progress['publications'] += publication == 'stored'
+                checkpoint_boundary += 1
             allowance = function_capacity(capacity,available_memory_bytes(),output_bytes=output_bytes)
             while pending and len(active) < allowance:
                 ordinal = pending.popleft()
@@ -458,17 +671,49 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
             if now-last_report >= 1.0 or not active:
                 state['function_ordinal'] = min(merge_next+1,state['cohort_size'])
                 snapshot = broker.snapshot()
-                report(f'pipeline local={len(active)}/{capacity} remote={snapshot["active"]}/{remote_workers}',
-                       len(completed),len(selected),active_workers=snapshot['active'],
-                       overall_completed=len(completed),overall_total=len(selected))
+                native = watchdog.snapshot()
+                deadline = getattr(args,'coverage_call_timeout_seconds',300.0)
+                jobs = max(1, snapshot['jobs'])
+                # Small live counters expose transfer vs. execution stalls
+                # before the final summary. No result bytes or identities.
+                write_json(args.output_dir/'pipeline-progress.json', dict(
+                    elapsed_seconds=round(now-started, 3),
+                    functions_completed=merge_next-first, functions_planned=len(selected),
+                    functions_merged=merge_next-first, local_native=native,
+                    stage_checkpoint=checkpoint_lookup,
+                    checkpoint_progress=checkpoint_progress,
+                    scheduling=snapshot, phase_timings=phase_totals,
+                    http_operations=getattr(context['client'], 'http_snapshot', lambda: {})()))
+                report(f'pipeline local={len(active)}/{capacity} native={native["active"]} '
+                       f'oldest-native={native["oldest_seconds"]:.1f}/{deadline:g}s '
+                       f'remote={snapshot["active"]}/{remote_workers} '
+                       f'upload/job={snapshot["upload_seconds"]/jobs:.2f}s '
+                       f'exec/job={snapshot["worker_child_seconds"]/jobs:.2f}s '
+                       f'checkpoint-reused={resumed}/{len(selected)}',
+                       merge_next-first,len(selected),active_workers=len(active),
+                       reported_capacity=capacity,
+                       overall_completed=merge_next-first,overall_total=len(selected))
                 last_report = now
     except Exception as exc:
         failure = failure or dict(stage='pipeline',error_type=type(exc).__name__,message=str(exc))
         stop_reason = 'pipeline_exception'
     finally:
+        for signum, handler in previous_handlers.items():
+            signal.signal(signum, handler)
         stopped.set()
         for future in active:
             future.cancel()
+        if checkpoint_cache is not None and evidence and (failure is not None or broker.failure is not None):
+            # Persist the complete validated prefix at the failure boundary,
+            # before teardown/network cancellation can block or fail. This is
+            # a terminal write, never a periodic or partial-function success.
+            try:
+                from .sr_ledger import verify_function_build_binding
+                verify_function_build_binding(context)
+                terminal_checkpoint_publication = checkpoint_cache.store(
+                    checkpoint_binding, evidence, complete=False)
+            except Exception as error:
+                state['stage_checkpoint_error'] = type(error).__name__
         if active or failure is not None or broker.failure is not None:
             # These isolated workers belong to this executor only. SIGKILL is
             # required: native signal handlers may mask ordinary termination.
@@ -504,6 +749,7 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
         functions_completed=len(evidence),functions_planned=planned,
         exact_pcs=sum(item['exact_pcs'] for item in evidence),
         vectors=sum(item['vectors'] for item in evidence),
+        unknown_store_memory_comparisons=sum(item.get('unknown_store_memory_comparisons',0) for item in evidence),
         differential_differences=(sum(item['event_differences'] for item in evidence)
                                   + int((failure or {}).get('differences',0))),
         coverage_below_90_with_explicit_list=sum(item['coverage']['ratio']<0.9 for item in evidence),
@@ -514,11 +760,16 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
         setup_seconds=state['setup_seconds'],elapsed_seconds=round(time.monotonic()-started,3),
         setup_timings=context.get('setup_timings',{}),
         preparation_cache_hits=context.get('preparation_cache_hits',0),
-        cache_hits=sum(r.get('cache_hits',0) for r in completed.values()),
-        source_cache_hits=sum(r.get('source_cache_hits',0) for r in completed.values()),
-        validated_work_hits=sum(r.get('validated_work_hits',0) for r in completed.values()),
+        cache_hits=result_totals['cache_hits'],
+        source_cache_hits=result_totals['source_cache_hits'],
+        validated_work_hits=result_totals['validated_work_hits'],
         cache_read_policy=getattr(args,'cache_read_policy','fresh'),
         cache_storage=context['work_cache'].snapshot() if 'work_cache' in context else None,
+        stage_checkpoint_hits=resumed,
+        stage_checkpoint_lookup=checkpoint_lookup,
+        checkpoint_progress=checkpoint_progress,
+        stage_checkpoint_policy=('identity-bound-terminal-prefix-v1'
+                                 if checkpoint_cache is not None else 'disabled'),
         http_operations=getattr(context['client'],'http_snapshot',lambda:{})(),
         artifact_identity=stable_digest({'evidence':evidence}),
         scheduling=dict(policy='bounded-function-pipeline-v1',local_workers=capacity,**broker.snapshot()))
@@ -527,12 +778,13 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
         summary['ledger_build_binding'] = context['ledger_build_binding']
     if summary['cache_storage'] is not None:
         for metric in ('writes','skipped_writes','work_hits'):
-            summary['cache_storage'][metric] += sum(r.get('cache_storage',{}).get(metric,0) for r in completed.values())
-    from collections import Counter
-    phase_timings = Counter()
-    for row in completed.values():
-        phase_timings.update(row.get('phase_timings',{}))
-    summary['phase_timings'] = dict(phase_timings)
+            summary['cache_storage'][metric] += result_totals[metric]
+    summary['phase_timings'] = phase_totals
+    if checkpoint_cache is not None and evidence:
+        summary['stage_checkpoint_publication'] = (terminal_checkpoint_publication
+            if terminal_checkpoint_publication is not None else checkpoint_cache.store(
+                checkpoint_binding, evidence, complete=passed))
+        summary['stage_checkpoint_storage'] = checkpoint_cache.snapshot()
     write_jsonl(args.output_dir/'pilot-evidence.jsonl',evidence)
     write_json(args.output_dir/'pilot-summary.json',summary)
     state['function_ordinal'] = state['cohort_size'] if passed else (failed_ordinal+1 if failed_ordinal is not None else merge_next+1)

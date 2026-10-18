@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from .errors import InputError
+from .sr_engine_observation import observation_records
 from .io import read_json, read_jsonl
 from .sr_decode import Mem, UnsupportedEncoding, decode
 from .sr_memory_alignment import legacy_two_lane_alignment
@@ -40,7 +41,7 @@ HEAP_LOW: Final = 0x2800_0000
 HEAP_HIGH: Final = 0x2810_0000
 MAX_STACK_BYTES: Final = 16 * 1024 * 1024
 _TARGET_REFERENCE: Final = re.compile(
-    r"^\s*(?:b|bl)\s+(sr_(?:f|thunk)_[A-Za-z0-9_.$]+|"
+    r"^\s*(?:b|bl)\s+(sr_(?:f|fc|thunk)_[A-Za-z0-9_.$]+|"
     r"sr_dispatch_(?:call|jump)|sr_(?:resume|svc|setjmp))\s*$"
 )
 _LINK_BRANCH: Final = re.compile(
@@ -159,6 +160,20 @@ class SrSourceInterceptIndex:
     intercepts: tuple[SrFunctionIntercept, ...]
     keys: frozenset[tuple[int, int]]
     owner_keys: Mapping[str, frozenset[tuple[int, int]]]
+    continuation_keys: frozenset[tuple[int, int]] = frozenset()
+
+    def owned_continuations(self, owners) -> frozenset[tuple[int, int]]:
+        """A shared local label is code owned by every body decoding it.
+
+        Only continuation-only entries qualify. A true primary entry remains
+        an opaque callee even when another packet includes its instructions.
+        ISA and decoded boundaries must agree; envelope holes never qualify.
+        """
+        return frozenset(
+            key for _, entry, packet in owners
+            for instruction in packet.get('instructions', ())
+            if (key := (entry + instruction['offset'], _packet_isa(packet)))
+            in self.continuation_keys)
 
     def for_function(
         self,
@@ -175,6 +190,7 @@ class SrSourceInterceptIndex:
             raise InputError("SR_FUNCTION_INTERCEPTS: active owners are absent or duplicated")
         excluded = frozenset().union(*(self.owner_keys.get(owner, frozenset())
                                        for owner, _, _ in owners))
+        excluded |= self.owned_continuations(owners)
         extras: dict[tuple[int, int], SrFunctionIntercept] = {}
         for _, active_entry, packet in owners:
             for item in self._svc_entries(active_entry, packet):
@@ -368,6 +384,8 @@ def build_source_intercept_index(
     owner_keys: dict[str, set[tuple[int, int]]] = {}
     entry_owners: dict[tuple[int, int], set[str]] = {}
     proved_primary_owners: dict[tuple[int, int], set[str]] = {}
+    continuation_keys: set[tuple[int, int]] = set()
+    noncontinuation_keys: set[tuple[int, int]] = set()
     for emit_dir in (*emit_library_dirs, *boundary_emit_dirs):
         for record in read_jsonl(emit_dir / "entries.jsonl"):
             function_id = str(record.get("function", ""))
@@ -380,6 +398,8 @@ def build_source_intercept_index(
             item = SrFunctionIntercept(guest, isa, SR_FUNCTION_INTERCEPT_FUNCTION, target)
             _insert_intercept(values, item)
             key = (guest & ~1, isa)
+            (continuation_keys if record.get('kind') == 'continuation'
+             else noncontinuation_keys).add(key)
             owner_keys.setdefault(function_id, set()).add(key)
             if noreturn_functions:
                 entry_owners.setdefault(key, set()).add(function_id)
@@ -394,14 +414,32 @@ def build_source_intercept_index(
             values[key] = SrFunctionIntercept(item.guest_address, item.isa,
                                              SR_FUNCTION_INTERCEPT_FUNCTION_NORETURN, item.target)
     imports: dict[int, str] = {}
+    # A known terminal ABI symbol may be resolved directly to another loaded
+    # image (G2G/INTERNAL), rather than remain an IMPORT trampoline.  Preserve
+    # that call-site contract at the exact resolved target; otherwise the
+    # ordinary function abstraction fabricates a return from a terminal call
+    # and may resume beyond the active owner with an abstractly clobbered LR.
+    terminal_resolutions: dict[str, set[int]] = {}
+    resolved_symbols: dict[int, set[str]] = {}
     for audit_path in sorted(prelinked_dir.glob("*.relocations.jsonl.gz")):
         with gzip.open(audit_path, "rt", encoding="utf-8") as handle:
             for line in handle:
                 record = json.loads(line)
-                if record.get("class") != "IMPORT":
-                    continue
-                address = record.get("result")
+                classification = record.get("class")
                 symbol = str(record.get("symbol", ""))
+                address = record.get("result")
+                if (classification in {"IMPORT", "G2G", "INTERNAL"}
+                        and type(address) is int and address != 0 and symbol):
+                    resolved_symbols.setdefault(address, set()).add(symbol)
+                if (symbol in noreturn_imports
+                        and classification in {"IMPORT", "G2G", "INTERNAL"}):
+                    if type(address) is not int or address == 0:
+                        raise InputError(
+                            "SR_FUNCTION_INTERCEPTS: terminal resolution is invalid"
+                        )
+                    terminal_resolutions.setdefault(symbol, set()).add(address)
+                if classification != "IMPORT":
+                    continue
                 if type(address) is not int or not symbol:
                     raise InputError("SR_FUNCTION_INTERCEPTS: import audit is invalid")
                 previous = imports.setdefault(address, symbol)
@@ -412,20 +450,55 @@ def build_source_intercept_index(
             address, 1, SR_FUNCTION_INTERCEPT_IMPORT_NORETURN
             if imports[address] in noreturn_imports else SR_FUNCTION_INTERCEPT_IMPORT, address,
         ))
+    for symbol in sorted(terminal_resolutions):
+        targets = terminal_resolutions[symbol]
+        if len(targets) != 1:
+            raise InputError(
+                "SR_FUNCTION_INTERCEPTS: terminal resolution is ambiguous"
+            )
+        target = next(iter(targets))
+        if not resolved_symbols.get(target, set()) <= noreturn_imports:
+            raise InputError(
+                "SR_FUNCTION_INTERCEPTS: terminal target has a returning alias"
+            )
+        matches = [
+            key for key, item in values.items()
+            if item.target == target and item.intercept_kind in {
+                SR_FUNCTION_INTERCEPT_FUNCTION,
+                SR_FUNCTION_INTERCEPT_IMPORT,
+                SR_FUNCTION_INTERCEPT_FUNCTION_NORETURN,
+                SR_FUNCTION_INTERCEPT_IMPORT_NORETURN,
+            }
+        ]
+        if len(matches) != 1:
+            raise InputError(
+                "SR_FUNCTION_INTERCEPTS: terminal target boundary is not unique"
+            )
+        key = matches[0]
+        item = values[key]
+        kind = {
+            SR_FUNCTION_INTERCEPT_FUNCTION: SR_FUNCTION_INTERCEPT_FUNCTION_NORETURN,
+            SR_FUNCTION_INTERCEPT_IMPORT: SR_FUNCTION_INTERCEPT_IMPORT_NORETURN,
+        }.get(item.intercept_kind, item.intercept_kind)
+        values[key] = SrFunctionIntercept(
+            item.guest_address, item.isa, kind, item.target,
+        )
     ordered = tuple(values[key] for key in sorted(values))
     return SrSourceInterceptIndex(
         ordered,
         frozenset(values),
         {key: frozenset(value) for key, value in owner_keys.items()},
+        frozenset(key for key in continuation_keys - noncontinuation_keys
+                  if values[key].intercept_kind == SR_FUNCTION_INTERCEPT_FUNCTION),
     )
 
 
 def source_noreturn_contract(packets):
-    """Use only existing fail-closed extraction proof, never caller guesses.
+    """Use existing extraction and exact ABI terminal proof, never caller guesses.
 
-    Imported ABI contracts are the exact noreturn boundaries already used by
-    extraction to prove these exits. A callee with a return or absent proof
-    always keeps the ordinary (returning) abstraction.
+    ABI contracts are carried through the prelinker's exact relocation target,
+    including cross-image resolutions. A callee with a return or absent proof
+    otherwise keeps the ordinary (returning) abstraction.
     """
     functions = set()
     imports = set()
@@ -616,7 +689,9 @@ def load_target_map_index(emit_library_dir: Path) -> SrTargetMapIndex:
                     or start < 0 or end <= start or start % 4 or end % 4
                 ):
                     raise InputError("SR_FUNCTION_TARGET_PC_MAP: map record is invalid")
-                pc_ranges.setdefault(symbol, []).append((start, end, guest))
+                pc_ranges.setdefault(symbol, []).extend(
+                    (row['host_start'], row['host_end'], row['guest_pc'])
+                    for row in observation_records(record))
             transfer = str(record.get("transfer", ""))
             instruction = str(record.get("instruction", ""))
             if instruction == "svc":
@@ -727,20 +802,28 @@ def source_fault_alignments(
     if not isinstance(entry, int) or entry < 0 or entry > 0xFFFF_FFFF:
         raise InputError("SR_FUNCTION_ALIGNMENT: entry is invalid")
     values: dict[int, int] = {}
+    alignment_mnemonics = _SOURCE_FIXED_ALIGNMENTS.keys() | _NEON_STRUCTURE_MEMORY | {'ldr'}
     for instruction in packet.get("instructions", ()):
         mnemonic = str(instruction.get("mnemonic", "")).lower().split(".", 1)[0]
-        if mnemonic not in _SOURCE_FIXED_ALIGNMENTS and mnemonic not in _NEON_STRUCTURE_MEMORY:
+        if mnemonic not in alignment_mnemonics:
             condition = mnemonic[-2:]
             base = mnemonic[:-2]
             if condition in {"eq", "ne", "cs", "hs", "cc", "lo", "mi", "pl", "vs", "vc",
                              "hi", "ls", "ge", "lt", "gt", "le", "al"}:
-                if base in _SOURCE_FIXED_ALIGNMENTS or base in _NEON_STRUCTURE_MEMORY:
+                if base in alignment_mnemonics:
                     mnemonic = base
         offset = instruction.get("offset")
         if type(offset) is not int or offset < 0 or offset > 0xFFFF_FFFF - entry:
             raise InputError("SR_FUNCTION_ALIGNMENT: instruction offset is invalid")
         guest_pc = entry + offset
         structure = mnemonic in _NEON_STRUCTURE_MEMORY
+        operands = instruction.get('operands', ())
+        pc_load = (mnemonic == 'ldr' and operands
+                   and operands[0].get('type') == 'register'
+                   and operands[0].get('name') in {'pc', 'r15'})
+        if pc_load:
+            values[guest_pc] = 4
+            continue
         if not structure and mnemonic not in _SOURCE_FIXED_ALIGNMENTS:
             continue
         if structure:

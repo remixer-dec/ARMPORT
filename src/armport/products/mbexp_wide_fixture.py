@@ -27,7 +27,7 @@ W0_ENTRIES = tuple(_PROFILE["gl_uploads"][W0_IMPORTER])
 _RUNTIME_OWNER = _PROFILE["runtime_owner"]
 SR_W0_GATE_SCHEMA = "armport_sr_w0_linux_gate_v1"
 _HLE_SOURCES = ("sr_hle_core.c", "sr_hle_format.c", "sr_hle_syscall.c",
-                "sr_hle_thread.c", "sr_hle_width.c")
+                "sr_hle_thread.c", "sr_hle_width.c", "sr_opensl.c", "sr_opensl.S")
 _PLATFORM_LIBRARIES = (("gl", "libGLESv2.so"), ("egl", "libEGL.so"), ("A", "libandroid.so"))
 _BIONIC_DELTA = "libsr_w0_bionic.so"
 _PASS_MARKER = "SR-W0 wide GL gate PASS "

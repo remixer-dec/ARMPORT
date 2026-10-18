@@ -10,6 +10,8 @@ from __future__ import annotations
 import ctypes
 import gzip
 import json
+import math
+import os
 import re
 import hashlib
 import shutil
@@ -28,6 +30,9 @@ from .io import stable_digest
 
 SR_COVERAGE_SCHEMA_VERSION: Final = 1
 SR_COVERAGE_COUNTER_BYTES: Final = 4
+SR_COVERAGE_BLOCK_BUDGET: Final = 1_000_000
+SR_COVERAGE_BLOCK_BUDGET_SYMBOL: Final = 'sr_cov_block_budget_v1'
+SR_COVERAGE_BLOCK_BUDGET_BRK: Final = 0x8B31
 SR_COVERAGE_DEFAULT_BUDGET_SECONDS: Final = 60.0
 SR_COVERAGE_DEFAULT_BATCH_VECTORS: Final = 8
 SR_COVERAGE_DEFAULT_MAX_BATCHES: Final = 4096
@@ -66,12 +71,14 @@ class SrCoverageInputBatch:
     vector_seed: int
     first_vector_index: int
     vector_count: int = SR_COVERAGE_DEFAULT_BATCH_VECTORS
+    writable_page_variant: int = 0
 
     def __post_init__(self) -> None:
         if (
             not 0 <= self.vector_seed <= 0xFFFF_FFFF_FFFF_FFFF
             or not 0 <= self.first_vector_index <= 0xFFFF_FFFF_FFFF_FFFF
             or not 1 <= self.vector_count <= 4096
+            or not 0 <= self.writable_page_variant <= 0xFFFF_FFFF
             or self.first_vector_index > 0xFFFF_FFFF_FFFF_FFFF - self.vector_count + 1
         ):
             raise InputError("SR_COVERAGE_INPUT: generator coordinate is invalid")
@@ -89,14 +96,28 @@ class SrCoverageGuidance:
 
 @dataclass(frozen=True, slots=True)
 class SrCoverageUnavailable:
-    """Input rejected by fresh original ARM, not a coverage observation.
+    """An inadmissible input, never a coverage observation.
 
-    The executor must establish the same typed resource failure on both sides
-    before returning this marker. No incomplete counters are carried forward.
+    Resource failures require the same typed failure on fresh original ARM.
+    A predeclared abstract-math return domain can instead reject coordinates
+    before either execution. A fixed block-visit budget bounds guide selection
+    independently of host speed. A CPU timeout is a failed gate, never input
+    admission. A local stack reserve similarly bounds
+    guide selection before recursive inputs exhaust the generated fixture.
+    No incomplete counters are carried forward.
     """
-    status: int
+    status: int | None
+    reason: str = 'resource'
 
     def __post_init__(self):
+        if self.reason == 'local-coverage-block-budget' and self.status == 10:
+            return
+        if self.reason == 'local-coverage-stack-budget' and self.status == 9:
+            return
+        if self.reason == 'abstract-math-return-contract' and self.status is None:
+            return
+        if self.reason != 'resource':
+            raise InputError('SR_COVERAGE_GUIDANCE: invalid admission reason')
         if type(self.status) is not int or self.status not in (5, 6):
             raise InputError('SR_COVERAGE_GUIDANCE: invalid resource rejection')
 
@@ -108,20 +129,31 @@ def retain_rejected_coverage_input(output: Path, attempt: int, encoded, template
     output.mkdir(parents=True,exist_ok=True)
     label = f'b{attempt:05d}'
     previous = templates.get('base')
-    if previous is not None and memoryview(encoded)[128:] == memoryview(previous[1])[128:]:
+    # Compare machine words instead of millions of Python byte comparisons.
+    # The final partial word is still compared exactly; no identity changes.
+    end = len(encoded) - (len(encoded) - 128) % 8
+    if (previous is not None and len(encoded) == len(previous[1])
+            and memoryview(encoded)[128:end].cast('Q') == memoryview(previous[1])[128:end].cast('Q')
+            and memoryview(encoded)[end:] == memoryview(previous[1])[end:]):
         header = label+'.header.bin'
         (output/header).write_bytes(encoded[:128])
-        return dict(input_format='header-overlay-v1',input_base=previous[0],input_header=header)
-    name = label+'.input.bin'
+        return dict(input_format='header-overlay-gzip-v1',input_base=previous[0],input_header=header)
+    name = label+'.input.bin.gz'
     raw = bytes(encoded)
-    (output/name).write_bytes(raw)
+    temporary = output / (name + '.partial')
+    with gzip.open(temporary, 'wb', compresslevel=1) as compressed:
+        compressed.write(raw)
+    os.replace(temporary, output / name)
     templates['base'] = (name,raw)
-    return dict(input_format='complete',input_file=name)
+    return dict(input_format='complete-gzip-v1',input_file=name)
 
 
 def load_retained_coverage_input(path: Path) -> bytes:
     """Read a complete retained input or a lossless rejection-record overlay."""
     if path.suffix != '.json':
+        if path.suffix == '.gz':
+            with gzip.open(path, 'rb') as stream:
+                return stream.read()
         return path.read_bytes()
     record = json.loads(path.read_text())
     def member(key):
@@ -131,9 +163,16 @@ def load_retained_coverage_input(path: Path) -> bytes:
         return path.parent/value
     if record.get('input_format') == 'complete':
         return member('input_file').read_bytes()
-    if record.get('input_format') != 'header-overlay-v1':
+    if record.get('input_format') == 'complete-gzip-v1':
+        with gzip.open(member('input_file'), 'rb') as stream:
+            return stream.read()
+    if record.get('input_format') not in ('header-overlay-v1', 'header-overlay-gzip-v1'):
         raise InputError('SR_COVERAGE_REJECTION: unsupported retained input format')
-    base = member('input_base').read_bytes()
+    if record['input_format'] == 'header-overlay-gzip-v1':
+        with gzip.open(member('input_base'), 'rb') as stream:
+            base = stream.read()
+    else:
+        base = member('input_base').read_bytes()
     header = member('input_header').read_bytes()
     if len(base) < 128 or len(header) != 128 or int.from_bytes(header[12:16],'little') != len(base):
         raise InputError('SR_COVERAGE_REJECTION: retained overlay extent differs')
@@ -233,6 +272,8 @@ def instrument_coverage_source(
                 f"{counter_symbol}:",
                 f".zero {len(blocks) * SR_COVERAGE_COUNTER_BYTES}",
                 f".size {counter_symbol}, .-{counter_symbol}",
+                # One common fuel word per image, shared by all native owners.
+                f".comm {SR_COVERAGE_BLOCK_BUDGET_SYMBOL},4,4",
                 line,
             ))
             inserted_storage = True
@@ -248,7 +289,20 @@ def instrument_coverage_source(
 def _counter_increment(symbol: str, index: int) -> list[str]:
     offset = index * SR_COVERAGE_COUNTER_BYTES
     lines = [
+        # x17 carries translator-owned VFP lane metadata across guest PCs.
+        # Coverage uses it for the counter address, so preserve it on the
+        # native stack before touching it. The 16-byte allocation keeps the
+        # host stack ABI-aligned; x17 is restored before guest code resumes.
+        "str x17, [sp, #-16]!",
         "mrs x16, nzcv",
+        f"adrp x17, {SR_COVERAGE_BLOCK_BUDGET_SYMBOL}",
+        f"add x17, x17, :lo12:{SR_COVERAGE_BLOCK_BUDGET_SYMBOL}",
+        "ldr w13, [x17]",
+        f"cbnz w13, .L{symbol}_budget_{index}",
+        f"brk #{SR_COVERAGE_BLOCK_BUDGET_BRK}",
+        f".L{symbol}_budget_{index}:",
+        "sub w13, w13, #1",
+        "str w13, [x17]",
         f"adrp x17, {symbol}",
         f"add x17, x17, :lo12:{symbol}",
         f"movz w11, #{offset & 0xFFFF}",
@@ -261,6 +315,7 @@ def _counter_increment(symbol: str, index: int) -> list[str]:
         "add w13, w13, #1",
         "str w13, [x17]",
         "msr nzcv, x16",
+        "ldr x17, [sp], #16",
     ))
     return lines
 
@@ -276,6 +331,9 @@ def coverage_guided_inputs(
     clock: Callable[[], float] = time.monotonic,
     execute_many: Callable[[Sequence[SrCoverageInputBatch]], Sequence[Iterable[int] | SrCoverageUnavailable]] | None = None,
     execution_window: int = 1,
+    stop_policy: str = 'wall-time-v1',
+    max_rejected_batches: int | None = None,
+    max_post_selection_rejected_batches: int | None = None,
 ) -> SrCoverageGuidance:
     """Choose deterministic generator coordinates that increase block coverage."""
 
@@ -283,8 +341,19 @@ def coverage_guided_inputs(
         raise InputError("SR_COVERAGE_GUIDANCE: total block count is invalid")
     if not 0 <= vector_seed <= 0xFFFF_FFFF_FFFF_FFFF:
         raise InputError("SR_COVERAGE_GUIDANCE: seed is invalid")
-    if budget_seconds <= 0 or batch_vectors <= 0 or max_batches <= 0:
+    if not math.isfinite(budget_seconds) or budget_seconds <= 0 or batch_vectors <= 0 or max_batches <= 0:
         raise InputError("SR_COVERAGE_GUIDANCE: budget is invalid")
+    if stop_policy not in ('wall-time-v1', 'deterministic-batches-v1'):
+        raise InputError('SR_COVERAGE_GUIDANCE: unknown stopping policy')
+    if max_rejected_batches is not None and (
+        type(max_rejected_batches) is not int or max_rejected_batches < 1
+    ):
+        raise InputError('SR_COVERAGE_GUIDANCE: invalid rejected-input bound')
+    if max_post_selection_rejected_batches is not None and (
+        type(max_post_selection_rejected_batches) is not int
+        or max_post_selection_rejected_batches < 1
+    ):
+        raise InputError('SR_COVERAGE_GUIDANCE: invalid post-selection rejection bound')
     if type(execution_window) is not int or not 1 <= execution_window <= 64:
         raise InputError("SR_COVERAGE_GUIDANCE: execution window is invalid")
     if execution_window != 1 and execute_many is None:
@@ -292,12 +361,32 @@ def coverage_guided_inputs(
     started = clock()
     initial = SrCoverageInputBatch(vector_seed, 0, batch_vectors)
     queue: deque[SrCoverageInputBatch] = deque((initial,))
-    queued = {(initial.vector_seed, initial.first_vector_index)}
+    queued = {(initial.vector_seed, initial.first_vector_index, initial.writable_page_variant)}
     selected: list[SrCoverageInputBatch] = []
     covered: set[int] = set()
     attempted = 0
     rejected = 0
-    while queue and attempted < max_batches and clock() - started < budget_seconds:
+    scalar_rejected = 0
+    writable_rejected = 0
+    writable_axis_started = False
+    consecutive_rejected = 0
+    while queue and attempted < max_batches:
+        if clock() - started >= budget_seconds:
+            if stop_policy == 'deterministic-batches-v1':
+                # Elapsed time may abort a deterministic search, but must never
+                # turn a machine-dependent prefix into accepted evidence.
+                raise InputError('SR_COVERAGE_GUIDANCE: deterministic search deadline exceeded')
+            break
+        if max_rejected_batches is not None:
+            while queue and (
+                (queue[0].writable_page_variant == 0
+                 and scalar_rejected >= max_rejected_batches)
+                or (queue[0].writable_page_variant != 0
+                    and writable_rejected >= max_rejected_batches)
+            ):
+                queue.popleft()
+            if not queue:
+                break
         wave = tuple(queue.popleft() for _ in range(min(len(queue), execution_window, max_batches - attempted)))
         observations = (tuple(execute(candidate) for candidate in wave) if execute_many is None
                         else tuple(execute_many(wave)))
@@ -313,16 +402,74 @@ def coverage_guided_inputs(
         first_attempt = attempted
         attempted += len(wave)
         rejected += sum(isinstance(values, SrCoverageUnavailable) for values in observed_sets)
+        writable_axis_started = writable_axis_started or any(
+            isinstance(values, SrCoverageUnavailable) and values.status in (5, 6)
+            for values in observed_sets
+        )
+        scalar_rejected += sum(
+            isinstance(values, SrCoverageUnavailable) and candidate.writable_page_variant == 0
+            for candidate, values in zip(wave, observed_sets, strict=True)
+        )
+        writable_rejected += sum(
+            isinstance(values, SrCoverageUnavailable) and candidate.writable_page_variant != 0
+            for candidate, values in zip(wave, observed_sets, strict=True)
+        )
+        if all(isinstance(values, SrCoverageUnavailable) for values in observed_sets):
+            consecutive_rejected += len(wave)
+        else:
+            consecutive_rejected = 0
         for position, (candidate, observed) in enumerate(zip(wave, observed_sets, strict=True), 1):
             if isinstance(observed, SrCoverageUnavailable):
                 # Advance scalar edge coordinates before retrying seed-only
                 # mutations of the same unusable shape. Unit membership never
                 # changes; admission of selected inputs still requires full
                 # product/source comparison and replay.
-                mutations = _mutations(candidate, first_attempt + position)
-                mutations = sorted(mutations, key=lambda item:item.first_vector_index == candidate.first_vector_index)
+                page_budget_available = (
+                    max_rejected_batches is None
+                    or writable_rejected < max_rejected_batches
+                )
+                if (observed.status in (5, 6) and page_budget_available
+                        and (candidate == initial or candidate.writable_page_variant != 0)):
+                    # Some complete functions are driven by writable process
+                    # state rather than arguments or opaque-call returns (for
+                    # example worker-loop exit flags). Try one nearby writable
+                    # data page at a time. The changed input is still required
+                    # to complete and pass forward/reverse source comparison.
+                    page_mutation = SrCoverageInputBatch(
+                        candidate.vector_seed,
+                        candidate.first_vector_index,
+                        candidate.vector_count,
+                        candidate.writable_page_variant + 1,
+                    )
+                    page_key = (
+                        page_mutation.vector_seed,
+                        page_mutation.first_vector_index,
+                        page_mutation.writable_page_variant,
+                    )
+                    if page_key not in queued:
+                        queued.add(page_key)
+                        # Enter the writable-state axis promptly, then yield
+                        # to already queued scalar/seed mutations. Repeatedly
+                        # front-loading page variants can starve the argument
+                        # shapes that terminate ordinary bounded loops.
+                        if candidate.writable_page_variant == 0:
+                            queue.appendleft(page_mutation)
+                        elif candidate.writable_page_variant % 4:
+                            queue.appendleft(page_mutation)
+                        else:
+                            queue.append(page_mutation)
+                mutations = (
+                    sorted(
+                        _mutations(candidate, first_attempt + position),
+                        key=lambda item: item.first_vector_index == candidate.first_vector_index,
+                    )
+                    if (candidate.writable_page_variant == 0
+                        and (max_rejected_batches is None
+                             or scalar_rejected < max_rejected_batches)) else ()
+                )
                 for mutation in mutations:
-                    key = (mutation.vector_seed, mutation.first_vector_index)
+                    key = (mutation.vector_seed, mutation.first_vector_index,
+                           mutation.writable_page_variant)
                     if key not in queued:
                         queued.add(key)
                         queue.append(mutation)
@@ -333,19 +480,57 @@ def coverage_guided_inputs(
             selected.append(candidate)
             if len(covered) == total_blocks:
                 break
-            for mutation in _mutations(candidate, first_attempt + position):
-                key = (mutation.vector_seed, mutation.first_vector_index)
+            if candidate.writable_page_variant:
+                page_mutation = SrCoverageInputBatch(
+                    candidate.vector_seed,
+                    candidate.first_vector_index,
+                    candidate.vector_count,
+                    candidate.writable_page_variant + 1,
+                )
+                page_key = (
+                    page_mutation.vector_seed,
+                    page_mutation.first_vector_index,
+                    page_mutation.writable_page_variant,
+                )
+                if page_key not in queued:
+                    queued.add(page_key)
+                    # A useful writable page may expose the next page quickly,
+                    # but bounded bursts keep scalar inputs from starvation.
+                    if candidate.writable_page_variant % 8:
+                        queue.appendleft(page_mutation)
+                    else:
+                        queue.append(page_mutation)
+            for mutation in (() if candidate.writable_page_variant else
+                             _mutations(candidate, first_attempt + position)):
+                key = (mutation.vector_seed, mutation.first_vector_index,
+                       mutation.writable_page_variant)
                 if key not in queued:
                     queued.add(key)
                     queue.append(mutation)
         if len(covered) == total_blocks:
             break
+        # Stop at a predeclared count, independent of wall time. Rejecting an
+        # input never contributes counters; all remaining blocks stay explicit.
+        if max_rejected_batches is not None:
+            scalar_exhausted = scalar_rejected >= max_rejected_batches
+            writable_exhausted = (
+                not writable_axis_started
+                or writable_rejected >= max_rejected_batches
+            )
+            if scalar_exhausted and writable_exhausted:
+                break
+        if (selected and max_post_selection_rejected_batches is not None
+                and consecutive_rejected >= max_post_selection_rejected_batches):
+            break
+    elapsed = max(0.0, clock() - started)
+    if stop_policy == 'deterministic-batches-v1' and elapsed >= budget_seconds:
+        raise InputError('SR_COVERAGE_GUIDANCE: deterministic search deadline exceeded')
     return SrCoverageGuidance(
         selected=tuple(selected),
         covered_blocks=tuple(sorted(covered)),
         uncovered_blocks=tuple(index for index in range(total_blocks) if index not in covered),
         attempted_batches=attempted,
-        elapsed_seconds=max(0.0, clock() - started),
+        elapsed_seconds=elapsed,
         rejected_batches=rejected,
     )
 
@@ -366,11 +551,13 @@ def _mutations(
         parent.first_vector_index ^ (1 << (ordinal % 32)),
     )
     values = [
-        SrCoverageInputBatch(seed, parent.first_vector_index, parent.vector_count)
+        SrCoverageInputBatch(seed, parent.first_vector_index, parent.vector_count,
+                             parent.writable_page_variant)
         for seed in seeds
     ]
     values.extend(
-        SrCoverageInputBatch(parent.vector_seed, start & mask, parent.vector_count)
+        SrCoverageInputBatch(parent.vector_seed, start & mask, parent.vector_count,
+                             parent.writable_page_variant)
         for start in starts
         if (start & mask) <= mask - parent.vector_count + 1
     )
@@ -394,9 +581,16 @@ class SrCoverageCounters:
             raise InputError("SR_COVERAGE_COUNTERS: counter symbol is absent") from failure
         self._address = address
         self._count = len(blocks)
+        try:
+            self._budget = ctypes.c_uint32.in_dll(library, SR_COVERAGE_BLOCK_BUDGET_SYMBOL)
+        except ValueError as failure:
+            raise InputError('SR_COVERAGE_COUNTERS: deterministic block budget is absent; rebuild coverage image') from failure
 
     def reset(self) -> None:
         ctypes.memset(self._address, 0, self._count * SR_COVERAGE_COUNTER_BYTES)
+        # The contract is per batch (not per vector). Every attempt resets fuel,
+        # including attempts after faults or exhaustion in a native callee.
+        self._budget.value = SR_COVERAGE_BLOCK_BUDGET
 
     def covered(self) -> tuple[int, ...]:
         values = (ctypes.c_uint32 * self._count).from_address(self._address)
@@ -505,9 +699,10 @@ def link_coverage_image(objects: Sequence[Path], output: Path) -> tuple[str, ...
     )
     if unresolved_product:
         raise InputError("SR_COVERAGE_LINK: unresolved product symbol")
+    region_policy = 'sr_rt_region_cache_enabled' in undefined
     stubs = tuple(sorted(
         symbol for symbol in undefined
-        if not symbol.startswith(("sr_f_", "sr_fc_"))
+        if not symbol.startswith(("sr_f_", "sr_fc_")) and symbol != 'sr_rt_region_cache_enabled'
     ))
     if any(
         not symbol.startswith(("sr_thunk_", "sr_dispatch_"))
@@ -519,7 +714,7 @@ def link_coverage_image(objects: Sequence[Path], output: Path) -> tuple[str, ...
     stub = output.parent / "coverage-intercepts.S"
     stub_object = output.parent / "coverage-intercepts.o"
     response = output.parent / "coverage-objects.rsp"
-    stub.write_text(_stub_source(stubs), encoding="utf-8")
+    stub.write_text(_stub_source(stubs, region_policy=region_policy), encoding="utf-8")
     response.write_text(
         "\n".join(str(path.resolve()) for path in objects) + "\n", encoding="utf-8",
     )
@@ -546,13 +741,18 @@ def link_coverage_image(objects: Sequence[Path], output: Path) -> tuple[str, ...
     return stubs
 
 
-def _stub_source(symbols: Sequence[str]) -> str:
+def _stub_source(symbols: Sequence[str], *, region_policy=False) -> str:
     lines = [".arch armv8-a", ".text", ".p2align 2"]
     for symbol in symbols:
         lines.extend((
             f".globl {symbol}", f".type {symbol}, %function", f"{symbol}:",
             "brk #0x8b30", f".size {symbol}, .-{symbol}",
         ))
+    if region_policy:
+        lines.extend(('.data', '.p2align 2', '.global sr_rt_region_cache_enabled',
+                      '.type sr_rt_region_cache_enabled, %object',
+                      'sr_rt_region_cache_enabled:', '.word 1',
+                      '.size sr_rt_region_cache_enabled, 4'))
     lines.extend(('.section .note.GNU-stack,"",%progbits', ""))
     return "\n".join(lines)
 

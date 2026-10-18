@@ -367,6 +367,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sr_emit.add_argument("-o", "--output-dir", type=Path, required=True)
     sr_emit.add_argument("--workers", type=int, help="parallel assembler processes")
+    sr_emit.add_argument("--emission-workers", type=int, default=min(4, os.cpu_count() or 1),
+                         help="parallel function emission processes after discovery (default: up to 4)")
     sr_emit.add_argument(
         "--remote-progress",
         action=argparse.BooleanOptionalAction,
@@ -406,6 +408,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="predeclare the size cohort; supplied game libraries remain required (default: all)",
     )
     sr_emit.add_argument("--peephole-size-gate-library", dest='range_optimizer_size_gate_library', action='append', help=argparse.SUPPRESS)
+    sr_emit.add_argument('--engine-lowering', choices=('instruction-v1', 'instruction-v2', 'region-v2', 'v1'),
+                         help='construct instruction-local or experimental region candidate; qualification required')
+    sr_emit.add_argument('--engine-intrinsics', type=Path,
+                         help='predeclared source-bound helper contracts for engine lowering')
+    sr_emit.add_argument('--fp-status-liveness', choices=('eager', 'auto'), default='eager',
+                         help='defer exact scalar status only with a decoded no-reader proof')
+    sr_emit.add_argument('--vfp-alignment', choices=('strict', 'host'), default='strict',
+                         help='host elides proved alignment checks with exact cold fallback; qualification required')
     sr_build = sr_commands.add_parser(
         "build", help="assemble the SR-C5 two-library product link kit"
     )
@@ -934,19 +944,32 @@ def main(arguments: list[str] | None = None) -> int:
                 )
                 return EXIT_SUCCESS if decision == "PASS" else EXIT_INCOMPLETE
             if args.sr_command == "emit":
+                libraries = [_emit_library_spec(value) for value in args.library]
+                intrinsic_contracts = None
+                if args.engine_intrinsics is not None:
+                    if args.engine_lowering is None:
+                        raise InputError('SR_ENGINE_INTRINSIC: --engine-lowering is required')
+                    from .sr_engine_intrinsics import load_intrinsic_contracts
+                    intrinsic_contracts = load_intrinsic_contracts(args.engine_intrinsics,
+                        {library.name: library for library in libraries})
                 reporter = (
                     ProgressReporter(script_name="sr-emit", server=args.progress_server)
                     if args.remote_progress else None
                 )
                 report = run_sr_emit(
-                    [_emit_library_spec(value) for value in args.library],
+                    libraries,
                     args.output_dir,
                     workers=args.workers,
+                    emission_workers=args.emission_workers,
                     link_kit_build_id=args.link_kit_build_id,
                     linked_images=_sr_linked_images(args.linked_image),
                     diagnostic_map=args.diagnostic_map,
                     range_optimizer_version=args.range_optimizer,
                     range_optimizer_size_gate_libraries=args.range_optimizer_size_gate_library,
+                    engine_lowering_version=args.engine_lowering,
+                    fp_status_liveness=args.fp_status_liveness,
+                    vfp_alignment=args.vfp_alignment,
+                    engine_intrinsic_contracts=intrinsic_contracts,
                     progress_callback=None if reporter is None else reporter.report,
                 )
                 for item in report["libraries"]:

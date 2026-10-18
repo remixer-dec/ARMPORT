@@ -239,8 +239,8 @@ def _catalog() -> dict[str, Prototype]:
             ("char *", "const char *|char *", "realpath"),
         ],
         "math.h": [
-            *( ("double", "double", name) for name in "acos cos exp floor log log10 rint sin tan".split()),
-            *( ("float", "float", name) for name in "acosf asinf atanf ceilf cosf exp2f expf floorf log10f logf sinf sqrtf tanf".split()),
+            *( ("double", "double", name) for name in "acos ceil cos exp fabs floor log log10 rint sin sqrt tan trunc".split()),
+            *( ("float", "float", name) for name in "acosf asinf atanf ceilf cosf exp2f expf fabsf floorf log10f logf sinf sqrtf tanf truncf".split()),
             *( ("double", "double|double", name) for name in "atan2 pow".split()),
             *( ("float", "float|float", name) for name in "atan2f fmodf powf".split()),
             ("double", "double|int", "ldexp"), ("double", "double|int *", "frexp"),
