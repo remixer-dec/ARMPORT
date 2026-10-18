@@ -20,7 +20,7 @@ from elftools.elf.elffile import ELFFile
 from .errors import InputError, ToolchainError
 from .io import read_json, stable_digest, write_json
 from .sr_boundary import PROTOTYPES, load_boundary_ledger
-from .sr_thunkgen import _guest_slot, load_thunk_plan, marshal_overlay_assembly
+from .sr_thunkgen import _direct_c, _gl_preserves_errno, _guest_slot, load_thunk_plan, marshal_overlay_assembly
 
 
 SR_MARSHAL_PLAN_SCHEMA: Final = "armport_sr_marshal_plan_v1"
@@ -613,10 +613,11 @@ def _marshal_calls_c(image: str, entries: list[Mapping[str, Any]], *, error_stri
         lines.append("  if (f->status) return;")
         if gl_buffer_offsets and symbol in _GL_BUFFER_POINTERS:
             index, binding = _GL_BUFFER_POINTERS[symbol]
+            query = '' if live_observations else f'if (guest_{index}) '
             lines += [
                 '  int32_t buffer_binding = 0;',
-                f'  sr_gl_get_integerv(0x{binding:04x}u, &buffer_binding);',
-                f'  void *arg_{index} = buffer_binding ? (void *)(uintptr_t)guest_{index} :',
+                f'  {query}sr_gl_get_integerv(0x{binding:04x}u, &buffer_binding);',
+                f'  void *arg_{index} = guest_{index} == 0 ? 0 : buffer_binding ? (void *)(uintptr_t)guest_{index} :',
                 f'      sr_rt_marshal_guest_pointer(f, guest_{index}, 0, 0);',
                 '  if (f->status) return;',
             ]
@@ -625,7 +626,14 @@ def _marshal_calls_c(image: str, entries: list[Mapping[str, Any]], *, error_stri
             lines.append(f"  {alias}({arguments});")
         else:
             lines.append(f"  {result_type} host_result = {alias}({arguments});")
-        lines.append("  int host_errno = sr_rt_capture_host_errno();")
+        sync_errno = not _gl_preserves_errno(entry)
+        diagnostic_errno = framebuffer_trace and symbol in _GL_FRAMEBUFFER_CALLS
+        if sync_errno or diagnostic_errno:
+            if not sync_errno:
+                lines.append('#if defined(__ANDROID__) || defined(SR_GL_DIAGNOSTIC_TEST)')
+            lines.append("  int host_errno = sr_rt_capture_host_errno();")
+            if not sync_errno:
+                lines.append('#endif')
         if framebuffer_trace and symbol in _GL_FRAMEBUFFER_CALLS:
             # A post-call diagnostic query never consumes the GL error queue.
             # Native scalar widths are reduced to their API's 32-bit bit pattern;
@@ -702,7 +710,8 @@ def _marshal_calls_c(image: str, entries: list[Mapping[str, Any]], *, error_stri
             elif result_type == "uint64_t":
                 lines.append("  if (host_result > UINT32_MAX) { host_errno = EOVERFLOW; host_result = UINT32_MAX; }")
             lines.append("  f->result[0] = (uint32_t)host_result; f->result[1] = 0;")
-        lines.append("  if (!f->status) sr_rt_marshal_sync_errno(f, host_errno);")
+        if sync_errno:
+            lines.append("  if (!f->status) sr_rt_marshal_sync_errno(f, host_errno);")
         lines.append("}")
         lines.append("")
     lines.append(f"const char sr_marshal_importer_name[] __attribute__((visibility(\"hidden\"))) = \"{image}\";")
@@ -884,8 +893,14 @@ def generate_marshal_kit(ledger_path: Path, thunk_kit: Path,
                          output: Path, *, pointer_slots: bool = False, error_strings: bool = False,
                          live_observations: bool = False, file_views: bool = False,
                          shader_sources: bool = False, gl_buffer_offsets: bool = False,
-                         framebuffer_trace: bool = False) -> dict[str, Any]:
+                         framebuffer_trace: bool = False,
+                         refresh_direct_calls: bool = False,
+                         math_intrinsics: bool = False,
+                         fast_validation: bool = False) -> dict[str, Any]:
     """Create a D4 source kit as an immutable overlay on an accepted D2 kit."""
+
+    if (math_intrinsics or fast_validation) and not refresh_direct_calls:
+        raise InputError("SR_D4_BOUNDARY: optimized bridges require current direct-call sources")
 
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise InputError(f"SR_D4_OUTPUT: output namespace is not empty: {output}")
@@ -924,6 +939,10 @@ def generate_marshal_kit(ledger_path: Path, thunk_kit: Path,
     # boundary) while retaining the accepted D2 thunk-plan identity.
     shutil.copyfile(root / "native" / "sr_runtime" / "sr_runtime.h",
                     include / "sr_runtime.h")
+    shutil.copyfile(root / "native" / "sr_runtime" / "sr_fp_status.h",
+                    include / "sr_fp_status.h")
+    shutil.copyfile(root / "native" / "sr_runtime" / "sr_tls29.h",
+                    include / "sr_tls29.h")
     shutil.copyfile(root / "native" / "sr_marshal" / "sr_marshal.h",
                     include / "sr_marshal.h")
     if framebuffer_trace:
@@ -946,12 +965,20 @@ def generate_marshal_kit(ledger_path: Path, thunk_kit: Path,
         records = [item for item in thunk_plan["trampolines"]
                    if item["image"] == image]
         image_entries = [entries[str(item["symbol"])] for item in records]
+        if refresh_direct_calls:
+            # A fresh native-product artifact binds current boundary sources.
+            # Leave accepted D2 inputs and their plan/cache identity untouched.
+            direct = [entry for entry in image_entries if entry["boundary_class"] == "HLE_DIRECT"]
+            (directory / "sr_thunks.c").write_text(
+                _direct_c(image, direct, math_intrinsics=math_intrinsics,
+                          fast_validation=fast_validation), encoding="utf-8")
         image_marshal_symbols = {
             str(item["symbol"]) for item in records
             if str(item["symbol"]) in selected_symbols
         }
         (directory / "sr_thunks.S").write_text(
-            marshal_overlay_assembly(image_entries, sorted(image_marshal_symbols)),
+            marshal_overlay_assembly(image_entries, sorted(image_marshal_symbols),
+                                     math_intrinsics=math_intrinsics),
             encoding="utf-8")
         marshal_entries = [entry for entry in image_entries
                            if str(entry["symbol"]) in image_marshal_symbols]

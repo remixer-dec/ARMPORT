@@ -1,0 +1,74 @@
+"""Outline independent cold PCs while retaining source and mod coordinates."""
+from dataclasses import replace
+import re
+
+from .errors import InputError
+
+
+def _size_bound(lines):
+    size = 0
+    for line in lines:
+        code = line.partition('//')[0].strip()
+        if not code or code.endswith(':'):
+            continue
+        if code.startswith('.'):
+            directive, _, value = code.partition(' ')
+            if directive in {'.word','.quad','.xword','.hword','.byte'}:
+                size += {'.word':4,'.quad':8,'.xword':8,'.hword':2,'.byte':1}[directive]*(value.count(',')+1)
+            elif directive=='.p2align' and value.isdigit() and int(value)<=4:
+                size += (1<<int(value))-1
+            else:
+                return None
+        else:
+            size += 4
+    return size
+
+
+def outline_cold_fragments(pcs, lowering):
+    """Place cold bodies after the function, remove only proved routing edges.
+
+    Preserve the four-word patch guard ABI. Functions outside its CBZ range
+    retain their original layout; never rely on an assembler range accident.
+    """
+    if not lowering.regions:
+        return lowering
+    bound = _size_bound(line for body in lowering.bodies for line in body)
+    if bound is None or bound+8*len(lowering.regions)>=(1<<20)-4096:
+        return replace(lowering,counts={**lowering.counts,'outline_distance_rejections':1})
+    bodies, cold_bodies, regions = list(lowering.bodies), {}, {}
+    removed, placeholders = 0, 0
+    for i, metadata in lowering.regions.items():
+        region = dict(metadata)
+        label = region['cold_symbol']+':'
+        body = bodies[i]
+        if body.count(label)!=1:
+            raise InputError('SR_ENGINE_OUTLINE: cold boundary missing or ambiguous')
+        split = body.index(label)
+        hot, cold = body[:split], body[split:]
+        # Last cold PCs used to fall through to their hot end label. After
+        # outlining they need one explicit return to the source continuation.
+        if pcs[i].rva==region['last_rva']:
+            cold = (*cold,f'b .Lge_{pcs[i].rva:08x}')
+        if hot and hot[-1]==f'b .Lge_{pcs[i].rva:08x}':
+            hot=hot[:-1]; removed+=1
+        elif i+1<len(pcs) and pcs[i+1].rva==pcs[i].rva+pcs[i].size and i+1 in lowering.regions:
+            next_body=lowering.bodies[i+1]
+            # Only jump-to-next-label edges qualify. Never remove a branch
+            # that skips atomic SIMD interior-entry stubs or another region.
+            if (hot and re.fullmatch(r'b \.Lsr_[A-Za-z0-9_]+',hot[-1])
+                    and hot[-1][2:]+':' in next_body):
+                label_at=next_body.index(hot[-1][2:]+':')
+                if all(not s.strip() or s.strip().endswith(':') for s in next_body[:label_at]):
+                    hot=hot[:-1]; removed+=1
+        if not any(s.strip() and not s.strip().endswith(':') for s in hot):
+            # SRCM and independent-PC qualification require a nonempty hot
+            # interval even when register forwarding erases the guest move.
+            hot=(*hot,'nop'); placeholders+=1
+        end=f'sr_region_cold_end_{pcs[i].rva:08x}'
+        cold_bodies[i]=(*cold,end+':')
+        region.update(outlined=True,cold_end_symbol=end)
+        bodies[i]=tuple(hot)
+        regions[i]=region
+    return replace(lowering,bodies=tuple(bodies),cold_bodies=cold_bodies,regions=regions,
+        counts={**lowering.counts,'outlined_cold_pcs':len(cold_bodies),
+                'hot_routing_branches_removed':removed,'hot_placeholder_nops':placeholders})

@@ -45,6 +45,7 @@ from .sr_decode import UnsupportedEncoding
 from .sr_function import EmitLibrary, load_library_functions, product_registry
 from .sr_function import template_identity_hash
 from .sr_memory_alignment import SR_MEMORY_ALIGNMENT_BRK
+from .sr_templates_ctl import SR_GUEST_UNDEFINED_BRK
 from .sr_range_optimizer import _legacy_optimizer_keywords
 from .sr_range_optimizer import RangeOptimizerTemplateRegistry, require_range_optimizer_version
 from .sr_qualify import _template_hash
@@ -745,6 +746,8 @@ def _branch_mask(code: bytes) -> bytes:
         raise InputError("SR_A9_BYTES: qualified template is not instruction aligned")
     result = bytearray()
     fault_pc_word = False
+    fault_markers = (0xD4200000 | (SR_MEMORY_ALIGNMENT_BRK << 5),
+                     0xD4200000 | (SR_GUEST_UNDEFINED_BRK << 5))
     for offset in range(0, len(code), 4):
         word = int.from_bytes(code[offset:offset + 4], "little")
         mask = 0xFFFF_FFFF
@@ -761,10 +764,10 @@ def _branch_mask(code: bytes) -> bytes:
         elif word & 0x7E00_0000 == 0x3600_0000:     # TBZ / TBNZ imm14
             mask = 0xFFF8_001F
         result.extend(mask.to_bytes(4, "little"))
-        if word == 0xD4200000 | (SR_MEMORY_ALIGNMENT_BRK << 5):
+        if word in fault_markers:
             fault_pc_word = True
     if fault_pc_word:
-        raise InputError("SR_A9_BYTES: alignment marker has no fault-PC data")
+        raise InputError("SR_A9_BYTES: architectural fault marker has no fault-PC data")
     return bytes(result)
 
 

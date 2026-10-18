@@ -15,8 +15,8 @@ bound here from packet facts:
   a restored guest stack can return through an active local call or the owner
 * register call or ``mov lr, pc`` idiom  -> ``bl sr_dispatch_call``
 * recognized return                      -> expected-return check, restore frame, ``ret``
-* recovered jump table                   -> flag-free compare chain over the table
-  targets on the guest target the value part computed, miss ``SR_JT_RANGE``
+* recovered jump table                   -> flag-free exact membership dispatch
+  (balanced for large tables), miss ``SR_JT_RANGE``
 * libgcc core-register restore           -> ``b sr_resume``
 * other register jump                    -> return if it matches this activation's
   saved guest return, otherwise restore frame and ``b sr_dispatch_jump``
@@ -41,6 +41,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import multiprocessing
 import os
 import re
 import shutil
@@ -62,7 +63,9 @@ from .extract import _collect_plt_symbols
 from .io import read_json, read_jsonl, stable_digest, write_json
 from .sr_contract import get_sr_contract, validate_sr_contract
 from .sr_decode import UnsupportedEncoding
+from .sr_fp_liveness import FP_STATUS_LIVENESS_RULES
 from .sr_eh import analyze_exception_tables, bind_landing_pads, pad_records
+from .sr_fp_status_batching import guarded_status_body, plan_status_batches
 from .sr_forms import _CONDITION_NAMES, _next_it_state
 from .sr_range_optimizer import _legacy_optimizer_keywords
 from .sr_range_optimizer import (
@@ -78,7 +81,7 @@ from .sr_template_core import (
     emit_unsupported_trap,
     trap_immediate,
 )
-from .sr_template_lint import lint_template_text
+from .sr_template_lint import TemplateLinter
 from .sr_symbolizer import build_function_table, write_symbolizer_artifact
 from .sr_templates_ctl import (
     ControlTemplate,
@@ -97,12 +100,59 @@ SR_EMIT_SCHEMA_VERSION: Final = 1
 # The rule is fixed before emission and therefore cannot vary with assembler
 # diagnostics, worker count, or output layout.
 LONG_BRANCH_GUEST_BYTES: Final = 16 * 1024
+_COLD_BRANCH_TARGET: Final = re.compile(
+    r"(?:\.Lsr_[A-Za-z0-9_]*cold_[0-9a-f]{8}|sr_region_cold_[0-9a-f]{8})"
+)
+_COLD_BRANCH_INVERSE: Final = {
+    "cbz": "cbnz", "cbnz": "cbz", "tbz": "tbnz", "tbnz": "tbz",
+    "eq": "ne", "ne": "eq", "cs": "cc", "cc": "cs", "mi": "pl",
+    "pl": "mi", "vs": "vc", "vc": "vs", "hi": "ls", "ls": "hi",
+    "ge": "lt", "lt": "ge", "gt": "le", "le": "gt",
+}
 FRAME_LINES: Final = (
     "nop",
     "stp x29, x30, [sp, #-32]!",
     "mov x29, sp",
     "str w10, [x29, #16]",
 )
+
+
+def _relax_cold_conditional_branches(lines: Sequence[str], guest_pc: int) -> tuple[list[str], int]:
+    """Give conditional branches to outlined cold bodies an in-range landing.
+
+    AArch64 test branches have a short fixed range (TBZ/TBNZ: +/-32 KiB;
+    CBZ/CBNZ and B.cond: +/-1 MiB). Region guards can be far from the cold
+    copies appended after a large function. Invert the test to a local skip,
+    then use the wider-range unconditional B for the cold transfer.
+    """
+    output: list[str] = []
+    relaxed = 0
+    for line_number, line in enumerate(lines):
+        text = line.strip()
+        match = re.fullmatch(r"(cbz|cbnz)\s+([wx](?:[0-9]|[12][0-9]|3[01])),\s*(\S+)", text)
+        if match and _COLD_BRANCH_TARGET.fullmatch(match[3]):
+            opcode, register, target = match.groups()
+            inverse = f"{_COLD_BRANCH_INVERSE[opcode]} {register},"
+        else:
+            match = re.fullmatch(
+                r"(tbz|tbnz)\s+([wx](?:[0-9]|[12][0-9]|3[01])),\s*(#[0-9]+),\s*(\S+)",
+                text,
+            )
+            if match and _COLD_BRANCH_TARGET.fullmatch(match[4]):
+                opcode, register, bit, target = match.groups()
+                inverse = f"{_COLD_BRANCH_INVERSE[opcode]} {register}, {bit},"
+            else:
+                match = re.fullmatch(r"b\.(eq|ne|cs|cc|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)\s+(\S+)", text)
+                if not match or not _COLD_BRANCH_TARGET.fullmatch(match[2]):
+                    output.append(line)
+                    continue
+                condition, target = match.groups()
+                inverse = f"b.{_COLD_BRANCH_INVERSE[condition]}"
+        indent = line[:len(line) - len(line.lstrip())]
+        skip = f".Lsr_far_cold_skip_{guest_pc:08x}_{line_number:06x}"
+        output.extend((f"{indent}{inverse} {skip}", f"{indent}b {target}", f"{skip}:"))
+        relaxed += 1
+    return output, relaxed
 RETURN_CHECK: Final = (
     "ldr w17, [x29, #16]",
     "eor w17, w17, w16",
@@ -492,6 +542,7 @@ class _Emitted:
     records: list[dict[str, Any]]
     symbol: str
     counters: Counter[str]
+    engine_counts: dict[str, int] = field(default_factory=dict)
 
 
 class _FunctionEmitter:
@@ -504,23 +555,54 @@ class _FunctionEmitter:
         registry: TemplateRegistry,
         contract: Mapping[str, Any],
         range_optimizer_version: str | None = None,
+        fp_status_batching: bool = False,
+        template_linter: TemplateLinter | None = None,
+        engine_lowering_version: str | None = None,
+        engine_intrinsic_contracts: Mapping | None = None,
+        fp_status_liveness: bool = False,
+        vfp_alignment: str = 'strict',
     ):
         self.resolver = resolver
         self.function = function
         self.census = census
         self.registry = registry
         self.contract = contract
+        self.template_linter = template_linter or TemplateLinter(contract)
         self.range_optimizer_version = range_optimizer_version
+        self.fp_status_batching = fp_status_batching
+        if fp_status_batching and engine_lowering_version not in {None, 'instruction-v2', 'region-v2'}:
+            raise InputError('SR_ENGINE_LOWERING: legacy batching and engine lowering are exclusive')
+        if engine_intrinsic_contracts and engine_lowering_version is None:
+            raise InputError('SR_ENGINE_LOWERING: intrinsic contracts require engine lowering')
+        if engine_lowering_version not in {None, 'instruction-v1', 'instruction-v2', 'region-v2', 'v1'}:
+            raise InputError('SR_ENGINE_LOWERING: unsupported version')
+        self.engine_lowering_version = engine_lowering_version
+        self.engine_intrinsic_contracts = engine_intrinsic_contracts
+        self.fp_status_liveness = fp_status_liveness
+        if vfp_alignment not in {'strict', 'host'}:
+            raise InputError('SR_VFP_ALIGNMENT: unsupported policy')
+        self.vfp_alignment = vfp_alignment
+        self.engine_results = {}
+        self.engine_decoded = {}
+        # Status transparency is PC-local. Keeping the bound fallback template
+        # here does not admit it into any cross-PC allocation/qualification run.
+        self.fp_status_bindings = {}
+        self.fp_status_results: dict[int, TemplateResult] = {}
+        self.fp_status_entries: set[int] = set()
         self.labels = {pc.rva for pc in function.pcs}
         self.trailer: list[str] = []
         self.counters: Counter[str] = Counter()
         self.long_branches = sum(pc.size for pc in function.pcs) >= LONG_BRANCH_GUEST_BYTES
         self.local_subroutines = local_subroutine_targets(resolver, function)
 
-    def discover(self) -> None:
+    def discover(
+        self,
+        progress_callback: Callable[[int, int], object] | None = None,
+    ) -> None:
         """Resolve control transfers only, recording entries other functions need."""
 
-        for pc in self.function.pcs:
+        total = len(self.function.pcs)
+        for completed, pc in enumerate(self.function.pcs, 1):
             guest = self.resolver.guest(pc.rva)
             census = self.census.get((pc.isa, pc.encoding.hex(), pc.it_cond))
             if census is None:
@@ -529,6 +611,8 @@ class _FunctionEmitter:
             try:
                 template = control_template(instance, TemplateContext(guest, self.contract, guest_pc=guest))
             except (UnsupportedEncoding, ControlUnsupported):
+                if progress_callback is not None and _progress_due(completed, total):
+                    progress_callback(completed, total)
                 continue
             self.transfer(pc, guest, template)
             if (
@@ -536,11 +620,16 @@ class _FunctionEmitter:
                 and pc.rva + pc.size not in self.labels
             ):
                 self.static_transfer(pc, guest, template)
+            if progress_callback is not None and _progress_due(completed, total):
+                progress_callback(completed, total)
 
     def trap_lines(self, code: str, guest: int) -> tuple[str, ...]:
         return (f"brk #{trap_immediate(code, self.contract)}", f".word 0x{guest:08x}")
 
-    def emit(self) -> _Emitted:
+    def emit(
+        self,
+        progress_callback: Callable[[int, int], object] | None = None,
+    ) -> _Emitted:
         resolver = self.resolver
         function = self.function
         primary_rva = function.entries[0][0]
@@ -566,13 +655,67 @@ class _FunctionEmitter:
         records: list[dict[str, Any]] = []
         continuation = resolver.continuations.get(function.ordinal, set())
         pcs = function.pcs
-        for index, pc in enumerate(pcs):
+        pc_bodies = []
+        for completed, pc in enumerate(pcs, 1):
+            pc_bodies.append(self.emit_pc(pc, resolver.guest(pc.rva)))
+            if progress_callback is not None and _progress_due(completed, len(pcs)):
+                progress_callback(completed, len(pcs))
+        batch_entries = {rva for rva, _mode, _kind in function.entries}
+        batch_entries.update(resolver.extra_entries.get(function.ordinal, ()))
+        batch_entries.update(continuation)
+        batch_entries.update(function.catch_pads)
+        for targets in function.jump_tables.values():
+            batch_entries.update(targets)
+        allocation_entries = frozenset(batch_entries & self.labels)
+        # Status batching and the baseline layout split at direct targets.
+        # CFG allocation may retain proved local edges, but independently
+        # callable entries above remain guards. Opaque entries are enumerated
+        # by discovery or reject in dispatch.
+        batch_entries.update(self.fp_status_entries)
+        batch_entries.intersection_update(self.labels)
+        batching = plan_status_batches(
+            ((pc.rva, pc.size, self.fp_status_results.get(pc.rva)) for pc in pcs),
+            entries=frozenset(batch_entries),
+        ) if self.fp_status_batching and self.engine_lowering_version not in {'instruction-v2', 'region-v2'} else None
+        lowering = None
+        if self.engine_lowering_version is not None:
+            from .sr_engine_lowering import lower_regions
+            lowering = lower_regions(pcs, [body for body, _record in pc_bodies],
+                self.engine_results, entries=frozenset(batch_entries),
+                allocation_entries=allocation_entries,
+                version=self.engine_lowering_version, decoded=self.engine_decoded,
+                intrinsic_contracts=self.engine_intrinsic_contracts,
+                fp_status_liveness=self.fp_status_liveness,
+                fp_status_call_boundaries=self.fp_status_liveness
+                    and self.engine_lowering_version == 'region-v2',
+                status_bindings=self.fp_status_bindings,
+                outline_cold=self.engine_lowering_version == 'region-v2')
+        for index, (pc, (body, record)) in enumerate(zip(pcs, pc_bodies, strict=True)):
             guest = resolver.guest(pc.rva)
             lines.append(f".Lg_{pc.rva:08x}:")
             if pc.rva in continuation:
                 name = continuation_symbol(guest)
                 lines += [f".globl {name}", f"{name}:"]
-            body, record = self.emit_pc(pc, guest)
+            if batching is not None and pc.rva in batching.deferred:
+                body = list(guarded_status_body(
+                    self.fp_status_results[pc.rva], pc.rva, first=pc.rva in batching.starts))
+                record['fp_status_batch'] = {
+                    'version': 'v1', 'commit_rva': batching.deferred[pc.rva],
+                    'first': pc.rva in batching.starts,
+                }
+            if lowering is not None and lowering.rules[index]:
+                body = lowering.bodies[index]
+                record['engine_lowering'] = {
+                    'version': self.engine_lowering_version,
+                    'rules': [*record.get('engine_lowering', {}).get('rules', ()),
+                              *lowering.rules[index]],
+                }
+            if lowering is not None and index in lowering.regions:
+                record['engine_region'] = lowering.regions[index]
+            if lowering is not None:
+                for rule in lowering.rules[index]:
+                    if rule in FP_STATUS_LIVENESS_RULES:
+                        record['fp_status_liveness'] = rule
             lines += body
             lines.append(f".Lge_{pc.rva:08x}:")
             records.append(record)
@@ -581,6 +724,11 @@ class _FunctionEmitter:
                 # The guest would fall into bytes this function does not own.
                 lines += self.trap_lines("SR_UNOWNED", resolver.guest(pc.rva + pc.size))
         lines += self.trailer
+        if lowering is not None:
+            for index in sorted(lowering.cold_bodies):
+                lines += lowering.cold_bodies[index]
+        lines, relaxed = _relax_cold_conditional_branches(lines, resolver.guest(primary_rva))
+        self.counters['cold_conditional_branches_relaxed'] += relaxed
         lines.append(f".size {symbol}, .-{symbol}")
         if function.catch_owner:
             lines += self.pad_table(descriptor)
@@ -595,7 +743,8 @@ class _FunctionEmitter:
                 f".word 0x{record['template_hash'][:8]}",
             ]
         lines.append('.section .note.GNU-stack,"",%progbits')
-        return _Emitted("\n".join(lines) + "\n", records, symbol, self.counters)
+        return _Emitted("\n".join(lines) + "\n", records, symbol, self.counters,
+                        lowering.counts if lowering is not None else {})
 
     def pad_table(self, descriptor: str) -> list[str]:
         """``struct sr_eh_function`` and its ``struct sr_eh_pad`` array."""
@@ -648,6 +797,11 @@ class _FunctionEmitter:
         except (UnsupportedEncoding, ControlUnsupported):
             template = None
             decoded = None
+        if ((self.fp_status_batching or self.engine_lowering_version is not None)
+                and decoded is not None and decoded.control is not None
+                and decoded.control.target is not None):
+            self.fp_status_entries.add(
+                (decoded.control.target.address - self.resolver.library.image_base) & 0xffff_ffff)
         if decoded is not None and decoded.control is not None and template is not None:
             harness = harness_binding(template, guest)[0]
             transfer, kind = self.transfer(pc, guest, template)
@@ -694,6 +848,11 @@ class _FunctionEmitter:
                 decoded.mnemonic if decoded is not None
                 else str(instance.form_key.get("base_mnemonic", "unknown"))
             )
+        if self.vfp_alignment == 'host':
+            from .sr_vfp_alignment import relax_vfp_alignment
+            result, relaxed = relax_vfp_alignment(result, decoded, context)
+            if relaxed:
+                record['vfp_alignment'] = 'host'
         if self.range_optimizer_version is not None and (
             decoded is None or decoded.control is None
         ):
@@ -722,13 +881,36 @@ class _FunctionEmitter:
                 "instructions_after": instruction_count,
                 "pc_derived_immediates": [],
             }
-        issues = lint_template_text(identity, contract=self.contract)
+        issues = self.template_linter.lint(identity)
         if issues:
             raise InputError(
                 f"SR_EMIT_LINT: 0x{pc.rva:x}: {issues[0].reason_code}: {issues[0].label}"
             )
         self.counters[kind] += 1
+        if self.fp_status_liveness and self.engine_lowering_version != 'region-v2':
+            from .sr_fp_liveness import lower_lazy_status
+            lines, rule = lower_lazy_status(pc, result.lines, result, decoded, transfer=kind)
+            if rule:
+                result = replace(result, lines=lines, fp_status_commit=())
+                record['fp_status_liveness'] = rule
+        if self.fp_status_liveness:
+            self.fp_status_bindings[pc.rva] = (result, decoded, kind)
+        # A9 deliberately holds fallback PCs outside executable qualification.
+        # They must also terminate any cross-instruction optimization run.
+        if (self.fp_status_batching and pc.ownership == 'owned_packet'
+                and result.fp_status_commit):
+            self.fp_status_results[pc.rva] = result
+        if ((self.engine_lowering_version is not None or self.fp_status_liveness)
+                and pc.ownership == 'owned_packet'
+                and decoded is not None
+                and (not decoded.conditional or self.engine_lowering_version in {'instruction-v2', 'region-v2'}
+                     or self.fp_status_liveness)):
+            self.engine_results[pc.rva] = result
+            self.engine_decoded[pc.rva] = decoded
         record["transfer"] = kind
+        if kind == 'jump_table' and self.engine_lowering_version in {'instruction-v2', 'region-v2'}:
+            record['engine_lowering'] = {'version': self.engine_lowering_version,
+                                         'rules': ['compact-dispatch-planner']}
         record["template_hash"] = template_identity_hash(identity, guest)
         return list(result.lines), record
 
@@ -929,15 +1111,26 @@ class _FunctionEmitter:
         )
 
     def jump_table(self, pc: _Pc, guest: int, targets: Sequence[int]) -> tuple[str, ...]:
+        from .sr_jump_tables import LINEAR_JUMP_TABLE_MAX_TARGETS, balanced_jump_dispatch
+
         resolver = self.resolver
         thumb = self.function.mode == "thumb"
-        lines: list[str] = []
-        for index, target in enumerate(sorted(set(targets))):
+        unique = sorted(set(targets))
+        for target in unique:
             if target not in self.labels:
                 raise InputError(
                     f"SR_EMIT_JUMP_TABLE: target 0x{target:x} is outside function "
                     f"{self.function.function_id}"
                 )
+        if len(unique) > LINEAR_JUMP_TABLE_MAX_TARGETS:
+            return balanced_jump_dispatch(
+                [(resolver.guest(target) | int(thumb), target) for target in unique],
+                prefix=f'.Lsr_jt_{pc.rva:08x}',
+                failure=self.trap_stub('SR_JT_RANGE', guest),
+                compact=self.engine_lowering_version in {'instruction-v2', 'region-v2'},
+            )
+        lines: list[str] = []
+        for index, target in enumerate(unique):
             value = resolver.guest(target) | int(thumb)
             lines += [
                 f"movz w17, #0x{value & 0xFFFF:x}",
@@ -1115,6 +1308,66 @@ def _range_optimizer_summary(
 # --------------------------------------------------------------------------
 
 
+_EMISSION_WORKER_CONTEXT = None
+
+
+def _emission_discovery_state(resolver):
+    return ({key: set(value) for key, value in resolver.extra_entries.items()},
+            {key: set(value) for key, value in resolver.continuations.items()},
+            {function.ordinal: dict(function.catch_pads) for function in resolver.functions})
+
+
+def _emit_function_chunk(ordinals):
+    resolver, census, registry, contract, options, linter, snapshot = _EMISSION_WORKER_CONTEXT
+    result = [(ordinal, _FunctionEmitter(resolver, resolver.functions[ordinal], census,
+               registry, contract, template_linter=linter, **options).emit()) for ordinal in ordinals]
+    if _emission_discovery_state(resolver) != snapshot:
+        raise InputError('SR_EMIT_FIXPOINT: worker changed the frozen discovery state')
+    return result
+
+
+def _emit_parallel(resolver, census, registry, contract, *, options, linter, workers, progress):
+    """Fork only after discovery; balance by PC count and merge by source order."""
+    global _EMISSION_WORKER_CONTEXT
+    if _EMISSION_WORKER_CONTEXT is not None:
+        raise InputError('SR_EMIT_WORKERS: concurrent library emission in one process is unsupported')
+    functions = resolver.functions
+    workers = min(workers, len(functions))
+    # More bounded chunks than processes reduce tail imbalance without sending
+    # a resolver or full census over IPC for each function.
+    chunks = [[] for _ in range(min(len(functions), workers * 4))]
+    weights = [0] * len(chunks)
+    for function in sorted(functions, key=lambda item: (-len(item.pcs), item.ordinal)):
+        index = min(range(len(chunks)), key=lambda index: (weights[index], index))
+        chunks[index].append(function.ordinal)
+        weights[index] += len(function.pcs)
+    snapshot = _emission_discovery_state(resolver)
+    _EMISSION_WORKER_CONTEXT = resolver, census, registry, contract, options, linter, snapshot
+    pool = None
+    try:
+        pool = multiprocessing.get_context('fork').Pool(workers)
+        progress(0, len(functions), workers)
+        results = {}
+        for chunk in pool.imap_unordered(_emit_function_chunk, chunks, chunksize=1):
+            for ordinal, item in chunk:
+                if ordinal in results:
+                    raise InputError('SR_EMIT_WORKERS: duplicate result')
+                results[ordinal] = item
+            progress(len(results), len(functions), workers)
+        pool.close()
+        pool.join()
+        if set(results) != {function.ordinal for function in functions}:
+            raise InputError('SR_EMIT_WORKERS: incomplete result set')
+        return [results[function.ordinal] for function in functions]
+    except BaseException:
+        if pool is not None:
+            pool.terminate()
+            pool.join()
+        raise
+    finally:
+        _EMISSION_WORKER_CONTEXT = None
+
+
 @_legacy_optimizer_keywords
 def emit_library(
     library: EmitLibrary,
@@ -1126,11 +1379,33 @@ def emit_library(
     diagnostic_map: bool = False,
     range_optimizer_version: str | None = None,
     range_optimizer_size_gate_required: bool = True,
+    fp_status_batching: bool = False,
+    engine_lowering_version: str | None = None,
+    engine_intrinsic_contracts: Mapping | None = None,
+    emission_workers: int = 1,
+    runtime_baseline_dir: Path | None = None,
+    fp_status_liveness: str = 'eager',
+    vfp_alignment: str = 'strict',
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
+    if vfp_alignment not in {'strict', 'host'}:
+        raise InputError('SR_VFP_ALIGNMENT: unsupported policy')
+    if fp_status_liveness not in {'eager', 'auto'}:
+        raise InputError('SR_FP_LIVENESS: unsupported policy')
+    if fp_status_liveness != 'eager' and (fp_status_batching
+            and engine_lowering_version not in {'instruction-v2', 'region-v2'}
+            or engine_lowering_version not in {None, 'instruction-v1', 'instruction-v2', 'region-v2'}):
+        raise InputError('SR_FP_LIVENESS: region batching is incompatible with library liveness')
     stage = f"sr-b1-{library.name}"
+    if (engine_lowering_version not in {None, 'instruction-v1', 'instruction-v2', 'region-v2', 'v1'}
+            or (fp_status_batching and engine_lowering_version not in {None, 'instruction-v2', 'region-v2'})):
+        raise InputError('SR_ENGINE_LOWERING: invalid or incompatible version')
+    if engine_intrinsic_contracts and engine_lowering_version is None:
+        raise InputError('SR_ENGINE_LOWERING: intrinsic contracts require engine lowering')
     worker_count = workers or os.cpu_count() or 1
+    if type(emission_workers) is not int or not 1 <= emission_workers <= 64:
+        raise InputError('SR_EMIT_WORKERS: emission worker count must be 1..64')
     _progress(progress_callback, started=started, stage=stage, phase="load",
               progress=0.0)
     functions, plt, shared = load_library_functions(library)
@@ -1138,8 +1413,16 @@ def emit_library(
     census = load_census_instances(library.census)
     resolver = _Resolver(library, functions, plt, shared)
     resolver.build()
+    fp_liveness = None
+    if fp_status_liveness == 'auto':
+        from .sr_fp_liveness import library_status_proof
+        fp_liveness = library_status_proof(functions, library.source, library.image_base,
+            progress_callback=lambda completed,total: _progress(progress_callback,
+                started=started,stage=stage,phase='FP-status reader proof (instruction copies)',
+                progress=1 + 4*completed/max(1,total),completed=completed,total=total))
     contract = get_sr_contract()
     validate_sr_contract(contract)
+    linter = TemplateLinter(contract)
     registry = product_registry()
     library_dir = output_dir / library.name
     function_dir = library_dir / "functions"
@@ -1151,7 +1434,8 @@ def emit_library(
     _progress(progress_callback, started=started, stage=stage, phase="discover",
               progress=5.0, total=total_functions)
     for completed, function in enumerate(functions, 1):
-        _FunctionEmitter(resolver, function, census, registry, contract).discover()
+        _FunctionEmitter(resolver, function, census, registry, contract,
+                         template_linter=linter).discover()
         if _progress_due(completed, total_functions):
             _progress(progress_callback, started=started, stage=stage, phase="discover",
                       progress=5.0 + 15.0 * completed / total_functions,
@@ -1163,15 +1447,25 @@ def emit_library(
     emitted: list[_Emitted] = []
     _progress(progress_callback, started=started, stage=stage, phase="emit",
               progress=20.0, total=total_functions)
-    for completed, function in enumerate(functions, 1):
-        emitted.append(_FunctionEmitter(
-            resolver, function, census, registry, contract,
-            range_optimizer_version=range_optimizer_version,
-        ).emit())
-        if _progress_due(completed, total_functions):
+    def emission_progress(completed, total, active):
+        if _progress_due(completed, total) or active > 1:
             _progress(progress_callback, started=started, stage=stage, phase="emit",
-                      progress=20.0 + 20.0 * completed / total_functions,
-                      completed=completed, total=total_functions)
+                      progress=20.0 + 20.0 * completed / max(1, total),
+                      completed=completed, total=total, cpus_active=active, cpus_total=emission_workers)
+
+    options = dict(range_optimizer_version=range_optimizer_version, fp_status_batching=fp_status_batching,
+                   vfp_alignment=vfp_alignment,
+                   fp_status_liveness=fp_liveness is not None and fp_liveness['decision'] == 'PROVED',
+                   engine_lowering_version=engine_lowering_version,
+                   engine_intrinsic_contracts=engine_intrinsic_contracts)
+    if emission_workers > 1 and functions:
+        emitted = _emit_parallel(resolver, census, registry, contract, options=options,
+            linter=linter, workers=emission_workers, progress=emission_progress)
+    else:
+        for completed, function in enumerate(functions, 1):
+            emitted.append(_FunctionEmitter(resolver, function, census, registry, contract,
+                           template_linter=linter, **options).emit())
+            emission_progress(completed, total_functions, 1)
     if (
         {key: set(value) for key, value in resolver.extra_entries.items()} != extra_snapshot
         or {key: set(value) for key, value in resolver.continuations.items()} != continuation_snapshot
@@ -1179,8 +1473,14 @@ def emit_library(
     ):
         raise InputError("SR_EMIT_FIXPOINT: entry discovery did not converge in two passes")
 
+    runtime_preservation = None
+    if runtime_baseline_dir is not None:
+        from .sr_runtime_owner_baseline import preserve_runtime_owners
+        emitted, runtime_preservation = preserve_runtime_owners(emitted, runtime_baseline_dir)
+
     sources: list[Path] = []
     counters: Counter[str] = Counter()
+    engine_counts: Counter[str] = Counter()
     map_records: list[dict[str, Any]] = []
     _progress(progress_callback, started=started, stage=stage, phase="write",
               progress=40.0, total=total_functions)
@@ -1189,6 +1489,7 @@ def emit_library(
         path.write_text(item.text, encoding="utf-8")
         sources.append(path)
         counters.update(item.counters)
+        engine_counts.update(item.engine_counts)
         for record in item.records:
             map_records.append({**record, "symbol": item.symbol})
         if _progress_due(completed, total_functions):
@@ -1231,6 +1532,19 @@ def emit_library(
             stripped_maps = 0 if diagnostic_map else _strip_instruction_map_sections(function_dir)
         else:
             stripped_maps = 0
+            # Stop at the assembler gate. Unbound host ranges are a result of
+            # this failure, not a separate map defect. Preserve every error
+            # before any function-table generation can obscure the cause.
+            write_json(library_dir / 'assembly-failures.json', {
+                'decision': 'FAIL', 'library': library.name,
+                'assembled': assembly['assembled'],
+                'failures': assembly['failures'],
+            })
+            first = assembly['failures'][0]
+            raise ToolchainError(
+                f"SR_EMIT_ASSEMBLY: {len(assembly['failures'])} failed; "
+                f"{first['source']}: {first['error']}"
+            )
     else:
         stripped_maps = 0
 
@@ -1311,9 +1625,39 @@ def emit_library(
             path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sources
         }),
     }
+    if runtime_preservation is not None:
+        summary['runtime_baseline_preservation'] = runtime_preservation
     if range_optimizer_version is not None:
         summary["peephole"] = _range_optimizer_summary(map_records, range_optimizer_version)
         summary["peephole"]["size_gate_required"] = range_optimizer_size_gate_required
+    if fp_liveness is not None:
+        summary['fp_status_liveness'] = fp_liveness
+    if vfp_alignment != 'strict':
+        from .sr_vfp_alignment import VFP_ALIGNMENT_CONTRACT
+        summary['vfp_alignment'] = dict(policy=vfp_alignment, qualification='REQUIRED',
+            contract=VFP_ALIGNMENT_CONTRACT,
+            changed_pc_copies=sum('vfp_alignment' in record for record in map_records))
+    if fp_status_batching:
+        deferred = [record for record in map_records if 'fp_status_batch' in record]
+        summary['fp_status_batching'] = {
+            'version': 'v1', 'deferred_commits': len(deferred),
+            'guarded_runs': sum(record['fp_status_batch']['first'] for record in deferred),
+            'functions': len({record['function'] for record in deferred}),
+        }
+    if engine_lowering_version is not None:
+        from .sr_engine_lowering import lowering_contract
+        changed = [record for record in map_records if 'engine_lowering' in record]
+        summary['engine_lowering'] = {
+            'version': engine_lowering_version,
+            'qualification': 'REQUIRED',
+            'contract': lowering_contract(engine_lowering_version),
+            'changed_pc_copies': len(changed),
+            'unique_changed_pcs': len({record['rva'] for record in changed}),
+            'functions': len({record['function'] for record in changed}),
+            'rules': dict(sorted(Counter(rule for record in changed
+                for rule in record['engine_lowering']['rules']).items())),
+            'counts': dict(sorted(engine_counts.items())),
+        }
     summary["entries"] = dict(sorted(summary["entries"].items()))
     summary["decision"] = (
         "PASS" if coverage["status"] == "passed" and not assembly["failures"]
@@ -1450,6 +1794,7 @@ def _attach_host_ranges(
         with (function_dir / f"{symbol}.o").open("rb") as handle:
             elf = ELFFile(handle)
             section = elf.get_section_by_name(".sr_map")
+            text_size = elf.get_section_by_name('.text')['sh_size']
             if section is None:
                 raise ToolchainError(f"SR_EMIT_MAP: {symbol}.o has no .sr_map")
             for section_index, candidate in enumerate(elf.iter_sections()):
@@ -1457,6 +1802,10 @@ def _attach_host_ranges(
                     if elf.get_section(candidate["sh_info"]).name == ".sr_map":
                         raise ToolchainError(f"SR_EMIT_MAP: {symbol}.o map needs relocation")
             data = section.data()
+            symtab = elf.get_section_by_name('.symtab')
+            region_symbols = {item.name: int(item['st_value'])
+                              for item in symtab.iter_symbols()
+                              if item.name.startswith('sr_region_')} if symtab else {}
         if len(data) != 20 * len(items):
             raise ToolchainError(f"SR_EMIT_MAP: {symbol}.o map size differs")
         for index, record in enumerate(items):
@@ -1466,6 +1815,23 @@ def _attach_host_ranges(
                 raise ToolchainError(f"SR_EMIT_MAP: {symbol}.o map order differs")
             record["host_start"] = int.from_bytes(chunk[8:12], "little")
             record["host_end"] = int.from_bytes(chunk[12:16], "little")
+            if 'engine_region' in record:
+                region = record['engine_region']
+                cold = region_symbols.get(region.pop('cold_symbol'))
+                outlined = region.get('outlined') is True
+                cold_end = (region_symbols.get(region.pop('cold_end_symbol')) if outlined else None)
+                if (cold is None or (not outlined and not record['host_start'] <= cold < record['host_end'])
+                        or (outlined and (cold_end is None or not record['host_end'] <= cold < cold_end <= text_size))):
+                    raise ToolchainError(f'SR_EMIT_MAP: {symbol}.o has invalid cold entry')
+                region['cold_offset'] = cold - record['host_start']
+                if outlined:
+                    region['cold_end_offset'] = cold_end-record['host_start']
+                if 'observation_symbol' in region:
+                    observed = region_symbols.get(region.pop('observation_symbol'))
+                    if (observed is None or not record['host_start'] < observed <
+                            (record['host_end'] if outlined else cold)):
+                        raise ToolchainError(f'SR_EMIT_MAP: invalid SIMD observation point in {symbol}')
+                    region['observation_offset'] = observed - record['host_start']
         if progress_callback is not None:
             progress_callback(completed, len(by_symbol))
 
@@ -1505,8 +1871,16 @@ def run_sr_emit(
     diagnostic_map: bool = False,
     range_optimizer_version: str | None = None,
     range_optimizer_size_gate_libraries: Sequence[str] | None = None,
+    fp_status_batching: bool = False,
+    engine_lowering_version: str | None = None,
+    engine_intrinsic_contracts: Mapping[str, Mapping] | None = None,
+    emission_workers: int = 1,
+    fp_status_liveness: str = 'eager',
+    vfp_alignment: str = 'strict',
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
 ) -> dict[str, Any]:
+    if type(emission_workers) is not int or not 1 <= emission_workers <= 64:
+        raise InputError('SR_EMIT_WORKERS: emission worker count must be 1..64')
     if range_optimizer_version is not None:
         require_range_optimizer_version(range_optimizer_version)
     elif range_optimizer_size_gate_libraries is not None:
@@ -1529,9 +1903,13 @@ def run_sr_emit(
                 return None
             value = dict(event)
             local = float(value.get("progress", 0.0))
-            value["total_progress_all_tasks"] = (
+            overall = (
                 (offset + local / 100.0) * 100.0 / len(library_values)
             )
+            value.update(stage="sr-b1-emit", phase=f"{library.name}: {value.get('phase', '')}",
+                         progress=local, task_progress=overall,
+                         total_progress_all_tasks=overall,
+                         items_completed=offset, items_total=len(library_values))
             return progress_callback(value)
 
         summaries.append(emit_library(
@@ -1541,6 +1919,12 @@ def run_sr_emit(
             diagnostic_map=diagnostic_map,
             range_optimizer_version=range_optimizer_version,
             range_optimizer_size_gate_required=library.name in size_scope,
+            fp_status_batching=fp_status_batching,
+            fp_status_liveness=fp_status_liveness,
+            vfp_alignment=vfp_alignment,
+            engine_lowering_version=engine_lowering_version,
+            engine_intrinsic_contracts=(engine_intrinsic_contracts or {}).get(library.name),
+            emission_workers=emission_workers,
             progress_callback=report_library,
         ))
     report = {

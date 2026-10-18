@@ -22,6 +22,19 @@ def build_sr_hook_tests(output: Path) -> Path:
     hook = root / "native" / "sr_hook"
     output = output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
+    cpp = Path('/workspace/android-mod-starter/src/app/src/main/cpp')
+    typed_objects = []
+    for source in (hook / 'tests/stack_native_tests.cpp', hook / 'tests/leaf_adapter_tests.cpp',
+                   cpp / 'modding/callbacks.cpp'):
+        obj = output.with_suffix('.' + source.stem + '.o')
+        completed = subprocess.run([
+            'g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+            '-I', str(runtime), '-I', str(hook), '-I', str(cpp),
+            '-c', str(source), '-o', str(obj),
+        ], check=False, capture_output=True, text=True)
+        if completed.returncode:
+            raise ToolchainError(f"SR_HOOK_TYPED_BUILD_FAILED: {completed.stderr.strip()[:2000]}")
+        typed_objects.append(str(obj))
     command = [
         compiler, "-std=c11", "-D_GNU_SOURCE", "-march=armv8-a", "-O2",
         "-Wall", "-Wextra", "-Werror", "-pthread",
@@ -32,6 +45,7 @@ def build_sr_hook_tests(output: Path) -> Path:
         str(hook / "sr_hook_trampoline.S"),
         str(hook / "tests" / "hook_tests.c"),
         str(hook / "tests" / "hook_guest.S"),
+        *typed_objects, '-lstdc++',
         "-o", str(output),
     ]
     completed = subprocess.run(command, check=False, capture_output=True, text=True)
@@ -175,7 +189,8 @@ def build_sr_m1_real_gate(emit_dir: Path, image: ModuleImage, output_dir: Path,
     product = {name for name in undefined if name.startswith(("sr_f_", "sr_fc_"))}
     thunks = sorted(name for name in undefined if name.startswith("sr_thunk_"))
     other = undefined - product - set(thunks) - {
-        "sr_dispatch_call", "sr_dispatch_jump", "sr_resume", "sr_svc", "sr_setjmp"}
+        "sr_dispatch_call", "sr_dispatch_jump", "sr_resume", "sr_svc", "sr_setjmp",
+        "sr_rt_region_cache_enabled"}
     if other:
         raise InputError(f"SR_M1_GATE_SYMBOLS: unexpected undefined symbols {sorted(other)[:5]}")
     del defined

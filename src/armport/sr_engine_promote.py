@@ -1,0 +1,303 @@
+"""Source-ordered low-lane allocation through scalar code and closed local CFGs.
+
+Fast and cold fragments have independent source-PC map intervals. A single
+entry guard selects the path; cold fragments can be outlined after allocation
+to let the hot fragments fall through. Loads, stores and alignment traps keep
+their original order and source-PC attribution. This is a construction pass;
+independent observation and structural admission remain mandatory.
+"""
+from collections import Counter
+import re
+
+from .sr_engine_ir import _overlap, _EXTRACT, _INSERT
+from .sr_engine_lanes import (_shape, rewrite_scalar_region, future_home_uses,
+                              optimize_scalar_fragments)
+from .sr_engine_registers import lane_layout
+from .sr_range_optimizer import count_instructions
+from .sr_templates_fp import _fp_status_lines
+from .sr_fp_liveness import _EXACT_SCALAR
+from .sr_instruction_optimizer import optimize_instruction
+from .sr_engine_cfg import AllocationCFG
+
+_GPR = re.compile(r'\b([wx])(14|16|17)\b')
+_LOCAL = re.compile(r'\.L[A-Za-z0-9_]+')
+
+
+def _reserve_maps(lines):
+    """Keep x14/x17 stable; scratch x16 has no guest architectural home."""
+    used = {int(match[2]) for line in lines for match in _GPR.finditer(line.partition('//')[0])}
+    if 16 in used or {14, 17} <= used:
+        return None
+    output = []
+    for line in lines:
+        code, marker, comment = line.partition('//')
+        output.append(_GPR.sub(lambda m: m[1]+'16', code)+marker+comment)
+    return tuple(output)
+
+
+def lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
+                   patch_safe=False, region_metadata=None, lazy_status=False, routing_cost=1,
+                   allocation_entries=None):
+    """Compare straight-line and closed-CFG layouts at their complete cost."""
+    options = dict(patch_safe=patch_safe, lazy_status=lazy_status, routing_cost=routing_cost)
+    straight_regions = {}
+    straight = _lower_promoted(pcs,bodies,results,decoded,entries,protected,
+                              region_metadata=straight_regions,**options)
+    chosen, metadata = straight, straight_regions
+    cfg = (AllocationCFG.build(pcs, bodies, results, decoded,
+           entries if allocation_entries is None else allocation_entries) if patch_safe else None)
+    if cfg is not None and (cfg.branches or cfg.predicates):
+        cfg_regions = {}
+        cfg_plan = _lower_promoted(pcs,bodies,results,decoded,
+            cfg.entries,protected,region_metadata=cfg_regions,cfg=cfg,**options)
+        if cfg_plan[2].get('promoted_common_path_saved',0)>straight[2].get('promoted_common_path_saved',0):
+            chosen, metadata = cfg_plan, cfg_regions
+    if region_metadata is not None:
+        region_metadata.update(metadata)
+    return chosen
+
+
+def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
+                    patch_safe=False, region_metadata=None, lazy_status=False, routing_cost=1,
+                    cfg=None):
+    output, rules, taken = list(bodies), {}, set(protected)
+    counts = Counter()
+    run = []
+    run_homes = set()
+    previous = None
+    status = _fp_status_lines()
+    branches = cfg.branches if cfg is not None else {}
+    predicates = cfg.predicates if cfg is not None else frozenset()
+    leaders = cfg.leaders if cfg is not None else frozenset()
+
+    def finish():
+        if not run:
+            return
+        counts['promotion_candidate_runs'] += 1
+        if cfg is not None and not cfg.closed(run, pcs):
+            counts['promotion_candidate_open_cfg'] += 1
+            parts = cfg.partition(run,pcs)
+            for part in parts:
+                run[:] = part
+                finish()
+            run.clear();run_homes.clear();return
+        uses = Counter(home for _index, _lines, steps in run
+                       for kind, _dest, _reads, home in steps if kind in {'extract', 'insert'})
+        future_uses = future_home_uses(run)
+        # Mixed S/D values use one canonical D home. Low S reads address its
+        # low lane directly; high S reads extract a lane, and S writes insert
+        # one lane without destroying its sibling. Descriptors stay disjoint.
+        canonical = {home: ((home[0],'d',home[2]//2)
+            if home[1]=='s' and (home[0],'d',home[2]//2) in uses else home) for home in uses}
+        weights = Counter()
+        for home, number in uses.items():
+            weights[canonical[home]] += number
+        # Repeated textual reads can already hit the disposable cache. Rank
+        # homes by the moves that actually survive a write-through allocation
+        # as well as raw uses, so frequently written values are not crowded
+        # out by cheap cached reads. Keep the cheaper complete layout.
+        traffic, probe_cache = Counter(), {}
+        for _index, lines, _steps in run:
+            if pcs[_index].rva in leaders or _index in predicates:probe_cache.clear()
+            probe = rewrite_scalar_region(lines, probe_cache, tuple(range(16,32)),
+                                          future_uses=future_uses[_index])
+            if probe is None:
+                traffic.clear()
+                break
+            for line in probe[0]:
+                extract, insert = _EXTRACT.fullmatch(line), _INSERT.fullmatch(line)
+                home = ((int(extract[3]),extract[1],int(extract[4])) if extract else
+                        (int(insert[1]),insert[2],int(insert[3])) if insert else None)
+                if home is not None:
+                    traffic[canonical.get(home,home)] += 1
+            if _index in predicates:probe_cache.clear()
+        rankings = [sorted((home for home in weights if weights[home]>2),
+                           key=lambda home: (-weights[home], home))]
+        if traffic:
+            rankings.append(sorted((home for home in weights if weights[home]>2),
+                                   key=lambda home: (-traffic[home], -weights[home], home)))
+        # Compare mixed aliases in both representations. Canonical D homes
+        # avoid double assembly; split S homes avoid a lane insertion on every
+        # scalar write and extraction on every high-lane read. The complete
+        # emitted cost below, including descriptors and retirement, decides.
+        mixed = {home for home in uses if home[1] == 'd'
+                 and any(alias in uses for alias in
+                         ((home[0], 's', 2*home[2]), (home[0], 's', 2*home[2]+1)))}
+        if patch_safe and mixed:
+            split_weights = Counter()
+            for home, number in uses.items():
+                if home in mixed:
+                    for lane in (2*home[2], 2*home[2]+1):
+                        split_weights[home[0], 's', lane] += number
+                else:
+                    split_weights[home] += number
+            rankings.append(sorted((home for home in split_weights if split_weights[home]>2),
+                                   key=lambda home: (-split_weights[home], home)))
+        candidates = rankings[0]
+        status_count = sum(sum(lines[at:at+len(status)] == status
+            for at in range(len(lines)-len(status)+1)) for _index, lines, _steps in run)
+        if not candidates:
+            counts['promotion_candidate_no_homes_or_status'] += 1
+            run.clear(); run_homes.clear()
+            return
+        writes = {home for _, _, steps in run
+                  for kind, _, _, home in steps if kind == 'insert'}
+        best = None
+        # Register pressure is a property of the complete data flow. Evaluate
+        # every bounded prefix, including all sixteen homes when no local
+        # temporaries are needed; never reserve half the file unconditionally.
+        layouts = sorted({tuple(sorted(order[:size])) for order in rankings
+                          for size in range(1,min(16,len(order))+1)},key=lambda homes:(len(homes),homes))
+        for selected in layouts:
+            size = len(selected)
+            written = {home for home in selected if any(_overlap(home, write) for write in writes)}
+            assignment, setup, stores = lane_layout(selected, written_homes=written,
+                                                     preserve_status=status_count==0)
+            pool = tuple(range(16+size, 32))
+            rewritten, cache, removed, diagnostics = {}, {}, 0, Counter()
+            for index, lines, _steps in run:
+                if pcs[index].rva in leaders or index in predicates:cache.clear()
+                outcome = rewrite_scalar_region(lines, cache, pool,
+                    fixed_homes=assignment, future_uses=future_uses[index],
+                    direct_low_lanes=patch_safe, diagnostics=diagnostics)
+                if outcome is None:
+                    counts['promotion_layout_pressure_rejections'] += 1
+                    break
+                body, saved = outcome
+                removed += saved
+                fast, at = [], 0
+                while at < len(body):
+                    if body[at:at+len(status)] == status:
+                        at += len(status)
+                    else:
+                        fast.append(body[at])
+                        at += 1
+                from .sr_engine_labels import clone_private_labels
+                rewritten[index] = clone_private_labels(fast,'_promoted')
+                if rewritten[index] is None:break
+                if index in predicates:cache.clear()
+            else:
+                if patch_safe:
+                    rewritten, combinations = optimize_scalar_fragments(rewritten, assignment.values(),
+                        labels={i:f'.Lg_{pcs[i].rva:08x}' for i in rewritten} if cfg is not None else None)
+                    diagnostics['promoted_dead_lane_loads_folded'] += combinations.get('lane-load', 0)
+                    diagnostics['promoted_dead_lane_stores_folded'] += combinations.get('lane-store', 0)
+                counts['promotion_layouts_constructed'] += 1
+                cost = (len(setup)+len(stores)
+                        +sum(count_instructions(body) for body in rewritten.values()))
+                if best is None or cost < best[0]:
+                    best = cost, selected, setup, stores, rewritten, removed, diagnostics
+        if best is None:
+            counts['promotion_candidate_no_register_layout'] += 1
+            run.clear(); run_homes.clear()
+            return
+        _, homes, prologue, epilogue, rewritten, removed, diagnostics = best
+        written = {home for home in homes if any(_overlap(home, write) for write in writes)}
+        first, last = run[0][0], run[-1][0]
+        address_setup, address_saved, constant_setup, constant_saved = (), 0, (), 0
+        if patch_safe:
+            from .sr_engine_addresses import cache_region_addresses
+            from .sr_engine_values import hoist_region_constants
+            # Layout scoring has already normalized every fragment with its
+            # exact cross-PC scratch uses and all signal-visible fixed homes.
+            rewritten, address_setup, address_saved = cache_region_addresses(
+                rewritten, results, pcs, f'.Lsr_promoted_cold_{pcs[first].rva:08x}')
+            folded,constant_setup,constant_saved=hoist_region_constants({**rewritten,-1:address_setup})
+            folded.pop(-1)
+            rewritten=folded
+        before = sum(count_instructions(optimize_instruction(bodies[index])[0])
+                     if patch_safe else count_instructions(bodies[index]) for index, _, _ in run)
+        if status_count:
+            commit = (('mov w11, #1', 'str w11, [x15, #12]')
+                      if lazy_status else (*status, 'str wzr, [x15, #12]'))
+        else:
+            # Integer/memory-only promotion must neither invent a pending FP
+            # operation nor overwrite exact cumulative flags with host flags.
+            commit = ('ldr w11, [x15, #12]', 'and w11, w11, #1', 'str w11, [x15, #12]')
+        after = (4+len(address_setup)+len(constant_setup)+len(prologue)+len(epilogue)+len(commit)+routing_cost*len(run)
+                 +sum(count_instructions(body) for body in rewritten.values()))
+        if after >= before:
+            counts['promotion_candidate_unprofitable'] += 1
+            run.clear(); run_homes.clear()
+            return
+        def fast_label(index):
+            return f'.Lsr_promoted_{pcs[index].rva:08x}'
+        def cold_label(index):
+            return f'.Lsr_promoted_cold_{pcs[index].rva:08x}'
+        branch_count = sum(i in branches for i,_,_ in run)
+        predicate_count = sum(i in predicates for i,_,_ in run)
+        targets = {f'.Lg_{pcs[j].rva:08x}':(fast_label(j),cold_label(j)) for j,_,_ in run}
+        def retarget(lines, path):
+            return tuple(_LOCAL.sub(lambda m:targets[m[0]][path] if m[0] in targets else m[0],line)
+                         for line in lines)
+        for offset, (index, _lines, _steps) in enumerate(run):
+            fast, cold = list(rewritten[index]), tuple(bodies[index])
+            if cfg is not None:
+                fast=list(retarget(fast,0));cold=retarget(cold,1)
+            if index == first:
+                guard = (('adrp x11, :got:sr_rt_region_cache_enabled',
+                          'ldr x11, [x11, :got_lo12:sr_rt_region_cache_enabled]',
+                          'ldr w11, [x11]', f'cbz w11, {cold_label(first)}')
+                         if patch_safe else
+                         ('mrs x11, fpcr', 'movz w12, #0x9f00', 'and w11, w11, w12',
+                          f'cbnz w11, {cold_label(first)}'))
+                setup = (*guard, *address_setup, *constant_setup, *prologue)
+            else:
+                setup = ()
+            if index == last:
+                fast.extend((*epilogue, *commit, f'b .Lge_{pcs[last].rva:08x}'))
+            else:
+                following = run[offset+1][0]
+                fast.append(f'b {fast_label(following)}')
+                cold = (*cold, f'b {cold_label(following)}')
+            cold_alias = (f'sr_region_cold_{pcs[index].rva:08x}:',) if patch_safe else ()
+            output[index] = (*setup, fast_label(index)+':', *fast,
+                             *cold_alias, cold_label(index)+':', *cold)
+            if patch_safe and region_metadata is not None:
+                region_metadata[index] = dict(entry_rva=pcs[first].rva,
+                    last_rva=pcs[last].rva, cold_symbol=f'sr_region_cold_{pcs[index].rva:08x}')
+                if branch_count or predicate_count:
+                    region_metadata[index]['control_flow'] = True
+            rules[index] = ('source-ordered-low-lanes',)
+            taken.add(index)
+        counts.update(promoted_regions=1, promoted_pcs=len(run), promoted_homes=len(homes),
+            promoted_readonly_writebacks_removed=sum(home not in written for home in homes),
+            promoted_lane_moves_removed=removed, promoted_status_commits_removed=max(0,status_count-(0 if lazy_status else 1)),
+            promoted_common_path_saved=before-after)
+        counts.update(diagnostics)
+        counts['promoted_split_double_homes'] += sum(
+            (home[0], 's', 2*home[2]) in homes and (home[0], 's', 2*home[2]+1) in homes
+            for home in mixed)
+        if branch_count or predicate_count:
+            counts['promoted_cfg_regions'] += 1
+            counts['promoted_cfg_branches'] += branch_count
+            counts['promoted_cfg_predicates'] += predicate_count
+        if not status_count:
+            counts['promoted_memory_only_regions'] += 1
+        counts['cached_address_instructions_saved'] += address_saved
+        counts['hoisted_constant_instructions_saved'] += constant_saved
+        run.clear(); run_homes.clear()
+
+    for index, pc in enumerate(pcs):
+        result, instruction = results.get(pc.rva), decoded.get(pc.rva)
+        branch = index in branches
+        eligible = (index not in taken and result is not None and instruction is not None
+            and (branch or ((not instruction.conditional or index in predicates) and instruction.control is None))
+            and (branch or result.control_kind == 'fallthrough') and result.trap_code is None
+            and result.memory_effects <= {'none', 'read', 'write'}
+            and instruction.mnemonic not in {'vpush', 'vpop', 'vmrs', 'vmsr'}
+            and (not instruction.mnemonic.startswith('v')
+                 or instruction.mnemonic in _EXACT_SCALAR
+                 or instruction.mnemonic in {'vmov', 'vldr', 'vstr', 'vldmia', 'vldmdb', 'vstmia', 'vstmdb'})
+            and not any(line.startswith(('msr fpcr', 'msr fpsr', 'bl ', 'blr ')) for line in bodies[index]))
+        lines = _reserve_maps(bodies[index]) if eligible else None
+        steps = _shape(lines) if lines is not None else None
+        new_homes = {step[3] for step in steps or () if step[3] is not None}
+        if pc.rva != previous or pc.rva in entries or steps is None or len(run) >= 4096:
+            finish()
+        if steps is not None:
+            run.append((index, lines, steps))
+            run_homes.update(new_homes)
+        previous = pc.rva+pc.size
+    finish()
+    return tuple(output), rules, dict(counts)
