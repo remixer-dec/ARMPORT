@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from .sr_decode import (
+    Coproc,
     Decoded,
     Imm,
     Mem,
@@ -61,7 +62,17 @@ HARNESS_DYNAMIC_PAD: Final = "sr_land_dynamic"
 CONTROL_MNEMONICS: Final = ("b", "bl", "blx", "bx")
 # Non-control families no earlier card owns.  They are admitted here so every
 # census family has exactly one generator.
-RESIDUAL_MNEMONICS: Final = ("fldmiax", "fstmiax", "movs", "nop")
+_COPROCESSOR_MNEMONICS: Final = (
+    'cdp', 'mcr', 'mrc', 'mcrr', 'mrrc', 'ldc', 'ldcl', 'stc', 'stcl',
+    'cdp2', 'mcr2', 'mrc2', 'mcrr2', 'mrrc2', 'ldc2', 'ldc2l', 'stc2', 'stc2l',
+)
+RESIDUAL_MNEMONICS: Final = ("fldmiax", "fstmiax", "movs", "nop", "udf",
+                             *(name for name in _COPROCESSOR_MNEMONICS if name != "mrc"))
+# The Android AArch32-on-ARMv8 execution profile has no Intel WMMX
+# coprocessors (CP0/CP1). VFP CP10/11 and system/debug CP14/15 are deliberately
+# excluded: an unimplemented translator form is not an architectural fault.
+_ABSENT_COPROCESSORS: Final = frozenset({0, 1})
+SR_GUEST_UNDEFINED_BRK: Final = 0x8021
 
 _GUEST: Final = {
     0: "w0", 1: "w1", 2: "w2", 3: "w3",
@@ -334,7 +345,48 @@ def register_residual_generators(registry: TemplateRegistry) -> None:
         registry.register(mnemonic, emit_residual)
 
 
+def emit_guest_undefined(
+    instance: TemplateInstance, context: TemplateContext,
+) -> TemplateResult | None:
+    """Architectural faults only; unknown instructions remain unsupported."""
+    try:
+        decoded = decode_instance(instance, context.guest_pc)
+    except UnsupportedEncoding:
+        return None
+    if (decoded.mnemonic != instance.form_key.get("base_mnemonic") or
+            decoded.control is not None or decoded.unpredictable is not None):
+        return None
+    if decoded.cond not in (None, "al"):
+        # ARM DDI 0406C.d B1.9.2: condition-failed undefined instructions
+        # can fault or act as NOP on ARMv7-A. POCO source execution faults.
+        # Until the execution contract declares this implementation choice,
+        # do not turn a conditional undefined encoding into either behavior.
+        return None
+    if not (decoded.mnemonic == "udf" or
+            (decoded.mnemonic in _COPROCESSOR_MNEMONICS and
+             any(isinstance(operand, Coproc) and
+                 dict(operand.fields).get("coproc") in _ABSENT_COPROCESSORS
+                 for operand in decoded.operands))):
+        return None
+    for operand in decoded.operands:
+        if isinstance(operand, Mem) and operand.wback and operand.base == 15:
+            return None
+        if isinstance(operand, Coproc) and decoded.mnemonic in {
+                "mcrr", "mcrr2", "mrrc", "mrrc2"}:
+            fields = dict(operand.fields)
+            if fields["rt"] == 15 or fields["rt2"] == 15:
+                return None
+            if decoded.mnemonic.startswith("mrrc") and fields["rt"] == fields["rt2"]:
+                return None
+    # No address calculation, load/store, or writeback precedes this fault.
+    return TemplateResult(lines=(f"brk #{SR_GUEST_UNDEFINED_BRK}",
+                                 f".word 0x{context.guest_pc:08x}"))
+
+
 def emit_residual(instance: TemplateInstance, context: TemplateContext) -> TemplateResult:
+    fault = emit_guest_undefined(instance, context)
+    if fault is not None:
+        return fault
     try:
         decoded = decode_instance(instance, context.guest_pc)
     except UnsupportedEncoding:
@@ -488,7 +540,7 @@ def _pc_load(decoded: Decoded, common: dict[str, object], context: TemplateConte
         return _load_multiple(operands[0].n, operands[1].regs, mode, decoded.writeback, common, context)
     if (decoded.mnemonic == "ldr" and len(operands) == 2 and operands[0] == Reg(15)
             and isinstance(operands[1], Mem)):
-        return _load_single(decoded, operands[1], common)
+        return _load_single(decoded, operands[1], common, context)
     raise ControlUnsupported(f"unsupported PC load {decoded.mnemonic!r}")
 
 
@@ -525,7 +577,8 @@ def _load_multiple(
     )
 
 
-def _load_single(decoded: Decoded, memory: Mem, common: dict[str, object]) -> ControlTemplate:
+def _load_single(decoded: Decoded, memory: Mem, common: dict[str, object],
+                 context: TemplateContext) -> ControlTemplate:
     if memory.align is not None or memory.reg == 15:
         raise ControlUnsupported("unsupported PC load addressing")
     if memory.base == 15:
@@ -534,7 +587,10 @@ def _load_single(decoded: Decoded, memory: Mem, common: dict[str, object]) -> Co
         base_value = _pc_read(decoded) if decoded.isa == "A32" else _pc_read(decoded) & ~3
         offset = memory.imm or 0
         address = (base_value + offset if memory.add else base_value - offset) & 0xFFFF_FFFF
-        lines = [*_load_u32("w8", address), "add x12, x28, w8, uxtw", "ldr w16, [x12]"]
+        lines = [*_load_u32("w8", address), "add x12, x28, w8, uxtw"]
+        if address & 3:
+            lines.extend(memory_alignment_guard(4, context))
+        lines.append("ldr w16, [x12]")
         return ControlTemplate(kind="indirect", value=tuple(lines), writes=frozenset({"w16"}),
                                memory_read=True, **common)  # type: ignore[arg-type]
     base_name = _GUEST[memory.base]
@@ -564,12 +620,15 @@ def _load_single(decoded: Decoded, memory: Mem, common: dict[str, object]) -> Co
             lines.extend((adjusted, "add x12, x28, w8, uxtw"))
         else:
             lines.append(f"add x12, x28, {base_name}, uxtw")
+        lines.extend(memory_alignment_guard(4, context))
         lines.append("ldr w16, [x12]")
         if memory.wback and nonzero:
             lines.append(f"mov {base_name}, w8")
             writes.add(base_name)
     else:
-        lines.extend((f"add x12, x28, {base_name}, uxtw", "ldr w16, [x12]"))
+        lines.append(f"add x12, x28, {base_name}, uxtw")
+        lines.extend(memory_alignment_guard(4, context))
+        lines.append("ldr w16, [x12]")
         if nonzero:
             lines.extend((adjusted, f"mov {base_name}, w8"))
             writes.add(base_name)

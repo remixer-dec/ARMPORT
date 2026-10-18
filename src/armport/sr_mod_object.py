@@ -42,12 +42,12 @@ def compiler_roots(output):
     return roots
 
 
-def source_root(roots, source):
+def source_root(roots, source, *, namespace_parent="builtin"):
     candidates = [row for row in roots if row.get('loc', {}).get('file') == source
                   and row.get('kind') == 'NamespaceDecl']
     if len(candidates) != 1:
         raise ModObjectError('AST_SOURCE_NAMESPACE_REQUIRED')
-    return candidates[0]
+    return dict(candidates[0], armport_namespace_parent=namespace_parent)
 
 
 def span(node, source):
@@ -107,6 +107,25 @@ def integer_pointer_operand(node):
     return node
 
 
+def integer_pointer_native_width(node):
+    """Recover pointer-width address arithmetic erased by the ILP32 AST.
+
+    A uintptr_t member plus a guest word compiles as a native-width sum on
+    LP64, although Clang spells the ARM32 sum as unsigned int. Keep the
+    operands' declared widths across addition/subtraction. Explicit guest
+    narrowing and widening of a guest word remain their own boundaries.
+    """
+    node = integer_pointer_operand(node)
+    spelled = node.get('type', {}).get('qualType', '').removeprefix('const ')
+    width = canonical_type(node).removeprefix('const ')
+    if spelled in NATIVE_WIDTH_INTEGERS or width in NATIVE_WIDTH_INTEGERS:
+        return True
+    if (node.get('kind') == 'BinaryOperator' and node.get('opcode') in ('+', '-')
+            and width in GUEST_WIDTH_INTEGERS and len(node.get('inner', ())) == 2):
+        return any(integer_pointer_native_width(child) for child in node['inner'])
+    return False
+
+
 def supported_type(value, *, result=False):
     value = ' '.join(value.split())
     if '*' in value:
@@ -126,16 +145,29 @@ def one_reference(node, kind):
     return refs[0]
 
 
+HOOK_REGISTRATION_PAIRS = {'hook_built_in_function': (4, 6), 'hook_built_in_filter': (6, 8)}
+
+
 def hook_arguments(call, functions, all_nodes):
     """Expand a transparent local registration wrapper from its actual callers.
 
-    Only a single returned framework call is supported. No wrapper body or
-    callee name is guessed, and escaping wrapper addresses reject admission.
+    Callback and slot parameters must reach the framework call unchanged.
+    Other uses reject admission, except null checks and clearing the original
+    slot to null.
+    Logging/control flow may surround that call without affecting forwarding.
+    No callee name is guessed, and escaping wrapper addresses reject admission.
     """
-    replacement, original = call['inner'][4:6]
+    children = call.get('inner', ())
+    pair = HOOK_REGISTRATION_PAIRS.get(children[0].get('name')) if children else None
+    if pair is None or len(children) != pair[1]:
+        raise ModObjectError('BUILTIN_HOOK_ARGUMENT_CONTRACT')
+    replacement, original = children[pair[0]:pair[1]]
+    from .sr_mod_hook_tables import resolve_hook_arguments
     if any(row.get('referencedDecl', {}).get('kind') in ('FunctionDecl', 'CXXMethodDecl')
            for row in nodes(replacement)):
-        return [(replacement, original)]
+        return resolve_hook_arguments([(replacement, original, call)], all_nodes[0])
+    if not any(row.get('referencedDecl', {}).get('kind') == 'ParmVarDecl' for row in nodes(replacement)):
+        return resolve_hook_arguments([(replacement, original, call)], all_nodes[0])
     forwarded = [one_reference(argument, 'ParmVarDecl') for argument in (replacement, original)]
     if forwarded[0]['id'] == forwarded[1]['id']:
         raise ModObjectError('DISTINCT_FORWARDED_HOOK_PARAMETERS_REQUIRED')
@@ -151,10 +183,6 @@ def hook_arguments(call, functions, all_nodes):
         raise ModObjectError('LOCAL_HOOK_WRAPPER_REQUIRED')
     owner = owners[0]
     body = next(row for row in owner['inner'] if row.get('kind') == 'CompoundStmt')
-    statements = body.get('inner', ())
-    if len(statements) != 1 or statements[0].get('kind') != 'ReturnStmt' or \
-            statements[0].get('inner', ()) != [call]:
-        raise ModObjectError('TRANSPARENT_HOOK_WRAPPER_REQUIRED')
     parameters = [row for row in owner['inner'] if row.get('kind') == 'ParmVarDecl']
     positions = {row['id']: index for index, row in enumerate(parameters)}
     if any(reference['id'] not in positions for reference in forwarded):
@@ -167,6 +195,31 @@ def hook_arguments(call, functions, all_nodes):
             value = value['inner'][0]
         if value.get('kind') != 'DeclRefExpr' or value.get('referencedDecl', {}).get('id') != reference['id']:
             raise ModObjectError('DIRECT_HOOK_PARAMETER_FORWARDING_REQUIRED')
+    allowed = {id(row) for argument in (replacement, original) for row in nodes(argument)}
+    forwarded_ids = {reference['id'] for reference in forwarded}
+    for row in nodes(body):
+        operation = row.get('opcode')
+        if row.get('kind') != 'BinaryOperator' or operation not in ('=', '==', '!=') or len(row.get('inner', ())) != 2:
+            continue
+        left, right = map(strip_casts, row['inner'])
+        pairs = ((left, right),) if operation == '=' else ((left, right), (right, left))
+        for target, value in pairs:
+            if (value.get('kind') not in ('CXXNullPtrLiteralExpr', 'GNUNullExpr', 'IntegerLiteral')
+                    or value.get('kind') == 'IntegerLiteral' and value.get('value') != '0'):
+                continue
+            if (target.get('kind') == 'UnaryOperator' and target.get('opcode') == '*'
+                    and len(target.get('inner', ())) == 1):
+                pointer = strip_casts(target['inner'][0])
+                valid = pointer.get('referencedDecl', {}).get('id') == forwarded[1]['id']
+            else:
+                valid = operation != '=' and target.get('kind') == 'DeclRefExpr' and \
+                    target.get('referencedDecl', {}).get('id') in forwarded_ids
+            if valid:
+                allowed.update(id(item) for item in nodes(target))
+    if any(row.get('kind') == 'DeclRefExpr'
+           and row.get('referencedDecl', {}).get('id') in forwarded_ids
+           and id(row) not in allowed for row in nodes(body)):
+        raise ModObjectError('UNCHANGED_NONESCAPING_HOOK_PARAMETERS_REQUIRED')
     uses = [row for row in all_nodes if row.get('kind') == 'DeclRefExpr'
             and row.get('referencedDecl', {}).get('id') == owner['id']]
     callers = []
@@ -182,8 +235,8 @@ def hook_arguments(call, functions, all_nodes):
         callers.append((row, start))
     if not callers or len(callers) != len(uses):
         raise ModObjectError('HOOK_WRAPPER_ADDRESS_ESCAPE')
-    return [(row['inner'][start+positions[forwarded[0]['id']]],
-             row['inner'][start+positions[forwarded[1]['id']]]) for row, start in callers]
+    return resolve_hook_arguments([(row['inner'][start+positions[forwarded[0]['id']]],
+             row['inner'][start+positions[forwarded[1]['id']]], row) for row, start in callers], all_nodes[0])
 
 
 def admit_hook(replacement, original, original_argument, functions, original_slots, abi_types):
@@ -211,6 +264,8 @@ def admit_hook(replacement, original, original_argument, functions, original_slo
         raise ModObjectError('REPLACEMENT_LINKAGE_REQUIRED')
     contract = dict(name=function['name'], symbol=function['mangledName'],
                     result=result, arguments=arguments, original=original['name'])
+    if 'slot_index' in original:
+        contract['original_index'] = original['slot_index']
     if abi:
         contract.update({key: abi[key] for key in ('source_width_policy', 'native_result', 'native_arguments') if key in abi})
     if abi and (abi['result_handle'] or any(abi['argument_handles'])):
@@ -247,15 +302,17 @@ def constant_integer(node, declarations, seen=None):
             raise ModObjectError('STATIC_GAME_CALL_OFFSET_REQUIRED')
         return constant_integer(declaration.get('inner',[{}])[-1],declarations,seen|{identifier})
     children=node.get('inner',())
+    if node.get('kind') == 'SubstNonTypeTemplateParmExpr' and len(children) == 2 and children[0].get('kind') == 'NonTypeTemplateParmDecl':
+        return constant_integer(children[1], declarations, seen)
     if len(children)==1 and node.get('kind') in ('ImplicitCastExpr','ParenExpr','CStyleCastExpr','CXXStaticCastExpr'):
         return constant_integer(children[0],declarations,seen)
     raise ModObjectError('STATIC_GAME_CALL_OFFSET_REQUIRED')
 
 
-def record_layouts(output, namespace, *, names=None):
+def record_layouts(output, namespace, *, names=None, namespace_parent="builtin"):
     """Select compiler-measured complete records; never infer host layout."""
     from .sr_mod_records import measured_record_layouts
-    return measured_record_layouts(output, namespace, names=names)
+    return measured_record_layouts(output, namespace, names=names, namespace_parent=namespace_parent)
 
 
 def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
@@ -272,6 +329,7 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
     hooks, edits, original_slots = [], [], set()
     pointer_wraps = []
     pointer_guards = pointer_fields = pointer_casts = 0
+    native_pointer_casts = 0
     from .sr_mod_records import RecordIndex
     record_index = RecordIndex(root)
     declarations={row['id']:row for row in all_nodes if row.get('kind')=='VarDecl' and row.get('inner')}
@@ -412,30 +470,34 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
             if not any(row is item for cast in all_nodes if cast.get('id') in call_casts for item in nodes(cast)):
                 raise ModObjectError('DIRECT_TYPED_GAME_CALL_REQUIRED')
             continue
-        if method != 'hook_built_in_function':
+        if method not in HOOK_REGISTRATION_PAIRS:
             continue
-        if len(children) != 6:
-            raise ModObjectError('BUILTIN_HOOK_ARGUMENT_CONTRACT')
         for replacement_argument, original_argument in hook_arguments(row, functions, all_nodes):
             replacement = one_reference(replacement_argument, 'FunctionDecl')
             original = one_reference(original_argument, 'VarDecl')
             # Process every actual caller through the same typed admission.
             hook = admit_hook(replacement, original, original_argument, functions, original_slots, abi_types)
+            if method == 'hook_built_in_filter':
+                hook['registration_method'] = method
             hooks.append(hook)
             function = functions[replacement['id']]
             parameters = [child for child in function.get('inner', ()) if child.get('kind') == 'ParmVarDecl']
             guest_values.update(child['id'] for child, kind in zip(parameters, hook.get('argument_handles', [None]*len(parameters)))
                                 if not kind and '*' in canonical_type(child))
-    chain_hooks = {hook['original']: hook for hook in hooks if hook.get('source_width_policy')}
+    from .sr_mod_hook_tables import original_slot_reference
+    chain_hooks = {(hook['original'], hook.get('original_index')): hook for hook in hooks if hook.get('source_width_policy')}
     for hook in chain_hooks.values():
         hook['source_chain_abi_validated'] = True
     for row in all_nodes:
         if row.get('kind') not in ('CXXReinterpretCastExpr', 'CStyleCastExpr') or '(*' not in canonical_type(row).replace(' ', ''):
             continue
-        slots = {child.get('referencedDecl', {}).get('name') for child in nodes(row)
-                 if child.get('kind') == 'DeclRefExpr'} & chain_hooks.keys()
-        for name in slots:
-            hook, chain = chain_hooks[name], abi_types.get(row.get('id'))
+        references = [child.get('referencedDecl', {}) for child in nodes(row) if child.get('kind') == 'DeclRefExpr']
+        if len(references) != 1 or not any(key[0] == references[0].get('name') for key in chain_hooks):
+            continue
+        reference = original_slot_reference(row, declarations)
+        key = (reference['name'], reference.get('slot_index'))
+        if key in chain_hooks:
+            hook, chain = chain_hooks[key], abi_types.get(row.get('id'))
             expected = dict(result=hook['result'], arguments=hook['arguments'],
                 result_handle=hook.get('result_handle'),
                 argument_handles=hook.get('argument_handles', [None]*len(hook['arguments'])))
@@ -446,7 +508,10 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
     edits.extend(code_addresses)
     data_resolutions = sum(row.get('kind') == 'CXXMemberCallExpr' and
         row.get('inner', [{}])[0].get('name') == 'resolve_built_in_game_data' for row in all_nodes)
-    if not hooks and not game_calls and not registrations and not data_resolutions or len({row['symbol'] for row in hooks}) != len(hooks):
+    # The declared cohort includes native helper units as well as hook owners.
+    # Empty boundary sets need no adapters; all source/memory checks below still
+    # apply. An existing boundary must retain its distinct typed contract.
+    if len({row['symbol'] for row in hooks}) != len(hooks):
         raise ModObjectError('DISTINCT_TYPED_HOOKS_REQUIRED')
     # Trace source values from typed hook arguments and explicit framework data
     # resolution. Calls returning native allocations do not inherit provenance
@@ -483,7 +548,7 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
                 guest_values.add(identifier); changed = True
     guest_records = {name:(record_index.records[tuple(name.split('::'))]['node'],layouts[name]) for name in call_records}
     from .sr_mod_provenance import native_address_origins, NATIVE
-    address_origins = native_address_origins(root, guest_values)
+    address_origins = native_address_origins(root, guest_seeds, source_bytes=source_bytes, source=source)
     from .sr_mod_pointer_views import plan_pointer_views
     view_edits, view_casts, view_contract = plan_pointer_views(source_bytes, root, source, guest_seeds, abi_types)
     edits.extend(view_edits)
@@ -500,20 +565,23 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
                 raise ModObjectError('UNSUPPORTED_INTEGER_GAME_POINTER')
             if row.get('inner'):
                 origins = address_origins(row['inner'][0])
+                if 'narrowed_native' in origins:
+                    raise ModObjectError('NATIVE_ADDRESS_TRUNCATED_BEFORE_POINTER_CONVERSION')
                 if 'native' in origins and len(origins) > 1:
                     raise ModObjectError('MIXED_INTEGER_ADDRESS_ORIGINS')
                 if origins == NATIVE:
+                    native_pointer_casts += 1
                     continue
             if not row.get('inner') or not is_guest(row['inner'][0]):
                 # By width: a 32-bit integer cannot hold a native address, so
                 # it is a game address (ARM32 words, return addresses); a
                 # pointer-width integer of unproven origin stays native.
                 # The analysis targets ARM32 (uintptr_t is unsigned int there):
-                # look through explicit widening before consulting aliases.
+                # look through explicit widening and recover native-width
+                # operands of address arithmetic before consulting the result.
                 operand = integer_pointer_operand(row['inner'][0])
-                spelled = operand.get('type', {}).get('qualType', '').removeprefix('const ')
                 width = canonical_type(operand).removeprefix('const ')
-                if spelled in NATIVE_WIDTH_INTEGERS or width in NATIVE_WIDTH_INTEGERS:
+                if integer_pointer_native_width(operand):
                     continue
                 if width not in GUEST_WIDTH_INTEGERS:
                     raise ModObjectError('UNSUPPORTED_INTEGER_GAME_POINTER')
@@ -524,9 +592,12 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
         if '(*' in value.replace(' ', ''):
             if native_entry_pointer(row):
                 continue
-            reference = one_reference(row, 'VarDecl')
+            reference = original_slot_reference(row, declarations)
             if reference['id'] not in original_slots:
-                raise ModObjectError('UNADAPTED_INDIRECT_GAME_CALL')
+                begin, end = span(row, source)
+                line = source_bytes.count(b'\n', 0, begin) + 1
+                expression = ' '.join(source_bytes[begin:end].decode(errors='replace').split())[:160]
+                raise ModObjectError(f'UNADAPTED_INDIRECT_GAME_CALL {source}:{line} {expression}')
         elif '*' in value and not supported_type(value):
             if row.get('inner') and address_origins(row['inner'][0]) == NATIVE:
                 continue
@@ -597,6 +668,16 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
         pointer_guards += 1
     # `auto*` cannot deduce from a guest slot view: pointer declarations spell
     # their compiler-deduced type instead (the same type on ARMv7).
+    retyped_declarations = set()
+    for declaration in all_nodes:
+        if declaration.get('kind') not in ('VarDecl', 'ParmVarDecl', 'FieldDecl', 'FunctionDecl'):
+            continue
+        name_offset = declaration.get('loc', {}).get('offset')
+        begin_offset = declaration.get('range', {}).get('begin', {}).get('offset')
+        if isinstance(name_offset, int) and isinstance(begin_offset, int) and any(
+                begin_offset <= a < b <= name_offset and b'sr_mod::GuestPointer<' in data
+                for a, b, data in edits):
+            retyped_declarations.add(declaration.get('id'))
     for row in all_nodes:
         if row.get('kind') != 'VarDecl' or not row.get('inner') or '*' not in canonical_type(row) or \
                 any(mark in canonical_type(row) for mark in '([<'):
@@ -612,6 +693,20 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
         prefix = dict(range=dict(begin=row.get('range', {}).get('begin', {}), end=location))
         begin, _ = span(prefix, source)
         if not begin < name or not re.search(rb'\bauto\b', source_bytes[begin:name]):
+            continue
+        # Unchanged initializers must retain native deduction: fixed-width
+        # typedefs can resolve to different, ABI-equivalent LP64 spellings.
+        # Only rewritten initializers need an explicit pointer conversion
+        # from a generated guest-slot view.
+        initializer = row['inner'][-1]
+        try:
+            init_begin, init_end = span(initializer, source)
+        except ModObjectError:
+            continue
+        changed_dependency = any(child.get('referencedDecl', {}).get('id') in retyped_declarations or
+                                 child.get('referencedMemberDecl') in retyped_declarations
+                                 for child in nodes(initializer))
+        if not changed_dependency and not any(init_begin <= a < b <= init_end for a, b, _ in edits):
             continue
         if any(a < name and begin < b for a, b, _ in edits):
             continue
@@ -643,7 +738,7 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
         previous = begin
     checks = []
     for name, (record, layout) in guest_records.items():
-        qualified = 'builtin::'+namespace+'::'+name
+        qualified = record_index.qualified_namespace+'::'+name
         checks += ['static_assert(sizeof('+qualified+') == '+str(layout['size'])+');',
                    'static_assert(alignof('+qualified+') == '+str(layout['alignment'])+');']
         checks += ['static_assert(offsetof('+qualified+', '+field+') == '+str(offset)+');'
@@ -653,10 +748,11 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
     plan = dict(schema='armport_native_mod_object_v1', source=source, namespace=namespace,
                 abi='arm64-v8a', game_pointer_bytes=4, native_pointer_bytes=8,
                 pointer_guards_retargeted=pointer_guards, guest_pointer_fields=pointer_fields,
-                guest_pointer_casts=pointer_casts, hooks=hooks,
+                guest_pointer_casts=pointer_casts, proven_native_pointer_casts=native_pointer_casts, hooks=hooks,
                 game_calls=game_calls,
                 registration_only=bool(registrations) and not hooks and not game_calls,
                 data_only=not hooks and not game_calls and not registrations,
+                native_only=not hooks and not game_calls and not registrations and not data_resolutions,
                 native_execution='guest_addressable_stack_heap_and_image_v1',
                 automatic_borrowing=False,
                 source_changes=False, patch_support=bool(patches), patch_callouts=len(callouts),
@@ -671,13 +767,22 @@ def companion_source(plan):
     def codec(contract):
         kinds = [contract.get('result_handle'), *contract.get('argument_handles', ())]
         return 'sr_mod::ResourceCoreCodec<'+', '.join(kind or 'SR_HANDLE_INVALID' for kind in kinds)+'>'
+    def cast_value(source, target, expression):
+        # Android's int64_t pointee is long long on ARM32 and long on LP64.
+        # Native ABI binding has already checked their identical 64-bit width
+        # and qualifiers. C++ requires reinterpret_cast between those pointers.
+        pattern = r'((?:const |volatile |const volatile )?)(unsigned long|long)(?: long)?\s*\*'
+        left, right = re.fullmatch(pattern, source), re.fullmatch(pattern, target)
+        alias = source != target and left and right and left.groups() == right.groups()
+        return ('reinterpret_cast' if alias else 'static_cast')+'<'+target+'>('+expression+')'
     def bridge(name, result, arguments, target, target_result, target_arguments):
         if len(arguments) != len(target_arguments):
             raise ModObjectError('SOURCE_NATIVE_ABI_ARITY_MISMATCH')
         parameters = ', '.join(value+' a'+str(index) for index, value in enumerate(arguments))
-        values = ', '.join('static_cast<'+value+'>(a'+str(index)+')' for index, value in enumerate(target_arguments))
+        values = ', '.join(cast_value(source, value, 'a'+str(index))
+                           for index, (source, value) in enumerate(zip(arguments, target_arguments)))
         return ['static '+result+' '+name+'('+parameters+') {',
-                'return static_cast<'+result+'>('+target+'('+values+'));', '}']
+                'return '+cast_value(target_result, result, target+'('+values+')')+';', '}']
     bridged_hooks = set()
     if any(row.get('result_handle') or any(row.get('argument_handles', ()))
            for row in [*plan['hooks'], *plan.get('game_calls', [])]):
@@ -699,18 +804,35 @@ def companion_source(plan):
         if index in bridged_hooks:
             lines += bridge(symbol+'_previous', native_result, native_arguments,
                             'Hook'+str(index)+'::previous', hook['result'], hook['arguments'])
-    if plan['hooks']:
+    ordinary = [index for index, hook in enumerate(plan['hooks']) if
+                hook.get('registration_method', 'hook_built_in_function') == 'hook_built_in_function']
+    filters = [index for index, hook in enumerate(plan['hooks']) if
+               hook.get('registration_method') == 'hook_built_in_filter']
+    if ordinary:
         lines += ['extern "C" bool '+prefix+'_bind(modframework::Runtime* runtime, const char* owner,',
               'const char* library, uintptr_t offset, void* replacement, void** original) {',
               'if (!runtime || !original) return false;']
-    for index in range(len(plan['hooks'])):
+    for index in ordinary:
         lines += ['if (replacement == reinterpret_cast<void*>(&'+prefix+'_replacement_'+str(index)+')) {',
                   'if (!runtime->hook_built_in_function(owner, library, offset,',
                   'reinterpret_cast<void*>(&Hook'+str(index)+'::entry), &Hook'+str(index)+'::previous_raw)) return false;',
                   '*original = Hook'+str(index)+'::previous_raw ? reinterpret_cast<void*>(&'+
                   (prefix+'_replacement_'+str(index)+'_previous' if index in bridged_hooks else 'Hook'+str(index)+'::previous')+') : nullptr;',
                   'return true; }']
-    if plan['hooks']: lines += ['return false; }']
+    if ordinary: lines += ['return false; }']
+    if filters:
+        lines += ['extern "C" bool '+prefix+'_bind_filter(modframework::Runtime* runtime, const char* owner,',
+                  'const char* library, uintptr_t offset, void* direct, void** direct_original,',
+                  'void* replacement, void** original) {',
+                  'if (!runtime || !direct || !direct_original || !original) return false;']
+        for index in filters:
+            lines += ['if (replacement == reinterpret_cast<void*>(&'+prefix+'_replacement_'+str(index)+')) {',
+                      'if (!runtime->hook_built_in_filter(owner, library, offset, direct, direct_original,',
+                      'reinterpret_cast<void*>(&Hook'+str(index)+'::entry), &Hook'+str(index)+'::previous_raw)) return false;',
+                      '*original = Hook'+str(index)+'::previous_raw ? reinterpret_cast<void*>(&'+
+                      (prefix+'_replacement_'+str(index)+'_previous' if index in bridged_hooks else 'Hook'+str(index)+'::previous')+') : nullptr;',
+                      'return true; }']
+        lines += ['return false; }']
     calls=plan.get('game_calls',[])
     for index,call in enumerate(calls):
         name=prefix+'_call_'+str(index)
@@ -744,13 +866,18 @@ def companion_source(plan):
 def object_routes(plan, symbols):
     """Return exact relocation-symbol rewrites; raw code stays native A64."""
     prefix = 'sr_mod_object_'+plan.get('object_namespace', plan['namespace'])
-    methods = [name for name in symbols if name.startswith('_ZN12modframework7Runtime')
-               and 'hook_built_in_function' in name]
     # LP64 uintptr_t is unsigned long. An ILP32 or alternate method signature
     # cannot silently bind to this native wrapper.
-    if (len(methods) != (1 if plan['hooks'] else 0) or methods and not methods[0].endswith('EPKcS2_mPvPS3_')):
-        raise ModObjectError('NATIVE_FRAMEWORK_METHOD_CONTRACT')
-    renames = [(methods[0], prefix+'_bind')] if methods else []
+    renames = []
+    for method, suffix, wrapper in (
+            ('hook_built_in_function', 'EPKcS2_mPvPS3_', '_bind'),
+            ('hook_built_in_filter', 'EPKcS2_mPvPS3_S3_S4_', '_bind_filter')):
+        methods = [name for name in symbols if name.startswith('_ZN12modframework7Runtime') and method in name]
+        required = any(hook.get('registration_method', 'hook_built_in_function') == method for hook in plan['hooks'])
+        if len(methods) != int(required) or methods and not methods[0].endswith(suffix):
+            raise ModObjectError('NATIVE_FRAMEWORK_METHOD_CONTRACT')
+        if methods:
+            renames.append((methods[0], prefix+wrapper))
     for index, hook in enumerate(plan['hooks']):
         native_symbol = hook.get('native_symbol', hook['symbol'])
         if native_symbol not in symbols:

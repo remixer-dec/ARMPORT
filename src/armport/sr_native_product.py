@@ -46,7 +46,7 @@ RUNTIME_SOURCES = (
     "sr_log.c", "sr_live.c", "sr_window.c", "sr_heap.c", "sr_thread.c", "sr_dispatch.c",
     "sr_ehabi.c", "sr_trap.c", "sr_init.c", "sr_runtime_layout.c", "sr_entry.S",
     "sr_stubs.S", "sr_library_ctor.c", "sr_lookup_forwarders.S", "sr_runtime.h",
-    "sr_runtime_internal.h",
+    "sr_runtime_internal.h", "sr_fp_status.h", "sr_fp_status_asm.h", "sr_tls29.h", "sr_pc_map.h",
 )
 
 
@@ -55,7 +55,8 @@ def native_source_inventory(root: Path) -> dict[str, Path]:
     paths.update({'include/'+Path(name).name: root/'native'/name for name in NATIVE_HEADERS})
     paths.update({'runtime/'+name: root/'native/sr_runtime'/name for name in RUNTIME_SOURCES})
     paths.update({'include/'+name: root/'native/sr_runtime'/name
-                  for name in ('sr_runtime.h', 'sr_runtime_internal.h')})
+                  for name in ('sr_runtime.h', 'sr_runtime_internal.h', 'sr_fp_status.h',
+                               'sr_fp_status_asm.h', 'sr_pc_map.h', 'sr_tls29.h')})
     return paths
 
 
@@ -170,6 +171,8 @@ def _diagnostic_map(source: str, translated: Path, emit_dirs: list[Path], work: 
 def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
                              apk: Path, output: Path, *, module_config: Path | None = None,
                              framebuffer_trace: bool = False,
+                             math_intrinsics: bool = False,
+                             fast_validation: bool = False,
                              configuration: str | None = None) -> dict[str, Any]:
     """Generate a fresh D3/D4/D5 product boundary, never an execution admission."""
     if configuration not in (None, "product", "diagnostic"):
@@ -217,7 +220,8 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
         marshal = generate_marshal_kit(ledger_path, thunk_kit, work / "d4", pointer_slots=True,
                                        error_strings=True, live_observations=True, file_views=True,
                                        shader_sources=True, gl_buffer_offsets=True,
-                                       framebuffer_trace=framebuffer_trace)
+                                       framebuffer_trace=framebuffer_trace, refresh_direct_calls=True,
+                                       math_intrinsics=math_intrinsics, fast_validation=fast_validation)
         exports = generate_export_kit(apk, ledger_path, work / "d4", work / "d5",
                                       activity_jni=True, activity_jni_fields=True,
                                       activity_jni_arrays=True, activity_jni_void=True)
@@ -242,7 +246,7 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
         manifest = copy.deepcopy(base)
         for image in base["libraries"]:
             directory = output / "libraries" / safe_library_name(image)
-            for name in ("sr_thunks.S", "sr_marshal_calls.c"):
+            for name in ("sr_thunks.S", "sr_thunks.c", "sr_marshal_calls.c"):
                 shutil.copyfile(work / "d4" / safe_library_name(image) / name, directory / name)
             for source in sorted((work / "d5" / safe_library_name(image)).iterdir()):
                 shutil.copyfile(source, directory / source.name)
@@ -276,7 +280,7 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
         # compile current runtime sources alongside its current boundary code.
         for name in RUNTIME_SOURCES:
             shutil.copyfile(root / "native/sr_runtime" / name, output / "runtime" / name)
-        for name in ("sr_runtime.h", "sr_runtime_internal.h"):
+        for name in ("sr_runtime.h", "sr_runtime_internal.h", "sr_fp_status.h", "sr_fp_status_asm.h", "sr_tls29.h"):
             shutil.copyfile(root / "native/sr_runtime" / name, output / "include" / name)
         for name in ("marshal-plan.json",):
             shutil.copyfile(work / "d4" / name, output / name)
@@ -292,6 +296,12 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
         "exact_instruction_map_rows": sum(r[2] for r in tables.values()),
         "translated_objects": "PRESERVED", "provider_admission": "NOT_RUN", "guest_execution": "NOT_RUN"}
     manifest.update(product=profile, native_boundary=True, diagnostic_context=bool(inputs))
+    if math_intrinsics:
+        manifest['libm_intrinsics'] = 'guarded-provider-body-v1'
+        report['libm_intrinsics'] = 'guarded-provider-body-v1'
+    if fast_validation:
+        manifest['boundary_validation'] = 'acquire-granule-and-stack-block-v1'
+        report['boundary_validation'] = 'acquire-granule-and-stack-block-v1'
     if configuration is not None:
         manifest.update(build_configuration=configuration,
                         diagnostic_context=configuration == "diagnostic")

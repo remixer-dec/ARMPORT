@@ -87,8 +87,16 @@ def literal_guest_address(
 
 
 def emit_memory(instance: TemplateInstance, context: TemplateContext) -> TemplateResult:
-    decoded = _decode(instance, context)
     family = str(instance.form_key.get("base_mnemonic", "")).lower()
+    if family == "mrc":
+        # CP0/CP1 reads fault architecturally, while CP15 TLS reads retain
+        # their existing implementation. Use the semantic decoder even when
+        # Capstone gives a vendor-specific alias for an absent coprocessor.
+        from .sr_templates_ctl import emit_guest_undefined
+        fault = emit_guest_undefined(instance, context)
+        if fault is not None:
+            return fault
+    decoded = _decode(instance, context)
     if decoded is None or decoded.mnemonic != family:
         return emit_unsupported_trap(instance, context)
     try:

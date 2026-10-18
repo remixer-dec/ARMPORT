@@ -7,10 +7,13 @@ supply native contexts/PCs under their declared SDK ABI, never by mod name.
 """
 from .sr_mod_object import canonical_type, nodes
 from collections import deque
+import re
 
 NATIVE = frozenset({'native'})
 UNKNOWN = frozenset({'unknown'})
 GUEST = frozenset({'guest'})
+WINDOW_BASE = frozenset({'window_base'})
+NARROWED_NATIVE = frozenset({'narrowed_native'})
 
 
 def direct_function(expression):
@@ -55,7 +58,7 @@ def parameter_types(prototype):
     return None
 
 
-def native_address_origins(root, guest_values):
+def native_address_origins(root, guest_values, *, source_bytes=None, source=None):
     rows = list(nodes(root))
     declarations = {row['id']: row for row in rows
                     if row.get('id') and row.get('kind') in ('VarDecl', 'ParmVarDecl', 'FunctionDecl')}
@@ -65,6 +68,38 @@ def native_address_origins(root, guest_values):
     values = {key: set(GUEST) for key in guest_values}
     inputs = {}
     trusted_references = set()
+
+    def storage_native_width(node, seen=frozenset()):
+        if native_width(node):
+            return True
+        # ARM32's AST has already deduced auto as unsigned int. The same
+        # initializer can deduce uintptr_t/size_t as 64 bits in the native view.
+        if source_bytes is not None and node.get('kind') == 'VarDecl':
+            begin = node.get('range', {}).get('begin', {})
+            location = node.get('loc', {})
+            if (all('offset' in part and 'spellingLoc' not in part and
+                    'expansionLoc' not in part and part.get('file', source) == source
+                    for part in (begin, location)) and begin['offset'] < location['offset']):
+                prefix = source_bytes[begin['offset']:location['offset']]
+                prefix = re.sub(rb'/\*.*?\*/|//[^\n]*', b' ', prefix, flags=re.S)
+                if re.search(rb'\bauto\b', prefix) and node.get('inner') and node.get('id') not in seen:
+                    return deduced_native_width(node['inner'][-1], seen | {node.get('id')})
+        return False
+
+    def deduced_native_width(node, seen):
+        if native_width(node):
+            return True
+        children = node.get('inner', ())
+        kind = node.get('kind')
+        if kind == 'DeclRefExpr':
+            return storage_native_width(declarations.get(node.get('referencedDecl', {}).get('id'), {}), seen)
+        if kind in ('ImplicitCastExpr', 'ParenExpr') and len(children) == 1 and node.get('castKind') != 'IntegralCast':
+            return deduced_native_width(children[0], seen)
+        if kind == 'BinaryOperator' and node.get('opcode') in ('+', '-', '*', '/', '%', '&', '|', '^'):
+            return any(deduced_native_width(child, seen) for child in children)
+        if kind == 'ConditionalOperator' and len(children) == 3:
+            return any(deduced_native_width(child, seen) for child in children[1:])
+        return False
 
     def platform(call, name, prototype):
         if call.get('kind') != 'CallExpr' or not call.get('inner'):
@@ -80,6 +115,27 @@ def native_address_origins(root, guest_values):
         children = node.get('inner', ())
         if kind == 'DeclRefExpr':
             return frozenset(values.get(node.get('referencedDecl', {}).get('id'), UNKNOWN))
+        if kind == 'CXXMemberCallExpr' and len(children) == 1:
+            member = children[0]
+            receiver = member.get('inner', ())
+            if member.get('kind') == 'MemberExpr' and member.get('name') == 'game_memory_base' and \
+                    len(receiver) == 1 and canonical_type(receiver[0]).removeprefix('const ') == 'modframework::Runtime':
+                # This frozen framework API returns a native window base even
+                # though its ARM32 compiler spelling is unsigned int.
+                return WINDOW_BASE
+        if kind == 'BinaryOperator' and node.get('opcode') in ('+', '-') and len(children) == 2:
+            facts = [origins(child) for child in children]
+            if any(fact & NARROWED_NATIVE for fact in facts):
+                return NARROWED_NATIVE
+            integers = {'bool', 'char', 'signed char', 'unsigned char', 'short', 'unsigned short',
+                        'int', 'unsigned int', 'long', 'unsigned long', 'long long', 'unsigned long long'}
+            for index in ((0, 1) if node['opcode'] == '+' else (0,)):
+                if (facts[index] in (NATIVE, WINDOW_BASE) and
+                        not facts[1-index] & (NATIVE | WINDOW_BASE) and
+                        canonical_type(children[1-index]).removeprefix('const ') in integers):
+                    return NATIVE  # Already rebased: never decode the sum again.
+            if not all(facts):
+                return frozenset()  # Pending address dependencies, not unknown.
         if kind == 'UnaryOperator' and node.get('opcode') == '&' and len(children) == 1:
             reference = children[0].get('referencedDecl', {})
             declaration = declarations.get(reference.get('id'))
@@ -96,11 +152,17 @@ def native_address_origins(root, guest_values):
                     return context_origins
                 return NATIVE if context_origins == NATIVE else UNKNOWN
             return UNKNOWN  # Native allocations do not inherit argument origins.
-        if kind in ('ImplicitCastExpr', 'ParenExpr', 'CXXStaticCastExpr', 'CXXReinterpretCastExpr') and len(children) == 1:
+        if kind in ('ImplicitCastExpr', 'ParenExpr', 'CXXStaticCastExpr', 'CXXReinterpretCastExpr',
+                    'CStyleCastExpr', 'CXXFunctionalCastExpr', 'CXXConstCastExpr') and len(children) == 1:
+            if node.get('castKind') == 'PointerToIntegral':
+                # Guest-backed C++ pointers have already been decoded. Their
+                # pointer-width integer representation is a native address,
+                # regardless of the storage they point into.
+                return NATIVE if native_width(node) else NARROWED_NATIVE
             result = origins(children[0])
             narrowing = kind not in ('ImplicitCastExpr', 'ParenExpr') or node.get('castKind') == 'IntegralCast'
-            if narrowing and result == NATIVE and not native_width(node):
-                return UNKNOWN
+            if narrowing and result in (NATIVE, WINDOW_BASE) and not native_width(node):
+                return NARROWED_NATIVE
             return result
         if kind == 'ConditionalOperator' and len(children) == 3:
             return origins(children[1]) | origins(children[2])
@@ -128,7 +190,7 @@ def native_address_origins(root, guest_values):
                 # read-only contract is required before retaining the fact.
                 for expression in nodes(argument):
                     declaration = declarations.get(expression.get('referencedDecl', {}).get('id'))
-                    if declaration and declaration['kind'] in ('VarDecl', 'ParmVarDecl') and native_width(declaration):
+                    if declaration and declaration['kind'] in ('VarDecl', 'ParmVarDecl') and storage_native_width(declaration):
                         values.setdefault(declaration['id'], set()).update(UNKNOWN)
             if len(children) == 3 and platform(row, '_Unwind_Backtrace', '_Unwind_Reason_Code (_Unwind_Trace_Fn, void *)'):
                 callback = direct_function(children[1])
@@ -145,10 +207,16 @@ def native_address_origins(root, guest_values):
             for argument in row.get('inner', ())[1:]:
                 for expression in nodes(argument):
                     declaration = declarations.get(expression.get('referencedDecl', {}).get('id'))
-                    if declaration and declaration['kind'] in ('VarDecl', 'ParmVarDecl') and native_width(declaration):
+                    if declaration and declaration['kind'] in ('VarDecl', 'ParmVarDecl') and storage_native_width(declaration):
                         values.setdefault(declaration['id'], set()).update(UNKNOWN)
         if row.get('kind') == 'VarDecl' and row.get('inner'):
-            inputs.setdefault(row['id'], []).append(row['inner'][-1])
+            initial = row['inner'][-1]
+            while initial.get('kind') in ('ImplicitCastExpr', 'ParenExpr') and len(initial.get('inner', ())) == 1:
+                initial = initial['inner'][0]
+            # Zero initialization does not introduce an unknown address source.
+            # Later assignments still contribute independently and may taint it.
+            initial_zero = storage_native_width(row) and initial.get('kind') == 'IntegerLiteral' and initial.get('value') == '0'
+            inputs.setdefault(row['id'], []).extend([] if initial_zero else [row['inner'][-1]])
         if row.get('kind') == 'BinaryOperator' and row.get('opcode') == '=':
             children = row.get('inner', ())
             if len(children) == 2 and children[0].get('kind') == 'DeclRefExpr':
@@ -158,7 +226,7 @@ def native_address_origins(root, guest_values):
             children = row.get('inner', ())
             reference = children[0].get('referencedDecl', {}) if children else {}
             declaration = declarations.get(reference.get('id'))
-            if declaration and native_width(declaration):
+            if declaration and storage_native_width(declaration):
                 # Address-exposed values and unmodelled mutations cannot retain
                 # a proof based only on their earlier initializer.
                 values.setdefault(declaration['id'], set()).update(UNKNOWN)
@@ -186,11 +254,14 @@ def native_address_origins(root, guest_values):
     while pending:
         key = pending.popleft(); queued.remove(key)
         result = set().union(*(origins(expression) for expression in inputs[key]))
-        if 'native' in result and not native_width(declarations.get(key, {})):
-            result.remove('native'); result.update(UNKNOWN)
+        if result & (NATIVE | WINDOW_BASE) and not storage_native_width(declarations.get(key, {})):
+            result.difference_update(NATIVE | WINDOW_BASE); result.update(NARROWED_NATIVE)
         previous = len(values[key]); values[key].update(result)
         if len(values[key]) != previous:
             for consumer in consumers.get(key, ()):
                 if consumer not in queued:
                     pending.append(consumer); queued.add(consumer)
-    return origins
+    def address_origins(node):
+        found = origins(node)
+        return (found - WINDOW_BASE) | NATIVE if found & WINDOW_BASE else found
+    return address_origins

@@ -28,7 +28,7 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
 
 from .errors import InputError
-from .io import read_jsonl, write_json
+from .io import read_json, read_jsonl, write_json
 from .sr_decode import UnsupportedEncoding, decode
 
 
@@ -114,6 +114,9 @@ def build_function_table(
     for function, items in grouped.items():
         start = min(int(item["host_start"]) for item in items)
         end = max(int(item["host_end"]) for item in items)
+        from .sr_engine_observation import cold_extent
+        end = max([end]+[cold_extent(item)[1] for item in items
+                         if item.get('engine_region',{}).get('outlined')])
         guest_entry = primary.get(function)
         if guest_entry is None:
             values = {
@@ -166,8 +169,11 @@ def render_function_table_assembly(
 
 def _instruction_record(record: Mapping[str, Any]) -> dict[str, Any]:
     fields = (
-        "host_start", "host_end", "guest_pc", "isa", "size", "encoding",
+        "host_start", "host_end", "guest_pc", "rva", "isa", "size", "encoding",
         "instruction", "function", "symbol", "shared_tail",
+        "engine_lowering",
+        "fp_status_batch",
+        "engine_region", "fp_status_liveness", "vfp_alignment",
     )
     result: dict[str, Any] = {}
     for field in fields:
@@ -278,7 +284,9 @@ def _linked_trap_stubs(image: Path, records: Sequence[Mapping[str, Any]]) -> lis
             if len(data)!=size:
                 raise InputError('SR_C7_MAP: trap owner exceeds its section')
             source = {r['guest_pc']:r for r in rows}
-            intervals = sorted((r['host_start'],r['host_end']) for r in rows)
+            from .sr_engine_observation import observation_records
+            intervals = sorted((span['host_start'],span['host_end'])
+                for r in rows for span in observation_records(r))
             cursor = start
             gaps = []
             for low, high in intervals:
@@ -350,6 +358,12 @@ def write_symbolizer_artifact(
             "functions": function_table,
             "instructions": normalized,
         }
+        summary_path = Path(library_dir) / 'emit-summary.json'
+        if summary_path.is_file():
+            summary = read_json(summary_path)
+            for key in ('engine_lowering', 'fp_status_liveness', 'vfp_alignment'):
+                if summary.get(key) is not None:
+                    library_record[key] = summary[key]
         if include_trap_stubs:
             if not linked_images:
                 raise InputError("SR_C7_MAP: trap stubs require a linked image")
@@ -530,8 +544,10 @@ def symbolize_pc(
             "SR_C7_SYMBOLIZE: PC is outside or ambiguous in the function table"
         )
     owner = owners[0]
+    from .sr_engine_observation import observation_records
     instructions = [
-        item for item in library_map.get("instructions", [])
+        item for row in library_map.get("instructions", [])
+        for item in (observation_records(row) if 'rva' in row else (row,))
         if item["host_start"] <= host_offset < item["host_end"]
     ]
     if len(instructions) != 1:

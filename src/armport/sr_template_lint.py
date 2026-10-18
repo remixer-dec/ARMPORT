@@ -38,26 +38,32 @@ class TemplateLintIssue:
     label: str
 
 
-def lint_template_text(
-    result: TemplateResult,
-    *,
-    contract: Mapping[str, Any] | None = None,
-) -> tuple[TemplateLintIssue, ...]:
-    """Check register ownership and host-frame exclusion without assembling."""
+class TemplateLinter:
+    """Validate a contract once and retain only isolated register policies."""
 
-    materialized = get_sr_contract() if contract is None else dict(contract)
-    validate_sr_contract(materialized)
-    registers = materialized["register_map"]
-    guest_integer = {
-        _physical(str(value)): str(value).lower()
-        for value in registers["guest_core"].values()
-    }
-    dedicated = {
-        _physical(str(value)): str(value).lower()
-        for value in registers["dedicated_host"].values()
-    }
-    scratch = {_physical(str(value)) for value in registers["integer_scratch"]}
-    forbidden = {_physical(str(value)) for value in registers["forbidden"]}
+    def __init__(self, contract: Mapping[str, Any] | None = None):
+        registers = validate_sr_contract(
+            get_sr_contract() if contract is None else contract)['register_map']
+        self._guest_integer = {_physical(str(value)): str(value).lower()
+                               for value in registers['guest_core'].values()}
+        self._dedicated = {_physical(str(value)): str(value).lower()
+                           for value in registers['dedicated_host'].values()}
+        self._scratch = frozenset(_physical(str(value)) for value in registers['integer_scratch'])
+        self._forbidden = frozenset(_physical(str(value)) for value in registers['forbidden'])
+
+    def lint(self, result: TemplateResult) -> tuple[TemplateLintIssue, ...]:
+        return _lint_with_registers(result, self._guest_integer, self._dedicated,
+                                    self._scratch, self._forbidden)
+
+
+def lint_template_text(
+    result: TemplateResult, *, contract: Mapping[str, Any] | None = None,
+) -> tuple[TemplateLintIssue, ...]:
+    """Check one untrusted contract, or use TemplateLinter for a whole emission."""
+    return TemplateLinter(contract).lint(result)
+
+
+def _lint_with_registers(result, guest_integer, dedicated, scratch, forbidden):
     issues: list[TemplateLintIssue] = []
 
     for line_number, source_line in enumerate(result.lines, 1):

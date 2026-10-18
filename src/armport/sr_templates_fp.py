@@ -84,7 +84,7 @@ def emit_fp(instance: TemplateInstance, context: TemplateContext) -> TemplateRes
         elif family in _COMPARE:
             result = _emit_compare(decoded)
         elif family == "vcvt" or family == "vcvtr":
-            result = _emit_convert(decoded)
+            result = _emit_convert(decoded, context)
         elif family == "vmov":
             result = _emit_move(decoded, instance, context)
         elif family == "vdup":
@@ -107,6 +107,17 @@ def emit_fp(instance: TemplateInstance, context: TemplateContext) -> TemplateRes
         result = None
     if result is None:
         return emit_unsupported_trap(instance, context)
+    # Only unconditional scalar arithmetic has this deferrable effect. Memory,
+    # compares, control transfers, conversions and NEON keep their exact path.
+    # The function pass separately proves the intervening execution and its
+    # terminal commit; an instruction template by itself never drops status.
+    if (family in _SCALAR_ARITHMETIC | _ACCUMULATE
+            and decoded.condition in {None, "al"}
+            and _suffix(decoded) in {"f32", "f64"}
+            and all(_is_reg(item) and _scalar_shape(_reg_name(decoded.instruction, item) or "")
+                    is not None for item in decoded.instruction.operands)
+            and result.lines[-len(_fp_status_lines()):] == _fp_status_lines()):
+        result = replace(result, fp_status_commit=_fp_status_lines())
     return wrap_condition_skip(result, decoded.condition, context)
 
 
@@ -526,7 +537,7 @@ def _emit_compare(decoded: Any) -> TemplateResult | None:
     return _result(lines, reads=reads | {"nzcv"}, writes={"fpscr", "nzcv"})
 
 
-def _emit_convert(decoded: Any) -> TemplateResult | None:
+def _emit_convert(decoded: Any, context: TemplateContext) -> TemplateResult | None:
     ins = decoded.instruction
     operands = list(ins.operands)
     pieces = _suffix(decoded).split(".")
@@ -563,7 +574,22 @@ def _emit_convert(decoded: Any) -> TemplateResult | None:
         operation = "scvtf" if source_type == "s32" else "ucvtf"
     elif destination_type in {"s32", "u32"} and source_type in {"f32", "f64"}:
         if decoded.mnemonic == "vcvtr":
-            operation = "fcvtas"
+            # ARM VCVTR uses FPSCR.RMode, including ties-to-even, and the
+            # destination's signedness. A64 FCVTAS is signed ties-away and
+            # cannot implement it. Choose one direct conversion: rounding to
+            # an FP temporary first would change IXC on invalid inputs.
+            label = f".Lsr_vcvtr_{context.instance_id:08x}"
+            signed = "s" if destination_type == "s32" else "u"
+            lines.extend(("mrs x11, fpcr", "ubfx w11, w11, #22, #2",
+                f"cbz w11, {label}_nearest", f"tbz w11, #1, {label}_plus",
+                f"tbz w11, #0, {label}_minus",
+                f"fcvtz{signed} w11, {expected_source}16", f"b {label}_done",
+                f"{label}_nearest:", f"fcvtn{signed} w11, {expected_source}16", f"b {label}_done",
+                f"{label}_plus:", f"fcvtp{signed} w11, {expected_source}16", f"b {label}_done",
+                f"{label}_minus:", f"fcvtm{signed} w11, {expected_source}16",
+                f"{label}_done:", "fmov s18, w11", *_insert_scalar(destination, 18),
+                *_fp_status_lines()))
+            return _result(lines, reads={source}, writes={destination, "fpscr"})
         else:
             operation = "fcvtzs" if destination_type == "s32" else "fcvtzu"
     else:

@@ -15,6 +15,8 @@ DEPENDENT = {'ClassTemplateDecl', 'ClassTemplateSpecializationDecl', 'ClassTempl
 class RecordIndex:
     def __init__(self, root):
         self.namespace = root['name']
+        parent = root.get('armport_namespace_parent', 'builtin')
+        self.qualified_namespace = (parent+'::' if parent else '')+self.namespace
         self.records, self.contexts, self.excluded = {}, {}, {}
         rows, parents, access, identifiers = [], {}, {}, {}
 
@@ -87,13 +89,13 @@ class RecordIndex:
             self.records[path] = dict(node=row, accessible=accessible, reason=reason)
 
     def probes(self):
-        return [f'static_assert(sizeof(builtin::{self.namespace}::{"::".join(path)}) > 0);'
+        return [f'static_assert(sizeof({self.qualified_namespace}::{"::".join(path)}) > 0);'
                 for path, entry in sorted(self.records.items()) if not entry['reason'] and entry['accessible']]
 
     def resolve(self, value, row):
         name = value.replace('const ', '').replace('volatile ', '').rstrip(' *')
         name = name.removeprefix('struct ').removeprefix('class ')
-        prefix = 'builtin::'+self.namespace+'::'
+        prefix = self.qualified_namespace+'::'
         if name.startswith(prefix):
             candidates = [tuple(name[len(prefix):].split('::'))]
         else:
@@ -111,12 +113,13 @@ class RecordIndex:
         return {'::'.join(path) for path, entry in self.records.items() if not entry['reason']}
 
 
-def measured_record_layouts(output, namespace, *, names=None):
+def measured_record_layouts(output, namespace, *, names=None, namespace_parent="builtin"):
     """Keep complete qualified identities and direct fields in compiler output."""
     result = {}
+    qualified = (namespace_parent+'::' if namespace_parent else '')+namespace
     identifier = r'[A-Za-z_][A-Za-z_0-9]*(?:::[A-Za-z_][A-Za-z_0-9]*)*'
     for block in output.split('*** Dumping AST Record Layout'):
-        match = re.search(r'^\s*0 \| (?:struct|class) builtin::'+re.escape(namespace)+
+        match = re.search(r'^\s*0 \| (?:struct|class) '+re.escape(qualified)+
                           r'::('+identifier+r')\s*$', block.replace('(anonymous namespace)::', ''), re.M)
         size = re.search(r'\[sizeof=(\d+), dsize=\d+, align=(\d+),', block)
         if not match or not size or names is not None and match[1] not in names:

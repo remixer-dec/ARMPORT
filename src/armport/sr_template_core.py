@@ -130,6 +130,10 @@ class TemplateResult:
     memory_effects: frozenset[str] = frozenset({"none"})
     control_kind: str = "fallthrough"
     trap_code: str | None = None
+    # A scalar FP generator may identify its final cumulative-status commit.
+    # This is descriptive metadata; a later pass must revalidate the fragment
+    # after any other template transformation. Ordinary emission retains it.
+    fp_status_commit: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.lines or any(not isinstance(line, str) or "\n" in line for line in self.lines):

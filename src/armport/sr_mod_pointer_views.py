@@ -59,7 +59,7 @@ def pointer_origins(rows, seeds, record_index=None, field_helpers=None, game_res
     if record_index:
         for path, entry in record_index.records.items():
             if not entry['reason']:
-                name = 'builtin::'+record_index.namespace+'::'+'::'.join(path)
+                name = record_index.qualified_namespace+'::'+'::'.join(path)
                 record_fields[name] = [n for n in entry['node'].get('inner', ()) if n.get('kind') == 'FieldDecl']
     hook_functions = {key for key, function in functions.items()
                       if any(node.get('id') in seeds for node in function.get('inner', ()))}
@@ -198,7 +198,7 @@ def plan_pointer_views(source_bytes, root, source, seeds, abi_types):
                     for field in entry['node'].get('inner', ()) if field.get('kind') == 'FieldDecl'} if record_index else {}
     # A native cache may hold a guest cursor, but changing its field type must
     # not silently change a native SDK record ABI or escape through raw bytes.
-    changed_records = {'builtin::'+record_index.namespace+'::'+'::'.join(path)
+    changed_records = {record_index.qualified_namespace+'::'+'::'.join(path)
                        for path, entry in record_index.records.items()
                        if any(field.get('kind') == 'FieldDecl' and canonical_type(field).count('*') >= 2 and '(' not in canonical_type(field) and
                               'guest' in values.get(field.get('id'), set())

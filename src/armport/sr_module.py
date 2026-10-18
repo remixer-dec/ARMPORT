@@ -130,6 +130,7 @@ class ProductModuleInputs:
     boundary_ledger: Path
     thunk_kit: Path
     build_id: str
+    function_layout_profiles: Mapping[str, Path] = field(default_factory=dict)
 
 
 def load_product_module_inputs(path: Path) -> ProductModuleInputs:
@@ -175,6 +176,10 @@ def load_product_module_inputs(path: Path) -> ProductModuleInputs:
                 "emit_dir": resolve(item["emit_root"]) / item["emit_child"],
                 "srimg": resolve("prelink_dir") / f"{name}.srimg",
             }
+    layout_profiles = data.get('function_layout_profiles', {})
+    if (not isinstance(layout_profiles, dict) or not set(layout_profiles) <= set(images)
+            or any(not isinstance(value, str) or not value for value in layout_profiles.values())):
+        raise InputError('SR_MODULE_CONFIG: invalid function layout profiles')
     return ProductModuleInputs(
         product=product,
         images=images,
@@ -182,6 +187,7 @@ def load_product_module_inputs(path: Path) -> ProductModuleInputs:
         boundary_ledger=resolve("boundary_ledger"),
         thunk_kit=resolve("thunk_kit"),
         build_id=str(data["build_id"]),
+        function_layout_profiles={name: resolve_value(value) for name, value in layout_profiles.items()},
     )
 
 
@@ -386,7 +392,13 @@ def render_library_tables(
         lines.append(f".word {int(item['host_end']) - int(item['host_start'])}")
         lines.append(f".word 0x{int(item['guest_entry']):08x}, 0")
     host_map_count = 0
-    if library.host_map:
+    host_map_format = 0
+    host_map_bytes = 0
+    precise_regions = any(
+        (directory / 'emit-summary.json').is_file()
+        and (read_json(directory / 'emit-summary.json').get('engine_lowering') or {}).get('version') == 'region-v2'
+        for directory in emit_dirs)
+    if library.host_map or precise_regions:
         lines.append(".p2align 3")
         lines.append(f"{prefix}_host_map:")
         records = []
@@ -394,12 +406,13 @@ def render_library_tables(
             with gzip.open(emit_dir / "sr-map.jsonl.gz", "rt", encoding="utf-8") as handle:
                 records.extend(json.loads(line) for line in handle)
         records.sort(key=host_order)
-        for record in records:
-            lines.append(f".word {record['symbol']} + {int(record['host_start'])} - {anchor}")
-            lines.append(f".word {int(record['host_end']) - int(record['host_start'])}")
-            lines.append(f".word 0x{int(record['guest_pc']):08x}")
-            lines.append(f".byte {_ISA_CODES[record['isa']]}, {int(record['size'])}")
-            lines.append(".hword 0")
+        from .sr_engine_observation import observation_records
+        records = [part for row in records for part in observation_records(row)]
+        records.sort(key=host_order)
+        from .sr_pc_map import render_compact_map, FORMAT
+        compact, host_map_bytes = render_compact_map(records, anchor)
+        lines.extend(compact)
+        host_map_format = FORMAT
         host_map_count = len(records)
     lines.append(".p2align 3")
     lines.append(f"{prefix}_ranges:")
@@ -442,7 +455,7 @@ def render_library_tables(
         f".word {len(dispatch)}, 0",
         f".xword {prefix}_dispatch",
         f".xword {prefix}_host_map" if host_map_count else ".xword 0",
-        f".word {host_map_count}, 0",
+        f".word {host_map_count}, {host_map_format}",
         f".xword {prefix}_functions",
         f".word {len(functions)}",
         f".word {text_begin} - {anchor}",
@@ -483,6 +496,8 @@ def render_library_tables(
         "dispatch_landing_pads": sum(row[2] == SR_DISPATCH_LANDING for row in dispatch),
         "function_map": len(functions),
         "host_map": host_map_count,
+        "host_map_format": host_map_format,
+        "host_map_bytes": host_map_bytes,
         "images": [{"name": image.name, **facts} for image, facts in images],
         "boundary_bytes": boundary_size,
         "guest_ranges": [[low, high] for low, high in ranges],
@@ -507,7 +522,7 @@ def _run(command: Sequence[str], *, reason: str) -> None:
         raise ToolchainError(f"{reason}: {detail}")
 
 
-def _validate_emit_dir(emit_dir: Path) -> list[Path]:
+def _validate_emit_dir(emit_dir: Path, layout_profile: Path | Mapping | None = None) -> list[Path]:
     summary = read_json(emit_dir / "emit-summary.json")
     objects = sorted((emit_dir / "functions").glob("sr_f_*.o"))
     if summary.get("decision") != "PASS" or summary.get("assembly", {}).get("failures") != 0:
@@ -517,6 +532,11 @@ def _validate_emit_dir(emit_dir: Path) -> list[Path]:
     for name in ("entries.jsonl", "function-table.json", "sr-map.jsonl.gz"):
         if not (emit_dir / name).is_file():
             raise InputError(f"SR_MODULE_EMIT: {emit_dir.name} misses {name}")
+    if layout_profile is not None:
+        from .sr_function_layout import order_function_objects
+        profile = layout_profile if isinstance(layout_profile, Mapping) else read_json(layout_profile)
+        objects = order_function_objects(objects, profile,
+                                         source_digest=summary.get('source_digest', ''))
     return objects
 
 
@@ -759,7 +779,11 @@ def build_product_link_kit(
         name: tuple(v["name"] for v in product["images"] if v["owner"] == name)
         for name in product_libraries
     }
-    objects_by_emit = {name: _validate_emit_dir(v["emit_dir"]) for name, v in inputs.images.items()}
+    if not set(inputs.function_layout_profiles) <= set(inputs.images):
+        raise InputError('SR_MODULE_CONFIG: layout profile image is unknown')
+    layout_profiles = {name: read_json(path) for name, path in inputs.function_layout_profiles.items()}
+    objects_by_emit = {name: _validate_emit_dir(v["emit_dir"], layout_profiles.get(name))
+                       for name, v in inputs.images.items()}
     plan = load_thunk_plan(inputs.thunk_kit / "thunk-plan.json")
     if tuple(sorted(plan["libraries"])) != product_libraries:
         raise InputError("SR_MODULE_D2: thunk-plan library set differs")
@@ -915,14 +939,14 @@ def build_product_link_kit(
         _copy_file(inputs.thunk_kit / name, shared / name)
     _copy_file(inputs.thunk_kit / "thunk-plan.json", kit / "thunk-plan.json")
     include = kit / "include"
-    for name in ("sr_runtime.h", "sr_runtime_internal.h"):
+    for name in ("sr_runtime.h", "sr_runtime_internal.h", "sr_fp_status.h", "sr_fp_status_asm.h", "sr_pc_map.h"):
         _copy_file(runtime / name, include / name)
     runtime_kit = kit / "runtime"
     for name in (
         "sr_log.c", "sr_live.c", "sr_window.c", "sr_heap.c", "sr_thread.c", "sr_dispatch.c",
         "sr_ehabi.c", "sr_trap.c", "sr_init.c", "sr_runtime_layout.c", "sr_entry.S",
         "sr_stubs.S", "sr_library_ctor.c", "sr_lookup_forwarders.S", "sr_runtime.h",
-        "sr_runtime_internal.h",
+        "sr_runtime_internal.h", "sr_fp_status.h", "sr_fp_status_asm.h", "sr_tls29.h", "sr_pc_map.h",
     ):
         _copy_file(runtime / name, runtime_kit / name)
     native_module = root / "native" / "sr_module"
@@ -950,6 +974,17 @@ def build_product_link_kit(
         "boundary_bytes": boundary_path.stat().st_size,
         "thunk_mode": "stub" if plan.get("stub_mode") else "full",
     }
+    if inputs.function_layout_profiles:
+        profile_dir = kit / 'layout-profiles'
+        profile_dir.mkdir()
+        manifest['function_layout'] = {}
+        for name, profile in sorted(layout_profiles.items()):
+            target = profile_dir / (safe_library_name(name)+'.json')
+            write_json(target, profile)
+            manifest['function_layout'][name] = {
+                'profile': str(target.relative_to(kit)),
+                'ordered_functions': len(objects_by_emit[name]),
+            }
     manifest["artifact_identity"] = _tree_identity(kit)
     write_json(kit / "manifest.json", manifest)
     _module_progress(progress_callback, started=started, phase="linux-m0", progress=75.0)
@@ -977,7 +1012,7 @@ def build_product_link_kit(
 
 
 def _audit_translated_text_bounds(elf: ELFFile, translated: Path, tag: str) -> None:
-    """Prove that generated-code markers exclude every native function.
+    """Exclude native functions, proving any linker erratum repair against input.
 
     Read accepted object symbols as the authority rather than guessing native
     ownership from names or interpreting bytes after an unowned BRK.
@@ -986,15 +1021,21 @@ def _audit_translated_text_bounds(elf: ELFFile, translated: Path, tag: str) -> N
     if table is None or not translated.is_file():
         raise InputError('SR_MODULE_TEXT_BOUNDS: missing linked or accepted symbols')
     symbols = list(table.iter_symbols())
-    def marker(suffix: str) -> int:
-        matches = [int(s['st_value']) for s in symbols
+    def marker(suffix: str):
+        matches = [s for s in symbols
                    if s.name == f'sr_{tag}_text_{suffix}' and s['st_shndx'] != 'SHN_UNDEF']
         if len(matches) != 1:
             raise InputError('SR_MODULE_TEXT_BOUNDS: marker absent or ambiguous')
         return matches[0]
-    low, high = marker('begin'), marker('end')
-    if low >= high:
+    begin, finish = marker('begin'), marker('end')
+    low, high = int(begin['st_value']), int(finish['st_value'])
+    if (low >= high or not isinstance(begin['st_shndx'], int)
+            or begin['st_shndx'] != finish['st_shndx']):
         raise InputError('SR_MODULE_TEXT_BOUNDS: empty translated extent')
+    section = elf.get_section(begin['st_shndx'])
+    if (not section['sh_flags'] & 4 or low < section['sh_addr']
+            or high > section['sh_addr']+section['sh_size']):
+        raise InputError('SR_MODULE_TEXT_BOUNDS: invalid translated section')
     with translated.open('rb') as stream:
         source = ELFFile(stream)
         source_symbols = source.get_section_by_name('.symtab')
@@ -1003,7 +1044,24 @@ def _audit_translated_text_bounds(elf: ELFFile, translated: Path, tag: str) -> N
         accepted = {s.name for s in source_symbols.iter_symbols()
                     if s['st_info']['type'] == 'STT_FUNC' and isinstance(s['st_shndx'], int)
                     and source.get_section(s['st_shndx'])['sh_flags'] & 4}
+        source_text = source.get_section_by_name('.text')
+        source_code = source_text.data() if source_text is not None else b''
+        # Erratum thunks must replay one actual local literal load replaced by
+        # a branch, then return to the immediately following guest instruction.
+        repair_loads = {}
+        for relocation_section in source.iter_sections():
+            if (relocation_section['sh_type'] != 'SHT_RELA'
+                    or source.get_section(relocation_section['sh_info']).name != '.text'):
+                continue
+            relocation_symbols = source.get_section(relocation_section['sh_link'])
+            for relocation in relocation_section.iter_relocations():
+                target = relocation_symbols.get_symbol(relocation['r_info_sym'])
+                if (relocation['r_info_type'] == 286 and target['st_info']['type'] == 'STT_SECTION'
+                        and target['st_shndx'] == source.get_section_index('.text')):
+                    repair_loads[int(relocation['r_offset'])] = int(relocation['r_addend'])
     found = set()
+    accepted_ranges = []
+    linker_thunks = []
     for symbol in symbols:
         if symbol['st_info']['type'] != 'STT_FUNC' or not isinstance(symbol['st_shndx'], int):
             continue
@@ -1014,10 +1072,55 @@ def _audit_translated_text_bounds(elf: ELFFile, translated: Path, tag: str) -> N
             if not inside or end > high:
                 raise InputError('SR_MODULE_TEXT_BOUNDS: accepted function outside translated extent')
             found.add(symbol.name)
+            accepted_ranges.append((start, end))
         elif overlaps:
-            raise InputError('SR_MODULE_TEXT_BOUNDS: native function inside translated extent')
+            linker_thunks.append((symbol, start, end))
     if found != accepted:
         raise InputError('SR_MODULE_TEXT_BOUNDS: accepted function missing from linked image')
+    if linker_thunks:
+        if not accepted_ranges:
+            raise InputError('SR_MODULE_TEXT_BOUNDS: native function inside translated extent')
+        linked_code = section.data()
+        for symbol, start, end in linker_thunks:
+            # Android NDK r23 LLD can place a Cortex-A53 erratum 843419
+            # branch thunk immediately after the translated input section.
+            # Keep it within the byte-equality extent, but never classify it as
+            # guest code: accept only LLD's local, fixed-shape 8-byte thunk at
+            # the tail, branching back into an accepted function.
+            if (symbol['st_info']['bind'] != 'STB_LOCAL'
+                    or not re.fullmatch(r'__CortexA53843419_[0-9A-Fa-f]+', symbol.name)
+                    or int(symbol['st_size']) != 8
+                    or symbol['st_shndx'] != begin['st_shndx']
+                    or start < low+len(source_code)
+                    or end > high or start % 4):
+                raise InputError('SR_MODULE_TEXT_BOUNDS: native function inside translated extent')
+            offset = start - int(section['sh_addr'])
+            code = linked_code[offset:offset + 8]
+            if len(code) != 8:
+                raise InputError('SR_MODULE_TEXT_BOUNDS: invalid Cortex-A53 linker thunk')
+            load, branch = (int.from_bytes(code[i:i + 4], 'little') for i in (0, 4))
+            immediate = branch & 0x03ffffff
+            if immediate & 0x02000000:
+                immediate -= 0x04000000
+            destination = start + 4 + immediate * 4
+            victim = destination-4
+            source_offset = victim-low
+            target = repair_loads.get(source_offset)
+            victim_offset = victim-int(section['sh_addr'])
+            patched = int.from_bytes(linked_code[victim_offset:victim_offset+4], 'little')
+            original = int.from_bytes(source_code[source_offset:source_offset+4], 'little')
+            expected_load = ((original & ~0x003ffc00) | (((low+target) & 0xfff) >> 3) << 10
+                             if target is not None else -1)
+            to_thunk = 0x14000000 | (((start-victim)//4) & 0x03ffffff)
+            if (load & 0xffc00000 != 0xf9400000 or load & 31 != 17
+                    or (load >> 5) & 31 != 16
+                    or branch & 0xfc000000 != 0x14000000
+                    or not any(first <= victim < destination < last for first, last in accepted_ranges)
+                    or not 0 <= source_offset <= len(source_code)-4
+                    or target is None or not 0 <= target <= len(source_code)-8 or (low+target) % 8
+                    or load != expected_load or patched != to_thunk
+                    or int(symbol.name.rsplit('_', 1)[1], 16) != (victim & ~0xfff)):
+                raise InputError('SR_MODULE_TEXT_BOUNDS: invalid Cortex-A53 linker thunk')
 
 
 def audit_product_link(

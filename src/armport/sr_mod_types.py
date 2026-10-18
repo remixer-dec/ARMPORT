@@ -3,7 +3,7 @@
 A resource family must refer to the same declaration as the global Android SDK
 probe in the same compiler invocation. Spelling alone never grants handle ABI.
 """
-from .sr_mod_object import (ModObjectError, canonical_type, hook_arguments, nodes,
+from .sr_mod_object import (HOOK_REGISTRATION_PAIRS, ModObjectError, canonical_type, hook_arguments, nodes,
                             one_reference)
 from .sr_marshal import _HANDLE_ENUM
 from .sr_mod_templates import executable_nodes, static_game_offsets
@@ -42,10 +42,11 @@ def signature_requests(root):
                 for child in nodes(row)) or '(*' in canonical_type(row).replace(' ', '') and
                 resolver_helper_call(row, rows, declarations)):
             requests[row['id']] = canonical_type(row)
-        if row.get('kind') == 'CXXMemberCallExpr' and row.get('inner', [{}])[0].get('name') == 'hook_built_in_function':
+        if row.get('kind') == 'CXXMemberCallExpr' and row.get('inner', [{}])[0].get('name') in HOOK_REGISTRATION_PAIRS:
             for replacement, _ in hook_arguments(row, functions, rows):
                 function = functions[one_reference(replacement, 'FunctionDecl')['id']]
-                if function.get('kind') == 'CXXMethodDecl':
+                if function.get('kind') == 'CXXMethodDecl' or any(
+                        child.get('kind') == 'TemplateArgument' for child in function.get('inner', ())):
                     # A static method has the ordinary function ABI. Its
                     # instantiated type avoids reopening a class template.
                     import re
@@ -59,7 +60,7 @@ def signature_requests(root):
     # native scalar is safe only into the matching, compiler-owned guest ABI.
     originals = set()
     for row in rows:
-        if row.get('kind') == 'CXXMemberCallExpr' and row.get('inner', [{}])[0].get('name') == 'hook_built_in_function':
+        if row.get('kind') == 'CXXMemberCallExpr' and row.get('inner', [{}])[0].get('name') in HOOK_REGISTRATION_PAIRS:
             for _, original in hook_arguments(row, functions, rows):
                 originals.add(one_reference(original, 'VarDecl')['name'])
     for row in rows:
@@ -82,7 +83,8 @@ def compiler_probe(source_bytes, root, requests):
             scopes[node['id']] = scope
         for child in node.get('inner', ()):
             collect(child, scope)
-    collect(root, ('builtin',))
+    parent = root.get('armport_namespace_parent', 'builtin')
+    collect(root, tuple(parent.split('::')) if parent else ())
     local = ''
     for index, (identifier, expression) in enumerate(requests):
         # These are compiler-produced type expressions, never source patches.
@@ -225,7 +227,7 @@ def bind_native_contract(plan, root, abi_types):
         child.get('kind') == 'CompoundStmt' for child in row.get('inner', ()))}
     original_ids = {}
     for row in rows:
-        if row.get('kind') == 'CXXMemberCallExpr' and row.get('inner', [{}])[0].get('name') == 'hook_built_in_function':
+        if row.get('kind') == 'CXXMemberCallExpr' and row.get('inner', [{}])[0].get('name') in HOOK_REGISTRATION_PAIRS:
             for replacement, original in hook_arguments(row, function_ids, rows):
                 replacement_decl = one_reference(replacement, 'FunctionDecl')
                 function = function_ids.get(replacement_decl['id'])
@@ -235,7 +237,7 @@ def bind_native_contract(plan, root, abi_types):
                 slot = one_reference(original, 'VarDecl')
                 if name in original_ids:
                     raise ModObjectError('DISTINCT_NATIVE_ORIGINAL_SLOT_REQUIRED '+name)
-                original_ids[name] = slot['id']
+                original_ids[name] = slot.get('base_id', slot['id'])
     for row in rows:
         if row.get('id') in function_ids and row.get('id') in abi_types and any(
                 child.get('kind') == 'CompoundStmt' for child in row.get('inner', ())):
