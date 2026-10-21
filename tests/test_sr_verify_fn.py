@@ -84,6 +84,8 @@ class SrFunctionVerificationTests(unittest.TestCase):
             def __init__(self):
                 self.capabilities = {'artifact_upload':{'max_chunk_bytes':1024},
                     'function_transport':{'binary_chunk_version':1,'artifact_copy_version':1}}
+                self._artifact_upload_slots = threading.BoundedSemaphore(2)
+                self._campaign_stopped = threading.Event()
                 self._artifact_base_lock = threading.Lock()
                 self._artifact_base = None
                 self.artifacts, self.uploads, self.calls = {}, {}, []
@@ -152,6 +154,61 @@ class SrFunctionVerificationTests(unittest.TestCase):
         copies = [size for path,size in client.calls if path.endswith('/copy')]
         self.assertEqual(len(copies),1)
         self.assertLess(copies[0],len(second)//10)
+
+    def test_two_upload_slots_allow_eight_concurrent_device_waits(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+
+        class WaitReached(Exception):
+            pass
+
+        data = encode_function_batch(self._batch())
+        waits = threading.Barrier(8, timeout=5)
+        upload_pair = threading.Barrier(2, timeout=5)
+        lock = threading.Lock()
+        active_uploads = peak_uploads = 0
+
+        def upload(*args, **kwargs):
+            nonlocal active_uploads, peak_uploads
+            with lock:
+                active_uploads += 1
+                peak_uploads = max(peak_uploads, active_uploads)
+            try:
+                upload_pair.wait()
+                time.sleep(0.002)
+            finally:
+                with lock:
+                    active_uploads -= 1
+
+        def submission(method, path, body, **kwargs):
+            self.assertEqual(path, '/v1/sr-function/jobs')
+            return dict(request_identity=body['request_identity'], job_id=body['run_label'])
+
+        def wait(*args, **kwargs):
+            waits.wait()  # Holding an upload permit here would strand six peers.
+            raise WaitReached()
+
+        with tempfile.TemporaryDirectory() as raw:
+            client = object.__new__(SrFunctionHttpClient)
+            client.cache_dir = Path(raw)
+            client.cache_read_policy = 'fresh'
+            client.capabilities = dict(provider_identity='fixture', capability_identity='fixture',
+                worker_session_generation=1, limits=dict(max_batch_bytes=len(data),
+                    max_output_bytes=fn_module.SR_FUNCTION_MAX_OUTPUT_BYTES,
+                    max_wall_time_ms=300000))
+            client._artifact_upload_slots = threading.BoundedSemaphore(2)
+            client._campaign_stopped = threading.Event()
+            with patch.object(client, '_upload_artifact_admitted', side_effect=upload), \
+                    patch.object(client, '_request_recoverable', side_effect=submission), \
+                    patch.object(client, '_wait_for_function_job', side_effect=wait), \
+                    ThreadPoolExecutor(max_workers=8) as executor:
+                futures = [executor.submit(client.execute, data, run_label=f'parallel-{i}')
+                           for i in range(8)]
+                for future in futures:
+                    with self.assertRaises(WaitReached):
+                        future.result(timeout=10)
+            self.assertEqual(list(client.cache_dir.rglob('*')), [])
+        self.assertEqual(peak_uploads, 2)
 
     def test_copy_recovery_before_and_after_commit_uses_original_begin_contract(self):
         for loss in ('before','after'):
@@ -546,6 +603,8 @@ class SrFunctionVerificationTests(unittest.TestCase):
                     class Client(SrFunctionHttpClient):
                         def __init__(self):
                             self.capabilities = {"artifact_upload": {"max_chunk_bytes": 4}}
+                            self._artifact_upload_slots = threading.BoundedSemaphore(2)
+                            self._campaign_stopped = threading.Event()
                             self.received = bytearray()
                             self.failed = False
                             self.begins = 0
@@ -585,6 +644,8 @@ class SrFunctionVerificationTests(unittest.TestCase):
         for recovered in invalid:
             client = object.__new__(SrFunctionHttpClient)
             client.capabilities = {"artifact_upload": {"max_chunk_bytes": 4}}
+            client._artifact_upload_slots = threading.BoundedSemaphore(2)
+            client._campaign_stopped = threading.Event()
             with patch.object(client, "_request", side_effect=(valid, SrFunctionTransportError("lost"), recovered)), patch.object(client, "_transport_recovery"):
                 with self.assertRaisesRegex(InputError, "recovered upload binding differs"):
                     client._upload_artifact(b"01234567", "identity", None)
@@ -633,7 +694,7 @@ class SrFunctionVerificationTests(unittest.TestCase):
 
     def test_transport_recovery_is_bounded_and_never_retries_protocol_rejections(self) -> None:
         client = object.__new__(SrFunctionHttpClient)
-        for error, count in ((SrFunctionTransportError("offline"), 3), (InputError("CAPABILITY_CHANGED"), 1)):
+        for error, count in ((SrFunctionTransportError("offline"), SrFunctionHttpClient.TRANSPORT_ATTEMPTS), (InputError("CAPABILITY_CHANGED"), 1)):
             with patch.object(client, "_request", side_effect=error) as request, patch.object(client, "_transport_recovery"):
                 with self.assertRaises(type(error)):
                     client._request_recoverable("POST", "/v1/sr-function/jobs", {})
@@ -717,6 +778,8 @@ class SrFunctionVerificationTests(unittest.TestCase):
 
         class FakeClient(SrFunctionHttpClient):
             def __init__(self, cache: Path, *, lose_artifact=False, leased=False, recovery=False, binary_result=False) -> None:
+                self._artifact_upload_slots = threading.BoundedSemaphore(2)
+                self._campaign_stopped = threading.Event()
                 self.endpoint = "http://worker"
                 self.token = "token"
                 self.cache_dir = cache

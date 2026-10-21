@@ -19,11 +19,146 @@ from armport.sr_verify_struct import (
     _qualified_bytes_match,
     _s_tier_exact_records,
     _audit_binding_object_bytes,
+    _product_body_lines,
+    _local_literal_relocation,
+    _audit_product_transfer_relocations,
 )
 from armport.io import write_gzip_jsonl
 
 
 class SrStructuralVerifierTests(unittest.TestCase):
+    def test_local_branch_region_entry_binds_enable_guard_relocations(self):
+        import struct
+        for start in (0, 16):
+            record = dict(rva=0x200, host_start=start, host_end=start + 16,
+                          transfer='local', engine_region=dict(
+                              entry_rva=0x200, control_flow=True, outlined=True))
+            relocations = [(start, 311, 'sr_rt_region_cache_enabled'),
+                           (start + 4, 312, 'sr_rt_region_cache_enabled')]
+            words = [0x9000000B, 0xF940016B, 0xB940016B, 0x14000001]
+            cases = [(words, relocations, record, True)]
+            for index in range(3):
+                wrong = list(words)
+                wrong[index] ^= 1  # wrong guard register
+                cases.append((wrong, relocations, record, False))
+            cases += [(words, relocations[:1], record, False),
+                      (words, list(reversed(relocations)), record, False),
+                      (words, [(start, 275, 'sr_rt_region_cache_enabled'),
+                               relocations[1]], record, False),
+                      (words, [(start, 311, 'other_symbol'), relocations[1]], record, False),
+                      (words, relocations + [(start + 12, 282, 'unknown')], record, False),
+                      (words, relocations, {**record, 'engine_region': {}}, False)]
+            for field, value in (('entry_rva', 0x204), ('control_flow', False),
+                                 ('outlined', False)):
+                cases.append((words, relocations, {**record, 'engine_region': {
+                    **record['engine_region'], field: value}}, False))
+            cases.append(([*words[:3], 0x14000020], relocations, record, False))
+            for body, relocs, row, valid in cases:
+                with self.subTest(start=start, body=body, relocs=relocs, valid=valid):
+                    text = bytes(start) + struct.pack('<IIII', *body) + bytes(4)
+                    violations = _Violations()
+                    _audit_product_transfer_relocations(text, [row],
+                        [(start, start + 16), (start + 16, start + 20)],
+                        relocs, violations, 'fixture')
+                    self.assertEqual(violations.total == 0, valid)
+
+    def test_return_binding_rejects_extra_work_and_reversed_guard(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            owner, emitted, *_ = self._product_fixture(Path(temporary), 0x1000, [0xe12fff1e], {0x1000})
+            for source, valid in ((emitted.text, True),
+                    (emitted.text.replace('cbnz w17,', 'cbz w17,'), False),
+                    (emitted.text.replace('eor w17, w17, w16', 'eor w17, w17, w16\nmov w16, wzr'), False)):
+                v = _Violations()
+                verified = _audit_transfer_rules(owner, emitted.records, source, v,
+                                               require_product_bindings=True)
+                self.assertEqual(v.total == 0, valid)
+                self.assertEqual(0x1000 in verified, valid)
+
+    def test_compact_dispatch_requires_entire_guard_and_ordered_table(self):
+        from armport.sr_jump_tables import balanced_jump_dispatch
+        for base in (0x10000000, 0x80000000):
+            rva = 0x100
+            targets = tuple(range(0x200, 0x230, 4))
+            pcs = [SimpleNamespace(rva=rva, isa='A32', size=4,
+                       encoding=bytes.fromhex('10ff2fe1'), it_cond=None)]
+            pcs += [SimpleNamespace(rva=target, isa='A32', size=4) for target in targets]
+            owner = SimpleNamespace(function_id='table', pcs=pcs, returns=set(), call_branches=set(),
+                indirect_call_idioms=set(), terminal_indirect={}, tail_edges={}, catch_owner=False,
+                jump_tables={rva:targets})
+            record = dict(rva=rva, guest_pc=base+rva, transfer='jump_table',
+                engine_lowering=dict(rules=['compact-dispatch-planner']))
+            dispatch = balanced_jump_dispatch([(base+t,t) for t in targets],
+                prefix='.Lsr_jt_00000100', failure=f'.Lsr_trap_sr_jt_range_{base+rva:08x}', compact=True)
+            body = 'mov w16, w0\n'+'\n'.join(dispatch)
+            first, second = '.word .Lg_00000200 - ', '.word .Lg_00000204 - '
+            broken = (body.replace('tbz x17, #63,', 'tbnz x17, #63,'),
+                body.replace('cbz x17,', 'cbnz x17,'),
+                body.replace('lsr x13, x13, #2', 'lsr x13, x13, #3'),
+                body.replace('br x17', 'mov x17, xzr\nbr x17'))
+            # Swap entries without changing the set of destination labels.
+            swapped = body.replace(first, 'SWAP').replace(second, first).replace('SWAP', second)
+            for candidate, valid in ((body, True), *((s, False) for s in (*broken, swapped))):
+                source = f'.Lg_{rva:08x}:\n{candidate}\n.Lge_{rva:08x}:\n'
+                v = _Violations()
+                _audit_transfer_rules(owner, (record,), source, v, require_product_bindings=True)
+                self.assertEqual(v.total == 0, valid, candidate)
+
+    def test_local_page_load_relocations_must_pair_to_marked_literal_data(self):
+        text = bytearray(48)
+        text[0:4] = (0x90000010).to_bytes(4, "little")  # adrp x16, page
+        text[4:8] = (0x3DC00200).to_bytes(4, "little")  # ldr q0, [x16]
+        text[8:12] = (0xF9400211).to_bytes(4, "little")  # ldr x17, [x16]
+        relocations = (
+            (0, 275, ".text", 1, "STT_SECTION", 16),
+            (4, 299, ".text", 1, "STT_SECTION", 16),
+            (8, 286, ".text", 1, "STT_SECTION", 24),
+        )
+        data = set(range(16, 48, 4))
+        self.assertTrue(_local_literal_relocation(
+            bytes(text), *relocations[0][:2], 1, 1, "STT_SECTION", 16, data, relocations,
+        ))
+        self.assertTrue(_local_literal_relocation(
+            bytes(text), *relocations[1][:2], 1, 1, "STT_SECTION", 16, data, relocations,
+        ))
+        self.assertTrue(_local_literal_relocation(
+            bytes(text), *relocations[2][:2], 1, 1, "STT_SECTION", 24, data, relocations,
+        ))
+        self.assertFalse(_local_literal_relocation(
+            bytes(text), 4, 299, 1, 1, "STT_SECTION", 16, {20}, relocations,
+        ))
+        self.assertFalse(_local_literal_relocation(
+            bytes(text), 4, 299, 1, 1, "STT_SECTION", 16, data, (),
+        ))
+        for word in (0x3D800200, 0xF9000211, 0xD503201F):
+            with self.subTest(word=hex(word)):
+                changed=bytearray(text); changed[4:8]=word.to_bytes(4, 'little')
+                self.assertFalse(_local_literal_relocation(
+                    bytes(changed), 4, 299, 1, 1, 'STT_SECTION', 16, data, relocations))
+        for middle in (0xAA0003F0, 0x94000000, 0x14000001, 0xF9400210):
+            with self.subTest(middle=hex(middle)):
+                changed=bytearray(text); changed[4:8]=middle.to_bytes(4, 'little')
+                self.assertFalse(_local_literal_relocation(
+                    bytes(changed), 8, 286, 1, 1, 'STT_SECTION', 24, data, relocations))
+        self.assertFalse(_local_literal_relocation(
+            bytes(text), 4, 299, 1, 1, 'STT_SECTION', 16, {16, 20}, relocations))
+
+    def test_intrinsic_transfer_binding_selects_only_complete_unique_cold_body(self):
+        for rva in (0x1000,0x8e34):
+            alias=f'sr_region_cold_{rva:08x}:'
+            scalar=f'.Lsr_intrinsic_{rva:08x}_scalar:'
+            record=dict(rva=rva,guest_pc=0x10000000+rva,engine_region=dict(entry_rva=rva),
+                engine_lowering=dict(rules=['native-intrinsic:sdiv32']))
+            cold=('ldr w11, [x15, #12]','bl sr_f_10002000')
+            body=('nop',alias,scalar,*cold)
+            self.assertEqual(_product_body_lines('\n'.join(body),record),cold)
+            for bad in (('nop',alias,*cold), (*body,alias,scalar,*cold)):
+                self.assertNotEqual(_product_body_lines('\n'.join(bad),record),cold)
+            # Changed or extra cold instructions remain visible to the exact
+            # transfer audit; the extractor never strips arbitrary prefixes.
+            changed=(*body[:-1],'b sr_f_10002000','nop')
+            self.assertEqual(_product_body_lines('\n'.join(changed),record),
+                (cold[0],'b sr_f_10002000','nop'))
+
     def test_boundary_branch_source_semantics_and_complete_tail_proof(self):
         from unicorn import Uc, UC_ARCH_ARM, UC_ARCH_ARM64, UC_MODE_ARM, UC_MODE_THUMB
         from unicorn import arm_const, arm64_const
@@ -127,7 +262,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
                 self.assertEqual(_direct_branch_target(word, 100), 100+displacement)
                 self.assertEqual(_direct_branch_target(word | 0x01000000, 100), 100+displacement)
 
-    def _product_fixture(self, root, start, words, returns):
+    def _product_fixture(self, root, start, words, returns, **emitter_options):
         from armport.sr_contract import get_sr_contract
         from armport.sr_decode import decode
         from armport.sr_function import (EmitLibrary, _Function, _Pc, _Resolver, _FunctionEmitter,
@@ -142,9 +277,11 @@ class SrStructuralVerifierTests(unittest.TestCase):
             'instance_key': {'isa':pc.isa,'encoding':pc.encoding.hex(),'it_cond':None},
             'form_key':{'base_mnemonic':decode(pc.isa,pc.encoding,0x10000000+pc.rva).mnemonic}}
                   for pc in pcs}
-        emitter = _FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract())
+        emitter = _FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract(),
+                                   **emitter_options)
         emitter.discover()
-        emitted = _FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract()).emit()
+        emitted = _FunctionEmitter(resolver, owner, census, product_registry(), get_sr_contract(),
+                                   **emitter_options).emit()
         for record in emitted.records:
             record.update(symbol=emitted.symbol,function=owner.function_id)
         source = root/(emitted.symbol+'.s'); source.write_text(emitted.text)
@@ -154,6 +291,145 @@ class SrStructuralVerifierTests(unittest.TestCase):
         entries = [{'symbol':f'sr_f_{0x10000000+rva:08x}'}
                    for rva in (start,*sorted(resolver.extra_entries[0]))]
         return owner, emitted, source, obj, entries, frozenset(local_subroutine_targets(resolver,owner))
+
+    def test_emitted_compare_and_eager_status_rules_require_library_proof_not_old_bytes(self):
+        from elftools.elf.elffile import ELFFile
+        from armport.sr_verify_struct import _InstructionMapContract, _verify_structural_function
+        shapes = (
+            (0x1000, 'vcmpe.f32 s3, s4\nvcvt.s32.f32 s4, s3'),
+            (0x4800, 'vcvt.s32.f32 s8, s9\nvcmp.f64 d5, d6'),
+        )
+        for start, instructions in shapes:
+            with self.subTest(instructions=instructions), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                guest = root/'guest.s'
+                guest.write_text('.syntax unified\n.arch armv7-a\n.fpu neon-vfpv4\n'
+                                 '.arm\n.text\n'+instructions+'\nbx lr\n')
+                subprocess.run(['arm-linux-gnueabihf-as', '-o', str(root/'guest.o'), str(guest)],
+                               check=True, capture_output=True)
+                with (root/'guest.o').open('rb') as stream:
+                    raw = ELFFile(stream).get_section_by_name('.text').data()
+                words = [int.from_bytes(raw[i:i+4], 'little') for i in range(0, len(raw), 4)]
+                functions = root/'functions'; functions.mkdir()
+                owner, emitted, _, _, entries, _ = self._product_fixture(
+                    functions, start, words, {start+len(raw)-4},
+                    engine_lowering_version='region-v2', fp_status_liveness=True)
+                rules = {row.get('fp_status_liveness') for row in emitted.records}
+                self.assertTrue({'lazy-compare-status', 'lazy-scalar-status'} <= rules)
+                def audit(records, proof):
+                    context = (SimpleNamespace(name='fixture', image_base=0x10000000),
+                        root, root, {owner.function_id:owner}, None,
+                        _InstructionMapContract('embedded', None), {owner.function_id:entries},
+                        {row['symbol'] for row in entries}, {}, {'version':'region-v2'},
+                        False, None, proof, None)
+                    return _verify_structural_function((emitted.symbol, records), context)
+                checked = audit(emitted.records, {'decision':'PROVED'})
+                self.assertEqual(checked[0].total, 0, checked[0].first)
+                # Structural admission cannot promote these changed bytes.
+                self.assertEqual(checked[-1], set())
+                for proof in (None, {'decision':'EAGER'}):
+                    rejected = audit(emitted.records, proof)
+                    self.assertGreater(rejected[0].counts['fp_status_liveness'], 0)
+                unknown = [dict(row) for row in emitted.records]
+                unknown[0]['fp_status_liveness'] = 'unproved-status-rule'
+                rejected = audit(unknown, {'decision':'PROVED'})
+                self.assertEqual(rejected[0].counts['fp_status_liveness'], 1)
+
+    def test_status_marker_regions_bind_private_rounding_labels_cold_maps_and_proof(self):
+        from tests.test_sr_optimization_delivery import source_sequence
+        from armport.sr_verify_struct import _InstructionMapContract, _verify_structural_function
+        pcs, _, _, _ = source_sequence(['vcvtr.u32.f64 s3,d4']*8)
+        words = [int.from_bytes(pc.encoding, 'little') for pc in pcs] + [0xe12fff1e]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            functions = root/'functions'
+            functions.mkdir()
+            owner, emitted, _, _, entries, _ = self._product_fixture(
+                functions, 0x4800, words, {0x4800+4*(len(words)-1)},
+                engine_lowering_version='region-v2', fp_status_liveness=True)
+            self.assertEqual(emitted.engine_counts['status_markers_removed'], 7)
+            self.assertEqual(sum('engine_region' in row for row in emitted.records), 8)
+            self.assertIn('_status_fast:', emitted.text)
+            for proof in ({'decision':'PROVED'}, {'decision':'EAGER'}):
+                context = (SimpleNamespace(name='fixture', image_base=0x10000000),
+                    root, root, {owner.function_id:owner}, None,
+                    _InstructionMapContract('embedded', None), {owner.function_id:entries},
+                    {row['symbol'] for row in entries}, {}, {'version':'region-v2'},
+                    False, None, proof, None)
+                checked = _verify_structural_function((emitted.symbol, emitted.records), context)
+                if proof['decision'] == 'PROVED':
+                    self.assertEqual(checked[0].total, 0, checked[0].first)
+                    self.assertEqual(checked[-1], set())
+                else:
+                    self.assertGreater(checked[0].counts['fp_status_liveness'], 0)
+
+    def test_cfg_regions_bind_hot_and_cold_edges_and_reject_target_condition_or_scope_changes(self):
+        from tests.test_sr_optimization_delivery import source_sequence
+        from armport.sr_verify_struct import _InstructionMapContract, _verify_structural_function
+        shapes = (
+            ['vadd.f32 s3,s3,s3']*12 + ['cmp r0,#0','beq 1f']
+            + ['vadd.f32 s2,s2,s3']*12 + ['1: vadd.f64 d1,d1,d1']
+            + ['vadd.f64 d1,d1,d1']*11,
+            ['vadd.f32 s3,s3,s3']*12 + ['1: vadd.f32 s2,s2,s3']
+            + ['vadd.f32 s2,s2,s3']*11 + ['subs r0,r0,#1','bne 1b'],
+        )
+        for instructions in shapes:
+            pcs,_,_,_ = source_sequence(instructions)
+            words = [int.from_bytes(pc.encoding,'little') for pc in pcs]+[0xe12fff1e]
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary); functions = root/'functions'; functions.mkdir()
+                owner,emitted,_,_,entries,_ = self._product_fixture(functions,0x1000,words,
+                    {0x1000+4*(len(words)-1)},engine_lowering_version='region-v2',fp_status_liveness=True)
+                self.assertGreater(emitted.engine_counts.get('promoted_cfg_regions',0),0)
+                context = (SimpleNamespace(name='fixture',image_base=0x10000000),root,root,
+                    {owner.function_id:owner},None,_InstructionMapContract('embedded',None),
+                    {owner.function_id:entries},{row['symbol'] for row in entries},{},
+                    {'version':'region-v2'},False,None,{'decision':'PROVED'},None)
+                checked = _verify_structural_function((emitted.symbol,emitted.records),context)
+                self.assertEqual(checked[0].total,0,checked[0].first)
+                self.assertEqual(checked[-1],set())
+                branch = next(row for row in emitted.records if row['transfer']=='local'
+                              and row.get('engine_region',{}).get('control_flow'))
+                pc = next(pc for pc in owner.pcs if pc.rva==branch['rva'])
+                from armport.sr_decode import decode
+                instruction = decode(pc.isa,pc.encoding,branch['guest_pc'])
+                target = (instruction.control.target.address-0x10000000)&0xffffffff
+                condition = instruction.cond
+                wrong_condition = 'eq' if condition!='eq' else 'ne'
+                hot = f'b.{condition} .Lsr_promoted_{target:08x}'
+                cold = f'b .Lsr_promoted_cold_{target:08x}'
+                self.assertIn(hot,emitted.text)
+                self.assertIn(cold,emitted.text)
+                broken = (
+                    emitted.text.replace(hot,f'b.{wrong_condition} .Lsr_promoted_{target:08x}'),
+                    emitted.text.replace(hot,f'b.{condition} .Lsr_promoted_{branch["rva"]:08x}'),
+                    emitted.text.replace(cold,f'b .Lsr_promoted_cold_{branch["rva"]:08x}'),
+                    emitted.text.replace(hot,hot+'\nmov w0, #123'),
+                    emitted.text+f'\nsr_region_cold_{branch["rva"]:08x}:\n',
+                )
+                for source in broken:
+                    violations = _Violations()
+                    verified = _audit_transfer_rules(owner,emitted.records,source,violations,
+                        product_entries={row['symbol'] for row in entries},require_product_bindings=True)
+                    self.assertGreater(violations.counts['product_transfer_binding'],0)
+                    self.assertNotIn(branch['rva'],verified)
+                # A forged narrower span cannot make an incoming edge safe.
+                records = [dict(row,engine_region={**row['engine_region'],
+                    'entry_rva':branch['rva']}) if row.get('engine_region',{}).get('control_flow')
+                    else row for row in emitted.records]
+                violations = _Violations()
+                _audit_transfer_rules(owner,records,emitted.text,violations,
+                    product_entries={row['symbol'] for row in entries},require_product_bindings=True)
+                self.assertGreater(violations.counts['product_transfer_binding'],0)
+
+                # A separately callable interior PC must have its own guard,
+                # even when every local edge and retained cold body matches.
+                violations = _Violations()
+                verified = _audit_transfer_rules(owner,emitted.records,emitted.text,violations,
+                    product_entries={row['symbol'] for row in entries}
+                        | {f'sr_f_{branch["guest_pc"]:08x}'},require_product_bindings=True)
+                self.assertGreater(violations.counts['product_transfer_binding'],0)
+                self.assertNotIn(branch['rva'],verified)
 
     def test_private_call_activation_is_proved_and_object_bytes_cannot_be_substituted(self):
         from elftools.elf.elffile import ELFFile
@@ -283,6 +559,40 @@ brk #5
         self.assertEqual(violations.total, 0)
         self.assertEqual(spans, ((20, 24),))
         self.assertGreater(len(text), 24)
+
+    def test_outlined_cold_extent_is_bounded_and_counts_as_mapped_code(self) -> None:
+        assembler = shutil.which("aarch64-linux-gnu-as")
+        if assembler is None:
+            self.skipTest("AArch64 assembler is unavailable")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "outlined.s"
+            source.write_text("\n".join((
+                ".arch armv8-a", ".text", ".p2align 2",
+                ".globl sr_f_10000100", ".type sr_f_10000100, %function",
+                "sr_f_10000100:", "nop", "stp x29, x30, [sp, #-32]!",
+                "mov x29, sp", "str w10, [x29, #16]", "b .Lg_00000100",
+                ".Lg_00000100:", "nop", "b .Lge_00000100",
+                ".Lge_00000100:", "sr_region_cold_00000100:", "nop",
+                "sr_region_cold_end_00000100:", ".size sr_f_10000100, .-sr_f_10000100",
+                '.section .sr_map,"a",%progbits', ".word 0x10000100",
+                ".byte 1, 4, 0, 0", ".word .Lg_00000100 - sr_f_10000100",
+                ".word .Lge_00000100 - sr_f_10000100", ".word 0x12345678",
+                '.section .note.GNU-stack,"",%progbits', "",
+            )), encoding="utf-8")
+            obj = root / "outlined.o"
+            subprocess.run([assembler, "-march=armv8-a", "-o", obj, source],
+                           check=True, capture_output=True)
+            record = {**self._record(end=28), "engine_region": {
+                "entry_rva": 0x100, "last_rva": 0x100, "outlined": True,
+                "cold_offset": 8, "cold_end_offset": 12,
+            }}
+            violations = _Violations()
+            _text, spans = _audit_object(
+                obj, (record,), (self._entry(),), violations, "fixture:function",
+            )
+        self.assertEqual(violations.total, 0, violations.first)
+        self.assertEqual(spans, ((20, 28), (28, 32)))
 
     def test_declared_stripped_object_uses_canonical_sidecar_ranges(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -475,6 +785,35 @@ bl sr_dispatch_call
         )
         self.assertEqual(rejected, frozenset())
         self.assertEqual(near_miss.counts["product_transfer_binding"], 1)
+
+    def test_lazy_control_observer_requires_exact_prefix_and_original_transfer(self):
+        from armport.sr_fp_liveness import materialize_status
+        for rva, raw in ((0x100, '13ff2fe1'), (0x420, '12ff2fe1')):
+            pc = SimpleNamespace(rva=rva, isa='A32', size=4,
+                encoding=bytes.fromhex(raw), it_cond=None)
+            f = SimpleNamespace(function_id='observer', pcs=[pc], call_branches=set(),
+                indirect_call_idioms={rva}, returns=set(), jump_tables={},
+                terminal_indirect={}, tail_edges={}, catch_owner=False)
+            record = dict(rva=rva, guest_pc=0x10000000+rva, transfer='dispatch_call')
+            original = _expected_product_control_lines(f, record, frozenset())
+            record['fp_status_liveness'] = 'fp-status-observation'
+            prefix = materialize_status(f'.Lsr_fp_observe_{rva:08x}')
+            self.assertEqual(_expected_product_control_lines(f, record, frozenset()),
+                             (*prefix, *original))
+            def audit(lines, row=record):
+                body = f'.Lg_{rva:08x}:\n'+'\n'.join(lines)+f'\n.Lge_{rva:08x}:\n'
+                violations = _Violations()
+                verified = _audit_transfer_rules(f, (row,), body, violations,
+                    require_product_bindings=True)
+                return verified, violations.total
+            self.assertEqual(audit((*prefix, *original)), (frozenset({rva}), 0))
+            for broken in ((*prefix[:-2], *original),
+                           (*prefix, *original[:-1], 'b sr_dispatch_call'),
+                           (*[line.replace('#0x009f', '#0x009e') for line in prefix], *original),
+                           (*prefix, 'nop', *original)):
+                self.assertEqual(audit(broken), (frozenset(), 1))
+            self.assertEqual(audit((*prefix, *original), {k:v for k,v in record.items()
+                if k != 'fp_status_liveness'}), (frozenset(), 1))
 
     def test_direct_call_idiom_binds_decoded_target_with_call26(self) -> None:
         pc = SimpleNamespace(

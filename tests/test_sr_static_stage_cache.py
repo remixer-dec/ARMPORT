@@ -1,0 +1,94 @@
+"""Reuse complete static artifacts only under their current source binding."""
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import os
+
+from armport.errors import InputError
+from armport.io import write_json
+from armport.sr_static_stage_cache import StaticStageCache, emission_inputs, implementation_inputs
+from armport.sr_work_cache import BoundedWorkCache
+
+
+class StaticStageCacheTests(unittest.TestCase):
+    def test_publication_rejects_changed_inputs_with_bounded_diagnostics(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            driver = root/'driver.py'
+            driver.write_text('')
+            source = root/'input.s'
+            source.write_text('original')
+            output = root/'output'
+            output.mkdir()
+            write_json(output/'summary.json', {'decision':'PASS'})
+            for rewrite in (False, True):
+                cache = StaticStageCache(stage='fixture',parameters={},
+                    inputs={'assembly':source},script=driver,files=('summary.json',),
+                    summary='summary.json',decision='PASS',cache_root=root/'cache')
+                if rewrite:
+                    source.write_text('changed bytes')
+                else:
+                    previous = source.stat()
+                    os.utime(source, ns=(previous.st_atime_ns,previous.st_mtime_ns+1000000))
+                with self.assertRaisesRegex(InputError, r'input/assembly \[.*mtime'):
+                    cache.publish(output)
+                self.assertIsNone(cache.cache.load_prepared(cache.binding))
+                self.assertTrue((output/'summary.json').is_file())
+
+    def test_dependency_closure_covers_nested_imports_and_falls_back_for_dynamic_code(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            package=root/'armport'
+            package.mkdir()
+            (package/'__init__.py').write_text('')
+            (package/'lower.py').write_text('def lower():\n    from .leaf import emit\n')
+            (package/'leaf.py').write_text('emit=1\n')
+            (package/'unrelated.py').write_text('unused=1\n')
+            driver=root/'driver.py'
+            driver.write_text('from armport.lower import lower\n')
+            paths,scope=implementation_inputs(driver,package)
+            self.assertEqual(scope,'static-import-closure-v1')
+            self.assertIn('implementation/leaf.py',paths)
+            self.assertNotIn('implementation/unrelated.py',paths)
+            (package/'leaf.py').write_text("emit=__import__('armport.unrelated')\n")
+            paths,scope=implementation_inputs(driver,package)
+            self.assertEqual(scope,'whole-package-fallback')
+            self.assertIn('implementation/unrelated.py',paths)
+
+    def test_changed_assembly_or_object_misses_and_preserves_prior_record(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            emit=root/'emit'
+            (emit/'functions').mkdir(parents=True)
+            for name in ('emit-summary.json','entries.jsonl','sr-map.jsonl.gz'):
+                (emit/name).write_bytes(b'fixture')
+            assembly=emit/'functions/f.s'
+            obj=emit/'functions/f.o'
+            assembly.write_bytes(b'old assembly')
+            obj.write_bytes(b'old object')
+            driver=root/'driver.py'
+            driver.write_text('')
+            def bind():
+                return StaticStageCache(stage='fixture',parameters={'policy':'exact'},
+                    inputs=emission_inputs(emit),script=driver,files=('summary.json',),
+                    summary='summary.json',decision='PASS',cache_root=root/'cache')
+            def bounded(path,**kwargs):
+                return BoundedWorkCache(path,max_bytes=kwargs['max_bytes'],reserve_bytes=0)
+            # This fixture has no compiler execution and uses a small disk
+            # budget; production keeps its normal reserve and dependencies.
+            with patch('armport.sr_static_stage_cache.BoundedWorkCache',side_effect=bounded):
+                original=bind()
+                first=root/'first'
+                first.mkdir()
+                write_json(first/'summary.json',{'decision':'PASS','revision':'old'})
+                self.assertEqual(original.publish(first),'stored')
+                self.assertIsNotNone(bind().restore(root/'new-run-same-inputs'))
+                assembly.write_bytes(b'new assembly')
+                self.assertIsNone(bind().restore(root/'changed-assembly'))
+                assembly.write_bytes(b'old assembly')
+                obj.write_bytes(b'new object')
+                self.assertIsNone(bind().restore(root/'changed-object'))
+                obj.write_bytes(b'old object')
+                self.assertIsNotNone(bind().restore(root/'original-still-readable'))
+

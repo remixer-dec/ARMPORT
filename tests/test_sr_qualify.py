@@ -1031,9 +1031,24 @@ class SrQualificationTests(unittest.TestCase):
                 (case,), oracle, registry=registry, vector_generator=vectors,
                 target_executor=executor, pages=(),
             )
+            class CachedSource:
+                def execute(self, *args, **kwargs):
+                    return oracle, True, 0.0
+            # A reference-cache hit must never cache target qualification.
+            # Execute an actually changed native template against identical
+            # source bytes, vectors and cached source observations.
+            changed_registry=TemplateRegistry()
+            changed_registry.register('nop',lambda i,c: replace(
+                emit_identity(i,c),lines=('add w0, w0, #1',)))
+            changed=qualify_with_oracle_client(CachedSource(),(case,),
+                registry=changed_registry,vector_generator=vectors,
+                target_executor=executor,pages=(),run_label='changed-target-cached-source')
         self.assertEqual(first.ledger, second.ledger)
         self.assertEqual(first.status_counts, {"qualified": 1})
         self.assertEqual(first.ledger["summary"]["exact_pc"]["accepted_numerator"], 3)
+        self.assertEqual(changed.cache_hits,1)
+        self.assertEqual(changed.run.status_counts,{'mismatch':1})
+        self.assertEqual(changed.run.ledger['summary']['exact_pc']['accepted_numerator'],0)
 
 
 if __name__ == "__main__":

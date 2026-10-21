@@ -105,14 +105,15 @@ class SrMemoryTemplateTests(unittest.TestCase):
         thumb = self._execute(_instance("92ed000a", "vldr", isa="T32"), tuple(core), page=bytes(4096), generator=emit_fp)
         self.assertEqual((thumb.signal_number, thumb.fault_guest_address), (signal.SIGBUS, core[2]))
 
-    def test_neon_only_encoded_hints_require_alignment_including_32_bytes(self) -> None:
+    def test_neon_encoded_hints_require_alignment_and_decode_32_bytes(self) -> None:
         core = [0] * 15
         core[2] = 0x20001
-        unhinted = self._execute(_instance("8d6222f4", "vld1"), tuple(core), page=bytes(4096), generator=emit_fp)
+        unhinted = self._execute(_instance("8f0a62f4", "vld1"), tuple(core), page=bytes(4096), generator=emit_fp)
         self.assertEqual(unhinted.outcome, 1)
-        core[2] = 0x20010
-        hinted = self._execute(_instance("bd6222f4", "vld1"), tuple(core), page=bytes(4096), generator=emit_fp)
+        core[2] = 0x20008
+        hinted = self._execute(_instance("af0a62f4", "vld1"), tuple(core), page=bytes(4096), generator=emit_fp)
         self.assertEqual((hinted.signal_number, hinted.fault_guest_address), (signal.SIGBUS, core[2]))
+        self.assertEqual(structure_memory_alignment(bytes.fromhex('bd6222f4'),'A32','vld1'),32)
         context = TemplateContext.create(1)
         self.assertEqual(memory_alignment_guard(1, context), ())
         with self.assertRaises(ValueError):

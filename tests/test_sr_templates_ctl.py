@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import sys
+import signal
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from armport.errors import InputError
@@ -25,6 +27,8 @@ from armport.sr_target_exec import (
     NativeTargetExecutor,
     assemble_template_group,
     build_native_executor,
+    assemble_template,
+    deterministic_selftest_state,
 )
 from armport.sr_template_core import TemplateContext, TemplateInstance
 from armport.sr_templates_ctl import (
@@ -34,7 +38,9 @@ from armport.sr_templates_ctl import (
     control_template,
     control_template_hash,
     harness_binding,
+    SR_GUEST_UNDEFINED_BRK,
 )
+from armport.sr_function import product_registry
 from armport.sr_vectors import (
     SR_CONTROL_LANDING_BASE,
     NativeVectorGenerator,
@@ -108,6 +114,50 @@ class ValuePartTests(unittest.TestCase):
 
 
 class BindingTests(unittest.TestCase):
+    def test_absent_coprocessors_and_udf_emit_architectural_faults(self) -> None:
+        registry = product_registry()
+        # Register, double-register, data-processing, memory (including
+        # writeback/long), and unconditional-space forms; both CP0 and CP1.
+        shapes = (
+            ("A32", "0201f0ec", "ldcl"),
+            ("A32", "020020ed", "stc"),
+            ("A32", "100010ee", "mrc"),
+            ("A32", "100100ee", "mcr"),
+            ("A32", "000000ee", "cdp"),
+            ("A32", "000041ec", "mcrr"),
+            ("A32", "000051ec", "mrrc"),
+            ("A32", "0201f0fc", "ldc2l"),
+            ("A32", "100010fe", "mrc2"),
+            ("A32", "f000f0e7", "udf"),
+            ("T16", "00de", "udf"),
+        )
+        for isa, raw, family in shapes:
+            with self.subTest(isa=isa, raw=raw, family=family):
+                result = registry.emit(_instance(isa, raw, family),
+                                       TemplateContext.create(1, guest_pc=0x14001000))
+                self.assertEqual(result.lines, (f"brk #{SR_GUEST_UNDEFINED_BRK}",
+                                                ".word 0x14001000"))
+                self.assertIsNone(result.trap_code)
+
+    def test_other_coprocessors_and_mismatched_forms_fail_closed(self) -> None:
+        registry = product_registry()
+        for raw, family in (("10021fee", "mrc"), ("0202f0ec", "ldcl"),
+                            ("0000a0e1", "mrc"), ("0201f0ec", "stc"),
+                            ("0201f00c", "ldcl"), ("0201f01c", "ldcl"),
+                            ("1000100e", "mrc"), ("f000f007", "udf"),
+                            ("00004fec", "mcrr"), ("000050ec", "mrrc"),
+                            ("0201ffed", "ldcl")):
+            with self.subTest(raw=raw, family=family):
+                result = registry.emit(_instance("A32", raw, family),
+                                       TemplateContext.create(1, guest_pc=0x14001000))
+                self.assertIsNotNone(result.trap_code)
+        tls = registry.emit(_instance("A32", "700f1dee", "mrc"),
+                            TemplateContext.create(1, guest_pc=0x14001000))
+        self.assertIsNone(tls.trap_code)
+        self.assertNotIn(f"brk #{SR_GUEST_UNDEFINED_BRK}", tls.lines)
+        thumb_it = TemplateInstance("T16", bytes.fromhex("00de"), "ne", {"base_mnemonic":"udf"})
+        self.assertIsNotNone(registry.emit(thumb_it, TemplateContext.create(1)).trap_code)
+
     def test_conditional_direct_branch_is_one_host_branch(self) -> None:
         template = _template("A32", "0000000a", "b")  # beq
         result = bind_control(template, ("b .Lg_target",), skip_label=".Lskip")
@@ -154,6 +204,27 @@ class NativeHarnessTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls.temporary.cleanup()
+
+    def test_undefined_fault_preserves_state_without_memory_or_writeback(self) -> None:
+        registry = product_registry()
+        pc = 0x14001000
+        # LDCL with writeback: base is deliberately unmapped, but the absent
+        # coprocessor faults without touching it, independently of NZCV.
+        for raw, family in (("0201f0ec", "ldcl"), ("100010ee", "mrc")):
+            code = assemble_template(registry.emit(_instance("A32", raw, family),
+                                      TemplateContext.create(1, guest_pc=pc)))
+            states = tuple(replace(deterministic_selftest_state(0), nzcv=nzcv)
+                           for nzcv in (0, 4))
+            results = self.executor.execute(code, states, guest_pc=pc, guest_instruction_size=4)
+            self.assertEqual((results[0].outcome, results[1].outcome), (3, 3))
+            self.assertEqual((results[1].signal_number, results[1].fault_guest_address,
+                              results[1].guest_pc), (signal.SIGILL, pc, pc))
+            for state, observed in zip(states, results):
+                self.assertEqual(observed.core[:15], state.core)
+                self.assertEqual(observed.nzcv, state.nzcv)
+                self.assertEqual(observed.fpscr, state.fpscr)
+                self.assertEqual(observed.vectors, state.vectors)
+                self.assertEqual(observed.memory_delta, ())
 
     def _check(self, isa: str, hex_bytes: str, family: str, *, pc: int = 0x0001_2000,
                memory_profile=None, control_profile=None) -> set[int]:

@@ -14,6 +14,19 @@ from tools.sr_live_capture import LogStream
 
 
 class SrRuntimeTests(unittest.TestCase):
+    def test_lazy_status_is_exact_at_reverse_return_and_native_fpsr_is_restored(self):
+        completed = self.run_case('lazy_status_return')
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_compact_pc_map_preserves_dispatch_and_signal_fault_attribution(self):
+        dispatch=self.run_case('compact_dispatch')
+        self.assertEqual(dispatch.returncode,0,dispatch.stderr)
+        fault=self.run_case('compact_fault')
+        self.assertEqual(fault.returncode,-signal.SIGABRT,fault.stderr)
+        self.assertIn('name=SR_FATAL_GUEST_FAULT',fault.stderr)
+        self.assertIn('source=host-map',fault.stderr)
+        self.assertIn('guest=0x10006000',fault.stderr)
+
     def test_real_native_thunk_trap_reports_image_offset_and_preserves_guest_lr(self):
         completed=self.run_case('trap_native_thunk')
         self.assertEqual(completed.returncode,-signal.SIGABRT,completed.stderr)
@@ -182,12 +195,31 @@ class SrRuntimeTests(unittest.TestCase):
         self.assertLessEqual(len(memory), 12)
         self.assertIn("SR-REPORT end", completed.stderr)
 
+    def test_unmapped_guest_fault_keeps_memory_and_host_caller_evidence(self):
+        completed=self.run_case('trap_guest_fault_nomap')
+        self.assertEqual(completed.returncode,-signal.SIGABRT,completed.stderr)
+        self.assertIn('pc guest=unknown',completed.stderr)
+        self.assertIn('fault guest=0x00000010',completed.stderr)
+        self.assertIn('SR-REPORT memory sp ',completed.stderr)
+        chain=next(line for line in completed.stderr.splitlines() if 'SR-REPORT frame-chain' in line)
+        self.assertRegex(chain,r'\[library=runtime-test.so host-offset=-?[0-9a-f]+\]')
+
     def test_architectural_alignment_marker_is_a_guest_fault_not_unsupported_trap(self) -> None:
         completed = self.run_case("trap_alignment_fault")
         self.assertEqual(completed.returncode, -signal.SIGABRT, completed.stderr)
         self.assertIn("name=SR_FATAL_GUEST_FAULT", completed.stderr)
         self.assertIn("reason=guest alignment fault", completed.stderr)
         self.assertIn("guest=0x00020001", completed.stderr)
+        self.assertIn("source=brk-word", completed.stderr)
+        self.assertIn("SR-REPORT end", completed.stderr)
+
+    def test_architectural_undefined_marker_reports_guest_sigill(self) -> None:
+        completed = self.run_case("trap_undefined_fault")
+        self.assertEqual(completed.returncode, -signal.SIGABRT, completed.stderr)
+        self.assertIn("name=SR_FATAL_GUEST_FAULT", completed.stderr)
+        self.assertIn("reason=guest undefined instruction", completed.stderr)
+        self.assertIn("detail=0x00000004", completed.stderr)
+        self.assertIn("guest=0x10006084", completed.stderr)
         self.assertIn("source=brk-word", completed.stderr)
         self.assertIn("SR-REPORT end", completed.stderr)
 

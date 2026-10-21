@@ -1,0 +1,212 @@
+import json
+import gzip
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from armport.errors import InputError
+from tools.sr_performance_pipeline import prepare
+
+
+class PerformancePipelineTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict('os.environ',
+            {'ARMPORT_PROGRESS_CONTEXT':'','LOG_SERVER':'disabled'}))
+
+    def test_continuation_scope_can_grow_without_changing_construction_inputs(self):
+        with patch.object(sys, 'path', [str(Path('tools').resolve()), *sys.path]):
+            from tools.sr_fp_status_qualify import validate_reused_construction
+        previous = dict(progress_through='canary', engine_lowering='region-v2',
+                        endpoint='http://192.168.6.58:49321',
+                        vfp_alignment='host', fp_status_liveness='auto',
+                        libraries=[dict(name='guest.so')])
+        continuation = dict(previous, progress_through='campaign',
+                            endpoint='http://192.168.159.166:49321',
+                            construction_root='previous', preparation_root='previous',
+                            target_runner='fresh-return-boundary-runner.so',
+                            remote_workers=4)
+        validate_reused_construction(continuation, previous)
+        for key in ('engine_lowering', 'vfp_alignment', 'fp_status_liveness', 'libraries'):
+            with self.subTest(key=key), self.assertRaisesRegex(InputError, 'construction configuration'):
+                validate_reused_construction(dict(continuation, **{key: 'changed'}), previous)
+        for current, frozen in ((dict(continuation, fp_status_batching=True), previous),
+                                (continuation, dict(previous, fp_status_batching=True))):
+            with self.assertRaisesRegex(InputError, 'construction configuration'):
+                validate_reused_construction(current, frozen)
+
+    def test_qualification_honors_configured_remote_worker_cap(self):
+        with patch.object(sys, 'path', [str(Path('tools').resolve()), *sys.path]):
+            from tools.sr_fp_status_qualify import build_function_run_settings
+
+        settings = build_function_run_settings(dict(remote_workers=4, function_workers=8))
+        self.assertEqual(settings['workers'], 4)
+        self.assertEqual(settings['function_workers'], 8)
+        self.assertEqual(build_function_run_settings(dict(workers=4))['workers'], 8)
+        for value in (0, -1, True, 1.5):
+            with self.subTest(value=value), self.assertRaisesRegex(InputError, 'positive integer'):
+                build_function_run_settings(dict(remote_workers=value))
+
+    def test_intrinsic_input_is_explicit_and_missing_input_does_not_create_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=root/'source.json';contracts=root/'contracts.json'
+            source.write_text(json.dumps(dict(libraries=[dict(name='guest.so')],
+                emissions=['emission-1','emission-2'])))
+            with self.assertRaisesRegex(InputError,'intrinsic input is missing'):
+                prepare(source,root/'missing','canary',contracts)
+            self.assertFalse((root/'missing').exists())
+            contracts.write_text('{}')
+            config=prepare(source,root/'explicit','canary',contracts)
+            self.assertEqual(config['engine_intrinsics'],str(contracts.resolve()))
+            self.assertNotIn('engine_intrinsics',json.loads(source.read_text()))
+
+    def test_subset_option_invokes_only_the_bounded_driver(self):
+        from tools.sr_performance_pipeline import main
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=root/'source.json';output=root/'candidate';plan=root/'plan.json'
+            source.write_text(json.dumps(dict(libraries=[dict(name='guest.so')],
+                emissions=['emission-1','emission-2'])))
+            with patch('sys.argv',['pipeline','--config',str(source),'--output',str(output),
+                       '--subset-plan',str(plan)]), patch('tools.sr_performance_pipeline.subprocess.run') as run:
+                run.return_value.returncode=0
+                self.assertEqual(main(),0)
+            run.assert_called_once()
+            cmd=run.call_args.args[0]
+            self.assertEqual(Path(cmd[1]).name,'sr_engine_subset_check.py')
+            self.assertIn(str(plan),cmd)
+            self.assertNotIn('sr_fp_status_qualify.py',' '.join(cmd))
+
+    def test_prepared_execution_keeps_configs_and_stops_at_first_failed_child(self):
+        from tools.sr_performance_pipeline import main
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);source=root/'source.json';output=root/'candidate'
+            source.write_text(json.dumps(dict(libraries=[dict(name='guest.so')],
+                emissions=['emission-1','emission-2'])))
+            prepare(source,output,'canary')
+            before=(output/'construction-config.json').read_bytes()
+            with patch('sys.argv',['pipeline','--run-prepared','--output',str(output)]), \
+                    patch('tools.sr_performance_pipeline.subprocess.run',
+                        side_effect=subprocess.CalledProcessError(7,['construct'])) as run:
+                self.assertEqual(main(),7)
+            self.assertEqual(run.call_count,1)
+            self.assertEqual((output/'construction-config.json').read_bytes(),before)
+            self.assertEqual(json.loads((output/'pipeline-progress.json').read_text())['completed_stages'],0)
+            with patch('sys.argv',['pipeline','--run-prepared','--output',str(output),
+                                   '--through','campaign']):
+                with self.assertRaisesRegex(InputError,'configuration/scope differs'):main()
+
+    def test_target_and_coverage_link_policy_as_data_and_rebase_observation_map(self):
+        from elftools.elf.elffile import ELFFile
+        from armport.sr_b3 import load_target_map_index
+        from armport.sr_coverage_fn import instrument_coverage_source, link_coverage_image
+        from armport.sr_target_fn import SrProductFunctionImage
+        from tools.sr_function_target_link import stub_source
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            symbol = 'sr_f_10001000'
+            lines = ['.text', '.global '+symbol, '.type '+symbol+', %function',symbol+':','nop']
+            rows = []
+            for index in range(5):
+                rva = 0x1000+index*4
+                lines.append(f'.Lg_{rva:08x}:')
+                row = dict(function='f',symbol=symbol,rva=rva,guest_pc=0x10000000+rva,
+                           isa='A32',size=4,transfer='template')
+                if index < 4:
+                    row['engine_region'] = dict(entry_rva=0x1000,last_rva=0x100c)
+                    if index == 0:
+                        lines.extend(('adrp x11, :got:sr_rt_region_cache_enabled',
+                            'ldr x11, [x11, :got_lo12:sr_rt_region_cache_enabled]',
+                            'ldr w11, [x11]', 'cbz w11, sr_region_cold_00001000',
+                            'fadd v0.4s, v0.4s, v0.4s','sr_region_observed_00001000:',
+                            'b .Lge_0000100c'))
+                    else:
+                        lines.append(f'b sr_region_cold_{rva:08x}')
+                    lines.extend((f'sr_region_cold_{rva:08x}:','nop'))
+                    if index < 3:
+                        lines.append(f'b sr_region_cold_{rva+4:08x}')
+                else:
+                    lines.append('nop')
+                lines.append(f'.Lge_{rva:08x}:')
+                rows.append(row)
+            lines.extend(('ret',f'.size {symbol}, .-{symbol}', '.section .sr_map,"a",%progbits'))
+            for row in rows:
+                rva = row['rva']
+                lines.extend((f'.word {row["guest_pc"]}', '.byte 1, 4, 0, 0',
+                    f'.word .Lg_{rva:08x}-{symbol}', f'.word .Lge_{rva:08x}-{symbol}', '.word 0'))
+            source = '\n'.join(lines)+'\n'
+            path = root/'function.s'
+            path.write_text(source)
+            subprocess.run(['aarch64-linux-gnu-as','-o',str(root/'function.o'),str(path)],check=True)
+            with (root/'function.o').open('rb') as handle:
+                elf = ELFFile(handle)
+                data = elf.get_section_by_name('.sr_map').data()
+                symbols = {s.name:int(s['st_value']) for s in elf.get_section_by_name('.symtab').iter_symbols()}
+            for index,row in enumerate(rows):
+                _,_,_,_,start,end = struct.unpack_from('<IBBHII',data,20*index)
+                row.update(host_start=start,host_end=end)
+                if 'engine_region' in row:
+                    row['engine_region']['cold_offset'] = symbols[f'sr_region_cold_{row["rva"]:08x}']-start
+            rows[0]['engine_region'].update(observation_offset=symbols['sr_region_observed_00001000']-rows[0]['host_start'],
+                observation_rva=0x1010,observation_isa='A32',observation_size=4)
+            with gzip.open(root/'sr-map.jsonl.gz','wt') as handle:
+                for row in rows:
+                    handle.write(json.dumps(row)+'\n')
+            original = load_target_map_index(root)
+            # The ordinary target link gets an actual writable policy word.
+            (root/'stubs.s').write_text(stub_source((),region_policy=True))
+            subprocess.run(['gcc','-shared','-fPIC','-nostdlib','-Wl,-Bsymbolic,--no-undefined',
+                str(root/'function.o'),str(root/'stubs.s'),'-o',str(root/'target.so')],check=True)
+            instrumented,_ = instrument_coverage_source(source,rows,entry_rvas=[0x1000])
+            path.write_text(instrumented)
+            subprocess.run(['aarch64-linux-gnu-as','-o',str(root/'coverage.o'),str(path)],check=True)
+            linked = root/'coverage.so'
+            self.assertEqual(link_coverage_image([root/'coverage.o'],linked),())
+            image = SrProductFunctionImage.__new__(SrProductFunctionImage)
+            image._image_path, image._instrumented, image._instruction_ranges = linked, True, None
+            observed = image.instruction_ranges(root,original)[symbol]
+            before,after,cold = observed[:3]
+            self.assertEqual([before[2],after[2],cold[2]],[0x10001000,0x10001010,0x10001000])
+            self.assertEqual(before[0],rows[0]['host_start'])
+            self.assertGreater(after[0],original.pc_ranges[symbol][1][0])
+            self.assertEqual(after[1],cold[0])
+            with linked.open('rb') as handle:
+                elf = ELFFile(handle)
+                policy = next(s for s in elf.get_section_by_name('.dynsym').iter_symbols()
+                              if s.name=='sr_rt_region_cache_enabled')
+                self.assertEqual(policy['st_info']['type'],'STT_OBJECT')
+                self.assertEqual(policy['st_size'],4)
+
+    def test_explicit_candidate_preserves_baseline_and_drops_stale_reuse(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            source = root/'baseline.json'
+            original = dict(libraries=[dict(name='guest.so')], emissions=['emission-1', 'emission-2'],
+                baseline_emission='qualified', construction_root='old', preparation_root='old',
+                reuse_construction='old', target_runner='old-runner.so', engine_lowering='instruction-v2', workers=4)
+            source.write_text(json.dumps(original))
+            output = root/'candidate'
+            prepare(source, output, 'canary')
+            construction = json.loads((output/'construction-config.json').read_text())
+            self.assertEqual(construction, json.loads((output/'qualification-config.json').read_text()))
+            self.assertEqual(construction['engine_lowering'], 'region-v2')
+            self.assertEqual(construction['fp_status_liveness'], 'auto')
+            self.assertEqual(construction['vfp_alignment'], 'host')
+            self.assertEqual(construction['progress_through'], 'canary')
+            self.assertEqual(construction['baseline_emission'], 'qualified')
+            self.assertTrue(all(key not in construction for key in
+                ('construction_root', 'preparation_root', 'reuse_construction', 'target_runner')))
+            self.assertEqual(json.loads(source.read_text()), original)
+            with self.assertRaisesRegex(InputError, 'fresh candidate'):
+                prepare(source, output, 'canary')
+
+    def test_incomplete_emission_contract_rejects_before_creating_namespace(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            source = root/'baseline.json'
+            source.write_text(json.dumps(dict(libraries=[dict(name='guest.so')], emissions=['emission-1'])))
+            with self.assertRaisesRegex(InputError, 'two-emission'):
+                prepare(source, root/'candidate', 'canary')
+            self.assertFalse((root/'candidate').exists())

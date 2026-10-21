@@ -11,7 +11,7 @@ from pathlib import Path
 from armport.errors import InputError
 from armport.io import read_json, write_json
 from armport.sr_module import _tree_identity
-from armport.sr_native_product import RUNTIME_SOURCES, _diagnostic_map, _jni_tables, audit_native_context, integrate_native_product
+from armport.sr_native_product import RUNTIME_SOURCES, _diagnostic_map, _jni_tables, audit_native_context, integrate_native_product, native_source_inventory
 from armport.sr_product import load_product_profile, render_product_version_script
 
 
@@ -23,6 +23,29 @@ APK = ROOT / "armport-workspace/inputs/mnb_noobb_3.1-5ec62d1760c8.apk"
 
 
 class SrNativeProductTests(unittest.TestCase):
+    def test_current_runtime_inventory_compiles_fp_observation_entry(self):
+        with tempfile.TemporaryDirectory(prefix="sr-runtime-inventory-") as temporary:
+            root = Path(temporary)
+            for relative, source in native_source_inventory(ROOT).items():
+                destination = root / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, destination)
+            for directory in ("include", "runtime"):
+                self.assertTrue((root / directory / "sr_fp_status_asm.h").is_file())
+                self.assertTrue((root / directory / "sr_tls29.h").is_file())
+            result = subprocess.run(["gcc", "-march=armv8-a", "-I", str(root / "include"),
+                                     "-c", str(root / "runtime/sr_entry.S"),
+                                     "-o", str(root / "entry.o")], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # Compile consumers only against staged headers. A source-tree
+            # include directory would conceal an incomplete publication kit.
+            for source in ('sr_hle_core.c', 'sr_marshal_bridge.c'):
+                result = subprocess.run(['gcc', '-std=c11', '-D_GNU_SOURCE', '-O2',
+                    '-Wall', '-Wextra', '-Werror', '-I', str(root/'include'), '-c',
+                    str(root/'runtime'/source), '-o', str(root/(source+'.o'))],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_explicit_configuration_rejects_unsupported_or_diagnostic_product_mix(self):
         missing = Path('/missing-configuration-fixture')
         for options, reason in [
@@ -173,6 +196,15 @@ class SrNativeProductTests(unittest.TestCase):
             self.assertNotIn("SR_TRAP_THUNK sr_thunk_pthread_create\n", assembly)
             self.assertIn("SR_NATIVE_THUNK sr_thunk_pthread_create, 14", assembly)
             self.assertIn("SR_DIRECT_THUNK sr_thunk_sem_wait, sr_marshal_hostcall_sem_wait", assembly)
+            gl_assembly = (output / "libraries/libMBExpMobile_so/sr_thunks.S").read_text()
+            self.assertIn("sr_thunk_glBindBuffer:\n", gl_assembly)
+            self.assertIn("    bl glBindBuffer\n", gl_assembly)
+            from armport.sr_wide import _hostcall_body
+            direct = (output / "libraries/libMBExpMobile_so/sr_thunks.c").read_text()
+            for symbol in ("glBindBuffer", "glBufferData"):
+                body = '\n'.join(_hostcall_body(direct, symbol))
+                self.assertNotIn("sr_sync_errno", body)
+                self.assertNotIn("sr_rt_capture_host_errno", body)
         self.assertEqual((BASE / "manifest.json").read_bytes(), before)
 
     def test_wrong_original_importer_rejects_before_product_publication(self):

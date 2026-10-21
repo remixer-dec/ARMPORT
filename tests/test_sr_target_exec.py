@@ -28,6 +28,41 @@ from armport.sr_template_core import (
 
 
 class SrTargetExecutorTests(unittest.TestCase):
+    def test_normal_return_materializes_pending_status_like_signal_exit(self):
+        from dataclasses import replace
+
+        mask = 0x0800009f
+        with tempfile.TemporaryDirectory() as temporary:
+            executor = NativeTargetExecutor(build_native_executor(
+                Path(temporary) / 'executor.so'))
+            # Hardware and the context deliberately disagree. Only the lazy
+            # bit transfers ownership to FPSR. Both exits must agree, while
+            # eager execution must retain its stored status image.
+            for mode in (0, 1):
+                for hardware in (0, 1, 0x80, mask):
+                    states = tuple(replace(deterministic_selftest_state(i),
+                        fpscr=0xb0000000 | ((i & 3) << 22) | ((i >> 2) << 24)
+                            | initial) for i in range(16)
+                        for initial in (0, 0x10, mask))
+                    results = []
+                    for terminal in ((), ('brk #1', '.word 0')):
+                        body = TemplateResult(lines=(
+                            f'movz w11, #{hardware & 0xffff}',
+                            f'movk w11, #{hardware >> 16}, lsl #16', 'msr fpsr, x11',
+                            f'mov w11, #{mode}', 'str w11, [x15, #12]',
+                            *terminal))
+                        actual = executor.execute(assemble_template(body), states,
+                            guest_pc=0x10001000, guest_instruction_size=4)
+                        for state, observed in zip(states, actual):
+                            expected = ((state.fpscr & ~mask) | hardware
+                                        if mode & 1 else state.fpscr)
+                            self.assertEqual(observed.fpscr, expected)
+                            self.assertEqual(observed.core[:15], state.core)
+                            self.assertEqual(observed.nzcv, state.nzcv)
+                            self.assertEqual(observed.vectors, state.vectors)
+                        results.append(tuple(item.fpscr for item in actual))
+                    self.assertEqual(*results)
+
     def test_identity_assembly_admits_only_declared_external_calls(self) -> None:
         runtime_call = TemplateResult(lines=("mov w16, wzr", "bl sr_svc"))
         with self.assertRaisesRegex(ToolchainError, "unresolved template relocation"):

@@ -46,6 +46,83 @@ from tools.sr_function_worker_canary import (
 
 @unittest.skipUnless(platform.machine() == "aarch64", "native AArch64 host required")
 class SrFunctionTargetTests(unittest.TestCase):
+    def test_continuation_interception_restores_distinct_instructions_on_every_exit(self):
+        raw = next(batch for label, batch, _ in canaries() if label == 'tail')
+        expected = self.runner.execute(raw, function_entry=self._symbol('sr_target_fixture_tail'),
+                                       intercepts=self._bindings('tail'))
+        self.assertEqual((expected.status, expected.vector_runs), (0, 8))
+        for symbol in ('sr_fc_fixture_add', 'sr_fc_fixture_mov'):
+            address = self._symbol(symbol)
+            original = ctypes.string_at(address, 4)
+            binding = SrTargetIntercept(address, TARGET, 1, TARGET, patch_continuation=True)
+            with self.subTest(symbol=symbol):
+                entry = self._symbol(symbol.replace('sr_fc_fixture_', 'sr_target_fixture_continuation_'))
+                actual = self.runner.execute(raw, function_entry=entry, intercepts=(binding,))
+                self.assertEqual(replace(actual, elapsed_nanoseconds=0),
+                                 replace(expected, elapsed_nanoseconds=0))
+                self.assertEqual(ctypes.string_at(address, 4), original)
+                limited = bytearray(raw)
+                struct.pack_into('<I', limited, 112, 1)  # max_events_per_vector
+                rejected = self.runner.execute(limited, function_entry=entry, intercepts=(binding,))
+                self.assertEqual((rejected.status, rejected.vector_runs), (6, 0))
+                self.assertEqual(ctypes.string_at(address, 4), original)
+                with self.assertRaisesRegex(Exception, 'continuation source role'):
+                    self.runner.execute(raw, function_entry=entry,
+                        intercepts=(replace(binding, guest_address=TARGET+4, target=TARGET+4),))
+                self.assertEqual(ctypes.string_at(address, 4), original)
+                word = struct.unpack('<I', original)[0]
+                with self.assertRaisesRegex(Exception, 'continuation patch failed'):
+                    self.runner.patch_continuations(((address, word ^ 1, False),))
+                self.assertEqual(ctypes.string_at(address, 4), original)
+
+        call = next(batch for label, batch, _ in canaries() if label == 'call')
+        baseline = self.runner.execute(call, function_entry=self._symbol('sr_target_fixture_call'),
+                                       intercepts=self._bindings('call'))
+        address = self._symbol('sr_fc_fixture_add')
+        binding = SrTargetIntercept(address, TARGET, 1, TARGET, patch_continuation=True)
+        nested = self.runner.execute(call, function_entry=self._symbol('sr_target_fixture_continuation_nested'),
+                                     intercepts=(binding,))
+        self.assertEqual(replace(nested, elapsed_nanoseconds=0), replace(baseline, elapsed_nanoseconds=0))
+        for symbol in ('sr_target_fixture_continuation_bad_sp', 'sr_target_fixture_continuation_bad_link'):
+            rejected = self.runner.execute(call, function_entry=self._symbol(symbol), intercepts=(binding,))
+            self.assertEqual((rejected.status, rejected.vector_runs), (7, 0))
+            self.assertEqual(self.runner.last_failure_context['reason'], 'unsupported_continuation_frame')
+
+    def test_external_continuations_require_source_admission_and_keep_owner_bytes(self):
+        from armport.sr_verify_fn import SrFunctionCandidate
+        from tools.sr_function_pilot_run import target_bindings
+        entries = Path(self._temporary.name)/'continuation-entries.jsonl'
+        records = [dict(kind='continuation', function='fixture:tail', guest=TARGET+i*4,
+                        symbol=symbol, mode='arm')
+                   for i, symbol in enumerate(('sr_fc_fixture_add', 'sr_fc_fixture_mov'))]
+        entries.write_text(self.entries_path.read_text()+''.join(json.dumps(r)+'\n' for r in records))
+        emit = Path(self._temporary.name)/'continuation-emit'
+        (emit/'functions').mkdir(parents=True)
+        image = SrProductFunctionImage(self.product_path, entries, self.runner)
+        try:
+            image.configure('fixture:call')
+            candidate = SrFunctionCandidate('fixture', 'fixture:call', FUNCTION_PAGE+4, 1, 4, 1)
+            for i, symbol in enumerate(('sr_fc_fixture_add', 'sr_fc_fixture_mov')):
+                address = self._symbol(symbol)
+                before = ctypes.string_at(address, 4)
+                source = (SrFunctionIntercept(TARGET+i*4, 1, 1, TARGET+i*4),)
+                primary = image.primary_by_function[candidate.function_id].symbol
+                (emit/'functions'/f'{primary}.s').write_text(f'{primary}:\nb {symbol}\n')
+                _, bindings = target_bindings(image, candidate, {'source_isa':'arm','instructions':[]}, source, (), (),
+                    Path('.'), emit)
+                self.assertEqual(len(bindings), 1)
+                self.assertTrue(bindings[0].patch_continuation)
+                self.assertEqual(bindings[0].host_address, address)
+                _, rejected = target_bindings(image, candidate, {'source_isa':'arm','instructions':[]}, (), (), (),
+                    Path('.'), emit)
+                self.assertEqual(rejected, ())
+                self.assertEqual(ctypes.string_at(address, 4), before)
+            with self.assertRaisesRegex(Exception, 'referenced function entry is absent'):
+                target_bindings(image, candidate, {'source_isa':'arm','instructions':[]}, (), (), (), Path('.'), emit,
+                    references=frozenset(('sr_fc_absent',)))
+        finally:
+            image.restore()
+
     def test_source_proved_veneer_changes_terminal_state_but_not_callee_clobbers(self):
         from tools.sr_function_import_veneer_canary import veneer_batch
         from tools.sr_function_dynamic_boundary_canary import boundary_fixture
@@ -184,6 +261,20 @@ class SrFunctionTargetTests(unittest.TestCase):
 
     def test_runner_exports_current_contract(self) -> None:
         self.assertEqual(self.runner_contract, (1, 6))
+
+    def test_architectural_undefined_marker_reports_guest_sigill(self) -> None:
+        sentinel = SrFunctionIntercept(SENTINEL, 1, SR_FUNCTION_INTERCEPT_SENTINEL, SENTINEL)
+        encoded = source_canary_batch(900, bytes.fromhex("0201f0ec"), (sentinel,))
+        result = self.runner.execute(encoded,
+            function_entry=self._symbol("sr_target_fixture_guest_undefined"), intercepts=())
+        self.assertEqual((result.status, result.vector_runs), (0, 8))
+        for vector in result.results:
+            self.assertEqual(vector.events, ())
+            self.assertEqual(vector.final.memory_delta, ())
+            self.assertEqual((vector.final.outcome, vector.final.signal_number),
+                             (3, signal.SIGILL))
+            self.assertEqual((vector.final.guest_pc, vector.final.core[15],
+                              vector.final.fault_guest_address), (FUNCTION_PAGE,) * 3)
 
     def test_bounded_fixture_zero_heap_and_scalar_arguments_without_relaxing_limits(self) -> None:
         raw = bytearray(canaries()[0][1])
@@ -512,8 +603,14 @@ class SrFunctionTargetTests(unittest.TestCase):
                     with self.subTest(kind=kind,caller_thumb=caller_thumb,role=replacement.intercept_kind):
                         raw=encode_function_batch(replace(batch,intercepts=(batch.intercepts[0],replacement)))
                         result=self.runner.execute(raw,function_entry=entry,intercepts=(dynamic,))
-                        self.assertEqual((result.status,result.vector_runs),(7,0))
-                        self.assertEqual(self.runner.last_failure_context['reason'],'unadmitted_dynamic_target')
+                        if replacement.intercept_kind == 3:
+                            # Both ARM32 prepare_intercepts and A64's source
+                            # image preparation reject a non-SVC opcode at a
+                            # declared SVC site before dynamic dispatch runs.
+                            self.assertEqual((result.status,result.vector_runs),(1,0))
+                        else:
+                            self.assertEqual((result.status,result.vector_runs),(7,0))
+                            self.assertEqual(self.runner.last_failure_context['reason'],'unadmitted_dynamic_target')
 
     def test_dynamic_boundary_table_validation_rejects_noncanonical_and_conflicting_inputs(self) -> None:
         from tools.sr_function_dynamic_boundary_canary import boundary_batch
