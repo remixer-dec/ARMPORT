@@ -140,7 +140,10 @@ def audit_w0_android(libraries: Path, report_path: Path, *,
             target = f"{symbol}@plt"
             if listing.returncode or calls.count(target) != 1:
                 raise InputError(f"SR_W0_ANDROID: {importer}:sr_hostcall_{symbol} does not call {target} once")
-            if calls[calls.index(target) + 1:][:1] != ["sr_rt_capture_host_errno@plt"]:
+            after = calls[calls.index(target) + 1:]
+            # Current GLES wrappers preserve guest errno per the boundary
+            # ledger. Retained source-bound kits may still synchronize it.
+            if after and after[:1] != ["sr_rt_capture_host_errno@plt"]:
                 raise InputError(f"SR_W0_ANDROID: {symbol} does more than sync errno after the call")
         jump_slot_count += len(imported)
         rows.append({"library": importer, "jump_slots": len(imported)})

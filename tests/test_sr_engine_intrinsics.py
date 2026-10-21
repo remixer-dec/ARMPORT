@@ -1,0 +1,82 @@
+"""Helper contracts, source binding coverage and double conversion boundaries."""
+from dataclasses import replace
+from pathlib import Path
+import struct
+import subprocess
+import tempfile
+import unittest
+
+from armport.sr_engine_intrinsics import IntrinsicContract, StackWrite, native_body
+from armport.sr_target_exec import (NativeTargetExecutor, SrMappedPage, assemble_template,
+    build_native_executor, deterministic_selftest_state)
+from armport.sr_template_core import TemplateResult
+from tools.sr_engine_helper_audit import audit
+
+
+class EngineIntrinsicTests(unittest.TestCase):
+    def test_double_conversions_preserve_source_stack_and_fallback_before_writes(self):
+        with tempfile.TemporaryDirectory() as name:
+            executor = NativeTargetExecutor(build_native_executor(Path(name)/'exec.so'))
+            data = bytes([0xa5])*4096
+            for operation in ('s32-to-f64','s64-to-f64'):
+                contract = IntrinsicContract(operation,'sr_f_10001000',
+                    frozenset({'r2','r3','r12','nzcv'}),source_bound=True,
+                    stack_writes=(StackWrite(-12,'r4'),StackWrite(-8,'r5'),StackWrite(-4,'lr')))
+                lines = []
+                for line in native_body(contract,slow='.Lslow'):
+                    if line=='adrp x11, :got:sr_rt_window_permissions':line='adr x11, .Lbits'
+                    elif ':got_lo12:sr_rt_window_permissions' in line:line='nop'
+                    elif line in ('ldr x11, [x11, #0]','ldr x11, [x11, #8]'):line='nop'
+                    lines.append(line)
+                code=assemble_template(TemplateResult(lines=(*lines,'b .Ldone','.Lslow:',
+                    'mov w0, #123','b .Ldone','.p2align 3','.Lbits:','.quad -1','.Ldone:')))
+                for value in (0,1,-1,0x7fffffff,-0x80000000,(1<<53)+1,(1<<63)-1,-(1<<63)):
+                    n=value
+                    if operation=='s32-to-f64':
+                        n=(value&0x7fffffff)-(value&0x80000000)
+                    for mode in (0,0x3000000,0x400000,0x100,0x8000):
+                        state=deterministic_selftest_state(7)
+                        state=replace(state,core=(value&0xffffffff,(value>>32)&0xffffffff,
+                            *state.core[2:13],0x3000,0x10002000),fpscr=mode|0x6000009f)
+                        observed=executor.execute(code,[state],guest_pc=0x10001000,
+                            guest_instruction_size=4,pages=[SrMappedPage(0x2000,data)])[0]
+                        slow=not n or bool(mode&0xc09f00)
+                        wanted=list(state.core)
+                        expected=bytearray(data)
+                        if slow:wanted[0]=123
+                        else:
+                            wanted[:2]=struct.unpack('<II',struct.pack('<d',float(n)))
+                            expected[-12:]=struct.pack('<III',state.core[4],state.core[5],state.core[14])
+                        delta=tuple((0x2000+i,b) for i,b in enumerate(expected) if b!=data[i])
+                        self.assertEqual(observed.outcome,1)
+                        self.assertEqual(observed.core[:15],tuple(wanted),(operation,value,mode))
+                        self.assertEqual(tuple(observed.memory_delta),delta)
+                        self.assertEqual((observed.vectors,observed.fpscr,observed.nzcv),
+                                         (state.vectors,state.fpscr,state.nzcv))
+
+    def test_helper_audit_detects_missing_binding_and_missing_target_export(self):
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)
+            config={'libraries':[]}
+            for library,body in (
+                ('caller.so','bl __aeabi_idiv\nbl __aeabi_memcpy\nbx lr'),
+                ('target.so','.globl __aeabi_idiv\n__aeabi_idiv:\nbx lr'),
+                ('libsr_guest_support.so','.globl __aeabi_memcpy\n__aeabi_memcpy:\nb memcpy')):
+                source=root/(library+'.s');obj=source.with_suffix('.o');elf=root/library
+                source.write_text('.syntax unified\n.arm\n.text\n'+body+'\n')
+                subprocess.run(['arm-linux-gnueabihf-as','-o',str(obj),str(source)],check=True,capture_output=True)
+                subprocess.run(['arm-linux-gnueabihf-ld','-shared','-o',str(elf),str(obj)],check=True,capture_output=True)
+                config['libraries'].append(dict(name=library,source=str(elf)))
+            bindings=[dict(symbol='__aeabi_idiv',class_='G2G',target_image='target.so',target_symbol='__aeabi_idiv'),
+                      dict(symbol='__aeabi_memcpy',class_='G2G',target_image='sr_guest_support',target_symbol='__aeabi_memcpy')]
+            for row in bindings:row['class']=row.pop('class_')
+            self.assertEqual(audit(config,{'bindings':bindings})['decision'],'PASS')
+            missing=audit(config,{'bindings':bindings[:1]})
+            self.assertEqual(missing['decision'],'STOP')
+            self.assertEqual(missing['counts']['missing'],1)
+            bindings[0]['target_symbol']='absent_division'
+            self.assertEqual(audit(config,{'bindings':bindings})['decision'],'STOP')
+
+
+if __name__=='__main__':
+    unittest.main()

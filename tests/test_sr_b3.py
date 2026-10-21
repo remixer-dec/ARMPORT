@@ -53,7 +53,7 @@ class SrB3PreparationTests(unittest.TestCase):
     def test_source_reproduced_resource_input_is_preserved_but_never_promoted(self):
         from unittest.mock import Mock
         from armport.sr_coverage_fn import SrCoverageUnavailable
-        batch = SimpleNamespace(vector_count=1,vector_seed=55,first_vector_index=7)
+        batch = SimpleNamespace(vector_count=1,vector_seed=55,first_vector_index=7,writable_page_variant=0)
         encoded = bytes(128)+b'exact-input'
         for status in (5,6):
             result = SimpleNamespace(status=status,vector_runs=0,failure_vector_index=7)
@@ -63,7 +63,8 @@ class SrB3PreparationTests(unittest.TestCase):
                 rejected = pilot_runner.screen_coverage_resource_input(result,batch,encoded,
                     output,{},client,attempt=2)
                 self.assertEqual(rejected,SrCoverageUnavailable(status))
-                self.assertEqual((output/'coverage-rejections/b00002.input.bin').read_bytes(),encoded)
+                from armport.sr_coverage_fn import load_retained_coverage_input
+                self.assertEqual(load_retained_coverage_input(output/'coverage-rejections/b00002.json'),encoded)
                 record = json.loads((output/'coverage-rejections/b00002.json').read_text())
                 self.assertEqual(record['exact_pcs_promoted'],0)
                 self.assertEqual(record['decision'],'REJECTED_INPUT')
@@ -72,7 +73,7 @@ class SrB3PreparationTests(unittest.TestCase):
 
     def test_source_resource_admission_rejects_unsupported_near_misses(self):
         from unittest.mock import Mock
-        batch = SimpleNamespace(vector_count=1,vector_seed=55,first_vector_index=7)
+        batch = SimpleNamespace(vector_count=1,vector_seed=55,first_vector_index=7,writable_page_variant=0)
         target = SimpleNamespace(status=6,vector_runs=0,failure_vector_index=7)
         for status, runs, index, hit in ((0,1,7,False),(7,0,7,False),(5,0,7,False),
                                        (6,0,8,False),(6,1,7,False),(6,0,7,True)):
@@ -195,16 +196,16 @@ class SrB3PreparationTests(unittest.TestCase):
         transfers = tuple(SrTargetTransfer('fixture', primary.symbol, entry+4*i, 4, 20+4*i, 'svc')
                           for i in range(len(conditions)))
         target_entry, bindings = pilot_runner.target_bindings(image,
-            SimpleNamespace(function_id='fixture', entry=entry), packet, source, (), transfers,
+            SimpleNamespace(function_id='fixture', entry=entry,code_size=packet['code_size']), packet, source, (), transfers,
             Path('.'), Path('.'), references=frozenset({'sr_svc'}))
         self.assertEqual(target_entry, primary.host_address)
         self.assertEqual(tuple((b.target, b.resume_address, b.caller_return_address) for b in bindings),
                          tuple((entry+4*i, entry+4*i+4, 0x4000+20+4*i) for i in range(len(conditions))))
         with self.assertRaisesRegex(InputError, 'source site is absent'):
-            pilot_runner.target_bindings(image, SimpleNamespace(function_id='fixture', entry=entry),
+            pilot_runner.target_bindings(image, SimpleNamespace(function_id='fixture', entry=entry,code_size=packet['code_size']),
                 packet, (), (), transfers, Path('.'), Path('.'), references=frozenset({'sr_svc'}))
         with self.assertRaisesRegex(InputError, 'source size differs'):
-            pilot_runner.target_bindings(image, SimpleNamespace(function_id='fixture', entry=entry),
+            pilot_runner.target_bindings(image, SimpleNamespace(function_id='fixture', entry=entry,code_size=packet['code_size']),
                 packet, source, (), (SrTargetTransfer('fixture', primary.symbol, entry, 2, 20, 'svc'),),
                 Path('.'), Path('.'), references=frozenset({'sr_svc'}))
 
@@ -235,7 +236,7 @@ class SrB3PreparationTests(unittest.TestCase):
         primary = SimpleNamespace(symbol='sr_f_fixture',function_id='fixture',host_address=0x4000)
         image = SimpleNamespace(primary_by_function={'fixture':primary},entries_by_symbol={},
                                 symbol_address=lambda name:0x8000)
-        _, bindings = pilot_runner.target_bindings(image, SimpleNamespace(function_id='fixture',entry=0x2000),
+        _, bindings = pilot_runner.target_bindings(image, SimpleNamespace(function_id='fixture',entry=0x2000,code_size=2),
             packet, source, (), (SrTargetTransfer('fixture',primary.symbol,0x2000,2,20,'svc'),),
             Path('.'),Path('.'),references=frozenset({'sr_svc'}))
         self.assertEqual(bindings[0].resume_address,0x2003)
@@ -320,7 +321,7 @@ class SrB3PreparationTests(unittest.TestCase):
     def test_reused_packet_and_pc_indexes_match_legacy_loader_and_keep_fail_closed_checks(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
-            packet = {"function_id":"fixture:a", "instructions":[{"mnemonic":"add"},{"mnemonic":"ret"}],
+            packet = {"function_id":"fixture:a", "source_isa":"arm", "instructions":[{"mnemonic":"add"},{"mnemonic":"ret"}],
                       "code_size":8}
             (root / "packets.jsonl").write_text(json.dumps(packet)+"\n")
             (root / "entries.jsonl").write_text(json.dumps({"function":"fixture:a",
@@ -382,7 +383,7 @@ class SrB3PreparationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="sr-b3-coverage-failure-") as raw:
             output = Path(raw) / "run"
             state = {}
-            batch = SimpleNamespace(vector_count=1, vector_seed=123, first_vector_index=7)
+            batch = SimpleNamespace(vector_count=1, vector_seed=123, first_vector_index=7,writable_page_variant=0)
             result = SimpleNamespace(status=6, vector_runs=0, failure_vector_index=7)
             with self.assertRaisesRegex(InputError, "status=6"):
                 pilot_runner.check_coverage_result(result, batch, bytearray(b"exact-input"), output, state)
@@ -401,6 +402,33 @@ class SrB3PreparationTests(unittest.TestCase):
                 b"input", output, {},
             )
             self.assertFalse(output.exists())
+
+    def test_coverage_timeout_fails_gate_but_block_budget_rejects_exact_input(self):
+        with tempfile.TemporaryDirectory() as raw:
+            output = Path(raw)
+            batch = SimpleNamespace(vector_count=1, vector_seed=123,
+                first_vector_index=7, writable_page_variant=0)
+            encoded = bytes(128)
+            client = SimpleNamespace(execute=lambda *a, **k: self.fail('local budget must not claim source evidence'))
+            timed_out = SimpleNamespace(status=8, vector_runs=0, failure_vector_index=7)
+            with self.assertRaisesRegex(InputError, 'status=8'):
+                pilot_runner.screen_coverage_resource_input(timed_out, batch, encoded,
+                    output/'timeout', {}, client, attempt=0)
+            self.assertEqual((output/'timeout/failure-coverage-input.bin').read_bytes(), encoded)
+            self.assertFalse((output/'timeout/coverage-rejections').exists())
+            for status, reason in ((10, 'local-coverage-block-budget'), (9, 'local-coverage-stack-budget')):
+                with self.subTest(status=status):
+                    result = SimpleNamespace(status=status, vector_runs=0, failure_vector_index=7)
+                    rejected = pilot_runner.screen_coverage_resource_input(result, batch, encoded,
+                        output/str(status), {}, client, attempt=0)
+                    self.assertEqual((rejected.status, rejected.reason), (status, reason))
+                    record = json.loads((output/str(status)/'coverage-rejections/b00000.json').read_text())
+                    self.assertEqual(record['exact_pcs_promoted'], 0)
+                    self.assertEqual(record['block_visits_per_batch'], 1_000_000)
+            bad = SimpleNamespace(status=10, vector_runs=1, failure_vector_index=8)
+            with self.assertRaises(InputError):
+                pilot_runner.screen_coverage_resource_input(bad, batch, encoded,
+                    output/'bad', {}, client, attempt=0)
 
     @staticmethod
     def _write_gzip(path: Path, records: tuple[dict[str, object], ...]) -> None:
@@ -583,12 +611,16 @@ class SrB3PreparationTests(unittest.TestCase):
                 ".global sr_f_1000\nsr_f_1000:\n"
                 "bl sr_f_2000\n"
                 "b sr_thunk_memcpy\n"
+                "b sr_fc_4321\n"
+                "bl sr_fc_other_label\n"
                 "b.ne .Llocal\n"
+                "b.ne sr_fc_conditional\n"
+                ".word sr_fc_data\n"
                 ".word sr_f_3000\n",
                 encoding="utf-8",
             )
             self.assertEqual(load_target_references(emit, "sr_f_1000"), {
-                "sr_f_2000", "sr_thunk_memcpy",
+                "sr_f_2000", "sr_thunk_memcpy", "sr_fc_4321", "sr_fc_other_label",
             })
 
     def test_source_intercept_index_excludes_active_owner_without_rescan(self) -> None:
@@ -706,7 +738,7 @@ class SrB3PreparationTests(unittest.TestCase):
     def test_transport_failure_persists_prefix_and_never_accepts_campaign(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sr-b3-transport-") as raw:
             output = Path(raw) / "run"
-            args = Namespace(output_dir=output, start=0, limit=300, workers=4, no_remote_progress=True)
+            args = Namespace(output_dir=output, start=0, limit=300, workers=4, no_remote_progress=True,stage_checkpoint_cache=None)
             record = {"function_id": "passed", "decision": "PASS", "exact_pcs": 10,
                       "vectors": 2, "event_differences": 0, "coverage": {"ratio": 1.0}}
 
@@ -734,7 +766,7 @@ class SrB3PreparationTests(unittest.TestCase):
             root = Path(raw)
             args = Namespace(output_dir=root / "new", auth_token_env="SR_TEST_TOKEN",
                              coverage_budget_seconds=0, coverage_max_batches=1,
-                             start=0, limit=300, workers=4, no_remote_progress=True)
+                             start=0, limit=300, workers=4, no_remote_progress=True,stage_checkpoint_cache=None)
             with patch.dict(os.environ, {"SR_TEST_TOKEN": "test"}), patch.object(pilot_runner, "parser") as parser, contextlib.redirect_stdout(io.StringIO()):
                 parser.return_value.parse_args.return_value = args
                 self.assertEqual(pilot_runner.main(), 2)

@@ -9,6 +9,12 @@
     str w10, [x29, #16]
 .endm
 
+.global sr_target_fixture_guest_undefined
+sr_target_fixture_guest_undefined:
+    nop
+    brk #0x8021
+    .word 0x14001000
+
 // Real native helper bodies: no abstract callee and no synthetic memory delta.
 .global sr_target_fixture_native_helper
 sr_target_fixture_native_helper:
@@ -443,6 +449,54 @@ sr_target_fixture_tail:
     ldp x29, x30, [sp], #32
     b sr_target_fixture_function_stub
 .size sr_target_fixture_tail, .-sr_target_fixture_tail
+
+// Continuation labels are ordinary instruction addresses, without entry NOPs.
+.global sr_fc_fixture_add
+.set sr_fc_fixture_add, sr_target_fixture_native_helper+4
+.global sr_fc_fixture_mov
+.set sr_fc_fixture_mov, sr_target_fixture_native_fault+4
+
+// Keep the current SR frame and clobber the physical BL link before a
+// cross-owner continuation. The architectural return is in the SR frame.
+.macro sr_continuation_entry name, target
+.global \name
+\name:
+    sr_frame
+    bl .Lcontinuation_host_link
+    b \target
+.endm
+sr_continuation_entry sr_target_fixture_continuation_add, sr_fc_fixture_add
+sr_continuation_entry sr_target_fixture_continuation_mov, sr_fc_fixture_mov
+.Lcontinuation_host_link:
+    ret
+
+.global sr_target_fixture_continuation_bad_sp
+sr_target_fixture_continuation_bad_sp:
+    sr_frame
+    sub sp, sp, #16
+    b sr_fc_fixture_add
+.global sr_target_fixture_continuation_bad_link
+sr_target_fixture_continuation_bad_link:
+    sr_frame
+    mov w10, #0x1008
+    movk w10, #0x1400, lsl #16
+    b sr_fc_fixture_add
+
+.global sr_target_fixture_continuation_nested
+sr_target_fixture_continuation_nested:
+    sr_frame
+    sub w27, w27, #4
+    add x12, x28, w27, uxtw
+    str w10, [x12]
+    mov w10, #0x1008
+    movk w10, #0x1400, lsl #16
+    bl sr_target_fixture_continuation_add
+    add w0, w0, #1
+    add x12, x28, w27, uxtw
+    ldr w16, [x12]
+    add w27, w27, #4
+    ldp x29, x30, [sp], #32
+    ret
 
 .global sr_target_fixture_svc_import
 .type sr_target_fixture_svc_import, %function

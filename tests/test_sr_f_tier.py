@@ -33,6 +33,7 @@ from armport.sr_f_tier import (
 from armport.sr_template_core import TemplateInstance, TemplateResult
 from armport.sr_function import product_registry
 from armport.sr_memory_alignment import SR_MEMORY_ALIGNMENT_BRK
+from armport.sr_templates_ctl import SR_GUEST_UNDEFINED_BRK
 
 
 def _evidence(
@@ -174,13 +175,14 @@ class SrFTierTests(unittest.TestCase):
             _EncodingCache(limit=0)
 
     def test_alignment_fault_pc_data_is_never_masked_as_branch(self) -> None:
-        marker = 0xD4200000 | (SR_MEMORY_ALIGNMENT_BRK << 5)
-        words = (marker, 0x14001234, 0x14000002)
-        code = b"".join(word.to_bytes(4, "little") for word in words)
-        self.assertEqual(_branch_mask(code),
-                         bytes.fromhex("ffffffff ffffffff 000000fc"))
-        with self.assertRaises(InputError):
-            _branch_mask(marker.to_bytes(4, "little"))
+        for immediate in (SR_MEMORY_ALIGNMENT_BRK, SR_GUEST_UNDEFINED_BRK):
+            marker = 0xD4200000 | (immediate << 5)
+            words = (marker, 0x14001234, 0x14000002)
+            code = b"".join(word.to_bytes(4, "little") for word in words)
+            self.assertEqual(_branch_mask(code),
+                             bytes.fromhex("ffffffff ffffffff 000000fc"))
+            with self.assertRaises(InputError):
+                _branch_mask(marker.to_bytes(4, "little"))
         other_trap = (0xD4200000 | (1 << 5)).to_bytes(4, "little")
         self.assertEqual(_branch_mask(other_trap + words[2].to_bytes(4, "little")),
                          bytes.fromhex("ffffffff 000000fc"))

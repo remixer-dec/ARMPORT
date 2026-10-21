@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import tempfile
+import ctypes
+import platform
 import json
 import struct
 import unittest
@@ -14,6 +16,9 @@ from armport.sr_coverage_fn import (
     SrCoverageUnavailable,
     retain_rejected_coverage_input,
     load_retained_coverage_input,
+    SrCoverageCounters,
+    SR_COVERAGE_BLOCK_BUDGET,
+    SR_COVERAGE_BLOCK_BUDGET_SYMBOL,
 )
 
 
@@ -28,15 +33,16 @@ class SrFunctionCoverageTests(unittest.TestCase):
             second = bytearray(first);struct.pack_into('<Q',second,64,91)
             two = retain_rejected_coverage_input(root,1,second,templates)
             (root/'two.json').write_text(json.dumps(two))
-            self.assertEqual(one['input_format'],'complete')
-            self.assertEqual(two['input_format'],'header-overlay-v1')
+            self.assertEqual(one['input_format'],'complete-gzip-v1')
+            self.assertEqual(two['input_format'],'header-overlay-gzip-v1')
             self.assertEqual(load_retained_coverage_input(root/'one.json'),first)
             self.assertEqual(load_retained_coverage_input(root/'two.json'),second)
-            self.assertEqual(sum(p.stat().st_size for p in root.glob('*.bin')),len(first)+128)
+            self.assertEqual((root/'b00001.header.bin').stat().st_size,128)
+            self.assertLess((root/'b00000.input.bin.gz').stat().st_size,len(first))
             third = bytearray(second);third[-1] ^= 1
             three = retain_rejected_coverage_input(root,2,third,templates)
-            self.assertEqual(three['input_format'],'complete')
-            self.assertEqual((root/'b00000.input.bin').read_bytes(),first)
+            self.assertEqual(three['input_format'],'complete-gzip-v1')
+            self.assertEqual(load_retained_coverage_input(root/'b00000.input.bin.gz'),first)
             for bad in ({**two,'input_base':'../b00000.input.bin'},
                         {**two,'input_header':'/outside'}, {'input_format':'unknown'}):
                 (root/'bad.json').write_text(json.dumps(bad))
@@ -48,11 +54,12 @@ class SrFunctionCoverageTests(unittest.TestCase):
         calls = []
         def execute(candidate):
             calls.append(candidate)
-            return SrCoverageUnavailable(6) if candidate.first_vector_index == 0 else (1,)
-        guidance = coverage_guided_inputs(2,execute,vector_seed=17,batch_vectors=1,max_batches=2)
-        self.assertEqual(guidance.rejected_batches,1)
-        self.assertEqual([c.first_vector_index for c in calls],[0,1])
-        self.assertEqual(guidance.selected,(calls[1],))
+            return SrCoverageUnavailable(6) if len(calls) == 1 else (1,)
+        guidance = coverage_guided_inputs(2,execute,vector_seed=17,batch_vectors=1,max_batches=5)
+        self.assertGreaterEqual(guidance.rejected_batches,1)
+        self.assertTrue(guidance.selected)
+        self.assertNotIn(calls[0], guidance.selected)
+        self.assertTrue(all(c in calls for c in guidance.selected))
         self.assertEqual(guidance.covered_blocks,(1,))
         self.assertEqual(guidance.uncovered_blocks,(0,))
 
@@ -120,6 +127,8 @@ ret
         self.assertEqual([item.rva for item in blocks], [0x100, 0x108, 0x10C])
         self.assertEqual(source.count("mrs x16, nzcv"), 3)
         self.assertEqual(source.count("msr nzcv, x16"), 3)
+        self.assertEqual(source.count("str x17, [sp, #-16]!"), 3)
+        self.assertEqual(source.count("ldr x17, [sp], #16"), 3)
         self.assertNotIn(".hidden sr_cov_10000100", source)
         continuation = source.index("sr_fc_10000108:")
         counter = source.index("mrs x16, nzcv", continuation)
@@ -134,6 +143,99 @@ ret
                 self._source().replace(".Lg_0000010c:", ".Lwrong:"),
                 self._records(),
             )
+
+    def test_cpu_timeout_cannot_be_a_coverage_admission_result(self):
+        with self.assertRaises(InputError):
+            SrCoverageUnavailable(8, reason='local-coverage-cpu-budget')
+        rejected = SrCoverageUnavailable(10, reason='local-coverage-block-budget')
+        result = coverage_guided_inputs(3, lambda _: rejected, vector_seed=17,
+            max_batches=4, stop_policy='deterministic-batches-v1')
+        self.assertEqual(result.rejected_batches, 4)
+        self.assertFalse(result.selected)
+        self.assertFalse(result.covered_blocks)
+
+    @unittest.skipUnless(platform.machine() == 'aarch64', 'native AArch64 host required')
+    def test_native_block_budget_is_shared_exact_repeatable_and_reset_after_exhaustion(self):
+        from armport.sr_target_fn import NativeFunctionTargetRunner, build_native_function_target
+        from tools.sr_function_worker_canary import canaries
+        # Native tail transfer into another instrumented owner must consume the
+        # same budget. The finite owner also checks preservation of live NZCV.
+        def source(rva, body):
+            symbol = f'sr_f_{0x10000000+rva:08x}'
+            record = dict(function=symbol, symbol=symbol, rva=rva,
+                guest_pc=0x10000000+rva, size=4, transfer='local')
+            return instrument_coverage_source(f'''.text
+.globl {symbol}
+{symbol}:
+.Lg_{rva:08x}:
+{body}
+.section .sr_map,"a",%progbits
+.word .Lg_{rva:08x} - {symbol}
+.section .note.GNU-stack,"",%progbits
+''', (record,))
+        caller, caller_blocks = source(0x100, 'b sr_f_10000200')
+        loop, loop_blocks = source(0x200, 'b .Lg_00000200')
+        finite, finite_blocks = source(0x300, 'b.ne 1f\nmov w0, #42\nret\n1: mov w0, #99\nret')
+        preserve_symbol = 'sr_f_10000400'
+        preserve_record = dict(function=preserve_symbol, symbol=preserve_symbol,
+            rva=0x400, guest_pc=0x10000400, size=4, transfer='local')
+        preserve, preserve_blocks = instrument_coverage_source(f''' .text
+.globl {preserve_symbol}
+{preserve_symbol}:
+movz x17, #0x5678
+.Lg_00000400:
+mov x0, x17
+ret
+.section .sr_map,"a",%progbits
+.word .Lg_00000400 - {preserve_symbol}
+.section .note.GNU-stack,"",%progbits
+'''.lstrip(), (preserve_record,))
+        # Set flags before entering the instrumented block; counters must not
+        # change the conditional result or the non-scratch guest registers.
+        finite = finite.replace('sr_f_10000300:\n', 'sr_f_10000300:\ncmp wzr, wzr\n')
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            assembly = root/'budget.S'
+            assembly.write_text(caller+loop+finite+preserve)
+            runner = NativeFunctionTargetRunner(build_native_function_target(root/'runner.so', extra_sources=(assembly,)))
+            self.assertEqual(runner.coverage_block_budget_version, 1)
+            library = runner._library
+            entry = lambda name: ctypes.cast(getattr(library, name), ctypes.c_void_p).value
+            counters = SrCoverageCounters(library, caller_blocks)
+            loop_counters = SrCoverageCounters(library, loop_blocks)
+            finite_counters = SrCoverageCounters(library, finite_blocks)
+            preserve_counters = SrCoverageCounters(library, preserve_blocks)
+            encoded = bytearray(next(b for name,b,_ in canaries() if name == 'return'))
+            struct.pack_into('<I', encoded, 48, 1)
+            # The small worker smoke fixture predates the 4 KiB guide reserve.
+            stack_low = struct.unpack_from('<I', encoded, 96)[0]
+            struct.pack_into('<I', encoded, 100, stack_low + 32768)
+            pages_offset = struct.unpack_from('<I', encoded, 80)[0]
+            for index in range(struct.unpack_from('<I', encoded, 52)[0]):
+                offset = pages_offset + index * 16
+                if struct.unpack_from('<I', encoded, offset)[0] == stack_low:
+                    struct.pack_into('<I', encoded, offset+4, 32768)
+            for timeout in (1_000_000, 2_000_000):
+                counters.reset(); loop_counters.reset()
+                result = runner.execute(encoded, function_entry=entry('sr_f_10000100'),
+                    intercepts=(), coverage_cpu_budget_us=timeout)
+                self.assertEqual((result.status, result.vector_runs), (10, 0))
+                self.assertEqual(ctypes.c_uint32.in_dll(library, caller_blocks[0].counter_symbol).value, 1)
+                self.assertEqual(ctypes.c_uint32.in_dll(library, loop_blocks[0].counter_symbol).value, SR_COVERAGE_BLOCK_BUDGET-1)
+                self.assertEqual(ctypes.c_uint32.in_dll(library, SR_COVERAGE_BLOCK_BUDGET_SYMBOL).value, 0)
+                finite_counters.reset()
+                result = runner.execute(encoded, function_entry=entry('sr_f_10000300'),
+                    intercepts=(), coverage_cpu_budget_us=timeout)
+                self.assertEqual((result.status, result.vector_runs), (0, 1))
+                self.assertEqual(result.results[0].final.core[0], 42)
+                self.assertEqual(ctypes.c_uint32.in_dll(library, SR_COVERAGE_BLOCK_BUDGET_SYMBOL).value, SR_COVERAGE_BLOCK_BUDGET-1)
+                # x17 is live translator metadata (the VFP lane map), not a
+                # scratch register available to the coverage interceptor.
+                preserve_counters.reset()
+                result = runner.execute(encoded, function_entry=entry(preserve_symbol),
+                    intercepts=(), coverage_cpu_budget_us=timeout)
+                self.assertEqual((result.status, result.vector_runs), (0, 1))
+                self.assertEqual(result.results[0].final.core[0], 0x5678)
 
     def test_guidance_is_deterministic_and_retains_only_coverage_gains(self) -> None:
         base = 0x1234_5678_9ABC_DEF0

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import re
+import multiprocessing
+import os
 import struct
 import shutil
 import subprocess
 import tempfile
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final
@@ -28,7 +31,10 @@ from .io import (
 )
 from .sr_coverage_fn import iter_map_groups
 from .sr_contract import get_sr_contract
-from .sr_decode import UnsupportedEncoding
+from .sr_decode import Mem, Reg, UnsupportedEncoding
+from .sr_aarch64_literals import local_literal_references, mapping_data_ranges
+from .sr_fp_status_proof import audit_status_batches, normalize_status_bytes
+from .sr_fp_liveness import FP_STATUS_LIVENESS_RULES
 from .sr_function import (
     CATCH_POP_LINES,
     LONG_BRANCH_GUEST_BYTES,
@@ -41,7 +47,7 @@ from .sr_function import (
     _Resolver,
 )
 from .sr_template_core import TemplateContext, TemplateInstance, trap_immediate
-from .sr_templates_ctl import ControlUnsupported, bind_control, control_template
+from .sr_templates_ctl import ControlUnsupported, bind_control, control_template, decode_instance
 
 
 SR_STRUCTURAL_SCHEMA_VERSION: Final = 2
@@ -77,6 +83,9 @@ _PRODUCT_PREFIX_TRANSFERS: Final = frozenset(
 )
 _R_AARCH64_JUMP26: Final = 282
 _R_AARCH64_CALL26: Final = 283
+_R_AARCH64_ADR_PREL_PG_HI21: Final = 275
+_R_AARCH64_LDST64_ABS_LO12_NC: Final = 286
+_R_AARCH64_LDST128_ABS_LO12_NC: Final = 299
 _ALLOWED_EXTERNAL = re.compile(
     r"^(?:sr_f_[0-9a-f]{8}|sr_fc_[0-9a-f]{8}|sr_thunk_[A-Za-z0-9_.$]+|"
     r"sr_dispatch_[A-Za-z0-9_.$]+|sr_resume|sr_svc|sr_setjmp)$"
@@ -168,16 +177,280 @@ def _instruction_map_contract(
     return _InstructionMapContract(str(product), int(summary["mapped_pcs"]))
 
 
+def _verify_structural_function(task, context):
+    """Audit one independent function; return evidence without publishing it."""
+    (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment) = context
+    violations = _Violations()
+    f_missing_required = f_held_out = f_checked = mapped_pcs = object_count = 0
+    function_records = []
+    promotable_functions = set()
+    batch_counts = Counter()
+    for symbol, records in (task,):
+        function_id = str(records[0].get("function", ""))
+        function = functions_by_id.get(function_id)
+        if function is None:
+            violations.add("unknown_function", function_id, symbol)
+            continue
+        object_count += 1
+        mapped_pcs += len(records)
+        expected = tuple(pc.rva for pc in function.pcs)
+        actual = tuple(int(record["rva"]) for record in records)
+        if actual != expected:
+            violations.add("pc_map_order", function_id, symbol)
+        source_path = emit_library / "functions" / f"{symbol}.s"
+        object_path = source_path.with_suffix(".o")
+        if not source_path.is_file() or not object_path.is_file():
+            violations.add("missing_object", function_id, symbol)
+            continue
+        source = source_path.read_text(encoding="utf-8")
+        for index, record in enumerate(records[:-1]):
+            if record.get("transfer") == "setjmp":
+                function.catch_pads.setdefault(int(records[index + 1]["rva"]), "setjmp")
+        private_targets = (frozenset(local_subroutine_targets(resolver, function))
+                           if any(record.get('transfer') in {'local_call', 'local_subroutine_return'}
+                                  for record in records) else frozenset())
+        text, spans = _audit_object(
+            object_path, records, entries_by_function.get(function_id, ()),
+            violations, function_id, function, library.image_base,
+            instruction_map_product=map_contract.product,
+            local_subroutines=bool(private_targets),
+        )
+        product_bindings = _audit_transfer_rules(
+            function, records, source, violations,
+            product_entries=product_entries,
+            require_product_bindings=True,
+            local_subroutines=private_targets,
+            tail_targets=tail_targets,
+        )
+        source_pcs = {pc.rva: pc for pc in function.pcs}
+        for record in records:
+            if record.get('vfp_alignment') is not None and (
+                    record['vfp_alignment'] != 'host' or vfp_alignment is None
+                    or vfp_alignment.get('policy') != 'host'):
+                violations.add('vfp_alignment', function_id, 'undeclared alignment policy')
+            if record.get('vfp_alignment') == 'host':
+                from .sr_vfp_alignment import literal_vfp_alignment_proved
+                source_pc = source_pcs.get(record.get('rva'))
+                proved = False
+                if source_pc is not None:
+                    guest_pc = library.image_base + source_pc.rva
+                    try:
+                        instruction = decode_instance(TemplateInstance(
+                            source_pc.isa, source_pc.encoding, source_pc.it_cond, {}), guest_pc)
+                        proved = literal_vfp_alignment_proved(instruction, guest_pc)
+                    except UnsupportedEncoding:
+                        pass
+                if not proved:
+                    violations.add('vfp_alignment', function_id, 'unproved instruction-local alignment')
+            lazy_rule = record.get('fp_status_liveness')
+            if lazy_rule is not None and (fp_liveness is None
+                    or fp_liveness.get('decision') != 'PROVED'
+                    or lazy_rule not in FP_STATUS_LIVENESS_RULES):
+                violations.add('fp_status_liveness', function_id, 'undeclared lazy status body')
+            lowering = record.get('engine_lowering')
+            if lowering is not None and (
+                    engine_summary is None
+                    or not isinstance(lowering, Mapping)
+                    or lowering.get('version') != engine_summary.get('version')
+                    or 'retained-status-batch' in lowering.get('rules', ())
+                    or 'fp_status_batch' in record
+                ):
+                violations.add('engine_contract', function_id,
+                               'undeclared or nonlocal state in independent PC body')
+            region = record.get('engine_region')
+            if region is not None:
+                from .sr_engine_observation import cold_extent
+                try:
+                    cold_extent(record)
+                    valid_cold = True
+                except (InputError, TypeError, KeyError):
+                    valid_cold = False
+                if (not isinstance(region, Mapping) or engine_summary is None
+                        or engine_summary.get('version') != 'region-v2'
+                        or not valid_cold
+                        or not region.get('entry_rva', -1) <= record['rva'] <= region.get('last_rva', -1)):
+                    violations.add('engine_region', function_id, 'invalid cold PC entry')
+                if isinstance(region, Mapping) and 'observation_offset' in region:
+                    from .sr_engine_observation import observation_records
+                    try:
+                        observation_records(record)
+                        following = source_pcs[region['observation_rva']]
+                        if (following.rva != region['last_rva']+4
+                                or following.isa != region['observation_isa']
+                                or following.size != region['observation_size']
+                                or not isinstance(lowering, Mapping)
+                                or not {'native-simd-expression', 'atomic-simd-dag', 'adjacent-memory'}.intersection(
+                                    lowering.get('rules', ()))):
+                            raise ValueError('source observation point differs')
+                    except (InputError, ValueError, StopIteration, KeyError, TypeError):
+                        violations.add('engine_observation', function_id, 'invalid atomic observation point')
+        status_batches, batch_error = audit_status_batches(
+            function, records, entries_by_function.get(function_id, ()), f_records,
+            library.image_base, enabled=batching_enabled,
+        )
+        if batch_error:
+            violations.add('fp_status_batch', function_id, batch_error)
+        if status_batches:
+            batch_counts['deferred_commits'] += len(status_batches)
+            batch_counts['guarded_runs'] += sum(row['first'] for row in status_batches.values())
+            batch_counts['functions'] += 1
+        if status_batches or any(
+            record.get('engine_lowering') is not None
+            or record.get('fp_status_liveness') is not None
+            or record.get('vfp_alignment') is not None
+            or bool(record.get('peephole', {}).get('rewritten'))
+            or record.get('transfer') in {'local_call', 'local_subroutine_return',
+                                         'dispatch_jump_or_return', 'tail', 'jump_table', 'return'}
+            for record in records
+        ):
+            _audit_binding_object_bytes(source_path, object_path, output_dir, violations, function_id)
+        function_byte_complete = f_records is not None
+        if f_records is not None:
+            for pc, record in zip(function.pcs, records, strict=False):
+                qualified = f_records.get(pc.rva)
+                engine_lowered = (
+                    isinstance(record.get('engine_lowering'), Mapping)
+                    and record['engine_lowering'].get('version') in {'instruction-v2', 'region-v2'}
+                )
+                body_rewritten = (
+                    engine_lowered
+                    or record.get('fp_status_liveness') is not None
+                    or record.get('vfp_alignment') is not None
+                    or (
+                        isinstance(record.get('peephole'), Mapping)
+                        and bool(record['peephole'].get('rewritten'))
+                    )
+                )
+                if qualified is None:
+                    function_byte_complete = False
+                    if (_missing_f_tier_disposition(record) == "held_out_fallback"
+                            or body_rewritten):
+                        f_held_out += 1
+                    else:
+                        f_missing_required += 1
+                    continue
+                instance = qualified.get("instance", {})
+                if (
+                    instance.get("isa"), instance.get("encoding"), instance.get("it_cond")
+                ) != (pc.isa, pc.encoding.hex(), pc.it_cond):
+                    violations.add("f_tier_instance", function_id, f"rva=0x{pc.rva:x}")
+                    function_byte_complete = False
+                    continue
+                start, end = int(record["host_start"]), int(record["host_end"])
+                if not _qualified_bytes_match(
+                    text[start:end], qualified, record,
+                    catch_owner=function.catch_owner,
+                    product_binding_verified=pc.rva in product_bindings,
+                    fp_status_batch_verified=pc.rva in status_batches,
+                ):
+                    function_byte_complete = False
+                    if body_rewritten:
+                        # An optimizer deliberately changes the local body.
+                        # Keep its old F-tier bytes as provenance, but hold the
+                        # PC out of S-tier until source replay promotes the
+                        # owning function.  Unrelated byte mismatches remain
+                        # hard structural failures.
+                        f_held_out += 1
+                    elif _relocated_tail_binding_disposition(
+                        text[start:end], qualified, record,
+                        product_binding_verified=pc.rva in product_bindings,
+                    ):
+                        # The old ledger qualified function-entry padding for
+                        # a tail PC whose host range moved after folding.  The
+                        # verified tail binding remains provenance-only until
+                        # source replay requalifies the owner.
+                        f_held_out += 1
+                    elif _verified_return_rewrite_disposition(
+                        record, product_binding_verified=pc.rva in product_bindings,
+                    ):
+                        # Runtime return checks were rebuilt while retaining a
+                        # verified transfer binding; replay owns promotion.
+                        f_held_out += 1
+                    elif _verified_pc_load_rewrite_disposition(
+                        pc, product_binding_verified=pc.rva in product_bindings,
+                    ):
+                        # Alignment checks changed the value body. Its complete
+                        # current control binding was checked above; the old
+                        # byte ledger cannot promote it. Source replay must
+                        # requalify the owning function.
+                        f_held_out += 1
+                    else:
+                        violations.add("qualified_bytes", function_id, f"rva=0x{pc.rva:x}")
+                else:
+                    f_checked += 1
+        if function_byte_complete:
+            promotable_functions.add(function_id)
+        function_records.append({
+            "schema_version": SR_STRUCTURAL_SCHEMA_VERSION,
+            "library": library.name,
+            "function_id": function_id,
+            "entry": library.image_base + function.entries[0][0],
+            "exact_pcs": len(records),
+            "object": object_path.name,
+            "structural_status": "PASS",
+            "byte_identity_status": (
+                "PASS" if function_byte_complete else "HELD_OUT_OR_INCOMPLETE"
+            ),
+        })
+    return (violations, object_count, mapped_pcs, f_missing_required, f_held_out,
+            f_checked, batch_counts, function_records, promotable_functions)
+
+
+_structural_worker_context = None
+
+
+def _initialize_structural_worker(context):
+    global _structural_worker_context
+    _structural_worker_context = context
+
+
+def _structural_worker(task):
+    return _verify_structural_function(task, _structural_worker_context)
+
+
+def _structural_results(groups, context, workers):
+    """Bound in-flight records and merge in the original map order.
+
+    Fork inherits immutable indexes once on the supported Linux host. Workers
+    modify only their own function's inferred catch pads. Ledgers, counters and
+    publication stay in the parent; every worker failure propagates.
+    """
+    if workers == 1:
+        for task in groups:
+            yield task, _verify_structural_function(task, context)
+        return
+    with ProcessPoolExecutor(max_workers=workers,
+            mp_context=multiprocessing.get_context('fork'),
+            initializer=_initialize_structural_worker, initargs=(context,)) as pool:
+        pending = deque()
+        iterator = iter(groups)
+        for _ in range(workers * 2):
+            task = next(iterator, None)
+            if task is None:
+                break
+            pending.append((task, pool.submit(_structural_worker, task)))
+        while pending:
+            task, future = pending.popleft()
+            yield task, future.result()
+            following = next(iterator, None)
+            if following is not None:
+                pending.append((following, pool.submit(_structural_worker, following)))
+
+
 def verify_structural_library(
     library: EmitLibrary,
     emit_library: Path,
     output_dir: Path,
     *,
     f_tier: Path | None = None,
+    workers: int = 1,
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
 ) -> dict[str, Any]:
     """Verify B1 objects; publish S-tier only with complete SR-A9 bytes."""
 
+    if type(workers) is not int or workers < 1:
+        raise InputError("SR_B2_WORKERS: worker count must be positive")
+    workers = min(workers, len(os.sched_getaffinity(0)))
     output_dir = output_dir.resolve()
     if output_dir.exists() and any(output_dir.iterdir()):
         raise InputError(f"SR_B2_OUTPUT: output namespace is not empty: {output_dir}")
@@ -196,6 +469,43 @@ def verify_structural_library(
     map_contract = _instruction_map_contract(
         emit_library, library.name, len(functions),
     )
+    summary_path = emit_library / 'emit-summary.json'
+    fp_liveness = read_json(summary_path).get('fp_status_liveness') if summary_path.is_file() else None
+    vfp_alignment = read_json(summary_path).get('vfp_alignment') if summary_path.is_file() else None
+    from .sr_vfp_alignment import VFP_ALIGNMENT_CONTRACT
+    if vfp_alignment is not None and (not isinstance(vfp_alignment, Mapping)
+            or vfp_alignment.get('policy') != 'host' or vfp_alignment.get('qualification') != 'REQUIRED'
+            or vfp_alignment.get('contract') != VFP_ALIGNMENT_CONTRACT):
+        raise InputError('SR_B2_ALIGNMENT: unsupported alignment policy')
+    if fp_liveness is not None:
+        from .sr_fp_liveness import library_status_proof
+        expected_liveness = library_status_proof(functions, library.source, library.image_base)
+        if fp_liveness != expected_liveness:
+            raise InputError('SR_B2_FP_LIVENESS: decoded library reader proof differs')
+    engine_summary = read_json(summary_path).get('engine_lowering') if summary_path.is_file() else None
+    if engine_summary is not None:
+        from .sr_engine_lowering import lowering_contract
+        expected_contract = lowering_contract(engine_summary.get('version'))
+        if (engine_summary.get('version') not in {'instruction-v2', 'region-v2'}
+                or engine_summary.get('contract') != expected_contract):
+            raise InputError('SR_B2_ENGINE_CONTRACT_REQUIRED: unsupported engine lowering contract')
+    batch_summary = (read_json(summary_path).get('fp_status_batching')
+                     if summary_path.is_file() else None)
+    # A v1 declaration is emitted for every instruction-v2 library so the
+    # summary schema stays stable.  It only enables the source-byte proof when
+    # the emitter actually retained at least one guarded run.  Treating an
+    # all-zero declaration as enabled would force every ordinary function to
+    # provide an F-tier ledger even though no status batch exists.
+    batching_enabled = (
+        isinstance(batch_summary, Mapping)
+        and batch_summary.get('version') == 'v1'
+        and any(int(batch_summary.get(key, 0) or 0) > 0
+                for key in ('deferred_commits', 'guarded_runs', 'functions'))
+    )
+    if (batch_summary is not None
+            and (not isinstance(batch_summary, Mapping)
+                 or batch_summary.get('version') != 'v1')):
+        raise InputError('SR_B2_INPUT: invalid FP status batching declaration')
     output_dir.mkdir(parents=True, exist_ok=True)
     violations = _Violations()
     functions_by_id = {item.function_id: item for item in functions}
@@ -225,98 +535,37 @@ def verify_structural_library(
     promotable_functions: set[str] = set()
     mapped_pcs = 0
     object_count = 0
+    batch_counts = Counter()
     owners_by_rva: dict[int, set[str]] = defaultdict(set)
-    _structural_progress(progress_callback, "objects", 0, len(functions))
-    for symbol, records in iter_map_groups(emit_library / "sr-map.jsonl.gz"):
+    _structural_progress(progress_callback, "objects", 0, len(functions), workers=workers)
+    context = (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment)
+    groups = iter_map_groups(emit_library / "sr-map.jsonl.gz")
+    for (symbol, records), result in _structural_results(groups, context, workers):
         function_id = str(records[0].get("function", ""))
         records_by_function[function_id] = tuple(records)
-        function = functions_by_id.get(function_id)
-        if function is None:
-            violations.add("unknown_function", function_id, symbol)
-            continue
-        object_count += 1
-        mapped_pcs += len(records)
-        expected = tuple(pc.rva for pc in function.pcs)
-        actual = tuple(int(record["rva"]) for record in records)
-        if actual != expected:
-            violations.add("pc_map_order", function_id, symbol)
-        for record in records:
-            owners_by_rva[int(record["rva"])].add(function_id)
-        source_path = emit_library / "functions" / f"{symbol}.s"
-        object_path = source_path.with_suffix(".o")
-        if not source_path.is_file() or not object_path.is_file():
-            violations.add("missing_object", function_id, symbol)
-            continue
-        source = source_path.read_text(encoding="utf-8")
-        for index, record in enumerate(records[:-1]):
-            if record.get("transfer") == "setjmp":
-                function.catch_pads.setdefault(int(records[index + 1]["rva"]), "setjmp")
-        private_targets = (frozenset(local_subroutine_targets(resolver, function))
-                           if any(record.get('transfer') in {'local_call', 'local_subroutine_return'}
-                                  for record in records) else frozenset())
-        text, spans = _audit_object(
-            object_path, records, entries_by_function.get(function_id, ()),
-            violations, function_id, function, library.image_base,
-            instruction_map_product=map_contract.product,
-            local_subroutines=bool(private_targets),
-        )
-        product_bindings = _audit_transfer_rules(
-            function, records, source, violations,
-            product_entries=product_entries,
-            require_product_bindings=True,
-            local_subroutines=private_targets,
-            tail_targets=tail_targets,
-        )
-        if any(record.get('transfer') in {'local_call', 'local_subroutine_return',
-                                         'dispatch_jump_or_return', 'tail'} for record in records):
-            _audit_binding_object_bytes(source_path, object_path, output_dir, violations, function_id)
-        function_byte_complete = f_records is not None
-        if f_records is not None:
-            for pc, record in zip(function.pcs, records, strict=False):
-                qualified = f_records.get(pc.rva)
-                if qualified is None:
-                    function_byte_complete = False
-                    if _missing_f_tier_disposition(record) == "held_out_fallback":
-                        f_held_out += 1
-                    else:
-                        f_missing_required += 1
-                    continue
-                instance = qualified.get("instance", {})
-                if (
-                    instance.get("isa"), instance.get("encoding"), instance.get("it_cond")
-                ) != (pc.isa, pc.encoding.hex(), pc.it_cond):
-                    violations.add("f_tier_instance", function_id, f"rva=0x{pc.rva:x}")
-                    function_byte_complete = False
-                    continue
-                start, end = int(record["host_start"]), int(record["host_end"])
-                if not _qualified_bytes_match(
-                    text[start:end], qualified, record,
-                    catch_owner=function.catch_owner,
-                    product_binding_verified=pc.rva in product_bindings,
-                ):
-                    violations.add("qualified_bytes", function_id, f"rva=0x{pc.rva:x}")
-                    function_byte_complete = False
-                else:
-                    f_checked += 1
-        if function_byte_complete:
-            promotable_functions.add(function_id)
-        function_records.append({
-            "schema_version": SR_STRUCTURAL_SCHEMA_VERSION,
-            "library": library.name,
-            "function_id": function_id,
-            "entry": library.image_base + function.entries[0][0],
-            "exact_pcs": len(records),
-            "object": object_path.name,
-            "structural_status": "PASS",
-            "byte_identity_status": (
-                "PASS" if function_byte_complete else "HELD_OUT_OR_INCOMPLETE"
-            ),
-        })
+        if function_id in functions_by_id:
+            for record in records:
+                owners_by_rva[int(record["rva"])].add(function_id)
+        (local_violations, count, pcs, missing, held_out, checked,
+         batches, verified_functions, promotable) = result
+        violations.counts.update(local_violations.counts)
+        remaining = violations.limit - len(violations.first)
+        violations.first.extend(local_violations.first[:remaining])
+        object_count += count
+        mapped_pcs += pcs
+        f_missing_required += missing
+        f_held_out += held_out
+        f_checked += checked
+        batch_counts.update(batches)
+        function_records.extend(verified_functions)
+        promotable_functions.update(promotable)
         if object_count % 128 == 0 or object_count == len(functions):
-            _structural_progress(
-                progress_callback, "objects", object_count, len(functions),
-            )
+            _structural_progress(progress_callback, "objects", object_count,
+                                 len(functions), workers=workers)
 
+    if batching_enabled and any(batch_summary.get(key) != batch_counts[key]
+                               for key in ('deferred_commits', 'guarded_runs', 'functions')):
+        violations.add('fp_status_batch_summary', library.name, 'source-derived counts differ')
     _audit_shared_tail_owners(library, owners_by_rva, violations)
     if object_count != len(functions):
         violations.add("function_count", library.name, f"{object_count}/{len(functions)}")
@@ -399,7 +648,7 @@ def verify_structural_library(
         "promotion": summary["promotion"],
     })
     write_json(output_dir / "sr-b2-summary.json", summary)
-    _structural_progress(progress_callback, "complete", len(functions), len(functions))
+    _structural_progress(progress_callback, "complete", len(functions), len(functions), workers=workers)
     return summary
 
 
@@ -408,6 +657,8 @@ def _structural_progress(
     phase: str,
     completed: int,
     total: int,
+    *,
+    workers: int = 1,
 ) -> None:
     if callback is None:
         return
@@ -420,8 +671,8 @@ def _structural_progress(
             "total_progress_all_tasks": progress,
             "items_completed": completed,
             "items_total": total,
-            "cpus_active": 1,
-            "cpus_total": 1,
+            "cpus_active": min(workers, max(0, total - completed)),
+            "cpus_total": workers,
         })
     except Exception:
         pass
@@ -465,6 +716,7 @@ def _audit_object(
                           if section.name == ".text")
         relocation_offsets: set[int] = set()
         text_relocations: list[tuple[int, int, str]] = []
+        local_data_relocations: list[tuple[int, int, str, int, str, int]] = []
         eh_relocations: list[tuple[int, int, int]] = []
         for section in elf.iter_sections():
             if not isinstance(section, RelocationSection):
@@ -486,9 +738,9 @@ def _audit_object(
                 relocation_offset = int(relocation["r_offset"])
                 relocation_offsets.add(relocation_offset)
                 symbol = linked.get_symbol(relocation["r_info_sym"])
-                text_relocations.append((
-                    relocation_offset, int(relocation["r_info_type"]), symbol.name,
-                ))
+                addend = int(relocation["r_addend"]) if section.is_RELA() else 0
+                relocation_type = int(relocation["r_info_type"])
+                text_relocations.append((relocation_offset, relocation_type, symbol.name))
                 if (catch_owner and eh_index is not None and symbol["st_shndx"] == eh_index
                         and symbol["st_info"]["type"] == "STT_SECTION"):
                     continue
@@ -498,10 +750,28 @@ def _audit_object(
                                                         int(relocation['r_info_type']),
                                                         int(relocation['r_addend']))):
                     continue
-                if not _ALLOWED_EXTERNAL.fullmatch(symbol.name):
-                    violations.add("external_branch", function_id, symbol.name or "<anonymous>")
-        data_offsets = _mapping_data_offsets(symtab, len(text))
+                if symbol.name == 'sr_rt_region_cache_enabled':
+                    owner = next((row for row in records if row.get('engine_region')
+                                  and row['rva'] == row['engine_region']['entry_rva']
+                                  and int(row['host_start']) <= relocation_offset < int(row['host_start'])+8), None)
+                    if (owner is not None and (relocation_offset-int(owner['host_start']),
+                            int(relocation['r_info_type'])) in {(0, 311), (4, 312)}
+                            and int(relocation['r_addend']) == 0):
+                        continue
+                local_data_relocations.append((relocation_offset, relocation_type,
+                    symbol.name, int(symbol["st_shndx"]) if isinstance(symbol["st_shndx"], int)
+                    and section.is_RELA() else -1, symbol["st_info"]["type"], addend))
+        data_ranges = mapping_data_ranges(symtab.iter_symbols(), text_index, len(text))
+        data_offsets = {offset for start, end in data_ranges for offset in range(start, end, 4)}
         eh_data = eh_section.data() if eh_section is not None else None
+    literal_references = local_literal_references(
+        text, local_data_relocations, text_index, data_ranges, register=16)
+    for relocation_offset, relocation_type, symbol_name, symbol_section, symbol_type, addend in local_data_relocations:
+        if _ALLOWED_EXTERNAL.fullmatch(symbol_name):
+            continue
+        if (relocation_offset, relocation_type) in literal_references:
+            continue
+        violations.add("external_branch", function_id, symbol_name or "<anonymous>")
     if catch_owner != (eh_data is not None):
         violations.add("catch_table", function_id, path.name)
     elif catch_owner:
@@ -511,6 +781,7 @@ def _audit_object(
     if map_data is not None and len(map_data) != 20 * len(records):
         violations.add("map_section_size", function_id, path.name)
     spans: list[tuple[int, int]] = []
+    cold_spans: list[tuple[int, int]] = []
     previous_end = 0
     for index, record in enumerate(records):
         if function is not None and record.get("guest_pc") != (
@@ -524,6 +795,19 @@ def _audit_object(
             continue
         previous_end = end
         spans.append((start, end))
+        region = record.get('engine_region')
+        if isinstance(region, Mapping) and region.get('outlined') is True:
+            from .sr_engine_observation import cold_extent
+            try:
+                cold_start, cold_end = cold_extent(record)
+            except (InputError, KeyError, TypeError):
+                violations.add('engine_region', function_id, f'invalid cold span=record={index}')
+            else:
+                if (cold_start < 0 or cold_start % 4 or cold_end % 4
+                        or cold_end > len(text) or cold_end <= cold_start):
+                    violations.add('engine_region', function_id, f'cold span out of object=record={index}')
+                else:
+                    cold_spans.append((cold_start, cold_end))
         if map_data is not None and 20 * index + 20 <= len(map_data):
             (guest, isa, size, reserved0, reserved1, embedded_start,
              embedded_end, hash_prefix) = struct.unpack_from(
@@ -542,12 +826,17 @@ def _audit_object(
             ):
                 violations.add("embedded_map", function_id, f"record={index}")
 
+    all_spans = sorted((*spans, *cold_spans))
+    for previous, current in zip(all_spans, all_spans[1:]):
+        if current[0] < previous[1]:
+            violations.add('host_range_overlap', function_id,
+                           f'offset=0x{current[0]:x}')
     _audit_product_transfer_relocations(
         text, records, spans, text_relocations, violations, function_id,
     )
 
     allowed = bytearray(len(text))
-    for start, end in spans:
+    for start, end in all_spans:
         allowed[start:end] = b"\x01" * (end - start)
     for entry in entries:
         symbol_name = entry.get("symbol")
@@ -593,7 +882,7 @@ def _audit_object(
             target < 0 or target >= len(text) or target % 4 or target in data_offsets
         ):
             violations.add("branch_target", function_id, f"offset=0x{offset:x}")
-    return text, tuple(spans)
+    return text, tuple(all_spans)
 
 
 def _audit_pad_table(
@@ -636,18 +925,25 @@ def _audit_pad_table(
         violations.add("catch_table", function_id, "relocations")
 
 
-def _mapping_data_offsets(symtab: SymbolTableSection, text_size: int) -> set[int]:
-    markers = sorted(
-        (int(symbol["st_value"]), symbol.name)
-        for symbol in symtab.iter_symbols()
-        if symbol.name in {"$x", "$d"} and symbol["st_shndx"] != "SHN_UNDEF"
-    )
-    result: set[int] = set()
-    for index, (start, kind) in enumerate(markers):
-        end = markers[index + 1][0] if index + 1 < len(markers) else text_size
-        if kind == "$d":
-            result.update(range(start, end, 4))
-    return result
+def _local_literal_relocation(
+    text: bytes, offset: int, relocation_type: int, symbol_section: int,
+    text_section: int, symbol_type: str, addend: int, data_offsets: set[int],
+    relocations: Sequence[tuple[int, int, str, int, str, int]],
+) -> bool:
+    """Single-reference adapter for callers with word-based data coordinates."""
+    ranges = []
+    for point in sorted(data_offsets):
+        if ranges and ranges[-1][1] == point:
+            ranges[-1] = (ranges[-1][0], point+4)
+        else:
+            ranges.append((point, point+4))
+    requested = (offset, relocation_type)
+    if (symbol_section != text_section or symbol_type != 'STT_SECTION'
+            or not any(row[0:2] == requested and row[3:] == (symbol_section, symbol_type, addend)
+                       for row in relocations)):
+        return False
+    return requested in local_literal_references(
+        text, relocations, text_section, ranges, register=16)
 
 
 def _direct_branch_target(word: int, offset: int) -> int | None:
@@ -759,6 +1055,24 @@ def _audit_product_transfer_relocations(
         elif transfer == 'local_subroutine_return':
             valid = not local_relocations
         elif transfer == "local":
+            # A regional entry can itself be a guest branch. Its independently
+            # bound enable guard has GOT relocations before the local transfer.
+            region = record.get('engine_region', {})
+            guard_relocations = [
+                (start, 311, 'sr_rt_region_cache_enabled'),
+                (start + 4, 312, 'sr_rt_region_cache_enabled'),
+            ]
+            if (isinstance(region, Mapping)
+                    and region.get('entry_rva') == rva
+                    and region.get('control_flow') is True
+                    and region.get('outlined') is True
+                    and local_relocations == guard_relocations
+                    and end - start >= 16):
+                words = struct.unpack_from('<III', text, start)
+                if (words[0] & 0x9F00001F == 0x9000000B
+                        and words[1] & 0xFFC003FF == 0xF940016B
+                        and words[2] == 0xB940016B):
+                    local_relocations = []
             targets = [
                 _direct_branch_target(
                     int.from_bytes(text[offset:offset + 4], "little"), offset,
@@ -910,20 +1224,76 @@ def _expected_product_control_lines(
                               *exit_lines, 'b sr_dispatch_jump')
         else:
             transfer_lines = (*exit_lines, 'b sr_dispatch_jump')
+    elif transfer == 'return':
+        if (local_subroutines or rva not in function.returns
+                or template.static_target is not None or template.links):
+            return None
+        check = ('ldr w17, [x29, #16]', 'eor w17, w17, w16')
+        exit_lines = (*(() if not function.catch_owner else CATCH_POP_LINES),
+                      'ldp x29, x30, [sp], #32', 'ret')
+        if long_function:
+            ok = f'.Lsr_ret_ok_{rva:08x}'
+            transfer_lines = (*check, f'cbz w17, {ok}',
+                f"brk #{trap_immediate('SR_RET_MISMATCH', get_sr_contract())}",
+                f'.word 0x{guest:08x}', ok+':', *exit_lines)
+        else:
+            transfer_lines = (*check, f'cbnz w17, .Lsr_ret_mismatch_{rva:08x}', *exit_lines)
     elif transfer == 'local_subroutine_return':
         if (not local_subroutines or rva not in function.returns or function.catch_owner
                 or template.static_target is not None or template.links):
             return None
         transfer_lines = _expected_private_return_lines(rva, guest)
+    elif transfer == 'jump_table':
+        from .sr_jump_tables import LINEAR_JUMP_TABLE_MAX_TARGETS, balanced_jump_dispatch
+        if rva not in function.jump_tables or template.static_target is not None or template.links:
+            return None
+        targets = sorted(set(function.jump_tables[rva]))
+        if not set(targets) <= labels:
+            return None
+        image_base = (guest-rva) & 0xffffffff
+        thumb = int(pc.isa != 'A32')
+        failure = f'.Lsr_trap_sr_jt_range_{guest:08x}'
+        if len(targets) > LINEAR_JUMP_TABLE_MAX_TARGETS:
+            rules = record.get('engine_lowering', {}).get('rules', ())
+            transfer_lines = balanced_jump_dispatch(
+                [(((image_base+target) & 0xffffffff) | thumb, target) for target in targets],
+                prefix=f'.Lsr_jt_{rva:08x}', failure=failure,
+                compact='compact-dispatch-planner' in rules)
+        else:
+            dispatch = []
+            for index, target in enumerate(targets):
+                address = ((image_base+target) & 0xffffffff) | thumb
+                dispatch.extend((f'movz w17, #0x{address & 0xffff:x}',
+                    f'movk w17, #0x{address >> 16:x}, lsl #16', 'sub w13, w16, w17'))
+                if long_function:
+                    next_label = f'.Lsr_jt_next_{rva:08x}_{index:04x}'
+                    dispatch.extend((f'cbnz w13, {next_label}', f'b .Lg_{target:08x}', next_label+':'))
+                else:
+                    dispatch.append(f'cbz w13, .Lg_{target:08x}')
+            dispatch.extend((f"brk #{trap_immediate('SR_JT_RANGE', get_sr_contract())}",
+                             f'.word 0x{guest:08x}') if long_function else (f'b {failure}',))
+            transfer_lines = tuple(dispatch)
     else:
         return None
-    return bind_control(
+    bound = bind_control(
         replace(template, condition=None) if boundary_branch else template,
         transfer_lines,
         skip_label=f".Lsr_cond_skip_{guest:08x}",
         elide_fallthrough=not boundary_branch,
         long_form=long_form,
     ).lines
+    if record.get('fp_status_liveness') == 'fp-status-observation':
+        # Independently specify the observer ABI. Do not strip an arbitrary
+        # prefix or trust its annotation: the complete status merge, marker
+        # clear, unique skip label and original transfer must all match.
+        label = f'.Lsr_fp_observe_{rva:08x}'
+        bound = ('ldr w11, [x15, #12]', f'tbz w11, #0, {label}',
+                 'mrs x11, fpsr', 'ldr w12, [x15, #0]',
+                 'movz w13, #0x009f', 'movk w13, #0x0800, lsl #16',
+                 'and w11, w11, w13', 'bic w12, w12, w13',
+                 'orr w12, w12, w11', 'str w12, [x15, #0]',
+                 'str wzr, [x15, #12]', label+':', *bound)
+    return bound
 
 
 def _expected_private_return_lines(rva, guest):
@@ -951,6 +1321,13 @@ def _product_body_lines(
     """Remove only the emitter's exact continuation-entry alias preamble."""
 
     lines = tuple(line.strip() for line in body.splitlines() if line.strip())
+    if record.get('engine_region') is not None and any(rule.startswith('native-intrinsic:')
+            for rule in record.get('engine_lowering',{}).get('rules',())):
+        rva=int(record['rva'])
+        cold=(f'sr_region_cold_{rva:08x}:',f'.Lsr_intrinsic_{rva:08x}_scalar:')
+        starts=[i for i in range(len(lines)-1) if lines[i:i+2]==cold]
+        if len(starts)==1:
+            return lines[starts[0]+2:]
     guest = record.get("guest_pc")
     if type(guest) is not int:
         return lines
@@ -972,6 +1349,12 @@ def _audit_transfer_rules(
 ) -> frozenset[int]:
     by_rva = {int(record["rva"]): record for record in records}
     verified_product_bindings: set[int] = set()
+    from .sr_verify_region_cfg import regional_branch_bindings
+    regional_expected = {int(record['rva']):_expected_product_control_lines(
+        function,record,product_entries,local_subroutines,tail_targets)
+        for record in records if record.get('transfer') == 'local'
+        and record.get('engine_region',{}).get('control_flow') is True}
+    regional_bindings = regional_branch_bindings(function,records,source,regional_expected,product_entries)
     pop = "\n".join(CATCH_POP_LINES)
     for record in records:
         transfer = record.get("transfer")
@@ -982,7 +1365,7 @@ def _audit_transfer_rules(
                 function, record, product_entries, local_subroutines, tail_targets,
             )
             actual = _product_body_lines(body, record)
-            if expected is None or actual != expected:
+            if expected is None or (actual != expected and rva not in regional_bindings):
                 violations.add(
                     "product_transfer_binding", function.function_id, f"rva=0x{rva:x}",
                 )
@@ -1008,9 +1391,22 @@ def _audit_transfer_rules(
         )
         check = "cbnz w17," in body or "cbz w17," in body
         expected_return = 'local_subroutine_return' if local_subroutines else 'return'
-        if (record is None or record.get("transfer") != expected_return or not check
-                or any(value not in body for value in required)):
+        valid_return = not (
+            record is None or record.get("transfer") != expected_return or not check
+            or any(value not in body for value in required)
+        )
+        if not valid_return:
             violations.add("return_binding", function.function_id, f"rva=0x{rva:x}")
+        elif record is not None and require_product_bindings:
+            # Return bodies are a separately audited runtime contract.  Mark
+            # the binding verified so changed body bytes can be held out for
+            # replay without being admitted as old F-tier evidence.
+            expected = _expected_product_control_lines(
+                function, record, product_entries, local_subroutines, tail_targets)
+            if expected is None or _product_body_lines(body, record) != expected:
+                violations.add('return_binding', function.function_id, f'rva=0x{rva:x}')
+            else:
+                verified_product_bindings.add(rva)
     for rva, status in function.tail_edges.items():
         record = by_rva.get(rva)
         body = _source_body(source, rva)
@@ -1032,12 +1428,16 @@ def _audit_transfer_rules(
     for rva, targets in function.jump_tables.items():
         record = by_rva.get(rva)
         body = _source_body(source, rva)
-        actual = {int(value, 16) for value in re.findall(
-            r"(?:b|cbz w13,) \.Lg_([0-9a-f]{8})", body
-        )}
-        expected = set(int(value) for value in targets)
-        if record is None or record.get("transfer") != "jump_table" or actual != expected:
-            violations.add("jump_table_binding", function.function_id, f"rva=0x{rva:x}")
+        if require_product_bindings:
+            expected = _expected_product_control_lines(
+                function, record, product_entries, local_subroutines, tail_targets)
+            valid = expected is not None and _product_body_lines(body, record) == expected
+        else:
+            actual = {int(value, 16) for value in re.findall(
+                r"(?:b|cbz w13,) \.Lg_([0-9a-f]{8})", body)}
+            valid = actual == set(targets)
+        if record is None or record.get('transfer') != 'jump_table' or not valid:
+            violations.add('jump_table_binding', function.function_id, f'rva=0x{rva:x}')
     return frozenset(verified_product_bindings)
 
 
@@ -1079,6 +1479,60 @@ def _missing_f_tier_disposition(record: Mapping[str, Any]) -> str:
         if record.get("ownership") == _FALLBACK_OWNERSHIP
         else "missing_required"
     )
+
+
+def _relocated_tail_binding_disposition(
+    product: bytes,
+    qualified: Mapping[str, Any],
+    record: Mapping[str, Any],
+    *,
+    product_binding_verified: bool,
+) -> bool:
+    """Hold out a stale F-tier prefix when an optimized tail moved in the body.
+
+    A prior F-tier ledger can point at the function-entry NOP for a tail PC
+    after an instruction fold changes the tail's host offset.  The verifier
+    has already checked the source transfer and reassembled object bytes, so
+    this is provenance-only disposition; it never promotes the PC.
+    """
+    if record.get("transfer") != "tail" or not product_binding_verified:
+        return False
+    try:
+        expected = bytes.fromhex(str(qualified["qualified_bytes"]))
+        prefix = bytes.fromhex(str(qualified["binding_prefix_bytes"]))
+        prefix_mask = bytes.fromhex(str(qualified["binding_prefix_mask"]))
+    except (KeyError, ValueError):
+        return False
+    if expected != prefix or prefix_mask != b"\xff" * len(prefix):
+        return False
+    # AArch64 NOP is the only entry-padding template accepted here.  The
+    # tail's actual ldp/b binding is validated independently above.
+    return expected == b"\x1f\x20\x03\xd5" and len(product) >= 8
+
+
+def _verified_return_rewrite_disposition(
+    record: Mapping[str, Any], *, product_binding_verified: bool,
+) -> bool:
+    """Hold out a return body whose independently checked binding was rebuilt.
+
+    Return templates carry runtime stack/link checks.  Their source and object
+    binding is audited separately, so a changed body is provenance-only until
+    replay requalifies the owning function.
+    """
+    return record.get("transfer") == "return" and product_binding_verified
+
+
+def _verified_pc_load_rewrite_disposition(pc: Any, *, product_binding_verified: bool) -> bool:
+    """Hold out changed LDR-to-PC bytes only after full binding verification."""
+    if not product_binding_verified:
+        return False
+    try:
+        decoded = decode_instance(TemplateInstance(pc.isa, pc.encoding, pc.it_cond, {}), 0)
+    except (UnsupportedEncoding, ControlUnsupported):
+        return False
+    return (decoded.mnemonic == 'ldr' and decoded.control is not None
+            and len(decoded.operands) == 2 and decoded.operands[0] == Reg(15)
+            and isinstance(decoded.operands[1], Mem))
 
 
 def _s_tier_exact_records(
@@ -1154,6 +1608,7 @@ def _load_f_tier(path: Path, library: str) -> dict[int, dict[str, Any]]:
 def _qualified_bytes_match(
     product: bytes, qualified: Mapping[str, Any], map_record: Mapping[str, Any],
     *, catch_owner: bool = False, product_binding_verified: bool = False,
+    fp_status_batch_verified: bool = False,
 ) -> bool:
     try:
         expected = bytes.fromhex(str(qualified["qualified_bytes"]))
@@ -1162,6 +1617,15 @@ def _qualified_bytes_match(
         return False
     if qualified.get("template_hash") != map_record.get("template_hash"):
         return False
+    if 'fp_status_batch' in map_record:
+        if not fp_status_batch_verified:
+            return False
+        product = normalize_status_bytes(product, map_record['fp_status_batch'])
+        if product is None:
+            return False
+        # A transformed scalar range must match the complete A9 body. Control
+        # binding prefix exceptions cannot qualify a partial FP proof.
+        return product == expected and mask == b'\xff' * len(expected)
     if len(product) == len(expected) and len(mask) == len(expected) and all(
         (actual & selected) == (wanted & selected)
         for actual, wanted, selected in zip(product, expected, mask, strict=True)

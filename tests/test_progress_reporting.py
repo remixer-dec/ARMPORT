@@ -39,15 +39,15 @@ class ProgressReporterTests(unittest.TestCase):
         payload = self._campaign_payload(dict(stage='sr-c5', phase='objects',
             items_completed=25, items_total=100))
         self.assertEqual(payload['script_name'], 'O2')
-        self.assertEqual(payload['stage'], 'O2 [2/8 stages complete]')
+        self.assertEqual(payload['stage'], 'sr-c5')
         self.assertEqual(payload['progress'], 25)
         self.assertEqual(payload['total_progress_all_tasks'], 28.125)
-        self.assertIn('[25/100 items]', payload['phase'])
+        self.assertEqual(payload['phase'], 'objects')
         self.assertEqual(payload['eta'], 70)
 
     def test_campaign_unknown_rate_is_pending_instead_of_fake_eta(self):
         payload = self._campaign_payload(dict(stage='sr-c5', phase='remote-link', progress=0))
-        self.assertIn('ETA pending', payload['phase'])
+        self.assertEqual(payload['phase'], 'remote-link')
         self.assertEqual(payload['eta'], 0)
         self.assertEqual(payload['total_progress_all_tasks'], 25)
 
@@ -63,17 +63,52 @@ class ProgressReporterTests(unittest.TestCase):
         self.assertEqual(left['total_progress_all_tasks'],right['total_progress_all_tasks'])
         self.assertLess(left['total_progress_all_tasks'],37.5)
 
+    def test_aggregate_subtasks_keep_parent_progress_and_eta_across_boundaries(self):
+        intervals={'proof':(0,.25),'emit':(.25,.75)}
+        left=self._campaign_payload(dict(phase='proof',progress=100),
+            phase_ranges=intervals,aggregate_progress=True,remaining_stages_seconds=0)
+        right=self._campaign_payload(dict(phase='emit',progress=0),
+            phase_ranges=intervals,aggregate_progress=True,remaining_stages_seconds=0)
+        self.assertEqual(left['progress'],right['progress'])
+        self.assertGreater(left['eta'],0)
+        self.assertEqual(left['phase'], 'proof')
+
+    def test_logger_outage_still_updates_local_heartbeat_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            context=dict(campaign='test',task='replay',completed_stages=1,total_stages=4,
+                stage_started_at=1,event_path=str(root/'event.json'))
+            (root/'context.json').write_text(json.dumps(context))
+            def unavailable(*args,**kwargs):raise OSError('offline')
+            reporter=ProgressReporter(server='http://offline.invalid',opener=unavailable)
+            self.assertFalse(reporter.report(progress=60,_context_path=str(root/'context.json')))
+            self.assertEqual(json.loads((root/'event.json').read_text())['event']['progress'],60)
+
+    def test_failed_aggregate_keeps_work_count_and_clears_future_eta(self):
+        payload=self._campaign_payload(dict(phase='FAILED; worker rejected',progress=40),
+            aggregate_progress=True)
+        self.assertEqual(payload['progress'],30)
+        self.assertEqual(payload['eta'],0)
+        self.assertEqual(payload['phase'], 'FAILED')
+
+    def test_resumed_aggregate_does_not_invent_a_rate_from_prior_work(self):
+        payload=self._campaign_payload(dict(progress=0),aggregate_progress=True,
+            initial_progress=.25,remaining_stages_seconds=0)
+        self.assertEqual(payload['progress'],25)
+        self.assertEqual(payload['phase'], '')
+        self.assertEqual(payload['eta'],0)
+
     def test_completed_campaign_reports_full_stage_count(self):
         payload=self._campaign_payload(dict(progress=100,eta=0),completed_stages=8,
             remaining_stages_seconds=0)
-        self.assertEqual(payload['stage'],'O2 [8/8 stages complete]')
+        self.assertEqual(payload['stage'],'native build')
         self.assertEqual(payload['total_progress_all_tasks'],100)
         self.assertEqual(payload['eta'],0)
 
     def test_sr_title_has_measured_item_position(self) -> None:
         result = make_progress_payload({"stage": "sr-a9-f-tier-publication", "phase": "exact-PC publication",
                                         "items_completed": 128, "items_total": 1024, "progress": 51.25})
-        self.assertEqual(result["stage"], "sr-a9-f-tier-publication [128/1024]")
+        self.assertEqual(result["stage"], "sr-a9-f-tier-publication")
         self.assertEqual(result["progress"], 51.25)
 
     def test_sr_function_title_uses_outer_cohort_not_inner_batches(self) -> None:
@@ -81,21 +116,25 @@ class ProgressReporterTests(unittest.TestCase):
                                         "stage_current": 76, "stage_total": 300,
                                         "items_completed": 200, "items_total": 4096,
                                         "progress": 4.8, "total_progress_all_tasks": 25})
-        self.assertEqual(result["stage"], "sr-b3-pilot [76/300]")
+        self.assertEqual(result["stage"], "sr-b3-pilot")
         self.assertEqual(result["progress"], 4.8)
         self.assertEqual(result["total_progress_all_tasks"], 25)
 
-    def test_non_sr_and_already_numbered_titles_are_not_changed(self) -> None:
-        for stage in ("mproj-unit-campaign", "sr-b3-pilot [76/300]"):
-            self.assertEqual(make_progress_payload({"stage": stage, "phase": "forward",
-                                                   "items_completed": 4, "items_total": 10})["stage"], stage)
+    def test_titles_drop_per_function_counts_and_diagnostic_suffixes(self) -> None:
+        result = make_progress_payload({
+            "stage": "B1 construction; cache static=0/4; linked reused=0",
+            "phase": "coverage function [7/28 items]; ETA pending",
+            "progress": 25,
+        })
+        self.assertEqual(result["stage"], "B1 construction")
+        self.assertEqual(result["phase"], "coverage function")
 
     def test_sr_planning_counts_one_plan_not_fake_execution_items(self) -> None:
         result = make_progress_payload({"stage": "sr-a8-control", "phase": "planning", "progress": 0})
-        self.assertEqual(result["stage"], "sr-a8-control [0/1]")
+        self.assertEqual(result["stage"], "sr-a8-control")
         variant = make_progress_payload({"stage": "sr-c5r-link-kit", "phase": "build",
                                          "items_completed": 2, "items_total": 3})
-        self.assertEqual(variant["stage"], "sr-c5r-link-kit [2/3]")
+        self.assertEqual(variant["stage"], "sr-c5r-link-kit")
 
     def test_default_server_uses_remote_progress_host_first(self) -> None:
         calls: list[str] = []

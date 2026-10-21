@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import gc
+import os
 import queue
 import struct
 import tempfile
@@ -15,10 +17,14 @@ from unittest.mock import patch
 from armport.errors import InputError
 from armport.io import write_json
 from armport.sr_b3_pipeline import (RemoteBroker, CoverageInvocationWatchdog,
-                                    function_capacity, run_function_pipeline)
+                                    function_capacity, run_function_pipeline, shared_fork_heap,
+                                    worker_pool_failure_snapshot)
 
 
 class Client:
+    def __init__(self, fault_source_isas=None):
+        self.fault_source_isas = dict(fault_source_isas or {})
+
     def execute(self, encoded, *, run_label, progress_callback=None, raw_result=False):
         if len(encoded)>1024 and encoded != encoded[:1]*len(encoded):
             raise AssertionError('shared payload was corrupted or overwritten')
@@ -35,6 +41,8 @@ class Client:
 def fake_driver(args, state):
     context = _inherited_pilot_context
     state['phase'] = 'coverage'
+    if args.start == getattr(args, 'crash_at', None):
+        os._exit(97)
     if args.start == getattr(args, 'hang_at', None):
         # Model a native call which never returns and ignores normal SIGTERM.
         import signal
@@ -47,16 +55,105 @@ def fake_driver(args, state):
     if args.start == args.fail_at:
         state['target_failure'] = dict(status=7, failure_context=dict(reason='test_rejection'))
         raise InputError('test failure')
+    contract_usage = {}
     for phase in ('forward','reverse'):
         context['client'].execute(str(args.start).encode() * getattr(args,'payload_bytes',1), run_label=phase)
+        if context.get('fault_fixture') is not None:
+            from tools.sr_function_pilot_run import compare_batches
+            encoded, source, target = context['fault_fixture']
+            left, right = (source,target) if phase == 'forward' else (target,source)
+            if compare_batches(left,right,batch=encoded,
+                    source_isas=context['client'].fault_source_isas,contract_usage=contract_usage):
+                raise InputError('test defined-state mismatch')
     state['evidence'].append(dict(ordinal=args.start, exact_pcs=2, vectors=1,
-                                  event_differences=0, coverage=dict(ratio=1.0)))
+                                  compared_vectors=1, decision='PASS', library='fixture',
+                                  function_id=f'f{args.start}', entry=4096+args.start*4,
+                                  input_contract=context['input_contract'],
+                                  event_differences=0, coverage=dict(ratio=1.0,
+                                      covered_blocks=1, total_blocks=1, uncovered_blocks=[]),
+                                  unknown_store_memory_comparisons=contract_usage.get('store_abort_memory_vectors',0)))
     args.output_dir.mkdir(parents=True)
     write_json(args.output_dir/'pilot-summary.json',dict(decision='PASS',failure=None,stop_reason='completed'))
     return 0
 
 
 class SrB3PipelineTests(unittest.TestCase):
+    def test_broken_pool_snapshot_names_dead_worker_and_inflight_function(self):
+        import multiprocessing
+        active = multiprocessing.get_context('fork').Array('i', 2)
+        active[:] = [-1, 7]
+        workers = [101, 202]
+        processes = [SimpleNamespace(pid=101, exitcode=0),
+                     SimpleNamespace(pid=202, exitcode=-11)]
+        pool = SimpleNamespace(_processes={p.pid:p for p in processes})
+        records = [dict(function_id=f'f{i}', library='fixture') for i in range(8)]
+        snapshot = worker_pool_failure_snapshot(pool, workers, active, records)
+        self.assertEqual(snapshot['observed'], 2)
+        self.assertEqual(snapshot['workers'][1], dict(pid=202, exit_code=-11,
+            active_ordinal=7, function_id='f7', library='fixture', exit_signal='SIGSEGV'))
+
+    def test_parent_gc_policy_is_restored_and_caller_permanent_generation_is_preserved(self):
+        original_enabled = gc.isenabled()
+        try:
+            for enabled in (True, False):
+                (gc.enable if enabled else gc.disable)()
+                before = gc.get_freeze_count()
+                with shared_fork_heap():
+                    self.assertFalse(gc.isenabled())
+                    self.assertGreater(gc.get_freeze_count(), 0)
+                self.assertEqual(gc.isenabled(), enabled)
+                self.assertEqual(gc.get_freeze_count(), before)
+            gc.freeze()
+            before = gc.get_freeze_count()
+            with shared_fork_heap():
+                pass
+            self.assertEqual(gc.get_freeze_count(), before)
+        finally:
+            gc.unfreeze()
+            (gc.enable if original_enabled else gc.disable)()
+
+    def test_forked_workers_share_inherited_graph_and_collect_new_cycles(self):
+        # Measure the actual regression: a full child collection must not copy
+        # the immutable planning graph, while newly allocated cycles still die.
+        graph = [{'ops': [[i, j] for j in range(4)]} for i in range(16000)]
+        gc.collect()
+        read_fd, write_fd = os.pipe()
+        with shared_fork_heap():
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    import weakref
+                    os.close(read_fd)
+                    gc.enable()
+                    def private_kib():
+                        return sum(int(line.split()[1]) for line in
+                                   Path('/proc/self/smaps_rollup').read_text().splitlines()
+                                   if line.startswith(('Private_Clean:', 'Private_Dirty:')))
+                    before = private_kib()
+                    gc.collect()
+                    growth = private_kib()-before
+                    class Cycle:
+                        pass
+                    item = Cycle()
+                    item.cycle = item
+                    reference = weakref.ref(item)
+                    del item
+                    gc.collect()
+                    os.write(write_fd, f'{growth} {int(reference() is None)} {graph[7]["ops"][0][0]}'.encode())
+                    os._exit(0)
+                except BaseException:
+                    os._exit(2)
+        os.close(write_fd)
+        try:
+            raw = os.read(read_fd, 100).decode()
+        finally:
+            os.close(read_fd)
+            _, status = os.waitpid(pid, 0)
+        self.assertEqual(status, 0)
+        growth, collected, value = map(int, raw.split())
+        self.assertLess(growth, 2048)
+        self.assertEqual((collected, value), (1, 7))
+
     def test_capacity_uses_cpu_and_memory_headroom(self):
         self.assertEqual(function_capacity(10,9*1024**3,cpus=10),10)
         self.assertEqual(function_capacity(10,3*1024**3,cpus=10),4)
@@ -142,18 +239,187 @@ class SrB3PipelineTests(unittest.TestCase):
             release.set();stopped.set();broker.thread.join(3)
         self.assertFalse(broker.thread.is_alive())
 
-    def run_fake_pipeline(self,root,fail_at,payload_bytes=1,hang_at=None,call_timeout=300):
-        args = Namespace(function_workers=3,output_dir=root,start=0,limit=6,cohort_mode='pilot',fail_at=fail_at,payload_bytes=payload_bytes,hang_at=hang_at,coverage_call_timeout_seconds=call_timeout)
-        state = dict(evidence=[],cohort_size=6,setup_seconds=0)
-        context = dict(client=Client(),coverage_images={},product_images={},input_contract={'test':True},
+    def run_fake_pipeline(self,root,fail_at,payload_bytes=1,hang_at=None,call_timeout=300,
+                          fault_fixture=None,source_isas=None,checkpoint_cache=None,cohort_size=6,
+                          function_workers=3,remote_workers=2,client=None,memory_bytes=9*1024**3,
+                          crash_at=None):
+        args = Namespace(function_workers=function_workers,output_dir=root,start=0,limit=cohort_size,cohort_mode='pilot',fail_at=fail_at,payload_bytes=payload_bytes,hang_at=hang_at,crash_at=crash_at,coverage_call_timeout_seconds=call_timeout,
+                         stage_checkpoint_cache=checkpoint_cache, execution_pass='campaign-forward',
+                         max_output_bytes=64*1024**2)
+        state = dict(evidence=[],cohort_size=cohort_size,setup_seconds=0)
+        context = dict(client=client if client is not None else Client(source_isas),coverage_images={},product_images={},input_contract={'test':True},
+                       fault_fixture=fault_fixture,
                        plan_summary={'artifact_identity':'unit-test'},
-                       pilot_records=[dict(function_id=f'f{i}') for i in range(6)])
+                       pilot_records=[dict(function_id=f'f{i}', library='fixture') for i in range(cohort_size)],
+                       work_environment='fixture',capability_identity='fixture',
+                       candidates={('fixture',f'f{i}'): SimpleNamespace(entry=4096+4*i,exact_pcs=2)
+                                   for i in range(cohort_size)},
+                       coverage_blocks={('fixture',f'f{i}'): (None,) for i in range(cohort_size)})
         root.mkdir()
         reports = []
-        with patch('armport.sr_b3_pipeline.available_memory_bytes',return_value=9*1024**3):
-            code = run_function_pipeline(args,state,context,tuple(enumerate(context['pilot_records'])),2,
+        from armport.sr_stage_checkpoint import StageCheckpointCache
+        with patch('armport.sr_b3_pipeline.available_memory_bytes',return_value=memory_bytes), \
+             patch('armport.sr_stage_checkpoint.StageCheckpointCache',
+                   side_effect=lambda path: StageCheckpointCache(path, reserve_bytes=0)):
+            code = run_function_pipeline(args,state,context,tuple(enumerate(context['pilot_records'])),remote_workers,
                 run_pilot=fake_driver, report=lambda *a,**kw: reports.append((a,kw)))
         return code,state,json.loads((root/'pilot-summary.json').read_text()),reports
+
+    def test_eight_function_pipeline_overlaps_device_calls_and_refills_before_slow_peer(self):
+        class ParallelClient(Client):
+            capabilities = dict(function_transport=dict(result_recovery_lease_version=1))
+
+            def __init__(self):
+                super().__init__()
+                self.initial = threading.Barrier(8, timeout=5)
+                self.refilled = threading.Event()
+                self.lock = threading.Lock()
+                self.active = self.peak = 0
+
+            def execute(self, encoded, *, run_label, **kwargs):
+                ordinal = int(encoded)
+                with self.lock:
+                    self.active += 1
+                    self.peak = max(self.peak, self.active)
+                try:
+                    if run_label == 'forward' and ordinal < 8:
+                        # All eight real forked workers must reach the broker.
+                        self.initial.wait()
+                        if ordinal == 0 and not self.refilled.wait(5):
+                            raise AssertionError('slow peer blocked slot refill')
+                    if ordinal >= 8:
+                        self.refilled.set()
+                    return super().execute(encoded, run_label=run_label, **kwargs)
+                finally:
+                    with self.lock:
+                        self.active -= 1
+
+        client = ParallelClient()
+        with tempfile.TemporaryDirectory() as raw, \
+                patch('armport.sr_b3_pipeline.os.cpu_count', return_value=8):
+            code, state, summary, _ = self.run_fake_pipeline(Path(raw)/'run', None,
+                cohort_size=16, function_workers=8, remote_workers=8,
+                client=client, memory_bytes=12*1024**3)
+        self.assertEqual(code, 0, summary.get('failure'))
+        self.assertEqual(client.peak, 8)
+        self.assertTrue(client.refilled.is_set())
+        self.assertEqual(summary['scheduling']['mode'], 'rolling')
+        self.assertEqual(summary['function_workers'], 8)
+        self.assertEqual(summary['scheduling']['jobs'], 32)
+        self.assertEqual([item['ordinal'] for item in state['evidence']], list(range(16)))
+
+    def test_eight_requested_workers_still_respect_memory_admission(self):
+        with tempfile.TemporaryDirectory() as raw, \
+                patch('armport.sr_b3_pipeline.os.cpu_count', return_value=8):
+            code, _, summary, reports = self.run_fake_pipeline(Path(raw)/'run', None,
+                function_workers=8, remote_workers=8, memory_bytes=4*1024**3)
+        self.assertEqual(code, 0)
+        self.assertEqual(summary['function_workers'], 2)
+        self.assertEqual(summary['remote_workers'], 8)
+        self.assertEqual(summary['scheduling']['jobs'], 12)
+        self.assertTrue(all(record.get('active_workers', 0) <= 2 for _, record in reports))
+
+    def test_pipeline_saves_ten_percent_chunks_and_restores_identical_inputs(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            code, state, summary, _ = self.run_fake_pipeline(base/'first', None,
+                checkpoint_cache=base/'cache', cohort_size=20)
+            self.assertEqual(code, 0)
+            files = sorted((base/'cache').glob('*/*/chunks/*.json.gz'))
+            self.assertEqual(len(files), 10)
+            import gzip
+            records = [json.loads(gzip.decompress(path.read_bytes())) for path in files]
+            self.assertEqual([item['start'] for item in records], list(range(0, 20, 2)))
+            self.assertTrue(all(len(item['evidence']) == 2 for item in records))
+            self.assertEqual(summary['checkpoint_progress']['saved_functions'], 20)
+            # Model sudden process loss: only durable 10% chunks survive, with
+            # no terminal summary/prefix. A restart restores those exact inputs.
+            for path in (base/'cache').glob('*/*/*.json.gz'):
+                path.unlink()
+            with patch('armport.sr_b3_pipeline.execute_shard',side_effect=AssertionError('reran saved work')):
+                code2, state2, summary2, _ = self.run_fake_pipeline(base/'second', None,
+                    checkpoint_cache=base/'cache', cohort_size=20)
+            self.assertEqual(code2, 0)
+            self.assertEqual(state2['evidence'], state['evidence'])
+            self.assertEqual(summary2['stage_checkpoint_hits'], 20)
+            # Restore an interrupted 30% snapshot and execute only the rest.
+            for path in (base/'cache').glob('*/*/*.json.gz'):
+                path.unlink()
+            for path in (base/'cache').glob('*/*/chunks/*.json.gz'):
+                if json.loads(gzip.decompress(path.read_bytes()))['start'] >= 6:
+                    path.unlink()
+            code3, state3, summary3, _ = self.run_fake_pipeline(base/'third', None,
+                checkpoint_cache=base/'cache', cohort_size=20)
+            self.assertEqual(code3, 0)
+            self.assertEqual(state3['evidence'], state['evidence'])
+            self.assertEqual(summary3['stage_checkpoint_hits'], 6)
+            self.assertEqual(summary3['scheduling']['jobs'], 28)  # 14 fresh forward/reverse pairs.
+
+    def test_failed_function_keeps_completed_checkpoints_without_promoting_campaign(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            code, state, summary, _ = self.run_fake_pipeline(base/'failed', 18,
+                checkpoint_cache=base/'cache', cohort_size=20)
+            self.assertEqual(code, 2)
+            self.assertEqual(summary['decision'], 'FAIL')
+            self.assertFalse(summary['predeclared_cohort_completed'])
+            import gzip
+            records = []
+            for path in sorted((base/'cache').glob('*/*/chunks/*.json.gz')):
+                record = json.loads(gzip.decompress(path.read_bytes()))
+                records.append(record)
+                self.assertTrue(all(item['ordinal'] < 18 for item in record['evidence']))
+            self.assertTrue(records)
+            saved = sum(len(record['evidence']) for record in records)
+            self.assertEqual(summary['checkpoint_progress']['saved_functions'], saved)
+            self.assertEqual(saved % 2, 0)  # Whole 10% boundaries only.
+            self.assertLessEqual(saved, len(state['evidence']))
+            self.assertLessEqual(len(state['evidence']), 18)
+            # Concurrent completion order may stop the canonical prefix before
+            # ordinal 18. The terminal checkpoint retains that exact prefix.
+            from armport.sr_stage_checkpoint import StageCheckpointCache
+            restored = StageCheckpointCache(base/'cache', reserve_bytes=0).load(records[0]['binding'])
+            self.assertEqual(restored['evidence'], state['evidence'])
+            self.assertFalse(restored['complete'])
+
+    def test_process_pipeline_preserves_source_bound_fault_contract_and_rejects_near_misses(self):
+        from dataclasses import replace
+        import signal
+        from armport.sr_target_exec import SrObservation
+        from armport.sr_verify_fn import SrFunctionVectorResult, SrFunctionBatchResult
+        from tools.sr_neon_memory_canary import source_code, input_batch, FUNCTION_PAGE, HEAP
+        from tools.sr_function_pilot_run import compare_batches
+        pc = FUNCTION_PAGE+8
+        with tempfile.TemporaryDirectory() as raw:
+            code = source_code('vst1.32 {d16, d17}, [r0]!',HEAP+4096-12,Path(raw))
+        encoded = input_batch(0,code,'guard')
+        final = SrObservation(core=(HEAP+4096-12,*((0,)*14),pc),nzcv=0,fpscr=0,q_flag=0,ge_bits=0,
+            vectors=bytes(256),outcome=3,signal_number=signal.SIGSEGV,
+            trap_code=0,instance_id=0,fault_guest_address=HEAP+4096,guest_pc=pc,
+            memory_delta=())
+        source = SrFunctionVectorResult(0,0,(),final)
+        target = replace(source,final=replace(final,memory_delta=((HEAP+4095,73),)))
+        source = SrFunctionBatchResult(status=0,elapsed_nanoseconds=0,vector_runs=1,
+                                       failure_vector_index=0,results=(source,))
+        target = replace(source,results=(target,))
+        self.assertGreater(compare_batches(source,target),0)
+        for label,source_isas,target_result,passes in (
+                ('bound-a32',{pc:'A32'},target,True),
+                ('missing-proof',{},target,False),
+                ('wrong-isa',{pc:'T32'},target,False),
+                ('defined-memory',{pc:'A32'},replace(target,results=(replace(target.results[0],
+                    final=replace(final,memory_delta=((HEAP+4096-13,73),))),)),False)):
+            with self.subTest(case=label),tempfile.TemporaryDirectory() as raw:
+                result,state,summary,_ = self.run_fake_pipeline(Path(raw)/'run',-1,
+                    fault_fixture=(encoded,source,target_result),source_isas=source_isas)
+                self.assertEqual(result,0 if passes else 2)
+                self.assertEqual(summary['predeclared_cohort_completed'],passes)
+                if passes:
+                    self.assertEqual(summary['unknown_store_memory_comparisons'],12)
+                else:
+                    self.assertEqual(summary['exact_pcs'],0)
+                    self.assertEqual(state['evidence'],[])
+                    self.assertIn('defined-state mismatch',summary['failure']['message'])
 
     def test_process_pipeline_merges_canonical_order_and_runs_reverse(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -174,6 +440,27 @@ class SrB3PipelineTests(unittest.TestCase):
         self.assertEqual(summary['stopped_at'],'f1')
         self.assertLess(summary['scheduling']['jobs'],12)
         self.assertEqual(reports[-1][0][0],'failed:pipeline')
+
+    def test_abrupt_worker_exit_records_signal_and_active_function(self):
+        import multiprocessing
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)/'run'
+            def child():
+                self.run_fake_pipeline(root,-1,crash_at=1)
+            process = multiprocessing.get_context('fork').Process(target=child)
+            process.start();process.join(8)
+            if process.is_alive():
+                process.kill();process.join(2)
+                self.fail('broken-pool diagnostic failed to terminate')
+            self.assertEqual(process.exitcode,0)
+            summary = json.loads((root/'pilot-summary.json').read_text())
+            self.assertEqual(summary['decision'],'FAIL')
+            self.assertEqual(summary['failure']['error_type'],'BrokenProcessPool')
+            workers = summary['failure']['worker_pool']['workers']
+            crashed = [row for row in workers if row.get('exit_code') == 97]
+            self.assertEqual(len(crashed),1)
+            self.assertEqual(crashed[0]['active_ordinal'],1)
+            self.assertEqual(crashed[0]['function_id'],'f1')
 
     def test_unexpected_broker_failure_still_emits_terminal_failed_summary(self):
         with tempfile.TemporaryDirectory() as raw,patch.object(RemoteBroker,'run_windows',side_effect=RuntimeError('broken broker')):
