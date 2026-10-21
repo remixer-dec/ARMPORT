@@ -9,6 +9,13 @@
 #include <unistd.h>
 
 extern "C" int __android_log_print(int, const char*, const char*, ...) { return 0; }
+// Device services need the Android looper/sensor APIs; this host library only
+// routes hooks and data.
+#include "modframework/device_services.h"
+namespace modframework::device {
+mf_result_v1 vibrate(std::uint32_t, std::uint32_t) { return MF_ERROR_DENIED; }
+mf_result_v1 read_motion(mf_motion_v1*) { return MF_ERROR_DENIED; }
+}
 extern "C" int __android_log_vprint(int, const char*, const char*, va_list) { return 0; }
 extern "C" void (*eglGetProcAddress(const char*))(void) { return nullptr; }
 extern "C" int shadowhook_init(shadowhook_mode_t, bool) { return 0; }
@@ -33,6 +40,7 @@ int object;
 unsigned original, replacement = 0xffffffff, wrong_source = 17;
 const mf_api_v1* api;
 const mf_mod_context_v1* context;
+const mf_mod_context_v1* contender_context;
 unsigned* patch_copies;
 std::size_t patch_page;
 int patch_mode;
@@ -41,13 +49,15 @@ mf_result_v1 patch_plan(const char* name, uint64_t offset, const void* before,
                        const void* after, size_t size, modframework::GamePatchPlan* plan) {
     if (strcmp(name, library) || offset != 0x2000 || size != 4 || !plan)
         return MF_ERROR_DENIED;
-    if (memcmp(before, &original, 4) || memcmp(after, &replacement, 4))
+    const bool reverting = !memcmp(before, &replacement, 4) && !memcmp(after, &original, 4);
+    if (!reverting && (memcmp(before, &original, 4) || memcmp(after, &replacement, 4)))
         return MF_ERROR_PATCH_MISMATCH;
     static const unsigned native_before[] = {0x12345678, 0xabcdef12};
     static const unsigned native_after[] = {0x01020304, 0xfedcba98};
     for (int i = 0; i != 2; ++i)
         patch_edits[i] = {patch_copies + i * patch_page / sizeof(unsigned),
-                         &native_before[i], &native_after[i], 4, PROT_READ};
+                         reverting ? &native_after[i] : &native_before[i],
+                         reverting ? &native_before[i] : &native_after[i], 4, PROT_READ};
     if (patch_mode == 3) patch_edits[1].address = patch_edits[0].address;
     if (patch_mode == 4) patch_edits[1].byte_count = 0;
     *plan = {patch_edits, 2};
@@ -67,7 +77,10 @@ uint32_t guest_call(const char* name,uint64_t offset) {
 bool prepared() { return true; }
 bool loaded() { return true; }
 mf_result_v1 start(const mf_api_v1* a, const mf_mod_context_v1* c) {
-    api = a; context = c; return MF_OK;
+    api = a;
+    if (!strcmp(c->mod_id, "builtin.compat-contender")) contender_context = c;
+    else context = c;
+    return MF_OK;
 }
 }
 
@@ -93,10 +106,13 @@ int run_framework_compat_tests_impl(const char* root, bool with_data, int mode) 
     plain.version = hosted.version = "1"; plain.enabled = hosted.enabled = true;
     hosted.hooks.push_back({"patch", modframework::HookMechanism::kPatch, MF_HOOK_REPLACE,
                             "", library, "", 0x2000, 4, true});
-    assert(runtime.configure(root, root, root, "test", false, {}, {plain, hosted}, {}));
+    auto contender = hosted;
+    contender.id = "builtin.compat-contender";
+    assert(runtime.configure(root, root, root, "test", false, {}, {plain, hosted, contender}, {}));
     assert(!runtime.resolve_built_in_guest_call_target("builtin.compat-data",library,0x1000));
     assert(runtime.register_built_in({"builtin.compat-data", "1", prepared, loaded}));
     assert(runtime.register_built_in({"builtin.compat-api", "1", nullptr, nullptr, start}));
+    assert(runtime.register_built_in({"builtin.compat-contender", "1", nullptr, nullptr, start}));
     assert(runtime.prepare());
     assert(runtime.on_game_libraries_loaded());
     assert(runtime.resolve_built_in_game_data("builtin.compat-data", library, 0x2000, 4, true)
@@ -131,7 +147,22 @@ int run_framework_compat_tests_impl(const char* root, bool with_data, int mode) 
         assert(patch_copies[0] == (mode == 1 ? 0x01020304u : 0x12345678u));
         assert(patch_copies[patch_page / sizeof(unsigned)] ==
                (mode == 1 ? 0xfedcba98u : mode == 2 ? 0x11111111u : 0xabcdef12u));
-        if (mode == 1) assert(api->patch_bytes(context, &patch) == MF_ERROR_CONFLICT);
+        if (mode == 1) {
+            // Exact ownership permits a checked reversal, never a stale
+            // reapplication or another owner's overlapping physical copies.
+            assert(api->patch_bytes(context, &patch) == MF_ERROR_PATCH_MISMATCH);
+            assert(contender_context);
+            assert(api->patch_bytes(contender_context, &patch) == MF_ERROR_CONFLICT);
+            patch.expected_bytes = &replacement;
+            patch.replacement_bytes = &original;
+            assert(api->patch_bytes(context, &patch) == MF_OK);
+            assert(patch_copies[0] == 0x12345678u);
+            assert(patch_copies[patch_page / sizeof(unsigned)] == 0xabcdef12u);
+            assert(api->patch_bytes(contender_context, &patch) == MF_ERROR_CONFLICT);
+            patch.expected_bytes = &original;
+            patch.replacement_bytes = &replacement;
+            assert(api->patch_bytes(context, &patch) == MF_OK);
+        }
         patch.expected_bytes = &wrong_source;
         assert(api->patch_bytes(context, &patch) == MF_ERROR_PATCH_MISMATCH);
         assert(!munmap(patch_copies, patch_page * 2));

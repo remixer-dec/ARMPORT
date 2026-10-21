@@ -37,6 +37,18 @@ runtime_guest_text_begin:
 runtime_guest_arm_end:
     .size runtime_guest_arm, .-runtime_guest_arm
 
+/* Deliberately return without a template commit: the reverse-entry boundary
+   owns observation even when a callee made no full FPSCR read. */
+    SR_BEGIN runtime_guest_lazy_status
+    mov w11, #1
+    str w11, [x15, #SR_CTX_FP_STATE]
+    fmov s16, #1.0
+    fmov s17, wzr
+    fdiv s16, s16, s17
+    SR_RETURN 0x10001100
+runtime_guest_lazy_status_end:
+    .size runtime_guest_lazy_status, .-runtime_guest_lazy_status
+
     SR_BEGIN runtime_guest_thumb
     eor w0, w0, w1
     SR_RETURN 0x10002008
@@ -72,6 +84,14 @@ runtime_guest_dispatch_caller_end:
 runtime_guest_bad_return_end:
     .size runtime_guest_bad_return, .-runtime_guest_bad_return
 
+    SR_BEGIN runtime_guest_fault_caller
+    movz w10, #0x5f04
+    movk w10, #0x1000, lsl #16
+    bl runtime_guest_fault
+    SR_RETURN 0x10005f04
+runtime_guest_fault_caller_end:
+    .size runtime_guest_fault_caller, .-runtime_guest_fault_caller
+
     SR_BEGIN runtime_guest_fault
     ldr w0, [x28, #16]
     SR_RETURN 0x10006008
@@ -86,6 +106,12 @@ runtime_guest_fault_end:
     .word 0x10006044
 runtime_guest_alignment_fault_end:
     .size runtime_guest_alignment_fault, .-runtime_guest_alignment_fault
+
+    SR_BEGIN runtime_guest_undefined_fault
+    brk #SR_GUEST_UNDEFINED_BRK
+    .word 0x10006084
+runtime_guest_undefined_fault_end:
+    .size runtime_guest_undefined_fault, .-runtime_guest_undefined_fault
 
     SR_BEGIN runtime_guest_dispatch_miss
     movz w10, #0x7020

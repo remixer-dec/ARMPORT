@@ -1,3 +1,7 @@
+#define SR_CTX_FPSCR 0
+#define SR_CTX_FP_STATE 12
+#include "../sr_runtime/sr_fp_status_asm.h"
+
 .arch armv8-a
 .text
 .p2align 2
@@ -69,6 +73,9 @@ sr_exec_invoke_v1:
     ldr x16, [x29, #160]
     blr x16
 
+    // Match the production native-return boundary before restoring host FPSR.
+    // Eager contexts remain authoritative; lazy contexts own live host flags.
+    SR_FP_STATUS_OBSERVE
     ldr x11, [x29, #192]
     str w0, [x11, #0]
     str w1, [x11, #4]

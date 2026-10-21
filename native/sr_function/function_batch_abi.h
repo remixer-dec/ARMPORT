@@ -25,6 +25,12 @@ enum sr_function_status_v1 {
     SR_FUNCTION_OUTPUT_LIMIT = 5,
     SR_FUNCTION_EVENT_LIMIT = 6,
     SR_FUNCTION_INTERNAL_ERROR = 7,
+    /* Local coverage guidance only: no vector or source result is promoted. */
+    SR_FUNCTION_COVERAGE_CPU_BUDGET = 8,
+    /* Local coverage search only; never source evidence or a completed vector. */
+    SR_FUNCTION_COVERAGE_STACK_BUDGET = 9,
+    /* Deterministic coverage-only block-visit limit, never source evidence. */
+    SR_FUNCTION_COVERAGE_BLOCK_BUDGET = 10,
 };
 
 enum sr_function_page_permissions_v1 {

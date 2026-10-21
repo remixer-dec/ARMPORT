@@ -27,6 +27,8 @@ void exercise() {
                                                  reinterpret_cast<uintptr_t>(memory.window)), sizeof(literal)));
     assert(in_window(global, sizeof(global), true));
     assert(in_window(stack, sizeof(stack), true));
+    // Safe-stack build: escaping locals are in the window, sp is not.
+    assert(!in_window(__builtin_frame_address(0), 1, false));
     assert(in_window(small.c_str(), small.size() + 1, true));
     assert(in_window(large.c_str(), large.size() + 1, true));
     assert(native_private_pointer == reinterpret_cast<void*>(uintptr_t{0x123456789}));
@@ -43,7 +45,7 @@ int sr_mod_fixture_bind(const sr_mod_memory_backend* backend) {
     int error = sr_mod_memory_bind(backend);
     if (error) return error;
     memory = *backend;
-    return modding::set_callback_executor(sr_mod_native_execute) ? 0 : 1;
+    return 0;
 }
 extern "C" __attribute__((visibility("default")))
 int sr_mod_fixture_run() {

@@ -1,4 +1,5 @@
 #include "sr_hle_internal.h"
+#include "sr_fp_status.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -7,6 +8,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ucontext.h>
 
 #define SR_SIDE_OBJECTS 1024U
 #define SR_GUEST_KEYS 128U
@@ -643,12 +645,21 @@ struct sigaction32 {
 static _Atomic uint32_t guest_handlers[SR_SIGNAL_LIMIT];
 
 static void guest_signal_handler(int signal_number, siginfo_t *info, void *opaque) {
-    (void)opaque;
     uint32_t target = signal_number >= 0 && signal_number < SR_SIGNAL_LIMIT ?
         atomic_load_explicit(&guest_handlers[signal_number], memory_order_relaxed) : 0;
     if (target > 1) {
         uint32_t guest_info = 0;
         struct sr_thread_context *context = sr_rt_thread_context_current();
+        uint32_t interrupted_fpscr = 0, interrupted_mode = 0;
+        if (context != NULL && (context->reserved0 & SR_FP_STATUS_LAZY) != 0) {
+            interrupted_mode = context->reserved0;
+            const ucontext_t *frame = (const ucontext_t *)opaque;
+            interrupted_fpscr = frame != NULL ? sr_fp_status_signal(context->fpscr_image,
+                interrupted_mode, frame->uc_mcontext.__reserved,
+                sizeof(frame->uc_mcontext.__reserved)) : context->fpscr_image;
+            context->fpscr_image = interrupted_fpscr;
+            context->reserved0 &= ~(SR_FP_STATUS_LAZY | SR_FP_LANES_CACHED);
+        }
         if (context != NULL && context->guest_sp >= context->stack_low + 128) {
             guest_info = (context->guest_sp - 128U) & ~UINT32_C(7);
             if (sr_rt_window_writable(guest_info, 128)) {
@@ -672,6 +683,12 @@ static void guest_signal_handler(int signal_number, siginfo_t *info, void *opaqu
         if (context != NULL) sr_rt_shadow_push(context, &delivery);
         (void)sr_rt_call_guest(&call);
         if (context != NULL) sr_rt_shadow_pop(context, &delivery);
+        if (context != NULL && (interrupted_mode & SR_FP_STATUS_LAZY) != 0) {
+            /* Normal signal return resumes the interrupted FP environment.
+             * A guest longjmp does not reach this restoration. */
+            context->fpscr_image = interrupted_fpscr;
+            context->reserved0 = interrupted_mode;
+        }
     }
     if (signal_number == SIGSEGV || signal_number == SIGBUS || signal_number == SIGILL ||
         signal_number == SIGFPE) sr_rt_signal_unsupported((uint32_t)signal_number);

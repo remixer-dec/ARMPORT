@@ -14,7 +14,6 @@
 #include "sr_mod_patch.h"
 #include "sr_mod_game_call.h"
 #include <elf.h>
-#include "modding/callbacks.h"
 extern "C" void* sr_mod_malloc(size_t);
 extern "C" void* sr_mod_calloc(size_t,size_t);
 extern "C" void* sr_mod_realloc(void*,size_t);
@@ -166,6 +165,39 @@ void* install(void* target, void* replacement, void** original) {
     return handle;
 }
 int uninstall(void* handle) { return sr_hook_uninstall(static_cast<sr_hook*>(handle)); }
+}
+// Direct hook code: the launcher build compiles it to the recompiled calling
+// contract and audits every instruction (sr_m1p_refresh); absent otherwise.
+extern "C" const unsigned char __start_sr_direct_text[] __attribute__((weak, visibility("hidden")));
+extern "C" const unsigned char __stop_sr_direct_text[] __attribute__((weak, visibility("hidden")));
+namespace {
+void* install_direct(void* target, void* code, void** original) {
+    const auto begin = reinterpret_cast<uintptr_t>(__start_sr_direct_text);
+    const auto end = reinterpret_cast<uintptr_t>(__stop_sr_direct_text);
+    const auto address = reinterpret_cast<uintptr_t>(code);
+    if (!original || !is_entry(target) || !begin || address < begin || address >= end) return nullptr;
+    sr_hook* handle = nullptr;
+    const int error = sr_hook_install_direct(target, code, original, &handle);
+    if (error) {
+        __android_log_print(ANDROID_LOG_ERROR, "SR-M1P", "backend=SR-direct error=%d", error);
+        return nullptr;
+    }
+    return handle;
+}
+// Leaf hook kernels are ordinary native code that never runs game code; the
+// stub keeps the recompiled caller's state (sr_hook_install_leaf).
+void* install_leaf(void* target, void* code, void** original) {
+    if (!original || !code || !is_entry(target)) return nullptr;
+    sr_hook* handle = nullptr;
+    const int error = sr_hook_install_leaf(target, code, &handle);
+    if (error) {
+        __android_log_print(ANDROID_LOG_ERROR, "SR-M1P", "backend=SR-leaf error=%d", error);
+        return nullptr;
+    }
+    *original = nullptr;
+    return handle;
+}
+void* game_window() { return window_base ? window_base() : nullptr; }
 uint32_t resolve_guest_call(const char* library, uint64_t offset) {
     if (!bound_call_guest || !bound_library || !library || std::strcmp(library, bound_library) ||
         offset > UINT32_MAX - bound_guest_base) return 0;
@@ -225,7 +257,7 @@ mf_result_v1 resolve_patch(const char* library, uint64_t offset, const void* exp
 const modframework::GameCompatibility compatibility = {resolve, is_entry, install, uninstall, resolve_data, resolve_guest_call,
     &image_memory, resolve_allocator, resolve_patch, MF_GAME_ABI_ARM32_BASE,
     sr_hook_stack_read, sr_hook_stack_write, decode_pointer, encode_pointer, call_function,
-    resolve_symbol, bind_call, game_pointer};
+    resolve_symbol, bind_call, game_pointer, install_direct, game_window, install_leaf};
 }
 
 extern "C" uint32_t sr_mod_game_code_address(uint32_t offset) {
@@ -316,14 +348,12 @@ extern "C" void* sr_mod_realloc(void* pointer, size_t size) {
 const modframework::GameCompatibility* sr_mod_compat_contract() { return &compatibility; }
 bool sr_mod_compat_bind_memory(const sr_mod_memory_backend* backend,
                              void* (*context)(), int (*call_guest)(sr_guest_call*)) {
-    if (!context || !call_guest || bound_library || window_base ||
-        modding::get_callback_executor() || sr_mod_memory_bind(backend)) return false;
+    if (!context || !call_guest || bound_library || window_base || sr_mod_memory_bind(backend)) return false;
     bound_memory_window=backend->window;
     window_base=memory_window; thread_context=context;
     window_readable=backend->readable; window_writable=backend->writable;
     bound_heap_malloc=backend->allocate; bound_heap_free=backend->release_allocation;
     bound_call_guest=call_guest;
-    if (!modding::set_callback_executor(sr_mod_native_execute)) std::abort();
     return true;
 }
 const modframework::GameCompatibility* sr_mod_compat_bind(

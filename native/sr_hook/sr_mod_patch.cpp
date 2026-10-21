@@ -2,19 +2,24 @@
 
    The patched guest span is translated again from its replacement bytes,
    with the SR register contract (r0-r3 = w0-w3, r4-r11 = w19-w26,
-   r12 = w9, sp = w27, lr = w10, window = x28, flags = NZCV). Every guest
-   instruction keeps self-contained host code (the range optimizer never
-   crosses a guest PC), so each instruction's host range can be entered and
-   left at its first byte. Supported forms are the ones byte patches use:
+   r12 = w9, sp = w27, lr = w10, window = x28, flags = NZCV). SRCM v1
+   enters independent PC bodies directly. SRCM v2 enters retained independent
+   cold bodies and disables shared-state regions in the patch transaction.
+   SRCM v3 instead redirects only affected region-entry guards to cold code;
+   unrelated regions and libraries keep their optimized paths.
+   Supported forms are the ones byte patches use:
    data processing, MOVW/MOVT, loads/stores, B/BL, hints and the literal
    `ldr pc` callout. Anything else rejects the patch. */
 #include "sr_mod_patch.h"
+#include "sr_near_memory.h"
 #include "sr_runtime.h"
 #include "modframework/runtime.h"
 #include <android/log.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <cstring>
+#include <algorithm>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -29,16 +34,39 @@ namespace {
 constexpr uint32_t kMapMagic = 0x4d435253;  // "SRCM"
 constexpr uint32_t kTokenBase = 0xfff00000;  // high guard: never a guest address
 constexpr uint32_t kTokenCount = 4096;
-constexpr int64_t kBranchReach = (int64_t{128} << 20) - 4;
 constexpr char kTag[] = "SR-M1P";
 
 struct ThumbRange { uint32_t begin, end; };
+struct ColdEntry { uint32_t guest, host_offset; };
+struct ScopedColdEntry { uint32_t guest, host_offset, guard_offset, guard_cold_offset; };
+struct OutlinedColdEntry { uint32_t guest, host_offset, host_end, guard_offset, guard_cold_offset; };
 const sr_mod_code_map_header* map_header;
 const sr_mod_code_run* map_runs;
 const uint8_t* map_lengths;
 const sr_mod_code_long* map_longs;
 const ThumbRange* map_thumb;
 uint32_t map_thumb_count;
+const uint8_t* map_cold;
+size_t cold_entry_bytes() {
+    return map_header->version >= 4 ? sizeof(OutlinedColdEntry) :
+        map_header->version == 3 ? sizeof(ScopedColdEntry) : sizeof(ColdEntry);
+}
+ColdEntry cold_entry(uint32_t index) {
+    ColdEntry entry;
+    std::memcpy(&entry, map_cold + index * cold_entry_bytes(), sizeof(entry));
+    return entry;
+}
+ScopedColdEntry scoped_entry(uint32_t index) {
+    if (map_header->version >= 4) {
+        OutlinedColdEntry entry;
+        std::memcpy(&entry, map_cold + index * sizeof(entry), sizeof(entry));
+        return {entry.guest, entry.host_offset, entry.guard_offset, entry.guard_cold_offset};
+    }
+    ScopedColdEntry entry;
+    std::memcpy(&entry, map_cold + index * sizeof(entry), sizeof(entry));
+    return entry;
+}
+uint32_t map_cold_count;
 uintptr_t bound_host;
 uint32_t bound_guest;
 std::mutex patch_mutex;
@@ -61,10 +89,49 @@ uint32_t host_words(uint32_t index) {
     return low < map_header->long_count && map_longs[low].index == index ? map_longs[low].words : 0;
 }
 
-struct Location { uintptr_t host; uint32_t function; };
+struct Location { uintptr_t host; uint32_t function; uint32_t bytes; };
+struct BoundGuard {
+    uint32_t offset, expected, replacement;
+    bool relaxed;
+    uint32_t tail;
+};
+std::vector<BoundGuard> bound_guards;
+
+bool branch_word(uint32_t from, uint32_t to, unsigned bits, uint32_t base, uint32_t* out) {
+    const int64_t words = (int64_t{to} - from) / 4;
+    if ((from | to) % 4 || words < -(int64_t{1} << (bits-1)) || words >= (int64_t{1} << (bits-1)))
+        return false;
+    *out = base | (static_cast<uint32_t>(words) & ((uint32_t{1}<<bits)-1)) << (bits == 19 ? 5 : 0);
+    return true;
+}
+
+// Decode exactly the producer's policy guard. The same validated encoding is
+// checked again when planning a patch; no changed prefix or relaxed tail is
+// silently accepted. Deoptimization changes only the conditional word.
+bool decode_guard(const ScopedColdEntry& item, const Location& first, BoundGuard* out) {
+    if (item.guard_offset != first.host-bound_host+12 || first.bytes < 16) return false;
+    uint32_t prefix[3], current, direct, replacement;
+    std::memcpy(prefix, reinterpret_cast<void*>(first.host), sizeof(prefix));
+    std::memcpy(&current, reinterpret_cast<void*>(bound_host+item.guard_offset), 4);
+    if ((prefix[0]&0x9f00001fu)!=0x9000000bu ||
+        (prefix[1]&0xffc003ffu)!=0xf940016bu || prefix[2]!=0xb940016bu ||
+        !branch_word(item.guard_offset,item.guard_cold_offset,26,0x14000000u,&replacement)) return false;
+    if (branch_word(item.guard_offset,item.guard_cold_offset,19,0x3400000bu,&direct) && current == direct) {
+        *out = {item.guard_offset,current,replacement,false,0};
+        return true;
+    }
+    uint32_t tail;
+    if (map_header->version < 4 || first.bytes < 20 || current != 0x3500004bu ||
+        !branch_word(item.guard_offset+4,item.guard_cold_offset,26,0x14000000u,&tail)) return false;
+    uint32_t actual_tail;
+    std::memcpy(&actual_tail,reinterpret_cast<void*>(bound_host+item.guard_offset+4),4);
+    if (tail != actual_tail) return false;
+    *out = {item.guard_offset,current,replacement,true,tail};
+    return true;
+}
 
 // Host code of the A32 instruction at guest image address `guest`.
-bool locate(uint32_t guest, Location* out) {
+bool locate(uint32_t guest, Location* out, bool cold = true) {
     if (!map_header) return false;
     size_t low = 0, high = map_header->run_count;
     while (low < high) {
@@ -78,7 +145,29 @@ bool locate(uint32_t guest, Location* out) {
     if (delta & 3 || delta / 4 >= run.count) return false;
     uintptr_t host = bound_host + run.host_offset;
     for (uint32_t index = 0; index < delta / 4; ++index) host += 4u * host_words(run.first_length + index);
-    *out = {host, run.function};
+    if (cold) {
+        size_t first = 0, last = map_cold_count;
+        while (first < last) {
+            const size_t middle = first + (last-first)/2;
+            if (cold_entry(middle).guest < guest) first = middle+1;
+            else last = middle;
+        }
+        if (first < map_cold_count && cold_entry(first).guest == guest)
+            host = bound_host + cold_entry(first).host_offset;
+    }
+    uint32_t bytes = 4u * host_words(run.first_length + delta/4);
+    if (cold && map_header->version >= 4) {
+        // The hot body's length says nothing about its outlined cold extent.
+        size_t first=0,last=map_cold_count;
+        while (first<last) { const size_t mid=first+(last-first)/2;
+            if (cold_entry(mid).guest<guest) first=mid+1; else last=mid; }
+        if (first<map_cold_count && cold_entry(first).guest==guest) {
+            OutlinedColdEntry entry;
+            std::memcpy(&entry,map_cold+first*sizeof(entry),sizeof(entry));
+            bytes=entry.host_end-entry.host_offset;
+        }
+    }
+    *out = {host, run.function, bytes};
     return true;
 }
 
@@ -290,6 +379,42 @@ struct Translator {
         return transfer(word, pc, 17, load ? loads[kind] : 0x78204800u);
     }
 
+    Step multiple(uint32_t word, uint32_t pc) {
+        const unsigned rn = (word >> 16) & 15;
+        const uint32_t registers = word & 0xffff;
+        const bool load = word & (1u << 20), writeback = word & (1u << 21);
+        const bool up = word & (1u << 23), pre = word & (1u << 24);
+        if (!registers || rn == 15 || (registers & 0x8000) || (word & (1u << 22)) ||
+            (writeback && (registers & (1u << rn))))
+            return reject("multiple-transfer-form");
+        const unsigned count = __builtin_popcount(registers);
+        const int start = up ? (pre ? 4 : 0) : -4 * static_cast<int>(count - !pre);
+        code.mov(16, host_register(rn)); // freeze base, including non-writeback LDM base-in-list
+        // UBFX and CBZ preserve guest NZCV. Match the ordinary block-transfer
+        // alignment fault before changing architectural registers or memory.
+        code.put(0x53000000u | 1u << 10 | 16u << 5 | 17u); // ubfx w17, w16, #0, #2
+        code.put(0x34000000u | 4u << 5 | 17u);             // cbz w17, +16
+        // The runtime's alignment BRK contract reads the rebased address in
+        // x12. Scratch-only changes leave every guest register intact.
+        code.put(0x8b204000u | 16u << 16 | 28u << 5 | 12u); // add x12,x28,w16,uxtw
+        code.put(0xd4200000u | 32800u << 5);
+        code.put(pc);
+        unsigned index = 0;
+        for (unsigned reg = 0; reg < 15; ++reg) {
+            if (!(registers & (1u << reg))) continue;
+            const int offset = start + 4 * static_cast<int>(index++);
+            code.put((offset < 0 ? 0x51000000u : 0x11000000u) |
+                     static_cast<uint32_t>(offset < 0 ? -offset : offset) << 10 | 16u << 5 | 17u);
+            code.put((load ? 0xb8604800u : 0xb8204800u) |
+                     17u << 16 | 28u << 5 | host_register(reg));
+        }
+        if (writeback)
+            code.put((up ? 0x11000000u : 0x51000000u) |
+                     (4 * count) << 10 | 16u << 5 | host_register(rn));
+        if (load && (registers & (1u << 14))) lr = -1;
+        return Step::kNext;
+    }
+
     // `ldr pc, [pc, #imm]` whose literal lies in the patch: a call when lr
     // statically names where execution continues, else rejected.
     Step load_pc(uint32_t word, uint32_t pc, uint32_t index) {
@@ -356,6 +481,7 @@ struct Translator {
             if (rd == 14) lr = -1;
             step = Step::kNext;
         } else if ((word & 0x0e000000) == 0x0a000000) step = branch(word, pc);
+        else if ((word & 0x0e000000) == 0x08000000) step = multiple(word, pc);
         else if ((word & 0x0e000090) == 0x00000090 && (word & 0x60)) step = halfword(word, pc);
         else if ((word & 0x0c000000) == 0x04000000) step = load_store(word, pc, index);
         else if ((word & 0x0c000000) == 0 && !((word & 0x02000090) == 0x90)) step = data_processing(word, pc);
@@ -403,30 +529,16 @@ struct Translator {
 // One fresh page per patch within B reach of every site: islands are never
 // rewritten while another thread may execute them.
 uint8_t* map_near(uintptr_t low, uintptr_t high, size_t bytes) {
-    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-    const size_t size = (bytes + page - 1) & ~(page - 1);
-    const uintptr_t origin = high & ~(uintptr_t)(page - 1);
-    for (uintptr_t distance = page; distance < static_cast<uintptr_t>(kBranchReach); distance += 1u << 20) {
-        for (int side = 0; side < 2; ++side) {
-            const uintptr_t hint = side ? origin + distance : (low > distance ? (low & ~(uintptr_t)(page - 1)) - distance : 0);
-            if (!hint) continue;
-            void* mapped = mmap(reinterpret_cast<void*>(hint), size, PROT_READ | PROT_WRITE,
-                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (mapped == MAP_FAILED) continue;
-            const auto address = reinterpret_cast<uintptr_t>(mapped);
-            if (static_cast<int64_t>(address + size - low) <= kBranchReach &&
-                static_cast<int64_t>(high - address) <= kBranchReach)
-                return static_cast<uint8_t*>(mapped);
-            munmap(mapped, size);
-        }
-    }
-    return nullptr;
+    return sr_map_near(low, high, bytes);
 }
 
 struct StoredPlan {
     std::vector<modframework::GamePatchEdit> edits;
     std::vector<uint32_t> expected, replacement;
     std::vector<uint8_t> guest_expected, guest_replacement;
+    uint32_t region_expected = 1, region_replacement = 0;
+    std::vector<uintptr_t> guard_sites;
+    std::vector<uint32_t> guard_expected, guard_replacement;
 };
 
 mf_result_v1 fail(const char* why, uint64_t offset) {
@@ -439,27 +551,150 @@ mf_result_v1 fail(const char* why, uint64_t offset) {
 bool sr_mod_patch_bind(const void* blob, size_t bytes, uintptr_t host_base, uint32_t guest_base,
                        const uint32_t* entry_guests, const uintptr_t* entry_hosts, size_t entry_count) {
     const auto* header = static_cast<const sr_mod_code_map_header*>(blob);
-    if (!blob || bytes < sizeof(*header) || header->magic != kMapMagic || header->version != 1) return false;
+    map_header = nullptr;
+    map_cold = nullptr;
+    map_cold_count = 0;
+    bound_guards.clear();
+    if (!blob || bytes < sizeof(*header) || header->magic != kMapMagic ||
+        header->version < 1 || header->version > 4) return false;
+    const size_t header_bytes = sizeof(*header) + (header->version >= 2 ? 8 : 0);
+    if (bytes < header_bytes) return false;
     const size_t runs = header->run_count * sizeof(sr_mod_code_run);
-    const size_t lengths = (header->length_count + 3) & ~size_t{3};
+    const size_t lengths = (size_t{header->length_count} + 3) & ~size_t{3};
     const size_t longs = header->long_count * sizeof(sr_mod_code_long);
-    const auto* base = static_cast<const uint8_t*>(blob) + sizeof(*header);
-    const size_t thumb_bytes = bytes - sizeof(*header) - runs - lengths - longs;
-    if (sizeof(*header) + runs + lengths + longs > bytes || thumb_bytes % sizeof(ThumbRange)) return false;
+    const auto* base = static_cast<const uint8_t*>(blob) + header_bytes;
+    if (header_bytes + runs + lengths + longs > bytes) return false;
+    size_t thumb_bytes = bytes - header_bytes - runs - lengths - longs;
+    uint32_t cold_count = 0;
+    if (header->version >= 2) {
+        uint32_t counts[2];
+        std::memcpy(counts, static_cast<const uint8_t*>(blob) + sizeof(*header), 8);
+        const size_t cold_bytes = header->version >= 4 ? sizeof(OutlinedColdEntry) :
+            header->version == 3 ? sizeof(ScopedColdEntry) : sizeof(ColdEntry);
+        if (size_t{counts[0]} * sizeof(ThumbRange) + size_t{counts[1]} * cold_bytes != thumb_bytes)
+            return false;
+        thumb_bytes = size_t{counts[0]} * sizeof(ThumbRange);
+        cold_count = counts[1];
+    }
+    if (thumb_bytes % sizeof(ThumbRange)) return false;
     map_header = header;
     map_runs = reinterpret_cast<const sr_mod_code_run*>(base);
     map_lengths = base + runs;
     map_longs = reinterpret_cast<const sr_mod_code_long*>(base + runs + lengths);
     map_thumb = reinterpret_cast<const ThumbRange*>(base + runs + lengths + longs);
     map_thumb_count = static_cast<uint32_t>(thumb_bytes / sizeof(ThumbRange));
+    map_cold = base + runs + lengths + longs + thumb_bytes;
+    map_cold_count = cold_count;
     bound_host = host_base;
     bound_guest = guest_base;
+    // Validate the indexes before any binary search or length-table read.
+    for (uint32_t i = 0; i < header->long_count; ++i)
+        if (map_longs[i].index >= header->length_count || !map_longs[i].words ||
+            map_longs[i].words > UINT32_MAX/4 ||
+            (i && map_longs[i-1].index >= map_longs[i].index)) { map_header = nullptr; return false; }
+    struct Extent { uint32_t begin, end; };
+    std::vector<Extent> hot_extents, cold_extents;
+    std::vector<Extent> owners(header->function_count, {UINT32_MAX,0});
+    uint64_t previous_guest_end = 0;
+    for (uint32_t i = 0; i < header->run_count; ++i) {
+        const auto& run = map_runs[i];
+        if (!run.count || run.guest % 4 || run.host_offset % 4 ||
+            run.function >= header->function_count || run.guest < previous_guest_end ||
+            uint64_t{run.guest}+4ull*run.count > (uint64_t{1}<<32) ||
+            uint64_t{run.first_length}+run.count > header->length_count) { map_header = nullptr; return false; }
+        previous_guest_end = uint64_t{run.guest}+4ull*run.count;
+        uint64_t host_end = run.host_offset;
+        for (uint32_t j = 0; j < run.count; ++j) {
+            const auto words = host_words(run.first_length+j);
+            host_end += 4ull*words;
+            if (!words || host_end > UINT32_MAX) { map_header = nullptr; return false; }
+        }
+        if (host_end > UINTPTR_MAX-bound_host) { map_header=nullptr; return false; }
+        hot_extents.push_back({run.host_offset,static_cast<uint32_t>(host_end)});
+        auto& owner=owners[run.function];
+        owner.begin=std::min(owner.begin,run.host_offset);
+        owner.end=std::max(owner.end,static_cast<uint32_t>(host_end));
+    }
+    for (uint32_t i = 0; i < map_cold_count; ++i) {
+        Location location;
+        const auto item = cold_entry(i);
+        if ((i && cold_entry(i-1).guest >= item.guest) || item.host_offset % 4 ||
+            !locate(item.guest, &location, false) || item.host_offset > UINTPTR_MAX-bound_host) {
+            map_header=nullptr; return false;
+        }
+        const uint64_t hot_begin=location.host-bound_host, hot_end=hot_begin+location.bytes;
+        if (header->version < 4) {
+            if (item.host_offset <= hot_begin || item.host_offset >= hot_end) {
+                map_header=nullptr; return false;
+            }
+        } else {
+            OutlinedColdEntry entry;
+            std::memcpy(&entry,map_cold+i*sizeof(entry),sizeof(entry));
+            if (entry.host_end % 4 || entry.host_offset >= entry.host_end ||
+                entry.host_end > UINTPTR_MAX-bound_host || entry.host_offset <= hot_begin ||
+                (entry.host_offset < hot_end && entry.host_end != hot_end)) {
+                map_header=nullptr; return false;
+            }
+            // Inline legacy bodies are contained in their own PC span. An
+            // outlined body must be disjoint from every hot span and cold PC.
+            cold_extents.push_back({entry.host_offset,entry.host_end});
+            if (entry.host_offset >= hot_end) hot_extents.push_back({entry.host_offset,entry.host_end});
+            auto& owner=owners[location.function];
+            owner.end=std::max(owner.end,entry.host_end);
+        }
+    }
+    if (header->version >= 4) {
+        const auto less=[](const Extent& a,const Extent& b) { return a.begin<b.begin; };
+        const auto disjoint=[&](std::vector<Extent>& ranges) {
+            std::sort(ranges.begin(),ranges.end(),less);
+            for (size_t i=1;i<ranges.size();++i) if (ranges[i-1].end>ranges[i].begin) return false;
+            return true;
+        };
+        // Bind one envelope per owner, including retained cold bodies. This
+        // rejects extents or guards attributed across a function boundary.
+        std::vector<Extent> active_owners;
+        for (const auto& owner:owners) if (owner.end) active_owners.push_back(owner);
+        if (!disjoint(hot_extents) || !disjoint(cold_extents) || !disjoint(active_owners)) {
+            map_header=nullptr; return false;
+        }
+    }
+    if (header->version >= 3) {
+        uint32_t previous_guard=UINT32_MAX;
+        uint32_t region_function=UINT32_MAX;
+        ScopedColdEntry region_first{};
+        for (uint32_t i = 0; i < map_cold_count; ++i) {
+            const auto item = scoped_entry(i);
+            Location member;
+            if (item.guard_offset < 12 || item.guard_offset % 4 || item.guard_cold_offset % 4 ||
+                item.guard_cold_offset <= item.guard_offset ||
+                !locate(item.guest,&member,false)) { map_header=nullptr; return false; }
+            if (item.guard_offset != previous_guard) {
+                BoundGuard guard;
+                if (item.host_offset != item.guard_cold_offset || !decode_guard(item,member,&guard)) {
+                    map_header=nullptr; return false;
+                }
+                bound_guards.push_back(guard);
+                previous_guard=item.guard_offset;
+                region_function=member.function;
+                region_first=item;
+            }
+            if (member.function != region_function || item.guard_cold_offset != region_first.guard_cold_offset) {
+                map_header=nullptr; return false;
+            }
+        }
+        std::sort(bound_guards.begin(),bound_guards.end(),[](const BoundGuard& a,const BoundGuard& b) {
+            return a.offset<b.offset;
+        });
+        for (size_t i=1;i<bound_guards.size();++i) if (bound_guards[i-1].offset==bound_guards[i].offset) {
+            map_header=nullptr; return false;
+        }
+    }
     // The map must describe this product: an entry instruction's code
     // follows its translated entry's frame setup (20 or 68 bytes for most).
     size_t covered = 0, framed = 0;
     for (size_t index = 0; index < entry_count; ++index) {
         Location location;
-        if (entry_guests[index] & 1 || !locate(entry_guests[index], &location)) continue;
+        if (entry_guests[index] & 1 || !locate(entry_guests[index], &location, false)) continue;
         const uintptr_t entry = host_base + entry_hosts[index];
         if (location.host < entry || location.host - entry > (1u << 20)) { map_header = nullptr; return false; }
         ++covered;
@@ -509,6 +744,38 @@ mf_result_v1 sr_mod_patch_resolve(const char* library, uint64_t offset, const vo
             islands.push_back(suffix.code.words);
             sites.push_back(location.host);
         }
+        if (map_header->version >= 3) {
+            for (uint32_t i=0; i<map_cold_count; ++i) {
+                const auto entry=scoped_entry(i);
+                if (entry.guest < site || entry.guest >= uint64_t{site}+size) continue;
+                const uintptr_t guard=bound_host+entry.guard_offset;
+                bool seen=false;
+                for (auto value:stored->guard_sites) seen |= value==guard;
+                if (seen) continue;
+                const auto qualified=std::lower_bound(bound_guards.begin(),bound_guards.end(),entry.guard_offset,
+                    [](const BoundGuard& value,uint32_t offset) { return value.offset<offset; });
+                if (qualified==bound_guards.end() || qualified->offset!=entry.guard_offset) {
+                    delete stored; return fail("region-guard-unbound",offset);
+                }
+                uint32_t prefix[3], tail=0;
+                std::memcpy(prefix,reinterpret_cast<void*>(guard-12),sizeof(prefix));
+                if (qualified->relaxed) std::memcpy(&tail,reinterpret_cast<void*>(guard+4),4);
+                if ((prefix[0]&0x9f00001fu)!=0x9000000bu ||
+                    (prefix[1]&0xffc003ffu)!=0xf940016bu || prefix[2]!=0xb940016bu ||
+                    (qualified->relaxed && tail!=qualified->tail)) {
+                    delete stored; return fail("region-guard-changed",offset);
+                }
+                const uint32_t branch=qualified->replacement;
+                uint32_t current;
+                std::memcpy(&current,reinterpret_cast<void*>(guard),4);
+                if (current==branch) continue;
+                const uint32_t expected=qualified->expected;
+                if (current!=expected) { delete stored; return fail("region-guard-changed",offset); }
+                stored->guard_sites.push_back(guard);
+                stored->guard_expected.push_back(expected);
+                stored->guard_replacement.push_back(branch);
+            }
+        }
         size_t total = 0;
         for (const auto& island : islands) total += island.size() * 4;
         uintptr_t low = sites[0], high = sites[0];
@@ -529,11 +796,20 @@ mf_result_v1 sr_mod_patch_resolve(const char* library, uint64_t offset, const vo
         __builtin___clear_cache(reinterpret_cast<char*>(page), reinterpret_cast<char*>(page + used));
         if (mprotect(page, (used + sysconf(_SC_PAGESIZE) - 1) & ~static_cast<size_t>(sysconf(_SC_PAGESIZE) - 1),
                      PROT_READ | PROT_EXEC)) {
+            munmap(page, (total + sysconf(_SC_PAGESIZE) - 1) & ~static_cast<size_t>(sysconf(_SC_PAGESIZE) - 1));
             delete stored; return fail("island-protection", offset);
         }
+        for (size_t index=0; index<stored->guard_sites.size(); ++index)
+            stored->edits.push_back({reinterpret_cast<void*>(stored->guard_sites[index]),
+                &stored->guard_expected[index], &stored->guard_replacement[index],4,PROT_READ|PROT_EXEC});
         for (size_t index = 0; index < sites.size(); ++index)
             stored->edits.push_back({reinterpret_cast<void*>(sites[index]), &stored->expected[index],
                                      &stored->replacement[index], 4, PROT_READ | PROT_EXEC});
+        // Publish the cold-path policy in the same transaction as the code
+        // edits. Later patches observe zero and do not claim the word again.
+        if (map_header->version == 2 && sr_rt_region_cache_enabled != 0)
+            stored->edits.push_back({&sr_rt_region_cache_enabled, &stored->region_expected,
+                                     &stored->region_replacement, 4, PROT_READ | PROT_WRITE});
     }
     // Guest bytes: data patches, and self-reads of patched code.
     stored->edits.push_back({window + site, stored->guest_expected.data(), stored->guest_replacement.data(),

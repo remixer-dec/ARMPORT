@@ -43,21 +43,22 @@ static void fail(struct sr_marshal_frame *frame, uint32_t trap) {
 void *sr_rt_marshal_guest_pointer(struct sr_marshal_frame *frame,
                                   uint32_t guest, int write, int string) {
     if (guest == 0) return NULL;
-    if (frame == NULL || frame->window == NULL || !sr_rt_window_readable(guest, 1) ||
-        (write && !sr_rt_window_writable(guest, 1))) {
+    if (frame == NULL || !sr_hle_window_valid(frame->window, guest, 1, false) ||
+        (write && !sr_hle_window_valid(frame->window, guest, 1, true))) {
         fail(frame, SR_TRAP_WINDOW_RANGE); return NULL;
     }
     if (string) {
         uint32_t at = guest;
         for (;;) {
-            if (!sr_rt_window_readable(at, 1)) {
+            const uint32_t span = SR_WINDOW_GRANULE - (at & (SR_WINDOW_GRANULE - 1));
+            if (!sr_hle_window_valid(frame->window, at, span, false)) {
                 fail(frame, SR_TRAP_WINDOW_RANGE); return NULL;
             }
-            if (frame->window[at] == 0) break;
-            if (at == UINT32_MAX) {
+            if (memchr(frame->window + at, 0, span) != NULL) break;
+            if ((uint64_t)at + span == (UINT64_C(1) << 32)) {
                 fail(frame, SR_TRAP_WINDOW_RANGE); return NULL;
             }
-            ++at;
+            at += span;
         }
     }
     return frame->window + guest;
@@ -1205,6 +1206,14 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
     } else pthread_result(frame, status);
 }
 
+/* Each import's own host function, learned from its handler's first
+ * SR_HOST_CALL. While the live import slot still holds it (no mod patched the
+ * slot) and this thread has no open scope, the handler calls that function
+ * either way, so the call skips the scope and every thread-local access. */
+#define SR_MARSHAL_COUNT(name, imported) + 1
+static void *import_defaults[1 SR_MARSHAL_IMPORTS(SR_MARSHAL_COUNT)];
+#undef SR_MARSHAL_COUNT
+
 void sr_rt_marshal_dispatch_import(struct sr_marshal_frame *frame,
                                     uint32_t operation, void *target) {
     const char *symbol;
@@ -1214,7 +1223,13 @@ void sr_rt_marshal_dispatch_import(struct sr_marshal_frame *frame,
 #undef SR_MARSHAL_NAME
     default: fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return;
     }
-    struct sr_host_import_scope scope = {.symbol = symbol, .target = target};
+    void *known = __atomic_load_n(&import_defaults[operation], __ATOMIC_RELAXED);
+    if (known != NULL && (target == NULL || target == known) && !sr_hle_import_scope_open()) {
+        marshal_dispatch(frame, operation);
+        return;
+    }
+    struct sr_host_import_scope scope = {.symbol = symbol, .target = target,
+                                         .learned = &import_defaults[operation]};
     sr_hle_import_enter(&scope);
     marshal_dispatch(frame, operation);
     sr_hle_import_leave(&scope);

@@ -179,9 +179,89 @@ hook_guest_catch_pad:
 hook_guest_catcher_end:
     .size hook_guest_catcher, .-hook_guest_catcher
 
+/* 0x10005000: calls sum5(r1, 0, 0, 0, 0) r0 times and returns the last
+   result (r1 when r0 is 0): the per-call cost of hooks on sum5. */
+    SR_BEGIN hook_guest_loop
+    sub w27, w27, #16
+    add x17, x28, w27, uxtw
+    str wzr, [x17]
+    stp w19, w20, [x17, #4]
+    str w10, [x17, #12]
+    mov w19, w0
+    mov w20, w1
+    mov w0, w1
+1:
+    cbz w19, 2f
+    mov w0, w20
+    mov w1, #0
+    mov w2, #0
+    mov w3, #0
+    SR_MOV32 w10, 0x10005040
+    bl sr_f_10001000
+    sub w19, w19, #1
+    b 1b
+2:
+    add x17, x28, w27, uxtw
+    ldp w19, w20, [x17, #4]
+    ldr w16, [x17, #12]
+    add w27, w27, #16
+    SR_RETURN_W16 0x10005060
+hook_guest_loop_end:
+    .size hook_guest_loop, .-hook_guest_loop
+
+/* A caller and callee intentionally leave FPSR pending at guest edges. */
+    SR_BEGIN hook_guest_status_caller
+    mov w11, #1
+    str w11, [x15, #SR_CTX_FP_STATE]
+    fmov s16, #1.0
+    fmov s17, wzr
+    fdiv s16, s16, s17
+    SR_MOV32 w10, 0x10006010
+    bl hook_guest_status_worker
+    ldr w0, [x15, #SR_CTX_FPSCR]
+    mrs x1, fpsr
+    ldr w16, [x29, #16]
+    SR_RETURN_W16 0x10006020
+hook_guest_status_caller_end:
+    .size hook_guest_status_caller, .-hook_guest_status_caller
+
+    SR_BEGIN hook_guest_status_worker
+    mov w11, #1
+    str w11, [x15, #SR_CTX_FP_STATE]
+    fmov s16, wzr
+    fdiv s16, s16, s16
+    ldr w16, [x29, #16]
+    SR_RETURN_W16 0x10007010
+hook_guest_status_worker_end:
+    .size hook_guest_status_worker, .-hook_guest_status_worker
+
     .global hook_guest_text_end
     .hidden hook_guest_text_end
 hook_guest_text_end:
+
+/* Direct hook targets: host code in the recompiled calling contract
+   (sr_hook.h).  r0 == 7 is handled (1000 + r1); anything else continues
+   the original with a tail branch.  The far one is position-independent
+   and always handles (r0 + 2000). */
+    .global hook_direct_target
+    .type hook_direct_target, %function
+hook_direct_target:
+    cmp w0, #7
+    b.ne 1f
+    add w0, w1, #1000
+    ret
+1:
+    adrp x16, hook_direct_original
+    ldr x16, [x16, :lo12:hook_direct_original]
+    br x16
+    .size hook_direct_target, .-hook_direct_target
+
+    .global hook_direct_far
+    .global hook_direct_far_end
+hook_direct_far:
+    add w0, w0, #2000
+    ret
+hook_direct_far_end:
 
     .global sr_f_10001000
     .set sr_f_10001000, hook_guest_sum5
@@ -202,5 +282,25 @@ hook_catch_function:
     .word 1
     .word 0
     .xword hook_catch_pads
+
+/* Native direct replacement with both handled and tail-original exits. */
+    .text
+    .p2align 2
+    .global hook_direct_status
+    .type hook_direct_status, %function
+hook_direct_status:
+    adrp x16, hook_status_seen
+    add x16, x16, :lo12:hook_status_seen
+    ldr w11, [x15, #SR_CTX_FPSCR]
+    ldr w12, [x15, #SR_CTX_FP_STATE]
+    stp w11, w12, [x16]
+    msr fpsr, xzr
+    cbz w2, 1f
+    adrp x16, hook_direct_original
+    ldr x16, [x16, :lo12:hook_direct_original]
+    br x16
+1:
+    ret
+    .size hook_direct_status, .-hook_direct_status
 
     .section .note.GNU-stack,"",%progbits

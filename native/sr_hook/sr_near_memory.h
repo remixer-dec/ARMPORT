@@ -1,0 +1,80 @@
+#ifndef ARMPORT_SR_NEAR_MEMORY_H
+#define ARMPORT_SR_NEAR_MEMORY_H
+
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+/* An A64 B spans [-128 MiB, 128 MiB - 4]. Reserve unpublished RW memory
+   in the intersection for ALL patch sites. Hints never replace mappings;
+   revalidate their actual result because the kernel may ignore a hint. */
+static inline uint8_t *sr_near_try(uintptr_t hint, size_t size,
+                                   uintptr_t begin, uintptr_t end) {
+    void *mapped = mmap((void *)hint, size, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped == MAP_FAILED) return NULL;
+    const uintptr_t at = (uintptr_t)mapped;
+    if (at >= begin && at <= end && size <= end - at)
+        return (uint8_t *)mapped;
+    munmap(mapped, size);
+    return NULL;
+}
+
+/* /proc maps are sorted. Probe real gaps rather than a coarse address grid:
+   Android can have usable holes smaller than the old 1 MiB probe interval.
+   A racing allocation merely makes the hint fail or land outside the range. */
+static inline uint8_t *sr_near_gaps(FILE *maps, size_t size,
+                                    uintptr_t begin, uintptr_t end) {
+    char row[1024];
+    uintptr_t cursor = begin;
+    while (fgets(row, sizeof(row), maps)) {
+        unsigned long long first, last;
+        if (sscanf(row, "%llx-%llx", &first, &last) != 2 || first >= last)
+            continue;
+        if (last <= cursor) continue;
+        const uintptr_t limit = first < end ? (uintptr_t)first : end;
+        if (cursor <= limit && size <= limit - cursor) {
+            uint8_t *mapped = sr_near_try(cursor, size, begin, end);
+            if (mapped) return mapped;
+        }
+        if (last >= end) return NULL;
+        cursor = (uintptr_t)last;
+    }
+    return cursor <= end && size <= end - cursor ?
+        sr_near_try(cursor, size, begin, end) : NULL;
+}
+
+static inline uint8_t *sr_map_near(uintptr_t low, uintptr_t high, size_t bytes) {
+    const long configured_page = sysconf(_SC_PAGESIZE);
+    const size_t page = configured_page > 0 ? (size_t)configured_page : 4096U;
+    const uintptr_t backward = (uintptr_t)128 << 20;
+    const uintptr_t forward = backward - 4;
+    if (low > high || !bytes || bytes > SIZE_MAX - (page - 1)) return NULL;
+    const size_t size = (bytes + page - 1) & ~(page - 1);
+    uintptr_t begin = high > backward ? high - backward : page;
+    if (begin > UINTPTR_MAX - (page - 1)) return NULL;
+    begin = (begin + page - 1) & ~(uintptr_t)(page - 1);
+    /* End is exclusive, including all bytes of the reservation. */
+    uintptr_t end = low > UINTPTR_MAX - forward - 1 ? UINTPTR_MAX : low + forward + 1;
+    if (begin >= end || size > end - begin) return NULL;
+    FILE *maps = fopen("/proc/self/maps", "r");
+    if (maps) {
+        uint8_t *mapped = sr_near_gaps(maps, size, begin, end);
+        fclose(maps);
+        if (mapped) return mapped;
+    }
+    /* Retain the portable fallback if procfs is unavailable or changed. */
+    const uintptr_t origin = high & ~(uintptr_t)(page - 1);
+    for (uintptr_t distance = page; distance < backward; distance += (uintptr_t)1 << 20) {
+        for (int side = 0; side < 2; ++side) {
+            if ((!side && origin < distance) || (side && origin > UINTPTR_MAX - distance)) continue;
+            const uintptr_t hint = side ? origin + distance : origin - distance;
+            if (hint < begin || hint >= end || size > end - hint) continue;
+            uint8_t *mapped = sr_near_try(hint, size, begin, end);
+            if (mapped) return mapped;
+        }
+    }
+    return NULL;
+}
+#endif

@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ucontext.h>
+#include "sr_fp_status.h"
 #include <unistd.h>
 
 #define SR_FPSIMD_MAGIC UINT32_C(0x46508001)
@@ -104,7 +105,8 @@ static bool sr_decode_brk(uintptr_t pc, bool owns_guest_word,
     const uint32_t instruction = *(const volatile uint32_t *)pc;
     if ((instruction & UINT32_C(0xffe0001f)) != UINT32_C(0xd4200000)) return false;
     const uint32_t value = (instruction >> 5) & 0xffffU;
-    if (value != SR_MEMORY_ALIGNMENT_BRK && (value < 1 || value > SR_TRAP_CODE_COUNT)) return false;
+    if (value != SR_MEMORY_ALIGNMENT_BRK && value != SR_GUEST_UNDEFINED_BRK &&
+        (value < 1 || value > SR_TRAP_CODE_COUNT)) return false;
     *immediate = value;
     *word = owns_guest_word ? *(const volatile uint32_t *)(pc + 4U) : 0;
     return true;
@@ -181,9 +183,9 @@ static void sr_snapshot_ucontext(struct sr_guest_snapshot *snapshot, ucontext_t 
             access - base < SR_WINDOW_RESERVATION ? (uint32_t)(access - base) : UINT32_MAX;
     }
 #endif
-    const struct sr_host_map_entry *mapped = sr_host_map_find(pc, &snapshot->tables);
-    if (mapped != NULL) {
-        snapshot->r[15] = mapped->guest_pc;
+    struct sr_host_map_entry mapped;
+    if (sr_host_map_lookup(pc, &snapshot->tables, &mapped)) {
+        snapshot->r[15] = mapped.guest_pc;
         snapshot->guest_pc_known = 1;
         snapshot->guest_pc_source = SR_PC_HOST_MAP;
     }
@@ -205,7 +207,12 @@ static void sr_snapshot_ucontext(struct sr_guest_snapshot *snapshot, ucontext_t 
     const struct sr_thread_context *thread = (const void *)(uintptr_t)machine->regs[15];
     if (sr_thread_context_registered(thread)) {
         snapshot->context = thread;
-        snapshot->fpscr = thread->fpscr_image;
+        snapshot->fpscr = sr_fp_status_signal(thread->fpscr_image, thread->reserved0,
+            machine->__reserved, sizeof(machine->__reserved));
+        if (snapshot->vectors_known && !sr_fp_lanes_materialized(snapshot->q,
+                cursor+16U, machine->regs[14], machine->regs[17], thread->reserved0)) {
+            snapshot->vectors_known = 0;
+        }
         snapshot->q_flag = thread->q_flag;
         snapshot->ge_bits = thread->ge_bits;
     }
@@ -384,6 +391,20 @@ static void sr_emit_frame_chain(const struct sr_guest_snapshot *snapshot) {
         const uint32_t guest = sr_host_to_guest((const void *)(return_address >= 4 ?
                                                                return_address - 4 : 0));
         sr_text_hex(&text, guest, 8);
+        if (guest == 0) {
+            const uintptr_t call_site = return_address >= 4 ? return_address - 4 : 0;
+            const struct sr_runtime_tables *owner = sr_tables_for_host(call_site);
+            if (owner != NULL) {
+                const int64_t offset = (int64_t)call_site -
+                    (int64_t)(uintptr_t)owner->host_anchor;
+                sr_text_string(&text, " [library=");
+                sr_text_string(&text, owner->library_name);
+                sr_text_string(&text, " host-offset=");
+                if (offset < 0) sr_text_string(&text, "-");
+                sr_text_hex(&text, offset < 0 ? (uint64_t)(-offset) : (uint64_t)offset, 8);
+                sr_text_string(&text, "]");
+            }
+        }
         ++count;
         if (previous <= fp) break;
         fp = previous;
@@ -435,7 +456,7 @@ __attribute__((noreturn)) void sr_trap_fatal(uint32_t code, const char *reason,
     sr_emit_pc(snapshot);
     sr_emit_registers(snapshot);
     sr_emit_fault(snapshot);
-    if (code == SR_FATAL_GUEST_FAULT && snapshot->guest_pc_known) {
+    if (code == SR_FATAL_GUEST_FAULT) {
         sr_emit_guest_words("r0", snapshot->r[0], 8);
         sr_emit_guest_words("r4", snapshot->r[4], 8);
         sr_emit_guest_words("sp", snapshot->r[13], 32);
@@ -502,6 +523,12 @@ static void sr_signal_handler(int signal_number, siginfo_t *info, void *opaque) 
         }
     }
     if (contract_brk) {
+        if (immediate == SR_GUEST_UNDEFINED_BRK) {
+            snapshot.fault_known = 1;
+            snapshot.fault_is_guest = 1;
+            snapshot.fault_address = brk_word;
+            sr_trap_fatal(SR_FATAL_GUEST_FAULT, "guest undefined instruction", SIGILL, &snapshot);
+        }
         if (immediate == SR_MEMORY_ALIGNMENT_BRK) {
             const uintptr_t address = (uintptr_t)context->uc_mcontext.regs[12];
             uint32_t guest_address;

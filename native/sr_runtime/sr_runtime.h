@@ -85,6 +85,7 @@
 /* Fatal runtime conditions that are not contract traps. */
 #define SR_FATAL_GUEST_FAULT 0x100
 #define SR_MEMORY_ALIGNMENT_BRK 0x8020
+#define SR_GUEST_UNDEFINED_BRK 0x8021
 #define SR_FATAL_HEAP_CORRUPTION 0x101
 #define SR_FATAL_RUNTIME 0x102
 
@@ -93,6 +94,7 @@
 #define SR_CTX_FPSCR 0
 #define SR_CTX_Q_FLAG 4
 #define SR_CTX_GE_BITS 8
+#define SR_CTX_FP_STATE 12
 #define SR_CTX_TPIDRURO 16
 #define SR_CTX_EXCLUSIVE_ADDRESS 24
 #define SR_CTX_EXCLUSIVE_VALUE 32
@@ -270,6 +272,9 @@ struct sr_runtime_tables {
     const struct sr_dispatch_entry *dispatch;
     const struct sr_host_map_entry *host_map;
     uint32_t host_map_count;
+    /* Uses former LP64 padding; zero retains the legacy flat map ABI.
+       One is immutable SRHM with bounded prefix checkpoints. */
+    uint32_t host_map_format;
     const struct sr_function_map_entry *function_map;
     uint32_t function_map_count;
     int32_t translated_text_offset;  /* complete generated text from host_anchor */
@@ -313,6 +318,14 @@ SR_API int sr_window_release(uint32_t guest_low, uint32_t guest_high);
 /* True when [address, address + size) is committed guest memory. */
 SR_API int sr_window_readable(uint32_t address, uint32_t size);
 SR_API int sr_window_writable(uint32_t address, uint32_t size);
+/* Stable, read-only view of the runtime-owned atomic permission maps. Generated
+   code uses acquire loads; callers must never write through these pointers. */
+struct sr_window_permissions {
+    const void *readable;
+    const void *writable;
+};
+SR_API extern const struct sr_window_permissions sr_rt_window_permissions;
+SR_API extern uint32_t sr_rt_region_cache_enabled;
 
 /* ---- Guest heap (guest addresses; 0 is NULL, errno = ENOMEM on failure) ---- */
 
@@ -392,6 +405,9 @@ struct sr_thread_context {
 
 /* The calling host thread's context, created on first use. */
 SR_API struct sr_thread_context *sr_thread_context_current(void);
+/* Optional native TLS storage from the already validated API29 helper.
+   NULL on API24, without the helper, or before runtime initialization. */
+SR_API void **sr_rt_native_tls_slots(void);
 /* Creates and binds a context with an explicit guest stack size. */
 SR_API struct sr_thread_context *sr_thread_context_create(uint32_t stack_bytes);
 SR_API void sr_thread_context_release(struct sr_thread_context *context);

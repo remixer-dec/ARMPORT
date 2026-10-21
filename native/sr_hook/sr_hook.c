@@ -1,6 +1,7 @@
 /* SR-M1 reference hook trampoline: install, chain, and uninstall. */
 
 #include "sr_hook.h"
+#include "sr_near_memory.h"
 
 #include "sr_runtime.h"
 
@@ -40,6 +41,15 @@ struct sr_hook_site {
 };
 
 extern const uint8_t sr_hook_stub_template[];
+extern const uint8_t sr_hook_leaf_template[];
+extern const uint8_t sr_hook_leaf_template_literal[];
+extern const uint8_t sr_hook_leaf_template_end[];
+extern const uint8_t sr_hook_direct_template[];
+extern const uint8_t sr_hook_direct_template_literal[];
+extern const uint8_t sr_hook_direct_template_end[];
+extern const uint8_t sr_hook_direct_original_template[];
+extern const uint8_t sr_hook_direct_original_literal[];
+extern const uint8_t sr_hook_direct_original_end[];
 void sr_hook_entry_common(void);
 void sr_hook_original_common(void);
 
@@ -68,25 +78,7 @@ static int sr_hook_protect(uint8_t *address, size_t size, int protection) {
    outward.  A kernel that ignores the hint returns another address, which
    is released and the next hint tried. */
 static uint8_t *sr_hook_map_near(const uint8_t *entry) {
-    const size_t page = sr_hook_page_size();
-    const uintptr_t origin = (uintptr_t)entry & ~(uintptr_t)(page - 1);
-    const uintptr_t step = 1024U * 1024U;
-    for (uintptr_t distance = step; distance < (uintptr_t)SR_HOOK_BRANCH_REACH - step;
-         distance += step) {
-        for (int side = 0; side < 2; ++side) {
-            if (side == 0 && origin < distance) continue;
-            const uintptr_t hint = side == 0 ? origin - distance : origin + distance;
-            void *mapped = mmap((void *)hint, page, PROT_READ | PROT_WRITE,
-                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (mapped == MAP_FAILED) continue;
-            if (sr_hook_reachable(entry, mapped) &&
-                sr_hook_reachable(entry + 4, (const uint8_t *)mapped + page)) {
-                return mapped;
-            }
-            munmap(mapped, page);
-        }
-    }
-    return NULL;
+    return sr_map_near((uintptr_t)entry, (uintptr_t)entry + 4, sr_hook_page_size());
 }
 
 static uint8_t *sr_hook_allocate_stubs(const uint8_t *entry, bool near) {
@@ -205,6 +197,110 @@ done:
     return result;
 }
 
+/* A direct replacement is native code even when it follows the guest ABI.
+   Publish its FP observation adapter before making the entry branch live. */
+static int sr_hook_write_direct(uint8_t *island, const void *target, const void *original) {
+    const size_t bytes = (size_t)(sr_hook_direct_template_end - sr_hook_direct_template);
+    const size_t literal = (size_t)(sr_hook_direct_template_literal - sr_hook_direct_template);
+    const size_t tail_bytes = (size_t)(sr_hook_direct_original_end - sr_hook_direct_original_template);
+    const size_t tail_literal = (size_t)(sr_hook_direct_original_literal - sr_hook_direct_original_template);
+    int result = sr_hook_protect(island, bytes + tail_bytes, PROT_READ | PROT_WRITE);
+    if (result != 0) return result;
+    const uint64_t address = (uint64_t)(uintptr_t)target;
+    memcpy(island, sr_hook_direct_template, bytes);
+    memcpy(island + literal, &address, sizeof(address));
+    const uint64_t next = (uint64_t)(uintptr_t)original;
+    memcpy(island + bytes, sr_hook_direct_original_template, tail_bytes);
+    memcpy(island + bytes + tail_literal, &next, sizeof(next));
+    __builtin___clear_cache((char *)island, (char *)island + bytes + tail_bytes);
+    return sr_hook_protect(island, bytes + tail_bytes, PROT_READ | PROT_EXEC);
+}
+
+static int sr_hook_install_direct_impl(void *entry_address, void *target, void **original,
+                                      struct sr_hook **handle, bool observe) {
+    uint8_t *entry = entry_address;
+    if (entry == NULL || target == NULL || original == NULL || handle == NULL ||
+        ((uintptr_t)entry & 3U) != 0 || ((uintptr_t)target & 3U) != 0) return EINVAL;
+    pthread_mutex_lock(&sr_hook_lock);
+    int result = EINVAL;
+    struct sr_hook *hook = MAP_FAILED;
+    struct sr_hook_site *site = MAP_FAILED;
+    uint8_t *island = NULL;
+    uint8_t *branch_target = target;
+    uint32_t current;
+    memcpy(&current, entry, sizeof(current));
+    /* A site whose hooks were all removed stays listed with no newest. */
+    struct sr_hook_site *existing = sr_hook_site_for(entry);
+    if (!sr_hook_is_entry_frame(entry) || current != SR_HOOK_NOP ||
+        (existing != NULL && existing->newest != NULL)) goto done;
+    hook = mmap(NULL, sizeof(*hook), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (existing == NULL)
+        site = mmap(NULL, sizeof(*site), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    result = ENOMEM;
+    if (hook == MAP_FAILED || (existing == NULL && site == MAP_FAILED)) goto done;
+    if (observe) {
+        island = sr_hook_map_near(entry);
+        if (island == NULL) goto done;
+        result = sr_hook_write_direct(island, target, entry + 4);
+        if (result != 0) goto done;
+        branch_target = island;
+    } else if (!sr_hook_reachable(entry, branch_target)) {
+        /* The only bypass is our already-observing, near-allocated leaf. */
+        result = ERANGE;
+        goto done;
+    }
+    *hook = (struct sr_hook){
+        .function = (uint64_t)(uintptr_t)target,
+        .next = (uint64_t)(uintptr_t)(entry + 4),
+        .entry = entry,
+        .entry_stub = branch_target,
+        .installed = true,
+    };
+    result = sr_hook_patch(entry, sr_hook_branch(entry, branch_target));
+    if (result != 0) goto done;
+    if (existing != NULL) {
+        existing->newest = hook;
+    } else {
+        *site = (struct sr_hook_site){.entry = entry, .newest = hook, .next_site = sr_hook_sites};
+        sr_hook_sites = site;
+    }
+    *original = observe ? island + (sr_hook_direct_template_end - sr_hook_direct_template) : entry + 4;
+    *handle = hook;
+    hook = MAP_FAILED;
+    site = MAP_FAILED;
+    island = NULL;
+done:
+    if (hook != MAP_FAILED) munmap(hook, sizeof(*hook));
+    if (site != MAP_FAILED) munmap(site, sizeof(*site));
+    if (island != NULL) munmap(island, sr_hook_page_size());
+    pthread_mutex_unlock(&sr_hook_lock);
+    return result;
+}
+
+int sr_hook_install_direct(void *entry_address, void *target, void **original,
+                           struct sr_hook **handle) {
+    return sr_hook_install_direct_impl(entry_address, target, original, handle, true);
+}
+
+int sr_hook_install_leaf(void *entry_address, void *kernel, struct sr_hook **handle) {
+    uint8_t *entry = entry_address;
+    if (entry == NULL || kernel == NULL || handle == NULL) return EINVAL;
+    /* A fresh page in branch reach of the entry holds this hook's stub. */
+    uint8_t *stub = sr_hook_map_near(entry);
+    if (stub == NULL) return ENOMEM;
+    const size_t bytes = (size_t)(sr_hook_leaf_template_end - sr_hook_leaf_template);
+    const size_t literal = (size_t)(sr_hook_leaf_template_literal - sr_hook_leaf_template);
+    const uint64_t address = (uint64_t)(uintptr_t)kernel;
+    memcpy(stub, sr_hook_leaf_template, bytes);
+    memcpy(stub + literal, &address, sizeof(address));
+    __builtin___clear_cache((char *)stub, (char *)stub + bytes);
+    void *original = NULL;
+    int result = sr_hook_protect(stub, bytes, PROT_READ | PROT_EXEC);
+    if (result == 0) result = sr_hook_install_direct_impl(entry, stub, &original, handle, false);
+    if (result != 0) munmap(stub, sr_hook_page_size());
+    return result;
+}
+
 int sr_hook_install_guest(uint32_t guest, sr_hook_function replacement,
                           sr_hook_function *original, struct sr_hook **handle) {
     void *entry = sr_rt_guest_entry(guest);
@@ -298,7 +394,7 @@ done:
     return result;
 }
 
-static void *sr_hook_stack_slot(uint32_t index, bool writable) {
+static void *sr_hook_stack_span(uint32_t index, uint32_t bytes, bool writable) {
     struct sr_thread_context *context = sr_rt_thread_context_current();
     if (context == NULL) return NULL;
     for (const struct sr_shadow_record *record =
@@ -306,24 +402,70 @@ static void *sr_hook_stack_slot(uint32_t index, bool writable) {
          record != NULL; record = record->link) {
         if (record->kind != SR_SHADOW_HOOK) continue;
         const uint64_t address = (uint64_t)record->guest_sp_high + 4U * (uint64_t)index;
-        if (address > UINT32_MAX - 3U || !sr_rt_window_readable((uint32_t)address, 4) ||
-            (writable && !sr_rt_window_writable((uint32_t)address, 4))) return NULL;
+        if (!bytes || address + bytes > UINT64_C(0x100000000) ||
+            !sr_rt_window_readable((uint32_t)address, bytes) ||
+            (writable && !sr_rt_window_writable((uint32_t)address, bytes))) return NULL;
         return (uint8_t *)sr_rt_window_base() + address;
     }
     return NULL;
 }
 
 int sr_hook_stack_read(uint32_t index, uint32_t *value) {
-    void *slot = sr_hook_stack_slot(index, false);
+    void *slot = sr_hook_stack_span(index, 4, false);
     if (slot == NULL || value == NULL) return 0;
     memcpy(value, slot, sizeof(*value));
     return 1;
 }
 
 int sr_hook_stack_write(uint32_t index, uint32_t value) {
-    void *slot = sr_hook_stack_slot(index, true);
+    void *slot = sr_hook_stack_span(index, 4, true);
     if (slot == NULL) return 0;
     memcpy(slot, &value, sizeof(value));
+    return 1;
+}
+
+static void *sr_hook_stack_words(uint32_t index, uint32_t count, bool writable) {
+    if (index >= 60 || !count || count > 60 - index) return NULL;
+    return sr_hook_stack_span(index, 4 * count, writable);
+}
+
+int sr_hook_stack_read_words(uint32_t index, uint32_t *values, uint32_t count) {
+    if (!values) return 0;
+    void *slot = sr_hook_stack_words(index, count, false);
+    if (!slot) return 0;
+    if (count == 1) {
+        uint32_t word;
+        memcpy(&word, slot, sizeof(word));
+        memcpy(values, &word, sizeof(word));
+    } else memmove(values, slot, 4 * count);
+    return 1;
+}
+
+int sr_hook_stack_write_words(uint32_t index, const uint32_t *values, uint32_t count) {
+    if (!values) return 0;
+    void *slot = sr_hook_stack_words(index, count, true);
+    if (!slot) return 0;
+    if (count == 1) {
+        uint32_t word;
+        memcpy(&word, values, sizeof(word));
+        memcpy(slot, &word, sizeof(word));
+    } else memmove(slot, values, 4 * count);
+    return 1;
+}
+
+int sr_hook_stack_exchange_words(uint32_t index, const uint32_t *values,
+                                uint32_t *saved, uint32_t count) {
+    if (!values || !saved) return 0;
+    void *slot = sr_hook_stack_words(index, count, true);
+    if (!slot) return 0;
+    /* Native adapter arrays are disjoint from each other and the guest span. */
+    if (count == 1) {
+        memcpy(saved, slot, sizeof(*saved));
+        memcpy(slot, values, sizeof(*values));
+    } else {
+        memcpy(saved, slot, 4 * count);
+        memcpy(slot, values, 4 * count);
+    }
     return 1;
 }
 

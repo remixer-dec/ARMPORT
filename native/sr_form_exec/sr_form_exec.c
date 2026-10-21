@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "sr_exec_abi.h"
+#include "../sr_runtime/sr_fp_status.h"
 
 #include <asm/sigcontext.h>
 #include <errno.h>
@@ -64,7 +65,13 @@ static void capture_signal_state(int signal_number, siginfo_t* info, void* raw_c
     output->q_flag = g_context->q_flag;
     output->ge_bits = g_context->ge_bits;
     const struct fpsimd_context* fpsimd = find_fpsimd(context);
-    if (fpsimd != NULL) memcpy(output->vectors, fpsimd->vregs, sizeof(output->vectors));
+    if (fpsimd == NULL && g_context->reserved != 0U) abort();
+    if (fpsimd != NULL) {
+        memcpy(output->vectors, fpsimd->vregs, sizeof(output->vectors));
+        output->fpscr = sr_fp_status_materialized(output->fpscr, fpsimd->fpsr, g_context->reserved);
+        if (!sr_fp_lanes_materialized(output->vectors, fpsimd->vregs,
+                registers[14], registers[17], g_context->reserved)) abort();
+    }
     output->signal_number = (uint32_t)signal_number;
     output->guest_pc = g_guest_pc;
     output->fault_guest_address = SR_EXEC_INVALID_GUEST_ADDRESS;
@@ -94,6 +101,12 @@ static void capture_signal_state(int signal_number, siginfo_t* info, void* raw_c
                 output->outcome = SR_EXEC_OUTCOME_SIGNAL;
                 output->signal_number = SIGBUS;
                 output->fault_guest_address = (uint32_t)(registers[12] - g_window);
+                output->guest_pc = data_word;
+                output->core[15] = data_word;
+            } else if (immediate == SR_EXEC_UNDEFINED_BRK) {
+                output->outcome = SR_EXEC_OUTCOME_SIGNAL;
+                output->signal_number = SIGILL;
+                output->fault_guest_address = data_word;
                 output->guest_pc = data_word;
                 output->core[15] = data_word;
             } else if (static_landing || dynamic_landing) {
@@ -236,11 +249,19 @@ static void execute_one(
     g_code_start = (uintptr_t)code_mapping;
     g_code_end = g_code_start + code_size;
     g_guest_pc = guest_pc;
+    /* Signal recovery bypasses the assembly epilogue. Restore the caller's
+     * FP environment on both exits so diagnostic execution cannot change the
+     * rounding/FZ/DN assumptions of a subsequent independent source oracle. */
+    uint64_t host_fpcr, host_fpsr;
+    __asm__ volatile("mrs %0, fpcr\n\tmrs %1, fpsr"
+                     : "=r"(host_fpcr), "=r"(host_fpsr));
     if (sigsetjmp(g_recovery, 1) == 0) {
         sr_exec_invoke_v1(code_mapping, state, window, &context, observation);
         observation->core[15] = guest_pc + guest_instruction_size;
         observation->guest_pc = guest_pc + guest_instruction_size;
     }
+    __asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1"
+                     : : "r"(host_fpcr), "r"(host_fpsr) : "memory");
 }
 
 int sr_exec_batch_v1(

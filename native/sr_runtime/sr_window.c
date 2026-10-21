@@ -21,6 +21,15 @@ struct sr_runtime_state sr_state = {
     .window_lock = PTHREAD_MUTEX_INITIALIZER,
 };
 
+const struct sr_window_permissions sr_rt_window_permissions = {
+    .readable = sr_state.readable,
+    .writable = sr_state.writable,
+};
+
+/* An interior code patch disables every region before its cold entry is
+ * edited. This word is part of the same checked framework patch transaction. */
+uint32_t sr_rt_region_cache_enabled = 1;
+
 int sr_window_reserve(void) {
     if (sr_state.window != NULL) return 0;
 #ifdef SR_EMBEDDED_WINDOW

@@ -9,7 +9,7 @@ namespace sr_mod {
 template<class Slot, class Pointer> Slot* guest_slot_cast(Pointer pointer) {
     static_assert(std::is_pointer_v<Pointer> && sizeof(Slot) == 4);
     uint32_t address;
-    if (!encode_pointer(pointer, &address) || address % alignof(Slot)) std::abort();
+    if (!encode_address(pointer, &address) || address % alignof(Slot)) std::abort();
     auto* slot = static_cast<Slot*>(decode_pointer(address, sizeof(Slot), !std::is_const_v<Slot>));
     if (!slot) std::abort();
     return slot;
@@ -34,10 +34,17 @@ template<class T> struct GuestPointer : GuestIteratorTraits<T> {
     GuestPointer(const GuestPointer<U>& pointer) : address(pointer.address) {}
     GuestPointer(T* pointer) { assign(pointer); }
     void assign(T* pointer) {
-        if (!encode_pointer(pointer, &address)) std::abort();
+        if (!encode_address(pointer, &address)) std::abort();
     }
     GuestPointer& operator=(T* pointer) { assign(pointer); return *this; }
     T* get() const volatile {
+        auto* result = static_cast<T*>(decode_address(address));
+        if (address && !result) std::abort();
+        return result;
+    }
+    // Converting/storing a pointer does not access its pointee. Dereferencing
+    // a represented slot does, and retains the full extent/permission checks.
+    T* checked() const volatile {
         if (!address) return nullptr;
         constexpr size_t size = [] { if constexpr (std::is_void_v<T>) return size_t{1}; else return sizeof(T); }();
         constexpr size_t alignment = [] { if constexpr (std::is_void_v<T>) return size_t{1}; else return alignof(T); }();
@@ -47,8 +54,8 @@ template<class T> struct GuestPointer : GuestIteratorTraits<T> {
         return result;
     }
     operator T*() const volatile { return get(); }
-    T* operator->() const { return get(); }
-    template<class U = T> U& operator*() const { auto* p=get(); if (!p) std::abort(); return *p; }
+    T* operator->() const { return checked(); }
+    template<class U = T> U& operator*() const { auto* p=checked(); if (!p) std::abort(); return *p; }
     GuestPointer& operator++() {
         static_assert(!std::is_void_v<T>);
         if (!address || address > UINT32_MAX-sizeof(T)) std::abort();
@@ -122,23 +129,28 @@ template<class T> struct GuestStorage<T*> { using type = GuestPointer<typename G
 template<class T> struct GuestStorage<const T> { using type = const typename GuestStorage<T>::type; };
 template<class T> struct GuestStorage<volatile T> { using type = volatile typename GuestStorage<T>::type; };
 template<class T> struct GuestStorage<const volatile T> { using type = const volatile typename GuestStorage<T>::type; };
-template<class T, class Pointer, class Offset> typename GuestStorage<T>::type& guest_field(Pointer base, Offset offset) {
-    static_assert(std::is_pointer_v<Pointer> && std::is_integral_v<Offset>);
+template<class T, class Offset> typename GuestStorage<T>::type& guest_field_at(uint32_t base, Offset offset) {
+    static_assert(std::is_integral_v<Offset>);
     using Storage = typename GuestStorage<T>::type;
     static_assert(!std::is_void_v<Storage> && !std::is_function_v<Storage>);
-    uint32_t address;
     if constexpr (std::is_signed_v<Offset>) { if (offset < 0) std::abort(); }
-    if (!encode_pointer(base, &address) || !address || static_cast<uint64_t>(offset) > UINT32_MAX-address) std::abort();
-    address += static_cast<uint32_t>(offset);
+    if (!base || static_cast<uint64_t>(offset) > UINT32_MAX-base) std::abort();
+    const uint32_t address=base+static_cast<uint32_t>(offset);
     if (address % alignof(Storage)) std::abort();
-    auto* result = static_cast<Storage*>(decode_pointer(address, sizeof(Storage), !std::is_const_v<Storage>));
+    auto* result = static_cast<Storage*>(decode_field(base, static_cast<size_t>(offset), sizeof(Storage), !std::is_const_v<Storage>));
     if (!result) std::abort();
     return *result;
+}
+template<class T, class Pointer, class Offset> typename GuestStorage<T>::type& guest_field(Pointer base, Offset offset) {
+    static_assert(std::is_pointer_v<Pointer>);
+    uint32_t address;
+    if (!encode_address(base,&address)) std::abort();
+    return guest_field_at<T>(address,offset);
 }
 template<class T, class U, class Offset> typename GuestStorage<T>::type& guest_field(GuestPointer<U> base, Offset offset) {
     // Reading a field through a cursor must not require write permission on
     // the cursor's first byte. The actual field type and extent determine it.
-    return guest_field<T>(decode_pointer(base.address, 1, false), offset);
+    return guest_field_at<T>(base.address,offset);
 }
 
 template<class Slot, class Pointer> GuestPointer<Slot> guest_view_cast(Pointer pointer) {
@@ -150,9 +162,7 @@ template<class Pointer, class Integer> Pointer guest_pointer_cast(Integer addres
     if constexpr (std::is_signed_v<Integer>) { if (address < 0) std::abort(); }
     if (static_cast<uint64_t>(address) > UINT32_MAX) std::abort();
     if (!address) return nullptr;
-    using T = std::remove_pointer_t<Pointer>;
-    constexpr size_t size = [] { if constexpr (std::is_void_v<T>) return size_t{1}; else return sizeof(T); }();
-    auto* result = static_cast<Pointer>(decode_pointer(static_cast<uint32_t>(address), size, !std::is_const_v<T>));
+    auto* result = static_cast<Pointer>(decode_address(static_cast<uint32_t>(address)));
     if (!result) std::abort();
     return result;
 }

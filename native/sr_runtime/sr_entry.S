@@ -1,4 +1,5 @@
 #include "sr_runtime.h"
+#include "sr_fp_status_asm.h"
 
     .arch armv8-a
     .text
@@ -117,9 +118,9 @@ sr_enter_guest:
     stp d10, d11, [sp, #112]
     stp d12, d13, [sp, #128]
     stp d14, d15, [sp, #144]
-    mrs x9, fpcr
-    mrs x10, fpsr
-    stp x9, x10, [sp, #160]
+    mrs x11, fpcr
+    mrs x12, fpsr
+    stp x11, x12, [sp, #160]
     str x2, [sp, #176]
     mov x29, sp
     mov x17, x1
@@ -127,8 +128,16 @@ sr_enter_guest:
     mov x28, x4
     mov w27, w3
     ldr w9, [x15, #SR_CTX_FPSCR]
+    /* FP control writes can stall the pipeline: skip one that would leave
+       the register unchanged. */
+    cmp x9, x11
+    b.eq 1f
     msr fpcr, x9
+1:
+    cmp x9, x12
+    b.eq 2f
     msr fpsr, x9
+2:
     ldp w0, w1, [x2, #0]
     ldp w2, w3, [x2, #8]
     mov w19, wzr
@@ -160,11 +169,18 @@ sr_enter_guest:
     movz w10, #0xfff0
     movk w10, #0xffff, lsl #16
     blr x17
+    /* Translated returns can retain pending sticky status. Commit before
+       restoring the native caller's FPSR, including nested reverse entries. */
+    SR_FP_STATUS_OBSERVE
     ldr x17, [sp, #176]
     stp w0, w1, [x17, #SR_ENTER_OUT]
     str w27, [x17, #SR_ENTER_OUT_SP]
     ldp x9, x10, [sp, #160]
+    mrs x11, fpcr
+    cmp x9, x11
+    b.eq 3f
     msr fpcr, x9
+3:
     msr fpsr, x10
     ldp d8, d9, [sp, #96]
     ldp d10, d11, [sp, #112]

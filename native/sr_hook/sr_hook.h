@@ -63,6 +63,30 @@ int sr_hook_install_backend(void *entry, sr_hook_function replacement,
                             sr_hook_backend_install install,
                             sr_hook_backend_uninstall uninstall);
 
+/* Install a direct hook: native code that itself follows the recompiled
+   calling contract. The patch site branches through a nearby FP observation
+   adapter; there is no prototype conversion or shadow record. Pending guest
+   FPSR is materialized before native execution and after a tail to original;
+   native-only FPSR changes are isolated from the guest. `target` is entered as the
+   recompiled function would be (w0-w3 arguments, w27 ARM32 sp, x28 window,
+   x15 context, w10 ARM32 lr, x30 host return).  It preserves x10, x15,
+   V4-V7, FPCR and the AArch64 callee-saved registers, calls nothing, and
+   either returns its result in w0 or continues the game with a tail branch
+   to *original (an environment-restoring tail to the recompiled original) holding the
+   registers it was entered with.  Whoever admits `target` proves that
+   contract (the launcher's build audits it); this layer cannot.  Only an
+   unhooked entry accepts a direct hook; ordinary hooks may chain above it. */
+int sr_hook_install_direct(void *entry, void *target, void **original,
+                           struct sr_hook **handle);
+
+/* Install a leaf hook: an ordinary AAPCS64 `kernel` that never calls game
+   code, entered from the recompiled entry through a per-hook stub that keeps
+   x15 and V4-V7 (sr_hook_trampoline.S). The kernel is called as
+   (w0, w1, w2, w3, ARM32 sp, window) and returns the result in w0/w1. There
+   is no original to continue: nothing chains onto a leaf, and the same
+   entry rules as sr_hook_install_direct apply. */
+int sr_hook_install_leaf(void *entry, void *kernel, struct sr_hook **handle);
+
 /* Remove one hook from its chain.  Its stubs stay mapped, because another
    thread may still be executing them; they then continue to `original`. */
 int sr_hook_uninstall(struct sr_hook *handle);
@@ -74,6 +98,17 @@ uint32_t sr_hook_stack_argument(uint32_t index);
    they temporarily write. Both require an active hook record. */
 int sr_hook_stack_read(uint32_t index, uint32_t *value);
 int sr_hook_stack_write(uint32_t index, uint32_t value);
+/* One checked span per operation for bounded typed adapters (at most 60 stack
+   words). Exchange reads the original span before changing any byte. These
+   operations retain no context or permission facts across native calls.
+   Native buffers must be valid for count words. Exchange requires values,
+   saved and the guest span to be disjoint. Range rejection changes neither
+   the guest span nor saved; this is not synchronization against concurrent
+   remapping or writes by another thread. */
+int sr_hook_stack_read_words(uint32_t index, uint32_t *values, uint32_t count);
+int sr_hook_stack_write_words(uint32_t index, const uint32_t *values, uint32_t count);
+int sr_hook_stack_exchange_words(uint32_t index, const uint32_t *values,
+                                uint32_t *saved, uint32_t count);
 
 /* Host address of a 32-bit game address (NULL for 0). */
 void *sr_hook_pointer(uint32_t guest);

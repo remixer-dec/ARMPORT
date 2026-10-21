@@ -2,6 +2,7 @@
    sr_hook.c for the record layout (SR_HOOK_* offsets below). */
 
 #include "sr_runtime.h"
+#include "sr_fp_status_asm.h"
 
 #define SR_HOOK_FUNCTION 0
 #define SR_HOOK_NEXT 8
@@ -34,8 +35,11 @@ sr_hook_entry_common:
     mov x29, sp
     stp x15, x27, [sp, #16]
     stp x28, x17, [sp, #32]
-    stp q4, q5, [sp, #48]
-    stp q6, q7, [sp, #80]
+    SR_FP_STATUS_OBSERVE
+    str q4, [sp, #48]
+    str q5, [sp, #64]
+    str q6, [sp, #80]
+    str q7, [sp, #96]
     mrs x16, fpcr
     str x16, [sp, #112]
     str w10, [sp, #120]
@@ -58,10 +62,21 @@ sr_hook_entry_common:
     ldr x28, [sp, #32]
     ldr x14, [sp, #128]
     str x14, [x15, #SR_CTX_SHADOW_STACK]
+    /* An FPCR write can stall the pipeline: skip it when unchanged. */
     ldr x16, [sp, #112]
+    mrs x17, fpcr
+    cmp x16, x17
+    b.eq 7f
     msr fpcr, x16
-    ldp q4, q5, [sp, #48]
-    ldp q6, q7, [sp, #80]
+7:
+    /* Native hook arithmetic is private. Guest calls made by the hook have
+       updated the context image; resume with that exact sticky state. */
+    ldr w11, [x15, #SR_CTX_FPSCR]
+    msr fpsr, x11
+    ldr q4, [sp, #48]
+    ldr q5, [sp, #64]
+    ldr q6, [sp, #80]
+    ldr q7, [sp, #96]
     lsr x1, x0, #32
     mov w0, w0
     ldp x29, x30, [sp], #192
@@ -80,7 +95,7 @@ sr_hook_entry_common:
      96  d8-d15
      160 w0-w3
      176 record, context
-     192 caller fpcr
+     192 caller fpcr, fpsr
      208 boundary shadow record (48 bytes) */
     .global sr_hook_original_common
     .hidden sr_hook_original_common
@@ -142,10 +157,15 @@ sr_hook_original_common:
     str xzr, [x16, #40]
     str x16, [x15, #SR_CTX_SHADOW_STACK]
     /* The ARM32 FP mode is the context's FPSCR image. */
-    mrs x14, fpcr
-    str x14, [sp, #192]
+    mrs x13, fpcr
+    mrs x12, fpsr
+    stp x13, x12, [sp, #192]
     ldr w14, [x15, #SR_CTX_FPSCR]
+    msr fpsr, x14
+    cmp x13, x14
+    b.eq 6f
     msr fpcr, x14
+6:
     ldp w0, w1, [sp, #160]
     ldp w2, w3, [sp, #168]
     movz w10, #(SR_GUEST_RETURN_SENTINEL & 0xffff)
@@ -154,10 +174,16 @@ sr_hook_original_common:
     ldr x16, [x17, #SR_HOOK_NEXT]
     blr x16
     ldr x15, [sp, #184]
+    SR_FP_STATUS_OBSERVE
     ldr x14, [sp, #208]
     str x14, [x15, #SR_CTX_SHADOW_STACK]
-    ldr x14, [sp, #192]
+    ldp x14, x12, [sp, #192]
+    msr fpsr, x12
+    mrs x13, fpcr
+    cmp x13, x14
+    b.eq 8f
     msr fpcr, x14
+8:
     mov w0, w0
     orr x0, x0, x1, lsl #32
     ldp x19, x20, [sp, #16]
@@ -175,6 +201,103 @@ sr_hook_original_common:
     /* No SR thread context could be created for this thread. */
     brk #SR_TRAP_INDIRECT_MISS
     .size sr_hook_original_common, .-sr_hook_original_common
+
+/* Leaf stub template (sr_hook_install_leaf), copied per hook with the
+   kernel's address in its literal. Enters native AAPCS64 code that calls no
+   game code, from a recompiled entry: w0-w3 arguments, w27 ARM32 sp, x28
+   window, x15 context. Keeps what AAPCS64 code may clobber and recompiled
+   callers rely on, x15 and all 128 bits of V4-V7 (ARM32 d8-d15); x19-x28
+   are callee-saved. The kernel receives the ARM32 sp (w4, for stack
+   arguments) and the window (x5); its w0/w1 are the result. No shadow
+   record, FPCR switch or executor: the kernel never runs game code. */
+    .global sr_hook_leaf_template
+    .hidden sr_hook_leaf_template
+    .global sr_hook_leaf_template_literal
+    .hidden sr_hook_leaf_template_literal
+    .global sr_hook_leaf_template_end
+    .hidden sr_hook_leaf_template_end
+    .type sr_hook_leaf_template, %object
+    .p2align 3
+sr_hook_leaf_template:
+    stp x29, x30, [sp, #-96]!
+    mov x29, sp
+    /* Single q accesses: paired ones are slower on some cores, never faster. */
+    str q4, [sp, #16]
+    str q5, [sp, #32]
+    str q6, [sp, #48]
+    str q7, [sp, #64]
+    str x15, [sp, #80]
+    SR_FP_STATUS_OBSERVE
+    /* As the hook entry does: any guest frame built later goes below it. */
+    str w27, [x15, #SR_CTX_GUEST_SP]
+    mov w4, w27
+    mov x5, x28
+    ldr x16, sr_hook_leaf_template_literal
+    blr x16
+    ldr x15, [sp, #80]
+    ldr w11, [x15, #SR_CTX_FPSCR]
+    msr fpsr, x11
+    ldr q4, [sp, #16]
+    ldr q5, [sp, #32]
+    ldr q6, [sp, #48]
+    ldr q7, [sp, #64]
+    ldp x29, x30, [sp], #96
+    ret
+    .p2align 3
+sr_hook_leaf_template_literal:
+    .xword 0
+sr_hook_leaf_template_end:
+    .size sr_hook_leaf_template, .-sr_hook_leaf_template
+
+/* Native direct hooks can tail to the translated original. Observe before
+   native execution and again after a possible guest tail; the original's
+   pending state must not escape through this adapter into a native caller.
+   The copied template uses only relative local branches and a target literal. */
+    .global sr_hook_direct_template
+    .hidden sr_hook_direct_template
+    .global sr_hook_direct_template_literal
+    .hidden sr_hook_direct_template_literal
+    .global sr_hook_direct_template_end
+    .hidden sr_hook_direct_template_end
+    .type sr_hook_direct_template, %object
+    .p2align 3
+sr_hook_direct_template:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    SR_FP_STATUS_OBSERVE
+    ldr x16, sr_hook_direct_template_literal
+    blr x16
+    SR_FP_STATUS_OBSERVE
+    ldr w11, [x15, #SR_CTX_FPSCR]
+    msr fpsr, x11
+    ldp x29, x30, [sp], #16
+    ret
+    .p2align 3
+sr_hook_direct_template_literal:
+    .xword 0
+sr_hook_direct_template_end:
+    .size sr_hook_direct_template, .-sr_hook_direct_template
+
+/* A direct target may alter native FPSR and then decline to the original.
+   Reestablish the guest environment before that guest tail starts computing
+   new sticky flags. This stub retains the guest ABI and every argument. */
+    .global sr_hook_direct_original_template
+    .hidden sr_hook_direct_original_template
+    .global sr_hook_direct_original_literal
+    .hidden sr_hook_direct_original_literal
+    .global sr_hook_direct_original_end
+    .hidden sr_hook_direct_original_end
+    .type sr_hook_direct_original_template, %object
+    .p2align 3
+sr_hook_direct_original_template:
+    ldr w11, [x15, #SR_CTX_FPSCR]
+    msr fpsr, x11
+    ldr x16, sr_hook_direct_original_literal
+    br x16
+sr_hook_direct_original_literal:
+    .xword 0
+sr_hook_direct_original_end:
+    .size sr_hook_direct_original_template, .-sr_hook_direct_original_template
 
 /* Fixed per-hook stub template: ldr x17, record; ldr x16, target; br x16. */
     .global sr_hook_stub_template

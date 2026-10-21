@@ -1,4 +1,5 @@
 #include "sr_hle_internal.h"
+#include "sr_tls29.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -8,25 +9,68 @@
 #include <string.h>
 
 static _Thread_local struct sr_host_import_scope host_import;
+/* An older standalone HLE consumer can lack this optional runtime service. */
+extern void **sr_rt_native_tls_slots(void) __attribute__((weak));
+_Static_assert(sizeof(struct sr_host_import_scope) <=
+    SR_TLS29_HLE_IMPORT_SCOPE_SLOTS * sizeof(void *), "native import scope storage");
+_Static_assert(SR_TLS29_SLOT_HLE_IMPORT_SCOPE + SR_TLS29_HLE_IMPORT_SCOPE_SLOTS <=
+    SR_TLS29_SLOTS, "native import scope bounds");
+
+static void *sr_import_storage(void) {
+    void **slots = sr_rt_native_tls_slots != NULL ? sr_rt_native_tls_slots() : NULL;
+    if (slots == NULL) return &host_import;
+    void *storage = slots + SR_TLS29_SLOT_HLE_IMPORT_SCOPE;
+    /* Binding can occur during an already-open fallback scope. Migrate once
+       on this thread before using native storage, including its claimed bit.
+       Subsequent nested scopes need no emulated-TLS lookup. */
+    if (slots[SR_TLS29_SLOT_HLE_IMPORT_READY] == NULL) {
+        memcpy(storage, &host_import, sizeof(host_import));
+        slots[SR_TLS29_SLOT_HLE_IMPORT_READY] = slots;
+    }
+    return storage;
+}
+/* Open scopes of all threads. Each thread adds and removes only its own, in
+ * order, so a thread with an open scope never reads zero; other threads'
+ * scopes only send a call down the thread-local path, which is always exact.
+ * (API 24 thread-locals are emulated: every access is a lookup call.) */
+static unsigned open_scopes;
 
 void sr_hle_import_enter(struct sr_host_import_scope *scope) {
-    struct sr_host_import_scope previous = host_import;
-    host_import = *scope;
-    host_import.claimed = false;
+    void *storage = sr_import_storage();
+    struct sr_host_import_scope previous, next = *scope;
+    memcpy(&previous, storage, sizeof(previous));
+    next.claimed = false;
+    memcpy(storage, &next, sizeof(next));
+    __atomic_add_fetch(&open_scopes, 1, __ATOMIC_RELAXED);
     *scope = previous;
 }
 
 void sr_hle_import_leave(struct sr_host_import_scope *scope) {
-    host_import = *scope;
+    void *storage = sr_import_storage();
+    struct sr_host_import_scope current;
+    memcpy(&current, storage, sizeof(current));
+    if (!current.claimed) __atomic_sub_fetch(&open_scopes, 1, __ATOMIC_RELAXED);
+    memcpy(storage, scope, sizeof(*scope));
 }
 
 void *sr_hle_import_target(const char *symbol, void *fallback) {
-    if (!host_import.claimed && host_import.symbol &&
-            strcmp(host_import.symbol, symbol) == 0) {
-        host_import.claimed = true;
-        if (host_import.target) return host_import.target;
+    if (!sr_hle_import_scope_open()) return fallback;
+    void *storage = sr_import_storage();
+    struct sr_host_import_scope current;
+    memcpy(&current, storage, sizeof(current));
+    if (!current.claimed && current.symbol &&
+            strcmp(current.symbol, symbol) == 0) {
+        current.claimed = true;
+        memcpy(storage, &current, sizeof(current));
+        __atomic_sub_fetch(&open_scopes, 1, __ATOMIC_RELAXED);
+        if (current.learned) __atomic_store_n(current.learned, fallback, __ATOMIC_RELAXED);
+        if (current.target) return current.target;
     }
     return fallback;
+}
+
+bool sr_hle_import_scope_open(void) {
+    return __atomic_load_n(&open_scopes, __ATOMIC_RELAXED) != 0;
 }
 
 void sr_hle_log(int level, const char *format, ...) {
@@ -62,8 +106,7 @@ void sr_hle_sync_errno(struct sr_hle_frame *frame, int value) {
 void *sr_hle_guest(struct sr_hle_frame *frame, uint32_t guest,
                    uint32_t size, bool write) {
     if (guest == 0) return NULL;
-    int valid = write ? sr_rt_window_writable(guest, size) :
-                        sr_rt_window_readable(guest, size);
+    int valid = sr_hle_window_valid(frame->window, guest, size, write);
     if (!valid || frame->window == NULL) {
         sr_hle_fail(frame, SR_TRAP_WINDOW_RANGE);
         return NULL;
@@ -73,11 +116,15 @@ void *sr_hle_guest(struct sr_hle_frame *frame, uint32_t guest,
 
 char *sr_hle_string(struct sr_hle_frame *frame, uint32_t guest) {
     if (guest == 0) return NULL;
-    for (uint32_t length = 0; length < SR_HLE_STRING_LIMIT; ++length) {
-        char *byte = sr_hle_guest(frame, guest + length, 1, false);
-        if (byte == NULL) return NULL;
-        if (*byte == '\0') return (char *)frame->window + guest;
-        if (guest + length == UINT32_MAX) break;
+    for (uint32_t length = 0; length < SR_HLE_STRING_LIMIT;) {
+        const uint32_t at = guest + length;
+        uint32_t span = SR_WINDOW_GRANULE - (at & (SR_WINDOW_GRANULE - 1));
+        if (span > SR_HLE_STRING_LIMIT - length) span = SR_HLE_STRING_LIMIT - length;
+        const char *bytes = sr_hle_guest(frame, at, span, false);
+        if (bytes == NULL) return NULL;
+        if (memchr(bytes, '\0', span) != NULL) return (char *)frame->window + guest;
+        if ((uint64_t)at + span == (UINT64_C(1) << 32)) break;
+        length += span;
     }
     sr_hle_fail(frame, SR_TRAP_WINDOW_RANGE);
     return NULL;

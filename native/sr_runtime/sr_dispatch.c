@@ -48,16 +48,23 @@ uint32_t sr_rt_register_hostcall(void (*adapter)(void)) {
     return guest;
 }
 
+/* Registration validates each table's ranges as sorted and disjoint: reject
+   outside a table's span, then binary-search its ranges. */
 const struct sr_runtime_tables *sr_tables_for_guest(uint32_t guest) {
     const uint32_t count = atomic_load_explicit(&sr_state.registration_count,
                                                 memory_order_acquire);
     for (uint32_t table_index = 0; table_index < count; ++table_index) {
         const struct sr_runtime_tables *tables = sr_state.registrations[table_index];
-        for (uint32_t range_index = 0; range_index < tables->guest_range_count;
-             ++range_index) {
-            const struct sr_guest_range *range = &tables->guest_ranges[range_index];
-            if (guest >= range->low && guest < range->high) return tables;
+        const struct sr_guest_range *ranges = tables->guest_ranges;
+        uint32_t low = 0;
+        uint32_t high = tables->guest_range_count;
+        if (guest < ranges[0].low || guest >= ranges[high - 1U].high) continue;
+        while (low < high) {
+            const uint32_t middle = low + (high - low) / 2;
+            if (ranges[middle].high <= guest) low = middle + 1;
+            else high = middle;
         }
+        if (guest >= ranges[low].low) return tables;
     }
     return NULL;
 }
@@ -104,13 +111,16 @@ uintptr_t sr_host_map_start(const struct sr_runtime_tables *tables,
     return (uintptr_t)((intptr_t)tables->host_anchor + entry->host_offset);
 }
 
-const struct sr_host_map_entry *sr_host_map_find(
-    uintptr_t host_pc, const struct sr_runtime_tables **owner) {
+bool sr_host_map_lookup(uintptr_t host_pc, const struct sr_runtime_tables **owner,
+                        struct sr_host_map_entry *out) {
     const struct sr_runtime_tables *tables = sr_tables_for_host(host_pc);
     if (owner != NULL) *owner = tables;
-    if (tables == NULL || tables->host_map == NULL || tables->host_map_count == 0) return NULL;
+    if (tables == NULL || tables->host_map == NULL || tables->host_map_count == 0) return false;
     const int64_t delta = (int64_t)host_pc - (int64_t)(uintptr_t)tables->host_anchor;
-    if (delta < INT32_MIN || delta > INT32_MAX) return NULL;
+    if (delta < INT32_MIN || delta > INT32_MAX) return false;
+    if (tables->host_map_format == SR_HOST_MAP_COMPACT)
+        return sr_pc_map_lookup(tables->host_map,tables->host_map_count,delta,out);
+    if (tables->host_map_format != 0) return false;
     uint32_t low = 0;
     uint32_t high = tables->host_map_count;
     while (low < high) {
@@ -118,15 +128,23 @@ const struct sr_host_map_entry *sr_host_map_find(
         if ((int64_t)tables->host_map[middle].host_offset <= delta) low = middle + 1;
         else high = middle;
     }
-    if (low == 0) return NULL;
+    if (low == 0) return false;
     const struct sr_host_map_entry *entry = &tables->host_map[low - 1];
     const int64_t end = (int64_t)entry->host_offset + entry->host_size;
-    return delta < end ? entry : NULL;
+    if (delta >= end) return false;
+    *out = *entry;
+    return true;
 }
+
+/* Native-to-guest calls (sr_call_guest) bind each target once. Slots hold the
+   immutable dispatch records of callable entries whose library finished its
+   initializers, so a hit needs no other check. */
+static _Atomic uintptr_t sr_call_cache[SR_DISPATCH_CACHE_ENTRIES];
 
 int sr_dispatch_initialize(void) {
     for (uint32_t index = 0; index < SR_DISPATCH_CACHE_ENTRIES; ++index) {
         atomic_store_explicit(&sr_dispatch_cache[index], 0, memory_order_release);
+        atomic_store_explicit(&sr_call_cache[index], 0, memory_order_release);
     }
     return 0;
 }
@@ -188,6 +206,22 @@ static const struct sr_dispatch_cache_record *sr_dispatch_record(
             &records[(size_t)dispatch_index * 2U + (target & 1U)];
     }
     return NULL;
+}
+
+uintptr_t sr_call_cached(uint32_t target) {
+    const struct sr_dispatch_cache_record *record =
+        (const struct sr_dispatch_cache_record *)atomic_load_explicit(
+            &sr_call_cache[sr_dispatch_cache_index(target)], memory_order_acquire);
+    return record != NULL && record->guest == target ? record->host : 0;
+}
+
+void sr_call_bind(uint32_t target, const struct sr_runtime_tables *tables,
+                  const struct sr_dispatch_entry *entry) {
+    const struct sr_dispatch_cache_record *record = sr_dispatch_record(tables, entry, target);
+    if (record != NULL && record->guest == target) {
+        atomic_store_explicit(&sr_call_cache[sr_dispatch_cache_index(target)],
+                              (uintptr_t)record, memory_order_release);
+    }
 }
 
 static void sr_dispatch_snapshot(struct sr_guest_snapshot *snapshot,
@@ -264,6 +298,6 @@ void *sr_rt_guest_entry(uint32_t guest_address) {
 }
 
 uint32_t sr_host_to_guest(const void *host_pc) {
-    const struct sr_host_map_entry *entry = sr_host_map_find((uintptr_t)host_pc, NULL);
-    return entry != NULL ? entry->guest_pc & ~1U : 0;
+    struct sr_host_map_entry entry;
+    return sr_host_map_lookup((uintptr_t)host_pc,NULL,&entry) ? entry.guest_pc & ~1U : 0;
 }

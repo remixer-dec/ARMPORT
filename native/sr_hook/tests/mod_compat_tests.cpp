@@ -1,6 +1,8 @@
 #include "sr_mod_compat.h"
+#include "sr_mod_patch.h"
 #include "sr_mod_data.hpp"
 #include "sr_mod_abi.hpp"
+#include "stack_batch_fixture.hpp"
 #include "sr_mod_guest_pointer.hpp"
 #include "sr_mod_call.hpp"
 #include "sr_hook.h"
@@ -17,6 +19,7 @@ extern "C" void sr_mod_free(void*);
 namespace {
 uintptr_t base;
 bool reads = true, writes = true, lookup_matches = true;
+uint32_t denied_address;
 sr_mod_entry entries[] = {{0x10001000, 0x1000}, {0x10002000, 0x2000}};
 sr_mod_import_call imports[] = {{0x10000100, 0x800040, 0x3000}, {0x10000340, 0x800048, 0x3040}};
 sr_mod_region regions[] = {{0x1000, 0x1000, false}, {0x2000, 0x1000, true}};
@@ -32,7 +35,8 @@ void* window() { return reinterpret_cast<void*>(base); }
 void* context() { return nullptr; }
 int readable(uint32_t address, uint32_t size) {
     return reads && size && address >= 0x10001000 &&
-        uint64_t(address) + size <= 0x10004000;
+        uint64_t(address) + size <= 0x10004000 &&
+        (!denied_address || denied_address < address || denied_address >= uint64_t(address)+size);
 }
 int writable(uint32_t address, uint32_t size) {
     return writes && readable(address, size) && address >= 0x10002000;
@@ -113,6 +117,11 @@ extern "C" const char* shadowhook_to_errmsg(int) { return "stub"; }
 extern "C" int __android_log_print(int, const char*, const char*, ...) { return 0; }
 extern "C" int sr_hook_install_backend(void*, sr_hook_function, sr_hook_function*, sr_hook**,
                                        sr_hook_backend_install, sr_hook_backend_uninstall) { return 1; }
+extern "C" int sr_hook_install_direct(void*, void*, void**, sr_hook**) { return 1; }
+extern "C" int sr_hook_install_leaf(void*, void*, sr_hook**) { return 1; }
+// Patches have their own native gate; this binary checks addresses and calls.
+mf_result_v1 sr_mod_patch_resolve(const char*, uint64_t, const void*, const void*, size_t,
+                                  modframework::GamePatchPlan*) { return MF_ERROR_NOT_FOUND; }
 extern "C" int sr_hook_uninstall(sr_hook*) { return 0; }
 extern "C" int sr_hook_stack_read(uint32_t index, uint32_t* value) {
     if (!stack_available || !value || index >= 12) return 0;
@@ -200,6 +209,16 @@ int main() {
     assert(sr_mod::write_field(object, 0, pointer));
     uint32_t neighbor;
     assert(sr_mod::read_field(object, 4, &neighbor) && neighbor == 0xdeadbeef);
+    // Generic services can reject one byte inside a permission granule. A
+    // readable field must not silently replace the object's base contract.
+    denied_address = 0x10002000;
+    assert(sr_mod::decode_pointer(0x10002004, 4));
+    assert(!sr_mod::read_field(object, 4, &neighbor) && neighbor == 0xdeadbeef);
+    assert(!sr_mod::write_field(object, 4, uint32_t{17}));
+    denied_address = 0x10002004;
+    assert(!sr_mod::read_field(object, 4, &neighbor) && neighbor == 0xdeadbeef);
+    assert(!sr_mod::write_field(object, 4, uint32_t{17}));
+    denied_address = 0;
     uint32_t token = 123;
     assert(!sr_mod::encode_pointer(&token, &token) && token == 123); // no native-pointer truncation
     assert(!sr_mod::decode_pointer(0xfffffff0, 32));
@@ -212,6 +231,9 @@ int main() {
     size_t count;
     assert(vector.size(&count) && count == 3);
     assert(vector.read(2, &pointer) && pointer.address == 0x10002200); // four-byte pointer stride
+    denied_address = 0x10002008;
+    assert(!vector.size(&count) && !vector.read(0, &pointer));
+    denied_address = 0;
     assert(!vector.read(3, &pointer));
     vector.end.address = 0x1000200b;
     assert(!vector.size(&count));

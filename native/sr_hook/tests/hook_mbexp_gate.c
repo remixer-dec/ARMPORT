@@ -55,10 +55,24 @@ static struct sr_dispatch_entry probe_dispatch[1];
 static struct sr_function_map_entry probe_functions[1];
 static struct sr_image_descriptor probe_descriptor;
 static struct sr_runtime_tables probe_tables;
+static struct sr_runtime_tables workload_tables;
+static struct sr_image_descriptor workload_images[1];
 
 static int register_all(void) {
     sr_rt_log_set_level(SR_LOG_ERROR);
-    CHECK(sr_rt_register(&sr_library_tables) == 0);
+    /* This isolated workload seeds its own globals below and deliberately
+       intercepts every import. It cannot execute process-wide constructors
+       (iostream/allocator initialization requires real imported providers).
+       Copy the fixture descriptors rather than disabling initialization in
+       the runtime or modifying the production/generated tables. */
+    CHECK(sr_library_tables.image_count == 1);
+    workload_tables = sr_library_tables;
+    workload_images[0] = sr_library_tables.images[0];
+    workload_images[0].init_function = 0;
+    workload_images[0].init_array = 0;
+    workload_images[0].init_array_count = 0;
+    workload_tables.images = workload_images;
+    CHECK(sr_rt_register(&workload_tables) == 0);
     const intptr_t offset = probe_read_vec3 - probe_text_begin;
     probe_dispatch[0] = (struct sr_dispatch_entry){PROBE, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
                                                    (int32_t)offset};

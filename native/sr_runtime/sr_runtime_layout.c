@@ -10,6 +10,7 @@
 SR_CHECK_CTX(fpscr_image, SR_CTX_FPSCR);
 SR_CHECK_CTX(q_flag, SR_CTX_Q_FLAG);
 SR_CHECK_CTX(ge_bits, SR_CTX_GE_BITS);
+SR_CHECK_CTX(reserved0, SR_CTX_FP_STATE);
 SR_CHECK_CTX(tpidruro, SR_CTX_TPIDRURO);
 SR_CHECK_CTX(exclusive_address, SR_CTX_EXCLUSIVE_ADDRESS);
 SR_CHECK_CTX(exclusive_value, SR_CTX_EXCLUSIVE_VALUE);
@@ -45,3 +46,5 @@ _Static_assert(sizeof(struct sr_thread_context) == SR_CTX_BYTES, "thread context
 _Static_assert(sizeof(struct sr_guest_spill) == SR_SPILL_BYTES, "guest spill size");
 _Static_assert(sizeof(struct sr_dispatch_entry) == 12, "dispatch entry size");
 _Static_assert(sizeof(struct sr_host_map_entry) == 16, "host map entry size");
+_Static_assert(offsetof(struct sr_runtime_tables, host_map_format) == 132, "host map format ABI");
+_Static_assert(sizeof(struct sr_runtime_tables) == 176, "runtime tables ABI");

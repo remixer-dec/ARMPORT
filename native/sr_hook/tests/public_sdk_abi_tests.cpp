@@ -10,6 +10,9 @@ unsigned callbacks, decodes, encodes;
 bool allow_pointer = true;
 mf_mod_context_v1 context{sizeof(context), MF_NATIVE_ABI_VERSION, "external.words", "1",
                           nullptr, "test", MF_REVIEW_REVIEWED, nullptr};
+void log(const mf_mod_context_v1* ctx, mf_log_priority_v1 level, const char* reason) {
+    assert(ctx == &context && level == MF_LOG_ERROR && reason && *reason);
+}
 mf_result_v1 read(const mf_mod_context_v1* ctx, uint32_t index, uint32_t* value) {
     assert(ctx == &context && index < 60); *value = stack[index]; return MF_OK;
 }
@@ -17,7 +20,9 @@ mf_result_v1 write(const mf_mod_context_v1* ctx, uint32_t index, uint32_t value)
     assert(ctx == &context && index < 60); stack[index] = value; return MF_OK;
 }
 void* decode(const mf_mod_context_v1* ctx, uint32_t address, size_t size, uint32_t access) {
-    assert(ctx == &context && address == 0xabc00400 && size == 1 && access == MF_MEMORY_READ);
+    // Typed pointer arguments are C casts. Dereference services validate
+    // memory separately; a one-past/opaque pointer must remain representable.
+    assert(ctx == &context && address == 0xabc00400 && size == 0 && access == 0);
     ++decodes; return allow_pointer ? &payload : nullptr;
 }
 mf_result_v1 encode(const mf_mod_context_v1* ctx, const void* pointer, uint32_t* address) {
@@ -65,6 +70,7 @@ using Void = mf::compat::GameHook<void (*)(), void_replacement>;
 
 int main(int argc, char**) {
     api.struct_size = sizeof(api); api.abi_version = MF_NATIVE_ABI_VERSION;
+    api.log = log;
     api.get_game_services = services; api.invoke_callback = execute; api.hook_function_compatible = install;
     auto missing = api;
     missing.struct_size = offsetof(mf_api_v1, get_game_services);

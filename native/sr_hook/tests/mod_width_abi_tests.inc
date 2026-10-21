@@ -1,6 +1,7 @@
 /* Included after the actual generated companion: test its native declarations
    and routing against a handwritten ARM32 byte/word oracle, not its offsets. */
 #include <cassert>
+#include "stack_batch_fixture.hpp"
 #include <cstdio>
 #include <climits>
 namespace {
@@ -47,6 +48,15 @@ extern "C" int sr_hook_stack_write(uint32_t i,uint32_t word) { if(i>=6) return 0
 bool modframework::Runtime::hook_built_in_function(const char*,const char*,uintptr_t offset,void* entry,void** previous) {
     assert(offset<2); entries[offset]=entry; *previous=reinterpret_cast<void*>(&source_previous); return true;
 }
+#ifdef TEST_FILTER_REGISTRATION
+bool modframework::Runtime::hook_built_in_filter(const char*,const char*,uintptr_t offset,
+        void* direct,void** direct_previous,void* chain,void** chain_previous) {
+    assert(direct==reinterpret_cast<void*>(&source_previous));
+    if(offset==2) { *direct_previous=direct; return true; }
+    assert(offset<2 && *direct_previous==nullptr);
+    entries[offset]=chain; *chain_previous=reinterpret_cast<void*>(&source_previous); return true;
+}
+#endif
 uint32_t modframework::Runtime::resolve_built_in_guest_call_target(const char*,const char*,uintptr_t offset) {
     assert(offset==0x1234); return 0x5678;
 }
@@ -62,10 +72,27 @@ extern "C" int sr_rt_call_guest(sr_guest_call* call) {
 int main() {
     static_assert(sizeof(unsigned long)==8 && sizeof(long)==8 && sizeof(void*)==8);
     auto* runtime=reinterpret_cast<modframework::Runtime*>(uintptr_t{0x1234});
+#ifdef TEST_FILTER_REGISTRATION
+    void* direct_previous=nullptr;
+    void* chain_previous=nullptr;
+    assert(sr_mod_object_width_test_bind_filter(runtime,"owner","game",2,
+        reinterpret_cast<void*>(&source_previous),&direct_previous,
+        reinterpret_cast<void*>(&sr_mod_object_width_test_replacement_0),&chain_previous));
+    assert(direct_previous==reinterpret_cast<void*>(&source_previous) && chain_previous==nullptr);
+    direct_previous=nullptr;
+    for(unsigned i=0;i<2;++i) {
+        void* replacement=i==0 ? reinterpret_cast<void*>(&sr_mod_object_width_test_replacement_0)
+                              : reinterpret_cast<void*>(&sr_mod_object_width_test_replacement_1);
+        assert(sr_mod_object_width_test_bind_filter(runtime,"owner","game",i,
+            reinterpret_cast<void*>(&source_previous),&direct_previous,replacement,&originals[i]));
+        assert(direct_previous==nullptr && originals[i]!=nullptr);
+    }
+#else
     assert(sr_mod_object_width_test_bind(runtime,"owner","game",0,
         reinterpret_cast<void*>(&sr_mod_object_width_test_replacement_0),&originals[0]));
     assert(sr_mod_object_width_test_bind(runtime,"owner","game",1,
         reinterpret_cast<void*>(&sr_mod_object_width_test_replacement_1),&originals[1]));
+#endif
     using NativeCall=uint64_t (*)(void*,unsigned,unsigned,unsigned,unsigned long,int,int,unsigned*,uint64_t);
     auto call=reinterpret_cast<NativeCall>(sr_mod_object_width_test_resolve(runtime,"owner","game",0x1234));
     for(uint32_t usage : {0u,1u,UINT32_C(0x7fffffff),UINT32_C(0x80000003),UINT32_MAX}) {

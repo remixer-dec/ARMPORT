@@ -2,6 +2,8 @@
 #define ARMPORT_SR_RUNTIME_INTERNAL_H
 
 #include "sr_runtime.h"
+#include "sr_fp_status.h"
+#include "sr_pc_map.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -66,8 +68,12 @@ SR_HIDDEN const struct sr_dispatch_entry *sr_dispatch_find(
     uint32_t guest_without_isa, const struct sr_runtime_tables **owner);
 SR_HIDDEN uintptr_t sr_dispatch_host(const struct sr_runtime_tables *tables,
                                      const struct sr_dispatch_entry *entry);
-SR_HIDDEN const struct sr_host_map_entry *sr_host_map_find(
-    uintptr_t host_pc, const struct sr_runtime_tables **owner);
+/* sr_call_guest's binding table: host entry of a bound target, or 0. */
+SR_HIDDEN uintptr_t sr_call_cached(uint32_t target);
+SR_HIDDEN void sr_call_bind(uint32_t target, const struct sr_runtime_tables *tables,
+                            const struct sr_dispatch_entry *entry);
+SR_HIDDEN bool sr_host_map_lookup(uintptr_t host_pc,
+    const struct sr_runtime_tables **owner, struct sr_host_map_entry *entry);
 SR_HIDDEN uintptr_t sr_host_map_start(const struct sr_runtime_tables *tables,
                                       const struct sr_host_map_entry *entry);
 SR_HIDDEN const struct sr_image_descriptor *sr_image_containing(uint32_t guest);

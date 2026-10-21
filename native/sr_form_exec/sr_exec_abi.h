@@ -27,6 +27,8 @@ enum sr_exec_outcome {
 /* A translated architectural alignment fault. x12 is the effective host
    address; the next word identifies the faulting guest instruction. */
 #define SR_EXEC_ALIGNMENT_BRK UINT32_C(0x8020)
+/* Architectural guest undefined instruction; next word is its guest PC. */
+#define SR_EXEC_UNDEFINED_BRK UINT32_C(0x8021)
 
 enum sr_exec_page_permissions {
     SR_EXEC_PAGE_READ = 1,

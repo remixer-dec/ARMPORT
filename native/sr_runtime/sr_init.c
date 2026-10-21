@@ -68,6 +68,16 @@ static bool sr_dispatch_host_is_owned(const struct sr_runtime_tables *tables,
            anchor_info.dli_fbase == host_info.dli_fbase;
 }
 
+static bool sr_validate_host_entry(const struct sr_host_map_entry *entry, void *opaque) {
+    const struct sr_runtime_tables *tables=opaque;
+    const int64_t end=(int64_t)entry->host_offset+entry->host_size;
+    return entry->host_size && end<=INT32_MAX+1LL && entry->isa>=1 && entry->isa<=3 &&
+        entry->guest_size==(entry->isa==2?2U:4U) &&
+        entry->host_offset>=tables->translated_text_offset &&
+        end<=(int64_t)tables->translated_text_offset+tables->translated_text_size &&
+        sr_table_owns_guest(tables,entry->guest_pc & ~1U);
+}
+
 int sr_validate_tables(const struct sr_runtime_tables *tables) {
     if (tables == NULL || tables->abi_version != SR_RUNTIME_ABI_VERSION ||
         tables->host_anchor == NULL || !sr_nonempty(tables->library_name) ||
@@ -78,6 +88,8 @@ int sr_validate_tables(const struct sr_runtime_tables *tables) {
     if ((tables->image_count != 0 && tables->images == NULL) ||
         (tables->dispatch_count != 0 && tables->dispatch == NULL) ||
         (tables->host_map_count != 0 && tables->host_map == NULL) ||
+        tables->host_map_format > SR_HOST_MAP_COMPACT ||
+        (tables->host_map_format != 0 && tables->host_map_count == 0) ||
         (tables->dependency_count != 0 && tables->dependencies == NULL) ||
         (tables->function_map_count != 0 && tables->function_map == NULL) ||
         tables->boundary_size > SR_GUEST_BOUNDARY_HI - SR_GUEST_BOUNDARY_LO ||
@@ -179,7 +191,10 @@ int sr_validate_tables(const struct sr_runtime_tables *tables) {
     }
 
     int64_t previous_end = INT64_MIN;
-    for (uint32_t index = 0; index < tables->host_map_count; ++index) {
+    if (tables->host_map_format==SR_HOST_MAP_COMPACT &&
+        !sr_pc_map_validate(tables->host_map,tables->host_map_count,
+                            sr_validate_host_entry,(void *)tables)) return EINVAL;
+    for (uint32_t index = 0; tables->host_map_format==0 && index < tables->host_map_count; ++index) {
         const struct sr_host_map_entry *entry = &tables->host_map[index];
         const int64_t end = (int64_t)entry->host_offset + entry->host_size;
         const int64_t text_low = tables->translated_text_offset;
@@ -431,23 +446,32 @@ int sr_call_guest(struct sr_guest_call *call) {
     }
     struct sr_thread_context *context = sr_thread_context_current();
     if (context == NULL) return SR_CALL_NO_CONTEXT;
-    const struct sr_runtime_tables *tables = NULL;
-    const struct sr_dispatch_entry *entry = sr_dispatch_find(call->target & ~1U, &tables);
-    if (entry == NULL || (entry->kind != SR_DISPATCH_FUNCTION &&
-                          entry->kind != SR_DISPATCH_CODE_POINTER &&
-                          entry->kind != SR_DISPATCH_TRAMPOLINE)) {
-        return SR_CALL_INDIRECT_MISS;
+    uintptr_t host = sr_call_cached(call->target);
+    if (host == 0) {
+        const struct sr_runtime_tables *tables = NULL;
+        const struct sr_dispatch_entry *entry = sr_dispatch_find(call->target & ~1U, &tables);
+        if (entry == NULL || (entry->kind != SR_DISPATCH_FUNCTION &&
+                              entry->kind != SR_DISPATCH_CODE_POINTER &&
+                              entry->kind != SR_DISPATCH_TRAMPOLINE)) {
+            return SR_CALL_INDIRECT_MISS;
+        }
+        // Entering a library's code first completes its initializers, as a reverse
+        // entry does (sr_rt_enter): a mod host may call in before the first entry.
+        const int slot = sr_registration_index(tables);
+        if (slot >= 0 &&
+            __atomic_load_n(&sr_initializers.state[slot], __ATOMIC_ACQUIRE) != SR_INITIALIZERS_DONE &&
+            sr_run_guest_initializers(tables, false) != 0) {
+            return SR_CALL_NO_CONTEXT;
+        }
+        const uint16_t required = (call->target & 1U) != 0 ? SR_ISA_THUMB : SR_ISA_ARM;
+        if ((entry->isa_mask & required) == 0) return SR_CALL_ISA_MISMATCH;
+        host = sr_dispatch_host(tables, entry);
+        // An initializer's own nested calls stay unbound until the library is done.
+        if (slot < 0 ||
+            __atomic_load_n(&sr_initializers.state[slot], __ATOMIC_ACQUIRE) == SR_INITIALIZERS_DONE) {
+            sr_call_bind(call->target, tables, entry);
+        }
     }
-    // Entering a library's code first completes its initializers, as a reverse
-    // entry does (sr_rt_enter): a mod host may call in before the first entry.
-    const int slot = sr_registration_index(tables);
-    if (slot >= 0 &&
-        __atomic_load_n(&sr_initializers.state[slot], __ATOMIC_ACQUIRE) != SR_INITIALIZERS_DONE &&
-        sr_run_guest_initializers(tables, false) != 0) {
-        return SR_CALL_NO_CONTEXT;
-    }
-    const uint16_t required = (call->target & 1U) != 0 ? SR_ISA_THUMB : SR_ISA_ARM;
-    if ((entry->isa_mask & required) == 0) return SR_CALL_ISA_MISMATCH;
     if (call->stack_argument_count != 0 && call->stack_arguments == NULL) {
         return SR_CALL_STACK_OVERFLOW;
     }
@@ -475,7 +499,7 @@ int sr_call_guest(struct sr_guest_call *call) {
     context->guest_sp = new_sp;
     sr_shadow_push(context, &boundary);
     ++context->entry_depth;
-    sr_enter_guest(context, sr_dispatch_host(tables, entry), registers, new_sp, sr_state.window);
+    sr_enter_guest(context, host, registers, new_sp, sr_state.window);
     --context->entry_depth;
     sr_shadow_pop(context, &boundary);
     context->guest_sp = saved_sp;
@@ -634,6 +658,7 @@ void sr_rt_longjmp(struct sr_thread_context *context, uint32_t env, uint32_t val
     context->resume_target = words[SR_JMPBUF_LR / 4];
     context->resume_kind = SR_RESUME_LONGJMP;
     context->fpscr_image = words[SR_JMPBUF_FPSCR / 4];
+    context->reserved0 = 0; /* The resumed boundary has architectural FP homes. */
     sr_resume_from_context(context);
 }
 
@@ -659,16 +684,21 @@ void sr_snapshot_from_spill(struct sr_guest_snapshot *snapshot,
     snapshot->host_pc = host_pc;
     snapshot->host_fp = host_fp;
     snapshot->host_sp = host_sp;
-    const struct sr_host_map_entry *mapped = sr_host_map_find(host_pc, &snapshot->tables);
-    if (mapped != NULL) {
-        snapshot->r[15] = mapped->guest_pc;
+    struct sr_host_map_entry mapped;
+    if (sr_host_map_lookup(host_pc, &snapshot->tables, &mapped)) {
+        snapshot->r[15] = mapped.guest_pc;
         snapshot->guest_pc_known = 1;
         snapshot->guest_pc_source = SR_PC_HOST_MAP;
     }
     const struct sr_thread_context *context = (const void *)(uintptr_t)spill->x15;
     if (sr_thread_context_registered(context)) {
         snapshot->context = context;
-        snapshot->fpscr = context->fpscr_image;
+        snapshot->fpscr = sr_fp_status_materialized(context->fpscr_image,
+            (uint32_t)spill->fpsr, context->reserved0);
+        /* Calls and SVCs close register regions. An unexpected dirty spill
+         * lacks the full scratch bank; never report stale homes as known. */
+        if ((context->reserved0 & (SR_FP_LANES_CACHED | SR_FP_SIMD_PENDING | SR_FP_VECTOR_PENDING)) != 0)
+            snapshot->vectors_known = 0;
         snapshot->q_flag = context->q_flag;
         snapshot->ge_bits = context->ge_bits;
     }

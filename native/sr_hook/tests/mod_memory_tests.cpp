@@ -13,6 +13,7 @@
 #include <signal.h>
 #include <string>
 #include <thread>
+#include <time.h>
 #include <vector>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -108,10 +109,21 @@ int release_pages(uint32_t low,uint32_t high) {
     assert(low%granule==0 && high%granule==0);
     return commit(low,high,PROT_NONE);
 }
-int nested(int input) {
+// Safe-stack build: escaping locals live in the window, sp never does. A
+// local escapes when its address reaches code the compiler cannot see, as a
+// game call or a hook's original does; a plain comparison is not an escape.
+bool guest_local(const volatile void* pointer) { return guest_pointer(const_cast<const void*>(pointer)); }
+bool (*volatile escape)(const volatile void*)=guest_local;
+bool native_frame() { return !guest_pointer(__builtin_frame_address(0)); }
+__attribute__((noinline)) int nested(int input) {
     volatile unsigned char local[32]{};
-    assert(guest_pointer(const_cast<unsigned char*>(local)));
+    assert(escape(local));
+    assert(native_frame());
     return input+3;
+}
+__attribute__((noinline)) bool pre_binding_local() {
+    volatile unsigned char local[32]{};
+    return !escape(local);
 }
 struct CallTag {};
 using DirectCall=sr_mod::GuestCall<void (*)(char*,const char*),CallTag,32,0>;
@@ -130,12 +142,12 @@ void direct_call() {
 }
 uint64_t callback(int integer, double scalar, void* pointer) {
     volatile unsigned char local[32]{};
-    assert(guest_pointer(const_cast<unsigned char*>(local)));
+    assert(escape(local) && native_frame());
     assert(integer==-7 && scalar==1.25 && pointer==reinterpret_cast<void*>(uintptr_t{0x123456789}));
     // Both small-string inline storage and library-allocated large strings
     // must be usable by the game, without guessing a particular callee's span.
     std::string small="small", large(4096,'x');
-    assert(guest_pointer(small.c_str()) && guest_pointer(large.c_str()));
+    assert(escape(small.c_str()) && escape(large.c_str()));
     assert(modding::invoke_callback(nested,4)==7);
     errno=ERANGE;
     return UINT64_C(0xfedcba9876543210);
@@ -145,6 +157,41 @@ char* returned_allocation(int value) {
     std::memcpy(result,&value,sizeof(value)); return result;
 }
 using AllocationHook=sr_mod::NativeHook<&returned_allocation>;
+// The commonest hook shape (Party::tick(void*, float)): its per-call cost
+// through the adapter is the bridge's fixed cost.
+uint32_t trivial_replacement(void* object, float seconds) {
+    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(object) & 0xff) + (seconds > 0 ? 1 : 0);
+}
+using TrivialHook=sr_mod::NativeHook<&trivial_replacement>;
+template<class Call> double per_call_ns(Call call) {
+    constexpr unsigned calls=1000000;
+    double best=0;
+    for (int round=0;round<5;++round) {
+        timespec start{}, end{};
+        clock_gettime(CLOCK_MONOTONIC,&start);
+        for (unsigned i=0;i<calls;++i) call(i);
+        clock_gettime(CLOCK_MONOTONIC,&end);
+        const double ns=(double(end.tv_sec-start.tv_sec)*1e9+double(end.tv_nsec-start.tv_nsec))/calls;
+        if (!round || ns<best) best=ns;
+    }
+    return best;
+}
+double core_hook_ns() {
+    constexpr unsigned calls=1000000;
+    uint32_t seconds; const float value=0.5f; std::memcpy(&seconds,&value,sizeof(seconds));
+    double best=0;
+    for (int round=0;round<5;++round) {
+        timespec start{}, end{};
+        clock_gettime(CLOCK_MONOTONIC,&start);
+        uint64_t sum=0;
+        for (unsigned i=0;i<calls;++i) sum+=TrivialHook::entry(arena_low+(i&0xf0),seconds,0,0);
+        clock_gettime(CLOCK_MONOTONIC,&end);
+        assert(sum>=calls);
+        const double ns=(double(end.tv_sec-start.tv_sec)*1e9+double(end.tv_nsec-start.tv_nsec))/calls;
+        if (!round || ns<best) best=ns;
+    }
+    return best;
+}
 void crash_guard(void* pointer) { *static_cast<volatile char*>(pointer)=1; }
 void expect_fault(void* pointer) {
     pid_t child=fork(); assert(child>=0);
@@ -160,8 +207,7 @@ int main(int argc,char** argv) {
     rlimit core_limit{0,0}; assert(setrlimit(RLIMIT_CORE,&core_limit)==0);
     void* outside=::operator new(48);
     assert(!sr_mod_memory_ready());
-    assert(sr_mod_native_run(nullptr,nullptr)==EINVAL);
-    assert(sr_mod_native_run(crash_guard,nullptr)==ENODEV);
+    assert(pre_binding_local()); // Native unsafe stack until the window is bound.
     size_t length=(size_t{1}<<32)+granule;
     void* mapping=mmap(nullptr,length,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
     assert(mapping!=MAP_FAILED);
@@ -175,8 +221,6 @@ int main(int argc,char** argv) {
     assert(sr_mod_memory_bind(&backend)==0);
     assert(sr_mod_memory_bind(&backend)==EALREADY);
     ::operator delete(outside); // Pre-binding native allocations stay valid.
-    assert(modding::set_callback_executor(sr_mod_native_execute));
-    assert(!modding::set_callback_executor(sr_mod_native_execute));
     void* zero=::operator new(0,std::nothrow);
     assert(zero && guest_pointer(zero)); ::operator delete(zero);
     struct alignas(128) Private { void* pointer; uint64_t value; };
@@ -213,7 +257,7 @@ int main(int argc,char** argv) {
     assert(modding::invoke_callback(callback,-7,1.25,reinterpret_cast<void*>(uintptr_t{0x123456789}))==UINT64_C(0xfedcba9876543210));
     assert(errno==ERANGE && stack_allocations==1);
     for (unsigned i=0;i<10000;++i) assert(modding::invoke_callback(nested,4)==7);
-    assert(stack_allocations==1); // No per-hook stack allocation or stack reset on nested calls.
+    assert(stack_allocations==1); // One unsafe stack per thread, kept across calls.
     modding::invoke_callback(direct_call);
     assert(std::strcmp(reinterpret_cast<char*>(base+retained_guest),"changed")==0);
     delete[] reinterpret_cast<char*>(base+retained_guest);
@@ -228,11 +272,14 @@ int main(int argc,char** argv) {
         expect_fault(reinterpret_cast<void*>(base+stack_address));
         expect_fault(reinterpret_cast<void*>(base+stack_address+stack_extent-1));
     }
+    const double hook_ns=core_hook_ns();
+    const double unsafe_stack_ns=per_call_ns([](unsigned) { (void)*static_cast<void* volatile*>(__safestack_pointer_address()); });
     std::thread one([] { assert(modding::invoke_callback(nested,1)==4); });
     std::thread two([] { assert(modding::invoke_callback(nested,2)==5); });
     one.join(); two.join();
     assert(stack_allocations==3 && stack_frees==2);
-    std::printf("native_memory=PASS stack_reuse=10000 guards=%u thread_cleanup=2 pointer_bytes=8\n",faults?2u:0u);
+    std::printf("native_memory=PASS stack_reuse=10000 guards=%u thread_cleanup=2 pointer_bytes=8 core_hook_ns=%.1f unsafe_stack_ns=%.1f\n",
+                faults?2u:0u,hook_ns,unsafe_stack_ns);
     // Main-thread TLS cleanup follows main; keep its process-lifetime backend
     // and window alive until then. The OS releases the reservation on exit.
 }

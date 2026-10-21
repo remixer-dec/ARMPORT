@@ -24,6 +24,9 @@
 
 int main(int argc, char **argv);
 extern void runtime_test_invoke_native_thunk(uint32_t guest_lr);
+static bool compact_map_test;
+static uint8_t compact_map_bytes[8192];
+
 
 extern const uint8_t runtime_guest_text_begin[];
 extern const uint8_t runtime_guest_text_end[];
@@ -33,6 +36,7 @@ extern const uint8_t runtime_guest_library_b_begin[];
     extern const uint8_t name[]; \
     extern const uint8_t name##_end[]
 DECLARE_GUEST(runtime_guest_arm);
+DECLARE_GUEST(runtime_guest_lazy_status);
 DECLARE_GUEST(runtime_guest_thumb);
 DECLARE_GUEST(runtime_guest_trampoline);
 DECLARE_GUEST(runtime_guest_import_native);
@@ -41,7 +45,9 @@ DECLARE_GUEST(runtime_guest_dispatch_caller);
 DECLARE_GUEST(runtime_guest_hostcall_caller);
 DECLARE_GUEST(runtime_guest_bad_return);
 DECLARE_GUEST(runtime_guest_fault);
+DECLARE_GUEST(runtime_guest_fault_caller);
 DECLARE_GUEST(runtime_guest_alignment_fault);
+DECLARE_GUEST(runtime_guest_undefined_fault);
 DECLARE_GUEST(runtime_guest_dispatch_miss);
 DECLARE_GUEST(runtime_guest_dispatch_mismatch);
 DECLARE_GUEST(runtime_guest_svc);
@@ -71,6 +77,8 @@ struct guest_definition {
 
 static const struct guest_definition guest_definitions[] = {
     {0x10001000, SR_ISA_ARM, SR_DISPATCH_FUNCTION, runtime_guest_arm, runtime_guest_arm_end},
+    {0x10001100, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_lazy_status, runtime_guest_lazy_status_end},
     {0x10002000, SR_ISA_THUMB, SR_DISPATCH_FUNCTION, runtime_guest_thumb, runtime_guest_thumb_end},
     {0x10003000, SR_ISA_ARM | SR_ISA_THUMB, SR_DISPATCH_TRAMPOLINE,
      runtime_guest_trampoline, runtime_guest_trampoline_end},
@@ -78,10 +86,14 @@ static const struct guest_definition guest_definitions[] = {
      runtime_guest_dispatch_caller, runtime_guest_dispatch_caller_end},
     {0x10005000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
      runtime_guest_bad_return, runtime_guest_bad_return_end},
+    {0x10005f00, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_fault_caller, runtime_guest_fault_caller_end},
     {0x10006000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
      runtime_guest_fault, runtime_guest_fault_end},
     {0x10006040, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
      runtime_guest_alignment_fault, runtime_guest_alignment_fault_end},
+    {0x10006080, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_undefined_fault, runtime_guest_undefined_fault_end},
     {0x10007000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
      runtime_guest_dispatch_miss, runtime_guest_dispatch_miss_end},
     {0x10008000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
@@ -168,6 +180,33 @@ static struct sr_runtime_tables mb_tables;
 
 static void store_u32(uint8_t *bytes, uint32_t offset, uint32_t value) {
     memcpy(bytes + offset, &value, sizeof(value));
+}
+
+/* Independent fixture encoder: one checkpoint per existing flat range.
+ * The Python delivery tests cover compressed multi-entry checkpoints. */
+static int install_compact_test_map(void) {
+    const uint32_t count=tables.host_map_count;
+    uint32_t at=32U+24U*count;
+    CHECK(at<sizeof(compact_map_bytes));
+    for (uint32_t i=0;i<count;++i) {
+        const struct sr_host_map_entry *e=&tables.host_map[i];
+        uint32_t token=(e->host_size/4U)<<1U;
+        CHECK(e->host_size%4U==0 && token);
+        const uint32_t begin=at;
+        do {
+            CHECK(at<sizeof(compact_map_bytes));
+            compact_map_bytes[at++]=(uint8_t)((token&127U)|(token>=128U?128U:0U));
+            token>>=7U;
+        } while (token);
+        struct sr_pc_map_block block={e->host_offset,e->host_offset+(int32_t)e->host_size,
+            e->guest_pc,begin,at-begin,1,e->isa,0};
+        memcpy(compact_map_bytes+32U+24U*i,&block,sizeof(block));
+    }
+    const struct sr_pc_map_header header={UINT32_C(0x4d485253),1,count,count,at,32,{0,0}};
+    memcpy(compact_map_bytes,&header,sizeof(header));
+    tables.host_map=(const void *)compact_map_bytes;
+    tables.host_map_format=SR_HOST_MAP_COMPACT;
+    return 0;
 }
 
 static int configure_runtime(bool initializers, bool readonly_image) {
@@ -264,6 +303,7 @@ static int setup_runtime(bool signals, bool initializers, bool readonly_image) {
     (void)signals;
     if (configure_runtime(initializers, readonly_image) != 0) return 1;
     sr_log_set_level(SR_LOG_ERROR);
+    if (compact_map_test && install_compact_test_map()!=0) return 1;
     return sr_rt_register(&tables);
 }
 
@@ -357,6 +397,7 @@ static int configure_two_libraries(bool reverse_registration, bool build_mismatc
 static int initialize_configured(bool signals) {
     (void)signals;
     sr_log_set_level(SR_LOG_ERROR);
+    if (compact_map_test && install_compact_test_map()!=0) return 1;
     return sr_rt_register(&tables);
 }
 
@@ -726,6 +767,14 @@ static int test_dispatch(void) {
     CHECK(call_guest(0x10015900,0,0,NULL)==SR_CALL_INDIRECT_MISS);
     CHECK(call_guest(0x10004000, 5, 0, &result) == SR_CALL_OK && result == 12);
     CHECK(call_guest(0x10004000, 9, 0, &result) == SR_CALL_OK && result == 16);
+    /* Bound targets keep their results; rejected ones are never bound. */
+    CHECK(sr_call_cached(0x10001000) == (uintptr_t)runtime_guest_arm);
+    CHECK(call_guest(0x10001000, 1, 2, &result) == SR_CALL_OK && result == 3);
+    CHECK(call_guest(0x10002001, 0x0f, 0xf0, &result) == SR_CALL_OK && result == 0xff);
+    CHECK(sr_call_cached(0x10002000) == 0);
+    CHECK(call_guest(0x10002000, 0, 0, NULL) == SR_CALL_ISA_MISMATCH);
+    CHECK(sr_call_cached(0x10015900) == 0);
+    CHECK(call_guest(0x10015900,0,0,NULL)==SR_CALL_INDIRECT_MISS);
     const uint32_t target = 0x10003000;
     const uint32_t cache_index = ((target >> 1) ^ (target >> 13)) & SR_DISPATCH_CACHE_MASK;
     const struct sr_dispatch_cache_record *cached =
@@ -990,8 +1039,33 @@ static int test_native_image_bad_anchor(void) {
     return 0;
 }
 
+static int test_lazy_status_return(void) {
+    CHECK(setup_runtime(false, false, false) == 0);
+    struct sr_thread_context *context = sr_thread_context_current();
+    CHECK(context != NULL);
+    uint64_t saved, after;
+    __asm__ volatile("mrs %0, fpsr" : "=r"(saved));
+    for (unsigned i = 0; i < 3; ++i) {
+        const uint32_t initial[] = {0, 0x80, 0x0800009f};
+        context->fpscr_image = 0xa0000000U | initial[i];
+        context->reserved0 = 0;
+        uint64_t native = 0x08000001;
+        __asm__ volatile("msr fpsr, %0" :: "r"(native));
+        struct sr_guest_call call = {.target = 0x10001100};
+        CHECK(sr_rt_call_guest(&call) == SR_CALL_OK);
+        __asm__ volatile("mrs %0, fpsr" : "=r"(after));
+        CHECK(after == native);
+        CHECK(context->fpscr_image == (0xa0000002U | initial[i]));
+        CHECK(context->reserved0 == 0);
+    }
+    __asm__ volatile("msr fpsr, %0" :: "r"(saved));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 64;
+    if (strcmp(argv[1], "compact_dispatch")==0) { compact_map_test=true; return test_dispatch(); }
+    if (strcmp(argv[1], "compact_fault")==0) { compact_map_test=true; return trap_case(0x10006000); }
     if (strcmp(argv[1], "trap_native_thunk") == 0) return test_native_thunk_trap(false);
     if (strcmp(argv[1], "trap_native_thunk_ambiguous") == 0) return test_native_thunk_trap(true);
     if (strcmp(argv[1], "native_image_bad_anchor") == 0) return test_native_image_bad_anchor();
@@ -1001,6 +1075,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "heap_threads") == 0) return test_heap_threads();
     if (strcmp(argv[1], "contexts") == 0) return test_contexts();
     if (strcmp(argv[1], "dispatch") == 0) return test_dispatch();
+    if (strcmp(argv[1], "lazy_status_return") == 0) return test_lazy_status_return();
     if (strcmp(argv[1], "ehabi") == 0) return test_ehabi();
     if (strcmp(argv[1], "resume") == 0) return test_resume();
     if (strcmp(argv[1], "svc_handler") == 0) return test_svc_handler();
@@ -1016,7 +1091,15 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "trap_dispatch_isa") == 0) return trap_case(0x10008000);
     if (strcmp(argv[1], "trap_return") == 0) return trap_case(0x10005000);
     if (strcmp(argv[1], "trap_guest_fault") == 0) return trap_case(0x10006000);
+    if (strcmp(argv[1], "trap_guest_fault_nomap") == 0) {
+        CHECK(setup_runtime(true, false, false) == 0);
+        tables.host_map_count = 0;
+        uint32_t ignored = 0;
+        (void)call_guest(0x10005f00, 0, 0, &ignored);
+        return 2;
+    }
     if (strcmp(argv[1], "trap_alignment_fault") == 0) return trap_case(0x10006040);
+    if (strcmp(argv[1], "trap_undefined_fault") == 0) return trap_case(0x10006080);
     if (strcmp(argv[1], "trap_svc") == 0) return trap_case(0x10009000);
     if (strcmp(argv[1], "trap_eh_cross") == 0) return trap_case(0x1000c000);
     if (strcmp(argv[1], "host_crash") == 0) return test_host_crash();

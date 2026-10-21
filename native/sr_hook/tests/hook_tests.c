@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CHECK(condition) do { \
@@ -23,6 +24,9 @@
 #define CALLER UINT32_C(0x10002000)
 #define THROWER UINT32_C(0x10003000)
 #define CATCHER UINT32_C(0x10004000)
+#define LOOP UINT32_C(0x10005000)
+#define STATUS_CALLER UINT32_C(0x10006000)
+#define STATUS_WORKER UINT32_C(0x10007000)
 
 extern const uint8_t hook_guest_text_begin[];
 extern const uint8_t hook_guest_text_end[];
@@ -31,6 +35,15 @@ DECLARE_GUEST(hook_guest_sum5);
 DECLARE_GUEST(hook_guest_caller);
 DECLARE_GUEST(hook_guest_thrower);
 DECLARE_GUEST(hook_guest_catcher);
+DECLARE_GUEST(hook_guest_loop);
+DECLARE_GUEST(hook_guest_status_caller);
+DECLARE_GUEST(hook_guest_status_worker);
+extern const uint8_t hook_direct_status[];
+uint32_t hook_status_seen[2];
+extern const uint8_t hook_direct_target[];
+extern const uint8_t hook_direct_far[];
+extern const uint8_t hook_direct_far_end[];
+void *hook_direct_original;
 
 static const struct {
     uint32_t guest;
@@ -41,6 +54,9 @@ static const struct {
     {CALLER, hook_guest_caller, hook_guest_caller_end},
     {THROWER, hook_guest_thrower, hook_guest_thrower_end},
     {CATCHER, hook_guest_catcher, hook_guest_catcher_end},
+    {LOOP, hook_guest_loop, hook_guest_loop_end},
+    {STATUS_CALLER, hook_guest_status_caller, hook_guest_status_caller_end},
+    {STATUS_WORKER, hook_guest_status_worker, hook_guest_status_worker_end},
 };
 #define DEFINITIONS (sizeof(definitions) / sizeof(definitions[0]))
 
@@ -129,10 +145,122 @@ static uint64_t chain_hook_a(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)
         !sr_hook_stack_write(0, fifth_local) ||
         sr_hook_stack_read(UINT32_MAX, &checked) || sr_hook_stack_read(0, NULL) ||
         sr_hook_stack_write(UINT32_MAX, 0)) return UINT64_MAX;
+    uint32_t saved = 0, replacement = fifth_local + 17;
+    if (!sr_hook_stack_exchange_words(0, &replacement, &saved, 1) || saved != fifth_local ||
+        !sr_hook_stack_read_words(0, &checked, 1) || checked != replacement ||
+        !sr_hook_stack_write_words(0, &saved, 1)) return UINT64_MAX;
     clobber_caller_saved();
     const uint64_t result = original_a(r0, r1, r2, r3);
     clobber_caller_saved();
     return result;
+}
+
+/* Real runtime permissions and shadow traversal; no service mocks. */
+static int test_stack_spans(void) {
+    CHECK(setup() == 0);
+    uint32_t words[60], saved[60], output[60];
+    for (unsigned i = 0; i < 60; ++i) words[i] = i + 31;
+    memset(saved, 0xa5, sizeof(saved));
+    CHECK(!sr_hook_stack_read_words(0, output, 1));
+    struct sr_thread_context *context = sr_rt_thread_context_current();
+    CHECK(context != NULL);
+    const uint32_t low = 0x30000000, high = low + SR_WINDOW_GRANULE;
+    CHECK(sr_window_commit(low, high, SR_PROT_READ_WRITE) == 0);
+    uint32_t *guest = (uint32_t *)((uint8_t *)sr_rt_window_base() + high - 240);
+    memcpy(guest, words, sizeof(words));
+    struct sr_shadow_record outer = {.kind = SR_SHADOW_HOOK, .guest_sp_high = high - 240};
+    struct sr_shadow_record other = {.kind = SR_SHADOW_BOUNDARY};
+    sr_shadow_push(context, &outer);
+    sr_shadow_push(context, &other);
+    CHECK(sr_hook_stack_read_words(0, output, 60) && !memcmp(output, words, sizeof(words)));
+    CHECK(sr_hook_stack_read_words(59, output, 1) && output[0] == words[59]);
+    CHECK(!sr_hook_stack_read_words(60, output, 1));
+    CHECK(!sr_hook_stack_read_words(UINT32_MAX, output, 1));
+    CHECK(!sr_hook_stack_read_words(0, output, 0));
+    CHECK(!sr_hook_stack_read_words(0, output, 61));
+    CHECK(!sr_hook_stack_read_words(0, NULL, 1));
+    CHECK(!sr_hook_stack_write_words(0, NULL, 1));
+    CHECK(!sr_hook_stack_exchange_words(0, words, NULL, 1));
+    CHECK(!sr_hook_stack_exchange_words(0, NULL, saved, 1));
+    CHECK(sr_window_commit(low, high, SR_PROT_READ) == 0);
+    CHECK(sr_hook_stack_read_words(0, output, 60));
+    CHECK(!sr_hook_stack_exchange_words(0, words, saved, 60));
+    CHECK(saved[0] == 0xa5a5a5a5 && !memcmp(guest, words, sizeof(words)));
+    CHECK(!sr_hook_stack_write_words(0, words, 60));
+    CHECK(sr_window_commit(low, high, SR_PROT_READ_WRITE) == 0);
+    /* Cross into an uncommitted granule: neither prefix nor saved changes. */
+    outer.guest_sp_high = high - 4;
+    CHECK(!sr_hook_stack_exchange_words(0, words, saved, 2));
+    CHECK(guest[59] == words[59] && saved[0] == 0xa5a5a5a5);
+    CHECK(!sr_hook_stack_read_words(0, output, 2));
+    CHECK(sr_window_commit(high, high + SR_WINDOW_GRANULE, SR_PROT_READ_WRITE) == 0);
+    CHECK(sr_hook_stack_exchange_words(0, words, saved, 2));
+    CHECK(sr_hook_stack_write_words(0, saved, 2));
+    /* A nearer hook wins; a rejected inner extent never falls back outward. */
+    struct sr_shadow_record inner = {.kind = SR_SHADOW_HOOK, .guest_sp_high = 0xfffffffcu};
+    sr_shadow_push(context, &inner);
+    CHECK(!sr_hook_stack_read_words(0, output, 2));
+    CHECK(!sr_hook_stack_read_words(1, output, 1));
+    sr_shadow_pop(context, &inner);
+    CHECK(sr_hook_stack_read_words(0, output, 2));
+    CHECK(sr_window_commit(high, high + SR_WINDOW_GRANULE, SR_PROT_NONE) == 0);
+    CHECK(!sr_hook_stack_write_words(0, words, 2));
+    CHECK(guest[59] == words[59]);
+    sr_shadow_pop(context, &other);
+    sr_shadow_pop(context, &outer);
+    CHECK(!sr_hook_stack_write_words(0, words, 1));
+    CHECK(sr_window_release(low, high + SR_WINDOW_GRANULE) == 0);
+    return 0;
+}
+
+/* Identical work through existing word services and new span services. */
+static int bench_stack_spans(void) {
+    CHECK(setup() == 0);
+    struct sr_thread_context *context = sr_rt_thread_context_current();
+    const uint32_t low = 0x30000000;
+    CHECK(context != NULL && sr_window_commit(low, low + SR_WINDOW_GRANULE, SR_PROT_READ_WRITE) == 0);
+    struct sr_shadow_record record = {.kind = SR_SHADOW_HOOK, .guest_sp_high = low};
+    sr_shadow_push(context, &record);
+    const uint32_t iterations = 20000;
+    for (uint32_t count = 1; count <= 60; count = count == 1 ? 4 : count == 4 ? 12 : count == 12 ? 60 : 61) {
+        double best[2] = {1e30,1e30};
+        uint64_t sums[2] = {0,0};
+        uint32_t words[60], saved[60], replacement[60];
+        for (unsigned round = 0; round < 5; ++round) for (unsigned pass = 0; pass < 2; ++pass) {
+            const unsigned batch = (pass + round) % 2;
+            uint64_t sum = 0;
+            struct timespec start, end;
+            clock_gettime(CLOCK_MONOTONIC, &start);
+            for (uint32_t i = 0; i < iterations; ++i) {
+                if (batch) CHECK(sr_hook_stack_read_words(0, words, count));
+                else for (uint32_t j = 0; j < count; ++j) CHECK(sr_hook_stack_read(j, words+j));
+                for (uint32_t j = 0; j < count; ++j) replacement[j] = words[j] + i + j;
+                if (batch) CHECK(sr_hook_stack_exchange_words(0, replacement, saved, count));
+                else for (uint32_t j = 0; j < count; ++j) {
+                    CHECK(sr_hook_stack_read(j, saved+j));
+                    CHECK(sr_hook_stack_write(j, replacement[j]));
+                }
+                if (batch) CHECK(sr_hook_stack_write_words(0, saved, count));
+                else for (uint32_t j = 0; j < count; ++j) CHECK(sr_hook_stack_write(j, saved[j]));
+                sum += saved[i % count] + replacement[i % count];
+            }
+            clock_gettime(CLOCK_MONOTONIC, &end);
+            const double ns = ((double)(end.tv_sec-start.tv_sec)*1e9+end.tv_nsec-start.tv_nsec)/iterations;
+            if (ns < best[batch]) best[batch] = ns;
+            sums[batch] = sum;
+        }
+        CHECK(sums[0] == sums[1]);
+        printf("stack words=%u before_ns=%.2f after_ns=%.2f speedup=%.3f checksum_match=1\n",
+               count,best[0],best[1],best[0]/best[1]);
+    }
+    sr_shadow_pop(context, &record);
+    return 0;
+}
+
+extern int hook_typed_stack_test(int revoke);
+static int test_typed_stack(int revoke) {
+    CHECK(setup() == 0);
+    return hook_typed_stack_test(revoke);
 }
 
 static uint64_t chain_hook_b(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
@@ -353,9 +481,270 @@ static int test_external_backend(int blocked_near) {
     return 0;
 }
 
+/* Executable copy of position-independent code out of branch range of
+   `entry`, or NULL. */
+static uint8_t *map_far_code(const uint8_t *entry, const uint8_t *code, size_t size) {
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t origin = (uintptr_t)entry & ~(uintptr_t)(page - 1);
+    for (uintptr_t distance = (uintptr_t)1 << 30; distance < ((uintptr_t)1 << 40); distance <<= 1) {
+        for (int side = 0; side < 2; ++side) {
+            if (side == 0 && origin < distance) continue;
+            const uintptr_t hint = side == 0 ? origin - distance : origin + distance;
+            uint8_t *mapped = mmap((void *)hint, page, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mapped == MAP_FAILED) continue;
+            const intptr_t delta = (intptr_t)mapped - (intptr_t)entry;
+            if (delta > -((intptr_t)1 << 28) && delta < ((intptr_t)1 << 28)) {
+                munmap(mapped, page);
+                continue;
+            }
+            memcpy(mapped, code, size);
+            __builtin___clear_cache((char *)mapped, (char *)mapped + size);
+            if (mprotect(mapped, page, PROT_READ | PROT_EXEC) == 0) return mapped;
+            munmap(mapped, page);
+        }
+    }
+    return NULL;
+}
+
+static int test_direct(void) {
+    CHECK(setup() == 0);
+    uint8_t *entry = sr_rt_guest_entry(SUM5);
+    CHECK(entry == hook_guest_sum5);
+    uint32_t base[2], value[2], nop;
+    CHECK(call(CALLER, 1, 2, 3, 4, base) == SR_CALL_OK && base[0] == 11);
+
+    struct sr_hook *direct = NULL, *other = NULL;
+    void *original = NULL, *ignored = NULL;
+    CHECK(sr_hook_install_direct(entry, (void *)hook_direct_target, &original, &direct) == 0);
+    CHECK(original != NULL && original != entry);
+    hook_direct_original = original;
+    /* Handled in the hook; the caller's ARM32 state survives. */
+    CHECK(call(CALLER, 7, 2, 3, 4, value) == SR_CALL_OK);
+    CHECK(value[0] == 1002 && value[1] == base[1]);
+    /* Declined: the tail branch runs the original with the same registers. */
+    CHECK(call(CALLER, 1, 2, 3, 4, value) == SR_CALL_OK);
+    CHECK(value[0] == base[0] && value[1] == base[1]);
+
+    /* One direct hook per entry, and only on an unhooked entry. */
+    CHECK(sr_hook_install_direct(entry, (void *)hook_direct_target, &ignored, &other) == EINVAL);
+    CHECK(sr_hook_install_direct(entry + 4, (void *)hook_direct_target, &ignored, &other) == EINVAL);
+    CHECK(sr_hook_install_direct(entry, (void *)(hook_direct_target + 2), &ignored, &other) == EINVAL);
+
+    /* An ordinary hook may chain above it and reaches it as its original. */
+    struct sr_hook *hook_b = NULL;
+    calls_b = 0;
+    CHECK(sr_hook_install(entry, chain_hook_b, &original_b, &hook_b) == 0);
+    CHECK(call(CALLER, 7, 2, 3, 4, value) == SR_CALL_OK);
+    CHECK(value[0] == 1002 && value[1] == base[1] && calls_b == 1);
+    /* Removing the direct hook underneath: the newer hook reaches the original. */
+    CHECK(sr_hook_uninstall(direct) == 0);
+    CHECK(call(CALLER, 7, 2, 3, 4, value) == SR_CALL_OK);
+    CHECK(value[0] == 23 && value[1] == base[1] && calls_b == 2);
+    CHECK(sr_hook_uninstall(hook_b) == 0);
+    memcpy(&nop, entry, 4);
+    CHECK(nop == 0xD503201FU);
+
+    /* Another hook holds the entry: refused without touching code. */
+    struct sr_hook *replace = NULL;
+    sr_hook_function unused = NULL;
+    CHECK(sr_hook_install_guest(SUM5, replace_hook, &unused, &replace) == 0);
+    CHECK(sr_hook_install_direct(entry, (void *)hook_direct_target, &ignored, &other) == EINVAL);
+    CHECK(sr_hook_uninstall(replace) == 0);
+
+    /* Out of branch range: through an island. */
+    uint8_t *far = map_far_code(entry, hook_direct_far, (size_t)(hook_direct_far_end - hook_direct_far));
+    CHECK(far != NULL);
+    CHECK(sr_hook_install_direct(entry, far, &original, &direct) == 0);
+    /* The guest text is declared const: read the patched site as volatile. */
+    const uint32_t branch = *(const volatile uint32_t *)(const void *)entry;
+    CHECK((branch & 0xFC000000U) == 0x14000000U);
+    CHECK(call(CALLER, 1, 2, 3, 4, value) == SR_CALL_OK);
+    CHECK(value[0] == 2001 && value[1] == base[1]);
+    CHECK(sr_hook_uninstall(direct) == 0);
+    memcpy(&nop, entry, 4);
+    CHECK(nop == 0xD503201FU);
+    CHECK(call(CALLER, 1, 2, 3, 4, value) == SR_CALL_OK && value[0] == base[0]);
+    return 0;
+}
+
+/* A leaf kernel: AAPCS64 code that uses FP and clobbers x15 and V4-V7.
+   Returns 3000 + r0 + r1 + the fifth argument, read from the ARM32 stack. */
+static uint32_t leaf_kernel(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3,
+                            uint32_t sp, uintptr_t window) {
+    (void)r2;
+    (void)r3;
+    clobber_caller_saved();
+    uint32_t fifth;
+    memcpy(&fifth, (const void *)(window + sp), sizeof(fifth));
+    volatile float half = (float)r1 * 0.5f;
+    return 3000U + r0 + (uint32_t)(half * 2.0f) + fifth;
+}
+
+static uint32_t leaf_bench_kernel(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3,
+                                  uint32_t sp, uintptr_t window) {
+    (void)r2; (void)r3; (void)sp; (void)window;
+    return r0 == 7 ? 1000U + r1 : r0;
+}
+
+void *leaf_adapter_five(void);
+
+static int test_leaf(void) {
+    CHECK(setup() == 0);
+    uint8_t *entry = sr_rt_guest_entry(SUM5);
+    uint32_t base[2], value[2], nop;
+    CHECK(call(CALLER, 1, 2, 3, 4, base) == SR_CALL_OK && base[0] == 11);
+    struct sr_hook *leaf = NULL, *other = NULL;
+    void *ignored = NULL;
+    CHECK(sr_hook_install_leaf(entry, (void *)leaf_kernel, &leaf) == 0);
+    /* The caller passes r0 again as the fifth argument; its ARM32 state survives. */
+    CHECK(call(CALLER, 7, 2, 3, 4, value) == SR_CALL_OK);
+    CHECK(value[0] == 3016 && value[1] == base[1]);
+    CHECK(call(CALLER, 1, 9, 3, 4, value) == SR_CALL_OK);
+    CHECK(value[0] == 3011);
+    /* One hook per entry: neither another leaf nor a direct hook. */
+    CHECK(sr_hook_install_leaf(entry, (void *)leaf_kernel, &other) == EINVAL);
+    CHECK(sr_hook_install_direct(entry, (void *)hook_direct_target, &ignored, &other) == EINVAL);
+    CHECK(sr_hook_uninstall(leaf) == 0);
+    memcpy(&nop, entry, 4);
+    CHECK(nop == 0xD503201FU);
+    CHECK(call(CALLER, 1, 2, 3, 4, value) == SR_CALL_OK && value[0] == base[0] && value[1] == base[1]);
+    /* The launcher's typed adapter: the fifth word comes from the ARM32 stack. */
+    CHECK(sr_hook_install_leaf(entry, leaf_adapter_five(), &leaf) == 0);
+    CHECK(call(CALLER, 7, 2, 3, 4, value) == SR_CALL_OK);
+    CHECK(value[0] == 5023 && value[1] == base[1]);
+    CHECK(sr_hook_uninstall(leaf) == 0);
+    return 0;
+}
+
+static sr_hook_function status_original;
+
+static uint64_t status_hook(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    struct sr_thread_context *context = sr_rt_thread_context_current();
+    hook_status_seen[0] = context->fpscr_image;
+    hook_status_seen[1] = context->reserved0;
+    __asm__ volatile("msr fpsr, xzr");
+    return status_original != NULL ? status_original(r0, r1, r2, r3) : 0;
+}
+
+static uint32_t status_leaf(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3,
+                             uint32_t sp, uintptr_t window) {
+    (void)sp; (void)window;
+    return (uint32_t)status_hook(r0, r1, r2, r3);
+}
+
+static int test_status_boundaries(void) {
+    CHECK(setup() == 0);
+    struct sr_thread_context *context = sr_rt_thread_context_current();
+    CHECK(context != NULL);
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        for (unsigned flags = 0; flags < 3; ++flags) {
+            const uint32_t initial[] = {0, 0x80, 0x0800009f};
+            context->fpscr_image = 0xa0000000U | initial[flags];
+            context->reserved0 = 0;
+            hook_status_seen[0] = hook_status_seen[1] = UINT32_MAX;
+            status_original = NULL;
+            struct sr_hook *hook = NULL;
+            void *entry = sr_rt_guest_entry(STATUS_WORKER);
+            if (mode == 1)
+                CHECK(sr_hook_install(entry, status_hook, &status_original, &hook) == 0);
+            if (mode == 2)
+                CHECK(sr_hook_install_leaf(entry, (void *)status_leaf, &hook) == 0);
+            if (mode >= 3)
+                CHECK(sr_hook_install_direct(entry, (void *)hook_direct_status,
+                                            &hook_direct_original, &hook) == 0);
+            uint32_t result[2];
+            CHECK(call(STATUS_CALLER, 0, 0, mode == 4, 0, result) == SR_CALL_OK);
+            const uint32_t expected = initial[flags] | ((mode == 0 || mode == 1 || mode == 4) ? 3U : 2U);
+            CHECK(context->fpscr_image == (0xa0000000U | expected));
+            CHECK(context->reserved0 == 0);
+            if (mode != 0) {
+                CHECK(hook_status_seen[0] == (0xa0000002U | initial[flags]));
+                CHECK(hook_status_seen[1] == 0);
+                CHECK(result[0] == context->fpscr_image);
+            } else {
+                CHECK(result[0] == (0xa0000000U | initial[flags]));
+            }
+            CHECK(result[1] == expected);
+            if (hook != NULL) CHECK(sr_hook_uninstall(hook) == 0);
+        }
+    }
+    return 0;
+}
+
+static uint64_t pass_hook(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    return original_a(r0, r1, r2, r3);
+}
+
+static uint64_t handle_hook(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+    return r0 == 7 ? 1000U + r1 : original_a(r0, r1, r2, r3);
+}
+
+/* Nanoseconds per hooked call of sum5 from recompiled code, or -1. */
+static double loop_ns(uint32_t iterations, uint32_t value, uint32_t expected) {
+    uint32_t result[2];
+    struct timespec start, end;
+    double best = -1;
+    for (int round = 0; round < 5; ++round) {
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        if (call(LOOP, iterations, value, 0, 0, result) != SR_CALL_OK || result[0] != expected) return -1;
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        const double ns = ((double)(end.tv_sec - start.tv_sec) * 1e9 +
+                           (double)(end.tv_nsec - start.tv_nsec)) / iterations;
+        if (best < 0 || ns < best) best = ns;
+    }
+    return best;
+}
+
+/* Per-call cost of each hook kind; prints a table, checks only results. */
+static int bench(void) {
+    CHECK(setup() == 0);
+    uint8_t *entry = sr_rt_guest_entry(SUM5);
+    const uint32_t n = 2000000;
+    const double plain_handled = loop_ns(n, 7, 7), plain_declined = loop_ns(n, 1, 1);
+    CHECK(plain_handled > 0 && plain_declined > 0);
+
+    struct sr_hook *hook = NULL;
+    void *original = NULL;
+    CHECK(sr_hook_install_direct(entry, (void *)hook_direct_target, &original, &hook) == 0);
+    hook_direct_original = original;
+    const double direct_handled = loop_ns(n, 7, 1000), direct_declined = loop_ns(n, 1, 1);
+    CHECK(sr_hook_uninstall(hook) == 0);
+
+    CHECK(sr_hook_install_leaf(entry, (void *)leaf_bench_kernel, &hook) == 0);
+    const double leaf_handled = loop_ns(n, 7, 1000);
+    CHECK(sr_hook_uninstall(hook) == 0);
+
+    CHECK(sr_hook_install_guest(SUM5, handle_hook, &original_a, &hook) == 0);
+    const double bridge_handled = loop_ns(n, 7, 1000), bridge_declined = loop_ns(n, 1, 1);
+    CHECK(sr_hook_uninstall(hook) == 0);
+    CHECK(sr_hook_install_guest(SUM5, pass_hook, &original_a, &hook) == 0);
+    const double bridge_chain = loop_ns(n, 7, 7);
+    CHECK(sr_hook_uninstall(hook) == 0);
+    CHECK(direct_handled > 0 && direct_declined > 0 && bridge_handled > 0 &&
+          bridge_declined > 0 && bridge_chain > 0);
+
+    printf("unhooked call      %6.2f ns\n", plain_declined);
+    printf("direct, handled    %6.2f ns (%+.2f)\n", direct_handled, direct_handled - plain_handled);
+    printf("direct, declined   %6.2f ns (%+.2f)\n", direct_declined, direct_declined - plain_declined);
+    printf("leaf, handled      %6.2f ns (%+.2f)\n", leaf_handled, leaf_handled - plain_handled);
+    printf("bridge, handled    %6.2f ns (%+.2f)\n", bridge_handled, bridge_handled - plain_handled);
+    printf("bridge, declined   %6.2f ns (%+.2f)\n", bridge_declined, bridge_declined - plain_declined);
+    printf("bridge, chain      %6.2f ns (%+.2f)\n", bridge_chain, bridge_chain - plain_handled);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 64;
     if (strcmp(argv[1], "hooks") == 0) return test_hooks();
+    if (strcmp(argv[1], "stack_spans") == 0) return test_stack_spans();
+    if (strcmp(argv[1], "stack_bench") == 0) return bench_stack_spans();
+    if (strcmp(argv[1], "typed_stack") == 0) return test_typed_stack(0);
+    if (strcmp(argv[1], "stack_restore_denied") == 0) return test_typed_stack(1);
+    if (strcmp(argv[1], "direct") == 0) return test_direct();
+    if (strcmp(argv[1], "status_boundaries") == 0) return test_status_boundaries();
+    if (strcmp(argv[1], "leaf") == 0) return test_leaf();
+    if (strcmp(argv[1], "bench") == 0) return bench();
     if (strcmp(argv[1], "threads") == 0) return test_threads();
     if (strcmp(argv[1], "external_backend") == 0) return test_external_backend(0);
     if (strcmp(argv[1], "external_backend_far") == 0) return test_external_backend(1);

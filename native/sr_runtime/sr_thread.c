@@ -11,12 +11,17 @@
  */
 
 #include "sr_runtime_internal.h"
+#include "sr_tls29.h"
 
 #include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#if defined(__ANDROID__)
+#include <android/api-level.h>
+#include <dlfcn.h>
+#endif
 
 #define SR_STACK_GRANULES ((SR_GUEST_STACKS_HI - SR_GUEST_STACKS_LO) / SR_WINDOW_GRANULE)
 #define SR_SIGNAL_STACK_BYTES (64U * 1024U)
@@ -40,7 +45,49 @@ static struct {
     .lock = PTHREAD_MUTEX_INITIALIZER,
 };
 
-static __thread struct sr_thread_context *sr_current;
+/* The current context is read on every hook entry, original call and guest
+ * call. A __thread here would be emulated (sr_tls29.h), so the context key
+ * itself is read instead: one pthread_getspecific, without emutls' own call.
+ * On Android 10+ a libthreadbooster.so slot mirrors it in native TLS, when
+ * the APK ships it (remote-build.sh --thread-booster). The key stays
+ * the owner: it is what thread exit cleans up, and reading it never
+ * allocates, so peek (signal handlers) always reads it. */
+static void **(*sr_tls29_slots)(void);
+
+static void sr_tls29_bind(void) {
+#if defined(__ANDROID__)
+    if (android_get_device_api_level() < 29) return;
+    void *helper = dlopen(SR_TLS29_LIBRARY, RTLD_NOW | RTLD_LOCAL);
+    if (helper == NULL) return;
+    unsigned (*abi)(void) = (unsigned (*)(void))dlsym(helper, SR_TLS29_ABI_SYMBOL);
+    void **(*slots)(void) = (void **(*)(void))dlsym(helper, SR_TLS29_SLOTS_SYMBOL);
+    if (abi == NULL || slots == NULL || abi() != SR_TLS29_ABI) {
+        sr_log(SR_LOG_WARN, "native TLS helper has a different ABI");
+        dlclose(helper);
+        return;
+    }
+    /* Never closed: every thread's slots live in it. */
+    __atomic_store_n(&sr_tls29_slots, slots, __ATOMIC_RELEASE);
+#endif
+}
+
+void **sr_rt_native_tls_slots(void) {
+    void **(*slots)(void) = __atomic_load_n(&sr_tls29_slots, __ATOMIC_ACQUIRE);
+    return slots != NULL ? slots() : NULL;
+}
+
+static struct sr_thread_context *sr_current_get(void) {
+    void **(*slots)(void) = __atomic_load_n(&sr_tls29_slots, __ATOMIC_ACQUIRE);
+    if (slots != NULL) return slots()[SR_TLS29_SLOT_THREAD_CONTEXT];
+    if (!__atomic_load_n(&sr_threads.ready, __ATOMIC_ACQUIRE)) return NULL;
+    return pthread_getspecific(sr_threads.key);
+}
+
+static void sr_current_set(struct sr_thread_context *context) {
+    void **(*slots)(void) = __atomic_load_n(&sr_tls29_slots, __ATOMIC_ACQUIRE);
+    if (slots != NULL) slots()[SR_TLS29_SLOT_THREAD_CONTEXT] = context;
+    pthread_setspecific(sr_threads.key, context);
+}
 
 static bool sr_granule_used(uint32_t granule) {
     return (sr_threads.used[granule / 64U] >> (granule % 64U)) & 1U;
@@ -83,7 +130,8 @@ int sr_thread_initialize(void) {
     int result = 0;
     if (!sr_threads.ready) {
         result = pthread_key_create(&sr_threads.key, sr_thread_destructor);
-        sr_threads.ready = result == 0;
+        if (result == 0) sr_tls29_bind();
+        __atomic_store_n(&sr_threads.ready, result == 0, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&sr_threads.lock);
     return result;
@@ -118,7 +166,7 @@ struct sr_thread_context *sr_thread_context_create(uint32_t stack_bytes) {
         errno = EINVAL;
         return NULL;
     }
-    if (sr_current != NULL) {
+    if (sr_thread_context_peek() != NULL) {
         errno = EBUSY;
         return NULL;
     }
@@ -187,18 +235,19 @@ struct sr_thread_context *sr_thread_context_create(uint32_t stack_bytes) {
     atomic_store_explicit(&sr_threads.live[slot], context, memory_order_release);
     ++sr_threads.live_count;
     pthread_mutex_unlock(&sr_threads.lock);
-    pthread_setspecific(sr_threads.key, context);
-    sr_current = context;
+    sr_current_set(context);
     return context;
 }
 
 struct sr_thread_context *sr_thread_context_current(void) {
-    if (sr_current != NULL) return sr_current;
+    struct sr_thread_context *context = sr_current_get();
+    if (context != NULL) return context;
     return sr_thread_context_create(SR_THREAD_STACK_DEFAULT);
 }
 
 struct sr_thread_context *sr_thread_context_peek(void) {
-    return sr_current;
+    if (!__atomic_load_n(&sr_threads.ready, __ATOMIC_ACQUIRE)) return NULL;
+    return pthread_getspecific(sr_threads.key);
 }
 
 void sr_thread_context_release(struct sr_thread_context *context) {
@@ -213,10 +262,8 @@ void sr_thread_context_release(struct sr_thread_context *context) {
                context->thread_ordinal);
         return;
     }
-    if (sr_current == context) {
-        sr_current = NULL;
-        pthread_setspecific(sr_threads.key, NULL);
-    }
+    /* At thread exit the key already reads null; the slot may not. */
+    if (sr_current_get() == context || sr_thread_context_peek() == context) sr_current_set(NULL);
     pthread_mutex_lock(&sr_threads.lock);
     for (uint32_t index = 0; index < SR_MAX_CONTEXTS; ++index) {
         if (atomic_load(&sr_threads.live[index]) == context) {

@@ -4,15 +4,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
+#include <pthread.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
-extern "C" void sr_mod_native_stack_call(void (*)(void*), void*, void*);
 namespace {
 sr_mod_memory_backend memory{};
 std::atomic<bool> ready{false};
 std::mutex binding_mutex;
 constexpr size_t stack_bytes = 1024u * 1024u;
-constexpr size_t maximum_stacks = 8;
 
 bool address_of(const void* pointer, uint32_t* address) {
     uintptr_t base = reinterpret_cast<uintptr_t>(memory.window);
@@ -31,7 +32,7 @@ struct Stack {
     uint32_t allocation = 0, size = 0;
     uintptr_t low = 0, high = 0;
 };
-void dispose(Stack& stack) {
+__attribute__((no_sanitize("safe-stack"))) void dispose(Stack& stack) {
     if (!stack.allocation) return;
     // Restore both guards before returning the exclusively owned extent to
     // the heap. Its next owner must never inherit inaccessible cached pages.
@@ -39,15 +40,7 @@ void dispose(Stack& stack) {
     memory.release_allocation(stack.allocation);
     stack = {};
 }
-struct ThreadStacks {
-    Stack stacks[maximum_stacks]{};
-    size_t depth = 0;
-    int active = -1;
-    ~ThreadStacks() { for (auto& stack : stacks) dispose(stack); }
-};
-thread_local ThreadStacks thread_stacks;
-
-int prepare(Stack& stack) {
+__attribute__((no_sanitize("safe-stack"))) int prepare(Stack& stack) {
     if (stack.allocation) return 0;
     const uint32_t size = static_cast<uint32_t>(stack_bytes+2*memory.granule);
     uint32_t allocation = memory.aligned_allocate(memory.granule, size);
@@ -82,6 +75,9 @@ extern "C" int sr_mod_memory_bind(const sr_mod_memory_backend* backend) {
     memory=*backend;
     ready.store(true, std::memory_order_release);
     return 0;
+}
+extern "C" uintptr_t sr_mod_memory_window() {
+    return ready.load(std::memory_order_acquire) ? reinterpret_cast<uintptr_t>(memory.window) : 0;
 }
 extern "C" int sr_mod_memory_ready() { return ready.load(std::memory_order_acquire); }
 extern "C" void* sr_mod_memory_allocate(size_t size, size_t alignment) {
@@ -136,32 +132,69 @@ extern "C" int sr_mod_image_protect(void* pointer, size_t size, int protection) 
 extern "C" void sr_mod_image_release(void* pointer, size_t size) {
     if (sr_mod_image_protect(pointer,size,PROT_READ|PROT_WRITE) || !sr_mod_memory_free(pointer)) std::abort();
 }
-extern "C" int sr_mod_native_run(void (*callback)(void*), void* argument) {
-    if (!callback) return EINVAL;
-    if (!sr_mod_memory_ready()) return ENODEV;
-    auto& state=thread_stacks;
-    unsigned char marker;
-    uintptr_t caller_stack=reinterpret_cast<uintptr_t>(&marker);
-    if (state.active>=0) {
-        const auto& current=state.stacks[state.active];
-        if (caller_stack>=current.low && caller_stack<current.high) {
-            callback(argument); return 0;
+
+// Mod code (built-ins, framework, packages) is built for ARM64 with
+// -fsanitize=safe-stack -mllvm -safestack-use-pointer-address: each local
+// whose address may escape lives on a per-thread "unsafe" stack, which this
+// file places inside the game window so the game can address it, while sp
+// never leaves the thread's own stack. System libraries and ART check sp
+// against that stack (Android 16+ attaches a GL thread to the JVM while it
+// waits for a buffer), so mod code must never switch sp itself.
+// Before the window is bound the unsafe stack is native memory. Afterwards
+// every new frame starts in the window stack: each safe-stack frame keeps its
+// own base and restores the pointer it found on return, so frames still live
+// on the native stack stay valid and the pointer returns to them in order.
+namespace {
+struct UnsafeStack {
+    uintptr_t pointer = 0;  // read and written by every safe-stack prologue and epilogue
+    Stack window{};
+    void* native = nullptr;  // pre-binding stack: guard page + stack_bytes
+};
+pthread_key_t unsafe_key;
+pthread_once_t unsafe_once = PTHREAD_ONCE_INIT;
+std::atomic<bool> unsafe_key_ready{false};  // keeps pthread_once off the per-call path
+size_t native_extent() { return stack_bytes+static_cast<size_t>(sysconf(_SC_PAGESIZE)); }
+bool in_window(const UnsafeStack& state) {
+    return state.pointer-state.window.low-1 < stack_bytes;  // (low, high]
+}
+__attribute__((no_sanitize("safe-stack"))) void release_unsafe_stack(void* pointer) {
+    auto* state = static_cast<UnsafeStack*>(pointer);
+    dispose(state->window);
+    if (state->native) munmap(state->native, native_extent());
+    std::free(state);
+}
+__attribute__((no_sanitize("safe-stack"))) void create_unsafe_key() {
+    if (pthread_key_create(&unsafe_key, release_unsafe_stack)) std::abort();
+    unsafe_key_ready.store(true, std::memory_order_release);
+}
+__attribute__((no_sanitize("safe-stack"))) UnsafeStack* unsafe_stack_slow(UnsafeStack* state) {
+    if (!state) {
+        pthread_once(&unsafe_once, create_unsafe_key);
+        state = static_cast<UnsafeStack*>(std::calloc(1, sizeof(UnsafeStack)));
+        if (!state || pthread_setspecific(unsafe_key, state)) std::abort();
+    }
+    if (sr_mod_memory_ready()) {
+        const int saved_errno = errno;
+        const bool prepared = prepare(state->window) == 0;
+        errno = saved_errno;
+        // Outside the window stack no frame of it is live.
+        if (prepared) {
+            if (!in_window(*state)) state->pointer = state->window.high;
+            return state;
         }
     }
-    if (state.depth==maximum_stacks) return EOVERFLOW;
-    size_t slot=state.depth;
-    const int saved_errno=errno;
-    int error=prepare(state.stacks[slot]);
-    if (error) return error;
-    ++state.depth;
-    const int previous_active=state.active;
-    state.active=static_cast<int>(slot);
-    errno=saved_errno;
-    sr_mod_native_stack_call(callback, argument, reinterpret_cast<void*>(state.stacks[slot].high));
-    state.active=previous_active;
-    --state.depth;
-    return 0;
+    if (!state->native) {
+        void* mapping = mmap(nullptr, native_extent(), PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+        if (mapping == MAP_FAILED || mprotect(mapping, native_extent()-stack_bytes, PROT_NONE)) std::abort();
+        state->native = mapping;
+        state->pointer = reinterpret_cast<uintptr_t>(mapping)+native_extent();
+    }
+    return state;
 }
-extern "C" void sr_mod_native_execute(void (*callback)(void*), void* argument) {
-    if (sr_mod_native_run(callback, argument)) std::abort();
+}
+extern "C" __attribute__((no_sanitize("safe-stack"))) void** __safestack_pointer_address() {
+    auto* state = unsafe_key_ready.load(std::memory_order_acquire)
+        ? static_cast<UnsafeStack*>(pthread_getspecific(unsafe_key)) : nullptr;
+    if (__builtin_expect(!state || !in_window(*state), 0)) state = unsafe_stack_slow(state);
+    return reinterpret_cast<void**>(&state->pointer);
 }

@@ -3,6 +3,7 @@
 #include <stdint.h>
 #if defined(__aarch64__)
 #include "sr_runtime.h"
+#include "stack_batch_fixture.hpp"
 #include <assert.h>
 #include <stdio.h>
 #include <sys/mman.h>

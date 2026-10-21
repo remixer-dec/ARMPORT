@@ -101,8 +101,8 @@ struct CoreHook<Result (*)(Args...), Replacement, Tag, Codec> {
     static uint64_t entry(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
         Words words{};
         words[0]=r0; words[1]=r1; words[2]=r2; words[3]=r3;
-        for (size_t index=4; index<words_count; ++index)
-            if (!sr_hook_stack_read(static_cast<uint32_t>(index-4), &words[index])) std::abort();
+        if constexpr (words_count>4)
+            if (!sr_hook_stack_read_words(0, words.data()+4, words_count-4)) std::abort();
         return invoke(words, std::index_sequence_for<Args...>{});
     }
     template<size_t... Indices> static Words encode_arguments(std::index_sequence<Indices...>, Args... args) {
@@ -117,10 +117,10 @@ struct CoreHook<Result (*)(Args...), Replacement, Tag, Codec> {
     }
     struct StackRestore {
         std::array<uint32_t, words_count-4> saved{};
-        size_t changed = 0;
+        bool changed = false;
         ~StackRestore() {
-            for (size_t index=0; index<changed; ++index)
-                if (!sr_hook_stack_write(static_cast<uint32_t>(index), saved[index])) std::abort();
+            if constexpr (words_count>4)
+                if (changed && !sr_hook_stack_write_words(0, saved.data(), words_count-4)) std::abort();
         }
     };
     static Result previous(Args... args) {
@@ -128,10 +128,9 @@ struct CoreHook<Result (*)(Args...), Replacement, Tag, Codec> {
         if (!original) std::abort();
         Words words = encode_arguments(std::index_sequence_for<Args...>{}, args...);
         StackRestore restore;
-        for (size_t index=4; index<words_count; ++index) {
-            if (!sr_hook_stack_read(static_cast<uint32_t>(index-4), &restore.saved[index-4]) ||
-                !sr_hook_stack_write(static_cast<uint32_t>(index-4), words[index])) std::abort();
-            ++restore.changed;
+        if constexpr (words_count>4) {
+            if (!sr_hook_stack_exchange_words(0, words.data()+4, restore.saved.data(), words_count-4)) std::abort();
+            restore.changed = true;
         }
         uint64_t result = original(words[0], words[1], words[2], words[3]);
         if constexpr (!std::is_void_v<Result>) return Codec::template result_decode<Result>(result);

@@ -1,4 +1,5 @@
 #include "sr_mod_resource_abi.hpp"
+#include "stack_batch_fixture.hpp"
 #include "sr_mod_call.hpp"
 #include <cassert>
 #include <cstdio>

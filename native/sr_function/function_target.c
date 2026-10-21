@@ -1,8 +1,11 @@
 #define _GNU_SOURCE
 #include "function_target_abi.h"
+#include "function_svc_intercept.h"
+#include "../sr_runtime/sr_fp_status.h"
 
 #include <asm/sigcontext.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -11,9 +14,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
+
+/* Standalone qualification runner, without the product runtime. */
+__attribute__((weak, visibility("default"))) uint32_t sr_rt_region_cache_enabled = 1;
 
 #ifndef MAP_NORESERVE
 #define MAP_NORESERVE 0
@@ -31,11 +38,85 @@ struct mapped_page_v1 {
     uint8_t* address;
     const uint8_t* baseline;
     uint8_t* generated_baseline;
+    uint8_t* intercepted_baseline;
     uint8_t* shadow;
     bool generated;
     bool guard;
     bool dirty;
+    bool file_image;
 };
+
+/* One bounded, process-local immutable image. Exact byte comparison protects
+   reuse; generator coordinates are not image contents. Each invocation still
+   receives private mappings and freshly generated stack/heap state. */
+static struct {
+    int fd;
+    uint8_t* image;
+    uint8_t* input;
+    size_t size;
+    struct sr_function_input_header_v1 header;
+} g_image_cache = {.fd = -1};
+
+static void clear_image_cache(void) {
+    if (g_image_cache.image != NULL)
+        munmap(g_image_cache.image, SR_EXEC_WINDOW_BYTES);
+    if (g_image_cache.fd >= 0) close(g_image_cache.fd);
+    free(g_image_cache.input);
+    g_image_cache.fd = -1;
+    g_image_cache.image = g_image_cache.input = NULL;
+    g_image_cache.size = 0U;
+}
+
+static struct sr_function_input_header_v1 image_header(
+    const struct sr_function_input_header_v1* header) {
+    struct sr_function_input_header_v1 key = *header;
+    key.flags = key.vector_count = 0U;
+    key.vector_seed = key.first_vector_index = 0U;
+    return key;
+}
+
+static bool image_cache_matches(const uint8_t* input, size_t size,
+                                const struct sr_function_input_header_v1* header) {
+    const struct sr_function_input_header_v1 key = image_header(header);
+    return g_image_cache.fd >= 0 && size == g_image_cache.size &&
+        memcmp(&key, &g_image_cache.header, sizeof(key)) == 0 &&
+        memcmp(input + sizeof(key), g_image_cache.input + sizeof(key),
+               size - sizeof(key)) == 0;
+}
+
+static void retain_image_cache(const uint8_t* input, size_t size,
+                               const struct sr_function_input_header_v1* header,
+                               const struct mapped_page_v1* pages) {
+    clear_image_cache();
+    int fd = memfd_create("sr-function-image", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) return;  /* Optional acceleration; ordinary execution remains. */
+    if (ftruncate(fd, SR_EXEC_WINDOW_BYTES) != 0) { close(fd); return; }
+    for (uint32_t i = 0U; i < header->page_count; ++i) {
+        if (pages[i].guard || pages[i].generated) continue;
+        size_t written = 0U;
+        while (written < pages[i].record->size) {
+            ssize_t n = pwrite(fd, pages[i].baseline + written,
+                pages[i].record->size - written,
+                (off_t)pages[i].record->guest_address + written);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { close(fd); return; }
+            written += (size_t)n;
+        }
+    }
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK |
+              F_SEAL_SEAL) != 0) { close(fd); return; }
+    uint8_t* image = mmap(NULL, SR_EXEC_WINDOW_BYTES, PROT_READ,
+        MAP_PRIVATE | MAP_NORESERVE, fd, 0);
+    if (image == MAP_FAILED) { close(fd); return; }
+    uint8_t* saved = malloc(size);
+    if (saved == NULL) { munmap(image, SR_EXEC_WINDOW_BYTES); close(fd); return; }
+    memcpy(saved, input, size);
+    g_image_cache.fd = fd;
+    g_image_cache.image = image;
+    g_image_cache.input = saved;
+    g_image_cache.size = size;
+    g_image_cache.header = image_header(header);
+}
 
 struct target_run_v1 {
     const struct sr_function_input_header_v1* header;
@@ -70,14 +151,53 @@ struct target_run_v1 {
     sigjmp_buf recovery;
 };
 
-static const int k_signals[5] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE};
+static const int k_signals[6] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGVTALRM};
 static atomic_flag g_in_use = ATOMIC_FLAG_INIT;
 static __thread struct target_run_v1* g_run;
+static volatile sig_atomic_t g_coverage_cpu_budget_us;
+
+uint32_t sr_function_target_coverage_stack_budget_version_v1(void) {
+    return 2U;
+}
+
+uint32_t sr_function_target_coverage_block_budget_version_v1(void) {
+    return 1U;
+}
+
+/* A search budget, not an architectural fault or an equivalence observation.
+   Bound the complete guide stack range as well as its remaining headroom.
+   Dynamic allocations can jump over the low guard or wrap above the fixture;
+   neither case supplies usable guide coverage. Ordinary product/source runs
+   have no guide budget and retain their fail-closed event-capture checks. */
+static bool coverage_stack_budget(struct target_run_v1* run, uint32_t sp) {
+    if (g_coverage_cpu_budget_us != 0U &&
+        (sp < run->header->stack_low || sp >= run->header->stack_high ||
+         sp - run->header->stack_low < UINT32_C(4096) ||
+         run->header->stack_high - sp < sizeof(((struct sr_function_event_v1*)0)->stack))) {
+        run->failure_status = SR_FUNCTION_COVERAGE_STACK_BUDGET;
+        return true;
+    }
+    return false;
+}
+
+int sr_function_target_set_coverage_cpu_budget_v1(uint32_t microseconds) {
+    if (microseconds > 10000000U) return EINVAL;
+    g_coverage_cpu_budget_us = microseconds;
+    return 0;
+}
+
+static bool set_coverage_timer(uint32_t microseconds) {
+    struct itimerval value = {0};
+    value.it_value.tv_sec = microseconds / 1000000U;
+    value.it_value.tv_usec = microseconds % 1000000U;
+    return setitimer(ITIMER_VIRTUAL, &value, NULL) == 0;
+}
 static __thread const struct sr_function_target_pc_range_v1* g_pc_map;
 static __thread size_t g_pc_map_count;
 static __thread const struct sr_function_target_native_entry_v1* g_native_entries;
 static __thread size_t g_native_entry_count;
 static uint32_t g_failure_context[3];
+static uint64_t g_fp_failure_context[3];
 static uint32_t g_event_trace[64][3];
 static uint32_t g_event_trace_count;
 
@@ -96,6 +216,14 @@ uint32_t sr_function_target_failure_trace_v1(uint32_t* values, size_t capacity) 
 int sr_function_target_failure_context_v1(uint32_t* values, size_t count) {
     if (values == NULL || count != 3U) return EINVAL;
     memcpy(values, g_failure_context, sizeof(g_failure_context));
+    return 0;
+}
+
+/* Detailed fault-only FP state for diagnosing an unmaterializable signal
+   context. Separate from the stable result ABI and never used for promotion. */
+int sr_function_target_fp_failure_context_v1(uint64_t* values, size_t count) {
+    if (values == NULL || count != 3U) return EINVAL;
+    memcpy(values, g_fp_failure_context, sizeof(g_fp_failure_context));
     return 0;
 }
 
@@ -120,6 +248,8 @@ uint32_t sr_function_target_noreturn_boundary_version_v1(void) {
 }
 
 uint32_t sr_function_target_import_veneer_version_v1(void) { return 1U; }
+
+uint32_t sr_function_target_source_image_version_v1(void) { return 1U; }
 
 uint32_t sr_function_target_abi_version_v1(void) {
     return SR_FUNCTION_ABI_VERSION;
@@ -184,8 +314,9 @@ static uintptr_t native_destination(const struct target_run_v1* run, uint32_t ta
     return 0U;
 }
 
-int sr_function_target_patch_entries_v1(
-    const uintptr_t* addresses, const uint8_t* active, size_t count) {
+static int patch_boundaries(
+    const uintptr_t* addresses, const uint32_t* originals,
+    const uint8_t* active, size_t count) {
     if ((count != 0U && (addresses == NULL || active == NULL)) ||
         count > SR_FUNCTION_TARGET_MAX_INTERCEPTS) return EINVAL;
     const uint32_t nop = UINT32_C(0xd503201f);
@@ -197,7 +328,8 @@ int sr_function_target_patch_entries_v1(
             active[index] > 1U ||
             (index != 0U && addresses[index - 1U] >= addresses[index])) return EINVAL;
         memcpy(&instruction, (const void*)addresses[index], sizeof(instruction));
-        if (instruction != nop && instruction != brk) return EINVAL;
+        const uint32_t original = originals == NULL ? nop : originals[index];
+        if (original == brk || (instruction != original && instruction != brk)) return EINVAL;
     }
     const long page_value = sysconf(_SC_PAGESIZE);
     if (page_value <= 0) return ENOSYS;
@@ -209,7 +341,8 @@ int sr_function_target_patch_entries_v1(
         while (last < count && (addresses[last] & ~(page_size - 1U)) == page) ++last;
         if (mprotect((void*)page, page_size, PROT_READ | PROT_WRITE) != 0) return errno;
         for (size_t index = first; index < last; ++index) {
-            const uint32_t instruction = active[index] != 0U ? nop : brk;
+            const uint32_t instruction = active[index] != 0U
+                ? (originals == NULL ? nop : originals[index]) : brk;
             memcpy((void*)addresses[index], &instruction, sizeof(instruction));
         }
         __builtin___clear_cache((char*)page, (char*)(page + page_size));
@@ -217,6 +350,18 @@ int sr_function_target_patch_entries_v1(
         first = last;
     }
     return 0;
+}
+
+int sr_function_target_patch_entries_v1(
+    const uintptr_t* addresses, const uint8_t* active, size_t count) {
+    return patch_boundaries(addresses, NULL, active, count);
+}
+
+int sr_function_target_patch_continuations_v1(
+    const uintptr_t* addresses, const uint32_t* originals,
+    const uint8_t* active, size_t count) {
+    if (count != 0U && originals == NULL) return EINVAL;
+    return patch_boundaries(addresses, originals, active, count);
 }
 
 static uint64_t elapsed_nanoseconds(const struct timespec* begin,
@@ -366,7 +511,20 @@ static bool capture_changes(struct target_run_v1* run) {
     return true;
 }
 
-static void state_from_context(const ucontext_t* context,
+static void fp_context_failure(const struct sr_exec_context_v1* native,
+                               const ucontext_t* context, uint32_t reason) {
+    if (g_run != NULL) g_run->failure_status = SR_FUNCTION_INTERNAL_ERROR;
+    /* The local diagnostic side channel reports reason, saved FP mode, and
+       guest SP. Never abort from a signal handler when this invariant fails. */
+    g_failure_context[0] = reason;
+    g_failure_context[1] = native->reserved;
+    g_failure_context[2] = (uint32_t)context->uc_mcontext.regs[27];
+    g_fp_failure_context[0] = native->reserved;
+    g_fp_failure_context[1] = context->uc_mcontext.regs[14];
+    g_fp_failure_context[2] = context->uc_mcontext.regs[17];
+}
+
+static bool state_from_context(const ucontext_t* context,
                                const struct sr_exec_context_v1* native,
                                struct sr_exec_state_v1* state) {
     const unsigned long long* registers = context->uc_mcontext.regs;
@@ -393,7 +551,20 @@ static void state_from_context(const ucontext_t* context,
     state->exclusive_width = native->exclusive_width;
     state->exclusive_valid = native->exclusive_valid;
     const struct fpsimd_context* fpsimd = find_fpsimd_const(context);
-    if (fpsimd != NULL) memcpy(state->vectors, fpsimd->vregs, sizeof(state->vectors));
+    if (fpsimd == NULL && native->reserved != 0U) {
+        fp_context_failure(native, context, 9U);
+        return false;
+    }
+    if (fpsimd != NULL) {
+        memcpy(state->vectors, fpsimd->vregs, sizeof(state->vectors));
+        state->fpscr = sr_fp_status_materialized(state->fpscr, fpsimd->fpsr, native->reserved);
+        if (!sr_fp_lanes_materialized(state->vectors, fpsimd->vregs,
+                registers[14], registers[17], native->reserved)) {
+            fp_context_failure(native, context, 10U);
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool state_to_context(const struct sr_exec_state_v1* state,
@@ -418,10 +589,10 @@ static bool state_to_context(const struct sr_exec_state_v1* state,
     return true;
 }
 
-static void observation_from_context(const ucontext_t* context, uint32_t guest_pc,
+static bool observation_from_context(const ucontext_t* context, uint32_t guest_pc,
                                      struct sr_exec_observation_v1* output) {
     struct sr_exec_state_v1 state;
-    state_from_context(context, g_run->native_context, &state);
+    if (!state_from_context(context, g_run->native_context, &state)) return false;
     memset(output, 0, sizeof(*output));
     memcpy(output->core, state.core, sizeof(state.core));
     output->core[15] = guest_pc;
@@ -432,6 +603,7 @@ static void observation_from_context(const ucontext_t* context, uint32_t guest_p
     memcpy(output->vectors, state.vectors, sizeof(output->vectors));
     output->guest_pc = guest_pc;
     output->fault_guest_address = SR_EXEC_INVALID_GUEST_ADDRESS;
+    return true;
 }
 
 static const struct sr_function_target_intercept_v1* find_target_intercept(
@@ -531,7 +703,8 @@ static void finish_with_signal(int signal_number, siginfo_t* info,
     const uint32_t guest_pc = mapped_guest_pc(run, host_pc, &fault_alignment);
     uint32_t instruction = 0U;
     memcpy(&instruction, (const void*)host_pc, sizeof(instruction));
-    observation_from_context(context, guest_pc, &run->result->final_observation);
+    if (!observation_from_context(context, guest_pc, &run->result->final_observation))
+        siglongjmp(run->recovery, 1);
     struct sr_exec_observation_v1* output = &run->result->final_observation;
     output->outcome = SR_EXEC_OUTCOME_SIGNAL;
     output->signal_number = (uint32_t)signal_number;
@@ -555,6 +728,12 @@ static void finish_with_signal(int signal_number, siginfo_t* info,
             output->outcome = SR_EXEC_OUTCOME_SIGNAL;
             output->signal_number = SIGBUS;
             output->fault_guest_address = (uint32_t)(context->uc_mcontext.regs[12] - run->window);
+            output->guest_pc = data_word;
+            output->core[15] = data_word;
+        } else if (((instruction >> 5U) & UINT32_C(0xffff)) == SR_EXEC_UNDEFINED_BRK) {
+            output->outcome = SR_EXEC_OUTCOME_SIGNAL;
+            output->signal_number = SIGILL;
+            output->fault_guest_address = data_word;
             output->guest_pc = data_word;
             output->core[15] = data_word;
         } else {
@@ -590,7 +769,8 @@ static bool finish_dynamic_fetch_fault(struct target_run_v1* run, uint32_t targe
     const bool a32_alignment_fault = (target & 3U) == 2U;
     if (!a32_alignment_fault &&
         containing_page(run, address, 1U, SR_FUNCTION_PAGE_EXECUTE) != NULL) return false;
-    observation_from_context(context, address, &run->result->final_observation);
+    if (!observation_from_context(context, address, &run->result->final_observation))
+        siglongjmp(run->recovery, 1);
     struct sr_exec_observation_v1* output = &run->result->final_observation;
     output->outcome = SR_EXEC_OUTCOME_SIGNAL;
     output->signal_number = a32_alignment_fault ? SIGBUS : SIGSEGV;
@@ -613,6 +793,10 @@ static void capture_target_signal(int signal_number, siginfo_t* info,
     ucontext_t* context = (ucontext_t*)raw_context;
     struct target_run_v1* run = g_run;
     if (run == NULL) return;
+    if (signal_number == SIGVTALRM && g_coverage_cpu_budget_us != 0U) {
+        run->failure_status = SR_FUNCTION_COVERAGE_CPU_BUDGET;
+        siglongjmp(run->recovery, 1);
+    }
     if (admit_tracked_write(run, signal_number, info)) return;
     const uintptr_t host_pc = (uintptr_t)context->uc_mcontext.pc;
     const struct sr_function_target_intercept_v1* intercept =
@@ -622,6 +806,11 @@ static void capture_target_signal(int signal_number, siginfo_t* info,
         uint32_t instruction = 0U;
         if (signal_number == SIGTRAP) {
             memcpy(&instruction, (const void*)host_pc, sizeof(instruction));
+        }
+        if (g_coverage_cpu_budget_us != 0U && instruction ==
+                (UINT32_C(0xd4200000) | (SR_FUNCTION_COVERAGE_BLOCK_BUDGET_BRK << 5U))) {
+            run->failure_status = SR_FUNCTION_COVERAGE_BLOCK_BUDGET;
+            siglongjmp(run->recovery, 1);
         }
         if (instruction == (UINT32_C(0xd4200000) |
                 (SR_FUNCTION_TARGET_BRK_IMMEDIATE << 5U))) {
@@ -656,8 +845,9 @@ static void capture_target_signal(int signal_number, siginfo_t* info,
             /* Capture the architectural destination state, then use the same
                return publication/limits as a native wrapper return. Never
                apply a callee, inspect LR or resume a terminal transfer. */
-            observation_from_context(context, target & ~UINT32_C(1),
-                                     &run->result->final_observation);
+            if (!observation_from_context(context, target & ~UINT32_C(1),
+                                          &run->result->final_observation))
+                siglongjmp(run->recovery, 1);
             run->finished = append_return_event(run, event_target);
             siglongjmp(run->recovery, 1);
         }
@@ -672,7 +862,8 @@ static void capture_target_signal(int signal_number, siginfo_t* info,
     struct sr_exec_state_v1 state;
     if ((intercept->flags & SR_FUNCTION_TARGET_IMPORT_VENEER_R12) != 0U)
         context->uc_mcontext.regs[9] = intercept->reserved;
-    state_from_context(context, run->native_context, &state);
+    if (!state_from_context(context, run->native_context, &state))
+        siglongjmp(run->recovery, 1);
     struct sr_function_event_v1* event = &run->events[run->event_count];
     memset(event, 0, sizeof(*event));
     event->vector_index = run->vector_index;
@@ -681,6 +872,7 @@ static void capture_target_signal(int signal_number, siginfo_t* info,
     memcpy(event->arguments, state.core, sizeof(event->arguments));
     event->sp = state.core[13];
     event->nzcv = state.nzcv;
+    if (coverage_stack_budget(run, event->sp)) siglongjmp(run->recovery, 1);
     if (!read_guest_bytes(run, event->sp, event->stack, sizeof(event->stack))) {
         internal_failure(run, 2U, event->sp, event->target);
         siglongjmp(run->recovery, 1);
@@ -730,8 +922,9 @@ static void capture_target_signal(int signal_number, siginfo_t* info,
         event->resume_address = 0U;
         const uint32_t destination = (intercept->flags & SR_FUNCTION_TARGET_FROM_W16) != 0U
             ? (uint32_t)context->uc_mcontext.regs[16] : intercept->guest_address;
-        observation_from_context(context, destination & ~UINT32_C(1),
-                                 &run->result->final_observation);
+        if (!observation_from_context(context, destination & ~UINT32_C(1),
+                                      &run->result->final_observation))
+            siglongjmp(run->recovery, 1);
         run->result->final_observation.outcome = SR_EXEC_OUTCOME_CALL;
         run->result->final_observation.signal_number = 0U;
         run->result->final_observation.trap_code = 0U;
@@ -742,6 +935,26 @@ static void capture_target_signal(int signal_number, siginfo_t* info,
         run->finished = true;
         siglongjmp(run->recovery, 1);
     }
+    uintptr_t continuation_frame = 0U;
+    uint64_t saved_frame[3] = {0U, 0U, 0U};
+    if ((intercept->flags & SR_FUNCTION_TARGET_CONTINUATION_FRAME) != 0U) {
+        /* sr_fc_ has no entry prologue. Its body would return through the
+           current SR frame, not the physical link of the last BL. Only model
+           that return when the architectural link matches this activation.
+           Other shapes remain unqualified; never invent a guest resume PC. */
+        continuation_frame = (uintptr_t)context->uc_mcontext.regs[29];
+        if (continuation_frame == 0U || (continuation_frame & 15U) != 0U ||
+            continuation_frame != (uintptr_t)context->uc_mcontext.sp) {
+            internal_failure(run, 8U, event->sp, link);
+            siglongjmp(run->recovery, 1);
+        }
+        memcpy(saved_frame, (const void*)continuation_frame, sizeof(saved_frame));
+        if ((uint32_t)saved_frame[2] != link || saved_frame[1] == 0U ||
+            (saved_frame[1] & 3U) != 0U) {
+            internal_failure(run, 8U, event->sp, link);
+            siglongjmp(run->recovery, 1);
+        }
+    }
     if (sr_apply_abstract_callee_v1(
             run->header->vector_seed, run->vector_index, event->event_index,
             event->kind, event->target, &state) != 0 ||
@@ -749,16 +962,22 @@ static void capture_target_signal(int signal_number, siginfo_t* info,
         internal_failure(run, 6U, event->sp, event->target);
         siglongjmp(run->recovery, 1);
     }
+    if (continuation_frame != 0U) {
+        context->uc_mcontext.regs[29] = saved_frame[0];
+        context->uc_mcontext.regs[30] = saved_frame[1];
+        context->uc_mcontext.sp = continuation_frame + 32U;
+    }
     context->uc_mcontext.pc = context->uc_mcontext.regs[30];
 }
 
-static bool install_handlers(struct sigaction previous[5]) {
+static bool install_handlers(struct sigaction previous[6]) {
     struct sigaction action;
     memset(&action, 0, sizeof(action));
     action.sa_sigaction = capture_target_signal;
     action.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&action.sa_mask);
-    for (size_t index = 0; index < 5U; ++index) {
+    const size_t count = g_coverage_cpu_budget_us != 0U ? 6U : 5U;
+    for (size_t index = 0; index < count; ++index) {
         if (sigaction(k_signals[index], &action, &previous[index]) != 0) {
             while (index != 0U) {
                 --index;
@@ -770,8 +989,9 @@ static bool install_handlers(struct sigaction previous[5]) {
     return true;
 }
 
-static void restore_handlers(const struct sigaction previous[5]) {
-    for (size_t index = 0; index < 5U; ++index) {
+static void restore_handlers(const struct sigaction previous[6]) {
+    const size_t count = g_coverage_cpu_budget_us != 0U ? 6U : 5U;
+    for (size_t index = 0; index < count; ++index) {
         sigaction(k_signals[index], &previous[index], NULL);
     }
 }
@@ -781,6 +1001,7 @@ static void release_pages(struct mapped_page_v1* pages, size_t count) {
     if (pages == NULL) return;
     for (size_t index = 0; index < count; ++index) {
         free(pages[index].generated_baseline);
+        free(pages[index].intercepted_baseline);
         free(pages[index].shadow);
     }
     free(pages);
@@ -788,7 +1009,7 @@ static void release_pages(struct mapped_page_v1* pages, size_t count) {
 
 static bool map_pages(const uint8_t* input, size_t input_size,
                       const struct sr_function_input_header_v1* header,
-                      uintptr_t window, struct mapped_page_v1** output) {
+                      uintptr_t window, bool cached, struct mapped_page_v1** output) {
     const struct sr_function_page_v1* records =
         (const struct sr_function_page_v1*)(input + header->pages_offset);
     struct mapped_page_v1* pages = calloc(header->page_count, sizeof(*pages));
@@ -829,7 +1050,9 @@ static bool map_pages(const uint8_t* input, size_t input_size,
         } else {
             /* Input storage lives until the batch returns. Immutable image
                baselines need neither another copy nor an owned allocation. */
-            pages[index].baseline = input + record->content_offset;
+            pages[index].baseline = cached ?
+                g_image_cache.image + record->guest_address : input + record->content_offset;
+            pages[index].file_image = cached;
         }
         const bool writable = (record->permissions & SR_FUNCTION_PAGE_WRITE) != 0U;
         if (writable) pages[index].shadow = malloc(record->size);
@@ -861,13 +1084,24 @@ static bool map_pages(const uint8_t* input, size_t input_size,
         size_t last = first + 1U;
         uintptr_t end = (uintptr_t)pages[first].address + records[first].size;
         while (last < header->page_count && !pages[last].guard &&
+               pages[last].file_image == pages[first].file_image &&
                (uintptr_t)pages[last].address == end) {
             end += records[last].size;
             ++last;
         }
         void* address = pages[first].address;
+        const bool file_image = pages[first].file_image;
         void* mapped = mmap(address, end - (uintptr_t)address, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            MAP_PRIVATE | MAP_FIXED | (file_image ? 0 : MAP_ANONYMOUS),
+            file_image ? g_image_cache.fd : -1,
+            file_image ? records[first].guest_address : 0);
+        if (mapped == MAP_FAILED && file_image) {
+            /* Some hosts restrict file-backed mappings. Keep the exact cached
+               baseline but restore it through the ordinary anonymous path. */
+            mapped = mmap(address, end - (uintptr_t)address, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            for (size_t i = first; i < last; ++i) pages[i].file_image = false;
+        }
         if (mapped != address) {
             release_pages(pages, header->page_count);
             return false;
@@ -875,6 +1109,49 @@ static bool map_pages(const uint8_t* input, size_t input_size,
         first = last;
     }
     *output = pages;
+    return true;
+}
+
+static bool prepare_source_image(
+    const struct sr_function_input_header_v1* header,
+    const struct sr_function_intercept_v1* intercepts,
+    struct mapped_page_v1* pages, const uint32_t* page_index) {
+    /* Match function_oracle.cpp::prepare_intercepts before any guest data
+       access. ARM32 executes in this patched image, so its trap bytes are
+       observable by ordinary loads too. Translated entry traps live elsewhere.
+       Copy only touched immutable baselines; input/cache bytes stay unchanged.
+       Patches are applied in source table order, including overlapping ISAs. */
+    for (uint32_t index = 0U; index < header->intercept_count; ++index) {
+        const struct sr_function_intercept_v1* item = &intercepts[index];
+        const uint32_t address = item->guest_address & ~UINT32_C(1);
+        const uint32_t size = item->kind == SR_FUNCTION_INTERCEPT_SENTINEL ||
+            item->isa == 1U ? 4U : 2U;
+        const uint32_t slot = page_index[address >> 12U];
+        if (slot == 0U) return false;
+        struct mapped_page_v1* page = &pages[slot - 1U];
+        if (page->guard || page->generated ||
+            (page->record->permissions & SR_FUNCTION_PAGE_EXECUTE) == 0U ||
+            address < page->record->guest_address ||
+            (uint64_t)address + size >
+                (uint64_t)page->record->guest_address + page->record->size) return false;
+        if (page->intercepted_baseline == NULL) {
+            page->intercepted_baseline = malloc(page->record->size);
+            if (page->intercepted_baseline == NULL) return false;
+            memcpy(page->intercepted_baseline, page->baseline, page->record->size);
+            page->baseline = page->intercepted_baseline;
+        }
+        uint8_t* site = page->intercepted_baseline + address - page->record->guest_address;
+        uint32_t trap = item->isa == 1U ? UINT32_C(0xe7f000f0) : UINT32_C(0xde00);
+        if (item->kind == SR_FUNCTION_INTERCEPT_SENTINEL) {
+            trap = UINT32_C(0xe7f0def0);
+        } else if (item->kind == SR_FUNCTION_INTERCEPT_SVC) {
+            uint32_t original = 0U, condition = 0U;
+            memcpy(&original, site, size);
+            if (item->target != address ||
+                !sr_function_svc_trap_v1(original, item->isa, &trap, &condition)) return false;
+        }
+        memcpy(site, &trap, size);
+    }
     return true;
 }
 
@@ -919,7 +1196,11 @@ static bool restore_vector_pages(struct target_run_v1* run, uint32_t initial_sp)
         if (page->generated && sr_bound_function_stack_arguments_v1(
                 run->header->flags,run->vector_index,initial_sp,page->record->guest_address,
                 page->generated_baseline,page->record->size) != 0) return false;
-        memcpy(page->address, page->baseline, page->record->size);
+        /* Private file mappings already contain the exact patched baseline.
+           Read-only guest pages cannot acquire dirt between vectors. */
+        if (!page->file_image || (page->shadow != NULL &&
+                run->vector_index != run->header->first_vector_index))
+            memcpy(page->address, page->baseline, page->record->size);
         if (page->shadow != NULL) memcpy(page->shadow, page->baseline, page->record->size);
         page->dirty = false;
     }
@@ -944,6 +1225,7 @@ static bool append_return_event(struct target_run_v1* run, uint32_t event_target
            sizeof(event->arguments));
     event->sp = run->result->final_observation.core[13];
     event->nzcv = run->result->final_observation.nzcv;
+    if (coverage_stack_budget(run, event->sp)) return false;
     if (!read_guest_bytes(run, event->sp, event->stack, sizeof(event->stack))) {
         internal_failure(run, 7U, event->sp, run->header->return_sentinel);
         return false;
@@ -989,7 +1271,13 @@ static bool validate_intercepts(
                 (item->host_address == previous_host &&
                  item->caller_return_address <= previous_return))) ||
             ((item->flags & SR_FUNCTION_TARGET_IMPORT_VENEER_R12) == 0U && item->reserved != 0U) ||
-            (item->flags & ~(SR_FUNCTION_TARGET_FROM_W16 | SR_FUNCTION_TARGET_IMPORT_VENEER_R12)) != 0U ||
+            (item->flags & ~(SR_FUNCTION_TARGET_FROM_W16 | SR_FUNCTION_TARGET_IMPORT_VENEER_R12 |
+                            SR_FUNCTION_TARGET_CONTINUATION_FRAME)) != 0U ||
+            ((item->flags & SR_FUNCTION_TARGET_CONTINUATION_FRAME) != 0U &&
+             ((item->flags & SR_FUNCTION_TARGET_FROM_W16) != 0U ||
+              item->caller_return_address != 0U ||
+              (item->kind != SR_FUNCTION_INTERCEPT_FUNCTION &&
+               item->kind != SR_FUNCTION_INTERCEPT_FUNCTION_NORETURN))) ||
             ((item->flags & SR_FUNCTION_TARGET_IMPORT_VENEER_R12) != 0U &&
              ((item->flags & SR_FUNCTION_TARGET_FROM_W16) != 0U ||
               (item->kind != SR_FUNCTION_INTERCEPT_IMPORT && item->kind != SR_FUNCTION_INTERCEPT_IMPORT_NORETURN &&
@@ -1143,6 +1431,7 @@ int sr_function_target_batch_v1(
                             output, output_capacity, output_size);
     }
     memset(g_failure_context, 0, sizeof(g_failure_context));
+    memset(g_fp_failure_context, 0, sizeof(g_fp_failure_context));
     g_event_trace_count = 0U;
     int result_code = 0;
     const struct sr_function_input_header_v1* header = NULL;
@@ -1165,7 +1454,8 @@ int sr_function_target_batch_v1(
         goto done;
     }
     struct mapped_page_v1* pages = NULL;
-    if (!map_pages(input, input_size, header, (uintptr_t)reservation, &pages)) {
+    const bool cached_image = image_cache_matches(input, input_size, header);
+    if (!map_pages(input, input_size, header, (uintptr_t)reservation, cached_image, &pages)) {
         munmap(reservation, SR_EXEC_WINDOW_BYTES);
         result_code = emit_failure(SR_FUNCTION_MAPPING_FAILED, 0U, &started,
                                    output, output_capacity, output_size);
@@ -1204,13 +1494,23 @@ int sr_function_target_batch_v1(
         for (uint64_t address = pages[index].record->guest_address; address < end; address += 4096U)
             page_index[address >> 12U] = index + 1U;
     }
-    struct sigaction previous[5];
-    if (!install_handlers(previous)) {
+    struct sigaction previous[6];
+    struct itimerval existing_timer = {0};
+    const bool timer_available = g_coverage_cpu_budget_us == 0U ||
+        (getitimer(ITIMER_VIRTUAL, &existing_timer) == 0 &&
+         existing_timer.it_value.tv_sec == 0 && existing_timer.it_value.tv_usec == 0 &&
+         existing_timer.it_interval.tv_sec == 0 && existing_timer.it_interval.tv_usec == 0);
+    const bool source_image_ready = cached_image ||
+        prepare_source_image(header, source_intercepts, pages, page_index);
+    if (source_image_ready && !cached_image)
+        retain_image_cache(input, input_size, header, pages);
+    if (!source_image_ready || !timer_available || !install_handlers(previous)) {
         free(page_index); free(dirty_pages);
         free(results); free(events); free(changes);
         release_pages(pages, header->page_count);
         munmap(reservation, SR_EXEC_WINDOW_BYTES);
-        result_code = emit_failure(SR_FUNCTION_SIGNAL_SETUP_FAILED, 0U, &started,
+        result_code = emit_failure(source_image_ready ? SR_FUNCTION_SIGNAL_SETUP_FAILED :
+                                   SR_FUNCTION_INPUT_INVALID, 0U, &started,
                                    output, output_capacity, output_size);
         goto done;
     }
@@ -1285,10 +1585,17 @@ int sr_function_target_batch_v1(
                          : "=r"(host_fpcr), "=r"(host_fpsr));
         g_run = &run;
         if (sigsetjmp(run.recovery, 1) == 0) {
-            sr_exec_invoke_v1((const uint8_t*)function_entry, &state,
-                              run.window, &native_context,
-                              &run.result->final_observation);
+            if (g_coverage_cpu_budget_us != 0U &&
+                !set_coverage_timer(g_coverage_cpu_budget_us)) {
+                run.failure_status = SR_FUNCTION_SIGNAL_SETUP_FAILED;
+            } else {
+                sr_exec_invoke_v1((const uint8_t*)function_entry, &state,
+                                  run.window, &native_context,
+                                  &run.result->final_observation);
+            }
         }
+        if (g_coverage_cpu_budget_us != 0U && !set_coverage_timer(0U))
+            run.failure_status = SR_FUNCTION_SIGNAL_SETUP_FAILED;
         __asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1"
                          : : "r"(host_fpcr), "r"(host_fpsr) : "memory");
         g_run = NULL;
