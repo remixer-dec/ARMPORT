@@ -31,7 +31,7 @@ def main() -> int:
     parser.add_argument("--run", type=Path, required=True)
     parser.add_argument("--replay-run", type=Path,
                         help="independent fresh full-cohort replay; required for publication")
-    parser.add_argument("--scope", choices=("frozen_pilot", "all_s_tier", "all_non_curl"), default="frozen_pilot")
+    parser.add_argument("--scope", choices=("frozen_pilot", "all_s_tier", "all_non_curl", "affected_functions"), default="frozen_pilot")
     parser.add_argument("--library", action="append", required=True, metavar="NAME:PACKETS:EMIT")
     parser.add_argument("--publish", type=Path,
                         help="new D-tier namespace; never publish a pilot or successful prefix")

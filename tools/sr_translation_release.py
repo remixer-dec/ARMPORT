@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Freeze a replay-qualified translation and its mod bindings for publication.
+
+The artifact is one publication boundary. Existing emission, evidence and kit
+identities keep their contracts; no intermediate identity scheme is added.
+"""
+import argparse
+import hashlib
+import io
+import json
+from pathlib import Path
+import shutil
+import tarfile
+import tempfile
+
+from armport.io import read_jsonl, write_json
+from armport.sr_activity_startup import product_activity_startup
+from armport.sr_hook import build_hook_map
+from armport.sr_mod_imports import product_import_calls
+from armport.sr_module import _tree_identity, _validate_emit_dir, _partial_link, load_product_module_inputs
+from armport.sr_product import safe_library_name
+from armport.sr_symbolizer import _rebase_records_to_linked_image
+from armport.sr_verify_fn import load_function_candidates
+from sr_function_campaign_gate import check_run
+from sr_mod_code_map import build_rows as build_code_map
+from sr_mod_launcher_build import binding_header
+
+
+SCHEMA = 'armport_sr_qualified_translation_release_v1'
+BINDINGS = ('sr-mod-product-binding.h', 'sr_mod_code_map.S', 'sr-product-code-map.bin')
+
+
+def validate_qualification(record):
+    """Recompute the canonical exact-PC gate, including independent replay."""
+    config_path = Path(record['module_config'])
+    config = json.loads(config_path.read_text())
+    inputs = load_product_module_inputs(config_path)
+    gate = json.loads(Path(record['qualification_gate']).read_text())
+    if (gate.get('decision') != 'PASS' or gate.get('scope') != 'affected_functions'
+            or gate.get('fresh_replay') != 'PASS'
+            or Path(gate['forward_run']).resolve() == Path(gate['replay_run']).resolve()):
+        raise ValueError('QUALIFIED_TRANSLATION_FRESH_AFFECTED_REPLAY_REQUIRED')
+    libraries = record['qualification_libraries']
+    expected_emissions = {v['emit_dir'].resolve() for v in inputs.images.values()}
+    if ({Path(r['emit']).resolve() for r in libraries} != expected_emissions
+            or len(libraries) != len(inputs.images) or len({r['name'] for r in libraries}) != len(libraries)):
+        raise ValueError('QUALIFIED_TRANSLATION_COMPLETE_IMAGE_COMPOSITION_REQUIRED')
+    candidates, packets = {}, {}
+    for row in libraries:
+        name = row['name']
+        packet_rows = tuple(read_jsonl(Path(row['packets'])))
+        packets[name] = packet_rows
+        for candidate in load_function_candidates(library=name, packets=Path(row['packets']),
+                emit_library_dir=Path(row['emit']), packet_records=packet_rows):
+            key = (name, candidate.function_id)
+            if key in candidates:
+                raise ValueError('QUALIFIED_TRANSLATION_DUPLICATE_FUNCTION')
+            candidates[key] = candidate
+    plan_path = Path(gate['plan'])
+    plan = list(read_jsonl(plan_path/'pilot-functions.jsonl'))
+    summary = json.loads((plan_path/'pilot-summary.json').read_text())
+    computed = []
+    for key in ('forward_run', 'replay_run'):
+        run = Path(gate[key])
+        run_summary = json.loads((run/'pilot-summary.json').read_text())
+        if any(run_summary.get(k) != 0 for k in ('cache_hits', 'source_cache_hits', 'preparation_cache_hits')):
+            raise ValueError('QUALIFIED_TRANSLATION_FRESH_REPLAY_REQUIRED')
+        _, actual = check_run(plan, summary, run, candidates, 'affected_functions', packets)
+        if any(gate.get(k) != value for k, value in actual.items()):
+            raise ValueError('QUALIFIED_TRANSLATION_CANONICAL_GATE_DIFFERS')
+        computed.append(actual)
+    if computed[0] != computed[1]:
+        raise ValueError('QUALIFIED_TRANSLATION_REPLAY_DIFFERS')
+    kit = Path(record['launcher_kit'])
+    manifest = json.loads((kit/'manifest.json').read_text())
+    if (manifest.get('artifact_identity') != record['launcher_kit_identity']
+            or manifest['artifact_identity'] != _tree_identity(kit, exclude=('manifest.json',))
+            or manifest['build_id'] != inputs.build_id
+            or inputs.build_id != record['build_id']):
+        raise ValueError('QUALIFIED_TRANSLATION_KIT_BINDING_DIFFERS')
+    linker = shutil.which('aarch64-linux-gnu-ld') or shutil.which('ld')
+    if linker is None:
+        raise ValueError('QUALIFIED_TRANSLATION_PARTIAL_LINKER_REQUIRED')
+    # Reuse C5's deterministic partial link to bind the kit's actual objects
+    # to the replay's complete emission composition, including support images.
+    with tempfile.TemporaryDirectory(prefix='release-object-binding-', dir=kit.parent) as temporary:
+        for owner in inputs.product['libraries']:
+            objects = [obj for image in inputs.product['images'] if image['owner'] == owner['name']
+                       for obj in _validate_emit_dir(inputs.images[image['name']]['emit_dir'])]
+            expected = Path(temporary)/(safe_library_name(owner['name'])+'.o')
+            _partial_link(linker, objects, expected)
+            actual = kit/'libraries'/safe_library_name(owner['name'])/'translated.o'
+            if expected.read_bytes() != actual.read_bytes():
+                raise ValueError('QUALIFIED_TRANSLATION_REPLAY_OBJECT_BINDING_DIFFERS '+owner['name'])
+    return config, inputs, gate
+
+
+def prepare(module_config, qualification_gate, libraries, kit, linked, output):
+    if output.exists():
+        raise ValueError('QUALIFIED_TRANSLATION_NEW_NAMESPACE_REQUIRED')
+    manifest = json.loads((kit/'manifest.json').read_text())
+    record = dict(schema=SCHEMA, build_id=manifest['build_id'],
+        module_config=str(module_config.resolve()), qualification_gate=str(qualification_gate.resolve()),
+        qualification_libraries=libraries, launcher_kit=str(kit.resolve()),
+        launcher_kit_identity=manifest['artifact_identity'])
+    config, inputs, gate = validate_qualification(record)
+    declaration = json.loads((kit/'launcher-integration.json').read_text())
+    names = declaration['translated_libraries']
+    if set(names) != {r['name'] for r in inputs.product['libraries']}:
+        raise ValueError('QUALIFIED_TRANSLATION_NATIVE_OWNER_SET_DIFFERS')
+    hook_map = build_hook_map(inputs.images['libMBExpMobile.so']['emit_dir'],
+        linked/'libMBExpMobile.so', build_id=inputs.build_id)
+    image = json.loads((Path(config['prelink_dir'])/'libMBExpMobile.so.srimg.json').read_text())
+    regions = [dict(offset=r['rva'], size=r['memsz'], writable=bool(r['flags'] & 2))
+               for r in image['segments'] if r['flags'] & 4]
+    if (image['rva_low'] != 0 or image['rva_high'] != max(r['offset']+r['size'] for r in regions)
+            or {(r['guest'] & ~1)-r['arm32_offset'] for r in hook_map['map']} != {image['guest_base']}):
+        raise ValueError('QUALIFIED_TRANSLATION_GUEST_REGION_BINDING_DIFFERS')
+    imports = product_import_calls(config, linked)
+    header = binding_header(dict(hook_map_entries=len(hook_map['map']), guest_image_regions=regions),
+        hook_map, imports, product_activity_startup(config, hook_map)).encode()
+    # Derive instruction coordinates from the same qualified emission and
+    # linked image as the entry/import maps, never a separately supplied map.
+    fields = ('symbol', 'function', 'rva', 'guest_pc', 'isa', 'size', 'host_start', 'host_end',
+              'engine_lowering', 'engine_region', 'fp_status_batch')
+    emit_dir = inputs.images['libMBExpMobile.so']['emit_dir']
+    rows = [{k:r[k] for k in fields if k in r} for r in read_jsonl(
+        emit_dir/'sr-map.jsonl.gz')]
+    lowering = json.loads((emit_dir/'emit-summary.json').read_text()).get('engine_lowering')
+    blob, counts = build_code_map(
+        _rebase_records_to_linked_image(rows, linked/'libMBExpMobile.so'),
+        engine_lowering=lowering, scoped_regions=True)
+    assembly = (
+        '    .section .rodata.sr_product_code_map,"a"\n    .p2align 3\n'
+        '    .global sr_product_code_map\n    .hidden sr_product_code_map\n'
+        '    .global sr_product_code_map_end\n    .hidden sr_product_code_map_end\n'
+        'sr_product_code_map:\n    .incbin "sr-product-code-map.bin"\nsr_product_code_map_end:\n'
+        '    .section .note.GNU-stack,"",%progbits\n').encode()
+    output.mkdir()
+    write_json(output/'hook-map.json', hook_map)
+    artifact = output/'translation-baseline.tar'
+    with tarfile.open(artifact, 'x') as archive:
+        for name in names:
+            archive.add(linked/name, arcname='libraries/'+name, recursive=False)
+        for name, data in zip(BINDINGS, (header, assembly, blob), strict=True):
+            item=tarfile.TarInfo(name); item.size=len(data)
+            archive.addfile(item, io.BytesIO(data))
+    record.update(artifact=artifact.name, artifact_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest(),
+        translated_libraries=names, exact_pc=gate['exact_pc'], hook_entries=len(hook_map['map']),
+        import_calls=len(imports), instruction_map=counts, decision='PASS', publication='NONE')
+    write_json(output/'translation-release.json', record)
+    print('translation_release=PREPARED exact_pc=%d/%d entries=%d instructions=%d publication=NONE' %
+        (gate['exact_pc']['numerator'], gate['exact_pc']['denominator'], len(hook_map['map']), counts['instructions']))
+
+
+def load_release(path):
+    """Return only an intact artifact still bound to canonical qualification."""
+    record = json.loads(path.read_text())
+    if record.get('schema') != SCHEMA or record.get('decision') != 'PASS':
+        raise ValueError('QUALIFIED_TRANSLATION_RELEASE_REQUIRED')
+    validate_qualification(record)
+    artifact = path.parent/record['artifact']
+    payload = artifact.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != record['artifact_sha256']:
+        raise ValueError('QUALIFIED_TRANSLATION_ARTIFACT_CHANGED')
+    with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
+        expected = {'libraries/'+n for n in record['translated_libraries']} | set(BINDINGS)
+        members = archive.getmembers()
+        if len(members) != len(expected) or {m.name for m in members} != expected or any(not m.isfile() for m in members):
+            raise ValueError('QUALIFIED_TRANSLATION_ARTIFACT_INVENTORY_DIFFERS')
+        files = {m.name:archive.extractfile(m).read() for m in members}
+    return record, files
+
+
+if __name__ == '__main__':
+    parser=argparse.ArgumentParser(description=__doc__)
+    for name in ('module-config','qualification-gate','kit','linked','output'):
+        parser.add_argument('--'+name, type=Path, required=True)
+    parser.add_argument('--library', action='append', required=True, metavar='NAME:PACKETS:EMIT')
+    args=parser.parse_args()
+    libraries=[]
+    for raw in args.library:
+        name, packets, emit=raw.split(':',2)
+        libraries.append(dict(name=name, packets=str(Path(packets).resolve()), emit=str(Path(emit).resolve())))
+    prepare(args.module_config,args.qualification_gate,libraries,args.kit,args.linked,args.output)

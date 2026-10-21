@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 
 from armport.io import read_jsonl, stable_digest, write_json, write_jsonl
+from armport.progress_reporting import ProgressReporter
+from armport.sr_static_stage_cache import StaticStageCache, emission_inputs
 from armport.sr_curl_deferral import defer_curl_candidates, private_curl_helpers
 from armport.sr_verify_fn import (
     admit_s_tier_candidates,
@@ -32,6 +34,10 @@ def parser() -> argparse.ArgumentParser:
                        help='minimum statically predeclared exact-PC fraction after admission (default 0.4)')
     value.add_argument("--all-s-tier", action="store_true",
                        help="freeze every statically admitted S-tier function, not a successful execution subset")
+    value.add_argument('--affected-baseline', action='append', default=[], metavar='NAME:EMIT_LIBRARY',
+                       help='freeze every changed generated function; explicit emitter qualification scope, no D-tier')
+    value.add_argument('--canary', action='store_true',
+                       help='freeze a stratified canary from the complete affected-function cohort')
     value.add_argument("-o", "--output-dir", type=Path, required=True)
     return value
 
@@ -45,8 +51,39 @@ def library_spec(value: str) -> tuple[str, Path, Path, Path]:
 
 def main() -> int:
     args = parser().parse_args()
+    if args.canary and not args.affected_baseline:
+        raise SystemExit('--canary requires the complete affected baseline composition')
     if args.output_dir.exists() and any(args.output_dir.iterdir()):
         raise SystemExit(f"output namespace is not empty: {args.output_dir}")
+    inputs, emission_locations, baseline_locations = {}, {}, {}
+    for raw in args.library:
+        name, packets, emit, s_tier = library_spec(raw)
+        emission_locations[name] = str(emit.resolve())
+        inputs[name + '/packets'], inputs[name + '/s-tier'] = packets, s_tier
+        inputs.update({name + '/emission/' + key: path
+                       for key, path in emission_inputs(emit).items()})
+    for raw in args.affected_baseline:
+        name, baseline = raw.split(':', 1)
+        baseline_locations[name] = str(Path(baseline).resolve())
+        inputs.update({name + '/baseline/' + key: path
+                       for key, path in emission_inputs(Path(baseline)).items()})
+    files = ['pilot-functions.jsonl', 'pilot-summary.json']
+    if args.defer_curl or args.defer_curl_private:
+        files.append('deferred-functions.jsonl')
+    reporter = ProgressReporter(script_name='sr-function-pilot-plan')
+    reporter.report(stage='static plan', phase='bind persistent cache inputs', progress=0)
+    cache = StaticStageCache(stage='sr-static-plan', parameters={
+        **{key: value for key, value in vars(args).items()
+           if key not in ('output_dir', 'library', 'affected_baseline')},
+        # Declarations retain emission locations. Per-run S-tier/output paths
+        # do not belong in the key: their exact bytes are bound above.
+        'emission_locations': emission_locations,
+        'baseline_locations': baseline_locations},
+        inputs=inputs, script=Path(__file__), files=files,
+        summary='pilot-summary.json', decision='READY')
+    if cache.restore(args.output_dir) is not None:
+        cache.report(reporter, hit=True)
+        return 0
     candidates = []
     s_tier_records = []
     packets_by_library = {}
@@ -58,13 +95,28 @@ def main() -> int:
             library=name, packets=packets, emit_library_dir=emit, packet_records=records,
         ))
         s_tier_records.extend(read_jsonl(s_tier))
-    cohort = admit_s_tier_candidates(candidates, s_tier_records)
+    affected = None
+    if args.affected_baseline:
+        from armport.sr_affected_functions import affected_function_cohort
+        if args.all_s_tier or args.defer_curl or args.defer_curl_private:
+            raise SystemExit('affected-function scope cannot be combined with S-tier/curl selection')
+        fields = [raw.split(':', 1) for raw in args.affected_baseline]
+        if any(len(row) != 2 for row in fields) or len({r[0] for r in fields}) != len(fields):
+            raise SystemExit('affected baseline needs unique NAME:EMIT_LIBRARY bindings')
+        cohort, affected = affected_function_cohort(candidates, dict(fields))
+    else:
+        cohort = admit_s_tier_candidates(candidates, s_tier_records)
     deferral = None
     if args.defer_curl or args.defer_curl_private:
         helpers = private_curl_helpers(packets_by_library) if args.defer_curl_private else None
         cohort, deferred, deferral = defer_curl_candidates(cohort, private_helpers=helpers)
-    pilot = cohort if args.all_s_tier else select_stratified_pilot(cohort, count=args.count)
+    from armport.sr_runtime_owner_baseline import require_isolated_runtime_contract
+    require_isolated_runtime_contract(cohort)
+    pilot = (cohort if args.all_s_tier or affected is not None and not args.canary
+             else select_stratified_pilot(cohort, count=args.count))
     promotion = pilot_promotion_report(pilot, cohort)
+    if affected is not None:
+        promotion['affected_functions'] = affected
     if deferral is not None:
         promotion['cohort_policy'] = deferral
     if not 0 < args.min_exact_pc_ratio <= 1 or promotion['exact_pc']['ratio'] < args.min_exact_pc_ratio:
@@ -80,10 +132,15 @@ def main() -> int:
         "code_size": item.code_size,
         "strata": list(item.strata),
     } for item in pilot]
+    scope = 'frozen_pilot'
+    if args.all_s_tier:
+        scope = 'all_non_curl' if deferral is not None else 'all_s_tier'
+    if affected is not None and not args.canary:
+        scope = 'affected_functions'
     summary = {
         "schema_version": 1,
         "decision": "READY",
-        "scope": ("all_non_curl" if deferral is not None else "all_s_tier") if args.all_s_tier else "frozen_pilot",
+        "scope": scope,
         "cohort": {
             "functions": len(cohort),
             "exact_pcs": len({
@@ -109,6 +166,7 @@ def main() -> int:
         f"exact_pc={exact['numerator']}/{exact['denominator']} "
         f"ratio={exact['ratio']:.6f}"
     )
+    cache.report(reporter, hit=False, publication=cache.publish(args.output_dir))
     return 0
 
 

@@ -13,13 +13,17 @@ compares fresh independent native ARM execution with product bytes.
 from __future__ import annotations
 
 import argparse
+import ctypes
 from dataclasses import replace
 import os
 from pathlib import Path
+import re
 import struct
+import subprocess
 
 from armport.errors import InputError
 from armport.io import read_jsonl, write_json
+from armport.progress_reporting import ProgressReporter
 from armport.sr_b3 import (
     build_real_batch, load_prelinked_pages, load_target_boundaries,
     plan_function_stack,
@@ -27,7 +31,7 @@ from armport.sr_b3 import (
     load_target_map_index, source_fault_alignments, bind_target_pc_map,
 )
 from armport.sr_coverage_fn import SrCoverageCounters, load_retained_coverage_input
-from armport.sr_target_fn import NativeFunctionTargetRunner, SrProductFunctionImage
+from armport.sr_target_fn import NativeFunctionTargetRunner, SrProductFunctionImage, SrTargetPcRange
 from armport.sr_vectors import SR_FUNCTION_VECTOR_GENERATOR_VERSION
 from armport.sr_verify_fn import (
     SrFunctionIntercept, SrFunctionHttpClient, load_function_candidates,
@@ -36,12 +40,14 @@ from armport.sr_verify_fn import (
     SR_FUNCTION_GENERATED_CONTENT, SR_FUNCTION_GUARD_CONTENT,
     SR_FUNCTION_INPUT_PROFILES,
     SR_FUNCTION_MAX_OUTPUT_BYTES,
+    SrFunctionPage,
     parse_function_output,
+    compare_function_results,
 )
 try:
-    from .sr_function_pilot_run import spec, load_blocks, target_bindings, compare_batches, first_comparison_difference
+    from .sr_function_pilot_run import spec, load_blocks, target_bindings, compare_batches, first_comparison_difference, COVERAGE_CPU_BUDGET_US
 except ImportError:
-    from sr_function_pilot_run import spec, load_blocks, target_bindings, compare_batches, first_comparison_difference
+    from sr_function_pilot_run import spec, load_blocks, target_bindings, compare_batches, first_comparison_difference, COVERAGE_CPU_BUDGET_US
 
 
 def saved_input_profile(header):
@@ -58,6 +64,24 @@ def source_diagnostic_summary(result, expected_status, hit, seconds, input_profi
                 source_vectors=result.vector_runs, failure_vector_index=result.failure_vector_index,
                 cache_hit=hit, seconds=seconds, input_profile=input_profile,
                 exact_pcs_promoted=0, exact_pcs_planned=exact_pcs)
+
+
+def comparison_context(reference, actual):
+    """Retain bounded event/state diagnostics for the first failing vector."""
+    for expected, observed in zip(reference.results, actual.results):
+        differences = compare_function_results(expected, observed)
+        if not differences:
+            continue
+        def events(result):
+            return [dict(kind=e.kind, target=e.target, resume_address=e.resume_address,
+                         arguments=e.arguments, sp=e.sp, nzcv=e.nzcv)
+                    for e in result.events[:8]]
+        return dict(vector_index=expected.vector_index,
+                    source_events=events(expected), target_events=events(observed),
+                    differences=[dict(event_index=d.event_index, field=d.field,
+                                      reference=repr(d.reference)[:512],
+                                      target=repr(d.target)[:512]) for d in differences[:24]])
+    return None
 
 
 def saved_batch_bindings(encoded: bytes | bytearray, candidate):
@@ -97,6 +121,72 @@ def saved_batch_bindings(encoded: bytes | bytearray, candidate):
     return roles, contents
 
 
+def restore_retained_guards(batch, encoded):
+    """Restore source-reservation guards; canonical page bytes still rebind.
+
+    The campaign adds guards after target discovery, so they are absent from
+    the prelinked baseline. Only inaccessible, content-free additions qualify.
+    The caller must still require exact re-encoding of the complete input.
+    """
+    header = struct.unpack_from('<16I2Q12I', encoded)
+    pages = list(batch.pages)
+    for index in range(header[13]):
+        address, size, permissions, offset = struct.unpack_from('<4I', encoded, header[18]+index*16)
+        if offset != SR_FUNCTION_GUARD_CONTENT:
+            continue
+        if permissions or any(address < p.guest_address+p.byte_count and p.guest_address < address+size
+                              for p in pages):
+            raise InputError('failure input guard overlaps canonical memory or has permissions')
+        pages.append(SrFunctionPage(address, None, size=size, permissions=0, guard=True))
+    return replace(batch, pages=tuple(sorted(pages, key=lambda p:p.guest_address)))
+
+
+def owner_guest_base(assembly, guest_entry):
+    """Derive RVA coordinates from the owner's emitted entry branch."""
+    entry = re.search(r'^sr_f_' + f'{guest_entry:08x}' + r':\s*$', assembly, re.M)
+    branch = re.search(r'^b \.Lg_([0-9a-fA-F]{8})\s*$', assembly[entry.end():], re.M) if entry else None
+    if branch is None:
+        raise InputError('diagnostic owner lacks a source-bound entry branch')
+    rva = int(branch[1], 16)
+    if rva > (guest_entry & ~1) or not re.search(r'^\.Lg_' + branch[1] + r':\s*$', assembly, re.M):
+        raise InputError('diagnostic owner entry coordinates differ')
+    return (guest_entry & ~1)-rva
+
+
+def diagnostic_owner(assembly, directory, guest_entry):
+    """Link one rebuilt owner for fault diagnosis; callees deliberately trap.
+
+    This cannot replace a canonical image or qualify a function that calls a
+    callee. Local assembly labels bind the exact guest fault coordinates.
+    """
+    from elftools.elf.elffile import ELFFile
+    try:
+        from .sr_function_target_link import undefined_symbols, stub_source
+    except ImportError:
+        from sr_function_target_link import undefined_symbols, stub_source
+    guest_base = owner_guest_base(assembly.read_text(), guest_entry)
+    obj, stubs, product = (directory/name for name in ('owner.o', 'owner-stubs.s', 'owner.so'))
+    subprocess.run(['aarch64-linux-gnu-as', '-L', '-o', str(obj), str(assembly)], check=True)
+    unresolved = undefined_symbols((obj,), 'aarch64-linux-gnu-nm')
+    policy = 'sr_rt_region_cache_enabled' in unresolved
+    stubs.write_text(stub_source(tuple(sorted(unresolved-{'sr_rt_region_cache_enabled'})), region_policy=policy))
+    subprocess.run(['gcc', '-shared', '-fPIC', '-nostdlib', '-Wl,-Bsymbolic,--no-undefined,--discard-none,--build-id=none',
+                    str(obj), str(stubs), '-o', str(product)], check=True)
+    image = ctypes.CDLL(str(product.resolve()))
+    name = f'sr_f_{guest_entry:08x}'
+    entry = int(ctypes.cast(getattr(image, name), ctypes.c_void_p).value)
+    with product.open('rb') as handle:
+        symbols = {s.name:s['st_value'] for s in ELFFile(handle).get_section_by_name('.symtab').iter_symbols()}
+    base = entry-symbols[name]
+    ranges = tuple(sorted((SrTargetPcRange(base+start,base+symbols['.Lge_'+label[4:]],
+                    guest_base+int(label[4:],16))
+        for label,start in symbols.items() if label.startswith('.Lg_') and '.Lge_'+label[4:] in symbols
+        and start < symbols['.Lge_'+label[4:]]), key=lambda p:p.host_start))
+    if not ranges:
+        raise InputError('diagnostic owner lacks complete local fault coordinates')
+    return image, entry, ranges
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, required=True)
@@ -104,6 +194,8 @@ def main() -> int:
     parser.add_argument("--prelinked-dir", type=Path, required=True)
     parser.add_argument("--target-runner", type=Path, required=True)
     parser.add_argument("--source", action="store_true")
+    parser.add_argument('--owner-assembly', type=Path,
+                        help='diagnostic only: rebuild one faulting owner; any callee execution traps')
     parser.add_argument("--source-only", action="store_true",
                         help="diagnose retained input on fresh original ARM even when target coverage cannot complete")
     parser.add_argument("--expected-source-status", type=int, choices=range(8), default=0,
@@ -120,16 +212,24 @@ def main() -> int:
                         help='explicit diagnostic input-seed mutation after retained-byte validation')
     parser.add_argument('--max-wall-time-ms',type=int,
                         help='explicit source diagnostic job deadline; timeout never qualifies as equivalence')
+    parser.add_argument('--source-stop-at', type=lambda value: int(value, 0),
+                        help='diagnostic only: capture original ARM state before a decoded source instruction')
+    parser.add_argument('--math-admission-only', action='store_true',
+                        help='read-only preview of the statically indexed abstract-math input contract')
     parser.add_argument('--input-profile',choices=tuple(SR_FUNCTION_INPUT_PROFILES),
                         help='explicit diagnostic fixture selection after retained-byte validation')
     parser.add_argument('--synthetic-call-links', action='store_true',
                         help='refresh source-proved A32 synthesized links after exact retained validation')
+    parser.add_argument('--refresh-owned-continuations', action='store_true',
+                        help='diagnostic only: remove continuation-only roles decoded by the active owner')
     parser.add_argument('--max-output-bytes',type=int,
                         help='explicit diagnostic resource-budget refresh after exact retained-byte validation')
     parser.add_argument("--endpoint", default="http://192.168.172.153:49321")
     parser.add_argument("--cache", type=Path, default=Path("armport-workspace/cache/sr-function-results"))
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
     args = parser.parse_args()
+    if args.source_stop_at is not None and not args.source_only:
+        parser.error('--source-stop-at requires --source-only; it never qualifies a product')
     if args.max_output_bytes is not None and not 96 <= args.max_output_bytes <= SR_FUNCTION_MAX_OUTPUT_BYTES:
         parser.error('output budget must be 96..67108864 bytes')
     if args.output_dir.exists():
@@ -143,7 +243,8 @@ def main() -> int:
     if len(matches) != 1:
         raise InputError("failure input primary function is not unique")
     candidate = matches[0]
-    packet = next(p for p in read_jsonl(packets) if p["function_id"] == candidate.function_id)
+    packet_records = tuple(read_jsonl(packets))
+    packet = next(p for p in packet_records if p["function_id"] == candidate.function_id)
     source, _ = saved_batch_bindings(raw, candidate)
     original_stack_bytes = header[23] - header[22]
     batch = build_real_batch(candidate, packet, pages=load_prelinked_pages(args.prelinked_dir, stack_bytes=original_stack_bytes),
@@ -151,6 +252,7 @@ def main() -> int:
                              vector_count=header[12], max_events_per_vector=header[26], stack_bytes=original_stack_bytes)
     batch = replace(batch, input_profile=saved_input_profile(header))
     batch = replace(batch, max_output_bytes=header[27])
+    batch = restore_retained_guards(batch, raw)
     repaired_returns = batch.call_returns
     if args.refresh_call_returns or args.source_only:
         retained_returns = struct.unpack_from('<' + str(header[15]) + 'I', raw, header[20])
@@ -161,12 +263,37 @@ def main() -> int:
     struct.pack_into("<I", raw, 5*4, SR_FUNCTION_VECTOR_GENERATOR_VERSION)
     if encode_function_batch(batch) != raw:
         raise InputError("failure input differs beyond declared generator version")
+    if args.math_admission_only:
+        from armport.sr_b3 import build_source_intercept_index
+        from armport.sr_math_input_contracts import build_constraint_index, inadmissible_return, MATH_INPUT_POLICY
+        from armport.sr_vectors import NativeVectorGenerator
+        boundaries = load_target_boundaries(args.prelinked_dir, target_link)
+        index = build_constraint_index({(name, c.function_id): c for c in candidates},
+            {p['function_id']: p for p in packet_records},
+            build_source_intercept_index((emit,), args.prelinked_dir), {name: boundaries})
+        constraints = index[(name, candidate.function_id)]
+        violation = inadmissible_return(NativeVectorGenerator(args.target_runner), constraints, batch)
+        write_json(args.output_dir/'math-admission-preview.json', dict(scope='diagnostic_only',
+            policy=MATH_INPUT_POLICY, decision='REJECTED_INPUT' if violation else 'ADMISSIBLE',
+            fixed_event_constraints=len(constraints), violation=violation, exact_pcs_promoted=0))
+        print('sr-math-admission=%s constraints=%d reason=%s promotion=0/%d' % (
+            'REJECTED_INPUT' if violation else 'ADMISSIBLE', len(constraints),
+            violation['reason'] if violation else 'NONE', len(candidate.exact_pc_values)))
+        return 0
     if args.synthetic_call_links:
         # Keep helper declarations from the exact retained batch. Add only
         # the current owner's newly source-proved architectural link sites.
         batch = replace(batch, call_returns=tuple(sorted(set(batch.call_returns) | set(
             source_call_returns(candidate, packet, synthetic_call_links=True)))))
         repaired_returns = batch.call_returns
+        raw = bytearray(encode_function_batch(batch))
+    if args.refresh_owned_continuations:
+        from armport.sr_b3 import build_source_intercept_index
+        owned = build_source_intercept_index((emit,), args.prelinked_dir).owned_continuations(
+            ((candidate.function_id, candidate.entry, packet),))
+        source = tuple(item for item in source
+                       if (item.guest_address & ~1, item.isa) not in owned)
+        batch = replace(batch, intercepts=source)
         raw = bytearray(encode_function_batch(batch))
     if args.input_profile is not None:
         batch = replace(batch,input_profile=args.input_profile)
@@ -193,8 +320,31 @@ def main() -> int:
         pages = load_prelinked_pages(args.prelinked_dir, stack_bytes=args.stack_bytes)
         batch = replace(batch, pages=pages, stack_high=batch.stack_low + args.stack_bytes)
         raw = bytearray(encode_function_batch(batch))
+    if args.source_stop_at is not None:
+        isa = 1 if packet['source_isa'] == 'arm' else 2
+        instruction_addresses = {candidate.entry + instruction['offset']
+                                 for instruction in packet['instructions']}
+        address = args.source_stop_at & ~1
+        if address not in instruction_addresses:
+            raise InputError('source diagnostic stop must name a decoded owner instruction')
+        if any((item.guest_address & ~1) == address for item in batch.intercepts):
+            raise InputError('source diagnostic stop overlaps an existing interception')
+        if address % 4:
+            raise InputError('source diagnostic sentinel requires four-byte alignment')
+        # Relocate the existing terminal sentinel: unlike a callee interception,
+        # it does not require LR to be an architectural call return. Abstract
+        # callees may clobber LR. This also changes the diagnostic initial LR;
+        # it is an explicit input mutation, never an equivalence observation.
+        stop = SrFunctionIntercept(address, isa, 4, address)
+        retained = tuple(item for item in batch.intercepts if item.intercept_kind != 4)
+        batch = replace(batch, return_sentinel=address,
+            intercepts=tuple(sorted((*retained, stop),
+                key=lambda item: (item.guest_address & ~1, item.isa))))
+        raw = bytearray(encode_function_batch(batch))
     (args.output_dir / "replay-input.bin").write_bytes(raw)
     if args.source_only:
+        reporter = ProgressReporter(script_name='sr-retained-source-diagnosis')
+        reporter.report(stage='retained source input', phase='fresh ARM32', progress=0)
         client = SrFunctionHttpClient(args.endpoint, os.environ["ARMPORT_TOKEN"], args.cache,
                                       cache_read_policy="fresh")
         try:
@@ -211,6 +361,7 @@ def main() -> int:
             return 2
         finally:
             client.close_idle_connections()
+            reporter.report(stage='retained source input', phase='diagnosis complete', progress=100)
         summary = source_diagnostic_summary(result, args.expected_source_status, hit, seconds,
                                             batch.input_profile, len(candidate.exact_pc_values))
         wire = struct.unpack_from('<16IQ6I', output)
@@ -221,11 +372,16 @@ def main() -> int:
                        events=sum(len(x.events) for x in result.results),
                        memory_changes=sum(len(x.final.memory_delta)+sum(len(e.memory_delta) for e in x.events)
                                           for x in result.results))
+        if args.source_stop_at is not None:
+            summary['source_stop_at'] = args.source_stop_at
+            summary['stop_reached'] = bool(result.results) and all(
+                item.final.guest_pc == (args.source_stop_at & ~1) for item in result.results)
         write_json(args.output_dir / "source-diagnostic-summary.json", summary)
         print("sr-b3-source-diagnostic=%s status=%s vectors=%s hits=%s promotion=0/%s" % (
             summary['decision'], result.status, result.vector_runs, int(hit), len(candidate.exact_pc_values)))
         return 0 if summary['decision'] == 'REPRODUCED' else 2
     runner = NativeFunctionTargetRunner(args.target_runner)
+    owner = diagnostic_owner(args.owner_assembly, args.output_dir, candidate.entry) if args.owner_assembly else None
     boundaries = load_target_boundaries(args.prelinked_dir, target_link)
     maps = load_target_map_index(emit)
     blocks = load_blocks(coverage / "coverage-map.jsonl.gz")[candidate.function_id]
@@ -239,19 +395,26 @@ def main() -> int:
         summary['synthetic_call_link_policy'] = SYNTHETIC_CALL_LINK_POLICY
     for label, path in (("coverage", coverage / "coverage-intercept.so"),
                         ("product", target_link / "product-intercept.so")):
-        image = SrProductFunctionImage(path, emit / "entries.jsonl", runner)
+        image = SrProductFunctionImage(path, emit / "entries.jsonl", runner,
+                                       instrumented=label == 'coverage')
         try:
             image.configure(candidate.function_id)
             entry, bindings = target_bindings(image, candidate, packet, source, boundaries,
-                maps.transfers.get(candidate.function_id, ()), args.prelinked_dir, emit)
+                maps.transfers.get(candidate.function_id, ()), args.prelinked_dir, emit,
+                target_map=maps)
             pc_map = () if label == "coverage" else bind_target_pc_map(maps,
                 image.primary_by_function[candidate.function_id].symbol, entry,
                 source_fault_alignments(packet, candidate.entry,
                     page_contents={p.guest_address:p.contents for p in batch.pages if p.contents is not None}))
+            if label == 'product' and owner is not None:
+                _, entry, pc_map = owner
+                bindings = ()
+                summary['diagnostic_owner'] = dict(callees='unsupported_traps', source=str(args.owner_assembly))
             if label == "coverage":
                 counters = SrCoverageCounters(image.native_library, blocks)
                 counters.reset()
-            result = runner.execute(raw, function_entry=entry, intercepts=bindings, pc_map=pc_map)
+            result = runner.execute(raw, function_entry=entry, intercepts=bindings, pc_map=pc_map,
+                coverage_cpu_budget_us=COVERAGE_CPU_BUDGET_US if label == 'coverage' else 0)
             summary[label] = {"status":result.status, "vectors":result.vector_runs,
                               "seconds":round(result.elapsed_nanoseconds/1e9, 6),
                               "failure_context":runner.last_failure_context}
@@ -267,14 +430,21 @@ def main() -> int:
                 if guarded is not batch:
                     result = runner.execute(encoded, function_entry=entry, intercepts=bindings, pc_map=pc_map)
                 (args.output_dir / "source-input.bin").write_bytes(encoded)
-                client = SrFunctionHttpClient(args.endpoint, os.environ["ARMPORT_TOKEN"], args.cache, cache_read_policy="fresh")
+                from armport.sr_function_fault_contract import store_abort_source_isas, STORE_ABORT_MEMORY_POLICY
+                source_isas = store_abort_source_isas(((candidate.entry,packet),))
+                client = SrFunctionHttpClient(args.endpoint, os.environ["ARMPORT_TOKEN"], args.cache,
+                    cache_read_policy="fresh", fault_source_isas=source_isas)
                 expected, hit, seconds = client.execute(encoded, run_label="sr-b3-retained-failure-replay")
-                differences = compare_batches(expected, result)
+                differences = compare_batches(expected, result, batch=encoded, source_isas=source_isas)
+                summary['abort_memory_contract'] = STORE_ABORT_MEMORY_POLICY
+                summary['raw_difference_count'] = compare_batches(expected, result)
                 passed = expected.status == result.status == 0 and expected.vector_runs == batch.vector_count and not differences
                 summary["source_validation"] = "PASS" if passed else "FAIL"
                 summary["source"] = {"status":expected.status, "vectors":expected.vector_runs,
                                      "cache_hit":hit, "seconds":round(seconds, 6), "differences":differences,
-                                     "first_difference":first_comparison_difference(expected, result) if differences else None}
+                                     "first_difference":first_comparison_difference(expected, result, batch=encoded, source_isas=source_isas) if differences else None}
+                if differences:
+                    summary["comparison_context"] = comparison_context(expected, result)
                 summary["decision"] = "PASS" if passed else "FAIL"
         finally:
             image.restore()

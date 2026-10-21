@@ -8,8 +8,10 @@ import gzip
 import json
 import multiprocessing
 import os
+import re
 import sys
 import time
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import replace
@@ -18,7 +20,7 @@ from typing import Any, Callable, Sequence
 from types import SimpleNamespace
 
 from armport.errors import InputError
-from armport.io import read_jsonl, stable_digest, write_json, write_jsonl
+from armport.io import read_json, read_jsonl, stable_digest, write_json, write_jsonl
 from armport.progress_reporting import ProgressReporter
 from armport.sr_b3 import (
     SrTargetBoundary,
@@ -40,7 +42,13 @@ from armport.sr_b3 import (
 
 
 DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
+# Emergency watchdog only. Selection uses deterministic block visits; hitting
+# this deadline stops qualification instead of silently changing its inputs.
+COVERAGE_CPU_BUDGET_US = 10_000_000
+COVERAGE_MAX_REJECTED_BATCHES = 64
+COVERAGE_MAX_POST_SELECTION_REJECTED_BATCHES = 8
 from armport.sr_coverage_fn import (
+    SR_COVERAGE_BLOCK_BUDGET,
     SrCoverageBlock,
     SrCoverageCounters,
     SrCoverageInputBatch,
@@ -56,16 +64,21 @@ from armport.sr_ledger import (
     capture_function_build_binding, read_ledger_libraries, verify_function_build_binding,
 )
 from armport.sr_verify_fn import (
+    SR_FUNCTION_COVERAGE_STACK_BUDGET,
+    SR_FUNCTION_COVERAGE_BLOCK_BUDGET,
     SR_FUNCTION_INTERCEPT_FUNCTION,
     SR_FUNCTION_INTERCEPT_SVC,
     SR_FUNCTION_MAX_EVENTS_PER_VECTOR,
     SR_FUNCTION_HTTP_OUTPUT_BYTES,
     SR_FUNCTION_MAX_OUTPUT_BYTES,
+    SR_FUNCTION_PAGE_EXECUTE,
+    SR_FUNCTION_PAGE_WRITE,
     SrFunctionCandidate,
     SrFunctionIntercept,
     SrFunctionHttpClient,
     add_target_fault_guards,
     compare_function_results,
+    compare_function_batches,
     encode_function_batch,
     function_evidence_record,
     load_function_candidates,
@@ -88,13 +101,17 @@ def parser() -> argparse.ArgumentParser:
                        help="total immutable cache-write budget; 0 disables optional writes")
     value.add_argument("--cache-reserve-mib", type=int, default=1024,
                        help="minimum free disk headroom for optional cache writes")
+    value.add_argument('--stage-checkpoint-cache', type=Path,
+                       help='stable compact cache written only at stage termination')
+    value.add_argument('--execution-pass',
+                       help='identity separating forward and replay stage checkpoints')
     value.add_argument('--control-timeout-seconds',type=float,default=3.0,
                        help='idempotent metadata request timeout; does not shorten native execution/uploads')
     value.add_argument("--pilot", type=Path, required=True)
     value.add_argument("--ledger-build-config", type=Path,
                        help="optional F1 library bindings captured before execution; required for F1 D columns")
-    value.add_argument("--cohort-mode", choices=("pilot", "all-s-tier"), default="pilot",
-                       help="execute the frozen 300-function pilot or a frozen complete S-tier plan")
+    value.add_argument("--cohort-mode", choices=("pilot", "all-s-tier", "affected"), default="pilot",
+                       help="execute the frozen pilot, complete S-tier plan or complete affected-function plan")
     value.add_argument("--prelinked-dir", type=Path, required=True)
     value.add_argument('--shipped-product-library', action='append', default=[],
                        help='NAME=final Android DSO; preserve its linked instruction bytes and relative layout')
@@ -111,11 +128,14 @@ def parser() -> argparse.ArgumentParser:
     value.add_argument("-o", "--output-dir", type=Path, required=True)
     value.add_argument("--coverage-budget-seconds", type=float, default=60.0)
     value.add_argument("--coverage-max-batches", type=int, default=4096)
+    value.add_argument('--coverage-stop-policy', choices=('wall-time-v1', 'deterministic-batches-v1'),
+                       default='wall-time-v1',
+                       help='deterministic mode treats elapsed-time exhaustion as failure, never a successful prefix')
     value.add_argument('--coverage-call-timeout-seconds',type=float,default=300.0,
                        help='parent-owned deadline for isolated native coverage calls; retains exact failed input')
     value.add_argument('--max-output-bytes', type=int, default=SR_FUNCTION_HTTP_OUTPUT_BYTES,
                        help='predeclare the bounded native result budget; large results require negotiated binary wait')
-    value.add_argument("--input-profile", choices=("seeded", "bounded-object-v1", "bounded-arguments-v1"), default="seeded",
+    value.add_argument("--input-profile", choices=("seeded", "bounded-object-v1", "bounded-arguments-v1", "mixed-arguments-v1", "fp-bounded-mixed-arguments-v1"), default="seeded",
                        help="predeclare input fixtures for the entire cohort; legacy seeded bytes remain unchanged")
     value.add_argument('--noreturn-boundaries', action='store_true',
                        help='stop at extraction-proved opaque noreturn callees, without fabricating returns')
@@ -125,6 +145,8 @@ def parser() -> argparse.ArgumentParser:
                        help='preserve source-proved import PLT effects at opaque boundaries')
     value.add_argument('--synthetic-call-links', action='store_true',
                        help='admit source-proved A32 PC-to-LR links at direct branch boundaries')
+    value.add_argument('--math-input-contracts', action='store_true',
+                       help='predeclare valid imported-math return domains for fixed entry-prefix calls')
     value.add_argument(
         "--workers", type=int,
         help="concurrent remote ARM32 children (default: advertised maximum)",
@@ -207,6 +229,7 @@ def target_bindings(
     source_roles=None,
     source_svc_sites=None,
     import_veneers=None,
+    target_map=None,
 ) -> tuple[int, tuple[SrTargetIntercept, ...]]:
     function_id = candidate.function_id
     primary = image.primary_by_function.get(function_id)
@@ -215,7 +238,7 @@ def target_bindings(
     if references is None:
         references = load_target_references(emit_library_dir, primary.symbol)
     missing_functions = {
-        symbol for symbol in references if symbol.startswith("sr_f_")
+        symbol for symbol in references if symbol.startswith(("sr_f_", "sr_fc_"))
     } - image.entries_by_symbol.keys()
     if missing_functions:
         raise InputError("SR_FUNCTION_TARGET_BINDING: referenced function entry is absent")
@@ -247,7 +270,36 @@ def target_bindings(
         append_if_admitted(SrTargetIntercept(
             item.host_address, item.guest_address,
             SR_FUNCTION_INTERCEPT_FUNCTION, target,
+            patch_continuation=item.symbol.startswith('sr_fc_'),
         ))
+    # Overlapping source owners can enter an opaque callee by fallthrough or
+    # a local branch, without referencing its separately emitted symbol. Trap
+    # the active body's exact instruction boundary as well as external entries.
+    isa = 2 if packet['source_isa'] == 'thumb' else 1
+    low = bisect_right(source, candidate.entry, key=lambda item: item.guest_address & ~1)
+    high = bisect_left(source, candidate.entry + candidate.code_size,
+                       key=lambda item: item.guest_address & ~1)
+    decoded = {candidate.entry + item['offset'] for item in packet.get('instructions', ())}
+    interior = [item for item in source[low:high]
+                if item.isa == isa and item.intercept_kind in {1, 5}
+                and (item.guest_address & ~1) in decoded
+                and candidate.entry < (item.guest_address & ~1) < candidate.entry + candidate.code_size]
+    if interior:
+        if target_map is None:
+            target_map = load_target_map_index(emit_library_dir)
+        ranges = image.instruction_ranges(emit_library_dir, target_map).get(primary.symbol, ())
+        by_guest = {}
+        for start, end, guest in ranges:
+            if guest not in by_guest or start < by_guest[guest][0]:
+                by_guest[guest] = start, end
+        for item in interior:
+            guest = item.guest_address & ~1
+            extent = by_guest.get(guest)
+            if extent is None:
+                raise InputError('SR_FUNCTION_TARGET_BINDING: interior source entry has no exact instruction boundary')
+            bindings.append(SrTargetIntercept(
+                primary.host_address + extent[0], guest, item.intercept_kind,
+                item.target, patch_continuation=True))
     for boundary in boundaries:
         if boundary.stub_symbol not in references:
             continue
@@ -273,9 +325,12 @@ def target_bindings(
         if transfer.owner_symbol != primary.symbol:
             raise InputError("SR_FUNCTION_TARGET_BINDING: transfer owner differs")
         if transfer.transfer == "resume":
-            # Non-local unwind resumption has no event-level source abstraction.
-            # Its trap intentionally remains unbound and therefore fail-closed.
-            continue
+            # This needs a live catch activation, absent in an isolated B3
+            # function. Fail before coverage work, rather than hours later at
+            # an intentionally unbound trap. Preserve these owners' baseline
+            # translation before freezing an optimization's changed cohort.
+            raise InputError('SR_FUNCTION_TARGET_BINDING: live_unwind_context_required; '
+                             'preserve the runtime owner baseline before planning')
         if transfer.transfer == "svc":
             if "sr_svc" not in references:
                 raise InputError("SR_FUNCTION_TARGET_BINDING: SVC target is absent")
@@ -320,6 +375,122 @@ def target_bindings(
     return primary.host_address, ordered
 
 
+def has_dynamic_stack_adjustment(packet):
+    """Recognize register-derived ADD/SUB updates to SP before execution."""
+    for instruction in packet.get('instructions', ()):
+        mnemonic = str(instruction.get('mnemonic', '')).lower()
+        operands = instruction.get('operands', ())
+        if (not mnemonic.startswith(('add', 'sub')) or not operands
+                or operands[0].get('name') != 'sp'):
+            continue
+        literal = (len(operands) in (2, 3)
+            and (len(operands) == 2 or operands[1].get('name') == 'sp')
+            and operands[-1].get('type') == 'immediate')
+        if not literal:
+            return True
+    return False
+
+
+def function_input_policy(policy, packet):
+    """Predeclared fixture selection, independent of execution outcomes.
+
+    The FP-aware policy bounds object/argument inputs for decoded floating-point
+    bodies: arbitrary memory bits can otherwise make angle-wrap additions stop
+    advancing. It also bounds every function whose decoded body derives an SP
+    adjustment from a register. Broad scalar edges can otherwise turn an input
+    count into an out-of-fixture dynamic allocation before equivalence is
+    observed. Other integer bodies retain mixed broad/bounded exploration,
+    including signed count exits. Classification precedes execution; no
+    owner/PC list or observed success chooses a profile. Existing profiles/ABI
+    remain unchanged.
+    """
+    if policy == 'fp-bounded-mixed-arguments-v1':
+        floating = any(re.search(r'(?:^|\.)f(?:16|32|64)(?:\.|$)',
+                                 str(item.get('mnemonic', '')).lower())
+                       for item in packet.get('instructions', ()))
+        if floating or has_dynamic_stack_adjustment(packet):
+            return 'bounded-arguments-v1'
+        return 'mixed-arguments-v1'
+    return policy
+
+
+def batch_input_profile(policy, vector_seed):
+    """Resolve only the seed coordinate after the per-owner static decision."""
+    if policy == 'fp-bounded-mixed-arguments-v1':
+        raise InputError('SR_FUNCTION_INPUT: unresolved static FP fixture policy')
+    if policy == 'mixed-arguments-v1':
+        return 'bounded-arguments-v1' if vector_seed & (1 << 63) else 'seeded'
+    return policy
+
+
+def coverage_variant_pages(pages, function_entry, variant):
+    """Apply one deterministic writable-data variant to a complete input.
+
+    Worker-style functions can depend on mutable process state that arguments
+    and abstract call returns cannot reach. Variant zero preserves the source
+    image. Later variants zero exactly one writable, non-executable page,
+    ordered by distance from the function and then address. Any selected
+    variant still has to complete and pass both source comparison directions.
+    """
+    if variant == 0:
+        return pages
+    candidates = sorted(
+        (page for page in pages
+         if page.contents is not None
+         and page.permissions & SR_FUNCTION_PAGE_WRITE
+         and not page.permissions & SR_FUNCTION_PAGE_EXECUTE),
+        key=lambda page: (abs(page.guest_address - function_entry), page.guest_address),
+    )
+    if variant > len(candidates):
+        return pages
+    selected = candidates[variant - 1]
+    return tuple(
+        replace(page, contents=bytes(page.byte_count)) if page is selected else page
+        for page in pages
+    )
+
+
+def coverage_attempt_bytes(template, reusable, batch, input_profile):
+    if batch.writable_page_variant == 0:
+        update_function_batch_coordinates(
+            reusable,
+            vector_seed=batch.vector_seed,
+            first_vector_index=batch.first_vector_index,
+            vector_count=batch.vector_count,
+            input_profile=batch_input_profile(input_profile, batch.vector_seed),
+        )
+        return reusable
+    varied = replace(
+        template,
+        vector_seed=batch.vector_seed,
+        first_vector_index=batch.first_vector_index,
+        vector_count=batch.vector_count,
+        input_profile=batch_input_profile(input_profile, batch.vector_seed),
+        pages=coverage_variant_pages(
+            template.pages, template.function_entry, batch.writable_page_variant),
+    )
+    return bytearray(encode_function_batch(varied))
+
+
+def screen_math_input(context, key, batch, encoded, output, state, attempt):
+    constraints = context.get('math_constraints', {}).get(key, ())
+    if not constraints:
+        return None
+    from armport.sr_math_input_contracts import inadmissible_return, MATH_INPUT_POLICY
+    violation = inadmissible_return(context['math_generator'], constraints, batch)
+    if violation is None:
+        return None
+    rejected = output/'math-input-rejections'
+    retained = retain_rejected_coverage_input(rejected, attempt, encoded,
+        state.setdefault('math_rejection_templates', {}))
+    write_json(rejected/f'b{attempt:05d}.json', dict(policy=MATH_INPUT_POLICY,
+        decision='REJECTED_INPUT', stage='pre_execution', exact_pcs_promoted=0,
+        vector_seed=batch.vector_seed, first_vector_index=batch.first_vector_index,
+        vector_count=batch.vector_count,
+        writable_page_variant=batch.writable_page_variant, **violation, **retained))
+    return SrCoverageUnavailable(None, 'abstract-math-return-contract')
+
+
 def active_native_owners(context, library, owner):
     index = context.get('native_helpers')
     return index.owners(library, owner) if index is not None else (owner,)
@@ -362,7 +533,7 @@ def composed_target_bindings(context, image, library, root, owners, source, prel
             context['packets'][owner], source, context['target_boundaries'][library],
             context['target_maps'][library].transfers.get(owner, ()), prelinked, emit,
             references=references[key], source_roles=source_roles, source_svc_sites=source_svc_sites,
-            import_veneers=veneers)
+            import_veneers=veneers, target_map=context['target_maps'][library])
         for item in items:
             key = (item.host_address, item.caller_return_address)
             if key in bindings and bindings[key] != item:
@@ -378,15 +549,8 @@ def composed_target_bindings(context, image, library, root, owners, source, prel
             tuple(bindings[key] for key in sorted(bindings)), native_entries)
 
 
-def compare_batches(reference, actual) -> int:
-    differences = 0
-    if reference.status != actual.status or reference.vector_runs != actual.vector_runs:
-        differences += 1
-    for expected, observed in zip(reference.results, actual.results):
-        differences += len(compare_function_results(expected, observed))
-    if len(reference.results) != len(actual.results):
-        differences += 1
-    return differences
+def compare_batches(reference, actual, *, batch=None, source_isas=None, contract_usage=None) -> int:
+    return compare_function_batches(reference,actual,batch=batch,source_isas=source_isas,contract_usage=contract_usage)
 
 
 def check_coverage_result(result, batch, encoded, output: Path, state: dict[str, Any], *, failure_context=None) -> None:
@@ -398,6 +562,7 @@ def check_coverage_result(result, batch, encoded, output: Path, state: dict[str,
         "vector_runs": result.vector_runs, "expected_vectors": batch.vector_count,
         "failure_vector_index": result.failure_vector_index,
         "vector_seed": batch.vector_seed, "first_vector_index": batch.first_vector_index,
+        "writable_page_variant": batch.writable_page_variant,
     }
     state["target_failure"] = details
     if failure_context is not None:
@@ -412,17 +577,39 @@ def check_coverage_result(result, batch, encoded, output: Path, state: dict[str,
 
 
 def screen_coverage_resource_input(result, batch, encoded, output, state, client, *, attempt, failure_context=None):
-    """Reject only independently reproduced resource-unexecutable guide inputs.
+    """Bound guide selection and independently reproduce resource failures.
 
     Source OK, framework errors, transport errors and unlike failures remain
     failed gates. Rejected bytes are retained; no partial coverage is promoted.
     """
+    if result.status in (SR_FUNCTION_COVERAGE_BLOCK_BUDGET, SR_FUNCTION_COVERAGE_STACK_BUDGET):
+        if not (0 <= result.vector_runs < batch.vector_count and
+                result.failure_vector_index == batch.first_vector_index + result.vector_runs):
+            check_coverage_result(result, batch, encoded, output, state, failure_context=failure_context)
+        rejected = output / 'coverage-rejections'
+        retained = retain_rejected_coverage_input(rejected, attempt, encoded,
+            state.setdefault('coverage_rejection_templates', {}))
+        reason = ('local-coverage-stack-budget' if result.status == SR_FUNCTION_COVERAGE_STACK_BUDGET
+                  else 'local-coverage-block-budget')
+        write_json(rejected / f'b{attempt:05d}.json', dict(
+            policy='original-arm-resource-and-deterministic-guide-budgets-v8',
+            decision='REJECTED_INPUT', reason=reason,
+            status=result.status, cpu_budget_us=COVERAGE_CPU_BUDGET_US,
+            block_visits_per_batch=SR_COVERAGE_BLOCK_BUDGET,
+            stack_reserve_bytes=4096,
+            vector_runs=result.vector_runs, failure_vector_index=result.failure_vector_index,
+            vector_seed=batch.vector_seed, first_vector_index=batch.first_vector_index,
+            vector_count=batch.vector_count,
+            writable_page_variant=batch.writable_page_variant,
+            exact_pcs_promoted=0, **retained))
+        return SrCoverageUnavailable(result.status, reason=reason)
     if result.status not in (5, 6):
         check_coverage_result(result, batch, encoded, output, state, failure_context=failure_context)
         return None
     try:
         source, hit, seconds = client.execute(bytes(encoded),
-            run_label=f'sr-b3-guide-admission-{attempt}',force_fresh=True)
+            run_label=f'sr-b3-guide-admission-{attempt}', force_fresh=True,
+            recover_missing_job=True)
     except InputError as exc:
         context = dict(failure_context or {},source_error_type=type(exc).__name__,source_error=str(exc))
         check_coverage_result(result,batch,encoded,output,state,failure_context=context)
@@ -441,11 +628,14 @@ def screen_coverage_resource_input(result, batch, encoded, output, state, client
     label = f'b{attempt:05d}'
     retained = retain_rejected_coverage_input(rejected,attempt,encoded,
         state.setdefault('coverage_rejection_templates',{}))
-    write_json(rejected/f'{label}.json',dict(policy='original-arm-resource-input-admission-v1',
+    write_json(rejected/f'{label}.json',dict(policy='original-arm-resource-input-admission-v2',
+        source_confirmation='fresh-exact-input-missing-job-retry-3-v1',
         decision='REJECTED_INPUT',status=result.status,source_status=source.status,cache_hit=hit,
         source_seconds=seconds,vector_runs=source.vector_runs,failure_vector_index=source.failure_vector_index,
         vector_seed=batch.vector_seed,first_vector_index=batch.first_vector_index,
-        vector_count=batch.vector_count,exact_pcs_promoted=0,**retained))
+        vector_count=batch.vector_count,
+        writable_page_variant=batch.writable_page_variant,
+        exact_pcs_promoted=0,**retained))
     return SrCoverageUnavailable(result.status)
 
 
@@ -482,26 +672,29 @@ def execute_coverage_worker(key: tuple[str, str], batch: SrCoverageInputBatch):
             vector_seed=batch.vector_seed, first_vector_index=batch.first_vector_index,
             vector_count=batch.vector_count, max_events_per_vector=ctx["max_events"],
             stack_bytes=ctx["stack_bytes"],
-            input_profile=ctx.get("input_profile", "seeded"),
+            input_profile=batch_input_profile(ctx["function_input_profiles"][function_id], batch.vector_seed),
         )
         template = replace(template, call_returns=composed_call_returns(ctx, library, owners),
                            max_output_bytes=ctx['max_output_bytes'])
         counters = SrCoverageCounters(image.native_library, ctx["blocks"][key])
-        _coverage_worker_active = (key, bytearray(encode_function_batch(template)), entry, bindings, counters, native_entries)
-    _, encoded, entry, bindings, counters, native_entries = _coverage_worker_active
+        _coverage_worker_active = (
+            key, template, bytearray(encode_function_batch(template)),
+            entry, bindings, counters, native_entries,
+        )
+    _, template, reusable, entry, bindings, counters, native_entries = _coverage_worker_active
     counters.reset()
-    update_function_batch_coordinates(encoded, vector_seed=batch.vector_seed,
-                                      first_vector_index=batch.first_vector_index,
-                                      vector_count=batch.vector_count)
-    result = ctx["runner"].execute(encoded, function_entry=entry, intercepts=bindings, native_entries=native_entries)
+    encoded = coverage_attempt_bytes(
+        template, reusable, batch, ctx['function_input_profiles'][key[1]])
+    result = ctx["runner"].execute(encoded, function_entry=entry, intercepts=bindings,
+        native_entries=native_entries, coverage_cpu_budget_us=COVERAGE_CPU_BUDGET_US)
     return (result.status, result.vector_runs, result.failure_vector_index, counters.covered(),
             ctx["runner"].last_failure_context)
 
 
-def first_comparison_difference(reference, actual) -> dict[str, Any]:
+def first_comparison_difference(reference, actual, *, batch=None, source_isas=None) -> dict[str, Any]:
     """Keep a bounded, hash-free diagnostic for the first failing field."""
     for expected, observed in zip(reference.results, actual.results):
-        differences = compare_function_results(expected, observed)
+        differences = compare_function_results(expected, observed, batch=batch, source_isas=source_isas)
         if differences:
             item = differences[0]
             diagnostic = {
@@ -608,6 +801,7 @@ def load_pilot_context(args, token: str) -> dict[str, Any]:
     packets = timed_call(setup_timings,'packet_index_seconds',packet_index,
                          [item[1] for item in specs], by_path=packets_by_path)
     stack_plan = timed_call(setup_timings,'stack_plan_seconds',plan_function_stack,tuple(packets.values()))
+    from armport.sr_function_fault_contract import STORE_ABORT_MEMORY_POLICY, store_abort_source_isas
     input_contract = {
         "schema_version": 1,
         "vector_generator_version": SR_FUNCTION_VECTOR_GENERATOR_VERSION,
@@ -620,20 +814,56 @@ def load_pilot_context(args, token: str) -> dict[str, Any]:
         "coverage_budget_seconds": args.coverage_budget_seconds,
         "coverage_max_batches": args.coverage_max_batches,
         "coverage_scheduler": {"policy": "canonical-waves-v1", "window": args.preparation_workers},
-        "coverage_input_admission": "original-arm-resource-input-admission-v1",
+        "coverage_input_admission": "original-arm-resource-and-deterministic-guide-budgets-v8",
+        "coverage_source_confirmation": "fresh-exact-input-missing-job-retry-3-v1",
+        "coverage_cpu_budget_us": COVERAGE_CPU_BUDGET_US,
+        "coverage_cpu_timeout_policy": "fail-gate-v1",
+        "coverage_block_visits_per_batch": SR_COVERAGE_BLOCK_BUDGET,
+        "coverage_stack_reserve_bytes": 4096,
+        "coverage_max_rejected_batches": COVERAGE_MAX_REJECTED_BATCHES,
+        "coverage_rejected_batch_budget": "per-mutation-axis-v1",
+        "coverage_max_post_selection_rejected_batches":
+            COVERAGE_MAX_POST_SELECTION_REJECTED_BATCHES,
+        "source_memory_image": "arm32-intercept-traps-v1",
+        "abort_memory_contract": STORE_ABORT_MEMORY_POLICY,
+        "writable_data_variants":
+            "one-nearest-writable-nonexec-page-zero-fair-bursts-v2",
     }
     input_profile = getattr(args, "input_profile", "seeded")
+    function_input_profiles = {function: function_input_policy(input_profile, packet)
+                               for function, packet in packets.items()}
+    coverage_stop_policy = getattr(args, 'coverage_stop_policy', 'wall-time-v1')
+    if coverage_stop_policy != 'wall-time-v1':
+        # Bind changed input selection at the existing contract/cache boundary.
+        # Legacy contracts and their stored identities keep their exact shape.
+        input_contract['coverage_stop_policy'] = coverage_stop_policy
     if getattr(args,'max_output_bytes',SR_FUNCTION_HTTP_OUTPUT_BYTES) != SR_FUNCTION_HTTP_OUTPUT_BYTES:
         input_contract['max_output_bytes'] = args.max_output_bytes
     if input_profile != "seeded":
         input_contract.update(input_profile=input_profile, heap_stack_profile="zero-heap-seeded-stack-v1")
     if input_profile == 'bounded-arguments-v1':
         input_contract['stack_argument_policy'] = 'aapcs-entry-sp-64-byte-scalar-edges-v1'
+    if input_profile == 'mixed-arguments-v1':
+        input_contract.update(heap_stack_profile='seed-high-bit-bounded-arguments-else-seeded-v1',
+            stack_argument_policy='bounded-fixture-aapcs-entry-sp-64-byte-scalar-edges-v1')
+    if input_profile == 'fp-bounded-mixed-arguments-v1':
+        input_contract.update(
+            heap_stack_profile='decoded-f16-f32-f64-bounded-arguments-else-mixed-v1',
+            stack_argument_policy='bounded-fixture-aapcs-entry-sp-64-byte-scalar-edges-v1',
+            function_input_selection=
+                'decoded-fp-or-dynamic-add-sub-sp-bounded-else-seed-mixed-v2')
     if getattr(args, 'noreturn_boundaries', False):
-        input_contract['noreturn_boundary_policy'] = 'extraction-proved-opaque-call-terminal-v1'
+        input_contract['noreturn_boundary_policy'] = (
+            'extraction-and-abi-proved-resolved-call-terminal-v2'
+        )
     if getattr(args, 'synthetic_call_links', False):
         from armport.sr_b3 import SYNTHETIC_CALL_LINK_POLICY
         input_contract['synthetic_call_link_policy'] = SYNTHETIC_CALL_LINK_POLICY
+    if getattr(args, 'math_input_contracts', False):
+        from armport.sr_math_input_contracts import MATH_INPUT_POLICY
+        if getattr(args, 'native_helper_plan', None) is not None:
+            raise InputError('SR_MATH_INPUT: fixed opaque-call counts require no native helper composition')
+        input_contract['abstract_math_input_policy'] = MATH_INPUT_POLICY
     args.output_dir.mkdir(parents=True, exist_ok=True)
     write_json(args.output_dir / "input-contract.json", input_contract)
     pages = timed_call(setup_timings,'prelinked_pages_seconds',load_prelinked_pages,
@@ -653,9 +883,20 @@ def load_pilot_context(args, token: str) -> dict[str, Any]:
         cache_read_policy=args.cache_read_policy, cache_max_bytes=args.cache_max_mib*1024**2,
         cache_reserve_bytes=args.cache_reserve_mib*1024**2,
         control_timeout_seconds=args.control_timeout_seconds)
+    guard_version = client.capabilities.get('function_memory_guards', {}).get('kernel_range_version')
+    if type(guard_version) is not int or guard_version != 1:
+        raise InputError('SR_FUNCTION_PILOT: update ARM32 worker for verified kernel-range guards')
+    from armport.sr_verify_fn import SR_FUNCTION_KERNEL_GUARD_POLICY
+    input_contract['source_guard_policy'] = SR_FUNCTION_KERNEL_GUARD_POLICY
     runner = NativeFunctionTargetRunner(
         args.target_runner or specs[0][3] / "function-target-runner.so"
     )
+    if runner.source_image_version != 1:
+        raise InputError('SR_FUNCTION_PILOT: rebuild target runner for ARM32 intercept memory image')
+    if runner.coverage_block_budget_version != 1:
+        raise InputError('SR_FUNCTION_PILOT: rebuild target runner for deterministic coverage budget')
+    if runner.coverage_stack_budget_version != 2:
+        raise InputError('SR_FUNCTION_PILOT: rebuild target runner for coverage stack budget')
     output_budget = getattr(args,'max_output_bytes',SR_FUNCTION_HTTP_OUTPUT_BYTES)
     if output_budget > client.capabilities['limits']['max_output_bytes']:
         raise InputError('SR_FUNCTION_PILOT: output budget exceeds worker capability')
@@ -667,7 +908,7 @@ def load_pilot_context(args, token: str) -> dict[str, Any]:
         or runner.input_profile_version != 1
     ):
         raise InputError("SR_FUNCTION_PILOT: bounded-object fixture requires updated source and target runners")
-    if input_profile == 'bounded-arguments-v1' and (
+    if input_profile in ('bounded-arguments-v1', 'mixed-arguments-v1', 'fp-bounded-mixed-arguments-v1') and (
         client.capabilities.get('function_input_profiles',{}).get('bounded_stack_arguments_version') != 1
         or runner.stack_argument_profile_version != 1
     ):
@@ -712,12 +953,15 @@ def load_pilot_context(args, token: str) -> dict[str, Any]:
         )
         coverage_images[name] = timed_call(setup_timings,'coverage_image_load_seconds',SrProductFunctionImage,
             coverage / "coverage-intercept.so", emit / "entries.jsonl", runner,
+            instrumented=True,
         )
         target_boundaries[name] = timed_call(setup_timings,'target_boundaries_seconds',load_target_boundaries,
                                             args.prelinked_dir,target_link)
         for function_id, blocks in timed_call(setup_timings,'coverage_map_load_seconds',load_blocks,
                                              coverage / "coverage-map.jsonl.gz").items():
             coverage_blocks[(name, function_id)] = blocks
+    client.fault_source_isas = store_abort_source_isas(
+        (candidate.entry, packets[owner]) for (_,owner),candidate in candidates.items())
     noreturn_functions, noreturn_imports = frozenset(), frozenset()
     if getattr(args, 'noreturn_boundaries', False):
         from armport.sr_b3 import source_noreturn_contract
@@ -730,9 +974,13 @@ def load_pilot_context(args, token: str) -> dict[str, Any]:
 
     pilot_records = list(read_jsonl(args.pilot / "pilot-functions.jsonl"))
     plan_summary = json.loads((args.pilot / "pilot-summary.json").read_text())
-    validate_function_plan(pilot_records, plan_summary, candidates,
+    if (args.cohort_mode == 'affected') != (plan_summary.get('scope') == 'affected_functions'):
+        raise InputError('SR_FUNCTION_PLAN: affected scope requires explicit affected execution mode')
+    selected = validate_function_plan(pilot_records, plan_summary, candidates,
                            scope="frozen_pilot" if args.cohort_mode == "pilot" else plan_summary.get('scope', 'all_s_tier'),
                            packet_records={name: packets_by_path[path] for name, path, *_ in specs})
+    from armport.sr_runtime_owner_baseline import require_isolated_runtime_contract
+    require_isolated_runtime_contract(selected)
     native_helpers = None
     helper_plan = getattr(args, 'native_helper_plan', None)
     if helper_plan is not None:
@@ -773,9 +1021,15 @@ def load_pilot_context(args, token: str) -> dict[str, Any]:
     paths['support-entries'] = args.support_emit/'entries.jsonl'
     root = Path(__file__).resolve().parents[1]
     for name in ('sr_b3', 'sr_verify_fn', 'sr_target_fn', 'sr_coverage_fn', 'sr_work_cache',
-                 'sr_b3_pipeline', 'sr_vectors', 'sr_qualify', 'sr_target_exec', 'sr_preparation_cache', 'sr_http_transport', 'sr_memory_delta'):
+                 'sr_b3_pipeline', 'sr_function_fault_contract', 'sr_decode', 'sr_vectors', 'sr_qualify', 'sr_target_exec', 'sr_preparation_cache', 'sr_http_transport', 'sr_memory_delta'):
         paths[f'implementation/{name}'] = root/'src/armport'/f'{name}.py'
+    if args.stage_checkpoint_cache is not None:
+        if not args.execution_pass:
+            raise InputError('SR_STAGE_CHECKPOINT: execution pass is required')
+        paths['implementation/sr-stage-checkpoint'] = root/'src/armport/sr_stage_checkpoint.py'
     paths['implementation/pilot'] = Path(__file__)
+    if plan_summary.get('scope') == 'affected_functions':
+        paths['implementation/affected-functions'] = root/'src/armport/sr_affected_functions.py'
     if shipped_products:
         paths['implementation/shipped-elf'] = root/'src/armport/sr_shipped_elf.py'
     if native_helpers is not None:
@@ -791,6 +1045,19 @@ def load_pilot_context(args, token: str) -> dict[str, Any]:
                            ('coverage',coverage/'coverage-intercept.so'),
                            ('coverage-map',coverage/'coverage-map.jsonl.gz')):
             paths[f'{name}/{label}'] = path
+    math_constraints = {}
+    math_generator = None
+    if getattr(args, 'math_input_contracts', False):
+        from armport.sr_math_input_contracts import build_constraint_index, MATH_INPUT_POLICY
+        from armport.sr_vectors import NativeVectorGenerator
+        from collections import Counter
+        math_constraints = build_constraint_index(candidates, packets, source_index, target_boundaries)
+        math_generator = NativeVectorGenerator(paths['runner'])
+        paths['implementation/math-input-contracts'] = root/'src/armport/sr_math_input_contracts.py'
+        write_json(args.output_dir/'math-input-contracts.json', dict(policy=MATH_INPUT_POLICY,
+            owners=sum(bool(value) for value in math_constraints.values()),
+            constraints=sum(map(len, math_constraints.values())),
+            symbols=dict(Counter(item.symbol for value in math_constraints.values() for item in value))))
     work_environment = timed_call(setup_timings,'work_environment_binding_seconds',work_environment_identity,paths)
     ledger_libraries = None
     ledger_build_binding = None
@@ -808,6 +1075,8 @@ def load_pilot_context(args, token: str) -> dict[str, Any]:
         "packets": packets,
         "stack_plan": stack_plan,
         "input_contract": input_contract,
+        "input_profile": input_profile,
+        "function_input_profiles": function_input_profiles,
         "pages": pages,
         "page_contents": page_contents,
         "page_addresses": page_addresses,
@@ -820,6 +1089,8 @@ def load_pilot_context(args, token: str) -> dict[str, Any]:
         "target_boundaries": target_boundaries,
         "target_maps": target_maps,
         "source_index": source_index,
+        "math_constraints": math_constraints,
+        "math_generator": math_generator,
         "native_helpers": native_helpers,
         "import_veneers": import_veneers,
         "pilot_records": pilot_records,
@@ -882,14 +1153,18 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
         total: int,
         *,
         active_workers: int = 0,
+        reported_capacity: int | None = None,
         overall_completed: int = 0,
         overall_total: int = 300,
     ) -> None:
         state["phase"] = phase
+        if phase == "setup" and completed >= total:
+            state["pilot_setup_complete"] = True
         if reporter is None:
             return
         elapsed = max(0.0, time.monotonic() - run_started)
         overall = 100.0 * overall_completed / max(1, overall_total)
+        task_progress = max(1.0, overall) if state.get("pilot_setup_complete") else overall
         phase_progress = 100.0 * completed / max(1, total)
         reporter.report({
             "stage": "sr-b3-pilot" if args.cohort_mode == "pilot" else "sr-b3-functions",
@@ -897,7 +1172,8 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             "stage_total": state.get("cohort_size", 300 if args.cohort_mode == "pilot" else 0),
             "phase": phase,
             "progress": phase_progress,
-            "total_progress_all_tasks": overall,
+            "task_progress": task_progress,
+            "total_progress_all_tasks": task_progress,
             "items_completed": completed,
             "items_total": total,
             "uptime": elapsed,
@@ -906,11 +1182,12 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                 if overall_completed else 0.0
             ),
             "cpus_active": active_workers,
-            "cpus_total": args.preparation_workers if phase == "coverage" else worker_capacity,
+            "cpus_total": (reported_capacity if reported_capacity is not None else
+                           args.preparation_workers if phase == "coverage" else worker_capacity),
         })
 
-    report("setup", 0, 1)
     context = load_pilot_context(args, token)
+    input_profile = getattr(args, 'input_profile', 'seeded')
     specs = context["specs"]
     spec_by_library = context["spec_by_library"]
     packets = context["packets"]
@@ -985,6 +1262,8 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
     )
     state["remote_executor"] = executor
     for ordinal, record in selected_records:
+        from armport.sr_math_input_contracts import math_return_cache_info
+        math_cache_before = math_return_cache_info()
         state["function_ordinal"] = ordinal + 1
         library = str(record.get("library", ""))
         function_id = str(record.get("function_id", ""))
@@ -996,6 +1275,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             stopped_at = function_id
             break
         packet = packets[function_id]
+        input_profile = context['function_input_profiles'][function_id]
         blocks = coverage_blocks.get((library, function_id), ())
         if not blocks:
             stop_reason = "coverage_blocks_missing"
@@ -1045,7 +1325,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             vector_count=initial.vector_count,
             max_events_per_vector=args.max_events_per_vector,
             stack_bytes=stack_plan["stack_bytes"],
-            input_profile=getattr(args, "input_profile", "seeded"),
+            input_profile=batch_input_profile(input_profile, initial.vector_seed),
         )
         coverage_batch = replace(coverage_batch, call_returns=composed_call_returns(context, library, owners),
                                  max_output_bytes=args.max_output_bytes)
@@ -1056,25 +1336,27 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             nonlocal coverage_attempts
             state["phase"] = "coverage"
             counters.reset()
-            update_function_batch_coordinates(
-                coverage_encoded,
-                vector_seed=batch.vector_seed,
-                first_vector_index=batch.first_vector_index,
-                vector_count=batch.vector_count,
-            )
+            attempt_encoded = coverage_attempt_bytes(
+                coverage_batch, coverage_encoded, batch, input_profile)
+            unavailable = screen_math_input(context, (library, function_id), batch,
+                attempt_encoded, args.output_dir, state, coverage_attempts)
+            if unavailable is not None:
+                coverage_attempts += 1
+                return unavailable
             checkpoint = context.get('coverage_checkpoint')
             if checkpoint is not None:
-                checkpoint(ordinal,coverage_encoded)
+                checkpoint(ordinal,attempt_encoded)
             try:
                 result = runner.execute(
-                    coverage_encoded,
+                    attempt_encoded,
                     function_entry=coverage_entry, intercepts=coverage_intercepts,
                     native_entries=coverage_native_entries,
+                    coverage_cpu_budget_us=COVERAGE_CPU_BUDGET_US,
                 )
             finally:
                 if checkpoint is not None:
                     context['coverage_checkpoint_end']()
-            unavailable = screen_coverage_resource_input(result, batch, coverage_encoded,args.output_dir,state,
+            unavailable = screen_coverage_resource_input(result, batch, attempt_encoded,args.output_dir,state,
                 client,attempt=coverage_attempts,failure_context=runner.last_failure_context)
             coverage_attempts += 1
             if coverage_attempts == 1 or coverage_attempts % 64 == 0:
@@ -1091,16 +1373,25 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             report("coverage", coverage_attempts, args.coverage_max_batches,
                    active_workers=len(wave), overall_completed=len(evidence),
                    overall_total=len(selected_records))
-            futures = [preparation_pool.submit(execute_coverage_worker, (library, function_id), batch)
-                       for batch in wave]
+            futures = []
+            for position, batch in enumerate(wave):
+                attempt_encoded = coverage_attempt_bytes(
+                    coverage_batch, coverage_encoded, batch, input_profile)
+                unavailable = screen_math_input(context, (library, function_id), batch,
+                    attempt_encoded, args.output_dir, state, coverage_attempts + position)
+                futures.append(unavailable if unavailable is not None else
+                    preparation_pool.submit(execute_coverage_worker, (library, function_id), batch))
             observations = []
             for batch, future in zip(wave, futures, strict=True):
+                if isinstance(future, SrCoverageUnavailable):
+                    coverage_attempts += 1
+                    observations.append(future)
+                    continue
                 status, runs, failure_index, observed, failure_context = future.result()
-                update_function_batch_coordinates(coverage_encoded, vector_seed=batch.vector_seed,
-                                                  first_vector_index=batch.first_vector_index,
-                                                  vector_count=batch.vector_count)
+                attempt_encoded = coverage_attempt_bytes(
+                    coverage_batch, coverage_encoded, batch, input_profile)
                 unavailable = screen_coverage_resource_input(SimpleNamespace(status=status,vector_runs=runs,
-                    failure_vector_index=failure_index),batch,coverage_encoded,args.output_dir,state,client,
+                    failure_vector_index=failure_index),batch,attempt_encoded,args.output_dir,state,client,
                     attempt=coverage_attempts,failure_context=failure_context)
                 coverage_attempts += 1
                 observations.append(unavailable if unavailable is not None else observed)
@@ -1112,8 +1403,12 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             batch_vectors=1,
             budget_seconds=args.coverage_budget_seconds,
             max_batches=args.coverage_max_batches,
+            stop_policy=getattr(args, 'coverage_stop_policy', 'wall-time-v1'),
             execute_many=execute_coverage_wave if preparation_pool is not None else None,
             execution_window=args.preparation_workers,
+            max_rejected_batches=COVERAGE_MAX_REJECTED_BATCHES,
+            max_post_selection_rejected_batches=
+                COVERAGE_MAX_POST_SELECTION_REJECTED_BATCHES,
         )
         report("coverage", guidance.attempted_batches, guidance.attempted_batches,
                overall_completed=len(evidence), overall_total=len(selected_records))
@@ -1137,6 +1432,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
         prepared: list[tuple[SrCoverageInputBatch, bytes, Any, tuple[int, ...]]] = []
         forward: list[tuple[bytes, Any]] = []
         differences = 0
+        contract_usage = {}
         vectors = 0
         failure: dict[str, Any] | None = None
         for batch in selected:
@@ -1145,11 +1441,14 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                 vector_seed=batch.vector_seed,
                 first_vector_index=batch.first_vector_index,
                 vector_count=batch.vector_count,
+                input_profile=batch_input_profile(input_profile, batch.vector_seed),
+                pages=coverage_variant_pages(
+                    coverage_batch.pages,
+                    coverage_batch.function_entry,
+                    batch.writable_page_variant,
+                ),
             )
-            update_function_batch_coordinates(coverage_encoded, vector_seed=batch.vector_seed,
-                                              first_vector_index=batch.first_vector_index,
-                                              vector_count=batch.vector_count)
-            discovery_encoded = bytes(coverage_encoded)
+            discovery_encoded = encode_function_batch(portable)
             discovery = runner.execute(
                 discovery_encoded, function_entry=product_entry,
                 intercepts=product_intercepts, pc_map=product_pc_map,
@@ -1226,11 +1525,13 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                         "vector_seed": batch.vector_seed,
                         "first_vector_index": batch.first_vector_index,
                         "vector_count": batch.vector_count,
+                        "writable_page_variant": batch.writable_page_variant,
                     }
                     args.output_dir.mkdir(parents=True, exist_ok=True)
                     (args.output_dir / "failure-input.bin").write_bytes(encoded)
                     break
-                batch_differences = compare_batches(source, target)
+                batch_differences = compare_batches(source, target, batch=encoded,
+                    source_isas=client.fault_source_isas, contract_usage=contract_usage)
                 differences += batch_differences
                 if batch_differences:
                     failure = {
@@ -1238,10 +1539,11 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                         "status": source.status,
                         "reason": "differential_mismatch",
                         "differences": batch_differences,
-                        "first_difference": first_comparison_difference(source, target),
+                        "first_difference": first_comparison_difference(source, target, batch=encoded, source_isas=client.fault_source_isas),
                         "vector_seed": batch.vector_seed,
                         "first_vector_index": batch.first_vector_index,
                         "vector_count": batch.vector_count,
+                        "writable_page_variant": batch.writable_page_variant,
                     }
                     args.output_dir.mkdir(parents=True, exist_ok=True)
                     (args.output_dir / "failure-input.bin").write_bytes(encoded)
@@ -1270,7 +1572,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                     overall_total=len(selected_records),
                 ),
             )
-            for (_, expected), (replay, hit, _) in zip(reverse, replays, strict=True):
+            for (encoded, expected), (replay, hit, _) in zip(reverse, replays, strict=True):
                 cache_hits += int(hit)
                 source_hits += int(hit)
                 if replay.status != 0 or replay.vector_runs != expected.vector_runs:
@@ -1281,8 +1583,11 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                         "expected_vectors": expected.vector_runs,
                         "failure_vector_index": replay.failure_vector_index,
                     }
+                    args.output_dir.mkdir(parents=True, exist_ok=True)
+                    (args.output_dir / "failure-input.bin").write_bytes(encoded)
                     break
-                replay_differences = compare_batches(expected, replay)
+                replay_differences = compare_batches(expected, replay, batch=encoded,
+                    source_isas=client.fault_source_isas, contract_usage=contract_usage)
                 differences += replay_differences
                 if replay_differences:
                     failure = {
@@ -1290,11 +1595,17 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                         "status": replay.status,
                         "reason": "reverse_replay_mismatch",
                         "differences": replay_differences,
+                        "first_difference": first_comparison_difference(expected, replay, batch=encoded, source_isas=client.fault_source_isas),
                     }
+                    args.output_dir.mkdir(parents=True, exist_ok=True)
+                    (args.output_dir / "failure-input.bin").write_bytes(encoded)
                     break
 
         phase_timings['source_reverse_wait_compare_seconds'] += time.monotonic()-phase_started
         phase_timings['local_cpu_seconds'] += time.process_time()-function_cpu
+        math_cache_after = math_return_cache_info()
+        phase_timings['math_return_cache_hits'] += math_cache_after.hits - math_cache_before.hits
+        phase_timings['math_return_cache_misses'] += math_cache_after.misses - math_cache_before.misses
         if failure is not None:
             failure_details = failure
             stop_reason = failure.get(
@@ -1319,6 +1630,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             uncovered_blocks=uncovered,
         )
         item["event_differences"] = differences
+        item["unknown_store_memory_comparisons"] = contract_usage.get("store_abort_memory_vectors",0)
         item["coverage_rejected_inputs"] = guidance.rejected_batches
         item["input_contract"] = input_contract
         if differences:
@@ -1339,7 +1651,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             stop_reason = str(item["reason"])
             stopped_at = function_id
             break
-        if cache_hits == hits_before:
+        if cache_hits == hits_before and args.stage_checkpoint_cache is None:
             work_cache.store(work_binding,item,fresh_forward_reverse=True)
 
     executor.shutdown(wait=True)
@@ -1372,6 +1684,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
         "functions_planned": len(selected_records),
         "exact_pcs": sum(int(item["exact_pcs"]) for item in evidence),
         "vectors": sum(int(item["vectors"]) for item in evidence),
+        "unknown_store_memory_comparisons": sum(item.get("unknown_store_memory_comparisons",0) for item in evidence),
         "differential_differences": (
             sum(int(item["event_differences"]) for item in evidence)
             + int((failure_details or {}).get("differences", 0))
@@ -1417,6 +1730,24 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
 
 def main() -> int:
     args = parser().parse_args()
+    # Qualification drivers that were already running before this option was
+    # added still publish an exact stage label through their progress context.
+    # Activate only for this qualification campaign; all other callers retain
+    # the ordinary per-function cache policy and default behavior.
+    if args.stage_checkpoint_cache is None:
+        context_path = os.environ.get('ARMPORT_PROGRESS_CONTEXT')
+        try:
+            progress_context = read_json(Path(context_path)) if context_path else {}
+        except (OSError, ValueError, TypeError):
+            progress_context = {}
+        task = progress_context.get('task', '')
+        execution_pass = task.split(';', 1)[0] if isinstance(task, str) else ''
+        if (progress_context.get('campaign') == 'sr-fp-status-qualification'
+                and execution_pass in {'canary-forward', 'canary-replay',
+                                       'campaign-forward', 'campaign-replay'}):
+            args.stage_checkpoint_cache = Path(
+                'armport-workspace/cache/sr-function-stage-checkpoints')
+            args.execution_pass = execution_pass
     state: dict[str, Any] = {"evidence": [], "phase": "setup"}
     started = time.monotonic()
     try:
@@ -1435,7 +1766,8 @@ def main() -> int:
             cause = cause.__cause__
         summary = {
             "schema_version": 1, "decision": "FAIL",
-            "scope": ("all_s_tier" if getattr(args, "cohort_mode", "pilot") == "all-s-tier"
+            "scope": ("affected_functions" if getattr(args, "cohort_mode", "pilot") == "affected" else
+                      "all_s_tier" if getattr(args, "cohort_mode", "pilot") == "all-s-tier"
                       else "frozen_pilot" if args.start == 0 and planned == 300 else "diagnostic_slice"),
             "predeclared_pilot_completed": False,
             "predeclared_cohort_completed": False,

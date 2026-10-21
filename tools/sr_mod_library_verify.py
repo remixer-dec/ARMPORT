@@ -9,11 +9,11 @@ import shlex
 import tarfile
 
 if __package__:
-    from .sr_mod_memory_verify import remote, SSH, COMPILER, STARTER, REPO
+    from .sr_mod_memory_verify import remote, SSH, COMPILER, STARTER, REPO, SAFE_STACK_FLAGS
     from .sr_adb_mcp_pull import AdbMcp
     from .sr_adb_mcp_push_remote_apk import stream as stream_adb_binary
 else:
-    from sr_mod_memory_verify import remote, SSH, COMPILER, STARTER, REPO
+    from sr_mod_memory_verify import remote, SSH, COMPILER, STARTER, REPO, SAFE_STACK_FLAGS
     from sr_adb_mcp_pull import AdbMcp
     from sr_adb_mcp_push_remote_apk import stream as stream_adb_binary
 
@@ -24,7 +24,7 @@ FILES = ('host-tests', 'libnative-host-fixture.so')
 def build(run):
     archive = run / 'host-sources.tar'
     with tarfile.open(archive, 'x') as frozen:
-        for name in ('sr_mod_memory.h', 'sr_mod_memory.cpp', 'sr_mod_native_stack.S',
+        for name in ('sr_mod_memory.h', 'sr_mod_memory.cpp',
                      'sr_mod_new.cpp', 'sr_mod_library.h', 'sr_mod_library.cpp',
                      'tests/mod_library_fixture.cpp', 'tests/mod_library_android_tests.cpp'):
             frozen.add(REPO / 'native/sr_hook' / name, arcname=name, recursive=False)
@@ -40,12 +40,13 @@ def build(run):
         with archive.open('rb') as source:
             remote('mkdir -p ' + shlex.quote(REMOTE) + ' && cd ' + shlex.quote(REMOTE) + ' && tar -xf -', stdin=source)
         flags = ['-std=c++17', '-O2', '-fPIC', '-fno-exceptions', '-fno-rtti',
+                 *SAFE_STACK_FLAGS,
                  '-mno-outline-atomics', '-fvisibility=hidden', '-Wall', '-Wextra', '-Werror',
                  '-I.', '-fuse-ld=lld', '-static-libstdc++', '-Wl,--exclude-libs,ALL',
                  '-Wl,--build-id=none', '-Wl,--no-undefined', '-Wl,--fatal-warnings']
         host = [COMPILER, *flags, '-shared', '-Wl,--version-script=exports.map',
                 '-Wl,-z,separate-loadable-segments,-z,max-page-size=65536,-z,common-page-size=65536',
-                'sr_mod_memory.cpp', 'sr_mod_new.cpp', 'sr_mod_native_stack.S',
+                'sr_mod_memory.cpp', 'sr_mod_new.cpp',
                 'modding/callbacks.cpp', 'tests/mod_library_fixture.cpp', '-o', FILES[1]]
         proof = [COMPILER, *flags, 'sr_mod_library.cpp', 'tests/mod_library_android_tests.cpp',
                  '-ldl', '-o', FILES[0]]

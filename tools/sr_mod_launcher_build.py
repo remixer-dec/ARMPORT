@@ -22,12 +22,21 @@ else:
     from sr_mod_memory_verify import remote, REPO, STARTER, COMPILER
 
 REMOTE = '/workspace/armport-android-remote-worker/m1p-variant/launcher-memory'
-SOURCES = ('sr_hook.c', 'sr_hook.h', 'sr_hook_trampoline.S', 'sr_mod_memory.cpp',
-           'sr_mod_memory.h', 'sr_mod_native_stack.S', 'sr_mod_new.cpp', 'sr_mod_library.cpp',
+SOURCES = ('sr_hook.c', 'sr_hook.h', 'sr_near_memory.h', 'sr_hook_trampoline.S', 'sr_mod_memory.cpp',
+           'sr_mod_memory.h', 'sr_mod_new.cpp', 'sr_mod_library.cpp',
            'sr_mod_library.h', 'sr_mod_compat.cpp', 'sr_mod_compat.h', 'sr_mod_host_api.h',
            'sr_mod_android_bootstrap.cpp', 'sr_mod_launcher.cpp', 'sr_mod_abi.hpp',
            'sr_mod_call.hpp', 'sr_mod_data.hpp', 'sr_mod_handle.hpp', 'sr_mod_handle.cpp',
            'tests/mod_library_admit.cpp')
+
+
+def freeze_hook_sources(archive):
+    """Keep native hook assembly and its runtime headers in one source bundle."""
+    for name in SOURCES:
+        archive.add(REPO / 'native/sr_hook' / name, arcname=name, recursive=False)
+    for name in ('sr_runtime.h', 'sr_fp_status_asm.h'):
+        archive.add(REPO / 'native/sr_runtime' / name, arcname=name, recursive=False)
+    archive.add(REPO / 'native/sr_marshal/sr_marshal.h', arcname='sr_marshal.h', recursive=False)
 
 
 def binding_header(plan, hook_map, imports=(), activity_startup=None):
@@ -123,10 +132,7 @@ def prepare(run, product_proof, baseline, map_path):
     (run / 'sr-mod-product-binding.h').write_text(header)
     cpp = STARTER / 'src/app/src/main/cpp'
     with tarfile.open(run / 'launcher-memory-sources.tar', 'x') as frozen:
-        for name in SOURCES:
-            frozen.add(REPO / 'native/sr_hook' / name, arcname=name, recursive=False)
-        frozen.add(REPO / 'native/sr_runtime/sr_runtime.h', arcname='sr_runtime.h', recursive=False)
-        frozen.add(REPO / 'native/sr_marshal/sr_marshal.h', arcname='sr_marshal.h', recursive=False)
+        freeze_hook_sources(frozen)
         for folder, names in (('modframework', ('runtime.cpp', 'runtime.h', 'elf_loader.cpp', 'elf_loader.h',
                                                 'policy.cpp', 'policy.h', 'text_template.cpp', 'text_template.h')),
                               ('modding', ('hooks.cpp', 'hooks.h', 'callbacks.h', 'callbacks.cpp', 'game_threads.h'))):
@@ -162,7 +168,7 @@ def build(run):
             [COMPILER.replace('clang++', 'clang'), '-O2', '-fPIC', '-I.', '-c', 'sr_hook_trampoline.S', '-o', 'sr_hook_trampoline.o'],
             [COMPILER, *flags, '-shared', '-Wl,--wrap=fclose', '-Wl,--version-script=host-exports.map',
              '-Wl,-z,separate-loadable-segments,-z,max-page-size=65536,-z,common-page-size=65536',
-             'sr_mod_launcher.cpp', 'sr_mod_compat.cpp', 'sr_mod_memory.cpp', 'sr_mod_new.cpp', 'sr_mod_native_stack.S',
+             'sr_mod_launcher.cpp', 'sr_mod_compat.cpp', 'sr_mod_memory.cpp', 'sr_mod_new.cpp', 
              'sr_mod_handle.cpp',
              'modframework/runtime.cpp', 'modframework/elf_loader.cpp', 'modframework/policy.cpp',
              'modframework/text_template.cpp', 'modding/hooks.cpp', 'modding/callbacks.cpp', 'sr_hook.o', 'sr_hook_trampoline.o',

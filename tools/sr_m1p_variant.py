@@ -46,8 +46,8 @@ def prepare(run, baseline, framework, binaries):
     header += ['#define M1P_GOT_COUNT %du' % len(got),
                'static const uintptr_t m1p_got[] = {' + ','.join(hex(v) for v in got) + '};']
     (inputs / 'm1p-plan.h').write_text('\n'.join(header) + '\n')
-    for name in ['sr_hook.c', 'sr_hook.h', 'sr_hook_trampoline.S', 'sr_mod_compat.cpp', 'sr_mod_compat.h',
-                 'sr_mod_memory.h','sr_mod_memory.cpp','sr_mod_native_stack.S']:
+    for name in ['sr_hook.c', 'sr_hook.h', 'sr_near_memory.h', 'sr_hook_trampoline.S', 'sr_mod_compat.cpp', 'sr_mod_compat.h',
+                 'sr_mod_memory.h','sr_mod_memory.cpp']:
         shutil.copyfile(REPO / 'native/sr_hook' / name, inputs / name)
     shutil.copyfile(REPO / 'native/sr_runtime/sr_runtime.h', inputs / 'sr_runtime.h')
     shutil.copyfile(REPO / 'native/sr_hle/sr_hle.h', inputs / 'sr_hle.h')
@@ -129,7 +129,7 @@ cxx=$tc/aarch64-linux-android24-clang++
 "$cxx" -std=c++17 -O2 -fPIC -fvisibility=hidden -fno-exceptions -Wall -Wextra -Werror -I. \
  -shared -fuse-ld=lld -static-libstdc++ -Wl,--no-undefined -Wl,-z,relro,-z,now \
  -Wl,--version-script=exports.map -Wl,--exclude-libs,ALL \
- m1p.cpp sr_mod_compat.cpp sr_mod_memory.cpp sr_mod_native_stack.S modframework/runtime.cpp modframework/elf_loader.cpp \
+ m1p.cpp sr_mod_compat.cpp sr_mod_memory.cpp modframework/runtime.cpp modframework/elf_loader.cpp \
  modframework/policy.cpp modframework/text_template.cpp modding/hooks.cpp modding/callbacks.cpp \
  objects/sr_hook.o objects/sr_hook_trampoline.o -Llibraries -lshadowhook -lbytehook \
  -llog -landroid -ldl -lEGL -o libraries/libsr_m1p.so

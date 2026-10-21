@@ -13,9 +13,11 @@ from armport.progress_reporting import ProgressReporter
 if __package__:
     from .sr_adb_mcp_pull import AdbMcp
     from .sr_adb_mcp_push_remote_apk import stream as stream_adb_binary
+    from .sr_mod_object_build import SAFE_STACK_FLAGS
 else:
     from sr_adb_mcp_pull import AdbMcp
     from sr_adb_mcp_push_remote_apk import stream as stream_adb_binary
+    from sr_mod_object_build import SAFE_STACK_FLAGS
 
 REPO=Path(__file__).resolve().parents[1]
 STARTER=Path('/workspace/android-mod-starter')
@@ -34,7 +36,7 @@ def remote(command, **kwargs):
 def build(run):
     archive=run/'memory-sources.tar'
     with tarfile.open(archive,'x') as frozen:
-        for name in ('sr_mod_memory.h','sr_mod_memory.cpp','sr_mod_native_stack.S',
+        for name in ('sr_mod_memory.h','sr_mod_memory.cpp',
                      'sr_mod_call.hpp','sr_mod_abi.hpp','sr_mod_data.hpp','sr_hook.h',
                      'sr_mod_new.cpp','tests/mod_memory_tests.cpp'):
             frozen.add(REPO/'native/sr_hook'/name,arcname=name,recursive=False)
@@ -51,10 +53,11 @@ def build(run):
             remote('mkdir -p '+shlex.quote(REMOTE)+' && tar -xf - -C '+shlex.quote(REMOTE),stdin=stream)
         reporter.report(phase='Android API 24 native compilation',progress=25)
         flags=['-std=c++17','-O2','-fno-exceptions','-fno-rtti','-fPIC','-fuse-ld=lld',
+               *SAFE_STACK_FLAGS,
                '-mno-outline-atomics','-Wall','-Wextra','-Werror','-I.',
                '-static-libstdc++','-Wl,--exclude-libs,ALL','-Wl,--build-id=none']
         command=[COMPILER,*flags,'sr_mod_memory.cpp','sr_mod_new.cpp',
-                 'sr_mod_native_stack.S','modding/callbacks.cpp','tests/mod_memory_tests.cpp','-pthread','-o','memory-tests']
+                 'modding/callbacks.cpp','tests/mod_memory_tests.cpp','-pthread','-o','memory-tests']
         result=remote('cd '+shlex.quote(REMOTE)+' && '+shlex.join(command))
         (run/'android-compiler.txt').write_bytes(result.stdout+result.stderr)
         binary=remote('cat '+shlex.quote(REMOTE+'/memory-tests')).stdout

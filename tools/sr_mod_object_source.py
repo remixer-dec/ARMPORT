@@ -17,7 +17,7 @@ import tarfile
 from elftools.elf.elffile import ELFFile
 from armport.progress_reporting import ProgressReporter
 from armport.workflow_progress import WorkflowProgress
-from sr_mod_object_build import REPO, REMOTE, TC, remote, put, pull
+from sr_mod_object_build import REPO, STARTER, REMOTE, TC, remote, put, pull
 
 EXTRA_PYTHON = '/workspace/solab/armso-mcp/.venv/bin/python'
 STAGES = ('Frozen source artifact admission', 'Original ARM32 source compilation',
@@ -92,13 +92,18 @@ def run(build, out, native_replay):
                 (out/'compatible.o').write_bytes(archive.extractfile('compatible.o').read())
             headers=out/'frozen-headers'; headers.mkdir()
             with tarfile.open(out/'object-sources.tar') as archive:
-                (headers/'sr_runtime.h').write_bytes(archive.extractfile('sr_runtime.h').read())
+                for name in ('sr_runtime.h','sr_hook.h'):
+                    (headers/name).write_bytes(archive.extractfile(name).read())
             with (out/'object-sources.tar').open('rb') as source:
                 remote('cd '+shlex.quote(REMOTE)+' && tar -xf -',stdin=source)
         with workflow.stage(STAGES[1]):
             folder='compat-objects/'+profile['unit']
             fixture=REPO/'native/sr_hook/tests'/profile['fixture']
             (out/'source-fixture.cpp').write_bytes(fixture.read_bytes())
+            # This native-only service double travels with the copied fixture;
+            # runtime declarations still come from its frozen source artifact.
+            (out/'stack_batch_fixture.hpp').write_bytes(
+                (fixture.parent/'stack_batch_fixture.hpp').read_bytes())
             put(fixture,folder+'/source-fixture.cpp')
             flags=['-std=c++17','-DANDROID','-I.','-Imods/builtin','-fno-exceptions',
                    '-fno-rtti','-fno-strict-aliasing','-fno-pic','-fno-pie','-fno-stack-protector',

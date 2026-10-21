@@ -15,6 +15,7 @@ from pathlib import Path
 
 from armport.io import write_json
 from armport.progress_reporting import ProgressReporter
+from armport.sr_static_stage_cache import StaticStageCache, link_inputs, link_parameters
 from armport.sr_target_fn import (
     NativeFunctionTargetRunner,
     SrProductFunctionImage,
@@ -66,7 +67,7 @@ def undefined_symbols(objects: tuple[Path, ...], nm: str) -> set[str]:
     return values
 
 
-def stub_source(symbols: tuple[str, ...]) -> str:
+def stub_source(symbols: tuple[str, ...], *, region_policy=False) -> str:
     lines = [".arch armv8-a", ".text", ".p2align 2"]
     for symbol in symbols:
         lines.extend((
@@ -76,6 +77,11 @@ def stub_source(symbols: tuple[str, ...]) -> str:
             "brk #0x8b30",
             f".size {symbol}, .-{symbol}",
         ))
+    if region_policy:
+        lines.extend(('.data', '.p2align 2', '.global sr_rt_region_cache_enabled',
+                      '.type sr_rt_region_cache_enabled, %object',
+                      'sr_rt_region_cache_enabled:', '.word 1',
+                      '.size sr_rt_region_cache_enabled, 4'))
     lines.extend(('.section .note.GNU-stack,"",%progbits', ""))
     return "\n".join(lines)
 
@@ -92,10 +98,19 @@ def main() -> int:
     compiler = shutil.which("gcc")
     if nm is None or compiler is None:
         raise SystemExit("AArch64 nm and gcc are required")
-    args.output_dir.mkdir(parents=True, exist_ok=True)
     reporter = ProgressReporter(
         script_name="sr-function-target-link", server=args.progress_server,
     ) if args.remote_progress else None
+    report(reporter, phase='bind persistent cache inputs', progress=0)
+    cache = StaticStageCache(stage='sr-b3-target-link',
+        parameters=link_parameters(args.emit_library.name), inputs=link_inputs(args.emit_library),
+        script=Path(__file__), files=('intercepts.S', 'product-intercept.so',
+            'function-target-runner.so', 'link-summary.json'),
+        summary='link-summary.json', decision='PASS')
+    if cache.restore(args.output_dir) is not None:
+        cache.report(reporter, hit=True)
+        return 0
+    args.output_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     report(reporter, phase="scan", progress=0.0, items_completed=0,
            items_total=len(objects))
@@ -116,9 +131,10 @@ def main() -> int:
         raise SystemExit(
             f"target link has {len(unresolved_product)} unresolved product symbols"
         )
+    region_policy = 'sr_rt_region_cache_enabled' in undefined
     stubs = tuple(sorted(
         symbol for symbol in undefined
-        if not symbol.startswith(("sr_f_", "sr_fc_"))
+        if not symbol.startswith(("sr_f_", "sr_fc_")) and symbol != 'sr_rt_region_cache_enabled'
     ))
     if any(not symbol.startswith(("sr_thunk_", "sr_dispatch_")) and
            symbol not in {"sr_resume", "sr_svc", "sr_setjmp"} for symbol in stubs):
@@ -128,7 +144,7 @@ def main() -> int:
     source = args.output_dir / "intercepts.S"
     response = args.output_dir / "objects.rsp"
     output = args.output_dir / "product-intercept.so"
-    source.write_text(stub_source(stubs), encoding="utf-8")
+    source.write_text(stub_source(stubs, region_policy=region_policy), encoding="utf-8")
     response.write_text(
         "\n".join(str(path.resolve()) for path in objects) + "\n",
         encoding="utf-8",
@@ -192,6 +208,7 @@ def main() -> int:
         "seconds": round(elapsed, 6),
     }
     write_json(args.output_dir / "link-summary.json", summary)
+    cache.report(reporter, hit=False, publication=cache.publish(args.output_dir))
     report(reporter, phase="complete", progress=100.0,
            items_completed=1, items_total=1)
     print(

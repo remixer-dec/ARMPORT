@@ -16,7 +16,7 @@ ${TC}aarch64-linux-android24-clang++ -std=c++17 -O2 -fPIC -fno-exceptions -fno-r
   -fuse-ld=lld -static-libstdc++ -shared -Wl,--no-undefined -Wl,--exclude-libs,ALL \
   -Wl,--version-script=host-exports.map \
   -Wl,-z,separate-loadable-segments,-z,max-page-size=65536,-z,common-page-size=65536 \
-  sr_mod_launcher.cpp sr_mod_compat.cpp sr_mod_game_call.cpp sr_mod_patch.cpp sr_mod_memory.cpp sr_mod_new.cpp sr_mod_native_stack.S sr_mod_handle.cpp \
+  sr_mod_launcher.cpp sr_mod_compat.cpp sr_mod_game_call.cpp sr_mod_patch.cpp sr_mod_memory.cpp sr_mod_new.cpp sr_mod_handle.cpp \
   modframework/runtime.cpp modframework/elf_loader.cpp modframework/policy.cpp modframework/text_template.cpp modframework/jni_bridge.cpp \
   modding/hooks.cpp modding/callbacks.cpp native_mods.cpp cohort_registry.cpp $OBJS sr_hook.o sr_hook_trampoline.o sr_mod_code_map.o \
   -L/workspace/armport-android-remote-worker/m1p-variant/libraries -L/workspace/android-mod-starter-inputs/jniLibs -lmbtextures -lbytehook -lshadowhook -llog -lEGL -lGLESv3 -landroid -lz -ldl \

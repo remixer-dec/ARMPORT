@@ -12,6 +12,7 @@ from armport.progress_reporting import ProgressReporter
 from armport.sr_contract import get_sr_contract
 from armport.sr_function import EmitLibrary
 from armport.sr_verify_struct import verify_structural_library
+from armport.sr_static_stage_cache import StaticStageCache, STRUCTURAL_FILES, structural_inputs
 
 
 DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
@@ -26,6 +27,7 @@ def main() -> int:
     parser.add_argument("--ownership", type=Path, required=True)
     parser.add_argument("--emit-library", type=Path, required=True)
     parser.add_argument("--f-tier", type=Path)
+    parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
     parser.add_argument(
         "--progress-server",
@@ -35,6 +37,8 @@ def main() -> int:
         "--remote-progress", action=argparse.BooleanOptionalAction, default=True,
     )
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error('--workers must be positive')
     bases = {
         item["name"]: int(item["base"])
         for item in get_sr_contract()["window"]["guest_images"]
@@ -46,16 +50,27 @@ def main() -> int:
     reporter = ProgressReporter(
         script_name="sr-structural-verify", server=args.progress_server,
     ) if args.remote_progress else None
-    summary = verify_structural_library(
-        EmitLibrary(
-            args.library, args.source, args.packets, args.census,
-            bases[args.library], args.ownership,
-        ),
-        args.emit_library,
-        args.output_dir,
-        f_tier=args.f_tier,
-        progress_callback=None if reporter is None else reporter.report,
-    )
+    if reporter is not None:
+        reporter.report(stage='sr-b2-structural', phase='bind persistent cache inputs', progress=0)
+    cache = StaticStageCache(stage='sr-b2-structural', parameters=dict(library=args.library),
+        inputs=structural_inputs(args), script=Path(__file__), files=STRUCTURAL_FILES,
+        summary='sr-b2-summary.json', decision='PASS')
+    summary = cache.restore(args.output_dir)
+    hit = summary is not None
+    if summary is None:
+        summary = verify_structural_library(
+            EmitLibrary(
+                args.library, args.source, args.packets, args.census,
+                bases[args.library], args.ownership,
+            ),
+            args.emit_library,
+            args.output_dir,
+            f_tier=args.f_tier,
+            workers=args.workers,
+            progress_callback=None if reporter is None else reporter.report,
+        )
+    publication = None if hit else cache.publish(args.output_dir)
+    cache.report(reporter, hit=hit, publication=publication)
     promotion = summary["promotion"]
     print(
         f"sr-b2={summary['decision']} library={summary['library']} "

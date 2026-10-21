@@ -1,23 +1,109 @@
 #!/usr/bin/env python3
-"""Write the compact instruction map the mod patch layer embeds ("SRCM" v1).
+"""Write the compact instruction map the mod patch layer embeds ("SRCM").
 
 Input: the product's offline symbolizer map (sr-map-<build>.json.gz). Output:
 header, A32 runs (guest, count, host offset, first length index, function),
 per-instruction host lengths in words (u8, 0 = long table), long lengths and
-Thumb extents (code that byte patches must not treat as data).
+Thumb extents (code that byte patches must not treat as data). Region maps
+retain v2/v3 compatibility; v4 explicitly bounds outlined cold PC bodies and
+binds each one to its region-entry guard.
 """
 import argparse
 import gzip
 import json
 import struct
 from pathlib import Path
+from armport.errors import InputError
 
 
 def build(map_path, library):
     data = json.load(gzip.open(map_path))
     lib = next(row for row in data['libraries'] if row['library'] == library)
+    if lib.get('address_basis') != 'linked_elf_virtual_address':
+        raise ValueError('SR_MOD_CODE_MAP_LINKED_IMAGE_REQUIRED')
+    return build_rows(lib['instructions'], engine_lowering=lib.get('engine_lowering'),
+        scoped_regions=any(row.get('engine_region', {}).get('outlined') is True
+                           for row in lib['instructions']))
+
+
+def build_rows(instructions, *, engine_lowering=None, scoped_regions=False):
+    """Encode linked rows; opt into v3 to invalidate only patched regions."""
     functions, runs, lengths, longs, thumb = {}, [], bytearray(), [], []
-    rows = sorted(lib['instructions'], key=lambda row: row['guest_pc'])
+    rows = sorted(instructions, key=lambda row: row['guest_pc'])
+    lowered = [row for row in rows if 'engine_lowering' in row]
+    version = engine_lowering.get('version') if isinstance(engine_lowering, dict) else None
+    region_mode = version == 'region-v2'
+    if lowered or engine_lowering is not None:
+        contract = {
+            'schema': 'armport_instruction_v2_pc_local_v1',
+            'pc_bodies_independent': True,
+            'source_pc_boundaries': True,
+            'shared_state': 'none',
+        }
+        if region_mode:
+            contract = dict(schema='armport_patchable_regions_v1', pc_bodies_independent=False,
+                cold_pc_bodies_independent=True, source_pc_boundaries=True,
+                shared_state='signal-described-fp-lanes', patch_policy='deoptimize-all-regions')
+        if (not isinstance(engine_lowering, dict)
+                or version not in {'instruction-v2', 'region-v2'}
+                or engine_lowering.get('contract') != contract
+                or engine_lowering.get('changed_pc_copies') != len(lowered)
+                or any(not isinstance(row['engine_lowering'], dict)
+                       or row['engine_lowering'].get('version') != version
+                       or 'retained-status-batch' in row['engine_lowering'].get('rules', ())
+                       for row in lowered)
+                or any('fp_status_batch' in row for row in rows)):
+            raise ValueError('SR_MOD_CODE_MAP_ENGINE_CONTRACT_REQUIRED: region bodies are not independent PCs')
+    region_entries = {}
+    if scoped_regions and region_mode:
+        for row in rows:
+            region = row.get('engine_region')
+            if region is not None:
+                if type(row.get('rva')) is not int:
+                    raise ValueError('SR_MOD_CODE_MAP_REGION_RVA_REQUIRED')
+                if row['rva'] == region['entry_rva']:
+                    key = (row['function'], region['entry_rva'])
+                    if key in region_entries:
+                        raise ValueError('SR_MOD_CODE_MAP_DUPLICATE_REGION_ENTRY')
+                    region_entries[key] = row
+    cold = []
+    outlined = any(row.get('engine_region', {}).get('outlined') is True for row in rows)
+    if outlined and not scoped_regions:
+        raise ValueError('SR_MOD_CODE_MAP_OUTLINED_REQUIRES_SCOPED_REGIONS')
+    for row in rows:
+        region = row.get('engine_region')
+        region_rules = {'source-ordered-low-lanes', 'native-simd-expression', 'atomic-simd-dag',
+                        'adjacent-memory', 'compare-context-forwarding', 'cached-guest-values'}
+        rules=row.get('engine_lowering', {}).get('rules', ())
+        needs_cold = bool(region_rules.intersection(rules)) or any(
+            rule.startswith('native-intrinsic:') for rule in rules)
+        if needs_cold != (region is not None):
+            raise ValueError('SR_MOD_CODE_MAP_COLD_ENTRY_REQUIRED')
+        if region is None:
+            continue
+        offset = region.get('cold_offset') if isinstance(region, dict) else None
+        from armport.sr_engine_observation import cold_extent
+        try:
+            cold_start, cold_end = cold_extent(row)
+            valid_cold = True
+        except (InputError, ValueError, TypeError, KeyError):
+            valid_cold = False
+        if not region_mode or not valid_cold:
+            raise ValueError('SR_MOD_CODE_MAP_INVALID_COLD_ENTRY')
+        if row['isa'] == 'A32':
+            item = (row['guest_pc'], cold_start)
+            if outlined:
+                item += (cold_end,)
+            if scoped_regions:
+                first = region_entries.get((row['function'], region.get('entry_rva')))
+                if (first is None or first['engine_region']['last_rva'] != region.get('last_rva')
+                        or not first['rva'] <= row['rva'] <= region['last_rva']
+                        or row['guest_pc']-row['rva'] != first['guest_pc']-first['rva']
+                        or first['engine_region']['cold_offset'] < 16):
+                    raise ValueError('SR_MOD_CODE_MAP_REGION_ENTRY_REQUIRED')
+                item += (first['host_start']+12,
+                         first['host_start']+first['engine_region']['cold_offset'])
+            cold.append(item)
     previous = None
     for row in rows:
         if row['isa'] != 'A32':
@@ -44,11 +130,14 @@ def build(map_path, library):
             lengths.append(words)
         previous = row
     lengths += b'\0' * (-len(lengths) % 4)
-    blob = struct.pack('<6I', 0x4d435253, 1, len(runs), len(lengths), len(longs), len(functions))
+    blob = struct.pack('<6I', 0x4d435253, 4 if outlined else 3 if region_mode and scoped_regions else 2 if region_mode else 1, len(runs), len(lengths), len(longs), len(functions))
+    if region_mode:
+        blob += struct.pack('<2I', len(thumb), len(cold))
     blob += b''.join(struct.pack('<5I', *run) for run in runs)
     blob += bytes(lengths)
     blob += b''.join(struct.pack('<2I', *item) for item in longs)
     blob += b''.join(struct.pack('<2I', *item) for item in thumb)
+    blob += b''.join(struct.pack('<5I' if outlined else '<4I' if scoped_regions else '<2I', *item) for item in cold)
     return blob, dict(runs=len(runs), instructions=sum(run[1] for run in runs), thumb_ranges=len(thumb),
                       long_lengths=len(longs), bytes=len(blob))
 

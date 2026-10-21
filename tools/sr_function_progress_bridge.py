@@ -73,10 +73,17 @@ def bridge(runs, total, reporter):
             done, decision = snapshot(runs[current],records,total)
             phase = ('run failed' if decision=='FAIL' else 'run complete; canonical gate pending'
                      if decision=='PASS' else 'completed shards; canonical merge pending')
-            sent=reporter.report(stage='sr-b3-pilot',phase=phase,
-                stage_current=done,stage_total=total,progress=100*done/total,
-                total_progress_all_tasks=100*(current*total+done)/(len(runs)*total),
-                uptime=time.monotonic()-started)
+            task_progress=100*(current*total+done)/(len(runs)*total)
+            # Do not publish a permanently uninformative 0/total event while
+            # the first shard is still starting. The first completed shard or
+            # terminal result establishes a measured current-task bar.
+            sent=False
+            if task_progress > 0 or decision is not None:
+                sent=reporter.report(stage='sr-b3-pilot',phase=phase,
+                    stage_current=done,stage_total=total,progress=100*done/total,
+                    task_progress=task_progress,
+                    total_progress_all_tasks=task_progress,
+                    uptime=time.monotonic()-started)
             if sent and not published:
                 print(f'tracker_bridge=CONNECTED completed_shards={done}/{total}',flush=True)
                 published=True

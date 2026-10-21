@@ -25,6 +25,7 @@ def inspect_layout(path):
         if len(header) != 176:
             raise ValueError('O1_RUNTIME_TABLE_ABI_UNSUPPORTED')
         count = struct.unpack_from('<I', header, 128)[0]
+        map_format = struct.unpack_from('<I', header, 132)[0]
         labels = ['dispatch', 'functions', 'host_map', 'ranges', 'images', 'libraries', 'dependencies']
         ordered = sorted((symbols['sr_library_tables_' + name]['st_value'], name)
                          for name in labels if 'sr_library_tables_' + name in symbols)
@@ -35,8 +36,19 @@ def inspect_layout(path):
             if label == 'header':
                 size = root['st_size']
             elif label == 'host_map':
-                size = count * 16
-                if index + 1 == len(ordered) or address + size != ordered[index + 1][0]:
+                if map_format == 0:
+                    size = count * 16
+                elif map_format == 1:
+                    from armport.sr_pc_map import HEADER, MAGIC
+                    at = address-section['sh_addr']
+                    h = HEADER.unpack_from(section.data(),at)
+                    if h[0] != MAGIC or h[1] != 1 or h[2] != count:
+                        raise ValueError('O1_HOST_MAP_HEADER_DIFFERS')
+                    size = h[4]
+                else:
+                    raise ValueError('O1_HOST_MAP_FORMAT_UNSUPPORTED')
+                if (index + 1 == len(ordered) or
+                        (address + size + 7) // 8 * 8 != ordered[index + 1][0]):
                     raise ValueError('O1_HOST_MAP_EXTENT_DIFFERS')
             else:
                 end = ordered[index + 1][0] if index + 1 < len(ordered) else address
