@@ -14,6 +14,10 @@ from armport.sr_hook import build_sr_hook_tests
 @unittest.skipUnless(platform.machine() == "aarch64" and shutil.which("gcc"),
                      "the SR-M1 trampoline gate runs on native AArch64 with gcc")
 class SrHookTrampolineTests(unittest.TestCase):
+    def test_pending_status_crosses_guest_edges_and_observes_at_every_hook_backend(self):
+        completed = self.run_case('status_boundaries')
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.temporary = tempfile.TemporaryDirectory(prefix="sr-m1-")
@@ -31,9 +35,35 @@ class SrHookTrampolineTests(unittest.TestCase):
         completed = self.run_case("hooks")
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
+    def test_stack_spans_validate_full_ranges_and_nearest_shadow(self) -> None:
+        completed = self.run_case("stack_spans")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_typed_stack_restores_words_across_real_nested_guest_calls(self) -> None:
+        completed = self.run_case("typed_stack")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn('typed_stack=PASS', completed.stdout)
+
+    def test_typed_stack_restore_rechecks_permissions_after_native_call(self) -> None:
+        completed = self.run_case("stack_restore_denied")
+        self.assertEqual(completed.returncode, -signal.SIGABRT, completed.stderr)
+
     def test_nested_chain_on_four_threads(self) -> None:
         completed = self.run_case("threads")
         self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_direct_hook_handles_declines_chains_and_uses_far_island(self) -> None:
+        completed = self.run_case("direct")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_leaf_hook_keeps_caller_state_and_reads_stack_arguments(self) -> None:
+        completed = self.run_case("leaf")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_hook_cost_benchmark_runs(self) -> None:
+        completed = self.run_case("bench")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("direct, handled", completed.stdout)
 
     def test_external_backend_preserves_arm32_contract_and_restores_entry(self) -> None:
         completed = self.run_case("external_backend")

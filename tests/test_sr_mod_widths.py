@@ -127,7 +127,19 @@ class SrModWidthTests(unittest.TestCase):
             folder = Path(temporary); source = folder/'test.cpp'; binary = folder/'test'
             source.write_text(companion_source(plan)+'\n'+(REPO/'native/sr_hook/tests/mod_width_abi_tests.inc').read_text())
             include = ['-I'+str(REPO/'native/sr_hook'), '-I'+str(REPO/'native/sr_runtime'),
+                       '-I'+str(REPO/'native/sr_hook/tests'),
                        '-I/workspace/android-mod-starter/src/app/src/main/cpp']
+            built = subprocess.run(['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', *include,
+                str(source), '/workspace/android-mod-starter/src/app/src/main/cpp/modding/callbacks.cpp',
+                '-o', str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(built.returncode, 0, built.stderr[-4000:])
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+            self.assertIn('source_width_abi=PASS', result.stdout)
+            for hook in plan['hooks']:
+                hook['registration_method'] = 'hook_built_in_filter'
+            source.write_text(companion_source(plan)+'\n#define TEST_FILTER_REGISTRATION\n'+
+                              (REPO/'native/sr_hook/tests/mod_width_abi_tests.inc').read_text())
             built = subprocess.run(['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', *include,
                 str(source), '/workspace/android-mod-starter/src/app/src/main/cpp/modding/callbacks.cpp',
                 '-o', str(binary)], capture_output=True, text=True, timeout=30)

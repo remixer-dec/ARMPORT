@@ -17,6 +17,7 @@ from armport.sr_function import (
     _FunctionEmitter,
     _Pc,
     _Resolver,
+    _relax_cold_conditional_branches,
     product_registry,
     run_sr_emit,
     template_identity_hash,
@@ -24,16 +25,42 @@ from armport.sr_function import (
     load_library_functions,
     attach_landing_pads,
 )
-from armport.sr_template_core import TemplateContext, TemplateInstance, TemplateResult
+from armport.sr_template_core import TemplateContext, TemplateInstance, TemplateResult, trap_immediate
 from armport.sr_templates_ctl import control_template
 from armport.sr_decode import decode
 from armport.sr_call_idioms import bind_source_indirect_calls, reject_source_call_entry_joins
-from armport.sr_jump_tables import bind_source_jump_tables
+from armport.sr_jump_tables import bind_source_jump_tables, balanced_jump_dispatch
+from armport.errors import InputError
 from elftools.elf.elffile import ELFFile
 from unicorn import Uc, UcError, UC_HOOK_CODE, UC_ARCH_ARM, UC_ARCH_ARM64, UC_MODE_ARM
 from unicorn import arm_const, arm64_const
 
 BASE = 0x1000_0000
+
+
+class ColdBranchRelaxationTests(unittest.TestCase):
+    def test_only_generated_cold_targets_use_inverted_local_skips(self):
+        source = (
+            "tbnz x11, #63, .Lsr_promoted_cold_00001000",
+            "cbz w12, sr_region_cold_00001004",
+            "b.eq .Lsr_promoted_cold_00001008",
+            "cbz w14, .Lsr_dag_cold_0000100c",
+            "cbnz x13, .Lordinary_local_label",
+        )
+        actual, count = _relax_cold_conditional_branches(source, BASE)
+        self.assertEqual(count, 4)
+        self.assertEqual(actual[:3], [
+            "tbz x11, #63, .Lsr_far_cold_skip_10000000_000000",
+            "b .Lsr_promoted_cold_00001000",
+            ".Lsr_far_cold_skip_10000000_000000:",
+        ])
+        self.assertEqual(actual[3:6], [
+            "cbnz w12, .Lsr_far_cold_skip_10000000_000001",
+            "b sr_region_cold_00001004",
+            ".Lsr_far_cold_skip_10000000_000001:",
+        ])
+        self.assertIn("b .Lsr_dag_cold_0000100c", actual)
+        self.assertEqual(actual[-1], source[-1])
 
 
 def _word(value: int) -> bytes:
@@ -147,6 +174,23 @@ class TransferRuleTests(unittest.TestCase):
         self.assertEqual(sum(line.startswith("cbz w13") for line in lines), 2)
         self.assertTrue(lines[-1].startswith("b .Lsr_trap_sr_jt_range"))
 
+    def test_large_jump_table_is_balanced_deterministic_and_flag_free(self):
+        owner = _inline_switch(0x1000, maximum=31)
+        self.assertEqual(bind_source_jump_tables([owner]), 1)
+        resolver = _Resolver(self.library, [owner], {}, {})
+        resolver.build()
+        emitter = _FunctionEmitter(resolver, owner, {}, product_registry(), self.contract)
+        targets = owner.jump_tables[0x1004]
+        lines = emitter.jump_table(owner.pcs[1], BASE + 0x1004, targets)
+        self.assertEqual(lines, emitter.jump_table(
+            owner.pcs[1], BASE + 0x1004, (*reversed(targets), *targets)))
+        self.assertEqual(sum(line.startswith('b .Lg_') for line in lines), len(targets))
+        self.assertTrue(any(line.startswith('tbnz x13, #63,') for line in lines))
+        self.assertFalse(any(line.startswith(('cmp ', 'tst ', 'subs ', 'msr ', 'mrs '))
+                             for line in lines))
+        with self.assertRaisesRegex(InputError, 'SR_EMIT_JUMP_TABLE'):
+            emitter.jump_table(owner.pcs[1], BASE + 0x1004, (*targets, 0x9000))
+
     def test_unknown_return_requires_exact_activation_address_and_cleans_catch(self) -> None:
         self.fn0.returns.clear()
         self.fn0.catch_pads[0x1008] = 'lsda'
@@ -226,6 +270,100 @@ class TransferRuleTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('aarch64-linux-gnu-as'), 'AArch64 assembler required')
 class CoalescedReturnExecutionTests(unittest.TestCase):
+    def test_balanced_dispatch_scales_to_large_tables_without_short_branch_overflow(self):
+        from armport.sr_target_exec import assemble_template
+
+        for count in (9, 950, 4097):
+            destinations = [(0x70000001 + i * 0x1000, i * 4) for i in range(count)]
+            lines = list(balanced_jump_dispatch(destinations, prefix='.Ltree', failure='.Lbad'))
+            for index, (_, rva) in enumerate(destinations):
+                lines += [f'.Lg_{rva:08x}:', f'movz w0, #{index}', 'b .Ldone']
+            lines += ['.Lbad:', f"brk #{trap_immediate('SR_JT_RANGE', get_sr_contract())}",
+                      '.Ldone:']
+            assembled = assemble_template(TemplateResult(lines=tuple(lines)))
+            chosen = range(count) if count <= 950 else (0, 1, count // 2, count - 2, count - 1)
+            for index in chosen:
+                target = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+                target.mem_map(0x10000, (len(assembled.code) + 4095) & ~4095)
+                target.mem_write(0x10000, assembled.code)
+                target.reg_write(arm64_const.UC_ARM64_REG_X16, destinations[index][0])
+                nzcv = (index % 16) << 28
+                target.reg_write(arm64_const.UC_ARM64_REG_NZCV, nzcv)
+                visited = []
+                target.hook_add(UC_HOOK_CODE, lambda uc, pc, size, user: visited.append(pc))
+                target.emu_start(0x10000, 0x10000 + assembled.template_size, count=200)
+                self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_PC),
+                                 0x10000 + assembled.template_size)
+                self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_W0), index)
+                self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_NZCV), nzcv)
+                self.assertLessEqual(len(visited), 7 * count.bit_length() + 3)
+
+    def test_large_source_jump_table_matches_arm(self):
+        for register, maximum, start in ((0, 8, 0x1000), (2, 31, 0x2600)):
+            owner = _inline_switch(start, register, maximum)
+            self.assertEqual(bind_source_jump_tables([owner]), 1)
+            resolver = _Resolver(self.library_for_calls(), [owner], {}, {})
+            resolver.build()
+            text, symbols = self.assemble([owner], resolver)
+            for index in (*range(maximum + 1), maximum + 1, 0xffffffff):
+                inputs = [0x76543210 + i for i in range(13)]
+                inputs[register] = index
+                self.compare_arm([owner], start, text, symbols, inputs)
+
+    def test_large_sparse_jump_table_preserves_flags_and_rejects_near_misses(self):
+        for image_base, thumb in ((BASE, False), (BASE, True),
+                                  (0x7fffe000, False), (0xffffe000, False),
+                                  (0xffffe000, True)):
+            targets = [0x1100 + i * 0x100 for i in range(17)]
+            isa, size, mode = ('T16', 2, 'thumb') if thumb else ('A32', 4, 'arm')
+            bx = bytes.fromhex('0047') if thumb else _word(0xe12fff10)
+            ret = bytes.fromhex('7047') if thumb else _word(0xe12fff1e)
+            pcs = [_Pc(0x1000, isa, size, bx, None, 'owned_packet')]
+            for index, target in enumerate(targets):
+                move = (0x2100 | index).to_bytes(2, 'little') if thumb else _word(0xe3a01000 | index)
+                pcs += [_Pc(target, isa, size, move, None, 'owned_packet'),
+                        _Pc(target + size, isa, size, ret, None, 'owned_packet')]
+            owner = _Function(0, 'sparse', 'sparse', 0x1000, mode, pcs,
+                [(0x1000, mode, 'primary_function_entry')],
+                returns={target + size for target in targets},
+                jump_tables={0x1000: tuple(reversed(targets)) + (targets[0],)})
+            library = EmitLibrary('fixture', Path('x'), Path('x'), Path('x'), image_base)
+            resolver = _Resolver(library, [owner], {}, {})
+            resolver.build()
+            text, symbols = self.assemble([owner], resolver, handler_rvas=targets)
+            branches = []
+            for nzcv in range(16):
+                for rva in targets:
+                    target = self.target(text)
+                    destination = ((image_base + rva) & 0xffffffff) | int(thumb)
+                    target.reg_write(arm64_const.UC_ARM64_REG_X0, destination)
+                    target.reg_write(arm64_const.UC_ARM64_REG_NZCV, nzcv << 28)
+                    seen = []
+                    def stop_at_handler(uc, pc, size, user):
+                        if pc == symbols[f'handler_{rva:x}']:
+                            uc.emu_stop()
+                        seen.append(pc)
+                    target.hook_add(UC_HOOK_CODE, stop_at_handler)
+                    target.emu_start(symbols[f'sr_f_{(image_base + 0x1000) & 0xffffffff:08x}'],
+                                     symbols['finish'], count=200)
+                    self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_PC),
+                                     symbols[f'handler_{rva:x}'])
+                    self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_NZCV), nzcv << 28)
+                    branches.append(len(seen))
+            self.assertLess(max(branches), 50)
+            for destination in ((image_base + targets[0] - 4) & 0xffffffff,
+                                (image_base + targets[-1] + 4) & 0xffffffff,
+                                (image_base + targets[3] + 4) & 0xffffffff,
+                                ((image_base + targets[5]) & 0xffffffff) | int(not thumb)):
+                target = self.target(text)
+                target.reg_write(arm64_const.UC_ARM64_REG_X0, destination)
+                with self.assertRaises(UcError):
+                    target.emu_start(symbols[f'sr_f_{(image_base + 0x1000) & 0xffffffff:08x}'],
+                                     symbols['finish'], count=200)
+                trapped_pc = target.reg_read(arm64_const.UC_ARM64_REG_PC)
+                immediate = (int.from_bytes(target.mem_read(trapped_pc, 4), 'little') >> 5) & 0xffff
+                self.assertEqual(immediate, trap_immediate('SR_JT_RANGE', get_sr_contract()))
+
     def test_source_owned_inline_jump_table_matches_arm(self):
         for register,maximum in ((0,0),(2,1),(12,3)):
             for start in (0x1000,0x2600):
@@ -302,7 +440,7 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
                              'trap:SR_ISA_MISMATCH' if wrong_isa else 'trap:SR_UNOWNED')
             self.assertIn('b .Lsr_trap_',emitted.text)
 
-    def assemble(self, functions, resolver):
+    def assemble(self, functions, resolver, *, handler_rvas=()):
         census = {}
         for f in functions:
             for pc in f.pcs:
@@ -318,8 +456,12 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
             objects = []
             for i, emitter in enumerate(emitters):
                 source = root/f'{i}.s'; obj = root/f'{i}.o'
-                source.write_text(_FunctionEmitter(resolver,functions[i],census,
-                    product_registry(),get_sr_contract()).emit().text)
+                assembly = _FunctionEmitter(resolver,functions[i],census,
+                    product_registry(),get_sr_contract()).emit().text
+                for rva in handler_rvas:
+                    assembly = assembly.replace(f'.Lg_{rva:08x}:',
+                        f'.globl handler_{rva:x}\nhandler_{rva:x}:\n.Lg_{rva:08x}:')
+                source.write_text(assembly)
                 built = subprocess.run(['aarch64-linux-gnu-as','-o',str(obj),str(source)],
                                        capture_output=True, text=True)
                 self.assertEqual(built.returncode,0,built.stderr)
@@ -675,7 +817,7 @@ class ProgressReportingTests(unittest.TestCase):
                     libraries, Path(temporary) / "out", progress_callback=events.append,
                 )
         self.assertEqual(report["decision"], "PASS")
-        library_events = [event for event in events if event.get("phase") == "assemble"]
+        library_events = [event for event in events if event.get("phase", "").endswith(": assemble")]
         self.assertEqual([event["total_progress_all_tasks"] for event in library_events],
                          [25.0, 75.0])
         self.assertEqual(events[-1]["progress"], 100.0)

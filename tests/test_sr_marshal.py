@@ -82,7 +82,7 @@ class SrMarshalTests(unittest.TestCase):
 #include <errno.h>
 #include <string.h>
 static unsigned char memory[1024];
-static unsigned calls, probes; static int synced;
+static unsigned calls, probes; static int synced=0x12345;
 int sr_rt_window_readable(uint32_t a,uint32_t n) { return a <= 1024 && n <= 1024-a; }
 void *sr_rt_marshal_guest_pointer(struct sr_marshal_frame *f,uint32_t a,int w,int s) {
  (void)w;(void)s; if (!a) return 0;
@@ -109,7 +109,7 @@ void sr_marshal_hostcall_glFramebufferTexture2D(struct sr_marshal_frame *);
 int main(void) {
  struct sr_marshal_frame f={.core={0x0de1,UINT32_MAX,0x1907,512},.guest_sp=128,.window=memory};
  uint32_t stack[]={256,0,0x1907,0x8363,600}; memcpy(memory+128,stack,sizeof(stack));
- sr_marshal_hostcall_glTexImage2D(&f); assert(!f.status && calls==1 && probes==1 && synced==EAGAIN && errno==EAGAIN);
+ sr_marshal_hostcall_glTexImage2D(&f); assert(!f.status && calls==1 && probes==1 && synced==0x12345 && errno==EAGAIN);
  stack[4]=0; memcpy(memory+128,stack,sizeof(stack));
  sr_marshal_hostcall_glTexImage2D(&f); assert(calls==2 && probes==2);
  f.guest_sp=1022; sr_marshal_hostcall_glTexImage2D(&f);
@@ -117,7 +117,7 @@ int main(void) {
  f=(struct sr_marshal_frame){.core={0x8d40,0x8ce0,0x0de1,0xfedcba98},.guest_sp=128,.window=memory};
  stack[0]=(uint32_t)-3; memcpy(memory+128,stack,4);
  sr_marshal_hostcall_glFramebufferTexture2D(&f);
- assert(!f.status && calls==3 && probes==3 && synced==EINTR && errno==EINTR);
+ assert(!f.status && calls==3 && probes==3 && synced==0x12345 && errno==EINTR);
  return 0;
 }
 '''

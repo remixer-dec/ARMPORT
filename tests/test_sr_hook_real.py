@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import platform
+import re
 import shutil
 import tempfile
 import unittest
@@ -33,12 +34,17 @@ class SrHookRealFunctionTests(unittest.TestCase):
 
     def test_trampoline_that_drops_v4_v5_fails_the_probe(self) -> None:
         text = TRAMPOLINE.read_text()
-        restore = "    ldp q4, q5, [sp, #48]\n    ldp q6, q7, [sp, #80]\n    lsr x1, x0, #32\n"
-        self.assertIn(restore, text)
+        # Mutate the restored register, independently of whether the backend
+        # pairs the reload with q5. Keep the mutation inside ordinary entry.
+        start = text.index('sr_hook_entry_common:')
+        end = text.index('    .size sr_hook_entry_common', start)
+        body = text[start:end]
+        broken, removed = re.subn(r'^    ld(?:r q4|p q4, q5), \[sp, #48\]\n', '',
+                                  body, flags=re.MULTILINE)
+        self.assertEqual(removed, 1, 'ordinary hook must restore q4 exactly once')
         with tempfile.TemporaryDirectory(prefix="sr-m1-mutant-") as temporary:
             mutant = Path(temporary) / "mutant.S"
-            mutant.write_text(text.replace(restore, restore.replace(
-                "    ldp q4, q5, [sp, #48]\n", ""), 1))
+            mutant.write_text(text[:start]+broken+text[end:])
             gate = Path(temporary) / "gate"
             build_sr_m1_real_gate(EMIT, self.image, gate, trampoline=mutant)
             report = run_sr_m1_real_gate(gate)

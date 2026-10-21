@@ -39,6 +39,7 @@ extern "C" int __android_log_vprint(int, const char*, const char*, va_list);
         cls.library = cls.root/'libframework-compat-tests.so'
         jobs = [
             [*cls.flags, str(REPO/'native/sr_hook/sr_mod_compat.cpp'),
+             str(REPO/'native/sr_hook/sr_mod_game_call.cpp'),
              str(REPO/'native/sr_hook/sr_mod_memory.cpp'),
              str(REPO/'native/sr_hook/sr_mod_native_stack.S'), str(cpp/'modding/callbacks.cpp'),
              str(REPO/'native/sr_hook/tests/mod_compat_tests.cpp'), '-o', str(cls.binary)],

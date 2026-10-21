@@ -30,6 +30,81 @@ def fixture(namespace='fixture', name='replacement', pointer='void *'):
 
 
 class SrModObjectTests(unittest.TestCase):
+    def test_filter_fallback_uses_typed_chain_and_preserves_direct_registration(self):
+        from armport.sr_mod_types import signature_requests
+        for namespace, name in [('one', 'check'), ('other', 'unrelated')]:
+            source, root = fixture(namespace, name)
+            call = root['inner'][-1]
+            call['inner'][0]['name'] = 'hook_built_in_filter'
+            call['inner'][4:4] = [dict(kind='IntegerLiteral', value='1'),
+                                  dict(kind='IntegerLiteral', value='2')]
+            plan, _ = plan_builtin(source, root, 'mods/builtin/fixture.cpp')
+            self.assertEqual(len(plan['hooks']), 1)
+            self.assertEqual(plan['hooks'][0]['name'], name)
+            self.assertEqual(plan['hooks'][0]['registration_method'], 'hook_built_in_filter')
+            self.assertIn(('function', 'decltype(&'+name+')'), signature_requests(root))
+            method = '_ZN12modframework7Runtime20hook_built_in_filterEPKcS2_mPvPS3_S3_S4_'
+            routes = object_routes(plan, {method, '_Z'+name})
+            self.assertIn((method, 'sr_mod_object_'+namespace+'_bind_filter'), routes)
+            generated = companion_source(plan)
+            self.assertIn('runtime->hook_built_in_filter(owner, library, offset, direct, direct_original,', generated)
+            self.assertIn('reinterpret_cast<void*>(&Hook0::entry), &Hook0::previous_raw)', generated)
+            self.assertIn('Hook0::previous_raw ? reinterpret_cast<void*>(&Hook0::previous)', generated)
+            self.assertNotIn('runtime->hook_built_in_function', generated)
+            with self.assertRaisesRegex(ModObjectError, 'NATIVE_FRAMEWORK_METHOD_CONTRACT'):
+                object_routes(plan, {method.replace('S2_m', 'S2_j'), '_Z'+name})
+            call['inner'].pop()
+            with self.assertRaisesRegex(ModObjectError, 'BUILTIN_HOOK_ARGUMENT_CONTRACT'):
+                plan_builtin(source, root, 'mods/builtin/fixture.cpp')
+
+    def test_native_base_arithmetic_preserves_pointer_width(self):
+        # ARM32 erases uintptr_t from the sum's type, while LP64 retains the
+        # native member's width. Changing names/order must not change the rule.
+        for expression, native, expected in (
+            ('owner.base + word', True, 0),
+            ('word + owner.base', True, 0),
+            ('owner.base - word', True, 0),
+            ('owner.base + word', False, 1),
+            ('owner.base - word', False, 1),
+        ):
+            with self.subTest(expression=expression, native=native):
+                source, root = fixture()
+                begin = len(source)
+                text = 'reinterpret_cast<void*>('+expression+')'
+                source += text.encode()+b';\n'
+                def ranged(kind, content, **kwargs):
+                    offset = source.index(content.encode(), begin)
+                    return dict(kind=kind, range=dict(begin=dict(offset=offset),
+                        end=dict(offset=offset+len(content)-1,tokLen=1)), **kwargs)
+                base = ranged('MemberExpr','owner.base',name='base',
+                    type=dict(qualType='uintptr_t' if native else 'uint32_t',desugaredQualType='unsigned int'))
+                word = ranged('DeclRefExpr','word',type=dict(qualType='unsigned int'))
+                operands = [word, base] if expression.startswith('word') else [base, word]
+                operand = ranged('BinaryOperator',expression,opcode='-' if '-' in expression else '+',
+                    type=dict(qualType='unsigned int'),inner=operands)
+                root['inner'].append(ranged('CXXReinterpretCastExpr',text,
+                    type=dict(qualType='void *'),castKind='IntegralToPointer',inner=[operand]))
+                plan, transformed = plan_builtin(source,root,'mods/builtin/fixture.cpp')
+                self.assertEqual(plan['guest_pointer_casts'],expected)
+                if not expected:
+                    self.assertIn(text.encode(),transformed)
+
+    def test_native_arithmetic_does_not_infer_through_narrowing_or_guest_widening(self):
+        from armport.sr_mod_object import integer_pointer_native_width
+        guest = dict(kind='DeclRefExpr',type=dict(qualType='uint32_t',desugaredQualType='unsigned int'))
+        native = dict(kind='MemberExpr',type=dict(qualType='uintptr_t',desugaredQualType='unsigned int'))
+        def binary(left,right,opcode='+'):
+            return dict(kind='BinaryOperator',opcode=opcode,type=dict(qualType='unsigned int'),inner=[left,right])
+        self.assertTrue(integer_pointer_native_width(binary(binary(native,guest),guest,'-')))
+        for kind in ('CXXStaticCastExpr','CStyleCastExpr','CXXFunctionalCastExpr'):
+            narrowed = dict(kind=kind,castKind='IntegralCast',
+                type=dict(qualType='uint32_t',desugaredQualType='unsigned int'),inner=[native])
+            widened = dict(kind=kind,castKind='IntegralCast',
+                type=dict(qualType='uintptr_t',desugaredQualType='unsigned int'),inner=[guest])
+            self.assertFalse(integer_pointer_native_width(binary(narrowed,guest)))
+            self.assertFalse(integer_pointer_native_width(binary(widened,guest)))
+        self.assertFalse(integer_pointer_native_width(binary(native,guest,'==')))
+
     def test_integral_widening_preserves_game_address_width(self):
         for kind, spelling, expression in (
             ('CXXStaticCastExpr', 'std::uintptr_t', 'static_cast<std::uintptr_t>(word)'),
@@ -97,8 +172,7 @@ class SrModObjectTests(unittest.TestCase):
                 inner=[dict(kind='CXXNullPtrLiteralExpr')])
             root['inner'].append(variable)
             _, transformed = plan_builtin(source, root, 'mods/builtin/fixture.cpp')
-            self.assertIn(b'void * context = PLATFORM_NULL;' if declaration.startswith(b'auto')
-                          else declaration.strip(), transformed)
+            self.assertIn(declaration.strip(), transformed)
             variable['range']['begin'] = dict(spellingLoc={'file': 'platform.h', 'offset': 0},
                                               expansionLoc={'offset': begin})
             with self.assertRaisesRegex(ModObjectError, 'SOURCE_RANGE_NOT_OWNED'):
@@ -137,8 +211,10 @@ class SrModObjectTests(unittest.TestCase):
 
     def test_mutating_or_escaping_registration_wrapper_rejects(self):
         source, root = self.wrapper_fixture()
-        root['inner'][-2]['inner'][-1]['inner'].insert(0, dict(kind='BinaryOperator', opcode='='))
-        with self.assertRaisesRegex(ModObjectError, 'TRANSPARENT_HOOK_WRAPPER'):
+        parameter = root['inner'][-2]['inner'][0]
+        root['inner'][-2]['inner'][-1]['inner'].insert(0, dict(kind='BinaryOperator', opcode='=', inner=[
+            dict(kind='DeclRefExpr', referencedDecl=parameter), dict(kind='CXXNullPtrLiteralExpr')]))
+        with self.assertRaisesRegex(ModObjectError, 'UNCHANGED_NONESCAPING_HOOK_PARAMETERS_REQUIRED'):
             plan_builtin(source, root, 'mods/builtin/fixture.cpp')
         source, root = self.wrapper_fixture()
         root['inner'].append(dict(kind='DeclRefExpr', referencedDecl={'kind': 'FunctionDecl', 'id': 'wrapper'}))
@@ -154,8 +230,9 @@ class SrModObjectTests(unittest.TestCase):
         caller['inner'][0]['inner'][0]['referencedDecl']['kind'] = 'CXXMethodDecl'
         plan, _ = plan_builtin(source, root, 'mods/builtin/fixture.cpp')
         self.assertEqual(len(plan['hooks']), 1)
-        wrapper['inner'][-1]['inner'].insert(0, dict(kind='BinaryOperator', opcode='='))
-        with self.assertRaisesRegex(ModObjectError, 'TRANSPARENT_HOOK_WRAPPER_REQUIRED'):
+        wrapper['inner'][-1]['inner'].insert(0, dict(kind='BinaryOperator', opcode='=', inner=[
+            dict(kind='DeclRefExpr', referencedDecl=wrapper['inner'][0]), dict(kind='CXXNullPtrLiteralExpr')]))
+        with self.assertRaisesRegex(ModObjectError, 'UNCHANGED_NONESCAPING_HOOK_PARAMETERS_REQUIRED'):
             plan_builtin(source, root, 'mods/builtin/fixture.cpp')
 
     def test_data_only_helper_retains_checked_view_and_distinct_object_symbols(self):
@@ -221,8 +298,10 @@ class SrModObjectTests(unittest.TestCase):
         self.assertTrue(plan['registration_only'])
         self.assertEqual(object_routes(plan,set()),[])
         root['inner'].clear()
-        with self.assertRaisesRegex(ModObjectError,'DISTINCT_TYPED_HOOKS_REQUIRED'):
-            plan_builtin(b'',root,'mods/builtin/import_only.cpp')
+        plan,_=plan_builtin(b'',root,'mods/builtin/import_only.cpp')
+        self.assertTrue(plan['native_only'])
+        self.assertFalse(plan['registration_only'])
+        self.assertEqual(object_routes(plan,set()),[])
 
     def test_explicit_allocations_route_to_guest_heap(self):
         source,root=fixture()
@@ -300,7 +379,9 @@ class SrModObjectTests(unittest.TestCase):
         import json
         _, root = fixture()
         roots = compiler_roots('Dumping fixture:\n'+json.dumps(root))
-        self.assertIs(source_root(roots, 'mods/builtin/fixture.cpp'), roots[0])
+        selected=source_root(roots, 'mods/builtin/fixture.cpp')
+        self.assertEqual(selected,dict(roots[0],armport_namespace_parent='builtin'))
+        self.assertNotIn('armport_namespace_parent',roots[0])
         with self.assertRaisesRegex(ModObjectError, 'AST_DUMP_EMPTY'):
             compiler_roots('')
         with self.assertRaisesRegex(ModObjectError, 'AST_SOURCE_NAMESPACE_REQUIRED'):

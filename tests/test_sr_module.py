@@ -84,6 +84,64 @@ class SrModuleTableTests(unittest.TestCase):
                         self.assertLess(symbols['translated_trap'],symbols['sr_fixture_text_end'])
                         self.assertGreaterEqual(symbols['native_thunk'],symbols['sr_fixture_text_end'])
 
+    @unittest.skipUnless(shutil.which('aarch64-linux-gnu-as') and shutil.which('aarch64-linux-gnu-ld'),
+                         'AArch64 linker required')
+    def test_only_tail_cortex_a53_erratum_thunk_is_allowed_in_translated_extent(self):
+        from elftools.elf.elffile import ELFFile
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sources = {
+                'begin': '.text\n.global sr_fixture_text_begin\nsr_fixture_text_begin:\n',
+                'translated': '.text\n.global translated_guest, translated_resume\n'
+                             '.hidden translated_guest, translated_resume\n.type translated_guest,%function\n'
+                             'translated_guest: ldr x17,[x16,:lo12:.Lpool]\n'
+                             'translated_resume: ret\n.size translated_guest,.-translated_guest\n'
+                             '.p2align 3\n.Lpool: .xword 0\n',
+                'thunk': '.text\n.local __CortexA53843419_0\n.type __CortexA53843419_0,%function\n'
+                         '__CortexA53843419_0: ldr x17,[x16]\nb translated_resume\n'
+                         '.size __CortexA53843419_0,.-__CortexA53843419_0\n',
+                'bad-thunk': '.text\n.local __CortexA53843419_0\n.type __CortexA53843419_0,%function\n'
+                             '__CortexA53843419_0: ldr x15,[x16]\nb translated_resume\n'
+                             '.size __CortexA53843419_0,.-__CortexA53843419_0\n',
+                'end': '.text\n.global sr_fixture_text_end\nsr_fixture_text_end:\n',
+            }
+            objects = {}
+            for name, source in sources.items():
+                assembly = root/(name+'.S'); assembly.write_text(source)
+                objects[name] = root/(name+'.o')
+                subprocess.run(['aarch64-linux-gnu-as','-o',objects[name],assembly],
+                               check=True,capture_output=True)
+            for name, thunk in [('valid', 'thunk'), ('invalid', 'bad-thunk'), ('forged', 'thunk')]:
+                binary = root/(name+'.so')
+                subprocess.run(['aarch64-linux-gnu-ld','-shared','-o',binary,
+                    objects['begin'],objects['translated'],objects[thunk],objects['end']],
+                    check=True,capture_output=True)
+                with binary.open('rb') as stream:
+                    elf = ELFFile(stream)
+                    symbols = {s.name:s for s in elf.get_section_by_name('.symtab').iter_symbols()}
+                    section = elf.get_section(symbols['translated_guest']['st_shndx'])
+                    guest = symbols['translated_guest']['st_value']
+                    repair = symbols['__CortexA53843419_0']['st_value']
+                    position = lambda address: section['sh_offset']+address-section['sh_addr']
+                    guest_offset, repair_offset = position(guest), position(repair)
+                data = bytearray(binary.read_bytes())
+                # Model LLD's repair: move the relocated LDR to the thunk and
+                # replace its original position with a branch to that thunk.
+                data[repair_offset:repair_offset+4] = data[guest_offset:guest_offset+4]
+                if name == 'invalid':
+                    data[repair_offset] ^= 2  # wrong destination register
+                if name != 'forged':
+                    branch = 0x14000000 | (((repair-guest)//4) & 0x3ffffff)
+                    data[guest_offset:guest_offset+4] = branch.to_bytes(4, 'little')
+                binary.write_bytes(data)
+                with binary.open('rb') as stream:
+                    elf = ELFFile(stream)
+                    if name == 'valid':
+                        _audit_translated_text_bounds(elf,objects['translated'],'fixture')
+                    else:
+                        with self.assertRaisesRegex(InputError,'invalid Cortex-A53 linker thunk'):
+                            _audit_translated_text_bounds(elf,objects['translated'],'fixture')
+
     @unittest.skipUnless(shutil.which('aarch64-linux-gnu-as'), 'AArch64 assembler required')
     def test_runtime_map_uses_actual_host_order_across_guest_images(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -1,9 +1,28 @@
 """Product coordinates retain source ISA tags in the native host binding."""
 import unittest
-from tools.sr_mod_launcher_build import binding_header
+import io
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+from tools.sr_mod_launcher_build import binding_header, freeze_hook_sources
 
 
 class SrModLauncherBindingTests(unittest.TestCase):
+    def test_frozen_hook_bundle_compiles_without_repository_header_fallback(self):
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w') as archive:
+            freeze_hook_sources(archive)
+        data.seek(0)
+        with tempfile.TemporaryDirectory(prefix='sr-hook-source-bundle-') as temporary:
+            root = Path(temporary)
+            with tarfile.open(fileobj=data, mode='r') as archive:
+                archive.extractall(root, filter='data')
+            self.assertTrue((root/'sr_fp_status_asm.h').is_file())
+            result = subprocess.run(['gcc', '-march=armv8-a', '-I', str(root), '-c',
+                str(root/'sr_hook_trampoline.S'), '-o', str(root/'hook.o')], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def plan(self):
         return dict(hook_map_entries=2, guest_image_regions=[dict(offset=0, size=65536, writable=False)])
 

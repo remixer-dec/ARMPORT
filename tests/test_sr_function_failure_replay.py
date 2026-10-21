@@ -2,9 +2,13 @@ import struct
 import unittest
 from types import SimpleNamespace
 
-from tools.sr_function_failure_replay import saved_batch_bindings, saved_input_profile, source_diagnostic_summary
+from tools.sr_function_failure_replay import (saved_batch_bindings, saved_input_profile,
+                                            source_diagnostic_summary, restore_retained_guards,
+                                            owner_guest_base)
 from armport.errors import InputError
 from tools.sr_function_worker_canary import FUNCTION_PAGE, canaries
+from tools.sr_neon_memory_canary import input_batch
+from armport.sr_verify_fn import SrFunctionPage
 
 
 class SavedBatchBindingsTests(unittest.TestCase):
@@ -44,6 +48,33 @@ class SavedBatchBindingsTests(unittest.TestCase):
             saved_batch_bindings(self.encoded[:80], self.candidate)
         with self.assertRaises(ValueError):
             saved_batch_bindings(self.encoded, SimpleNamespace(entry=FUNCTION_PAGE + 4, code_size=4))
+
+    def test_target_discovered_guards_restore_without_changing_canonical_pages(self):
+        from tools.sr_function_worker_canary import HEAP
+        encoded = input_batch(0, bytes.fromhex('1eff2fe1'), 'guard')
+        original = SrFunctionPage(HEAP, None, size=4096)
+        # restore_retained_guards returns the same immutable batch type used
+        # by production; use a tiny dataclass fixture for the retained pages.
+        from dataclasses import dataclass
+        @dataclass(frozen=True)
+        class Batch:
+            pages: tuple
+        restored = restore_retained_guards(Batch((original,)), encoded)
+        self.assertIs(restored.pages[0], original)
+        self.assertEqual(len(restored.pages), 2)
+        self.assertTrue(restored.pages[1].guard)
+        self.assertEqual(restored.pages[1].guest_address, HEAP+4096)
+        with self.assertRaisesRegex(InputError, 'overlaps'):
+            restore_retained_guards(restored, encoded)
+
+    def test_diagnostic_owner_coordinates_bind_non_round_library_base(self):
+        assembly='sr_f_14002340:\nnop\nb .Lg_00002340\n.Lg_00002340:\nret\n'
+        self.assertEqual(owner_guest_base(assembly,0x14002340),0x14000000)
+        for text in (assembly.replace('b .Lg_', 'b .Lunknown_'),
+                     assembly.replace('.Lg_00002340:', '.Lg_00002344:'),
+                     assembly.replace('sr_f_14002340:', 'sr_f_16002340:')):
+            with self.assertRaisesRegex(InputError, 'diagnostic owner'):
+                owner_guest_base(text,0x14002340)
 
     def test_table_and_content_bounds_rejected(self):
         encoded = bytearray(self.encoded)
