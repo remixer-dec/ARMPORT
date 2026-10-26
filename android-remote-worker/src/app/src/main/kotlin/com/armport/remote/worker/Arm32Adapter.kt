@@ -90,10 +90,10 @@ internal object Arm32Adapter {
         input: ByteArray, fixturePath: String, timeoutMs: Int, maximumOutputBytes: Int,
         cancellation: AtomicBoolean,
     ): ByteArray
-    private external fun nativeExecuteFunction(
-        input: ByteArray, fixturePath: String, timeoutMs: Int, maximumOutputBytes: Int,
+    private external fun nativeExecuteFunctionPayload(
+        input: Long, outputLimit: Int, fixturePath: String, timeoutMs: Int,
         cancellation: AtomicBoolean,
-    ): ByteArray
+    ): Long
     private external fun nativeExecute(
         input: ByteArray, fixturePath: String, timeoutMs: Int, cancellation: AtomicBoolean,
         executionMode: Int,
@@ -171,15 +171,18 @@ internal object Arm32Adapter {
         input, fixturePath, timeoutMs, maximumOutputBytes, cancellation,
     )
 
-    fun executeFunction(
-        input: ByteArray,
+    /** Run under the admitted output limit; transfer the demand-sized result. */
+    fun executeFunctionPayload(
+        input: Long,
+        outputLimit: Int,
+        lease: NativeMemoryBudget.Lease,
         fixturePath: String,
         timeoutMs: Int,
-        maximumOutputBytes: Int,
         cancellation: AtomicBoolean,
-    ): ByteArray = nativeExecuteFunction(
-        input, fixturePath, timeoutMs, maximumOutputBytes, cancellation,
-    )
+    ): NativePayload {
+        val handle = nativeExecuteFunctionPayload(input, outputLimit, fixturePath, timeoutMs, cancellation)
+        return NativePayloadMemory.adoptResult(handle, outputLimit, lease)
+    }
 
     fun encodeInput(state: InitialState): ByteArray {
         require(state.registers.size == 13 && state.registers.all { it in 0..0xffffffffL })

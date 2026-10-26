@@ -16,6 +16,8 @@ class RemoteWorkerApplication : Application() {
             // any future control socket.
             System.setProperty("java.net.preferIPv4Stack", "true")
             val token = provisionedToken()
+            WorkerConfig.loadOracleCensusBindings(assets.open("census-bindings.json").use { it.readBytes() })
+            WorkerConfig.loadRuntimeCensusBindings(File(filesDir, "census-bindings-runtime.json"))
             server = ExecutionWorkerServer(this, token, applicationInfo.nativeLibraryDir).also { it.start() }
         } catch (error: Throwable) {
             startupFailure = error.message ?: "worker is unavailable"

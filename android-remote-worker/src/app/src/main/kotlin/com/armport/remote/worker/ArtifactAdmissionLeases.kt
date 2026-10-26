@@ -1,7 +1,8 @@
 package com.armport.remote.worker
 
 /** Short upload-to-submit lease; bounded by retained artifacts, never permanent. */
-internal class ArtifactAdmissionLeases(private val lifetimeMs: Long = 60_000L) {
+internal class ArtifactAdmissionLeases(private val lifetimeMs: Long = LIFETIME_MS) {
+    companion object { const val LIFETIME_MS = 60_000L }
     private val deadlines = mutableMapOf<String,MutableMap<String,Long>>()
     fun acquire(key: String, token: String, now: Long) {
         val claims = deadlines.getOrPut(key) { mutableMapOf() }

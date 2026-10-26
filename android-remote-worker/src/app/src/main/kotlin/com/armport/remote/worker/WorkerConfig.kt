@@ -55,44 +55,86 @@ internal object WorkerConfig {
     const val loaderMaxBatchBytes = 4096L
     // The result is hex-encoded inside JSON; retain 16 KiB response overhead.
     const val loaderMaxOutputBytes = (8L * 1024L * 1024L - 16L * 1024L) / 2L
-    // Each admitted census is an immutable artifact-bound class. Fmodex
-    // fallback-lookup words remain held out; MBExp's full structural census
-    // retains its separately labelled SR_UNOWNED ownership without granting
-    // those PCs module-emission ownership.
-    private val oracleCensusBindings = listOf(
-        jObject(
-            "census_identity" to jString("sr-0.4-census-fmodex-v2-accepted"),
-            "library" to jString("libfmodex.so"),
-            "qualification_class" to jString("accepted"),
-            "accepted_pc_count" to jNumber(98_016L),
-            "fallback_pc_count" to jNumber(0L),
-        ),
-        jObject(
-            "census_identity" to jString("sr-0.4-census-mbexp-v4-canonical-structural"),
-            "library" to jString("libMBExpMobile.so"),
-            "qualification_class" to jString("accepted"),
-            "accepted_pc_count" to jNumber(840_289L),
-            "fallback_pc_count" to jNumber(0L),
-        ),
-        jObject(
-            "census_identity" to jString("sr-0.4-census-support-v1-accepted"),
-            "library" to jString("libsr_guest_support.so"),
-            "qualification_class" to jString("accepted"),
-            "accepted_pc_count" to jNumber(278L),
-            "fallback_pc_count" to jNumber(0L),
-        ),
-        // SR-C4 synthetic EH fixture (test image; never a product library).
-        jObject(
-            "census_identity" to jString("sr-0.4-census-c4-fixture-v1-accepted"),
-            "library" to jString("libsr_c4_eh_fixture.so"),
-            "qualification_class" to jString("accepted"),
-            "accepted_pc_count" to jNumber(2_730L),
-            "fallback_pc_count" to jNumber(0L),
-        ),
-    )
+    // Admitted census classes come from the census-bindings asset written by
+    // tools/sr_worker_census_manifest.py. Admission fails closed until loaded.
+    private var oracleCensusBindings: List<JObject> = emptyList()
+
+    fun loadOracleCensusBindings(bytes: ByteArray) {
+        val body = parseCanonicalJson(bytes, "census bindings", maxBytes = 64 * 1024)
+        check(body.number("schema_version") == 1L) { "census binding manifest schema is unsupported" }
+        val bindings = body.array("bindings").values.map { value ->
+            val binding = value as? JObject ?: error("census binding must be an object")
+            binding.exactKeys(
+                setOf("census_identity", "library", "qualification_class", "accepted_pc_count", "fallback_pc_count"),
+            )
+        }
+        check(bindings.isNotEmpty()) { "census binding manifest is empty" }
+        check(bindings.map { it.string("library") }.toSet().size == bindings.size) {
+            "census binding manifest repeats a library"
+        }
+        oracleCensusBindings = bindings
+    }
 
     fun oracleCensusBindingAdmitted(binding: JObject): Boolean =
-        oracleCensusBindings.any { it.canonical() == binding.canonical() }
+        censusBindings().any { it.canonical() == binding.canonical() }
+
+    // Bindings the authenticated client registers at runtime, kept in
+    // filesDir, so a new census needs no APK rebuild. The cache-identity
+    // product censuses stay asset-only so published identities never move.
+    private const val maxRuntimeCensusBindings = 256
+    private const val maxRuntimeCensusBytes = 256 * 1024
+    private var runtimeCensusBindings: List<JObject> = emptyList()
+    private var runtimeCensusFile: java.io.File? = null
+
+    @Synchronized
+    fun loadRuntimeCensusBindings(file: java.io.File) {
+        runtimeCensusFile = file
+        if (!file.isFile) return
+        val body = parseCanonicalJson(readBounded(file, maxRuntimeCensusBytes),
+            "runtime census bindings", maxRuntimeCensusBytes)
+        check(body.number("schema_version") == 1L) { "runtime census binding schema is unsupported" }
+        runtimeCensusBindings = body.array("bindings").values.map {
+            runtimeCensusBinding(it as? JObject ?: error("census binding must be an object"))
+        }
+    }
+
+    @Synchronized
+    fun censusBindings(): List<JObject> = oracleCensusBindings + runtimeCensusBindings
+
+    /** Admits one accepted census class; returns false when it is already admitted. */
+    @Synchronized
+    fun registerCensusBinding(binding: JObject): Boolean {
+        val checked = runtimeCensusBinding(binding)
+        if (oracleCensusBindingAdmitted(checked)) return false
+        require(runtimeCensusBindings.size < maxRuntimeCensusBindings) { "runtime census binding limit reached" }
+        val file = runtimeCensusFile ?: error("runtime census binding store is unavailable")
+        val next = runtimeCensusBindings + checked
+        val bytes = jObject("schema_version" to jNumber(1L), "bindings" to jArray(next))
+            .canonical().toByteArray(Charsets.US_ASCII)
+        require(bytes.size <= maxRuntimeCensusBytes) { "runtime census bindings exceed their limit" }
+        durableReplace(file, bytes)
+        runtimeCensusBindings = next
+        return true
+    }
+
+    private fun runtimeCensusBinding(value: JObject): JObject {
+        val binding = value.exactKeys(
+            setOf("census_identity", "library", "qualification_class", "accepted_pc_count", "fallback_pc_count"),
+        )
+        val library = binding.string("library", 128)
+        require(Regex("lib[A-Za-z0-9_+.-]+\\.so").matches(library)) { "census library name is invalid" }
+        require(library !in batchCapabilityIdentityCensusLibraries) {
+            "cache-identity census bindings are fixed by the installed worker"
+        }
+        require(Regex("sr-[A-Za-z0-9._+-]{1,120}").matches(binding.string("census_identity", 128))) {
+            "census identity is invalid"
+        }
+        require(binding.string("qualification_class", 32) == "accepted") { "only accepted census classes are admitted" }
+        require(binding.number("accepted_pc_count", 1) > 0L && binding.number("fallback_pc_count") == 0L) {
+            "census PC counts are invalid"
+        }
+        return binding
+    }
 
     // Intended logical map. Native address capture/binding is still required;
     // these constants alone are not evidence that the source case executed.
@@ -125,6 +167,18 @@ internal object WorkerConfig {
     const val maxLedgerBytes = 32 * 1024 * 1024
     const val maxRetainedRequestBytes = 8L * 1024L * 1024L
     const val maxRetainedArtifactBytes = 256L * 1024L * 1024L
+    // Native-resident function payloads (batches, uploads, output reservations,
+    // results): a third of the memory available at startup, capped to leave the
+    // low-memory killer ample headroom for native children.
+    const val maxNativePayloadBytes = 1024L * 1024L * 1024L
+    const val minNativePayloadBytes = 128L * 1024L * 1024L
+    // A 32-bit parent shares ~3 GiB of address space with the Java heap and
+    // ART; ~26 MiB batch blocks failed malloc at 784 MiB reserved. Keep the
+    // ledger well inside the contiguous space the allocator can serve.
+    const val maxNativePayloadBytes32 = 512L * 1024L * 1024L
+    fun nativePayloadBudgetBytes(availableMemory: Long, is64Bit: Boolean = true): Long =
+        minOf(if (is64Bit) maxNativePayloadBytes else maxNativePayloadBytes32, availableMemory / 3L)
+            .coerceAtLeast(minNativePayloadBytes)
     const val maxExpiredRequestIdentities = 4096
     const val requestDeadlineMs = 10_000L
 
@@ -423,6 +477,9 @@ internal object WorkerConfig {
             // outside the unchanged semantic capability/cache identity body.
             // The additive fixture is selected by the immutable batch flags.
             // Legacy flags-zero bytes and their cache identity stay unchanged.
+            "function_cpu_affinity" to jObject(
+                "policy" to jString("same-model-performance-class-v1"),
+            ),
             "function_input_profiles" to jObject(
                 "bounded_object_version" to jNumber(1),
                 "bounded_stack_arguments_version" to jNumber(1),
@@ -439,6 +496,8 @@ internal object WorkerConfig {
                 "http_keepalive_version" to jNumber(1),
                 "binary_chunk_version" to jNumber(1),
                 "artifact_copy_version" to jNumber(1),
+                "artifact_patch_version" to jNumber(1),
+                "combined_submission_version" to jNumber(1),
                 "artifact_admission_lease_version" to jNumber(1),
                 "artifact_release_version" to jNumber(1),
                 "result_recovery_lease_version" to jNumber(1),

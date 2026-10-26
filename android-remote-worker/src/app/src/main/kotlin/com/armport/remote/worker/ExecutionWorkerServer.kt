@@ -149,7 +149,7 @@ private data class OracleJob(
     val jobId: String,
     val requestBytes: ByteArray,
     val artifactKey: String,
-    val batchBytes: ByteArray,
+    var batchBytes: ByteArray,
     val timeoutMs: Int,
     val maximumOutputBytes: Int,
     val cancellation: AtomicBoolean = AtomicBoolean(false),
@@ -161,11 +161,17 @@ private data class OracleJob(
     val completion: CountDownLatch = CountDownLatch(1),
     val queuedAtNanos: Long = System.nanoTime(),
     val resultRecovery: FunctionResultRecovery = FunctionResultRecovery(null),
+    val heapLease: WorkerHeapBudget.Lease? = null,
+    // Function family only: native input owned while queued/running, the
+    // worst-case output reservation while running, then the actual result.
+    var functionInput: NativePayload? = null,
+    var outputLease: NativeMemoryBudget.Lease? = null,
+    var functionOutput: NativePayload? = null,
 )
 
 private data class FunctionArtifactUpload(
     val size: Int,
-    val bytes: ByteArray,
+    val payload: NativePayload,
     var nextOffset: Int,
     var deadlineMs: Long,
 )
@@ -429,7 +435,21 @@ class ExecutionWorkerServer(
     private val artifacts = linkedMapOf<String, ByteArray>()
     private val artifactDeadlines = linkedMapOf<String, Long>()
     private val functionUploads = linkedMapOf<String, FunctionArtifactUpload>()
+    // Function batches live in native memory, least recently used first.
+    private val functionArtifacts = linkedMapOf<String, NativePayload>()
     private val artifactAdmissionLeases = ArtifactAdmissionLeases()
+    // Leave at least half of the Java heap for parsed metadata, ART and GC.
+    // Request bodies and the remaining Java-held payloads (non-function
+    // families) share this ledger. Function payloads never enter the Java heap.
+    private val heapBudget = WorkerHeapBudget(Runtime.getRuntime().maxMemory() / 2)
+    private val payloadMemory: PayloadMemory = NativePayloadMemory
+    // Fixed at startup so admission is reproducible within a session.
+    private val nativeBudget = run {
+        val manager = workerContext.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+        val memory = android.app.ActivityManager.MemoryInfo().also { manager.getMemoryInfo(it) }
+        NativeMemoryBudget(WorkerConfig.nativePayloadBudgetBytes(
+            memory.availMem, android.os.Process.is64Bit()))
+    }
     private var artifactBytes = 0L
     private val serverSocket: ServerSocket
     private val generation: Long
@@ -440,7 +460,8 @@ class ExecutionWorkerServer(
     private var nextLoaderJobNumber: Long = 1L
     private val capabilities: JObject
     private val oracleCapabilities: JObject
-    private val functionCapabilities: JObject
+    private val functionCapabilityRecovery: RecoveringNativeCapability
+    private val functionCapabilities: JObject get() = functionCapabilityRecovery.current()
     private val supportCapabilities: JObject
     private val loaderCapabilities: JObject
     private val fixturePath: String
@@ -477,8 +498,16 @@ class ExecutionWorkerServer(
             pageSize, processArchitecture, oracleNativeReadiness, generation,
         )
         val functionNativeReadiness = Arm32Adapter.functionReadinessStatus(fixturePath)
-        functionCapabilities = WorkerConfig.functionCapabilities(
-            pageSize, processArchitecture, functionNativeReadiness, generation,
+        functionCapabilityRecovery = RecoveringNativeCapability(
+            WorkerConfig.functionCapabilities(
+                pageSize, processArchitecture, functionNativeReadiness, generation,
+            ),
+            probe = {
+                WorkerConfig.functionCapabilities(
+                    pageSize, processArchitecture,
+                    Arm32Adapter.functionReadinessStatus(fixturePath), generation,
+                )
+            },
         )
         val supportNativeReadiness = Arm32Adapter.supportReadinessStatus(fixturePath)
         supportCapabilities = WorkerConfig.supportCapabilities(
@@ -605,19 +634,36 @@ class ExecutionWorkerServer(
             acceptThread?.isAlive != true) {
             "worker shutdown is incomplete; ledger ownership retained"
         }
+        // Every executor has stopped: no child or response borrows native
+        // payloads. Free them so a service restart in this process cannot leak.
+        synchronized(lock) {
+            functionJobs.values.forEach { releaseFunctionJobMemoryLocked(it) }
+            functionUploads.values.forEach { it.payload.release() }
+            functionUploads.clear()
+            functionArtifacts.values.forEach { it.release() }
+            functionArtifacts.clear()
+        }
         ledger.close()
         ledgerReleased.set(true)
     }
 
     private fun handle(socket: Socket) {
         socket.use { connection ->
+            connection.tcpNoDelay = true
             var persistent = false
             var requests = 0
             val input = BufferedInputStream(connection.getInputStream())
             try {
               while (running.get()) {
                 connection.soTimeout = WorkerHttpConnections.idleTimeoutMs.toInt()
-                val request = readHttpRequest(input, authToken)
+                var requestLease: WorkerHeapBudget.Lease? = null
+                try {
+                val request = readHttpRequest(input, authToken) { bytes ->
+                    synchronized(lock) {
+                        reclaimForHeapLocked(bytes)
+                        requestLease = heapBudget.acquire(bytes, retainedNativePayloadBytesLocked())
+                    }
+                }
                 stats.requests.incrementAndGet()
                 requests += 1
                 if ((request.path.startsWith("/v1/sr-oracle/jobs/") ||
@@ -647,11 +693,14 @@ class ExecutionWorkerServer(
                     retain = persistent
                 }
                 if (binaryWait && response.second.values["status"] == jString("completed")) {
-                    val raw = synchronized(lock) {
-                        findFunctionJobLocked(response.second.string("job_id")).binaryOutput
+                    // Hold a reference while streaming: a concurrent reclaim
+                    // cannot free the native result under this response.
+                    val output = synchronized(lock) {
+                        findFunctionJobLocked(response.second.string("job_id")).functionOutput?.retain()
                             ?: throw ProtocolFailure("RESULT_RECOVERY_BINDING", "binary result is absent")
                     }
-                    writeFunctionBinaryResponse(connection, response.second, raw, retain)
+                    try { writeFunctionBinaryResponse(connection, response.second, output, retain) }
+                    finally { output.release() }
                 } else writeResponse(connection, response.first, response.second, retain)
                 if (!retain) break
                 synchronized(connectionLock) {
@@ -661,6 +710,7 @@ class ExecutionWorkerServer(
                         WorkerHttpConnections.idleTimeoutMs, TimeUnit.MILLISECONDS,
                     )
                 }
+                } finally { requestLease?.close() }
               }
             } catch (failure: ProtocolFailure) {
                 runCatching { writeResponse(connection, httpStatus(failure.reasonCode), jObject(
@@ -717,7 +767,9 @@ class ExecutionWorkerServer(
                 200 to referenceController.stop(request.body)
             request.method == "POST" && request.path == "/v1/sr-reference/trace" ->
                 200 to referenceController.traceChunk(request.body)
-            request.method == "GET" && request.path == "/v1/sr-oracle/capabilities" -> 200 to operationalCapabilities(oracleCapabilities)
+            request.method == "GET" && request.path == "/v1/sr-oracle/capabilities" -> 200 to operationalCapabilities(
+                JObject(oracleCapabilities.values + ("census_bindings" to jArray(WorkerConfig.censusBindings()))))
+            request.method == "POST" && request.path == "/v1/sr-oracle/census-bindings" -> 200 to registerCensusBinding(request.body)
             request.method == "GET" && request.path == "/v1/sr-oracle/readiness" -> 200 to oracleReadiness()
             request.method == "POST" && request.path == "/v1/sr-oracle/jobs" -> 200 to submitOracle(request.body)
             request.method == "GET" && request.path.matches(Regex("/v1/sr-oracle/jobs/${ORACLE_JOB_ID.pattern}/result")) ->
@@ -744,6 +796,10 @@ class ExecutionWorkerServer(
                 200 to appendFunctionBinaryArtifact(request.body)
             request.method == "POST" && request.path == "/v1/sr-function/artifacts/copy" ->
                 200 to copyFunctionArtifact(request.body)
+            request.method == "POST" && request.path == "/v1/sr-function/artifacts/patch" ->
+                200 to patchFunctionArtifact(request.body)
+            request.method == "POST" && request.path == "/v1/sr-function/submissions" ->
+                200 to submitFunctionEnvelope(request.body)
             request.method == "POST" && request.path == "/v1/sr-function/artifacts/release" ->
                 200 to releaseUnusedFunctionArtifact(request.body)
             request.method == "POST" && request.path == "/v1/sr-function/jobs" ->
@@ -849,6 +905,21 @@ class ExecutionWorkerServer(
         "job_submission_available" to oracleCapabilities["job_submission_available"],
         "readiness_code" to oracleCapabilities["readiness_code"],
     )
+
+    private fun registerCensusBinding(body: ByteArray): JObject {
+        val record = parseCanonicalJson(body, "census binding registration", 64 * 1024)
+            .exactKeys(setOf("schema_version", "census_binding"))
+        if (record.number("schema_version") != 1L) {
+            throw ProtocolFailure("PROTOCOL_REQUEST_INVALID", "census binding registration schema is unsupported")
+        }
+        val added = try {
+            WorkerConfig.registerCensusBinding(record.obj("census_binding"))
+        } catch (error: IllegalArgumentException) {
+            throw ProtocolFailure("ORACLE_CENSUS_ADMISSION", error.message ?: "census binding is invalid")
+        }
+        return jObject("admitted" to jBool(true), "added" to jBool(added),
+            "census_bindings" to jArray(WorkerConfig.censusBindings()))
+    }
 
     private fun submitOracle(body: ByteArray): JObject {
         val record = parseCanonicalJson(body, "SR oracle job request", WorkerConfig.maxRequestBytes.toInt())
@@ -1010,27 +1081,104 @@ class ExecutionWorkerServer(
         retained: MutableMap<String, OracleJob>,
         retainedById: MutableMap<String, OracleJob>,
     ): Boolean {
-        val job = retained.values.firstOrNull {
+        val now = ledger.wallTime()
+        val monotonicNow = System.nanoTime()
+        val job = removeFirstReclaimable(retained) {
             WorkerLifecycleRules.isTerminal(it.state) &&
-                !it.resultRecovery.protects(System.nanoTime()) &&
-                !artifactAdmissionLeases.protects(it.artifactKey,ledger.wallTime())
+                !it.resultRecovery.protects(monotonicNow) &&
+                !artifactAdmissionLeases.protects(it.artifactKey,now)
         } ?: return false
-        retained.remove(job.requestIdentity)
         retainedById.remove(job.jobId)
+        releaseFunctionJobMemoryLocked(job)
         if (oracleJobs.values.none { it.artifactKey == job.artifactKey } &&
             functionJobs.values.none { it.artifactKey == job.artifactKey } &&
             supportJobs.values.none { it.artifactKey == job.artifactKey } &&
             loaderJobs.values.none { it.artifactKey == job.artifactKey }) {
             artifactBytes -= artifacts.remove(job.artifactKey)?.size ?: 0
+            functionArtifacts.remove(job.artifactKey)?.release()
             artifactDeadlines.remove(job.artifactKey)
             artifactAdmissionLeases.forget(job.artifactKey)
         }
         return true
     }
 
-    /** Count actual retained arrays once, including results and expired artifacts
-     * still owned by a job. Artifact-map accounting alone misses both cases.
-     * The scan is bounded by the existing per-family retention limits.
+    /** Drop every native reference a function job holds; idempotent. */
+    private fun releaseFunctionJobMemoryLocked(job: OracleJob) {
+        job.functionInput?.release()
+        job.functionInput = null
+        job.outputLease?.close()
+        job.outputLease = null
+        job.functionOutput?.release()
+        job.functionOutput = null
+    }
+
+    /** Evict the least recently used function batch no queued/running job
+     * needs and no client holds an admission lease on. A later reference gets
+     * ARTIFACT_BASE_REQUIRED/ARTIFACT_BYTES_REQUIRED and re-uploads exactly.
+     */
+    private fun evictIdleFunctionArtifactLocked(): Boolean {
+        val now = ledger.wallTime()
+        val key = functionArtifacts.keys.firstOrNull { key ->
+            !artifactAdmissionLeases.protects(key, now) && functionJobs.values.none {
+                it.artifactKey == key && !WorkerLifecycleRules.isTerminal(it.state)
+            }
+        } ?: return false
+        functionArtifacts.remove(key)?.release()
+        artifactDeadlines.remove(key)
+        artifactAdmissionLeases.forget(key)
+        return true
+    }
+
+    /** Drop an upload no client has advanced for a lease lifetime. Its sender
+     * re-begins from offset 0; an active sender refreshes the deadline per chunk.
+     */
+    private fun evictStaleFunctionUploadLocked(): Boolean {
+        val now = ledger.wallTime()
+        val identity = functionUploads.entries.firstOrNull { (identity, upload) ->
+            now - (upload.deadlineMs - WorkerConfig.retainedJobLifetimeSeconds * 1000L) >=
+                ArtifactAdmissionLeases.LIFETIME_MS &&
+                !artifactAdmissionLeases.protects("function_batch:$identity", now)
+        }?.key ?: return false
+        functionUploads.remove(identity)?.payload?.release()
+        return true
+    }
+
+    /** One step of idle-memory reclamation: recovered results, then idle
+     * batches, then abandoned uploads. Active jobs and leased artifacts stay. */
+    private fun reclaimNativeLocked(): Boolean =
+        reclaimTerminalNativeJobLocked() || evictIdleFunctionArtifactLocked() ||
+            evictStaleFunctionUploadLocked()
+
+    private fun reclaimableResourceCountLocked(): Int =
+        oracleJobs.size + functionJobs.size + supportJobs.size + loaderJobs.size +
+            functionArtifacts.size + functionUploads.size
+
+    private fun nativeReclamationLocked() =
+        WorkerReclamation(::reclaimableResourceCountLocked, ::reclaimNativeLocked)
+
+    /** Reserve native memory, reclaiming idle memory first. Fails before any
+     * allocation with NATIVE_ADMISSION_FULL: the host lowers its concurrency
+     * and retries, since active jobs will release memory.
+     */
+    private fun reserveNativeLocked(bytes: Long): NativeMemoryBudget.Lease {
+        val reclamation = nativeReclamationLocked()
+        while (!nativeBudget.fits(bytes) && reclamation.step()) {
+            /* preserve active jobs, unrecovered results and leased artifacts */
+        }
+        return nativeBudget.acquire(bytes)
+    }
+
+    private fun allocateNativePayloadLocked(size: Int): NativePayload {
+        val reclamation = nativeReclamationLocked()
+        return allocateReclaiming(payloadMemory, nativeBudget, size, reclamation::step)
+    }
+
+    private fun touchFunctionArtifactLocked(key: String): NativePayload? =
+        functionArtifacts.remove(key)?.also { functionArtifacts[key] = it }
+
+    /** Count actual retained Java arrays once, including results and expired
+     * artifacts still owned by a job. Function payloads are native-resident and
+     * are accounted by nativeBudget instead.
      */
     private fun retainedNativePayloadBytesLocked(): Long {
         val arrays = java.util.IdentityHashMap<ByteArray, Boolean>()
@@ -1039,7 +1187,6 @@ class ExecutionWorkerServer(
             if (array != null && arrays.put(array, true) == null) bytes += array.size.toLong()
         }
         artifacts.values.forEach { include(it) }
-        functionUploads.values.forEach { include(it.bytes) }
         sequenceOf(oracleJobs, functionJobs, supportJobs, loaderJobs).forEach { retained ->
             retained.values.forEach { job ->
                 include(job.batchBytes)
@@ -1056,7 +1203,16 @@ class ExecutionWorkerServer(
     }
 
     private fun nativePayloadBudgetBytes(): Long =
-        minOf(WorkerConfig.maxRetainedArtifactBytes, Runtime.getRuntime().maxMemory() / 2)
+        minOf(WorkerConfig.maxRetainedArtifactBytes, Runtime.getRuntime().maxMemory() / 3)
+
+    private fun reclaimForHeapLocked(additional: Long) {
+        val reclamation = WorkerReclamation(
+            ::reclaimableResourceCountLocked, ::reclaimTerminalNativeJobLocked)
+        while ((retainedNativePayloadBytesLocked() + heapBudget.reservedBytes() + additional >
+                    Runtime.getRuntime().maxMemory() / 2 ||
+                retainedNativePayloadBytesLocked() + additional > nativePayloadBudgetBytes()) &&
+                reclamation.step()) { /* preserve active and unrecovered jobs */ }
+    }
 
     private fun reclaimTerminalNativeJobLocked(): Boolean =
         reclaimOldestTerminalOracleJobLocked(functionJobs, functionJobsById) ||
@@ -1135,6 +1291,11 @@ class ExecutionWorkerServer(
             "java_heap_used_bytes" to jNumber(Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()),
             "retained_native_payload_bytes" to jNumber(retainedNativePayloadBytesLocked()),
             "native_payload_budget_bytes" to jNumber(nativePayloadBudgetBytes()),
+            "heap_reserved_bytes" to jNumber(heapBudget.reservedBytes()),
+            "native_memory_budget_bytes" to jNumber(nativeBudget.maximum),
+            "native_memory_reserved_bytes" to jNumber(nativeBudget.reservedBytes()),
+            "function_artifact_count" to jNumber(functionArtifacts.size.toLong()),
+            "function_artifact_bytes" to jNumber(functionArtifacts.values.sumOf { it.size.toLong() }),
             "incomplete_function_uploads" to jNumber(functionUploads.size.toLong()),
             "low_memory" to jBool(memory.lowMemory),
             "max_admissible_workers" to jNumber(WorkerScheduling.maximum(memory.availMem, memory.lowMemory).toLong()),
@@ -1201,7 +1362,7 @@ class ExecutionWorkerServer(
             ensureOperationalLocked()
             expireArtifactsLocked()
             val key = "function_batch:$identity"
-            val present = artifacts[key]
+            val present = touchFunctionArtifactLocked(key)
             if (present != null) {
                 if (present.size != size) {
                     throw ProtocolFailure("ARTIFACT_IDENTITY_CONFLICT", "function artifact size differs")
@@ -1226,25 +1387,14 @@ class ExecutionWorkerServer(
                     "size_bytes" to jNumber(size.toLong()),
                 )
             }
-            val uploadBytes = functionUploads.values.sumOf { it.size.toLong() }
             if (functionUploads.size >= MAX_RETAINED_JOBS * 2) {
                 throw ProtocolFailure("RESOURCE_LIMIT","too many incomplete function artifacts")
             }
-            while ((artifactBytes + uploadBytes + size > WorkerConfig.maxRetainedArtifactBytes ||
-                    retainedNativePayloadBytesLocked() + size > nativePayloadBudgetBytes()) &&
-                reclaimTerminalNativeJobLocked()) {
-                // Artifact admission precedes job submission, so reclaim the
-                // oldest terminal function job here as well as at submission.
-                // Queued and running jobs are never eligible for reclamation.
-            }
-            if (artifactBytes + uploadBytes + size > WorkerConfig.maxRetainedArtifactBytes) {
-                throw ProtocolFailure("RESOURCE_LIMIT", "function artifact retention capacity is full")
-            }
-            if (retainedNativePayloadBytesLocked() + size > nativePayloadBudgetBytes()) {
-                throw ProtocolFailure("RESOURCE_LIMIT", "function artifact exceeds parent heap headroom")
-            }
+            // Admission precedes job submission: reclaim recovered results and
+            // idle batches, never queued/running inputs. Rejection allocates nothing.
+            val payload = allocateNativePayloadLocked(size)
             functionUploads[identity] = FunctionArtifactUpload(
-                size, ByteArray(size), 0,
+                size, payload, 0,
                 ledger.wallTime() + WorkerConfig.retainedJobLifetimeSeconds * 1000L,
             )
             artifactAdmissionLeases.acquire(key,admissionToken,ledger.wallTime())
@@ -1294,13 +1444,12 @@ class ExecutionWorkerServer(
             }
             val end = offset + contentSize
             if (offset < upload.nextOffset) {
-                if (end > upload.nextOffset || (0 until contentSize).any {
-                        upload.bytes[offset + it] != content[chunk.contentOffset + it]
-                    }) {
+                if (end > upload.nextOffset ||
+                    !upload.payload.matches(offset, content, chunk.contentOffset, contentSize)) {
                     throw ProtocolFailure("ARTIFACT_IDENTITY_CONFLICT", "repeated function chunk differs")
                 }
             } else {
-                content.copyInto(upload.bytes, offset, chunk.contentOffset, chunk.contentOffset + contentSize)
+                upload.payload.write(offset, content, chunk.contentOffset, contentSize)
                 upload.nextOffset = end
             }
             upload.deadlineMs = ledger.wallTime() + WorkerConfig.retainedJobLifetimeSeconds * 1000L
@@ -1315,24 +1464,84 @@ class ExecutionWorkerServer(
         }
     }
 
-    private fun copyFunctionArtifact(body: ByteArray): JObject {
-        val copy = parseFunctionArtifactCopy(body)
+    private fun copyFunctionArtifact(body: ByteArray, offset: Int = 0,
+        size: Int = body.size): JObject {
+        val copy = parseFunctionArtifactCopy(body,offset,size)
         synchronized(lock) {
             ensureOperationalLocked()
             expireArtifactsLocked()
             val upload = functionUploads[copy.identity]
                 ?: throw ProtocolFailure("ARTIFACT_BYTES_REQUIRED", "function artifact upload was not begun")
-            val base = artifacts["function_batch:${copy.baseIdentity}"]
+            val base = touchFunctionArtifactLocked("function_batch:${copy.baseIdentity}")
                 ?: throw ProtocolFailure("ARTIFACT_BASE_REQUIRED", "function artifact base is no longer retained")
             if (upload.nextOffset != 0 || upload.size != copy.size ||
                 copy.baseOffset > base.size || copy.size - copy.prefixSize != base.size - copy.baseOffset) {
                 throw ProtocolFailure("PROTOCOL_REQUEST_INVALID", "function artifact copy binding differs")
             }
-            reconstructFunctionArtifact(copy,base,upload.bytes)
+            reconstructFunctionArtifact(copy,base,upload.payload)
             upload.nextOffset = upload.size
             upload.deadlineMs = ledger.wallTime() + WorkerConfig.retainedJobLifetimeSeconds * 1000L
             return commitFunctionUploadLocked(copy.identity,upload)
         }
+    }
+
+    private fun patchFunctionArtifact(body: ByteArray, offset: Int = 0,
+        size: Int = body.size): JObject {
+        val patch = parseFunctionArtifactPatch(body,offset,size)
+        synchronized(lock) {
+            ensureOperationalLocked()
+            expireArtifactsLocked()
+            val upload = functionUploads[patch.identity]
+                ?: throw ProtocolFailure("ARTIFACT_BYTES_REQUIRED", "function artifact upload was not begun")
+            val base = touchFunctionArtifactLocked("function_batch:${patch.baseIdentity}")
+                ?: throw ProtocolFailure("ARTIFACT_BASE_REQUIRED", "function artifact base is no longer retained")
+            if (upload.nextOffset != 0 || upload.size != patch.size)
+                throw ProtocolFailure("PROTOCOL_REQUEST_INVALID", "function artifact patch binding differs")
+            reconstructFunctionArtifact(patch,base,upload.payload)
+            upload.nextOffset = upload.size
+            upload.deadlineMs = ledger.wallTime() + WorkerConfig.retainedJobLifetimeSeconds * 1000L
+            return commitFunctionUploadLocked(patch.identity,upload)
+        }
+    }
+
+    private fun submitFunctionEnvelope(body: ByteArray): JObject {
+        val envelope = parseFunctionSubmissionEnvelope(body)
+        val record = parseCanonicalJson(envelope.request,"function submission",16384)
+        val requestIdentity = record.string("request_identity",64)
+        // Retry after a lost response must recover the same job even if its
+        // artifact base has since expired. submitFunction checks exact bytes.
+        val retained = synchronized(lock) { functionJobs.containsKey(requestIdentity) }
+        if (retained) return submitFunction(envelope.request)
+        if (sha256Hex(JObject(record.values - "request_identity").canonical()
+                .toByteArray(Charsets.US_ASCII)) != requestIdentity)
+            throw ProtocolFailure("REQUEST_IDENTITY_MISMATCH", "request identity does not match content")
+        val artifact = record.obj("batch_artifact")
+        val identity = artifact.string("identity",64)
+        val begin = beginFunctionArtifact(jObject(
+            "identity" to jString(identity), "size_bytes" to jNumber(artifact.number("size_bytes")),
+            "admission_nonce" to jString(record.string("artifact_admission_nonce",64)),
+        ).canonical().toByteArray(Charsets.US_ASCII))
+        if (begin.string("state") != "complete") {
+            if (begin.number("next_offset") != 0L || envelope.artifactSize < 8)
+                throw ProtocolFailure("ARTIFACT_BYTES_REQUIRED", "function batch bytes are required")
+            val magic = String(envelope.artifact,envelope.artifactOffset,8,Charsets.US_ASCII)
+            val transferred = when (magic) {
+                "SRPATC1\u0000" -> {
+                    if (parseFunctionArtifactPatch(envelope.artifact,envelope.artifactOffset,envelope.artifactSize).identity != identity)
+                        throw ProtocolFailure("ARTIFACT_IDENTITY_CONFLICT", "submission artifact differs")
+                    patchFunctionArtifact(envelope.artifact,envelope.artifactOffset,envelope.artifactSize)
+                }
+                "SRCOPY1\u0000" -> {
+                    if (parseFunctionArtifactCopy(envelope.artifact,envelope.artifactOffset,envelope.artifactSize).identity != identity)
+                        throw ProtocolFailure("ARTIFACT_IDENTITY_CONFLICT", "submission artifact differs")
+                    copyFunctionArtifact(envelope.artifact,envelope.artifactOffset,envelope.artifactSize)
+                }
+                else -> throw ProtocolFailure("PROTOCOL_REQUEST_INVALID", "submission artifact encoding is invalid")
+            }
+            if (transferred.string("state") != "complete")
+                throw ProtocolFailure("ARTIFACT_BYTES_REQUIRED", "function batch upload is incomplete")
+        }
+        return submitFunction(envelope.request)
     }
 
     private fun releaseUnusedFunctionArtifact(body: ByteArray): JObject {
@@ -1348,8 +1557,8 @@ class ExecutionWorkerServer(
             if (functionJobs.values.any { it.artifactKey == key } || functionUploads.containsKey(identity)) {
                 throw ProtocolFailure("ARTIFACT_IN_USE","cannot release a retained job or incomplete upload")
             }
-            val removed = artifacts.remove(key)
-            artifactBytes -= removed?.size ?: 0
+            val removed = functionArtifacts.remove(key)
+            removed?.release()
             artifactDeadlines.remove(key)
             artifactAdmissionLeases.forget(key)
             return jObject("state" to jString(if (removed == null) "absent" else "released"))
@@ -1358,14 +1567,16 @@ class ExecutionWorkerServer(
 
     private fun commitFunctionUploadLocked(identity: String, upload: FunctionArtifactUpload): JObject {
             try {
-                requireFunctionArtifactIdentity(identity,upload.bytes)
+                requireFunctionArtifactIdentity(identity,upload.payload)
             } catch (failure: ProtocolFailure) {
                 functionUploads.remove(identity)
+                upload.payload.release()
                 throw failure
             }
             val key = "function_batch:$identity"
-            artifacts[key] = upload.bytes
-            artifactBytes += upload.size
+            // Ownership moves from the upload to the artifact map.
+            functionArtifacts.remove(key)?.release()
+            functionArtifacts[key] = upload.payload
             artifactDeadlines[key] = upload.deadlineMs
             artifactAdmissionLeases.renew(key,ledger.wallTime())
             functionUploads.remove(identity)
@@ -1431,7 +1642,7 @@ class ExecutionWorkerServer(
         val key = "function_batch:$artifactIdentity"
         val batch = synchronized(lock) {
             expireArtifactsLocked()
-            artifacts[key]
+            touchFunctionArtifactLocked(key)
                 ?: throw ProtocolFailure("ARTIFACT_BYTES_REQUIRED", "function batch is not present")
         }
         val functionLimits = functionCapabilities.obj("limits")
@@ -1458,18 +1669,38 @@ class ExecutionWorkerServer(
                 !reclaimOldestTerminalOracleJobLocked(functionJobs, functionJobsById)) {
                 throw ProtocolFailure("RESOURCE_LIMIT", "function job retention capacity is full")
             }
+            // The input may have been evicted since validation; bind it again.
+            val input = functionArtifacts[key]
+                ?: throw ProtocolFailure("ARTIFACT_BYTES_REQUIRED", "function batch is not present")
+            if (input !== batch && input.size != batch.size)
+                throw ProtocolFailure("ARTIFACT_IDENTITY_CONFLICT", "function artifact size differs")
+            // Own the input first: reservation below may evict idle batches.
+            val ownedInput = input.retain()
+            // The child's output and its result are native-resident. Reserve
+            // the declared worst case while running; completion shrinks it to
+            // the actual size. Nothing here is charged to the Java heap.
+            val outputLease = try { reserveNativeLocked(limits.number("max_output_bytes")) }
+                catch (failure: Throwable) { ownedInput.release(); throw failure }
             val jobId = functionJobId(generation, nextFunctionJobNumber++)
             val job = OracleJob(
-                requestIdentity, jobId, body.copyOf(), key, batch,
+                requestIdentity, jobId, body.copyOf(), key, ByteArray(0),
                 limits.number("max_wall_time_ms").toInt(),
                 limits.number("max_output_bytes").toInt(),
                 resultRecovery = FunctionResultRecovery(recoveryNonce),
+                functionInput = ownedInput,
+                outputLease = outputLease,
             )
             functionJobs[requestIdentity] = job
             functionJobsById[jobId] = job
             artifactAdmissionLeases.release(key,admissionToken)
             stats.acceptedJobs.incrementAndGet()
-            nativeScheduler.submit { runFunctionJob(job) }
+            try { nativeScheduler.submit { runFunctionJob(job) } }
+            catch (failure: java.util.concurrent.RejectedExecutionException) {
+                functionJobs.remove(requestIdentity)
+                functionJobsById.remove(jobId)
+                releaseFunctionJobMemoryLocked(job)
+                throw ProtocolFailure("RESOURCE_LIMIT", "function scheduler is unavailable")
+            }
             return functionSubmission(job)
         }
     }
@@ -1483,35 +1714,50 @@ class ExecutionWorkerServer(
     )
 
     private fun runFunctionJob(job: OracleJob) {
-        synchronized(lock) {
-            if (job.state != "queued" || closed.get()) return
+        var block: NativePayload? = null
+        val input = synchronized(lock) {
+            if (job.state != "queued" || closed.get()) {
+                releaseFunctionJobMemoryLocked(job)
+                return
+            }
             job.state = "running"
+            job.functionInput
         }
         try {
+            if (input == null) throw ProtocolFailure("PROTOCOL_STATE_INVALID", "function input is not retained")
+            // Keep the worst-case ledger reservation while the pipe buffer
+            // grows. Native execution transfers that buffer without allocating
+            // maximumOutputBytes or copying another retained result.
+            val lease = synchronized(lock) {
+                job.outputLease ?: throw ProtocolFailure("PROTOCOL_STATE_INVALID", "function output is not reserved")
+            }
             val started = System.nanoTime()
             val queueWaitMs = ((started - job.queuedAtNanos) / 1_000_000L).coerceAtLeast(0L)
-            val raw = Arm32Adapter.executeFunction(
-                job.batchBytes, fixturePath, job.timeoutMs, job.maximumOutputBytes, job.cancellation,
+            val output = Arm32Adapter.executeFunctionPayload(
+                input.live(), job.maximumOutputBytes, lease, fixturePath, job.timeoutMs, job.cancellation,
             )
+            block = output
             val elapsed = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(0L)
-            val result = jObject(
-                "request_identity" to jString(job.requestIdentity),
-                "job_id" to jString(job.jobId),
-                "status" to jString("completed"),
-                "output_bytes" to jNumber(raw.size.toLong()),
-                "wall_time_ms" to jNumber(elapsed),
-                "queue_wait_ms" to jNumber(queueWaitMs),
-            )
             synchronized(lock) {
+                job.outputLease = null // Ownership moved to output, including its capacity charge.
                 if (job.cancellation.get()) {
+                    output.release()
                     job.state = "cancelled"
                     job.reasonCode = "CANCELLED"
                     job.shortLabel = "function job cancelled after child termination"
                 } else {
                     job.state = "completed"
-                    job.result = result
-                    job.binaryOutput = raw
+                    job.result = jObject(
+                        "request_identity" to jString(job.requestIdentity),
+                        "job_id" to jString(job.jobId),
+                        "status" to jString("completed"),
+                        "output_bytes" to jNumber(output.size.toLong()),
+                        "wall_time_ms" to jNumber(elapsed),
+                        "queue_wait_ms" to jNumber(queueWaitMs),
+                    )
+                    job.functionOutput = output
                 }
+                block = null
             }
         } catch (failure: ProtocolFailure) {
             synchronized(lock) {
@@ -1526,7 +1772,16 @@ class ExecutionWorkerServer(
                 job.shortLabel = "function child failed"
             }
         }
-        synchronized(lock) { job.resultRecovery.completed(System.nanoTime()) }
+        synchronized(lock) {
+            // Idempotent request replay needs the small request and result;
+            // only the artifact map owns input after child execution ends.
+            block?.release()
+            job.functionInput?.release()
+            job.functionInput = null
+            job.outputLease?.close()
+            job.outputLease = null
+            job.resultRecovery.completed(System.nanoTime())
+        }
         recordNativeCompletion(job)
         job.completion.countDown()
     }
@@ -1555,16 +1810,19 @@ class ExecutionWorkerServer(
     private fun functionResult(jobId: String, binary: Boolean = false): JObject {
         val snapshot = synchronized(lock) {
             val job = findFunctionJobLocked(jobId)
-            if (job.state == "completed" && job.result != null) Pair(job.result!!, job.binaryOutput)
+            if (job.state == "completed" && job.result != null) {
+                val output = job.functionOutput
+                    ?: throw ProtocolFailure("RESULT_RECOVERY_BINDING", "function result is absent")
+                if (!binary && output.size > WorkerConfig.functionMaxOutputBytes)
+                    throw ProtocolFailure("TRANSPORT_RESPONSE_OVERSIZE", "legacy function result exceeds JSON transport bound")
+                Pair(job.result!!, if (binary) null else output.retain())
+            }
             else Pair(jObject("status" to jString("not_ready"), "job_id" to jString(job.jobId)), null)
         }
         if (binary || snapshot.second == null) return snapshot.first
-        val raw = snapshot.second!!
-        if (raw.size > WorkerConfig.functionMaxOutputBytes)
-            throw ProtocolFailure("TRANSPORT_RESPONSE_OVERSIZE", "legacy function result exceeds JSON transport bound")
-        // Legacy clients keep their exact wire representation, without retaining
-        // a second hex copy or holding the scheduler lock during conversion.
-        return JObject(snapshot.first.values + ("output_hex" to jString(raw.hex())))
+        // Legacy JSON clients only: one bounded transient copy, streamed as hex.
+        val raw = try { snapshot.second!!.toByteArray() } finally { snapshot.second!!.release() }
+        return JObject(snapshot.first.values + ("output_hex" to JHexBytes(raw)))
     }
 
     private fun waitFunction(jobId: String, body: ByteArray, binary: Boolean = false): JObject {
@@ -1592,6 +1850,9 @@ class ExecutionWorkerServer(
                 job.state = "cancelled"
                 job.reasonCode = "CANCELLED"
                 job.shortLabel = "function job cancelled before start"
+                // The scheduler may not drain this entry until running children
+                // finish. A queued job has no child borrowing its input.
+                releaseFunctionJobMemoryLocked(job)
                 job.resultRecovery.completed(System.nanoTime())
                 job.completion.countDown()
             }
@@ -2660,11 +2921,13 @@ class ExecutionWorkerServer(
         }.keys.toList()
         expired.forEach { key ->
             artifactBytes -= artifacts.remove(key)?.size ?: 0
+            // A queued/running job keeps its own reference to the bytes.
+            functionArtifacts.remove(key)?.release()
             artifactDeadlines.remove(key)
             artifactAdmissionLeases.forget(key)
         }
         functionUploads.filterValues { it.deadlineMs <= now }.keys.toList().forEach {
-            functionUploads.remove(it)
+            functionUploads.remove(it)?.payload?.release()
         }
     }
 
@@ -2762,7 +3025,8 @@ private fun isPrivateIpv4(address: Inet4Address): Boolean {
 
 private data class HttpRequest(val method: String, val path: String, val headers: Map<String, String>, val body: ByteArray)
 
-private fun readHttpRequest(input: BufferedInputStream, authToken: String): HttpRequest {
+private fun readHttpRequest(input: BufferedInputStream, authToken: String,
+    admit: (Long) -> Unit): HttpRequest {
     val headerBytes = java.io.ByteArrayOutputStream()
     var matched = 0
     var complete = false
@@ -2804,6 +3068,8 @@ private fun readHttpRequest(input: BufferedInputStream, authToken: String): Http
     val length = headers["content-length"]?.toLongOrNull()
         ?: if (requestLine[0] == "GET") 0L else throw ProtocolFailure("PROTOCOL_REQUEST_INVALID", "content length is required")
     if (length < 0L || length > WorkerConfig.maxRequestBytes) throw ProtocolFailure("TRANSPORT_REQUEST_OVERSIZE", "request exceeds the worker limit")
+    // Authenticate and validate framing before reserving or allocating bytes.
+    admit(requestAdmissionBytes(requestLine[0], requestLine[1], length))
     val body = ByteArray(length.toInt())
     var read = 0
     while (read < body.size) {
@@ -2815,21 +3081,39 @@ private fun readHttpRequest(input: BufferedInputStream, authToken: String): Http
     return HttpRequest(requestLine[0], requestLine[1], headers, body)
 }
 
+/** Heap held while one request is read and handled. Responses stream from
+ * retained results (writeResponse), so a blocked wait holds only its body and
+ * fixed framing, never a response-sized copy.
+ */
+internal fun requestAdmissionBytes(method: String, path: String, length: Long): Long {
+    val binaryInput = method == "POST" && path in setOf(
+        "/v1/sr-function/artifacts/chunk-binary", "/v1/sr-function/artifacts/copy",
+        "/v1/sr-function/artifacts/patch", "/v1/sr-function/submissions")
+    return (if (binaryInput) length else length * 6L) + 65536L
+}
+
 private fun writeResponse(socket: Socket, status: Int, value: JObject, keepAlive: Boolean = false) {
-    val body = value.canonical().toByteArray(Charsets.US_ASCII)
-    if (body.size > WorkerConfig.maxResponseBytes) throw ProtocolFailure("TRANSPORT_RESPONSE_OVERSIZE", "response exceeds the worker limit")
+    // Count, then stream: materializing the text and its bytes would cost
+    // several response-sized heap arrays for every concurrent result.
+    val length = value.canonicalLength()
+    if (length > WorkerConfig.maxResponseBytes) throw ProtocolFailure("TRANSPORT_RESPONSE_OVERSIZE", "response exceeds the worker limit")
     val phrase = when (status) { 200 -> "OK"; 400 -> "Bad Request"; 401 -> "Unauthorized"; 404 -> "Not Found"; 409 -> "Conflict"; 413 -> "Payload Too Large"; else -> "Error" }
     val output = BufferedOutputStream(socket.getOutputStream())
     val connection = if (keepAlive) "keep-alive" else "close"
-    output.write("HTTP/1.1 $status $phrase\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: $connection\r\n\r\n".toByteArray(Charsets.US_ASCII))
-    output.write(body)
+    output.write("HTTP/1.1 $status $phrase\r\nContent-Type: application/json\r\nContent-Length: $length\r\nConnection: $connection\r\n\r\n".toByteArray(Charsets.US_ASCII))
+    val body = CanonicalStreamWriter(output)
+    value.writeCanonical(body)
+    body.flush()
+    check(body.count == length) { "response changed while streaming" }
     output.flush()
 }
 
-private fun writeFunctionBinaryResponse(socket: Socket, metadata: JObject, raw: ByteArray, keepAlive: Boolean) {
-    val output = BufferedOutputStream(socket.getOutputStream())
+private const val FUNCTION_RESPONSE_CHUNK_BYTES = 64 * 1024
+
+private fun writeFunctionBinaryResponse(socket: Socket, metadata: JObject, raw: NativePayload, keepAlive: Boolean) {
+    val output = BufferedOutputStream(socket.getOutputStream(), FUNCTION_RESPONSE_CHUNK_BYTES)
     output.write(functionBinaryHeaders(metadata,raw.size,keepAlive))
-    output.write(raw)
+    raw.writeTo(output, ByteArray(FUNCTION_RESPONSE_CHUNK_BYTES))
     output.flush()
 }
 

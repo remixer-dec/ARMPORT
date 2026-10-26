@@ -170,7 +170,7 @@ mv "$MANIFEST.pending" "$MANIFEST"
   -I"$SHARED_NATIVE/sr_function" -I"$SHARED_NATIVE/sr_guest_support" \
   -I"$SHARED_NATIVE/sr_image" \
   -I"$SHARED_NATIVE/sr_vectors" -I"$SHARED_NATIVE/sr_form_exec" \
-  "$CPP/native_worker.cpp" -ldl -llog \
+  "$CPP/native_worker.cpp" "$CPP/sha256.cpp" -ldl -llog \
   -Wl,-soname,libarmport_worker_native.so \
   -o "$OUT/libarmport_worker_native.so"
 

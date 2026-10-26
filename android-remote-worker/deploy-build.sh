@@ -4,11 +4,18 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REMOTE_HOST="${ARMPORT_WORKER_HOST:-root@172.17.0.4}"
+REMOTE_HOST="${ARMPORT_WORKER_HOST:?set ARMPORT_WORKER_HOST}"
 REMOTE_PORT="${ARMPORT_WORKER_PORT:-2222}"
 SSH_KEY="${ARMPORT_WORKER_SSH_KEY:-$HOME/.ssh/id_dropbear}"
 REMOTE_DIR=/workspace/armport-android-remote-worker
 BUILD_TYPE="${1:---debug}"
+SKIP_TESTS="${ARMPORT_WORKER_SKIP_TESTS:-0}"
+# The builder's root overlay can be full; Gradle state and temporaries may live on /workspace.
+REMOTE_GRADLE_HOME="${ARMPORT_WORKER_GRADLE_HOME:-}"
+case "$SKIP_TESTS" in
+  0|1) ;;
+  *) echo "ARMPORT_WORKER_SKIP_TESTS must be 0 or 1" >&2; exit 1 ;;
+esac
 C2_INPUT_ROOT="${ARMPORT_C2_INPUT_ROOT:-/workspace/android-mod-starter/src/app/src/main/jniLibs/armeabi-v7a}"
 C4_FIXTURE="${ARMPORT_C4_FIXTURE:-$SCRIPT_DIR/../armport-workspace/runs/sr-c4-synthetic-20261001-v1/libsr_c4_eh_fixture.so}"
 
@@ -69,4 +76,7 @@ tar -C "$(dirname "$C4_FIXTURE")" -cf - "$(basename "$C4_FIXTURE")" | \
 
 echo "Building $BUILD_TYPE in $REMOTE_DIR (offline)"
 ssh "${ssh_options[@]}" "$REMOTE_HOST" \
-  "cd '$REMOTE_DIR' && bash ./build.sh '$BUILD_TYPE'"
+  "cd '$REMOTE_DIR' && mkdir -p .tmp && \
+   if [ -n '$REMOTE_GRADLE_HOME' ]; then export GRADLE_USER_HOME='$REMOTE_GRADLE_HOME'; fi && \
+   TMPDIR='$REMOTE_DIR/.tmp' JAVA_TOOL_OPTIONS='-Djava.io.tmpdir=$REMOTE_DIR/.tmp' \
+   ARMPORT_WORKER_SKIP_TESTS='$SKIP_TESTS' bash ./build.sh '$BUILD_TYPE'"

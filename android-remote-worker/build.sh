@@ -9,6 +9,11 @@ ANDROID_SRC="$SCRIPT_DIR/src"
 ANDROID_SDK="${ANDROID_HOME:-/opt/android-sdk}"
 
 BUILD_TYPE="release"
+SKIP_TESTS="${ARMPORT_WORKER_SKIP_TESTS:-0}"
+case "$SKIP_TESTS" in
+  0|1) ;;
+  *) echo "ARMPORT_WORKER_SKIP_TESTS must be 0 or 1" >&2; exit 1 ;;
+esac
 
 for arg in "$@"; do
   case "$arg" in
@@ -82,11 +87,16 @@ WRAPPER_VERSION="$(sed -n 's|.*gradle-\([0-9][0-9.]*\)-bin.zip|\1|p' "$ANDROID_S
   echo "the Gradle wrapper distribution is not cached; refusing a download" >&2; exit 1;
 }
 
+verification_tasks=(:app:fixtureContractTest)
+if [ "$SKIP_TESTS" = 1 ]; then
+  verification_tasks=()
+  echo "worker-build: tests skipped by explicit request"
+fi
 if [ "$BUILD_TYPE" = "debug" ]; then
-  bash ./gradlew :app:fixtureContractTest :app:assembleDebug --offline --no-daemon --rerun-tasks
+  bash ./gradlew "${verification_tasks[@]}" :app:assembleDebug --offline --no-daemon --rerun-tasks
   APK="$ANDROID_SRC/app/build/outputs/apk/debug/app-debug.apk"
 else
-  bash ./gradlew :app:fixtureContractTest :app:assembleRelease --offline --no-daemon --rerun-tasks
+  bash ./gradlew "${verification_tasks[@]}" :app:assembleRelease --offline --no-daemon --rerun-tasks
   APK="$ANDROID_SRC/app/build/outputs/apk/release/app-release.apk"
 fi
 

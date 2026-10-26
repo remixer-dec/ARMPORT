@@ -1,10 +1,13 @@
 #include <jni.h>
 #include "armport_fixture.h"
+#include "child_descriptors.h"
 #include "fixture_build_manifest.h"
 #include "function_batch_abi.h"
+#include "function_cpu_affinity.h"
 #include "instance_oracle_abi.h"
 #include "loader_oracle_abi.h"
 #include "support_oracle_abi.h"
+#include "sha256.h"
 
 #include <array>
 #include <chrono>
@@ -12,8 +15,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mutex>
+#include <new>
 #include <poll.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <string>
@@ -152,7 +157,7 @@ std::string sibling_path(const char* fixture_path, const char* name) {
 }
 
 pid_t spawn_sibling(const char* fixture_path, const char* name,
-                    int input_fd, int output_fd) {
+                    int input_fd, int output_fd, const cpu_set_t* source_cpus = nullptr) {
     const std::string executable = sibling_path(fixture_path, name);
     if (executable.empty()) return -1;
     struct rlimit descriptor_limit {};
@@ -173,8 +178,9 @@ pid_t spawn_sibling(const char* fixture_path, const char* name,
     }
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent ||
         dup2(input_fd, STDIN_FILENO) < 0 || dup2(output_fd, STDOUT_FILENO) < 0) _exit(125);
-    for (int descriptor = STDERR_FILENO;
-         descriptor < static_cast<int>(descriptor_limit.rlim_cur); ++descriptor) close(descriptor);
+    if (source_cpus != nullptr &&
+        sched_setaffinity(0, sizeof(*source_cpus), source_cpus) != 0) _exit(125);
+    close_child_descriptors(static_cast<int>(descriptor_limit.rlim_cur));
     char* const arguments[] = {const_cast<char*>(executable.c_str()), nullptr};
     char* const environment[] = {const_cast<char*>("PATH=/system/bin"), nullptr};
     execve(executable.c_str(), arguments, environment);
@@ -185,6 +191,9 @@ struct OracleChildResult {
     int status = kIncomplete;
     int child_status = 0;
     bool child_reaped = false;
+    // Pipes, fork or the output buffer were unavailable: nothing executed
+    // or the result was not kept. Retryable worker resource pressure.
+    bool resource_unavailable = false;
     std::vector<uint8_t> output;
 };
 
@@ -264,18 +273,33 @@ OracleChildResult run_batch_child(const uint8_t* input, size_t input_size,
     int input_pipe[2] = {-1, -1};
     int output_pipe[2] = {-1, -1};
     const size_t minimum_output = batch_minimum_output(protocol);
+    cpu_set_t source_cpus;
+    if (protocol == NativeBatchProtocol::kFunction &&
+        !armport_function::source_cpu_affinity(&source_cpus)) {
+        result.resource_unavailable = true;
+        return result;
+    }
+    try {
+        result.output.reserve(std::min(maximum_output, size_t(64U * 1024U)));
+    } catch (const std::bad_alloc&) {
+        result.resource_unavailable = true;
+        return result;
+    }
     if (timeout_ms <= 0 || maximum_output < minimum_output ||
         pipe2(input_pipe, O_CLOEXEC) != 0 || pipe2(output_pipe, O_CLOEXEC) != 0) {
         if (input_pipe[0] >= 0) { close(input_pipe[0]); close(input_pipe[1]); }
+        result.resource_unavailable = timeout_ms > 0 && maximum_output >= minimum_output;
         return result;
     }
     const pid_t child = spawn_sibling(
-        fixture_path, batch_child_name(protocol), input_pipe[0], output_pipe[1]);
+        fixture_path, batch_child_name(protocol), input_pipe[0], output_pipe[1],
+        protocol == NativeBatchProtocol::kFunction ? &source_cpus : nullptr);
     close(input_pipe[0]);
     close(output_pipe[1]);
     if (child < 0) {
         close(input_pipe[1]);
         close(output_pipe[0]);
+        result.resource_unavailable = true;
         return result;
     }
     record_child_started();
@@ -293,7 +317,6 @@ OracleChildResult run_batch_child(const uint8_t* input, size_t input_size,
     bool output_eof = false;
     bool reaped = false;
     int child_status = 0;
-    result.output.reserve(std::min(maximum_output, size_t(64U * 1024U)));
     while (failure == 0 && !(output_eof && reaped)) {
         if (cancellation != nullptr &&
             (env->CallBooleanMethod(cancellation, cancelled_method) || env->ExceptionCheck())) {
@@ -361,7 +384,18 @@ OracleChildResult run_batch_child(const uint8_t* input, size_t input_size,
                         failure = kIncomplete;
                         break;
                     }
-                    result.output.insert(result.output.end(), buffer, buffer + count);
+                    try {
+                        const size_t needed = result.output.size() + static_cast<size_t>(count);
+                        if (needed > result.output.capacity()) {
+                            result.output.reserve(std::min(maximum_output,
+                                std::max(needed, result.output.capacity() * 2U)));
+                        }
+                        result.output.insert(result.output.end(), buffer, buffer + count);
+                    } catch (const std::bad_alloc&) {
+                        result.resource_unavailable = true;
+                        failure = kIncomplete;
+                        break;
+                    }
                     output_progress = true;
                 } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     break;
@@ -681,12 +715,9 @@ pid_t spawn_helper(const char* mode, const char* fixture_path, int input_fd, int
         if (null_input != STDIN_FILENO) close(null_input);
     }
     if (dup2(output_fd, STDOUT_FILENO) < 0) _exit(125);
-    // Android application seccomp policies can terminate a child with SIGSYS
-    // for the direct close_range syscall even when the syscall is declared by
-    // the NDK headers.  The bounded loop is already the portable fallback and
-    // keeps stdin/stdout while closing every inherited descriptor above them.
-    for (int descriptor = STDERR_FILENO;
-         descriptor < static_cast<int>(descriptor_limit.rlim_cur); ++descriptor) close(descriptor);
+    // Close only live descriptors; the procfs helper retains the portable
+    // bounded fallback without probing Android-forbidden close_range.
+    close_child_descriptors(static_cast<int>(descriptor_limit.rlim_cur));
     char* const arguments[] = {
         const_cast<char*>(executable.c_str()), const_cast<char*>(mode),
         const_cast<char*>(fixture_path), nullptr,
@@ -725,8 +756,7 @@ std::string run_sibling_probe_child(const char* fixture_path, const char* name,
         const int null_input = open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (null_input < 0 || dup2(null_input, STDIN_FILENO) < 0) _exit(125);
         if (null_input != STDIN_FILENO) close(null_input);
-        for (int descriptor = STDERR_FILENO;
-             descriptor < static_cast<int>(descriptor_limit.rlim_cur); ++descriptor) close(descriptor);
+        close_child_descriptors(static_cast<int>(descriptor_limit.rlim_cur));
         char* const arguments[] = {const_cast<char*>(executable.c_str()), nullptr};
         char* const environment[] = {const_cast<char*>("PATH=/system/bin"), nullptr};
         execve(executable.c_str(), arguments, environment);
@@ -1293,7 +1323,214 @@ jbyteArray make_observation(JNIEnv* env, const NativeInput& input, const Armport
         reinterpret_cast<const jbyte*>(json.data()));
     return encoded;
 }
+
+// Function batches and results live outside the Java heap. Kotlin owns each
+// block (NativePayload, reference counted under the server lock); every access
+// is bounds-checked here against the size recorded at allocation.
+constexpr uint64_t kPayloadMagic = 0x31444c5950535241ULL;  // "ARSPYLD1"
+constexpr size_t kPayloadMaximumBytes = 128U * 1024U * 1024U;
+
+struct alignas(16) PayloadBlock {
+    uint64_t magic;
+    uint64_t size;
+    // Completed results take ownership of the pipe buffer without allocating
+    // the output limit or copying a second result buffer in the ARM32 parent.
+    std::vector<uint8_t>* output;
+    uint8_t* data() { return output ? output->data() : reinterpret_cast<uint8_t*>(this) + sizeof(PayloadBlock); }
+};
+static_assert(sizeof(PayloadBlock) % 16U == 0U, "payload data must stay 16-byte aligned");
+
+PayloadBlock* payload_block(JNIEnv* env, jlong handle) {
+    auto* block = reinterpret_cast<PayloadBlock*>(static_cast<uintptr_t>(handle));
+    if (block == nullptr || block->magic != kPayloadMagic) {
+        throw_failure(env, "PROTOCOL_STATE_INVALID", "native payload handle is invalid");
+        return nullptr;
+    }
+    return block;
+}
+
+bool payload_extent(JNIEnv* env, const PayloadBlock* block, jint offset, jint length) {
+    if (offset < 0 || length < 0 ||
+        static_cast<uint64_t>(offset) + static_cast<uint64_t>(length) > block->size) {
+        throw_failure(env, "PROTOCOL_STATE_INVALID", "native payload extent is invalid");
+        return false;
+    }
+    return true;
+}
+
+bool array_extent(JNIEnv* env, jbyteArray array, jint offset, jint length) {
+    if (array == nullptr || offset < 0 || length < 0 ||
+        static_cast<int64_t>(offset) + length > env->GetArrayLength(array)) {
+        throw_failure(env, "PROTOCOL_STATE_INVALID", "payload transfer extent is invalid");
+        return false;
+    }
+    return true;
+}
+
+PayloadBlock* allocate_payload(size_t size) {
+    if (size == 0U || size > kPayloadMaximumBytes) return nullptr;
+    // ARM32 malloc guarantees 8-byte alignment, but this over-aligned type
+    // permits NEON stores with a mandatory 16-byte alignment hint. Ordinary
+    // malloc can therefore SIGBUS while initializing even a one-byte result.
+    void* allocation = nullptr;
+    if (posix_memalign(&allocation, alignof(PayloadBlock), sizeof(PayloadBlock) + size) != 0)
+        return nullptr;
+    auto* block = static_cast<PayloadBlock*>(allocation);
+    block->magic = kPayloadMagic;
+    block->size = size;
+    block->output = nullptr;
+    return block;
+}
+
+// Map a completed function child to its protocol failure. Returns true only
+// for a complete output; every other outcome has thrown a ProtocolFailure.
+bool function_child_succeeded(JNIEnv* env, const OracleChildResult& result) {
+    if (env->ExceptionCheck()) return false;
+    if (result.resource_unavailable) {
+        throw_failure(env, "RESOURCE_LIMIT", "worker native resources are temporarily unavailable");
+    } else if (result.status == kTimeout) {
+        throw_failure(env, "EXECUTION_TIMEOUT", "function child exceeded its deadline");
+    } else if (result.status == kCancelled) {
+        throw_failure(env, "CANCELLED", "function child cancellation observed");
+    } else if (result.status == kIncomplete) {
+        throw_failure(env, "NATIVE_OUTPUT_INCOMPLETE", "function output is incomplete");
+    } else if (result.status != 0) {
+        throw_failure(env, "WORKER_EXECUTION_FAILURE", "function child crashed");
+    } else {
+        return true;
+    }
+    return false;
+}
 } // namespace
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_armport_remote_worker_NativePayloadMemory_nativeAllocate(JNIEnv*, jobject, jint size) {
+    if (size <= 0) return 0;
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(allocate_payload(static_cast<size_t>(size))));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_armport_remote_worker_NativePayloadMemory_nativeFree(JNIEnv* env, jobject, jlong handle) {
+    PayloadBlock* block = payload_block(env, handle);
+    if (block == nullptr) return;
+    block->magic = 0U;
+    delete block->output;
+    free(block);
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_armport_remote_worker_NativePayloadMemory_nativeExtent(JNIEnv* env, jobject, jlong handle) {
+    PayloadBlock* block = payload_block(env, handle);
+    if (block == nullptr) return 0;
+    const uint64_t capacity = block->output ? block->output->capacity() : block->size;
+    return static_cast<jlong>((capacity << 32U) | block->size);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_armport_remote_worker_NativePayloadMemory_nativeWrite(
+    JNIEnv* env, jobject, jlong handle, jint offset, jbyteArray source, jint source_offset, jint length) {
+    PayloadBlock* block = payload_block(env, handle);
+    if (block == nullptr || !payload_extent(env, block, offset, length) ||
+        !array_extent(env, source, source_offset, length)) return;
+    env->GetByteArrayRegion(source, source_offset, length,
+                            reinterpret_cast<jbyte*>(block->data() + offset));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_armport_remote_worker_NativePayloadMemory_nativeRead(
+    JNIEnv* env, jobject, jlong handle, jint offset, jbyteArray destination, jint destination_offset,
+    jint length) {
+    PayloadBlock* block = payload_block(env, handle);
+    if (block == nullptr || !payload_extent(env, block, offset, length) ||
+        !array_extent(env, destination, destination_offset, length)) return;
+    env->SetByteArrayRegion(destination, destination_offset, length,
+                            reinterpret_cast<const jbyte*>(block->data() + offset));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_armport_remote_worker_NativePayloadMemory_nativeCopy(
+    JNIEnv* env, jobject, jlong destination, jint destination_offset, jlong source, jint source_offset,
+    jint length) {
+    PayloadBlock* target = payload_block(env, destination);
+    PayloadBlock* origin = target == nullptr ? nullptr : payload_block(env, source);
+    if (origin == nullptr || !payload_extent(env, target, destination_offset, length) ||
+        !payload_extent(env, origin, source_offset, length)) return;
+    memmove(target->data() + destination_offset, origin->data() + source_offset, static_cast<size_t>(length));
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_armport_remote_worker_NativePayloadMemory_nativeMatches(
+    JNIEnv* env, jobject, jlong handle, jint offset, jbyteArray source, jint source_offset, jint length) {
+    PayloadBlock* block = payload_block(env, handle);
+    if (block == nullptr || !payload_extent(env, block, offset, length) ||
+        !array_extent(env, source, source_offset, length)) return JNI_FALSE;
+    void* bytes = env->GetPrimitiveArrayCritical(source, nullptr);
+    if (bytes == nullptr) return JNI_FALSE;
+    const bool same = memcmp(block->data() + offset, static_cast<uint8_t*>(bytes) + source_offset,
+                             static_cast<size_t>(length)) == 0;
+    env->ReleasePrimitiveArrayCritical(source, bytes, JNI_ABORT);
+    return same ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_com_armport_remote_worker_NativePayloadMemory_nativeBuffer(JNIEnv* env, jobject, jlong handle) {
+    PayloadBlock* block = payload_block(env, handle);
+    if (block == nullptr) return nullptr;
+    // Expose only the live extent, never a moved vector's unused capacity.
+    // This view borrows the caller's ownership and does not escape hashing.
+    return env->NewDirectByteBuffer(block->data(), static_cast<jlong>(block->size));
+}
+
+// The caller reserves the output limit in the ledger. Actual storage grows
+// with the child's output and is transferred to the retained payload.
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_armport_remote_worker_Arm32Adapter_nativeExecuteFunctionPayload(
+    JNIEnv* env, jobject, jlong input_handle, jint output_limit, jstring fixture_path,
+    jint timeout_ms, jobject cancellation) {
+    PayloadBlock* input = payload_block(env, input_handle);
+    if (input == nullptr) return 0;
+    if (fixture_path == nullptr || cancellation == nullptr || timeout_ms <= 0 ||
+        output_limit < static_cast<jint>(sizeof(sr_function_output_header_v1)) ||
+        output_limit > 64 * 1024 * 1024 ||
+        input->size < sizeof(sr_function_input_header_v1)) {
+        throw_failure(env, "PROTOCOL_STATE_INVALID", "function execution input is invalid");
+        return 0;
+    }
+    jclass cancellation_class = env->GetObjectClass(cancellation);
+    jmethodID cancelled_method = cancellation_class == nullptr ? nullptr :
+        env->GetMethodID(cancellation_class, "get", "()Z");
+    if (cancelled_method == nullptr) return 0;
+    const char* path = env->GetStringUTFChars(fixture_path, nullptr);
+    if (path == nullptr) return 0;
+    // Allocate ownership metadata before execution. The large output buffer
+    // itself remains demand-sized, bounded by the admitted output limit.
+    PayloadBlock* output = allocate_payload(1U);
+    if (output != nullptr) output->output = new (std::nothrow) std::vector<uint8_t>();
+    if (output == nullptr || output->output == nullptr) {
+        free(output);
+        env->ReleaseStringUTFChars(fixture_path, path);
+        throw_failure(env, "RESOURCE_LIMIT", "worker native resources are temporarily unavailable");
+        return 0;
+    }
+    OracleChildResult result = run_function_child_with_reservation_retry(
+        input->data(), static_cast<size_t>(input->size), path, timeout_ms,
+        static_cast<size_t>(output_limit), env, cancellation, cancelled_method);
+    env->ReleaseStringUTFChars(fixture_path, path);
+    if (!function_child_succeeded(env, result)) {
+        delete output->output;
+        free(output);
+        return 0;
+    }
+    if (result.output.empty() || result.output.size() > static_cast<size_t>(output_limit)) {
+        delete output->output;
+        free(output);
+        throw_failure(env, "NATIVE_OUTPUT_INCOMPLETE", "function output exceeds its reservation");
+        return 0;
+    }
+    output->size = result.output.size();
+    *output->output = std::move(result.output);
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(output));
+}
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_armport_remote_worker_Arm32Adapter_nativeProcessArchitecture(JNIEnv* env, jobject) {
@@ -1636,60 +1873,6 @@ Java_com_armport_remote_worker_Arm32Adapter_nativeExecuteOracle(
             snprintf(label, sizeof(label), "oracle child not reaped");
         }
         throw_failure(env, "WORKER_EXECUTION_FAILURE", label);
-    } else {
-        jbyteArray output = env->NewByteArray(static_cast<jsize>(result.output.size()));
-        if (output != nullptr) {
-            env->SetByteArrayRegion(output, 0, static_cast<jsize>(result.output.size()),
-                                    reinterpret_cast<const jbyte*>(result.output.data()));
-            return output;
-        }
-    }
-    return nullptr;
-}
-
-extern "C" JNIEXPORT jbyteArray JNICALL
-Java_com_armport_remote_worker_Arm32Adapter_nativeExecuteFunction(
-    JNIEnv* env, jobject, jbyteArray input_bytes, jstring fixture_path,
-    jint timeout_ms, jint maximum_output_bytes, jobject cancellation) {
-    if (input_bytes == nullptr || fixture_path == nullptr || cancellation == nullptr ||
-        timeout_ms <= 0 ||
-        maximum_output_bytes < static_cast<jint>(sizeof(sr_function_output_header_v1)) ||
-        maximum_output_bytes > 64 * 1024 * 1024) {
-        throw_failure(env, "PROTOCOL_STATE_INVALID", "function execution input is invalid");
-        return nullptr;
-    }
-    jclass cancellation_class = env->GetObjectClass(cancellation);
-    jmethodID cancelled_method = cancellation_class == nullptr ? nullptr :
-        env->GetMethodID(cancellation_class, "get", "()Z");
-    if (cancelled_method == nullptr) return nullptr;
-    const jsize length = env->GetArrayLength(input_bytes);
-    if (length < static_cast<jsize>(sizeof(sr_function_input_header_v1)) ||
-        static_cast<size_t>(length) > 128U * 1024U * 1024U) {
-        throw_failure(env, "RESOURCE_LIMIT", "function batch exceeds its input limit");
-        return nullptr;
-    }
-    jbyte* bytes = env->GetByteArrayElements(input_bytes, nullptr);
-    const char* path = env->GetStringUTFChars(fixture_path, nullptr);
-    OracleChildResult result;
-    if (bytes != nullptr && path != nullptr) {
-        result = run_function_child_with_reservation_retry(
-            reinterpret_cast<const uint8_t*>(bytes), static_cast<size_t>(length),
-            path, timeout_ms, static_cast<size_t>(maximum_output_bytes),
-            env, cancellation, cancelled_method);
-    }
-    if (path != nullptr) env->ReleaseStringUTFChars(fixture_path, path);
-    if (bytes != nullptr) env->ReleaseByteArrayElements(input_bytes, bytes, JNI_ABORT);
-    if (env->ExceptionCheck()) return nullptr;
-    if (bytes == nullptr || path == nullptr) {
-        throw_failure(env, "PROTOCOL_STATE_INVALID", "function execution input is invalid");
-    } else if (result.status == kTimeout) {
-        throw_failure(env, "EXECUTION_TIMEOUT", "function child exceeded its deadline");
-    } else if (result.status == kCancelled) {
-        throw_failure(env, "CANCELLED", "function child cancellation observed");
-    } else if (result.status == kIncomplete) {
-        throw_failure(env, "NATIVE_OUTPUT_INCOMPLETE", "function output is incomplete");
-    } else if (result.status != 0) {
-        throw_failure(env, "WORKER_EXECUTION_FAILURE", "function child crashed");
     } else {
         jbyteArray output = env->NewByteArray(static_cast<jsize>(result.output.size()));
         if (output != nullptr) {

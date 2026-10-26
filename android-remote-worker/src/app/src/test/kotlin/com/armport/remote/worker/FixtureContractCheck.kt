@@ -1,5 +1,7 @@
 package com.armport.remote.worker
 
+import java.io.File
+
 private fun validSource() = FixtureSourceShape(
     WorkerConfig.executorIdentity,
     "entry",
@@ -64,7 +66,7 @@ private fun expectRejected(label: String, block: () -> Unit) {
 private fun legacyBatchCapabilityIdentity(capability: JObject): String {
     val body = capability.values - setOf(
         "capability_identity", "worker_session_generation", "function_transport", "function_input_profiles",
-        "function_boundary_profiles", "function_memory_guards",
+        "function_boundary_profiles", "function_memory_guards", "function_cpu_affinity",
     )
     val limits = body.getValue("limits") as JObject
     val legacyLimits = JObject(
@@ -88,6 +90,33 @@ private fun legacyBatchCapabilityIdentity(capability: JObject): String {
 }
 
 fun main() {
+    var probeTime = 0L
+    var probeCalls = 0
+    val unavailable = jObject("job_submission_available" to jBool(false),
+        "readiness_code" to jString("FUNCTION_PROBE_FAILED"))
+    val recovered = WorkerConfig.functionCapabilities(4096L, "armeabi-v7a/32-bit", "READY", 1L)
+    val capabilityRecovery = RecoveringNativeCapability(unavailable, probe = {
+        probeCalls++
+        if (probeCalls == 1) unavailable else recovered
+    }, clockMillis = { probeTime })
+    check(capabilityRecovery.current() === unavailable && probeCalls == 0)
+    probeTime = 14_999L
+    check(capabilityRecovery.current() === unavailable && probeCalls == 0)
+    probeTime = 15_000L
+    check(capabilityRecovery.current() === unavailable && probeCalls == 1)
+    probeTime = 29_999L
+    check(capabilityRecovery.current() === unavailable && probeCalls == 1)
+    probeTime = 30_000L
+    val callers = java.util.concurrent.Executors.newFixedThreadPool(8)
+    try {
+        List(8) { callers.submit<Boolean> { capabilityRecovery.current() === recovered } }
+            .forEach { check(it.get()) }
+    } finally { callers.shutdownNow() }
+    check(probeCalls == 2)
+    probeTime = 90_000L
+    check(capabilityRecovery.current() === recovered && probeCalls == 2)
+    println("native_capability_recovery=PASS fail_closed=1 throttled=1 serialized=1 stable_ready=1")
+    WorkerConfig.loadOracleCensusBindings(File("src/main/assets/census-bindings.json").readBytes())
     val binaryMetadata = jObject(
         "status" to jString("completed"), "request_identity" to jString("a".repeat(64)),
         "job_id" to jString(functionJobId(7L,1L)), "output_bytes" to jNumber(9L*1024*1024),
@@ -167,7 +196,7 @@ fun main() {
     check(oracleReady.string("capability_identity") ==
         legacyBatchCapabilityIdentity(oracleReady))
     check(oracleReady.number("worker_session_generation") == 7L)
-    check(oracleReady.array("census_bindings").values.size == 4)
+    check(oracleReady.array("census_bindings").values.size == 5)
     check(WorkerConfig.oracleCensusBindingAdmitted(
         oracleReady.array("census_bindings").values[0] as JObject,
     ))
@@ -179,6 +208,9 @@ fun main() {
     ))
     check(WorkerConfig.oracleCensusBindingAdmitted(
         oracleReady.array("census_bindings").values[3] as JObject,
+    ))
+    check(WorkerConfig.oracleCensusBindingAdmitted(
+        oracleReady.array("census_bindings").values[4] as JObject,
     ))
     check(!WorkerConfig.oracleCensusBindingAdmitted(jObject(
         "census_identity" to jString("other"),
@@ -216,7 +248,11 @@ fun main() {
     check(functionReady.obj("function_input_profiles").number("bounded_stack_arguments_version") == 1L)
     check(functionReady.obj("function_boundary_profiles").number("noreturn_version") == 1L)
     check(functionReady.obj("function_memory_guards").number("kernel_range_version") == 1L)
+    check(functionReady.obj("function_cpu_affinity").string("policy") ==
+        "same-model-performance-class-v1")
     check(functionReady.obj("function_transport").number("binary_result_version") == 1L)
+    check(functionReady.obj("function_transport").number("artifact_patch_version") == 1L)
+    check(functionReady.obj("function_transport").number("combined_submission_version") == 1L)
     check(WorkerConfig.functionMaxConcurrency == 4L)
     check(functionReady.string("capability_identity") ==
         legacyBatchCapabilityIdentity(functionReady))
@@ -477,10 +513,49 @@ fun main() {
     expectRejected("oversize-json") {
         parseCanonicalJson(canonical, "vector", canonical.size - 1)
     }
-    println("json_contract_vectors=PASS positive=1 near_miss=5")
+    expectRejected("unsorted-json") {
+        parseCanonicalJson("{\"b\":1,\"a\":2}".toByteArray(), "vector", 128)
+    }
+    expectRejected("needless-escape-json") {
+        parseCanonicalJson("{\"a\":\"\\u0041\"}".toByteArray(), "vector", 128)
+    }
+    val escaped = jObject(
+        "z" to jArray(listOf(JNull, jBool(true), jNumber(-7L), jString("q\"\\\b\u000c\n\r\t\u0001\u007f\u00e9\ud83d\ude00/"))),
+        "\ud83d\ude00" to jString(""), "\uffff" to jObject(), "a" to jArray(emptyList()),
+    )
+    val escapedText = "{\"a\":[],\"z\":[null,true,-7,\"q\\\"\\\\\\b\\f\\n\\r\\t\\u0001\\u007f\\u00e9\\ud83d\\ude00/\"]," +
+        "\"\\uffff\":{},\"\\ud83d\\ude00\":\"\"}"
+    check(escaped.canonical() == escapedText)
+    check(parseCanonicalJson(escapedText.toByteArray(), "vector", 256) == escaped)
+    val raw = ByteArray(70_000) { (it * 31).toByte() }
+    for (value in listOf(escaped, jObject("output_hex" to jString(raw.hex()), "status" to jString("completed")))) {
+        val streamed = java.io.ByteArrayOutputStream()
+        val writer = CanonicalStreamWriter(streamed)
+        value.writeCanonical(writer)
+        writer.flush()
+        check(streamed.toByteArray().contentEquals(value.canonical().toByteArray(Charsets.US_ASCII)))
+        check(value.canonicalLength() == writer.count && writer.count == streamed.size().toLong())
+    }
+    check(jObject("output_hex" to JHexBytes(raw)).canonical() == jObject("output_hex" to jString(raw.hex())).canonical())
+    println("json_contract_vectors=PASS positive=3 near_miss=7 streamed=2 hex=1")
+    // A6/A7 regression: each blocked JSON wait once reserved six maximum
+    // responses, so eight shards overran the half-heap ledger of a 512 MiB worker.
+    val waitBytes = requestAdmissionBytes("POST", "/v1/sr-oracle/jobs/oracle-1-00000001/wait", 64L)
+    check(waitBytes == 64L * 6L + 65536L)
+    check(requestAdmissionBytes("GET", "/v1/sr-function/jobs/x/result", 0L) == 65536L)
+    check(requestAdmissionBytes("POST", "/v1/artifacts", WorkerConfig.maxRequestBytes) ==
+        WorkerConfig.maxRequestBytes * 6L + 65536L)
+    check(requestAdmissionBytes("POST", "/v1/sr-function/submissions", 1024L) == 1024L + 65536L)
+    val workerHeap = WorkerHeapBudget(512L * 1024L * 1024L / 2L)
+    val waits = (1..10).map { workerHeap.acquire(waitBytes, 0L) }
+    val upload = workerHeap.acquire(requestAdmissionBytes("POST", "/v1/artifacts", WorkerConfig.maxRequestBytes), 0L)
+    upload.close(); waits.forEach { it.close() }
+    check(workerHeap.reservedBytes() == 0L)
+    println("request_admission_vectors=PASS concurrent_waits=10 upload=1")
 }
 
 private fun runFunctionTransportChecks() {
+    runWorkerReclamationChecks()
     val leases = ArtifactAdmissionLeases(100L)
     leases.acquire("batch","first",0L)
     leases.acquire("batch","second",0L)
@@ -545,5 +620,250 @@ private fun runFunctionTransportChecks() {
         java.nio.ByteBuffer.wrap(bad).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(40,-1)
         parseFunctionBinaryChunk(bad)
     }
-    println("function_transport_vectors=PASS copy=1 binary=1 identity_rejection=1 extent_rejection=12")
+    // A sparse patch inserts metadata between two relocated base ranges.
+    val patched = prefix + base.copyOfRange(0,4000) + prefix + base.copyOfRange(4096,base.size)
+    val patchBytes = java.nio.ByteBuffer.allocate(80+4*8+prefix.size*2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        .put("SRPATC1\u0000".toByteArray())
+        .put(java.security.MessageDigest.getInstance("SHA-256").digest(patched))
+        .put(java.security.MessageDigest.getInstance("SHA-256").digest(base))
+        .putInt(patched.size).putInt(4)
+        .putInt(-1).putInt(prefix.size).put(prefix)
+        .putInt(0).putInt(4000)
+        .putInt(-1).putInt(prefix.size).put(prefix)
+        .putInt(4096).putInt(base.size-4096).array()
+    val patch = parseFunctionArtifactPatch(patchBytes)
+    val exact = ByteArray(patched.size)
+    reconstructFunctionArtifact(patch,base,exact)
+    check(exact.contentEquals(patched))
+    requireFunctionArtifactIdentity(patch.identity,exact)
+    expectRejected("corrupt patched bytes") {
+        exact[0] = (exact[0].toInt() xor 1).toByte()
+        requireFunctionArtifactIdentity(patch.identity,exact)
+    }
+    expectRejected("short patch base") { reconstructFunctionArtifact(patch,base.copyOf(100),ByteArray(patched.size)) }
+    expectRejected("wrong patch destination") { reconstructFunctionArtifact(patch,base,ByteArray(patched.size-1)) }
+    for (field in listOf(72,76,80,84)) {
+        for (value in listOf(Int.MIN_VALUE,0,Int.MAX_VALUE)) {
+            expectRejected("invalid patch operation") {
+                val bad = patchBytes.copyOf()
+                java.nio.ByteBuffer.wrap(bad).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(field,value)
+                val parsed = parseFunctionArtifactPatch(bad)
+                reconstructFunctionArtifact(parsed,base,ByteArray(patched.size))
+            }
+        }
+    }
+    for (bad in listOf(patchBytes.copyOf(79),patchBytes.copyOf(patchBytes.size-1),
+            patchBytes+byteArrayOf(0),patchBytes.copyOf().also { it[0] = 0 })) {
+        expectRejected("invalid patch framing") { parseFunctionArtifactPatch(bad) }
+    }
+    val canonicalRequest = "{\"request_identity\":\"test\"}".toByteArray()
+    val submissionBytes = java.nio.ByteBuffer.allocate(16+canonicalRequest.size+patchBytes.size)
+        .order(java.nio.ByteOrder.LITTLE_ENDIAN).put("SRSUBM1\u0000".toByteArray())
+        .putInt(canonicalRequest.size).putInt(patchBytes.size).put(canonicalRequest).put(patchBytes).array()
+    val envelope = parseFunctionSubmissionEnvelope(submissionBytes)
+    check(envelope.request.contentEquals(canonicalRequest) && envelope.artifact === submissionBytes &&
+        envelope.artifact.copyOfRange(envelope.artifactOffset,envelope.artifactOffset+envelope.artifactSize).contentEquals(patchBytes))
+    for (field in listOf(8,12)) {
+        for (value in listOf(-1,Int.MAX_VALUE)) {
+            expectRejected("invalid submission extent") {
+                val bad = submissionBytes.copyOf()
+                java.nio.ByteBuffer.wrap(bad).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(field,value)
+                parseFunctionSubmissionEnvelope(bad)
+            }
+        }
+    }
+    expectRejected("trailing submission bytes") { parseFunctionSubmissionEnvelope(submissionBytes+byteArrayOf(0)) }
+    val embedded = parseFunctionArtifactPatch(envelope.artifact,envelope.artifactOffset,envelope.artifactSize)
+    val embeddedResult = ByteArray(patched.size)
+    reconstructFunctionArtifact(embedded,base,embeddedResult)
+    check(embeddedResult.contentEquals(patched))
+    expectRejected("slice overflow") { parseFunctionArtifactPatch(submissionBytes,Int.MAX_VALUE,80) }
+    val heap = WorkerHeapBudget(100)
+    val first = heap.acquire(40,20)
+    expectRejected("concurrent heap reservations") { heap.acquire(41,20) }
+    val second = heap.acquire(40,20)
+    first.close(); first.close()
+    check(heap.reservedBytes()==40L)
+    second.close()
+    check(heap.reservedBytes()==0L)
+    expectRejected("retained heap pressure") { heap.acquire(21,80) }
+    println("function_transport_vectors=PASS copy=1 binary=1 patch=1 combined_submission=1 identity_rejection=2")
+    runNativePayloadChecks(base, copy, result, patch, patched, prefix)
+}
+
+private fun runWorkerReclamationChecks() {
+    data class Retained(val copiedKey: String, val state: String, val recovery: FunctionResultRecovery,
+                        val artifact: String)
+    val admissions = ArtifactAdmissionLeases(100L)
+    admissions.acquire("leased", "pending", 0L)
+    val unrecovered = FunctionResultRecovery("unreceived", 100L).also { it.completed(0L) }
+    val acknowledged = FunctionResultRecovery("received", 100L).also {
+        it.completed(0L); it.acknowledge("received", true)
+    }
+    val records = linkedMapOf(
+        "active" to Retained("active", "running", acknowledged, "active"),
+        "unrecovered" to Retained("unrecovered", "completed", unrecovered, "result"),
+        "leased" to Retained("leased", "completed", acknowledged, "leased"),
+        // Removal must follow the selected entry even if a copied label differs.
+        "stored-key" to Retained("copied-key", "completed", acknowledged, "idle"),
+    )
+    val pass = WorkerReclamation({ records.size }) {
+        removeFirstReclaimable(records) {
+            WorkerLifecycleRules.isTerminal(it.state) && !it.recovery.protects(50L) &&
+                !admissions.protects(it.artifact, 50L)
+        } != null
+    }
+    check(pass.step() && records.keys == setOf("active", "unrecovered", "leased"))
+    check(!pass.step()) // Protected work survives; no reclaimable record remains.
+
+    // The ANR path: a callback claims success while the retained set is unchanged.
+    // A full ledger must reject admission after one such attempt and release the lock.
+    val budget = NativeMemoryBudget(10L)
+    val active = budget.acquire(10L)
+    var calls = 0
+    val stalled = WorkerReclamation({ 128 }) { calls++; true }
+    while (!budget.fits(1L) && stalled.step()) { error("non-progressing reclaim admitted") }
+    check(calls == 1)
+    val rejection = runCatching { budget.acquire(1L) }.exceptionOrNull() as ProtocolFailure
+    check(rejection.shortLabel == NATIVE_ADMISSION_FULL && budget.reservedBytes() == 10L)
+    active.close()
+    val followup = budget.acquire(1L)
+    followup.close()
+    check(budget.reservedBytes() == 0L)
+
+    // Records may disappear without freeing bytes held by a running job or response.
+    var metadata = 3
+    val aliases = WorkerReclamation({ metadata }) { metadata--; true }
+    check(aliases.step() && aliases.step() && aliases.step() && !aliases.step())
+    check(metadata == 0)
+    // New records cannot extend the original pass, even if a callback oscillates counts.
+    var count = 1
+    val bounded = WorkerReclamation({ count }) { count--; true }
+    check(bounded.step()); count = 1
+    check(!bounded.step())
+    val empty = WorkerReclamation({ 0 }) { error("empty pass attempted reclaim") }
+    check(!empty.step())
+    println("worker_reclamation_vectors=PASS entry_removal=1 protection=3 no_progress=1 aliases=1 bound=1 empty=1")
+}
+
+/** Native-resident function payloads: same bytes as the array path, exact
+ * ownership, and admission that rejects before allocating. */
+private fun runNativePayloadChecks(base: ByteArray, copy: FunctionArtifactCopy, copied: ByteArray,
+    patch: FunctionArtifactPatch, patched: ByteArray, prefix: ByteArray) {
+    val memory = HeapPayloadMemory()
+    val budget = NativeMemoryBudget(64L * 1024L)
+    fun payload(size: Int) = NativePayload.allocate(memory, budget.acquire(size.toLong()), size)
+    fun bytesOf(value: NativePayload) = value.toByteArray()
+    val nativeBase = payload(base.size).also { it.write(0, base, 0, base.size) }
+    val nativeCopy = payload(copied.size)
+    reconstructFunctionArtifact(copy, nativeBase, nativeCopy)
+    check(bytesOf(nativeCopy).contentEquals(copied))
+    requireFunctionArtifactIdentity(copy.identity, nativeCopy)
+    val nativePatch = payload(patched.size)
+    reconstructFunctionArtifact(patch, nativeBase, nativePatch)
+    check(bytesOf(nativePatch).contentEquals(patched))
+    requireFunctionArtifactIdentity(patch.identity, nativePatch)
+    expectRejected("native identity mismatch") { requireFunctionArtifactIdentity(copy.identity, nativePatch) }
+    expectRejected("native copy size") {
+        val wrong = payload(copied.size - 1)
+        try { reconstructFunctionArtifact(copy, nativeBase, wrong) } finally { wrong.release() }
+    }
+    expectRejected("native short patch base") {
+        val short = payload(100)
+        try { reconstructFunctionArtifact(patch, short, nativePatch) } finally { short.release() }
+    }
+    // Repeated-chunk comparison and bounded extents.
+    check(nativeCopy.matches(0, prefix, 0, prefix.size))
+    check(!nativeCopy.matches(1, prefix, 0, prefix.size))
+    expectRejected("native write overflow") { nativeCopy.write(copied.size - 1, prefix, 0, 2) }
+    expectRejected("native negative offset") { nativeCopy.write(-1, prefix, 0, 1) }
+    // Streaming in bounded chunks reproduces the payload exactly.
+    val streamed = java.io.ByteArrayOutputStream()
+    nativePatch.writeTo(streamed, ByteArray(1000))
+    check(streamed.toByteArray().contentEquals(patched))
+    // Ownership: a running job and an in-flight response keep bytes alive after
+    // the artifact map drops them; the block and its lease are freed once.
+    val reserved = budget.reservedBytes()
+    val job = nativeBase.retain()
+    val response = nativeBase.retain()
+    nativeBase.release()
+    check(memory.liveBlocks() == 3 && budget.reservedBytes() == reserved)
+    job.release()
+    check(bytesOf(response).contentEquals(base))
+    response.release()
+    response.release() // Idempotent past the last owner: no double free.
+    check(memory.liveBlocks() == 2 && budget.reservedBytes() == reserved - base.size)
+    expectRejected("released payload access") { try { response.toByteArray() } catch (e: IllegalStateException) {
+        throw ProtocolFailure("PROTOCOL_STATE_INVALID", e.message ?: "released") } }
+    nativeCopy.release(); nativePatch.release()
+    check(memory.liveBlocks() == 0 && budget.reservedBytes() == 0L)
+    // Ledger: a full budget rejects with the retryable label; a request larger
+    // than the whole budget gets the fatal label; neither allocates.
+    val small = NativeMemoryBudget(100)
+    val running = small.acquire(80)
+    val full = runCatching { small.acquire(21) }.exceptionOrNull() as ProtocolFailure
+    check(full.reasonCode == "RESOURCE_LIMIT" && full.shortLabel == NATIVE_ADMISSION_FULL)
+    val never = runCatching { small.acquire(101) }.exceptionOrNull() as ProtocolFailure
+    check(never.reasonCode == "RESOURCE_LIMIT" && never.shortLabel == NATIVE_CAPACITY_EXCEEDED)
+    // Completion keeps only the actual output: the worst-case reservation shrinks.
+    running.shrink(5)
+    check(small.reservedBytes() == 5L && small.fits(95) && !small.fits(96))
+    check(runCatching { running.shrink(6) }.isFailure) // Never grows.
+    running.close(); running.close()
+    check(small.reservedBytes() == 0L)
+    // A moved result owns its buffer capacity, not just its logical bytes.
+    // Admission reserves the maximum; retention shrinks only to allocation.
+    val resultBudget = NativeMemoryBudget(1024)
+    val resultLease = resultBudget.acquire(1024)
+    val resultHandle = memory.allocate(128)
+    val moved = NativePayload.adopt(memory, resultHandle, 65, resultLease, 128)
+    check(resultBudget.reservedBytes() == 128L && moved.size == 65)
+    moved.retain().release()
+    check(resultBudget.reservedBytes() == 128L)
+    moved.release()
+    check(resultBudget.reservedBytes() == 0L)
+    val oversizedLease = resultBudget.acquire(64)
+    val oversizedHandle = memory.allocate(128)
+    check(runCatching { NativePayload.adopt(memory, oversizedHandle, 65, oversizedLease, 128) }.isFailure)
+    memory.free(oversizedHandle); oversizedLease.close()
+    val before = memory.liveBlocks()
+    val blocked = NativeMemoryBudget(10)
+    check(runCatching { NativePayload.allocate(memory, blocked.acquire(11), 11) }.isFailure)
+    check(memory.liveBlocks() == before && blocked.reservedBytes() == 0L)
+    // Startup sizing: a third of available memory, clamped.
+    check(WorkerConfig.nativePayloadBudgetBytes(6L shl 30) == WorkerConfig.maxNativePayloadBytes)
+    check(WorkerConfig.nativePayloadBudgetBytes(900L shl 20) == 300L shl 20)
+    check(WorkerConfig.nativePayloadBudgetBytes(0L) == WorkerConfig.minNativePayloadBytes)
+    check(WorkerConfig.nativePayloadBudgetBytes(6L shl 30, is64Bit = false) ==
+        WorkerConfig.maxNativePayloadBytes32)
+    // The observed 32-bit failure: the ledger has room but malloc refuses.
+    // Idle blocks are reclaimed until the allocator admits the request; with
+    // nothing left to reclaim the rejection stays retryable and allocates nothing.
+    class FragmentedMemory(private val inner: HeapPayloadMemory, var failures: Int) : PayloadMemory by inner {
+        override fun allocate(size: Int): Long = if (failures > 0) { failures--; 0L } else inner.allocate(size)
+    }
+    val fragmented = FragmentedMemory(HeapPayloadMemory(), 0)
+    val roomy = NativeMemoryBudget(1000)
+    val idle = ArrayDeque(List(3) { NativePayload.allocate(fragmented, roomy.acquire(100), 100) })
+    var reclaims = 0
+    val reclaim = { idle.removeFirstOrNull()?.let { it.release(); reclaims++; true } ?: false }
+    fragmented.failures = 2
+    val admitted = allocateReclaiming(fragmented, roomy, 100, reclaim)
+    check(reclaims == 2 && idle.size == 1 && roomy.reservedBytes() == 200L)
+    fragmented.failures = 5
+    val refused = runCatching { allocateReclaiming(fragmented, roomy, 100, reclaim) }
+        .exceptionOrNull() as ProtocolFailure
+    check(refused.shortLabel == NATIVE_ADMISSION_FULL && idle.isEmpty() && roomy.reservedBytes() == 100L)
+    admitted.release()
+    check(roomy.reservedBytes() == 0L)
+    // malloc pressure with a stale successful-reclaim callback is bounded too.
+    var stalledCalls = 0
+    val stalled = WorkerReclamation({ 128 }) { stalledCalls++; true }
+    fragmented.failures = Int.MAX_VALUE
+    val stalledFailure = runCatching {
+        allocateReclaiming(fragmented, roomy, 100, stalled::step)
+    }.exceptionOrNull() as ProtocolFailure
+    check(stalledFailure.shortLabel == NATIVE_ADMISSION_FULL && stalledCalls == 1)
+    check(roomy.reservedBytes() == 0L)
+    println("native_payload_vectors=PASS copy=1 patch=1 stream=1 ownership=3 ledger_labels=2 shrink=1 malloc_reclaim=2")
 }
