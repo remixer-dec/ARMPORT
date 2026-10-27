@@ -52,12 +52,13 @@ def run_sr_hle_linux_gate(output_dir: Path) -> dict[str, object]:
         detail = (completed.stderr or completed.stdout).strip()[:1000]
         raise ToolchainError(f"SR_D3_GATE_FAILED: {detail}")
     report: dict[str, object] = {
-        "schema": "armport_sr_d3_linux_gate_v1", "decision": "PASS", "cases": 17,
-        "families": ["allocator_errno", "format_register_stack", "format_reject_n",
+        "schema": "armport_sr_d3_linux_gate_v1", "decision": "PASS", "cases": 20,
+        "families": ["allocator_errno", "format_register_stack", "format_reject_n", "format_stray_percent",
                      "guest_va_list", "scanf", "width_overflow", "mutex_side_table",
                      "pthread_tls", "pthread_create", "syscall_svc", "time_layouts",
                      "width_functions", "attr_cond_side_tables", "dispatch_near_miss",
-                     "signal_handle_near_miss", "guest_cpuinfo", "opensl_guest_host_abi"],
+                     "signal_handle_near_miss", "sigaction_bionic_layout", "ioctl_payloads",
+                     "guest_cpuinfo", "opensl_guest_host_abi"],
     }
     write_json(output_dir / "linux-gate.json", report)
     return report

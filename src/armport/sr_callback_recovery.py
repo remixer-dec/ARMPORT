@@ -1,16 +1,38 @@
-"""Recover escaped A32 branch veneers using source bytes and bounded ownership.
+"""Recover escaped A32 callbacks using source bytes and bounded ownership.
 
-PIC escape evidence alone also describes data. Recovery therefore requires an
+PIC escape evidence alone also describes data. A branch veneer is an
 unconditional, state-preserving branch in executable, unowned bytes. Its target
 must have unique A32 ownership or pass the ordinary reachable extraction in a
-gap bounded by existing ownership and the predeclared veneer cohort. Old packet
-identities and historical coverage evidence are never changed.
+gap bounded by existing ownership and the predeclared veneer cohort. A gap
+upper bound may include unrelated bytes: reachable code and referenced literals
+can establish a complete prefix, with the suffix remaining unowned. Any other
+escaped, word-aligned address in such a gap is a callback candidate: it becomes
+a function only when the ordinary extraction decodes it completely within the
+gap; anything else is left as data. Old packet identities and historical
+coverage evidence are never changed.
 """
 from bisect import bisect_left, bisect_right
+from dataclasses import replace
 from types import SimpleNamespace
 
 from .errors import InputError
 from .sr_address_taken_entries import pic_pointer_escapes
+
+
+def decoded_extent(decoded):
+    """End offset of decoded code and literals when only trailing bytes are unexplained."""
+    # Boundary refinement applies only to unclassified bytes, never to a
+    # control-flow, ISA, mapping or literal failure.
+    if not decoded.error or 'unexplained range at offset' not in decoded.error:
+        return None
+    regions = decoded.evidence.get('regions') or ()
+    known = [r for r in regions if r.get('kind') != 'unexplained']
+    if not known:
+        return None
+    end = max(int(r['offset']) + int(r['size']) for r in known)
+    if any(r.get('kind') == 'unexplained' and int(r['offset']) < end for r in regions):
+        return None
+    return end
 
 
 def a32_branch_target(raw, address):
@@ -83,7 +105,7 @@ class CallbackRecoveryIndex:
                               _extract_function, _hidden_name, _load_dependencies)
         from .extract_decode import _decode_reachable
         from .extract_elf import _collect_relocations, _collect_symbols
-        from .extract_models import _Symbol
+        from .extract_models import _DecodeRejected, _Symbol
 
         spans = sorted(self.spans)
         starts, ends = [], []
@@ -103,21 +125,25 @@ class CallbackRecoveryIndex:
             return matches[0]
 
         # Freeze the complete eligible cohort before decoding any new owner.
-        veneers = {}
+        veneers, callbacks = {}, []
         for address in sorted(self.escapes):
             if address in self.owners or overlaps(address, address + 4):
                 continue
+            if not any(flags & 4 and base <= address < base + len(data)
+                       for base, data, flags in self.sections.values()):
+                continue
             word = self.read_word(address)
             target = a32_branch_target(b'' if word is None else word.to_bytes(4, 'little'), address)
-            if target is None or not any(flags & 4 and base <= address < base + len(data)
-                                         for base, data, flags in self.sections.values()):
+            if target is None:
+                if address % 4 == 0:
+                    callbacks.append(address)
                 continue
             executable(address)
             executable(target)
             if target == address:
                 raise InputError('SR_CALLBACK_RECOVERY: self-loop is not a callable veneer')
             veneers[address] = target
-        if not veneers:
+        if not veneers and not callbacks:
             return []
 
         capstone, arm, types = _load_dependencies()
@@ -134,9 +160,7 @@ class CallbackRecoveryIndex:
                 if overlaps(target, target + 4):
                     raise InputError('SR_CALLBACK_RECOVERY: branch target overlaps owned non-code')
                 pending[target] = None
-        symbols = []
-        boundaries = sorted(pending)
-        for address in boundaries:
+        def extent(address, boundaries):
             si = executable(address)
             base, data, _ = self.sections[si]
             high = base + len(data)
@@ -148,41 +172,99 @@ class CallbackRecoveryIndex:
                 high = min(high, boundaries[index])
             if address in veneers:
                 high = min(high, address + 4)
+            return si, base, high
+
+        def symbol(address, si, base, high, boundary, seed):
+            name = _hidden_name(self.elf.get_section(si).name, address - base)
+            return _Symbol(name, si, address, high-address, False, False, identity_source='hidden',
+                           boundary_source=boundary, seed_sources=(seed,), section_offset=address-base)
+
+        symbols = []
+        boundaries = sorted(pending)
+        for address in boundaries:
+            si, base, high = extent(address, boundaries)
             if high <= address or overlaps(address, high):
                 raise InputError('SR_CALLBACK_RECOVERY: no disjoint bounded extraction extent')
-            name = _hidden_name(self.elf.get_section(si).name, address - base)
-            known_names[address] = name
-            symbols.append(_Symbol(name, si, address, high-address, False, False,
-                identity_source='hidden', boundary_source='source_callback_branch_gap',
-                seed_sources=('a32_state_preserving_branch_stub' if address in veneers
-                              else 'direct_branch_state',), section_offset=address-base))
+            symbols.append(symbol(address, si, base, high, 'source_callback_branch_gap',
+                                  'a32_state_preserving_branch_stub' if address in veneers
+                                  else 'direct_branch_state'))
+            known_names[address] = symbols[-1].name
+        # Candidates bound each other, but never the veneer cohort's extents.
+        candidates = sorted({*pending, *callbacks})
+        for address in callbacks:
+            if address in pending:
+                continue
+            si, base, high = extent(address, candidates)
+            if high > address and not overlaps(address, high):
+                symbols.append(symbol(address, si, base, high, 'source_callback_pic_gap',
+                                      'pc_relative_a32_code_pointer'))
 
         relocations = _collect_relocations(self.elf, relocation_type, symbol_type)
         address_relocations = _collect_address_relocations(self.elf, relocation_type, symbol_type)
         architecture = _arm_architecture_contract(self.elf)
-        recovered = []
-        for symbol in symbols:
-            decoded = _decode_reachable(elf=self.elf, symbol=symbol,
+        def decode(symbol):
+            return _decode_reachable(elf=self.elf, symbol=symbol,
                 mappings=mappings.get(symbol.section_index, []),
                 relocations=relocations.get(symbol.section_index, {}),
                 address_relocations=address_relocations, address_names=names,
                 symbol_by_address=known_names, capstone=capstone, arm_const=arm,
                 executable_sections=_executable_sections(self.elf), architecture=architecture)
-            # Do not quarantine unexplained source bytes to force admission.
+
+        recovered, claimed = [], []
+        for symbol in symbols:
+            callback = symbol.boundary_source == 'source_callback_pic_gap'
+            if callback:
+                # Named only while it is decoded, so a rejected candidate never
+                # changes how other code is read.
+                if any(low <= symbol.address < high for low, high in claimed):
+                    continue
+                known_names[symbol.address] = symbol.name
+            decoded = decode(symbol)
+            original_size = symbol.size
             if decoded.error:
+                # Both a directly escaped entry and a veneer target have only
+                # a provisional gap bound. Reachable code and its referenced
+                # literals establish a prefix; a fresh decode must prove it
+                # complete. The suffix acquires no ownership or data claim.
+                end = decoded_extent(decoded)
+                if end is not None and end < symbol.size:
+                    symbol = replace(symbol, size=end)
+                    decoded = decode(symbol)
+            # Do not quarantine unexplained source bytes to force admission.
+            # A callback candidate that does not decode completely is data.
+            if decoded.error:
+                if callback:
+                    del known_names[symbol.address]
+                    continue
                 raise InputError('SR_CALLBACK_RECOVERY: ' + decoded.error)
-            packet = _extract_function(elf=self.elf, module_id=self.module_id, symbol=symbol,
-                mappings=mappings.get(symbol.section_index, []),
-                relocations=relocations.get(symbol.section_index, {}),
-                address_relocations=address_relocations, address_names=names,
-                symbol_by_address=known_names, capstone=capstone, arm_const=arm,
-                duplicate_symbol_names=set(), decoded=decoded, architecture=architecture).to_dict()
-            incoming = [dict(veneer=veneer, target=target, escapes=self.escapes[veneer])
-                        for veneer, target in veneers.items()
-                        if symbol.address in (veneer, target)]
+            try:
+                packet = _extract_function(elf=self.elf, module_id=self.module_id, symbol=symbol,
+                    mappings=mappings.get(symbol.section_index, []),
+                    relocations=relocations.get(symbol.section_index, {}),
+                    address_relocations=address_relocations, address_names=names,
+                    symbol_by_address=known_names, capstone=capstone, arm_const=arm,
+                    duplicate_symbol_names=set(), decoded=decoded, architecture=architecture).to_dict()
+            except _DecodeRejected:
+                if callback:
+                    del known_names[symbol.address]
+                    continue
+                raise
+            if callback:
+                incoming = [dict(target=symbol.address, escapes=self.escapes[symbol.address])]
+                method = 'source_pic_escape_a32_function_entry_v1'
+            else:
+                incoming = [dict(veneer=veneer, target=target, escapes=self.escapes[veneer])
+                            for veneer, target in veneers.items()
+                            if symbol.address in (veneer, target)]
+                method = 'source_pic_escape_unconditional_a32_branch_v1'
             packet['extraction_evidence']['callback_branch_recovery'] = dict(
-                method='source_pic_escape_unconditional_a32_branch_v1',
-                address=symbol.address, mode='arm', incoming=incoming)
+                method=method, address=symbol.address, mode='arm', incoming=incoming)
+            if symbol.size < original_size:
+                packet['extraction_evidence']['callback_branch_recovery']['extent_refinement'] = dict(
+                    method='reachable_code_and_literals_prefix_v1',
+                    provisional_size=original_size, admitted_size=symbol.size,
+                    unowned_suffix_size=original_size-symbol.size)
+            claimed.append((symbol.address, symbol.address + symbol.size))
             recovered.append(packet)
         return recovered
 

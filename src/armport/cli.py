@@ -42,9 +42,12 @@ from .sr_boundary import (
 )
 from .sr_contract import get_sr_contract
 from .sr_forms import run_sr_form_census
+from .sr_funnel import run_static_funnel
 from .sr_function import EmitLibrary, run_sr_emit
 from .sr_image import SrGuestImageSpec, run_sr_image
 from .sr_module import build_product_link_kit, load_product_module_inputs
+from .sr_product import load_product_profile, product_image_bases
+from .sr_project import init_sr_project, inspect_sr_project, list_sr_projects, load_sr_project
 from .sr_qualify import run_sr_a4_pilot
 from .sr_symbolizer import load_symbolizer_artifact, symbolize_pc
 from .sr_support import c1_gate_report, derive_support_requirements, write_support_plan
@@ -304,6 +307,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="workspace root (default: ./armport-workspace)",
     )
     ui.add_argument(
+        "--pipelines",
+        type=Path,
+        help="SR pipeline directory (default: WORKSPACE/pipelines)",
+    )
+    ui.add_argument(
         "--host",
         default="127.0.0.1",
         help="localhost bind host (default: 127.0.0.1)",
@@ -322,6 +330,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     sr = commands.add_parser("sr", help="whole-image static recompilation tools")
     sr_commands = sr.add_subparsers(dest="sr_command", required=True)
+    sr_funnel = sr_commands.add_parser('funnel', help='survey all imports, extracted code and SR forms without release admission')
+    sr_funnel.add_argument('source', type=Path)
+    sr_funnel.add_argument('--runtime-reference', type=Path, nargs=2,
+                           metavar=('ARCHIVE', 'MATCHES'),
+                           help='independently validate linked runtime bytes and relocations for extraction')
+    sr_funnel.add_argument('--library')
+    sr_funnel.add_argument('--workers', type=int, default=None,
+                           help='parallel source decoders (default: up to six available CPUs)')
+    sr_funnel.add_argument('-o', '--output-dir', type=Path, required=True)
+    sr_project = sr_commands.add_parser("project", help="prepare and inspect isolated SR game inputs")
+    project_commands = sr_project.add_subparsers(dest="project_command", required=True)
+    for command in ("list", "show", "init", "inspect"):
+        project = project_commands.add_parser(command)
+        project.add_argument("--workspace", type=Path, default=Path("armport-workspace"))
+        if command != "list":
+            project.add_argument("id", help="explicit game ID; warband retains the original workspace")
+        if command == "init":
+            project.add_argument("--name")
+            project.add_argument("--apk", type=Path)
+            project.add_argument("--library", action="append", default=[], metavar="NAME:SOURCE")
+            project.add_argument("--product-profile", type=Path)
+        if command == "inspect":
+            project.add_argument("--output", type=Path, help="save the compact static report")
     sr_compare = sr_commands.add_parser("trace-compare", help="offline per-thread SR-E2 divergence finder")
     sr_compare.add_argument("--plan", type=Path, required=True)
     sr_compare.add_argument("--reference", type=Path, required=True)
@@ -366,6 +397,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="library inputs; the image base comes from the SR contract",
     )
     sr_emit.add_argument("-o", "--output-dir", type=Path, required=True)
+    sr_emit.add_argument("--product-profile", type=Path,
+                         help="explicit game image bases; omitted preserves the original Warband contract")
     sr_emit.add_argument("--workers", type=int, help="parallel assembler processes")
     sr_emit.add_argument("--emission-workers", type=int, default=min(4, os.cpu_count() or 1),
                          help="parallel function emission processes after discovery (default: up to 4)")
@@ -542,11 +575,12 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _emit_library_spec(value: str) -> "EmitLibrary":
+def _emit_library_spec(value: str, image_bases: dict[str, int] | None = None) -> "EmitLibrary":
     parts = value.split(":")
     if len(parts) not in {4, 5} or not all(parts):
         raise InputError(f"SR_EMIT_LIBRARY: expected NAME:SOURCE:PACKETS:CENSUS[:OWNERSHIP]: {value}")
-    images = {item["name"]: item["base"] for item in get_sr_contract()["window"]["guest_images"]}
+    images = (dict(image_bases) if image_bases is not None else
+              {item["name"]: item["base"] for item in get_sr_contract()["window"]["guest_images"]})
     if "sr_guest_support" in images:
         images["libsr_guest_support.so"] = images["sr_guest_support"]
     if parts[0] not in images:
@@ -770,9 +804,54 @@ def main(arguments: list[str] | None = None) -> int:
                 host=args.host,
                 port=args.port,
                 allow_remote=args.allow_remote,
+                pipelines=args.pipelines,
             )
             return EXIT_SUCCESS
         if args.command == "sr":
+            if args.sr_command == 'funnel':
+                result = run_static_funnel(args.source, args.output_dir, library=args.library,
+                                           workers=args.workers,
+                                           runtime_reference=(tuple(args.runtime_reference)
+                                                              if args.runtime_reference else None))
+                imports, pcs = result['imports'], result['census']['counts']
+                print(f"sr-funnel decision={result['decision']} "
+                      f"imports={imports['accounted_imports']}/{imports['total_imports']} "
+                      f"undeclared={imports['undeclared_imports']} "
+                      f"pcs={pcs['mapped_pcs']}/{pcs['census_pcs']} "
+                      f"forms={pcs['forms']} exact_pc_promotion=UNMEASURED")
+                return EXIT_SUCCESS
+            if args.sr_command == "project":
+                if args.project_command == "list":
+                    for project in list_sr_projects(args.workspace):
+                        print(f"sr-project id={project['id']} name={project['name']} status={project['status']}")
+                    return EXIT_SUCCESS
+                if args.project_command == "init":
+                    sources = {}
+                    for specification in args.library:
+                        label, separator, source = specification.partition(":")
+                        if not separator or not source or label in sources:
+                            raise InputError("SR_PROJECT: expected unique NAME:SOURCE libraries")
+                        sources[label] = Path(source)
+                    reporter = ProgressReporter(script_name="sr-project-intake")
+                    project = init_sr_project(args.workspace, args.id, name=args.name, apk=args.apk,
+                        sources=sources, product_profile=args.product_profile,
+                        progress_callback=reporter.report)
+                else:
+                    project = load_sr_project(args.workspace, args.id)
+                if args.project_command == "inspect":
+                    reporter = ProgressReporter(script_name="sr-project-inspect")
+                    result = inspect_sr_project(project, progress_callback=reporter.report)
+                    if args.output:
+                        write_json(args.output, result)
+                    reasons = ",".join(f"{code}:{count}" for code, count in result['reasons'].items()) or "none"
+                    print(f"sr-project id={args.id} decision={result['decision']} sources={result['sources']} "
+                          f"reasons={reasons} qualification=REQUIRED")
+                    return EXIT_INCOMPLETE if result['decision'] == "BLOCKED" else EXIT_SUCCESS
+                for key in ("id", "name", "status", "root", "inputs", "configs", "runs", "cache",
+                            "product_profile", "build_script"):
+                    print(f"{key}={project.get(key) or 'unconfigured'}")
+                print(f"sources={len(project['sources'])}")
+                return EXIT_SUCCESS
             if args.sr_command == "support-plan":
                 if args.output_dir.exists() and any(args.output_dir.iterdir()):
                     raise InputError(
@@ -944,7 +1023,9 @@ def main(arguments: list[str] | None = None) -> int:
                 )
                 return EXIT_SUCCESS if decision == "PASS" else EXIT_INCOMPLETE
             if args.sr_command == "emit":
-                libraries = [_emit_library_spec(value) for value in args.library]
+                profile = load_product_profile(args.product_profile) if args.product_profile else None
+                image_bases = product_image_bases(profile) if profile is not None else None
+                libraries = [_emit_library_spec(value, image_bases) for value in args.library]
                 intrinsic_contracts = None
                 if args.engine_intrinsics is not None:
                     if args.engine_lowering is None:
@@ -969,6 +1050,7 @@ def main(arguments: list[str] | None = None) -> int:
                     engine_lowering_version=args.engine_lowering,
                     fp_status_liveness=args.fp_status_liveness,
                     vfp_alignment=args.vfp_alignment,
+                    product_profile=profile,
                     engine_intrinsic_contracts=intrinsic_contracts,
                     progress_callback=None if reporter is None else reporter.report,
                 )

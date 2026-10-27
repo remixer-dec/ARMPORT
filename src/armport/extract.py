@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import heapq
 from collections import Counter, defaultdict
+from contextlib import ExitStack
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
@@ -124,6 +127,7 @@ def scan_elf(
     isa_state_evidence: dict[str, Any] | None = None,
     runtime_reference: tuple[Path, Path] | None = None,
     progress: Callable[[str, dict[str, Any]], None] | None = None,
+    workers: int = 1,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Extract every strictly bounded function from an ELF32 ARM file."""
 
@@ -137,6 +141,8 @@ def scan_elf(
             # extraction results or turn a healthy local scan into a failure.
             pass
 
+    if workers < 1:
+        raise ValueError("decode workers must be positive")
     capstone, arm_const, elf_types = _load_dependencies()
     ELFFile, SymbolTableSection, RelocationSection = elf_types
 
@@ -148,7 +154,7 @@ def scan_elf(
     functions: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
 
-    with path.open("rb") as handle:
+    with path.open("rb") as handle, ExitStack() as resources:
         elf = ELFFile(handle)
         if elf.elfclass != 32 or elf.header["e_machine"] != "EM_ARM":
             raise InputError(f"{path} is not a 32-bit ARM ELF")
@@ -232,9 +238,18 @@ def scan_elf(
         compact_unwind_words = _linked_compact_unwind_words(
             elf, capstone_sections
         )
+        from .extract_unwind_frames import linked_compact_unwind_programs
+        compact_unwind_programs = linked_compact_unwind_programs(elf, capstone_sections)
         allocated_data_ranges = _allocated_nonexecutable_ranges(elf)
         known_noreturn_addresses: set[int] = set()
+        from .extract_execution import DecodeExecutor, compact_decode
         discovery_cache = _DecodeDependencyCache()
+        executor = DecodeExecutor(path, dict(
+            mappings=mappings, relocations=relocations,
+            address_relocations=address_relocations, address_names=address_names,
+            executable_sections=capstone_sections, symbol_by_address=known_control_names,
+            architecture=architecture), workers)
+        resources.callback(executor.close)
         for _round in range(32):
             ranged = _assign_candidate_ranges(elf, candidates)
             discovery_cache.prune(
@@ -265,6 +280,15 @@ def scan_elf(
                 ranged=ranged,
                 compact_unwind_words=compact_unwind_words,
             )
+            _recover_ehabi_a32_stack_frame_states(
+                elf=elf,
+                candidates=candidates,
+                ranged=ranged,
+                compact_unwind_words=compact_unwind_words,
+                compact_unwind_programs=compact_unwind_programs,
+                address_relocations=address_relocations,
+                known_control_names=known_control_names,
+            )
             _recover_a32_pc_relative_literal_tail_states(
                 elf=elf,
                 candidates=candidates,
@@ -282,25 +306,41 @@ def scan_elf(
                 executable_sections=capstone_sections,
                 known_control_names=known_control_names,
             )
+            # Only changed exact ranges and dependency-invalidated callers decode.
+            # Cached compact facts survive round barriers and final rendering.
+            worklist = [symbol for symbol in ranged
+                        if discovery_cache.peek(_decode_cache_key(symbol)) is None]
+            parallel = workers > 1 and len(worklist) >= 128
+            prepared = iter(executor.decode(worklist, known_noreturn_addresses)) if parallel else None
+            work_bytes = sum(max(1, symbol.size) for symbol in worklist)
+            decoded_bytes = 0
+            round_started = time.monotonic()
             discovery_step = max(1, len(ranged) // 100)
             for discovery_index, symbol in enumerate(ranged, 1):
                 cache_key = _decode_cache_key(symbol)
                 decoded = discovery_cache.get(cache_key)
                 if decoded is None:
-                    decoded = _extract_decode._decode_reachable(
-                        elf=elf,
-                        symbol=symbol,
-                        mappings=mappings.get(symbol.section_index, []),
-                        relocations=relocations.get(symbol.section_index, {}),
-                        address_relocations=address_relocations,
-                        address_names=address_names,
-                        capstone=capstone,
-                        arm_const=arm_const,
-                        executable_sections=capstone_sections,
-                        symbol_by_address=known_control_names,
-                        architecture=architecture,
-                        known_noreturn_addresses=known_noreturn_addresses,
-                    )
+                    if prepared is not None:
+                        decoded_symbol, decoded = next(prepared)
+                        if _decode_cache_key(decoded_symbol) != cache_key:
+                            raise RuntimeError("source decode worker order differs")
+                    else:
+                        decoded = _extract_decode._decode_reachable(
+                            elf=elf,
+                            symbol=symbol,
+                            mappings=mappings.get(symbol.section_index, []),
+                            relocations=relocations.get(symbol.section_index, {}),
+                            address_relocations=address_relocations,
+                            address_names=address_names,
+                            capstone=capstone,
+                            arm_const=arm_const,
+                            executable_sections=capstone_sections,
+                            symbol_by_address=known_control_names,
+                            architecture=architecture,
+                            known_noreturn_addresses=known_noreturn_addresses,
+                        )
+                    decoded = compact_decode(decoded)
+                    decoded_bytes += max(1, symbol.size)
                     discovery_cache.put(cache_key, decoded)
                 discovered.update(decoded.targets)
                 tail_target = _recover_unexplained_tail_entry(
@@ -340,6 +380,12 @@ def scan_elf(
                                 - 0.1 ** (_round + round_fraction)
                             ),
                             "candidates": len(ranged),
+                            "decode_worklist": len(worklist),
+                            "cpus_active": min(workers, len(worklist)) if parallel else 1,
+                            "cpus_total": workers,
+                            "eta_scope": "phase",
+                            "eta": ((time.monotonic() - round_started) *
+                                    (work_bytes - decoded_bytes) / decoded_bytes) if decoded_bytes else None,
                             "cache_hits": discovery_cache.round_hits,
                             "cache_misses": discovery_cache.round_misses,
                         }
@@ -347,6 +393,8 @@ def scan_elf(
             report_scan(
                 {
                     "phase": "candidate_discovery",
+                    "eta_scope": "phase",
+                    "eta": None,
                     "round": _round + 1,
                     "items_completed": _round + 1,
                     "items_total": 32,
@@ -354,6 +402,9 @@ def scan_elf(
                     "candidates": len(ranged),
                     "cache_hits": discovery_cache.round_hits,
                     "cache_misses": discovery_cache.round_misses,
+                    "seconds": round(time.monotonic() - round_started, 3),
+                    "decode_worklist": len(worklist),
+                    "workers": workers if parallel else 1,
                 }
             )
             added, issues = _merge_discovered_targets(
@@ -433,9 +484,15 @@ def scan_elf(
             if count > 1
         }
 
+        final_redecodes = 0
+        decode_started = time.monotonic()
         decode_step = max(1, len(ranged) // 100)
         from .sr_callback_recovery import CallbackRecoveryIndex
+        from .sr_dispatch_recovery import DispatchRecoveryIndex
+        from .extract_recovery import DirectCallRecoveryIndex
         callback_index = CallbackRecoveryIndex(elf, module_id)
+        dispatch_index = DispatchRecoveryIndex(elf, module_id)
+        direct_call_index = DirectCallRecoveryIndex(elf, module_id)
         for decode_index, symbol in enumerate(ranged, 1):
             # Discovery decodes intentionally use only names known at that
             # round. Re-decode once against the complete fixed-point symbol
@@ -454,6 +511,7 @@ def scan_elf(
             ):
                 final_decode = None
             if final_decode is None:
+                final_redecodes += 1
                 final_decode = _extract_decode._decode_reachable(
                     elf=elf,
                     symbol=symbol,
@@ -511,6 +569,8 @@ def scan_elf(
                 continue
             packet_document = packet.to_dict()
             callback_index.add_packet(packet_document)
+            dispatch_index.add_packet(packet_document)
+            direct_call_index.add_packet(packet_document)
             if packet_sink is None:
                 functions.append(packet_document)
             else:
@@ -524,6 +584,11 @@ def scan_elf(
                         "progress": 50.0 + (
                             decode_index * 49.0 / len(ranged)
                         ),
+                        "eta_scope": "phase",
+                        "eta": ((time.monotonic() - decode_started) *
+                                (len(ranged) - decode_index) / decode_index),
+                        "cpus_active": 1,
+                        "cpus_total": workers,
                         "functions": len(functions),
                         "rejected_decode": len(rejected),
                     }
@@ -531,6 +596,23 @@ def scan_elf(
 
         report_scan({'phase': 'callback_branch_recovery', 'progress': 99.0})
         for packet_document in callback_index.recover():
+            dispatch_index.add_packet(packet_document)
+            direct_call_index.add_packet(packet_document)
+            if packet_sink is None:
+                functions.append(packet_document)
+            else:
+                packet_sink(packet_document)
+
+        report_scan({'phase': 'direct_dispatch_recovery', 'progress': 99.5})
+        for packet_document in dispatch_index.recover(rejected):
+            direct_call_index.add_packet(packet_document)
+            if packet_sink is None:
+                functions.append(packet_document)
+            else:
+                packet_sink(packet_document)
+
+        report_scan({'phase': 'private_direct_call_recovery', 'progress': 99.8})
+        for packet_document in direct_call_index.recover(rejected):
             if packet_sink is None:
                 functions.append(packet_document)
             else:
@@ -539,6 +621,7 @@ def scan_elf(
         report_scan(
             {
                 "phase": "complete",
+                "final_redecodes": final_redecodes,
                 "items_completed": len(ranged),
                 "items_total": len(ranged),
                 "progress": 100.0,
@@ -567,6 +650,7 @@ def _decode_cache_key(
         symbol.alternate_entries,
         symbol.isa_state_proofs,
         symbol.runtime_layout,
+        symbol.interior_entries,
     )
 
 
@@ -596,9 +680,18 @@ class _DecodeDependencyCache:
     A new no-return fact affects only callers of that exact entry.  Keeping a
     reverse index avoids the former whole-module cache clear on every fixed-
     point round and also lets stale candidate ranges be dropped deterministically.
+    Capstone instruction details are large, so retain a bounded working set.
+    Overflow decodes are recomputed normally rather than replacing cached facts
+    or changing admission. Keep admitted records until explicit invalidation:
+    evicting the oldest on each insertion would thrash on repeated sorted scans.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_entries: int = 4_194_304, max_records: int = 65_536) -> None:
+        if max_entries < 0 or max_records < 0:
+            raise ValueError("decode cache budgets must be nonnegative")
+        self._max_entries = max_entries
+        self._max_records = max_records
+        self._entry_count = 0
         self._records: dict[tuple[Any, ...], _DecodedFunction] = {}
         self._dependencies: dict[tuple[Any, ...], set[int]] = {}
         self._dependents: dict[int, set[tuple[Any, ...]]] = defaultdict(set)
@@ -618,7 +711,13 @@ class _DecodeDependencyCache:
 
     def put(self, key: tuple[Any, ...], decoded: _DecodedFunction) -> None:
         self._evict(key)
+        if (
+            len(self._records) >= self._max_records
+            or self._entry_count + len(decoded.entries) > self._max_entries
+        ):
+            return
         self._records[key] = decoded
+        self._entry_count += len(decoded.entries)
         dependencies = {int(item.address) for item in decoded.targets}
         self._dependencies[key] = dependencies
         for address in dependencies:
@@ -655,7 +754,9 @@ class _DecodeDependencyCache:
         return len(affected)
 
     def _evict(self, key: tuple[Any, ...]) -> None:
-        self._records.pop(key, None)
+        decoded = self._records.pop(key, None)
+        if decoded is not None:
+            self._entry_count -= len(decoded.entries)
         for address in self._dependencies.pop(key, ()):
             dependents = self._dependents.get(address)
             if dependents is None:
@@ -669,7 +770,7 @@ def _load_dependencies() -> tuple[Any, Any, tuple[Any, Any, Any]]:
     try:
         import capstone
         from capstone import arm_const
-        from elftools.elf.elffile import ELFFile
+        from .elf_index import IndexedELFFile as ELFFile
         from elftools.elf.relocation import RelocationSection
         from elftools.elf.sections import SymbolTableSection
     except ImportError as error:
@@ -857,11 +958,12 @@ def _initial_candidates(
         )
         for item in symbols
     ]
+    containing = _index_containing_sized_ranges(sized_ranges, [
+        (item.section_index, item.address) for item in [*zero_sized, *entry_seeds]
+    ])
 
     for item in zero_sized:
-        conflict = _containing_sized_range(
-            sized_ranges, item.section_index, item.address
-        )
+        conflict = containing.get((item.section_index, item.address))
         if conflict and item.address != conflict[0]:
             owner = candidates[(item.section_index, conflict[0])]
             _merge_entry_point(
@@ -883,9 +985,7 @@ def _initial_candidates(
         _merge_candidate(candidates, item, issues)
 
     for seed in entry_seeds:
-        conflict = _containing_sized_range(
-            sized_ranges, seed.section_index, seed.address
-        )
+        conflict = containing.get((seed.section_index, seed.address))
         if conflict and seed.address != conflict[0]:
             section = elf.get_section(seed.section_index)
             offset = seed.address - int(section["sh_addr"])
@@ -992,7 +1092,37 @@ def _initial_candidates(
             else:
                 mapped_entries.append(replace(entry, thumb=entry_thumb))
         candidate.alternate_entries = tuple(mapped_entries)
+    from .extract_elf import sized_interior_entry_index
+    interior_index = sized_interior_entry_index(symbols, candidates.values())
+    for key, points in interior_index.items():
+        candidates[key].interior_entries = points
     return candidates, issues
+
+
+def _index_containing_sized_ranges(ranges, queries):
+    """Resolve a query worklist, preserving first-observation overlap policy."""
+    by_section = defaultdict(list)
+    for ordinal, (section, start, end, name) in enumerate(ranges):
+        by_section[section].append((start, ordinal, end, name))
+    points = defaultdict(set)
+    for section, address in queries:
+        points[section].add(address)
+    result = {}
+    for section, addresses in points.items():
+        ordered = sorted(by_section.get(section, ()))
+        active = []
+        cursor = 0
+        for address in sorted(addresses):
+            while cursor < len(ordered) and ordered[cursor][0] <= address:
+                start, ordinal, end, name = ordered[cursor]
+                heapq.heappush(active, (ordinal, end, start, name))
+                cursor += 1
+            while active and active[0][1] <= address:
+                heapq.heappop(active)
+            if active:
+                _, _, start, name = active[0]
+                result[section, address] = start, name
+    return result
 
 
 def _containing_sized_range(
@@ -1162,6 +1292,7 @@ def _assign_candidate_ranges(
                         item.runtime_layout,
                         end - item.address,
                     ),
+                    interior_entries=item.interior_entries,
                 )
             )
     return sorted(
@@ -1314,6 +1445,79 @@ def _known_control_states(
     return known_states
 
 
+def _reachable_control_consensus_hits(
+    body: bytes, address: int, thumb: bool, known_states: dict[int, bool]
+) -> set[int] | None:
+    """Count raw control equations only at reachable instruction boundaries.
+
+    Decoding constrains where an equation can occur; it never supplies its
+    destination state. In particular, the halves of A32 indirect loads can
+    resemble T32 BLX instructions after an earlier Thumb exit. Those bytes
+    cannot establish the entry state. None means unsupported flow and blocks
+    choosing either ISA; it must never be treated as an absence of evidence
+    for the competing interpretation.
+    """
+    target_equation = (
+        _thumb_immediate_control_target if thumb else _a32_immediate_control_target
+    )
+    possible = {
+        offset for offset in range(0, len(body) - 3, 2 if thumb else 4)
+        if (target := target_equation(body[offset:offset + 4], address + offset))
+        is not None and known_states.get(target[0]) == target[1]
+    }
+    if not possible:
+        return set()
+    cs, arm, _ = _load_dependencies()
+    decoder = cs.Cs(cs.CS_ARCH_ARM, cs.CS_MODE_THUMB if thumb else cs.CS_MODE_ARM)
+    decoder.detail = True
+    pending, visited, occupied, hits = [0], set(), {}, set()
+    while pending:
+        offset = heapq.heappop(pending)
+        if offset in visited or not 0 <= offset < len(body):
+            continue
+        visited.add(offset)
+        ins = next(decoder.disasm(body[offset:offset + 4], address + offset, count=1), None)
+        if ins is None:
+            return None
+        if ins.id == arm.ARM_INS_IT:
+            return None
+        for byte in range(offset, offset + ins.size):
+            if byte in occupied and occupied[byte] != offset:
+                return None
+            occupied[byte] = offset
+        call, jump = ins.group(cs.CS_GRP_CALL), ins.group(cs.CS_GRP_JUMP)
+        if ins.size == 4 and offset in possible and (call or jump):
+            hits.add(offset)
+        conditional = ins.cc not in (arm.ARM_CC_AL, arm.ARM_CC_INVALID)
+        conditional |= ins.id in (arm.ARM_INS_CBZ, arm.ARM_INS_CBNZ)
+        if ins.group(cs.CS_GRP_INT) or ins.id == arm.ARM_INS_UDF:
+            # Exception return behavior is outside this state proof.
+            return None
+        if call:
+            target = target_equation(bytes(ins.bytes), ins.address)
+            if target is not None and target[1] == thumb:
+                heapq.heappush(pending, target[0] - address)
+        if jump and not call:
+            # Only same-state direct branches can establish a local successor.
+            if ins.operands and ins.operands[-1].type == arm.ARM_OP_IMM and ins.id != arm.ARM_INS_BLX:
+                heapq.heappush(pending, ins.operands[-1].imm - address)
+            elif not _is_return_instruction(ins, arm):
+                return None
+            if not conditional:
+                continue
+        try:
+            _, writes = ins.regs_access()
+        except Exception:
+            return None
+        if arm.ARM_REG_PC in writes and not call and not jump:
+            if not _is_return_instruction(ins, arm):
+                return None
+            if not conditional:
+                continue
+        heapq.heappush(pending, offset + ins.size)
+    return hits
+
+
 def _recover_pc_relative_control_consensus_states(
     *,
     elf: Any,
@@ -1325,7 +1529,7 @@ def _recover_pc_relative_control_consensus_states(
 ) -> int:
     """Infer state only when repeated raw control equations agree on known code.
 
-    Two distinct branch/call sites must resolve to independently state-known
+    Two distinct reachable branch/call sites must resolve to independently state-known
     entries (or ABI-defined PLT entries) in one ISA, while the competing ISA
     interpretation resolves none.  Ordinary decode success is not evidence.
     """
@@ -1347,26 +1551,10 @@ def _recover_pc_relative_control_consensus_states(
         section = elf.get_section(item.section_index)
         offset = item.address-int(section["sh_addr"])
         body = section.data()[offset:offset+item.size]
-        arm_hits = {
-            relative
-            for relative in range(0, len(body)-3, 4)
-            if (
-                target := _a32_immediate_control_target(
-                    body[relative:relative+4], item.address+relative
-                )
-            ) is not None
-            and known_states.get(target[0]) == target[1]
-        }
-        thumb_hits = {
-            relative
-            for relative in range(0, len(body)-3, 2)
-            if (
-                target := _thumb_immediate_control_target(
-                    body[relative:relative+4], item.address+relative
-                )
-            ) is not None
-            and known_states.get(target[0]) == target[1]
-        }
+        arm_hits = _reachable_control_consensus_hits(body, item.address, False, known_states)
+        thumb_hits = _reachable_control_consensus_hits(body, item.address, True, known_states)
+        if arm_hits is None or thumb_hits is None:
+            continue
         mode = (
             False if len(arm_hits) >= 2 and not thumb_hits
             else True if len(thumb_hits) >= 2 and not arm_hits
@@ -1466,26 +1654,10 @@ def _recover_unexplained_tail_entry(
     section_offset = symbol.address - section_start + relative
     body = section.data()[section_offset : symbol.address - section_start + symbol.size]
     address = symbol.address + relative
-    arm_hits = {
-        offset
-        for offset in range(0, len(body) - 3, 4)
-        if (
-            target := _a32_immediate_control_target(
-                body[offset : offset + 4], address + offset
-            )
-        ) is not None
-        and known_states.get(target[0]) == target[1]
-    }
-    thumb_hits = {
-        offset
-        for offset in range(0, len(body) - 3, 2)
-        if (
-            target := _thumb_immediate_control_target(
-                body[offset : offset + 4], address + offset
-            )
-        ) is not None
-        and known_states.get(target[0]) == target[1]
-    }
+    arm_hits = _reachable_control_consensus_hits(body, address, False, known_states)
+    thumb_hits = _reachable_control_consensus_hits(body, address, True, known_states)
+    if arm_hits is None or thumb_hits is None:
+        return None
     runtime_boundary = bool(
         symbol.runtime_layout
         and sum(int(item.size) for item in symbol.runtime_layout) == relative
@@ -1535,26 +1707,10 @@ def _recover_unexplained_tail_entry(
     if "pc_relative_control_target_consensus" in symbol.seed_sources:
         owner_offset = symbol.address - section_start
         prefix = section.data()[owner_offset : owner_offset + relative]
-        owner_arm_hits = {
-            offset
-            for offset in range(0, len(prefix) - 3, 4)
-            if (
-                target := _a32_immediate_control_target(
-                    prefix[offset : offset + 4], symbol.address + offset
-                )
-            ) is not None
-            and known_states.get(target[0]) == target[1]
-        }
-        owner_thumb_hits = {
-            offset
-            for offset in range(0, len(prefix) - 3, 2)
-            if (
-                target := _thumb_immediate_control_target(
-                    prefix[offset : offset + 4], symbol.address + offset
-                )
-            ) is not None
-            and known_states.get(target[0]) == target[1]
-        }
+        owner_arm_hits = _reachable_control_consensus_hits(prefix, symbol.address, False, known_states)
+        owner_thumb_hits = _reachable_control_consensus_hits(prefix, symbol.address, True, known_states)
+        if owner_arm_hits is None or owner_thumb_hits is None:
+            return None
         owner_state_survives = bool(
             symbol.thumb is False
             and len(owner_arm_hits) >= 2
@@ -1595,6 +1751,7 @@ def _linked_compact_unwind_words(
         return {}
     result: dict[tuple[int, int], int] = {}
     conflicts: set[tuple[int, int]] = set()
+    seen: dict[tuple[int, int], int] = {}
     for section in elf.iter_sections():
         if section.name != ".ARM.exidx":
             continue
@@ -1606,13 +1763,16 @@ def _linked_compact_unwind_words(
         for offset in range(0, len(raw)-7, 8):
             first = int.from_bytes(raw[offset:offset+4], "little")
             unwind = int.from_bytes(raw[offset+4:offset+8], "little")
-            if not unwind & 0x80000000:
-                continue
             address = (base+offset+_signed_prel31(first)) & 0xFFFFFFFE
             containing = _section_containing(executable_sections, address)
             if containing is None or containing[0] != linked_index:
                 continue
             key = (linked_index, address)
+            if key in seen and seen[key] != unwind:
+                conflicts.add(key)
+            seen[key] = unwind
+            if not unwind & 0x80000000:
+                continue
             previous = result.get(key)
             if previous is not None and previous != unwind:
                 conflicts.add(key)
@@ -1817,6 +1977,60 @@ def _recover_ehabi_a32_frame_states(
         original = candidates[(item.section_index, item.address)]
         original.thumb = False
         original.seed_sources = tuple(sorted({*original.seed_sources, source}))
+        recovered += 1
+    return recovered
+
+
+def _recover_ehabi_a32_stack_frame_states(
+    *,
+    elf: Any,
+    candidates: dict[tuple[int, int], _Symbol],
+    ranged: list[_Symbol],
+    compact_unwind_words: dict[tuple[int, int], int],
+    compact_unwind_programs: dict | None = None,
+    address_relocations: dict[int, _RelocationEvidence] | None = None,
+    known_control_names: dict[int, str] | None = None,
+) -> int:
+    """Recover exact EHABI entries with allocated or masked core frames."""
+    from .extract_frames import compact_core_frame, a32_stack_frame_matches
+    from .extract_unwind_frames import compact_unwind_layout, a32_unwind_layout_matches
+
+    known_states = {
+        candidate.address: candidate.thumb
+        for candidate in candidates.values()
+        if candidate.thumb is not None and not candidate.state_conflicts
+    }
+    recovered = 0
+    for item in ranged:
+        if (item.thumb is not None or item.state_conflicts
+                or "arm_exidx" not in item.seed_sources):
+            continue
+        word = compact_unwind_words.get((item.section_index, item.address))
+        frame = None if word is None else compact_core_frame(word)
+        operations = (compact_unwind_programs or {}).get((item.section_index, item.address))
+        layout = None if operations is None else compact_unwind_layout(operations)
+        if item.alternate_entries or (item.unwind or {}).get('landing_pads'):
+            layout = None
+        if frame is None and layout is None:
+            continue
+        section = elf.get_section(item.section_index)
+        offset = item.address - int(section["sh_addr"])
+        if offset < 0 or offset + item.size > int(section["sh_size"]):
+            continue
+        body = section.data()[offset:offset + item.size]
+        matcher, description = (a32_stack_frame_matches, frame) if frame is not None else (a32_unwind_layout_matches, layout)
+        if not matcher(body, item.address, description, known_states):
+            from .extract_control_facts import a32_control_facts
+            facts = a32_control_facts(body, item.address, address_relocations or {},
+                names=known_control_names, roots=[*(e.address for e in item.alternate_entries),
+                    *(item.unwind or {}).get('landing_pads', ())])
+            if facts is None or not matcher(body, item.address, description, known_states, facts):
+                continue
+        source = "ehabi_a32_stack_frame_correspondence"
+        for symbol in (item, candidates[(item.section_index, item.address)]):
+            symbol.thumb = False
+            symbol.seed_sources = tuple(sorted({*symbol.seed_sources, source}))
+        known_states[item.address] = False
         recovered += 1
     return recovered
 
@@ -2119,12 +2333,30 @@ def _merge_discovered_targets(
         for item in candidates.values()
         if item.boundary_source == "sized_symbol" and item.size
     }
+    containing = _index_containing_sized_ranges(sized_ranges, [
+        (item.section_index, item.address) for item in targets
+    ])
     for target in sorted(
         targets, key=lambda item: (item.section_index, item.address, item.source)
     ):
         if target.target_kind == "existing_entry_state":
             current = candidates.get((target.section_index, target.address))
             if current is None:
+                # A direct edge proves reachability/state inside an existing
+                # sized owner, without inventing a callable function boundary.
+                conflict = containing.get((target.section_index, target.address))
+                if conflict and target.address != conflict[0]:
+                    owner = sized_by_start[(target.section_index, conflict[0])]
+                    section = elf.get_section(target.section_index)
+                    before = owner.alternate_entries
+                    merge_issues = []
+                    _merge_entry_point(owner, _EntryPoint(address=target.address,
+                        thumb=target.thumb,
+                        name=_hidden_name(section.name, target.address-int(section["sh_addr"])),
+                        exported=False, seed_sources=(target.source,),
+                        kind="direct_control_entry"), merge_issues)
+                    added |= owner.alternate_entries != before
+                    issues.extend((name, reason) for name, reason, _ in merge_issues)
                 continue
             if current.thumb is not None and current.thumb != target.thumb:
                 current.state_conflicts = tuple(sorted({*current.state_conflicts, "incoming_edge:direct_branch_state"}))
@@ -2135,9 +2367,7 @@ def _merge_discovered_targets(
                     added = True
                     current.seed_sources = tuple(sorted({*current.seed_sources, target.source}))
             continue
-        conflict = _containing_sized_range(
-            sized_ranges, target.section_index, target.address
-        )
+        conflict = containing.get((target.section_index, target.address))
         if conflict:
             if target.address != conflict[0]:
                 section = elf.get_section(target.section_index)
@@ -2437,6 +2667,14 @@ def _proven_plt_layout(
     return matches[0] if len(matches) == 1 else None
 
 
+def _inferred_zero_sized_symbol_extent(symbol: _Symbol) -> bool:
+    return (
+        symbol.identity_source == "symbol"
+        and symbol.boundary_source == "next_entry_point"
+        and "zero_sized_symbol" in symbol.seed_sources
+    )
+
+
 def _admit_reachable_with_deferred_unreachable(
     *,
     symbol: _Symbol,
@@ -2455,6 +2693,7 @@ def _admit_reachable_with_deferred_unreachable(
 
     if decoded.error is None or "unexplained range" not in decoded.error:
         return decoded
+    inferred_symbol = _inferred_zero_sized_symbol_extent(symbol)
     scoped_candidate = bool(
         (
             symbol.identity_source == "hidden"
@@ -2470,6 +2709,7 @@ def _admit_reachable_with_deferred_unreachable(
                 )
             )
         )
+        or inferred_symbol
         or "hash_bound_mproj_guest_pc" in symbol.seed_sources
         or any(
             proof.method == "hash_bound_mproj_guest_pc_v1"
@@ -2500,7 +2740,19 @@ def _admit_reachable_with_deferred_unreachable(
     ):
         return decoded
 
-    alternate_addresses = {entry.address for entry in symbol.alternate_entries}
+    # st_size=0 supplies an entry, not ownership through the next symbol.
+    # Admit only a complete reachable prefix with an unclaimed trailing range;
+    # interior holes in a named function still require independent evidence.
+    if inferred_symbol and (
+        len(gaps) != 1
+        or regions[-1] != gaps[0]
+        or int(gaps[0].get("offset", -1)) + int(gaps[0].get("size", 0)) != symbol.size
+    ):
+        return decoded
+
+    alternate_addresses = {
+        entry.address for entry in (*symbol.alternate_entries, *symbol.interior_entries)
+    }
     mapping_addresses = {
         marker.address for marker in mappings if marker.kind in {"a", "t"}
     }
@@ -2570,6 +2822,10 @@ def _admit_aligned_a32_residual_lookup(
     """
 
     if decoded.error is not None or symbol.thumb is not False:
+        return decoded
+    # An unsized ELF entry does not establish ownership or ISA for later,
+    # unreachable bytes. Keep that tail excluded from residual materialization.
+    if _inferred_zero_sized_symbol_extent(symbol):
         return decoded
     regions = decoded.evidence.get("regions")
     if not isinstance(regions, list):

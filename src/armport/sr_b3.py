@@ -54,7 +54,11 @@ _DIRECT_BRANCH: Final = re.compile(
     r"^b(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?$"
 )
 _LOCAL_BRANCH_TARGET: Final = re.compile(r"^\.Lsrc_([0-9a-fA-F]+)$")
-SYNTHETIC_CALL_LINK_POLICY: Final = "proved-a32-pc-to-lr-links-v1"
+# v2 also admits the extraction-proved MOV LR,PC + LDR PC call idioms that
+# the emitter lowers to sr_dispatch_call (packet direct_call_idioms).
+SYNTHETIC_CALL_LINK_POLICY: Final = "proved-a32-pc-to-lr-links-v2"
+_PROVED_CALL_IDIOMS: Final = frozenset({"a32_mov_lr_pc_branch_call", "a32_pc_to_lr_branch_call",
+                                        "a32_mov_lr_pc_indirect_load_call"})
 
 
 def source_call_returns(candidate: SrFunctionCandidate, packet: Mapping[str, Any], *,
@@ -76,7 +80,29 @@ def source_call_returns(candidate: SrFunctionCandidate, packet: Mapping[str, Any
         returns.add((candidate.entry + offset + size) | (1 if thumb else 0))
     if synthetic_call_links and not thumb:
         returns.update(_source_synthetic_call_returns(candidate, packet))
+        returns.update(_proved_idiom_call_returns(candidate, packet))
     return tuple(sorted(returns))
+
+
+def _proved_idiom_call_returns(candidate, packet) -> set[int]:
+    """Return sites of the packet's proved A32 MOV LR,PC call idioms.
+
+    These are the same facts the emitter binds as calls; the producer must be
+    the adjacent instruction before the transfer and the link its PC+8.
+    """
+    evidence = packet.get("extraction_evidence") or {}
+    returns = set()
+    for idiom in evidence.get("direct_call_idioms", ()):
+        if idiom.get("kind") not in _PROVED_CALL_IDIOMS:
+            raise InputError("SR_FUNCTION_CALL_RETURNS: unknown call idiom")
+        producer, branch = idiom.get("producer_instruction_offset"), idiom.get("branch_instruction_offset")
+        link = idiom.get("return_instruction_offset")
+        if (any(type(value) is not int for value in (producer, branch, link))
+                or producer < 0 or producer % 4 or branch != producer + 4
+                or link != producer + 8 or link > candidate.code_size):
+            raise InputError("SR_FUNCTION_CALL_RETURNS: invalid proved call idiom")
+        returns.add(candidate.entry + link)
+    return returns
 
 
 def _source_synthetic_call_returns(candidate, packet) -> set[int]:
@@ -109,9 +135,11 @@ def _source_synthetic_call_returns(candidate, packet) -> set[int]:
         mnemonic = str(item.get("mnemonic", "")).lower()
         operands = item.get("operands", ())
         written = item.get("registers_written")
-        if (mnemonic in {"mov", "moval"}
-                and operands == [{"type": "register", "name": "lr"},
-                                 {"type": "register", "name": "pc"}]
+        if (((mnemonic in {"mov", "moval"} and operands == [
+                    {"type": "register", "name": "lr"}, {"type": "register", "name": "pc"}])
+                or (mnemonic in {"add", "addal", "sub", "subal"} and operands == [
+                    {"type": "register", "name": "lr"}, {"type": "register", "name": "pc"},
+                    {"type": "immediate", "value": 0}]))
                 and written == ["lr"] and item.get("registers_read") == ["pc"]
                 and not item.get("writeback", False)):
             link = candidate.entry + offset + 8
@@ -161,6 +189,7 @@ class SrSourceInterceptIndex:
     keys: frozenset[tuple[int, int]]
     owner_keys: Mapping[str, frozenset[tuple[int, int]]]
     continuation_keys: frozenset[tuple[int, int]] = frozenset()
+    prepared_index: Any = field(default=None, repr=False, compare=False)
 
     def owned_continuations(self, owners) -> frozenset[tuple[int, int]]:
         """A shared local label is code owned by every body decoding it.
@@ -201,6 +230,8 @@ class SrSourceInterceptIndex:
         for key in extras:
             if key in self.keys and key not in excluded:
                 raise InputError("SR_FUNCTION_INTERCEPTS: address has conflicting roles")
+        if self.prepared_index is not None:
+            return self.prepared_index.select(excluded, (extras[key] for key in sorted(extras)))
         base = (item for item in self.intercepts
                 if (item.guest_address & ~1, item.isa) not in excluded)
         return tuple(heapq.merge(base, (extras[key] for key in sorted(extras)),
@@ -377,6 +408,7 @@ def build_source_intercept_index(
     boundary_emit_dirs: Sequence[Path] = (),
     noreturn_functions: frozenset[str] = frozenset(),
     noreturn_imports: frozenset[str] = frozenset(),
+    declared_functions: Sequence[SrFunctionIntercept] = (),
 ) -> SrSourceInterceptIndex:
     """Read global entry/import evidence once for O(1) owner lookup."""
 
@@ -398,13 +430,22 @@ def build_source_intercept_index(
             item = SrFunctionIntercept(guest, isa, SR_FUNCTION_INTERCEPT_FUNCTION, target)
             _insert_intercept(values, item)
             key = (guest & ~1, isa)
-            (continuation_keys if record.get('kind') == 'continuation'
-             else noncontinuation_keys).add(key)
+            # A direct-control entry proves state inside a sized owner without
+            # a callable boundary; it never makes a shared continuation primary.
+            if record.get('kind') == 'continuation':
+                continuation_keys.add(key)
+            elif record.get('kind') != 'direct_control_entry':
+                noncontinuation_keys.add(key)
             owner_keys.setdefault(function_id, set()).add(key)
             if noreturn_functions:
                 entry_owners.setdefault(key, set()).add(function_id)
             if function_id in noreturn_functions and record.get('kind') == 'primary_function_entry':
                 proved_primary_owners.setdefault(key, set()).add(function_id)
+    for item in declared_functions:
+        if item.intercept_kind not in {SR_FUNCTION_INTERCEPT_FUNCTION,
+                                       SR_FUNCTION_INTERCEPT_FUNCTION_NORETURN}:
+            raise InputError('SR_FUNCTION_INTERCEPTS: declared function has a non-function role')
+        _insert_intercept(values, item)
     # A continuation alias at its own proved primary is the same boundary.
     # Other aliases require their own primary proof at that exact address;
     # never infer noreturn for an alternate entry or an unproved shared owner.
@@ -558,10 +599,34 @@ def build_real_batch(
 
 
 def packet_index(paths: Sequence[Path], *, by_path: dict[Path, tuple[dict[str, Any], ...]] | None = None) -> dict[str, dict[str, Any]]:
+    # JSON decodes each function independently. Equal operand names, schema
+    # keys and mnemonics otherwise survive as millions of separate strings in
+    # the inherited planning graph. Share strings only: containers remain
+    # independent, preserving callers' mutation semantics and serialized bytes.
+    # Bound the table so unique symbols/assembly cannot grow a second index.
+    shared: dict[str, str] = {}
+
+    def share(value):
+        if type(value) is str:
+            if len(value) <= 64:
+                existing = shared.get(value)
+                if existing is not None:
+                    return existing
+                if len(shared) < 8192:
+                    shared[value] = value
+            return value
+        if type(value) is dict:
+            return {share(key): share(item) for key, item in value.items()}
+        if type(value) is list:
+            for index, item in enumerate(value):
+                value[index] = share(item)
+        return value
+
     values: dict[str, dict[str, Any]] = {}
     for path in paths:
         library_records = []
         for record in read_jsonl(path):
+            record = share(record)
             library_records.append(record)
             function_id = str(record.get("function_id", ""))
             if not function_id or function_id in values:

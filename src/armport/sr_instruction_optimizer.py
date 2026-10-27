@@ -27,6 +27,10 @@ _DEST = _PURE | frozenset('mrs adds subs ands bics adc adcs sbc sbcs lslv lsrv '
     'fdiv fabs fneg fsqrt fmadd fmsub fnmadd fnmsub fcvt fcvtzs fcvtzu '
     'fcvtas fcvtau scvtf ucvtf dup ins ld1 ld1r zip1 zip2 uzp1 uzp2 trn1 trn2 ext'.split())
 _READ = frozenset('str strb strh st1 st2 st3 st4 msr cmp cmn tst fcmp fcmpe'.split())
+_AVAILABLE_DEST = frozenset('ldur ldurb ldurh ldursb ldursh ldursw bfc'.split())
+_AVAILABLE_READ = frozenset('stur sturb sturh'.split())
+# Flag-setting forms whose zero-register destination makes them cmp/cmn/tst.
+_ZR_COMPARE = re.compile(r'(?:adds|subs|ands|bics) [wx]zr, ')
 _BRANCH = frozenset({'b', 'cbz', 'cbnz', 'tbz', 'tbnz'})
 _GPR = r'[wx](?:[0-9]|[12][0-9]|30)'
 _W = r'w(?:[0-9]|[12][0-9]|30)'
@@ -46,7 +50,10 @@ def _registers(text):
     return {int(m[2]) + (32 if m[1] in 'vsdqbh' else 0) for m in _REG.finditer(text)}
 
 
-def _facts(line):
+def _facts(line, *, available=False):
+    # Richer facts belong to the post-selection availability pass. Letting
+    # them change the established admission parser can make a formerly
+    # opaque run profitable and introduce unbudgeted cold copies.
     code = _code(line)
     op, _, operands = code.partition(' ')
     if not code or code.endswith(':') or code.startswith('.') or op == 'nop':
@@ -61,16 +68,17 @@ def _facts(line):
     # dependency. A vector lane index followed by a comma is not an address.
     if '!' in operands or re.search(r'\[(?:[wx]\d+|sp)\b[^]]*\]\s*,', operands):
         return set(_ALL), set(), False
-    if op in _BRANCH or op.startswith('b.') or op in _READ:
+    if (op in _BRANCH or op.startswith('b.') or op in _READ
+            or available and (op in _AVAILABLE_READ or _ZR_COMPARE.match(code))):
         return _registers(operands), set(), False
-    if op not in _DEST:
+    if op not in _DEST and not (available and op in _AVAILABLE_DEST):
         return set(_ALL), set(), False
     first, _, rest = operands.partition(',')
     definitions = _registers(first)
     if len(definitions) != 1:
         return set(_ALL), set(), False
     uses = _registers(rest)
-    if op in {'movk', 'bfi', 'bfxil', 'ins'} or '[' in first:
+    if op in {'movk', 'bfi', 'bfxil', 'bfc', 'ins'} or '[' in first:
         uses.update(definitions)
     # Only pure GPR definitions may disappear: FP arithmetic can raise status,
     # and a load must still fault even when its scratch result is unused.
@@ -301,12 +309,44 @@ def _combine_multiply(first, second, live):
     return (f'{instruction} {destination}, {left}, {right}, {accumulator}',), family
 
 
+def _combine_logical_test(first, second, live):
+    """Set the same N/Z and cleared C/V while retaining the logical result.
+
+    Both operations must be adjacent in one source-PC body. Keeping the
+    destination also preserves a live result (including a W write's zero
+    extension); no dead-register or dead-flag assumption is needed. A CMP
+    against zero is deliberately excluded because its carry is different.
+    """
+    logical = re.fullmatch(r'(and|bic) ('+_GPR+r'), ('+_GPR+r'|[wx]zr), '
+        r'('+_GPR+r'|[wx]zr)(?:, (lsl|lsr|asr|ror) #(\d+))?', first)
+    immediate = re.fullmatch(r'and ('+_GPR+r'), ('+_GPR+r'), '
+                             r'#(0x[0-9a-f]+|\d+)', first)
+    if logical:
+        op, destination, left, right, shift, amount = logical.groups()
+        bits = 32 if destination[0] == 'w' else 64
+        if not _same_width(destination, left, right) or (shift and not 0 <= int(amount) < bits):
+            return None
+    elif immediate:
+        destination, left, value = immediate.groups()
+        if (destination[0] != 'w' or not _same_width(destination, left)
+                or not 0 <= int(value, 0) <= 0xffffffff
+                or not _logical_immediate(int(value, 0))):
+            return None
+        op = 'and'
+    else:
+        return None
+    if second != f'tst {destination}, {destination}':
+        return None
+    return (op+'s'+first[len(op):],), 'logical-result-test'
+
+
 def _combine(first, second, live):
     """Return (replacement, rule) only for complete, shrinking local shapes."""
     # A consumer may overwrite its temporary with the final result. Liveness
     # of that new value does not keep the producer's old scratch value alive.
     live = live - _facts(second)[1]
-    for combine in (_combine_select, _combine_address, _combine_shifted, _combine_multiply):
+    for combine in (_combine_select, _combine_address, _combine_shifted, _combine_multiply,
+                    _combine_logical_test):
         combined = combine(first, second, live)
         if combined is not None:
             return combined
@@ -412,6 +452,64 @@ def _combine(first, second, live):
     return None
 
 
+def _signed_accumulate(lines, at, live):
+    """Fuse the wide arithmetic only; retain overflow, sticky Q and NZCV.
+
+    Seed the old product destination with the signed addend, avoiding a write
+    to either multiplicand. The removed temporary must die after the add.
+    Both forms perform the same wrapping signed 64-bit multiply plus add.
+    """
+    if at+2 >= len(lines):
+        return None
+    product = re.fullmatch(r'smull ('+_X+r'), ('+_W+r'), ('+_W+r')', _code(lines[at]))
+    extend = re.fullmatch(r'sxtw ('+_X+r'), ('+_W+r')', _code(lines[at+1]))
+    add = re.fullmatch(r'add ('+_X+r'), ('+_X+r'), ('+_X+r')', _code(lines[at+2]))
+    if product is None or extend is None or add is None:
+        return None
+    destination, left, right = product.groups()
+    temporary, accumulator = extend.groups()
+    if (add.groups() != (destination, destination, temporary)
+            or destination == temporary or not _dead(temporary, live)
+            or int(destination[1:]) in {int(r[1:]) for r in (left, right, accumulator)}):
+        return None
+    return (f'sxtw {destination}, {accumulator}',
+            f'smaddl {destination}, {left}, {right}, {destination}')
+
+
+def _merge_nzcv_word(lines, at, live):
+    """Publish NZCV into a word's top nibble with one bit-field insert.
+
+    ``(word & 0x0fffffff) | flags`` equals BFXIL of the word's low 28 bits
+    into ``flags`` when ``flags`` comes from MRS NZCV (bits 27:0 are zero).
+    The masked word and the flags register must both die at the store.
+    """
+    if at+2 >= len(lines):
+        return None
+    mask = re.fullmatch(r'and ('+_W+r'), \1, #(0x[0-9a-f]+|\d+)', _code(lines[at]))
+    merge = re.fullmatch(r'orr ('+_W+r'), ('+_W+r'), ('+_W+r')', _code(lines[at+1]))
+    store = re.fullmatch(r'(str|stur) ('+_W+r'), (\[(?:x\d+|sp)(?:, #-?\d+)?\])', _code(lines[at+2]))
+    if mask is None or merge is None or store is None or int(mask[2], 0) != 0x0fffffff:
+        return None
+    word = mask[1]
+    flags = merge[3] if merge[2] == word else merge[2] if merge[3] == word else None
+    if (flags is None or merge[1] != word or flags == word or store[2] != word
+            or int(word[1:]) in _registers(store[3]) or int(flags[1:]) in _registers(store[3])
+            or {int(word[1:]), int(flags[1:])} & live):
+        return None
+    # The flag register's reaching definition must be MRS NZCV in this
+    # linear fragment; any label, unknown operation or other write rejects.
+    for line in reversed(lines[:at]):
+        code = _code(line)
+        if not code:
+            continue
+        if code == f'mrs x{flags[1:]}, nzcv':
+            return (f'bfxil {flags}, {word}, #0, #28', f'{store[1]} {flags}, {store[3]}')
+        uses, definitions, _ = _facts(code)
+        if code.endswith(':') or code.startswith('.') or uses == set(_ALL) or int(flags[1:]) in definitions:
+            return None
+    return None
+
+
 def _strip_flag_roundtrip(lines):
     saves = [i for i, line in enumerate(lines) if _code(line) == 'mrs x14, nzcv']
     restores = [i for i, line in enumerate(lines) if _code(line) == 'msr nzcv, x14']
@@ -495,6 +593,12 @@ def optimize_instruction(lines, *, fold_memory=True, live_out=frozenset()):
         rewritten, changed, i = [], False, 0
         while i < len(output):
             first = _code(output[i])
+            accumulate = _signed_accumulate(output, i, live[i+2]) if i+2 < len(output) else None
+            if accumulate is not None:
+                rewritten.extend(accumulate)
+                counts['signed-wide-accumulate'] += 1
+                changed, i = True, i+3
+                continue
             shuffle = combine_lane_copies(output, i)
             if shuffle is not None:
                 consumed, replacement, rule = shuffle
@@ -503,6 +607,12 @@ def optimize_instruction(lines, *, fold_memory=True, live_out=frozenset()):
                     counts[rule] += 1
                     changed = True
                 i += consumed
+                continue
+            merged = _merge_nzcv_word(output, i, live[i+2]) if i+2 < len(output) else None
+            if merged is not None:
+                rewritten.extend(merged)
+                counts['nzcv-word-insert'] += 1
+                changed, i = True, i+3
                 continue
             if i+1 < len(output):
                 combined = _combine(first, _code(output[i+1]), live[i+1])

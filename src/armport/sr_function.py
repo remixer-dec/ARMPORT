@@ -38,8 +38,10 @@ come from ``sr_decode`` (AD-1).
 
 from __future__ import annotations
 
+import gc
 import gzip
 import hashlib
+import io
 import json
 import multiprocessing
 import os
@@ -49,7 +51,8 @@ import subprocess
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import (FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor,
+                                as_completed, wait)
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final
@@ -60,10 +63,18 @@ from elftools.elf.sections import SymbolTableSection
 
 from .errors import InputError, ToolchainError
 from .extract import _collect_plt_symbols
-from .io import read_json, read_jsonl, stable_digest, write_json
+from .io import read_json, read_jsonl, sha256_files, stable_digest, write_json
 from .sr_contract import get_sr_contract, validate_sr_contract
 from .sr_decode import UnsupportedEncoding
 from .sr_fp_liveness import FP_STATUS_LIVENESS_RULES
+from .sr_guest_flags import flag_effects
+from .sr_guest_optimizations import (CONSTANT_RULE, FLAG_RULE, FP_UNOBSERVED_RULE, STACK_RULE,
+                                     drop_dead_flag_save, drop_stack_alignment,
+                                     flag_rewrite_candidate, stack_word_aligned,
+                                     strip_fp_status)
+
+_FOLD_HOST = {**{n: n for n in range(4)}, **{n: n + 15 for n in range(4, 12)},
+              12: 9, 13: 27, 14: 10}
 from .sr_eh import analyze_exception_tables, bind_landing_pads, pad_records
 from .sr_fp_status_batching import guarded_status_body, plan_status_batches
 from .sr_forms import _CONDITION_NAMES, _next_it_state
@@ -95,6 +106,14 @@ from .sr_templates_ctl import (
 
 
 SR_EMIT_SCHEMA_VERSION: Final = 1
+PRIVATE_CALL_FRAME_POLICY: Final = "decoded-continuation-closure-v2"
+
+
+def require_current_frame_policy(summary: Mapping[str, Any]) -> None:
+    """Artifact integrity alone cannot establish compiler ABI compatibility."""
+    if summary.get('private_call_frame_policy') != PRIVATE_CALL_FRAME_POLICY:
+        raise InputError('SR_EMIT_FRAME_POLICY: source-bound reconstruction required')
+
 # AArch64 conditional and compare-and-branch instructions reach only +/-1 MiB.
 # Use their inverted-skip long forms once a function owns this much guest code.
 # The rule is fixed before emission and therefore cannot vary with assembler
@@ -239,6 +258,17 @@ class EmitLibrary:
     census: Path
     image_base: int
     executable_ownership: Path | None = None
+    # Source-relative ranges reserved for runtime byte patches. Image folding
+    # is disabled for their complete owners so downstream cached register
+    # values cannot outlive a patch. Other owners keep their optimization.
+    patchable_spans: tuple[tuple[int, int], ...] = ()
+
+    def __post_init__(self):
+        for item in self.patchable_spans:
+            if (len(item) != 2 or any(type(v) is not int for v in item)
+                    or item[0] < 0 or item[1] <= 0 or item[0] % 4 or item[1] % 4
+                    or item[0] + item[1] > 2**32):
+                raise InputError('SR_PATCHABLE_SPANS: aligned source instruction range required')
 
 
 @dataclass(slots=True)
@@ -279,30 +309,48 @@ class _Function:
 # --------------------------------------------------------------------------
 
 
-def load_library_functions(library: EmitLibrary) -> tuple[list[_Function], dict[int, str], dict[int, tuple[int, int]]]:
-    """Read packets exactly as the SR-0.4 census enumerated their PCs."""
+_LOAD_PACKET_SECTIONS = None
 
-    with library.source.open("rb") as handle:
-        elf = ELFFile(handle)
-        sections = {
-            index: (int(section["sh_addr"]), section.data())
-            for index, section in enumerate(elf.iter_sections())
-        }
-        executable_sections = {index for index, section in enumerate(elf.iter_sections())
-                               if int(section['sh_flags']) & 4}
-        plt = _collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
-    functions: list[_Function] = []
-    noncode_ranges = []
-    for ordinal, packet in enumerate(read_jsonl(library.packets)):
+
+def _init_load_packet_worker(sections, packet_path):
+    """Install immutable packet-decoding state in one worker process.
+
+    The parent never publishes packet state through a module global.  Each
+    process pool owns its own worker context, so independent library loads can
+    run concurrently without contending on a process-global lock.
+    """
+    global _LOAD_PACKET_SECTIONS
+    _LOAD_PACKET_SECTIONS = (sections, packet_path)
+
+
+def _decode_packet_rows(rows, context):
+    """Decode independent packet rows against one immutable ELF snapshot."""
+    if context is None:
+        raise InputError('SR_LOAD_WORKERS: packet worker context is unavailable')
+    sections, packet_path = context
+    result = []
+    for ordinal, encoded in rows:
+        if isinstance(encoded, tuple):
+            line_number, line = encoded
+            try:
+                packet = json.loads(line)
+            except ValueError as exc:
+                raise InputError(f'SR_LOAD_WORKERS: invalid JSON at {packet_path}:{line_number}') from exc
+            if not isinstance(packet, dict):
+                raise InputError(f'SR_LOAD_WORKERS: non-object JSON at {packet_path}:{line_number}')
+        else:
+            packet = encoded
         evidence = packet["extraction_evidence"]
         boundary = evidence["boundary"]
         section_address, section_data = sections[int(boundary["section_index"])]
         base_offset = int(boundary["section_offset"])
         start = section_address + base_offset
-        noncode_ranges.extend((start + int(region['offset']),
-                               start + int(region['offset']) + int(region['size']))
-                              for region in evidence.get('regions', ())
-                              if region['kind'] in ('data', 'padding'))
+        noncode_ranges = tuple(
+            (start + int(region['offset']),
+             start + int(region['offset']) + int(region['size']))
+            for region in evidence.get('regions', ())
+            if region['kind'] in ('data', 'padding')
+        )
         mode = "thumb" if str(packet.get("source_isa", "")).startswith("thumb") else "arm"
         fallback = evidence.get("aligned_a32_residual_lookup") or {}
         fallback_ranges = tuple(
@@ -328,9 +376,10 @@ def load_library_functions(library: EmitLibrary) -> tuple[list[_Function], dict[
             pcs.append(_Pc(start + offset, isa, size, bytes(raw), it_cond, ownership))
             previous_end = offset + size
             it_state = _next_it_state(it_state, raw, size, mode)
-        entries = []
-        for entry in evidence["ownership"]["entries"]:
-            entries.append((start + int(entry["offset"]), str(entry["mode"]), str(entry["kind"])))
+        entries = [
+            (start + int(entry["offset"]), str(entry["mode"]), str(entry["kind"]))
+            for entry in evidence["ownership"]["entries"]
+        ]
         entries.sort(key=lambda item: (item[2] != "primary_function_entry", item[0]))
         function = _Function(
             ordinal=ordinal,
@@ -348,7 +397,7 @@ def load_library_functions(library: EmitLibrary) -> tuple[list[_Function], dict[
         }
         for idiom in evidence.get("direct_call_idioms", ()):
             branch = start + int(idiom["branch_instruction_offset"])
-            if idiom["kind"] == "a32_mov_lr_pc_branch_call":
+            if idiom["kind"] in {"a32_mov_lr_pc_branch_call", "a32_pc_to_lr_branch_call"}:
                 function.call_branches.add(branch)
             elif idiom["kind"] == "a32_mov_lr_pc_indirect_load_call":
                 function.indirect_call_idioms.add(branch)
@@ -362,7 +411,160 @@ def load_library_functions(library: EmitLibrary) -> tuple[list[_Function], dict[
             function.tail_edges[start + int(edge["instruction_offset"])] = str(edge["status"])
         for branch in evidence.get("terminal_indirect_branches", ()):
             function.terminal_indirect[start + int(branch["instruction_offset"])] = str(branch["proof"])
-        functions.append(function)
+        result.append((ordinal, function, noncode_ranges))
+    return result
+
+
+def _load_packet_chunk(rows):
+    """Worker entry point for packet decoding."""
+    return _decode_packet_rows(rows, _LOAD_PACKET_SECTIONS)
+
+
+def _packet_batches(records, max_items, *, target_bytes=None):
+    """Build bounded batches without letting one large JSON row stall a wave.
+
+    Parallel packet input is a stream of ``(line_number, text)`` tuples.  The
+    approximate text size is therefore a useful scheduling weight and avoids
+    the severe imbalance of a fixed packet-count-only batch.  Parsed objects
+    (the serial path and tests) simply use the item bound.
+    """
+    batch = []
+    batch_bytes = 0
+    for ordinal, packet in enumerate(records):
+        encoded = packet[1] if (isinstance(packet, tuple) and len(packet) == 2
+                                and isinstance(packet[1], str)) else None
+        weight = len(encoded) if encoded is not None else 0
+        if (batch and target_bytes is not None
+                and batch_bytes + weight > target_bytes):
+            yield batch
+            batch = []
+            batch_bytes = 0
+        batch.append((ordinal, packet))
+        batch_bytes += weight
+        if len(batch) == max_items:
+            yield batch
+            batch = []
+            batch_bytes = 0
+    if batch:
+        yield batch
+
+
+def _raw_jsonl_records(path):
+    """Stream physical JSONL lines so worker processes own JSON decoding."""
+    with path.open('rb') as raw:
+        compressed = path.suffix == '.gz' or raw.read(2) == b'\x1f\x8b'
+        raw.seek(0)
+        stream = gzip.GzipFile(fileobj=raw, mode='rb') if compressed else raw
+        with io.TextIOWrapper(stream, encoding='utf-8') as handle:
+            for line_number, line in enumerate(handle, 1):
+                if line.strip():
+                    yield line_number, line
+
+
+def load_library_functions(
+    library: EmitLibrary, *, progress: Callable[[int], object] | None = None,
+    workers: int = 1, parallel_progress: Callable[[int, int, int], object] | None = None,
+) -> tuple[list[_Function], dict[int, str], dict[int, tuple[int, int]]]:
+    """Read packets exactly as the SR-0.4 census enumerated their PCs.
+
+    ``progress`` receives the number of packets read, every 256 packets.
+    """
+
+    with library.source.open("rb") as handle:
+        elf = ELFFile(handle)
+        sections = {
+            index: (int(section["sh_addr"]), section.data())
+            for index, section in enumerate(elf.iter_sections())
+        }
+        executable_sections = {index for index, section in enumerate(elf.iter_sections())
+                               if int(section['sh_flags']) & 4}
+        plt = _collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
+    if type(workers) is not int or not 1 <= workers <= 64:
+        raise InputError('SR_LOAD_WORKERS: worker count must be 1..64')
+    functions: list[_Function | None] = []
+    noncode_by_ordinal: list[tuple[tuple[int, int], ...] | None] = []
+    records = read_jsonl(library.packets) if workers == 1 else _raw_jsonl_records(library.packets)
+    if workers == 1:
+        context = (sections, str(library.packets))
+        completed = 0
+        for rows in _packet_batches(records, 1):
+            ordinal, function, ranges = _decode_packet_rows(rows, context)[0]
+            functions.append(function)
+            noncode_by_ordinal.append(ranges)
+            completed = ordinal + 1
+            if progress is not None and completed % 256 == 0:
+                progress(completed)
+            if parallel_progress is not None and completed % 256 == 0:
+                parallel_progress(completed, 1, 1)
+        if completed and completed % 256:
+            if progress is not None:
+                progress(completed)
+            if parallel_progress is not None:
+                parallel_progress(completed, 1, 1)
+    else:
+        executor = None
+        pending = {}
+        completed = 0
+        reported_parallelism = False
+        try:
+            context = multiprocessing.get_context()
+            executor = ProcessPoolExecutor(
+                max_workers=workers, mp_context=context,
+                initializer=_init_load_packet_worker,
+                initargs=(sections, str(library.packets)))
+            # Bound IPC by both packet count and raw JSON bytes.  This keeps
+            # small rows amortized while preventing a few very large packets
+            # from creating long-tail worker stalls.
+            batches = iter(_packet_batches(records, 96, target_bytes=256 * 1024))
+            exhausted = False
+            limit = max(2, workers * 2)
+            while pending or not exhausted:
+                while not exhausted and len(pending) < limit:
+                    try:
+                        batch = next(batches)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                    base = len(functions)
+                    functions.extend([None] * len(batch))
+                    noncode_by_ordinal.extend([None] * len(batch))
+                    future = executor.submit(_load_packet_chunk, batch)
+                    pending[future] = (base, len(batch))
+                if not pending:
+                    continue
+                if parallel_progress is not None and not reported_parallelism:
+                    parallel_progress(0, min(workers, len(pending)), workers)
+                    reported_parallelism = True
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    base, batch_size = pending.pop(future)
+                    rows = future.result()
+                    for ordinal, function, ranges in rows:
+                        slot = ordinal - base
+                        if not 0 <= slot < batch_size or functions[ordinal] is not None:
+                            raise InputError('SR_LOAD_WORKERS: duplicate or out-of-range packet result')
+                        functions[ordinal] = function
+                        noncode_by_ordinal[ordinal] = ranges
+                        completed += 1
+                    if progress is not None and completed // 256 > (completed - len(rows)) // 256:
+                        progress(completed)
+                    if parallel_progress is not None:
+                        parallel_progress(completed, min(workers, len(pending) + 1), workers)
+            if any(function is None for function in functions) or any(
+                    ranges is None for ranges in noncode_by_ordinal):
+                raise InputError('SR_LOAD_WORKERS: incomplete packet result set')
+            executor.shutdown(wait=True)
+            executor = None
+        except BaseException:
+            for future in pending:
+                future.cancel()
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
+            raise
+    functions = list(functions)
+    if any(function is None for function in functions):
+        raise InputError('SR_LOAD_WORKERS: incomplete packet result set')
+    noncode_ranges = [value for rows in noncode_by_ordinal for value in rows]
     shared = _shared_tail_ranges(library, sections)
     from .sr_call_idioms import bind_source_indirect_calls, reject_source_call_entry_joins
     packet_calls = {f.ordinal: set(f.indirect_call_idioms) for f in functions}
@@ -407,6 +609,51 @@ def load_census_instances(path: Path, delta_path: Path | None = None) -> dict[tu
     return instances
 
 
+def load_census_templates(
+    path: Path, delta_path: Path | None = None,
+) -> dict[tuple[str, str, str | None], TemplateInstance]:
+    """Census keys to prebuilt template instances; identical form keys share one dict.
+
+    Emission reads only the instance identity from each census record, so the
+    full records (ownership, exemplars, counts) stay on disk.
+    """
+    forms: dict[str, dict[str, Any]] = {}
+    libraries: dict[str, str] = {}
+    instances: dict[tuple[str, str, str | None], TemplateInstance] = {}
+
+    def convert(record):
+        instance = TemplateInstance.from_census_record(record)
+        text = json.dumps(instance.form_key, sort_keys=True, separators=(",", ":"))
+        form = forms.setdefault(text, instance.form_key)
+        library = libraries.setdefault(instance.library, instance.library)
+        if form is instance.form_key and library is instance.library:
+            return instance
+        return replace(instance, form_key=form, library=library)
+
+    # Streamed, with load_census_instances' precedence (last record of the
+    # census wins; the delta only adds keys): holding every full record first
+    # left ~1 GB of fragmented heap that forked emitters then dirtied.
+    for record in read_jsonl(path):
+        key = record["instance_key"]
+        instances[(key["isa"], key["encoding"], key["it_cond"])] = convert(record)
+    if delta_path is not None:
+        for record in read_jsonl(delta_path):
+            key = record["instance_key"]
+            key = (key["isa"], key["encoding"], key["it_cond"])
+            if key not in instances:
+                instances[key] = convert(record)
+    return instances
+
+
+def _census_instance(
+    census: Mapping[tuple[str, str, str | None], Any], pc: _Pc,
+) -> TemplateInstance:
+    value = census.get((pc.isa, pc.encoding.hex(), pc.it_cond))
+    if value is None:
+        raise InputError(f"SR_EMIT_CENSUS: PC 0x{pc.rva:x} instance is absent from the census")
+    return value if isinstance(value, TemplateInstance) else TemplateInstance.from_census_record(value)
+
+
 # --------------------------------------------------------------------------
 # Resolution
 # --------------------------------------------------------------------------
@@ -423,8 +670,11 @@ class _Resolver:
     entries: dict[int, tuple[int, str]] = field(default_factory=dict)
     extra_entries: dict[int, set[int]] = field(default_factory=lambda: defaultdict(set))
     continuations: dict[int, set[int]] = field(default_factory=lambda: defaultdict(set))
+    functions_by_ordinal: dict[int, _Function] = field(default_factory=dict)
+    private_frame_owners: set[int] = field(default_factory=set)
 
     def build(self) -> None:
+        self.functions_by_ordinal = {function.ordinal: function for function in self.functions}
         for function in self.functions:
             for pc in function.pcs:
                 self.owners.setdefault(pc.rva, []).append(function.ordinal)
@@ -487,48 +737,116 @@ def thunk_symbol(name: str) -> str:
     return f"sr_thunk_{name}"
 
 
-def local_subroutine_targets(resolver: _Resolver, function: _Function) -> set[int]:
+def local_subroutine_targets(resolver: _Resolver, function: _Function, *,
+                            diagnostics: dict[str, Any] | None = None) -> set[int]:
     """Prove a closed owner for private, non-AAPCS static subroutine calls.
 
     Only calls into uniquely owned code outside declared function entries
-    qualify. Non-call exits must remain local, declared returns or local jump
-    tables. Catch/resume owners retain their separate frame contract. This
+    qualify. Non-call exits must remain inside a closed decoded continuation
+    graph, declared returns or local jump tables. Every owner reached under
+    private records uses the same frame/return ABI, including leaf fragments.
+    Catch/resume owners retain their separate frame contract. This
     proof depends on source control flow, never symbols or instruction positions.
     """
-    if function.catch_owner or function.terminal_indirect:
+    def reject(reason, owner, rva=None):
+        if diagnostics is not None:
+            diagnostics.update(reason=reason, symbol=owner.symbol, rva=rva)
         return set()
-    labels = {pc.rva for pc in function.pcs}
+
+    if function.catch_owner or function.terminal_indirect:
+        return reject('catch_or_restore_frame',function)
     targets = set()
     contract = get_sr_contract()
-    for pc in function.pcs:
-        instance = TemplateInstance(pc.isa, pc.encoding, pc.it_cond, {})
-        guest = resolver.guest(pc.rva)
-        try:
-            decoded = decode_instance(instance, guest)
-            if decoded.control is None:
-                continue
-            template = control_template(instance, TemplateContext(guest, contract, guest_pc=guest))
-        except (UnsupportedEncoding, ControlUnsupported):
-            return set()
-        if template.elided and pc.rva + pc.size in labels:
+    pending, visited = [function], set()
+    while pending:
+        current = pending.pop()
+        if current.ordinal in visited:
             continue
-        is_call = template.links or pc.rva in function.call_branches or pc.rva in function.indirect_call_idioms
-        if template.static_target is not None:
-            target = ((template.static_target & ~1) - resolver.library.image_base) & 0xffffffff
-            isa = resolver.pc_isa.get(target)
-            same_mode = isa is not None and ((isa != 'A32') == bool(template.static_target & 1))
-            if is_call:
-                if (same_mode and target in labels and target not in resolver.entries
-                        and resolver.sole_owner(target) == function.ordinal):
-                    targets.add(target)
-            elif not same_mode or target not in labels:
-                return set()
-        elif not is_call:
-            if pc.rva in function.returns:
+        visited.add(current.ordinal)
+        if current.catch_owner or current.terminal_indirect:
+            return reject('continuation_catch_or_restore_frame',current)
+        labels = {pc.rva for pc in current.pcs}
+        for pc in current.pcs:
+            instance = TemplateInstance(pc.isa, pc.encoding, pc.it_cond, {})
+            guest = resolver.guest(pc.rva)
+            try:
+                decoded = decode_instance(instance, guest)
+                if decoded.control is None:
+                    continue
+                template = control_template(instance, TemplateContext(guest, contract, guest_pc=guest))
+            except (UnsupportedEncoding, ControlUnsupported):
+                return reject('unsupported_control',current,pc.rva)
+            if template.elided and pc.rva + pc.size in labels:
                 continue
-            if pc.rva not in function.jump_tables or not set(function.jump_tables[pc.rva]) <= labels:
-                return set()
+            is_call = template.links or pc.rva in current.call_branches or pc.rva in current.indirect_call_idioms
+            if template.static_target is not None:
+                target = ((template.static_target & ~1) - resolver.library.image_base) & 0xffffffff
+                isa = resolver.pc_isa.get(target)
+                same_mode = isa is not None and ((isa != 'A32') == bool(template.static_target & 1))
+                if is_call:
+                    if resolver.plt.get(target) in _SETJMP_MASK:
+                        return reject('returns_twice_call',current,pc.rva)
+                    if (current is function and same_mode and target in labels
+                            and target not in resolver.entries
+                            and resolver.sole_owner(target) == function.ordinal):
+                        targets.add(target)
+                elif not same_mode:
+                    return reject('unowned_or_wrong_isa_exit',current,pc.rva)
+                elif target not in labels:
+                    owner = resolver.sole_owner(target)
+                    destination = resolver.functions_by_ordinal.get(owner)
+                    # A public entry has its own activation. Only an exact
+                    # decoded interior continuation may share private records.
+                    if (destination is None or current.tail_edges.get(pc.rva) == 'function_entry'
+                            or any(rva == target and kind != 'direct_control_entry'
+                                   for rva, _mode, kind in destination.entries)):
+                        return reject('public_or_unowned_continuation',current,pc.rva)
+                    pending.append(destination)
+            elif not is_call:
+                if pc.rva in current.returns:
+                    continue
+                if pc.rva not in current.jump_tables or not set(current.jump_tables[pc.rva]) <= labels:
+                    return reject('unresolved_indirect_exit',current,pc.rva)
+    if targets:
+        resolver.private_frame_owners.update(visited)
     return targets
+
+
+def uses_private_call_frame(resolver: _Resolver, function: _Function) -> bool:
+    return not function.catch_owner and function.ordinal in resolver.private_frame_owners
+
+
+def require_compatible_private_continuations(resolver: _Resolver, function: _Function) -> None:
+    """Do not compile an unproved inner wrapper into a private return scanner.
+
+    A rejected closure proof must remain a construction error when its ordinary
+    local wrapper can enter the other frame ABI. It cannot silently fall back
+    to an activation whose saved guest link belongs to a different call.
+    """
+    if uses_private_call_frame(resolver,function):
+        return
+    labels={pc.rva for pc in function.pcs}
+    ordinary_inner_call=False
+    private_continuation=False
+    for pc in function.pcs:
+        guest=resolver.guest(pc.rva)
+        instance=TemplateInstance(pc.isa,pc.encoding,pc.it_cond,{})
+        try:
+            decoded=decode_instance(instance,guest)
+            if decoded.control is None:continue
+            template=control_template(instance,TemplateContext(guest,get_sr_contract(),guest_pc=guest))
+        except (UnsupportedEncoding,ControlUnsupported):
+            continue
+        if template.static_target is None or template.elided:continue
+        target=((template.static_target&~1)-resolver.library.image_base)&0xffffffff
+        is_call=template.links or pc.rva in function.call_branches or pc.rva in function.indirect_call_idioms
+        if is_call:
+            ordinary_inner_call |= target in labels and target not in resolver.entries
+        elif target not in labels and function.tail_edges.get(pc.rva)!='function_entry':
+            private_continuation |= resolver.sole_owner(target) in resolver.private_frame_owners
+    if ordinary_inner_call and private_continuation:
+        raise InputError('SR_EMIT_FRAME_CONFLICT: unproved local wrapper/private continuation ABI')
+
 
 
 # --------------------------------------------------------------------------
@@ -543,6 +861,14 @@ class _Emitted:
     symbol: str
     counters: Counter[str]
     engine_counts: dict[str, int] = field(default_factory=dict)
+    # Set when a parallel worker already wrote ``text`` to <symbol>.s and
+    # cleared it; the import thunks it references, in text order.
+    imports: tuple[str, ...] | None = None
+
+
+def _referenced_imports(text: str) -> list[str]:
+    return [line.split()[-1] for line in text.splitlines()
+            if "sr_thunk_" in line and line.lstrip().startswith(("bl ", "b "))]
 
 
 class _FunctionEmitter:
@@ -561,6 +887,8 @@ class _FunctionEmitter:
         engine_intrinsic_contracts: Mapping | None = None,
         fp_status_liveness: bool = False,
         vfp_alignment: str = 'strict',
+        fp_status_unobserved: bool = False,
+        guest_facts: Mapping | None = None,
     ):
         self.resolver = resolver
         self.function = function
@@ -582,6 +910,20 @@ class _FunctionEmitter:
         if vfp_alignment not in {'strict', 'host'}:
             raise InputError('SR_VFP_ALIGNMENT: unsupported policy')
         self.vfp_alignment = vfp_alignment
+        if (fp_status_unobserved or guest_facts) and engine_lowering_version != 'region-v2':
+            raise InputError('SR_GUEST_OPT: source-fact rewrites require region-v2 lowering')
+        # T2: no cumulative FP status anywhere (library reader proof PROVED).
+        self.fp_status_unobserved = bool(fp_status_unobserved and fp_status_liveness)
+        # Per-function source facts from the library pre-pass (sr_guest_flags).
+        facts = (guest_facts or {}).get('functions', {}).get(function.ordinal)
+        self.flag_live = facts['flags'] if facts is not None else None
+        self.image_words = (guest_facts or {}).get('image_words')
+        if any(start <= pc.rva < start+size for start, size in resolver.library.patchable_spans
+               for pc in function.pcs):
+            self.image_words = None
+        # T7: AAPCS word-aligned SP (opt-in, qualified at function level).
+        self.stack_alignment = bool((guest_facts or {}).get('stack_alignment'))
+        self.folds, self.relied = {}, None
         self.engine_results = {}
         self.engine_decoded = {}
         # Status transparency is PC-local. Keeping the bound fallback template
@@ -604,10 +946,7 @@ class _FunctionEmitter:
         total = len(self.function.pcs)
         for completed, pc in enumerate(self.function.pcs, 1):
             guest = self.resolver.guest(pc.rva)
-            census = self.census.get((pc.isa, pc.encoding.hex(), pc.it_cond))
-            if census is None:
-                raise InputError(f"SR_EMIT_CENSUS: PC 0x{pc.rva:x} instance is absent from the census")
-            instance = TemplateInstance.from_census_record(census)
+            instance = _census_instance(self.census, pc)
             try:
                 template = control_template(instance, TemplateContext(guest, self.contract, guest_pc=guest))
             except (UnsupportedEncoding, ControlUnsupported):
@@ -632,6 +971,7 @@ class _FunctionEmitter:
     ) -> _Emitted:
         resolver = self.resolver
         function = self.function
+        require_compatible_private_continuations(resolver,function)
         primary_rva = function.entries[0][0]
         symbol = entry_symbol(resolver.guest(primary_rva))
         lines = [".arch armv8-a", ".text", ".p2align 2"]
@@ -648,7 +988,7 @@ class _FunctionEmitter:
                 raise InputError(f"SR_EMIT_ENTRY: entry 0x{rva:x} is not an instruction PC")
             name = entry_symbol(resolver.guest(rva))
             lines += [f".globl {name}", f".type {name}, %function", f"{name}:", *FRAME_LINES,
-                      *(("str w27, [x29, #20]",) if self.local_subroutines else ()),
+                      *(("str w27, [x29, #20]",) if uses_private_call_frame(resolver, function) else ()),
                       *catch_lines, f"b .Lg_{rva:08x}"]
             if index:
                 lines.append(f".size {name}, .-{name}")
@@ -656,8 +996,19 @@ class _FunctionEmitter:
         continuation = resolver.continuations.get(function.ordinal, set())
         pcs = function.pcs
         pc_bodies = []
+        if self.image_words is not None:
+            # T6: external entries start without facts; edges carry them.
+            from .sr_image_constants import fold_function
+            roots = {rva for rva, _mode, _kind in function.entries}
+            roots.update(resolver.extra_entries.get(function.ordinal, ()))
+            roots.update(continuation)
+            roots.update(function.catch_pads)
+            roots.update(self.local_subroutines)
+            self.folds, relied_in, relied_out = fold_function(
+                function, resolver, self.image_words, entries=roots)
+            self.relied = (relied_in, relied_out)
         for completed, pc in enumerate(pcs, 1):
-            pc_bodies.append(self.emit_pc(pc, resolver.guest(pc.rva)))
+            pc_bodies.append(self.emit_pc(pc, resolver.guest(pc.rva), index=completed - 1))
             if progress_callback is not None and _progress_due(completed, len(pcs)):
                 progress_callback(completed, len(pcs))
         batch_entries = {rva for rva, _mode, _kind in function.entries}
@@ -685,8 +1036,10 @@ class _FunctionEmitter:
                 allocation_entries=allocation_entries,
                 version=self.engine_lowering_version, decoded=self.engine_decoded,
                 intrinsic_contracts=self.engine_intrinsic_contracts,
-                fp_status_liveness=self.fp_status_liveness,
+                fp_status_liveness=self.fp_status_liveness and not self.fp_status_unobserved,
+                fp_status_unobserved=self.fp_status_unobserved,
                 fp_status_call_boundaries=self.fp_status_liveness
+                    and not self.fp_status_unobserved
                     and self.engine_lowering_version == 'region-v2',
                 status_bindings=self.fp_status_bindings,
                 outline_cold=self.engine_lowering_version == 'region-v2')
@@ -716,6 +1069,11 @@ class _FunctionEmitter:
                 for rule in lowering.rules[index]:
                     if rule in FP_STATUS_LIVENESS_RULES:
                         record['fp_status_liveness'] = rule
+            if self.fp_status_unobserved:
+                # T2: after lowering, so every pass saw ordinary eager bodies.
+                body, changed = strip_fp_status(body)
+                if changed:
+                    record['fp_status_liveness'] = FP_UNOBSERVED_RULE
             lines += body
             lines.append(f".Lge_{pc.rva:08x}:")
             records.append(record)
@@ -726,7 +1084,8 @@ class _FunctionEmitter:
         lines += self.trailer
         if lowering is not None:
             for index in sorted(lowering.cold_bodies):
-                lines += lowering.cold_bodies[index]
+                cold = lowering.cold_bodies[index]
+                lines += strip_fp_status(cold)[0] if self.fp_status_unobserved else cold
         lines, relaxed = _relax_cold_conditional_branches(lines, resolver.guest(primary_rva))
         self.counters['cold_conditional_branches_relaxed'] += relaxed
         lines.append(f".size {symbol}, .-{symbol}")
@@ -772,12 +1131,11 @@ class _FunctionEmitter:
             ".text",
         ]
 
-    def emit_pc(self, pc: _Pc, guest: int) -> tuple[list[str], dict[str, Any]]:
-        key = (pc.isa, pc.encoding.hex(), pc.it_cond)
-        census = self.census.get(key)
-        if census is None:
-            raise InputError(f"SR_EMIT_CENSUS: PC 0x{pc.rva:x} instance is absent from the census")
-        instance = TemplateInstance.from_census_record(census)
+    def emit_pc(self, pc: _Pc, guest: int, index: int | None = None) -> tuple[list[str], dict[str, Any]]:
+        instance = _census_instance(self.census, pc)
+        live_in = live_out = 15
+        if self.flag_live is not None and index is not None:
+            live_in, live_out = self.flag_live[0][index], self.flag_live[1][index]
         context = TemplateContext(guest, self.contract, guest_pc=guest)
         record: dict[str, Any] = {
             "function": self.function.function_id,
@@ -790,6 +1148,7 @@ class _FunctionEmitter:
             "shared_tail": len(self.resolver.owners.get(pc.rva, ())) > 1,
         }
         template: ControlTemplate | None = None
+        guest_rules: list[str] = []
         try:
             decoded = decode_instance(instance, guest)
             if decoded.control is not None:
@@ -842,6 +1201,12 @@ class _FunctionEmitter:
                 result = emit_unsupported_trap(instance, context)
             else:
                 result = self.registry.emit(instance, context)
+                if live_out != 15 and flag_rewrite_candidate(decoded):
+                    # T3: C and V need no merge when dead after this PC.
+                    live = self.registry.emit(instance, replace(context, guest_nzcv_live=live_out))
+                    if live.lines != result.lines:
+                        result = live
+                        guest_rules.append(FLAG_RULE)
             identity = result
             kind = "trap:" + result.trap_code if result.trap_code else "template"
             record["instruction"] = (
@@ -853,6 +1218,12 @@ class _FunctionEmitter:
             result, relaxed = relax_vfp_alignment(result, decoded, context)
             if relaxed:
                 record['vfp_alignment'] = 'host'
+        if self.stack_alignment and stack_word_aligned(decoded):
+            from .sr_memory_alignment import memory_alignment_guard
+            lines, dropped = drop_stack_alignment(result.lines, memory_alignment_guard(4, context))
+            if dropped:
+                result = replace(result, lines=tuple(lines))
+                guest_rules.append(STACK_RULE)
         if self.range_optimizer_version is not None and (
             decoded is None or decoded.control is None
         ):
@@ -881,13 +1252,21 @@ class _FunctionEmitter:
                 "instructions_after": instruction_count,
                 "pc_derived_immediates": [],
             }
+        if decoded is None or decoded.control is None:
+            result, identity = self._guest_rewrites(result, identity, decoded,
+                                                   live_in, live_out, guest_rules, record,
+                                                   index=index,
+                                                   owned=pc.ownership == 'owned_packet')
+        if self.flag_live is not None:
+            record['nzcv_live'] = (live_in << 4) | live_out
         issues = self.template_linter.lint(identity)
         if issues:
             raise InputError(
                 f"SR_EMIT_LINT: 0x{pc.rva:x}: {issues[0].reason_code}: {issues[0].label}"
             )
         self.counters[kind] += 1
-        if self.fp_status_liveness and self.engine_lowering_version != 'region-v2':
+        if (self.fp_status_liveness and not self.fp_status_unobserved
+                and self.engine_lowering_version != 'region-v2'):
             from .sr_fp_liveness import lower_lazy_status
             lines, rule = lower_lazy_status(pc, result.lines, result, decoded, transfer=kind)
             if rule:
@@ -911,8 +1290,39 @@ class _FunctionEmitter:
         if kind == 'jump_table' and self.engine_lowering_version in {'instruction-v2', 'region-v2'}:
             record['engine_lowering'] = {'version': self.engine_lowering_version,
                                          'rules': ['compact-dispatch-planner']}
+        if guest_rules:
+            rules = [*record.get('engine_lowering', {}).get('rules', ()), *guest_rules]
+            record['engine_lowering'] = {'version': self.engine_lowering_version, 'rules': rules}
         record["template_hash"] = template_identity_hash(identity, guest)
         return list(result.lines), record
+
+    def _guest_rewrites(self, result, identity, decoded, live_in, live_out, rules, record,
+                        index=None, owned=True):
+        """T3/T6 body rewrites that need only this PC and library facts."""
+        if self.relied is not None and index is not None:
+            relied = (self.relied[0][index] << 16) | self.relied[1][index]
+            if relied:
+                record['fact_regs'] = relied
+        fold = self.folds.get(index) if owned else None
+        if fold is not None and result.trap_code is None:
+            from .sr_image_constants import fold_lines
+            destination = (f'w{_FOLD_HOST[fold.register]}' if fold.kind == 'core'
+                           else f'{fold.kind}{fold.register}')
+            folded = TemplateResult(lines=fold_lines(fold), writes=frozenset({destination}))
+            rules.append(CONSTANT_RULE)
+            if fold.words:
+                record['folded_words'] = list(fold.words)
+            return folded, folded
+        lines = result.lines
+        if (self.flag_live is not None and decoded is not None and not decoded.conditional
+                and live_in == 0 and live_out == 0 and flag_effects(decoded) == (0, 0)):
+            lines, changed = drop_dead_flag_save(lines)
+            if changed and FLAG_RULE not in rules:
+                rules.append(FLAG_RULE)
+        if lines == result.lines:
+            return result, identity
+        rewritten = replace(result, lines=tuple(lines))
+        return rewritten, (rewritten if identity is result else identity)
 
     # -- transfers ---------------------------------------------------------
 
@@ -1019,7 +1429,7 @@ class _FunctionEmitter:
         if template.links or pc.rva in function.indirect_call_idioms:
             return ("bl sr_dispatch_call",), "dispatch_call"
         if pc.rva in function.returns:
-            if self.local_subroutines:
+            if uses_private_call_frame(self.resolver, function):
                 return self.local_subroutine_return(pc, guest), "local_subroutine_return"
             label = f".Lsr_ret_mismatch_{pc.rva:08x}"
             if self.long_branches:
@@ -1318,40 +1728,88 @@ def _emission_discovery_state(resolver):
 
 
 def _emit_function_chunk(ordinals):
-    resolver, census, registry, contract, options, linter, snapshot = _EMISSION_WORKER_CONTEXT
-    result = [(ordinal, _FunctionEmitter(resolver, resolver.functions[ordinal], census,
-               registry, contract, template_linter=linter, **options).emit()) for ordinal in ordinals]
+    resolver, census, registry, contract, options, linter, snapshot, function_dir = _EMISSION_WORKER_CONTEXT
+    result = []
+    for ordinal in ordinals:
+        item = _FunctionEmitter(resolver, resolver.functions[ordinal], census,
+                                registry, contract, template_linter=linter, **options).emit()
+        if function_dir is not None:
+            # The worker publishes its own source; the parent never holds or
+            # unpickles the library's assembly text (the largest result).
+            (function_dir / f"{item.symbol}.s").write_text(item.text, encoding="utf-8")
+            item.imports = tuple(_referenced_imports(item.text))
+            item.text = ""
+        result.append((ordinal, item))
     if _emission_discovery_state(resolver) != snapshot:
         raise InputError('SR_EMIT_FIXPOINT: worker changed the frozen discovery state')
     return result
 
 
-def _emit_parallel(resolver, census, registry, contract, *, options, linter, workers, progress):
-    """Fork only after discovery; balance by PC count and merge by source order."""
+def _value_key(value):
+    """Type-exact identity of a JSON-like value (True, 1 and 1.0 stay distinct)."""
+    kind = type(value)
+    if kind is dict:
+        return kind, tuple((key, _value_key(item)) for key, item in value.items())
+    if kind is list or kind is tuple:
+        return kind, tuple(_value_key(item) for item in value)
+    return kind, value
+
+
+def _share_record_values(records, shared):
+    """Make equal record values one object across all chunks, in place.
+
+    Unpickled chunks carry their own copy of every string and nested value
+    (template hashes, peephole/lowering summaries); millions of map records
+    repeat a few thousand of them. Records stay plain dicts with the same
+    content, so every consumer and the serialized map are unchanged. Nested
+    values are only read after emission, never mutated.
+    """
+    for record in records:
+        for key, value in record.items():
+            kind = type(value)
+            if kind is str:
+                record[key] = shared.setdefault(value, value)
+            elif kind is dict or kind is list:
+                record[key] = shared.setdefault(_value_key(value), value)
+
+
+def _emit_parallel(resolver, census, registry, contract, *, options, linter, workers, progress,
+                   function_dir=None):
+    """Fork only after discovery; balance by PC count and merge by source order.
+
+    With ``function_dir`` workers write each function's source themselves and
+    return it cleared (see ``_Emitted.imports``).
+    """
     global _EMISSION_WORKER_CONTEXT
     if _EMISSION_WORKER_CONTEXT is not None:
         raise InputError('SR_EMIT_WORKERS: concurrent library emission in one process is unsupported')
     functions = resolver.functions
     workers = min(workers, len(functions))
-    # More bounded chunks than processes reduce tail imbalance without sending
-    # a resolver or full census over IPC for each function.
-    chunks = [[] for _ in range(min(len(functions), workers * 4))]
+    # Many small chunks bound tail imbalance and the output each worker holds
+    # and pickles at once; the resolver and census are inherited, never sent.
+    chunks = [[] for _ in range(min(len(functions), workers * 64))]
     weights = [0] * len(chunks)
     for function in sorted(functions, key=lambda item: (-len(item.pcs), item.ordinal)):
         index = min(range(len(chunks)), key=lambda index: (weights[index], index))
         chunks[index].append(function.ordinal)
         weights[index] += len(function.pcs)
     snapshot = _emission_discovery_state(resolver)
-    _EMISSION_WORKER_CONTEXT = resolver, census, registry, contract, options, linter, snapshot
+    _EMISSION_WORKER_CONTEXT = (resolver, census, registry, contract, options, linter, snapshot,
+                                function_dir)
     pool = None
+    # Frozen objects are skipped by the workers' collector, so it never
+    # writes to (and copy-on-write duplicates) the inherited heap.
+    gc.freeze()
     try:
         pool = multiprocessing.get_context('fork').Pool(workers)
         progress(0, len(functions), workers)
         results = {}
+        shared = {}
         for chunk in pool.imap_unordered(_emit_function_chunk, chunks, chunksize=1):
             for ordinal, item in chunk:
                 if ordinal in results:
                     raise InputError('SR_EMIT_WORKERS: duplicate result')
+                _share_record_values(item.records, shared)
                 results[ordinal] = item
             progress(len(results), len(functions), workers)
         pool.close()
@@ -1366,6 +1824,7 @@ def _emit_parallel(resolver, census, registry, contract, *, options, linter, wor
         raise
     finally:
         _EMISSION_WORKER_CONTEXT = None
+        gc.unfreeze()
 
 
 @_legacy_optimizer_keywords
@@ -1386,9 +1845,25 @@ def emit_library(
     runtime_baseline_dir: Path | None = None,
     fp_status_liveness: str = 'eager',
     vfp_alignment: str = 'strict',
+    guest_optimizations: Iterable[str] = (),
+    guest_flag_boundary: str | None = None,
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
+    from .sr_guest_flags import BOUNDARIES as _FLAG_BOUNDARIES
+    from .sr_guest_optimizations import OPTIMIZATIONS as _GUEST_OPTIMIZATIONS
+    guest_optimizations = frozenset(guest_optimizations)
+    if not guest_optimizations <= _GUEST_OPTIMIZATIONS:
+        raise InputError('SR_GUEST_OPT: unknown source-fact rewrite')
+    # T3 trusts a public-interface flag rule; each project states which one.
+    if ('flag-liveness' in guest_optimizations) != (guest_flag_boundary is not None):
+        raise InputError('SR_GUEST_OPT: flag-liveness and a declared flag boundary go together')
+    if guest_flag_boundary is not None and guest_flag_boundary not in _FLAG_BOUNDARIES:
+        raise InputError('SR_GUEST_OPT: flag boundary must be ' + ' or '.join(sorted(_FLAG_BOUNDARIES)))
+    if guest_optimizations and engine_lowering_version != 'region-v2':
+        raise InputError('SR_GUEST_OPT: source-fact rewrites require region-v2 lowering')
+    if 'fp-status-unobserved' in guest_optimizations and fp_status_liveness != 'auto':
+        raise InputError('SR_GUEST_OPT: unobserved FP status needs the library reader proof')
     if vfp_alignment not in {'strict', 'host'}:
         raise InputError('SR_VFP_ALIGNMENT: unsupported policy')
     if fp_status_liveness not in {'eager', 'auto'}:
@@ -1404,13 +1879,22 @@ def emit_library(
     if engine_intrinsic_contracts and engine_lowering_version is None:
         raise InputError('SR_ENGINE_LOWERING: intrinsic contracts require engine lowering')
     worker_count = workers or os.cpu_count() or 1
+    load_workers = min(worker_count, 64)
     if type(emission_workers) is not int or not 1 <= emission_workers <= 64:
         raise InputError('SR_EMIT_WORKERS: emission worker count must be 1..64')
-    _progress(progress_callback, started=started, stage=stage, phase="load",
+    _progress(progress_callback, started=started, stage=stage, phase="load packets",
               progress=0.0)
-    functions, plt, shared = load_library_functions(library)
+    functions, plt, shared = load_library_functions(
+        library, workers=load_workers,
+        parallel_progress=lambda _completed, active, total: _progress(
+            progress_callback, started=started, stage=stage, phase='load packets',
+            progress=0.0, cpus_active=active, cpus_total=total))
+    _progress(progress_callback, started=started, stage=stage, phase="load landing pads and census",
+              progress=0.3, total=len(functions))
     eh_analysis = attach_landing_pads(library, functions)
-    census = load_census_instances(library.census)
+    census = load_census_templates(library.census)
+    _progress(progress_callback, started=started, stage=stage, phase="build resolver",
+              progress=0.6, total=len(functions))
     resolver = _Resolver(library, functions, plt, shared)
     resolver.build()
     fp_liveness = None
@@ -1440,9 +1924,90 @@ def emit_library(
             _progress(progress_callback, started=started, stage=stage, phase="discover",
                       progress=5.0 + 15.0 * completed / total_functions,
                       completed=completed, total=total_functions)
+    # Discovery can introduce catch facts. Freeze the complete continuation
+    # frame plan after those facts settle and before any parallel emission.
+    resolver.private_frame_owners.clear()
+    for function in functions:
+        local_subroutine_targets(resolver, function)
     extra_snapshot = {key: set(value) for key, value in resolver.extra_entries.items()}
     continuation_snapshot = {key: set(value) for key, value in resolver.continuations.items()}
     catch_snapshot = {function.ordinal: dict(function.catch_pads) for function in functions}
+
+    guest_facts = None
+    if 'flag-liveness' in guest_optimizations:
+        from .sr_guest_flags import (boundary_review, decode_library, flag_helper_entries,
+                                     library_flag_liveness, prepare_library_flag_analysis)
+        _progress(progress_callback, started=started, stage=stage,
+                  phase='guest NZCV decode', progress=19.0, total=total_functions,
+                  cpus_active=load_workers, cpus_total=load_workers)
+        local_of = lambda function: local_subroutine_targets(resolver, function)
+        flag_decoded = decode_library(
+            functions, resolver, workers=load_workers,
+            progress=lambda completed, total, active, capacity: _progress(
+                progress_callback, started=started, stage=stage,
+                phase='guest NZCV decode', progress=19.0, completed=completed,
+                total=total, cpus_active=active, cpus_total=capacity))
+        flag_analysis = prepare_library_flag_analysis(
+            functions, resolver, flag_decoded, local_subroutines_of=local_of)
+        _progress(progress_callback, started=started, stage=stage,
+                  phase='guest NZCV liveness', progress=19.1, total=total_functions,
+                  cpus_active=load_workers, cpus_total=load_workers)
+        flag_summaries, flag_results, flag_rounds = library_flag_liveness(
+            functions, resolver, local_subroutines_of=local_of,
+            flag_helpers=flag_helper_entries(library.source, library.image_base),
+            boundary=guest_flag_boundary, decoded=flag_decoded, workers=load_workers,
+            prepared_analysis=flag_analysis,
+            progress=lambda completed, total: _progress(
+                progress_callback, started=started, stage=stage,
+                phase='guest NZCV liveness', progress=19.1, completed=completed,
+                total=total, cpus_active=load_workers, cpus_total=load_workers))
+        _progress(progress_callback, started=started, stage=stage,
+                  phase='guest NZCV boundary review', progress=19.2,
+                  total=total_functions, cpus_active=load_workers,
+                  cpus_total=load_workers)
+        findings = boundary_review(
+            functions, resolver, flag_summaries, decoded=flag_decoded,
+            local_subroutines_of=local_of, boundary=guest_flag_boundary,
+            workers=load_workers, prepared_analysis=flag_analysis,
+            progress=lambda completed, total, active, capacity: _progress(
+                progress_callback, started=started, stage=stage,
+                phase='guest NZCV boundary review', progress=19.2,
+                completed=completed, total=total, cpus_active=active,
+                cpus_total=capacity))
+        del flag_decoded, flag_analysis
+        write_json(library_dir / 'guest-flag-boundaries.json', {
+            'schema': 'armport_sr_guest_flag_boundaries_v1', 'library': library.name,
+            'contract': _FLAG_BOUNDARIES[guest_flag_boundary], 'findings': findings})
+        guest_facts = {'functions': {ordinal: {'flags': (result.live_in, result.live_out)}
+                                     for ordinal, result in flag_results.items()}}
+        by_ordinal = {function.ordinal: function for function in functions}
+        entry_rvas = {rva for function in functions for rva, _mode, _kind in function.entries}
+        entry_rvas.update(rva for rows in resolver.extra_entries.values() for rva in rows)
+        # Every entry's needs, zero included: the oracle compares unknown
+        # targets as public interfaces.
+        guest_flag_summary = {
+            'contract': _FLAG_BOUNDARIES[guest_flag_boundary], 'rounds': flag_rounds,
+            'live_entries': {f'0x{resolver.guest(rva):08x}': flag_summaries.entry_live.get(rva, 0)
+                             for rva in sorted(entry_rvas)},
+            'live_returns': {by_ordinal[ordinal].function_id: mask
+                             for ordinal, mask in sorted(flag_summaries.return_live.items()) if mask},
+            'boundary_review': {
+                'report': 'guest-flag-boundaries.json',
+                'functions': len({row['function'] for row in findings}),
+                'findings': dict(sorted(Counter(row['kind'] for row in findings).items())),
+            },
+        }
+
+    if 'image-constants' in guest_optimizations:
+        from .sr_image_constants import ImageWords
+        image_words = ImageWords(library.source, library.image_base)
+        if image_words.protection_imports:
+            raise InputError(f'SR_GUEST_OPT_IMAGE_WORDS: {library.name} imports '
+                             f'{", ".join(image_words.protection_imports)}; folded image '
+                             'words could become writable')
+        guest_facts = {**(guest_facts or {}), 'image_words': image_words}
+    if 'stack-alignment' in guest_optimizations:
+        guest_facts = {**(guest_facts or {}), 'stack_alignment': True}
 
     emitted: list[_Emitted] = []
     _progress(progress_callback, started=started, stage=stage, phase="emit",
@@ -1458,9 +2023,14 @@ def emit_library(
                    fp_status_liveness=fp_liveness is not None and fp_liveness['decision'] == 'PROVED',
                    engine_lowering_version=engine_lowering_version,
                    engine_intrinsic_contracts=engine_intrinsic_contracts)
+    if 'fp-status-unobserved' in guest_optimizations:
+        options['fp_status_unobserved'] = True
+    if guest_facts is not None:
+        options['guest_facts'] = guest_facts
     if emission_workers > 1 and functions:
         emitted = _emit_parallel(resolver, census, registry, contract, options=options,
-            linter=linter, workers=emission_workers, progress=emission_progress)
+            linter=linter, workers=emission_workers, progress=emission_progress,
+            function_dir=function_dir)
     else:
         for completed, function in enumerate(functions, 1):
             emitted.append(_FunctionEmitter(resolver, function, census, registry, contract,
@@ -1476,9 +2046,17 @@ def emit_library(
     runtime_preservation = None
     if runtime_baseline_dir is not None:
         from .sr_runtime_owner_baseline import preserve_runtime_owners
-        emitted, runtime_preservation = preserve_runtime_owners(emitted, runtime_baseline_dir)
+        _progress(progress_callback, started=started, stage=stage,
+                  phase="preserve owners without isolated runtime contracts", progress=40.0)
+        emitted, runtime_preservation = preserve_runtime_owners(
+            emitted, runtime_baseline_dir, function_dir=function_dir,
+            progress=lambda completed, total, workers: _progress(
+                progress_callback, started=started, stage=stage,
+                phase="preserve runtime owners: baseline sources", progress=40.0,
+                completed=completed, total=total, cpus_active=workers, cpus_total=workers))
 
     sources: list[Path] = []
+    imports_referenced: set[str] = set()
     counters: Counter[str] = Counter()
     engine_counts: Counter[str] = Counter()
     map_records: list[dict[str, Any]] = []
@@ -1486,12 +2064,18 @@ def emit_library(
               progress=40.0, total=total_functions)
     for completed, item in enumerate(emitted, 1):
         path = function_dir / f"{item.symbol}.s"
-        path.write_text(item.text, encoding="utf-8")
+        if item.imports is None:
+            path.write_text(item.text, encoding="utf-8")
+            imports_referenced.update(_referenced_imports(item.text))
+        else:
+            imports_referenced.update(item.imports)
         sources.append(path)
+        item.text = ""  # on disk now; the largest per-function object
         counters.update(item.counters)
         engine_counts.update(item.engine_counts)
         for record in item.records:
-            map_records.append({**record, "symbol": item.symbol})
+            record["symbol"] = item.symbol  # in place: map records are not copied
+            map_records.append(record)
         if _progress_due(completed, total_functions):
             _progress(progress_callback, started=started, stage=stage, phase="write",
                       progress=40.0 + 10.0 * completed / total_functions,
@@ -1508,7 +2092,7 @@ def emit_library(
                 started=started,
                 stage=stage,
                 phase="assemble",
-                progress=50.0 + 40.0 * completed / max(1, total),
+                progress=50.0 + 35.0 * completed / max(1, total),
                 completed=completed,
                 total=total,
                 cpus_active=worker_count,
@@ -1524,12 +2108,20 @@ def emit_library(
                     started=started,
                     stage=stage,
                     phase="map",
-                    progress=90.0 + 9.0 * completed / max(1, total),
+                    progress=85.0 + 5.0 * completed / max(1, total),
                     completed=completed,
                     total=total,
                 ) if _progress_due(completed, total) else None,
             )
-            stripped_maps = 0 if diagnostic_map else _strip_instruction_map_sections(function_dir)
+            stripped_maps = 0 if diagnostic_map else _strip_instruction_map_sections(
+                function_dir,
+                progress_callback=lambda completed, total: _progress(
+                    progress_callback, started=started, stage=stage,
+                    phase="strip instruction maps",
+                    progress=90.0 + 5.0 * completed / max(1, total),
+                    completed=completed, total=total,
+                ) if _progress_due(completed, total) else None,
+            )
         else:
             stripped_maps = 0
             # Stop at the assembler gate. Unbound host ranges are a result of
@@ -1548,6 +2140,8 @@ def emit_library(
     else:
         stripped_maps = 0
 
+    _progress(progress_callback, started=started, stage=stage,
+              phase="write map, entries and landing pads", progress=95.0)
     entries = []
     for function in functions:
         for rva, mode, kind in function.entries:
@@ -1582,6 +2176,8 @@ def emit_library(
     with (library_dir / "entries.jsonl").open("w", encoding="utf-8") as handle:
         for entry in entries:
             handle.write(json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n")
+    _progress(progress_callback, started=started, stage=stage,
+              phase="function table", progress=96.0)
     function_table = build_function_table(
         map_records, entries, validate_nonoverlap=False,
     )
@@ -1592,7 +2188,14 @@ def emit_library(
         "address_basis": "function_object_relative",
         "functions": function_table,
     })
+    _progress(progress_callback, started=started, stage=stage,
+              phase="coverage gate", progress=97.0)
     coverage = _coverage_gate(resolver, functions, map_records)
+    source_digest = stable_digest(dict(zip((path.name for path in sources), sha256_files(
+        sources, progress=lambda completed, total, workers: _progress(
+            progress_callback, started=started, stage=stage, phase="source identity",
+            progress=97.0 + 2.5 * completed / max(1, total), completed=completed, total=total,
+            cpus_active=workers, cpus_total=workers)))))
     summary = {
         "schema_version": SR_EMIT_SCHEMA_VERSION,
         "library": library.name,
@@ -1605,10 +2208,7 @@ def emit_library(
         "fallback_lookup_pcs": sum(1 for record in map_records if record["ownership"] != "owned_packet"),
         "entries": Counter(entry["kind"] for entry in entries),
         "transfers": dict(sorted(counters.items())),
-        "imports_referenced": len({
-            line.split()[-1] for item in emitted for line in item.text.splitlines()
-            if "sr_thunk_" in line and line.lstrip().startswith(("bl ", "b "))
-        }),
+        "imports_referenced": len(imports_referenced),
         "assembly": {"assembled": assembly["assembled"], "failures": len(assembly["failures"]),
                      "first_failures": assembly["failures"][:5]},
         "instruction_map": {
@@ -1621,9 +2221,8 @@ def emit_library(
             "catch_owners": sum(function.catch_owner for function in functions),
             "pads": dict(sorted(Counter(row["source"] for row in landing_pads).items())),
         },
-        "source_digest": stable_digest({
-            path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sources
-        }),
+        "source_digest": source_digest,
+        "private_call_frame_policy": PRIVATE_CALL_FRAME_POLICY,
     }
     if runtime_preservation is not None:
         summary['runtime_baseline_preservation'] = runtime_preservation
@@ -1632,6 +2231,25 @@ def emit_library(
         summary["peephole"]["size_gate_required"] = range_optimizer_size_gate_required
     if fp_liveness is not None:
         summary['fp_status_liveness'] = fp_liveness
+        if 'fp-status-unobserved' in guest_optimizations and fp_liveness['decision'] == 'PROVED':
+            from .sr_guest_optimizations import FP_STATUS_CONTRACT
+            summary['fp_status_liveness'] = {**fp_liveness, 'contract': FP_STATUS_CONTRACT}
+    if guest_optimizations:
+        from .sr_guest_optimizations import VERSION as _GUEST_VERSION
+        rule_counts = Counter(rule for record in map_records
+                              for rule in record.get('engine_lowering', {}).get('rules', ())
+                              if rule in {'guest-flag-liveness', 'image-constant', 'cached-guest-base',
+                                          STACK_RULE})
+        summary['guest_optimizations'] = {
+            'version': _GUEST_VERSION, 'enabled': sorted(guest_optimizations),
+            'changed_pcs': dict(sorted(rule_counts.items())),
+            'unobserved_status_pcs': sum(record.get('fp_status_liveness') == 'unobserved-status'
+                                         for record in map_records),
+            **({'flags': guest_flag_summary} if 'flag-liveness' in guest_optimizations else {}),
+        }
+        if 'stack-alignment' in guest_optimizations:
+            from .sr_guest_optimizations import STACK_ALIGNMENT_CONTRACT
+            summary['guest_optimizations']['stack_alignment_contract'] = STACK_ALIGNMENT_CONTRACT
     if vfp_alignment != 'strict':
         from .sr_vfp_alignment import VFP_ALIGNMENT_CONTRACT
         summary['vfp_alignment'] = dict(policy=vfp_alignment, qualification='REQUIRED',
@@ -1752,7 +2370,7 @@ def _assemble_all(
     return {"assembled": len(jobs) - len(failures), "failures": failures}
 
 
-def _strip_instruction_map_sections(function_dir: Path) -> int:
+def _strip_instruction_map_sections(function_dir: Path, progress_callback=None) -> int:
     """Remove the full map from product objects after host ranges are bound."""
 
     objcopy = next(
@@ -1764,7 +2382,9 @@ def _strip_instruction_map_sections(function_dir: Path) -> int:
     if objcopy is None:
         raise ToolchainError("SR_C7_STRIP: no objcopy is available")
     objects = sorted(function_dir.glob("*.o"))
-    for path in objects:
+    for index, path in enumerate(objects, 1):
+        if progress_callback is not None:
+            progress_callback(index - 1, len(objects))
         completed = subprocess.run(
             [objcopy, "--remove-section=.sr_map", str(path)],
             check=False,
@@ -1774,6 +2394,8 @@ def _strip_instruction_map_sections(function_dir: Path) -> int:
         if completed.returncode:
             detail = completed.stderr.strip().splitlines()[-1:] or ["objcopy failed"]
             raise ToolchainError(f"SR_C7_STRIP: {path.name}: {detail[0]}")
+    if progress_callback is not None:
+        progress_callback(len(objects), len(objects))
     return len(objects)
 
 
@@ -1877,6 +2499,7 @@ def run_sr_emit(
     emission_workers: int = 1,
     fp_status_liveness: str = 'eager',
     vfp_alignment: str = 'strict',
+    product_profile: Mapping[str, Any] | None = None,
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
 ) -> dict[str, Any]:
     if type(emission_workers) is not int or not 1 <= emission_workers <= 64:
@@ -1886,9 +2509,28 @@ def run_sr_emit(
     elif range_optimizer_size_gate_libraries is not None:
         raise InputError("SR_B4_SCOPE: size cohort requires a range optimizer version")
     library_values = tuple(libraries)
+    if product_profile is not None:
+        from .sr_product import product_image_bases
+
+        bases = product_image_bases(product_profile)
+        if (len({library.name for library in library_values}) != len(library_values)
+                or any(library.name not in bases or library.image_base != bases[library.name]
+                       for library in library_values)):
+            raise InputError("SR_EMIT_PRODUCT: library set or image base differs from explicit product")
+    if range_optimizer_size_gate_libraries is None and product_profile is not None:
+        # An explicit product declares its size cohort: the game images, not
+        # the small runtime support image (opt-construct uses the same scope).
+        range_optimizer_size_gate_libraries = sorted(
+            {image["name"] for image in product_profile["images"] if image["name"] != "sr_guest_support"}
+            & {library.name for library in library_values}) or None
     size_scope = validate_range_optimizer_size_scope(
         tuple(library.name for library in library_values), range_optimizer_size_gate_libraries,
     )
+    if product_profile is not None:
+        required = {image["name"] for image in product_profile["images"]
+                    if image["name"] != "sr_guest_support"} & {library.name for library in library_values}
+        if not required <= size_scope:
+            raise InputError("SR_B4_SCOPE: explicit product images cannot leave the size cohort")
     output_dir = output_dir.resolve()
     if output_dir.exists() and any(output_dir.iterdir()):
         raise InputError(f"SR_EMIT_OUTPUT: output namespace is not empty: {output_dir}")
@@ -1932,6 +2574,8 @@ def run_sr_emit(
         "libraries": summaries,
         "decision": "PASS" if all(item["decision"] == "PASS" for item in summaries) else "FAIL",
     }
+    if product_profile is not None:
+        report["product"] = dict(product_profile)
     if report["decision"] == "PASS" and link_kit_build_id is not None:
         report["symbolizer"] = write_symbolizer_artifact(
             {item["library"]: output_dir / item["library"] for item in summaries},

@@ -55,6 +55,7 @@ def configure_launcher_integration(kit: Path, output: Path, provider='libmodlaun
     shutil.copyfile(root/'native/sr_module/build-android.sh', output/'build-android.sh')
     from .sr_native_product import native_source_inventory
     for target, source in native_source_inventory(root).items():
+        (output/target).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, output/target)
     from .sr_marshal import refresh_special_import_calls
     refresh_special_import_calls(output)

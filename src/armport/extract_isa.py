@@ -192,7 +192,7 @@ def _mode_evidence_sources(
     isa_state_proofs: tuple[_IsaStateProof, ...] = (),
 ) -> list[str]:
     sources: set[str] = set()
-    if identity_source == "symbol" or "zero_sized_symbol" in seed_sources:
+    if identity_source == "symbol" or any(s in seed_sources for s in ('zero_sized_symbol', 'sized_symbol_entry')):
         sources.add("elf_stt_func_low_bit")
     mapping_kind = _mapping_kind_at(mappings, address)
     if mapping_kind in {"a", "t"}:
@@ -204,6 +204,7 @@ def _mode_evidence_sources(
             "direct_call",
             "direct_branch_state",
             "a32_mov_lr_pc_direct_call",
+            "a32_pc_to_lr_direct_call",
             "abi_transparent_direct_tail",
             "balanced_aapcs_direct_tail",
         }:
@@ -216,6 +217,8 @@ def _mode_evidence_sources(
             sources.add("ehabi_thumb_frame_correspondence")
         elif source == "ehabi_a32_frame_correspondence":
             sources.add("ehabi_a32_frame_correspondence")
+        elif source == "ehabi_a32_stack_frame_correspondence":
+            sources.add("ehabi_a32_stack_frame_correspondence")
         elif source == "ehabi_a32_leaf_correspondence":
             sources.add("ehabi_a32_leaf_correspondence")
         elif source == "a32_pc_relative_literal_tail_stub":
@@ -226,7 +229,7 @@ def _mode_evidence_sources(
             # Linked PREL31 entries establish a boundary, but do not carry
             # ARM/Thumb state.  A known state here came from another source.
             sources.add("ehabi_boundary_only")
-        elif source == "pc_relative_thumb_code_pointer":
+        elif source in ("pc_relative_thumb_code_pointer", "pc_relative_a32_code_pointer"):
             sources.add("pc_relative_code_pointer_low_bit")
         elif source == "native_activity_callback_pointer":
             sources.add("native_activity_callback_pointer_low_bit")
@@ -304,6 +307,7 @@ def _entry_mode_proof(
         "pc_relative_control_target_consensus",
         "ehabi_thumb_frame_correspondence",
         "ehabi_a32_frame_correspondence",
+        "ehabi_a32_stack_frame_correspondence",
         "ehabi_a32_leaf_correspondence",
         "a32_pc_relative_literal_tail_stub",
     }

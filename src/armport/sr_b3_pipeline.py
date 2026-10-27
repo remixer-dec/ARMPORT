@@ -26,14 +26,58 @@ from pathlib import Path
 from .errors import InputError
 from .io import stable_digest, write_json, write_jsonl
 from .sr_verify_fn import (SR_FUNCTION_MAX_BATCH_BYTES, SR_FUNCTION_MAX_OUTPUT_BYTES,
-                           SR_FUNCTION_HTTP_OUTPUT_BYTES, parse_function_output, _OUTPUT_HEADER)
+                           SR_FUNCTION_HTTP_OUTPUT_BYTES, RemoteAdmissionLimit,
+                           parse_function_output, _OUTPUT_HEADER)
 
 
 def available_memory_bytes() -> int:
+    available = 0  # Unknown capacity never grants additional concurrency.
     for line in Path('/proc/meminfo').read_text().splitlines():
         if line.startswith('MemAvailable:'):
-            return int(line.split()[1]) * 1024
-    return 0  # Unknown capacity never grants additional concurrency.
+            available = int(line.split()[1]) * 1024
+    # /proc/meminfo shows the VM; the container's cgroup limit is what OOM-kills.
+    cgroup = cgroup_memory()
+    if cgroup is not None:
+        available = min(available, max(0, cgroup[1] - cgroup[0]))
+    return available
+
+
+def private_dirty_bytes(pid: int | str = 'self') -> int:
+    try:
+        for line in Path(f'/proc/{pid}/smaps_rollup').read_text().splitlines():
+            if line.startswith('Private_Dirty:'):
+                return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+def cgroup_memory() -> tuple[int, int] | None:
+    """(current, limit) of this container's cgroup v2 memory, if bounded."""
+    try:
+        limit = Path('/sys/fs/cgroup/memory.max').read_text().strip()
+        current = int(Path('/sys/fs/cgroup/memory.current').read_text())
+        # Reclaimable page cache is not pressure (same accounting as docker stats).
+        for line in Path('/sys/fs/cgroup/memory.stat').read_text().splitlines():
+            if line.startswith('inactive_file '):
+                current -= int(line.split()[1])
+    except (OSError, ValueError):
+        return None
+    return None if limit == 'max' else (current, int(limit))
+
+
+# Forked workers privately copy pages of the shared planning graph as they run
+# (refcount writes), so their footprint grows until the pool is replaced.
+# Recycle only when that growth is what is consuming the headroom.
+POOL_RECYCLE_HEADROOM_BYTES = 1536 * 1024**2
+POOL_RECYCLE_MIN_GROWTH_BYTES = 512 * 1024**2
+
+
+def memory_headroom_low(headroom: int = POOL_RECYCLE_HEADROOM_BYTES) -> bool:
+    cgroup = cgroup_memory()
+    if cgroup is not None:
+        return cgroup[1] - cgroup[0] < headroom
+    return available_memory_bytes() < headroom
 
 
 def function_capacity(requested: int, memory_bytes: int, *, cpus: int | None = None,
@@ -43,27 +87,36 @@ def function_capacity(requested: int, memory_bytes: int, *, cpus: int | None = N
         raise InputError('SR_FUNCTION_PIPELINE: invalid resource budget')
     # Inherited immutable indexes are shared, not charged once per RSS value.
     # Deltas now share validated immutable wire views, not millions of Python
-    # tuples. Budget retained forward/reverse observations and native/transport
-    # buffers conservatively while preserving the legacy minimum/headroom.
-    private_bytes = max(256 * 1024**2, 16 * output_bytes)
+    # tuples. Allow eight complete wire buffers for native output, retained
+    # forward/reverse observations and transport copies. The old sixteen-copy
+    # allowance predates shared immutable delta views and needlessly removed a
+    # worker at the 64-MiB output limit. Keep the 2-GiB reserve and pool recycling.
+    private_bytes = max(256 * 1024**2, 8 * output_bytes)
     by_memory = max(1, (memory_bytes - 2 * 1024**3) // private_bytes)
     return min(requested, cpus or os.cpu_count() or 1, by_memory)
 
 
 @contextmanager
-def shared_fork_heap():
+def shared_fork_heap(*, collect_transients=False):
     """Keep the immutable planning graph shared across function workers.
 
     A child collection otherwise dirties the inherited GC headers and copies
     that graph into every worker. Freeze before forking, not after the copy.
     The parent gets its original GC policy back; children collect new cycles.
+    With collect_transients the permanent graph stays frozen for the pool's
+    lifetime while newly allocated parent objects can still be collected.
     An existing caller-owned permanent generation is never unfrozen here.
     """
     enabled = gc.isenabled()
     owned_freeze = gc.get_freeze_count() == 0
     gc.disable()
     if owned_freeze:
+        # Discard parser/ctypes cycles before freezing: unreachable setup
+        # objects would otherwise become permanent in every child as well.
+        gc.collect()
         gc.freeze()
+    if collect_transients and enabled:
+        gc.enable()
     try:
         yield
     finally:
@@ -74,10 +127,12 @@ def shared_fork_heap():
 
 
 class RemoteProxy:
-    def __init__(self, slot, requests, responses, stopped, capacity, arena, *, fault_source_isas):
+    def __init__(self, slot, requests, responses, stopped, capacity, arena, *, fault_source_isas,
+                 sequences=None):
         self.slot, self.requests, self.responses = slot, requests, responses
         self.stopped, self.max_concurrency = stopped, capacity
         self.arena = arena
+        self.sequences, self.sequence = sequences, 0
         # Comparison is local to each shard. Preserve the validated immutable
         # source ownership index when replacing its HTTP client with this proxy.
         self.fault_source_isas = fault_source_isas
@@ -87,10 +142,19 @@ class RemoteProxy:
         if not 0 < len(encoded) <= SR_FUNCTION_MAX_BATCH_BYTES:
             raise InputError('SR_FUNCTION_PIPELINE: shared batch exceeds its bound')
         offset = self.slot*SR_FUNCTION_MAX_BATCH_BYTES
+        if self.sequences is not None:
+            with self.sequences.get_lock():
+                sequence = self.sequences[self.slot]+1
+                if sequence >= 2**64:
+                    raise InputError('SR_FUNCTION_PIPELINE: invocation sequence exhausted')
+                self.sequences[self.slot] = sequence
+        else:
+            sequence = self.sequence+1
+        self.sequence = sequence
         self.arena[offset:offset+len(encoded)] = encoded
         # Only a small atomic queue frame, never a multi-MiB feeder message.
         request = (self.slot, len(encoded), run_label, bool(force_fresh),
-                   bool(recover_missing_job))
+                   bool(recover_missing_job), sequence)
         while not self.stopped.is_set():
             try:
                 self.requests.put(request, timeout=0.1)
@@ -101,7 +165,9 @@ class RemoteProxy:
             raise InputError('SR_FUNCTION_PIPELINE: stopped before remote submission')
         while not self.stopped.is_set():
             try:
-                success, result = self.responses.get(timeout=0.1)
+                reply_sequence, success, result = self.responses.get(timeout=0.1)
+                if reply_sequence != sequence:
+                    raise InputError('SR_FUNCTION_PIPELINE: stale invocation response; STOP')
                 if not success:
                     raise InputError(result)
                 size,hit,seconds = result
@@ -171,10 +237,11 @@ class CoverageInvocationWatchdog:
 
 class RemoteBroker:
     """Recover a whole device window before admitting another: retention-safe."""
-    def __init__(self, client, requests, responses, stopped, capacity, arena=None):
+    def __init__(self, client, requests, responses, stopped, capacity, arena=None, sequences=None):
         self.client, self.requests, self.responses = client, requests, responses
         self.stopped, self.capacity = stopped, capacity
         self.arena = arena
+        self.sequences = sequences
         self.rolling = (getattr(client,'allow_rolling',True) and
                         getattr(client,'capabilities',{}).get('function_transport',{}).get('result_recovery_lease_version') == 1)
         self.lock = threading.Lock()
@@ -187,6 +254,22 @@ class RemoteBroker:
         self.worker_queue_seconds = 0.0
         self.worker_child_seconds = 0.0
         self.failure = None
+        # Worker memory pressure lowers this bound below capacity; it regrows
+        # after successes. Scheduling only: results and identities are unchanged.
+        enable = getattr(client, 'enable_remote_admission', None)
+        admission = enable(capacity) if callable(enable) else None
+        self.admission = admission if isinstance(admission, RemoteAdmissionLimit) else None
+        self.thread = threading.Thread(target=self.run, name='sr-b3-arm-broker')
+
+    def admission_limit(self):
+        return self.capacity if self.admission is None else min(self.capacity, self.admission.current())
+
+    def stop_for_fork(self):
+        """Quiesce HTTP threads (idle pool only) so a new pool can be forked."""
+        self.requests.put(None)
+        self.thread.join()
+        if self.failure is not None:
+            raise InputError(f'SR_FUNCTION_PIPELINE: broker failed: {self.failure}')
         self.thread = threading.Thread(target=self.run, name='sr-b3-arm-broker')
 
     def snapshot(self):
@@ -194,20 +277,27 @@ class RemoteBroker:
             return dict(active=self.active, jobs=self.jobs, remote_job_seconds=self.seconds,
                         native_seconds=self.native_seconds,upload_seconds=self.upload_seconds,
                         recovery_seconds=self.recovery_seconds,worker_queue_seconds=self.worker_queue_seconds,
-                        worker_child_seconds=self.worker_child_seconds)
+                        worker_child_seconds=self.worker_child_seconds,
+                        result_acknowledgements=getattr(self.client,
+                            'result_acknowledgement_snapshot', lambda: {})(),
+                        devices=getattr(self.client, 'device_snapshot', lambda: [])(),
+                        remote_admission=(self.admission.snapshot() if self.admission is not None else {}))
 
     def execute(self, request):
         slot, encoded, label = request[:3]
+        # Bind the sequence check and shared-memory snapshot atomically with
+        # slot recycling. Release the lock before any network execution.
+        with self.invocation_guard(request):
+            if self.arena is not None:
+                if type(encoded) is not int or not 0 < encoded <= SR_FUNCTION_MAX_BATCH_BYTES:
+                    raise InputError('SR_FUNCTION_PIPELINE: invalid shared batch extent')
+                offset = slot*SR_FUNCTION_MAX_BATCH_BYTES
+                encoded = self.arena[offset:offset+encoded]
         options = {}
         if len(request) >= 4 and request[3]:
             options['force_fresh'] = True
         if len(request) >= 5 and request[4]:
             options['recover_missing_job'] = True
-        if self.arena is not None:
-            if type(encoded) is not int or not 0 < encoded <= SR_FUNCTION_MAX_BATCH_BYTES:
-                raise InputError('SR_FUNCTION_PIPELINE: invalid shared batch extent')
-            offset = slot*SR_FUNCTION_MAX_BATCH_BYTES
-            encoded = self.arena[offset:offset+encoded]
         def timing(event):
             if event.get('phase') != 'complete':
                 return
@@ -220,9 +310,40 @@ class RemoteBroker:
             return self.client.execute(encoded,run_label=label,progress_callback=timing,**options)
         return self.client.execute(encoded,run_label=label,progress_callback=timing,raw_result=True,**options)
 
+    @contextmanager
+    def invocation_guard(self, request):
+        if self.sequences is None:
+            self.require_current_invocation(request)
+            yield
+        else:
+            # multiprocessing.Array uses a recursive lock. Validation and the
+            # associated read/write must precede the next sequence increment.
+            with self.sequences.get_lock():
+                self.require_current_invocation(request)
+                yield
+
+    def require_current_invocation(self, request):
+        slot = request[0]
+        if type(slot) is not int or not 0 <= slot < len(self.responses):
+            raise InputError('SR_FUNCTION_PIPELINE: invalid invocation slot')
+        if self.sequences is not None:
+            if len(request) != 6 or type(request[5]) is not int or request[5] <= 0:
+                raise InputError('SR_FUNCTION_PIPELINE: missing invocation sequence')
+            with self.sequences.get_lock():
+                if request[5] != self.sequences[slot]:
+                    raise InputError('SR_FUNCTION_PIPELINE: stale invocation request/result; STOP')
+
+    def reply(self, request, success, result):
+        with self.invocation_guard(request):
+            reply = (request[5], success, result) if len(request) == 6 else (success, result)
+            # Exactly one reply belongs to an invocation. A leftover reply is
+            # a protocol failure, never a reason to block the broker forever.
+            self.responses[request[0]].put(reply, block=False)
+
     def run(self):
         try:
             if self.rolling:
+                getattr(self.client, 'start_result_acknowledgements', lambda capacity: None)(self.capacity)
                 self.run_rolling()
             else:
                 self.run_windows()
@@ -230,6 +351,14 @@ class RemoteBroker:
             self.failure = f'{type(exc).__name__}: {exc}'
             self.stopped.set()
         finally:
+            try:
+                # No acknowledgment thread or unrecovered lease may survive
+                # a successful campaign or the next worker-pool fork.
+                getattr(self.client, 'finish_result_acknowledgements', lambda: None)()
+            except BaseException as exc:
+                if self.failure is None:
+                    self.failure = f'{type(exc).__name__}: {exc}'
+                self.stopped.set()
             getattr(self.client,'close_idle_connections',lambda:None)()
 
     def deliver(self, request, future):
@@ -246,7 +375,8 @@ class RemoteBroker:
                 if not isinstance(raw,bytes) or not 0 < len(raw) <= SR_FUNCTION_MAX_BATCH_BYTES:
                     raise InputError('SR_FUNCTION_PIPELINE: result exceeds shared bound')
                 offset = slot*SR_FUNCTION_MAX_BATCH_BYTES
-                self.arena[offset:offset+len(raw)] = raw
+                with self.invocation_guard(request):
+                    self.arena[offset:offset+len(raw)] = raw
                 result = (len(raw),hit,seconds)
             success = True
         except Exception as exc:
@@ -254,7 +384,7 @@ class RemoteBroker:
         with self.lock:
             self.active -= 1
         if not self.stopped.is_set():
-            self.responses[slot].put((success,result))
+            self.reply(request,success,result)
         return success
 
     def run_rolling(self):
@@ -262,7 +392,8 @@ class RemoteBroker:
         with ThreadPoolExecutor(max_workers=self.capacity) as executor:
             active = {}
             while not self.stopped.is_set():
-                while len(active) < self.capacity:
+                getattr(self.client, 'check_result_acknowledgements', lambda: None)()
+                while len(active) < self.admission_limit():
                     try:
                         request = self.requests.get(timeout=0.1 if not active else 0.001)
                     except queue.Empty:
@@ -292,7 +423,7 @@ class RemoteBroker:
                 window = [first]
                 # Brief bounded collection fills slots without a function barrier.
                 until = time.monotonic() + 0.02
-                while len(window) < self.capacity:
+                while len(window) < self.admission_limit():
                     try:
                         item = self.requests.get(timeout=max(0.0001, until-time.monotonic()))
                     except queue.Empty:
@@ -313,35 +444,49 @@ class RemoteBroker:
                 for request, future in zip(window, futures, strict=True):
                     try:
                         result = future.result()
-                        replies.append((request[0], True, result))
+                        replies.append((request, True, result))
                         with self.lock:
                             self.jobs += 1
                             self.seconds += result[2]
                             self.native_seconds += (_OUTPUT_HEADER.unpack_from(result[0])[16]
                                 if self.arena is not None else result[0].elapsed_nanoseconds) / 1e9
                     except Exception as exc:
-                        replies.append((request[0], False, f'{type(exc).__name__}: {exc}'))
+                        replies.append((request, False, f'{type(exc).__name__}: {exc}'))
                     with self.lock:
                         self.active -= 1
-                for slot, success, result in replies:
+                for request, success, result in replies:
+                    slot = request[0]
                     if success and self.arena is not None:
+                        self.require_current_invocation(request)
                         raw,hit,seconds = result
                         if not isinstance(raw,bytes) or not 0 < len(raw) <= SR_FUNCTION_MAX_BATCH_BYTES:
                             raise InputError('SR_FUNCTION_PIPELINE: result exceeds shared bound')
                         offset = slot*SR_FUNCTION_MAX_BATCH_BYTES
                         self.arena[offset:offset+len(raw)] = raw
                         result = (len(raw),hit,seconds)
-                    self.responses[slot].put((success, result))
+                    self.reply(request, success, result)
 
 
 _run_pilot = None
 _shard_args = None
 _shard_slot = None
 _active_ordinals = None
+_worker_phases = None
+PHASES = ('idle', 'setup', 'construction', 'coverage', 'target-preparation',
+          'source-forward', 'source-reverse', 'complete', 'other')
+_PHASE_CODES = {name: i for i, name in enumerate(PHASES)}
 
 
-def initialize_shard(run_pilot, args, context, requests, responses, stopped, next_slot, capacity, arena, worker_pids=None, watchdog=None, active_ordinals=None):
-    global _run_pilot, _shard_args, _shard_slot, _active_ordinals
+class WorkerPhaseState(dict):
+    """Publish phase transitions only; no per-vector queues or disk writes."""
+    def __setitem__(self, key, value):
+        if key == 'phase' and value != self.get(key) and _worker_phases is not None:
+            _worker_phases[_shard_slot] = _PHASE_CODES.get(value, _PHASE_CODES['other'])
+        super().__setitem__(key, value)
+
+
+def initialize_shard(run_pilot, args, context, requests, responses, stopped, next_slot, capacity, arena, worker_pids=None, watchdog=None, active_ordinals=None, worker_phases=None, sequences=None):
+    global _run_pilot, _shard_args, _shard_slot, _active_ordinals, _worker_phases
     # Native target crashes otherwise surface only as BrokenProcessPool. Emit
     # Python stacks for fatal signals to the existing worker log, and retain
     # the current frozen ordinal in shared memory for parent-side diagnosis.
@@ -358,11 +503,13 @@ def initialize_shard(run_pilot, args, context, requests, responses, stopped, nex
         slot = next_slot.value
         next_slot.value += 1
     _shard_slot, _active_ordinals = slot, active_ordinals
+    _worker_phases = worker_phases
     if worker_pids is not None:
         worker_pids[slot] = os.getpid()
     inherited = dict(context)
     inherited['client'] = RemoteProxy(slot, requests, responses[slot], stopped, capacity,arena,
-                                    fault_source_isas=context['client'].fault_source_isas)
+                                    fault_source_isas=context['client'].fault_source_isas,
+                                    sequences=sequences)
     if watchdog is not None:
         inherited['coverage_checkpoint'] = lambda ordinal,encoded:watchdog.begin(slot,ordinal,encoded)
         inherited['coverage_checkpoint_end'] = lambda:watchdog.end(slot)
@@ -376,7 +523,8 @@ def _execute_shard_body(ordinal):
     args.workers, args.function_workers, args.preparation_workers = 1, 1, 1
     args.no_remote_progress = True
     args.output_dir = _shard_args.output_dir / 'shards' / f'f{ordinal+1:05d}'
-    state = dict(evidence=[], phase='setup')
+    state = WorkerPhaseState(evidence=[])
+    state['phase'] = 'setup'
     try:
         decision = 'PASS' if _run_pilot(args, state) == 0 else 'FAIL'
         summary = json.loads((args.output_dir/'pilot-summary.json').read_text())
@@ -391,6 +539,8 @@ def _execute_shard_body(ordinal):
         write_json(args.output_dir/'pilot-summary.json', summary)
         write_jsonl(args.output_dir/'pilot-evidence.jsonl', state['evidence'])
     finally:
+        if _worker_phases is not None:
+            _worker_phases[_shard_slot] = 0
         for name in ('preparation_pool', 'remote_executor'):
             executor = state.get(name)
             if executor is not None:
@@ -401,7 +551,8 @@ def _execute_shard_body(ordinal):
                 source_cache_hits=summary.get('source_cache_hits',0),
                 validated_work_hits=summary.get('validated_work_hits',0),
                 phase_timings=summary.get('phase_timings',{}),
-                cache_storage=summary.get('cache_storage',{}))
+                cache_storage=summary.get('cache_storage',{}),
+                worker_private_bytes=private_dirty_bytes(), worker_pid=os.getpid())
     if decision == 'PASS' and getattr(args, 'stage_checkpoint_cache', None) is not None:
         shutil.rmtree(args.output_dir, ignore_errors=True)
     return result
@@ -518,6 +669,16 @@ def terminate_owned_workers(worker_pids):
 
 
 def run_function_pipeline(args, state, context, selected, remote_workers, *, run_pilot, report):
+    # Keep the parent's permanent generation frozen until every child exits.
+    # Unfreezing after the first submit lets subsequent parent collections
+    # dirty the entire shared graph, defeating copy-on-write even when the
+    # children themselves retain the permanent generation correctly.
+    with shared_fork_heap(collect_transients=True):
+        return _run_function_pipeline(args,state,context,selected,remote_workers,
+                                      run_pilot=run_pilot,report=report)
+
+
+def _run_function_pipeline(args, state, context, selected, remote_workers, *, run_pilot, report):
     from collections import deque
     # No idle parent control socket may leak into isolated function forks.
     getattr(context['client'],'close_idle_connections',lambda:None)()
@@ -525,24 +686,34 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
     if not selected:
         raise InputError('SR_FUNCTION_PIPELINE: empty cohort')
     output_bytes = getattr(args,'max_output_bytes',SR_FUNCTION_HTTP_OUTPUT_BYTES)
-    capacity = min(len(selected), function_capacity(args.function_workers, available_memory_bytes(),
+    memory_available = available_memory_bytes()
+    capacity = min(len(selected), function_capacity(args.function_workers, memory_available,
                                                    output_bytes=output_bytes))
+    admission = dict(requested_workers=args.function_workers, admitted_workers=capacity,
+        available_mib=memory_available//1024**2, output_mib=output_bytes//1024**2,
+        private_mib=max(256, 8*output_bytes//1024**2), reserve_mib=2048)
+    print('sr-function-admission requested=%d admitted=%d available_mib=%d '
+          'private_mib=%d reserve_mib=2048' % (args.function_workers, capacity,
+          admission['available_mib'], admission['private_mib']), flush=True)
     requests = mp.Queue(maxsize=remote_workers*2)
     responses = [mp.Queue(maxsize=1) for _ in range(capacity)]
     stopped = mp.Event()
     # Demand-zero anonymous shared pages: capacity is virtual, only each live
     # encoded batch consumes RAM. No disk artifacts or /dev/shm quota needed.
     arena = mmap.mmap(-1,capacity*SR_FUNCTION_MAX_BATCH_BYTES)
-    broker = RemoteBroker(context['client'], requests, responses, stopped, remote_workers,arena)
+    sequences = mp.Array('Q', capacity)  # Retained across pool recycling; no ABA slot reuse.
+    broker = RemoteBroker(context['client'], requests, responses, stopped, remote_workers,arena,sequences)
     worker_pids = mp.Array('i', capacity)
     active_ordinals = mp.Array('i', capacity)
     for slot in range(capacity):
         active_ordinals[slot] = -1
     watchdog = CoverageInvocationWatchdog(mp,capacity)
+    worker_phases = mp.Array('i', capacity)
     checkpoint_cache = None
     checkpoint_binding = stage_checkpoint_binding(args, context, selected)
     checkpoint_record = None
     if checkpoint_binding is not None:
+        report('checkpoint restore', 0, len(selected), overall_total=len(selected))
         from .sr_stage_checkpoint import StageCheckpointCache
         checkpoint_cache = StageCheckpointCache(args.stage_checkpoint_cache)
         checkpoint_record = checkpoint_cache.load(checkpoint_binding)
@@ -557,9 +728,18 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
     write_json(args.output_dir/'stage-checkpoint-lookup.json', checkpoint_lookup)
     print('sr-stage-checkpoint decision=%s restored=%d/%d reason=%s' % (
         checkpoint_lookup['decision'], resumed, len(selected), checkpoint_lookup['reason']), flush=True)
-    pool = ProcessPoolExecutor(max_workers=capacity, mp_context=mp,
-        initializer=initialize_shard,
-        initargs=(run_pilot,args,context,requests,responses,stopped,mp.Value('i',0),remote_workers,arena,worker_pids,watchdog,active_ordinals))
+    def new_pool():
+        for slot in range(capacity):
+            worker_pids[slot] = 0
+            active_ordinals[slot] = -1
+            worker_phases[slot] = 0
+        return ProcessPoolExecutor(max_workers=capacity, mp_context=mp,
+            initializer=initialize_shard,
+            initargs=(run_pilot,args,context,requests,responses,stopped,mp.Value('i',0),remote_workers,arena,worker_pids,watchdog,active_ordinals,worker_phases,sequences))
+    pool = new_pool()
+    recycling = False
+    pool_recycles = 0
+    worker_private = {}  # pid -> (first reported, latest reported) private dirty bytes
     pending = deque(ordinal for ordinal,_ in selected[resumed:])
     active = {}
     completed = {}
@@ -571,6 +751,8 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
     first = selected[0][0]
     merge_next = first + resumed
     started = time.monotonic()
+    state['execution_started_at'] = started
+    state['restored_functions'] = resumed
     last_report = 0.0
     failure = None
     stop_reason = 'completed'
@@ -581,6 +763,21 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
     checkpoint_boundary = resumed * 10 // len(selected) + 1
     checkpoint_progress = dict(interval_percent=10, saved_functions=resumed,
                                publications=0, budget_skips=0)
+    def save_checkpoint_tail():
+        nonlocal checkpoint_saved
+        # Retain the canonical completed prefix using only its new suffix.
+        # Prior chunks and legacy terminal checkpoints already own the rest.
+        if checkpoint_saved == len(evidence):
+            return 'exists'
+        publication = checkpoint_cache.store_chunk(
+            checkpoint_binding, checkpoint_saved, evidence[checkpoint_saved:])
+        if publication != 'budget':
+            checkpoint_saved = len(evidence)
+            checkpoint_progress['saved_functions'] = checkpoint_saved
+            checkpoint_progress['publications'] += publication == 'stored'
+        else:
+            checkpoint_progress['budget_skips'] += 1
+        return publication
     if checkpoint_cache is not None and threading.current_thread() is threading.main_thread():
         def checkpoint_signal(signum, _frame):
             raise InputError('SR_FUNCTION_PIPELINE: interrupted by signal %d' % signum)
@@ -615,6 +812,9 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
                     stopped.set()
                     break
                 completed[ordinal] = result
+                if result.get('worker_pid'):
+                    first_private = worker_private.get(result['worker_pid'], (result['worker_private_bytes'],))[0]
+                    worker_private[result['worker_pid']] = (first_private, result['worker_private_bytes'])
                 for name, seconds in result.get('phase_timings', {}).items():
                     phase_totals[name] = phase_totals.get(name, 0.0) + seconds
                 for name in ('cache_hits', 'source_cache_hits', 'validated_work_hits'):
@@ -663,7 +863,28 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
                     checkpoint_progress['saved_functions'] = checkpoint_saved
                     checkpoint_progress['publications'] += publication == 'stored'
                 checkpoint_boundary += 1
-            allowance = function_capacity(capacity,available_memory_bytes(),output_bytes=output_bytes)
+            if (pending and not recycling and memory_headroom_low() and
+                    sum(latest-first for first,latest in worker_private.values())
+                    >= POOL_RECYCLE_MIN_GROWTH_BYTES):
+                recycling = True  # Drain, then replace workers with fresh forks.
+            if recycling and not active:
+                broker.stop_for_fork()
+                pool.shutdown(wait=True)
+                getattr(context['client'],'close_idle_connections',lambda:None)()
+                pool = new_pool()
+                worker_private.clear()
+                with shared_fork_heap():
+                    while pending and len(active) < capacity:
+                        ordinal = pending.popleft()
+                        active[pool.submit(execute_shard,ordinal)] = ordinal
+                broker.thread.start()
+                recycling = False
+                pool_recycles += 1
+                print('sr-b3-pool-recycle count=%d next_function=%d' % (
+                    pool_recycles, min(active.values(), default=-1)+1), flush=True)
+            # Live workers are already charged in the cgroup; re-deriving the
+            # count from current free memory would charge them twice.
+            allowance = 0 if recycling else capacity
             while pending and len(active) < allowance:
                 ordinal = pending.popleft()
                 active[pool.submit(execute_shard,ordinal)] = ordinal
@@ -674,17 +895,26 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
                 native = watchdog.snapshot()
                 deadline = getattr(args,'coverage_call_timeout_seconds',300.0)
                 jobs = max(1, snapshot['jobs'])
+                with worker_phases.get_lock():
+                    phase_values = worker_phases[:]
+                phases = {name: phase_values.count(code) for code, name in enumerate(PHASES)
+                          if code and code in phase_values}
                 # Small live counters expose transfer vs. execution stalls
                 # before the final summary. No result bytes or identities.
                 write_json(args.output_dir/'pipeline-progress.json', dict(
                     elapsed_seconds=round(now-started, 3),
                     functions_completed=merge_next-first, functions_planned=len(selected),
                     functions_merged=merge_next-first, local_native=native,
+                    phase='execution', execution_pass=getattr(args, 'execution_pass', None),
+                    worker_phases=phases,
+                    resource_admission=admission,
                     stage_checkpoint=checkpoint_lookup,
                     checkpoint_progress=checkpoint_progress,
                     scheduling=snapshot, phase_timings=phase_totals,
+                    artifact_routing=getattr(context['client'], 'artifact_snapshot', lambda: {})(),
                     http_operations=getattr(context['client'], 'http_snapshot', lambda: {})()))
-                report(f'pipeline local={len(active)}/{capacity} native={native["active"]} '
+                phase_label = ', '.join('%s=%d' % (name, count) for name, count in phases.items()) or 'merge'
+                report(f'execution · {phase_label}; local={len(active)}/{capacity} native={native["active"]} '
                        f'oldest-native={native["oldest_seconds"]:.1f}/{deadline:g}s '
                        f'remote={snapshot["active"]}/{remote_workers} '
                        f'upload/job={snapshot["upload_seconds"]/jobs:.2f}s '
@@ -710,8 +940,7 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
             try:
                 from .sr_ledger import verify_function_build_binding
                 verify_function_build_binding(context)
-                terminal_checkpoint_publication = checkpoint_cache.store(
-                    checkpoint_binding, evidence, complete=False)
+                terminal_checkpoint_publication = save_checkpoint_tail()
             except Exception as error:
                 state['stage_checkpoint_error'] = type(error).__name__
         if active or failure is not None or broker.failure is not None:
@@ -732,6 +961,9 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
             q.close()
         arena.close()
         watchdog.close()
+    if broker.failure is not None and failure is None:
+        failure = dict(stage='result_recovery', message=broker.failure)
+        stop_reason = 'broker_failed'
     for image in (*context['coverage_images'].values(),*context['product_images'].values()):
         image.restore()
     planned = len(selected)
@@ -757,8 +989,10 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
         shutdown_cancellation=state.get('shutdown_cancellation',{}),
         stopped_at=None if failed_ordinal is None else context['pilot_records'][failed_ordinal]['function_id'],
         remote_workers=remote_workers,preparation_workers=1,function_workers=capacity,
+        resource_admission=admission,
         setup_seconds=state['setup_seconds'],elapsed_seconds=round(time.monotonic()-started,3),
         setup_timings=context.get('setup_timings',{}),
+        initialization_cache=context.get('initialization_cache',{}),
         preparation_cache_hits=context.get('preparation_cache_hits',0),
         cache_hits=result_totals['cache_hits'],
         source_cache_hits=result_totals['source_cache_hits'],
@@ -772,7 +1006,8 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
                                  if checkpoint_cache is not None else 'disabled'),
         http_operations=getattr(context['client'],'http_snapshot',lambda:{})(),
         artifact_identity=stable_digest({'evidence':evidence}),
-        scheduling=dict(policy='bounded-function-pipeline-v1',local_workers=capacity,**broker.snapshot()))
+        scheduling=dict(policy='bounded-function-pipeline-v1',local_workers=capacity,
+                        pool_recycles=pool_recycles,**broker.snapshot()))
     summary['scheduling']['mode'] = 'rolling' if broker.rolling else 'window'
     if context.get('ledger_build_binding') is not None:
         summary['ledger_build_binding'] = context['ledger_build_binding']
@@ -780,10 +1015,10 @@ def run_function_pipeline(args, state, context, selected, remote_workers, *, run
         for metric in ('writes','skipped_writes','work_hits'):
             summary['cache_storage'][metric] += result_totals[metric]
     summary['phase_timings'] = phase_totals
+    summary['artifact_routing'] = getattr(context['client'], 'artifact_snapshot', lambda: {})()
     if checkpoint_cache is not None and evidence:
         summary['stage_checkpoint_publication'] = (terminal_checkpoint_publication
-            if terminal_checkpoint_publication is not None else checkpoint_cache.store(
-                checkpoint_binding, evidence, complete=passed))
+            if terminal_checkpoint_publication is not None else save_checkpoint_tail())
         summary['stage_checkpoint_storage'] = checkpoint_cache.snapshot()
     write_jsonl(args.output_dir/'pilot-evidence.jsonl',evidence)
     write_json(args.output_dir/'pilot-summary.json',summary)

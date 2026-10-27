@@ -164,6 +164,18 @@ def _plan_a32_jump_table_rules(
         )
     return rules, frozenset(skipped), emission_owners
 
+def _pc_link_producer(instruction, kind):
+    operands = _operands(instruction)
+    if kind == "a32_mov_lr_pc_branch_call":
+        return (_mnemonic(instruction) == "mov" and
+                [_register(item) for item in operands] == ["lr", "pc"])
+    return (_mnemonic(instruction) in {"add", "sub"} and len(operands) == 3
+            and [_register(item) for item in operands[:2]] == ["lr", "pc"]
+            and operands[2] == {"type": "immediate", "value": 0}
+            and instruction.get("registers_written") == ["lr"]
+            and instruction.get("registers_read") == ["pc"])
+
+
 def _plan_a32_mov_lr_pc_call_rules(
     packet: dict[str, Any],
     instructions: list[dict[str, Any]],
@@ -198,9 +210,10 @@ def _plan_a32_mov_lr_pc_call_rules(
     for evidence in raw:
         if (
             not isinstance(evidence, dict)
-            or evidence.get("kind") != "a32_mov_lr_pc_branch_call"
-            or evidence.get("proof")
-            != "adjacent_unconditional_a32_mov_lr_pc_and_branch"
+            or (evidence.get("kind"), evidence.get("proof")) not in {
+                ("a32_mov_lr_pc_branch_call", "adjacent_unconditional_a32_mov_lr_pc_and_branch"),
+                ("a32_pc_to_lr_branch_call", "adjacent_unconditional_a32_pc_to_lr_and_branch"),
+            }
             or evidence.get("target_mode") not in {"arm", "thumb"}
         ):
             _decline(
@@ -217,13 +230,12 @@ def _plan_a32_mov_lr_pc_call_rules(
             or branch is None
             or producer_offset in rules
             or branch_offset in skipped
-            or _mnemonic(producer) != "mov"
+            or not _pc_link_producer(producer, evidence["kind"])
             or _mnemonic(branch) != "b"
             or int(producer.get("size", 0)) != 4
             or int(branch.get("size", 0)) != 4
             or producer_offset + 4 != branch_offset
             or branch_offset + 4 != return_offset
-            or [_register(item) for item in _operands(producer)] != ["lr", "pc"]
             or producer.get("writeback")
         ):
             _decline(
@@ -248,7 +260,7 @@ def _plan_a32_mov_lr_pc_call_rules(
             tail=False,
         )
         rules[producer_offset] = (
-            f"call.a32_mov_lr_pc.{family}",
+            f"call.{'a32_mov_lr_pc' if evidence['kind'] == 'a32_mov_lr_pc_branch_call' else 'a32_pc_to_lr'}.{family}",
             emitted,
         )
         skipped.add(branch_offset)

@@ -338,6 +338,10 @@ def _campaign_mismatches(
     return tuple(result)
 
 
+# Device results do not depend on the range optimizer: cached or device fallback.
+_RANGE_EVIDENCE_POLICIES = ("cache-only", "reuse")
+
+
 @_legacy_optimizer_keywords
 def _validate_campaign(
     family: str,
@@ -360,8 +364,8 @@ def _validate_campaign(
     if range_optimizer_version is not None and (
         summary.get("peephole", {}).get("version") != range_optimizer_version
         or plan.get("peephole", {}).get("version") != range_optimizer_version
-        or summary.get("peephole", {}).get("evidence_policy") != "cache-only"
-        or plan.get("peephole", {}).get("evidence_policy") != "cache-only"
+        or summary.get("peephole", {}).get("evidence_policy") not in _RANGE_EVIDENCE_POLICIES
+        or plan.get("peephole", {}).get("evidence_policy") not in _RANGE_EVIDENCE_POLICIES
     ):
         raise InputError(f"SR_A9_CAMPAIGN: {family.upper()} peephole version differs")
     records = _flatten_records(ledger)
@@ -463,6 +467,10 @@ def _add_nonexecuted_instances(
         (str(item["library"]), str(item["isa"]), str(item["encoding"])): item
         for item in control_plan.trap_instances
     }
+    statics = {
+        (str(item["library"]), str(item["isa"]), str(item["encoding"])): item
+        for item in getattr(control_plan, "static_instances", ())
+    }
     if registry is None:
         registry = product_registry()
     contract = get_sr_contract()
@@ -493,6 +501,23 @@ def _add_nonexecuted_instances(
                 instance=instance,
                 status="waived",
                 reason="hle_native",
+                vector_count=0,
+                accepted_pc_count=accepted,
+                fallback_pc_count=fallback,
+                qualification_template_hash=_template_hash(result),
+                instance_id=None,
+            )
+            continue
+        static = statics.get((instance.library, instance.isa, instance.encoding.hex()))
+        if static is not None:  # A8 self-loop: no observable exit; counted as waived.
+            result = registry.emit(instance, context)
+            evidence[key] = FQualificationEvidence(
+                family="a8",
+                library=instance.library,
+                form_key=dict(record["form_key"]),
+                instance=instance,
+                status="waived",
+                reason=str(static["reason"]),
                 vector_count=0,
                 accepted_pc_count=accepted,
                 fallback_pc_count=fallback,
@@ -1332,8 +1357,16 @@ def publish_f_tier(
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
     workers: int | None = None,
     baseline_censuses: Sequence[Path] | None = None,
+    control_baseline_censuses: Sequence[Path] | None = None,
+    link_address_bias: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Validate A5-A8 and atomically publish the canonical SR-A9 artifacts."""
+    """Validate A5-A8 and atomically publish the canonical SR-A9 artifacts.
+
+    ``link_address_bias`` must match the ``--link-base`` values the A5-A8
+    campaigns ran with; PC-relative templates hash the relocated guest PC.
+    ``control_baseline_censuses`` matches an independently extended A8 campaign
+    without changing A5-A7 ordering. Omit it to use the common baseline.
+    """
 
     started = time.monotonic()
     expected_libraries = set(libraries)
@@ -1349,13 +1382,23 @@ def publish_f_tier(
         require_range_optimizer_version(range_optimizer_version)
     _report(progress_callback, started=started, phase="campaign validation", progress=0.0, completed=0, total=4)
 
-    integer = build_integer_qualification_plan(canonical, baseline_censuses=baseline_censuses)
+    integer = build_integer_qualification_plan(
+        canonical, baseline_censuses=baseline_censuses, link_address_bias=link_address_bias,
+    )
     _report(progress_callback, started=started, phase="campaign validation", progress=7.0, completed=1, total=4)
-    memory = build_memory_qualification_plan(canonical, baseline_censuses=baseline_censuses)
+    memory = build_memory_qualification_plan(
+        canonical, baseline_censuses=baseline_censuses, link_address_bias=link_address_bias,
+    )
     _report(progress_callback, started=started, phase="campaign validation", progress=14.0, completed=2, total=4)
-    fp = build_fp_qualification_plan(canonical, baseline_censuses=baseline_censuses)
+    fp = build_fp_qualification_plan(
+        canonical, baseline_censuses=baseline_censuses, link_address_bias=link_address_bias,
+    )
     _report(progress_callback, started=started, phase="campaign validation", progress=21.0, completed=3, total=4)
-    control = build_control_qualification_plan(canonical, baseline_censuses=baseline_censuses)
+    control = build_control_qualification_plan(
+        canonical, baseline_censuses=(baseline_censuses if control_baseline_censuses is None
+                                     else control_baseline_censuses),
+        link_address_bias=link_address_bias,
+    )
     _report(progress_callback, started=started, phase="campaign validation", progress=28.0, completed=4, total=4)
 
     integer_registry = integer_template_registry()

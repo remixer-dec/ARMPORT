@@ -674,7 +674,7 @@ def _load_dependencies() -> tuple[Any, ...]:
     try:
         from elftools.elf.descriptions import describe_reloc_type
         from elftools.elf.dynamic import DynamicSection
-        from elftools.elf.elffile import ELFFile
+        from .elf_index import IndexedELFFile as ELFFile
         from elftools.elf.gnuversions import (
             GNUVerDefSection,
             GNUVerNeedSection,

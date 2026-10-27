@@ -24,6 +24,11 @@ from elftools.elf.elffile import ELFFile
 from .errors import InputError
 from .io import read_json, stable_digest, write_json
 from .sr_contract import SR_CONTRACT_ID
+from .sr_atomic_abi import LEGACY_ATOMICS
+from .sr_cxx_abi import CXX_ALLOCATIONS
+from .sr_data_abi import DATA_SIZES, LEGACY_DATA_SIZES, NEW_DATA_SIZES
+from .sr_libc_abi import NATIVE_LIBC_CONTRACTS
+from .sr_gl_abi import GL_SCALAR_CLASSES, GL_UNIFORM_ARRAYS, GL_PIXEL_READBACKS, GL_OWNED_POINTERS
 
 
 SR_BOUNDARY_SCHEMA: Final = "armport_sr_boundary_ledger_v1"
@@ -36,10 +41,16 @@ PARAMETER_CLASSES: Final = (
     "int32", "int64_pair", "f32_softfp", "f64_softfp", "gptr(",
     "handle(", "gfnptr(", "varargs(", "struct(",
 )
-_DATA_SYMBOLS = frozenset({"__sF", "__stack_chk_guard", "_ctype_", "_tolower_tab_"})
+_DATA_SYMBOLS = frozenset(DATA_SIZES)
 _SUPPORT_PREFIXES = ("_Unwind_", "__aeabi_", "__gnu_", "__cxa_")
-_SUPPORT_EXACT = frozenset({"_ZdlPv", "__stack_chk_fail"})
+_SUPPORT_EXACT = frozenset({"__stack_chk_fail"})
 _WEAK_ABSENT = frozenset({"nv_android_init", "__cxa_type_match"})
+# Optional GCC EHABI callbacks are absent from Bionic's system C++ ABI.
+# A guest C++ runtime (for example fmodex's statically linked runtime) may
+# provide them. Prefer that real exporter; only an unresolved weak reference
+# gets the Android loader's null binding. Strong references still require a
+# provider, and arbitrary unknown weak imports remain undeclared.
+_OPTIONAL_CXX_HOOKS = frozenset({"__cxa_begin_cleanup", "__cxa_call_unexpected"})
 _INLINE = frozenset({"sigsetjmp", "setjmp", "_setjmp"})
 _NATIVE = frozenset({
     "malloc", "calloc", "realloc", "free", "__errno", "pthread_create",
@@ -56,7 +67,7 @@ _ERRNO = frozenset({
     "sem_post", "sem_wait", "send", "sendmsg", "setsockopt", "sigaction",
     "socket", "stat", "strtod", "strtol", "strtoll", "strtoul", "syscall",
     "unlink", "usleep", "utime", "write", "writev",
-})
+} | {s for s, c in NATIVE_LIBC_CONTRACTS.items() if c.errno == 'guest_errno'})
 _WIDTH_TOKENS = re.compile(
     r"\b(?:unsigned\s+long|long|size_t|ssize_t|off_t|time_t|clock_t|"
     r"intptr_t|uintptr_t|ptrdiff_t)\b"
@@ -205,6 +216,10 @@ def _catalog() -> dict[str, Prototype]:
         one(gl, "void", "GLuint|GLenum|GLint *", name)
     one(gl, "GLint", "GLuint|const GLchar *", "glGetUniformLocation")
     one(gl, "void", "GLenum|GLint", "glPixelStorei")
+    for symbol, pixels in GL_PIXEL_READBACKS.items():
+        one(gl, "void", "|".join(pixels.parameter_types), symbol)
+    for symbol, (header, returned, arguments) in GL_OWNED_POINTERS.items():
+        one(header, returned, "|".join(arguments), symbol)
     one(gl, "void", "GLenum|GLenum|GLsizei|GLsizei", "glRenderbufferStorage")
     one(gl, "void", "GLint|GLint|GLsizei|GLsizei", "glScissor")
     one(gl, "void", "GLuint|GLsizei|const GLchar *const *|const GLint *", "glShaderSource")
@@ -214,11 +229,46 @@ def _catalog() -> dict[str, Prototype]:
     one(gl, "void", "GLenum|GLenum|GLint", "glTexParameteri")
     one(gl, "void", "GLint|GLfloat", "glUniform1f")
     one(gl, "void", "GLint|GLint", "glUniform1i")
-    one(gl, "void", "GLint|GLsizei|const GLint *", "glUniform1iv")
-    one(gl, "void", "GLint|GLsizei|const GLfloat *", "glUniform4fv")
-    one(gl, "void", "GLint|GLsizei|GLboolean|const GLfloat *", "glUniformMatrix4fv")
+    for symbol, array in GL_UNIFORM_ARRAYS.items():
+        one(gl, "void", "|".join(array.parameter_types), symbol)
     one(gl, "void", "GLuint|GLint|GLenum|GLboolean|GLsizei|const void *", "glVertexAttribPointer")
     one(gl, "void", "GLint|GLint|GLsizei|GLsizei", "glViewport")
+
+    # Pointer-free GLES2 state/query calls use the same checked scalar bridge
+    # as existing GLES imports. Signatures are public GLES2 header types;
+    # pointer and extension APIs must be admitted by their own contracts.
+    for result_type, parameters, symbols in (
+        ("void", "GLfloat|GLfloat|GLfloat|GLfloat", "glBlendColor"),
+        ("void", "GLenum|GLenum", "glBlendEquationSeparate"),
+        ("void", "GLenum|GLenum|GLenum|GLenum", "glBlendFuncSeparate glStencilOpSeparate"),
+        ("void", "GLfloat", "glClearDepthf"),
+        ("void", "GLint", "glClearStencil"),
+        ("void", "GLboolean|GLboolean|GLboolean|GLboolean", "glColorMask"),
+        ("void", "GLfloat|GLfloat", "glDepthRangef glPolygonOffset"),
+        ("void", "GLuint", "glDisableVertexAttribArray glStencilMask"),
+        ("void", "", "glFinish"),
+        ("void", "GLenum", "glFrontFace"),
+        ("GLenum", "", "glGetError"),
+        ("void", "GLenum|GLint|GLuint", "glStencilFunc"),
+        ("void", "GLenum|GLenum|GLint|GLuint", "glStencilFuncSeparate"),
+        ("void", "GLenum|GLenum|GLenum", "glStencilOp"),
+    ):
+        for symbol in symbols.split():
+            one(gl, result_type, parameters, symbol)
+
+    # AArch64 libc has no legacy atomic exports; the marshal runtime owns them.
+    for symbol, (_, parameters) in LEGACY_ATOMICS.items():
+        one("sys/atomics.h", "int", "|".join(parameters), symbol, proof="guest_assignment")
+
+    # Still exported by Bionic libc but no longer declared in modern math.h.
+    # Signatures are checked against the retained fpclassify.cpp definitions.
+    for symbol, parameter in (("__isfinitef", "float"), ("__isinff", "float"),
+                              ("__isinf", "double")):
+        one("math.h", "int", parameter, symbol, proof="bionic_definition")
+    for symbol, contract in NATIVE_LIBC_CONTRACTS.items():
+        one(contract.header, contract.result, '|'.join(contract.parameters), symbol, proof=contract.proof)
+    for symbol, (_, result_type, parameters) in CXX_ALLOCATIONS.items():
+        one('new', result_type, '|'.join(parameters), symbol, proof='bionic_definition')
 
     # Bionic/POSIX declarations.  Types are kept in their public-header spelling
     # so the same proof source tests LP32 and LP64 header views.
@@ -240,8 +290,8 @@ def _catalog() -> dict[str, Prototype]:
         ],
         "math.h": [
             *( ("double", "double", name) for name in "acos ceil cos exp fabs floor log log10 rint sin sqrt tan trunc".split()),
-            *( ("float", "float", name) for name in "acosf asinf atanf ceilf cosf exp2f expf fabsf floorf log10f logf sinf sqrtf tanf truncf".split()),
-            *( ("double", "double|double", name) for name in "atan2 pow".split()),
+            *( ("float", "float", name) for name in "acosf asinf atanf ceilf cosf exp2f expf fabsf floorf log10f logf roundf sinf sqrtf tanf truncf".split()),
+            *( ("double", "double|double", name) for name in "atan2 fmod pow".split()),
             *( ("float", "float|float", name) for name in "atan2f fmodf powf".split()),
             ("double", "double|int", "ldexp"), ("double", "double|int *", "frexp"),
             ("long", "float", "lrintf"),
@@ -373,6 +423,7 @@ def _catalog() -> dict[str, Prototype]:
             ("wchar_t *", "wchar_t *|wchar_t|size_t", "wmemset"),
         ],
         "wctype.h": [("int", "wint_t|wctype_t", "iswctype"),
+                     ("int", "wint_t", "iswalnum iswalpha iswdigit iswspace iswupper iswxdigit"),
                      ("wint_t", "wint_t", "towlower towupper"),
                      ("wctype_t", "const char *", "wctype")],
         "locale.h": [("char *", "int|const char *", "setlocale")],
@@ -423,6 +474,11 @@ def _dynamic_symbols(path: Path) -> tuple[set[str], set[str], set[str]]:
             if not name:
                 continue
             if symbol["st_shndx"] == "SHN_UNDEF":
+                if name in NEW_DATA_SIZES and (
+                    symbol["st_info"]["type"] not in {"STT_OBJECT", "STT_NOTYPE"}
+                    or symbol["st_size"] not in (0, NEW_DATA_SIZES[name])
+                ):
+                    raise InputError("SR_BOUNDARY_DATA: incompatible LP32 object: " + name)
                 imports.add(name)
                 if symbol["st_info"]["bind"] == "STB_WEAK":
                     weak.add(name)
@@ -432,14 +488,63 @@ def _dynamic_symbols(path: Path) -> tuple[set[str], set[str], set[str]]:
 
 
 def _parameter_class(symbol: str, index: int, c_type: str, name: str) -> str:
+    if c_type == 'z_streamp':
+        return 'struct(z_stream32)'
+    if c_type == 'gzFile':
+        return 'handle(gzFile)'
+    if symbol in {'compress', 'uncompress'}:
+        if index == 0: return 'gptr(inout,bytes_length_slot1)'
+        if index == 1: return 'gptr(inout,ulong32)'
+        if index == 2: return 'gptr(in,bytes_arg3)'
+    if symbol == 'crc32' and index == 1:
+        return 'gptr(in,bytes_arg2_optional)'
+    if symbol == 'gzgets' and index == 1:
+        return 'gptr(inout,bytes_arg2)'
+    if symbol in ('_ZdlPv', '_ZdaPv') and index == 0:
+        return 'gptr(opaque,guest_heap_object)'
+    if symbol == 'sigprocmask' and index > 0:
+        return 'gptr(in,sigset32)' if index == 1 else 'gptr(out,sigset32)'
+    if symbol == 'bsd_signal' and index == 1:
+        return 'gfnptr(signal_handler32)'
     normalized = " ".join(c_type.replace("*", " * ").split())
+    if symbol == '_fgetwln' and index == 1:
+        return 'gptr(out,size32)'
+    if symbol == '_fparseln':
+        if index == 1: return 'gptr(out,size32_optional)'
+        if index == 2: return 'gptr(inout,size32_optional)'
+        if index == 3: return 'gptr(in,delimiter3_optional)'
+    if symbol == 'pthread_exit' and index == 0:
+        return 'gptr(opaque,thread_result32)'
+    if symbol in {'gmtime', 'localtime', 'localtime_r'}:
+        return 'gptr(in,time32)' if index == 0 else 'gptr(out,tm32)'
+    if symbol == 'mktime':
+        return 'gptr(inout,tm32)'
+    if symbol == 'utimes' and index == 1:
+        return 'gptr(in,timeval32_pair)'
+    if symbol == '__system_property_get' and index == 1:
+        return 'gptr(out,property_value92)'
+    if symbol in {'sysinfo', 'uname'} and index == 0:
+        return 'gptr(out,sysinfo32)' if symbol == 'sysinfo' else 'gptr(out,utsname32)'
+    if symbol in {'recvfrom', 'sendto'}:
+        if index == 1:
+            return 'gptr(out,bytes_arg2)' if symbol == 'recvfrom' else 'gptr(in,bytes_arg2)'
+        if index == 4:
+            return 'gptr(out,sockaddr_bytes_arg5)' if symbol == 'recvfrom' else 'gptr(in,sockaddr_bytes_arg5)'
+        if index == 5 and symbol == 'recvfrom':
+            return 'gptr(inout,socklen32)'
+    if symbol == 'gethostname' and index == 0:
+        return 'gptr(out,bytes_arg1)'
+    if normalized == 'DIR *':
+        return 'handle(DIR)'
+    if normalized in GL_SCALAR_CLASSES:
+        return GL_SCALAR_CLASSES[normalized]
     if "(*" in c_type or normalized.endswith("Func") or "callback" in normalized.lower():
         return f"gfnptr({normalized})"
     if normalized in {"float", "GLfloat"}:
         return "f32_softfp"
     if normalized == "double":
         return "f64_softfp"
-    if "long long" in normalized or normalized in {"int64_t", "uint64_t"}:
+    if "long long" in normalized or normalized in {"int64_t", "uint64_t", "intmax_t", "uintmax_t"}:
         return "int64_pair"
     opaque = (
         "AConfiguration", "AAssetManager", "AInputQueue", "AInputEvent", "ALooper",
@@ -472,14 +577,22 @@ def _parameter_class(symbol: str, index: int, c_type: str, name: str) -> str:
 
 
 def _return_class(c_type: str) -> str:
+    if c_type == 'gzFile':
+        return 'handle(gzFile)'
+    if c_type == 'sighandler_t':
+        return 'gfnptr(signal_handler32)'
     normalized = " ".join(c_type.replace("*", " * ").split())
+    if normalized == 'DIR *':
+        return 'handle(DIR)'
+    if normalized in GL_SCALAR_CLASSES:
+        return GL_SCALAR_CLASSES[normalized]
     if normalized == "void":
         return "void"
     if normalized in {"float", "GLfloat"}:
         return "f32_softfp"
     if normalized == "double":
         return "f64_softfp"
-    if "long long" in normalized or normalized in {"int64_t", "uint64_t"}:
+    if "long long" in normalized or normalized in {"int64_t", "uint64_t", "intmax_t", "uintmax_t"}:
         return "int64_pair"
     if any(token in normalized for token in (
         "AConfiguration", "ALooper", "AStorageManager", "EGLDisplay", "EGLConfig",
@@ -492,6 +605,8 @@ def _return_class(c_type: str) -> str:
 
 
 def _boundary_class(symbol: str, prototype: Prototype) -> str:
+    if symbol in GL_OWNED_POINTERS or symbol in LEGACY_ATOMICS or symbol in NATIVE_LIBC_CONTRACTS or symbol in CXX_ALLOCATIONS:
+        return "HLE_MARSHAL"
     if symbol in _INLINE:
         return "INLINE"
     if symbol in _NATIVE or prototype.variadic:
@@ -614,16 +729,12 @@ def _reverse_entries() -> list[dict[str, Any]]:
     return records
 
 
-def build_boundary_ledger(images: Sequence[BoundaryImage], *, guest_api: int = 15,
-                          host_api: int = 24) -> dict[str, Any]:
-    """Classify every dynamic import and add the product reverse boundaries."""
-
+def _classify_boundary_imports(images: Sequence[BoundaryImage]):
+    """Shared survey/construction policy; surveys retain undeclared imports."""
     if not images:
         raise InputError("SR_BOUNDARY_LEDGER: at least one image is required")
     if len({item.name for item in images}) != len(images):
         raise InputError("SR_BOUNDARY_LEDGER: duplicate image name")
-    if guest_api <= 0 or host_api < 21:
-        raise InputError("SR_BOUNDARY_LEDGER: Android API levels are invalid")
     inventories = {item.name: _dynamic_symbols(item.path) for item in images}
     exporters: dict[str, list[str]] = defaultdict(list)
     for image, (_, _, exports) in inventories.items():
@@ -649,6 +760,14 @@ def build_boundary_ledger(images: Sequence[BoundaryImage], *, guest_api: int = 1
         elif len(other_exporters) == 1:
             entries.append(_import_entry(symbol, importers[symbol], "G2G", None,
                                          target_image=other_exporters[0]))
+        elif symbol in _OPTIONAL_CXX_HOOKS and symbol in weak and not other_exporters:
+            # Every importer must be weak. A weak use in one image must never
+            # erase a different image's required, strong import.
+            if all(symbol in inventories[image][1] for image in importers[symbol]):
+                entries.append(_import_entry(symbol, importers[symbol], "WEAK_ABSENT", None))
+            else:
+                entries.append(_import_entry(symbol, importers[symbol], "G2G", None,
+                                             target_image="sr_guest_support"))
         elif symbol in _DATA_SYMBOLS:
             entries.append(_import_entry(symbol, importers[symbol], "DATA", None))
         elif symbol.startswith(_SUPPORT_PREFIXES) or symbol in _SUPPORT_EXACT:
@@ -661,6 +780,36 @@ def build_boundary_ledger(images: Sequence[BoundaryImage], *, guest_api: int = 1
                 continue
             entries.append(_import_entry(symbol, importers[symbol],
                                          _boundary_class(symbol, prototype), prototype))
+    return inventories, entries, missing_prototypes, importers
+
+
+def survey_boundary_imports(images: Sequence[BoundaryImage]) -> dict[str, Any]:
+    """Account for every import without constructing or qualifying a link kit.
+
+    An unknown symbol is survey data. It is never supplied to the linker as a
+    guessed callable or silently converted to a success or trap declaration.
+    """
+    inventories, entries, missing, importers = _classify_boundary_imports(images)
+    records = [dict(symbol=row['symbol'], images=row['images'],
+                    category=row['boundary_class'], status='DECLARED') for row in entries]
+    records.extend(dict(symbol=name, images=sorted(importers[name]),
+                        category='UNDECLARED', status='PROTOTYPE_REQUIRED') for name in missing)
+    records.sort(key=lambda row: row['symbol'])
+    counts = Counter(row['category'] for row in records)
+    return dict(schema='armport_sr_boundary_survey_v1', decision='ACCOUNTED',
+                total_imports=len(records), accounted_imports=len(records),
+                undeclared_imports=len(missing), category_counts=dict(sorted(counts.items())),
+                per_image={name: len(imports) for name, (imports, _, _) in sorted(inventories.items())},
+                records=records, qualification='NOT_RUN')
+
+
+def build_boundary_ledger(images: Sequence[BoundaryImage], *, guest_api: int = 15,
+                          host_api: int = 24) -> dict[str, Any]:
+    """Classify every dynamic import and add the product reverse boundaries."""
+
+    if guest_api <= 0 or host_api < 21:
+        raise InputError("SR_BOUNDARY_LEDGER: Android API levels are invalid")
+    inventories, entries, missing_prototypes, _ = _classify_boundary_imports(images)
     if missing_prototypes:
         sample = ", ".join(missing_prototypes[:8])
         raise InputError(
@@ -720,9 +869,12 @@ def _image_bindings(entries: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]
     addresses = {symbol: address + index * 8 for index, symbol in enumerate(callable_symbols)}
     address += len(callable_symbols) * 8
     address = (address + 15) & ~15
-    data_sizes = {"__sF": 1024, "__stack_chk_guard": 4, "_ctype_": 1536,
-                  "_tolower_tab_": 1536}
-    for symbol in sorted(data_sizes):
+    # Keep all historical reservations, even for unimported legacy objects.
+    # New objects are appended only when imported; old ledger bytes stay exact.
+    data_sizes = dict(LEGACY_DATA_SIZES)
+    data_sizes.update({name: size for name, size in NEW_DATA_SIZES.items()
+                       if any(e['symbol'] == name and e['boundary_class'] == 'DATA' for e in imports)})
+    for symbol in [*sorted(LEGACY_DATA_SIZES), *sorted(set(data_sizes)-set(LEGACY_DATA_SIZES))]:
         addresses[symbol] = address
         address += data_sizes[symbol]
         address = (address + 15) & ~15
@@ -786,6 +938,11 @@ def validate_boundary_ledger(ledger: Mapping[str, Any], *,
             value = parameter.get("class") if isinstance(parameter, Mapping) else None
             if not isinstance(value, str) or not value.startswith(PARAMETER_CLASSES):
                 raise InputError(f"SR_BOUNDARY_LEDGER: invalid parameter class for {item['key']}")
+        if item.get('symbol') in NEW_DATA_SIZES and item.get('kind') == 'import':
+            if (item.get('boundary_class') not in {'DATA', 'G2G'} or parameters
+                    or item.get('prototype_proof') != 'guest_only'
+                    or item.get('return_class') != 'guest_abi'):
+                raise InputError('SR_BOUNDARY_DATA: data declaration differs')
         if item.get("boundary_class") == "WEAK_ABSENT" and item.get("deferred_trap"):
             raise InputError("SR_BOUNDARY_LEDGER: weak-absent entry may not trap")
     identity = ledger.get("boundary_ledger_id")
@@ -801,6 +958,12 @@ def validate_boundary_ledger(ledger: Mapping[str, Any], *,
     import_symbols = {item["symbol"] for item in entries if item["kind"] == "import"}
     if {item.get("symbol") for item in bindings if isinstance(item, Mapping)} != import_symbols:
         raise InputError("SR_BOUNDARY_LEDGER: image binding coverage differs")
+    if any(e.get('symbol') in NEW_DATA_SIZES and e.get('boundary_class') == 'DATA' for e in entries):
+        expected_data = {b['symbol']: b for b in _image_bindings(entries) if b['class'] == 'DATA'}
+        for binding in bindings:
+            if (binding.get('symbol') in NEW_DATA_SIZES and binding.get('symbol') in expected_data
+                    and binding != expected_data.get(binding['symbol'])):
+                raise InputError('SR_BOUNDARY_DATA: LP32 binding differs')
     if expected_images is not None:
         expected = {}
         for image in expected_images:
@@ -829,10 +992,16 @@ def generate_prototype_proof(ledger: Mapping[str, Any]) -> str:
     validate_boundary_ledger(ledger)
     proof_entries = [item for item in ledger["entries"]
                      if item["kind"] == "import" and item["prototype_proof"] == "assignment"]
+    guest_entries = [item for item in ledger["entries"]
+                     if item["kind"] == "import" and item["prototype_proof"] == "guest_assignment"]
     headers = sorted({str(item["prototype_header"]) for item in proof_entries})
+    extension_headers = "GLES2/gl2ext.h" in headers
+    if extension_headers and "GLES2/gl2.h" not in headers:
+        headers = sorted([*headers, "GLES2/gl2.h"])
     lines = [
         "/* Generated by armport SR-D1.  Compile as C11 with -Wall -Wextra -Werror. */",
         "#include <stdarg.h>", "#include <stddef.h>", "#include <stdint.h>",
+        *(["#define GL_GLEXT_PROTOTYPES 1"] if extension_headers else []),
         *(f"#include <{header}>" for header in headers), "",
     ]
     for index, item in enumerate(proof_entries):
@@ -847,6 +1016,19 @@ def generate_prototype_proof(ledger: Mapping[str, Any]) -> str:
             f"__attribute__((used)) = &{item['symbol']};"
         )
     lines.extend(("", f"enum {{ sr_boundary_proof_count = {len(proof_entries)} }};", ""))
+    if guest_entries:
+        # ARM-only compatibility exports have a real source declaration but
+        # no host libc equivalent. Prove that declaration in the guest header
+        # view; host execution is checked against the independent source body.
+        lines += ['#if defined(__arm__)',
+                  *(f'#include <{header}>' for header in sorted({str(e['prototype_header']) for e in guest_entries}))]
+        for index, item in enumerate(guest_entries):
+            prototype = PROTOTYPES[item['symbol']]
+            signature = ', '.join(kind for kind, _ in prototype.parameters) or 'void'
+            lines += [f'typedef {prototype.return_type} (*sr_boundary_guest_type_{index})({signature});',
+                      f'static sr_boundary_guest_type_{index} const sr_boundary_guest_proof_{index} '
+                      f'__attribute__((used)) = &{item["symbol"]};']
+        lines += [f'enum {{ sr_boundary_guest_proof_count = {len(guest_entries)} }};', '#endif', '']
     return "\n".join(lines)
 
 

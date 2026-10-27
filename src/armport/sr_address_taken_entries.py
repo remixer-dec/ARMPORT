@@ -57,6 +57,12 @@ def pic_pointer_escapes(pcs, read_word, indirect_calls=()):
         if ins.group(CS_GRP_CALL) or address in indirect_calls:
             for register in core:
                 escape(before.get(register), address, 'call_argument')
+            # AAPCS passes the fifth and later words in the outgoing area at SP.
+            top = before.get(arm.ARM_REG_SP)
+            if top is not None and top[0] == 'stack':
+                for slot, stored in slots.items():
+                    if slot >= top[1]:
+                        escape(stored, address, 'stack_call_argument')
             # A callee can change escaped stack memory; never retain spills
             # across calls without an independently modeled memory contract.
             slots.clear()
@@ -122,16 +128,25 @@ def pic_pointer_escapes(pcs, read_word, indirect_calls=()):
                 escape(stored, address, 'store')
                 if location is None:
                     slots.clear()
-        elif name in ('ldm', 'ldmia', 'stm', 'stmia') and ops and ops[0].type == arm.ARM_OP_REG:
+        elif name[:3] in ('ldm', 'stm') and ops and ops[0].type == arm.ARM_OP_REG:
+            load = name.startswith('ldm')
             base = before.get(ops[0].reg)
             registers = [op.reg for op in ops[1:] if op.type == arm.ARM_OP_REG]
-            if (len(registers) != len(ops)-1 or base is None or base[1] % 4
+            count = len(registers)
+            mode = name[3:5] if name[3:5] in ('ia', 'ib', 'da', 'db') else 'ia'
+            if (count != len(ops)-1 or base is None or base[1] % 4
                     or ins.writeback and ops[0].reg in registers):
-                slots.clear()
+                # Loads write only registers; stores to unknown memory escape
+                # like STR does.
+                if not load:
+                    for register in registers:
+                        escape(before.get(register), address, 'store_multiple')
+                    slots.clear()
             else:
+                first = base[1] + {'ia': 0, 'ib': 4, 'da': 4-4*count, 'db': -4*count}[mode]
                 for index, register in enumerate(registers):
-                    slot = base[1] + index*4
-                    if name.startswith('ldm'):
+                    slot = first + index*4
+                    if load:
                         if base[0] == 'stack' and slot in slots:
                             values[register] = slots[slot]
                     elif base[0] == 'stack':
@@ -141,7 +156,8 @@ def pic_pointer_escapes(pcs, read_word, indirect_calls=()):
                     else:
                         escape(before.get(register), address, 'store_multiple')
                 if ins.writeback:
-                    values[ops[0].reg] = (base[0], base[1]+len(registers)*4, base[2])
+                    step = 4*count if mode in ('ia', 'ib') else -4*count
+                    values[ops[0].reg] = (base[0], base[1]+step, base[2])
         elif name in ('push', 'pop'):
             slots.clear()
             old = before.get(arm.ARM_REG_SP)

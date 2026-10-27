@@ -3,9 +3,51 @@
 from __future__ import annotations
 
 import struct
+from bisect import bisect_right, bisect_left
 from typing import Any
 
-from .extract_models import _Mapping, _Seed, _Symbol
+from .extract_models import _Mapping, _Seed, _Symbol, _EntryPoint
+
+
+def sized_interior_entry_index(symbols, owners):
+    """Index independently sized, same-ISA symbols fully contained by an owner.
+
+    Per-section sorted addresses bound each query to overlapping symbols;
+    no source decoding or successful-unit filtering supplies entry evidence.
+    """
+    sections, states, conflicts = {}, {}, set()
+    for symbol in symbols:
+        if symbol.size > 0:
+            key = (symbol.section_index, symbol.address)
+            states.setdefault(key, set()).add(symbol.thumb)
+            if symbol.thumb is None or symbol.state_conflicts:
+                conflicts.add(key)
+        if symbol.size > 0 and symbol.thumb is not None and not symbol.state_conflicts:
+            sections.setdefault(symbol.section_index, []).append(symbol)
+    conflicts.update(key for key, modes in states.items() if len(modes) != 1)
+    for si, entries in sections.items():
+        entries.sort(key=lambda s: (s.address, s.name, s.size))
+        sections[si] = ([s.address for s in entries], entries)
+    result = {}
+    for owner in owners:
+        if (owner.size <= 0 or owner.thumb is None or owner.state_conflicts
+                or (owner.section_index, owner.address) in conflicts):
+            continue
+        starts, entries = sections.get(owner.section_index, ([], []))
+        end, found = owner.address + owner.size, {}
+        for entry in entries[bisect_right(starts, owner.address):bisect_left(starts, end)]:
+            if (entry.thumb == owner.thumb and entry.address + entry.size <= end
+                    and (entry.section_index, entry.address) not in conflicts):
+                found.setdefault(entry.address, _EntryPoint(entry.address, entry.thumb,
+                    entry.name, entry.exported, ('sized_symbol_entry',), 'symbol_alias_entry',
+                    entry.isa_state_proofs))
+        if found:
+            existing = {entry.address: entry.thumb for entry in owner.alternate_entries}
+            if any(address in existing and existing[address] is not None and existing[address] != entry.thumb
+                    for address, entry in found.items()):
+                continue
+            result[(owner.section_index, owner.address)] = tuple(found[a] for a in sorted(found))
+    return result
 
 
 def _collect_symbols(

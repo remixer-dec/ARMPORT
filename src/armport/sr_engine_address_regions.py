@@ -1,42 +1,48 @@
 """Patch-deoptimizable address/value reuse, independent of FP arithmetic."""
 from collections import Counter
 
-from .sr_engine_addresses import cache_region_addresses
+from .sr_engine_addresses import (cache_region_addresses, _address_location,
+                                  _base_aliases, _linear_definitions, expose_guest_addresses)
 from .sr_engine_values import hoist_region_constants
+from .sr_engine_lowering import local_instruction_cost
 from .sr_engine_labels import clone_private_labels
 from .sr_range_optimizer import count_instructions
 from .sr_instruction_optimizer import optimize_instruction
 
 
-def lower_address_regions(pcs,bodies,results,decoded,entries,protected=(),*,routing_cost=1):
+def lower_address_regions(pcs,bodies,results,decoded,entries,protected=(),*,routing_cost=1,
+                          local_cost=local_instruction_cost):
     output,rules,regions,counts=list(bodies),{},{},Counter()
     run=[]
     previous=None
 
-    def finish():
-        if not run: return
-        first,last=run[0],run[-1]
-        cold=lambda i:f'.Lsr_address_cold_{pcs[i].rva:08x}'
-        rewritten={i:optimize_instruction(bodies[i],fold_memory=False)[0] for i in run}
-        rewritten,address_setup,address_saved=cache_region_addresses(rewritten,results,pcs,cold(first))
-        # Reserve cached bases before assigning constant homes. Both must be
-        # dead in every original PC and disjoint from all regional setup.
-        with_setup={**rewritten,-1:address_setup}
-        folded,constant_setup,constant_saved=hoist_region_constants(with_setup)
+    def candidate(indices, optimized):
+        first = indices[0]
+        rewritten = {i: optimized[i] for i in indices}
+        rewritten,address_setup,address_saved=cache_region_addresses(
+            rewritten,results,pcs,f'.Lsr_address_cold_{pcs[first].rva:08x}')
+        folded,constant_setup,constant_saved=hoist_region_constants({**rewritten,-1:address_setup})
         folded.pop(-1)
-        before=sum(count_instructions(optimize_instruction(bodies[i])[0]) for i in run)
-        after=4+len(address_setup)+len(constant_setup)+routing_cost*len(run)+sum(
+        before=sum(local_cost(pcs[i],bodies[i],results.get(pcs[i].rva)) for i in indices)
+        after=4+len(address_setup)+len(constant_setup)+routing_cost*len(indices)+sum(
             count_instructions(body) for body in folded.values())
         if after>=before:
-            run.clear(); return
-        cloned={i:clone_private_labels(folded[i],'_address_fast') for i in run}
+            return None
+        cloned={i:clone_private_labels(folded[i],'_address_fast') for i in indices}
         if any(body is None for body in cloned.values()):
-            run.clear(); return
+            return None
+        return (before-after, indices, cloned, address_setup, address_saved,
+                constant_setup, constant_saved)
+
+    def emit(plan):
+        saving, indices, cloned, address_setup, address_saved, constant_setup, constant_saved=plan
+        first,last=indices[0],indices[-1]
+        cold=lambda i:f'.Lsr_address_cold_{pcs[i].rva:08x}'
         guard=('adrp x11, :got:sr_rt_region_cache_enabled',
             'ldr x11, [x11, :got_lo12:sr_rt_region_cache_enabled]',
             'ldr w11, [x11]',f'cbz w11, {cold(first)}')
-        for pos,i in enumerate(run):
-            following=run[pos+1] if i!=last else None
+        for pos,i in enumerate(indices):
+            following=indices[pos+1] if i!=last else None
             fast_label=f'.Lsr_address_fast_{pcs[i].rva:08x}'
             next_label=(f'.Lsr_address_fast_{pcs[following].rva:08x}' if following is not None
                         else f'.Lge_{pcs[i].rva:08x}')
@@ -46,10 +52,43 @@ def lower_address_regions(pcs,bodies,results,decoded,entries,protected=(),*,rout
             output[i]=(*setup,fast_label+':',*cloned[i],f'b {next_label}',alias+':',cold(i)+':',*original)
             rules[i]=('cached-guest-values',)
             regions[i]=dict(entry_rva=pcs[first].rva,last_rva=pcs[last].rva,cold_symbol=alias)
-        counts.update(address_value_regions=1,address_value_pcs=len(run),
-            address_value_common_path_saved=before-after,
+        counts.update(address_value_regions=1,address_value_pcs=len(indices),
+            address_value_common_path_saved=saving,
             cached_address_instructions_saved=address_saved,
             hoisted_constant_instructions_saved=constant_saved)
+
+    def finish():
+        if not run: return
+        optimized={i:optimize_instruction(bodies[i],fold_memory=False)[0] for i in run}
+        whole=candidate(tuple(run),optimized)
+        best=[whole] if whole else []
+        best_saved=whole[0] if whole else 0
+        uses=Counter()
+        for lines in optimized.values():
+            location=_address_location(expose_guest_addresses(lines))
+            if location is not None: uses[location[1]]+=1
+        definitions={i:_linear_definitions(lines) for i,lines in optimized.items()}
+        # A loaded/updated pointer should start a new cacheable lifetime. Try
+        # the four most-used bases, retaining the whole-region alternative.
+        # Every chosen part has its own existing patch guard and cold entries;
+        # no mid-region deoptimization or deferred-state ABI is introduced.
+        for base in sorted(uses,key=lambda base:(-uses[base],base))[:4]:
+            if uses[base]<2: continue
+            cuts={0,len(run)}
+            for pos,i in enumerate(run):
+                written=results[pcs[i].rva].writes
+                if (definitions[i] is None or int(base[1:]) in definitions[i]
+                        or _base_aliases(base)&written):
+                    cuts.update((pos,pos+1))
+            if len(cuts)==2: continue
+            edges=sorted(cuts)
+            plans=[plan for lo,hi in zip(edges,edges[1:])
+                   if hi-lo>=2 and (plan:=candidate(tuple(run[lo:hi]),optimized)) is not None]
+            saved=sum(plan[0] for plan in plans)
+            if saved>best_saved:
+                best,best_saved=plans,saved
+        for plan in best: emit(plan)
+        if len(best)>1: counts['address_lifetime_partitions']+=len(best)
         run.clear()
 
     for i,pc in enumerate(pcs):

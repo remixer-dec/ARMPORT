@@ -45,8 +45,11 @@ def build_executable_ownership(
     claims: dict[int, list[dict[str, Any]]] = defaultdict(list)
     groups: dict[str, dict[str, Any]] = {}
     instruction_locations: set[tuple[int, int, int]] = set()
+    module_id = None
 
     for function in functions:
+        if module_id is None and function.get('module_id'):
+            module_id = str(function['module_id'])
         evidence = function.get("extraction_evidence") or {}
         boundary = evidence.get("boundary") or {}
         section_index = _integer(boundary.get("section_index"))
@@ -109,6 +112,8 @@ def build_executable_ownership(
             )
 
     for rejection in rejected_decode:
+        if module_id is None and rejection.get('module_id'):
+            module_id = str(rejection['module_id'])
         evidence = rejection.get("entry_evidence")
         if not isinstance(evidence, dict):
             continue
@@ -255,7 +260,7 @@ def build_executable_ownership(
     groups.update(shared_groups)
     body = {
         "schema_version": OWNERSHIP_SCHEMA_VERSION,
-        "module_id": _module_id(functions, rejected_decode),
+        "module_id": module_id,
         "sections": section_records,
         "ownership_groups": [groups[key] for key in sorted(groups)],
         "denominator": {
@@ -1095,17 +1100,20 @@ def _partition_section(
         for item in claims
         if 0 <= int(item["start"]) < int(item["end"]) <= size
     ]
-    boundaries = {0, size}
-    for item in bounded:
-        boundaries.update((int(item["start"]), int(item["end"])))
-    ordered = sorted(boundaries)
+    events = defaultdict(list)
+    for ordinal, item in enumerate(bounded):
+        events[int(item['start'])].append((ordinal, True))
+        events[int(item['end'])].append((ordinal, False))
+    ordered = sorted({0, size, *events})
     regions: list[dict[str, Any]] = []
+    active_claims = {}
     for start, end in zip(ordered, ordered[1:]):
-        active = [
-            item
-            for item in bounded
-            if int(item["start"]) <= start and end <= int(item["end"])
-        ]
+        for ordinal, opening in events.get(start, ()):
+            if opening:
+                active_claims[ordinal] = bounded[ordinal]
+            else:
+                del active_claims[ordinal]
+        active = list(active_claims.values())
         accepted = [item for item in active if item["status"] == "accepted"]
         rejected = [item for item in active if item["status"] == "rejected"]
         owners = sorted({str(item["owner_id"]) for item in accepted})
@@ -1185,6 +1193,12 @@ def _classify_bounded_a32_gaps(
     mixed state, edge gaps, and misalignment stay unowned.
     """
 
+    accepted_starts = defaultdict(list)
+    accepted_ends = defaultdict(list)
+    for claim in claims:
+        if claim.get('status') == 'accepted':
+            accepted_starts[int(claim['start'])].append(claim)
+            accepted_ends[int(claim['end'])].append(claim)
     result: list[dict[str, Any]] = []
     for region in regions:
         if region.get("classification") != "unowned_bytes":
@@ -1192,16 +1206,8 @@ def _classify_bounded_a32_gaps(
             continue
         start = int(region["offset"])
         end = start + int(region["size"])
-        left = [
-            item
-            for item in claims
-            if int(item["end"]) == start and item.get("status") == "accepted"
-        ]
-        right = [
-            item
-            for item in claims
-            if int(item["start"]) == end and item.get("status") == "accepted"
-        ]
+        left = accepted_ends.get(start, ())
+        right = accepted_starts.get(end, ())
         if (
             not left
             or not right

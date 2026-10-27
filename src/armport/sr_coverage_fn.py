@@ -334,6 +334,7 @@ def coverage_guided_inputs(
     stop_policy: str = 'wall-time-v1',
     max_rejected_batches: int | None = None,
     max_post_selection_rejected_batches: int | None = None,
+    initial_vector_indices: Sequence[int] = (),
 ) -> SrCoverageGuidance:
     """Choose deterministic generator coordinates that increase block coverage."""
 
@@ -358,10 +359,18 @@ def coverage_guided_inputs(
         raise InputError("SR_COVERAGE_GUIDANCE: execution window is invalid")
     if execution_window != 1 and execute_many is None:
         raise InputError("SR_COVERAGE_GUIDANCE: parallel executor is absent")
+    if (len(initial_vector_indices) > 64
+            or any(type(index) is not int for index in initial_vector_indices)
+            or len(set(initial_vector_indices)) != len(initial_vector_indices)):
+        raise InputError('SR_COVERAGE_GUIDANCE: invalid initial vector coordinates')
     started = clock()
     initial = SrCoverageInputBatch(vector_seed, 0, batch_vectors)
-    queue: deque[SrCoverageInputBatch] = deque((initial,))
-    queued = {(initial.vector_seed, initial.first_vector_index, initial.writable_page_variant)}
+    edges = tuple(SrCoverageInputBatch(vector_seed, index, batch_vectors)
+                  for index in initial_vector_indices if index != 0)
+    queue: deque[SrCoverageInputBatch] = deque((initial, *edges))
+    queued = {(item.vector_seed, item.first_vector_index, item.writable_page_variant)
+              for item in queue}
+    pending_edges = set(edges)
     selected: list[SrCoverageInputBatch] = []
     covered: set[int] = set()
     attempted = 0
@@ -384,10 +393,11 @@ def coverage_guided_inputs(
                 or (queue[0].writable_page_variant != 0
                     and writable_rejected >= max_rejected_batches)
             ):
-                queue.popleft()
+                pending_edges.discard(queue.popleft())
             if not queue:
                 break
         wave = tuple(queue.popleft() for _ in range(min(len(queue), execution_window, max_batches - attempted)))
+        pending_edges.difference_update(wave)
         observations = (tuple(execute(candidate) for candidate in wave) if execute_many is None
                         else tuple(execute_many(wave)))
         if len(observations) != len(wave):
@@ -429,7 +439,8 @@ def coverage_guided_inputs(
                     or writable_rejected < max_rejected_batches
                 )
                 if (observed.status in (5, 6) and page_budget_available
-                        and (candidate == initial or candidate.writable_page_variant != 0)):
+                        and (candidate == initial or
+                             candidate.writable_page_variant > 0)):
                     # Some complete functions are driven by writable process
                     # state rather than arguments or opaque-call returns (for
                     # example worker-loop exit flags). Try one nearby writable
@@ -452,7 +463,11 @@ def coverage_guided_inputs(
                         # to already queued scalar/seed mutations. Repeatedly
                         # front-loading page variants can starve the argument
                         # shapes that terminate ordinary bounded loops.
-                        if candidate.writable_page_variant == 0:
+                        if pending_edges:
+                            # Complete the declared scalar edge sweep before
+                            # retrying the same arguments against page variants.
+                            queue.append(page_mutation)
+                        elif candidate.writable_page_variant == 0:
                             queue.appendleft(page_mutation)
                         elif candidate.writable_page_variant % 4:
                             queue.appendleft(page_mutation)
@@ -480,7 +495,7 @@ def coverage_guided_inputs(
             selected.append(candidate)
             if len(covered) == total_blocks:
                 break
-            if candidate.writable_page_variant:
+            if candidate.writable_page_variant > 0:
                 page_mutation = SrCoverageInputBatch(
                     candidate.vector_seed,
                     candidate.first_vector_index,
@@ -496,7 +511,9 @@ def coverage_guided_inputs(
                     queued.add(page_key)
                     # A useful writable page may expose the next page quickly,
                     # but bounded bursts keep scalar inputs from starvation.
-                    if candidate.writable_page_variant % 8:
+                    if pending_edges:
+                        queue.append(page_mutation)
+                    elif candidate.writable_page_variant % 8:
                         queue.appendleft(page_mutation)
                     else:
                         queue.append(page_mutation)
@@ -662,7 +679,47 @@ def assemble_sources(
     return outputs
 
 
-def link_coverage_image(objects: Sequence[Path], output: Path) -> tuple[str, ...]:
+def _coverage_symbols(nm, objects, option, *, workers, progress_callback=None):
+    """Read bounded batches; retain only symbols used by the boundary check."""
+    def scan(batch):
+        completed = subprocess.run(
+            [nm, option, *(str(path) for path in batch)],
+            check=False, capture_output=True, text=True,
+        )
+        if completed.returncode:
+            raise ToolchainError("SR_COVERAGE_SYMBOL_SCAN_FAILED")
+        symbols = set()
+        for line in completed.stdout.splitlines():
+            fields = line.split()
+            if fields and _SYMBOL.fullmatch(fields[-1]):
+                symbol = fields[-1]
+                if option != '--defined-only' or symbol.startswith(('sr_f_', 'sr_fc_')):
+                    symbols.add(symbol)
+        return symbols, len(batch)
+
+    batches = (objects[offset:offset + 200] for offset in range(0, len(objects), 200))
+    symbols, completed_count = set(), 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = deque()
+        for _ in range(workers * 2):
+            batch = next(batches, None)
+            if batch is None:
+                break
+            pending.append(pool.submit(scan, batch))
+        while pending:
+            found, count = pending.popleft().result()
+            symbols.update(found)
+            completed_count += count
+            if progress_callback is not None:
+                progress_callback(completed_count, len(objects))
+            batch = next(batches, None)
+            if batch is not None:
+                pending.append(pool.submit(scan, batch))
+    return symbols
+
+
+def link_coverage_image(objects: Sequence[Path], output: Path, *, workers=1,
+                        progress_callback=None) -> tuple[str, ...]:
     """Link instrumented objects with trap stubs for non-product boundaries."""
 
     nm = shutil.which("aarch64-linux-gnu-nm")
@@ -670,29 +727,14 @@ def link_coverage_image(objects: Sequence[Path], output: Path) -> tuple[str, ...
     compiler = shutil.which("gcc")
     if nm is None or assembler is None or compiler is None:
         raise ToolchainError("SR_COVERAGE_LINK_TOOLS_MISSING")
-    undefined: set[str] = set()
-    for offset in range(0, len(objects), 200):
-        completed = subprocess.run(
-            [nm, "-u", *(str(path) for path in objects[offset:offset + 200])],
-            check=False, capture_output=True, text=True,
-        )
-        if completed.returncode:
-            raise ToolchainError("SR_COVERAGE_SYMBOL_SCAN_FAILED")
-        for line in completed.stdout.splitlines():
-            fields = line.split()
-            if fields and _SYMBOL.fullmatch(fields[-1]):
-                undefined.add(fields[-1])
-    defined: set[str] = set()
-    for path in objects:
-        completed = subprocess.run(
-            [nm, "--defined-only", str(path)], check=False, capture_output=True, text=True,
-        )
-        if completed.returncode:
-            raise ToolchainError("SR_COVERAGE_SYMBOL_SCAN_FAILED")
-        for line in completed.stdout.splitlines():
-            fields = line.split()
-            if fields and _SYMBOL.fullmatch(fields[-1]):
-                defined.add(fields[-1])
+    if workers < 1:
+        raise ValueError('workers must be positive')
+    undefined = _coverage_symbols(nm, objects, '-u', workers=workers,
+        progress_callback=(lambda done, total: progress_callback(done, 2 * total))
+            if progress_callback is not None else None)
+    defined = _coverage_symbols(nm, objects, '--defined-only', workers=workers,
+        progress_callback=(lambda done, total: progress_callback(total + done, 2 * total))
+            if progress_callback is not None else None)
     unresolved_product = sorted(
         symbol for symbol in undefined
         if symbol.startswith(("sr_f_", "sr_fc_")) and symbol not in defined

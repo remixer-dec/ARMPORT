@@ -610,11 +610,21 @@ class ProjectJobController:
         return str(path.resolve().relative_to(self.root))
 
     def _job_paths(self) -> list[Path]:
-        return sorted(
-            path
-            for path in self.root.rglob(JOB_FILENAME)
-            if not any(part.startswith(".") for part in path.relative_to(self.root).parts)
-        )
+        paths = []
+        for current, directories, files in os.walk(self.root):
+            root = Path(current)
+            directories[:] = [name for name in directories if not name.startswith('.')]
+            if root == self.root:
+                # The shared content-addressed cache contains cache records,
+                # never dashboard jobs. Its payloads need no job discovery.
+                directories[:] = [name for name in directories if name != 'cache']
+            if 'emit-summary.json' in files:
+                # An emission's functions/ is generated assembly and objects.
+                # Preserve arbitrary nested job directories elsewhere.
+                directories[:] = [name for name in directories if name != 'functions']
+            if JOB_FILENAME in files:
+                paths.append(root / JOB_FILENAME)
+        return sorted(paths)
 
     def _record_and_path(self, job_id: str) -> tuple[dict[str, Any], Path]:
         for path in self._job_paths():

@@ -1,14 +1,16 @@
 """Window-base caching in patch-deoptimizable straight-line regions.
 
 Only unchanged guest bases and unused host temporaries participate. Guards
-prove every folded address stays in the guest's unsigned 32-bit domain;
-otherwise the complete original region runs, with original fault PCs.
+prove immediate-offset folds stay in the guest's unsigned 32-bit domain;
+otherwise the original region runs with original fault PCs. Exact expression
+reuse retains the wrapping calculation at its first use and every access.
 """
 from collections import Counter
 import re
 
 from .sr_memory_alignment import SR_MEMORY_ALIGNMENT_BRK
 from .sr_range_optimizer import count_instructions
+from .sr_instruction_optimizer import _code, _facts, _ALL
 
 _ADDRESS = re.compile(r'(add|sub) w8, (w(?:[0-9]|1[09]|2[0-7])), #(0x[0-9a-f]+|[0-9]+)$')
 _DIRECT = re.compile(r'add x12, x28, (w(?:[0-9]|1[09]|2[0-7])), uxtw$')
@@ -72,31 +74,214 @@ def _word_alignment_guard(lines):
                 and not any(branch[2] in line for line in lines[5:]))
 
 
+def _address_location(lines):
+    """One complete wrapping address producer with no later W8 observer."""
+    for at, line in enumerate(lines):
+        match, copy, direct = _ADDRESS.fullmatch(line), _COPY.fullmatch(line), _DIRECT.fullmatch(line)
+        if (match and match[2] in _GUEST and at+1 < len(lines)
+                and lines[at+1] == 'add x12, x28, w8, uxtw'):
+            base, consumed = match[2], 2
+            offset = int(match[3], 0) * (-1 if match[1] == 'sub' else 1)
+        elif (copy and copy[1] in _GUEST and at+1 < len(lines)
+                and lines[at+1] == 'add x12, x28, w8, uxtw'):
+            base, consumed, offset = copy[1], 2, 0
+        elif direct and direct[1] in _GUEST:
+            base, consumed, offset = direct[1], 1, 0
+        else:
+            continue
+        if consumed == 2 and any(re.search(r'\b[wx]8\b', rest) for rest in lines[at+2:]):
+            continue
+        if -4095 <= offset <= 4095:
+            return at, base, offset, consumed
+    return None
+
+
+def _base_aliases(base):
+    return {base, base.replace('w', 'x'), _GUEST[base]} | (
+        {'sp'} if base == 'w27' else {'lr'} if base == 'w10' else set())
+
+
+def _linear_definitions(lines, *, facts=_facts):
+    """Reject joins/callbacks; only complete private alignment guards branch."""
+    definitions, at = set(), 0
+    while at < len(lines):
+        if _word_alignment_guard(lines[at:]):
+            # Its scratch write is not a guest-base definition. The trap
+            # remains in place and still sees x12 as its exact fault address.
+            at += 5
+            continue
+        code = _code(lines[at])
+        at += 1
+        if not code:
+            continue
+        op = code.partition(' ')[0]
+        if (code.endswith(':') or code.startswith('.') or op in
+                {'b', 'bl', 'br', 'blr', 'ret', 'brk', 'cbz', 'cbnz', 'tbz', 'tbnz'}
+                or op.startswith('b.')):
+            return None
+        reads, writes, _ = facts(code)
+        if reads == _ALL:
+            return None
+        definitions.update(writes)
+    return definitions
+
+
+def _reuse_alignment_checks(rewritten, results, pcs):
+    """A successful check proves a base residue until that base is redefined.
+
+    Only linear regions participate. Keep the first check at its original PC;
+    modulo-four facts survive 32-bit wrapping, but never a callback or join.
+    No faulting memory access moves and no memory contents are cached.
+    """
+    definitions = {i: _linear_definitions(lines) for i, lines in rewritten.items()}
+    if any(d is None or 28 in d for d in definitions.values()):
+        return dict(rewritten), 0
+    aligned, output, saved = {}, dict(rewritten), 0
+    for index, lines in rewritten.items():
+        location = _address_location(lines)
+        writes = results[pcs[index].rva].writes
+        changed = {base for base in _GUEST if int(base[1:]) in definitions[index]
+                   or _base_aliases(base) & writes}
+        if location is not None:
+            at, base, offset, consumed = location
+            tail = lines[at+consumed:]
+            # Reject even a later base write within this fragment: source
+            # templates may also define it before forming the address.
+            if base not in changed and _word_alignment_guard(tail):
+                residue = (-offset) & 3
+                if aligned.get(base) == residue:
+                    output[index] = (*lines[:at+consumed], *tail[5:])
+                    saved += 3  # mask + branch + retained trap in static code
+                else:
+                    aligned[base] = residue
+        for base in changed:
+            aligned.pop(base, None)
+    return output, saved
+
+
+def _reuse_exact_addresses(rewritten, results, pcs, setup):
+    """Cache wrapped expressions with reusable homes for disjoint lifetimes.
+
+    Seed at the first original calculation. A cache interval ends at its last
+    consumer, so later base definitions/expressions can reuse the same unused
+    scratch register. All memory accesses and remaining fault checks stay put.
+    """
+    epochs, groups = Counter(), {}
+    positions = {index: pos for pos, index in enumerate(rewritten)}
+    for index, lines in rewritten.items():
+        definitions = _linear_definitions(lines)
+        if definitions is None or 28 in definitions:
+            return dict(rewritten), 0
+        writes = results[pcs[index].rva].writes
+        changed = {base for base in _GUEST if int(base[1:]) in definitions
+                   or _base_aliases(base) & writes}
+        location = _address_location(lines)
+        if location is not None:
+            at, base, offset, consumed = location
+            if base not in changed:
+                groups.setdefault((base, offset, epochs[base]), []).append((index, at, consumed))
+        for base in changed:
+            epochs[base] += 1
+    free = [f'x{i}' for i in range(4, 8) if not any(re.search(rf'\b[wx]{i}\b', line)
+            for lines in (*rewritten.values(), setup) for line in lines)]
+    if not free:
+        return dict(rewritten), 0
+    candidate_register = free[0]
+    candidates = []
+    for key, members in groups.items():
+        if len(members) < 2:
+            continue
+        replacements = {}
+        for ordinal, (index, at, consumed) in enumerate(members):
+            lines = rewritten[index]
+            producer = () if ordinal else (*lines[at:at+consumed-1],
+                lines[at+consumed-1].replace('add x12,', f'add {candidate_register},', 1))
+            tail = lines[at+consumed:]
+            folded = _fold_accesses(tail, candidate_register, 0)
+            access = folded if folded is not None else (f'mov x12, {candidate_register}', *tail)
+            replacements[index] = (*lines[:at], *producer, *access)
+        saved = sum(count_instructions(rewritten[i])-count_instructions(body)
+                    for i, body in replacements.items())
+        if saved > 0:
+            candidates.append((saved, key, replacements,
+                positions[members[0][0]], positions[members[-1][0]]))
+    output, saved = dict(rewritten), 0
+    intervals = {register: [] for register in free}
+    for delta, _key, replacements, begin, end in sorted(candidates, key=lambda item: (-item[0], item[1])):
+        cached = next((reg for reg in free if all(end < lo or begin > hi
+                       for lo, hi in intervals[reg])), None)
+        if cached is None:
+            continue
+        intervals[cached].append((begin, end))
+        output.update({i: tuple(re.sub(rf'\b{candidate_register}\b', cached, line) for line in body)
+                       for i, body in replacements.items()})
+        saved += delta
+    return output, saved
+
+
+def expose_guest_addresses(lines):
+    """Recover the canonical address from an already folded scalar transfer.
+
+    Local folding commonly runs before region selection. x12 must be entirely
+    unused in this fragment so exposing a temporary cannot clobber a value.
+    The final local pass can fold it back when regional reuse does not pay.
+    """
+    if any(re.search(r'\b[wx]12\b', line) for line in lines):
+        return lines
+    indexed = re.compile(r'(ldr|str|ldrb|strb|ldrh|strh|ldrsb|ldrsh|ldrsw) '
+        r'([sdqwx][0-9]+), \[x28, (w[0-9]+), uxtw\]$')
+    matches=[(i,m) for i,line in enumerate(lines) if (m:=indexed.fullmatch(line))]
+    if len(matches)!=1:
+        return lines
+    at,match=matches[0]
+    if match[3] not in _GUEST and match[3]!='w8':
+        return lines
+    return (*lines[:at],f'add x12, x28, {match[3]}, uxtw',
+            f'{match[1]} {match[2]}, [x12]',*lines[at+1:])
+
+
+def address_lifetime_entries(pcs, bodies, results, decoded):
+    """Candidate region boundaries around definitions with repeated field uses.
+
+    This only proposes a competing allocation plan. The caller still compares
+    its full guard/setup/retirement cost with the unpartitioned plan.
+    """
+    from .sr_instruction_optimizer import optimize_instruction
+    lifetimes, entries = {}, set()
+    def finish(base):
+        definition, uses = lifetimes.pop(base, (None, 0))
+        if definition is not None and uses >= 6 and definition+1 < len(pcs):
+            entries.update((pcs[definition].rva, pcs[definition+1].rva))
+    for index, (pc, lines) in enumerate(zip(pcs, bodies, strict=True)):
+        result, instruction = results.get(pc.rva), decoded.get(pc.rva)
+        if (result is None or instruction is None or instruction.control is not None
+                or instruction.conditional or result.control_kind != 'fallthrough'):
+            for base in tuple(lifetimes): finish(base)
+            continue
+        canonical = optimize_instruction(lines, fold_memory=False)[0]
+        location = _address_location(expose_guest_addresses(canonical))
+        if location is not None and location[1] in lifetimes:
+            base = location[1]
+            definition, uses = lifetimes[base]
+            lifetimes[base] = definition, uses+1
+        for base in _GUEST:
+            if _base_aliases(base) & result.writes:
+                finish(base)
+                lifetimes[base] = index, 0
+    for base in tuple(lifetimes): finish(base)
+    return frozenset(entries)
+
+
 def cache_region_addresses(rewritten, results, pcs, cold_label):
+    original = rewritten
+    rewritten = {i: expose_guest_addresses(lines) for i, lines in rewritten.items()}
     uses, locations = Counter(), {}
     for index, lines in rewritten.items():
-        for at, line in enumerate(lines):
-            match = _ADDRESS.fullmatch(line)
-            copy = _COPY.fullmatch(line)
-            direct = _DIRECT.fullmatch(line)
-            if (match is not None and match[2] in _GUEST and at+1<len(lines)
-                    and lines[at+1]=='add x12, x28, w8, uxtw'
-                    and not any(re.search(r'\b[wx]8\b', rest) for rest in lines[at+2:])):
-                base, consumed = match[2], 2
-                offset = int(match[3], 0) * (-1 if match[1] == 'sub' else 1)
-            elif (copy is not None and copy[1] in _GUEST and at+1<len(lines)
-                    and lines[at+1]=='add x12, x28, w8, uxtw'
-                    and not any(re.search(r'\b[wx]8\b',rest) for rest in lines[at+2:])):
-                base, consumed, offset = copy[1], 2, 0
-            elif direct is not None and direct[1] in _GUEST:
-                base, consumed, offset = direct[1], 1, 0
-            else:
-                continue
-            if not -4095 <= offset <= 4095:
-                continue
+        location = _address_location(lines)
+        if location is not None:
+            at, base, offset, consumed = location
             locations[index] = at, base, offset, consumed
             uses[base] += 1
-            break
     writes = set().union(*(results[pcs[index].rva].writes for index in rewritten))
     free = [f'x{i}' for i in range(4, 8) if not any(
         re.search(rf'\b[wx]{i}\b', line) for lines in rewritten.values() for line in lines)]
@@ -104,8 +289,7 @@ def cache_region_addresses(rewritten, results, pcs, cold_label):
     for base in sorted(uses, key=lambda key: (-uses[key], key)):
         # Integer templates name host destinations; other producers may name
         # architectural registers. Accept either vocabulary conservatively.
-        aliases = {base, base.replace('w', 'x'), _GUEST[base]}
-        aliases.update({'sp'} if base == 'w27' else {'lr'} if base == 'w10' else ())
+        aliases = _base_aliases(base)
         if not free or aliases & writes:
             continue
         members = [(index, at, offset, consumed) for index, (at, reg, offset, consumed)
@@ -159,4 +343,14 @@ def cache_region_addresses(rewritten, results, pcs, cold_label):
             setup.extend(candidate_setup)
             output.update(replacements)
             saved += delta
-    return output, tuple(setup), saved
+    output, alignment_saved = _reuse_alignment_checks(output, results, pcs)
+    output, exact_saved = _reuse_exact_addresses(output, results, pcs, tuple(setup))
+    # Keep every regional GPR/vector home live while re-folding local memory
+    # expressions; ordinary per-PC liveness cannot see the next consumer.
+    from .sr_instruction_optimizer import optimize_instruction
+    live = frozenset({4, 5, 6, 7, 14, 17, *range(48, 64)})
+    output = {i: optimize_instruction(lines, live_out=live)[0] if lines != original[i] else lines
+              for i, lines in output.items()}
+    delta = (sum(count_instructions(lines) for lines in original.values())
+             - sum(count_instructions(lines) for lines in output.values()) - len(setup))
+    return output, tuple(setup), delta

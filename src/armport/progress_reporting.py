@@ -369,6 +369,11 @@ class ProgressReporter:
             heartbeat = payload_values.pop("_heartbeat", False)
             depth = 0
             display_stage = payload_values.get("stage")
+            # A leaf that names its own stage owns the visible label, so the
+            # current bar must be that leaf's progress, not a parent fraction.
+            # Heartbeats re-send mapped snapshots whose stage the context filled
+            # in; the flag travels with the event so they keep the parent bar.
+            leaf_named = payload_values.pop("_leaf_named", display_stage is not None)
             display_phase = _display_title(payload_values.get("phase"))
             leaf_progress = payload_values.get("_active_task_progress")
             if leaf_progress is None:
@@ -389,7 +394,12 @@ class ProgressReporter:
                 # Preserve the visible leaf task's progress in parent heartbeat
                 # snapshots while task_progress carries each mapped parent bar.
                 payload_values["_active_task_progress"] = leaf_progress
+                payload_values["_leaf_named"] = leaf_named
             mapped_depth = 0
+            phase_eta = (payload_values.get('eta_scope') or
+                         (context or {}).get('eta_scope')) == 'phase'
+            if phase_eta:
+                payload_values['eta_scope'] = 'phase'
             while context is not None:
                 depth += 1
                 mapped_depth = depth
@@ -430,9 +440,9 @@ class ProgressReporter:
                 elapsed = max(0.0, self.clock() - float(context.get(
                     "campaign_started_at", context["stage_started_at"])))
                 eta = _value(payload_values, "eta", "eta_seconds", "estimated_remaining_seconds")
-                if eta is None:
+                if eta is None and not phase_eta:
                     eta = task_elapsed * (1.0 - fraction) / fraction if fraction > 0 else None
-                if fraction >= 1:
+                if fraction >= 1 and not phase_eta:
                     eta = 0.0
                 eta_label = "current task ETA pending" if eta is None else "current task ETA estimate"
                 remaining = _nonnegative_number(context.get("remaining_stages_seconds"))
@@ -443,7 +453,7 @@ class ProgressReporter:
                 overall = min(100.0, 100.0 * (base + span * fraction))
                 stopped = bool(re.search(r"(?:^|[:;]\s*)(?:STOP|FAILED|FAIL)(?:\b|:)", phase))
                 aggregate = context.get("aggregate_progress", False)
-                if aggregate:
+                if aggregate and not phase_eta:
                     # Estimate the remaining declared work from work measured
                     # in this session. Child ETAs only cover that child, not
                     # later links/replay/audits. Never extrapolate resumed work
@@ -457,10 +467,15 @@ class ProgressReporter:
                     remaining = 0
                     eta_label = "stopped; ETA unavailable"
                 # Keep the current bar at the leaf for a single non-aggregate
-                # workflow. When workflows are nested, show the innermost
-                # mapped parent percentage; the root mapping remains the
-                # all-tasks percentage.
-                if aggregate:
+                # workflow, and for any leaf that names its own stage (its
+                # label is shown, so its number must be too). Otherwise nested
+                # workflows show the innermost mapped parent percentage; the
+                # root mapping remains the all-tasks percentage.
+                if leaf_named:
+                    current_progress = leaf_progress
+                    if aggregate and depth == 1 and count > 1:
+                        display_phase = f"{display_phase or 'running'} · step {min(completed + 1, count)}/{count}"
+                elif aggregate:
                     current_progress = overall
                 elif depth == 1 and not (heartbeat and task_progress is not None):
                     current_progress = leaf_progress
@@ -477,7 +492,7 @@ class ProgressReporter:
                     # nested replay jump over its parent's stage interval.
                     task_progress=overall,
                     uptime=elapsed,
-                    eta=0.0 if eta is None else _nonnegative_number(eta) + remaining,
+                    eta=0.0 if eta is None else _nonnegative_number(eta) + (0 if phase_eta else remaining),
                     total_progress_all_tasks=overall,
                 )
                 # Publish the mapped event to the enclosing phase too, so its

@@ -9,6 +9,7 @@ cross-page path, so partial faults keep their original execution order.
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import replace
 import re
 
 from .errors import InputError
@@ -66,35 +67,58 @@ def lower_instructions(pcs, bodies, results, *, version=INSTRUCTION_VERSION):
     """
     if version != INSTRUCTION_VERSION:
         raise InputError('SR_ENGINE_LOWERING: unsupported instruction version')
-    from .sr_engine_lanes import rewrite_scalar_instruction
     output, rules, counts = [], [], Counter()
     for pc, original in zip(pcs, bodies, strict=True):
-        body, row = tuple(original), []
-        result = results.get(pc.rva)
-        if (result is not None and result.control_kind == 'fallthrough'
-                and result.trap_code is None):
-            if result.memory_effects in (frozenset({'read'}), frozenset({'write'})):
-                copies, groups = _coalesce_vector_copies(body)
-                if groups:
-                    counts['wide_vector_copy_groups'] += groups
-                    counts['wide_instructions_saved'] += count_instructions(body)-count_instructions(copies)
-                    body = copies
-                    row.append('whole-register-copy')
-                widened = _widen_memory(result, f'.Lsr_wide_{pc.rva:08x}', body=body)
-                if widened is not None:
-                    body, saved = widened
-                    counts['wide_memory_pcs'] += 1
-                    counts['wide_instructions_saved'] += saved
-                    row.append('whole-register-memory')
-            scalar = rewrite_scalar_instruction(body)
-            if scalar is not None and scalar[1] > 0:
-                body, removed = scalar
-                counts['lane_moves_removed'] += removed
-                counts['lane_allocated_pcs'] += 1
-                row.append('instruction-local-fp-registers')
+        body, row = _local_instruction(pc, original, results.get(pc.rva), counts)
         output.append(body)
-        rules.append(tuple(row))
+        rules.append(row)
     return Lowering(tuple(output), tuple(rules), dict(sorted(counts.items())))
+
+
+def _local_instruction(pc, original, result, counts):
+    from .sr_engine_lanes import rewrite_scalar_instruction
+    body, row = tuple(original), []
+    if (result is not None and result.control_kind == 'fallthrough'
+            and result.trap_code is None):
+        if result.memory_effects in (frozenset({'read'}), frozenset({'write'})):
+            copies, groups = _coalesce_vector_copies(body)
+            if groups:
+                counts['wide_vector_copy_groups'] += groups
+                counts['wide_instructions_saved'] += count_instructions(body)-count_instructions(copies)
+                body = copies
+                row.append('whole-register-copy')
+            widened = _widen_memory(result, f'.Lsr_wide_{pc.rva:08x}', body=body)
+            if widened is not None:
+                body, saved = widened
+                counts['wide_memory_pcs'] += 1
+                counts['wide_instructions_saved'] += saved
+                row.append('whole-register-memory')
+        scalar = rewrite_scalar_instruction(body)
+        if scalar is not None and scalar[1] > 0:
+            body, removed = scalar
+            counts['lane_moves_removed'] += removed
+            counts['lane_allocated_pcs'] += 1
+            row.append('instruction-local-fp-registers')
+    return body, tuple(row)
+
+
+def local_instruction_cost(pc, body, result):
+    """Static cost of the body a non-region PC actually receives.
+
+    Region selection compares against this, not a less optimized local
+    estimate; otherwise a region can win on paper and grow the owner.
+    """
+    from .sr_instruction_optimizer import optimize_instruction
+    local, _ = _local_instruction(pc, body, result, Counter())
+    if result is not None:
+        local = optimize_instruction(local)[0]
+    return count_instructions(local)
+
+
+def _unallocated_instruction_cost(pc, body, result):
+    """Retain the prior selection alternative; never treat its cost as size."""
+    from .sr_instruction_optimizer import optimize_instruction
+    return count_instructions(optimize_instruction(body)[0])
 
 
 def _coalesce_vector_copies(lines):
@@ -167,7 +191,9 @@ def _compare_pair(compare, observer, compare_lines, observer_lines, *, lazy_stat
         return None
     optimized_marker = ('mrs x11, nzcv', 'ldr w12, [x15, #0]',
         'and w12, w12, #0x0fffffff', 'orr w12, w12, w11', 'str w12, [x15, #0]')
-    positions = [(at,len(candidate)) for candidate in (marker,optimized_marker)
+    inserted_marker = ('mrs x11, nzcv', 'ldr w12, [x15, #0]',
+        'bfxil w11, w12, #0, #28', 'str w11, [x15, #0]')
+    positions = [(at,len(candidate)) for candidate in (marker,optimized_marker,inserted_marker)
                  for at in range(len(lines)-len(candidate)+1) if lines[at:at+len(candidate)] == candidate]
     if len(positions) != 1:
         return None
@@ -291,28 +317,88 @@ def _widen_memory(result, label, *, body=None):
             original_cost-len(guard)-fast_cost-1)
 
 
-def lower_regions(pcs, bodies, results, *, outline_cold=False, **kwargs):
-    """Select a complete layout, including the cost of its routing branches.
+def _select_region_layout(plan, reference, strict):
+    """Budget a new layout against a current-source prior-selection plan.
 
-    An outlined plan is admitted at its fallthrough cost. If the actual full
-    layout exceeds the guard's branch range, rebuild with interleaved costs;
-    never retain a region whose claimed profit depended on failed outlining.
+    All costs include literal words and cold fragments. Unknown directives
+    retain the reference; hot instruction savings cannot pay for cold growth.
+    Factories are lazy so historical diagnostic snapshots can bypass selection.
     """
-    if not outline_cold:
-        return _lower_regions(pcs,bodies,results,**kwargs)
-    from .sr_engine_outline import outline_cold_fragments
-    plan=_lower_regions(pcs,bodies,results,routing_cost=0,**kwargs)
-    outlined=outline_cold_fragments(pcs,plan)
-    if outlined.counts.get('outline_distance_rejections'):
-        plan=_lower_regions(pcs,bodies,results,**kwargs)
-        return outline_cold_fragments(pcs,plan)
-    return outlined
+    from .sr_engine_outline import _size_bound
+    from .sr_function import _relax_cold_conditional_branches
+    def costs(value):
+        # The final emitter expands conditional cold transfers to an inverse
+        # test plus B, even for a small owner. Charge those emitted words on
+        # both sides; different region counts otherwise hide guard growth.
+        hot_lines=[line for body in value.bodies for line in body]
+        cold_lines=[line for body in value.cold_bodies.values() for line in body]
+        hot=_size_bound(_relax_cold_conditional_branches(hot_lines,0)[0])
+        cold=_size_bound(_relax_cold_conditional_branches(cold_lines,0)[0])
+        return None if hot is None or cold is None else (hot+cold, hot)
+    fallback=reference()
+    budget, size=costs(fallback), costs(plan)
+    if budget is not None and size is not None and all(a<=b for a,b in zip(size,budget)):
+        return plan
+    alternative=strict()
+    size=costs(alternative)
+    if budget is not None and size is not None and all(a<=b for a,b in zip(size,budget)):
+        fallback=alternative
+    return replace(fallback, counts={**fallback.counts,'region_layout_budget_rejections':1})
+
+
+def lower_regions(pcs, bodies, results, *, outline_cold=False,
+                  fp_status_unobserved=False, **kwargs):
+    """Select and budget complete layouts, including cold code and routing."""
+    stripped=set()
+    if fp_status_unobserved:
+        from .sr_guest_optimizations import strip_fp_status
+        prepared=[]
+        results=dict(results)
+        for index,(pc,body) in enumerate(zip(pcs,bodies,strict=True)):
+            body,changed=strip_fp_status(body)
+            prepared.append(body)
+            if changed:
+                stripped.add(index)
+                if pc.rva in results:
+                    results[pc.rva]=replace(results[pc.rva],lines=body,fp_status_commit=())
+        bodies=prepared
+
+    def construct(options):
+        def lower(routing_cost):
+            value=_lower_regions(pcs,bodies,results,
+                **{**options,'routing_cost':routing_cost})
+            return value
+        if not outline_cold:
+            return lower(options.get('routing_cost',1))
+        from .sr_engine_outline import outline_cold_fragments
+        from .sr_engine_available import shrink_guarded_values
+        value=lower(0)
+        value=shrink_guarded_values(pcs,value,bodies,results,options.get('decoded') or {},
+            options.get('allocation_entries') if options.get('allocation_entries') is not None
+            else options.get('entries',()))
+        value=outline_cold_fragments(pcs,value)
+        if value.counts.get('outline_distance_rejections'):
+            value=outline_cold_fragments(pcs,lower(options.get('routing_cost',1)))
+        return value
+
+    plan=construct(kwargs)
+    if kwargs.get('version',VERSION)==PATCHABLE_REGION_VERSION:
+        plan=_select_region_layout(plan,
+            lambda:construct({**kwargs,'compare_members':False,
+                              'local_cost':_unallocated_instruction_cost}),
+            lambda:construct({**kwargs,'compare_members':False}))
+    if stripped:
+        from .sr_guest_optimizations import FP_UNOBSERVED_RULE
+        plan=replace(plan,rules=tuple((*rules,FP_UNOBSERVED_RULE) if i in stripped else rules
+                                     for i,rules in enumerate(plan.rules)))
+    return plan
 
 
 def _lower_regions(pcs, bodies, results, *, entries=frozenset(), version=VERSION,
                   decoded=None, intrinsic_contracts=None, fp_status_liveness=False,
                   fp_status_call_boundaries=False,
-                  status_bindings=None, routing_cost=1, allocation_entries=None):
+                  status_bindings=None, routing_cost=1, allocation_entries=None,
+                  compare_members=True, local_cost=local_instruction_cost):
     if version == PATCHABLE_REGION_VERSION:
         from .sr_engine_promote import lower_promoted
         from .sr_engine_simd import lower_simd_regions
@@ -335,7 +421,8 @@ def _lower_regions(pcs, bodies, results, *, entries=frozenset(), version=VERSION
         changed, region_rules, counts = lower_promoted(pcs, vectorized, results,
             decoded or {}, entries, protected=frozenset(regions),
             patch_safe=True, region_metadata=regions,lazy_status=fp_status_liveness,
-            routing_cost=routing_cost,allocation_entries=allocation_entries)
+            routing_cost=routing_cost,allocation_entries=allocation_entries,compare_members=compare_members,
+            local_cost=local_cost)
         region_rules.update(simd_rules)
         counts.update(simd_counts)
         if simd_rules:
@@ -346,7 +433,7 @@ def _lower_regions(pcs, bodies, results, *, entries=frozenset(), version=VERSION
                 pcs, bodies, results, decoded or {}, entries,
                 patch_safe=True, region_metadata=scalar_regions,
                 lazy_status=fp_status_liveness,routing_cost=routing_cost,
-                allocation_entries=allocation_entries)
+                allocation_entries=allocation_entries,compare_members=compare_members,local_cost=local_cost)
             # Compare complete Android-target plans, including arithmetic
             # packing and the additional FPSR observation dependencies.
             vector_score = simd_schedule_score(counts)
@@ -373,7 +460,8 @@ def _lower_regions(pcs, bodies, results, *, entries=frozenset(), version=VERSION
                     candidate,candidate_rules,candidate_counts=lower_promoted(
                         pcs,trial_bodies,results,decoded or {},entries,protected=members,
                         patch_safe=True,region_metadata=trial_regions,lazy_status=fp_status_liveness,
-                        routing_cost=routing_cost,allocation_entries=allocation_entries)
+                        routing_cost=routing_cost,allocation_entries=allocation_entries,compare_members=compare_members,
+                        local_cost=local_cost)
                     candidate_rules.update(trial_rules)
                     total=Counter(candidate_counts)
                     for start in trial:total.update(dag_candidates[start][1])
@@ -395,7 +483,8 @@ def _lower_regions(pcs, bodies, results, *, entries=frozenset(), version=VERSION
         counts.update(compare_counts)
         from .sr_engine_address_regions import lower_address_regions
         changed, address_rules, address_regions, address_counts = lower_address_regions(
-            pcs,changed,results,decoded or {},entries,protected=regions,routing_cost=routing_cost)
+            pcs,changed,results,decoded or {},entries,protected=regions,routing_cost=routing_cost,
+            local_cost=local_cost)
         region_rules.update(address_rules)
         regions.update(address_regions)
         for name,value in address_counts.items():

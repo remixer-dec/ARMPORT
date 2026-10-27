@@ -21,6 +21,7 @@ from .extract_switch import relative_switch, thumb_relative_switch
 from .extract_constants import PathConstants
 
 _KNOWN_NORETURN_CALLS = {
+    "__assert",
     "__assert2",
     "__cxa_call_unexpected",
     "__cxa_rethrow",
@@ -295,6 +296,19 @@ def _decode_reachable(
             entries=[], targets=set(), evidence=evidence, error=preflight_error
         )
     decoded = _decode_reachable_known_mode(symbol=symbol, **arguments)
+    if decoded.error is not None and symbol.thumb is False and address_relocations:
+        from .extract_control_facts import a32_control_facts
+        section = elf.get_section(symbol.section_index)
+        offset = symbol.address - int(section['sh_addr'])
+        facts = a32_control_facts(section.data()[offset:offset + symbol.size], symbol.address,
+            address_relocations, roots=[*(e.address for e in symbol.alternate_entries),
+                *(symbol.unwind or {}).get('landing_pads', ())],
+            jump_tables=decoded.evidence.get('jump_tables', ()), names=symbol_by_address)
+        imports = {} if facts is None else {address: proof for address, proof in facts.imports.items()
+            if known_noreturn_call(proof['symbol'])}
+        if imports:
+            arguments['indirect_import_calls'] = imports
+            decoded = _decode_reachable_known_mode(symbol=symbol, **arguments)
     frame_exits: set[int] = set()
     while decoded.error is not None:
         discovered = _prove_local_frame_exit_entries(
@@ -319,6 +333,18 @@ def _decode_reachable(
         decoded.evidence.setdefault("control_exit_summary", {})[
             "local_frame_exit_entry_offsets"
         ] = sorted(address - symbol.address for address in frame_exits)
+    if decoded.error and decoded.error.startswith('decoder consumed') and symbol.interior_entries:
+        # Only previously rejected owners gain roots; existing packet identities
+        # are unaffected. Every added root comes from a contained ELF STT_FUNC.
+        existing = {entry.address for entry in symbol.alternate_entries}
+        added = tuple(entry for entry in symbol.interior_entries if entry.address not in existing)
+        if added:
+            retry = replace(symbol, interior_entries=(), alternate_entries=tuple(sorted(
+                (*symbol.alternate_entries, *added), key=lambda entry: (entry.address, entry.name))))
+            recovered = _decode_reachable(symbol=retry, **{key: value for key, value in arguments.items()
+                if key != 'indirect_import_calls'})
+            if recovered.error is None:
+                return recovered
     return decoded
 
 
@@ -337,6 +363,7 @@ def _decode_reachable_known_mode(
     architecture: dict[str, Any] | None = None,
     known_noreturn_addresses: set[int] | frozenset[int] | None = None,
     local_frame_exit_addresses: set[int] | frozenset[int] | None = None,
+    indirect_import_calls: dict[int, dict[str, Any]] | None = None,
 ) -> _DecodedFunction:
     if symbol.thumb is None:
         raise ValueError("known-mode decoding requires an explicit ARM/Thumb state")
@@ -755,7 +782,7 @@ def _decode_reachable_known_mode(
                 else None
             )
             legacy_call_offset = (
-                _a32_mov_lr_pc_call_predecessor(
+                _a32_pc_to_lr_call_predecessor(
                     entries=entries,
                     branch_address=address,
                     arm_const=arm_const,
@@ -779,7 +806,7 @@ def _decode_reachable_known_mode(
                 if path_mode == "arm"
                 and direct_target is None
                 and relocation is None
-                and address + size < end
+                and (address + size < end or address in (indirect_import_calls or {}))
                 else None
             )
             legacy_indirect_call_offset = (
@@ -806,6 +833,15 @@ def _decode_reachable_known_mode(
                         ),
                     }
                 )
+                import_proof = (indirect_import_calls or {}).get(address)
+                if import_proof and known_noreturn_call(import_proof['symbol']):
+                    direct_call_idioms[-1]['resolved_import'] = dict(import_proof)
+                    direct_call_idioms[-1]['noreturn'] = True
+                    noreturn_exits.add(address)
+                    unreachable_after_terminal_call.append((address + size, path_mode,
+                        'unreachable_after_noreturn'))
+                    stopped = True
+                    break
             if legacy_call_offset is not None:
                 return_address = address + size
                 return_relative = return_address - symbol.address
@@ -910,7 +946,8 @@ def _decode_reachable_known_mode(
                             address=normalized_target,
                             thumb=(target_mode == "thumb"),
                             source=(
-                                "a32_mov_lr_pc_direct_call"
+                                ("a32_mov_lr_pc_direct_call" if entries[-2].instruction.mnemonic.lower() == "mov"
+                                 else "a32_pc_to_lr_direct_call")
                                 if legacy_call_offset is not None
                                 else "direct_call"
                             ),
@@ -924,7 +961,8 @@ def _decode_reachable_known_mode(
                             direct_call_idioms.append(
                                 {
                                     "_target": discovered_target,
-                                    "kind": "a32_mov_lr_pc_branch_call",
+                                    "kind": ("a32_mov_lr_pc_branch_call" if entries[-2].instruction.mnemonic.lower() == "mov"
+                                             else "a32_pc_to_lr_branch_call"),
                                     "producer_instruction_offset": (
                                         legacy_call_offset - symbol.address
                                     ),
@@ -941,6 +979,8 @@ def _decode_reachable_known_mode(
                                     "target_mode": target_mode,
                                     "proof": (
                                         "adjacent_unconditional_a32_mov_lr_pc_and_branch"
+                                        if entries[-2].instruction.mnemonic.lower() == "mov"
+                                        else "adjacent_unconditional_a32_pc_to_lr_and_branch"
                                     ),
                                 }
                             )
@@ -1109,6 +1149,9 @@ def _decode_reachable_known_mode(
                     if normalized_target is not None
                     else None
                 )
+                import_proof = (indirect_import_calls or {}).get(address)
+                if import_proof:
+                    target_name = import_proof['symbol']
                 target_is_noreturn = bool(
                     _known_noreturn_call(target_name)
                     or (
@@ -1210,6 +1253,25 @@ def _decode_reachable_known_mode(
                             )
                             stopped = True
                             break
+                    # A source-proved external call may enter a shared
+                    # virtual-dispatch load directly. The load preserves LR,
+                    # registers and SP; it is a tail transfer, not a return.
+                    call_sources = {"a32_mov_lr_pc_direct_call", "a32_pc_to_lr_direct_call"}
+                    call_entry = (address == symbol.address
+                        and symbol.boundary_source == "source_direct_dispatch_entry"
+                        and bool(call_sources.intersection(symbol.seed_sources)))
+                    if (path_mode == "arm" and (call_entry or any(
+                            entry.address == address and call_sources.intersection(entry.seed_sources)
+                            for entry in symbol.alternate_entries))):
+                        load_tail = _a32_indirect_load_call_target(instruction=instruction,
+                            entries=entries, function_start=symbol.address, arm_const=arm_const)
+                        if load_tail is not None:
+                            other_exits.add(address)
+                            terminal_indirect_branches.append(dict(load_tail,
+                                instruction_offset=address-symbol.address,
+                                proof="terminal_a32_source_call_entry_load"))
+                            stopped = True
+                            break
                     fail("unresolved indirect control flow is not supported")
                     break
                 if _instruction_is_conditional(instruction, arm_const):
@@ -1307,7 +1369,42 @@ def _decode_reachable_known_mode(
             break
 
     if error is None:
+        # A return site can be reached by a later worklist path. Recheck links
+        # after reachability converges so call classification does not depend
+        # on traversal order. No undecoded continuation or inline data qualifies.
+        ordered = sorted((item for item in entries if item.kind == "instruction"),
+                         key=lambda item: item.address)
+        by_address = {item.address: item for item in ordered}
+        proved = {symbol.address + item["branch_instruction_offset"] for item in direct_call_idioms}
         alternate_addresses = {item.address for item in symbol.alternate_entries}
+        for index, branch in enumerate(ordered):
+            if (index == 0 or branch.address in proved or branch.mode != "arm"
+                    or branch.instruction is None or branch.instruction.mnemonic.lower() != "b"
+                    or _instruction_is_conditional(branch.instruction, arm_const)
+                    or branch.address in control_targets or branch.address in alternate_addresses
+                    or branch.address + 4 not in by_address
+                    or by_address[branch.address+4].mode != "arm"
+                    or _relocation_for_instruction(relocations,branch.address,branch.size) is not None):
+                continue
+            producer = _a32_pc_to_lr_call_predecessor(entries=ordered[index-1:index+1],
+                branch_address=branch.address,arm_const=arm_const)
+            target = _direct_control_target(branch.instruction,capstone,arm_const)
+            if producer is None or target is None or symbol.address <= target < end:
+                continue
+            section = _section_containing(executable_sections,target)
+            if section is None or "plt" in section[3].lower():
+                continue
+            is_mov = ordered[index-1].instruction.mnemonic.lower() == "mov"
+            source = "a32_mov_lr_pc_direct_call" if is_mov else "a32_pc_to_lr_direct_call"
+            direct_call_idioms.append(dict(
+                _target=_DiscoveredTarget(section[0],target,False,source,"legacy_call_candidate"),
+                kind="a32_mov_lr_pc_branch_call" if is_mov else "a32_pc_to_lr_branch_call",
+                producer_instruction_offset=producer-symbol.address,
+                branch_instruction_offset=branch.address-symbol.address,
+                return_instruction_offset=branch.address+4-symbol.address,
+                target_section=section[3],target_section_offset=target-section[1],target_mode="arm",
+                proof="adjacent_unconditional_a32_mov_lr_pc_and_branch" if is_mov
+                    else "adjacent_unconditional_a32_pc_to_lr_and_branch"))
         for idiom in direct_call_idioms:
             branch_address = symbol.address + int(
                 idiom["branch_instruction_offset"]
@@ -1849,6 +1946,9 @@ def _decode_reachable_known_mode(
             ),
         },
         "pic_global_references": pic_global_references,
+        **({'resolved_indirect_import_calls': [dict(instruction_offset=a-symbol.address, **proof)
+            for a, proof in sorted((indirect_import_calls or {}).items()) if a in instruction_starts]}
+            if indirect_import_calls else {}),
         "regions": regions,
         **({"decode_failures": sorted(failure_reasons)} if failure_reasons else {}),
         "coverage": {
@@ -2067,11 +2167,11 @@ def _seed_confidence(source: str) -> str:
         return "exact_aapcs_tail_edge"
     if source == "balanced_aapcs_direct_tail":
         return "exact_aapcs_tail_edge"
-    if source == "a32_mov_lr_pc_direct_call":
+    if source in {"a32_mov_lr_pc_direct_call", "a32_pc_to_lr_direct_call"}:
         return "exact_legacy_direct_call_edge"
     if source == "pc_relative_thumb_code_pointer":
         return "exact_pc_relative_thumb_code_pointer"
-    if source in {"symbol", "zero_sized_symbol"}:
+    if source in {"symbol", "zero_sized_symbol", "sized_symbol_entry"}:
         return "exact_symbol_table_entry"
     return "exact_structural_evidence"
 
@@ -2085,6 +2185,33 @@ def _instruction_register_access(instruction: Any) -> tuple[set[str], set[str]]:
         {instruction.reg_name(register) for register in raw_read},
         {instruction.reg_name(register) for register in raw_written},
     )
+
+
+def _a32_pc_to_lr_call_predecessor(*, entries, branch_address, arm_const):
+    """Adjacent, unconditional LR := architectural PC with no other effects.
+
+    ADD/SUB immediate zero are the old compiler's equivalent MOV spelling.
+    Keep the existing MOV proof and artifact identities intact.
+    """
+    old = _a32_mov_lr_pc_call_predecessor(entries=entries,
+        branch_address=branch_address, arm_const=arm_const)
+    if old is not None:
+        return old
+    instructions = [item for item in entries if item.kind == "instruction"]
+    if len(instructions) < 2:
+        return None
+    producer, branch = instructions[-2:]
+    if (producer.mode != "arm" or branch.mode != "arm" or producer.size != 4
+            or branch.size != 4 or producer.address + 4 != branch_address
+            or branch.address != branch_address or producer.instruction is None):
+        return None
+    raw = bytes(producer.instruction.bytes)
+    if len(raw) != 4:
+        return None
+    # AL, immediate ADD/SUB, S=0, Rn=PC, Rd=LR, imm8=0 (any rotate).
+    if int.from_bytes(raw, "little") & 0xFFFFF0FF in (0xE28FE000, 0xE24FE000):
+        return producer.address
+    return None
 
 
 def _a32_mov_lr_pc_call_predecessor(
@@ -2137,8 +2264,10 @@ def _a32_indirect_load_call_target(
 
     GCC's ARMv4T spelling sets LR with ``MOV LR,PC`` and immediately loads PC
     from a register-relative function-pointer slot.  The predecessor proof is
-    kept separate so a non-adjacent, predicated, indexed, PC-relative, or
-    writeback load remains ordinary unresolved indirect control flow.
+    kept separate so a non-adjacent, predicated, PC-relative-base or
+    writeback load remains ordinary unresolved indirect control flow. An
+    core-register index (optionally LSL by an immediate) need not be constant: it changes the loaded
+    target, not the adjacent pair's source-proved return continuation.
     """
 
     if (
@@ -2161,8 +2290,8 @@ def _a32_indirect_load_call_target(
             arm_const.ARM_REG_SP,
             arm_const.ARM_REG_LR,
         }
-        or int(getattr(memory.shift, "type", 0))
-        or int(getattr(memory.shift, "value", 0))
+        or int(getattr(memory.shift, "type", 0)) not in (0, arm_const.ARM_SFT_LSL)
+        or not 0 <= int(getattr(memory.shift, "value", 0)) <= 31
     ):
         return None
     base_register = instruction.reg_name(memory.mem.base).lower()
@@ -2172,17 +2301,27 @@ def _a32_indirect_load_call_target(
             not in {
                 *(getattr(arm_const, f"ARM_REG_R{index}") for index in range(13)),
             }
-            or memory.mem.index == memory.mem.base
             or int(memory.mem.disp) != 0
         ):
             return None
+        dynamic_target = {
+            "target_addressing": "register_index_load",
+            "target_base_register": base_register,
+            "target_index_register": instruction.reg_name(memory.mem.index).lower(),
+            "target_index_subtracted": bool(getattr(memory, "subtracted", False)),
+            "target_pc_write": "load_write_pc_interworking",
+        }
+        if memory.shift.type:
+            dynamic_target.update(target_index_shift_type='lsl',
+                target_index_shift_value=int(memory.shift.value))
+            return dynamic_target
         instructions = [
             item
             for item in entries
             if item.kind == "instruction" and item.instruction is not None
         ]
         if len(instructions) < 3:
-            return None
+            return dynamic_target
         producer, link, transfer = instructions[-3:]
         producer_instruction = producer.instruction
         if (
@@ -2199,8 +2338,9 @@ def _a32_indirect_load_call_target(
             or producer_instruction.operands[0].type != arm_const.ARM_OP_REG
             or producer_instruction.operands[0].reg != memory.mem.index
             or producer_instruction.operands[1].type != arm_const.ARM_OP_IMM
+            or memory.mem.index == memory.mem.base
         ):
-            return None
+            return dynamic_target
         return {
             "target_addressing": "register_constant_index_load",
             "target_base_register": base_register,

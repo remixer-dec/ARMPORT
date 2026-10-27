@@ -25,6 +25,7 @@ def build_sr_hook_tests(output: Path) -> Path:
     cpp = Path('/workspace/android-mod-starter/src/app/src/main/cpp')
     typed_objects = []
     for source in (hook / 'tests/stack_native_tests.cpp', hook / 'tests/leaf_adapter_tests.cpp',
+                   hook / 'tests/detached_original_tests.cpp',
                    cpp / 'modding/callbacks.cpp'):
         obj = output.with_suffix('.' + source.stem + '.o')
         completed = subprocess.run([
@@ -42,6 +43,8 @@ def build_sr_hook_tests(output: Path) -> Path:
         *(str(runtime / source) for source in _RUNTIME_CORE_SOURCES),
         str(runtime / "sr_stubs.S"),
         str(hook / "sr_hook.c"),
+        # As in the embedded launcher: accessors check the window bitmaps inline.
+        str(hook / "sr_mod_window_view.c"),
         str(hook / "sr_hook_trampoline.S"),
         str(hook / "tests" / "hook_tests.c"),
         str(hook / "tests" / "hook_guest.S"),
@@ -61,6 +64,7 @@ def build_sr_hook_tests(output: Path) -> Path:
 SR_HOOK_MAP_SCHEMA = "armport_sr_hook_map_v1"
 _HOOKABLE_KINDS = frozenset({
     "primary_function_entry", "alternate_entry", "call_target_entry", "direct_tail_entry",
+    "address_taken_entry", "abi_callback_entry", "multi_source_entry",
 })
 
 
@@ -89,8 +93,9 @@ def _linked_symbols(image: Path) -> dict[str, int]:
 def build_hook_map(library_dir: Path, linked_image: Path, *, build_id: str) -> dict:
     """Map every hookable ARM32 entry of one library to its arm64 entry.
 
-    Hookable entries are exactly the B1 function and alternate entries (every
-    ``sr_f_*`` symbol); continuations have no frame and no patch site.  Each
+    Hookable entries are the B1 callable entries, including proved callbacks
+    and escaped code addresses. Continuations and direct-control entries do
+    not prove a callable boundary and have no hook patch site. Each
     row keys the ARM32 library offset and interworking address used by hook
     declarations to the recompiled symbol and its offset in the linked
     library.  ``sr_rt_guest_entry`` answers the same question on device.
@@ -107,7 +112,7 @@ def build_hook_map(library_dir: Path, linked_image: Path, *, build_id: str) -> d
     for record in read_jsonl(library_dir / "entries.jsonl"):
         kind = str(record.get("kind", ""))
         symbol = str(record.get("symbol", ""))
-        if kind == "continuation":
+        if kind in {"continuation", "direct_control_entry"}:
             continue
         if kind not in _HOOKABLE_KINDS or not symbol.startswith("sr_f_"):
             raise InputError(f"SR_HOOK_MAP: unknown entry class {kind!r} for {symbol!r}")

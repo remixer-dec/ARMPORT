@@ -22,6 +22,8 @@ FP_STATUS_LIVENESS_RULES = frozenset({
     'lazy-scalar-status', 'lazy-compare-status', 'coalesced-eager-status',
     'fp-status-observation',
     'lazy-guest-transfer',
+    # Cumulative status is unobserved (sr_guest_optimizations, T2).
+    'unobserved-status',
 })
 _PREDICATED_STATUS_RULES = FP_STATUS_LIVENESS_RULES - {'fp-status-observation'}
 _EXACT_SCALAR = frozenset({'vabs', 'vadd', 'vsub', 'vmul', 'vdiv', 'vneg',

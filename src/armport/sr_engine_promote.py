@@ -18,6 +18,8 @@ from .sr_templates_fp import _fp_status_lines
 from .sr_fp_liveness import _EXACT_SCALAR
 from .sr_instruction_optimizer import optimize_instruction
 from .sr_engine_cfg import AllocationCFG
+from .sr_engine_compare import apsr_observer, forward_compare_flags
+from .sr_engine_lowering import local_instruction_cost
 
 _GPR = re.compile(r'\b([wx])(14|16|17)\b')
 _LOCAL = re.compile(r'\.L[A-Za-z0-9_]+')
@@ -37,9 +39,10 @@ def _reserve_maps(lines):
 
 def lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
                    patch_safe=False, region_metadata=None, lazy_status=False, routing_cost=1,
-                   allocation_entries=None):
+                   allocation_entries=None, compare_members=True, local_cost=local_instruction_cost):
     """Compare straight-line and closed-CFG layouts at their complete cost."""
-    options = dict(patch_safe=patch_safe, lazy_status=lazy_status, routing_cost=routing_cost)
+    options = dict(patch_safe=patch_safe, lazy_status=lazy_status, routing_cost=routing_cost,
+                   compare_members=compare_members, local_cost=local_cost)
     straight_regions = {}
     straight = _lower_promoted(pcs,bodies,results,decoded,entries,protected,
                               region_metadata=straight_regions,**options)
@@ -52,6 +55,17 @@ def lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
             cfg.entries,protected,region_metadata=cfg_regions,cfg=cfg,**options)
         if cfg_plan[2].get('promoted_common_path_saved',0)>straight[2].get('promoted_common_path_saved',0):
             chosen, metadata = cfg_plan, cfg_regions
+    if patch_safe:
+        from .sr_engine_addresses import address_lifetime_entries
+        lifetime_entries = address_lifetime_entries(pcs, bodies, results, decoded) - set(entries)
+        if lifetime_entries:
+            lifetime_regions = {}
+            lifetime_plan = _lower_promoted(pcs, bodies, results, decoded,
+                set(entries) | lifetime_entries, protected,
+                region_metadata=lifetime_regions, **options)
+            if lifetime_plan[2].get('promoted_common_path_saved', 0) > chosen[2].get('promoted_common_path_saved', 0):
+                lifetime_plan[2]['address_lifetime_allocation_boundaries'] = len(lifetime_entries)
+                chosen, metadata = lifetime_plan, lifetime_regions
     if region_metadata is not None:
         region_metadata.update(metadata)
     return chosen
@@ -59,7 +73,7 @@ def lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
 
 def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
                     patch_safe=False, region_metadata=None, lazy_status=False, routing_cost=1,
-                    cfg=None):
+                    cfg=None, compare_members=True, local_cost=local_instruction_cost):
     output, rules, taken = list(bodies), {}, set(protected)
     counts = Counter()
     run = []
@@ -133,26 +147,39 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
                     split_weights[home] += number
             rankings.append(sorted((home for home in split_weights if split_weights[home]>2),
                                    key=lambda home: (-split_weights[home], home)))
-        candidates = rankings[0]
         status_count = sum(sum(lines[at:at+len(status)] == status
             for at in range(len(lines)-len(status)+1)) for _index, lines, _steps in run)
-        if not candidates:
+        if not uses:
             counts['promotion_candidate_no_homes_or_status'] += 1
             run.clear(); run_homes.clear()
             return
+        if status_count:
+            commit = (('mov w11, #1', 'str w11, [x15, #12]')
+                      if lazy_status else (*status, 'str wzr, [x15, #12]'))
+        else:
+            # Do not invent pending FP arithmetic in a memory-only region.
+            commit = ('ldr w11, [x15, #12]', 'and w11, w11, #1', 'str w11, [x15, #12]')
         writes = {home for _, _, steps in run
                   for kind, _, _, home in steps if kind == 'insert'}
+        first, last = run[0][0], run[-1][0]
         best = None
         # Register pressure is a property of the complete data flow. Evaluate
         # every bounded prefix, including all sixteen homes when no local
         # temporaries are needed; never reserve half the file unconditionally.
         layouts = sorted({tuple(sorted(order[:size])) for order in rankings
                           for size in range(1,min(16,len(order))+1)},key=lambda homes:(len(homes),homes))
+        if patch_safe and cfg is None:
+            # A disposable write-through cache needs no signal descriptors or
+            # entry/exit lane copies. Consider it even when no individual home
+            # has enough traffic to justify a fixed register assignment.
+            # Limit this alternative to straight lines: fixed layouts retain
+            # the established CFG retirement/binding contract.
+            layouts.insert(0, ())
         for selected in layouts:
             size = len(selected)
             written = {home for home in selected if any(_overlap(home, write) for write in writes)}
-            assignment, setup, stores = lane_layout(selected, written_homes=written,
-                                                     preserve_status=status_count==0)
+            assignment, setup, stores = (lane_layout(selected, written_homes=written,
+                preserve_status=status_count==0) if selected else ({}, (), ()))
             pool = tuple(range(16+size, 32))
             rewritten, cache, removed, diagnostics = {}, {}, 0, Counter()
             for index, lines, _steps in run:
@@ -167,7 +194,7 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
                 removed += saved
                 fast, at = [], 0
                 while at < len(body):
-                    if body[at:at+len(status)] == status:
+                    if selected and body[at:at+len(status)] == status:
                         at += len(status)
                     else:
                         fast.append(body[at])
@@ -182,39 +209,43 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
                         labels={i:f'.Lg_{pcs[i].rva:08x}' for i in rewritten} if cfg is not None else None)
                     diagnostics['promoted_dead_lane_loads_folded'] += combinations.get('lane-load', 0)
                     diagnostics['promoted_dead_lane_stores_folded'] += combinations.get('lane-store', 0)
+                    rewritten, fused = forward_compare_flags([i for i, _, _ in run], rewritten,
+                        pcs, decoded, barriers=frozenset(i for i, _, _ in run if i in branches
+                            or i in predicates or pcs[i].rva in leaders))
+                    diagnostics['promoted_compare_observers_fused'] += fused
+                address_setup, address_saved, constant_setup, constant_saved = (), 0, (), 0
+                if patch_safe:
+                    from .sr_engine_addresses import cache_region_addresses
+                    from .sr_engine_values import hoist_region_constants
+                    # Address reuse depends on this layout's live temporaries.
+                    # Price it before choosing: a cheaper lane-only candidate
+                    # can otherwise hide a more profitable complete region.
+                    rewritten, address_setup, address_saved = cache_region_addresses(
+                        rewritten, results, pcs, f'.Lsr_promoted_cold_{pcs[first].rva:08x}')
+                    rewritten, constant_setup, constant_saved = hoist_region_constants(
+                        {**rewritten, -1: address_setup})
+                    rewritten.pop(-1)
                 counts['promotion_layouts_constructed'] += 1
-                cost = (len(setup)+len(stores)
-                        +sum(count_instructions(body) for body in rewritten.values()))
-                if best is None or cost < best[0]:
-                    best = cost, selected, setup, stores, rewritten, removed, diagnostics
+                candidate_cost = (len(setup)+len(stores)+len(address_setup)+len(constant_setup)
+                                  +(count_instructions(commit) if selected else 0)
+                                  +sum(count_instructions(body) for body in rewritten.values()))
+                if best is None or candidate_cost < best[0]:
+                    best = (candidate_cost, selected, setup, stores, rewritten, removed, diagnostics,
+                            address_setup, address_saved, constant_setup, constant_saved)
         if best is None:
             counts['promotion_candidate_no_register_layout'] += 1
             run.clear(); run_homes.clear()
             return
-        _, homes, prologue, epilogue, rewritten, removed, diagnostics = best
+        (_, homes, prologue, epilogue, rewritten, removed, diagnostics,
+         address_setup, address_saved, constant_setup, constant_saved) = best
         written = {home for home in homes if any(_overlap(home, write) for write in writes)}
-        first, last = run[0][0], run[-1][0]
-        address_setup, address_saved, constant_setup, constant_saved = (), 0, (), 0
-        if patch_safe:
-            from .sr_engine_addresses import cache_region_addresses
-            from .sr_engine_values import hoist_region_constants
-            # Layout scoring has already normalized every fragment with its
-            # exact cross-PC scratch uses and all signal-visible fixed homes.
-            rewritten, address_setup, address_saved = cache_region_addresses(
-                rewritten, results, pcs, f'.Lsr_promoted_cold_{pcs[first].rva:08x}')
-            folded,constant_setup,constant_saved=hoist_region_constants({**rewritten,-1:address_setup})
-            folded.pop(-1)
-            rewritten=folded
-        before = sum(count_instructions(optimize_instruction(bodies[index])[0])
+        before = sum(local_cost(pcs[index], bodies[index], results.get(pcs[index].rva))
                      if patch_safe else count_instructions(bodies[index]) for index, _, _ in run)
-        if status_count:
-            commit = (('mov w11, #1', 'str w11, [x15, #12]')
-                      if lazy_status else (*status, 'str wzr, [x15, #12]'))
-        else:
-            # Integer/memory-only promotion must neither invent a pending FP
-            # operation nor overwrite exact cumulative flags with host flags.
-            commit = ('ldr w11, [x15, #12]', 'and w11, w11, #1', 'str w11, [x15, #12]')
-        after = (4+len(address_setup)+len(constant_setup)+len(prologue)+len(epilogue)+len(commit)+routing_cost*len(run)
+        if not homes:
+            # Write-through preserves each original FP status commit as well
+            # as every lane write; there is no private state to retire.
+            commit = ()
+        after = (4+len(address_setup)+len(constant_setup)+len(prologue)+len(epilogue)+count_instructions(commit)+routing_cost*len(run)
                  +sum(count_instructions(body) for body in rewritten.values()))
         if after >= before:
             counts['promotion_candidate_unprofitable'] += 1
@@ -258,12 +289,17 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
                     last_rva=pcs[last].rva, cold_symbol=f'sr_region_cold_{pcs[index].rva:08x}')
                 if branch_count or predicate_count:
                     region_metadata[index]['control_flow'] = True
-            rules[index] = ('source-ordered-low-lanes',)
+            rules[index] = ('source-ordered-low-lanes',) + (
+                ('write-through-fp-registers',) if not homes else ())
             taken.add(index)
         counts.update(promoted_regions=1, promoted_pcs=len(run), promoted_homes=len(homes),
             promoted_readonly_writebacks_removed=sum(home not in written for home in homes),
-            promoted_lane_moves_removed=removed, promoted_status_commits_removed=max(0,status_count-(0 if lazy_status else 1)),
+            promoted_lane_moves_removed=removed,
+            promoted_status_commits_removed=max(0,status_count-(0 if lazy_status else 1)) if homes else 0,
             promoted_common_path_saved=before-after)
+        if not homes:
+            counts['write_through_regions'] += 1
+            counts['write_through_pcs'] += len(run)
         counts.update(diagnostics)
         counts['promoted_split_double_homes'] += sum(
             (home[0], 's', 2*home[2]) in homes and (home[0], 's', 2*home[2]+1) in homes
@@ -278,6 +314,20 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
         counts['hoisted_constant_instructions_saved'] += constant_saved
         run.clear(); run_homes.clear()
 
+    def compare_observer(index):
+        # VMRS APSR_nzcv joins only directly after a member compare, where
+        # the fast path can reuse that compare's flags (see sr_engine_compare).
+        return (compare_members and apsr_observer(decoded.get(pcs[index].rva)) and bool(run)
+                and run[-1][0] == index-1 and pcs[index].rva not in entries
+                and decoded[pcs[index-1].rva].mnemonic in {'vcmp', 'vcmpe'})
+
+    def status_free_compare(index):
+        # A compare publishes only FPSCR.NZCV once proved-dead cumulative
+        # status is stripped; its operands can then use cached scalars.
+        instruction = decoded[pcs[index].rva]
+        return (compare_members and instruction.mnemonic in {'vcmp', 'vcmpe'} and not instruction.conditional
+                and not any('fpsr' in line for line in bodies[index]))
+
     for index, pc in enumerate(pcs):
         result, instruction = results.get(pc.rva), decoded.get(pc.rva)
         branch = index in branches
@@ -285,10 +335,12 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
             and (branch or ((not instruction.conditional or index in predicates) and instruction.control is None))
             and (branch or result.control_kind == 'fallthrough') and result.trap_code is None
             and result.memory_effects <= {'none', 'read', 'write'}
-            and instruction.mnemonic not in {'vpush', 'vpop', 'vmrs', 'vmsr'}
+            and (instruction.mnemonic not in {'vpush', 'vpop', 'vmrs', 'vmsr'}
+                 or compare_observer(index))
             and (not instruction.mnemonic.startswith('v')
                  or instruction.mnemonic in _EXACT_SCALAR
-                 or instruction.mnemonic in {'vmov', 'vldr', 'vstr', 'vldmia', 'vldmdb', 'vstmia', 'vstmdb'})
+                 or instruction.mnemonic in {'vmov', 'vldr', 'vstr', 'vldmia', 'vldmdb', 'vstmia', 'vstmdb'}
+                 or compare_observer(index) or status_free_compare(index))
             and not any(line.startswith(('msr fpcr', 'msr fpsr', 'bl ', 'blr ')) for line in bodies[index]))
         lines = _reserve_maps(bodies[index]) if eligible else None
         steps = _shape(lines) if lines is not None else None

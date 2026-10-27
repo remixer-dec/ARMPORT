@@ -31,6 +31,7 @@ from .sr_thunkgen import load_thunk_plan
 SR_EXPORT_PLAN_SCHEMA: Final = "armport_sr_export_plan_v1"
 SR_EXPORT_PLAN_VERSION: Final = 1
 _ACC_NATIVE = 0x0100
+_ACC_STATIC = 0x0008
 _JNI_SLOTS: Final = (21, 22, 23, 25, 230)
 # A declared ABI contract, independent of guest PCs. Method calls use the
 # descriptor captured at lookup and are converted to the host JNI A variants.
@@ -290,7 +291,8 @@ def _scan_dex(data: bytes, name: str) -> dict[str, Any]:
                     if code != 0:
                         raise InputError(f"SR_D5_DEX_NATIVE: native method has code: {label}")
                     native.append({"class": owner, "name": method_name,
-                                   "descriptor": descriptor, "dispatch": kind})
+                                   "descriptor": descriptor, "dispatch": kind,
+                                   "static": bool(flags & _ACC_STATIC)})
                 elif code != 0 and load_ids:
                     loads.extend(_scan_code_loads(
                         data, code, strings, methods, load_ids, label
@@ -299,6 +301,12 @@ def _scan_dex(data: bytes, name: str) -> dict[str, Any]:
 
 
 def scan_apk_dex(apk: Path) -> dict[str, Any]:
+    if Path(apk).is_dir():
+        # A from-scratch frontend has no original Java side: no DEX natives,
+        # and the launcher loads every original library itself.
+        return {"dex_files": [], "native_methods": [],
+                "load_library_calls": [{"name": name[3:-3], "dex": None}
+                                       for name in sorted(_apk_libraries(apk))]}
     try:
         with zipfile.ZipFile(apk) as archive:
             names = sorted(name for name in archive.namelist()
@@ -347,32 +355,40 @@ def _jni_names(method: Mapping[str, Any]) -> tuple[str, str]:
     return short, short + "__" + _jni_escape(descriptor[1:close])
 
 
-def _apk_libraries(apk: Path) -> dict[str, dict[str, Any]]:
-    result: dict[str, dict[str, Any]] = {}
+def _original_libraries(apk: Path):
+    """Yield (archive path, library, bytes) from an APK or an armeabi-v7a directory."""
+    if Path(apk).is_dir():
+        for path in sorted(Path(apk).glob("lib*.so")):
+            yield str(path), path.name, path.read_bytes()
+        return
     with zipfile.ZipFile(apk) as archive:
         for name in sorted(archive.namelist()):
             prefix = "lib/armeabi-v7a/"
             if not name.startswith(prefix) or "/" in name[len(prefix):] or not name.endswith(".so"):
                 continue
-            library = name[len(prefix):]
-            raw = archive.read(name)
-            try:
-                elf = ELFFile(io.BytesIO(raw))
-            except Exception as exc:
-                raise InputError(f"SR_D5_ELF: invalid {library}") from exc
-            if elf["e_machine"] != "EM_ARM" or elf["e_type"] != "ET_DYN":
-                raise InputError(f"SR_D5_ELF: expected ARM ET_DYN: {library}")
-            dynamic = elf.get_section_by_name(".dynsym")
-            if dynamic is None:
-                raise InputError(f"SR_D5_ELF: missing dynamic symbols: {library}")
-            exports: dict[str, int] = {}
-            for symbol in dynamic.iter_symbols():
-                if (symbol.name and symbol["st_shndx"] != "SHN_UNDEF" and
-                        symbol["st_info"]["type"] == "STT_FUNC" and
-                        symbol["st_info"]["bind"] in {"STB_GLOBAL", "STB_WEAK"} and
-                        symbol["st_other"]["visibility"] == "STV_DEFAULT"):
-                    exports[symbol.name] = int(symbol["st_value"])
-            result[library] = {"archive_path": name, "exports": exports}
+            yield name, name[len(prefix):], archive.read(name)
+
+
+def _apk_libraries(apk: Path) -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    for name, library, raw in _original_libraries(apk):
+        try:
+            elf = ELFFile(io.BytesIO(raw))
+        except Exception as exc:
+            raise InputError(f"SR_D5_ELF: invalid {library}") from exc
+        if elf["e_machine"] != "EM_ARM" or elf["e_type"] != "ET_DYN":
+            raise InputError(f"SR_D5_ELF: expected ARM ET_DYN: {library}")
+        dynamic = elf.get_section_by_name(".dynsym")
+        if dynamic is None:
+            raise InputError(f"SR_D5_ELF: missing dynamic symbols: {library}")
+        exports: dict[str, int] = {}
+        for symbol in dynamic.iter_symbols():
+            if (symbol.name and symbol["st_shndx"] != "SHN_UNDEF" and
+                    symbol["st_info"]["type"] == "STT_FUNC" and
+                    symbol["st_info"]["bind"] in {"STB_GLOBAL", "STB_WEAK"} and
+                    symbol["st_other"]["visibility"] == "STV_DEFAULT"):
+                exports[symbol.name] = int(symbol["st_value"])
+        result[library] = {"archive_path": name, "exports": exports}
     if not result:
         raise InputError("SR_D5_APK: no armeabi-v7a libraries")
     return result
@@ -405,6 +421,8 @@ def build_export_plan(apk: Path, ledger: Mapping[str, Any],
             definitions.setdefault(symbol, []).append((library, value))
     native_bindings: list[dict[str, Any]] = []
     for method in census["native_methods"]:
+        # The v1 identity predates the access-flag census field.
+        method = {key: value for key, value in method.items() if key != "static"}
         short, long_name = _jni_names(method)
         candidates = definitions.get(short, []) + definitions.get(long_name, [])
         if len(candidates) != 1:
@@ -914,3 +932,309 @@ def run_export_linux_gate(kit: Path, output: Path, *,
     }
     write_json(output / "linux-gate.json", report)
     return report
+
+
+# ---- Universal JNI surface (plan v2) ----------------------------------------
+#
+# The APK's DEX descriptors are the prototype authority for every Java native,
+# so no per-product prototype vocabulary is needed. A native is bound either
+# by its exported Java_* symbol or, at run time, by the guest RegisterNatives
+# call. Every JNIEnv and JavaVM function has a trampoline; the runtime decodes
+# each one generically.
+
+SR_JNI_SURFACE_SCHEMA: Final = "armport_sr_jni_surface_v1"
+_JNI_SURFACE_SLOTS: Final = (*range(4, 233), *range(259, 264))
+_SURFACE_ENTRIES: Final = ("ANativeActivity_onCreate", "JNI_OnLoad")
+_C_TYPES: Final = {"Z": "uint8_t", "B": "int8_t", "C": "uint16_t", "S": "int16_t",
+                   "I": "int32_t", "J": "int64_t", "F": "float", "D": "double",
+                   "L": "void *", "V": "void"}
+
+
+def _descriptor_types(descriptor: str) -> tuple[list[str], str]:
+    """Split a JNI method descriptor into argument and result type letters."""
+    if not descriptor.startswith("(") or ")" not in descriptor:
+        raise InputError(f"SR_D5_DESCRIPTOR: malformed {descriptor!r}")
+
+    def one(index: int, result: bool) -> tuple[str, int]:
+        if index >= len(descriptor):
+            raise InputError(f"SR_D5_DESCRIPTOR: truncated {descriptor!r}")
+        letter = descriptor[index]
+        if letter == "[":
+            while index < len(descriptor) and descriptor[index] == "[":
+                index += 1
+            _, index = one(index, False)
+            return "L", index
+        if letter == "L":
+            end = descriptor.find(";", index)
+            if end <= index + 1:
+                raise InputError(f"SR_D5_DESCRIPTOR: malformed class in {descriptor!r}")
+            return "L", end + 1
+        if letter in "ZBCSIJFD" or (result and letter == "V"):
+            return letter, index + 1
+        raise InputError(f"SR_D5_DESCRIPTOR: invalid type in {descriptor!r}")
+
+    arguments: list[str] = []
+    index = 1
+    while descriptor[index] != ")":
+        letter, index = one(index, False)
+        arguments.append(letter)
+    result, index = one(index + 1, True)
+    if index != len(descriptor):
+        raise InputError(f"SR_D5_DESCRIPTOR: trailing bytes in {descriptor!r}")
+    return arguments, result
+
+
+def build_jni_surface_plan(apk: Path, ledger: Mapping[str, Any],
+                           marshal_plan: Mapping[str, Any], thunk_plan: Mapping[str, Any], *,
+                           libraries: Sequence[str], runtime_owner: str) -> dict[str, Any]:
+    product = sorted(set(libraries))
+    if runtime_owner not in product:
+        raise InputError("SR_D5_SURFACE: runtime owner is not a product library")
+    census = scan_apk_dex(apk)
+    apk_libraries = _apk_libraries(apk)
+    loaded = sorted({f"lib{item['name']}.so" for item in census["load_library_calls"]})
+    if set(loaded) - set(apk_libraries):
+        raise InputError("SR_D5_LOAD_LIBRARY: loaded library is absent from APK: " +
+                         ", ".join(sorted(set(loaded) - set(apk_libraries))))
+    if set(loaded) - set(product):
+        raise InputError("SR_D5_LOAD_LIBRARY: loaded library is not translated: " +
+                         ", ".join(sorted(set(loaded) - set(product))))
+    definitions: dict[str, list[tuple[str, int]]] = {}
+    for library in loaded:
+        for symbol, value in apk_libraries[library]["exports"].items():
+            definitions.setdefault(symbol, []).append((library, value))
+
+    natives: list[dict[str, Any]] = []
+    for method in sorted(census["native_methods"],
+                         key=lambda item: (item["class"], item["name"], item["descriptor"])):
+        _descriptor_types(str(method["descriptor"]))
+        short, long_name = _jni_names(method)
+        candidates = definitions.get(short, []) + definitions.get(long_name, [])
+        if len(candidates) > 1:
+            raise InputError(f"SR_D5_NATIVE_DEFINITION: {method['class']}->{method['name']} "
+                             f"has {len(candidates)} loaded-library definitions")
+        record = {"class": method["class"], "name": method["name"],
+                  "descriptor": method["descriptor"], "static": bool(method["static"]),
+                  "dex": method["dex"]}
+        if candidates:
+            owner, value = candidates[0]
+            record.update(binding="export", owner=owner, value=value,
+                          symbol=short if definitions.get(short) else long_name)
+        else:
+            record.update(binding="register", owner=runtime_owner, value=0, symbol=None)
+        natives.append(record)
+
+    entries = []
+    for symbol in _SURFACE_ENTRIES:
+        candidates = definitions.get(symbol, [])
+        if symbol == "JNI_OnLoad":
+            # Only a Java-loaded library receives JNI_OnLoad.
+            candidates = [item for item in candidates if item[0] in loaded]
+        if len(candidates) > 1:
+            raise InputError(f"SR_D5_EXPORT_OWNER: duplicate definition: {symbol}")
+        for owner, value in candidates:
+            entries.append({"symbol": symbol, "owner": owner, "value": value,
+                            "elf_rva": value & ~1, "isa": "thumb" if value & 1 else "arm",
+                            "entry_kind": "activity" if symbol == _SURFACE_ENTRIES[0] else "jni_onload"})
+
+    next_slot = (int(thunk_plan["data_backing_end"]) + 7) & ~7
+    trampolines = []
+    for slot in _JNI_SURFACE_SLOTS:
+        trampolines.append({"slot": slot, "guest_address": next_slot,
+                            "thunk_symbol": f"sr_d5_jni_thunk_{slot}", "owner": runtime_owner})
+        next_slot += 8
+    exports: dict[str, list[str]] = {}
+    for item in entries:
+        exports.setdefault(item["owner"], []).append(item["symbol"])
+    for item in natives:
+        if item["binding"] == "export":
+            exports.setdefault(item["owner"], []).append(item["symbol"])
+    body: dict[str, Any] = {
+        "schema": SR_JNI_SURFACE_SCHEMA,
+        "schema_version": 1,
+        "boundary_ledger_id": ledger["boundary_ledger_id"],
+        "marshal_plan_id": marshal_plan["marshal_plan_id"],
+        "thunk_plan_id": thunk_plan["thunk_plan_id"],
+        "apk": apk.name,
+        "dex_files": census["dex_files"],
+        "load_library_calls": census["load_library_calls"],
+        "loaded_libraries": loaded,
+        "product_libraries": product,
+        "runtime_owner": runtime_owner,
+        "natives": natives,
+        "reverse_entries": entries,
+        "jni_trampolines": trampolines,
+        "exports": {owner: sorted(names) for owner, names in sorted(exports.items())},
+        "slot_end": next_slot,
+        "summary": {
+            "dex_files": len(census["dex_files"]),
+            "loaded_libraries": len(loaded),
+            "dex_native_methods": len(natives),
+            "exported_natives": sum(item["binding"] == "export" for item in natives),
+            "registered_natives": sum(item["binding"] == "register" for item in natives),
+            "entries": len(entries),
+            "jni_trampolines": len(trampolines),
+        },
+    }
+    body["export_plan_id"] = stable_digest(body)
+    validate_jni_surface_plan(body, marshal_plan=marshal_plan, thunk_plan=thunk_plan)
+    return body
+
+
+def validate_jni_surface_plan(plan: Mapping[str, Any], *,
+                              marshal_plan: Mapping[str, Any] | None = None,
+                              thunk_plan: Mapping[str, Any] | None = None) -> None:
+    if plan.get("schema") != SR_JNI_SURFACE_SCHEMA or plan.get("schema_version") != 1:
+        raise InputError("SR_D5_SURFACE: invalid schema")
+    product = set(plan.get("product_libraries", []))
+    owner = plan.get("runtime_owner")
+    natives, entries = plan.get("natives"), plan.get("reverse_entries")
+    trampolines = plan.get("jni_trampolines")
+    if (owner not in product or not isinstance(natives, list) or not isinstance(entries, list)
+            or not isinstance(trampolines, list)):
+        raise InputError("SR_D5_SURFACE: records are missing")
+    for item in natives:
+        _descriptor_types(str(item.get("descriptor")))
+        if (item.get("owner") not in product or item.get("binding") not in {"export", "register"}
+                or (item["binding"] == "export") != isinstance(item.get("symbol"), str)
+                or type(item.get("value")) is not int or not 0 <= item["value"] <= 0xffffffff):
+            raise InputError("SR_D5_SURFACE: native binding differs")
+    if any(item.get("owner") not in product or
+           item.get("entry_kind") not in {"activity", "jni_onload"} for item in entries):
+        raise InputError("SR_D5_SURFACE: entry differs")
+    addresses = [int(item.get("guest_address", -1)) for item in trampolines]
+    if ([item.get("slot") for item in trampolines] != list(_JNI_SURFACE_SLOTS) or
+            any(item.get("owner") != owner for item in trampolines) or
+            len(set(addresses)) != len(addresses) or any(a < 0 or a % 8 for a in addresses)):
+        raise InputError("SR_D5_SURFACE: JNI trampoline coverage differs")
+    identity = plan.get("export_plan_id")
+    body = {key: copy.deepcopy(value) for key, value in plan.items() if key != "export_plan_id"}
+    if identity != stable_digest(body):
+        raise InputError("SR_D5_SURFACE: artifact identity differs")
+    if marshal_plan is not None and plan.get("marshal_plan_id") != marshal_plan.get("marshal_plan_id"):
+        raise InputError("SR_D5_SURFACE: D4 binding differs")
+    if thunk_plan is not None:
+        if plan.get("thunk_plan_id") != thunk_plan.get("thunk_plan_id"):
+            raise InputError("SR_D5_SURFACE: D2 binding differs")
+        if min(addresses) < int(thunk_plan["data_backing_end"]) or plan.get("slot_end") != max(addresses) + 8:
+            raise InputError("SR_D5_SURFACE: JNI trampolines overlap D2 boundary data")
+
+
+def _c_string(value: str) -> str:
+    escaped = []
+    for byte in value.encode("utf-8"):
+        character = chr(byte)
+        escaped.append(character if 0x20 <= byte < 0x7f and character not in '"\\?' else f"\\{byte:03o}")
+    return '"' + "".join(escaped) + '"'
+
+
+def _natives_c(owner: str, plan: Mapping[str, Any]) -> str:
+    natives = [item for item in plan["natives"] if item["owner"] == owner]
+    onload = [item for item in plan["reverse_entries"]
+              if item["owner"] == owner and item["entry_kind"] == "jni_onload"]
+    slots = plan["jni_trampolines"] if owner == plan["runtime_owner"] else []
+    lines = [
+        "/* Generated SR-D5 universal JNI surface. */",
+        '#include "sr_export.h"', "#include <stdint.h>", "#include <string.h>", "",
+        "extern const struct sr_runtime_tables sr_library_tables __attribute__((visibility(\"hidden\")));",
+        "",
+        "static inline __attribute__((unused)) uint64_t sr_d5_f32(float value) { uint32_t bits; memcpy(&bits, &value, 4); return bits; }",
+        "static inline __attribute__((unused)) uint64_t sr_d5_f64(double value) { uint64_t bits; memcpy(&bits, &value, 8); return bits; }",
+        "static inline __attribute__((unused)) float sr_d5_as_f32(uint64_t bits) { uint32_t low = (uint32_t)bits; float value; memcpy(&value, &low, 4); return value; }",
+        "static inline __attribute__((unused)) double sr_d5_as_f64(uint64_t bits) { double value; memcpy(&value, &bits, 8); return value; }",
+        "",
+    ]
+    if slots:
+        rows = ",\n".join(f"    {{ {item['slot']}u, UINT32_C(0x{item['guest_address']:08x}) }}"
+                          for item in slots)
+        lines += [f"static const struct sr_d5_jni_slot sr_d5_surface_slots[{len(slots)}] = {{",
+                  rows, "};", ""]
+    names = []
+    for index, item in enumerate(natives):
+        arguments, result = _descriptor_types(item["descriptor"])
+        exported = item["binding"] == "export"
+        name = item["symbol"] if exported else f"sr_d5_native_{index}"
+        names.append(name)
+        parameters = ", ".join(["void *env", "void *self"] +
+                               [f"{_C_TYPES[letter]} a{position}" for position, letter in enumerate(arguments)])
+        visibility = "__attribute__((visibility(\"default\"))) " if exported else "static "
+        lines.append(f"{visibility}{_C_TYPES[result]} {name}({parameters});")
+    if natives:
+        lines.append(f"static struct sr_d5_native sr_d5_natives[{len(natives)}] = {{")
+        for item, name in zip(natives, names, strict=True):
+            flags = " | ".join(flag for flag, enabled in (
+                ("SR_D5_NATIVE_EXPORTED", item["binding"] == "export"),
+                ("SR_D5_NATIVE_STATIC", item["static"])) if enabled) or "0"
+            lines.append(f"    {{ {_c_string(item['class'])}, {_c_string(item['name'])}, "
+                         f"{_c_string(item['descriptor'])}, (void (*)(void)){name}, "
+                         f"UINT32_C(0x{item['value']:08x}), {flags}, 0, 0 }},")
+        lines.append("};")
+    lines += [
+        "static struct sr_d5_surface sr_d5_surface = {",
+        "    &sr_library_tables,",
+        f"    {'sr_d5_surface_slots' if slots else 'NULL'}, {len(slots)}u,",
+        f"    {len(natives)}u, {'sr_d5_natives' if natives else 'NULL'},",
+        "};", "",
+        "__attribute__((constructor)) static void sr_d5_surface_register(void) {",
+        "    sr_rt_export_surface_register(&sr_d5_surface);", "}", "",
+    ]
+    encode = {"Z": "(uint64_t){}", "B": "(uint64_t)(uint32_t)(int32_t){}", "C": "(uint64_t){}",
+              "S": "(uint64_t)(uint32_t)(int32_t){}", "I": "(uint64_t)(uint32_t){}",
+              "J": "(uint64_t){}", "F": "sr_d5_f32({})", "D": "sr_d5_f64({})",
+              "L": "(uint64_t)(uintptr_t){}"}
+    decode = {"Z": "(uint8_t)result", "B": "(int8_t)result", "C": "(uint16_t)result",
+              "S": "(int16_t)result", "I": "(int32_t)result", "J": "(int64_t)result",
+              "F": "sr_d5_as_f32(result)", "D": "sr_d5_as_f64(result)",
+              "L": "(void *)(uintptr_t)result"}
+    for index, (item, name) in enumerate(zip(natives, names, strict=True)):
+        arguments, result = _descriptor_types(item["descriptor"])
+        parameters = ", ".join(["void *env", "void *self"] +
+                               [f"{_C_TYPES[letter]} a{position}" for position, letter in enumerate(arguments)])
+        values = ", ".join(encode[letter].format(f"a{position}")
+                           for position, letter in enumerate(arguments)) or "0"
+        visibility = "__attribute__((visibility(\"default\"))) " if item["binding"] == "export" else "static "
+        lines += [f"/* {item['class']}->{item['name']}{item['descriptor']} */",
+                  f"{visibility}{_C_TYPES[result]} {name}({parameters}) {{",
+                  f"    const uint64_t arguments[] = {{ {values} }};",
+                  f"    uint64_t result = sr_rt_export_native(&sr_d5_surface, {index}u, env, self, arguments);",
+                  "    (void)result;" if result == "V" else f"    return {decode[result]};",
+                  "}", ""]
+    for item in onload:
+        lines += ["__attribute__((visibility(\"default\"))) int32_t JNI_OnLoad(void *vm, void *reserved) {",
+                  f"    return sr_rt_export_jni_onload(&sr_d5_surface, UINT32_C(0x{item['value']:08x}), vm, reserved);",
+                  "}", ""]
+    lines.append(f"static const char sr_d5_surface_owner[] __attribute__((unused)) = {_c_string(owner)};")
+    return "\n".join(lines) + "\n"
+
+
+def generate_jni_surface_kit(apk: Path, ledger_path: Path, d4_kit: Path, output: Path, *,
+                             libraries: Sequence[str], runtime_owner: str) -> dict[str, Any]:
+    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+        raise InputError(f"SR_D5_OUTPUT: output namespace is not empty: {output}")
+    ledger = load_boundary_ledger(ledger_path)
+    marshal_plan = load_marshal_plan(d4_kit / "marshal-plan.json")
+    thunk_plan = load_thunk_plan(d4_kit / "thunk-plan.json")
+    plan = build_jni_surface_plan(apk, ledger, marshal_plan, thunk_plan,
+                                  libraries=libraries, runtime_owner=runtime_owner)
+    output.mkdir(parents=True)
+    owners = sorted({item["owner"] for item in plan["natives"]} |
+                    {item["owner"] for item in plan["reverse_entries"]} | {runtime_owner})
+    for owner in owners:
+        directory = output / _safe_name(owner)
+        directory.mkdir()
+        (directory / "sr_jni_natives.c").write_text(_natives_c(owner, plan), encoding="utf-8")
+        activity = [item for item in plan["reverse_entries"]
+                    if item["owner"] == owner and item["entry_kind"] == "activity"]
+        if activity:
+            (directory / "sr_exports.c").write_text(
+                _exports_c(owner, activity, plan["jni_trampolines"]), encoding="utf-8")
+            (directory / "sr_exports.S").write_text(_reverse_assembly(activity), encoding="utf-8")
+        if owner == runtime_owner:
+            (directory / "sr_jni_calls.c").write_text(_jni_c(plan["jni_trampolines"]), encoding="utf-8")
+            (directory / "sr_jni_thunks.S").write_text(_jni_assembly(plan["jni_trampolines"]),
+                                                       encoding="utf-8")
+    write_json(output / "export-plan.json", plan)
+    (output / "summary.tsv").write_text(
+        "schema\tarmport_sr_d5_surface_v1\ndecision\tGENERATED\n" +
+        "".join(f"{key}\t{value}\n" for key, value in plan["summary"].items()), encoding="utf-8")
+    return plan

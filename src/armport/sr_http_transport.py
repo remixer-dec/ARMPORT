@@ -7,6 +7,7 @@ caller's proven idempotent recovery contract may decide to retry.
 from __future__ import annotations
 
 import http.client
+import os
 import socket
 import threading
 import time
@@ -15,6 +16,35 @@ from urllib.parse import urlsplit
 import weakref
 
 from .errors import InputError
+
+
+def worker_endpoint(endpoint: str) -> str:
+    """Apply an explicit transport substitution once, when a client starts.
+
+    A running pipeline reads its env_file for each new stage. This lets later
+    stages move to an ADB forward while existing clients finish on their
+    original connection. Artifact identities and request bodies are untouched.
+    """
+    endpoint = endpoint.rstrip('/')
+    source = os.environ.get('ARMPORT_WORKER_ROUTE_FROM', '').rstrip('/')
+    target = os.environ.get('ARMPORT_WORKER_ROUTE_TO', '').rstrip('/')
+    if not source and not target:
+        return endpoint
+    for value in (source, target):
+        try:
+            url = urlsplit(value)
+            valid = (url.scheme in ('http', 'https') and bool(url.hostname)
+                     and url.port is not None and 1 <= url.port <= 65535
+                     and url.username is None and url.password is None
+                     and not url.query and not url.fragment)
+        except ValueError:
+            valid = False
+        if not valid:
+            raise InputError('SR_WORKER_TRANSPORT: invalid explicit endpoint route')
+    if endpoint != source:
+        return endpoint
+    print('worker_transport=ROUTED endpoint=' + target, flush=True)
+    return target
 
 
 class _Channel:

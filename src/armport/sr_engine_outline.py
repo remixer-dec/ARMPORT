@@ -1,8 +1,36 @@
 """Outline independent cold PCs while retaining source and mod coordinates."""
 from dataclasses import replace
+from collections import Counter
 import re
 
 from .errors import InputError
+from .sr_templates_ctl import _INVERSE
+
+
+def _relax_guarded_branches(hot, targets, references=None):
+    """Shorten only the complete long form to an existing regional PC.
+
+    The caller proves the entire owner is inside B.cond reach. No source-PC
+    target is bypassed, no predicate is changed, and cold/patch gateways retain
+    their original form. A private skip with another reader is ineligible.
+    """
+    output, at, removed = [], 0, 0
+    if references is None:
+        references = Counter(token for line in hot for token in re.findall(r'\.L[A-Za-z0-9_.$]+', line))
+    while at < len(hot):
+        first = re.fullmatch(r'b\.([a-z]+) (\.L[A-Za-z0-9_.$]+)', hot[at])
+        if first and first[1] in _INVERSE and at+2 < len(hot):
+            skip = first[2]
+            target = hot[at+1].removeprefix('b ')
+            if (hot[at+1] == 'b '+target and target in targets and hot[at+2] == skip+':'
+                    and references[skip] == 2):
+                output.append(f'b.{_INVERSE[first[1]]} {target}')
+                at += 3
+                removed += 1
+                continue
+        output.append(hot[at])
+        at += 1
+    return tuple(output), removed
 
 
 def _size_bound(lines):
@@ -36,7 +64,15 @@ def outline_cold_fragments(pcs, lowering):
     if bound is None or bound+8*len(lowering.regions)>=(1<<20)-4096:
         return replace(lowering,counts={**lowering.counts,'outline_distance_rejections':1})
     bodies, cold_bodies, regions = list(lowering.bodies), {}, {}
-    removed, placeholders = 0, 0
+    removed, placeholders, relaxed = 0, 0, 0
+    references = Counter(token for body in lowering.bodies for line in body
+                         for token in re.findall(r'\.L[A-Za-z0-9_.$]+', line))
+    targets = {}
+    for i, metadata in lowering.regions.items():
+        key = metadata['entry_rva'], metadata['last_rva']
+        targets.setdefault(key, set()).update(
+            code[:-1] for line in lowering.bodies[i]
+            if re.fullmatch(r'\.Lsr_(?:promoted|address_fast)_[0-9a-f]{8}:', (code := line.strip())))
     for i, metadata in lowering.regions.items():
         region = dict(metadata)
         label = region['cold_symbol']+':'
@@ -45,6 +81,8 @@ def outline_cold_fragments(pcs, lowering):
             raise InputError('SR_ENGINE_OUTLINE: cold boundary missing or ambiguous')
         split = body.index(label)
         hot, cold = body[:split], body[split:]
+        hot, shortened = _relax_guarded_branches(hot, targets[region['entry_rva'], region['last_rva']], references)
+        relaxed += shortened
         # Last cold PCs used to fall through to their hot end label. After
         # outlining they need one explicit return to the source continuation.
         if pcs[i].rva==region['last_rva']:
@@ -71,4 +109,5 @@ def outline_cold_fragments(pcs, lowering):
         regions[i]=region
     return replace(lowering,bodies=tuple(bodies),cold_bodies=cold_bodies,regions=regions,
         counts={**lowering.counts,'outlined_cold_pcs':len(cold_bodies),
-                'hot_routing_branches_removed':removed,'hot_placeholder_nops':placeholders})
+                'hot_routing_branches_removed':removed,'hot_placeholder_nops':placeholders,
+                'hot_long_branches_relaxed':relaxed})

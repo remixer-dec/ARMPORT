@@ -520,6 +520,73 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+# Many small artifacts on a shared (virtiofs) mount are bound by per-file open
+# latency, not by OpenSSL SHA-256 (ARMv8 SHA2, ~2 GB/s/core). Both the reads
+# and hashlib release the GIL, so a thread window overlaps that latency.
+IO_THREADS = 16
+_PREFETCH_LIMIT = 4 * 1024 * 1024
+
+
+def read_files_ordered(
+    paths: Sequence[Path],
+    *,
+    progress: Callable[[int, int, int], object] | None = None,
+    workers: int = IO_THREADS,
+) -> Iterator[tuple[Path, bytes | None]]:
+    """Yield ``(path, bytes)`` in input order with bounded parallel prefetch.
+
+    Files larger than the prefetch limit yield ``None``: the caller streams
+    them, so memory stays bounded by one window of small files.
+    ``progress(completed, total, workers)`` is called as each window loads.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    paths = list(paths)
+    total = len(paths)
+
+    def load(path: Path) -> bytes | None:
+        with open(path, "rb") as handle:
+            if os.fstat(handle.fileno()).st_size > _PREFETCH_LIMIT:
+                return None
+            return handle.read()
+
+    window = max(1, workers) * 32
+    with ThreadPoolExecutor(max(1, workers)) as executor:
+        pending = executor.map(load, paths[:window])
+        for start in range(0, total, window):
+            loaded = list(pending)
+            following = paths[start + window:start + 2 * window]
+            if following:
+                pending = executor.map(load, following)
+            if progress is not None:
+                # Count loaded files: a consumer may stop at its last item.
+                progress(start + len(loaded), total, workers)
+            for offset, raw in enumerate(loaded):
+                yield paths[start + offset], raw
+
+
+def sha256_files(
+    paths: Sequence[Path],
+    *,
+    progress: Callable[[int, int, int], object] | None = None,
+    workers: int = IO_THREADS,
+) -> list[str]:
+    """Return ``sha256_file`` digests for many files, in input order."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    paths = list(paths)
+    if not paths:
+        return []
+    digests: list[str] = []
+    chunk = max(1, workers) * 32
+    with ThreadPoolExecutor(max(1, workers)) as executor:
+        for start in range(0, len(paths), chunk):
+            digests.extend(executor.map(sha256_file, paths[start:start + chunk]))
+            if progress is not None:
+                progress(len(digests), len(paths), workers)
+    return digests
+
+
 @_measured("identity")
 def stable_digest(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value)).hexdigest()

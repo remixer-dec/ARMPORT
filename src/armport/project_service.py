@@ -22,7 +22,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import urlopen
 
 from .contracts import PROJECT_SERVICE_SCHEMA_VERSION
+from .errors import InputError
 from .opcode_families import arm_mnemonic_family
+from . import sr_pipeline
 from .io import read_json, read_jsonl, sha256_file, stable_digest, write_json
 from .project_jobs import (
     JOB_EVENTS_FILENAME,
@@ -288,13 +290,15 @@ class ProjectWorkspace:
     """Reconstruct stable read-only run views directly from one workspace."""
 
     def __init__(
-        self, root: Path, *, jobs: ProjectJobController | None = None
+        self, root: Path, *, jobs: ProjectJobController | None = None,
+        pipelines: Path | None = None,
     ):
         resolved = root.resolve()
         if not resolved.is_dir():
             raise ValueError(f"UI workspace is not a directory: {root}")
         self.root = resolved
         self.jobs = jobs
+        self.pipelines_root = (pipelines or resolved / "pipelines").resolve()
         self._cache_lock = threading.RLock()
         self._run_directory_cache: tuple[Path, ...] | None = None
         self._function_data_cache: dict[Path, _RunFunctionData] = {}
@@ -314,6 +318,59 @@ class ProjectWorkspace:
             self._run_directory_cache = tuple(
                 sorted(existing, key=lambda item: str(item.relative_to(self.root)))
             )
+
+    # -- SR stage pipelines (``<workspace>/pipelines/<id>/pipeline.json``) ----------
+    def _pipeline_directory(self, pipeline_id: str) -> Path:
+        directory = self.pipelines_root / pipeline_id
+        if not sr_pipeline._ID.fullmatch(pipeline_id) or not (directory / "pipeline.json").is_file():
+            raise KeyError(pipeline_id)
+        return directory
+
+    def _pipeline_view(self, document: dict[str, Any]) -> dict[str, Any]:
+        return _sanitize_for_browser(document, self.pipelines_root.parent)
+
+    def sr_pipelines(self) -> dict[str, Any]:
+        items = []
+        for directory in sr_pipeline.discover(self.pipelines_root):
+            try:
+                items.append(self._pipeline_view(sr_pipeline.snapshot(directory, log_lines=3)))
+            except (InputError, OSError, ValueError) as error:
+                items.append({"id": directory.name, "status": "invalid", "error": str(error),
+                              "stages": [], "passed": 0, "total": 0})
+        return {"pipelines": items}
+
+    def sr_pipeline(self, pipeline_id: str) -> dict[str, Any]:
+        try:
+            return self._pipeline_view(sr_pipeline.snapshot(self._pipeline_directory(pipeline_id), log_lines=12))
+        except InputError as error:
+            raise ValueError(str(error)) from error
+
+    def sr_pipeline_action(self, pipeline_id: str, action: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Start, stop, restart or approve; the same operations as ``sr_pipeline`` CLI."""
+        directory = self._pipeline_directory(pipeline_id)
+        through = body.get("through") or None
+        if through is not None and not isinstance(through, str):
+            raise ValueError("through must be a stage id")
+        if action == "start":
+            sr_pipeline.start(directory, through=through, queue=bool(body.get("queue")))
+        elif action == "stop":
+            if not sr_pipeline.stop(directory):
+                raise ValueError("pipeline supervisor is not running")
+        elif action == "restart":
+            stage = body.get("stage")
+            if not isinstance(stage, str) or not stage:
+                raise ValueError("stage is required")
+            sr_pipeline.restart(directory, stage)
+            if body.get("start", True):
+                sr_pipeline.start(directory, through=through)
+        elif action == "approve":
+            stage, note = body.get("stage"), body.get("note")
+            if not isinstance(stage, str) or not stage or not isinstance(note, str):
+                raise ValueError("stage and note are required")
+            sr_pipeline.approve(directory, stage, note)
+        else:
+            raise KeyError(action)
+        return self._pipeline_view(sr_pipeline.snapshot(directory, log_lines=12))
 
     def invalidate_run_catalog(self) -> None:
         with self._cache_lock:
@@ -745,6 +802,8 @@ class ProjectWorkspace:
                     if not name.startswith(".")
                     and name not in _RUN_SCAN_PRUNE_DIRECTORIES
                 ]
+                if 'emit-summary.json' in files:
+                    directories[:] = [name for name in directories if name != 'functions']
                 if marker_names.intersection(files):
                     found.add(current_path.resolve())
             self._run_directory_cache = tuple(
@@ -1064,6 +1123,14 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
                 self._json(job, status=HTTPStatus.ACCEPTED)
                 return
             parts = [unquote(item) for item in parsed.path.split("/") if item]
+            if len(parts) == 5 and parts[:3] == ["api", "v1", "sr-pipelines"]:
+                try:
+                    document = self.server.workspace.sr_pipeline_action(parts[3], parts[4], body)
+                except InputError as error:
+                    self._json_error(HTTPStatus.CONFLICT, str(error))
+                    return
+                self._json(document, status=HTTPStatus.ACCEPTED)
+                return
             if (
                 len(parts) == 5
                 and parts[:3] == ["api", "v1", "runs"]
@@ -1099,7 +1166,13 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/v1/jobs":
             self._json(self.server.jobs.jobs_snapshot())
             return
+        if path == "/api/v1/sr-pipelines":
+            self._json(workspace.sr_pipelines())
+            return
         parts = [unquote(item) for item in path.split("/") if item]
+        if len(parts) == 4 and parts[:3] == ["api", "v1", "sr-pipelines"]:
+            self._json(workspace.sr_pipeline(parts[3]))
+            return
         if len(parts) < 4 or parts[:3] != ["api", "v1", "runs"]:
             raise KeyError(path)
         run_id = parts[3]
@@ -1401,6 +1474,7 @@ def create_project_server(
     static_root: Path | None = None,
     job_command_factory: Any = None,
     allow_remote: bool = False,
+    pipelines: Path | None = None,
 ) -> ProjectHTTPServer:
     loopback = host in {"127.0.0.1", "::1", "localhost"}
     if not loopback and not allow_remote:
@@ -1415,7 +1489,7 @@ def create_project_server(
         workspace,
         **({"command_factory": job_command_factory} if job_command_factory else {}),
     )
-    view = ProjectWorkspace(workspace, jobs=jobs)
+    view = ProjectWorkspace(workspace, jobs=jobs, pipelines=pipelines)
     server_class = IPv6ProjectHTTPServer if host == "::1" else ProjectHTTPServer
     server = server_class(
         (host, port),
@@ -1432,6 +1506,7 @@ def serve_dashboard(
     host: str = "127.0.0.1",
     port: int = 8787,
     allow_remote: bool = False,
+    pipelines: Path | None = None,
 ) -> None:
     signing = initialize_project_workspace(workspace, download_test_keys=True)
     server = create_project_server(
@@ -1439,6 +1514,7 @@ def serve_dashboard(
         host=host,
         port=port,
         allow_remote=allow_remote,
+        pipelines=pipelines,
     )
     actual_host, actual_port = server.server_address[:2]
     print(

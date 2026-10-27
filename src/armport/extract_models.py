@@ -71,6 +71,7 @@ class _Symbol:
     alternate_entries: tuple[_EntryPoint, ...] = ()
     isa_state_proofs: tuple[_IsaStateProof | RuntimeStateProof, ...] = ()
     runtime_layout: tuple[RuntimeLayoutRegion, ...] = ()
+    interior_entries: tuple[_EntryPoint, ...] = ()
 
 
 @dataclass(slots=True)
