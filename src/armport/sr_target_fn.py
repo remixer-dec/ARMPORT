@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import mmap
 import shutil
 import struct
 import subprocess
@@ -40,6 +41,7 @@ class SrTargetIntercept:
     caller_return_address: int = 0
     veneer_r12: int | None = None
     patch_continuation: bool = False
+    native_thunk: bool = False
 
     def __post_init__(self) -> None:
         scalars = (
@@ -55,6 +57,11 @@ class SrTargetIntercept:
             raise InputError("SR_FUNCTION_TARGET: intercept kind is invalid")
         if self.dynamic_target and self.kind != 1:
             raise InputError("SR_FUNCTION_TARGET: only function dispatch may be dynamic")
+        if (type(self.native_thunk) is not bool or self.native_thunk and
+                (self.kind != 1 or self.dynamic_target or self.patch_continuation
+                 or self.caller_return_address or self.resume_address
+                 or (self.guest_address & ~1) != (self.target & ~1))):
+            raise InputError('SR_FUNCTION_TARGET: invalid native thunk')
         if self.veneer_r12 is not None and (type(self.veneer_r12) is not int
                 or not 0 <= self.veneer_r12 <= 0xffffffff or self.kind not in {1,2,5,6} or self.dynamic_target):
             raise InputError('SR_FUNCTION_TARGET: invalid import veneer effect')
@@ -239,7 +246,10 @@ class SrProductFunctionImage:
         if self._shipped is not None:
             return self._shipped.symbol_address(name)
         try:
-            symbol = getattr(self._library, name)
+            # Attribute lookup caches a ctypes function object on the CDLL.
+            # Images have hundreds of thousands of entry symbols; retain only
+            # their integer addresses, not a second Python symbol table.
+            symbol = self._library[name]
         except AttributeError as failure:
             raise InputError(
                 f"SR_FUNCTION_TARGET_IMAGE: linked symbol is absent: {name}"
@@ -367,6 +377,23 @@ class SrProductFunctionImage:
             "intercepted_entries": len(self.entries) - active,
             "continuations_unpatched": self.continuation_count,
         }
+
+    def prepare_interceptions(self) -> None:
+        """Share the intercepted image across forked function workers.
+
+        Only selected owners need private code pages in each child. Preparing
+        the traps in the parent avoids copying almost every code page on each
+        worker's first configure(), including after pool recycling.
+        """
+        if self._active_function_ids is None:
+            entries = self.entries
+        else:
+            entries = tuple(item for owner in self._active_function_ids
+                            for item in self.entries_by_function[owner])
+        if entries:
+            self._runner.patch_entries(tuple(sorted(
+                (item.host_address, False) for item in entries)))
+        self._active_function_ids = frozenset()
 
     def restore(self) -> None:
         if self._active_function_ids is None:
@@ -535,6 +562,11 @@ class NativeFunctionTargetRunner:
             veneer_version.argtypes = []
             veneer_version.restype = ctypes.c_uint32
         self.import_veneer_version = veneer_version() if veneer_version is not None else 0
+        thunk_version = getattr(self._library, 'sr_function_target_native_thunk_version_v1', None)
+        if thunk_version is not None:
+            thunk_version.argtypes = []
+            thunk_version.restype = ctypes.c_uint32
+        self.native_thunk_version = thunk_version() if thunk_version is not None else 0
         self.last_failure_context: dict[str, object] | None = None
         self._failure_context = getattr(self._library, "sr_function_target_failure_context_v1", None)
         self._fp_failure_context = getattr(
@@ -665,13 +697,16 @@ class NativeFunctionTargetRunner:
                 item.resume_address,
                 (SR_FUNCTION_TARGET_FROM_W16 if item.dynamic_target else 0)
                 | (2 if item.veneer_r12 is not None else 0)
-                | (4 if item.patch_continuation else 0),
+                | (4 if item.patch_continuation else 0)
+                | (8 if item.native_thunk else 0),
                 item.veneer_r12 if item.veneer_r12 is not None else 0,
             )
             for item in ordered
         ))
         if self.import_veneer_version != 1 and any(item.veneer_r12 is not None for item in ordered):
             raise InputError('SR_FUNCTION_TARGET: import veneer support is unavailable')
+        if self.native_thunk_version != 1 and any(item.native_thunk for item in ordered):
+            raise InputError('SR_FUNCTION_TARGET: rebuild runner for native thunk forwarding')
         ranges = tuple(pc_map)
         if any(
             item.host_start < previous.host_end
@@ -697,7 +732,12 @@ class NativeFunctionTargetRunner:
         input_buffer = (input_type.from_buffer(batch) if isinstance(batch, bytearray)
                         else input_type.from_buffer_copy(batch))
         if self._output_buffer is None or len(self._output_buffer) < max_output_bytes:
-            self._output_buffer = (ctypes.c_uint8 * max_output_bytes)()
+            # ctypes' default array allocation eagerly zeroes the entire limit
+            # (64 MiB per worker), even for a tiny observation. An anonymous
+            # mapping commits only the pages the native runner actually writes.
+            # from_buffer owns the mapping for the array's complete lifetime.
+            self._output_buffer = (ctypes.c_uint8 * max_output_bytes).from_buffer(
+                mmap.mmap(-1, max_output_bytes))
         output_buffer = self._output_buffer
         output_size = ctypes.c_size_t()
         continuation_patches = []

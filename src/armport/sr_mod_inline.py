@@ -68,21 +68,48 @@ def helpers(roots, unit_file):
     Transparent templates (field<T>) and every inline header function: game
     memory read inside a shared helper is routed per unit, like the unit's own.
     """
-    result = {}
+    result, bindings = {}, {}
+    def declarations(node, namespace):
+        names = bindings.setdefault(namespace, {})
+        for child in node.get('inner', ()):
+            name = child.get('name', '')
+            if child.get('kind') == 'NamespaceDecl':
+                declarations(child, namespace + ('::' + name if name else ''))
+            elif re.fullmatch(r'[A-Za-z_]\w*', name) and not child.get('isImplicit'):
+                names[name] = namespace
+                if child.get('kind') == 'EnumDecl' and not child.get('scopedEnumTag'):
+                    for item in child.get('inner', ()):
+                        if item.get('kind') == 'EnumConstantDecl':
+                            names[item['name']] = namespace
+    def scoped_nodes(node, namespace):
+        yield node, namespace
+        for child in node.get('inner', ()):
+            scope = namespace
+            if child.get('kind') == 'NamespaceDecl' and child.get('name'):
+                scope += '::' + child['name']
+            yield from scoped_nodes(child, scope)
+
     for root in roots:
         header = root.get('loc', {}).get('file', '')
         if root.get('kind') != 'NamespaceDecl' or not header.endswith('.h') or header == unit_file:
             continue
-        for row in nodes(root):
+        declarations(root, root['name'])
+        for row, namespace in scoped_nodes(root, root['name']):
             if row.get('kind') == 'FunctionTemplateDecl':
                 functions = [item for item in row.get('inner', ()) if item.get('kind') == 'FunctionDecl']
                 if functions and _span(row) and _transparent(functions[0]) and not _platform_handles(row):
                     for item in functions:
-                        result[item['id']] = (row['name'], header, _span(row), root['name'], row)
+                        result[item['id']] = (row['name'], header, _span(row), namespace, row)
             elif row.get('kind') == 'FunctionDecl' and row['id'] not in result and _span(row) and \
                     not any(child.get('kind') == 'TemplateArgument' for child in row.get('inner', ())) and \
                     (_transparent(row) or _inline_function(row)) and not _platform_handles(row):
-                result[row['id']] = (row['name'], header, _span(row), root['name'], row)
+                result[row['id']] = (row['name'], header, _span(row), namespace, row)
+    for key, helper in result.items():
+        visible = {}
+        parts = helper[3].split('::')
+        for end in range(1, len(parts) + 1):
+            visible.update(bindings.get('::'.join(parts[:end]), {}))
+        result[key] = (*helper, visible)
     return result
 
 
@@ -135,18 +162,23 @@ def expand(roots, unit_root, unit_file, unit_bytes, read_header):
         visit(helper)
     names = sorted({helper[0] for helper in ordered}, key=len, reverse=True)
     pattern = re.compile(rb'(?:[A-Za-z_]\w*::)*\b(' + b'|'.join(re.escape(name.encode()) for name in names) + rb')\b(?=\s*[(<])')
-    definitions, namespaces = [], set()
+    definitions = []
     for helper in ordered:
         marker = b'// sr-local copy: ' + helper[0].encode() + b'\n'
         if marker in unit_bytes:
             continue
-        namespaces.add(helper[3])
         definition = read_header(helper[1])[helper[2][0]:helper[2][1]]
-        definitions.append(marker + pattern.sub(lambda m: m[1] + SUFFIX.encode(), definition))
+        # Keep each body's lexical lookup in its own scope. A shared using
+        # directive loses nested namespaces and can bind a header constant
+        # to a same-named constant in the calling unit or another header.
+        scope = b'sr_inline_scope_' + str(len(definitions)).encode()
+        imports = b''.join(b'using ::builtin::' + namespace.encode() + b'::' + name.encode() + b';\n'
+                           for name, namespace in sorted(helper[5].items()))
+        definitions.append(marker + b'namespace ' + scope + b' {\nusing namespace ::builtin::'
+            + helper[3].encode() + b';\n' + imports
+            + pattern.sub(lambda m: m[1] + SUFFIX.encode(), definition)
+            + b'\n}\nusing ' + scope + b'::' + helper[0].encode() + SUFFIX.encode() + b';\n')
     if not definitions:
         return result, len(edits)
-    # Copies see their header namespace's names, as the original bodies do.
-    usings = b''.join(b'using namespace ::builtin::' + name.encode() + b';\n'
-                      for name in sorted(namespaces) if name != unit_root['name'])
-    block = b'\nnamespace {\n' + usings + b'\n'.join(definitions) + b'\n}  // namespace\n'
+    block = b'\nnamespace {\n' + b'\n'.join(definitions) + b'\n}  // namespace\n'
     return result[:match.end()] + block + result[match.end():], len(edits)

@@ -55,6 +55,8 @@ from .sr_qualify import (
     SrQualificationRun,
     build_form_ledger,
     canonical_census_bindings,
+    SrOracleCensusBinding,
+    census_bindings_for,
     qualification_census_records,
     publish_qualification_run,
     qualify_with_oracle_client,
@@ -137,26 +139,31 @@ class ControlQualificationPlan:
     unsupported_fallback_only: int
     held_out_fallback_pc: int
     routed_families: Mapping[str, int]
+    # Unconditional branch-to-self: no observable exit, so never executed;
+    # A9 records them as waived (static_self_loop), counted separately.
+    static_instances: tuple[Mapping[str, Any], ...] = ()
 
     @property
     def exact_pc(self) -> int:
         return sum(case.accepted_pc_count for case in self.cases)
 
 
-def build_control_qualification_plan(censuses: Sequence[Path], *, baseline_censuses: Sequence[Path] | None = None) -> ControlQualificationPlan:
+def build_control_qualification_plan(censuses: Sequence[Path], *, baseline_censuses: Sequence[Path] | None = None, link_address_bias: Mapping[str, int] | None = None) -> ControlQualificationPlan:
     """Predeclare every accepted control and residual census instance."""
+    bindings = census_bindings_for([*censuses, *(baseline_censuses or ())], CONTROL_BINDINGS, link_address_bias=link_address_bias)
 
     registry = control_harness_registry()
     cases: list[SrQualificationCase] = []
     shapes: dict[int, str] = {}
     extra_pages: dict[int, frozenset[int]] = {}
     traps: list[dict[str, Any]] = []
+    statics: list[dict[str, Any]] = []
     routed: Counter[str] = Counter()
     unsupported_fallback_only = 0
     fallback_pc = 0
     ordinal = 0
     for expected_library, record in qualification_census_records(
-        censuses, CONTROL_BINDINGS, reason_prefix="SR_A8_PLAN", baseline_censuses=baseline_censuses,
+        censuses, bindings, reason_prefix="SR_A8_PLAN", baseline_censuses=baseline_censuses,
     ):
         form = record.get("form_key")
         if not isinstance(form, dict):
@@ -166,7 +173,7 @@ def build_control_qualification_plan(censuses: Sequence[Path], *, baseline_censu
         exemplars = record.get("exemplar_pcs")
         if not isinstance(exemplars, list) or not exemplars or type(exemplars[0]) is not int:
             raise InputError("SR_A8_PLAN: exemplar is malformed")
-        guest_pc = CONTROL_BINDINGS[expected_library].guest_pc(exemplars[0])
+        guest_pc = bindings[expected_library].guest_pc(exemplars[0])
         try:
             decoded = decode_instance(instance, guest_pc)
         except UnsupportedEncoding:
@@ -210,8 +217,22 @@ def build_control_qualification_plan(censuses: Sequence[Path], *, baseline_censu
         issues = lint_template_text(emitted)
         if issues:
             raise InputError(f"SR_A8_PLAN: {issues[0].reason_code}")
-        routed[family] += 1
         template = None if residual else control_template(instance, context)
+        if template is not None and _self_loop(template, guest_pc):
+            if template.links or not _unconditional(instance):
+                raise InputError(
+                    f"SR_A8_PLAN: conditional or linking self-branch is not profiled: "
+                    f"{instance.encoding.hex()}"
+                )
+            statics.append({
+                "library": library, "isa": instance.isa,
+                "encoding": instance.encoding.hex(), "family": family,
+                "exemplar_pc": guest_pc, "accepted_pc_count": accepted,
+                "reason": "static_self_loop",
+            })
+            ordinal -= 1
+            continue
+        routed[family] += 1
         case_plan = _case_plan(instance, template, decoded, guest_pc, ordinal)
         condition = _condition_code(instance.it_cond)
         pads = () if template is None else harness_binding(template, ordinal)[1]
@@ -248,6 +269,7 @@ def build_control_qualification_plan(censuses: Sequence[Path], *, baseline_censu
         shapes=shapes,
         extra_pages=extra_pages,
         trap_instances=tuple(traps),
+        static_instances=tuple(statics),
         unsupported_fallback_only=unsupported_fallback_only,
         held_out_fallback_pc=fallback_pc,
         routed_families=dict(sorted(routed.items())),
@@ -258,9 +280,10 @@ def _canonical_control_censuses(
     censuses: Sequence[Path],
 ) -> tuple[tuple[str, Path], ...]:
     """Bind census paths to libraries and remove CLI-order from plan identity."""
+    bindings = census_bindings_for(censuses, CONTROL_BINDINGS)
 
     return canonical_census_bindings(
-        censuses, CONTROL_BINDINGS, reason_prefix="SR_A8_PLAN",
+        censuses, bindings, reason_prefix="SR_A8_PLAN",
     )
 
 
@@ -410,6 +433,22 @@ def _shared_landings() -> tuple[SrOracleLanding, ...]:
         SrOracleLanding(address, SR_LANDING_ISA_DUAL, CONTROL_OUTCOME, 0)
         for address in control_landing_slots()
     )
+
+
+def _self_loop(template: ControlTemplate, guest_pc: int) -> bool:
+    """A static branch whose target is its own address (``b .``)."""
+    return template.static_target is not None and (template.static_target & ~1) == guest_pc
+
+
+def _unconditional(instance: TemplateInstance) -> bool:
+    if instance.it_cond is not None:
+        return False
+    if instance.isa == "A32":
+        return int.from_bytes(instance.encoding, "little") >> 28 == 0xE
+    if instance.isa == "T16":
+        return int.from_bytes(instance.encoding, "little") & 0xF800 == 0xE000
+    second = int.from_bytes(instance.encoding[2:4], "little")
+    return second & 0xD000 == 0x9000  # T32 B.W encoding T4
 
 
 def _owned_bytes(instance: TemplateInstance, guest_pc: int) -> tuple[int, int]:
@@ -719,7 +758,10 @@ def run_control_qualification(
     cache_dir: Path, output_dir: Path, phase: str, cache_read_policy: str = "reuse",
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
     workers: int | None = None,
+    link_address_bias: Mapping[str, int] | None = None,
+    baseline_censuses: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
+    bindings = census_bindings_for(censuses, CONTROL_BINDINGS, link_address_bias=link_address_bias)
     if phase not in {"canary", "campaign"}:
         raise InputError("SR_A8_RUN: phase must be canary or campaign")
     selected = dict(_canonical_control_censuses(censuses))
@@ -731,7 +773,8 @@ def run_control_qualification(
     started = time.monotonic()
     stage = f"sr-a8-control-{phase}"
     _progress(progress_callback, stage=stage, phase="planning", progress=0.0)
-    plan = build_control_qualification_plan(censuses)
+    plan = build_control_qualification_plan(censuses, link_address_bias=link_address_bias,
+                                           baseline_censuses=baseline_censuses)
     cases, strata = (
         select_control_canary(
             plan,
@@ -747,13 +790,14 @@ def run_control_qualification(
     write_json(
         output_dir / "qualification-plan.json",
         control_plan_summary(
-            plan, cases, shards, phase, strata, libraries=tuple(sorted(selected)),
+            plan, cases, shards, phase, strata, bindings=bindings,
+            libraries=tuple(sorted(selected)),
         ),
     )
 
     guest_images = {
         name: _GuestImage(
-            path, link_address_bias=CONTROL_BINDINGS[name].link_address_bias,
+            path, link_address_bias=bindings[name].link_address_bias,
         )
         for name, path in images.items()
     }
@@ -769,7 +813,7 @@ def run_control_qualification(
     try:
         clients = {
             library: SrOracleHttpClient(
-                endpoint, token, cache_dir, census_binding=CONTROL_BINDINGS[library],
+                endpoint, token, cache_dir, census_binding=bindings[library],
                 cache_read_policy=cache_read_policy,
             )
             for library in sorted({case.template_instance.library for case in cases})
@@ -885,6 +929,8 @@ def run_control_qualification(
         "executed_shards": sum(1 for shard in shards if any(c.instance_id in executed_ids for c in shard)),
         "listed_trap_instances": len(plan.trap_instances),
         "listed_trap_exact_pc": sum(item["accepted_pc_count"] for item in plan.trap_instances),
+        "listed_static_instances": len(plan.static_instances),
+        "listed_static_exact_pc": sum(item["accepted_pc_count"] for item in plan.static_instances),
         "held_out_fallback_pc": plan.held_out_fallback_pc,
         "workers": worker_count,
         "wall_seconds": time.monotonic() - started,
@@ -910,6 +956,7 @@ def control_plan_summary(
     phase: str,
     strata: Mapping[str, int],
     *,
+    bindings: Mapping[str, SrOracleCensusBinding],
     libraries: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     shape_counts: Counter[str] = Counter()
@@ -931,12 +978,13 @@ def control_plan_summary(
         },
         "families": dict(plan.routed_families),
         "listed_traps": list(plan.trap_instances),
+        "listed_static": list(plan.static_instances),
         "unsupported_fallback_only_instances": plan.unsupported_fallback_only,
         "held_out_fallback_pc": plan.held_out_fallback_pc,
         "strata": dict(strata),
         "libraries": [
-            CONTROL_BINDINGS[name].to_record()
-            for name in sorted(CONTROL_BINDINGS if libraries is None else libraries)
+            bindings[name].to_record()
+            for name in sorted(bindings if libraries is None else libraries)
         ],
     }
 

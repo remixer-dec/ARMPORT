@@ -21,7 +21,7 @@ import time
 
 from .errors import InputError
 from .io import write_json
-from .sr_work_cache import BoundedWorkCache, work_environment_identity
+from .sr_work_cache import BoundedWorkCache, work_environment_identities
 
 
 SHARED_CACHE = Path('armport-workspace/cache/sr-function-results')
@@ -190,7 +190,7 @@ def link_parameters(library):
 
 class StaticStageCache:
     def __init__(self, *, stage, parameters, inputs, script, files,
-                 summary, decision, cache_root=STATIC_CACHE):
+                 summary, decision, cache_root=STATIC_CACHE, progress=None):
         self.started = time.monotonic()
         self.stage, self.files = stage, tuple(files)
         self.summary, self.decision = summary, decision
@@ -216,8 +216,16 @@ class StaticStageCache:
         if any(self.stats[name] != discovery_stats.get(name) for name in paths
                if name == 'driver' or name.startswith('implementation/')):
             raise InputError('SR_STATIC_CACHE: implementation changed during dependency discovery')
-        source = work_environment_identity(paths)
-        if self._stats() != self.stats:
+        # The legacy key differs only in its implementation set: bind both
+        # identities from one read of the (large) shared input files.
+        legacy_paths = {name: path for name, path in paths.items()
+                        if not name.startswith('implementation/')}
+        legacy_paths.update({'implementation/' + str(path.relative_to(package)): path
+                             for path in sorted(package.rglob('*.py'))})
+        legacy_stats = self._path_stats(legacy_paths)
+        source, self._legacy_source = work_environment_identities(
+            (paths, legacy_paths), progress=progress)
+        if self._stats() != self.stats or self._path_stats(legacy_paths) != legacy_stats:
             raise InputError('SR_STATIC_CACHE: inputs changed while binding')
         packages = {}
         for name in ('pyelftools', 'capstone'):
@@ -228,11 +236,10 @@ class StaticStageCache:
         self.binding = dict(schema='sr-static-stage-artifacts-dependencies-v1', stage=stage,
             parameters=parameters, source=source, files=list(self.files),
             python=sys.version, machine=platform.machine(), packages=packages)
-        self.cache = BoundedWorkCache(Path(cache_root), max_bytes=512 * 1024**2,
+        self.cache = BoundedWorkCache(Path(cache_root), max_bytes=None,
                                       reserve_bytes=2048 * 1024**2)
-        # Static preparation must not compete with the already full execution
-        # result quota. Keep old paths/records readable without moving bytes.
-        self.legacy_cache = (BoundedWorkCache(SHARED_CACHE, max_bytes=512 * 1024**2,
+        # Keep old paths/records readable without moving bytes.
+        self.legacy_cache = (BoundedWorkCache(SHARED_CACHE, max_bytes=None,
                             reserve_bytes=2048 * 1024**2)
                             if Path(cache_root).resolve() == STATIC_CACHE.resolve()
                             and SHARED_CACHE.is_dir() else None)
@@ -242,15 +249,9 @@ class StaticStageCache:
     def _legacy_record(self):
         # Preserve the original key algorithm and immutable records. A legacy
         # hit is usable only under its original complete source binding.
-        paths = {name: path for name, path in self.paths.items()
-                 if not name.startswith('implementation/')}
-        paths.update({'implementation/' + str(path.relative_to(self.package)): path
-                      for path in sorted(self.package.rglob('*.py'))})
-        before = self._path_stats(paths)
+        # Bound together with the current identity (see __init__).
         binding = {**self.binding, 'schema': 'sr-static-stage-artifacts-v1',
-                   'source': work_environment_identity(paths)}
-        if self._path_stats(paths) != before:
-            raise InputError('SR_STATIC_CACHE: inputs changed during legacy binding')
+                   'source': self._legacy_source}
         record = self.cache.load_prepared(binding)
         if record is None and self.legacy_cache is not None:
             record = self.legacy_cache.load_prepared(binding)
@@ -267,6 +268,16 @@ class StaticStageCache:
     def _require_unchanged_inputs(self, phase, diagnostic_output=None):
         current = self._stats()
         changed = [name for name in self.stats if current.get(name) != self.stats[name]]
+        if changed and all(current[name][2:] == self.stats[name][2:] for name in changed):
+            # Shared host mounts can reassign virtual inode numbers after their
+            # inode cache is reclaimed. Prove the complete existing byte binding
+            # again before accepting such a change; metadata alone is insufficient.
+            rebound, = work_environment_identities((self.paths,))
+            after = self._stats()
+            if (rebound == self.binding['source'] and all(
+                    after[name][2:] == current[name][2:] for name in current)):
+                self.stats = after
+                return
         if changed:
             fields = ('device', 'inode', 'size', 'mtime', 'ctime')
             examples = []

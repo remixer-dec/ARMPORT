@@ -66,7 +66,10 @@ _COPROCESSOR_MNEMONICS: Final = (
     'cdp', 'mcr', 'mrc', 'mcrr', 'mrrc', 'ldc', 'ldcl', 'stc', 'stcl',
     'cdp2', 'mcr2', 'mrc2', 'mcrr2', 'mrrc2', 'ldc2', 'ldc2l', 'stc2', 'stc2l',
 )
-RESIDUAL_MNEMONICS: Final = ("fldmiax", "fstmiax", "movs", "nop", "udf",
+# Spin-wait hints keep their AArch64 meaning: guest LDREX/WFE ... DSB/SEV
+# lock loops wake on the same host events (and the kernel event stream).
+_HINT_MNEMONICS: Final = ("sev", "wfe", "yield")
+RESIDUAL_MNEMONICS: Final = ("fldmiax", "fstmiax", "movs", "nop", "udf", *_HINT_MNEMONICS,
                              *(name for name in _COPROCESSOR_MNEMONICS if name != "mrc"))
 # The Android AArch32-on-ARMv8 execution profile has no Intel WMMX
 # coprocessors (CP0/CP1). VFP CP10/11 and system/debug CP14/15 are deliberately
@@ -395,8 +398,8 @@ def emit_residual(instance: TemplateInstance, context: TemplateContext) -> Templ
         return emit_unsupported_trap(instance, context)
     condition = decoded.cond if decoded.cond not in (None, "al") else None
     try:
-        if decoded.mnemonic == "nop" and not decoded.operands:
-            result = TemplateResult(lines=("nop",))
+        if decoded.mnemonic in {"nop", *_HINT_MNEMONICS} and not decoded.operands:
+            result = TemplateResult(lines=(decoded.mnemonic,))
         elif decoded.mnemonic == "mov" and decoded.setflags:
             result = _residual_movs(decoded)
         elif decoded.mnemonic in {"fldmiax", "fstmiax"}:

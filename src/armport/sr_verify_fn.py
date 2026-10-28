@@ -21,7 +21,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections import Counter, defaultdict
+from bisect import bisect_left
+from collections import Counter, OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -29,7 +30,8 @@ from pathlib import Path
 from typing import Any, Final
 
 from .errors import InputError
-from .io import read_jsonl, stable_digest, write_json, write_jsonl
+from .sr_function_prepare import NativeIntercepts
+from .io import read_json, read_jsonl, stable_digest, write_json, write_jsonl
 from .sr_qualify import compare_observations
 from .sr_target_exec import SR_OBSERVATION_BYTES, SrObservation
 from .sr_vectors import SR_FUNCTION_VECTOR_GENERATOR_VERSION
@@ -70,6 +72,98 @@ class SrFunctionArtifactBaseUnavailable(InputError):
 
 class SrFunctionArtifactMissing(InputError):
     """Submission created no job because its exact artifact was reclaimed."""
+
+
+class SrFunctionArtifactCapacityUnavailable(InputError):
+    """Artifact admission rejected before allocation or native job creation."""
+
+
+def _heap_admission_path(path: str) -> bool:
+    """Requests whose heap-ledger rejection precedes any worker effect.
+
+    Job wait/ack are idempotent on retained job state; the ledger rejects the
+    request body before the handler runs, so the same request is retryable.
+    """
+    return (path in ('/v1/sr-function/submissions', '/v1/sr-function/artifacts/begin',
+                     '/v1/sr-function/jobs')
+            or path.startswith('/v1/sr-function/jobs/') and path.endswith(('/wait', '/ack')))
+
+
+# Worker admission labels that reject before any allocation or job creation.
+WORKER_MEMORY_PRESSURE_LABELS: Final = frozenset({
+    'worker heap admission budget is full',    # Java request/heap ledger
+    'worker memory admission budget is full',  # native payload ledger
+})
+
+
+class RemoteAdmissionLimit:
+    """Adaptive bound on concurrent remote jobs; scheduling only.
+
+    A worker memory rejection means the jobs already on the worker hold the
+    memory this one needs. Lower the bound (at most once per completed job: a
+    burst of simultaneous rejections describes one memory state) and keep the
+    rejected request waiting while running jobs can still release memory. A
+    request rejected with nothing else on the worker cannot be helped by fewer
+    workers and fails. After a full window of successes the bound regrows.
+    """
+
+    def __init__(self, maximum: int):
+        if type(maximum) is not int or maximum < 1:
+            raise InputError('SR_FUNCTION_CLIENT: invalid remote admission maximum')
+        self.maximum = self.limit = self.minimum_observed = maximum
+        self.on_worker = self.completions = self.reductions = self.regrowths = 0
+        self.successful_completions = 0
+        self._successes = 0
+        self._reduced_at = -1
+        self._lock = threading.Lock()
+
+    def current(self) -> int:
+        with self._lock:
+            return self.limit
+
+    def started(self) -> None:
+        with self._lock:
+            self.on_worker += 1
+
+    def finished(self, success: bool) -> None:
+        with self._lock:
+            self.on_worker -= 1
+            self.completions += 1
+            if not success:
+                self._successes = 0
+                return
+            self.successful_completions += 1
+            self._successes += 1
+            if self.limit < self.maximum and self._successes >= self.limit:
+                self.limit += 1
+                self.regrowths += 1
+                self._successes = 0
+
+    def pressure(self) -> bool:
+        """Record a memory rejection. Returns True while waiting can help."""
+        with self._lock:
+            self._successes = 0
+            if self._reduced_at != self.completions:
+                self._reduced_at = self.completions
+                reduced = max(1, min(self.limit - 1, self.on_worker))
+                if reduced < self.limit:
+                    self.limit = reduced
+                    self.reductions += 1
+                    self.minimum_observed = min(self.minimum_observed, reduced)
+            return self.on_worker > 0
+
+    def progress_marker(self) -> int:
+        with self._lock:
+            # Failed fresh jobs release slots but prove no recovery. Counting
+            # them resets every peer's deadline forever during a failure storm.
+            return self.successful_completions
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return dict(limit=self.limit, maximum=self.maximum, on_worker=self.on_worker,
+                        reductions=self.reductions, regrowths=self.regrowths,
+                        successful_completions=self.successful_completions,
+                        minimum_observed=self.minimum_observed)
 
 SR_FUNCTION_PAGE_READ: Final = 1
 SR_FUNCTION_PAGE_WRITE: Final = 2
@@ -244,21 +338,24 @@ class SrFunctionBatch:
         ):
             raise InputError("SR_FUNCTION_BATCH: generated memory ranges are invalid")
         _validate_sorted_pages(self.pages)
-        if tuple(sorted(self.intercepts, key=lambda item: (item.guest_address & ~1, item.isa))) != self.intercepts:
-            raise InputError("SR_FUNCTION_BATCH: intercepts are not in address order")
-        keys = [(item.guest_address & ~1, item.isa) for item in self.intercepts]
-        if len(keys) != len(set(keys)):
-            raise InputError("SR_FUNCTION_BATCH: intercept address is duplicated")
         if tuple(sorted(set(self.call_returns))) != self.call_returns or any(
             not 0 <= value <= 0xFFFF_FFFF for value in self.call_returns
         ):
             raise InputError("SR_FUNCTION_BATCH: call return set is invalid")
-        sentinel = [
-            item for item in self.intercepts
-            if item.intercept_kind == SR_FUNCTION_INTERCEPT_SENTINEL
-        ]
-        if len(sentinel) != 1 or (sentinel[0].guest_address & ~1) != (self.return_sentinel & ~1):
-            raise InputError("SR_FUNCTION_BATCH: return sentinel intercept is missing")
+        if isinstance(self.intercepts, NativeIntercepts):
+            self.intercepts.validate_sentinel(self.return_sentinel)
+        else:
+            if tuple(sorted(self.intercepts, key=lambda item: (item.guest_address & ~1, item.isa))) != self.intercepts:
+                raise InputError("SR_FUNCTION_BATCH: intercepts are not in address order")
+            keys = [(item.guest_address & ~1, item.isa) for item in self.intercepts]
+            if len(keys) != len(set(keys)):
+                raise InputError("SR_FUNCTION_BATCH: intercept address is duplicated")
+            sentinel = [
+                item for item in self.intercepts
+                if item.intercept_kind == SR_FUNCTION_INTERCEPT_SENTINEL
+            ]
+            if len(sentinel) != 1 or (sentinel[0].guest_address & ~1) != (self.return_sentinel & ~1):
+                raise InputError("SR_FUNCTION_BATCH: return sentinel intercept is missing")
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,6 +425,7 @@ class SrFunctionCandidate:
     has_memory: bool = False
     has_coprocessor: bool = False
     has_shared_entry: bool = False
+    has_synthetic_call_loop: bool = False
 
     @property
     def strata(self) -> tuple[str, ...]:
@@ -347,12 +445,13 @@ class SrFunctionCandidate:
             (self.has_memory, "memory"),
             (self.has_coprocessor, "coprocessor"),
             (self.has_shared_entry, "shared_entry"),
+            (self.has_synthetic_call_loop, "synthetic_call_loop"),
         ) if enabled)
         return tuple(shapes)
 
 
 def encode_function_batch(batch: SrFunctionBatch) -> bytes:
-    intercept_bytes = b"".join(
+    intercept_bytes = batch.intercepts.encoded if isinstance(batch.intercepts, NativeIntercepts) else b"".join(
         _INTERCEPT.pack(item.guest_address, item.isa, item.intercept_kind, item.target)
         for item in batch.intercepts
     )
@@ -414,7 +513,8 @@ def encode_function_batch(batch: SrFunctionBatch) -> bytes:
         0,
         0,
     )
-    return header + bytes(rewritten_pages) + intercept_bytes + return_bytes + bytes(data)
+    # One final allocation; bytes/bytearray inputs are copied directly.
+    return b"".join((header, rewritten_pages, intercept_bytes, return_bytes, data))
 
 
 def update_function_batch_coordinates(
@@ -598,14 +698,209 @@ def parse_function_output(
     )
 
 
+FP_CUMULATIVE_STATUS_BITS: Final = 0x0800009F
+
+
+@dataclass(frozen=True, slots=True)
+class SrObservationContract:
+    """Source-proved unobservable state (OPTIMIZATION_REPORT T2/T3).
+
+    ``fpscr_mask`` clears the cumulative exception bits when the library has
+    no FPSCR reader (sr_fp_liveness PROVED). NZCV follows the declared flag
+    boundary of sr_guest_flags: a call event compares the callee's entry
+    needs, a return the function's return needs, a fault the flags live at
+    its PC. Imports and targets outside the library are public interfaces:
+    ``public_nzcv`` is what they read (none under AAPCS, all when
+    conservative). Everything absent from the maps stays fully compared.
+    ``dispatch_call_nzcv`` binds register-call observations to their source
+    call site's live-in proof, and also covers direct imports, keyed by the
+    architectural return address. Resolved destinations retain this boundary.
+    ``tail_nzcv`` unions every possible source tail exit's live-in proof; tail
+    events lack a source return address. Missing owner proofs stay exact.
+    """
+    fpscr_mask: int = 0xFFFF_FFFF
+    entry_nzcv: Mapping[int, int] | None = None
+    pc_nzcv: Mapping[int, int] | None = None
+    return_nzcv: int = 0xF
+    public_nzcv: int = 0
+    dispatch_call_nzcv: Mapping[int, int] | None = None
+    tail_nzcv: int | None = None
+
+    def event_nzcv(self, event: "SrFunctionEvent") -> int:
+        if self.pc_nzcv is None:
+            return 0xF
+        if event.kind == 'import':
+            return self.public_nzcv
+        if (event.kind == 'call' and self.dispatch_call_nzcv is not None
+                and (event.resume_address & ~1) in self.dispatch_call_nzcv):
+            # Public calls obey the source call site's boundary even when a
+            # PLT or register target resolves to a known internal entry.
+            # Keep any additional live-in bits (including call conditions).
+            return self.public_nzcv | self.dispatch_call_nzcv[event.resume_address & ~1]
+        if event.kind == 'tail_call' and self.tail_nzcv is not None:
+            # A tail event carries the caller's return address, not its source
+            # PC. Union every possible source exit's live-in mask rather than
+            # misclassifying a resolved PLT destination as an internal edge.
+            return self.public_nzcv | self.return_nzcv | self.tail_nzcv
+        if event.kind in {'call', 'tail_call'} and isinstance(event.target, int):
+            needs = (self.entry_nzcv or {}).get(event.target & ~1, self.public_nzcv)
+            return needs | (self.return_nzcv if event.kind == 'tail_call' else 0)
+        if event.kind == 'return':
+            return self.return_nzcv
+        return self.pc_nzcv.get(event.resume_address & ~1, 0xF)
+
+    def final_nzcv(self, result: "SrFunctionVectorResult") -> int:
+        if self.pc_nzcv is None:
+            return 0xF
+        if result.events and result.events[-1].kind == 'return':
+            return self.return_nzcv
+        return self.pc_nzcv.get(result.final.guest_pc & ~1, 0xF)
+
+
+def compose_observation_contracts(root, helpers):
+    """Carry predeclared owner proofs into a statically composed execution.
+
+    Return observations keep the root's contract. Fault PCs and dispatch call
+    sites also need each active helper's existing proof. Overlapping owners
+    contribute the union of observable bits; missing proofs stay exact. This
+    neither derives new dead flags nor changes raw source/target evidence.
+    """
+    helpers = tuple(helpers)
+    if root is None or not helpers:
+        return root
+    if any(helper is None for helper in helpers):
+        return SrObservationContract()
+    contracts = (root, *helpers)
+    if any(helper.public_nzcv != root.public_nzcv for helper in helpers):
+        raise InputError('SR_OBSERVATION_CONTRACT: mixed public flag contracts')
+    fpscr = 0
+    for contract in contracts:
+        fpscr |= contract.fpscr_mask
+    if any(contract.pc_nzcv is None for contract in contracts):
+        return replace(root, fpscr_mask=fpscr, pc_nzcv=None)
+
+    def merge(field):
+        original = getattr(root, field)
+        # Entry facts are library-wide and shared by every owner's contract.
+        # Do not copy that large index for every composed function.
+        if all(getattr(helper, field) is original for helper in helpers):
+            return original
+        result = dict(original or {})
+        for helper in helpers:
+            for pc, mask in (getattr(helper, field) or {}).items():
+                result[pc] = result.get(pc, 0) | mask
+        return result
+
+    return replace(root, fpscr_mask=fpscr, entry_nzcv=merge('entry_nzcv'),
+                   pc_nzcv=merge('pc_nzcv'),
+                   dispatch_call_nzcv=merge('dispatch_call_nzcv'),
+                   tail_nzcv=(None if any(c.tail_nzcv is None for c in contracts)
+                              else _union_masks(c.tail_nzcv for c in contracts)))
+
+
+def _union_masks(masks):
+    value = 0
+    for mask in masks:
+        value |= mask
+    return value
+
+
+def load_observation_contracts(emit_library_dir: Path):
+    """Return function_id -> contract for one emitted library, or None.
+
+    The facts are the emission's own source analyses: the FP reader proof
+    and the per-PC ``nzcv_live`` records. A library emitted without them
+    keeps the exact comparison.
+    """
+    summary = read_json(Path(emit_library_dir) / 'emit-summary.json')
+    fp_mask = 0xFFFF_FFFF
+    if (summary.get('fp_status_liveness', {}).get('decision') == 'PROVED'
+            and summary['fp_status_liveness'].get('contract') == 'cumulative-status-unobserved-v1'):
+        fp_mask &= ~FP_CUMULATIVE_STATUS_BITS
+    flags = summary.get('guest_optimizations', {}).get('flags')
+    if fp_mask == 0xFFFF_FFFF and flags is None:
+        return lambda function_id: None
+    entry_nzcv = pcs = returns = dispatch_calls = tails = None
+    public = 0
+    if flags is not None:
+        if flags['contract'] not in {'aapcs-guest-flag-liveness-v1',
+                                     'conservative-guest-flag-liveness-v1'}:
+            raise InputError(f"SR_OBSERVATION_CONTRACT: unknown flag boundary {flags['contract']}")
+        public = 0xF if flags['contract'] == 'conservative-guest-flag-liveness-v1' else 0
+        entry_nzcv = {int(key, 16): mask for key, mask in flags['live_entries'].items()}
+        returns = flags['live_returns']
+        pcs = defaultdict(dict)
+        dispatch_calls = defaultdict(dict)
+        tails = defaultdict(int)
+        for record in read_jsonl(Path(emit_library_dir) / 'sr-map.jsonl.gz'):
+            owner = record['function']
+            pc = record['guest_pc']
+            # Preserve unknown ownership explicitly: an overlapping helper's
+            # dead-bit proof cannot substitute for this owner's missing proof.
+            mask = record['nzcv_live'] >> 4 if 'nzcv_live' in record else 0xF
+            pcs[owner][pc] = pcs[owner].get(pc, 0) | mask
+            transfer = record.get('transfer')
+            if transfer in {'dispatch_call', 'call_import'}:
+                resume = (pc + record['size']) & ~1
+                dispatch_calls[owner][resume] = dispatch_calls[owner].get(resume, 0) | mask
+            # Only these forms cannot generate a tail event. Unknown transfer
+            # forms remain in the union, and absent liveness stays fully live.
+            if transfer not in {'template', 'local', 'elided', 'return',
+                                'call', 'call_import', 'dispatch_call'}:
+                tails[owner] |= (mask if transfer in {
+                    'tail', 'tail_import', 'dispatch_jump_or_return', 'resume',
+                    'continuation', 'jump_table', 'local_subroutine_return'} else 0xF)
+
+    def contract(function_id):
+        if flags is None:
+            return SrObservationContract(fpscr_mask=fp_mask)
+        return SrObservationContract(fpscr_mask=fp_mask, entry_nzcv=entry_nzcv,
+                                     pc_nzcv=pcs.get(function_id, {}),
+                                     return_nzcv=returns.get(function_id, public),
+                                     public_nzcv=public,
+                                     dispatch_call_nzcv=dispatch_calls.get(function_id, {}),
+                                     tail_nzcv=tails.get(function_id, 0)
+                                         if function_id in pcs else None)
+    return contract
+
+
+def observation_contract_label(emit_library_dir: Path) -> str | None:
+    """Short declaration of the contracts an emission uses, for gate inputs."""
+    summary = read_json(Path(emit_library_dir) / 'emit-summary.json')
+    parts = []
+    if summary.get('fp_status_liveness', {}).get('contract') == 'cumulative-status-unobserved-v1':
+        parts.append('cumulative-status-unobserved-v1')
+    flags = summary.get('guest_optimizations', {}).get('flags')
+    if flags is not None:
+        parts.append(flags['contract'])
+        parts.append('callsite-flag-observation-v2')
+    return '+'.join(parts) or None
+
+
+def _apply_observation_contract(reference, target, contract):
+    """Clear unobservable bits identically on both sides before comparing."""
+    def events(result):
+        return tuple(replace(event, nzcv=event.nzcv & contract.event_nzcv(event))
+                     for event in result.events)
+    def final(result, mask):
+        return replace(result.final, nzcv=result.final.nzcv & mask,
+                       fpscr=result.final.fpscr & contract.fpscr_mask)
+    mask = contract.final_nzcv(reference)
+    return (replace(reference, events=events(reference), final=final(reference, mask)),
+            replace(target, events=events(target), final=final(target, mask)))
+
+
 def compare_function_results(
     reference: SrFunctionVectorResult,
     target: SrFunctionVectorResult,
     *,
-    batch: bytes | None = None,
+    batch: bytes | Callable[[], bytes] | None = None,
     source_isas: Mapping[int, str] | None = None,
     contract_usage: dict[str, int] | None = None,
+    observation: SrObservationContract | None = None,
 ) -> tuple[SrFunctionDifference, ...]:
+    if observation is not None:
+        reference, target = _apply_observation_contract(reference, target, observation)
     if reference.vector_index != target.vector_index:
         return (SrFunctionDifference(
             reference.vector_index, None, "vector_index",
@@ -644,19 +939,23 @@ def compare_function_results(
     )
     if batch is not None and any(item.field == 'final.memory_delta' for item in differences):
         from .sr_function_fault_contract import equivalent_store_abort_memory
-        if equivalent_store_abort_memory(batch, reference, target, source_isas=source_isas):
+        immutable_batch = batch() if callable(batch) else batch
+        if equivalent_store_abort_memory(immutable_batch, reference, target, source_isas=source_isas):
             if contract_usage is not None:
                 contract_usage['store_abort_memory_vectors'] = contract_usage.get('store_abort_memory_vectors',0)+1
             differences = [item for item in differences if item.field != 'final.memory_delta']
     return tuple(differences)
 
 
-def compare_function_batches(reference, target, *, batch=None, source_isas=None, contract_usage=None):
+def compare_function_batches(reference, target, *, batch=None, source_isas=None, contract_usage=None,
+                             observation=None):
     """Count exact differences under an optional source-bound abort contract."""
     count = int((reference.status, reference.vector_runs, reference.failure_vector_index,
                  len(reference.results)) != (target.status, target.vector_runs,
                  target.failure_vector_index, len(target.results)))
-    return count + sum(len(compare_function_results(a,b,batch=batch,source_isas=source_isas,contract_usage=contract_usage))
+    return count + sum(len(compare_function_results(a,b,batch=batch,source_isas=source_isas,
+                                                    contract_usage=contract_usage,
+                                                    observation=observation))
                        for a,b in zip(reference.results,target.results))
 
 
@@ -677,10 +976,15 @@ def select_stratified_pilot(
     *,
     count: int = 300,
 ) -> tuple[SrFunctionCandidate, ...]:
-    """Select a deterministic multi-shape pilot, then fill by exact-PC mass."""
+    """Select up to count deterministic multi-shape owners by exact-PC mass.
 
-    if not 1 <= count <= len(candidates):
+    A small predeclared repair cohort is its own complete canary. Keep the
+    same selection rule for planning and subsequent frozen-plan validation.
+    """
+
+    if type(count) is not int or count < 1 or not candidates:
         raise InputError("SR_FUNCTION_PILOT: requested count is invalid")
+    count = min(count, len(candidates))
     keys = [(item.library, item.function_id) for item in candidates]
     if len(keys) != len(set(keys)):
         raise InputError("SR_FUNCTION_PILOT: duplicate candidate")
@@ -725,6 +1029,40 @@ def select_stratified_pilot(
             if len(selected) == count:
                 break
     return tuple(sorted(selected, key=lambda item: (item.library, item.entry, item.function_id)))
+
+
+def synthetic_call_in_loop(packet):
+    """Select a source-proved call inside a backward branch's static span.
+
+    This is a canary shape, not a proof that the branch or call executes.
+    Selection depends on source facts and local labels, never owner names.
+    """
+    calls = sorted({row['branch_instruction_offset']
+        for row in (packet.get('extraction_evidence') or {}).get('direct_call_idioms', ())
+        if row.get('kind') in {'a32_mov_lr_pc_branch_call', 'a32_pc_to_lr_branch_call',
+                               'a32_mov_lr_pc_indirect_load_call'}
+        and type(row.get('branch_instruction_offset')) is int})
+    if not calls:
+        return False
+    branches = {'b', 'beq', 'bne', 'bcs', 'bhs', 'bcc', 'blo', 'bmi', 'bpl',
+                'bvs', 'bvc', 'bhi', 'bls', 'bge', 'blt', 'bgt', 'ble', 'bal', 'cbz', 'cbnz'}
+    for instruction in packet.get('instructions', ()):
+        operands, offset = instruction.get('operands', ()), instruction.get('offset')
+        if (str(instruction.get('mnemonic', '')).split('.')[0] not in branches
+                or type(offset) is not int or not operands):
+            continue
+        target = operands[-1]
+        label = str(target.get('label', ''))
+        if target.get('type') != 'target' or not label.startswith('.Lsrc_'):
+            continue
+        try:
+            lower = int(label[len('.Lsrc_'):], 16)
+        except ValueError:
+            continue
+        first = bisect_left(calls, lower)
+        if lower < offset and first < len(calls) and calls[first] <= offset:
+            return True
+    return False
 
 
 def load_function_candidates(
@@ -833,6 +1171,7 @@ def load_function_candidates(
                 and (pc, 2 if packet['source_isa'] == 'thumb' else 1) not in owner_entry_keys[function_id]
                 for pc in exact_pc_values[function_id] if pc != entry
             ),
+            has_synthetic_call_loop=synthetic_call_in_loop(packet),
         ))
     if packet_ids != set(entries) or packet_ids != set(pc_counts):
         raise InputError("SR_FUNCTION_CANDIDATES: B1 function sets do not match packets")
@@ -1022,7 +1361,7 @@ def validate_function_plan(
         or type(exact.get("denominator")) is not int or exact["denominator"] < numerator):
         raise InputError("SR_FUNCTION_PLAN: exact-PC declaration differs")
     if scope == "frozen_pilot":
-        if len(records) != 300 or summary.get("scope", "frozen_pilot") != scope:
+        if summary.get("scope", "frozen_pilot") != scope:
             raise InputError("SR_FUNCTION_PLAN: stratified pilot is incomplete")
         if promotion.get('affected_functions') is not None:
             from .sr_affected_functions import validate_affected_function_cohort
@@ -1036,6 +1375,10 @@ def validate_function_plan(
                     }
                     or summary.get('cohort', {}).get('functions') != len(affected)):
                 raise InputError('SR_FUNCTION_PLAN: affected canary membership differs')
+        elif len(records) != 300:
+            # Only an independently reconstructed affected cohort can justify
+            # a smaller pilot. Ordinary product pilots keep the existing gate.
+            raise InputError("SR_FUNCTION_PLAN: stratified pilot is incomplete")
     elif scope == 'affected_functions':
         from .sr_affected_functions import validate_affected_function_cohort
         affected = validate_affected_function_cohort(
@@ -1082,7 +1425,7 @@ def publish_d_tier(
         exact = exact_pc_gate.get("exact_pc", {})
         if (exact_pc_gate.get("decision") != "PASS" or exact_pc_gate.get("scope") != "all_s_tier"
             or exact_pc_gate.get("functions") != len(ordered)
-            or exact_pc_gate.get("canonical_evidence_identity") != stable_digest({"records": ordered})
+            or exact_pc_gate.get("canonical_evidence_identity") != canonical_evidence_identity(ordered)
             or type(exact.get("numerator")) is not int
             or not 0 < exact["numerator"] <= mapped_pcs
             or exact.get("denominator") != exact["numerator"]):
@@ -1104,6 +1447,17 @@ def publish_d_tier(
     }
     write_json(output_dir / "sr-b3-summary.json", summary)
     return summary
+
+
+# Wall-clock-bounded coverage search: the attempt count varies between runs
+# with identical selected inputs, coverage and results. Kept, not identity.
+CANONICAL_TIMING_FIELDS = frozenset({"coverage_rejected_inputs"})
+
+
+def canonical_evidence_identity(ordered) -> str:
+    return stable_digest({"records": [
+        {key: value for key, value in record.items() if key not in CANONICAL_TIMING_FIELDS}
+        for record in ordered]})
 
 
 def measure_function_campaign_exact_pc_gate(
@@ -1184,7 +1538,7 @@ def measure_function_campaign_exact_pc_gate(
         "exact_pc": {"numerator": len(pcs), "denominator": planned, "ratio": 1.0},
         "static_exact_pc": dict(plan_summary["pilot"]["exact_pc"]),
         "mapped_pc_copies": sum(int(item["exact_pcs"]) for item in ordered),
-        "canonical_evidence_identity": stable_digest({"records": ordered}),
+        "canonical_evidence_identity": canonical_evidence_identity(ordered),
     }
     if run_summary.get("input_contract") is not None:
         gate["input_contract"] = dict(run_summary["input_contract"])
@@ -1219,6 +1573,13 @@ def prerequisite_report(
 
 class SrFunctionTransportError(InputError):
     """No valid response was received; remote commit state may be unknown."""
+
+
+class SrFunctionJobResourceUnavailable(InputError):
+    """The worker could not admit native resources for an accepted job before
+    it produced a result (allocator, pipes or fork). Nothing was kept; a fresh
+    job of the same immutable batch is a scheduling retry, not reexecution of
+    an observed result."""
 
 
 class SrFunctionJobMissing(InputError):
@@ -1286,6 +1647,71 @@ def function_result_cache_key(batch_identity, capability_identity, *, kernel_gua
     return stable_digest(binding)
 
 
+class ResultAcknowledgements:
+    """Bound leased result releases after their bytes have been validated and saved.
+
+    Only small request bindings enter this queue. Errors remain fatal, and a
+    drain is required before campaign success or another process fork.
+    """
+    def __init__(self, acknowledge, capacity):
+        if type(capacity) is not int or not 1 <= capacity <= 64:
+            raise InputError('SR_FUNCTION_CLIENT: invalid acknowledgment capacity')
+        self.acknowledge, self.capacity = acknowledge, capacity
+        self.condition = threading.Condition()
+        self.pending = 0
+        self.submitted = self.completed = self.peak_pending = 0
+        self.failure = None
+        self.closed = False
+        # Four channels fit the worker's native-worker-plus-four
+        # persistent HTTP allowance. Two release threads can themselves become
+        # the bottleneck when short jobs finish together.
+        self.executor = ThreadPoolExecutor(max_workers=min(4, capacity),
+                                           thread_name_prefix='sr-result-ack')
+
+    def check(self):
+        with self.condition:
+            if self.failure is not None:
+                raise self.failure
+
+    def submit(self, job, binding):
+        with self.condition:
+            while self.pending >= self.capacity and self.failure is None and not self.closed:
+                self.condition.wait()
+            if self.failure is not None:
+                raise self.failure
+            if self.closed:
+                raise InputError('SR_FUNCTION_CLIENT: acknowledgments already drained')
+            future = self.executor.submit(self.acknowledge, job, binding)
+            self.pending += 1
+            self.submitted += 1
+            self.peak_pending = max(self.peak_pending, self.pending)
+        # A fast future can invoke its callback immediately; register outside
+        # the condition lock so completion never deadlocks the submitting thread.
+        future.add_done_callback(self._completed)
+
+    def _completed(self, future):
+        failure = future.exception()
+        with self.condition:
+            self.pending -= 1
+            self.completed += 1
+            if self.failure is None and failure is not None:
+                self.failure = failure
+            self.condition.notify_all()
+
+    def drain(self):
+        with self.condition:
+            self.closed = True
+            self.condition.notify_all()
+        self.executor.shutdown(wait=True)
+        self.check()
+
+    def snapshot(self):
+        with self.condition:
+            return dict(pending=self.pending, submitted=self.submitted,
+                        completed=self.completed, peak_pending=self.peak_pending,
+                        failed=int(self.failure is not None))
+
+
 class SrFunctionHttpClient:
     """Authenticated B3 source runner using one blocking wait, never polling."""
 
@@ -1296,6 +1722,9 @@ class SrFunctionHttpClient:
     # A lost session is handled separately using an identical isolated input
     # and a freshly checked semantic contract. Native failures still stop.
     TRANSPORT_ATTEMPTS = 480
+    # With nothing of ours on the worker it has reclaimed all idle memory;
+    # what remains are admission leases of abandoned requests (60 s).
+    CAPACITY_ALONE_WAIT_SECONDS = 120.0
     UPLOAD_CHUNK_BYTES = 256 * 1024
 
     def __init__(
@@ -1305,7 +1734,7 @@ class SrFunctionHttpClient:
         cache_dir: Path,
         *,
         cache_read_policy: str = "reuse",
-        cache_max_bytes: int = 512 * 1024**2,
+        cache_max_bytes: int | None = None,
         cache_reserve_bytes: int = 1024 * 1024**2,
         control_timeout_seconds: float = 3.0,
         fault_source_isas: Mapping[int, str] | None = None,
@@ -1318,7 +1747,8 @@ class SrFunctionHttpClient:
             raise InputError('SR_FUNCTION_CLIENT: control timeout must be 1..60 seconds')
         self.fault_source_isas = dict(fault_source_isas or {})
         self.control_timeout_seconds = float(control_timeout_seconds)
-        self.endpoint = endpoint.rstrip("/")
+        from .sr_http_transport import worker_endpoint
+        self.endpoint = worker_endpoint(endpoint)
         self.token = token
         self.cache_dir = cache_dir.resolve()
         self.cache_read_policy = cache_read_policy
@@ -1331,6 +1761,10 @@ class SrFunctionHttpClient:
         # Bound that pressure independently of native execution concurrency.
         self._artifact_upload_slots = threading.BoundedSemaphore(2)
         self._artifact_base = None
+        self._resident_artifacts = OrderedDict()
+        self._artifact_routes = Counter()
+        self._artifact_preparation_seconds = 0.0
+        self._artifact_admission_wait_seconds = 0.0
         self._http_metrics_lock = threading.Lock()
         self._http_metrics = {}
         self._active_function_jobs = set()
@@ -1389,18 +1823,44 @@ class SrFunctionHttpClient:
         ADDRESS_BUSY is an empty, pre-execution reservation failure. Preserve
         its rejected bytes and retry the identical batch in a fresh job only.
         """
+        self.check_result_acknowledgements()
         if recover_missing_job and not force_fresh:
             raise InputError('SR_FUNCTION_CLIENT: missing-job recovery requires fresh execution')
         missing_recoveries = 0
         address_recoveries = 0
+        resource_recoveries = 0
+        resource_deadline = resource_progress = None
         started = time.monotonic()
         while True:
             session_generation = self.capabilities.get('worker_session_generation')
             try:
                 value, hit, seconds = self._execute_once(batch, run_label=run_label,
                     progress_callback=progress_callback, raw_result=raw_result,
-                    force_fresh=force_fresh or address_recoveries > 0 or missing_recoveries > 0,
+                    force_fresh=(force_fresh or address_recoveries > 0 or missing_recoveries > 0
+                                 or resource_recoveries > 0),
                     max_wall_time_ms=max_wall_time_ms)
+            except SrFunctionJobResourceUnavailable:
+                # Same contract as an admission rejection: lower concurrency and
+                # retry freshly while other jobs can release memory; any worker
+                # completion restarts the window. Alone, the worker has already
+                # reclaimed all idle memory, so only short leases can still free.
+                admission = getattr(self, '_remote_admission', None)
+                busy = admission.pressure() if admission is not None else False
+                marker = admission.progress_marker() if admission is not None else None
+                now = time.monotonic()
+                if resource_deadline is None or marker != resource_progress:
+                    resource_progress = marker
+                    resource_deadline = now + (getattr(self, 'capacity_busy_wait_seconds', 330.0)
+                                               if busy else self.CAPACITY_ALONE_WAIT_SECONDS)
+                if now >= resource_deadline:
+                    raise
+                resource_recoveries += 1
+                delay = min(2 ** min(resource_recoveries - 1, 3), 8)
+                print('sr-function-resource recovery=%d fresh_execution=true backoff_seconds=%d' % (
+                    resource_recoveries, delay), flush=True)
+                if self._campaign_stopped.wait(delay):
+                    raise SrFunctionTransportError('SR_FUNCTION_CLIENT: campaign stopped')
+                continue
             except (SrFunctionJobMissing, SrFunctionSessionChanged) as failure:
                 if missing_recoveries == 2:
                     raise
@@ -1441,6 +1901,10 @@ class SrFunctionHttpClient:
                     or old_contract != new_contract):
                 raise InputError('SR_FUNCTION_CLIENT: worker execution contract changed during recovery')
             self.capabilities = current
+            if generation != previous_generation:
+                with self._artifact_base_lock:
+                    self._artifact_base = None
+                    getattr(self, '_resident_artifacts', {}).clear()
             return generation != previous_generation
 
     def _execute_once(
@@ -1492,8 +1956,9 @@ class SrFunctionHttpClient:
         cache_key = function_result_cache_key(artifact_identity,
             self.capabilities.get('capability_identity'), kernel_guards=kernel_guards)
         cache_path = self.cache_dir / "accepted" / cache_key[:2] / cache_key
+        from .sr_work_cache import read_cache_bytes
         if policy == "reuse" and cache_path.is_file():
-            raw = cache_path.read_bytes()
+            raw = read_cache_bytes(cache_path)
             result = parse_function_output(raw)
             if result.status != SR_FUNCTION_OK:
                 raise InputError("SR_FUNCTION_CLIENT: accepted cache contains a rejected result")
@@ -1507,7 +1972,9 @@ class SrFunctionHttpClient:
         _fn_progress(progress_callback, phase="upload", progress=0.0, completed=0, total=len(batch))
         leased = self.capabilities.get('function_transport',{}).get('artifact_admission_lease_version') == 1
         admission_nonce = submission_label if leased else None
-        self._upload_artifact(batch, artifact_identity, progress_callback,admission_nonce=admission_nonce)
+        combined = leased and self.capabilities.get('function_transport',{}).get('combined_submission_version') == 1
+        if not combined:
+            self._upload_artifact(batch, artifact_identity, progress_callback,admission_nonce=admission_nonce)
         uploaded = time.monotonic()
         upload_seconds = uploaded-started
         body: dict[str, Any] = {
@@ -1540,9 +2007,14 @@ class SrFunctionHttpClient:
         body["request_identity"] = stable_digest(body)
         for attempt in range(3):
             try:
-                submission = self._request_recoverable("POST", "/v1/sr-function/jobs", body)
+                if combined:
+                    admission_started = time.monotonic()
+                    submission = self._submit_function_artifact(batch, artifact_identity, body)
+                    upload_seconds += time.monotonic() - admission_started
+                else:
+                    submission = self._request_recoverable("POST", "/v1/sr-function/jobs", body)
                 break
-            except SrFunctionArtifactMissing:
+            except (SrFunctionArtifactMissing, SrFunctionArtifactBaseUnavailable):
                 if attempt == 2:
                     raise
                 # This rejection proves no job was created. Reconstruct only
@@ -1550,6 +2022,12 @@ class SrFunctionHttpClient:
                 recovery_upload_started = time.monotonic()
                 self._upload_artifact(batch,artifact_identity,progress_callback,admission_nonce=admission_nonce)
                 upload_seconds += time.monotonic()-recovery_upload_started
+            except SrFunctionSessionChanged as failure:
+                # A peer can refresh capabilities while this request is in
+                # flight. Recovery must compare the session bound to these
+                # submitted bytes, including binary combined submissions.
+                failure.worker_session_generation = body['worker_session_generation']
+                raise
         job_id = submission.get("job_id")
         if (
             submission.get("request_identity") != body["request_identity"]
@@ -1557,71 +2035,92 @@ class SrFunctionHttpClient:
             or not job_id
         ):
             raise InputError("SR_FUNCTION_CLIENT: job submission binding is invalid")
-        _fn_progress(progress_callback, phase="device", progress=50.0, completed=0, total=1)
+        admission = getattr(self, '_remote_admission', None)
+        if admission is not None:
+            admission.started()
+        recovered = False
         try:
-            terminal = self._wait_for_function_job(
-                "POST",
-                f"/v1/sr-function/jobs/{job_id}/wait",
-                {"timeout_ms": body["limits"]["max_wall_time_ms"] + 5000},
-                timeout=(body["limits"]["max_wall_time_ms"] + 15_000) / 1000,
-            )
-        except SrFunctionJobMissing as failure:
-            failure.worker_session_generation = body['worker_session_generation']
-            raise
-        if (
-            terminal.get("request_identity") != body["request_identity"]
-            or terminal.get("job_id") != job_id
-            or terminal.get("status") != "completed"
-            or not (isinstance(terminal.get("output_hex"), str)
-                    or isinstance(terminal.get("output_binary"), bytes))
-        ):
-            reason = terminal.get("reason_code", "FUNCTION_JOB_FAILED")
-            raise InputError(f"SR_FUNCTION_CLIENT: job did not complete: {reason}")
-        try:
-            raw = terminal.get("output_binary")
-            if raw is None:
-                raw = bytes.fromhex(terminal["output_hex"])
-        except ValueError as failure:
-            raise InputError("SR_FUNCTION_CLIENT: result encoding is invalid") from failure
-        if terminal.get("output_bytes") != len(raw) or len(raw) > native_output_limit:
-            raise InputError("SR_FUNCTION_CLIENT: result size binding is invalid")
-        try:
-            result = parse_function_output(raw)
-            if result.status == SR_FUNCTION_ADDRESS_BUSY and (
-                    len(raw) != SR_FUNCTION_OUTPUT_HEADER_BYTES or result.vector_runs != 0
-                    or result.results or result.failure_vector_index != 0):
-                raise InputError('SR_FUNCTION_CLIENT: address-busy result contains execution state')
+            _fn_progress(progress_callback, phase="device", progress=50.0, completed=0, total=1)
+            try:
+                terminal = self._wait_for_function_job(
+                    "POST",
+                    f"/v1/sr-function/jobs/{job_id}/wait",
+                    {"timeout_ms": body["limits"]["max_wall_time_ms"] + 5000},
+                    timeout=(body["limits"]["max_wall_time_ms"] + 15_000) / 1000,
+                )
+            except SrFunctionJobMissing as failure:
+                failure.worker_session_generation = body['worker_session_generation']
+                raise
+            if (
+                terminal.get("request_identity") != body["request_identity"]
+                or terminal.get("job_id") != job_id
+                or terminal.get("status") != "completed"
+                or not (isinstance(terminal.get("output_hex"), str)
+                        or isinstance(terminal.get("output_binary"), bytes))
+            ):
+                reason = terminal.get("reason_code", "FUNCTION_JOB_FAILED")
+                if reason == 'RESOURCE_LIMIT':
+                    if recovery_lease:
+                        # Free the failed job's retention slot before a retry.
+                        self._acknowledge_result(job_id, dict(
+                            request_identity=body['request_identity'],
+                            result_recovery_nonce=submission_label))
+                    raise SrFunctionJobResourceUnavailable(
+                        'SR_FUNCTION_CLIENT: worker native resources unavailable for job: '
+                        f'{terminal.get("short_label")}')
+                raise InputError(f"SR_FUNCTION_CLIENT: job did not complete: {reason}")
+            try:
+                raw = terminal.get("output_binary")
+                if raw is None:
+                    raw = bytes.fromhex(terminal["output_hex"])
+            except ValueError as failure:
+                raise InputError("SR_FUNCTION_CLIENT: result encoding is invalid") from failure
+            if terminal.get("output_bytes") != len(raw) or len(raw) > native_output_limit:
+                raise InputError("SR_FUNCTION_CLIENT: result size binding is invalid")
+            try:
+                result = parse_function_output(raw)
+                if result.status == SR_FUNCTION_ADDRESS_BUSY and (
+                        len(raw) != SR_FUNCTION_OUTPUT_HEADER_BYTES or result.vector_runs != 0
+                        or result.results or result.failure_vector_index != 0):
+                    raise InputError('SR_FUNCTION_CLIENT: address-busy result contains execution state')
+                if result.status == SR_FUNCTION_OK:
+                    self._validate_completed_batch(result, header)
+            except InputError:
+                _preserve_rejected_result(self.cache_dir, cache_key, raw)
+                raise
             if result.status == SR_FUNCTION_OK:
-                self._validate_completed_batch(result, header)
-        except InputError:
-            _preserve_rejected_result(self.cache_dir, cache_key, raw)
-            raise
-        if result.status == SR_FUNCTION_OK:
-            self._observe_cache_sample(cache_key,len(raw))
-            store = getattr(self, 'cache_store', None)
-            publication = store.publish(cache_path, raw) if store is not None else (
-                'stored' if _atomic_bytes_once(cache_path, raw) else 'exists')
-            if publication == 'exists':
-                try:
-                    cached = parse_function_output(cache_path.read_bytes())
-                except (OSError, InputError) as failure:
-                    _preserve_rejected_result(self.cache_dir, cache_key, raw)
-                    raise InputError(
-                        "SR_FUNCTION_CLIENT: accepted cache entry is unreadable"
-                    ) from failure
-                if not function_cache_results_equivalent(cached, result, batch=batch,
-                        source_isas=getattr(self, "fault_source_isas", None)):
-                    _preserve_rejected_result(self.cache_dir, cache_key, raw)
-                    raise InputError(
-                        "SR_FUNCTION_CLIENT: fresh replay differs from accepted cache"
-                    )
-        else:
-            _preserve_rejected_result(self.cache_dir, cache_key, raw)
-        if recovery_lease:
-            acknowledged = self._request_recoverable('POST',f'/v1/sr-function/jobs/{job_id}/ack',
-                dict(request_identity=body['request_identity'],result_recovery_nonce=submission_label))
-            if acknowledged.get('state') not in ('acknowledged','absent'):
-                raise InputError('SR_FUNCTION_CLIENT: result recovery acknowledgment differs')
+                self._observe_cache_sample(cache_key,len(raw))
+                store = getattr(self, 'cache_store', None)
+                publication = store.publish(cache_path, raw) if store is not None else (
+                    'stored' if _atomic_bytes_once(cache_path, raw) else 'exists')
+                if publication == 'exists':
+                    try:
+                        cached = parse_function_output(read_cache_bytes(cache_path))
+                    except (OSError, InputError) as failure:
+                        _preserve_rejected_result(self.cache_dir, cache_key, raw)
+                        raise InputError(
+                            "SR_FUNCTION_CLIENT: accepted cache entry is unreadable"
+                        ) from failure
+                    if not function_cache_results_equivalent(cached, result, batch=batch,
+                            source_isas=getattr(self, "fault_source_isas", None)):
+                        _preserve_rejected_result(self.cache_dir, cache_key, raw)
+                        raise InputError(
+                            "SR_FUNCTION_CLIENT: fresh replay differs from accepted cache"
+                        )
+            else:
+                _preserve_rejected_result(self.cache_dir, cache_key, raw)
+            if recovery_lease:
+                binding = dict(request_identity=body['request_identity'],
+                               result_recovery_nonce=submission_label)
+                acknowledger = getattr(self, '_result_acknowledger', None)
+                if acknowledger is None:
+                    self._acknowledge_result(job_id, binding)
+                else:
+                    acknowledger.submit(job_id, binding)
+            recovered = True
+        finally:
+            if admission is not None:
+                admission.finished(recovered)
         finished = time.monotonic()
         _fn_progress(progress_callback, phase="complete", progress=100.0, completed=1, total=1,
                      upload_seconds=upload_seconds,
@@ -1629,6 +2128,59 @@ class SrFunctionHttpClient:
                      worker_queue_ms=terminal.get('queue_wait_ms'),
                      worker_child_ms=terminal.get('wall_time_ms'))
         return raw if raw_result else result, False, time.monotonic() - started
+
+    def _acknowledge_result(self, job, binding):
+        acknowledged = self._request_recoverable('POST', f'/v1/sr-function/jobs/{job}/ack', binding)
+        if acknowledged.get('state') not in ('acknowledged', 'absent'):
+            raise InputError('SR_FUNCTION_CLIENT: result recovery acknowledgment differs')
+
+    def enable_remote_admission(self, maximum: int) -> RemoteAdmissionLimit:
+        """Bound concurrent remote jobs adaptively for one broker; idempotent."""
+        admission = getattr(self, '_remote_admission', None)
+        if admission is None or admission.maximum != maximum:
+            admission = self._remote_admission = RemoteAdmissionLimit(maximum)
+        return admission
+
+    def remote_admission_snapshot(self) -> dict[str, int]:
+        admission = getattr(self, '_remote_admission', None)
+        return {} if admission is None else admission.snapshot()
+
+    def start_result_acknowledgements(self, capacity):
+        if self.capabilities.get('function_transport', {}).get('result_recovery_lease_version') != 1:
+            return  # Older workers keep their synchronous retention contract.
+        if getattr(self, '_result_acknowledger', None) is not None:
+            raise InputError('SR_FUNCTION_CLIENT: acknowledgments already running')
+        self._result_acknowledger = ResultAcknowledgements(self._acknowledge_result, capacity)
+
+    def check_result_acknowledgements(self):
+        acknowledger = getattr(self, '_result_acknowledger', None)
+        if acknowledger is not None:
+            acknowledger.check()
+
+    def finish_result_acknowledgements(self):
+        acknowledger = getattr(self, '_result_acknowledger', None)
+        if acknowledger is not None:
+            try:
+                acknowledger.drain()
+            finally:
+                totals = getattr(self, '_result_ack_totals', Counter())
+                snapshot = acknowledger.snapshot()
+                for name in ('submitted', 'completed', 'failed'):
+                    totals[name] += snapshot[name]
+                totals['peak_pending'] = max(totals['peak_pending'], snapshot['peak_pending'])
+                self._result_ack_totals = totals
+                self._result_acknowledger = None
+
+    def result_acknowledgement_snapshot(self):
+        totals = dict(pending=0, submitted=0, completed=0, failed=0, peak_pending=0)
+        totals.update(getattr(self, '_result_ack_totals', {}))
+        acknowledger = getattr(self, '_result_acknowledger', None)
+        if acknowledger is not None:
+            snapshot = acknowledger.snapshot()
+            for name in ('pending', 'submitted', 'completed', 'failed'):
+                totals[name] += snapshot[name]
+            totals['peak_pending'] = max(totals['peak_pending'], snapshot['peak_pending'])
+        return totals
 
     def _wait_for_function_job(self, method, path, value, *, timeout):
         jobs = getattr(self, '_active_function_jobs', None)
@@ -1690,6 +2242,109 @@ class SrFunctionHttpClient:
         ):
             raise InputError("SR_FUNCTION_CLIENT: successful result is not the complete requested batch")
 
+    def _artifact_transfer(self, batch, identity, limit):
+        started = time.monotonic()
+        with self._artifact_base_lock:
+            base = self._artifact_base
+        preparer = getattr(self, 'artifact_preparer', None)
+        prefix = None if base is None else (
+            preparer.copy_prefix(batch, base) if preparer is not None else
+            _function_artifact_copy_prefix(batch, base))
+        transfer = None
+        if prefix is None or prefix[0] > limit:
+            route = 'full_upload'
+        elif self.capabilities.get('function_transport',{}).get('artifact_patch_version') == 1:
+            from .sr_function_transport import encode_artifact_patch
+            patch = (preparer.patch(batch, identity, base, prefix) if preparer is not None else
+                     encode_artifact_patch(batch,identity,base,prefix))
+            if patch is not None and len(patch) <= limit:
+                transfer = '/v1/sr-function/artifacts/patch', patch
+            route = 'metadata_patch' if transfer is not None else 'prefix_copy'
+        else:
+            route = 'prefix_copy'
+        if route == 'prefix_copy':
+            prefix_size, base_offset = prefix
+            transfer = '/v1/sr-function/artifacts/copy', _ARTIFACT_COPY.pack(b'SRCOPY1\0',
+                bytes.fromhex(identity),bytes.fromhex(base[0]),base_offset,prefix_size,len(batch)) + batch[:prefix_size]
+        with self._artifact_base_lock:
+            if hasattr(self, '_artifact_routes'):
+                self._artifact_routes[route] += 1
+                self._artifact_preparation_seconds += time.monotonic() - started
+        return transfer
+
+    def artifact_snapshot(self):
+        with self._artifact_base_lock:
+            return dict(backend='cpp' if getattr(self, 'artifact_preparer', None) is not None else 'python',
+                        routes=dict(self._artifact_routes),
+                        preparation_seconds=self._artifact_preparation_seconds,
+                        admission_wait_seconds=getattr(self, '_artifact_admission_wait_seconds', 0.0))
+
+    def _retain_artifact_base(self, batch, identity):
+        resident = getattr(self, '_resident_artifacts', None)
+        if resident is not None:
+            with self._artifact_base_lock:
+                resident[identity] = None
+                resident.move_to_end(identity)
+                while len(resident) > 64:
+                    resident.popitem(last=False)
+        if self.capabilities.get('function_transport',{}).get('artifact_copy_version') == 1:
+            content_offset = _INPUT_HEADER.unpack_from(batch)[21]
+            if 128 <= content_offset <= len(batch):
+                with self._artifact_base_lock:
+                    self._artifact_base = (identity,batch,content_offset)
+
+    def _submit_function_artifact(self, batch, identity, body):
+        from .sr_function_transport import encode_submission
+        with self._artifact_base_lock:
+            resident = identity in getattr(self, '_resident_artifacts', ())
+            if resident:
+                self._artifact_routes['resident_reference'] += 1
+        # Identity-only submissions allocate no image in the Android parent.
+        # They must not queue behind the two expensive reconstruction permits.
+        # The envelope endpoint begins an upload BEFORE noticing absent bytes:
+        # use jobs directly so a stale hint cannot allocate an empty image.
+        if resident:
+            if self._campaign_stopped.is_set():
+                raise SrFunctionTransportError('SR_FUNCTION_CLIENT: campaign stopped')
+            try:
+                submission = self._request_recoverable('POST', '/v1/sr-function/jobs', body)
+            except SrFunctionArtifactMissing:
+                # This rejection created no job. Drop the stale hint and
+                # reconstruct the same artifact with the same request binding.
+                with self._artifact_base_lock:
+                    getattr(self, '_resident_artifacts', {}).pop(identity, None)
+                    if self._artifact_base is not None and self._artifact_base[0] == identity:
+                        self._artifact_base = None
+            else:
+                self._retain_artifact_base(batch, identity)
+                return submission
+        while not self._artifact_upload_slots.acquire(timeout=0.5):
+            if self._campaign_stopped.is_set():
+                raise SrFunctionTransportError('SR_FUNCTION_CLIENT: campaign stopped')
+        try:
+            if self._campaign_stopped.is_set():
+                raise SrFunctionTransportError('SR_FUNCTION_CLIENT: campaign stopped')
+            limit = self.capabilities['artifact_upload'].get('max_chunk_bytes')
+            if type(limit) is not int or not 1 <= limit <= 3 * 1024 * 1024:
+                raise InputError('SR_FUNCTION_CLIENT: upload chunk capability is invalid')
+            transfer = self._artifact_transfer(batch,identity,limit)
+            request = json.dumps(body,ensure_ascii=True,sort_keys=True,separators=(',',':')).encode('ascii')
+            if transfer is None:
+                # The combined endpoint cannot carry a full image. Starting
+                # an empty envelope would allocate an upload, reject it, and
+                # require an extra round trip before the same full upload.
+                self._upload_artifact_admitted(batch, identity, None,
+                    admission_nonce=body.get('artifact_admission_nonce'))
+                submission = self._request_recoverable('POST', '/v1/sr-function/jobs', body)
+            else:
+                submission = self._request_recoverable('POST','/v1/sr-function/submissions',
+                    encode_submission(request, transfer[1]),
+                    timeout=max(self.control_timeout_seconds,20.0))
+            self._retain_artifact_base(batch,identity)
+            return submission
+        finally:
+            self._artifact_upload_slots.release()
+
     def _upload_artifact(
         self,
         batch: bytes,
@@ -1735,16 +2390,12 @@ class SrFunctionHttpClient:
         while next_offset < len(batch):
             transport = self.capabilities.get('function_transport', {})
             if next_offset == 0 and transport.get('artifact_copy_version') == 1:
-                with self._artifact_base_lock:
-                    base = self._artifact_base
-                prefix = None if base is None else _function_artifact_copy_prefix(batch, base)
-                if prefix is not None and prefix[0] <= copy_prefix_limit:
-                    prefix_size, base_offset = prefix
-                    payload = _ARTIFACT_COPY.pack(b'SRCOPY1\0', bytes.fromhex(identity),
-                        bytes.fromhex(base[0]),base_offset,prefix_size,len(batch)) + batch[:prefix_size]
+                transfer = self._artifact_transfer(batch,identity,copy_prefix_limit)
+                if transfer is not None:
+                    path, payload = transfer
                     for attempt in range(self.TRANSPORT_ATTEMPTS):
                         try:
-                            state = self._request('POST','/v1/sr-function/artifacts/copy',payload)
+                            state = self._request('POST',path,payload)
                         except SrFunctionArtifactBaseUnavailable:
                             break  # Same exact artifact, use the existing full-upload contract.
                         except SrFunctionTransportError:
@@ -1807,11 +2458,7 @@ class SrFunctionHttpClient:
                 completed=next_offset,
                 total=len(batch),
             )
-        if self.capabilities.get('function_transport',{}).get('artifact_copy_version') == 1:
-            content_offset = _INPUT_HEADER.unpack_from(batch)[21]
-            if 128 <= content_offset <= len(batch):
-                with self._artifact_base_lock:
-                    self._artifact_base = (identity,batch,content_offset)
+        self._retain_artifact_base(batch,identity)
         if state.get("state") != "complete":
             raise InputError("SR_FUNCTION_CLIENT: artifact upload is incomplete")
 
@@ -1831,7 +2478,9 @@ class SrFunctionHttpClient:
         """Retry only protocol-proved idempotent operations, never reexecution.
 
         The same submission bytes name the same retained job. Wait reads that
-        job's immutable result. HTTP/protocol/native failures are not retried.
+        job's immutable result. Only exact, pre-allocation artifact capacity
+        rejections receive a separate 30-second backpressure budget. Other
+        HTTP/protocol/native failures are not retried.
         A restarted worker rejects the original session binding. Only execute()
         may validate unchanged capabilities and start a fresh isolated job.
         """
@@ -1839,6 +2488,7 @@ class SrFunctionHttpClient:
             method == "GET" and path in {"/v1/sr-function/capabilities", "/v1/sr-worker/scheduling"}
             or method == "POST" and path in {
                 "/v1/sr-function/artifacts/begin", "/v1/sr-function/jobs",
+                "/v1/sr-function/submissions",
                 "/v1/sr-worker/scheduling",
             }
             or method == "POST" and path.startswith("/v1/sr-function/jobs/")
@@ -1847,7 +2497,12 @@ class SrFunctionHttpClient:
             raise InputError("SR_FUNCTION_CLIENT: operation has no recovery contract")
         if timeout is None:
             timeout = getattr(self,'control_timeout_seconds',3.0)
-        for attempt in range(self.TRANSPORT_ATTEMPTS):
+        attempt = 0
+        capacity_deadline = None
+        capacity_attempt = 0
+        capacity_progress = None
+        capacity_alone = None
+        while attempt < self.TRANSPORT_ATTEMPTS:
             stopped = getattr(self, '_campaign_stopped', None)
             if stopped is not None and stopped.is_set():
                 raise SrFunctionTransportError('SR_FUNCTION_CLIENT: campaign stopped')
@@ -1856,10 +2511,52 @@ class SrFunctionHttpClient:
                 # wait/read deadline. A lost SYN must not occupy a slot for 315s.
                 dial = min(getattr(self,'control_timeout_seconds',3.0)*2**attempt,30.0)
                 return self._request(method, path, value, timeout=timeout,connect_timeout=dial)
+            except SrFunctionArtifactCapacityUnavailable:
+                if method != 'POST' or not _heap_admission_path(path):
+                    raise
+                now = time.monotonic()
+                admission = getattr(self, '_remote_admission', None)
+                if admission is not None and admission.pressure():
+                    # Lower concurrency and wait while jobs on the worker can
+                    # release memory; any completion restarts the wait.
+                    marker = admission.progress_marker()
+                    if marker != capacity_progress or capacity_deadline is None:
+                        capacity_progress = marker
+                        capacity_deadline = now + getattr(self, 'capacity_busy_wait_seconds', 330.0)
+                    capacity_alone = None
+                else:
+                    # Nothing else on the worker can free memory: bounded wait
+                    # for retained results/leases to expire, then fail.
+                    if capacity_alone is None:
+                        capacity_alone = now
+                    alone_deadline = capacity_alone + self.CAPACITY_ALONE_WAIT_SECONDS
+                    capacity_deadline = (alone_deadline if capacity_deadline is None
+                                         else min(capacity_deadline, alone_deadline))
+                remaining = capacity_deadline - now
+                if remaining <= 0:
+                    raise SrFunctionArtifactCapacityUnavailable(
+                        'SR_FUNCTION_CLIENT: worker memory admission did not recover '
+                        f'(limit={admission.current() if admission else "fixed"}, '
+                        f'on_worker={admission.on_worker if admission else "unknown"}); '
+                        'the worker rejected this job after reclaiming its idle memory')
+                delay = min(0.05 * 2**min(capacity_attempt, 4), 0.5, remaining)
+                capacity_attempt += 1
+                if stopped is not None:
+                    if stopped.wait(delay):
+                        raise SrFunctionTransportError('SR_FUNCTION_CLIENT: campaign stopped during admission')
+                else:
+                    time.sleep(delay)
+                lock = getattr(self, '_artifact_base_lock', None)
+                if lock is not None and hasattr(self, '_artifact_routes'):
+                    with lock:
+                        self._artifact_routes['admission_waits'] += 1
+                        self._artifact_admission_wait_seconds = getattr(
+                            self, '_artifact_admission_wait_seconds', 0.0) + time.monotonic() - now
             except SrFunctionTransportError:
                 if attempt == self.TRANSPORT_ATTEMPTS - 1:
                     raise
                 self._transport_recovery(path.rsplit("/", 1)[-1], attempt + 1)
+                attempt += 1
         raise AssertionError("unreachable")
 
     def _request(
@@ -1960,22 +2657,33 @@ class SrFunctionHttpClient:
             error_body = failure.read(8193)
             label = error_body.decode("utf-8", "replace")[:160]
             try:
-                reason = json.loads(error_body).get('reason_code') if len(error_body) <= 8192 else None
+                error_record = json.loads(error_body) if len(error_body) <= 8192 else {}
+                reason = error_record.get('reason_code')
             except (ValueError,AttributeError):
+                error_record = {}
                 reason = None
+            artifact_pressure = path in ('/v1/sr-function/submissions', '/v1/sr-function/artifacts/begin') and error_record.get('short_label') in (
+                'function artifact retention capacity is full', 'function artifact exceeds parent heap headroom')
+            heap_pressure = (_heap_admission_path(path)
+                and error_record.get('short_label') in WORKER_MEMORY_PRESSURE_LABELS)
+            if method == 'POST' and reason == 'RESOURCE_LIMIT' and (artifact_pressure or heap_pressure):
+                raise SrFunctionArtifactCapacityUnavailable(
+                    'SR_FUNCTION_CLIENT: artifact admission capacity unavailable') from failure
             if (path.startswith('/v1/sr-function/jobs/') and path.endswith('/wait')
                     and reason == 'JOB_NOT_FOUND'):
                 raise SrFunctionJobMissing(
                     'SR_FUNCTION_CLIENT: submitted function job was not retained') from failure
-            if path == '/v1/sr-function/jobs' and reason == 'CAPABILITY_CHANGED':
+            if path in ('/v1/sr-function/jobs','/v1/sr-function/submissions') and reason == 'CAPABILITY_CHANGED':
                 changed = SrFunctionSessionChanged(
                     'SR_FUNCTION_CLIENT: submission worker session is no longer live')
-                changed.worker_session_generation = value.get('worker_session_generation')
+                if isinstance(value, dict):
+                    changed.worker_session_generation = value.get('worker_session_generation')
                 raise changed from failure
-            if path in ('/v1/sr-function/artifacts/copy','/v1/sr-function/jobs'):
+            if path in ('/v1/sr-function/artifacts/copy','/v1/sr-function/artifacts/patch',
+                        '/v1/sr-function/jobs','/v1/sr-function/submissions'):
                 if reason == 'ARTIFACT_BASE_REQUIRED':
                     raise SrFunctionArtifactBaseUnavailable('retained artifact base unavailable') from failure
-                if path.endswith('/jobs') and reason == 'ARTIFACT_BYTES_REQUIRED':
+                if path.endswith(('/jobs','/submissions')) and reason == 'ARTIFACT_BYTES_REQUIRED':
                     raise SrFunctionArtifactMissing('retained batch artifact unavailable') from failure
             raise InputError(
                 f"SR_FUNCTION_CLIENT: {method} {path} failed with HTTP {failure.code}: {label}"

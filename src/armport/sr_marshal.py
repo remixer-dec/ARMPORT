@@ -9,6 +9,7 @@ artifact preserves the D2 cache identity while making D4 coverage auditable.
 from __future__ import annotations
 
 import copy
+import os
 import shutil
 import subprocess
 from collections.abc import Mapping
@@ -19,7 +20,11 @@ from elftools.elf.elffile import ELFFile
 
 from .errors import InputError, ToolchainError
 from .io import read_json, stable_digest, write_json
-from .sr_boundary import PROTOTYPES, load_boundary_ledger
+from .sr_boundary import PROTOTYPES, load_boundary_ledger, _parameter_class, _return_class
+from .sr_atomic_abi import LEGACY_ATOMICS
+from .sr_cxx_abi import CXX_ALLOCATIONS
+from .sr_libc_abi import DIRECTORY_LIBC, NATIVE_LIBC_CONTRACTS, STDIO_OWNED, ZLIB_CONTRACTS, ZLIB_STREAMS, ZLIB_GZIP
+from .sr_gl_abi import GL_OWNED_POINTERS
 from .sr_thunkgen import _direct_c, _gl_preserves_errno, _guest_slot, load_thunk_plan, marshal_overlay_assembly
 
 
@@ -30,7 +35,7 @@ SR_MARSHAL_PLAN_VERSION: Final = 1
 # adapter and one logical-object comparison domain.  Opaque native objects are
 # deliberately absent: they cross the guest boundary only as typed handles.
 _LAYOUT_FAMILIES: Final[dict[str, dict[str, Any]]] = {
-    "ANativeActivity32": {"source_size": 36, "target_size": 72,
+    "ANativeActivity32": {"source_size": 40, "target_size": 80,
                            "adapter": "activity"},
     "ANativeActivityCallbacks32": {"source_size": 64, "target_size": 128,
                                     "adapter": "activity_callbacks"},
@@ -46,7 +51,7 @@ _LAYOUT_FAMILIES: Final[dict[str, dict[str, Any]]] = {
                   "adapter": "mbstate"},
     "msghdr32": {"source_size": 28, "target_size": 56,
                  "adapter": "msghdr"},
-    "passwd32": {"source_size": 28, "target_size": 48,
+    "passwd32": {"source_size": 24, "target_size": 48,
                  "adapter": "thread_static_netdb"},
     "pollfd32": {"source_size": 8, "target_size": 8,
                  "adapter": "byte_copy"},
@@ -70,6 +75,11 @@ _LAYOUT_FAMILIES: Final[dict[str, dict[str, Any]]] = {
                   "adapter": "utimbuf"},
 }
 
+# Pure output structs filled only on success (return 0).
+_OUT_ON_SUCCESS: Final = frozenset((symbol, "stat32") for symbol in
+                                   ("stat", "fstat", "lstat", "fstatat", "stat64", "fstat64",
+                                    "lstat64", "fstatat64"))
+
 _EXPLICIT_HANDLE_FAMILIES: Final = frozenset({
     "AAssetManager", "AConfiguration", "AInputEvent", "AInputQueue",
     "ALooper", "ANativeActivity", "ANativeWindow", "AStorageManager",
@@ -77,6 +87,21 @@ _EXPLICIT_HANDLE_FAMILIES: Final = frozenset({
     "EGLNativeWindowType", "EGLSurface", "FILE", "JNIEnv", "JavaVM",
     "jclass", "jfieldID", "jmethodID", "jobject", "jstring",
 })
+
+
+def _layout_families_for_symbols(symbols):
+    families = dict(_LAYOUT_FAMILIES)
+    if set(symbols) & {'vfprintf', 'vfscanf', '__svfscanf'}:
+        families['va_list32'] = {'source_size': 4, 'target_size': 32,
+                                 'adapter': 'typed_variadic_arguments'}
+    if set(symbols) & ZLIB_STREAMS:
+        families['z_stream32'] = {'source_size': 56, 'target_size': 112,
+                                  'adapter': 'owned_zlib_stream'}
+    return families
+
+def _handle_families_for_symbols(symbols):
+    return (_EXPLICIT_HANDLE_FAMILIES | ({'DIR'} if set(symbols) & DIRECTORY_LIBC else set()) |
+            ({'gzFile'} if set(symbols) & ZLIB_GZIP else set()))
 
 _JNI_FUNCTIONS: Final = (
     # Exact shipped-code census: fmodProcess loads slot 230 (ARM32 offset
@@ -113,6 +138,29 @@ _DIRECT_STRUCT_FAMILIES: Final = frozenset({
 })
 
 _RETURNED_STRING_SYMBOLS: Final = frozenset({"AStorageManager_getMountedObbPath"})
+
+# Direct imports whose native result is libc heap, static or TLS storage
+# outside the guest window. The runtime returns a guest copy with the
+# lifetime the contract promises (guest heap, interned, or per-thread).
+# strdup and POSIX basename are computed by the runtime itself (no native
+# call); the others call the importer's live GOT target and copy its result.
+_LOCAL_HOST_RESULTS: Final = frozenset({"basename", "strdup"})
+_HOST_OWNED_RESULTS: Final = {
+    "basename": ("SR_MARSHAL_OP_BASENAME", ["gptr(in,nul_terminated)"]),
+    "getenv": ("SR_MARSHAL_OP_GETENV", ["gptr(in,nul_terminated)"]),
+    "inet_ntoa": ("SR_MARSHAL_OP_INET_NTOA", ["int32"]),
+    "realpath": ("SR_MARSHAL_OP_REALPATH",
+                 ["gptr(in,nul_terminated)", "gptr(inout,nul_terminated)"]),
+    "setlocale": ("SR_MARSHAL_OP_SETLOCALE", ["int32", "gptr(in,nul_terminated)"]),
+    "strdup": ("SR_MARSHAL_OP_STRDUP", ["gptr(in,nul_terminated)"]),
+}
+# Direct pointer results that always address one of the guest arguments (or
+# the guest string a previous strtok call retained) and so stay in the window.
+_ARGUMENT_RESULTS: Final = frozenset({
+    "memchr", "memcpy", "memmem", "memmove", "memrchr", "memset", "strcat",
+    "strchr", "strcpy", "strncat", "strncpy", "strrchr", "strstr", "strtok",
+    "strtok_r", "wmemchr", "wmemcpy", "wmemmove", "wmemset",
+})
 
 _CALLBACK_KIND: Final = {
     "AInputQueue_attachLooper": "SR_CALLBACK_ALOOPER",
@@ -195,7 +243,68 @@ _SPECIAL_OPERATIONS: Final = {
     "time": "SR_MARSHAL_OP_TIME",
     "wcrtomb": "SR_MARSHAL_OP_WCRTOMB",
     "wcsftime": "SR_MARSHAL_OP_WCSFTIME",
+    **{s: 'SR_MARSHAL_OP_'+c.operation for s, c in NATIVE_LIBC_CONTRACTS.items()},
+    **{symbol: value[0] for symbol, value in _HOST_OWNED_RESULTS.items()
+       if symbol not in _LOCAL_HOST_RESULTS},
 }
+
+
+def _check_libc_entry(entry: Mapping[str, Any]) -> None:
+    symbol = str(entry['symbol'])
+    contract, prototype = NATIVE_LIBC_CONTRACTS[symbol], PROTOTYPES[symbol]
+    classes = [_parameter_class(symbol, i, t, f'p{i}') for i, t in enumerate(contract.parameters)]
+    if (prototype.proof != contract.proof or prototype.header != contract.header or prototype.return_type != contract.result
+            or tuple(t for t, _ in prototype.parameters) != contract.parameters or prototype.variadic
+            or entry.get('prototype') != prototype.declaration(symbol)
+            or entry.get('prototype_header') != contract.header
+            or entry.get('prototype_proof') != contract.proof
+            or entry.get('boundary_class') != 'HLE_MARSHAL'
+            or entry.get('errno') != contract.errno
+            or entry.get('return_class') != _return_class(contract.result)
+            or [p.get('class') for p in entry.get('parameters', ())] != classes):
+        raise InputError('SR_D4_LIBC: native libc ABI differs: '+symbol)
+
+# Runtime implementations of ARM-only libc symbols. These have no native
+# AArch64 GOT edge, unlike the caller-scoped host adapters above.
+_LOCAL_OPERATIONS: Final = {
+    **{symbol: value[0] for symbol, value in LEGACY_ATOMICS.items()},
+    **{symbol: 'SR_MARSHAL_OP_'+value[0] for symbol, value in CXX_ALLOCATIONS.items()},
+    **{symbol: _HOST_OWNED_RESULTS[symbol][0] for symbol in _LOCAL_HOST_RESULTS},
+}
+
+
+def _check_cxx_allocation_entry(entry: Mapping[str, Any]) -> None:
+    symbol = str(entry['symbol'])
+    _, result, types = CXX_ALLOCATIONS[symbol]
+    prototype = PROTOTYPES[symbol]
+    classes = [_parameter_class(symbol, i, t, f'p{i}') for i, t in enumerate(types)]
+    if (prototype.header != 'new' or prototype.return_type != result or prototype.variadic
+            or prototype.proof != 'bionic_definition'
+            or tuple(t for t, _ in prototype.parameters) != types
+            or entry.get('prototype') != prototype.declaration(symbol)
+            or entry.get('prototype_header') != 'new'
+            or entry.get('prototype_proof') != prototype.proof
+            or entry.get('boundary_class') != 'HLE_MARSHAL'
+            or entry.get('errno') != 'preserve'
+            or entry.get('return_class') != _return_class(result)
+            or [p.get('class') for p in entry.get('parameters', ())] != classes):
+        raise InputError('SR_D4_CXX_ALLOCATION: Android system allocation ABI differs: '+symbol)
+
+
+def _check_atomic_entry(entry: Mapping[str, Any]) -> None:
+    symbol = str(entry["symbol"])
+    _, types = LEGACY_ATOMICS[symbol]
+    prototype = PROTOTYPES[symbol]
+    classes = ["gptr(inout,prototype_object)" if "*" in kind else "int32" for kind in types]
+    if (prototype.header != "sys/atomics.h" or prototype.return_type != "int" or prototype.variadic
+            or prototype.proof != "guest_assignment" or entry.get("prototype_proof") != prototype.proof
+            or tuple(t for t, _ in prototype.parameters) != types
+            or entry.get("prototype_header") != prototype.header
+            or entry.get("prototype") != prototype.declaration(symbol)
+            or entry.get("boundary_class") != "HLE_MARSHAL" or entry.get("errno") != "preserve"
+            or entry.get("return_class") != "int32"
+            or [p.get("class") for p in entry.get("parameters", ())] != classes):
+        raise InputError("SR_D4_ATOMIC: legacy word ABI differs: " + symbol)
 
 # Direct imports whose LP64 result cannot be truncated to the LP32 answer:
 # they run through the D3 width helpers.  lrintf is exempt because C leaves
@@ -220,8 +329,76 @@ _GL_BUFFER_POINTERS: Final = {
 
 _MARSHAL_NATIVE_SOURCES: Final = (
     "sr_marshal_activity.c", "sr_marshal_bridge.c", "sr_marshal_handle.c",
-    "sr_marshal_jni.c", "sr_marshal_wide.c", "sr_marshal_file.c",
+    "sr_marshal_jni.c", "sr_marshal_wide.c", "sr_marshal_file.c", "sr_marshal_gl.c",
 )
+
+_GL_OWNED_OPERATIONS = {
+    "glGetString": "SR_MARSHAL_OP_GL_GET_STRING",
+    "glMapBufferOES": "SR_MARSHAL_OP_GL_MAP_BUFFER_OES",
+    "glUnmapBufferOES": "SR_MARSHAL_OP_GL_UNMAP_BUFFER_OES",
+    "glGetBufferPointervOES": "SR_MARSHAL_OP_GL_GET_BUFFER_POINTER_OES",
+}
+_GL_MAPPING_SYMBOLS = GL_OWNED_POINTERS.keys() - {"glGetString"}
+_GL_LIFETIME_OPERATIONS = {
+    "glBufferData": "SR_MARSHAL_OP_GL_BUFFER_DATA",
+    "glDeleteBuffers": "SR_MARSHAL_OP_GL_DELETE_BUFFERS",
+}
+_GL_SHADOW_OPERATIONS = {
+    "glBufferData": "SR_MARSHAL_OP_GL_BUFFER_DATA_TRACKED",
+    "glBufferSubData": "SR_MARSHAL_OP_GL_BUFFER_SUB_DATA",
+}
+_GL_CONTEXT_LIFETIMES = frozenset({
+    "eglCreateContext", "eglDestroyContext", "eglMakeCurrent", "eglTerminate",
+})
+_GL_LIFETIME_SIGNATURES = {
+    "glBufferData": ("GLES2/gl2.h", "void", ("GLenum", "GLsizeiptr", "const void *", "GLenum"),
+                     ("int32", "int32", "gptr(in,prototype_object)", "int32"), "void"),
+    "glBufferSubData": ("GLES2/gl2.h", "void", ("GLenum", "GLintptr", "GLsizeiptr", "const void *"),
+                        ("int32", "int32", "int32", "gptr(in,prototype_object)"), "void"),
+    "glDeleteBuffers": ("GLES2/gl2.h", "void", ("GLsizei", "const GLuint *"),
+                        ("int32", "gptr(in,prototype_object)"), "void"),
+    "eglCreateContext": ("EGL/egl.h", "EGLContext", ("EGLDisplay", "EGLConfig", "EGLContext", "const EGLint *"),
+                         ("handle(EGLDisplay)", "handle(EGLConfig)", "handle(EGLContext)",
+                          "gptr(in,prototype_object)"), "handle(EGLContext)"),
+    "eglDestroyContext": ("EGL/egl.h", "EGLBoolean", ("EGLDisplay", "EGLContext"),
+                          ("handle(EGLDisplay)", "handle(EGLContext)"), "int32"),
+    "eglMakeCurrent": ("EGL/egl.h", "EGLBoolean", ("EGLDisplay", "EGLSurface", "EGLSurface", "EGLContext"),
+                       ("handle(EGLDisplay)", "handle(EGLSurface)", "handle(EGLSurface)", "handle(EGLContext)"), "int32"),
+    "eglTerminate": ("EGL/egl.h", "EGLBoolean", ("EGLDisplay",), ("handle(EGLDisplay)",), "int32"),
+}
+
+
+def _check_gl_lifetime_entry(entry: Mapping[str, Any]) -> None:
+    symbol = str(entry["symbol"])
+    header, result, types, classes, returned = _GL_LIFETIME_SIGNATURES[symbol]
+    prototype = PROTOTYPES[symbol]
+    boundary = "HLE_MARSHAL" if symbol in _GL_CONTEXT_LIFETIMES else "HLE_DIRECT"
+    if (prototype.header != header or prototype.return_type != result or prototype.variadic
+            or tuple(t for t, _ in prototype.parameters) != types
+            or entry.get("prototype") != prototype.declaration(symbol)
+            or entry.get("prototype_header") != header
+            or entry.get("boundary_class") != boundary or entry.get("errno") != "preserve"
+            or entry.get("return_class") != returned
+            or tuple(p.get("class") for p in entry.get("parameters", ())) != classes):
+        raise InputError("SR_D4_GL_OWNED: buffer-lifetime ABI differs: " + symbol)
+
+
+def _check_gl_owned_entry(entry: Mapping[str, Any]) -> None:
+    symbol = str(entry["symbol"])
+    header, result, arguments = GL_OWNED_POINTERS[symbol]
+    prototype = PROTOTYPES[symbol]
+    returned = ("gptr(out,returned_object)" if "*" in result else
+                "void" if result == "void" else "int32")
+    expected = ["gptr(inout,prototype_object)" if "*" in kind else "int32"
+                for kind in arguments]
+    if (prototype.header != header or prototype.return_type != result or prototype.variadic
+            or tuple(t for t, _ in prototype.parameters) != arguments
+            or entry.get("prototype_header") != header
+            or entry.get("prototype") != prototype.declaration(symbol)
+            or entry.get("boundary_class") != "HLE_MARSHAL"
+            or entry.get("return_class") != returned or entry.get("errno") != "preserve"
+            or [p.get("class") for p in entry.get("parameters", ())] != expected):
+        raise InputError("SR_D4_GL_OWNED: owned-pointer ABI differs: " + symbol)
 
 
 def _class_family(value: str) -> tuple[str, str] | None:
@@ -247,9 +424,32 @@ _GL_FRAMEBUFFER_PROBES: Final = frozenset({
 
 def _is_d4_entry(entry: Mapping[str, Any], *, pointer_slots: bool = False,
                  error_strings: bool = False, shader_sources: bool = False,
-                 gl_buffer_offsets: bool = False, framebuffer_trace: bool = False) -> bool:
+                 gl_buffer_offsets: bool = False, framebuffer_trace: bool = False,
+                 gl_owned_pointers: bool = False, gl_buffer_shadows: bool = False,
+                 host_results: bool = False) -> bool:
     if entry.get("kind") != "import":
         return False
+    if entry.get('symbol') in CXX_ALLOCATIONS:
+        # Existing guest definitions retain ownership (and the guest ABI).
+        # The local allocator is only the unresolved platform fallback.
+        if entry.get('boundary_class') == 'G2G':
+            return False
+        _check_cxx_allocation_entry(entry)
+        return True
+    if entry.get('symbol') in NATIVE_LIBC_CONTRACTS:
+        _check_libc_entry(entry)
+        return True
+    if entry.get("symbol") in LEGACY_ATOMICS:
+        _check_atomic_entry(entry)
+        return True
+    if entry.get("symbol") in GL_OWNED_POINTERS:
+        _check_gl_owned_entry(entry)
+        return True
+    if ((gl_owned_pointers and entry.get("symbol") in _GL_LIFETIME_SIGNATURES
+         and entry.get("symbol") != "glBufferSubData") or
+            (gl_buffer_shadows and entry.get("symbol") == "glBufferSubData")):
+        _check_gl_lifetime_entry(entry)
+        return True
     # D1 classified by parameters.  D4 overlays direct calls whose only
     # boundary object is an opaque return handle (fopen, prepare, constructors,
     # and the thread-static netdb accessors).
@@ -283,6 +483,12 @@ def _is_d4_entry(entry: Mapping[str, Any], *, pointer_slots: bool = False,
                 ['int32','int32','gptr(in,prototype_object)','gptr(in,prototype_object)'] or returned != 'void'):
             raise InputError('SR_D4_SHADER_SOURCE: array ABI differs')
         return True
+    if host_results and entry.get("boundary_class") == "HLE_DIRECT" and entry.get("symbol") in _HOST_OWNED_RESULTS:
+        _, classes = _HOST_OWNED_RESULTS[str(entry["symbol"])]
+        if ([p.get("class") for p in entry.get("parameters", ())] != classes
+                or returned != "gptr(out,returned_object)"):
+            raise InputError("SR_D4_HOST_RESULT: native result ABI differs: " + str(entry["symbol"]))
+        return True
     if error_strings and entry.get("boundary_class") == "HLE_DIRECT" and entry.get("symbol") == "strerror":
         if [p.get("class") for p in entry.get("parameters", ())] != ["int32"] or not returned.startswith("gptr("):
             raise InputError("SR_D4_ERROR_STRING: strerror ABI differs")
@@ -305,6 +511,8 @@ def _check_direct_results(ledger: Mapping[str, Any]) -> None:
 
     for entry in ledger.get("entries", ()):
         symbol = str(entry.get("symbol"))
+        if entry.get('kind') == 'import' and symbol in NATIVE_LIBC_CONTRACTS:
+            _check_libc_entry(entry)
         if (entry.get("kind") != "import" or entry.get("boundary_class") != "HLE_DIRECT"
                 or symbol in _WIDTH_RESULT_OPERATIONS | _WIDTH_RESULT_EXEMPT):
             continue
@@ -317,6 +525,10 @@ def _check_direct_results(ledger: Mapping[str, Any]) -> None:
 
 
 def _operation_route(symbol: str) -> str:
+    if symbol in CXX_ALLOCATIONS:
+        return 'guest_heap_owner'
+    if symbol in LEGACY_ATOMICS:
+        return "guest_atomic_word"
     if symbol.startswith(("pthread_", "sem_")) or symbol == "qsort":
         return "side_table_or_reverse"
     if symbol in {"clock_gettime", "gettimeofday", "gmtime_r", "select", "strftime",
@@ -324,6 +536,8 @@ def _operation_route(symbol: str) -> str:
         return "width_adapter"
     if symbol in {"gethostbyaddr", "gethostbyname", "getpwuid"}:
         return "thread_static_result"
+    if symbol in _HOST_OWNED_RESULTS:
+        return "guest_copy_result"
     return "host_layout_adapter"
 
 
@@ -383,7 +597,13 @@ def _fetch(location: tuple[str, int, int]) -> tuple[str, str | None]:
 def _special_import_body(symbol: str, operation: str) -> str:
     # Keep the load in the importing DSO. Taking a cached dlsym address (or
     # loading the bridge owner's GOT) bypasses caller-scoped ByteHook chains.
-    return '\n'.join([
+    # Android-only service: a Linux kit must trap when no provider is loaded.
+    # Keep the Android relocation strong and retain the live per-importer GOT.
+    platform_declaration = (['#if !defined(__ANDROID__)',
+        '__asm__(".weak __system_property_get");', '#endif']
+        if symbol == '__system_property_get' else
+        ([f'__asm__(".weak {symbol}");'] if symbol in {'bsd_signal', '__svfscanf'} or symbol in STDIO_OWNED or symbol in ZLIB_CONTRACTS else []))
+    return '\n'.join([*platform_declaration,
         '__attribute__((visibility("hidden")))',
         f'void sr_marshal_hostcall_{_safe_name(symbol)}(struct sr_marshal_frame *f) {{',
         '  void *target;',
@@ -402,16 +622,19 @@ def refresh_special_import_calls(kit: Path) -> int:
     Unknown bodies reject instead of being treated as an already upgraded kit.
     """
     plan = load_marshal_plan(kit / 'marshal-plan.json')
+    special_operations = {**_SPECIAL_OPERATIONS,
+        **({**_GL_OWNED_OPERATIONS, **_GL_LIFETIME_OPERATIONS} if 'gl_owned_pointers' in plan else {}),
+        **(_GL_SHADOW_OPERATIONS if 'gl_buffer_shadows' in plan else {})}
     by_image: dict[str, set[str]] = {}
     for row in plan['slots']:
-        if row['symbol'] in _SPECIAL_OPERATIONS:
+        if row['symbol'] in special_operations:
             by_image.setdefault(row['image'], set()).add(row['symbol'])
     edits = []
     for image, symbols in sorted(by_image.items()):
         path = kit / 'libraries' / _safe_name(image) / 'sr_marshal_calls.c'
         source = path.read_text()
         for symbol in sorted(symbols):
-            operation = _SPECIAL_OPERATIONS[symbol]
+            operation = special_operations[symbol]
             old = ('__attribute__((visibility("hidden")))\n'
                    f'void sr_marshal_hostcall_{_safe_name(symbol)}(struct sr_marshal_frame *f) {{\n'
                    f'  sr_rt_marshal_dispatch(f, {operation});\n}}\n')
@@ -430,8 +653,11 @@ def refresh_special_import_calls(kit: Path) -> int:
 def audit_special_import_slots(plan: Mapping[str, Any], libraries: Path) -> dict[str, int]:
     """Every special importer needs its own loader-patchable native slot."""
     by_image: dict[str, set[str]] = {}
+    special_operations = {**_SPECIAL_OPERATIONS,
+        **({**_GL_OWNED_OPERATIONS, **_GL_LIFETIME_OPERATIONS} if 'gl_owned_pointers' in plan else {}),
+        **(_GL_SHADOW_OPERATIONS if 'gl_buffer_shadows' in plan else {})}
     for row in plan['slots']:
-        if row['symbol'] in _SPECIAL_OPERATIONS:
+        if row['symbol'] in special_operations:
             by_image.setdefault(row['image'], set()).add(row['symbol'])
     count = 0
     for image, expected in sorted(by_image.items()):
@@ -459,7 +685,8 @@ def audit_special_import_slots(plan: Mapping[str, Any], libraries: Path) -> dict
 
 def _marshal_calls_c(image: str, entries: list[Mapping[str, Any]], *, error_strings: bool = False,
                        live_observations: bool = False, file_views: bool = False,
-                       gl_buffer_offsets: bool = False, framebuffer_trace: bool = False) -> str:
+                       gl_buffer_offsets: bool = False, framebuffer_trace: bool = False,
+                       gl_owned_pointers: bool = False, gl_buffer_shadows: bool = False) -> str:
     lines = [
         "/* Generated SR-D4 per-importer calls; object conversion is declared. */",
         '#include "sr_marshal.h"', "#include <errno.h>", "#include <limits.h>",
@@ -486,10 +713,36 @@ def _marshal_calls_c(image: str, entries: list[Mapping[str, Any]], *, error_stri
         lines.append('extern void sr_gl_get_integerv(uint32_t, int32_t *) __asm__("glGetIntegerv");')
     for alias_index, entry in enumerate(entries):
         symbol = str(entry["symbol"])
+        if symbol in CXX_ALLOCATIONS:
+            _check_cxx_allocation_entry(entry)
+            lines += ['__attribute__((visibility("hidden")))',
+                      f'void sr_marshal_hostcall_{_safe_name(symbol)}(struct sr_marshal_frame *f) {{',
+                      f'  sr_rt_marshal_dispatch(f, {_LOCAL_OPERATIONS[symbol]});', '}', '']
+            continue
+        if symbol in _LOCAL_HOST_RESULTS:
+            lines += ['__attribute__((visibility("hidden")))',
+                      f'void sr_marshal_hostcall_{_safe_name(symbol)}(struct sr_marshal_frame *f) {{',
+                      f'  sr_rt_marshal_dispatch(f, {_LOCAL_OPERATIONS[symbol]});', '}', '']
+            continue
+        if symbol in NATIVE_LIBC_CONTRACTS:
+            _check_libc_entry(entry)
+        if symbol in LEGACY_ATOMICS:
+            _check_atomic_entry(entry)
+            lines += ['__attribute__((visibility("hidden")))',
+                      f'void sr_marshal_hostcall_{_safe_name(symbol)}(struct sr_marshal_frame *f) {{',
+                      f'  sr_rt_marshal_dispatch(f, {_LOCAL_OPERATIONS[symbol]});', '}', '']
+            continue
+        if symbol in GL_OWNED_POINTERS:
+            _check_gl_owned_entry(entry)
+        if (gl_owned_pointers or gl_buffer_shadows) and symbol in _GL_LIFETIME_SIGNATURES:
+            _check_gl_lifetime_entry(entry)
         prototype = PROTOTYPES.get(symbol)
         if prototype is None:
             raise InputError(f"SR_D4_PROTOTYPE: no prototype for {symbol}")
-        special = _SPECIAL_OPERATIONS.get(symbol)
+        special = ((_GL_SHADOW_OPERATIONS.get(symbol) if gl_buffer_shadows else None) or
+                   _GL_OWNED_OPERATIONS.get(symbol) or
+                   (_GL_LIFETIME_OPERATIONS.get(symbol) if gl_owned_pointers else None) or
+                   _SPECIAL_OPERATIONS.get(symbol))
         if special is not None:
             lines.append(_special_import_body(symbol, special))
             continue
@@ -581,6 +834,12 @@ def _marshal_calls_c(image: str, entries: list[Mapping[str, Any]], *, error_stri
                 if family in _DIRECT_STRUCT_FAMILIES:
                     write = int("const" not in c_type)
                     lines.append(f"  void *arg_{index} = sr_rt_marshal_guest_pointer(f, guest_{index}, {write}, 0);")
+                elif (symbol, family) in _OUT_ON_SUCCESS:
+                    # Bionic writes the buffer only when the call returns 0;
+                    # its prior bytes are never read and stay untouched on failure.
+                    size = int(_LAYOUT_FAMILIES[family]["target_size"])
+                    lines.append(f"  uint8_t storage_{index}[{size}] = {{0}}; void *arg_{index} = guest_{index} ? storage_{index} : 0;")
+                    post.append(f"  if (!f->status && guest_{index} && host_result == 0) (void)sr_rt_marshal_wide_out(f, \"{family}\", storage_{index}, sizeof(storage_{index}), guest_{index});")
                 else:
                     size = int(_LAYOUT_FAMILIES[family]["target_size"])
                     lines.append(f"  uint8_t storage_{index}[{size}]; void *arg_{index} = guest_{index} ? storage_{index} : 0;")
@@ -626,6 +885,17 @@ def _marshal_calls_c(image: str, entries: list[Mapping[str, Any]], *, error_stri
             lines.append(f"  {alias}({arguments});")
         else:
             lines.append(f"  {result_type} host_result = {alias}({arguments});")
+        context_post = None
+        if gl_owned_pointers and symbol in _GL_CONTEXT_LIFETIMES:
+            event_args = {
+                "eglCreateContext": "arg_0, host_result, arg_2",
+                "eglDestroyContext": "arg_0, arg_1, 0",
+                "eglMakeCurrent": "arg_0, arg_3, 0",
+                "eglTerminate": "arg_0, 0, 0",
+            }[symbol]
+            event = {"eglCreateContext": "CREATE", "eglDestroyContext": "DESTROY",
+                     "eglMakeCurrent": "CURRENT", "eglTerminate": "TERMINATE"}[symbol]
+            context_post = f"  if (host_result) sr_rt_marshal_gl_context(f, SR_GL_CONTEXT_{event}, {event_args});"
         sync_errno = not _gl_preserves_errno(entry)
         diagnostic_errno = framebuffer_trace and symbol in _GL_FRAMEBUFFER_CALLS
         if sync_errno or diagnostic_errno:
@@ -634,6 +904,8 @@ def _marshal_calls_c(image: str, entries: list[Mapping[str, Any]], *, error_stri
             lines.append("  int host_errno = sr_rt_capture_host_errno();")
             if not sync_errno:
                 lines.append('#endif')
+        if context_post is not None:
+            lines.append(context_post)
         if framebuffer_trace and symbol in _GL_FRAMEBUFFER_CALLS:
             # A post-call diagnostic query never consumes the GL error queue.
             # Native scalar widths are reduced to their API's 32-bit bit pattern;
@@ -721,15 +993,31 @@ def _marshal_calls_c(image: str, entries: list[Mapping[str, Any]], *, error_stri
 def build_marshal_plan(ledger: Mapping[str, Any], thunk_plan: Mapping[str, Any], *,
                        pointer_slots: bool = False, error_strings: bool = False,
                        file_views: bool = False, shader_sources: bool = False,
-                       gl_buffer_offsets: bool = False, framebuffer_trace: bool = False) -> dict[str, Any]:
+                       gl_buffer_offsets: bool = False, framebuffer_trace: bool = False,
+                       host_results: bool = False) -> dict[str, Any]:
     """Build the complete, deterministic D4 overlay without mutating D1/D2."""
 
     _check_direct_results(ledger)
+    gl_owned_pointers = any(item.get("symbol") in GL_OWNED_POINTERS
+                            for item in ledger.get("entries", ()) if item.get("kind") == "import")
+    gl_mapping_leases = any(item.get("symbol") in _GL_MAPPING_SYMBOLS
+                           for item in ledger.get("entries", ()) if item.get("kind") == "import")
     entries = [item for item in ledger.get("entries", ()) if _is_d4_entry(item,
         pointer_slots=pointer_slots, error_strings=error_strings, shader_sources=shader_sources,
-        gl_buffer_offsets=gl_buffer_offsets, framebuffer_trace=framebuffer_trace)]
+        gl_buffer_offsets=gl_buffer_offsets, framebuffer_trace=framebuffer_trace,
+        gl_owned_pointers=gl_mapping_leases, gl_buffer_shadows=gl_mapping_leases,
+        host_results=host_results)]
     if not entries:
         raise InputError("SR_D4_PLAN: the boundary ledger has no marshal cohort")
+    selected_symbols = {str(item["symbol"]) for item in entries}
+    for item in ledger.get("entries", ()) if host_results else ():
+        symbol = str(item.get("symbol"))
+        # A direct pointer result outside the guest window traps at runtime.
+        if (item.get("kind") == "import" and item.get("boundary_class") == "HLE_DIRECT"
+                and str(item.get("return_class", "")).startswith("gptr(")
+                and symbol not in selected_symbols | _ARGUMENT_RESULTS):
+            raise InputError(f"SR_D4_HOST_RESULT: {symbol} returns native storage "
+                             "without a guest copy")
     by_symbol = {str(item["symbol"]): item for item in entries}
     if len(by_symbol) != len(entries):
         raise InputError("SR_D4_PLAN: duplicate marshal symbols")
@@ -769,9 +1057,9 @@ def build_marshal_plan(ledger: Mapping[str, Any], thunk_plan: Mapping[str, Any],
     layout_families = [
         {"name": name, **copy.deepcopy(value),
          "comparison": "logical_object"}
-        for name, value in sorted(_LAYOUT_FAMILIES.items())
+        for name, value in sorted(_layout_families_for_symbols(selected).items())
     ]
-    handles = sorted(_EXPLICIT_HANDLE_FAMILIES)
+    handles = sorted(_handle_families_for_symbols(selected))
     body: dict[str, Any] = {
         "schema": SR_MARSHAL_PLAN_SCHEMA,
         "schema_version": SR_MARSHAL_PLAN_VERSION,
@@ -795,6 +1083,8 @@ def build_marshal_plan(ledger: Mapping[str, Any], thunk_plan: Mapping[str, Any],
         body["pointer_slots"] = True
     if error_strings:
         body["error_strings"] = True
+    if host_results:
+        body["host_results"] = "guest_copy_v1"
     if file_views:
         body["file_views"] = "bionic_ilp32_descriptor_status_v1"
     if shader_sources:
@@ -803,6 +1093,10 @@ def build_marshal_plan(ledger: Mapping[str, Any], thunk_plan: Mapping[str, Any],
         body['gl_buffer_offsets'] = 'current_context_unsigned_offset_v1'
     if framebuffer_trace:
         body['framebuffer_trace'] = 'guest_host_post_call_status_v1'
+    if gl_mapping_leases:
+        body['gl_buffer_shadows'] = 'tracked_cpu_uploads_v1'
+    if gl_owned_pointers:
+        body['gl_owned_pointers'] = 'immutable_strings_snapshot_map_leases_v1'
     body["marshal_plan_id"] = stable_digest(body)
     validate_marshal_plan(body, ledger=ledger, thunk_plan=thunk_plan)
     return body
@@ -816,6 +1110,8 @@ def validate_marshal_plan(plan: Mapping[str, Any], *, ledger: Mapping[str, Any] 
         raise InputError("SR_D4_PLAN: invalid pointer-slot contract")
     if "error_strings" in plan and plan["error_strings"] is not True:
         raise InputError("SR_D4_PLAN: invalid error-string contract")
+    if "host_results" in plan and plan["host_results"] != "guest_copy_v1":
+        raise InputError("SR_D4_PLAN: invalid native-result contract")
     if "file_views" in plan and plan["file_views"] != "bionic_ilp32_descriptor_status_v1":
         raise InputError("SR_D4_PLAN: invalid FILE view contract")
     if 'shader_sources' in plan and plan['shader_sources'] is not True:
@@ -824,6 +1120,10 @@ def validate_marshal_plan(plan: Mapping[str, Any], *, ledger: Mapping[str, Any] 
         raise InputError('SR_D4_PLAN: invalid GL buffer-offset contract')
     if 'framebuffer_trace' in plan and plan['framebuffer_trace'] != 'guest_host_post_call_status_v1':
         raise InputError('SR_D4_PLAN: invalid framebuffer diagnostic contract')
+    if 'gl_owned_pointers' in plan and plan['gl_owned_pointers'] != 'immutable_strings_snapshot_map_leases_v1':
+        raise InputError('SR_D4_PLAN: invalid GL ownership contract')
+    if 'gl_buffer_shadows' in plan and plan['gl_buffer_shadows'] != 'tracked_cpu_uploads_v1':
+        raise InputError('SR_D4_PLAN: invalid GL upload shadow contract')
     operations = plan.get("operations")
     slots = plan.get("slots")
     layouts = plan.get("layout_families")
@@ -831,12 +1131,24 @@ def validate_marshal_plan(plan: Mapping[str, Any], *, ledger: Mapping[str, Any] 
     if not all(isinstance(value, list) for value in (operations, slots, layouts, handles)):
         raise InputError("SR_D4_PLAN: incomplete declarations")
     symbols = [str(item.get("symbol")) for item in operations]
+    if bool(set(symbols) & GL_OWNED_POINTERS.keys()) != ('gl_owned_pointers' in plan):
+        raise InputError('SR_D4_PLAN: GL lifecycle closure differs')
+    if 'gl_buffer_shadows' in plan and not (set(symbols) & _GL_MAPPING_SYMBOLS):
+        raise InputError('SR_D4_PLAN: GL shadow lifecycle closure differs')
     if symbols != sorted(set(symbols)) or [item.get("operation") for item in operations] != list(
             range(1, len(operations) + 1)):
         raise InputError("SR_D4_PLAN: operations are not deterministic")
     layout_names = [str(item.get("name")) for item in layouts]
-    if layout_names != sorted(_LAYOUT_FAMILIES) or handles != sorted(_EXPLICIT_HANDLE_FAMILIES):
+    expected_handles = _handle_families_for_symbols(symbols)
+    if layout_names != sorted(_layout_families_for_symbols(symbols)) or handles != sorted(expected_handles):
         raise InputError("SR_D4_PLAN: family declarations differ")
+    for name in ('va_list32', 'z_stream32'):
+        if name not in layout_names: continue
+        expected = {'name': name, 'comparison': 'logical_object',
+                    **_layout_families_for_symbols(symbols)[name]}
+        if next(item for item in layouts if item['name'] == name) != expected:
+            raise InputError('SR_D4_PLAN: variadic layout differs' if name == 'va_list32' else
+                             'SR_D4_PLAN: zlib layout differs')
     if any(item.get("comparison") != "logical_object" or not item.get("adapter")
            or type(item.get("source_size")) is not int or type(item.get("target_size")) is not int
            or item["source_size"] <= 0 or item["target_size"] <= 0 for item in layouts):
@@ -866,7 +1178,14 @@ def validate_marshal_plan(plan: Mapping[str, Any], *, ledger: Mapping[str, Any] 
                                             error_strings=plan.get("error_strings") is True,
                                             shader_sources=plan.get('shader_sources') is True,
                                             gl_buffer_offsets='gl_buffer_offsets' in plan,
-                                            framebuffer_trace='framebuffer_trace' in plan)}
+                                            framebuffer_trace='framebuffer_trace' in plan,
+                                            gl_owned_pointers=bool(set(symbols) & _GL_MAPPING_SYMBOLS),
+                                            gl_buffer_shadows='gl_buffer_shadows' in plan,
+                                            host_results='host_results' in plan)}
+        requires_gl_owned = any(item.get('symbol') in GL_OWNED_POINTERS
+                                for item in ledger['entries'] if item.get('kind') == 'import')
+        if requires_gl_owned != ('gl_owned_pointers' in plan):
+            raise InputError('SR_D4_PLAN: GL lifecycle closure differs')
         if set(symbols) != expected_symbols or plan.get("boundary_ledger_id") != ledger.get("boundary_ledger_id"):
             raise InputError("SR_D4_PLAN: ledger coverage differs")
     if thunk_plan is not None:
@@ -889,11 +1208,65 @@ def generate_marshal_plan(ledger_path: Path, thunk_plan_path: Path, output: Path
     return plan
 
 
+def _wrap_boundary_data(path: Path, thunk_plan: Mapping[str, Any], *, file_views: bool) -> None:
+    """Make the accepted D2 DATA initializer the product's one-time entry.
+
+    The product's registration maps only the zero boundary image, so the
+    table backing granules are committed here. On Android a constructor in
+    the boundary owner calls it; the Linux M0 loader calls it explicitly.
+    Stdio views are pre-bound only when the guest imports __sF (DMTest does
+    not).
+    """
+    text = path.read_text()
+    definition = ('__attribute__((visibility("hidden")))\n'
+                  'int sr_boundary_data_initialize(uint8_t *window) {')
+    if text.count(definition) != 1:
+        raise InputError('SR_D4_FILE_DATA: unrecognized D2 data initializer')
+    text = text.replace(definition, 'static int sr_boundary_data_initialize_d2(uint8_t *window) {', 1)
+    objects = {item['symbol']: item for item in thunk_plan['data_objects']}
+    backing = [(int(item['backing_guest_address']),
+                int(item['backing_guest_address']) + int(item['backing_size']))
+               for item in objects.values() if 'backing_guest_address' in item]
+    lines = ['', '#include "sr_runtime.h"', '#include <errno.h>',
+             'extern int sr_rt_marshal_file_prebind(unsigned char *, unsigned int);',
+             '__attribute__((visibility("hidden")))',
+             'int sr_boundary_data_initialize(uint8_t *window) {',
+             '  static int initialized;',
+             '  if (initialized) return 0;',
+             '  int status = 0;']
+    if backing:
+        granule = 0x10000
+        low = min(start for start, _ in backing) & ~(granule - 1)
+        high = (max(end for _, end in backing) + granule - 1) & ~(granule - 1)
+        lines += [f'  if (!sr_rt_window_writable(UINT32_C(0x{low:08x}), UINT32_C(0x{high - low:08x})))',
+                  f'    status = sr_rt_window_commit(UINT32_C(0x{low:08x}), UINT32_C(0x{high:08x}),'
+                  ' SR_PROT_READ_WRITE);']
+    lines.append('  if (status == 0) status = sr_boundary_data_initialize_d2(window);')
+    if file_views and '__sF' in objects:
+        lines.append(f'  if (status == 0) status = sr_rt_marshal_file_prebind(window, '
+                     f'UINT32_C(0x{int(objects["__sF"]["guest_address"]):08x}));')
+    lines += ['  if (status == 0) initialized = 1;', '  return status;', '}', '']
+    # Android has no M0 loader call. This object links after the owner's
+    # runtime registration constructor, which maps the boundary image first;
+    # an unmapped boundary aborts instead of leaving zero libc DATA.
+    first = min(int(item['guest_address']) for item in objects.values())
+    lines += ['#if defined(__ANDROID__)', '#include <stdio.h>', '#include <stdlib.h>',
+              '__attribute__((constructor)) static void sr_boundary_data_constructor(void) {',
+              '  uint8_t *window = (uint8_t *)sr_rt_window_base();',
+              f'  int status = window != 0 && sr_rt_window_writable(UINT32_C(0x{first:08x}), 4) ?',
+              '      sr_boundary_data_initialize(window) : EINVAL;',
+              '  if (status != 0) {',
+              '    fprintf(stderr, "boundary DATA initialization failed: %d\\n", status);',
+              '    abort();', '  }', '}', '#endif', '']
+    path.write_text(text + '\n'.join(lines))
+
+
 def generate_marshal_kit(ledger_path: Path, thunk_kit: Path,
                          output: Path, *, pointer_slots: bool = False, error_strings: bool = False,
                          live_observations: bool = False, file_views: bool = False,
                          shader_sources: bool = False, gl_buffer_offsets: bool = False,
                          framebuffer_trace: bool = False,
+                         host_results: bool = False,
                          refresh_direct_calls: bool = False,
                          math_intrinsics: bool = False,
                          fast_validation: bool = False) -> dict[str, Any]:
@@ -918,23 +1291,15 @@ def generate_marshal_kit(ledger_path: Path, thunk_kit: Path,
     plan = build_marshal_plan(ledger, thunk_plan, pointer_slots=pointer_slots,
                               error_strings=error_strings, file_views=file_views,
                               shader_sources=shader_sources, gl_buffer_offsets=gl_buffer_offsets,
-                              framebuffer_trace=framebuffer_trace)
+                              framebuffer_trace=framebuffer_trace, host_results=host_results)
     output.mkdir(parents=True, exist_ok=True)
     for name in required[:4]:
         shutil.copyfile(thunk_kit / name, output / name)
-    if file_views:
-        boundary = output / 'sr_boundary_data.c'
-        text = boundary.read_text()
-        begin = '  return sr_boundary_data_initialize_at(window,'
-        end = '      sr_data_tolower_object, sr_data_tolower_backing, sr_device_tolower);'
-        if text.count(begin) != 1 or text.count(end) != 1:
-            raise InputError('SR_D4_FILE_DATA: unrecognized D2 data initializer')
-        text = text.replace(begin, '  int status = sr_boundary_data_initialize_at(window,', 1)
-        text = text.replace(end, end + '\n  return status ? status : sr_rt_marshal_file_prebind(window, sr_data_sf);', 1)
-        boundary.write_text('extern int sr_rt_marshal_file_prebind(unsigned char *, unsigned int);\n' + text)
+    _wrap_boundary_data(output / 'sr_boundary_data.c', thunk_plan, file_views=file_views)
     include = output / "include"
     include.mkdir()
     root = Path(__file__).resolve().parents[2]
+    shutil.copytree(root / 'native/sr_marshal/frontend', output / 'frontend')
     # D4 consumes the current runtime-owner ABI (including the D3 signal
     # boundary) while retaining the accepted D2 thunk-plan identity.
     shutil.copyfile(root / "native" / "sr_runtime" / "sr_runtime.h",
@@ -945,6 +1310,10 @@ def generate_marshal_kit(ledger_path: Path, thunk_kit: Path,
                     include / "sr_tls29.h")
     shutil.copyfile(root / "native" / "sr_marshal" / "sr_marshal.h",
                     include / "sr_marshal.h")
+    shutil.copyfile(root / 'native/sr_marshal/sr_marshal_sysconf.inc',
+                    include / 'sr_marshal_sysconf.inc')
+    for name in ('sr_marshal_varargs.h', 'sr_marshal_printf.inc', 'sr_marshal_scanf.inc', 'sr_marshal_zlib.inc'):
+        shutil.copyfile(root / 'native/sr_marshal' / name, include / name)
     if framebuffer_trace:
         shutil.copyfile(root / "native/sr_marshal/sr_gl_capture.h", include / "sr_gl_capture.h")
     shutil.copyfile(root / "native" / "sr_marshal" / "build-android.sh",
@@ -986,7 +1355,9 @@ def generate_marshal_kit(ledger_path: Path, thunk_kit: Path,
             _marshal_calls_c(image, marshal_entries, error_strings=error_strings,
                              live_observations=live_observations, file_views=file_views,
                              gl_buffer_offsets=gl_buffer_offsets,
-                             framebuffer_trace=framebuffer_trace), encoding="utf-8")
+                             framebuffer_trace=framebuffer_trace,
+                             gl_owned_pointers=bool(selected_symbols & _GL_MAPPING_SYMBOLS),
+                             gl_buffer_shadows='gl_buffer_shadows' in plan), encoding="utf-8")
 
     # Preserve the accepted D2 artifact byte-for-byte and bind the new D4
     # identity separately at the overlay boundary.
@@ -1022,7 +1393,11 @@ def compile_marshal_kit(output: Path, *, compiler: Path | None = None,
     if objects.exists():
         raise InputError(f"SR_D4_OUTPUT: compile namespace exists: {objects}")
     objects.mkdir()
-    sources = sorted(output.glob("*/*.c")) + sorted(output.glob("*/*.S"))
+    # Only declared guest importers belong to this compile gate. Frontend JNI
+    # is built by the native product owner with its Android/JDK headers.
+    images = sorted({str(row['image']) for row in thunk_plan['trampolines']})
+    sources = [source for suffix in ('*.c', '*.S') for image in images
+               for source in sorted((output / _safe_name(image)).glob(suffix))]
     sources += [output / "sr_reverse_templates.S", output / "sr_thunk_support.c",
                 output / "sr_boundary_data.c"]
     sources += [native / name for name in _MARSHAL_NATIVE_SOURCES]
@@ -1144,7 +1519,7 @@ def audit_sr_marshal_linkage(kit: Path, libraries: Path, report_path: Path, *,
                 table = elf.get_section(section["sh_link"])
                 plt.update(table.get_symbol(reloc["r_info_sym"]).name
                            for reloc in section.iter_relocations())
-        expected = expected_by_image.get(image, set()) - set(_SPECIAL_OPERATIONS)
+        expected = expected_by_image.get(image, set()) - set(_SPECIAL_OPERATIONS) - set(_LOCAL_OPERATIONS)
         missing = expected - plt
         if missing:
             sample = ", ".join(sorted(missing)[:5])
@@ -1156,7 +1531,7 @@ def audit_sr_marshal_linkage(kit: Path, libraries: Path, report_path: Path, *,
     importer_bridge_calls = sum(n for image, n in bridge_calls.items() if image != owner)
     # Every non-owner special-operation importer must reach the shared bridge.
     # Single-owner products need no artificial second consumer.
-    missing_bridge = any(image != owner and set(symbols) & set(_SPECIAL_OPERATIONS) and
+    missing_bridge = any(image != owner and set(symbols) & (set(_SPECIAL_OPERATIONS) | set(_LOCAL_OPERATIONS)) and
                          not bridge_calls[image] for image, symbols in expected_by_image.items())
     if (providers != 1 or (declared_owner is not None and owner != declared_owner) or
             missing_bridge or helper_exports or alignment_violations):
@@ -1189,7 +1564,12 @@ def run_sr_marshal_linux_gate(output_dir: Path, *,
                               file_entries: list[Mapping[str, Any]] | None = None,
                               shader_entries: list[Mapping[str, Any]] | None = None,
                               caller_entries: list[Mapping[str, Any]] | None = None,
-                              gl_buffer_entries: list[Mapping[str, Any]] | None = None) -> dict[str, Any]:
+                              gl_buffer_entries: list[Mapping[str, Any]] | None = None,
+                              atomic_entries: list[Mapping[str, Any]] | None = None,
+                              contract_entries: list[Mapping[str, Any]] | None = None,
+                              contract_fixture: Path | None = None,
+                              contract_provider: Path | None = None,
+                              contract_imports: bool = False) -> dict[str, Any]:
     compiler = shutil.which("gcc")
     if compiler is None:
         raise ToolchainError("SR_D4_COMPILER_MISSING: gcc")
@@ -1266,8 +1646,60 @@ def run_sr_marshal_linux_gate(output_dir: Path, *,
         error_source = output_dir / "sr-error-calls.c"
         error_source.write_text(_marshal_calls_c("error_test", error_entries, error_strings=True))
         bridge_sources.append(error_source)
+    if atomic_entries:
+        if {e['symbol'] for e in atomic_entries} != set(LEGACY_ATOMICS):
+            raise InputError('SR_D4_ATOMIC: independent gate requires the complete category')
+        atomic_source = output_dir / 'sr-atomic-calls.c'
+        atomic_source.write_text(_marshal_calls_c('atomic_test', atomic_entries))
+        atomic_assembly = output_dir / 'sr-atomic-thunks.S'
+        atomic_assembly.write_text(marshal_overlay_assembly(atomic_entries, sorted(LEGACY_ATOMICS)))
+        bridge_sources += [atomic_source, atomic_assembly,
+                           native / 'tests/legacy_atomic_tests.c',
+                           root / 'native/sr_thunk/tests/gles_scalar_invoke.S']
+    if contract_entries:
+        if contract_fixture is None or not contract_fixture.is_file():
+            raise InputError('SR_D4_CONTRACT: independent native fixture required')
+        overlaid = {e['symbol'] for e in contract_entries
+                    if e['boundary_class'] == 'HLE_DIRECT' and e['symbol'] in _HOST_OWNED_RESULTS}
+        direct = [e for e in contract_entries
+                  if e['boundary_class'] == 'HLE_DIRECT' and e['symbol'] not in overlaid]
+        adapted = [e for e in contract_entries
+                   if e['boundary_class'] != 'HLE_DIRECT' or e['symbol'] in overlaid]
+        if contract_imports:
+            if not adapted or any(e['symbol'] not in _SPECIAL_OPERATIONS for e in adapted):
+                raise InputError('SR_D4_CONTRACT: importer fixture requires native special operations')
+            importer = _marshal_calls_c('contract_import_test', adapted)
+            importer += '\n__attribute__((visibility("default")))\n'
+            importer += 'void sr_test_contract_import(unsigned op, struct sr_marshal_frame *f) {\n switch (op) {\n'
+            for entry in adapted:
+                symbol = entry['symbol']
+                importer += (f' case {_SPECIAL_OPERATIONS[symbol]}: '
+                             f'sr_marshal_hostcall_{_safe_name(symbol)}(f); return;\n')
+            importer += ' default: f->status = SR_TRAP_IMPORT_UNIMPLEMENTED;\n }\n}\n'
+            for name in ('contract_a', 'contract_b'):
+                source = output_dir / (name+'.c')
+                source.write_text(importer)
+                built = subprocess.run([compiler, '-shared', '-fPIC', '-O2', '-fno-builtin',
+                    '-I', str(runtime), '-I', str(native), str(source),
+                    '-Wl,-z,now,-z,norelro', '-o', str(output_dir/(name+'.so'))],
+                    capture_output=True, text=True)
+                if built.returncode:
+                    raise ToolchainError('SR_D4_CONTRACT_IMPORT: '+built.stderr[-1600:])
+            audit_special_import_slots({'slots': [dict(image=name+'.so', symbol=e['symbol'])
+                for name in ('contract_a', 'contract_b') for e in adapted]}, output_dir)
+        source = output_dir / 'sr-contract-calls.c'
+        source.write_text(_marshal_calls_c('contract_test', adapted))
+        if direct:
+            direct_source = output_dir / 'sr-contract-direct.c'
+            direct_source.write_text(_direct_c('contract_direct', direct))
+            bridge_sources.append(direct_source)
+        assembly = output_dir / 'sr-contract-thunks.S'
+        assembly.write_text(marshal_overlay_assembly(contract_entries, [e['symbol'] for e in adapted]))
+        bridge_sources += [source, assembly, contract_fixture]
+        if not atomic_entries:
+            bridge_sources.append(root / 'native/sr_thunk/tests/gles_scalar_invoke.S')
     bridge_command = [
-        compiler, "-std=c11", "-D_GNU_SOURCE", "-march=armv8-a", "-O2",
+        compiler, "-std=c11", "-D_GNU_SOURCE", "-DSR_TEST_GL_OWNED_DISPATCH", "-march=armv8-a", "-O2",
         "-fno-builtin", "-ffunction-sections", "-fdata-sections",
         "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror", "-pthread",
         "-I", str(runtime), "-I", str(hle), "-I", str(native),
@@ -1290,14 +1722,33 @@ def run_sr_marshal_linux_gate(output_dir: Path, *,
         bridge_command.insert(1, '-DSR_TEST_SHADER_SOURCES')
     if gl_buffer_entries:
         bridge_command.insert(1, '-DSR_TEST_GL_BUFFER_OFFSETS')
+    if atomic_entries:
+        bridge_command.insert(1, '-DSR_TEST_LEGACY_ATOMICS')
+    if contract_entries:
+        bridge_command.insert(1, '-DSR_TEST_EXTRA_CONTRACTS')
+    if contract_imports:
+        if not contract_entries:
+            raise InputError('SR_D4_CONTRACT: importer fixture requires contract entries')
+        bridge_command += ['-Wl,--export-dynamic-symbol=sr_rt_marshal_dispatch_import',
+                           '-DSR_TEST_CONTRACT_IMPORT_DIRECTORY="'+str(output_dir.resolve())+'"']
     completed = subprocess.run(bridge_command, check=False, capture_output=True, text=True)
     if completed.returncode:
         detail = completed.stderr.strip()[-1600:] or "native marshal bridge build failed"
         raise ToolchainError(f"SR_D4_BUILD_FAILED: {detail}")
+    environment = None
+    if contract_provider is not None:
+        if not contract_entries or not contract_provider.is_file():
+            raise InputError('SR_D4_CONTRACT: provider requires an independent contract fixture')
+        environment = dict(os.environ, LD_PRELOAD=str(contract_provider.resolve()))
     executed = subprocess.run([str(bridge_binary)], check=False, capture_output=True,
-                              text=True, timeout=60)
+                              text=True, timeout=60, env=environment)
+    if atomic_entries:
+        (output_dir / 'atomic-native.log').write_text(executed.stdout + executed.stderr)
+    if contract_entries:
+        (output_dir / 'contract-native.log').write_text(executed.stdout + executed.stderr)
     if executed.returncode or "SR-D4 Linux marshal bridge gate PASS" not in executed.stdout:
-        detail = (executed.stderr or executed.stdout).strip()[:1000]
+        detail = ((executed.stderr or executed.stdout).strip()[:1000] or
+                  f"native bridge exited with return code {executed.returncode}")
         raise ToolchainError(f"SR_D4_GATE_FAILED: {detail}")
     families = ["handles", "handle_generation", "local_global_lifetime", "stdio_prebind",
                 "timespec", "timeval", "tm", "iovec", "msghdr", "addrinfo",
@@ -1316,6 +1767,8 @@ def run_sr_marshal_linux_gate(output_dir: Path, *,
         families.append('caller_scoped_special_imports')
     if gl_buffer_entries:
         families.append('gl_context_buffer_offset_bridge')
+    if atomic_entries:
+        families.append('legacy_atomic_word_bridge')
     report: dict[str, Any] = {
         "schema": "armport_sr_d4_linux_gate_v1", "decision": "PASS",
         "cases": len(families), "families": families,

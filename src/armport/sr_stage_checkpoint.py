@@ -21,9 +21,9 @@ MAX_DECOMPRESSED_BYTES = 64*MIB
 class StageCheckpointCache:
     """Read legacy terminal prefixes and append immutable progress chunks."""
 
-    def __init__(self, root: Path, *, max_bytes: int = 128*MIB,
+    def __init__(self, root: Path, *, max_bytes: int | None = None,
                  reserve_bytes: int = 2*1024*MIB):
-        if (type(max_bytes) is not int or max_bytes < 0
+        if (max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0)
                 or type(reserve_bytes) is not int or reserve_bytes < 0):
             raise InputError('SR_STAGE_CHECKPOINT: invalid storage budget')
         self.root = root.resolve()
@@ -61,7 +61,6 @@ class StageCheckpointCache:
             except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError, InputError) as error:
                 raise InputError('SR_STAGE_CHECKPOINT: rejected bytes preserved') from error
         chunks = []
-        expanded_bytes = 0
         for path in sorted((self._directory(binding)/'chunks').glob('*.json.gz')):
             try:
                 if path.stat().st_size > MAX_COMPRESSED_BYTES:
@@ -70,9 +69,6 @@ class StageCheckpointCache:
                     raw = handle.read(MAX_DECOMPRESSED_BYTES+1)
                 if len(raw) > MAX_DECOMPRESSED_BYTES:
                     raise ValueError('expanded checkpoint exceeds bound')
-                expanded_bytes += len(raw)
-                if expanded_bytes > MAX_DECOMPRESSED_BYTES:
-                    raise ValueError('expanded checkpoint chunks exceed aggregate bound')
                 record = json.loads(raw)
                 identity = record.pop('artifact_identity', None)
                 values, start = record.get('evidence'), record.get('start')
@@ -156,9 +152,11 @@ class StageCheckpointCache:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if path.exists():
                 return 'exists'
-            used = sum(item.stat().st_blocks*512 for item in self.root.glob('*/*/**/*.json.gz'))
+            # Unlimited retention needs no repeated whole-cache inventory.
+            used = (sum(item.stat().st_blocks*512 for item in self.root.glob('*/*/**/*.json.gz'))
+                    if self.max_bytes is not None else 0)
             charge = ((len(payload)+4095)//4096)*4096
-            if (used+charge > self.max_bytes or
+            if (self.max_bytes is not None and used+charge > self.max_bytes or
                     shutil.disk_usage(self.root).free < self.reserve_bytes+charge+MIB):
                 self.skipped += 1
                 return 'budget'
@@ -182,4 +180,5 @@ class StageCheckpointCache:
         return dict(policy='identity-bound-terminal-prefix-v1', hits=self.hits,
                     progress_interval_percent=10,
                     writes=self.writes, skipped_writes=self.skipped,
+                    capacity_policy='unlimited' if self.max_bytes is None else 'explicit-limit',
                     max_bytes=self.max_bytes, reserve_bytes=self.reserve_bytes)

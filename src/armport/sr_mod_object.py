@@ -42,9 +42,10 @@ def compiler_roots(output):
     return roots
 
 
-def source_root(roots, source, *, namespace_parent="builtin"):
+def source_root(roots, source, *, namespace_parent="builtin", namespace=None):
     candidates = [row for row in roots if row.get('loc', {}).get('file') == source
-                  and row.get('kind') == 'NamespaceDecl']
+                  and row.get('kind') == 'NamespaceDecl'
+                  and (namespace is None or row.get('name') == namespace)]
     if len(candidates) != 1:
         raise ModObjectError('AST_SOURCE_NAMESPACE_REQUIRED')
     return dict(candidates[0], armport_namespace_parent=namespace_parent)
@@ -322,6 +323,9 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
         raise ModObjectError('BUILTIN_NAMESPACE_REQUIRED')
     from .sr_mod_templates import executable_nodes, static_game_offsets
     all_nodes = list(executable_nodes(root))
+    from .sr_mod_templates import code_value_resolver_edits
+    code_value_edits, code_value_nodes = code_value_resolver_edits(all_nodes, source_bytes, source)
+    all_nodes = [row for row in all_nodes if id(row) not in code_value_nodes]
     abi_types = abi_types or {}
     functions = {row['id']: row for row in all_nodes if (row.get('kind') == 'FunctionDecl' or
                  row.get('kind') == 'CXXMethodDecl' and row.get('storageClass') == 'static')
@@ -334,7 +338,7 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
     record_index = RecordIndex(root)
     declarations={row['id']:row for row in all_nodes if row.get('kind')=='VarDecl' and row.get('inner')}
     game_calls,call_casts,call_records=[],set(),set()
-    code_addresses = []
+    code_addresses = list(code_value_edits)
     # ARMv7 hooks read their game caller with __builtin_return_address(0).
     for row in all_nodes:
         if row.get('kind') == 'CallExpr' and row.get('inner') and any(
@@ -599,6 +603,11 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
                 expression = ' '.join(source_bytes[begin:end].decode(errors='replace').split())[:160]
                 raise ModObjectError(f'UNADAPTED_INDIRECT_GAME_CALL {source}:{line} {expression}')
         elif '*' in value and not supported_type(value):
+            cast_abi = abi_types.get(row.get('id'), {})
+            if (cast_abi.get('result') == 'void' and len(cast_abi.get('arguments', ())) == 1
+                    and cast_abi.get('argument_handles') == [None]
+                    and supported_type(cast_abi['arguments'][0])):
+                continue
             if row.get('inner') and address_origins(row['inner'][0]) == NATIVE:
                 continue
             # Bytes reinterpreted as a record are a game record unless proven

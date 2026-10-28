@@ -172,7 +172,8 @@ def static_constraints(packet, bindings, intercepts, excluded):
     return tuple(constraints)
 
 
-def build_constraint_index(candidates, packets, source_index, target_boundaries):
+def build_constraint_index(candidates, packets, source_index, target_boundaries, *,
+                           native_helpers=None, roots=None):
     """Index symbol/role bindings once; no per-input image or owner scans."""
     intercepts = {(item.guest_address & ~1, item.isa): item for item in source_index.intercepts}
     bindings_by_library = {name: {} for name in target_boundaries}
@@ -195,9 +196,23 @@ def build_constraint_index(candidates, packets, source_index, target_boundaries)
             previous = bindings.setdefault(boundary.boundary_symbol, key)
             if previous != key:
                 bindings[boundary.boundary_symbol] = None
-    return {key: static_constraints(packets[key[1]], bindings_by_library[key[0]], intercepts,
-                                   source_index.owner_keys.get(key[1], frozenset()))
-            for key in candidates}
+    result = {}
+    for key in candidates if roots is None else roots:
+        library, owner = key
+        excluded = source_index.owner_keys.get(owner, frozenset())
+        if native_helpers is not None:
+            owners = tuple((active, candidates[(library, active)].entry, packets[active])
+                           for active in native_helpers.owners(library, owner))
+            # Composed calls execute their bodies instead of producing one
+            # opaque event. Their event counts are unknown to this local CFG
+            # proof: stop at the call, retaining only a proven entry prefix.
+            # Match the source execution's exact excluded boundary set.
+            excluded = frozenset().union(*(source_index.owner_keys.get(active, frozenset())
+                                           for active, _, _ in owners))
+            excluded |= source_index.owned_continuations(owners)
+        result[key] = static_constraints(packets[owner], bindings_by_library[library],
+                                         intercepts, excluded)
+    return result
 
 
 @lru_cache(maxsize=65536)

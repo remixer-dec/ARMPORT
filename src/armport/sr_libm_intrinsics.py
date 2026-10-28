@@ -23,20 +23,32 @@ _UNARY = {
     'trunc': ('frintz d0, d0', 0x1e65c000),
     'fabsf': ('fabs s0, s0', 0x1e20c000),
     'fabs': ('fabs d0, d0', 0x1e60c000),
+    'roundf': ('frinta s0, s0', 0x1e264000),
 }
+
+_PREDICATES = {'__isfinitef': 'float', '__isinff': 'float', '__isinf': 'double'}
 
 
 def math_signature(entry: Mapping[str, Any]) -> tuple[str, ...] | None:
-    """Admit only catalog-matched register-only homogeneous FP imports."""
+    """Admit catalog-matched FP imports and legacy integer predicates."""
     prototype = PROTOTYPES.get(str(entry['symbol']))
     if (prototype is None or prototype.header != 'math.h' or prototype.variadic
             or entry.get('prototype_header') != 'math.h'
+            or entry.get('prototype', prototype.declaration(str(entry['symbol'])))
+                != prototype.declaration(str(entry['symbol']))
             or entry.get('boundary_class') != 'HLE_DIRECT'
             or entry.get('errno') != 'preserve'):
         return None
     types = tuple(kind for kind, _ in prototype.parameters)
     result = prototype.return_type
     expected = {'float': 'f32_softfp', 'double': 'f64_softfp'}
+    predicate = _PREDICATES.get(str(entry['symbol']))
+    if predicate is not None:
+        if (result != 'int' or types != (predicate,)
+                or entry.get('return_class') != 'int32'
+                or [p.get('class') for p in entry.get('parameters', [])] != [expected[predicate]]):
+            return None
+        return types
     if (result not in expected or not 1 <= len(types) <= 2
             or any(kind != result for kind in types)
             or entry.get('return_class') != expected[result]
@@ -58,6 +70,8 @@ def math_thunk(entry: Mapping[str, Any], types: tuple[str, ...]) -> list[str]:
             inputs.append(f'fmov s{index}, w{index}')
     result = (['fmov x11, d0', 'mov w0, w11', 'lsr x1, x11, #32'] if wide
               else ['fmov w0, s0', 'mov w1, wzr'])
+    if symbol in _PREDICATES:
+        result = ['mov w0, w0', 'mov w1, wzr']
     # Incoming guest core homes contain zero-extended 32-bit values. Explicit
     # W copies make double assembly robust even for native reverse-entry tests.
     if wide:

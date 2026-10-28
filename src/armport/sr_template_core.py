@@ -17,6 +17,8 @@ from .sr_contract import SR_CONTRACT_ID, get_sr_contract, validate_sr_contract
 
 
 SR_TEMPLATE_SCHEMA_VERSION = 1
+# One isolated copy shared by every default context (A9 creates one per PC).
+_FROZEN_CONTRACT = validate_sr_contract(get_sr_contract())
 
 _CONDITIONS = frozenset(
     {"eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls",
@@ -90,6 +92,9 @@ class TemplateContext:
     guest_pc: int = 0
     guest_flags_live: bool = True
     resolved_targets: tuple[int, ...] = ()
+    # NZCV live after this instruction (N=8, Z=4, C=2, V=1), from
+    # sr_guest_flags. Templates may leave dead flags with any value.
+    guest_nzcv_live: int = 15
 
     @classmethod
     def create(
@@ -105,8 +110,12 @@ class TemplateContext:
             raise InputError("SR_TEMPLATE_CONTEXT: instance ID must fit one data word")
         if type(guest_pc) is not int or not 0 <= guest_pc <= 0xFFFF_FFFF:
             raise InputError("SR_TEMPLATE_CONTEXT: guest PC must be a 32-bit address")
-        materialized = get_sr_contract() if contract is None else dict(contract)
-        validate_sr_contract(materialized)
+        if contract is None:
+            # The frozen contract is validated at import; templates only read it.
+            materialized = _FROZEN_CONTRACT
+        else:
+            materialized = dict(contract)
+            validate_sr_contract(materialized)
         normalized_targets = tuple(int(value) for value in resolved_targets)
         if any(not 0 <= value <= 0xFFFF_FFFF for value in normalized_targets):
             raise InputError("SR_TEMPLATE_CONTEXT: resolved target is not 32-bit")

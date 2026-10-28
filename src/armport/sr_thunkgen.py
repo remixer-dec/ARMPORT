@@ -24,6 +24,11 @@ from elftools.elf.elffile import ELFFile
 from .errors import InputError, ToolchainError
 from .io import read_json, stable_digest, write_json
 from .sr_boundary import PROTOTYPES, load_boundary_ledger
+from .sr_libc_abi import WIDE_PREDICATES
+from .sr_data_abi import (DATA_SIZES, LEGACY_DATA_SIZES, NEW_DATA_SIZES, POINTER_DATA_SIZES,
+                          GUEST_PAGE_SIZE, bionic_toupper_table)
+from .sr_gl_abi import GL_SCALAR_CLASSES, GL_UNIFORM_ARRAYS, GL_PIXEL_READBACKS, UniformArray
+from .sr_gl_pixels import pixel_readback_helpers
 from .sr_native_frame import initial_native_frame, native_call_frame, safe_native_return, step_native_frame
 from .sr_libm_intrinsics import math_binding_source, math_signature, math_thunk
 from .sr_thunk_validation import FAST_CHECKS, STRING_SCAN, checked_source
@@ -32,8 +37,7 @@ from .sr_thunk_validation import FAST_CHECKS, STRING_SCAN, checked_source
 SR_THUNK_PLAN_SCHEMA: Final = "armport_sr_thunk_plan_v1"
 SR_THUNK_PLAN_VERSION: Final = 1
 _CALLABLE_EXCLUSIONS = frozenset({"G2G", "DATA", "WEAK_ABSENT"})
-_DATA_SIZES = {"__sF": 1024, "__stack_chk_guard": 4,
-               "_ctype_": 1536, "_tolower_tab_": 1536}
+_DATA_SIZES = DATA_SIZES
 _SLOT_BASE = 0x0080_0000
 _SLOT_SIZE = 8
 _DATA_ALIGNMENT = 16
@@ -75,11 +79,16 @@ class ThunkDataInputs:
     def complete(self) -> bool:
         return self.ctype is not None and self.tolower is not None
 
-    def validate(self, *, stub_mode: bool) -> None:
+    def validate(self, *, stub_mode: bool, required_symbols: set[str] | None = None) -> None:
         if stub_mode and (self.ctype is not None or self.tolower is not None):
             raise InputError("SR_D2_DATA: stub mode does not accept device libc tables")
-        if not stub_mode and not self.complete:
-            raise InputError("SR_D2_DATA: full mode requires both ARM32 device libc tables")
+        required = set(LEGACY_DATA_SIZES) if required_symbols is None else required_symbols
+        if not stub_mode:
+            if {"_ctype_", "_tolower_tab_"} <= required and not self.complete:
+                raise InputError("SR_D2_DATA: full mode requires both ARM32 device libc tables")
+            for name, value in (("_ctype_", self.ctype), ("_tolower_tab_", self.tolower)):
+                if name in required and value is None:
+                    raise InputError("SR_D2_DATA: full mode requires ARM32 device table " + name)
         for name, value in (("_ctype_", self.ctype), ("_tolower_tab_", self.tolower)):
             if value is not None and len(value) != _DATA_SIZES[name]:
                 raise InputError(f"SR_D2_DATA: {name} must contain {_DATA_SIZES[name]} bytes")
@@ -100,8 +109,13 @@ def _callable_entries(ledger: Mapping[str, Any]) -> list[Mapping[str, Any]]:
 
 
 def build_thunk_plan(ledger: Mapping[str, Any], *, stub_mode: bool,
-                     data_mode: str) -> dict[str, Any]:
-    """Refine D1 entries into deterministic per-importer link records."""
+                     data_mode: str, owners: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Refine D1 entries into deterministic per-importer link records.
+
+    ``owners`` maps product images to the library that links them. An owned
+    image's imports then bind through its owner's slot: one importer per
+    output DSO, so each thunk is defined once per library.
+    """
 
     # Reuse D1's complete fail-closed validator without changing that artifact.
     from .sr_boundary import validate_boundary_ledger
@@ -112,6 +126,8 @@ def build_thunk_plan(ledger: Mapping[str, Any], *, stub_mode: bool,
     if stub_mode != (data_mode == "stub_zero"):
         raise InputError("SR_D2_DATA: mode and data provenance differ")
     sources = sorted(str(item["name"]) for item in ledger["sources"])
+    importer = _importer_map(sources, owners)
+    sources = sorted(set(importer.values()))
     records: list[dict[str, Any]] = []
     address = _SLOT_BASE
     by_key = {(item["kind"], item["symbol"]): item for item in ledger["entries"]}
@@ -119,7 +135,7 @@ def build_thunk_plan(ledger: Mapping[str, Any], *, stub_mode: bool,
         symbol = str(entry["symbol"])
         if not _C_IDENTIFIER.match(symbol):
             raise InputError(f"SR_D2_SYMBOL: unsupported assembler symbol spelling: {symbol}")
-        for image in sorted(entry["images"]):
+        for image in sorted({importer[str(image)] for image in entry["images"]}):
             records.append({
                 "image": image,
                 "symbol": symbol,
@@ -142,23 +158,30 @@ def build_thunk_plan(ledger: Mapping[str, Any], *, stub_mode: bool,
     ]
     backing_address = (address + _DATA_ALIGNMENT - 1) & ~(_DATA_ALIGNMENT - 1)
     data = []
-    for symbol in sorted(_DATA_SIZES):
-        entry = by_key.get(("import", symbol))
-        if entry is None or entry["boundary_class"] != "DATA":
-            raise InputError(f"SR_D2_DATA: D1 DATA entry is missing for {symbol}")
-        binding = next(item for item in ledger["bindings"] if item["symbol"] == symbol)
+    data_symbols = {e['symbol'] for e in ledger['entries']
+                    if e['kind'] == 'import' and e['boundary_class'] == 'DATA'}
+    if not data_symbols <= DATA_SIZES.keys():
+        raise InputError('SR_D2_DATA: unknown data object')
+    bindings = {item['symbol']: item for item in ledger['bindings']}
+    for symbol in sorted(data_symbols):
+        entry = by_key[("import", symbol)]
+        binding = bindings[symbol]
         record = {"symbol": symbol, "guest_address": binding["guest_address"],
                   "size": _DATA_SIZES[symbol], "mode": data_mode,
                   "representation": (
-                      "guest_pointer_object" if symbol in {"_ctype_", "_tolower_tab_"}
+                      "guest_pointer_object" if symbol in POINTER_DATA_SIZES
                       else "random_guard" if symbol == "__stack_chk_guard"
-                      else "zero_object"
+                      else "guest_u32" if symbol == "__page_size" else "zero_object"
                   )}
         if record["representation"] == "guest_pointer_object":
             record["pointer_size"] = 4
             record["backing_guest_address"] = backing_address
-            record["backing_size"] = _DATA_SIZES[symbol]
-            backing_address += _DATA_SIZES[symbol]
+            record["backing_size"] = POINTER_DATA_SIZES[symbol]
+            backing_address += POINTER_DATA_SIZES[symbol]
+        if symbol in NEW_DATA_SIZES:
+            record['provenance'] = 'stub_zero' if stub_mode else 'bionic_definition'
+            if symbol == '__page_size':
+                record['value'] = 0 if stub_mode else GUEST_PAGE_SIZE
         data.append(record)
     body: dict[str, Any] = {
         "schema": SR_THUNK_PLAN_SCHEMA,
@@ -170,6 +193,7 @@ def build_thunk_plan(ledger: Mapping[str, Any], *, stub_mode: bool,
         "slot_size": _SLOT_SIZE,
         "data_backing_end": backing_address,
         "libraries": sources,
+        **({} if owners is None else {"image_owners": dict(sorted(importer.items()))}),
         "trampolines": records,
         "reverse_entries": reverse,
         "data_objects": data,
@@ -190,12 +214,22 @@ def build_thunk_plan(ledger: Mapping[str, Any], *, stub_mode: bool,
         },
     }
     body["thunk_plan_id"] = stable_digest(body)
-    validate_thunk_plan(body, ledger=ledger)
+    validate_thunk_plan(body, ledger=ledger, owners=owners)
     return body
 
 
+def _importer_map(sources: Sequence[str], owners: Mapping[str, str] | None) -> dict[str, str]:
+    if owners is None:
+        return {name: name for name in sources}
+    missing = sorted(set(sources) - set(owners))
+    if missing:
+        raise InputError(f"SR_D2_OWNERS: ledger image has no product owner: {missing[0]}")
+    return {name: str(owners[name]) for name in sources}
+
+
 def validate_thunk_plan(plan: Mapping[str, Any], *,
-                        ledger: Mapping[str, Any] | None = None) -> None:
+                        ledger: Mapping[str, Any] | None = None,
+                        owners: Mapping[str, str] | None = None) -> None:
     if plan.get("schema") != SR_THUNK_PLAN_SCHEMA or plan.get("schema_version") != 1:
         raise InputError("SR_D2_PLAN: invalid schema")
     records = plan.get("trampolines")
@@ -215,56 +249,86 @@ def validate_thunk_plan(plan: Mapping[str, Any], *,
     if [item["guest_address"] for item in records] != sorted(addresses):
         raise InputError("SR_D2_PLAN: trampoline slots are not deterministic")
     data_objects = plan.get("data_objects")
-    if not isinstance(data_objects, list) or len(data_objects) != len(_DATA_SIZES):
+    if not isinstance(data_objects, list):
         raise InputError("SR_D2_PLAN: DATA records are incomplete")
     data_by_symbol = {str(item.get("symbol")): item for item in data_objects}
-    if set(data_by_symbol) != set(_DATA_SIZES):
+    if len(data_by_symbol) != len(data_objects) or not set(data_by_symbol) <= DATA_SIZES.keys():
         raise InputError("SR_D2_PLAN: DATA coverage differs")
     expected_backing = (
         int(plan.get("slot_end", 0)) + _DATA_ALIGNMENT - 1
     ) & ~(_DATA_ALIGNMENT - 1)
-    for symbol in sorted(_DATA_SIZES):
+    for symbol in sorted(data_by_symbol):
         item = data_by_symbol[symbol]
         expected_representation = (
-            "guest_pointer_object" if symbol in {"_ctype_", "_tolower_tab_"}
+            "guest_pointer_object" if symbol in POINTER_DATA_SIZES
             else "random_guard" if symbol == "__stack_chk_guard"
-            else "zero_object"
+            else "guest_u32" if symbol == "__page_size" else "zero_object"
         )
         if (item.get("size") != _DATA_SIZES[symbol] or
                 item.get("representation") != expected_representation or
                 item.get("mode") not in {"device_libc", "stub_zero"}):
             raise InputError("SR_D2_PLAN: DATA size differs")
-        if symbol in {"_ctype_", "_tolower_tab_"}:
+        if symbol in POINTER_DATA_SIZES:
             if (item.get("representation") != "guest_pointer_object" or
                     item.get("pointer_size") != 4 or
-                    item.get("backing_size") != _DATA_SIZES[symbol] or
+                    item.get("backing_size") != POINTER_DATA_SIZES[symbol] or
                     item.get("backing_guest_address") != expected_backing):
                 raise InputError("SR_D2_PLAN: pointer DATA layout differs")
-            expected_backing += _DATA_SIZES[symbol]
+            expected_backing += POINTER_DATA_SIZES[symbol]
+        if symbol in NEW_DATA_SIZES:
+            expected_mode = 'stub_zero' if plan.get('stub_mode') else 'device_libc'
+            if (item['mode'] != expected_mode or item.get('provenance') !=
+                    ('stub_zero' if plan.get('stub_mode') else 'bionic_definition')
+                    or (symbol == '__page_size' and item.get('value') !=
+                        (0 if plan.get('stub_mode') else GUEST_PAGE_SIZE))):
+                raise InputError('SR_D2_DATA: source-defined value/provenance differs')
     if plan.get("data_backing_end") != expected_backing:
         raise InputError("SR_D2_PLAN: DATA backing range differs")
+    spans = [(a, a + _SLOT_SIZE) for a in addresses]
+    for symbol, item in data_by_symbol.items():
+        address = item.get('guest_address')
+        if type(address) is not int or address % _DATA_ALIGNMENT:
+            raise InputError('SR_D2_DATA: unaligned object address')
+        spans.append((address, address + item['size']))
+        if symbol in POINTER_DATA_SIZES:
+            spans.append((item['backing_guest_address'], item['backing_guest_address'] + item['backing_size']))
+    spans.sort()
+    if any(low < 0x10000 or high > 0x1000000 or low >= high for low, high in spans):
+        raise InputError('SR_D2_DATA: object outside boundary window')
+    if any(left[1] > right[0] for left, right in zip(spans, spans[1:])):
+        raise InputError('SR_D2_DATA: object ranges overlap')
     identity = plan.get("thunk_plan_id")
     body = {key: copy.deepcopy(value) for key, value in plan.items()
             if key != "thunk_plan_id"}
     if identity != stable_digest(body):
         raise InputError("SR_D2_PLAN: artifact identity differs")
     if ledger is not None:
+        if owners is None:
+            owners = plan.get("image_owners")
+        elif plan.get("image_owners") != dict(sorted(_importer_map(
+                [str(item["name"]) for item in ledger["sources"]], owners).items())):
+            raise InputError("SR_D2_PLAN: image owners differ")
+        importer = _importer_map([str(item["name"]) for item in ledger["sources"]], owners)
         expected = {
-            (str(image), str(item["symbol"]))
+            (importer[str(image)], str(item["symbol"]))
             for item in _callable_entries(ledger) for image in item["images"]
         }
         if keys != expected or plan.get("boundary_ledger_id") != ledger["boundary_ledger_id"]:
             raise InputError("SR_D2_PLAN: D1 coverage or binding differs")
         bindings = {str(item["symbol"]): item for item in ledger["bindings"]}
-        if any(
+        expected_data = {e['symbol'] for e in ledger['entries']
+                         if e['kind'] == 'import' and e['boundary_class'] == 'DATA'}
+        if set(data_by_symbol) != expected_data or any(
             data_by_symbol[symbol]["guest_address"] != bindings[symbol]["guest_address"]
-            for symbol in _DATA_SIZES
+            for symbol in data_by_symbol
         ):
             raise InputError("SR_D2_PLAN: D1 DATA binding differs")
 
 
 def _host_type(c_type: str, parameter_class: str, *, result: bool = False) -> str:
     normalized = " ".join(c_type.replace("*", " * ").split())
+    if normalized == "GLboolean":
+        return "uint8_t"
     if parameter_class.startswith("gptr(") or parameter_class.startswith("handle("):
         return "void *"
     if parameter_class == "f32_softfp":
@@ -339,18 +403,18 @@ def _register_gl_arguments(entry: Mapping[str, Any]) -> tuple[str, ...] | None:
     if entry.get("boundary_class") != "HLE_DIRECT" or not _gl_preserves_errno(entry):
         return None
     prototype = PROTOTYPES[str(entry["symbol"])]
-    scalars = {"GLenum", "GLuint", "GLint", "GLsizei", "GLbitfield", "GLboolean"}
-    floats = {"GLfloat", "GLclampf"}
     types = tuple(c_type for c_type, _ in prototype.parameters)
     parameters = entry["parameters"]
     if prototype.variadic or len(types) > 4 or len(types) != len(parameters):
         return None
     for c_type, parameter in zip(types, parameters, strict=True):
-        expected = "int32" if c_type in scalars else "f32_softfp" if c_type in floats else None
+        expected = GL_SCALAR_CLASSES.get(c_type)
         if expected is None or parameter["class"] != expected:
             return None
     result = prototype.return_type
-    expected_result = "void" if result == "void" else "int32" if result in scalars else None
+    # Floating results need a reverse FP move, which this bridge does not emit.
+    expected_result = "void" if result == "void" else (
+        "int32" if GL_SCALAR_CLASSES.get(result) == "int32" else None)
     if expected_result is None or entry["return_class"] != expected_result:
         return None
     return types
@@ -367,12 +431,12 @@ def _register_gl_thunk(entry: Mapping[str, Any], types: tuple[str, ...]) -> list
     # their original guest words. Both destination sequences are monotonic.
     fp = 0
     for word, c_type in enumerate(types):
-        if c_type in {"GLfloat", "GLclampf"}:
+        if GL_SCALAR_CLASSES[c_type] == "f32_softfp":
             lines.append(f"    fmov s{fp}, w{word}")
             fp += 1
     core = 0
     for word, c_type in enumerate(types):
-        if c_type in {"GLfloat", "GLclampf"}:
+        if GL_SCALAR_CLASSES[c_type] == "f32_softfp":
             continue
         if c_type == "GLboolean":
             lines.append(f"    uxtb w{core}, w{word}")
@@ -389,6 +453,45 @@ def _register_gl_thunk(entry: Mapping[str, Any], types: tuple[str, ...]) -> list
               "    ldp x29, x30, [sp], #96", "    ret",
               f"    .size sr_thunk_{symbol}, .-sr_thunk_{symbol}", ""]
     return lines
+
+
+def _uniform_array_contract(entry: Mapping[str, Any]) -> UniformArray | None:
+    """Require the complete known signature before emitting a counted read."""
+    symbol = str(entry["symbol"])
+    array = GL_UNIFORM_ARRAYS.get(symbol)
+    if array is None:
+        return None
+    prototype = PROTOTYPES.get(symbol)
+    expected_classes = ["int32"] * array.pointer_index + ["gptr(in,prototype_object)"]
+    if (prototype is None or prototype.header != "GLES2/gl2.h"
+            or prototype.variadic or prototype.return_type != "void"
+            or tuple(kind for kind, _ in prototype.parameters) != array.parameter_types
+            or entry.get("prototype_header") != prototype.header
+            or entry.get("prototype", prototype.declaration(symbol)) != prototype.declaration(symbol)
+            or entry.get("boundary_class") != "HLE_DIRECT"
+            or entry.get("return_class") != "void" or entry.get("errno") != "preserve"
+            or [p.get("class") for p in entry.get("parameters", ())] != expected_classes):
+        raise InputError(f"SR_D2_UNIFORM_CONTRACT: inconsistent counted-array signature: {symbol}")
+    return array
+
+
+def _pixel_readback_contract(entry: Mapping[str, Any]):
+    symbol = str(entry["symbol"])
+    pixels = GL_PIXEL_READBACKS.get(symbol)
+    if pixels is None:
+        return None
+    prototype = PROTOTYPES.get(symbol)
+    if (prototype is None or prototype.header != "GLES2/gl2.h"
+            or prototype.variadic or prototype.return_type != "void"
+            or tuple(kind for kind, _ in prototype.parameters) != pixels.parameter_types
+            or entry.get("prototype_header") != prototype.header
+            or entry.get("prototype", prototype.declaration(symbol)) != prototype.declaration(symbol)
+            or entry.get("boundary_class") != "HLE_DIRECT"
+            or entry.get("return_class") != "void" or entry.get("errno") != "preserve"
+            or [p.get("class") for p in entry.get("parameters", ())] !=
+               ["int32"] * pixels.pointer_index + ["gptr(inout,prototype_object)"]):
+        raise InputError(f"SR_D2_PIXEL_CONTRACT: inconsistent pixel readback signature: {symbol}")
+    return pixels
 
 
 def _direct_c(image: str, entries: Sequence[Mapping[str, Any]], *,
@@ -469,15 +572,38 @@ def _direct_c(image: str, entries: Sequence[Mapping[str, Any]], *,
         "    array[index] = word == 0 ? 0 : f->window + word; }",
         "  return array;", "}", "",
     ]
-    if any((str(entry["symbol"]), index) in _GL_BUFFER_OFFSETS
+    if any(str(entry["symbol"]) in GL_UNIFORM_ARRAYS for entry in entries):
+        lines.extend([
+            "/* GLES2 uniform arrays read count complete scalar/vector/matrix elements.",
+            "   Invalid count and location -1 leave pointer data unused;",
+            "   still call the driver so it owns GL errors and state. */",
+            "static void *sr_uniform_array_read(struct sr_thunk_frame *f, uint32_t guest,",
+            "                                   uint32_t count, uint32_t stride, int ignored) {",
+            "  if (f->status || ignored || (int32_t)count <= 0) return 0;",
+            "  uint64_t bytes = (uint64_t)count * stride;",
+            "  if (!guest || !f->window || bytes > UINT32_MAX ||",
+            "      (uint64_t)guest + bytes > UINT64_C(0x100000000) ||",
+            "      !sr_rt_window_readable(guest, (uint32_t)bytes))",
+            "    { f->status = SR_TRAP_WINDOW_RANGE; return 0; }",
+            "  return f->window + guest;", "}", "",
+        ])
+    has_pixels = any(str(entry["symbol"]) in GL_PIXEL_READBACKS for entry in entries)
+    if has_pixels or any((str(entry["symbol"]), index) in _GL_BUFFER_OFFSETS
            for entry in entries for index in range(len(entry["parameters"]))):
         lines.extend([
             "extern void sr_gl_get_integerv(uint32_t, int32_t *) __asm__(\"glGetIntegerv\");",
             "static int sr_gl_buffer_bound(uint32_t binding) {",
             "  int32_t value = 0; sr_gl_get_integerv(binding, &value); return value != 0;", "}", "",
         ])
+        # Pixel-only importers need the query alias, but not the VBO helper.
+        if has_pixels:
+            lines = [line.replace("static int sr_gl_buffer_bound", "static __attribute__((unused)) int sr_gl_buffer_bound") for line in lines]
+    if has_pixels:
+        lines.extend(pixel_readback_helpers())
     for index, entry in enumerate(entries):
         symbol = str(entry["symbol"])
+        uniform = _uniform_array_contract(entry)
+        pixels = _pixel_readback_contract(entry)
         prototype = PROTOTYPES.get(symbol)
         if prototype is None:
             raise InputError(f"SR_D2_PROTOTYPE: direct entry has no catalog prototype: {symbol}")
@@ -516,6 +642,15 @@ def _direct_c(image: str, entries: Sequence[Mapping[str, Any]], *,
                 lines.append(f"  double arg_{arg_index}; memcpy(&arg_{arg_index}, &bits_{arg_index}, 8);")
             elif cls == "int64_pair":
                 lines.append(f"  uint64_t arg_{arg_index} = bits_{arg_index};")
+            elif pixels is not None and arg_index == pixels.pointer_index:
+                lines.append(f"  uint32_t guest_{arg_index} = {fetch};")
+                lines.append(f"  void *arg_{arg_index} = sr_pixel_readback_write(f, guest_{arg_index}, (int32_t)arg_2, (int32_t)arg_3, arg_4, arg_5);")
+            elif uniform is not None and arg_index == uniform.pointer_index:
+                # GLES3-compatible contexts accept transpose and read the data,
+                # so only location -1 may skip the read.
+                ignored = "(int32_t)arg_0 == -1"
+                lines.append(f"  uint32_t guest_{arg_index} = {fetch};")
+                lines.append(f"  void *arg_{arg_index} = sr_uniform_array_read(f, guest_{arg_index}, (uint32_t)arg_1, {uniform.element_bytes}u, {ignored});")
             elif (symbol, arg_index) in _POINTER_ARRAYS:
                 count = _POINTER_ARRAYS[(symbol, arg_index)]
                 lines.append(f"  uint32_t guest_{arg_index} = {fetch};")
@@ -550,7 +685,11 @@ def _direct_c(image: str, entries: Sequence[Mapping[str, Any]], *,
             lines.append(f"  {alias}({args});")
         else:
             lines.append(f"  {return_type} host_result = {alias}({args});")
-        preserves_errno = _gl_preserves_errno(entry) or (math_intrinsics and math_signature(entry) is not None)
+        wide_predicate = (symbol in WIDE_PREDICATES and entry.get('prototype_header') == 'wctype.h'
+                          and entry.get('errno') == 'preserve' and entry.get('return_class') == 'int32'
+                          and [p['class'] for p in entry['parameters']] == ['int32'])
+        preserves_errno = (_gl_preserves_errno(entry) or wide_predicate or
+                           (math_intrinsics and math_signature(entry) is not None))
         if not preserves_errno:
             lines.append("  int host_errno = sr_rt_capture_host_errno();")
         lines.extend(stores)
@@ -603,7 +742,9 @@ def _assembly(entries: Sequence[Mapping[str, Any]], *, stub_mode: bool,
         "    mov x0, sp", "    bl \\helper", "    ldr w17, [sp, #28]", "    ldp w0, w1, [sp, #20]",
         "    ldp q4, q5, [sp, #96]", "    ldp q6, q7, [sp, #128]", "    ldp x15, x10, [sp, #80]",
         "    ldp x29, x30, [sp, #64]", "    add sp, sp, #160", "    cbz w17, 9f",
-        "    cmp w17, #SR_TRAP_HANDLE_INVALID", "    b.eq 8f", "    brk #SR_TRAP_WINDOW_RANGE", "8:",
+        "    cmp w17, #SR_TRAP_IMPORT_UNIMPLEMENTED", "    b.eq 7f",
+        "    cmp w17, #SR_TRAP_HANDLE_INVALID", "    b.eq 8f", "    brk #SR_TRAP_WINDOW_RANGE", "7:",
+        "    brk #SR_TRAP_IMPORT_UNIMPLEMENTED", "8:",
         "    brk #SR_TRAP_HANDLE_INVALID", "9:", "    ret", "    .size \\name, .-\\name", "    .endm", "",
         "    .macro SR_NATIVE_THUNK name, operation", "    .global \\name", "    .hidden \\name",
         "    .type \\name, %function", "\\name:", "    sub sp, sp, #160",
@@ -720,6 +861,21 @@ def _reverse_templates() -> str:
 """
 
 
+def _random_guard_c() -> str:
+    return """static int sr_random_guard(uint32_t *guard) {
+  int descriptor = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (descriptor < 0) return errno != 0 ? errno : EIO;
+  uint8_t *bytes = (uint8_t *)guard; size_t done = 0;
+  while (done < sizeof(*guard)) {
+    ssize_t count = read(descriptor, bytes + done, sizeof(*guard) - done);
+    if (count <= 0) { int saved = errno != 0 ? errno : EIO; close(descriptor); return saved; }
+    done += (size_t)count;
+  }
+  if (close(descriptor) != 0) return errno != 0 ? errno : EIO;
+  return *guard != 0 ? 0 : EIO;
+}"""
+
+
 def _support_c() -> str:
     return """/* Generated SR-D2 common reverse-entry bridge and DATA initializer. */
 #include "sr_runtime.h"
@@ -743,18 +899,7 @@ int sr_reverse_call_u32(const struct sr_runtime_tables *tables, uint32_t target,
   return status;
 }
 
-static int sr_random_guard(uint32_t *guard) {
-  int descriptor = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-  if (descriptor < 0) return errno != 0 ? errno : EIO;
-  uint8_t *bytes = (uint8_t *)guard; size_t done = 0;
-  while (done < sizeof(*guard)) {
-    ssize_t count = read(descriptor, bytes + done, sizeof(*guard) - done);
-    if (count <= 0) { int saved = errno != 0 ? errno : EIO; close(descriptor); return saved; }
-    done += (size_t)count;
-  }
-  if (close(descriptor) != 0) return errno != 0 ? errno : EIO;
-  return *guard != 0 ? 0 : EIO;
-}
+/* SR_RANDOM_GUARD_HELPER */
 
 __attribute__((visibility("hidden")))
 int sr_boundary_data_initialize_at(uint8_t *window, uint32_t sf,
@@ -779,10 +924,63 @@ int sr_boundary_data_initialize_at(uint8_t *window, uint32_t sf,
   memcpy(window + tolower_backing, tolower_data, 1536);
   return 0;
 }
-"""
+""".replace("/* SR_RANDOM_GUARD_HELPER */", _random_guard_c())
+
+
+def _subset_data_c(inputs: ThunkDataInputs, plan: Mapping[str, Any]) -> str:
+    """Initialize only imported objects; legacy full-kit rendering stays exact."""
+    records = {item['symbol']: item for item in plan['data_objects']}
+    lines = ['/* Generated guest-owned LP32 DATA. No native pointer escapes. */',
+             '#include "sr_runtime.h"', '#include <stdint.h>', '#include <string.h>',
+             '#include <errno.h>', '#include <fcntl.h>', '#include <unistd.h>']
+    stores = []
+    checks = []
+    for symbol, item in sorted(records.items()):
+        address = item['guest_address']
+        checks.append(f'!sr_rt_window_writable(UINT32_C({address}), {item["size"]})')
+        if symbol in POINTER_DATA_SIZES:
+            backing, size = item['backing_guest_address'], item['backing_size']
+            checks.append(f'!sr_rt_window_writable(UINT32_C({backing}), {size})')
+            value = (bionic_toupper_table() if symbol == '_toupper_tab_' else
+                     inputs.ctype if symbol == '_ctype_' else inputs.tolower)
+            if plan['stub_mode']:
+                value = bytes(size)
+            if value is None or len(value) != size:
+                raise InputError('SR_D2_DATA: missing exact table bytes for ' + symbol)
+            name = 'sr_data_bytes_' + _safe_name(symbol)
+            lines.append(f'static const uint8_t {name}[{size}] = {{')
+            for at in range(0, size, 16):
+                lines.append('  ' + ','.join(str(b) for b in value[at:at+16]) + ',')
+            lines.append('};')
+            stores += [f'  uint32_t pointer_{name} = UINT32_C({backing});',
+                       f'  memcpy(window + {address}, &pointer_{name}, 4);',
+                       f'  memcpy(window + {backing}, {name}, {size});']
+        elif symbol == '__stack_chk_guard':
+            stores.append(f'  memcpy(window + {address}, &guard, 4);')
+        elif symbol == '__page_size':
+            stores += [f'  uint32_t page_size = UINT32_C({item["value"]});',
+                       f'  memcpy(window + {address}, &page_size, 4);']
+        else:
+            stores.append(f'  memset(window + {address}, 0, {item["size"]});')
+    guard_needed = '__stack_chk_guard' in records
+    if guard_needed:
+        lines.append(_random_guard_c())
+    lines += ['__attribute__((visibility("hidden")))',
+              'int sr_boundary_data_initialize(uint8_t *window) {',
+              '  if (window == 0 || window != sr_rt_window_base()) return EINVAL;']
+    if checks:
+        lines.append('  if (' + ' ||\n      '.join(checks) + ') return ERANGE;')
+    if guard_needed:
+        lines += ['  uint32_t guard; int saved = errno;',
+                  '  int status = sr_random_guard(&guard); errno = saved;',
+                  '  if (status != 0) return status;']
+    lines += stores + ['  return 0;', '}', '']
+    return '\n'.join(lines)
 
 
 def _data_c(inputs: ThunkDataInputs, plan: Mapping[str, Any]) -> str:
+    if {item['symbol'] for item in plan['data_objects']} != set(LEGACY_DATA_SIZES):
+        return _subset_data_c(inputs, plan)
     def array(name: str, value: bytes | None) -> list[str]:
         if value is None:
             return [f"const uint8_t {name}[1536] __attribute__((visibility(\"hidden\"))) = {{0}};"]
@@ -816,13 +1014,14 @@ def _data_c(inputs: ThunkDataInputs, plan: Mapping[str, Any]) -> str:
 
 
 def generate_thunk_kit(ledger: Mapping[str, Any], output: Path, *, stub_mode: bool,
-                       data_inputs: ThunkDataInputs | None = None) -> dict[str, Any]:
+                       data_inputs: ThunkDataInputs | None = None,
+                       owners: Mapping[str, str] | None = None) -> dict[str, Any]:
     inputs = data_inputs or ThunkDataInputs()
-    inputs.validate(stub_mode=stub_mode)
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise InputError(f"SR_D2_OUTPUT: output namespace is not empty: {output}")
     plan = build_thunk_plan(ledger, stub_mode=stub_mode,
-                            data_mode="stub_zero" if stub_mode else "device_libc")
+                            data_mode="stub_zero" if stub_mode else "device_libc", owners=owners)
+    inputs.validate(stub_mode=stub_mode, required_symbols={item['symbol'] for item in plan['data_objects']})
     output.mkdir(parents=True, exist_ok=True)
     entries = {str(item["symbol"]): item for item in ledger["entries"]
                if item["kind"] == "import"}
@@ -1309,10 +1508,11 @@ def load_thunk_plan(path: Path) -> dict[str, Any]:
 
 def generate_thunk_kit_from_paths(ledger_path: Path, output: Path, *, stub_mode: bool,
                                   ctype_path: Path | None = None,
-                                  tolower_path: Path | None = None) -> dict[str, Any]:
+                                  tolower_path: Path | None = None,
+                                  owners: Mapping[str, str] | None = None) -> dict[str, Any]:
     inputs = ThunkDataInputs(
         None if ctype_path is None else ctype_path.read_bytes(),
         None if tolower_path is None else tolower_path.read_bytes(),
     )
     return generate_thunk_kit(load_boundary_ledger(ledger_path), output,
-                              stub_mode=stub_mode, data_inputs=inputs)
+                              stub_mode=stub_mode, data_inputs=inputs, owners=owners)

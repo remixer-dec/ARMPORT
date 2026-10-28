@@ -21,6 +21,9 @@ _COMMITS = (
      'movk w13, #0x0800, lsl #16','and w11, w11, w13','bic w12, w12, w13',
      'orr w12, w12, w11','str w12, [x15, #0]','str wzr, [x15, #12]'),
 )
+# Under the proved unobserved-status contract the cumulative fold is dead and
+# only the marker clear remains. B2 admits that row flag only with the contract.
+_UNOBSERVED_COMMITS = (('str wzr, [x15, #12]',),)
 
 
 def _unrelax(lines, uses):
@@ -161,7 +164,9 @@ def regional_branch_bindings(function, records, source, expected, product_entrie
                 at = 0
                 while at<len(tail) and _STORE.fullmatch(tail[at]):
                     at += 1
-                if tail[at:] not in _COMMITS:
+                commits = _COMMITS + (_UNOBSERVED_COMMITS
+                    if rows[rva].get('fp_status_liveness') == 'unobserved-status' else ())
+                if tail[at:] not in commits:
                     sound = False; break
         if sound:
             valid.update(membership & expected.keys())

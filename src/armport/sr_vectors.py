@@ -15,6 +15,9 @@ from .sr_target_exec import SR_STATE_BYTES, SrExecutionState, _NativeState
 
 SR_VECTOR_GENERATOR_VERSION = 7
 SR_FUNCTION_VECTOR_GENERATOR_VERSION = 2
+# The existing bounded native profiles rotate these scalar edges through r1-r3.
+# This describes their current ABI; it does not alter generated input bytes.
+SR_FUNCTION_BOUNDED_SCALAR_EDGES = (0, 1, 2, 7, 8, 15, 16, 31, 32, 63, 127, 255)
 SR_CONTROL_LANDING_BASE = 0x2BFF_F000
 SR_CONTROL_LANDING_SLOTS = 16
 SR_CONTROL_INDEX_VALUES = 8
@@ -29,6 +32,14 @@ SR_FUNCTION_EVENT_KINDS = {
     "svc": 4,
     "return": 5,
 }
+
+
+def function_scalar_edge_indices(input_profile: str) -> tuple[int, ...]:
+    """Explore zero in each scalar argument before the remaining native edges."""
+    if input_profile not in ('bounded-object-v1', 'bounded-arguments-v1'):
+        return ()
+    period = len(SR_FUNCTION_BOUNDED_SCALAR_EDGES)
+    return tuple(dict.fromkeys((0, period - 1, period - 2, *range(period))))
 
 
 @dataclass(frozen=True, slots=True)

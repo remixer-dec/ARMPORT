@@ -37,6 +37,7 @@ from .sr_qualify import (
     SrQualificationRun,
     build_form_ledger,
     canonical_census_bindings,
+    census_bindings_for,
     qualification_census_records,
     publish_qualification_run,
     qualify_with_oracle_client,
@@ -134,13 +135,14 @@ class _GuestImage:
         return bytes(result)
 
 
-def build_memory_qualification_plan(censuses: Sequence[Path], *, baseline_censuses: Sequence[Path] | None = None) -> MemoryQualificationPlan:
+def build_memory_qualification_plan(censuses: Sequence[Path], *, baseline_censuses: Sequence[Path] | None = None, link_address_bias: Mapping[str, int] | None = None) -> MemoryQualificationPlan:
+    bindings = census_bindings_for([*censuses, *(baseline_censuses or ())], MEMORY_BINDINGS, link_address_bias=link_address_bias)
     raw_cases: list[SrQualificationCase] = []
     routed_instances = routed_pc = hle_instances = hle_pc = fallback_pc = 0
     ordinal = 0
     registry = memory_template_registry()
     for expected_library, record in qualification_census_records(
-        censuses, MEMORY_BINDINGS, reason_prefix="SR_A6_PLAN", baseline_censuses=baseline_censuses,
+        censuses, bindings, reason_prefix="SR_A6_PLAN", baseline_censuses=baseline_censuses,
     ):
         form = record.get("form_key")
         if not isinstance(form, dict):
@@ -170,7 +172,7 @@ def build_memory_qualification_plan(censuses: Sequence[Path], *, baseline_census
         if not isinstance(exemplars, list) or not exemplars or type(exemplars[0]) is not int:
             raise InputError("SR_A6_PLAN: exemplar is malformed")
         ordinal += 1
-        guest_pc = MEMORY_BINDINGS[expected_library].guest_pc(exemplars[0])
+        guest_pc = bindings[expected_library].guest_pc(exemplars[0])
         instance = TemplateInstance.from_census_record(record)
         context = TemplateContext.create(ordinal, guest_pc=guest_pc)
         emitted = registry.emit(instance, context)
@@ -223,9 +225,10 @@ def _canonical_memory_censuses(
     censuses: Sequence[Path],
 ) -> tuple[tuple[str, Path], ...]:
     """Bind census paths to libraries and remove CLI-order from plan identity."""
+    bindings = census_bindings_for(censuses, MEMORY_BINDINGS)
 
     return canonical_census_bindings(
-        censuses, MEMORY_BINDINGS, reason_prefix="SR_A6_PLAN",
+        censuses, bindings, reason_prefix="SR_A6_PLAN",
     )
 
 
@@ -308,11 +311,17 @@ def run_memory_qualification(
     range_optimizer_version: str | None = None,
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
     workers: int | None = None,
+    link_address_bias: Mapping[str, int] | None = None,
+    baseline_censuses: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
+    bindings = census_bindings_for(censuses, MEMORY_BINDINGS, link_address_bias=link_address_bias)
     if phase not in {"canary", "campaign"}:
         raise InputError("SR_A6_RUN: phase must be canary or campaign")
-    if range_optimizer_version is not None and cache_read_policy != "cache-only":
-        raise InputError("SR_B4_HOST_ONLY: peephole replay requires cache-only evidence")
+    # The device runs the unchanged ARM32 instruction, so its result does not
+    # depend on the range optimizer: cached results are read first and missing
+    # ones fall back to the device ("reuse"). "fresh" would discard the cache.
+    if range_optimizer_version is not None and cache_read_policy not in {"cache-only", "reuse"}:
+        raise InputError("SR_B4_HOST_ONLY: peephole replay requires cached or reused evidence")
     selected = dict(_canonical_memory_censuses(censuses))
     if set(images) != set(selected):
         raise InputError("SR_A6_RUN: source images must match the admitted census cohort")
@@ -321,7 +330,9 @@ def run_memory_qualification(
         raise InputError("SR_A6_RUN: output namespace is not a valid oracle run label")
     started = time.monotonic()
     _progress(progress_callback, stage=f"sr-a6-memory-{phase}", phase="planning", progress=0.0)
-    plan = build_memory_qualification_plan(censuses)
+    plan = build_memory_qualification_plan(
+        censuses, link_address_bias=link_address_bias, baseline_censuses=baseline_censuses,
+    )
     campaign_shards = shard_memory_cases(plan.cases)
     campaign_shard_ordinals: tuple[int, ...] = ()
     if phase == "canary":
@@ -350,7 +361,7 @@ def run_memory_qualification(
         if range_optimizer_version is not None else None
     )
     if range_optimizer is not None:
-        range_optimizer["evidence_policy"] = "cache-only"
+        range_optimizer["evidence_policy"] = cache_read_policy
     registry = (
         RangeOptimizerTemplateRegistry(base_registry, range_optimizer_version)
         if range_optimizer_version is not None else base_registry
@@ -364,7 +375,7 @@ def run_memory_qualification(
         "routed_a8_exact_pc": plan.routed_a8_exact_pc,
         "hle_native_instances": plan.hle_instances, "hle_native_exact_pc": plan.hle_exact_pc,
         "held_out_fallback_pc": plan.held_out_fallback_pc, "strata": strata,
-        "libraries": [MEMORY_BINDINGS[name].to_record() for name in sorted(selected)],
+        "libraries": [bindings[name].to_record() for name in sorted(selected)],
     }
     if range_optimizer is not None:
         plan_record["peephole"] = range_optimizer
@@ -378,7 +389,7 @@ def run_memory_qualification(
 
     guest_images = {
         name: _GuestImage(
-            path, link_address_bias=MEMORY_BINDINGS[name].link_address_bias,
+            path, link_address_bias=bindings[name].link_address_bias,
         )
         for name, path in images.items()
     }
@@ -394,7 +405,7 @@ def run_memory_qualification(
     try:
         clients = {
             library: SrOracleHttpClient(
-                endpoint, token, cache_dir, census_binding=MEMORY_BINDINGS[library],
+                endpoint, token, cache_dir, census_binding=bindings[library],
                 cache_read_policy=cache_read_policy,
             )
             for library in sorted({case.template_instance.library for case in cases})

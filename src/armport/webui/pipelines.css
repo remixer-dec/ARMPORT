@@ -1,0 +1,80 @@
+.pipeline-page { padding: 28px 20px 70px; }
+.pipeline-shell { width: min(1920px, 100%); margin: 0 auto; display: grid; gap: 16px; }
+.pipeline-header { display: flex; align-items: end; justify-content: space-between; gap: 24px; padding: 18px 0 8px; }
+.pipeline-header h1 { margin: 7px 0 5px; font-size: clamp(1.8rem, 4vw, 3rem); letter-spacing: -.05em; }
+.pipeline-header .muted { margin: 0; max-width: 680px; font-size: .78rem; }
+.pipeline-nav { display: flex; align-items: center; gap: 12px; }
+.pipeline-message { min-height: 1em; color: var(--pink); font-size: .74rem; }
+.pipeline-message.notice { color: var(--lime); }
+.pipeline-list { display: grid; gap: 18px; }
+.pipeline-empty { padding: 26px 20px; color: var(--muted); text-align: center; }
+.pipeline-card { overflow: hidden; }
+.pipeline-top { display: flex; align-items: start; justify-content: space-between; gap: 16px; padding: 18px 20px 14px; }
+.pipeline-top h2 { margin: 5px 0 4px; font-size: 1.15rem; }
+.pipeline-top .reason { margin: 0; color: var(--muted); font-size: .72rem; }
+.pipeline-top .hold { margin: 5px 0 0; font-size: .7rem; color: var(--violet); }
+.pipeline-top .hold[data-state="released"] { color: var(--lime); }
+.pipeline-top .hold[data-state="held"] { color: var(--pink); }
+.pipeline-top .blockers { margin: 6px 0 0; padding-left: 16px; color: var(--amber); font-size: .7rem; line-height: 1.5; }
+.pipeline-actions { display: flex; align-items: center; gap: 8px; }
+.pipeline-progress { padding: 0 20px 14px; display: grid; gap: 6px; }
+.pipeline-progress .progress-track { height: 6px; border-radius: 99px; background: rgba(255, 255, 255, .06); overflow: hidden; }
+.pipeline-progress small { color: var(--muted); font-size: .68rem; }
+.stage-rail { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 20px 16px; }
+.stage-chip { padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); font: .66rem ui-monospace, SFMono-Regular, Consolas, monospace; }
+.stage-chip[data-status="passed"] { color: var(--lime); border-color: rgba(168, 227, 95, .3); background: rgba(168, 227, 95, .06); }
+.stage-chip[data-status="running"] { color: var(--cyan); border-color: rgba(72, 215, 207, .45); background: rgba(72, 215, 207, .1); }
+.stage-chip[data-status="failed"] { color: var(--pink); border-color: rgba(255, 115, 150, .4); background: rgba(255, 115, 150, .08); }
+.stage-chip[data-status="interrupted"] { color: var(--amber); border-color: rgba(255, 185, 90, .35); }
+.status[data-status="complete"], .status[data-status="passed"] { color: var(--lime); background: rgba(168, 227, 95, .11); }
+.status[data-status="interrupted"], .status[data-status="stopped"], .status[data-status="idle"] { color: var(--amber); background: rgba(255, 185, 90, .12); }
+.status[data-status="pending"] { color: var(--muted); background: rgba(141, 153, 170, .1); }
+.status[data-status="invalid"] { color: var(--pink); background: rgba(255, 115, 150, .11); }
+.stage-chip[data-status="blocked"], .stage-chip[data-status="held"] { color: var(--muted); border-style: dashed; opacity: .65; }
+.stage-chip[data-status="skipped"] { opacity: .4; text-decoration: line-through; }
+.stage-chip[data-status="waiting"], .stage-chip[data-status="manual"] { color: var(--violet); border-color: rgba(170, 140, 255, .4); }
+.status[data-status="blocked"], .status[data-status="held"], .status[data-status="skipped"] { color: var(--muted); background: rgba(141, 153, 170, .1); }
+.status[data-status="waiting"], .status[data-status="manual"] { color: var(--violet); background: rgba(170, 140, 255, .12); }
+.stage-table td.result .reason { color: var(--amber); }
+.stage-table-wrap { overflow-x: auto; }
+.stage-table { width: 100%; border-collapse: collapse; font-size: .74rem; }
+.stage-table th { color: var(--muted); font-size: .62rem; font-weight: 700; letter-spacing: .1em; text-align: left; text-transform: uppercase; }
+.stage-table th, .stage-table td { padding: 10px 14px; border-top: 1px solid rgba(255, 255, 255, .055); vertical-align: top; }
+.stage-table td.stage-id { color: var(--cyan); font: .76rem ui-monospace, SFMono-Regular, Consolas, monospace; font-weight: 700; white-space: nowrap; }
+.stage-table td.stage-id small { display: block; margin-top: 3px; color: var(--muted); font: .66rem Inter, ui-sans-serif, system-ui, sans-serif; font-weight: 400; }
+.stage-table td.stage-id p.stage-about { margin: 6px 0 0; padding: 3px 0 3px 8px; max-width: 320px; border-left: 2px solid rgba(155, 134, 255, .45); color: #8592a3; font: italic .6rem/1.45 Inter, ui-sans-serif, system-ui, sans-serif; font-weight: 400; white-space: normal; }
+.stage-table td.stage-id p.stage-about::before { content: "\201C"; }
+.stage-table td.stage-id p.stage-about::after { content: "\201D"; }
+.stage-table td.run { font: .68rem ui-monospace, SFMono-Regular, Consolas, monospace; color: #c5cedb; white-space: nowrap; }
+.stage-table td.result { color: #c5cedb; font: .68rem/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; min-width: 260px; }
+.stage-table td.result .gate { color: var(--muted); }
+.stage-table td.time { color: var(--muted); font-size: .66rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.stage-table td.time strong { color: #c5cedb; font-weight: 700; }
+.stage-table tr.running td.time strong { color: var(--cyan); }
+.stage-table tr.failed td.stage-id { color: var(--pink); }
+.stage-table tr.running { background: rgba(72, 215, 207, .04); }
+.log-tail { margin: 6px 0 0; padding: 8px 10px; border-radius: 8px; background: rgba(0, 0, 0, .3); color: #9fb0c3; font: .64rem/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow-y: auto; }
+.adopted { margin-left: 6px; color: var(--violet); font-size: .6rem; text-transform: uppercase; letter-spacing: .08em; }
+/* Running stages: pulsing chip, sweeping row, pulsing status dot, striped live bars. */
+@keyframes stage-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(72, 215, 207, .45); } 50% { box-shadow: 0 0 0 5px rgba(72, 215, 207, 0); } }
+@keyframes stage-sweep { from { background-position: 150% 0; } to { background-position: -50% 0; } }
+@keyframes stage-dot { 0%, 50%, 100% { opacity: 1; transform: scale(1); } 25%, 75% { opacity: .35; transform: scale(.7); } }
+@keyframes stage-shimmer { to { transform: translateX(100%); } }
+/* One 2.4s cycle; --phase (set by pipelines.js) keeps re-rendered rows in step. */
+.stage-chip[data-status="running"] { animation: stage-pulse 2.4s ease-in-out var(--phase, 0ms) infinite; }
+.stage-table tr.running { background: linear-gradient(100deg, rgba(72, 215, 207, .03) 30%, rgba(72, 215, 207, .11) 50%, rgba(72, 215, 207, .03) 70%) 0 0 / 250% 100%; animation: stage-sweep 2.4s linear var(--phase, 0ms) infinite; }
+.stage-table tr.running td.stage-id { box-shadow: inset 3px 0 0 var(--cyan); }
+.status[data-status="running"]::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: currentColor; vertical-align: 1px; animation: stage-dot 2.4s ease-in-out var(--phase, 0ms) infinite; }
+.pipeline-progress .progress-track i, .stage-bar i { border-radius: inherit; }
+.progress-track.live i, .stage-bar i { position: relative; overflow: hidden; }
+.progress-track.live i::after, .stage-bar i::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .35), transparent); transform: translateX(-100%); animation: stage-shimmer 2.4s ease-in-out var(--phase, 0ms) infinite; }
+.stage-bar { height: 4px; margin-top: 6px; border-radius: 99px; overflow: hidden; background: #080c11; max-width: 320px; }
+.stage-bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--blue), var(--cyan)); transition: width .35s ease; }
+@media (prefers-reduced-motion: reduce) {
+  .stage-chip[data-status="running"], .stage-table tr.running, .status[data-status="running"]::before,
+  .progress-track.live i::after, .stage-bar i::after { animation: none; display: none; }
+}
+@media (max-width: 720px) {
+  .pipeline-page { padding: 12px 10px 50px; }
+  .pipeline-header, .pipeline-top { flex-direction: column; align-items: start; }
+}

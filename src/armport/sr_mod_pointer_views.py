@@ -47,6 +47,19 @@ def pointer_origins(rows, seeds, record_index=None, field_helpers=None, game_res
     declarations = {row['id']: row for row in rows if row.get('id') and
                     row.get('kind') in ('VarDecl', 'ParmVarDecl', 'FunctionDecl', 'CXXMethodDecl', 'FieldDecl')}
     functions = {key: row for key, row in declarations.items() if row['kind'] in ('FunctionDecl', 'CXXMethodDecl')}
+    def callable_reference(row):
+        children = row.get('inner', ())
+        reference = direct_function(children[0]) if children else None
+        if row.get('kind') == 'CXXOperatorCallExpr' and children:
+            callee = strip(children[0])
+            candidate = callee.get('referencedDecl', {})
+            if candidate.get('kind') == 'CXXMethodDecl' and candidate.get('id') in functions:
+                return candidate
+        return reference
+
+    def call_arguments(row):
+        # An operator call carries its closure object before explicit args.
+        return row.get('inner', ())[2 if row.get('kind') == 'CXXOperatorCallExpr' else 1:]
     inputs, values = {}, {key: {'guest'} for key in seeds}
     returns = {}
     for key, function in functions.items():
@@ -78,18 +91,19 @@ def pointer_origins(rows, seeds, record_index=None, field_helpers=None, game_res
             key = left.get('referencedDecl', {}).get('id') if left.get('kind') == 'DeclRefExpr' else left.get('referencedMemberDecl') if left.get('kind') == 'MemberExpr' else None
             if key in declarations:
                 inputs.setdefault(key, []).append(children[1])
-        if row.get('kind') == 'CallExpr' and children:
-            function_reference = direct_function(children[0])
+        if row.get('kind') in ('CallExpr', 'CXXOperatorCallExpr') and children:
+            function_reference = callable_reference(row)
             refs = [function_reference] if function_reference else []
             target = functions.get(refs[0].get('id')) if len(refs) == 1 else None
             parameters = [node for node in target.get('inner', ()) if node.get('kind') == 'ParmVarDecl'] if target else []
-            if target and len(parameters) == len(children)-1:
+            arguments = call_arguments(row)
+            if target and len(parameters) == len(arguments):
                 trusted_references.update(id(node) for node in nodes(children[0]) if node.get('kind') == 'DeclRefExpr')
-                for parameter, argument in zip(parameters, children[1:]):
+                for parameter, argument in zip(parameters, arguments):
                     inputs.setdefault(parameter['id'], []).append(argument)
             signature = canonical_type(refs[0]) if len(refs) == 1 else canonical_type(children[0])
             parameter_text = parameter_types(signature)
-            for index, argument in enumerate(children[1:]):
+            for index, argument in enumerate(arguments):
                 if parameter_text is not None and index < len(parameter_text) and '&' not in parameter_text[index]: continue
                 # Passing a reference to a pointed-to scalar does not expose
                 # the base pointer variable itself (e.g. min(field<int>(p),n)).
@@ -125,9 +139,9 @@ def pointer_origins(rows, seeds, record_index=None, field_helpers=None, game_res
                 return {'source_bytes'} if re.fullmatch(r'(?:const )?(?:unsigned char|signed char|char)\s*\[\d+\]', canonical_type(node)) else {'native'}
             if '*' not in canonical_type(node): return set()
             return values.get(key, {'unknown'})
-        if kind in ('CallExpr', 'CXXMemberCallExpr'):
+        if kind in ('CallExpr', 'CXXMemberCallExpr', 'CXXOperatorCallExpr'):
             if children and children[0].get('name') == 'resolve_built_in_game_data': return {'guest'}
-            function_reference = direct_function(children[0]) if children else None
+            function_reference = callable_reference(node)
             refs = [function_reference] if function_reference else []
             key = refs[0].get('id') if len(refs) == 1 else None
             if kind == 'CXXMemberCallExpr' and children and children[0].get('kind') == 'MemberExpr':
@@ -318,6 +332,8 @@ def plan_pointer_views(source_bytes, root, source, seeds, abi_types):
         return bool(fields) and all(not n.get('isBitfield') and
             re.sub(r'\s*\[\d+\]$', '', canonical_type(n)).removeprefix('const ') in DATA_SCALARS for n in fields)
 
+    from .sr_marshal import _HANDLE_ENUM
+    handle_views = []
     accessor_calls = 0
     parents = {id(child): row for row in rows for child in row.get('inner', ())}
     def code_call(row, target):
@@ -354,12 +370,15 @@ def plan_pointer_views(source_bytes, root, source, seeds, abi_types):
         if '(*' in value.replace(' ', ''):
             code_call(row, b'sr_mod::guest_field<const sr_mod::GuestAddress>('+render(base)+b', '+render(offset)+b')')
             continue
-        if not plain_record(value, row):
+        handle = re.fullmatch(r'(\w+)\s*\*\s*((?:const|volatile|\s)*)', value)
+        if handle and handle[1] in _HANDLE_ENUM:
+            cv = handle[2].strip()
+            value = (cv+' ' if cv else '')+'sr_mod::GuestHandle<'+handle[1]+' *, '+_HANDLE_ENUM[handle[1]]+'>'
+            handle_views.append(dict(handle=handle[1], kind=_HANDLE_ENUM[handle[1]]))
+        elif not plain_record(value, row):
             stored_type(value, record=lambda leaf: plain_record(leaf, row))  # validates the leaf/cv shape
         put(row, b'sr_mod::guest_field<'+value.encode()+b'>('+render(base)+b', '+render(offset)+b')')
         accessor_calls += 1
-    from .sr_marshal import _HANDLE_ENUM
-    handle_views = []
     # A retyped slot view reinterpreted as another pointer is its storage's
     # window address (e.g. a {pointer, count} pair read as int[2]).
     retyped = {row['id'] for row in rows if row.get('kind') in ('VarDecl', 'ParmVarDecl', 'FieldDecl') and

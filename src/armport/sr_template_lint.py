@@ -60,7 +60,15 @@ def lint_template_text(
     result: TemplateResult, *, contract: Mapping[str, Any] | None = None,
 ) -> tuple[TemplateLintIssue, ...]:
     """Check one untrusted contract, or use TemplateLinter for a whole emission."""
+    if contract is None:
+        global _DEFAULT_LINTER
+        if _DEFAULT_LINTER is None:
+            _DEFAULT_LINTER = TemplateLinter()
+        return _DEFAULT_LINTER.lint(result)
     return TemplateLinter(contract).lint(result)
+
+
+_DEFAULT_LINTER: TemplateLinter | None = None
 
 
 def _lint_with_registers(result, guest_integer, dedicated, scratch, forbidden):

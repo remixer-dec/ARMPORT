@@ -512,7 +512,8 @@ class SrLoaderHttpClient:
     def __init__(self, endpoint: str, token: str):
         if not endpoint or not token:
             raise InputError("SR_LOADER_CLIENT: endpoint and token are required")
-        self.endpoint = endpoint.rstrip("/")
+        from .sr_http_transport import worker_endpoint
+        self.endpoint = worker_endpoint(endpoint)
         self.token = token
         self.capabilities = self._request("GET", "/v1/sr-loader/capabilities")
         limits = self.capabilities.get("limits")

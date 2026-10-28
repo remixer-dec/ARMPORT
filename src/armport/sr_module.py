@@ -40,7 +40,7 @@ from .sr_product import (load_product_profile, profile_from_manifest, product_li
                          safe_library_name, validate_product_profile)
 
 
-SR_RUNTIME_ABI_VERSION: Final = 2
+SR_RUNTIME_ABI_VERSION: Final = 3
 SR_WINDOW_GRANULE: Final = 0x1_0000
 SR_ISA_ARM: Final = 1
 SR_ISA_THUMB: Final = 2
@@ -87,6 +87,10 @@ class ModuleImage:
     srimg: Path
     source: Path
     guest_base: int
+    # Product image policy: "omit" embeds a sparse image without translated
+    # instruction bytes or loader tables (sr_image_sparse); needs emit_dir.
+    emit_dir: Path | None = None
+    guest_code: str = "embed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +99,9 @@ class ModuleBoundary:
 
     path: Path
     guest_base: int
+    # 8-byte import slots lent to the importer whose data holds their address
+    # (see _address_taken_import_slots); the owner's ranges skip them.
+    lent: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,7 +149,13 @@ def load_product_module_inputs(path: Path) -> ProductModuleInputs:
     fields = ("prelink_dir", "boundary_ledger", "thunk_kit", "build_id")
     if any(not isinstance(data.get(name), str) or not data[name] for name in fields):
         raise InputError("SR_MODULE_CONFIG: required string field is missing")
+    # Relative paths resolve against the config, or an explicit "relative_to"
+    # (pipeline-rendered configs live in run directories, inputs in the repo).
     base = path.resolve().parent
+    if "relative_to" in data:
+        if not isinstance(data["relative_to"], str) or not Path(data["relative_to"]).is_absolute():
+            raise InputError("SR_MODULE_CONFIG: relative_to must be an absolute path")
+        base = Path(data["relative_to"])
 
     def resolve_value(text: str) -> Path:
         value = Path(text)
@@ -279,6 +292,26 @@ def _add_trampolines(
     return [result[key] for key in sorted(result)]
 
 
+def _boundary_ranges(boundary: ModuleBoundary, size: int,
+                     own_slots: frozenset[int] = frozenset()) -> list[tuple[int, int]]:
+    """The boundary span minus its lent slots.  The runtime requires the
+    owner to keep the span's first and last byte, so slots lent to another
+    library are interior; the owner's own lent slots return as its trampoline
+    ranges and may sit at either edge."""
+    low, high = boundary.guest_base, boundary.guest_base + size
+    ranges, start = [], low
+    for slot in sorted(set(boundary.lent)):
+        edge = not low < slot or slot + 8 >= high
+        if slot % 8 or slot < low or slot + 8 > high or (edge and slot not in own_slots):
+            raise InputError("SR_MODULE_IMPORT_ADDRESS: lent slot is not interior to the boundary")
+        if slot > start:
+            ranges.append((start, slot))
+        start = slot + 8
+    if start < high:
+        ranges.append((start, high))
+    return ranges
+
+
 def _emit_directories(library: ModuleLibrary) -> tuple[Path, ...]:
     values = (library.emit_dir, *library.emit_dirs)
     if len(set(values)) != len(values):
@@ -295,8 +328,13 @@ def render_library_tables(
     text_end: str,
     symbol: str = "sr_library_tables",
     translated: Path | None = None,
+    payload_dir: Path | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Return (assembly, summary) for one library's runtime table set."""
+    """Return (assembly, summary) for one library's runtime table set.
+
+    Sparse (``guest_code: omit``) images write their run payload into
+    ``payload_dir`` for the assembler to include.
+    """
 
     if library.name not in expected_libraries:
         raise InputError("SR_MODULE_TABLES: library is not in the expected set")
@@ -308,6 +346,20 @@ def render_library_tables(
         raise InputError("SR_MODULE_TABLES: dependencies contain duplicates")
     emit_dirs = _emit_directories(library)
     images = [(image, _image_facts(image)) for image in library.images]
+    sparse: dict[int, tuple[list[tuple[int, int]], Path]] = {}
+    for index, (image, facts) in enumerate(images):
+        facts["guest_code"] = image.guest_code
+        if image.guest_code == "embed":
+            continue
+        if image.guest_code != "omit" or image.emit_dir is None or payload_dir is None:
+            raise InputError(f"SR_MODULE_IMAGE: {image.name} sparse image needs its emission")
+        from .sr_image_sparse import sparse_image
+        runs, payload, stats = sparse_image(image.srimg.read_bytes(), image.source,
+                                            image.emit_dir, image.guest_base)
+        path = payload_dir / f"image-{index}.bin"
+        path.write_bytes(payload)
+        facts.update(byte_count=len(payload), sparse=stats)
+        sparse[index] = (runs, path)
     boundary_size = 0
     if library.boundary is not None:
         boundary_size = library.boundary.path.stat().st_size
@@ -316,8 +368,8 @@ def render_library_tables(
     ranges = sorted(
         [(image.guest_base, image.guest_base + _granule(facts["span"]))
          for image, facts in images] +
-        ([(library.boundary.guest_base,
-           library.boundary.guest_base + boundary_size)]
+        (_boundary_ranges(library.boundary, boundary_size,
+                          frozenset(item.guest for item in library.trampolines))
          if library.boundary is not None else []) +
         [(item.guest, item.guest + item.size) for item in library.trampolines] +
         list(library.extra_ranges)
@@ -427,6 +479,8 @@ def render_library_tables(
             f".word 0x{facts['init_function']:08x}, 0x{facts['init_array']:08x}, "
             f"{facts['init_array_count']}",
             f".word 0x{facts['exidx']:08x}, {facts['exidx_count']}, 0, 0",
+            (f".xword {prefix}_image_runs_{index}" if index in sparse else ".xword 0"),
+            f".word {len(sparse[index][0]) if index in sparse else 0}, 0",
         ]
     lines.append(f"{prefix}_libraries:")
     lines += [f".xword {prefix}_library_name_{index}" for index in range(len(expected))]
@@ -474,12 +528,15 @@ def render_library_tables(
     lines += [f"{prefix}_dependency_name_{index}: .asciz \"{name}\""
               for index, name in enumerate(dependencies)]
     for index, (image, facts) in enumerate(images):
-        lines += [
-            f"{prefix}_image_name_{index}: .asciz \"{image.name}\"",
-            ".p2align 4",
-            f"{prefix}_image_bytes_{index}:",
-            f'.incbin "{image.srimg.resolve()}", 0, {facts["byte_count"]}',
-        ]
+        lines += [f"{prefix}_image_name_{index}: .asciz \"{image.name}\"", ".p2align 4",
+                  f"{prefix}_image_bytes_{index}:"]
+        if index in sparse:
+            runs, path = sparse[index]
+            lines.append(f'.incbin "{path.resolve()}"')
+            lines += [".p2align 2", f"{prefix}_image_runs_{index}:"]
+            lines += [f".word 0x{offset:x}, {size}" for offset, size in runs]
+        else:
+            lines.append(f'.incbin "{image.srimg.resolve()}", 0, {facts["byte_count"]}')
     if library.boundary is not None:
         lines += [
             ".p2align 4",
@@ -552,8 +609,12 @@ def _assemble(compiler: str, source: Path, output: Path, include: Path) -> None:
 
 
 def _partial_link(linker: str, objects: Sequence[Path], output: Path) -> None:
+    # A whole game (DMTest: 53k functions) exceeds the argument limit; ld reads
+    # the object list from a response file next to the output.
+    listing = output.with_name(output.name + ".objects")
+    listing.write_text("".join(f'"{path}"\n' for path in map(str, objects)), encoding="utf-8")
     _run(
-        [linker, "-r", "-o", str(output), *map(str, objects)],
+        [linker, "-r", "-o", str(output), f"@{listing}"],
         reason="SR_MODULE_PARTIAL_LINK_FAILED",
     )
 
@@ -600,6 +661,45 @@ def _internal_import_targets(prelink_dir: Path, image: str) -> dict[str, set[int
     return result
 
 
+def _address_taken_import_slots(
+    prelink_dir: Path, image_owners: Mapping[str, str],
+    bindings: Sequence[Mapping[str, Any]], trampolines: Sequence[Mapping[str, Any]],
+) -> dict[str, tuple[ModuleTrampoline, ...]]:
+    """Dispatch rows for import addresses a guest image stores as data.
+
+    SR-C2 writes an import's single boundary slot (one per symbol, like the one
+    libc address on ARM32) into GLOB_DAT/ABS32 words.  A later call through such
+    a word (libcurl's Curl_ccalloc = calloc, its default fwrite_func) dispatches
+    at run time, so the slot routes to the importer's own thunk, where its PLT
+    call goes.  JUMP_SLOT words are only read by PLT calls, bound statically.
+    """
+    slots = {str(item["symbol"]): int(item["guest_address"])
+             for item in bindings if item.get("class") == "IMPORT"}
+    thunks = {(str(item["image"]), str(item["symbol"])): str(item["thunk_symbol"])
+              for item in trampolines}
+    owners: dict[int, tuple[str, str]] = {}
+    for image, library in sorted(image_owners.items()):
+        path = prelink_dir / f"{image}.relocations.jsonl.gz"
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            for line in handle:
+                record = json.loads(line)
+                if (record.get("class") != "IMPORT"
+                        or record.get("type") not in {"R_ARM_GLOB_DAT", "R_ARM_ABS32"}):
+                    continue
+                symbol = str(record.get("symbol", ""))
+                if symbol not in slots or record.get("result") != slots[symbol]:
+                    raise InputError(f"SR_MODULE_IMPORT_ADDRESS: {image}:{symbol} is not its slot")
+                thunk = thunks.get((library, symbol))
+                if thunk is None:
+                    raise InputError(f"SR_MODULE_IMPORT_ADDRESS: {library} has no {symbol} thunk")
+                if owners.setdefault(slots[symbol], (library, thunk)) != (library, thunk):
+                    raise InputError(f"SR_MODULE_IMPORT_ADDRESS: {symbol} escapes from two libraries")
+    result: dict[str, list[ModuleTrampoline]] = {}
+    for guest, (library, thunk) in sorted(owners.items()):
+        result.setdefault(library, []).append(ModuleTrampoline(guest, thunk))
+    return {name: tuple(values) for name, values in result.items()}
+
+
 def _translated_entries(emit_dirs: Sequence[Path]) -> set[str]:
     return {
         str(record["symbol"])
@@ -633,10 +733,10 @@ def _g2g_requires_dispatch(importer: str, target: str, product: Mapping[str, Any
     return target_owner not in reachable
 
 
-def _render_direct_import_thunks(
+def _resolve_direct_import_thunks(
     *,
     image: str,
-    objects: Sequence[Path],
+    required: set[str],
     entries: set[str],
     all_entries: set[str],
     exports: Mapping[str, Mapping[str, int]],
@@ -644,10 +744,8 @@ def _render_direct_import_thunks(
     plan: Mapping[str, Any],
     ledger: Mapping[str, Any],
     image_bases: Mapping[str, int],
-    nm: str,
     product: Mapping[str, Any],
-) -> tuple[str, dict[str, int]]:
-    required = _undefined_thunks(objects, nm)
+) -> tuple[dict[str, tuple[str, str | None, int | None]], dict[str, int], list[str]]:
     provided = {
         str(item["thunk_symbol"])
         for item in plan["trampolines"]
@@ -657,6 +755,7 @@ def _render_direct_import_thunks(
     bindings = {str(item["symbol"]): item for item in ledger["bindings"]}
     resolved: dict[str, tuple[str, str | None, int | None]] = {}
     reasons = {"g2g": 0, "g2g_dispatch": 0, "internal": 0, "weak_absent": 0}
+    failures: list[str] = []
     for thunk in missing:
         symbol = thunk[len("sr_thunk_"):]
         binding = bindings.get(symbol)
@@ -680,16 +779,35 @@ def _render_direct_import_thunks(
         elif symbol in internal:
             targets = internal[symbol]
             if len(targets) != 1:
-                raise InputError(f"SR_MODULE_INTERNAL: {image}:{symbol} has several targets")
+                failures.append(f"SR_MODULE_INTERNAL: {image}:{symbol} has several targets")
+                continue
             target = f"sr_f_{next(iter(targets)) & ~1:08x}"
             reason = "internal"
         if reason is None or (reason != "weak_absent" and
                               (target is None or target not in all_entries)):
-            raise InputError(f"SR_MODULE_THUNK: unresolved translated import {image}:{symbol}")
+            failures.append(f"SR_MODULE_THUNK: unresolved translated import {image}:{symbol}")
+            continue
         if reason == "internal" and target not in entries:
-            raise InputError(f"SR_MODULE_INTERNAL: {image}:{symbol} is not owner-local")
+            failures.append(f"SR_MODULE_INTERNAL: {image}:{symbol} is not owner-local")
+            continue
         resolved[thunk] = (reason, target, dispatch_target)
         reasons[reason] += 1
+    return resolved, reasons, failures
+
+
+def _render_direct_import_thunks(
+    *, image: str, objects: Sequence[Path], entries: set[str], all_entries: set[str],
+    exports: Mapping[str, Mapping[str, int]], internal: Mapping[str, set[int]],
+    plan: Mapping[str, Any], ledger: Mapping[str, Any], image_bases: Mapping[str, int],
+    nm: str, product: Mapping[str, Any],
+) -> tuple[str, dict[str, int]]:
+    resolved, reasons, failures = _resolve_direct_import_thunks(
+        image=image, required=_undefined_thunks(objects, nm), entries=entries,
+        all_entries=all_entries, exports=exports, internal=internal, plan=plan,
+        ledger=ledger, image_bases=image_bases, product=product,
+    )
+    if failures:
+        raise InputError("; ".join(failures[:12]) + f"; unresolved={len(failures)}")
     lines = ['#include "sr_runtime.h"', ".arch armv8-a", ".text", ".p2align 2"]
     for thunk, (reason, target, dispatch_target) in sorted(resolved.items()):
         if not _SAFE_SYMBOL.fullmatch(thunk) or (
@@ -714,6 +832,56 @@ def _render_direct_import_thunks(
         lines.append(f".size {thunk}, .-{thunk}")
     lines.append('.section .note.GNU-stack,"",%progbits')
     return "\n".join(lines) + "\n", reasons
+
+
+def audit_product_link_inputs(
+    inputs: ProductModuleInputs,
+    *, progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
+) -> dict[str, Any]:
+    """Check every translated import before instruction qualification begins.
+
+    This uses the link kit's resolver and current emitted entries. It neither
+    links a product nor promotes any translation evidence.
+    """
+    started = time.monotonic()
+    validate_product_profile(inputs.product)
+    product = inputs.product
+    if set(inputs.images) != {item['name'] for item in product['images']}:
+        raise InputError('SR_MODULE_CONFIG: image set differs from profile')
+    _module_progress(progress_callback, started=started, phase='validate-link-inputs', progress=0)
+    objects = {name: _validate_emit_dir(item['emit_dir']) for name, item in inputs.images.items()}
+    plan = load_thunk_plan(inputs.thunk_kit / 'thunk-plan.json')
+    ledger = read_json(inputs.boundary_ledger)
+    libraries = sorted(item['name'] for item in product['libraries'])
+    if (tuple(sorted(plan['libraries'])) != tuple(libraries)
+            or plan.get('boundary_ledger_id') != ledger.get('boundary_ledger_id')):
+        raise InputError('SR_MODULE_D2: thunk plan, product or boundary ledger differs')
+    entries = {name: _translated_entries([item['emit_dir']]) for name, item in inputs.images.items()}
+    all_entries = set().union(*entries.values())
+    exports = {name: _elf_exports(item['source']) for name, item in inputs.images.items()}
+    bases = {item['name']: item['guest_base'] for item in product['images']}
+    internal = {name: _internal_import_targets(inputs.prelink_dir, name) for name in inputs.images}
+    nm = _require_tool('aarch64-linux-gnu-nm', 'nm')
+    counts, failures = {}, []
+    for index, library in enumerate(libraries):
+        owned = [item['name'] for item in product['images'] if item['owner'] == library]
+        targets: dict[str, set[int]] = {}
+        for name in owned:
+            for symbol, values in internal[name].items():
+                targets.setdefault(symbol, set()).update(values)
+        required = _undefined_thunks([obj for name in owned for obj in objects[name]], nm)
+        _, reasons, rejected = _resolve_direct_import_thunks(
+            image=library, required=required, entries=set().union(*(entries[name] for name in owned)),
+            all_entries=all_entries, exports=exports, internal=targets, plan=plan,
+            ledger=ledger, image_bases=bases, product=product,
+        )
+        failures.extend(rejected)
+        counts[library] = dict(required=len(required), direct=sum(reasons.values()),
+                               unresolved=len(rejected), reasons=reasons)
+        _module_progress(progress_callback, started=started, phase='resolve-link-inputs',
+                         progress=100*(index+1)/len(libraries), completed=index+1, total=len(libraries))
+    return dict(decision='FAIL' if failures else 'PASS', libraries=counts,
+                unresolved=len(failures), failures=failures, exact_pc_promotion='UNMEASURED')
 
 
 def _marker(symbol: str) -> str:
@@ -784,6 +952,9 @@ def build_product_link_kit(
     layout_profiles = {name: read_json(path) for name, path in inputs.function_layout_profiles.items()}
     objects_by_emit = {name: _validate_emit_dir(v["emit_dir"], layout_profiles.get(name))
                        for name, v in inputs.images.items()}
+    from .sr_guest_optimizations import fp_status_product
+    fp_status_product({name: read_json(v["emit_dir"] / "emit-summary.json")
+                       for name, v in inputs.images.items()})
     plan = load_thunk_plan(inputs.thunk_kit / "thunk-plan.json")
     if tuple(sorted(plan["libraries"])) != product_libraries:
         raise InputError("SR_MODULE_D2: thunk-plan library set differs")
@@ -792,9 +963,11 @@ def build_product_link_kit(
         raise InputError("SR_MODULE_D2: thunk plan and boundary ledger differ")
 
     image_bases = {v["name"]: v["guest_base"] for v in product["images"]}
+    guest_code = {v["name"]: v.get("guest_code", "embed") for v in product["images"]}
     sources = {name: v["source"] for name, v in inputs.images.items()}
     image_specs = {
-        name: ModuleImage(name, v["srimg"], v["source"], image_bases[name])
+        name: ModuleImage(name, v["srimg"], v["source"], image_bases[name],
+                          v["emit_dir"], guest_code[name])
         for name, v in inputs.images.items()
     }
     boundary_path = inputs.prelink_dir / "sr-boundary-objects.bin"
@@ -810,6 +983,12 @@ def build_product_link_kit(
             )
             for item in plan["trampolines"] if item["image"] == library
         )
+    lent = _address_taken_import_slots(
+        inputs.prelink_dir, {v["name"]: v["owner"] for v in product["images"]},
+        ledger["bindings"], plan["trampolines"],
+    )
+    for library, slots in lent.items():
+        trampolines[library] += slots
     backing_ranges = tuple(
         (int(item["backing_guest_address"]),
          int(item["backing_guest_address"]) + int(item["backing_size"]))
@@ -822,7 +1001,8 @@ def build_product_link_kit(
             name, emit_dirs[0], tuple(image_specs[v] for v in owned),
             dependencies=tuple(library_records[name]["dependencies"]),
             emit_dirs=emit_dirs[1:], trampolines=trampolines[name],
-            boundary=(ModuleBoundary(boundary_path, product["boundary_base"])
+            boundary=(ModuleBoundary(boundary_path, product["boundary_base"],
+                                     tuple(t.guest for v in lent.values() for t in v))
                       if name == product["boundary_owner"] else None),
             extra_ranges=backing_ranges if name == product["boundary_owner"] else (),
         )
@@ -918,6 +1098,7 @@ def build_product_link_kit(
             text_begin=begin,
             text_end=end,
             translated=directory / "translated.o",
+            payload_dir=directory,
         )
         (directory / "tables.S").write_text(tables, encoding="utf-8")
         for name in ("text-begin", "text-end", "direct-imports", "tables"):
@@ -1119,7 +1300,9 @@ def _audit_translated_text_bounds(elf: ELFFile, translated: Path, tag: str) -> N
                     or not 0 <= source_offset <= len(source_code)-4
                     or target is None or not 0 <= target <= len(source_code)-8 or (low+target) % 8
                     or load != expected_load or patched != to_thunk
-                    or int(symbol.name.rsplit('_', 1)[1], 16) != (victim & ~0xfff)):
+                    # LLD names the patched instruction, not its page. The
+                    # erratum can replace a load at page offset 0 or 4.
+                    or int(symbol.name.rsplit('_', 1)[1], 16) != victim):
                 raise InputError('SR_MODULE_TEXT_BOUNDS: invalid Cortex-A53 linker thunk')
 
 

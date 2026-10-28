@@ -29,6 +29,7 @@ from armport.extract import (
     _recover_ehabi_a32_frame_states,
     _recover_ehabi_thumb_frame_states,
     _recover_pc_relative_control_consensus_states,
+    _reachable_control_consensus_hits,
     _recover_unexplained_tail_entry,
     scan_elf,
 )
@@ -703,6 +704,108 @@ class ExtractDiscoveryEvidenceTests(unittest.TestCase):
                 )
         self.assertEqual(recovered, 0)
         self.assertIsNone(entry.thumb)
+
+    def test_control_consensus_ignores_unreachable_branch_patterns(self):
+        # Both hypothetical ISAs exit before two valid raw call equations.
+        # Relocating the body must not change the reachability rule.
+        for address in (0, 0x2000, 0x124000):
+            for thumb, raw in (
+                (False, "1eff2fe1060000eb060000eb"),
+                (True, "704700bf00f00ef800f00ef8"),
+            ):
+                with self.subTest(address=address, thumb=thumb):
+                    known = {address + 36: thumb, address + 40: thumb}
+                    self.assertEqual(_reachable_control_consensus_hits(
+                        bytes.fromhex(raw), address, thumb, known), set())
+
+    def test_control_consensus_ignores_overlapping_thumb_call_halfwords(self):
+        # Start of a valid A32 frame. As Thumb it branches away after the
+        # first three instructions. Later A32 LDR PC words resemble T32 BLX.
+        # Their targets being known ARM entries must not supply Thumb state.
+        body = bytes.fromhex("70402de9011181e003f094e703f094e7")
+        from armport.extract import _thumb_immediate_control_target
+        for address in (0x1000, 0x90000):
+            known = {
+                target[0]: target[1]
+                for offset in (8, 12)
+                if (target := _thumb_immediate_control_target(
+                    body[offset:offset + 4], address + offset)) is not None
+            }
+            self.assertEqual(len(known), 2)
+            self.assertEqual(_reachable_control_consensus_hits(
+                body, address, True, known), set())
+
+            # Independent execution reaches the early Thumb branch and exits
+            # the body before either apparent BLX, for both load addresses.
+            from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB
+            from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_SP
+            emulator = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+            emulator.mem_map(address, 0x1000)
+            emulator.mem_write(address, body)
+            emulator.mem_map(0x200000, 0x1000)
+            emulator.reg_write(UC_ARM_REG_SP, 0x201000)
+            emulator.emu_start(address | 1, address + len(body), count=3)
+            self.assertEqual(emulator.reg_read(UC_ARM_REG_PC), address + 0x10c)
+
+    def test_control_consensus_follows_local_branches_and_instruction_widths(self):
+        # B skips a noninstruction island; two reachable calls still count.
+        body = bytes.fromhex("000000eaffffffff060000eb060000eb")
+        self.assertEqual(_reachable_control_consensus_hits(
+            body, 0, False, {40: False, 44: False}), {8, 12})
+        # A Thumb call pattern starting inside another T32 instruction is
+        # not an instruction boundary, even on an otherwise linear path.
+        body = bytes.fromhex("40f200f00ef800bf")
+        from armport.extract import _thumb_immediate_control_target
+        target = _thumb_immediate_control_target(body[2:6], 2)
+        self.assertIsNotNone(target)
+        self.assertEqual(_reachable_control_consensus_hits(
+            body, 0, True, {target[0]: target[1]}), set())
+
+    def test_control_consensus_rejects_unsupported_it_flow(self):
+        body = bytes.fromhex("08bf00f00ef800f00ef8")
+        self.assertIsNone(_reachable_control_consensus_hits(
+            body, 0, True, {34: True, 38: True}))
+
+    def test_control_consensus_does_not_assume_exception_returns(self):
+        for trap in ("000000ef", "f000f0e7"):  # SVC, UDF
+            with self.subTest(trap=trap):
+                body = bytes.fromhex(trap + "060000eb060000eb")
+                self.assertIsNone(_reachable_control_consensus_hits(
+                    body, 0, False, {36: False, 40: False}))
+
+    def test_control_consensus_does_not_assume_indirect_jump_destinations(self):
+        body = bytes.fromhex("10ff2fe1060000eb060000eb")  # BX R0
+        self.assertIsNone(_reachable_control_consensus_hits(
+            body, 0, False, {36: False, 40: False}))
+
+    def test_control_consensus_does_not_choose_other_isa_when_flow_is_unknown(self):
+        # Thumb IT flow is unsupported. The same words contain two raw ARM
+        # calls with independently known targets. Unknown Thumb flow must
+        # block ARM selection, rather than pretending Thumb had no hits.
+        body = bytes.fromhex("08bfa0e3060000eb060000eb1eff2fe100f00ef8")
+        known = {36: False, 40: False, 48: True}
+        self.assertEqual(_reachable_control_consensus_hits(body, 0, False, known), {4, 8})
+        self.assertIsNone(_reachable_control_consensus_hits(body, 0, True, known))
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ambiguous.o"
+            write_arm_elf(path, text=body + bytes(32))
+            with path.open('rb') as handle:
+                entry = _Symbol("entry", 1, 0, len(body), None, False,
+                                identity_source="hidden", seed_sources=("arm_exidx",))
+                targets = [_Symbol(str(address), 1, address, 4, thumb, False)
+                           for address, thumb in known.items()]
+                self.assertEqual(_recover_pc_relative_control_consensus_states(
+                    elf=_load_dependencies()[2][0](handle),
+                    candidates={(1, s.address): s for s in [entry, *targets]},
+                    ranged=[entry], mappings={},
+                    executable_sections=[(1, 0, 52, ".text")],
+                    known_control_names={}), 0)
+                self.assertIsNone(entry.thumb)
+
+    def test_control_consensus_follows_conditional_branch_paths(self):
+        body = bytes.fromhex("0000001a060000eb060000eb1eff2fe1")
+        self.assertEqual(_reachable_control_consensus_hits(
+            body, 0, False, {36: False, 40: False}), {4, 8})
 
     def test_ehabi_frame_correspondence_recovers_thumb_register_masks(self):
         cases = (

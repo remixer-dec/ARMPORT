@@ -89,6 +89,8 @@ def validate_product_profile(profile: Mapping[str, Any]) -> None:
                 or name in image_names or not isinstance(owner, str) or owner not in names
                 or type(base) is not int or not 0 <= base < 2**32 or base % 65536):
             fail("invalid image ownership or layout")
+        if item.get("guest_code", "embed") not in ("embed", "omit"):
+            fail("image guest_code must be embed or omit")
         image_names.add(name)
         owners.add(owner)
     if owners != names:
@@ -128,6 +130,27 @@ def load_product_profile(path: Path = LEGACY_PROFILE) -> dict[str, Any]:
     profile = read_json(path)
     validate_product_profile(profile)
     return profile
+
+
+def product_image_bases(profile: Mapping[str, Any]) -> dict[str, int]:
+    """Select explicit images inside the existing SR guest-image region.
+
+    This opt-in layout does not edit the frozen default contract or its ID.
+    Source extents and relocation/ownership admission still need SR-C2 checks.
+    """
+    from .sr_contract import get_sr_contract
+
+    validate_product_profile(profile)
+    region = next(item for item in get_sr_contract()["window"]["regions"]
+                  if item["name"] == "guest_images")
+    bases = {item["name"]: item["guest_base"] for item in profile["images"]}
+    if any(not region["start"] <= base < region["end"] for base in bases.values()):
+        raise InputError("SR_PRODUCT_PROFILE: image base outside the SR guest-image region")
+    if "sr_guest_support" in bases:
+        if "libsr_guest_support.so" in bases:
+            raise InputError("SR_PRODUCT_PROFILE: ambiguous support image alias")
+        bases["libsr_guest_support.so"] = bases["sr_guest_support"]
+    return bases
 
 
 def profile_from_manifest(manifest: Mapping[str, Any], profile: Mapping[str, Any] | None = None) -> dict[str, Any]:

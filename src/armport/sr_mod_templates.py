@@ -186,3 +186,76 @@ def resolver_helper_members(rows):
         if member.get('kind') == 'CXXMemberCallExpr' and member.get('inner', [{}])[0].get('name') == 'resolve_built_in_game_function':
             result.add(id(member))
     return result
+
+
+def code_value_resolver_edits(rows, source_bytes, source):
+    """Pure void-pointer resolvers used only as integer code identities.
+
+    Rewrite their direct callers, preserving the argument expression once.
+    A shared template can still have separately admitted callable instances.
+    Escaped helpers, side effects, pointer dereferences and callable uses do
+    not establish this contract and remain subject to ordinary admission.
+    """
+    from .sr_mod_field_accessors import strip
+    from .sr_mod_object import canonical_type, span
+    parents = {id(child): row for row in rows for child in row.get('inner', ())}
+    edits, excluded = [], set()
+    for function in rows:
+        if function.get('kind') != 'FunctionDecl':
+            continue
+        body = next((n for n in function.get('inner', ()) if n.get('kind') == 'CompoundStmt'), {})
+        statements = body.get('inner', ())
+        if len(statements) != 1 or statements[0].get('kind') != 'ReturnStmt':
+            continue
+        returned = strip(statements[0].get('inner', [{}])[0])
+        if (returned.get('kind') not in ('CXXReinterpretCastExpr', 'CStyleCastExpr')
+                or canonical_type(returned).replace(' ', '') != 'void*'
+                or len(returned.get('inner', ())) != 1):
+            continue
+        member = strip(returned['inner'][0])
+        if (member.get('kind') != 'CXXMemberCallExpr' or len(member.get('inner', ())) != 4
+                or member['inner'][0].get('name') != 'resolve_built_in_game_function'):
+            continue
+        owner, library = map(strip, member['inner'][1:3])
+        if (owner.get('kind') not in ('DeclRefExpr', 'StringLiteral')
+                or library.get('kind') != 'DeclRefExpr'):
+            continue
+        library_begin, library_end = span(library, source)
+        library_text = b''.join(source_bytes[library_begin:library_end].split())
+        if library_text not in (b'modframework::kGameLibrary', b'::modframework::kGameLibrary'):
+            continue
+        parameters = [n for n in function.get('inner', ()) if n.get('kind') == 'ParmVarDecl']
+        offset = strip(member['inner'][3])
+        indices = [i for i, p in enumerate(parameters)
+                   if offset.get('referencedDecl', {}).get('id') == p.get('id')]
+        if len(parameters) != 1 or indices != [0]:
+            continue
+        references = [n for n in rows if n.get('kind') == 'DeclRefExpr'
+                      and n.get('referencedDecl', {}).get('id') == function.get('id')]
+        pending = []
+        for reference in references:
+            callee = reference
+            while parents.get(id(callee), {}).get('kind') in ('ImplicitCastExpr', 'ParenExpr'):
+                callee = parents[id(callee)]
+            call = parents.get(id(callee), {})
+            if (call.get('kind') != 'CallExpr' or len(call.get('inner', ())) != 2
+                    or call['inner'][0] is not callee):
+                break
+            use = call
+            while parents.get(id(use), {}).get('kind') in ('ImplicitCastExpr', 'ParenExpr'):
+                use = parents[id(use)]
+            consumer = parents.get(id(use), {})
+            if (consumer.get('kind') not in ('CXXReinterpretCastExpr', 'CStyleCastExpr')
+                    or consumer.get('castKind') != 'PointerToIntegral'):
+                break
+            begin, end = span(call, source)
+            arg_begin, arg_end = span(call['inner'][1], source)
+            pending.append((begin, end,
+                b'(static_cast<void>(sizeof(' + source_bytes[begin:end]
+                + b')), sr_mod_game_code_pointer(static_cast<std::uint32_t>('
+                + source_bytes[arg_begin:arg_end] + b')))'))
+        else:
+            if pending:
+                edits.extend(pending)
+                excluded.update(id(n) for n in nodes(function))
+    return edits, excluded

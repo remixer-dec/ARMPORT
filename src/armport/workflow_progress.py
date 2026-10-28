@@ -16,7 +16,7 @@ from .progress_reporting import ProgressReporter
 
 class WorkflowProgress:
     def __init__(self, path, *, campaign, stages, completed=0, reporter=None,
-                 aggregate_progress=False, weights=None):
+                 aggregate_progress=False, weights=None, eta_scope=None):
         self.path = Path(path).resolve()
         self.campaign = campaign
         self.stages = tuple(stages)
@@ -28,6 +28,9 @@ class WorkflowProgress:
                 any(not math.isfinite(w) or w <= 0 for w in self.weights)):
             raise ValueError('invalid workflow weights')
         self.aggregate_progress = aggregate_progress
+        if eta_scope not in (None, 'phase', 'workflow'):
+            raise ValueError('invalid ETA scope')
+        self.eta_scope = eta_scope
         self.started_at = time.monotonic()
         self.initial_progress = sum(self.weights[:completed]) / sum(self.weights)
         self.parent_context = None
@@ -44,6 +47,7 @@ class WorkflowProgress:
             progress_span=(self.weights[self.completed] / sum(self.weights)
                            if self.completed < len(self.stages) else 0),
             stages=self.stages, event_path=str(self.event_path),
+            eta_scope=self.eta_scope or (self.parent_context or {}).get('eta_scope', 'workflow'),
             parent_context=self.parent_context)
         write_json(self.path, context)
 

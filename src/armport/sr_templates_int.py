@@ -8,6 +8,8 @@ stand in for value-bearing instruction fields.
 
 from __future__ import annotations
 
+import re
+
 import threading
 from dataclasses import dataclass
 from typing import Any
@@ -358,7 +360,7 @@ def _emit_logical(
     set_flags = test or _updates_flags(decoded, instance)
     lines: list[str] = ["mrs x14, nzcv", *left_lines, *shifted.lines, calculate]
     if set_flags:
-        lines.extend(_rebuild_logical_flags(shifted.carry))
+        lines = _logical_flag_lines(lines, shifted.carry, "w4", context)
     else:
         lines.append("msr nzcv, x14")
 
@@ -441,7 +443,7 @@ def _emit_shift_alias(
     set_flags = _updates_flags(decoded, instance)
     lines = ["mrs x14, nzcv", *source_lines, *shifted.lines]
     if set_flags:
-        lines.extend(_rebuild_logical_flags(shifted.carry, value="w4"))
+        lines = _logical_flag_lines(lines, shifted.carry, "w4", context)
     else:
         lines.append("msr nzcv, x14")
     result = TemplateResult(
@@ -640,7 +642,7 @@ def _emit_multiply(
         set_flags = _updates_flags(decoded, instance)
         lines = ["mrs x14, nzcv", *source_lines, calculate]
         if set_flags:
-            lines.extend(_rebuild_multiply_flags("w4"))
+            lines = _multiply_flag_lines(lines, "w4", context)
         else:
             lines.append("msr nzcv, x14")
         result = TemplateResult(lines=tuple(lines), reads=frozenset(_read_names(instruction)))
@@ -681,7 +683,7 @@ def _emit_multiply(
             )
         set_flags = _updates_flags(decoded, instance)
         if set_flags:
-            lines.extend(_rebuild_multiply_flags("x4"))
+            lines = _multiply_flag_lines(lines, "x4", context)
         else:
             lines.append("msr nzcv, x14")
         lines.extend((f"mov {low}, w4", "lsr x5, x4, #32", f"mov {high}, w5"))
@@ -795,6 +797,33 @@ def _signed_halfword_lines(source: str, destination: str, half: str) -> tuple[st
     if half == "t":
         return (f"asr {destination}, {source}, #16",)
     raise ValueError("invalid signed halfword selector")
+
+
+def _carry_overflow_dead(context: TemplateContext) -> bool:
+    return not context.guest_nzcv_live & 0b0011
+
+
+def _without_unused_flag_save(lines: list[str]) -> list[str]:
+    """Drop the leading NZCV save once nothing else names x14."""
+    if lines[:1] == ["mrs x14, nzcv"] and not any(
+            re.search(r"\b[wx]14\b", line) for line in lines[1:]):
+        return lines[1:]
+    return lines
+
+
+def _logical_flag_lines(lines: list[str], carry: str, value: str,
+                        context: TemplateContext) -> list[str]:
+    """N and Z from the result; C and V merged only while live."""
+    if _carry_overflow_dead(context):
+        return _without_unused_flag_save([*lines, f"tst {value}, {value}"])
+    return [*lines, *_rebuild_logical_flags(carry, value=value)]
+
+
+def _multiply_flag_lines(lines: list[str], value: str,
+                         context: TemplateContext) -> list[str]:
+    if _carry_overflow_dead(context):
+        return _without_unused_flag_save([*lines, f"tst {value}, {value}"])
+    return [*lines, *_rebuild_multiply_flags(value)]
 
 
 def _rebuild_multiply_flags(value: str) -> tuple[str, ...]:

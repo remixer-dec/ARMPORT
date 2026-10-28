@@ -317,13 +317,14 @@ def write_arm_tail_elf(
 def write_arm_legacy_call_elf(
     path: Path,
     *,
+    link_encoding: str | None = None,
     wrong_link_register: bool = False,
     return_at_owner_boundary: bool = False,
     return_is_literal: bool = False,
 ) -> None:
     """Write an A32 MOV-LR-PC/B call followed by an anonymous function."""
 
-    producer = "0fc0a0e1" if wrong_link_register else "0fe0a0e1"
+    producer = link_encoding or ("0fc0a0e1" if wrong_link_register else "0fe0a0e1")
     if return_is_literal:
         text = bytes.fromhex(
             "04009fe5"  # ldr r0, [pc, #4], claiming offset 12 as data

@@ -59,7 +59,7 @@ from .sr_vectors import (
 SR_QUALIFICATION_SCHEMA_VERSION: Final = 1
 SR_ORACLE_EXECUTION_SEMANTICS_VERSION: Final = 11
 SR_ORACLE_ADDRESS_RESERVATION_ATTEMPTS: Final = 3
-SR_ORACLE_TRANSPORT_ATTEMPTS: Final = 3
+SR_ORACLE_TRANSPORT_RECOVERY_SECONDS: Final = 180.0
 SR_ORACLE_HTTP_RESPONSE_BYTES: Final = 8 * 1024 * 1024
 # Oracle results are returned as hexadecimal JSON text.  Leave a bounded
 # envelope allowance so the encoded response cannot exceed the worker's HTTP
@@ -222,6 +222,84 @@ def canonical_census_bindings(
     if not by_library:
         raise InputError(f"{reason_prefix}: at least one canonical census is required")
     return tuple((name, by_library[name]) for name in sorted(by_library))
+
+
+def census_binding_from_summary(
+    census: Path, *, link_address_bias: int = 0,
+) -> SrOracleCensusBinding:
+    summary_path = census.parent / "census-summary.json"
+    if not summary_path.is_file():
+        raise InputError(f"SR_CENSUS_BINDING: census summary is missing: {summary_path}")
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    gate = summary.get("gate")
+    counts = summary.get("counts")
+    library = summary.get("library")
+    census_id = summary.get("census_id")
+    accepted = counts.get("accepted_exact_pcs") if isinstance(counts, Mapping) else None
+    if (
+        summary.get("schema_version") != 1
+        or summary.get("status") != "passed"
+        or not isinstance(gate, Mapping)
+        or gate.get("decision") != "PASS"
+        or gate.get("failed") != []
+        or not isinstance(library, str)
+        or not library.endswith(".so")
+        or not isinstance(census_id, str)
+        or len(census_id) != 64
+        or type(accepted) is not int
+    ):
+        raise InputError("SR_CENSUS_BINDING: census summary is not an accepted census")
+    stem = library.removeprefix("lib").removesuffix(".so")
+    return SrOracleCensusBinding(
+        f"sr-0.4-census-{stem}-{census_id[:16]}-accepted", library, accepted,
+        link_address_bias=link_address_bias,
+    )
+
+
+# A fixed binding names one historical census. Libraries rebuilt per product
+# (the guest support image) use it only for that census; others derive theirs.
+_FIXED_BINDING_CENSUS_IDS: Final = {
+    "libsr_guest_support.so": frozenset({
+        "161f10b43b72c1d400ea984994c0c3d52a2b8a6afeea5b926fe9ff5ce874a21f",
+    }),
+}
+
+
+def _fixed_binding_applies(library: str, census: Path) -> bool:
+    allowed = _FIXED_BINDING_CENSUS_IDS.get(library)
+    if allowed is None:
+        return True
+    summary_path = census.parent / "census-summary.json"
+    if not summary_path.is_file():
+        return True  # Legacy census layouts carry no summary; keep their binding.
+    return json.loads(summary_path.read_text(encoding="utf-8")).get("census_id") in allowed
+
+
+def census_bindings_for(
+    censuses: Sequence[Path],
+    fixed: Mapping[str, SrOracleCensusBinding],
+    *,
+    link_address_bias: Mapping[str, int] | None = None,
+) -> dict[str, SrOracleCensusBinding]:
+    bindings = dict(fixed)
+    biases = link_address_bias or {}
+    for census in censuses:
+        if not census.is_file():
+            continue
+        first = next(read_jsonl(census), None)
+        library = first.get("library") if isinstance(first, Mapping) else None
+        if isinstance(library, str) and (
+                library not in fixed or not _fixed_binding_applies(library, census)):
+            # Census admission changes after rebuilding an image; its host
+            # relocation contract still applies to that library. Dropping it
+            # would map small link addresses into the device's forbidden low
+            # pages. Explicit per-run relocation remains authoritative.
+            previous = fixed.get(library)
+            bindings[library] = census_binding_from_summary(
+                census, link_address_bias=biases.get(
+                    library, previous.link_address_bias if previous is not None else 0),
+            )
+    return bindings
 
 
 PILOT_CENSUS_BINDING: Final = SrOracleCensusBinding(
@@ -755,13 +833,14 @@ class SrOracleHttpClient:
             raise InputError("SR_ORACLE_CLIENT: endpoint and token are required")
         if cache_read_policy not in {"reuse", "fresh", "cache-only"}:
             raise InputError("SR_ORACLE_CLIENT: cache-read policy is invalid")
-        self.endpoint = endpoint.rstrip("/")
+        from .sr_http_transport import worker_endpoint
+        self.endpoint = worker_endpoint(endpoint)
         self.token = token
         self.cache_dir = cache_dir.resolve()
         self.census_binding = census_binding
         self.cache_read_policy = cache_read_policy
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.capabilities = self._request("GET", "/v1/sr-oracle/capabilities")
+        self.capabilities = self._request_idempotent("GET", "/v1/sr-oracle/capabilities")
         if (
             not self.capabilities.get("job_submission_available")
             and cache_read_policy != "cache-only"
@@ -783,6 +862,18 @@ class SrOracleHttpClient:
         ):
             raise InputError("SR_ORACLE_CLIENT: address-reservation retry policy is stale")
         advertised = self.capabilities.get("census_bindings")
+        if (advertised is not None and self.census_binding.to_record() not in advertised
+                and cache_read_policy != "cache-only"):
+            # Workers since 2026-11-02 admit new accepted censuses at runtime;
+            # the cache-identity product censuses remain fixed by the APK.
+            try:
+                self._request_idempotent("POST", "/v1/sr-oracle/census-bindings", {
+                    "schema_version": 1, "census_binding": self.census_binding.to_record()})
+            except InputError as failure:
+                raise InputError("SR_ORACLE_CLIENT: census binding is not admitted by the device"
+                                 f" ({failure})") from failure
+            self.capabilities = self._request_idempotent("GET", "/v1/sr-oracle/capabilities")
+            advertised = self.capabilities.get("census_bindings")
         if advertised is not None and self.census_binding.to_record() not in advertised:
             raise InputError("SR_ORACLE_CLIENT: census binding is not admitted by the device")
         published_identity = self.capabilities.get("capability_identity")
@@ -796,6 +887,18 @@ class SrOracleHttpClient:
             # product-only projection.  Cache-only replay may read either
             # immutable boundary, but never submits or rewrites a record.
             self.cache_capability_identity = compatible_identity
+            self.cache_capability_identities = tuple(dict.fromkeys((
+                published_identity,
+                compatible_identity,
+            )))
+        elif cache_read_policy == "reuse":
+            # Reuse reads the same immutable boundaries as cache-only before
+            # falling back to the device; new records use the live identity.
+            self.cache_capability_identity = published_identity
+            try:
+                compatible_identity = _cache_compatible_capability_identity(self.capabilities)
+            except InputError:
+                compatible_identity = published_identity
             self.cache_capability_identities = tuple(dict.fromkeys((
                 published_identity,
                 compatible_identity,
@@ -1104,13 +1207,27 @@ class SrOracleHttpClient:
         not retried.
         """
 
-        for attempt in range(SR_ORACLE_TRANSPORT_ATTEMPTS):
+        # A refused connection fails immediately. Counting a few such failures
+        # exhausted recovery before the USB guard's next three-second check.
+        # Give that guard time to restore the selected transport, replaying the
+        # exact same request; session and response bindings still fail closed.
+        deadline = None
+        delay = 1.0
+        while True:
             try:
-                return self._request(method, path, value, timeout=timeout)
+                remaining = timeout if deadline is None else deadline - time.monotonic()
+                return self._request(method, path, value, timeout=min(timeout, max(0.001, remaining)))
             except _SrOracleTransportError:
-                if attempt + 1 == SR_ORACLE_TRANSPORT_ATTEMPTS:
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + SR_ORACLE_TRANSPORT_RECOVERY_SECONDS
+                    print("oracle_transport=RECOVERING method=" + method +
+                          " path=" + path + " deadline_seconds=" +
+                          str(int(SR_ORACLE_TRANSPORT_RECOVERY_SECONDS)), flush=True)
+                if now >= deadline:
                     raise
-        raise AssertionError("unreachable transport retry state")
+                time.sleep(min(delay, deadline - now))
+                delay = min(delay * 2, 5.0)
 
     def _request(
         self,

@@ -9,11 +9,13 @@ import shutil
 import struct
 import subprocess
 import tempfile
+from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
+from elftools.elf.sections import SymbolTableSection
 
 from .errors import InputError, ToolchainError
 from .sr_memory_delta import PackedMemoryDelta, validate_memory_delta
@@ -509,20 +511,16 @@ def assemble_template_group(
                         "SR_EXEC_TEMPLATE_OBJECT: unresolved template relocation"
                     )
             data = text.data()
+            boundaries = _symbol_values(elf, symbols, ("sr_template_start_", "sr_template_end_"))
             assembled: list[AssembledTemplate] = []
             for index in range(len(results)):
-                starts = symbols.get_symbol_by_name(
-                    f"sr_template_start_{index:08x}"
-                ) or ()
-                ends = symbols.get_symbol_by_name(
-                    f"sr_template_end_{index:08x}"
-                ) or ()
+                starts = boundaries.get(f"sr_template_start_{index:08x}", ())
+                ends = boundaries.get(f"sr_template_end_{index:08x}", ())
                 if len(starts) != 1 or len(ends) != 1:
                     raise ToolchainError(
                         "SR_EXEC_TEMPLATE_OBJECT: boundary symbols are missing"
                     )
-                start = int(starts[0]["st_value"])
-                end = int(ends[0]["st_value"])
+                start, end = starts[0], ends[0]
                 if end <= start or len(data) < end + 4:
                     raise ToolchainError(
                         "SR_EXEC_TEMPLATE_OBJECT: invalid template extent"
@@ -535,6 +533,26 @@ def assemble_template_group(
                     AssembledTemplate(data[start:end + 4 + pad_bytes], end - start)
                 )
     return tuple(assembled)
+
+
+def _symbol_values(elf: ELFFile, symbols: SymbolTableSection, prefixes: tuple[str, ...]) -> dict[str, list[int]]:
+    """Values of the prefixed symbols in one pass over the symbol table.
+
+    pyelftools' per-name lookup parses every entry twice; group objects carry
+    two symbols per template, so read ELF64 little-endian entries directly.
+    """
+    values: dict[str, list[int]] = defaultdict(list)
+    if elf.elfclass != 64 or not elf.little_endian or symbols["sh_entsize"] != 24:
+        for symbol in symbols.iter_symbols():
+            if symbol.name.startswith(prefixes):
+                values[symbol.name].append(int(symbol["st_value"]))
+        return values
+    strings = elf.get_section(symbols["sh_link"]).data()
+    encoded = tuple(prefix.encode() for prefix in prefixes)
+    for name, _, _, _, value, _ in struct.iter_unpack("<IBBHQQ", symbols.data()):
+        if strings.startswith(encoded, name):
+            values[strings[name:strings.index(b"\0", name)].decode()].append(value)
+    return values
 
 
 def _rename_symbols(line: str, renamed: Mapping[str, str]) -> str:

@@ -25,7 +25,7 @@ from armport.extract import (
     _runtime_layout_for_bounded_size,
     scan_elf,
 )
-from armport.extract_models import _DecodedFunction
+from armport.extract_models import _DecodedFunction, _Entry
 from armport.extract_runtime import RuntimeLayoutRegion
 
 from .helpers import (
@@ -65,6 +65,60 @@ class ExtractTests(unittest.TestCase):
         self.assertEqual(cache.invalidate_targets({0x100}), 1)
         self.assertIsNone(cache.peek(("caller",)))
         self.assertIs(cache.peek(("unrelated",)), unrelated)
+
+    def test_decode_cache_bounds_and_releases_record_and_entry_budgets(self) -> None:
+        def decoded(size, *, error=None):
+            return _DecodedFunction(
+                entries=[_Entry(address=i * 4, size=4, kind="instruction")
+                         for i in range(size)],
+                targets={_DiscoveredTarget(1, 0x100, False, "direct_call")},
+                error=error, evidence={},
+            )
+
+        cache = _DecodeDependencyCache(max_entries=2, max_records=2)
+        first, second, large = decoded(1), decoded(1), decoded(3)
+        cache.put(("first",), first)
+        cache.put(("large",), large)
+        self.assertIsNone(cache.peek(("large",)))
+        cache.put(("second",), second)
+        cache.put(("empty",), decoded(0))
+        self.assertIsNone(cache.peek(("empty",)))
+        self.assertEqual(cache._entry_count, 2)
+        self.assertEqual(cache.prune({("second",)}), 1)
+        cache.put(("first",), first)
+        self.assertEqual(cache.invalidate_targets({0x100}), 2)
+        self.assertEqual(cache._entry_count, 0)
+        self.assertEqual(cache._dependents, {})
+        self.assertEqual(cache._dependencies, {})
+        cache.put(("first",), first)
+        # Oversized replacement revokes the old value and all reverse edges.
+        cache.put(("first",), large)
+        self.assertIsNone(cache.peek(("first",)))
+        self.assertEqual(cache._entry_count, 0)
+        cache.put(("error",), decoded(2, error="retry"))
+        self.assertEqual(cache.invalidate_errors({"retry"}), 1)
+        self.assertEqual(cache._entry_count, 0)
+        for budgets in ({"max_entries": -1}, {"max_records": -1}):
+            with self.assertRaises(ValueError):
+                _DecodeDependencyCache(**budgets)
+
+    def test_decode_cache_limits_preserve_packets_rejections_and_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            elf = Path(temporary) / "bounded-cache.o"
+            for fixture in (write_arm_legacy_call_elf, write_arm_tail_elf,
+                            write_arm_exidx_elf,
+                            lambda p: write_arm_elf(p, text=bytes.fromhex(
+                                "00402de90fe0a0e103f094e70080bde8")),
+                            lambda p: write_arm_elf(p, valid=False)):
+                fixture(elf)
+                expected = scan_elf(elf)
+                for budgets in ({"max_entries": 0, "max_records": 0},
+                                {"max_entries": 1, "max_records": 1}):
+                    with self.subTest(fixture=fixture, budgets=budgets):
+                        with patch("armport.extract._DecodeDependencyCache",
+                                   side_effect=lambda: _DecodeDependencyCache(**budgets)):
+                            actual = scan_elf(elf)
+                        self.assertEqual(actual, expected)
 
     def test_scan_reports_bounded_progress_without_affecting_results(self) -> None:
         events: list[tuple[str, dict[str, object]]] = []
@@ -839,6 +893,25 @@ class ExtractTests(unittest.TestCase):
             ],
         )
 
+    def test_a32_zero_adjusted_pc_links_discover_calls_and_reject_near_misses(self):
+        for word in (0xE28FE000, 0xE24FE000, 0xE28FE700):
+            with self.subTest(word=word), tempfile.TemporaryDirectory() as temporary:
+                elf = Path(temporary)/"link.o"
+                write_arm_legacy_call_elf(elf, link_encoding=word.to_bytes(4,"little").hex())
+                functions, rejected = scan_elf(elf)
+                self.assertEqual(rejected, [])
+                self.assertEqual(len(functions), 2)
+                caller = next(f for f in functions if f["symbol"] == "add_one")
+                self.assertEqual(caller["extraction_evidence"]["direct_call_idioms"][0]["kind"],
+                                 "a32_pc_to_lr_branch_call")
+        for word in (0x128FE000, 0xE29FE000, 0xE28FC000, 0xE28FE004, 0xE280E000):
+            with self.subTest(word=word), tempfile.TemporaryDirectory() as temporary:
+                elf = Path(temporary)/"near.o"
+                write_arm_legacy_call_elf(elf, link_encoding=word.to_bytes(4,"little").hex())
+                functions, _ = scan_elf(elf)
+                self.assertTrue(all(not f["extraction_evidence"].get("direct_call_idioms")
+                                    for f in functions))
+
     def test_a32_mov_non_lr_branch_pair_does_not_seed_a_function(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             elf = Path(temporary) / "legacy-call-near-miss.o"
@@ -973,6 +1046,62 @@ class ExtractTests(unittest.TestCase):
         self.assertEqual(idiom["target_index_register"], "ip")
         self.assertEqual(idiom["target_index_value"], 0x5750)
         self.assertEqual(idiom["target_index_producer_instruction_offset"], 4)
+
+    def test_a32_indirect_load_call_accepts_literal_and_dynamic_indices(self) -> None:
+        for base, index, subtract in ((4,3,False),(12,2,True),(4,4,False)):
+            for literal in (False, True):
+                with self.subTest(base=base,index=index,subtract=subtract,literal=literal):
+                    load=0xe710f000 | base << 16 | index
+                    if not subtract: load |= 1 << 23
+                    words=[0xe92d4000]
+                    if literal: words.append(0xe59f0008 | index << 12)
+                    words += [0xe1a0e00f,load,0xe8bd8000]
+                    if literal: words.append(28)
+                    with tempfile.TemporaryDirectory() as temporary:
+                        elf=Path(temporary)/'indexed-call.o'
+                        write_arm_elf(elf,text=b''.join(w.to_bytes(4,'little') for w in words))
+                        functions,rejected=scan_elf(elf)
+                    self.assertEqual(rejected,[])
+                    idioms=functions[0]['extraction_evidence']['direct_call_idioms']
+                    self.assertEqual(len(idioms),1)
+                    self.assertEqual(idioms[0]['target_addressing'],'register_index_load')
+                    self.assertEqual(idioms[0]['target_index_subtracted'],subtract)
+                    self.assertEqual(idioms[0]['return_instruction_offset'],16 if literal else 12)
+
+    def test_a32_negative_constant_index_keeps_existing_call_facts(self) -> None:
+        facts=[]
+        for load in (0xe794f00c,0xe714f00c):
+            words=[0xe92d4000,0xe305c750,0xe1a0e00f,load,0xe8bd8000]
+            with tempfile.TemporaryDirectory() as temporary:
+                elf=Path(temporary)/'constant-index.o'
+                write_arm_elf(elf,text=b''.join(w.to_bytes(4,'little') for w in words))
+                functions,rejected=scan_elf(elf)
+            self.assertEqual(rejected,[])
+            facts.append(functions[0]['extraction_evidence']['direct_call_idioms'])
+        # Index value describes the register. Add/subtract remains encoded by
+        # the original instruction; existing packet facts must stay identical.
+        self.assertEqual(facts[0],facts[1])
+        self.assertEqual(facts[0][0]['target_addressing'],'register_constant_index_load')
+        self.assertEqual(facts[0][0]['target_index_value'],0x5750)
+
+    def test_a32_indexed_call_rejects_unsupported_loads_and_control_joins(self) -> None:
+        for load in (0x1794f003,0xe794f0a3,0xe7b4f003,0xe694f003,
+                     0xe79ff003,0xe794f00d,0xe794f00e,0xe794f00f):
+            with self.subTest(load=hex(load)):
+                words=[0xe92d4000,0xe1a0e00f,load,0xe8bd8000]
+                with tempfile.TemporaryDirectory() as temporary:
+                    elf=Path(temporary)/'unsupported-indexed-call.o'
+                    write_arm_elf(elf,text=b''.join(w.to_bytes(4,'little') for w in words))
+                    functions,rejected=scan_elf(elf)
+                self.assertEqual(functions,[])
+                self.assertTrue(rejected)
+        words=[0xe92d4000,0x1a000000,0xe1a0e00f,0xe794f003,0xe8bd8000]
+        with tempfile.TemporaryDirectory() as temporary:
+            elf=Path(temporary)/'joined-indexed-call.o'
+            write_arm_elf(elf,text=b''.join(w.to_bytes(4,'little') for w in words))
+            functions,rejected=scan_elf(elf)
+        self.assertEqual(functions,[])
+        self.assertIn('alternate entry',rejected[0]['reason'])
 
     def test_exact_a32_unwinder_restore_is_classified_for_sr_resume(self) -> None:
         text = bytes.fromhex(
@@ -1180,6 +1309,66 @@ class ExtractTests(unittest.TestCase):
             mappings=[],
         )
         self.assertIsNone(observed.error)
+
+    def test_unsized_symbol_admits_only_reachable_prefix_and_preserves_tail(self) -> None:
+        import struct
+        from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM
+        from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_R0
+
+        for suffix in ("020040e21eff2fe1", "030040e2040040e2050040e21eff2fe1"):
+            text = bytes.fromhex("010080e21eff2fe1" + suffix)
+            with tempfile.TemporaryDirectory() as temporary:
+                source = Path(temporary) / "unsized.o"
+                write_arm_elf(source, text=text)
+                _, _, elf_types = _load_dependencies()
+                with source.open("rb") as handle:
+                    symtab = elf_types[0](handle).get_section_by_name(".symtab")
+                    size_offset = int(symtab["sh_offset"]) + 2 * int(symtab["sh_entsize"]) + 8
+                image = bytearray(source.read_bytes())
+                struct.pack_into("<I", image, size_offset, 0)
+                source.write_bytes(image)
+                functions, rejected = scan_elf(source)
+            self.assertEqual(rejected, [])
+            self.assertEqual(len(functions), 1)
+            function = functions[0]
+            self.assertEqual([i["mnemonic"] for i in function["instructions"]], ["add", "bx"])
+            evidence = function["extraction_evidence"]
+            self.assertFalse(evidence["coverage"]["complete"])
+            self.assertTrue(evidence["coverage"]["reachable_complete"])
+            self.assertEqual(evidence["coverage"]["deferred_unreachable_size"], len(text) - 8)
+            self.assertNotIn("aligned_a32_residual_lookup", evidence)
+            # Independent source execution returns before the unclaimed suffix.
+            for value in (7, 0xffffffff):
+                emulator = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+                emulator.mem_map(0x1000, 4096)
+                emulator.mem_write(0x1000, text)
+                emulator.reg_write(UC_ARM_REG_R0, value)
+                emulator.reg_write(UC_ARM_REG_LR, 0x1800)
+                emulator.emu_start(0x1000, 0x1800, count=10)
+                self.assertEqual(emulator.reg_read(UC_ARM_REG_R0), (value + 1) & 0xffffffff)
+
+    def test_unsized_symbol_keeps_interior_holes_and_observed_tails_rejected(self) -> None:
+        from armport.extract_models import _EntryPoint
+        for regions, mappings, alternate, interior, failures in (
+            ([dict(offset=0,size=4,kind="code"), dict(offset=4,size=4,kind="unexplained"),
+              dict(offset=8,size=4,kind="code")], [], (), (), ["unexplained range"]),
+            ([dict(offset=0,size=8,kind="code"), dict(offset=8,size=4,kind="unexplained")],
+             [_Mapping(8, "a")], (), (), ["unexplained range"]),
+            ([dict(offset=0,size=8,kind="code"), dict(offset=8,size=4,kind="unexplained")],
+             [], (_EntryPoint(8,False,"alias",True,("symbol",),"symbol_alias_entry"),), (),
+             ["unexplained range"]),
+            ([dict(offset=0,size=8,kind="code"), dict(offset=8,size=4,kind="unexplained")],
+             [], (), (_EntryPoint(8,False,"interior",True,("symbol",),"symbol_alias_entry"),),
+             ["unexplained range"]),
+            ([dict(offset=0,size=8,kind="code"), dict(offset=8,size=4,kind="unexplained")],
+             [], (), (), ["unexplained range", "unsupported control flow"]),
+        ):
+            decoded = _DecodedFunction(entries=[], targets=set(), error="unexplained range",
+                evidence=dict(regions=regions, decode_failures=failures))
+            symbol = _Symbol("named",1,0,12,False,True,boundary_source="next_entry_point",
+                seed_sources=("zero_sized_symbol",),alternate_entries=alternate,interior_entries=interior)
+            self.assertIs(_admit_reachable_with_deferred_unreachable(
+                symbol=symbol, decoded=decoded, mappings=mappings), decoded)
 
     def test_aligned_a32_deferred_words_get_exact_lookup_entries(self) -> None:
         decoded = _DecodedFunction(

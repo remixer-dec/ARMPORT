@@ -28,6 +28,7 @@ from .sr_qualify import (
     SrQualificationRun,
     build_form_ledger,
     canonical_census_bindings,
+    census_bindings_for,
     qualification_census_records,
     publish_qualification_run,
     qualify_with_oracle_client,
@@ -95,9 +96,17 @@ class IntegerQualificationPlan:
 
 
 def build_integer_qualification_plan(
-    censuses: Sequence[Path], *, baseline_censuses: Sequence[Path] | None = None,
+    censuses: Sequence[Path],
+    *,
+    baseline_censuses: Sequence[Path] | None = None,
+    link_address_bias: Mapping[str, int] | None = None,
 ) -> IntegerQualificationPlan:
     """Predeclare every accepted, non-PC-destination integer census instance."""
+    bindings = census_bindings_for(
+        [*censuses, *(baseline_censuses or ())],
+        INTEGER_BINDINGS,
+        link_address_bias=link_address_bias,
+    )
 
     raw_cases: list[SrQualificationCase] = []
     routed_instances = 0
@@ -106,7 +115,7 @@ def build_integer_qualification_plan(
     ordinal = 0
     registry = integer_template_registry()
     for expected_library, record in qualification_census_records(
-        censuses, INTEGER_BINDINGS, reason_prefix="SR_A5_PLAN", baseline_censuses=baseline_censuses,
+        censuses, bindings, reason_prefix="SR_A5_PLAN", baseline_censuses=baseline_censuses,
     ):
         form = record.get("form_key")
         if not isinstance(form, dict):
@@ -136,7 +145,7 @@ def build_integer_qualification_plan(
         if not isinstance(exemplars, list) or not exemplars or type(exemplars[0]) is not int:
             raise InputError("SR_A5_PLAN: integer exemplar is malformed")
         ordinal += 1
-        guest_pc = INTEGER_BINDINGS[expected_library].guest_pc(exemplars[0])
+        guest_pc = bindings[expected_library].guest_pc(exemplars[0])
         instance = TemplateInstance.from_census_record(record)
         condition = _condition_code(instance.it_cond)
         case = SrQualificationCase(
@@ -313,13 +322,21 @@ def run_integer_qualification(
     cache_read_policy: str = "reuse",
     range_optimizer_version: str | None = None,
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
+    link_address_bias: Mapping[str, int] | None = None,
+    baseline_censuses: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
+    bindings = census_bindings_for(
+        censuses, INTEGER_BINDINGS, link_address_bias=link_address_bias,
+    )
     if phase not in {"canary", "campaign"}:
         raise InputError("SR_A5_RUN: phase must be canary or campaign")
-    if range_optimizer_version is not None and cache_read_policy != "cache-only":
-        raise InputError("SR_B4_HOST_ONLY: peephole replay requires cache-only evidence")
+    # The device runs the unchanged ARM32 instruction, so its result does not
+    # depend on the range optimizer: cached results are read first and missing
+    # ones fall back to the device ("reuse"). "fresh" would discard the cache.
+    if range_optimizer_version is not None and cache_read_policy not in {"cache-only", "reuse"}:
+        raise InputError("SR_B4_HOST_ONLY: peephole replay requires cached or reused evidence")
     selected = canonical_census_bindings(
-        censuses, INTEGER_BINDINGS, reason_prefix="SR_A5_RUN",
+        censuses, bindings, reason_prefix="SR_A5_RUN",
     )
     started = time.monotonic()
     _emit_integer_progress(
@@ -332,7 +349,9 @@ def run_integer_qualification(
         cache_hits=0,
         cache_misses=0,
     )
-    plan = build_integer_qualification_plan(censuses)
+    plan = build_integer_qualification_plan(
+        censuses, link_address_bias=link_address_bias, baseline_censuses=baseline_censuses,
+    )
     campaign_shard_ordinals: tuple[int, ...] = ()
     if phase == "canary":
         representatives, strata = select_integer_canary(
@@ -353,6 +372,11 @@ def run_integer_qualification(
     else:
         cases, strata = plan.cases, {}
         shards = shard_integer_cases(cases)
+    # Validate the whole predeclared address cohort before spending time on
+    # native builds or device jobs. A late library must not reveal an invalid
+    # page only after every preceding shard has executed.
+    for shard in shards:
+        _integer_pages(shard)
     planned_vectors = sum(case.vector_count for case in cases)
     base_registry = integer_template_registry()
     range_optimizer = (
@@ -360,7 +384,7 @@ def run_integer_qualification(
         if range_optimizer_version is not None else None
     )
     if range_optimizer is not None:
-        range_optimizer["evidence_policy"] = "cache-only"
+        range_optimizer["evidence_policy"] = cache_read_policy
     registry = (
         RangeOptimizerTemplateRegistry(base_registry, range_optimizer_version)
         if range_optimizer_version is not None else base_registry
@@ -377,7 +401,7 @@ def run_integer_qualification(
         "routed_a8_exact_pc": plan.routed_a8_exact_pc,
         "held_out_fallback_pc": plan.held_out_fallback_pc,
         "strata": strata,
-        "libraries": [INTEGER_BINDINGS[name].to_record() for name, _ in selected],
+        "libraries": [bindings[name].to_record() for name, _ in selected],
     }
     if range_optimizer is not None:
         plan_record["peephole"] = range_optimizer
@@ -421,7 +445,7 @@ def run_integer_qualification(
                         endpoint,
                         token,
                         cache_dir,
-                        census_binding=INTEGER_BINDINGS[library],
+                        census_binding=bindings[library],
                         cache_read_policy=cache_read_policy,
                     )
                     clients[library] = client

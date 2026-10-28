@@ -22,7 +22,7 @@ from elftools.elf.elffile import ELFFile
 from .errors import InputError, ToolchainError
 from .io import read_json, write_json
 from .sr_boundary import load_boundary_ledger
-from .sr_exports import generate_export_kit
+from .sr_exports import generate_export_kit, generate_jni_surface_kit
 from .sr_marshal import generate_marshal_kit
 from .sr_module import (SR_DISPATCH_TRAMPOLINE, SR_ISA_ARM, SR_ISA_THUMB, _tree_identity,
                         _partial_link, _require_tool, _validate_emit_dir, load_product_module_inputs)
@@ -37,11 +37,15 @@ NATIVE_SOURCES = (
     "sr_hle/sr_hle_thread.c", "sr_hle/sr_hle_width.c",
     "sr_marshal/sr_marshal_activity.c", "sr_marshal/sr_marshal_bridge.c",
     "sr_marshal/sr_marshal_handle.c", "sr_marshal/sr_marshal_jni.c",
-    "sr_marshal/sr_marshal_wide.c", "sr_marshal/sr_marshal_file.c", "sr_export/sr_export_bridge.c",
+    "sr_marshal/sr_marshal_wide.c", "sr_marshal/sr_marshal_file.c", "sr_marshal/sr_marshal_gl.c",
+    "sr_export/sr_export_bridge.c",
 )
-NATIVE_HEADERS = ("sr_hle/sr_hle.h", "sr_hle/sr_hle_internal.h",
+NATIVE_HEADERS = ("sr_hle/sr_hle.h", "sr_hle/sr_hle_internal.h", "sr_hle/sr_guest_abi32.h",
                   "sr_hle/sr_opensl.h", "sr_hle/sr_opensl_abi.h",
-                  "sr_marshal/sr_marshal.h", "sr_export/sr_export.h")
+                  "sr_marshal/sr_marshal.h", "sr_marshal/sr_marshal_sysconf.inc",
+                  "sr_marshal/sr_marshal_varargs.h", "sr_marshal/sr_marshal_printf.inc",
+                  "sr_marshal/sr_marshal_scanf.inc", "sr_marshal/sr_marshal_zlib.inc",
+                  "sr_export/sr_export.h")
 RUNTIME_SOURCES = (
     "sr_log.c", "sr_live.c", "sr_window.c", "sr_heap.c", "sr_thread.c", "sr_dispatch.c",
     "sr_ehabi.c", "sr_trap.c", "sr_init.c", "sr_runtime_layout.c", "sr_entry.S",
@@ -57,6 +61,8 @@ def native_source_inventory(root: Path) -> dict[str, Path]:
     paths.update({'include/'+name: root/'native/sr_runtime'/name
                   for name in ('sr_runtime.h', 'sr_runtime_internal.h', 'sr_fp_status.h',
                                'sr_fp_status_asm.h', 'sr_pc_map.h', 'sr_tls29.h')})
+    paths['frontend/org/armport/runtime/SrEgl.java'] = root/'native/sr_marshal/frontend/org/armport/runtime/SrEgl.java'
+    paths['frontend/sr_gl_frontend_jni.c'] = root/'native/sr_marshal/frontend/sr_gl_frontend_jni.c'
     return paths
 
 
@@ -171,10 +177,17 @@ def _diagnostic_map(source: str, translated: Path, emit_dirs: list[Path], work: 
 def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
                              apk: Path, output: Path, *, module_config: Path | None = None,
                              framebuffer_trace: bool = False,
-                             math_intrinsics: bool = False,
-                             fast_validation: bool = False,
-                             configuration: str | None = None) -> dict[str, Any]:
-    """Generate a fresh D3/D4/D5 product boundary, never an execution admission."""
+                             math_intrinsics: bool = True,
+                             fast_validation: bool = True,
+                             configuration: str | None = None,
+                             jni_surface: str = "universal") -> dict[str, Any]:
+    """Generate a fresh D3/D4/D5 product boundary, never an execution admission.
+
+    The universal JNI surface binds every DEX-declared native and every JNI
+    function; ``legacy`` keeps the fixed Warband export contract.
+    """
+    if jni_surface not in ("universal", "legacy"):
+        raise InputError("SR_NATIVE_JNI_SURFACE: expected universal or legacy")
     if configuration not in (None, "product", "diagnostic"):
         raise InputError("SR_NATIVE_CONFIGURATION: expected product or diagnostic")
     if configuration == "diagnostic" and module_config is None:
@@ -220,13 +233,23 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
         marshal = generate_marshal_kit(ledger_path, thunk_kit, work / "d4", pointer_slots=True,
                                        error_strings=True, live_observations=True, file_views=True,
                                        shader_sources=True, gl_buffer_offsets=True,
-                                       framebuffer_trace=framebuffer_trace, refresh_direct_calls=True,
+                                       framebuffer_trace=framebuffer_trace, host_results=True,
+                                       refresh_direct_calls=True,
                                        math_intrinsics=math_intrinsics, fast_validation=fast_validation)
-        exports = generate_export_kit(apk, ledger_path, work / "d4", work / "d5",
-                                      activity_jni=True, activity_jni_fields=True,
-                                      activity_jni_arrays=True, activity_jni_void=True)
-        if set(exports["loaded_libraries"]) != set(base["libraries"]):
-            raise InputError("SR_NATIVE_BINDING: export owner set differs")
+        if jni_surface == "universal":
+            exports = generate_jni_surface_kit(apk, ledger_path, work / "d4", work / "d5",
+                                               libraries=base["libraries"],
+                                               runtime_owner=profile["runtime_owner"])
+            exported = exports["exports"]
+        else:
+            exports = generate_export_kit(apk, ledger_path, work / "d4", work / "d5",
+                                          activity_jni=True, activity_jni_fields=True,
+                                          activity_jni_arrays=True, activity_jni_void=True)
+            if set(exports["loaded_libraries"]) != set(base["libraries"]):
+                raise InputError("SR_NATIVE_BINDING: export owner set differs")
+            exported = {}
+            for record in exports["reverse_entries"]:
+                exported.setdefault(record["owner"], []).append(record["symbol"])
         tables = {}
         # Preflight all table edits before publishing any new product files.
         for image in base["libraries"]:
@@ -248,7 +271,8 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
             directory = output / "libraries" / safe_library_name(image)
             for name in ("sr_thunks.S", "sr_thunks.c", "sr_marshal_calls.c"):
                 shutil.copyfile(work / "d4" / safe_library_name(image) / name, directory / name)
-            for source in sorted((work / "d5" / safe_library_name(image)).iterdir()):
+            d5 = work / "d5" / safe_library_name(image)
+            for source in sorted(d5.iterdir()) if d5.is_dir() else ():
                 shutil.copyfile(source, directory / source.name)
             text, added, mapped = tables[image]
             if added or mapped:
@@ -266,13 +290,17 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
                     for r in exports["jni_trampolines"] if r["owner"] == image]
                 manifest["tables"][image]["guest_ranges"].sort()
                 manifest["trampoline_slots"][image] += added
-            names = [r["symbol"] for r in exports["reverse_entries"] if r["owner"] == image]
+            names = list(exported.get(image, ()))
+            if image == profile['runtime_owner'] and 'gl_buffer_shadows' in marshal:
+                names.append('Java_org_armport_runtime_SrEgl_nativeEvent')
+                (directory/'sr_gl_frontend_jni.c').write_text('#include "../../frontend/sr_gl_frontend_jni.c"\n')
             (directory / "exports.map").write_text(render_product_version_script(profile, image,
                                                                                   native_exports=names))
         for relative in NATIVE_SOURCES:
             shutil.copyfile(root / "native" / relative, output / "runtime" / Path(relative).name)
         for relative in NATIVE_HEADERS:
             shutil.copyfile(root / "native" / relative, output / "include" / Path(relative).name)
+        shutil.copytree(root / 'native/sr_marshal/frontend', output / 'frontend', dirs_exist_ok=True)
         if framebuffer_trace:
             shutil.copyfile(root / "native/sr_marshal/sr_gl_capture.h", output / "include/sr_gl_capture.h")
         shutil.copytree(root / "native/sr_hle/opensl", output / "include/opensl")
@@ -293,8 +321,14 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
         "export_plan_id": exports["export_plan_id"], "native_sources": len(NATIVE_SOURCES),
         "marshal_slots": marshal["summary"]["per_importer_slots"],
         "reverse_exports": len(exports["reverse_entries"]), "jni_slots": len(exports["jni_trampolines"]),
+        "jni_surface": jni_surface, "jni_natives": len(exports.get("natives", exports.get("native_methods", []))),
         "exact_instruction_map_rows": sum(r[2] for r in tables.values()),
         "translated_objects": "PRESERVED", "provider_admission": "NOT_RUN", "guest_execution": "NOT_RUN"}
+    if 'gl_buffer_shadows' in marshal:
+        report['frontend_egl'] = dict(contract='egl10_public_tokens_v1',
+            java_class='org.armport.runtime.SrEgl', java_source='frontend/org/armport/runtime/SrEgl.java',
+            jni_source='frontend/sr_gl_frontend_jni.c', jni_owner=profile['runtime_owner'],
+            jni_export='Java_org_armport_runtime_SrEgl_nativeEvent', native_service='sr_rt_gl_frontend_event')
     manifest.update(product=profile, native_boundary=True, diagnostic_context=bool(inputs))
     if math_intrinsics:
         manifest['libm_intrinsics'] = 'guarded-provider-body-v1'

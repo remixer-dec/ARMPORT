@@ -22,6 +22,7 @@ _TRANSLATED_SYMBOLS = ("sr_f_c5r_mb", "sr_f_c5r_fmod", "sr_f_c5r_support")
 _TRANSFER_STUBS = ("sr_dispatch_call", "sr_dispatch_jump", "sr_resume", "sr_svc", "sr_setjmp")
 _RUNTIME_SOURCES = (
     "sr_log.c",
+    "sr_live.c",
     "sr_window.c",
     "sr_heap.c",
     "sr_thread.c",
@@ -288,7 +289,26 @@ def _audit_runtime_versions(path: Path, runtime_exports: list[str]) -> None:
         raise ToolchainError(f"SR_C5R_RUNTIME_VERSION: {path.name}")
 
 
-def _symbol_bytes(path: Path, name: str) -> bytes:
+def _plt_targets(elf: ELFFile) -> dict[int, str]:
+    """Map each AArch64 .plt entry address to the symbol its slot resolves."""
+    plt, relocations = elf.get_section_by_name(".plt"), elf.get_section_by_name(".rela.plt")
+    if plt is None or relocations is None:
+        return {}
+    symbols = elf.get_section(int(relocations.header.sh_link))
+    # 32-byte PLT0, then one 16-byte entry per .rela.plt record in order.
+    return {int(plt.header.sh_addr) + 32 + 16 * index:
+            symbols.get_symbol(int(relocation.entry.r_info_sym)).name
+            for index, relocation in enumerate(relocations.iter_relocations())}
+
+
+def _symbol_code(path: Path, name: str) -> tuple[object, ...]:
+    """Instruction words of a function with linker-placed distances resolved.
+
+    A branch leaving the function encodes the distance to wherever the linker
+    put its target (another function, a PLT entry); different DT_NEEDED or
+    section padding moves those without changing the translated code. Such
+    branches compare by opcode and target symbol, everything else by bytes.
+    """
     with path.open("rb") as stream:
         elf = ELFFile(stream)
         for section in elf.iter_sections():
@@ -300,9 +320,39 @@ def _symbol_bytes(path: Path, name: str) -> bytes:
                 if size == 0 or symbol.entry.st_shndx in {"SHN_UNDEF", "SHN_ABS"}:
                     continue
                 owner = elf.get_section(int(symbol.entry.st_shndx))
-                offset = int(symbol.entry.st_value) - int(owner.header.sh_addr)
-                return owner.data()[offset : offset + size]
-    raise ToolchainError(f"SR_C5R_SYMBOL_MISSING: {path.name}:{name}")
+                start = int(symbol.entry.st_value)
+                offset = start - int(owner.header.sh_addr)
+                data = owner.data()[offset : offset + size]
+                break
+            else:
+                continue
+            break
+        else:
+            raise ToolchainError(f"SR_C5R_SYMBOL_MISSING: {path.name}:{name}")
+        if len(data) % 4:
+            return (data,)
+        targets = _plt_targets(elf)
+        for section in elf.iter_sections():
+            if isinstance(section, SymbolTableSection):
+                for item in section.iter_symbols():
+                    if item.entry.st_info.type == "STT_FUNC" and item.name:
+                        targets.setdefault(int(item.entry.st_value), item.name)
+    words: list[object] = []
+    for index in range(0, len(data), 4):
+        word = int.from_bytes(data[index : index + 4], "little")
+        if word & 0x7C000000 == 0x14000000:  # B / BL imm26
+            displacement = (word & 0x03FFFFFF) << 2
+            if displacement & 0x08000000:
+                displacement -= 0x10000000
+            target = start + index + displacement
+            if not start <= target < start + size:
+                if target not in targets:
+                    raise ToolchainError(
+                        f"SR_C5R_BRANCH_TARGET_UNKNOWN: {path.name}:{name}+{index:#x}")
+                words.append((word & 0xFC000000, targets[target]))
+                continue
+        words.append(word)
+    return tuple(words)
 
 
 def _audit_one_elf(path: Path) -> None:
@@ -392,7 +442,7 @@ def audit_sr_c5r_layout(root: Path) -> dict[str, int | str]:
             "libMBExpMobile.so" if symbol.endswith("_mb") else
             _SUPPORT if symbol.endswith("_support") else "libfmodex.so"
         )
-        if _symbol_bytes(configurations["embedded"] / embedded_owner, symbol) != _symbol_bytes(
+        if _symbol_code(configurations["embedded"] / embedded_owner, symbol) != _symbol_code(
             configurations["extracted"] / extracted_owner, symbol
         ):
             raise ToolchainError(f"SR_C5R_TRANSLATED_TEXT_CHANGED: {symbol}")

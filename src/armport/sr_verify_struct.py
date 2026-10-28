@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import re
 import multiprocessing
 import os
+import signal
 import struct
 import shutil
 import subprocess
 import tempfile
+import time
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -35,6 +39,7 @@ from .sr_decode import Mem, Reg, UnsupportedEncoding
 from .sr_aarch64_literals import local_literal_references, mapping_data_ranges
 from .sr_fp_status_proof import audit_status_batches, normalize_status_bytes
 from .sr_fp_liveness import FP_STATUS_LIVENESS_RULES
+from .sr_guest_optimizations import FP_STATUS_CONTRACT, FP_UNOBSERVED_RULE
 from .sr_function import (
     CATCH_POP_LINES,
     LONG_BRANCH_GUEST_BYTES,
@@ -44,6 +49,8 @@ from .sr_function import (
     entry_symbol,
     load_library_functions,
     local_subroutine_targets,
+    require_compatible_private_continuations,
+    uses_private_call_frame,
     _Resolver,
 )
 from .sr_template_core import TemplateContext, TemplateInstance, trap_immediate
@@ -78,7 +85,7 @@ _CATCH_PUSH_WORDS: Final = (
 _EH_SECTION: Final = ".data.rel.ro.sr_eh"
 _CATCH_EXITS: Final = frozenset({"return", "tail", "tail_import", "dispatch_jump", "dispatch_jump_or_return", "continuation"})
 _PRODUCT_PREFIX_TRANSFERS: Final = frozenset(
-    {"call", "dispatch_call", "dispatch_jump", "local", "continuation",
+    {"call", "call_fallthrough_entry", "dispatch_call", "dispatch_jump", "local", "continuation",
      "dispatch_jump_or_return", "local_call", "local_subroutine_return", "tail"}
 )
 _R_AARCH64_JUMP26: Final = 282
@@ -179,7 +186,7 @@ def _instruction_map_contract(
 
 def _verify_structural_function(task, context):
     """Audit one independent function; return evidence without publishing it."""
-    (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment) = context
+    (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment, stack_alignment) = context
     violations = _Violations()
     f_missing_required = f_held_out = f_checked = mapped_pcs = object_count = 0
     function_records = []
@@ -207,20 +214,23 @@ def _verify_structural_function(task, context):
             if record.get("transfer") == "setjmp":
                 function.catch_pads.setdefault(int(records[index + 1]["rva"]), "setjmp")
         private_targets = (frozenset(local_subroutine_targets(resolver, function))
-                           if any(record.get('transfer') in {'local_call', 'local_subroutine_return'}
-                                  for record in records) else frozenset())
+                           if resolver is not None else frozenset())
+        private_frame = resolver is not None and uses_private_call_frame(resolver, function)
+        if resolver is not None:require_compatible_private_continuations(resolver,function)
         text, spans = _audit_object(
             object_path, records, entries_by_function.get(function_id, ()),
             violations, function_id, function, library.image_base,
             instruction_map_product=map_contract.product,
-            local_subroutines=bool(private_targets),
+            local_subroutines=private_frame,
         )
         product_bindings = _audit_transfer_rules(
             function, records, source, violations,
             product_entries=product_entries,
             require_product_bindings=True,
             local_subroutines=private_targets,
+            private_frame=private_frame,
             tail_targets=tail_targets,
+            stack_alignment=stack_alignment,
         )
         source_pcs = {pc.rva: pc for pc in function.pcs}
         for record in records:
@@ -245,7 +255,9 @@ def _verify_structural_function(task, context):
             lazy_rule = record.get('fp_status_liveness')
             if lazy_rule is not None and (fp_liveness is None
                     or fp_liveness.get('decision') != 'PROVED'
-                    or lazy_rule not in FP_STATUS_LIVENESS_RULES):
+                    or lazy_rule not in FP_STATUS_LIVENESS_RULES
+                    or (lazy_rule == FP_UNOBSERVED_RULE
+                        and fp_liveness.get('contract') != FP_STATUS_CONTRACT)):
                 violations.add('fp_status_liveness', function_id, 'undeclared lazy status body')
             lowering = record.get('engine_lowering')
             if lowering is not None and (
@@ -399,9 +411,15 @@ def _verify_structural_function(task, context):
 _structural_worker_context = None
 
 
+_PR_SET_PDEATHSIG = 1
+
+
 def _initialize_structural_worker(context):
     global _structural_worker_context
     _structural_worker_context = context
+    ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
+    if os.getppid() == 1:
+        os._exit(1)
 
 
 def _structural_worker(task):
@@ -419,22 +437,28 @@ def _structural_results(groups, context, workers):
         for task in groups:
             yield task, _verify_structural_function(task, context)
         return
-    with ProcessPoolExecutor(max_workers=workers,
-            mp_context=multiprocessing.get_context('fork'),
-            initializer=_initialize_structural_worker, initargs=(context,)) as pool:
-        pending = deque()
-        iterator = iter(groups)
-        for _ in range(workers * 2):
-            task = next(iterator, None)
-            if task is None:
-                break
-            pending.append((task, pool.submit(_structural_worker, task)))
-        while pending:
-            task, future = pending.popleft()
-            yield task, future.result()
-            following = next(iterator, None)
-            if following is not None:
-                pending.append((following, pool.submit(_structural_worker, following)))
+    gc.freeze()
+    try:
+        with ProcessPoolExecutor(max_workers=workers,
+                mp_context=multiprocessing.get_context('fork'),
+                initializer=_initialize_structural_worker, initargs=(context,)) as pool:
+            pending = deque()
+            iterator = iter(groups)
+            # In-order merge: a deeper window keeps workers busy behind one
+            # large function while still bounding records in flight.
+            for _ in range(workers * 8):
+                task = next(iterator, None)
+                if task is None:
+                    break
+                pending.append((task, pool.submit(_structural_worker, task)))
+            while pending:
+                task, future = pending.popleft()
+                yield task, future.result()
+                following = next(iterator, None)
+                if following is not None:
+                    pending.append((following, pool.submit(_structural_worker, following)))
+    finally:
+        gc.unfreeze()
 
 
 def verify_structural_library(
@@ -461,11 +485,24 @@ def verify_structural_library(
     )
     if any(not path.exists() for path in required):
         raise InputError("SR_B2_INPUT: B1 artifact is incomplete")
+    # Measured on DMTest UE3: cache binding 10%, F-tier 5%, packets 25%, objects 60%.
+    _structural_progress(progress_callback, "load F-tier", 0, 1, workers=1, span=_F_TIER_SPAN)
     f_records = _load_f_tier(f_tier, library.name) if f_tier is not None else None
-    functions, plt, shared = load_library_functions(library)
+    summary_path = emit_library / "emit-summary.json"
+    packet_total = (read_json(summary_path).get("functions") if summary_path.is_file() else None)
+    packet_total = packet_total if type(packet_total) is int and packet_total > 0 else 0
+    functions, plt, shared = load_library_functions(
+        library,
+        progress=lambda loaded: _structural_progress(
+            progress_callback, "load functions", min(loaded, packet_total), packet_total,
+            workers=1, span=_PACKETS_SPAN,
+        ) if packet_total else None,
+    )
     attach_landing_pads(library, functions)
     resolver = _Resolver(library, functions, plt, shared)
     resolver.build()
+    for function in functions:
+        local_subroutine_targets(resolver, function)
     map_contract = _instruction_map_contract(
         emit_library, library.name, len(functions),
     )
@@ -479,9 +516,18 @@ def verify_structural_library(
         raise InputError('SR_B2_ALIGNMENT: unsupported alignment policy')
     if fp_liveness is not None:
         from .sr_fp_liveness import library_status_proof
+        from .sr_guest_optimizations import FP_STATUS_CONTRACT
+        stored_liveness = dict(fp_liveness)
+        if stored_liveness.pop('contract', FP_STATUS_CONTRACT) != FP_STATUS_CONTRACT:
+            raise InputError('SR_B2_FP_LIVENESS: unsupported reader proof contract')
         expected_liveness = library_status_proof(functions, library.source, library.image_base)
-        if fp_liveness != expected_liveness:
+        if stored_liveness != expected_liveness:
             raise InputError('SR_B2_FP_LIVENESS: decoded library reader proof differs')
+    from .sr_guest_optimizations import STACK_ALIGNMENT_CONTRACT
+    guest_optimizations = read_json(summary_path).get('guest_optimizations') if summary_path.is_file() else None
+    stack_alignment = (isinstance(guest_optimizations, Mapping)
+                       and 'stack-alignment' in guest_optimizations.get('enabled', ())
+                       and guest_optimizations.get('stack_alignment_contract') == STACK_ALIGNMENT_CONTRACT)
     engine_summary = read_json(summary_path).get('engine_lowering') if summary_path.is_file() else None
     if engine_summary is not None:
         from .sr_engine_lowering import lowering_contract
@@ -531,21 +577,20 @@ def verify_structural_library(
     f_held_out = 0
     f_checked = 0
     function_records: list[dict[str, Any]] = []
-    records_by_function: dict[str, tuple[Mapping[str, Any], ...]] = {}
     promotable_functions: set[str] = set()
     mapped_pcs = 0
     object_count = 0
     batch_counts = Counter()
-    owners_by_rva: dict[int, set[str]] = defaultdict(set)
-    _structural_progress(progress_callback, "objects", 0, len(functions), workers=workers)
-    context = (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment)
+    exact = _ExactPcLedger(resolver, functions_by_id)
+    _structural_progress(progress_callback, "objects", 0, len(functions), workers=workers,
+                         span=_OBJECTS_SPAN)
+    objects_started = time.monotonic()
+    context = (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment, stack_alignment)
     groups = iter_map_groups(emit_library / "sr-map.jsonl.gz")
     for (symbol, records), result in _structural_results(groups, context, workers):
         function_id = str(records[0].get("function", ""))
-        records_by_function[function_id] = tuple(records)
-        if function_id in functions_by_id:
-            for record in records:
-                owners_by_rva[int(record["rva"])].add(function_id)
+        for record in records:
+            exact.observe(function_id, record)
         (local_violations, count, pcs, missing, held_out, checked,
          batches, verified_functions, promotable) = result
         violations.counts.update(local_violations.counts)
@@ -561,12 +606,13 @@ def verify_structural_library(
         promotable_functions.update(promotable)
         if object_count % 128 == 0 or object_count == len(functions):
             _structural_progress(progress_callback, "objects", object_count,
-                                 len(functions), workers=workers)
+                                 len(functions), workers=workers, span=_OBJECTS_SPAN,
+                                 started=objects_started)
 
     if batching_enabled and any(batch_summary.get(key) != batch_counts[key]
                                for key in ('deferred_commits', 'guarded_runs', 'functions')):
         violations.add('fp_status_batch_summary', library.name, 'source-derived counts differ')
-    _audit_shared_tail_owners(library, owners_by_rva, violations)
+    _audit_shared_tail_owners(library, exact.shared_rva_owners, violations)
     if object_count != len(functions):
         violations.add("function_count", library.name, f"{object_count}/{len(functions)}")
     if (
@@ -585,8 +631,8 @@ def verify_structural_library(
     promoted_function_records = [
         item for item in function_records if item["function_id"] in promotable_functions
     ]
-    s_tier_exact, exact_denominator = _s_tier_exact_records(
-        library.name, records_by_function, promotable_functions,
+    exact_records = exact.exact_records(
+        library.name, read_jsonl(emit_library / "sr-map.jsonl.gz"), promotable_functions,
     )
     if decision == "PASS":
         ordered = sorted(
@@ -594,7 +640,10 @@ def verify_structural_library(
             key=lambda item: (item["entry"], item["function_id"]),
         )
         write_jsonl(output_dir / "sr-s-tier-functions.jsonl", ordered)
-        write_gzip_jsonl(output_dir / "sr-s-tier-exact-pcs.jsonl.gz", s_tier_exact)
+        write_gzip_jsonl(output_dir / "sr-s-tier-exact-pcs.jsonl.gz", exact_records)
+    else:
+        for _ in exact_records:
+            pass
     write_jsonl(
         output_dir / "structural-violations.jsonl",
         (item.to_record() for item in violations.first),
@@ -630,8 +679,8 @@ def verify_structural_library(
                 "denominator": mapped_pcs,
             },
             "exact_pcs": {
-                "numerator": len(s_tier_exact),
-                "denominator": exact_denominator,
+                "numerator": exact.published,
+                "denominator": exact.denominator,
             },
         },
         "s_tier_published": decision == "PASS",
@@ -652,6 +701,14 @@ def verify_structural_library(
     return summary
 
 
+# Shares of the whole B2 stage; tools/sr_structural_verify.py reports 0-10%
+# while it binds and looks up the static-stage cache.
+STRUCTURAL_CACHE_SPAN: Final = (0.0, 10.0)
+_F_TIER_SPAN: Final = (10.0, 15.0)
+_PACKETS_SPAN: Final = (15.0, 40.0)
+_OBJECTS_SPAN: Final = (40.0, 100.0)
+
+
 def _structural_progress(
     callback: Callable[[Mapping[str, Any]], object] | None,
     phase: str,
@@ -659,12 +716,25 @@ def _structural_progress(
     total: int,
     *,
     workers: int = 1,
+    span: tuple[float, float] = (0.0, 100.0),
+    started: float | None = None,
 ) -> None:
+    """Report one phase scaled into its share of the whole stage.
+
+    ETA is phase-scoped and measured: only a counted pass with a start time
+    reports one, so setup time never extrapolates over the object pass.
+    """
     if callback is None:
         return
-    progress = 100.0 * completed / total if total else 100.0
+    low, high = span
+    progress = low + (high - low) * (completed / total if total else 1.0)
+    timing = {}
+    if started is not None and completed > 0:
+        timing["eta"] = (time.monotonic() - started) * max(0, total - completed) / completed
     try:
         callback({
+            **timing,
+            "eta_scope": "phase",
             "stage": "sr-b2-structural-verifier",
             "phase": phase,
             "progress": progress,
@@ -1034,6 +1104,7 @@ def _audit_product_transfer_relocations(
     """Bind prefix-only control ranges to their product object transfers."""
 
     mapped_starts = {start for start, _ in spans}
+    by_rva = {int(record["rva"]): record for record in records}
     for record in records:
         transfer = str(record.get("transfer", ""))
         if transfer not in _PRODUCT_PREFIX_TRANSFERS:
@@ -1079,12 +1150,27 @@ def _audit_product_transfer_relocations(
                 )
                 for offset in range(start, end, 4)
             ]
+            # A loop back-edge to a guarded region entry lands on the entry's
+            # promoted label, after its guard and lane loads. Accept only a
+            # target strictly inside that entry's own range; B2's regional
+            # CFG check binds the source branch to that exact label.
+            inside_entry = None
+            entry = (by_rva.get(region.get('entry_rva'))
+                     if isinstance(region, Mapping) and region.get('control_flow') is True
+                     else None)
+            if (entry is not None and entry.get('engine_region', {}).get('entry_rva')
+                    == region.get('entry_rva')
+                    and entry.get('engine_region', {}).get('last_rva') == region.get('last_rva')):
+                inside_entry = (int(entry.get('host_start', -1)), int(entry.get('host_end', -1)))
             valid = not local_relocations and any(
-                target in mapped_starts for target in targets if target is not None
+                target in mapped_starts
+                or (inside_entry is not None and inside_entry[0] < target < inside_entry[1])
+                for target in targets if target is not None
             )
         else:
             expected = {
                 "call": (_R_AARCH64_CALL26, None, 0x9400_0000),
+                "call_fallthrough_entry": (_R_AARCH64_CALL26, None, 0x9400_0000),
                 "dispatch_call": (_R_AARCH64_CALL26, "sr_dispatch_call", 0x9400_0000),
                 "dispatch_jump": (_R_AARCH64_JUMP26, "sr_dispatch_jump", 0x1400_0000),
                 "dispatch_jump_or_return": (_R_AARCH64_JUMP26, "sr_dispatch_jump", 0x1400_0000),
@@ -1098,7 +1184,7 @@ def _audit_product_transfer_relocations(
                     re.fullmatch(r"sr_fc_[0-9a-f]{8}", symbol) is not None
                     if transfer == "continuation" else symbol == expected[1]
                 )
-                if transfer in {"call", "tail"}:
+                if transfer in {"call", "call_fallthrough_entry", "tail"}:
                     symbol_ok = re.fullmatch(r"sr_f_[0-9a-f]{8}", symbol) is not None
                 valid = (
                     kind == expected[0]
@@ -1117,9 +1203,56 @@ def _expected_product_control_lines(
     product_entries: set[str] | frozenset[str],
     local_subroutines: frozenset[int] = frozenset(),
     tail_targets: Mapping[int, str] | None = None,
+    *,
+    stack_alignment: bool = False,
+    private_frame: bool | None = None,
+) -> tuple[str, ...] | None:
+    """Regenerate the exact binding, applying only a declared SP rewrite."""
+
+    private_frame = bool(local_subroutines) if private_frame is None else private_frame
+    lines = _template_control_lines(function, record, product_entries, local_subroutines, tail_targets, private_frame=private_frame)
+    from .sr_guest_optimizations import STACK_RULE
+    # Runtime owners may retain their complete guarded baseline bodies even
+    # when the library enables stack optimization. A library option alone
+    # does not establish that this instruction was rewritten. The annotation
+    # selects the expected form; source decoding still proves eligibility.
+    if (lines is None or not stack_alignment
+            or STACK_RULE not in record.get('engine_lowering', {}).get('rules', ())
+            or not _stack_aligned_access(function, record)):
+        return lines
+    from .sr_guest_optimizations import drop_stack_alignment
+    from .sr_memory_alignment import memory_alignment_guard
+    guest = record["guest_pc"]
+    guard = memory_alignment_guard(4, TemplateContext(guest, get_sr_contract(), guest_pc=guest))
+    dropped, _ = drop_stack_alignment(list(lines), guard)
+    return tuple(dropped)
+
+
+def _stack_aligned_access(function: Any, record: Mapping[str, Any]) -> bool:
+    """Mirror the emitter's rule: the word-alignment guard is dropped for SP-relative PCs."""
+    from .sr_guest_optimizations import stack_word_aligned
+    rva = int(record["rva"])
+    pc = next((item for item in function.pcs if item.rva == rva), None)
+    if pc is None:
+        return False
+    try:
+        decoded = decode_instance(TemplateInstance(pc.isa, pc.encoding, pc.it_cond, {}), record["guest_pc"])
+    except (UnsupportedEncoding, ControlUnsupported):
+        return False
+    return stack_word_aligned(decoded)
+
+
+def _template_control_lines(
+    function: Any,
+    record: Mapping[str, Any],
+    product_entries: set[str] | frozenset[str],
+    local_subroutines: frozenset[int] = frozenset(),
+    tail_targets: Mapping[int, str] | None = None,
+    *, private_frame: bool | None = None,
 ) -> tuple[str, ...] | None:
     """Rebuild one prefix-only binding from decoded semantics and packet facts."""
 
+    private_frame = bool(local_subroutines) if private_frame is None else private_frame
     rva = int(record["rva"])
     transfer = str(record.get("transfer", ""))
     pc = next((item for item in function.pcs if item.rva == rva), None)
@@ -1135,6 +1268,18 @@ def _expected_product_control_lines(
     except (UnsupportedEncoding, ControlUnsupported):
         return None
     labels = {item.rva for item in function.pcs}
+    if transfer == "call_fallthrough_entry":
+        # BL to the next guest PC where the packet ends: the emitter binds the
+        # qualified link value, then calls the next function's product entry.
+        if (not template.elided or not template.links or template.condition is not None
+                or template.static_target is None or pc.rva + pc.size in labels
+                or (template.static_target & ~1) != (guest + pc.size) & 0xFFFF_FFFF
+                or record.get('fp_status_liveness') not in (None, 'lazy-guest-transfer')):
+            return None
+        symbol = entry_symbol(template.static_target & ~1)
+        if symbol not in product_entries:
+            return None
+        return (*template.value, f"bl {symbol}")
     boundary_branch = (template.elided and not template.links
                        and pc.rva + pc.size not in labels)
     if template.elided and not boundary_branch:
@@ -1225,7 +1370,7 @@ def _expected_product_control_lines(
         else:
             transfer_lines = (*exit_lines, 'b sr_dispatch_jump')
     elif transfer == 'return':
-        if (local_subroutines or rva not in function.returns
+        if (private_frame or rva not in function.returns
                 or template.static_target is not None or template.links):
             return None
         check = ('ldr w17, [x29, #16]', 'eor w17, w17, w16')
@@ -1239,7 +1384,7 @@ def _expected_product_control_lines(
         else:
             transfer_lines = (*check, f'cbnz w17, .Lsr_ret_mismatch_{rva:08x}', *exit_lines)
     elif transfer == 'local_subroutine_return':
-        if (not local_subroutines or rva not in function.returns or function.catch_owner
+        if (not private_frame or rva not in function.returns or function.catch_owner
                 or template.static_target is not None or template.links):
             return None
         transfer_lines = _expected_private_return_lines(rva, guest)
@@ -1296,6 +1441,39 @@ def _expected_product_control_lines(
     return bound
 
 
+_W_REG = r'w(?:[0-9]|[12][0-9]|30)'
+_MOVE = re.compile(rf'(movz|movn) ({_W_REG}), #(0x[0-9a-f]+|[0-9]+)(?:, lsl #(16))?')
+_MOVK = re.compile(rf'movk ({_W_REG}), #(0x[0-9a-f]+|[0-9]+), lsl #16')
+_ORR = re.compile(rf'orr ({_W_REG}), wzr, #(0x[0-9a-f]+|[0-9]+)')
+
+
+def _constant_moves(lines):
+    """Replace each straight-line W constant build with its 32-bit value.
+
+    The range optimizer folds MOVZ/MOVK into one MOVZ, MOVN or logical ORR.
+    Both forms leave the same register value; anything else stays textual.
+    """
+    output, at = [], 0
+    while at < len(lines):
+        move, orr = _MOVE.fullmatch(lines[at]), _ORR.fullmatch(lines[at])
+        if move is not None:
+            register = move[2]
+            value = (int(move[3], 0) << int(move[4] or 0)) & 0xffffffff
+            if move[1] == 'movn':
+                value = ~value & 0xffffffff
+            keep = _MOVK.fullmatch(lines[at+1]) if at+1 < len(lines) else None
+            if keep is not None and keep[1] == register:
+                value = (value & 0xffff) | (int(keep[2], 0) << 16)
+                at += 1
+            output.append(('constant', register, value))
+        elif orr is not None and int(orr[2], 0) <= 0xffffffff:
+            output.append(('constant', orr[1], int(orr[2], 0)))
+        else:
+            output.append(lines[at])
+        at += 1
+    return tuple(output)
+
+
 def _expected_private_return_lines(rva, guest):
     # Independently specified activation ABI: root frame and each private
     # record must match the complete guest link (ISA bit included) and SP.
@@ -1346,12 +1524,15 @@ def _audit_transfer_rules(
     require_product_bindings: bool = False,
     local_subroutines: frozenset[int] = frozenset(),
     tail_targets: Mapping[int, str] | None = None,
+    stack_alignment: bool = False,
+    private_frame: bool | None = None,
 ) -> frozenset[int]:
+    private_frame = bool(local_subroutines) if private_frame is None else private_frame
     by_rva = {int(record["rva"]): record for record in records}
     verified_product_bindings: set[int] = set()
     from .sr_verify_region_cfg import regional_branch_bindings
     regional_expected = {int(record['rva']):_expected_product_control_lines(
-        function,record,product_entries,local_subroutines,tail_targets)
+        function,record,product_entries,local_subroutines,tail_targets, private_frame=private_frame)
         for record in records if record.get('transfer') == 'local'
         and record.get('engine_region',{}).get('control_flow') is True}
     regional_bindings = regional_branch_bindings(function,records,source,regional_expected,product_entries)
@@ -1363,8 +1544,12 @@ def _audit_transfer_rules(
         if require_product_bindings and transfer in _PRODUCT_PREFIX_TRANSFERS:
             expected = _expected_product_control_lines(
                 function, record, product_entries, local_subroutines, tail_targets,
+                stack_alignment=stack_alignment, private_frame=private_frame,
             )
             actual = _product_body_lines(body, record)
+            if (expected is not None and actual != expected
+                    and 'constant-construction' in record.get('engine_lowering', {}).get('rules', ())):
+                actual, expected = _constant_moves(actual), _constant_moves(expected)
             if expected is None or (actual != expected and rva not in regional_bindings):
                 violations.add(
                     "product_transfer_binding", function.function_id, f"rva=0x{rva:x}",
@@ -1390,7 +1575,7 @@ def _audit_transfer_rules(
             "ldp x29, x30, [sp], #32", "ret",
         )
         check = "cbnz w17," in body or "cbz w17," in body
-        expected_return = 'local_subroutine_return' if local_subroutines else 'return'
+        expected_return = 'local_subroutine_return' if private_frame else 'return'
         valid_return = not (
             record is None or record.get("transfer") != expected_return or not check
             or any(value not in body for value in required)
@@ -1402,7 +1587,8 @@ def _audit_transfer_rules(
             # the binding verified so changed body bytes can be held out for
             # replay without being admitted as old F-tier evidence.
             expected = _expected_product_control_lines(
-                function, record, product_entries, local_subroutines, tail_targets)
+                function, record, product_entries, local_subroutines, tail_targets,
+                stack_alignment=stack_alignment, private_frame=private_frame)
             if expected is None or _product_body_lines(body, record) != expected:
                 violations.add('return_binding', function.function_id, f'rva=0x{rva:x}')
             else:
@@ -1411,7 +1597,14 @@ def _audit_transfer_rules(
         record = by_rva.get(rva)
         body = _source_body(source, rva)
         transfer = str(record.get("transfer", "")) if record else ""
-        if transfer == "elided":
+        if (rva in getattr(function, "call_branches", ())
+                and transfer in {"call", "local_call"}):
+            # An extracted B edge can also be a proved MOV LR, PC / B
+            # call idiom.  The emitter gives that call proof precedence over
+            # the generic tail classification.  Require its independently
+            # regenerated, exact product binding before accepting the edge.
+            valid = rva in verified_product_bindings
+        elif transfer == "elided":
             # A statically recorded edge can belong to an architecturally
             # never-executed condition (for example A32 condition 0xf).  The
             # qualified value template is then the semantic NOP and no product
@@ -1430,7 +1623,8 @@ def _audit_transfer_rules(
         body = _source_body(source, rva)
         if require_product_bindings:
             expected = _expected_product_control_lines(
-                function, record, product_entries, local_subroutines, tail_targets)
+                function, record, product_entries, local_subroutines, tail_targets,
+                stack_alignment=stack_alignment, private_frame=private_frame)
             valid = expected is not None and _product_body_lines(body, record) == expected
         else:
             actual = {int(value, 16) for value in re.findall(
@@ -1535,44 +1729,85 @@ def _verified_pc_load_rewrite_disposition(pc: Any, *, product_binding_verified: 
             and isinstance(decoded.operands[1], Mem))
 
 
-def _s_tier_exact_records(
-    library: str,
-    records_by_function: Mapping[str, Sequence[Mapping[str, Any]]],
-    promotable_functions: set[str],
-) -> tuple[tuple[dict[str, Any], ...], int]:
-    """Publish an exact PC only when all of its function owners are S-tier."""
+class _ExactPcLedger:
+    """Exact-PC promotion state; only shared-tail PCs keep per-record data."""
 
-    owners: dict[tuple[int, str, int], set[str]] = defaultdict(set)
-    representatives: dict[tuple[int, str, int], Mapping[str, Any]] = {}
-    for function_id, records in records_by_function.items():
-        for record in records:
-            key = (int(record["rva"]), str(record["isa"]), int(record["size"]))
-            owners[key].add(function_id)
-            representatives.setdefault(key, record)
-    result = []
-    for key in sorted(owners):
-        pc_owners = owners[key]
-        if not pc_owners or not pc_owners <= promotable_functions:
-            continue
-        record = representatives[key]
-        result.append({
-            "schema_version": SR_STRUCTURAL_SCHEMA_VERSION,
-            "tier": "S",
-            "library": library,
-            "rva": key[0],
-            "guest_pc": int(record["guest_pc"]),
-            "isa": key[1],
-            "size": key[2],
-            "owners": sorted(pc_owners),
-            "structural_status": "PASS",
-        })
-    return tuple(result), len(owners)
+    def __init__(self, resolver: _Resolver, functions_by_id: Mapping[str, Any]) -> None:
+        self._resolver = resolver
+        self._functions = functions_by_id
+        self._private = 0
+        self._shared_guest_pc: dict[tuple[int, str, int], int] = {}
+        self.shared_owners: dict[tuple[int, str, int], set[str]] = defaultdict(set)
+        self.shared_rva_owners: dict[int, set[str]] = defaultdict(set)
+        self.published = 0
+
+    def is_shared(self, rva: int) -> bool:
+        return len(self._resolver.owners.get(rva, ())) > 1
+
+    def observe(self, function_id: str, record: Mapping[str, Any]) -> None:
+        rva = int(record["rva"])
+        if not self.is_shared(rva):
+            self._private += 1
+            return
+        key = (rva, str(record["isa"]), int(record["size"]))
+        self.shared_owners[key].add(function_id)
+        self._shared_guest_pc.setdefault(key, int(record["guest_pc"]))
+        if function_id in self._functions:
+            self.shared_rva_owners[rva].add(function_id)
+
+    @property
+    def denominator(self) -> int:
+        return self._private + len(self.shared_owners)
+
+    def exact_records(
+        self,
+        library: str,
+        map_records: Iterable[Mapping[str, Any]],
+        promotable_functions: set[str],
+    ) -> Iterator[dict[str, Any]]:
+        """Publish an exact PC only when all of its function owners are S-tier."""
+
+        for record in map_records:
+            rva = int(record["rva"])
+            function_id = str(record["function"])
+            if self.is_shared(rva) or function_id not in promotable_functions:
+                continue
+            self.published += 1
+            yield _exact_pc_record(
+                library, rva, str(record["isa"]), int(record["size"]),
+                int(record["guest_pc"]), [function_id],
+            )
+        for key in sorted(self.shared_owners):
+            owners = self.shared_owners[key]
+            if owners <= promotable_functions:
+                self.published += 1
+                yield _exact_pc_record(
+                    library, *key, self._shared_guest_pc[key], sorted(owners),
+                )
+
+
+def _exact_pc_record(
+    library: str, rva: int, isa: str, size: int, guest_pc: int, owners: list[str],
+) -> dict[str, Any]:
+    return {
+        "schema_version": SR_STRUCTURAL_SCHEMA_VERSION,
+        "tier": "S",
+        "library": library,
+        "rva": rva,
+        "guest_pc": guest_pc,
+        "isa": isa,
+        "size": size,
+        "owners": owners,
+        "structural_status": "PASS",
+    }
 
 
 def _load_f_tier(path: Path, library: str) -> dict[int, dict[str, Any]]:
     if not path.is_file():
         raise InputError("SR_B2_F_TIER: artifact is missing")
-    records = {}
+    records: dict[int, dict[str, Any]] = {}
+    shared: dict[Any, Any] = {}
+    instances: dict[tuple[Any, Any, Any], dict[str, Any]] = {}
     for record in read_jsonl(path):
         if record.get("library") != library:
             continue
@@ -1601,8 +1836,30 @@ def _load_f_tier(path: Path, library: str) -> dict[int, dict[str, Any]]:
             raise InputError("SR_B2_F_TIER: qualified byte evidence is invalid") from failure
         if len(decoded[0]) != len(decoded[1]) or len(decoded[2]) != len(decoded[3]):
             raise InputError("SR_B2_F_TIER: qualified byte masks are invalid")
-        records[key] = record
+        text_hash = record.get("template_hash")
+        if not isinstance(text_hash, str) or len(text_hash) != 64:
+            raise InputError("SR_B2_F_TIER: template hash is invalid")
+        try:
+            template_hash = int(text_hash, 16)
+        except ValueError as failure:
+            raise InputError("SR_B2_F_TIER: template hash is invalid") from failure
+        if _template_hash_text(template_hash) != text_hash:
+            raise InputError("SR_B2_F_TIER: template hash is invalid")
+        slim = {
+            "instance": instances.setdefault(instance_key, {
+                "isa": instance_key[0], "encoding": instance_key[1], "it_cond": instance_key[2],
+            }),
+            "template_hash": shared.setdefault(template_hash, template_hash),
+        }
+        for field in encoded_fields:
+            value = record[field]
+            slim[field] = shared.setdefault(value, value)
+        records[key] = slim
     return records
+
+
+def _template_hash_text(value: Any) -> Any:
+    return format(value, "064x") if type(value) is int else value
 
 
 def _qualified_bytes_match(
@@ -1615,7 +1872,7 @@ def _qualified_bytes_match(
         mask = bytes.fromhex(str(qualified["byte_mask"]))
     except (KeyError, ValueError):
         return False
-    if qualified.get("template_hash") != map_record.get("template_hash"):
+    if _template_hash_text(qualified.get("template_hash")) != map_record.get("template_hash"):
         return False
     if 'fp_status_batch' in map_record:
         if not fp_status_batch_verified:

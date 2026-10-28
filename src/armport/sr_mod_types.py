@@ -4,7 +4,7 @@ A resource family must refer to the same declaration as the global Android SDK
 probe in the same compiler invocation. Spelling alone never grants handle ABI.
 """
 from .sr_mod_object import (HOOK_REGISTRATION_PAIRS, ModObjectError, canonical_type, hook_arguments, nodes,
-                            one_reference)
+                            one_reference, supported_type)
 from .sr_marshal import _HANDLE_ENUM
 from .sr_mod_templates import executable_nodes, static_game_offsets
 
@@ -28,6 +28,14 @@ def signature_requests(root):
     accessors, _ = field_accessors(root)
     virtuals, bodies = virtual_accessors(root, accessors)
     for row in rows:
+        # Clang's expression spelling does not desugar pointee typedefs (for
+        # example Bytef *). Ask its type tree before treating such a cast as
+        # a record view. This grants no address-origin or record-layout proof.
+        value = canonical_type(row)
+        if (row.get('kind') in ('CXXReinterpretCastExpr', 'CStyleCastExpr')
+                and row.get('id') and value.count('*') == 1 and '(' not in value
+                and not supported_type(value)):
+            requests[row['id']] = 'void (*)('+value+')'
         if row.get('kind') == 'CallExpr' and row.get('inner') and id(row) not in bodies:
             callee = direct_function(row['inner'][0])
             value = ({**accessors, **virtuals}).get(callee.get('id')) if callee else None

@@ -182,8 +182,10 @@ class LiteralBinding:
             raise InputError("SR_PATCH_LITERAL_BUILD: C5 runtime table symbols are unavailable")
         table_address, images_address, build_address, name_address = (value[0] for value in
                                                                      (table_symbol, images_symbol, build_symbol, name_symbol))
-        descriptor_address = images_address + 64 * index
-        descriptor = linked.read(descriptor_address, 64)
+        if image.get("guest_code", "embed") != "embed":
+            raise InputError("SR_PATCH_LITERAL_IMAGE: literal patches need guest_code embed")
+        descriptor_address = images_address + 72 * index
+        descriptor = linked.read(descriptor_address, 72)
         if (int.from_bytes(linked.read(table_address, 4), "little") != SR_RUNTIME_ABI_VERSION
                 or int.from_bytes(linked.read(table_address + 72, 4), "little") != len(table["images"])
                 or linked.local_pointer(table_address + 80) != images_address

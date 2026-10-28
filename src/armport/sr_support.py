@@ -810,6 +810,25 @@ def encode_support_batch(
     return bytes(body)
 
 
+# find_exidx draws its pcs from, and answers with, the addresses of the
+# modules actually loaded in the worker process (support_oracle.cpp).
+SR_SUPPORT_LAYOUT_DEPENDENT_FAMILIES: Final = frozenset({FAMILY_FIND_EXIDX})
+
+
+def layout_dependent_support_batch(batch: bytes) -> bool:
+    """Whether a batch's result depends on more than its own bytes."""
+
+    header = _INPUT_HEADER.unpack_from(batch)
+    count, offset = header[12], header[13]
+    if offset + _FAMILY_REQUEST.size * count > len(batch):
+        raise InputError("SR_SUPPORT_CLIENT: batch family table is truncated")
+    return any(
+        _FAMILY_REQUEST.unpack_from(batch, offset + index * _FAMILY_REQUEST.size)[0]
+        in SR_SUPPORT_LAYOUT_DEPENDENT_FAMILIES
+        for index in range(count)
+    )
+
+
 def _support_guest_base() -> int:
     return int(next(
         item["base"] for item in get_sr_contract()["window"]["guest_images"]
@@ -985,7 +1004,8 @@ class SrSupportHttpClient:
             raise InputError("SR_SUPPORT_CLIENT: endpoint and token are required")
         if cache_read_policy not in {"reuse", "fresh"}:
             raise InputError("SR_SUPPORT_CLIENT: cache-read policy is invalid")
-        self.endpoint = endpoint.rstrip("/")
+        from .sr_http_transport import worker_endpoint
+        self.endpoint = worker_endpoint(endpoint)
         self.token = token
         self.cache_dir = cache_dir.resolve()
         self.cache_read_policy = cache_read_policy
@@ -1026,7 +1046,11 @@ class SrSupportHttpClient:
             "batch_identity": batch_identity,
         })
         cache_path = self.cache_dir / "accepted" / cache_key[:2] / cache_key
-        if self.cache_read_policy == "reuse" and cache_path.is_file():
+        # The key binds only the batch and capability. A result that also
+        # depends on the worker's live module layout is never cached or
+        # replay-compared: a reboot legitimately changes it.
+        cacheable = not layout_dependent_support_batch(batch)
+        if cacheable and self.cache_read_policy == "reuse" and cache_path.is_file():
             result = parse_support_output(cache_path.read_bytes())
             if result.status != SR_SUPPORT_OK:
                 raise InputError("SR_SUPPORT_CLIENT: accepted cache contains a rejected result")
@@ -1089,7 +1113,7 @@ class SrSupportHttpClient:
         result = parse_support_output(raw)
         rejected = self.cache_dir / "rejected" / cache_key
         if result.status == SR_SUPPORT_OK:
-            if not _write_once(cache_path, raw):
+            if cacheable and not _write_once(cache_path, raw):
                 cached = parse_support_output(cache_path.read_bytes())
                 if replace(cached, elapsed_nanoseconds=0) != replace(result, elapsed_nanoseconds=0):
                     _write_recovery(rejected, raw)
