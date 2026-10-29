@@ -388,5 +388,18 @@ class SrModObjectTests(unittest.TestCase):
             source_root(roots, 'other.cpp')
 
 
+    def test_source_root_selects_unit_namespace_without_filtering_shared_ast(self):
+        source = 'mods/builtin/fixture.cpp'
+        helper = dict(kind='NamespaceDecl', name='shared', loc=dict(file='helpers.h'))
+        forward_declaration = dict(kind='NamespaceDecl', name='other', loc=dict(file=source))
+        unit = dict(kind='NamespaceDecl', name='fixture', loc=dict(file=source))
+        roots = [helper, forward_declaration, unit]
+        self.assertEqual(source_root(roots, source, namespace='fixture'),
+                         dict(unit, armport_namespace_parent='builtin'))
+        self.assertEqual(roots, [helper, forward_declaration, unit])
+        with self.assertRaisesRegex(ModObjectError, 'AST_SOURCE_NAMESPACE_REQUIRED'):
+            source_root([*roots, unit], source, namespace='fixture')
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -30,6 +30,24 @@ class _Instance(ctypes.Structure):
 
 
 class SrVectorGeneratorTests(unittest.TestCase):
+    def test_scalar_edge_schedule_matches_the_existing_native_profile_cycle(self):
+        from armport.sr_vectors import function_scalar_edge_indices, SR_FUNCTION_BOUNDED_SCALAR_EDGES
+        with tempfile.TemporaryDirectory() as raw:
+            generator = NativeVectorGenerator(build_native_vector_generator(Path(raw)/'vectors.so'))
+            profile = SrFunctionVectorProfile(0x14012000, 0x18010000, 0x18020000,
+                                              0x28000000, 0x28010000, 0x10000)
+            for policy in ('bounded-object-v1', 'bounded-arguments-v1'):
+                indices = function_scalar_edge_indices(policy)
+                states = [generator.generate_function(profile, 17, index, 1,
+                          input_profile=policy)[0] for index in indices]
+                for reg in (1, 2, 3):
+                    self.assertEqual(states[reg-1].core[reg], 0)
+                    self.assertEqual({s.core[reg] for s in states}, set(SR_FUNCTION_BOUNDED_SCALAR_EDGES))
+                    for index, state in zip(indices, states):
+                        self.assertEqual(state.core[reg], SR_FUNCTION_BOUNDED_SCALAR_EDGES[
+                            (index + reg - 1) % len(SR_FUNCTION_BOUNDED_SCALAR_EDGES)])
+            self.assertEqual(function_scalar_edge_indices('seeded'), ())
+
     def test_bounded_stack_arguments_preserve_registers_and_seeded_bytes_outside_aapcs_window(self):
         with tempfile.TemporaryDirectory() as raw:
             generator = NativeVectorGenerator(build_native_vector_generator(Path(raw)/'vectors.so'))

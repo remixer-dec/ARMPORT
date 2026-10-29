@@ -8,6 +8,9 @@ from armport.errors import InputError
 from armport.io import write_jsonl
 from armport.sr_qualify import qualification_census_records
 from armport.sr_qualify_int import INTEGER_BINDINGS, build_integer_qualification_plan
+from armport.sr_qualify_ctl import build_control_qualification_plan
+from armport.sr_qualify_mem import build_memory_qualification_plan
+from armport.sr_qualify_fp import build_fp_qualification_plan
 
 
 class QualificationBaselineTests(unittest.TestCase):
@@ -51,6 +54,51 @@ class QualificationBaselineTests(unittest.TestCase):
                 write_jsonl(current, records)
                 with self.subTest(records=len(records)), self.assertRaises(InputError):
                     list(qualification_census_records([current], INTEGER_BINDINGS, reason_prefix='TEST', baseline_censuses=[baseline]))
+
+    def test_control_extension_preserves_existing_requests_across_libraries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            baseline, current = [], []
+            for index, library in enumerate(('libMBExpMobile.so', 'libfmodex.so', 'libsr_guest_support.so')):
+                row = self.record(library, 0xea000001, 0x2000)
+                row['form_key'] = {'base_mnemonic': 'b'}
+                added = self.record(library, 0xea000002, 0x3000)
+                added['form_key'] = {'base_mnemonic': 'b'}
+                old, new = root / f'old-{index}', root / f'new-{index}'
+                write_jsonl(old, [row])
+                write_jsonl(new, [added, row] if index == 1 else [row])
+                baseline.append(old)
+                current.append(new)
+            before = build_control_qualification_plan(baseline)
+            after = build_control_qualification_plan(current, baseline_censuses=baseline)
+            self.assertEqual(after.cases[:len(before.cases)], before.cases)
+            self.assertEqual(len(after.cases), len(before.cases) + 1)
+            for case in before.cases:
+                self.assertEqual(after.shapes[case.instance_id], before.shapes[case.instance_id])
+                self.assertEqual(after.extra_pages.get(case.instance_id), before.extra_pages.get(case.instance_id))
+
+    def test_memory_and_fp_extensions_preserve_old_cases_across_libraries(self):
+        for builder, mnemonic, words in (
+            (build_memory_qualification_plan, 'ldr', (0xe5910000, 0xe5912000)),
+            (build_fp_qualification_plan, 'vadd', (0xee300a00, 0xee301a00)),
+        ):
+            with self.subTest(family=mnemonic), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                baseline, current = [], []
+                for index, library in enumerate(('libMBExpMobile.so', 'libfmodex.so')):
+                    row = self.record(library, words[0], 0x2000)
+                    row['form_key'] = {'base_mnemonic': mnemonic}
+                    added = self.record(library, words[1], 0x3000)
+                    added['form_key'] = {'base_mnemonic': mnemonic}
+                    old, new = root / f'old-{index}', root / f'new-{index}'
+                    write_jsonl(old, [row])
+                    write_jsonl(new, [added, row] if index == 0 else [row])
+                    baseline.append(old)
+                    current.append(new)
+                before = builder(baseline)
+                after = builder(current, baseline_censuses=baseline)
+                self.assertEqual(after.cases[:len(before.cases)], before.cases)
+                self.assertEqual(len(after.cases), len(before.cases) + 1)
 
 
 if __name__ == '__main__':

@@ -1,7 +1,12 @@
 """Concrete template and closed resolver contracts; no mod-name admission."""
 import copy
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import unittest
 from armport.sr_mod_templates import concrete_nodes, executable_nodes, static_game_offsets
+from armport.sr_mod_templates import code_value_resolver_edits
 from armport.sr_mod_object import ModObjectError, nodes
 from armport.sr_mod_provenance import direct_function, parameter_types
 from armport.sr_mod_field_accessors import virtual_accessors
@@ -85,6 +90,48 @@ class SrModTemplateTests(unittest.TestCase):
         self.assertEqual(direct_function(dict(kind='ImplicitCastExpr',inner=[ref]))['id'],'getter')
         self.assertIsNone(direct_function(dict(kind='CallExpr',inner=[ref])))
         self.assertEqual(parameter_types('void (*)(void *, void *, const void *)'),['void *','void *','const void *'])
+
+    def test_code_identity_helper_keeps_argument_once_and_rejects_callable_or_escaped_uses(self):
+        source = b'modframework::kGameLibrary helper(offsets[index++])'
+        root, _, cast, fn = self.resolver()
+        cast['type'] = dict(qualType='void *')
+        cast['inner'][0]['inner'][1] = dict(kind='StringLiteral', value='owner')
+        library_end = source.index(b' ')
+        cast['inner'][0]['inner'][2] = dict(kind='DeclRefExpr', range=dict(
+            begin=dict(offset=0), end=dict(offset=library_end-1, tokLen=1)))
+        call = root['inner'][1]
+        begin = source.index(b'helper')
+        arg_begin = source.index(b'offsets')
+        call['range'] = dict(begin=dict(offset=begin), end=dict(offset=len(source)-1, tokLen=1))
+        call['inner'][1] = dict(kind='ArraySubscriptExpr', range=dict(
+            begin=dict(offset=arg_begin), end=dict(offset=len(source)-2, tokLen=1)))
+        consumer = dict(kind='CXXReinterpretCastExpr', castKind='PointerToIntegral', inner=[call])
+        root['inner'] = [fn, consumer]
+        edits, excluded = code_value_resolver_edits(list(nodes(root)), source, 'fixture.cpp')
+        self.assertEqual(len(edits), 1)
+        self.assertIn(id(cast), excluded)
+        if shutil.which('g++'):
+            code = b'''#include <cstdint>
+void* helper(unsigned value) { return reinterpret_cast<void*>(0x1000u+value); }
+void* sr_mod_game_code_pointer(std::uint32_t value) { return helper(value); }
+int main() { unsigned offsets[] = {16, 32}; unsigned index=0;
+auto result = reinterpret_cast<std::uintptr_t>(''' + edits[0][2] + b''');
+return result==0x1010 && index==1 ? 0 : 1; }
+'''
+            with tempfile.TemporaryDirectory() as temporary:
+                binary = Path(temporary)/'identity'
+                subprocess.run(['g++', '-std=c++17', '-x', 'c++', '-', '-o', str(binary)],
+                               input=code, check=True, capture_output=True)
+                subprocess.run([str(binary)], check=True, capture_output=True)
+        for failure in ('callable', 'escape', 'effects', 'other_library'):
+            changed = copy.deepcopy(root)
+            if failure == 'callable': changed['inner'][1]['castKind'] = 'BitCast'
+            elif failure == 'escape': changed['inner'].append(dict(kind='DeclRefExpr',
+                referencedDecl=dict(kind='FunctionDecl', id='helper')))
+            elif failure == 'effects': changed['inner'][0]['inner'][-1]['inner'].insert(0, dict(kind='CallExpr'))
+            else: changed['inner'][0]['inner'][-1]['inner'][0]['inner'][0]['inner'][0]['inner'][2]['kind'] = 'CallExpr'
+            with self.subTest(failure=failure):
+                self.assertEqual(code_value_resolver_edits(list(nodes(changed)), source, 'fixture.cpp'), ([], set()))
 
     def test_pure_vtable_getters_generalize_signature_and_reject_extra_reads_effects(self):
         for name, signature in (('getter','int (*)(void *, int)'),('other','void (*)(void *, const float *)')):

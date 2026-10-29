@@ -66,15 +66,28 @@ uintptr_t sr_mod_compat_import_host(uint32_t) { return 0; }
     def execute(self, word, lowered, base, *, flags=0xA0000000, address=0x28080):
         initial = bytes((i*37+5)&255 for i in range(0x10000))
         values = [0x10203040+i*0x101 for i in range(15)]
-        values[base] = address
+        if base < 15: values[base] = address
         source = Uc(UC_ARCH_ARM, UC_MODE_ARM)
         target = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
-        for machine, code, memory in ((source, struct.pack('<I',word), 0x20000),
-                                      (target, lowered, 0x100020000)):
+        # The guest code page, literals after the word, is also in the target's window.
+        page = struct.pack('<I', word) + bytes((i*11+3)&255 for i in range(4092))
+        for machine, code, memory in ((source, page, 0x20000), (target, lowered, 0x100020000)):
             machine.mem_map(0x1000, 4096)
             machine.mem_write(0x1000, code)
             machine.mem_map(memory, len(initial))
             machine.mem_write(memory, initial)
+        target.mem_map(0x100001000, 4096)
+        target.mem_write(0x100001000, page)
+        # ARM32 d(2k), d(2k+1) are the two halves of v(k).
+        source.reg_write(arm.UC_ARM_REG_C1_C0_2, 0xf00000)
+        source.reg_write(arm.UC_ARM_REG_FPEXC, 0x40000000)
+        target.reg_write(a64.UC_ARM64_REG_CPACR_EL1, 0x300000)
+        doubles = [0x0123456789abcdef ^ i*0x1010101010101 for i in range(32)]
+        for index, value in enumerate(doubles):
+            source.reg_write(getattr(arm, f'UC_ARM_REG_D{index}'), value)
+        for index in range(16):
+            target.reg_write(getattr(a64, f'UC_ARM64_REG_Q{index}'),
+                             doubles[2*index] | doubles[2*index+1] << 64)
         # Select the ARM user register bank before initializing SP/LR.
         source.reg_write(arm.UC_ARM_REG_CPSR, flags|0x10)
         for index, value in enumerate(values):
@@ -92,6 +105,11 @@ uintptr_t sr_mod_compat_import_host(uint32_t) { return 0; }
                              f'guest r{index} for {word:08x}')
         self.assertEqual(source.reg_read(arm.UC_ARM_REG_CPSR)&0xf0000000, target.reg_read(a64.UC_ARM64_REG_NZCV))
         self.assertEqual(bytes(source.mem_read(0x20000,len(initial))), bytes(target.mem_read(0x100020000,len(initial))))
+        for index in range(16):
+            vector = target.reg_read(getattr(a64, f'UC_ARM64_REG_Q{index}'))
+            self.assertEqual((source.reg_read(getattr(arm, f'UC_ARM_REG_D{2*index}')),
+                              source.reg_read(getattr(arm, f'UC_ARM_REG_D{2*index+1}'))),
+                             (vector & (1 << 64)-1, vector >> 64), f'guest d{2*index}/d{2*index+1} for {word:08x}')
 
     def test_all_address_modes_load_store_writeback_and_base_alias(self):
         for up in (0,1):
@@ -120,7 +138,7 @@ uintptr_t sr_mod_compat_import_host(uint32_t) { return 0; }
             with self.subTest(word=hex(word)): self.assertFalse(self.lower(word))
 
     def test_misalignment_traps_before_any_guest_state_change(self):
-        for word in (0xe8b34091, 0xe9234091):
+        for word in (0xe8b34091, 0xe9234091, 0xed930a00, 0xed830b00):
             machine = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
             machine.mem_map(0x1000, 4096)
             machine.mem_write(0x1000, self.lower(word))
@@ -146,8 +164,35 @@ uintptr_t sr_mod_compat_import_host(uint32_t) { return 0; }
             self.assertEqual(machine.reg_read(a64.UC_ARM64_REG_NZCV), 0xa0000000)
             self.assertEqual(bytes(machine.mem_read(0x100020000, 4096)), initial)
         # Failed predicates suppress even the alignment fault.
-        word = 0x08934091
-        self.execute(word, self.lower(word), 3, flags=0, address=0x28081)
+        for word in (0x08934091, 0x0d930a00):
+            self.execute(word, self.lower(word), 3, flags=0, address=0x28081)
+
+    def test_vfp_loads_and_stores_every_lane_base_and_direction(self):
+        for load in (0, 1):
+            for wide, numbers in ((0, (0, 1, 2, 3, 5, 30, 31)), (1, (0, 1, 15, 16, 31))):
+                for number in numbers:
+                    vd, d = (number & 15, number >> 4) if wide else (number >> 1, number & 1)
+                    for base, up, imm in ((3, 1, 0), (3, 0, 0x20), (13, 1, 0xff), (15, 1, 0xf5), (15, 0, 2)):
+                        if base == 15 and not load: continue
+                        word = 0xed000a00 | up<<23 | d<<22 | load<<20 | base<<16 | vd<<12 | wide<<8 | imm
+                        with self.subTest(word=hex(word)):
+                            lowered = self.lower(word)
+                            self.assertTrue(lowered)
+                            self.execute(word, lowered, base)
+
+    def test_pistol_aim_patch_pair_runs_under_both_predicates(self):
+        # engine_parity: cmpne r0, #16; vldreq s2, [pc, #0x3d4].
+        for word in (0x13500010, 0x0d9f1af5):
+            lowered = self.lower(word)
+            self.assertTrue(lowered)
+            for flags in (0, 0x40000000, 0x60000000):
+                with self.subTest(word=hex(word), flags=hex(flags)):
+                    self.execute(word, lowered, 3, flags=flags)
+
+    def test_vfp_near_misses_are_rejected(self):
+        # vpush, vldmia, vldmia!, vmov s0,r0, ldc p14, unconditional vldr.
+        for word in (0xed2d8b04, 0xec930a02, 0xecb30b02, 0xee000a10, 0xed9e5e00, 0xfd9f1af5):
+            with self.subTest(word=hex(word)): self.assertFalse(self.lower(word))
 
 
 if __name__ == '__main__':

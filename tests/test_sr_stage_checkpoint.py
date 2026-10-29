@@ -19,6 +19,18 @@ def evidence(ordinal):
 
 
 class SrStageCheckpointTests(unittest.TestCase):
+    def test_default_has_no_total_capacity_or_aggregate_expansion_limit(self):
+        from unittest.mock import patch
+        self.assertIsNone(self.cache.max_bytes)
+        self.assertEqual(self.cache.snapshot()['capacity_policy'], 'unlimited')
+        # Each chunk is below the parser allocation bound, while their total
+        # exceeds it. Aggregate storage capacity must not limit valid recovery.
+        limit = 2*len(json.dumps({'binding':self.binding,'evidence':self.values[:1]}))
+        with patch('armport.sr_stage_checkpoint.MAX_DECOMPRESSED_BYTES', limit):
+            for start in range(8):
+                self.cache.store_chunk(self.binding, start, self.values[start:start+1])
+            self.assertEqual(self.cache.load(self.binding)['evidence'], self.values[:8])
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)

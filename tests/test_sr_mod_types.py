@@ -20,6 +20,37 @@ def alias(name, target, identifier=None):
 
 
 class SrModTypeTests(unittest.TestCase):
+    def test_scalar_pointer_cast_aliases_require_compiler_type_proof(self):
+        from armport.sr_mod_types import signature_requests
+        for name, primitive in [('ByteAlias', 'unsigned char'), ('SampleAlias', 'float')]:
+            source, root = fixture()
+            expression = 'reinterpret_cast<'+name+'*>(buffer)'
+            begin = len(source)
+            source += expression.encode()+b';\n'
+            cast = dict(kind='CXXReinterpretCastExpr', id='data-cast', castKind='BitCast',
+                type=dict(qualType=name+' *'),
+                range=dict(begin=dict(offset=begin), end=dict(offset=begin+len(expression)-1, tokLen=1)),
+                inner=[dict(kind='DeclRefExpr', type=dict(qualType='char *'),
+                            referencedDecl=dict(id='buffer', kind='VarDecl', name='buffer'))])
+            root['inner'].append(cast)
+            request = ('data-cast', 'void (*)('+name+' *)')
+            self.assertIn(request, signature_requests(root))
+            proto = dict(kind='FunctionProtoType', cc='cdecl', inner=[scalar('void'),
+                pointer(alias(name, scalar(primitive)))])
+            probe = dict(kind='TypeAliasDecl', name='type_0', inner=[pointer(proto)])
+            abi = resolve_signatures([probe], [request], require_sdk_definitions=False)
+            _, transformed = plan_builtin(source, root, 'mods/builtin/fixture.cpp', abi_types=abi)
+            self.assertIn(expression.encode(), transformed)
+            # Identical spelling without compiler evidence is insufficient.
+            with self.assertRaisesRegex(ModObjectError, 'UNSUPPORTED_GAME_RECORD_LAYOUT'):
+                plan_builtin(source, root, 'mods/builtin/fixture.cpp')
+            for pointee in (dict(kind='RecordType', type=dict(qualType='struct Opaque')),
+                            scalar('unsigned long')):
+                proto['inner'][1] = pointer(alias(name, pointee))
+                bad = resolve_signatures([probe], [request], require_sdk_definitions=False)
+                with self.assertRaisesRegex(ModObjectError, 'UNSUPPORTED_GAME_RECORD_LAYOUT'):
+                    plan_builtin(source, root, 'mods/builtin/fixture.cpp', abi_types=bad)
+
     def test_same_named_static_callbacks_bind_distinct_compiler_symbols(self):
         source, root = fixture(name='call')
         callback = root['inner'][1]

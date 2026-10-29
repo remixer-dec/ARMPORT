@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import json
 import shutil
 import subprocess
@@ -9,7 +10,9 @@ from pathlib import Path
 
 from armport.errors import InputError
 from armport.sr_module import (
+    _address_taken_import_slots,
     _audit_translated_text_bounds,
+    _boundary_ranges,
     ModuleBoundary,
     ModuleLibrary,
     ModuleTrampoline,
@@ -17,6 +20,8 @@ from armport.sr_module import (
     _is_weak_absent_binding,
     _module_progress,
     _render_m0_stubs,
+    _render_direct_import_thunks,
+    _resolve_direct_import_thunks,
     load_product_module_inputs,
     render_library_tables,
 )
@@ -88,60 +93,65 @@ class SrModuleTableTests(unittest.TestCase):
                          'AArch64 linker required')
     def test_only_tail_cortex_a53_erratum_thunk_is_allowed_in_translated_extent(self):
         from elftools.elf.elffile import ELFFile
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            sources = {
-                'begin': '.text\n.global sr_fixture_text_begin\nsr_fixture_text_begin:\n',
-                'translated': '.text\n.global translated_guest, translated_resume\n'
-                             '.hidden translated_guest, translated_resume\n.type translated_guest,%function\n'
-                             'translated_guest: ldr x17,[x16,:lo12:.Lpool]\n'
-                             'translated_resume: ret\n.size translated_guest,.-translated_guest\n'
-                             '.p2align 3\n.Lpool: .xword 0\n',
-                'thunk': '.text\n.local __CortexA53843419_0\n.type __CortexA53843419_0,%function\n'
-                         '__CortexA53843419_0: ldr x17,[x16]\nb translated_resume\n'
-                         '.size __CortexA53843419_0,.-__CortexA53843419_0\n',
-                'bad-thunk': '.text\n.local __CortexA53843419_0\n.type __CortexA53843419_0,%function\n'
-                             '__CortexA53843419_0: ldr x15,[x16]\nb translated_resume\n'
+        for victim_delta in (0,4):
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                sources = {
+                    'begin': '.text\n.global sr_fixture_text_begin\nsr_fixture_text_begin:\n',
+                    'translated': '.text\n.global translated_guest, translated_resume\n'
+                                 '.hidden translated_guest, translated_resume\n.type translated_guest,%function\n'
+                                 'translated_guest: '+('nop\n' if victim_delta else '')+'ldr x17,[x16,:lo12:.Lpool]\n'
+                                 'translated_resume: ret\n.size translated_guest,.-translated_guest\n'
+                                 '.p2align 3\n.Lpool: .xword 0\n',
+                    'thunk': '.text\n.local __CortexA53843419_0\n.type __CortexA53843419_0,%function\n'
+                             '__CortexA53843419_0: ldr x17,[x16]\nb translated_resume\n'
                              '.size __CortexA53843419_0,.-__CortexA53843419_0\n',
-                'end': '.text\n.global sr_fixture_text_end\nsr_fixture_text_end:\n',
-            }
-            objects = {}
-            for name, source in sources.items():
-                assembly = root/(name+'.S'); assembly.write_text(source)
-                objects[name] = root/(name+'.o')
-                subprocess.run(['aarch64-linux-gnu-as','-o',objects[name],assembly],
-                               check=True,capture_output=True)
-            for name, thunk in [('valid', 'thunk'), ('invalid', 'bad-thunk'), ('forged', 'thunk')]:
-                binary = root/(name+'.so')
-                subprocess.run(['aarch64-linux-gnu-ld','-shared','-o',binary,
-                    objects['begin'],objects['translated'],objects[thunk],objects['end']],
-                    check=True,capture_output=True)
-                with binary.open('rb') as stream:
-                    elf = ELFFile(stream)
-                    symbols = {s.name:s for s in elf.get_section_by_name('.symtab').iter_symbols()}
-                    section = elf.get_section(symbols['translated_guest']['st_shndx'])
-                    guest = symbols['translated_guest']['st_value']
-                    repair = symbols['__CortexA53843419_0']['st_value']
-                    position = lambda address: section['sh_offset']+address-section['sh_addr']
-                    guest_offset, repair_offset = position(guest), position(repair)
-                data = bytearray(binary.read_bytes())
-                # Model LLD's repair: move the relocated LDR to the thunk and
-                # replace its original position with a branch to that thunk.
-                data[repair_offset:repair_offset+4] = data[guest_offset:guest_offset+4]
-                if name == 'invalid':
-                    data[repair_offset] ^= 2  # wrong destination register
-                if name != 'forged':
-                    branch = 0x14000000 | (((repair-guest)//4) & 0x3ffffff)
-                    data[guest_offset:guest_offset+4] = branch.to_bytes(4, 'little')
-                binary.write_bytes(data)
-                with binary.open('rb') as stream:
-                    elf = ELFFile(stream)
-                    if name == 'valid':
-                        _audit_translated_text_bounds(elf,objects['translated'],'fixture')
-                    else:
-                        with self.assertRaisesRegex(InputError,'invalid Cortex-A53 linker thunk'):
+                    'bad-thunk': '.text\n.local __CortexA53843419_0\n.type __CortexA53843419_0,%function\n'
+                                 '__CortexA53843419_0: ldr x15,[x16]\nb translated_resume\n'
+                                 '.size __CortexA53843419_0,.-__CortexA53843419_0\n',
+                    'end': '.text\n.global sr_fixture_text_end\nsr_fixture_text_end:\n',
+                }
+                label=f'__CortexA53843419_{0x1000+victim_delta:X}'
+                for key in ('thunk','bad-thunk'):
+                    sources[key]=sources[key].replace('__CortexA53843419_0',label)
+                wrong_label=f'__CortexA53843419_{0x1000+(0 if victim_delta else 4):X}'
+                sources['bad-name']=sources['thunk'].replace(label,wrong_label)
+                objects = {}
+                for name, source in sources.items():
+                    assembly = root/(name+'.S'); assembly.write_text(source)
+                    objects[name] = root/(name+'.o')
+                    subprocess.run(['aarch64-linux-gnu-as','-o',objects[name],assembly],
+                                   check=True,capture_output=True)
+                for name, thunk in [('valid', 'thunk'), ('invalid', 'bad-thunk'), ('forged', 'thunk'), ('wrong-name', 'bad-name')]:
+                    binary = root/(name+'.so')
+                    subprocess.run(['aarch64-linux-gnu-ld','-shared','-Ttext=0x1000','-o',binary,
+                        objects['begin'],objects['translated'],objects[thunk],objects['end']],
+                        check=True,capture_output=True)
+                    with binary.open('rb') as stream:
+                        elf = ELFFile(stream)
+                        symbols = {s.name:s for s in elf.get_section_by_name('.symtab').iter_symbols()}
+                        section = elf.get_section(symbols['translated_guest']['st_shndx'])
+                        guest = symbols['translated_resume']['st_value']-4
+                        repair = symbols[wrong_label if name=='wrong-name' else label]['st_value']
+                        position = lambda address: section['sh_offset']+address-section['sh_addr']
+                        guest_offset, repair_offset = position(guest), position(repair)
+                    data = bytearray(binary.read_bytes())
+                    # Model LLD's repair: move the relocated LDR to the thunk and
+                    # replace its original position with a branch to that thunk.
+                    data[repair_offset:repair_offset+4] = data[guest_offset:guest_offset+4]
+                    if name == 'invalid':
+                        data[repair_offset] ^= 2  # wrong destination register
+                    if name != 'forged':
+                        branch = 0x14000000 | (((repair-guest)//4) & 0x3ffffff)
+                        data[guest_offset:guest_offset+4] = branch.to_bytes(4, 'little')
+                    binary.write_bytes(data)
+                    with binary.open('rb') as stream:
+                        elf = ELFFile(stream)
+                        if name == 'valid':
                             _audit_translated_text_bounds(elf,objects['translated'],'fixture')
-
+                        else:
+                            with self.assertRaisesRegex(InputError,'invalid Cortex-A53 linker thunk'):
+                                _audit_translated_text_bounds(elf,objects['translated'],'fixture')
     @unittest.skipUnless(shutil.which('aarch64-linux-gnu-as'), 'AArch64 assembler required')
     def test_runtime_map_uses_actual_host_order_across_guest_images(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -377,6 +387,127 @@ class SrModuleTableTests(unittest.TestCase):
                     text_begin="sr_text_begin",
                     text_end="sr_text_end",
                 )
+
+
+def _audit(directory: Path, image: str, rows: list[tuple[str, str, int]]) -> None:
+    with gzip.open(directory / f"{image}.relocations.jsonl.gz", "wt", encoding="utf-8") as handle:
+        for kind, symbol, result in rows:
+            handle.write(json.dumps({"class": "IMPORT", "type": kind, "symbol": symbol,
+                                     "result": result, "library": image}) + "\n")
+
+
+class SrAddressTakenImportTests(unittest.TestCase):
+    """Import addresses stored as guest data dispatch through their importer."""
+
+    BINDINGS = [{"symbol": "calloc", "class": "IMPORT", "guest_address": 0x10200},
+                {"symbol": "free", "class": "IMPORT", "guest_address": 0x10360},
+                {"symbol": "__sF", "class": "DATA", "guest_address": 0x10a80}]
+    TRAMPOLINES = [{"image": "libMBExpMobile.so", "symbol": "calloc", "thunk_symbol": "sr_thunk_calloc"},
+                   {"image": "libfmodex.so", "symbol": "calloc", "thunk_symbol": "sr_thunk_calloc"},
+                   {"image": "libMBExpMobile.so", "symbol": "free", "thunk_symbol": "sr_thunk_free"}]
+    OWNERS = {"libMBExpMobile.so": "libMBExpMobile.so", "libfmodex.so": "libfmodex.so"}
+
+    def _slots(self, mb, fmod=()):
+        with tempfile.TemporaryDirectory(prefix="sr-module-") as temporary:
+            root = Path(temporary)
+            _audit(root, "libMBExpMobile.so", list(mb))
+            _audit(root, "libfmodex.so", list(fmod))
+            return _address_taken_import_slots(root, self.OWNERS, self.BINDINGS, self.TRAMPOLINES)
+
+    def test_data_words_route_the_shared_slot_to_the_importer_thunk(self) -> None:
+        lent = self._slots([("R_ARM_GLOB_DAT", "calloc", 0x10200), ("R_ARM_ABS32", "calloc", 0x10200),
+                            ("R_ARM_JUMP_SLOT", "free", 0x10360)],
+                           [("R_ARM_JUMP_SLOT", "calloc", 0x10200)])
+        self.assertEqual(lent, {"libMBExpMobile.so": (ModuleTrampoline(0x10200, "sr_thunk_calloc"),)})
+
+    def test_addend_or_unbound_symbol_fails_closed(self) -> None:
+        with self.assertRaisesRegex(InputError, "is not its slot"):
+            self._slots([("R_ARM_ABS32", "calloc", 0x10201)])
+        with self.assertRaisesRegex(InputError, "is not its slot"):
+            self._slots([("R_ARM_GLOB_DAT", "fputc", 0x10300)])
+
+    def test_missing_importer_thunk_fails_closed(self) -> None:
+        with self.assertRaisesRegex(InputError, "has no free thunk"):
+            self._slots([], [("R_ARM_GLOB_DAT", "free", 0x10360)])
+
+    def test_slot_escaping_from_two_libraries_fails_closed(self) -> None:
+        with self.assertRaisesRegex(InputError, "escapes from two libraries"):
+            self._slots([("R_ARM_GLOB_DAT", "calloc", 0x10200)], [("R_ARM_ABS32", "calloc", 0x10200)])
+
+    def test_boundary_owner_skips_lent_slots_and_importer_dispatches_them(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sr-module-") as temporary:
+            root = Path(temporary)
+            boundary_path = root / "boundary.bin"
+            boundary_path.write_bytes(bytes(0x1000))
+            boundary = ModuleBoundary(boundary_path, 0x10000, (0x10200, 0x10208))
+            self.assertEqual(_boundary_ranges(boundary, 0x1000), [(0x10000, 0x10200), (0x10210, 0x11000)])
+            owner = ModuleLibrary("libfmodex.so", _emit(root, "fmod", 0x14001000), (),
+                                  boundary=boundary)
+            importer = ModuleLibrary("libMBExpMobile.so", _emit(root, "mb", 0x10001000), (),
+                                     trampolines=(ModuleTrampoline(0x10200, "sr_thunk_calloc"),))
+            expected = ("libMBExpMobile.so", "libfmodex.so")
+            _, owned = render_library_tables(owner, build_id="b", expected_libraries=expected,
+                                             text_begin="sr_text_begin", text_end="sr_text_end")
+            assembly, imported = render_library_tables(
+                importer, build_id="b", expected_libraries=expected,
+                text_begin="sr_text_begin", text_end="sr_text_end")
+        self.assertIn([0x10000, 0x10200], owned["guest_ranges"])
+        self.assertIn([0x10200, 0x10208], imported["guest_ranges"])
+        self.assertEqual(imported["dispatch_trampolines"], 1)
+        self.assertIn(".word sr_thunk_calloc - sr_library_tables_anchor", assembly)
+
+    def test_lent_boundary_endpoint_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sr-module-") as temporary:
+            path = Path(temporary) / "boundary.bin"
+            path.write_bytes(bytes(0x100))
+            for slot in (0x10000, 0x100f8, 0x10204):
+                with self.assertRaisesRegex(InputError, "not interior"):
+                    _boundary_ranges(ModuleBoundary(path, 0x10000, (slot,)), 0x100)
+
+
+class DirectImportClosureTests(unittest.TestCase):
+    def inputs(self):
+        return dict(image='libmain.so', entries={'sr_f_10000004'},
+            all_entries={'sr_f_10000004', 'sr_f_14000100'},
+            exports={'libdep.so': {'present': 0x101, 'absent': 0x200}},
+            internal={'local': {0x10000004}},
+            plan={'trampolines': [dict(image='libmain.so', thunk_symbol='sr_thunk_external')]},
+            ledger={'bindings': [dict(symbol='present', **{'class': 'G2G'},
+                                      target_image='libdep.so', target_symbol='present'),
+                                 dict(symbol='absent', **{'class': 'G2G'},
+                                      target_image='libdep.so', target_symbol='absent'),
+                                 dict(symbol='weak', **{'class': 'WEAK_ABSENT'}, guest_address=0)]},
+            image_bases={'libdep.so': 0x14000000},
+            product={'images': [dict(name='libdep.so', owner='libdep.so')],
+                     'libraries': [dict(name='libmain.so', dependencies=['libdep.so']),
+                                   dict(name='libdep.so', dependencies=[])]})
+
+    def test_closure_collects_all_missing_targets_and_retains_valid_resolutions(self):
+        required = {'sr_thunk_present', 'sr_thunk_absent', 'sr_thunk_unknown',
+                    'sr_thunk_weak', 'sr_thunk_local', 'sr_thunk_external'}
+        resolved, reasons, failures = _resolve_direct_import_thunks(required=required, **self.inputs())
+        self.assertEqual(set(resolved), {'sr_thunk_present', 'sr_thunk_weak', 'sr_thunk_local'})
+        self.assertEqual(reasons, dict(g2g=1, g2g_dispatch=0, internal=1, weak_absent=1))
+        self.assertEqual(len(failures), 2)
+        self.assertIn('libmain.so:absent', failures[0])
+        self.assertIn('libmain.so:unknown', failures[1])
+        from unittest.mock import patch
+        with patch('armport.sr_module._undefined_thunks', return_value=required):
+            with self.assertRaisesRegex(InputError, 'absent.*unknown.*unresolved=2'):
+                _render_direct_import_thunks(objects=[], nm='unused', **self.inputs())
+
+    def test_present_target_renders_real_branches_and_internal_ownership_is_required(self):
+        from unittest.mock import patch
+        args = self.inputs()
+        required = {'sr_thunk_present', 'sr_thunk_local'}
+        with patch('armport.sr_module._undefined_thunks', return_value=required):
+            assembly, _ = _render_direct_import_thunks(objects=[], nm='unused', **args)
+        self.assertIn('sr_thunk_present:\n    b sr_f_14000100', assembly)
+        self.assertIn('sr_thunk_local:\n    b sr_f_10000004', assembly)
+        args['entries'] = set()
+        resolved, _, failures = _resolve_direct_import_thunks(required=required, **args)
+        self.assertEqual(set(resolved), {'sr_thunk_present'})
+        self.assertEqual(failures, ['SR_MODULE_INTERNAL: libmain.so:local is not owner-local'])
 
 
 if __name__ == "__main__":

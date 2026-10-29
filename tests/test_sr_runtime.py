@@ -56,6 +56,17 @@ class SrRuntimeTests(unittest.TestCase):
             self.assertEqual(results[0]['guest_pc'],0x10004000)
             self.assertEqual(results[0]['guest_call_site_status'],'MAPPED_RETURN_SITE')
 
+    def test_fatal_trap_aborts_through_the_crash_handler_present_at_install(self):
+        reported=self.run_case('trap_crash_reporter')
+        self.assertEqual(reported.returncode,42,reported.stderr)
+        self.assertIn('name=SR_FATAL_GUEST_FAULT',reported.stderr)
+        self.assertIn('crash-reporter SIGABRT',reported.stderr)
+        # Near miss: a SIGABRT handler set after install (guest code) is not run.
+        late=self.run_case('trap_late_abort_handler')
+        self.assertEqual(late.returncode,-signal.SIGABRT,late.stderr)
+        self.assertIn('name=SR_FATAL_GUEST_FAULT',late.stderr)
+        self.assertNotIn('crash-reporter SIGABRT',late.stderr)
+
     def test_native_image_ambiguity_and_non_elf_anchor_fail_closed(self):
         completed=self.run_case('trap_native_thunk_ambiguous')
         self.assertEqual(completed.returncode,-signal.SIGABRT,completed.stderr)

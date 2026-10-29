@@ -12,6 +12,34 @@ from armport.sr_work_cache import BoundedWorkCache
 
 
 class StaticStageCacheTests(unittest.TestCase):
+    def test_inode_changes_require_matching_complete_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            driver = root/'driver.py'
+            driver.write_text('')
+            source = root/'input.s'
+            source.write_text('original')
+            output = root/'output'
+            output.mkdir()
+            write_json(output/'summary.json', {'decision':'PASS'})
+            for altered_bytes in (False, True):
+                cache = StaticStageCache(stage='fixture', parameters={},
+                    inputs={'assembly':source}, script=driver, files=('summary.json',),
+                    summary='summary.json', decision='PASS', cache_root=root/'cache')
+                remapped = {name: (stat[0], stat[1]+100, *stat[2:])
+                            for name, stat in cache.stats.items()}
+                if altered_bytes:
+                    source.write_text('modified')  # Equal size; synthetic stats hide timestamps.
+                with patch.object(cache, '_stats', return_value=remapped):
+                    if altered_bytes:
+                        with self.assertRaisesRegex(InputError, 'inputs changed'):
+                            cache._require_unchanged_inputs('fixture')
+                    else:
+                        binding = dict(cache.binding)
+                        cache._require_unchanged_inputs('fixture')
+                        self.assertEqual(cache.stats, remapped)
+                        self.assertEqual(cache.binding, binding)
+
     def test_publication_rejects_changed_inputs_with_bounded_diagnostics(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

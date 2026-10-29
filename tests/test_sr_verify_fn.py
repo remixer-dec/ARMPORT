@@ -65,6 +65,119 @@ def observation(
 
 
 class SrFunctionVerificationTests(unittest.TestCase):
+    def test_result_acknowledgments_overlap_useful_work_with_bounded_leases(self):
+        from armport.sr_verify_fn import ResultAcknowledgements
+        release, entered, third_submitted = (threading.Event() for _ in range(3))
+        observed = []
+        def acknowledge(job, binding):
+            observed.append((job, binding))
+            entered.set()
+            if not release.wait(3):
+                raise RuntimeError('test acknowledgment timeout')
+        acknowledger = ResultAcknowledgements(acknowledge, 2)
+        thread = None
+        try:
+            acknowledger.submit('first', {'nonce': 'one'})
+            self.assertTrue(entered.wait(2))
+            acknowledger.submit('second', {'nonce': 'two'})
+            self.assertEqual(acknowledger.snapshot()['pending'], 2)
+            def submit_third():
+                acknowledger.submit('third', {'nonce': 'three'})
+                third_submitted.set()
+            thread = threading.Thread(target=submit_third)
+            thread.start()
+            self.assertFalse(third_submitted.wait(0.05))
+            release.set()
+            self.assertTrue(third_submitted.wait(2))
+        finally:
+            release.set()
+            if thread is not None:
+                thread.join(3)
+            acknowledger.drain()
+        self.assertEqual(acknowledger.snapshot(), dict(pending=0, submitted=3,
+            completed=3, peak_pending=2, failed=0))
+        self.assertCountEqual(observed, [('first', {'nonce': 'one'}),
+            ('second', {'nonce': 'two'}), ('third', {'nonce': 'three'})])
+
+    def test_result_acknowledgment_errors_survive_drain_and_prevent_more_submissions(self):
+        from armport.sr_verify_fn import ResultAcknowledgements
+        def reject(job, binding):
+            raise InputError('recovery binding rejected')
+        acknowledger = ResultAcknowledgements(reject, 1)
+        acknowledger.submit('first', {})
+        with self.assertRaisesRegex(InputError, 'recovery binding rejected'):
+            acknowledger.drain()
+        with self.assertRaisesRegex(InputError, 'recovery binding rejected'):
+            acknowledger.submit('later', {})
+        self.assertEqual(acknowledger.snapshot()['submitted'], 1)
+
+    def test_resident_artifact_reference_bypasses_reconstruction_without_reusing_execution(self):
+        from collections import Counter, OrderedDict
+        client = self._binary_transport_client()
+        client._resident_artifacts = OrderedDict()
+        client._artifact_routes = Counter()
+        client.control_timeout_seconds = 3.0
+        data = encode_function_batch(self._batch())
+        identity = hashlib.sha256(data).hexdigest()
+        client._retain_artifact_base(data, identity)
+        # Both image allocation permits are occupied; reference-only requests
+        # still reach submission. Each carries its own fresh request binding.
+        self.assertTrue(client._artifact_upload_slots.acquire(blocking=False))
+        self.assertTrue(client._artifact_upload_slots.acquire(blocking=False))
+        submissions = []
+        with patch.object(client, '_artifact_transfer', side_effect=AssertionError('recomputed resident artifact')), \
+                patch.object(client, '_request_recoverable', side_effect=lambda *a, **k: submissions.append(a) or {'job_id':'fresh'}):
+            for label in ('fresh-forward', 'fresh-reverse'):
+                client._submit_function_artifact(data, identity, dict(run_label=label))
+        self.assertEqual(len(submissions), 2)
+        self.assertNotEqual(submissions[0][2], submissions[1][2])
+        for method, path, body in submissions:
+            self.assertEqual((method, path), ('POST', '/v1/sr-function/jobs'))
+            self.assertIn(body['run_label'], ('fresh-forward', 'fresh-reverse'))
+        self.assertEqual(client._artifact_routes['resident_reference'], 2)
+        self.assertFalse(client._artifact_upload_slots.acquire(blocking=False))
+        client._artifact_upload_slots.release()
+        client._artifact_upload_slots.release()
+        for i in range(100):
+            client._retain_artifact_base(data, str(i))
+        self.assertEqual(len(client._resident_artifacts), 64)
+        self.assertNotIn(identity, client._resident_artifacts)
+
+    def test_full_image_submission_skips_empty_envelope_and_preserves_exact_artifact(self):
+        from collections import OrderedDict
+        client = self._binary_transport_client()
+        client.control_timeout_seconds = 3.0
+        client._resident_artifacts = OrderedDict()
+        data = encode_function_batch(self._batch())
+        identity = hashlib.sha256(data).hexdigest()
+        binding = dict(run_label='fresh-full-image', artifact_admission_nonce='one-request')
+        request = client._request
+        submitted = []
+        def submit(method, path, value=None, **kwargs):
+            if path.endswith('/jobs'):
+                submitted.append(value)
+                self.assertEqual(client.artifacts[identity], data)
+                return dict(job_id='fresh')
+            return request(method, path, value, **kwargs)
+        with patch.object(client, '_request', side_effect=submit):
+            result = client._submit_function_artifact(data, identity, binding)
+        self.assertEqual(result, dict(job_id='fresh'))
+        self.assertEqual(submitted, [binding])
+        self.assertFalse(any(path.endswith('/submissions') for path, _ in client.calls))
+        self.assertEqual(sum(path.endswith('/begin') for path, _ in client.calls), 1)
+
+    def test_resident_submission_rejects_unknown_errors_without_reconstruction(self):
+        from collections import Counter, OrderedDict
+        client = self._binary_transport_client()
+        client._resident_artifacts, client._artifact_routes = OrderedDict(), Counter()
+        data = encode_function_batch(self._batch())
+        identity = hashlib.sha256(data).hexdigest()
+        client._retain_artifact_base(data, identity)
+        with patch.object(client, '_request_recoverable', side_effect=InputError('unknown rejection')), \
+             patch.object(client, '_artifact_transfer', side_effect=AssertionError('retried unknown error')):
+            with self.assertRaisesRegex(InputError, 'unknown rejection'):
+                client._submit_function_artifact(data, identity, dict(run_label='fresh'))
+
     def test_noreturn_batches_require_advertised_worker_before_cache_or_upload(self):
         from tools.sr_function_dynamic_boundary_canary import boundary_batch
         client = object.__new__(SrFunctionHttpClient)
@@ -495,6 +608,7 @@ class SrFunctionVerificationTests(unittest.TestCase):
                 has_indirect=index % 23 == 0,
                 has_exclusive=index % 29 == 0,
                 owns_eh=index % 31 == 0,
+                has_synthetic_call_loop=index % 37 == 0,
             ))
         first = select_stratified_pilot(candidates)
         second = select_stratified_pilot(tuple(reversed(candidates)))
@@ -503,13 +617,47 @@ class SrFunctionVerificationTests(unittest.TestCase):
         strata = {value for item in first for value in item.strata}
         self.assertTrue({
             "size_tiny", "size_small", "size_medium", "size_large", "size_giant",
-            "switch", "fp", "indirect", "exclusive", "eh",
+            "switch", "fp", "indirect", "exclusive", "eh", "synthetic_call_loop",
         } <= strata)
         self.assertEqual({item.library for item in first}, {"a", "b"})
         promotion = pilot_promotion_report(first, candidates)
         self.assertEqual(promotion["exact_pc"]["denominator"], sum(range(1, 401)))
         self.assertGreater(promotion["exact_pc"]["numerator"], 0)
         self.assertEqual(promotion["functions"], {"selected": 300, "total": 400})
+
+    def test_pilot_small_cohort_keeps_every_shape_and_exact_pc(self):
+        candidates = tuple(SrFunctionCandidate(
+            library='fixture.so', function_id=f'f{index}', entry=0x1000+4*index,
+            exact_pcs=1, code_size=4, basic_blocks=1, has_fp=index == 1,
+            has_indirect=index == 2, exact_pc_values=(0x1000+4*index,),
+        ) for index in range(3))
+        selected = select_stratified_pilot(candidates)
+        self.assertEqual(selected, candidates)
+        self.assertEqual(selected, select_stratified_pilot(tuple(reversed(candidates))))
+        self.assertEqual(pilot_promotion_report(selected, candidates)['exact_pc'],
+                         dict(numerator=3, denominator=3, ratio=1.0))
+        for invalid in (0, -1, True, 1.5):
+            with self.subTest(count=invalid), self.assertRaises(InputError):
+                select_stratified_pilot(candidates, count=invalid)
+        with self.assertRaises(InputError):
+            select_stratified_pilot(())
+        with self.assertRaisesRegex(InputError, 'duplicate candidate'):
+            select_stratified_pilot(candidates + candidates[:1])
+
+    def test_synthetic_call_loop_shape_uses_source_proofs_and_local_back_edges(self):
+        from armport.sr_verify_fn import synthetic_call_in_loop
+        for kind in ('a32_mov_lr_pc_branch_call', 'a32_mov_lr_pc_indirect_load_call'):
+            packet = dict(extraction_evidence=dict(direct_call_idioms=[
+                dict(kind=kind, branch_instruction_offset=20)]), instructions=[
+                dict(offset=32, mnemonic='bne', operands=[dict(type='target', label='.Lsrc_0008')])])
+            self.assertTrue(synthetic_call_in_loop(packet))
+            # Forward branches and back edges after the call do not cover it.
+            for label in ('.Lsrc_0040', '.Lsrc_0018', 'external_symbol'):
+                packet['instructions'][0]['operands'][0]['label'] = label
+                self.assertFalse(synthetic_call_in_loop(packet))
+            packet['instructions'][0]['operands'][0]['label'] = '.Lsrc_0008'
+            packet['extraction_evidence']['direct_call_idioms'] = []
+            self.assertFalse(synthetic_call_in_loop(packet))
 
     def test_pilot_exact_pc_weight_uses_union_not_shared_tail_copies(self) -> None:
         first = SrFunctionCandidate(
@@ -660,6 +808,249 @@ class SrFunctionVerificationTests(unittest.TestCase):
             self.assertEqual([call.kwargs['connect_timeout'] for call in request.call_args_list],[3.0,6.0])
             self.assertEqual(request.call_args_list[0].kwargs['timeout'],request.call_args_list[1].kwargs['timeout'])
 
+    def test_artifact_capacity_backpressure_preserves_request_and_has_separate_deadline(self):
+        from unittest.mock import Mock
+        capacity = fn_module.SrFunctionArtifactCapacityUnavailable('temporary artifact pressure')
+        client = object.__new__(SrFunctionHttpClient)
+        client._campaign_stopped = Mock()
+        client._campaign_stopped.is_set.return_value = False
+        client._campaign_stopped.wait.return_value = False
+        body = b'exact-original-envelope'
+        path = '/v1/sr-function/submissions'
+        with patch.object(client, '_request', side_effect=(capacity, capacity, {'job_id':'one'})) as request:
+            self.assertEqual(client._request_recoverable('POST', path, body), {'job_id':'one'})
+        self.assertEqual(request.call_count, 3)
+        self.assertTrue(all(c.args == ('POST', path, body) for c in request.call_args_list))
+        self.assertEqual([c.kwargs['connect_timeout'] for c in request.call_args_list], [3.0]*3)
+        self.assertEqual([c.args[0] for c in client._campaign_stopped.wait.call_args_list], [0.05,0.1])
+        with patch.object(client, '_request', side_effect=capacity) as request, \
+                patch.object(fn_module.time, 'monotonic', side_effect=(0.0,121.0)):
+            with self.assertRaises(fn_module.SrFunctionArtifactCapacityUnavailable):
+                client._request_recoverable('POST', path, body)
+            self.assertEqual(request.call_count, 2)
+        client._campaign_stopped.wait.return_value = True
+        with patch.object(client, '_request', side_effect=capacity):
+            with self.assertRaisesRegex(SrFunctionTransportError, 'stopped during admission'):
+                client._request_recoverable('POST', path, body)
+
+    def test_remote_admission_shrinks_once_per_completion_and_regrows(self):
+        limit = fn_module.RemoteAdmissionLimit(8)
+        for _ in range(6):
+            limit.started()
+        # A burst of simultaneous rejections is one memory state: one reduction,
+        # never below what the worker currently holds.
+        self.assertTrue(limit.pressure())
+        self.assertTrue(limit.pressure())
+        self.assertEqual(limit.current(), 6)
+        limit.finished(True)
+        self.assertTrue(limit.pressure())
+        self.assertEqual(limit.current(), 5)  # min(limit-1, on_worker=5)
+        limit.finished(True)                  # each completion allows one more step
+        limit.pressure()
+        self.assertEqual(limit.current(), 4)
+        for _ in range(4):
+            limit.finished(True)
+        self.assertEqual(limit.on_worker, 0)
+        self.assertFalse(limit.pressure())     # nothing left that could free memory
+        self.assertEqual(limit.current(), 1)
+        for expected in (2, 3):
+            for _ in range(expected - 1):
+                limit.started(); limit.finished(True)
+            self.assertEqual(limit.current(), expected)
+        limit.started(); limit.finished(False)  # failures never regrow
+        self.assertEqual(limit.current(), 3)
+        snapshot = limit.snapshot()
+        self.assertEqual((snapshot['maximum'], snapshot['minimum_observed'], snapshot['on_worker']), (8, 1, 0))
+        with self.assertRaises(InputError):
+            fn_module.RemoteAdmissionLimit(0)
+
+    def test_memory_pressure_waits_while_jobs_run_and_fails_only_when_alone(self):
+        from unittest.mock import Mock
+        pressure = fn_module.SrFunctionArtifactCapacityUnavailable('worker memory pressure')
+        path = '/v1/sr-function/submissions'
+        client = object.__new__(SrFunctionHttpClient)
+        client._campaign_stopped = Mock()
+        client._campaign_stopped.is_set.return_value = False
+        client._campaign_stopped.wait.return_value = False
+        admission = client.enable_remote_admission(8)
+        self.assertIs(client.enable_remote_admission(8), admission)
+        for _ in range(3):
+            admission.started()
+        # Busy worker: 40 s of rejections exceeds the fixed 30 s bound but is
+        # still admitted, because running jobs can release memory.
+        clock = iter([0.0, 10.0, 20.0, 40.0, 40.0])
+        with patch.object(client, '_request', side_effect=(pressure,)*4 + ({'job_id':'one'},)) as request, \
+                patch.object(fn_module.time, 'monotonic', side_effect=lambda: next(clock)):
+            self.assertEqual(client._request_recoverable('POST', path, b'body'), {'job_id':'one'})
+        self.assertEqual(request.call_count, 5)
+        self.assertEqual(admission.current(), 3)
+        # A completion restarts the busy wait; without progress it expires.
+        clock = iter([0.0, 200.0, 331.0, 331.0])
+        with patch.object(client, '_request', side_effect=pressure), \
+                patch.object(fn_module.time, 'monotonic', side_effect=lambda: next(clock)):
+            with self.assertRaisesRegex(fn_module.SrFunctionArtifactCapacityUnavailable, 'did not recover'):
+                client._request_recoverable('POST', path, b'body')
+        # Alone on the worker: the bounded wait (longer than the 60 s admission
+        # lease of an abandoned request) applies, even after a busy phase.
+        for _ in range(3):
+            admission.finished(True)
+        clock = iter([0.0, 121.0, 121.0])
+        with patch.object(client, '_request', side_effect=pressure) as request, \
+                patch.object(fn_module.time, 'monotonic', side_effect=lambda: next(clock)):
+            with self.assertRaisesRegex(fn_module.SrFunctionArtifactCapacityUnavailable, 'on_worker=0'):
+                client._request_recoverable('POST', path, b'body')
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(admission.current(), 1)
+
+    def test_resource_failed_job_is_retried_freshly_and_bounded_when_alone(self):
+        from unittest.mock import Mock
+        client = object.__new__(SrFunctionHttpClient)
+        client._campaign_stopped = Mock()
+        client._campaign_stopped.wait.return_value = False
+        client.capabilities = {'worker_session_generation': 1}
+        client.check_result_acknowledgements = lambda: None
+        admission = client.enable_remote_admission(8)
+        failure = fn_module.SrFunctionJobResourceUnavailable('worker native resources')
+        fresh = []
+        def once(batch, **options):
+            fresh.append(options['force_fresh'])
+            if len(fresh) < 3:
+                raise failure
+            return __import__('types').SimpleNamespace(status=0), False, 1.0
+        clock = iter([0.0, 0.0, 10.0, 20.0, 20.0])
+        with patch.object(client, '_execute_once', side_effect=once), \
+                patch.object(fn_module.time, 'monotonic', side_effect=lambda: next(clock)):
+            self.assertEqual(client.execute(b'batch', run_label='run')[0].status, 0)
+        self.assertEqual(fresh, [False, True, True])
+        # Alone and never admitted: the bounded wait expires with the failure.
+        clock = iter([0.0, 0.0, 60.0, 121.0])
+        with patch.object(client, '_execute_once', side_effect=failure), \
+                patch.object(fn_module.time, 'monotonic', side_effect=lambda: next(clock)):
+            with self.assertRaises(fn_module.SrFunctionJobResourceUnavailable):
+                client.execute(b'batch', run_label='run')
+        self.assertEqual(admission.on_worker, 0)
+
+    def test_failed_fresh_jobs_do_not_extend_resource_recovery_deadline(self):
+        from unittest.mock import Mock
+        client = object.__new__(SrFunctionHttpClient)
+        client._campaign_stopped = Mock()
+        client._campaign_stopped.wait.return_value = False
+        client.capabilities = {'worker_session_generation': 1}
+        client.check_result_acknowledgements = lambda: None
+        admission = client.enable_remote_admission(8)
+        failure = fn_module.SrFunctionJobResourceUnavailable('allocation failed')
+        def failed_job(*args, **kwargs):
+            admission.started()
+            admission.finished(False)
+            raise failure
+        # Every retry creates and finishes a job, as in the live failure storm.
+        # Those failed completions must not restart this request's timeout.
+        with patch.object(client, '_execute_once', side_effect=failed_job) as once, \
+                patch.object(fn_module.time, 'monotonic', side_effect=(0., 0., 60., 121.)):
+            with self.assertRaises(fn_module.SrFunctionJobResourceUnavailable):
+                client.execute(b'batch', run_label='bounded')
+        self.assertEqual(once.call_count, 3)
+        self.assertEqual(admission.progress_marker(), 0)
+        admission.started(); admission.finished(True)
+        self.assertEqual(admission.progress_marker(), 1)
+
+    def test_session_recovery_uses_submitted_binding_after_peer_refresh(self):
+        import io
+        import json
+        import urllib.error
+        from armport.sr_function_transport import SUBMISSION_HEADER
+
+        class FreshRetryReached(Exception):
+            pass
+
+        data = encode_function_batch(self._batch())
+        for combined in (False, True):
+            for peer_refreshed in (False, True):
+                with self.subTest(combined=combined, peer_refreshed=peer_refreshed), \
+                        tempfile.TemporaryDirectory() as raw:
+                    client = self._binary_transport_client()
+                    client.endpoint, client.token = 'http://worker', 'fixture'
+                    client.control_timeout_seconds = 3.0
+                    client.cache_dir, client.cache_read_policy = Path(raw), 'fresh'
+                    client._session_recovery_lock = threading.Lock()
+                    client.capabilities.update(provider_identity='fixture', capability_identity='fixture',
+                        worker_session_generation=1, limits=dict(max_batch_bytes=len(data),
+                            max_output_bytes=fn_module.SR_FUNCTION_MAX_OUTPUT_BYTES,
+                            max_wall_time_ms=300000))
+                    if combined:
+                        client.capabilities['function_transport'].update(
+                            artifact_admission_lease_version=1, combined_submission_version=1)
+                    submitted = []
+
+                    def request(method, path, value=None, **options):
+                        if path.endswith('/capabilities'):
+                            return dict(client.capabilities)
+                        body = value
+                        if isinstance(value, bytes):
+                            magic, length, payload_length = SUBMISSION_HEADER.unpack_from(value)
+                            self.assertEqual(magic, b'SRSUBM1\0')
+                            self.assertEqual(len(value), SUBMISSION_HEADER.size + length + payload_length)
+                            body = json.loads(value[SUBMISSION_HEADER.size:SUBMISSION_HEADER.size + length])
+                        submitted.append(body)
+                        if len(submitted) == 2:
+                            raise FreshRetryReached()
+                        # Another request has already recovered the same worker
+                        # restart before this old request receives its rejection.
+                        if peer_refreshed:
+                            client.capabilities = dict(client.capabilities, worker_session_generation=2)
+                        error = urllib.error.HTTPError(client.endpoint + path, 409, 'stale', {},
+                            io.BytesIO(b'{"reason_code":"CAPABILITY_CHANGED"}'))
+                        with error, patch.object(fn_module.urllib.request, 'urlopen', side_effect=error):
+                            return client._request_raw(method, path, value)
+
+                    expected = FreshRetryReached if peer_refreshed else fn_module.SrFunctionSessionChanged
+                    with patch.object(client, '_request_recoverable', side_effect=request), \
+                            patch.object(client, '_upload_artifact'), \
+                            patch.object(client, '_artifact_transfer', return_value=('/patch', b'patch')), \
+                            patch.object(client._campaign_stopped, 'wait', return_value=False):
+                        with self.assertRaises(expected):
+                            client.execute(data, run_label='session-race', force_fresh=True)
+                    self.assertEqual(len(submitted), 2 if peer_refreshed else 1)
+                    self.assertEqual(submitted[0]['worker_session_generation'], 1)
+                    if peer_refreshed:
+                        self.assertEqual(submitted[1]['worker_session_generation'], 2)
+                        self.assertNotEqual(submitted[0]['run_label'], submitted[1]['run_label'])
+                        self.assertEqual(submitted[0]['batch_artifact'], submitted[1]['batch_artifact'])
+                    for body in submitted:
+                        self.assertEqual(body['request_identity'], stable_digest(
+                            {key: value for key, value in body.items() if key != 'request_identity'}))
+
+    def test_only_proved_preallocation_artifact_pressure_is_retryable(self):
+        import io
+        import json
+        import urllib.error
+        client = object.__new__(SrFunctionHttpClient)
+        client.endpoint, client.token = 'http://worker', 'fixture'
+        label = 'function artifact retention capacity is full'
+        for path, short_label, retryable in (
+            ('/v1/sr-function/submissions', label, True),
+            ('/v1/sr-function/artifacts/begin', label, True),
+            ('/v1/sr-function/submissions', 'function artifact exceeds parent heap headroom', True),
+            ('/v1/sr-function/submissions', 'worker heap admission budget is full', True),
+            ('/v1/sr-function/jobs', 'worker heap admission budget is full', True),
+            ('/v1/sr-function/jobs/owned/wait', 'worker heap admission budget is full', True),
+            ('/v1/sr-function/jobs/owned/ack', 'worker heap admission budget is full', True),
+            ('/v1/sr-function/jobs/owned/cancel', 'worker heap admission budget is full', False),
+            ('/v1/sr-function/jobs', 'worker memory admission budget is full', True),
+            ('/v1/sr-function/jobs', 'function exceeds worker memory capacity', False),
+            ('/v1/sr-function/submissions', 'worker request heap allocation failed', False),
+            ('/v1/sr-function/jobs/owned/wait', label, False),
+            ('/v1/sr-function/jobs', label, False),
+            ('/v1/sr-function/submissions', 'function job retention capacity is full', False),
+            ('/v1/sr-function/submissions', 'too many incomplete function artifacts', False)):
+            raw = json.dumps(dict(reason_code='RESOURCE_LIMIT', short_label=short_label)).encode()
+            error = urllib.error.HTTPError('http://worker'+path, 400, 'rejected', {}, io.BytesIO(raw))
+            with self.subTest(path=path, label=short_label), \
+                    patch.object(fn_module.urllib.request, 'urlopen', side_effect=error):
+                with self.assertRaises(InputError) as caught:
+                    client._request('POST', path, {})
+            self.assertEqual(isinstance(caught.exception, fn_module.SrFunctionArtifactCapacityUnavailable), retryable)
+
     def test_failed_campaign_cancels_only_its_owned_jobs_and_stops_recovery(self):
         client = object.__new__(SrFunctionHttpClient)
         client._active_function_jobs = {'owned-a', 'owned-b'}
@@ -777,8 +1168,15 @@ class SrFunctionVerificationTests(unittest.TestCase):
         ) + results
 
         class FakeClient(SrFunctionHttpClient):
-            def __init__(self, cache: Path, *, lose_artifact=False, leased=False, recovery=False, binary_result=False) -> None:
+            def __init__(self, cache: Path, *, lose_artifact=False, leased=False, recovery=False, binary_result=False, combined=False) -> None:
+                from collections import Counter, OrderedDict
                 self._artifact_upload_slots = threading.BoundedSemaphore(2)
+                self._artifact_base_lock = threading.Lock()
+                self._artifact_base = None
+                self._resident_artifacts = OrderedDict()
+                self._artifact_routes = Counter()
+                self._artifact_preparation_seconds = 0.0
+                self.control_timeout_seconds = 3.0
                 self._campaign_stopped = threading.Event()
                 self.endpoint = "http://worker"
                 self.token = "token"
@@ -811,6 +1209,16 @@ class SrFunctionVerificationTests(unittest.TestCase):
                     self.capabilities.setdefault('function_transport',{})['result_recovery_lease_version'] = 1
                 if binary_result:
                     self.capabilities.setdefault('function_transport',{})['binary_result_version'] = 1
+                if combined:
+                    self.capabilities.setdefault('function_transport',{})['combined_submission_version'] = 1
+                    self.capabilities['function_transport']['artifact_admission_lease_version'] = 1
+
+            def _artifact_transfer(self, batch, identity, limit):
+                # This fake models an available exact immutable metadata base;
+                # full-image fallback is covered by the binary upload fixture.
+                if self.capabilities.get('function_transport', {}).get('combined_submission_version'):
+                    return '/v1/sr-function/artifacts/patch', b'SRPATC1\0'
+                return super()._artifact_transfer(batch, identity, limit)
 
             def _request(self, method, path, value=None, *, timeout=20.0, connect_timeout=None):
                 self.calls.append((method, path))
@@ -824,7 +1232,13 @@ class SrFunctionVerificationTests(unittest.TestCase):
                         "state": "complete" if self.offset == value["offset"] + len(bytes.fromhex(value["content_hex"])) and self.offset == len(encoded) else "uploading",
                         "next_offset": self.offset,
                     }
-                if path == "/v1/sr-function/jobs":
+                if path == "/v1/sr-function/submissions":
+                    import json
+                    from armport.sr_function_transport import SUBMISSION_HEADER
+                    magic, size, artifact_size = SUBMISSION_HEADER.unpack_from(value)
+                    assert magic == b'SRSUBM1\0' and len(value) == 16+size+artifact_size
+                    value = json.loads(value[16:16+size])
+                if path in ("/v1/sr-function/jobs", "/v1/sr-function/submissions"):
                     self.submitted_bodies.append(dict(value))
                     if self.lose_artifact:
                         self.lose_artifact = False
@@ -873,9 +1287,9 @@ class SrFunctionVerificationTests(unittest.TestCase):
         self.assertEqual(sum(path.endswith("/wait") for _, path in client.calls), 3)
         self.assertFalse(any(method == "GET" and "/jobs/" in path for method, path in client.calls))
 
-        for leased,recovery,binary_result in ((False,False,False),(True,False,False),(True,True,False),(True,True,True)):
+        for leased,recovery,binary_result,combined in ((False,False,False,False),(True,False,False,False),(True,True,False,False),(True,True,True,False),(True,True,True,True)):
             with self.subTest(admission_lease=leased),tempfile.TemporaryDirectory() as temporary:
-                recovered = FakeClient(Path(temporary),lose_artifact=True,leased=leased,recovery=recovery,binary_result=binary_result)
+                recovered = FakeClient(Path(temporary),lose_artifact=True,leased=leased,recovery=recovery,binary_result=binary_result,combined=combined)
                 result,hit,_ = recovered.execute(encoded,run_label='retention-recovery')
                 self.assertEqual(result.status,0)
                 self.assertFalse(hit)
@@ -886,9 +1300,48 @@ class SrFunctionVerificationTests(unittest.TestCase):
                         {recovered.submitted_bodies[0]['artifact_admission_nonce']})
                 self.assertEqual(sum(path.endswith('/wait') for _,path in recovered.calls),1)
                 self.assertEqual(len(recovered.acknowledgments),int(recovery))
+                if combined:
+                    self.assertEqual(sum(path.endswith('/submissions') for _,path in recovered.calls),1)
+                    self.assertEqual(sum(path.endswith('/jobs') for _,path in recovered.calls),1)
+                    recovered.execute(encoded,run_label='independent-fresh',force_fresh=True)
+                    self.assertEqual(len(set(recovered.submitted_identities)),2)
+                    self.assertEqual(recovered._artifact_routes['resident_reference'], 2)
+                    recovered.lose_artifact = True
+                    previous = len(recovered.calls)
+                    recovered.execute(encoded,run_label='resident-reclaimed',force_fresh=True)
+                    self.assertEqual(len(set(recovered.submitted_identities)),3)
+                    self.assertEqual(recovered.submitted_bodies[-1], recovered.submitted_bodies[-2])
+                    self.assertEqual([path.rsplit('/',1)[-1] for _,path in recovered.calls[previous:]],
+                                     ['jobs', 'submissions', 'wait', 'ack'])
                 if recovery:
                     self.assertEqual(recovered.acknowledgments[0]['result_recovery_nonce'],
                                      recovered.submitted_bodies[0]['result_recovery_nonce'])
+        with tempfile.TemporaryDirectory() as temporary:
+            client = FakeClient(Path(temporary), recovery=True, combined=True)
+            release, entered = threading.Event(), threading.Event()
+            request = client._request
+            def blocked_ack(method, path, value=None, **kwargs):
+                if path.endswith('/ack'):
+                    entered.set()
+                    if not release.wait(3):
+                        raise RuntimeError('test acknowledgment timeout')
+                return request(method, path, value, **kwargs)
+            client._request = blocked_ack
+            client.start_result_acknowledgements(2)
+            try:
+                client.execute(encoded, run_label='async-forward', force_fresh=True)
+                self.assertTrue(entered.wait(2))
+                client.execute(encoded, run_label='async-reverse', force_fresh=True)
+                self.assertEqual(len(set(client.submitted_identities)), 2)
+                self.assertEqual(client.result_acknowledgement_snapshot()['pending'], 2)
+                self.assertEqual(len(client.acknowledgments), 0)
+            finally:
+                release.set()
+                client.finish_result_acknowledgements()
+            self.assertEqual(len(client.acknowledgments), 2)
+            self.assertEqual(client.result_acknowledgement_snapshot()['pending'], 0)
+            self.assertEqual(client.result_acknowledgement_snapshot()['completed'], 2)
+
         with tempfile.TemporaryDirectory() as temporary:
             from armport.sr_work_cache import BoundedWorkCache
             miss = FakeClient(Path(temporary))

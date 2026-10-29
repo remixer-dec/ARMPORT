@@ -421,6 +421,33 @@ class SrQualificationTests(unittest.TestCase):
                         cache_read_policy="cache-only",
                     )
 
+    def test_unadvertised_census_binding_is_registered_at_runtime(self) -> None:
+        binding = SrOracleCensusBinding("sr-0.4-census-UnrealEngine3-ab-accepted",
+                                        "libUnrealEngine3.so", 5)
+        body = {
+            "job_submission_available": True,
+            "vector_generator_version": SR_VECTOR_GENERATOR_VERSION,
+            "execution_semantics_version": sr_qualify.SR_ORACLE_EXECUTION_SEMANTICS_VERSION,
+            "limits": {"max_address_reservation_attempts": 3, "max_concurrency": 4},
+            "capability_identity": "identity", "worker_session_generation": 1,
+            "census_bindings": [],
+        }
+        registered = {**body, "census_bindings": [binding.to_record()]}
+        calls = []
+
+        def request(method, path, value=None, **_):
+            calls.append((method, path))
+            if method == "POST":
+                self.assertEqual(value, {"schema_version": 1, "census_binding": binding.to_record()})
+                return {"admitted": True}
+            return registered if len(calls) > 1 else body
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(SrOracleHttpClient, "_request", side_effect=request):
+                SrOracleHttpClient("http://device", "token", Path(temporary), census_binding=binding)
+        self.assertEqual(calls, [("GET", "/v1/sr-oracle/capabilities"),
+                                 ("POST", "/v1/sr-oracle/census-bindings"),
+                                 ("GET", "/v1/sr-oracle/capabilities")])
+
     def test_cache_only_reads_fresh_live_identity_before_compatible_identity(self) -> None:
         product_bindings = [
             dict(item) for item in sr_qualify._CACHE_IDENTITY_PRODUCT_BINDINGS
@@ -809,6 +836,50 @@ class SrQualificationTests(unittest.TestCase):
         self.assertEqual(output, b"\x01\x02")
         self.assertEqual(sum(path.endswith("/wait") for _, path in client.calls), 1)
         self.assertFalse(any(method == "GET" and "/jobs/" in path for method, path in client.calls))
+
+    def test_oracle_transport_waits_for_guard_and_preserves_request(self) -> None:
+        client = object.__new__(SrOracleHttpClient)
+        clock = [0.0]
+        sleeps = []
+        value = {"timeout_ms": 305000}
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        with patch.object(sr_qualify.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(sr_qualify.time, "sleep", side_effect=sleep), \
+                patch.object(client, "_request", side_effect=[
+                    sr_qualify._SrOracleTransportError("disconnected") for _ in range(5)
+                ] + [{"status": "completed"}]) as request:
+            result = client._request_idempotent("POST", "/jobs/retained/wait", value, timeout=315)
+        self.assertEqual(result, {"status": "completed"})
+        self.assertEqual(sleeps, [1, 2, 4, 5, 5])
+        self.assertEqual(request.call_count, 6)
+        for call in request.call_args_list:
+            self.assertEqual(call.args, ("POST", "/jobs/retained/wait", value))
+            self.assertIs(call.args[2], value)
+            self.assertGreater(call.kwargs["timeout"], 0)
+            self.assertLessEqual(call.kwargs["timeout"], 315)
+
+    def test_oracle_transport_recovery_expires_without_busy_retry(self) -> None:
+        client = object.__new__(SrOracleHttpClient)
+        clock = [0.0]
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        with patch.object(sr_qualify.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(sr_qualify.time, "sleep", side_effect=sleep), \
+                patch.object(client, "_request", side_effect=
+                    sr_qualify._SrOracleTransportError("disconnected")) as request:
+            with self.assertRaisesRegex(sr_qualify._SrOracleTransportError, "disconnected"):
+                client._request_idempotent("GET", "/capabilities")
+        self.assertEqual(clock[0], sr_qualify.SR_ORACLE_TRANSPORT_RECOVERY_SECONDS)
+        self.assertLess(request.call_count, 45)
+        self.assertTrue(all(0 < seconds <= 5 for seconds in sleeps))
 
     def test_oracle_job_wait_does_not_retry_protocol_failure(self) -> None:
         class Client(SrOracleHttpClient):

@@ -125,6 +125,13 @@ bool register_with_framework() {
 class NativeRefreshRecoveryTests(unittest.TestCase):
     @unittest.skipUnless(platform.machine() == 'aarch64' and shutil.which('gcc'),
                          'AArch64 compiler required')
+    def test_source_identity_ignores_comments_but_not_code_or_literals(self):
+        source = b'int f() { return 1; } // one\n/* two */ const char* s = "// k";\n'
+        self.assertEqual(refresh._code(source),
+                         refresh._code(source.replace(b'// one', b'// changed').replace(b'two', b'2')))
+        self.assertNotEqual(refresh._code(source), refresh._code(source.replace(b'return 1', b'return 2')))
+        self.assertNotEqual(refresh._code(source), refresh._code(source.replace(b'"// k"', b'"// j"')))
+
     def test_auxiliary_load_alignment_rejects_4k_and_accepts_16k(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

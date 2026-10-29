@@ -11,6 +11,33 @@ from tools.sr_storage_consolidate import deduplicate, merge_function_cache, shar
 
 
 class StorageConsolidationTests(unittest.TestCase):
+    def test_compressed_cache_merge_preserves_legacy_original_and_reads_new_envelope(self):
+        from armport.sr_work_cache import BoundedWorkCache, read_cache_bytes
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, current, third = (root/name for name in ('old', 'current', 'third'))
+            for path in (old, current, third):
+                path.mkdir()
+            key = 'a'*64
+            source = old/'accepted'/key[:2]/key
+            source.parent.mkdir(parents=True)
+            native_result = b'complete-native-event'*8192
+            source.write_bytes(native_result)
+            def store(path):
+                return BoundedWorkCache(path, reserve_bytes=0)
+            with patch('armport.sr_verify_fn.parse_function_output', return_value=SimpleNamespace(status=0)), \
+                 patch('armport.sr_work_cache.BoundedWorkCache', side_effect=store):
+                result = merge_function_cache(old, current, apply=True)
+                self.assertEqual(result['merged_entries'], 1)
+                target = current/'accepted'/key[:2]/key
+                self.assertLess(target.stat().st_size, len(native_result)//10)
+                self.assertEqual(read_cache_bytes(target), native_result)
+                self.assertEqual(source.read_bytes(), native_result)
+                self.assertEqual(result['archived_originals'], 1)
+                # A cache consisting of new compressed entries is mergeable too.
+                self.assertEqual(merge_function_cache(current, third, apply=True)['merged_entries'], 1)
+                self.assertEqual(read_cache_bytes(third/'accepted'/key[:2]/key), native_result)
+
     def test_only_identical_frozen_bytes_are_shared_and_repeat_is_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -31,6 +58,35 @@ class StorageConsolidationTests(unittest.TestCase):
             self.assertTrue(symlink.is_symlink())
             self.assertEqual(before, {p.name: p.read_bytes() for p in (first, second, distinct, log)})
             self.assertEqual(deduplicate([root], apply=True)['released_bytes'], 0)
+
+    def test_small_frozen_objects_share_only_when_requested(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); first, second = root/'emission-1', root/'emission-2'
+            for emission in (first, second):
+                (emission/'functions').mkdir(parents=True)
+                (emission/'functions'/'sr_f_1.o').write_bytes(b'o'*3000)
+                (emission/'functions'/'sr_f_1.s').write_bytes(b's'*100)
+            self.assertEqual(deduplicate([first, second], apply=False)['duplicate_files'], 0)
+            applied = deduplicate([first, second], apply=True, minimum_bytes=1)
+            self.assertEqual(applied['shared_files'], 2)
+            for name in ('sr_f_1.o', 'sr_f_1.s'):
+                self.assertEqual((first/'functions'/name).stat().st_ino,
+                                 (second/'functions'/name).stat().st_ino)
+            repeat = deduplicate([first, second], apply=True, minimum_bytes=1)
+            self.assertEqual((repeat['shared_files'], repeat['already_shared_files']), (0, 2))
+
+    def test_unstable_comparison_leaves_the_pair_unshared_and_continues(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ('a.o', 'b.o', 'c.so', 'd.so'):
+                (root/name).write_bytes((b'o' if name.endswith('.o') else b's')*5000)
+            unstable = lambda left, right: left.suffix != '.o'
+            with (patch('tools.sr_storage_consolidate.same_bytes', side_effect=unstable),
+                  patch('tools.sr_storage_consolidate.time.sleep')):
+                result = deduplicate([root], apply=True)
+            self.assertEqual((result['unverified_files'], result['shared_files']), (1, 1))
+            self.assertNotEqual((root/'a.o').stat().st_ino, (root/'b.o').stat().st_ino)
+            self.assertEqual((root/'c.so').stat().st_ino, (root/'d.so').stat().st_ino)
 
     def test_different_bytes_metadata_or_changing_writer_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:

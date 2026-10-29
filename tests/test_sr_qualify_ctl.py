@@ -14,6 +14,8 @@ from armport.sr_qualify_ctl import (
     _canonical_control_censuses,
     _instruction_crosses_page,
     _remaining_execution_seconds,
+    _self_loop,
+    _unconditional,
     control_host_pages,
     control_pages,
     shard_control_cases,
@@ -119,6 +121,21 @@ class SrControlQualificationTests(unittest.TestCase):
         ))
         self.assertTrue(_instruction_crosses_page(case))
         self.assertFalse(_instruction_crosses_page(_case(2)))
+
+    def test_self_loops_are_detected_and_only_unconditional_ones_are_static(self) -> None:
+        from armport.sr_template_core import TemplateContext
+        from armport.sr_templates_ctl import control_template
+
+        def classify(isa: str, encoding: str, pc: int = 0x10000000) -> tuple[bool, bool]:
+            instance = TemplateInstance(isa, bytes.fromhex(encoding), None,
+                                        {"base_mnemonic": "b"}, "lib.so")
+            template = control_template(instance, TemplateContext.create(1, guest_pc=pc))
+            return _self_loop(template, pc), _unconditional(instance)
+
+        self.assertEqual(classify("A32", "feffffea"), (True, True))     # b .
+        self.assertEqual(classify("A32", "feffff1a"), (True, False))    # bne . fails closed
+        self.assertEqual(classify("A32", "000000ea"), (False, True))    # b .+8
+        self.assertEqual(classify("T16", "fee7"), (True, True))         # b . (Thumb)
 
     def test_census_order_is_canonical_and_duplicate_library_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

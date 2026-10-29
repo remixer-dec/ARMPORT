@@ -38,6 +38,23 @@ class PerformancePipelineTests(unittest.TestCase):
             with self.assertRaisesRegex(InputError, 'construction configuration'):
                 validate_reused_construction(current, frozen)
 
+    def test_reused_artifact_rejects_old_frame_abi_despite_matching_config(self):
+        with patch.object(sys,'path',[str(Path('tools').resolve()),*sys.path]):
+            from tools.sr_fp_status_qualify import validate_reused_construction
+        from armport.sr_function import PRIVATE_CALL_FRAME_POLICY
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            config=dict(emissions=['emission-1','emission-2'],libraries=[dict(name='guest.so')])
+            for emission in config['emissions']:
+                path=root/emission/'guest.so';path.mkdir(parents=True)
+                (path/'emit-summary.json').write_text(json.dumps(dict(decision='PASS')))
+            with self.assertRaisesRegex(InputError,'FRAME_POLICY'):
+                validate_reused_construction(config,config,root)
+            for emission in config['emissions']:
+                (root/emission/'guest.so/emit-summary.json').write_text(json.dumps(dict(
+                    decision='PASS',private_call_frame_policy=PRIVATE_CALL_FRAME_POLICY)))
+            validate_reused_construction(config,config,root)
+
     def test_qualification_honors_configured_remote_worker_cap(self):
         with patch.object(sys, 'path', [str(Path('tools').resolve()), *sys.path]):
             from tools.sr_fp_status_qualify import build_function_run_settings
@@ -45,6 +62,7 @@ class PerformancePipelineTests(unittest.TestCase):
         settings = build_function_run_settings(dict(remote_workers=4, function_workers=8))
         self.assertEqual(settings['workers'], 4)
         self.assertEqual(settings['function_workers'], 8)
+        self.assertIsNone(settings['cache_max_mib'])
         self.assertEqual(build_function_run_settings(dict(workers=4))['workers'], 8)
         for value in (0, -1, True, 1.5):
             with self.subTest(value=value), self.assertRaisesRegex(InputError, 'positive integer'):
@@ -194,6 +212,9 @@ class PerformancePipelineTests(unittest.TestCase):
             self.assertEqual(construction['engine_lowering'], 'region-v2')
             self.assertEqual(construction['fp_status_liveness'], 'auto')
             self.assertEqual(construction['vfp_alignment'], 'host')
+            from armport.sr_guest_optimizations import OPTIMIZATIONS
+            self.assertEqual(set(construction['guest_optimizations']), OPTIMIZATIONS)
+            self.assertEqual(construction['guest_flag_boundary'], 'aapcs')
             self.assertEqual(construction['progress_through'], 'canary')
             self.assertEqual(construction['baseline_emission'], 'qualified')
             self.assertTrue(all(key not in construction for key in
@@ -210,3 +231,32 @@ class PerformancePipelineTests(unittest.TestCase):
             with self.assertRaisesRegex(InputError, 'two-emission'):
                 prepare(source, root/'candidate', 'canary')
             self.assertFalse((root/'candidate').exists())
+
+    def test_product_graph_optimizations_reach_all_libraries_and_allow_explicit_scope(self):
+        with patch.object(sys, 'path', [str(Path('tools').resolve()), *sys.path]):
+            from tools.sr_fp_status_batching_construct import guest_optimization_settings
+        from armport.sr_guest_optimizations import OPTIMIZATIONS
+        graph = json.loads((Path(__file__).resolve().parents[1] /
+            'src/armport/sr_pipeline_graphs/sr-product.json').read_text())
+        defaults = graph['vars']
+        config = dict(guest_optimizations=defaults['GUEST_OPTIMIZATIONS'],
+                      guest_flag_boundary=defaults['GUEST_FLAG_BOUNDARY'],
+                      guest_optimization_libraries=defaults['GUEST_OPTIMIZATION_LIBRARIES'])
+        for library in ('game.so', 'audio.so'):
+            self.assertEqual(set(guest_optimization_settings(config, library)['guest_optimizations']),
+                             OPTIMIZATIONS)
+        config['guest_optimization_libraries'] = ['game.so']
+        self.assertEqual(guest_optimization_settings(config, 'audio.so'), {})
+        self.assertTrue(guest_optimization_settings(config, 'game.so'))
+        config['guest_optimization_libraries'] = []
+        self.assertEqual(guest_optimization_settings(config, 'game.so'), {})
+
+    def test_preparing_an_explicit_ab_candidate_preserves_optimization_optouts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root/'source.json'
+            source.write_text(json.dumps(dict(libraries=[dict(name='game.so')],
+                emissions=['emission-1', 'emission-2'], guest_optimizations=[])))
+            config = prepare(source, root/'candidate', 'canary')
+            self.assertEqual(config['guest_optimizations'], [])
+            self.assertNotIn('guest_flag_boundary', config)

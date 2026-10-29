@@ -223,12 +223,23 @@ def executable_plan(pcs, lowering, *, enabled=True, cold_entry=None, prefix=(), 
     for index,(pc, body) in enumerate(zip(pcs,lowering.bodies)):
         body = tuple('adr x11, .Lpolicy' if s.startswith('adrp x11, :got:sr_rt_region_cache_enabled')
             else 'nop' if ':got_lo12:sr_rt_region_cache_enabled' in s else s for s in body)
-        lines.extend((f'.Lg_{pc.rva:08x}:',*body))
         if index==interrupt_after:
-            lines.extend(('brk #0x5350',f'.word 0x{0x10000000+pc.rva:08x}'))
+            probe=('brk #0x5350',f'.word 0x{0x10000000+pc.rva:08x}')
+            tail=1 if body and body[-1]==f'b .Lge_{pc.rva:08x}' else 0
+            at=len(body)-tail
+            body=(*body[:at],*probe,*body[at:])
+        lines.extend((f'.Lg_{pc.rva:08x}:',*body))
         lines.append(f'.Lge_{pc.rva:08x}:')
     lines.extend((*materialize_status('.Lfinal'),'b .Ldone'))
-    for i in sorted(lowering.cold_bodies): lines.extend(lowering.cold_bodies[i])
+    for i in sorted(lowering.cold_bodies):
+        body=lowering.cold_bodies[i]
+        if i==interrupt_after:
+            # Probe the same completed source PC on fallback as on the hot
+            # path. A wrap/alignment guard can legitimately choose cold code.
+            last=max(j for j,line in enumerate(body) if not line.endswith(':'))
+            at=last if body[last].startswith('b ') else last+1
+            body=(*body[:at],'brk #0x5350',f'.word 0x{0x10000000+pcs[i].rva:08x}',*body[at:])
+        lines.extend(body)
     lines.extend(('.Lpolicy:',f'.word {int(enabled)}','.Ldone:'))
     return assemble_template(TemplateResult(lines=tuple(lines)))
 
@@ -638,13 +649,31 @@ class OutlineDelivery(unittest.TestCase):
                                  [(o.outcome,o.fpscr,o.vectors) for o in expected])
 
     def test_production_emitter_binds_nonlocal_cold_signal_and_mod_maps(self):
+        self.check_production_maps(['vadd.f32 s3,s3,s3']*12+['nop'])
+
+    def test_write_through_production_maps_keep_native_patch_transactions(self):
+        source = []
+        for i in range(7):
+            source += [f'vldr s{4*i+1},[r4,#{4*i}]', *([f'vmov s30,s{4*i+1}']*3)]
+        self.check_production_maps(source+['vstr s30,[r5]'], write_through=True)
+
+    def test_unobserved_status_production_maps_retain_contract_and_cold_entries(self):
+        self.check_production_maps(['vadd.f32 s3,s3,s3']*12+['nop'],
+                                   unobserved=True, write_through=True)
+
+    def test_address_lifetimes_keep_production_patch_transactions(self):
+        source=['mov r1,r4']+[f'ldr r0,[r1,#{off}]' for off in range(0,128,4)]
+        source+=['mov r1,r5']+[f'ldr r0,[r1,#{off}]' for off in range(0,128,4)]
+        self.check_production_maps(source,address_lifetimes=True)
+
+    def check_production_maps(self, source, *, write_through=False, unobserved=False, address_lifetimes=False):
         from armport.sr_function import (EmitLibrary,_Function,_FunctionEmitter,_Pc,
                                          _Resolver,_attach_host_ranges)
         from armport.sr_contract import get_sr_contract
         from armport.sr_engine_observation import observation_records
         from tools.sr_mod_code_map import build_rows
         from armport.sr_engine_lowering import lowering_contract
-        pcs, results, decoded, _ = source_sequence(['vadd.f32 s3,s3,s3']*12+['nop'])
+        pcs, results, decoded, _ = source_sequence(source)
         function=_Function(0,'fixture','fixture',0x1000,'arm',
             [_Pc(p.rva,p.isa,p.size,p.encoding,None,'owned_packet') for p in pcs],
             [(0x1000,'arm','primary_function_entry')])
@@ -654,8 +683,19 @@ class OutlineDelivery(unittest.TestCase):
             encoding=p.encoding.hex(),it_cond=None),form_key=dict(base_mnemonic=decoded[p.rva].mnemonic))
             for p in pcs}
         emitted=_FunctionEmitter(resolver,function,census,product_registry(),get_sr_contract(),
-            engine_lowering_version='region-v2',fp_status_liveness=True).emit()
-        self.assertEqual(emitted.engine_counts['hot_routing_branches_removed'],13)
+            engine_lowering_version='region-v2',fp_status_liveness=True,
+            fp_status_unobserved=unobserved).emit()
+        if unobserved:
+            self.assertNotIn('mrs x11, fpsr', emitted.text)
+            self.assertTrue(all(r.get('fp_status_liveness') == 'unobserved-status'
+                for r in emitted.records if r['instruction'] == 'vadd'))
+        if address_lifetimes:
+            self.assertGreater(emitted.engine_counts.get('address_lifetime_partitions',0),0)
+            self.assertGreater(emitted.engine_counts['hot_routing_branches_removed'],len(pcs)//2)
+        else:
+            self.assertEqual(emitted.engine_counts['hot_routing_branches_removed'], len(pcs))
+        if write_through:
+            self.assertGreater(emitted.engine_counts.get('write_through_regions', 0), 0)
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             (root/'source.s').write_text(emitted.text)

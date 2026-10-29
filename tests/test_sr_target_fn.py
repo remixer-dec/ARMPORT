@@ -167,6 +167,46 @@ class SrFunctionTargetTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception,'unique and ordered'):
             self.runner.execute(raw,function_entry=host,intercepts=(binding,),native_entries=(entry,entry))
 
+    def test_resolved_native_thunk_executes_exact_helper_without_abstract_events(self):
+        from tools.sr_function_native_helper_canary import helper_batch
+        from tools.sr_function_dynamic_boundary_canary import boundary_fixture
+        stub = self._symbol('sr_target_fixture_function_stub')
+        for caller_thumb in (False, True):
+            for destination_thumb in (False, True):
+                batch = helper_batch(0, caller_thumb, destination_thumb, True, 'write')
+                raw = encode_function_batch(batch)
+                target = TARGET | int(destination_thumb)
+                helper = self._symbol('sr_target_fixture_native_helper_thumb' if destination_thumb
+                                      else 'sr_target_fixture_native_helper')
+                entry = SrTargetNativeEntry(helper, TARGET, 2 if destination_thumb else 1)
+                host = self._symbol(boundary_fixture(caller_thumb, True))
+                dynamic = SrTargetIntercept(stub, 0, 1, 0, dynamic_target=True)
+                expected = self.runner.execute(raw, function_entry=host,
+                    intercepts=(dynamic,), native_entries=(entry,))
+                binding = SrTargetIntercept(stub, TARGET, 1, target, native_thunk=True)
+                actual = self.runner.execute(raw, function_entry=host,
+                    intercepts=(binding,), native_entries=(entry,))
+                self.assertEqual((actual.status, actual.vector_runs), (0, 8))
+                self.assertEqual(replace(actual, elapsed_nanoseconds=0),
+                                 replace(expected, elapsed_nanoseconds=0))
+                self.assertEqual({tuple(e.kind for e in v.events) for v in actual.results},
+                                 {('return',)})
+                for entries in ((), (replace(entry, isa=1 if destination_thumb else 2),)):
+                    rejected = self.runner.execute(raw, function_entry=host,
+                        intercepts=(binding,), native_entries=entries)
+                    self.assertEqual((rejected.status, rejected.vector_runs), (1, 0))
+                with patch.object(self.runner, 'native_thunk_version', 0), self.assertRaisesRegex(
+                        Exception, 'rebuild runner'):
+                    self.runner.execute(raw, function_entry=host,
+                        intercepts=(binding,), native_entries=(entry,))
+        for options in (dict(kind=2), dict(dynamic_target=True), dict(patch_continuation=True),
+                        dict(resume_address=4), dict(target=TARGET+4)):
+            values = dict(host_address=stub, guest_address=TARGET, kind=1, target=TARGET,
+                          native_thunk=True)
+            values.update(options)
+            with self.subTest(options=options), self.assertRaisesRegex(Exception, 'native thunk'):
+                SrTargetIntercept(**values)
+
     def test_product_image_native_owner_set_patches_only_set_difference(self):
         image = SrProductFunctionImage(self.product_path,self.entries_path,self.runner)
         try:
@@ -178,6 +218,35 @@ class SrFunctionTargetTests(unittest.TestCase):
                 self.assertEqual(len(patches.call_args.args[0]),2)
         finally:
             image.restore()
+
+    def test_parent_interceptions_limit_child_patches_and_restore_all_bytes(self):
+        image = SrProductFunctionImage(self.product_path,self.entries_path,self.runner)
+        original = {item.host_address: ctypes.string_at(item.host_address, 4)
+                    for item in image.entries}
+        try:
+            image.prepare_interceptions()
+            with patch.object(self.runner,'patch_entries',wraps=self.runner.patch_entries) as patches:
+                image.prepare_interceptions()
+                patches.assert_not_called()
+                image.configure('fixture:call',native_owners=('fixture:tail',))
+                expected = sorted((item.host_address, True)
+                    for owner in ('fixture:call','fixture:tail')
+                    for item in image.entries_by_function[owner])
+                self.assertEqual(list(patches.call_args.args[0]), expected)
+            with self.assertRaisesRegex(Exception, 'function owner is absent'):
+                image.configure('fixture:absent')
+            image.prepare_interceptions()
+        finally:
+            image.restore()
+        self.assertEqual({address:ctypes.string_at(address, 4) for address in original}, original)
+
+    def test_image_symbol_lookup_does_not_retain_ctypes_functions(self):
+        image = SrProductFunctionImage(self.product_path,self.entries_path,self.runner)
+        symbol = image.entries[0].symbol
+        self.assertEqual(image.symbol_address(symbol), image.entries[0].host_address)
+        self.assertNotIn(symbol, vars(image.native_library))
+        with self.assertRaisesRegex(Exception, 'linked symbol is absent'):
+            image.symbol_address('sr_absent_fixture')
 
     def test_signal_unwind_restores_host_floating_environment_on_every_exit(self) -> None:
         from tools.sr_function_dynamic_boundary_canary import boundary_batch

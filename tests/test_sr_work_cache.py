@@ -7,7 +7,8 @@ import unittest
 from unittest.mock import patch
 
 from armport.errors import InputError
-from armport.sr_work_cache import BoundedWorkCache, work_environment_identity
+from armport.sr_work_cache import (BoundedWorkCache, work_environment_identities,
+                                   work_environment_identity, read_cache_bytes)
 
 
 def publish_parallel(root, ordinal):
@@ -15,7 +16,74 @@ def publish_parallel(root, ordinal):
     cache.publish(Path(root)/'accepted'/'aa'/f'entry-{ordinal}',bytes(3000))
 
 
+def serial_identity(paths):
+    """The original single-threaded algorithm the prefetching pass must match."""
+    import hashlib
+    import struct
+    digest = hashlib.sha256()
+    for label, path in sorted(paths.items()):
+        label_bytes = label.encode('utf8')
+        digest.update(struct.pack('<IQ', len(label_bytes), Path(path).stat().st_size))
+        digest.update(label_bytes)
+        digest.update(Path(path).read_bytes())
+    return digest.hexdigest()
+
+
 class SrWorkCacheTests(unittest.TestCase):
+    def test_default_unlimited_accepts_above_old_quota_and_compresses_losslessly(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            cache = BoundedWorkCache(root, reserve_bytes=0)
+            # The old durable accounting is preserved, including reservations.
+            cache._write_budget(512*1024**2)
+            path = root/'accepted'/'aa'/'result'
+            result = b'native-event-state'*8192
+            self.assertEqual(cache.publish(path, result), 'stored')
+            self.assertLess(path.stat().st_size, len(result)//10)
+            self.assertEqual(read_cache_bytes(path), result)
+            self.assertEqual(cache.snapshot()['capacity_policy'], 'unlimited')
+            self.assertIsNone(cache.snapshot()['max_bytes'])
+            self.assertGreater(cache.snapshot()['charged_bytes'], 512*1024**2)
+            original = path.read_bytes()
+            self.assertEqual(cache.publish(path, b'changed'), 'exists')
+            self.assertEqual(path.read_bytes(), original)
+            damaged = original[:-5]
+            path.write_bytes(damaged)
+            with self.assertRaisesRegex(InputError, 'bytes preserved'):
+                read_cache_bytes(path)
+            self.assertEqual(path.read_bytes(), damaged)
+
+    def test_storage_envelope_reads_legacy_and_rejects_expansion_and_length_mismatch(self):
+        import gzip
+        import struct
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw)/'entry'
+            path.write_bytes(b'legacy native result')
+            self.assertEqual(read_cache_bytes(path), b'legacy native result')
+            for size in (1, 100, 64*1024**2+1):
+                path.write_bytes(struct.pack('<8sQ', b'SRZOUT1\0', size)+gzip.compress(b'test'))
+                with self.assertRaisesRegex(InputError, 'bytes preserved'):
+                    read_cache_bytes(path)
+
+    def test_parallel_identities_match_serial_algorithm_from_one_pass(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            files = {}
+            for index in range(700):  # more than one prefetch window
+                files[f'input/f{index:04d}.s'] = root/f'f{index:04d}.s'
+                files[f'input/f{index:04d}.s'].write_bytes(b'x' * index)
+            large = root/'large.bin'  # streamed, not prefetched
+            large.write_bytes(bytes(range(256)) * (5 * 4096 + 7))
+            first = {**files, 'input/large': large, 'implementation/a.py': root/'f0001.s'}
+            second = {**files, 'input/large': large, 'implementation/b.py': root/'f0002.s'}
+            calls = []
+            identities = work_environment_identities(
+                (first, second), progress=lambda done, total, workers: calls.append((done, total)))
+            self.assertEqual(identities, [serial_identity(first), serial_identity(second)])
+            self.assertEqual(work_environment_identity(first), serial_identity(first))
+            self.assertEqual(calls[-1], (703, 703))
+            self.assertEqual([done for done, _ in calls], sorted(done for done, _ in calls))
+
     def test_quota_counts_existing_entries_and_never_deletes_them(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

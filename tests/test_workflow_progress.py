@@ -9,6 +9,35 @@ from armport.progress_reporting import ProgressReporter
 
 
 class WorkflowProgressTests(unittest.TestCase):
+    def test_phase_eta_survives_nested_workflows_and_parent_heartbeat(self):
+        events = []
+        class Response:
+            status = 200
+            def close(self): pass
+        def opener(request, **kwargs):
+            if request.data:
+                events.append(json.loads(request.data))
+            return Response()
+        reporter = ProgressReporter(opener=opener)
+        with tempfile.TemporaryDirectory() as directory, patch.dict('os.environ', {}, clear=True):
+            root = Path(directory)
+            parent = WorkflowProgress(root/'parent.json', campaign='pipeline',
+                stages=('survey','translation'), aggregate_progress=True, reporter=reporter)
+            with parent.stage('survey'):
+                child = WorkflowProgress(root/'child.json', campaign='survey',
+                    stages=('decode','census'), aggregate_progress=True,
+                    eta_scope='phase', reporter=reporter)
+                with child.stage('decode'):
+                    reporter.report(phase='discovery', progress=49.99, eta=7)
+                    self.assertEqual(events[-1]['eta'], 7)
+                    reporter.report(parent._latest(), _heartbeat=True,
+                                    _context_path=str(parent.path))
+                    self.assertLessEqual(events[-1]['eta'], 7)
+                    with WorkflowProgress(root/'leaf.json', campaign='leaf',
+                            stages=('work',), reporter=reporter).stage('work'):
+                        reporter.report(phase='new discovery pass', progress=49.99)
+                        self.assertEqual(events[-1]['eta'], 0)
+
     def workflow(self,directory):
         self.events=[]
         owner=self

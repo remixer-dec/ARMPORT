@@ -99,7 +99,12 @@ class ValuePartTests(unittest.TestCase):
         self.assertIn(".word 0x00012000", pop.value)
         post = _template("A32", "08f09de4", "ldr")  # ldr pc, [sp], #8
         self.assertEqual(post.value, (
-            "add x12, x28, w27, uxtw", "ldr w16, [x12]", "add w8, w27, #8", "mov w27, w8",
+            "add x12, x28, w27, uxtw",
+            "and x17, x12, #3",
+            "cbz x17, .Lsr_alignment_ok_00000001_00012000",
+            "brk #32800", ".word 0x00012000",
+            ".Lsr_alignment_ok_00000001_00012000:",
+            "ldr w16, [x12]", "add w8, w27, #8", "mov w27, w8",
         ))
 
     def test_branch_to_next_is_elided(self) -> None:
@@ -138,6 +143,22 @@ class BindingTests(unittest.TestCase):
                 self.assertEqual(result.lines, (f"brk #{SR_GUEST_UNDEFINED_BRK}",
                                                 ".word 0x14001000"))
                 self.assertIsNone(result.trap_code)
+
+    def test_spin_wait_hints_emit_host_hints(self) -> None:
+        registry = product_registry()
+        context = TemplateContext.create(1, guest_pc=0x1141A740)
+        for raw, family, lines in (
+            ("04f020e3", "sev", ("sev",)),
+            ("01f020e3", "yield", ("yield",)),
+            ("02f02003", "wfe", ("b.ne .Lsr_cond_skip_00000001", "wfe",
+                                 ".Lsr_cond_skip_00000001:")),  # wfeeq
+        ):
+            with self.subTest(family=family):
+                result = registry.emit(_instance("A32", raw, family), context)
+                self.assertIsNone(result.trap_code)
+                self.assertEqual(result.lines, lines)
+        wfi = registry.emit(_instance("A32", "03f020e3", "wfi"), context)
+        self.assertIsNotNone(wfi.trap_code)
 
     def test_other_coprocessors_and_mismatched_forms_fail_closed(self) -> None:
         registry = product_registry()
@@ -282,6 +303,7 @@ class NativeHarnessTests(unittest.TestCase):
     def test_pop_pc_loads_landing_values_and_faults(self) -> None:
         profile = SrMemoryVectorProfile(13, minimum_alignment=4)
         self.assertEqual(self._check("A32", "f08fbde8", "pop", memory_profile=profile), {3, 4})
+        self.assertEqual(self._check("A32", "08f09de4", "ldr", memory_profile=profile), {3, 4})
 
 
 class ProfileAndOracleContractTests(unittest.TestCase):

@@ -14,6 +14,29 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 class SrModPointerViewTests(unittest.TestCase):
+    def test_operator_return_provenance_excludes_closure_storage_but_keeps_native_returns(self):
+        from armport.sr_mod_object import nodes
+        def ref(key):
+            return dict(kind='DeclRefExpr', type=dict(qualType='void *'), referencedDecl=dict(id=key))
+        parameter = dict(kind='ParmVarDecl', id='argument', type=dict(qualType='void *'))
+        body = dict(kind='CompoundStmt', inner=[dict(kind='ReturnStmt', inner=[ref('argument')])])
+        method = dict(kind='CXXMethodDecl', id='operator', name='operator()', inner=[parameter, body])
+        closure = dict(kind='UnaryOperator', opcode='&', type=dict(qualType='Closure *'), inner=[ref('closure')])
+        call = dict(kind='CXXOperatorCallExpr', type=dict(qualType='void *'), inner=[
+            dict(kind='ImplicitCastExpr', inner=[dict(kind='DeclRefExpr', referencedDecl=dict(
+                id='operator', kind='CXXMethodDecl', type=dict(qualType='void *(void *)')))]),
+            closure, ref('guest')])
+        result = dict(kind='VarDecl', id='result', type=dict(qualType='void *'), inner=[call])
+        root = dict(inner=[method, result])
+        _, values = pointer_origins(list(nodes(root)), {'guest'})
+        self.assertEqual(values['result'], {'guest'})
+        body['inner'].append(dict(kind='ReturnStmt', inner=[closure]))
+        _, values = pointer_origins(list(nodes(root)), {'guest'})
+        self.assertEqual(values['result'], {'guest', 'native'})
+        root['inner'] = [result]  # Unknown operator body cannot establish a return origin.
+        origins, _ = pointer_origins(list(nodes(root)), {'guest'})
+        self.assertEqual(origins(call), {'unknown'})
+
     def test_local_return_summaries_reach_fixed_point_and_keep_unknown_returns(self):
         def ref(key): return dict(kind='DeclRefExpr', type=dict(qualType='void **'), referencedDecl=dict(id=key))
         def call(key, value):
@@ -80,6 +103,23 @@ class SrModPointerViewTests(unittest.TestCase):
             with self.assertRaisesRegex(ModObjectError,'COMPILER_GUEST_SLOT_ALIAS_REQUIRED'):
                 plan_pointer_views(source,root,'unit.cpp',{'object'}, {})
 
+    def test_const_alias_byte_accessor_preserves_primary_template_and_cv(self):
+        source,root,primary=self.accessor_fixture('read_slot','Value')
+        primary['type']['qualType']='const Value &(void *, unsigned int)'
+        cast=primary['inner'][-1]['inner'][0]['inner'][0]['inner'][0]
+        cast['type']['qualType']='const Value *'
+        cast['inner'][0]['inner'][0]['type']['qualType']='const std::uint8_t *'
+        accessors,casts=field_accessors(root)
+        self.assertEqual(accessors['instance'],'void *const * const')
+        self.assertIn('cast',casts)
+        edits,_,_=plan_pointer_views(source,root,'unit.cpp',{'object'}, {})
+        result=source
+        for a,b,data in sorted(edits,reverse=True): result=result[:a]+data+result[b:]
+        self.assertTrue(result.startswith(source[:source.index(b'void use')]))
+        self.assertIn(b'guest_field<void *const * const>(object, 4)',result)
+        primary['type']['qualType']='Value &(void *, unsigned int)'
+        self.assertNotIn('instance',field_accessors(root)[0])
+
     def test_recursive_types_preserve_every_cv_level_and_reject_native_width_leaves(self):
         self.assertEqual(stored_type('void **const *'), 'sr_mod::GuestPointer<const sr_mod::GuestPointer<sr_mod::GuestPointer<void>>>')
         self.assertEqual(stored_type('const unsigned int *volatile *'), 'sr_mod::GuestPointer<volatile sr_mod::GuestPointer<const unsigned int>>')
@@ -95,9 +135,14 @@ class SrModPointerViewTests(unittest.TestCase):
         edits, _, contract = plan_pointer_views(source,root,'unit.cpp',set(),{})
         self.assertEqual(contract['guest_field_accessors'],1)
         self.assertTrue(any(b'guest_field<' in data for _,_,data in edits))
-        # A typed native record/unknown buffer cannot acquire byte provenance.
-        root['inner'][-1]['inner'][0]['inner'][1]['type']['qualType']='NativeRecord *'
+        # A typed record buffer cannot acquire byte provenance; an unknown one is
+        # a checked game read, and only proven native storage keeps native width.
+        argument=root['inner'][-1]['inner'][0]['inner'][1]
+        argument['type']['qualType']='NativeRecord *'
+        self.assertEqual(plan_pointer_views(source,root,'unit.cpp',set(),{})[2]['guest_field_accessors'],1)
+        root['inner'][-1]['inner'][0]['inner'][1]=self.native_address()
         self.assertEqual(plan_pointer_views(source,root,'unit.cpp',set(),{})[2]['guest_field_accessors'],0)
+        root['inner'][-1]['inner'][0]['inner'][1]=argument
         cast=primary['inner'][-1]['inner'][0]['inner'][0]['inner'][0]['inner'][0]['inner'][0]
         primary['inner'][0]['type']['qualType']='const void *'
         base=cast['inner'][0]
@@ -133,17 +178,26 @@ class SrModPointerViewTests(unittest.TestCase):
         for a,b,value in sorted(edits,reverse=True):result=result[:a]+value+result[b:]
         self.assertIn(b'struct Cache { sr_mod::GuestPointer<sr_mod::GuestPointer<void>> entry;',result)
         field_reference=dict(kind='MemberExpr',referencedMemberDecl='entry',type=dict(qualType='void **'))
-        for mutation in ('assignment','address','reference','nontrivial'):
+        for mutation in ('unknown_assignment','address','reference','native_assignment','nontrivial'):
             import copy
             changed=copy.deepcopy(root)
-            if mutation=='assignment':
+            if mutation=='unknown_assignment':
                 changed['inner'].append(dict(kind='BinaryOperator',opcode='=',inner=[field_reference,dict(kind='CallExpr',type=dict(qualType='void **'))]))
+            elif mutation=='native_assignment':
+                changed['inner'].append(dict(kind='BinaryOperator',opcode='=',inner=[field_reference,self.native_address()]))
             elif mutation=='address': changed['inner'].append(dict(kind='UnaryOperator',opcode='&',inner=[field_reference]))
             elif mutation=='reference':
                 changed['inner'].append(dict(kind='CallExpr',inner=[dict(kind='DeclRefExpr',referencedDecl=dict(kind='FunctionDecl',id='mutator',type=dict(qualType='void (void **&)'))),field_reference]))
             else: changed['inner'][-2]['definitionData']['isPOD']=False
-            with self.subTest(mutation=mutation),self.assertRaisesRegex(ModObjectError,'MIXED_NATIVE_FIELD_INPUTS|NONTRIVIAL_NATIVE_GUEST_VIEW_RECORD'):
-                plan_pointer_views(source,changed,'unit.cpp',{'argument'}, {})
+            with self.subTest(mutation=mutation):
+                if mutation in ('native_assignment','nontrivial'):
+                    with self.assertRaisesRegex(ModObjectError,'MIXED_NATIVE_FIELD_INPUTS|NONTRIVIAL_NATIVE_GUEST_VIEW_RECORD'):
+                        plan_pointer_views(source,changed,'unit.cpp',{'argument'}, {})
+                else:
+                    # Unknown writers keep the checked guest slot type.
+                    edits,_,_=plan_pointer_views(source,changed,'unit.cpp',{'argument'}, {})
+                    self.assertTrue(any(b'sr_mod::GuestPointer<sr_mod::GuestPointer<void>> entry' in data or
+                                        data==b'sr_mod::GuestPointer<sr_mod::GuestPointer<void>> ' for _,_,data in edits))
         cache=dict(kind='DeclRefExpr',type=dict(qualType='builtin::unit::Cache'),referencedDecl=dict(id='cache'))
         address=dict(kind='UnaryOperator',opcode='&',inner=[cache])
         for exposure in ('address','sdk'):
@@ -154,7 +208,13 @@ class SrModPointerViewTests(unittest.TestCase):
                 plan_pointer_views(source,changed,'unit.cpp',{'argument'}, {})
 
     @staticmethod
-    def fixture(name, mixed=False):
+    def native_address(name='storage'):
+        # Addressing owned storage is the compiler-proven native origin.
+        return dict(kind='UnaryOperator',opcode='&',type=dict(qualType='int *'),
+                    inner=[dict(kind='DeclRefExpr',referencedDecl=dict(id=name),type=dict(qualType='int'))])
+
+    @classmethod
+    def fixture(cls, name, mixed=None):
         source = ('void f(void* '+name+') { auto** cursor = reinterpret_cast<void**>('+name+'); }').encode()
         def ranged(kind, text, **kwargs):
             begin = source.index(text.encode())
@@ -166,9 +226,18 @@ class SrModPointerViewTests(unittest.TestCase):
                           loc=dict(offset=source.index(b'cursor')),type=dict(qualType='void **'),inner=[cast])
         children = [dict(kind='ParmVarDecl',id='argument',type=dict(qualType='void *')),variable]
         if mixed:
-            children.append(dict(kind='BinaryOperator',opcode='=',inner=[dict(kind='DeclRefExpr',referencedDecl=dict(id='argument'),type=dict(qualType='void *')),
-                            dict(kind='CallExpr',type=dict(qualType='void *'),inner=[dict(kind='DeclRefExpr',referencedDecl=dict(id='native_allocator',kind='FunctionDecl'))])]))
+            value = cls.native_address() if mixed == 'native' else \
+                dict(kind='CallExpr',type=dict(qualType='void *'),inner=[dict(kind='DeclRefExpr',referencedDecl=dict(id='allocator',kind='FunctionDecl'))])
+            children.append(dict(kind='BinaryOperator',opcode='=',inner=[dict(kind='DeclRefExpr',referencedDecl=dict(id='argument'),type=dict(qualType='void *')),value]))
         return source, dict(inner=children)
+
+    def assert_checked_guest_view(self, source, root, seeds):
+        # Unknown origins are game memory by contract (2026-10-10 policy):
+        # the view is admitted and GuestPointer aborts on a non-game address.
+        edits, handled, contract = plan_pointer_views(source,root,'unit.cpp',seeds,{})
+        self.assertEqual(handled, {'cast'})
+        self.assertEqual(contract['guest_pointer_views'],1)
+        self.assertTrue(any(b'guest_view_cast<sr_mod::GuestPointer<void>>' in data for _,_,data in edits))
 
     def test_compiler_ranges_generalize_names_and_reject_mixed_origins(self):
         for name in ('object', 'entirely_different_argument'):
@@ -180,11 +249,13 @@ class SrModPointerViewTests(unittest.TestCase):
             self.assertIn(('guest_view_cast<sr_mod::GuestPointer<void>>('+name+')').encode(),view)
             self.assertEqual(handled, {'cast'})
             self.assertEqual(contract['guest_pointer_views'],1)
-            source, root = self.fixture(name,True)
+            source, root = self.fixture(name,'unknown')
+            self.assert_checked_guest_view(source, root, {'argument'})
+            source, root = self.fixture(name,'native')
             with self.assertRaisesRegex(ModObjectError,'MIXED_GUEST_POINTER_INPUTS'):
                 plan_pointer_views(source,root,'unit.cpp',{'argument'}, {})
 
-    def test_address_exposure_and_reference_mutation_reject_guest_admission(self):
+    def test_address_exposure_and_reference_mutation_keep_unknown_evidence(self):
         for mutation in ('address', 'reference'):
             source, root = self.fixture('object')
             reference = dict(kind='DeclRefExpr',referencedDecl=dict(id='argument'),type=dict(qualType='void *'))
@@ -193,8 +264,10 @@ class SrModPointerViewTests(unittest.TestCase):
             else:
                 root['inner'].append(dict(kind='CallExpr',inner=[
                     dict(kind='DeclRefExpr',referencedDecl=dict(kind='FunctionDecl',id='mutator',type=dict(qualType='void (void *&)'))),reference]))
-            with self.subTest(mutation=mutation), self.assertRaisesRegex(ModObjectError,'MIXED_GUEST_POINTER_INPUTS'):
-                plan_pointer_views(source,root,'unit.cpp',{'argument'}, {})
+            with self.subTest(mutation=mutation):
+                from armport.sr_mod_object import nodes
+                self.assertEqual(pointer_origins(list(nodes(root)),{'argument'})[1]['argument'],{'guest','unknown'})
+                self.assert_checked_guest_view(source, root, {'argument'})
 
     def test_desugared_resource_or_unknown_slot_alias_does_not_become_a_data_pointer(self):
         for alias in ('EGLDisplay *', 'UnqualifiedSlotAlias'):
@@ -240,7 +313,7 @@ class SrModPointerViewTests(unittest.TestCase):
                 plan_pointer_views(source,root,'unit.cpp',{'object'},abi)
 
     def test_all_helper_callers_and_escaping_addresses_are_required_for_admission(self):
-        for unsafe in ('unknown_caller','escape'):
+        for unsafe in ('unknown_caller','escape','native_caller'):
             source,root=self.fixture('object')
             parameter=root['inner'].pop(0)
             function=dict(kind='FunctionDecl',id='helper',type=dict(qualType='void (void *)'),inner=[parameter,root['inner'].pop()])
@@ -250,10 +323,19 @@ class SrModPointerViewTests(unittest.TestCase):
             plan_pointer_views(source,root,'unit.cpp',{'seed'}, {})
             if unsafe=='unknown_caller':
                 root['inner'].append(call(dict(kind='CallExpr',type=dict(qualType='void *'))))
-            else:
+            elif unsafe=='escape':
                 root['inner'].append(dict(kind='DeclRefExpr',referencedDecl=dict(kind='FunctionDecl',id='helper')))
-            with self.subTest(unsafe=unsafe),self.assertRaisesRegex(ModObjectError,'MIXED_GUEST_POINTER_INPUTS'):
-                plan_pointer_views(source,root,'unit.cpp',{'seed'}, {})
+            else:
+                root['inner'].append(call(self.native_address()))
+            with self.subTest(unsafe=unsafe):
+                from armport.sr_mod_object import nodes
+                expected={'guest','native'} if unsafe=='native_caller' else {'guest','unknown'}
+                self.assertEqual(pointer_origins(list(nodes(root)),{'seed'})[1]['argument'],expected)
+                if unsafe=='native_caller':
+                    with self.assertRaisesRegex(ModObjectError,'MIXED_GUEST_POINTER_INPUTS'):
+                        plan_pointer_views(source,root,'unit.cpp',{'seed'}, {})
+                else:
+                    self.assert_checked_guest_view(source, root, {'seed'})
 
     @unittest.skipUnless(shutil.which('g++'), 'requires C++ compiler')
     def test_native_views_match_arm32_bytes_and_reject_invalid_access(self):

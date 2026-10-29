@@ -4,8 +4,10 @@ import shutil
 import gzip
 import json
 import subprocess
+import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from armport.errors import InputError
@@ -23,6 +25,19 @@ APK = ROOT / "armport-workspace/inputs/mnb_noobb_3.1-5ec62d1760c8.apk"
 
 
 class SrNativeProductTests(unittest.TestCase):
+    def test_cli_defaults_enable_optimizations_and_explicit_optouts_work(self):
+        from tools.sr_native_product import main
+        argv = ['native-product', '--link-kit', 'base', '--thunk-kit', 'thunks',
+                '--ledger', 'ledger', '--apk', 'apk', '--output', 'output']
+        result = dict(decision='GENERATED', marshal_slots=1, reverse_exports=1,
+                      jni_slots=1, jni_natives=1)
+        for flags, expected in (([], True), (['--no-libm-intrinsics', '--no-fast-validation'], False)):
+            with self.subTest(flags=flags), patch('sys.argv', argv+flags), \
+                    patch('tools.sr_native_product.integrate_native_product', return_value=result) as integrate:
+                self.assertEqual(main(), 0)
+                self.assertEqual(integrate.call_args.kwargs['math_intrinsics'], expected)
+                self.assertEqual(integrate.call_args.kwargs['fast_validation'], expected)
+
     def test_current_runtime_inventory_compiles_fp_observation_entry(self):
         with tempfile.TemporaryDirectory(prefix="sr-runtime-inventory-") as temporary:
             root = Path(temporary)
@@ -39,12 +54,50 @@ class SrNativeProductTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             # Compile consumers only against staged headers. A source-tree
             # include directory would conceal an incomplete publication kit.
-            for source in ('sr_hle_core.c', 'sr_marshal_bridge.c'):
+            for source in ('sr_hle_core.c', 'sr_marshal_bridge.c', 'sr_marshal_gl.c'):
                 result = subprocess.run(['gcc', '-std=c11', '-D_GNU_SOURCE', '-O2',
                     '-Wall', '-Wextra', '-Werror', '-I', str(root/'include'), '-c',
                     str(root/'runtime'/source), '-o', str(root/(source+'.o'))],
                     capture_output=True, text=True, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_source_overlay_adds_new_owner_without_rewriting_frozen_baseline(self):
+        with tempfile.TemporaryDirectory(prefix='sr-source-addition-') as temporary:
+            root = Path(temporary)
+            baseline, overlay = root/'baseline.tar', root/'overlay.tar'
+            inventory = native_source_inventory(ROOT)
+            introduced = 'runtime/sr_marshal_gl.c'
+            with tarfile.open(baseline, 'w') as archive:
+                for name, path in inventory.items():
+                    if name != introduced:
+                        archive.add(path, arcname=name)
+            frozen = baseline.read_bytes()
+            command = ['python3', 'tools/sr_native_source_overlay.py', '--baseline', str(baseline)]
+            rejected = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn('stale=1 added=1', rejected.stdout)
+            prepared = subprocess.run(command + ['--output', str(overlay)], capture_output=True, text=True)
+            self.assertEqual(prepared.returncode, 0, prepared.stderr)
+            self.assertEqual(baseline.read_bytes(), frozen)
+            with tarfile.open(overlay) as archive:
+                self.assertEqual(archive.getnames(), [introduced])
+                self.assertEqual(archive.extractfile(introduced).read(), inventory[introduced].read_bytes())
+            combined = root/'combined.tar'
+            with tarfile.open(baseline) as old, tarfile.open(overlay) as new, tarfile.open(combined, 'w') as current:
+                for archive in (old, new):
+                    for member in archive:
+                        current.addfile(member, archive.extractfile(member))
+            audited = subprocess.run(command[:-1] + [str(combined)], capture_output=True, text=True)
+            self.assertEqual(audited.returncode, 0, audited.stderr)
+            self.assertIn('native_sources=CURRENT', audited.stdout)
+            invalid = root/'invalid.tar'
+            with tarfile.open(invalid, 'w') as archive:
+                member = tarfile.TarInfo(introduced)
+                member.type = tarfile.DIRTYPE
+                archive.addfile(member)
+            malformed = subprocess.run(command[:-1] + [str(invalid)], capture_output=True, text=True)
+            self.assertNotEqual(malformed.returncode, 0)
+            self.assertIn('NATIVE_SOURCE_BASELINE_NOT_FILE', malformed.stderr)
 
     def test_explicit_configuration_rejects_unsupported_or_diagnostic_product_mix(self):
         missing = Path('/missing-configuration-fixture')
@@ -174,6 +227,11 @@ class SrNativeProductTests(unittest.TestCase):
             self.assertIn("sr_marshal_hostcall_ALooper_pollAll", calls)
             self.assertIn("sr_rt_marshal_pointer_slot_out", calls)
             manifest = read_json(output / "manifest.json")
+            self.assertEqual(manifest['libm_intrinsics'], 'guarded-provider-body-v1')
+            self.assertEqual(manifest['boundary_validation'], 'acquire-granule-and-stack-block-v1')
+            math_assembly = (output / 'libraries/libMBExpMobile_so/sr_thunks.S').read_text()
+            self.assertIn('sr_math_slot_sqrtf', math_assembly)
+            self.assertIn('fsqrt s0, s0', math_assembly)
             owner = next(r for r in manifest["product"]["libraries"] if r["name"] == manifest["product"]["runtime_owner"])
             self.assertLessEqual({"EGL", "GLESv2", "log"}, set(owner["android_libraries"]))
             self.assertEqual(manifest["artifact_identity"], _tree_identity(output, exclude=("manifest.json",)))

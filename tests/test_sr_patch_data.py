@@ -124,9 +124,9 @@ class SrPatchLiteralBindingTests(unittest.TestCase):
                    "tables": {library: {**table, "artifact_identity": stable_digest(table)}}})
         pointers = {0x3500 + 16: 0x3300, 0x3500 + 80: 0x3400, 0x3400: 0x3200, 0x3408: address}
         table_bytes = bytearray(88)
-        table_bytes[:4] = (2).to_bytes(4, "little")
+        table_bytes[:4] = (3).to_bytes(4, "little")
         table_bytes[72:76] = (1).to_bytes(4, "little")
-        descriptor = bytearray(64)
+        descriptor = bytearray(72)
         descriptor[16:20] = len(image.rstrip(b"\0")).to_bytes(4, "little")
         descriptor[20:24] = guest_base.to_bytes(4, "little")
         descriptor[24:28] = (16).to_bytes(4, "little")

@@ -10,7 +10,7 @@ from armport.errors import InputError
 from armport.io import write_json, write_gzip_jsonl
 from tools.sr_range_optimizer_f_tier import (baseline_rows,map_index,render,validate_sources,
     validate_closure_witness,closure_evidence,validate_component_sources,write_closure_request,
-    current_closure_forms,validate_owned_pc_scope,validate_owned_cache)
+    current_closure_forms,validate_owned_pc_scope,validate_owned_cache,accepted_source_evidence)
 from armport.sr_function import product_registry,template_identity_hash
 from armport.sr_f_tier import _qualified_encoding,_product_emission
 from armport.sr_template_core import TemplateInstance
@@ -18,6 +18,56 @@ from armport.io import stable_digest
 
 
 class RangeOptimizerFTierTests(unittest.TestCase):
+    def test_published_delta_requires_its_bound_source_ledger_and_current_bytes(self):
+        from armport.io import sha256_file
+        registry=product_registry();form=dict(base_mnemonic='add')
+        instance=TemplateInstance('A32',bytes.fromhex('010080e0'),None,form,'libfmodex.so')
+        guest=0x14001000;result,_=_product_emission(instance,guest,registry)
+        encoded=_qualified_encoding(instance,guest,registry,{})
+        row=dict(library='libfmodex.so',rva=0x1000,isa='A32',size=4,status='qualified',tier='F',
+            instance=dict(isa='A32',encoding='010080e0',it_cond=None),qualification_family='a5',
+            qualification_template_hash='accepted-contract',vector_count=64,
+            template_hash=template_identity_hash(result,guest),qualified_bytes=encoded[0].hex(),byte_mask=encoded[1].hex())
+        record={k:row[k] for k in ('instance','status','vector_count')}
+        record.update(template_hash='accepted-contract',device_result_digest='a'*64,host_result_digest='a'*64)
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);ledger=dict(forms=[dict(form_key=form,instances=[record])])
+            ledger['form_ledger_id']=stable_digest(ledger);write_json(root/'ledger.json',ledger)
+            write_gzip_jsonl(root/'sr-f-tier-exact-pcs.jsonl.gz',[row])
+            summary=dict(decision='PASS',schema='sr_o2_f_tier_delta_publication_v1',
+                candidate_ledger_identity=ledger['form_ledger_id'],artifacts=dict(
+                    exact_pc_sha256=sha256_file(root/'sr-f-tier-exact-pcs.jsonl.gz')))
+            def publish_summary():
+                summary.pop('report_id',None);summary['report_id']=stable_digest(summary)
+                write_json(root/'sr-a9-summary.json',summary)
+            publish_summary();candidate=dict(library='libfmodex.so',isa='A32',encoding='010080e0',it_cond=None)
+            evidence,_=accepted_source_evidence(root,root/'ledger.json',{1:candidate},registry)
+            self.assertEqual(len(evidence),1)
+            with self.assertRaisesRegex(InputError,'execution contract differs'):
+                accepted_source_evidence(root,root/'ledger.json',{1:candidate},registry,
+                    expected_contract=dict(execution_semantics_version=999))
+            primary=root/'primary';primary.mkdir();empty=dict(forms=[])
+            empty['form_ledger_id']=stable_digest(empty);write_json(primary/'form-ledger.json',empty)
+            write_gzip_jsonl(primary/'sr-f-tier-exact-pcs.jsonl.gz',[row])
+            inherited=dict(artifacts=dict(form_ledger_id=empty['form_ledger_id']),source_evidence=[
+                dict(f_tier=str(root),ledger=str(root/'ledger.json'))])
+            self.assertEqual(len(closure_evidence(primary,inherited,{1:candidate},registry,{})),1)
+            write_gzip_jsonl(primary/'sr-f-tier-exact-pcs.jsonl.gz',[{**row,'qualified_bytes':'00000000'}])
+            self.assertEqual(len(closure_evidence(primary,inherited,{1:candidate},registry,{})),1)
+            write_gzip_jsonl(primary/'sr-f-tier-exact-pcs.jsonl.gz',[{**row,'qualification_template_hash':'foreign'}])
+            with self.assertRaisesRegex(InputError,'qualification differs'):
+                closure_evidence(primary,inherited,{1:candidate},registry,{})
+            summary['candidate_ledger_identity']='foreign';publish_summary()
+            with self.assertRaisesRegex(InputError,'ledger binding'):
+                accepted_source_evidence(root,root/'ledger.json',{1:candidate},registry)
+            summary['candidate_ledger_identity']=ledger['form_ledger_id'];publish_summary()
+            write_gzip_jsonl(root/'sr-f-tier-exact-pcs.jsonl.gz',[{**row,'qualified_bytes':'00000000'}])
+            with self.assertRaisesRegex(InputError,'artifact changed'):
+                accepted_source_evidence(root,root/'ledger.json',{1:candidate},registry)
+            summary['artifacts']['exact_pc_sha256']=sha256_file(root/'sr-f-tier-exact-pcs.jsonl.gz');publish_summary()
+            evidence,_=accepted_source_evidence(root,root/'ledger.json',{1:candidate},registry)
+            self.assertEqual(evidence,{})
+
     def test_owned_extension_requires_the_whole_static_product_pc_scope(self):
         row={'library':'libfmodex.so','rva':0x1000,'isa':'A32','size':4,
              'encoding':'ffffffea','it_cond':None,'guest_pc':0x14001000,
@@ -128,6 +178,11 @@ class RangeOptimizerFTierTests(unittest.TestCase):
         qualified['template_hash']='accepted-contract'
         evidence=validate_closure_witness(row,form,qualified,registry,{})
         self.assertEqual(evidence.instance,instance)
+        custom_row={**row,'library':'product.so'}
+        custom_contract={**qualified,'library':'product.so'}
+        custom=validate_closure_witness(custom_row,form,custom_contract,registry,{},
+                                       image_bases={'product.so':0x14000000})
+        self.assertEqual(custom.instance.library,'product.so')
         for changes in ({'status':'trap'},{'vector_count':0},{'qualified_bytes':'1f2003d5'},
                         {'qualification_template_hash':'another'},{'template_hash':'another'},
                         {'tier':None}):
@@ -141,6 +196,16 @@ class RangeOptimizerFTierTests(unittest.TestCase):
             summary={'artifacts':{'form_ledger_id':ledger['form_ledger_id']}}
             candidate={'library':'libfmodex.so','isa':'A32','encoding':'010080e0','it_cond':None}
             self.assertEqual(len(closure_evidence(root,summary,{1:candidate},registry,{})),1)
+            stale={**row,'qualified_bytes':'00000000'}
+            write_gzip_jsonl(root/'sr-f-tier-exact-pcs.jsonl.gz',[stale,row])
+            self.assertEqual(len(closure_evidence(root,summary,{1:candidate},registry,{})),1)
+            write_gzip_jsonl(root/'sr-f-tier-exact-pcs.jsonl.gz',[stale])
+            with self.assertRaisesRegex(InputError,'lack validated source contracts'):
+                closure_evidence(root,summary,{1:candidate},registry,{})
+            write_gzip_jsonl(root/'sr-f-tier-exact-pcs.jsonl.gz',[
+                {**stale,'qualification_template_hash':'foreign'},row])
+            with self.assertRaisesRegex(InputError,'qualification differs'):
+                closure_evidence(root,summary,{1:candidate},registry,{})
             ledger['forms'][0]['instances'][0]['status']='trap';write_json(root/'form-ledger.json',ledger)
             with self.assertRaisesRegex(InputError,'content identity'):
                 closure_evidence(root,summary,{1:candidate},registry,{})

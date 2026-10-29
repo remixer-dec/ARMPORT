@@ -17,7 +17,7 @@ from armport.sr_verify_struct import (
     _load_f_tier,
     _missing_f_tier_disposition,
     _qualified_bytes_match,
-    _s_tier_exact_records,
+    _ExactPcLedger,
     _audit_binding_object_bytes,
     _product_body_lines,
     _local_literal_relocation,
@@ -73,6 +73,52 @@ class SrStructuralVerifierTests(unittest.TestCase):
                                                require_product_bindings=True)
                 self.assertEqual(v.total == 0, valid)
                 self.assertEqual(0x1000 in verified, valid)
+
+    def test_stack_return_binding_distinguishes_preserved_and_rewritten_bodies(self):
+        for start, word in ((0x1200, 0xe8bd80f0), (0x2600, 0x08bd81f0)):
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                owner, guarded, *_ = self._product_fixture(root, start, [word], {start})
+                owner, rewritten, *_ = self._product_fixture(
+                    root, start, [word], {start}, engine_lowering_version='region-v2',
+                    guest_facts={'stack_alignment': True})
+                self.assertNotEqual(guarded.text, rewritten.text)
+                for records, source, enabled, valid in (
+                        (guarded.records, guarded.text, True, True),
+                        (rewritten.records, rewritten.text, True, True),
+                        (guarded.records, rewritten.text, True, False),
+                        (rewritten.records, guarded.text, True, False),
+                        (rewritten.records, rewritten.text, False, False)):
+                    with self.subTest(start=start, enabled=enabled, valid=valid):
+                        violations = _Violations()
+                        verified = _audit_transfer_rules(
+                            owner, records, source, violations,
+                            require_product_bindings=True, stack_alignment=enabled)
+                        self.assertEqual(violations.total == 0, valid, violations.first)
+                        self.assertEqual(start in verified, valid)
+
+    def test_stack_rewrite_annotation_cannot_remove_non_sp_return_guard(self):
+        from armport.sr_contract import get_sr_contract
+        from armport.sr_guest_optimizations import STACK_RULE
+        from armport.sr_memory_alignment import memory_alignment_guard
+        from armport.sr_template_core import TemplateContext
+        with tempfile.TemporaryDirectory() as temporary:
+            start = 0x1800
+            owner, emitted, *_ = self._product_fixture(
+                Path(temporary), start, [0xe8b48020], {start},  # ldmia r4!, {r5, pc}
+                engine_lowering_version='region-v2', guest_facts={'stack_alignment': True})
+            guest = 0x10000000 + start
+            guard = memory_alignment_guard(4, TemplateContext(guest, get_sr_contract(), guest_pc=guest))
+            guarded = '\n'.join(guard) + '\n'
+            self.assertIn(guarded, emitted.text)
+            records = [{**row, 'engine_lowering': {
+                'version': 'region-v2', 'rules': [STACK_RULE]}} for row in emitted.records]
+            violations = _Violations()
+            verified = _audit_transfer_rules(
+                owner, records, emitted.text.replace(guarded, ''), violations,
+                require_product_bindings=True, stack_alignment=True)
+            self.assertGreater(violations.total, 0)
+            self.assertNotIn(start, verified)
 
     def test_compact_dispatch_requires_entire_guard_and_ordered_table(self):
         from armport.sr_jump_tables import balanced_jump_dispatch
@@ -321,7 +367,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
                         root, root, {owner.function_id:owner}, None,
                         _InstructionMapContract('embedded', None), {owner.function_id:entries},
                         {row['symbol'] for row in entries}, {}, {'version':'region-v2'},
-                        False, None, proof, None)
+                        False, None, proof, None, False)
                     return _verify_structural_function((emitted.symbol, records), context)
                 checked = audit(emitted.records, {'decision':'PROVED'})
                 self.assertEqual(checked[0].total, 0, checked[0].first)
@@ -355,7 +401,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
                     root, root, {owner.function_id:owner}, None,
                     _InstructionMapContract('embedded', None), {owner.function_id:entries},
                     {row['symbol'] for row in entries}, {}, {'version':'region-v2'},
-                    False, None, proof, None)
+                    False, None, proof, None, False)
                 checked = _verify_structural_function((emitted.symbol, emitted.records), context)
                 if proof['decision'] == 'PROVED':
                     self.assertEqual(checked[0].total, 0, checked[0].first)
@@ -384,7 +430,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
                 context = (SimpleNamespace(name='fixture',image_base=0x10000000),root,root,
                     {owner.function_id:owner},None,_InstructionMapContract('embedded',None),
                     {owner.function_id:entries},{row['symbol'] for row in entries},{},
-                    {'version':'region-v2'},False,None,{'decision':'PROVED'},None)
+                    {'version':'region-v2'},False,None,{'decision':'PROVED'},None,False)
                 checked = _verify_structural_function((emitted.symbol,emitted.records),context)
                 self.assertEqual(checked[0].total,0,checked[0].first)
                 self.assertEqual(checked[-1],set())
@@ -431,6 +477,85 @@ class SrStructuralVerifierTests(unittest.TestCase):
                 self.assertGreater(violations.counts['product_transfer_binding'],0)
                 self.assertNotIn(branch['rva'],verified)
 
+    def test_unobserved_status_region_exit_keeps_only_marker_clear_with_row_fact(self):
+        from tests.test_sr_optimization_delivery import source_sequence
+        instructions = (['vadd.f32 s3,s3,s3']*12 + ['1: vadd.f32 s2,s2,s3']
+                        + ['vadd.f32 s2,s2,s3']*11 + ['subs r0,r0,#1','bne 1b'])
+        pcs,_,_,_ = source_sequence(instructions)
+        words = [int.from_bytes(pc.encoding,'little') for pc in pcs]+[0xe12fff1e]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary); functions = root/'functions'; functions.mkdir()
+            owner,emitted,_,_,entries,_ = self._product_fixture(functions,0x1000,words,
+                {0x1000+4*(len(words)-1)},engine_lowering_version='region-v2',
+                fp_status_liveness=True, fp_status_unobserved=True)
+            last = max((row for row in emitted.records if row['transfer']=='local'
+                        and row.get('engine_region',{}).get('control_flow')),
+                       key=lambda row: row['rva'])
+            self.assertEqual(last['engine_region']['last_rva'], last['rva'])
+            entries_set = {row['symbol'] for row in entries}
+            # Eager folds are removed before region formation. This branch
+            # therefore retains the ordinary marker-preserving exit, without
+            # a per-PC status-removal annotation.
+            self.assertNotIn('fp_status_liveness', last)
+            violations = _Violations()
+            verified = _audit_transfer_rules(owner,emitted.records,emitted.text,violations,
+                product_entries=entries_set,require_product_bindings=True)
+            self.assertIn(last['rva'], verified)
+            self.assertEqual(violations.total, 0)
+            # Independently exercise the marker-clear-only variant that a
+            # late fold removal can produce. It still requires the row fact.
+            marker = 'ldr w11, [x15, #12]\nand w11, w11, #1\nstr w11, [x15, #12]'
+            start = emitted.text.index(f'.Lsr_promoted_{last["rva"]:08x}:')
+            end = emitted.text.index(f'.Lge_{last["rva"]:08x}:', start)
+            tail = emitted.text[start:end]
+            self.assertEqual(tail.count(marker), 1)
+            source = emitted.text[:start]+tail.replace(marker,'str wzr, [x15, #12]')+emitted.text[end:]
+            for flag, valid in ((None, False), ('unobserved-status', True)):
+                records = [dict(row, fp_status_liveness=flag) if row['rva']==last['rva'] else row
+                           for row in emitted.records]
+                violations = _Violations()
+                verified = _audit_transfer_rules(owner,records,source,violations,
+                    product_entries=entries_set,require_product_bindings=True)
+                with self.subTest(flag=flag):
+                    self.assertEqual(last['rva'] in verified, valid)
+                    self.assertEqual(violations.counts['product_transfer_binding'] == 0, valid)
+
+    def test_regional_back_edge_may_enter_only_its_own_entry_promoted_label(self):
+        import struct
+        region = dict(entry_rva=0x200, last_rva=0x208, control_flow=True, outlined=True)
+        entry = dict(rva=0x200, host_start=0, host_end=24, transfer='template', engine_region=region)
+        middle = dict(rva=0x204, host_start=24, host_end=28, transfer='template', engine_region=region)
+        def branch(target, row_region=region):
+            # b.ne at offset 28 to ``target``.
+            word = 0x54000001 | ((((target - 28) >> 2) & 0x7ffff) << 5)
+            row = dict(rva=0x208, host_start=28, host_end=32, transfer='local',
+                       engine_region=row_region)
+            text = bytes(28) + struct.pack('<I', word)
+            violations = _Violations()
+            _audit_product_transfer_relocations(text, [entry, middle, row],
+                [(0, 24), (24, 28), (28, 32)], [], violations, 'fixture')
+            return violations.total == 0
+        self.assertTrue(branch(0))        # entry start
+        self.assertTrue(branch(20))       # entry promoted label after its guard
+        self.assertTrue(branch(24))       # ordinary member
+        self.assertFalse(branch(12, {**region, 'control_flow': False}))
+        self.assertFalse(branch(12, {**region, 'entry_rva': 0x204}))
+        self.assertFalse(branch(12, {**region, 'last_rva': 0x20c}))  # another region
+
+    def test_folded_constant_compares_by_value_only_for_constant_construction(self):
+        from armport.sr_verify_struct import _constant_moves
+        pair = ('mov w16, w20', 'movz w10, #0x0', 'movk w10, #0x1095, lsl #16', 'bl sr_dispatch_call')
+        self.assertEqual(_constant_moves(('mov w16, w20', 'movz w10, #4245, lsl #16',
+                                          'bl sr_dispatch_call')), _constant_moves(pair))
+        for wrong in (('mov w16, w20', 'movz w10, #4246, lsl #16', 'bl sr_dispatch_call'),
+                      ('mov w16, w20', 'movz w11, #4245, lsl #16', 'bl sr_dispatch_call'),
+                      ('mov w16, w20', 'movz w10, #4245, lsl #16', 'b sr_dispatch_call')):
+            self.assertNotEqual(_constant_moves(wrong), _constant_moves(pair))
+        self.assertEqual(_constant_moves(('orr w3, wzr, #0x10000000',)),
+                         _constant_moves(('movz w3, #0x0', 'movk w3, #0x1000, lsl #16')))
+        self.assertEqual(_constant_moves(('movn w1, #0',)),
+                         _constant_moves(('movz w1, #0xffff', 'movk w1, #0xffff, lsl #16')))
+
     def test_private_call_activation_is_proved_and_object_bytes_cannot_be_substituted(self):
         from elftools.elf.elffile import ELFFile
         import struct
@@ -474,6 +599,38 @@ class SrStructuralVerifierTests(unittest.TestCase):
                 raw=bytearray(obj.read_bytes());raw[offset:offset+4]=bytes.fromhex('00008052');obj.write_bytes(raw)
                 changed=_Violations();_audit_binding_object_bytes(source,obj,root,changed,owner.function_id)
                 self.assertIn('product_binding_object_bytes',changed.counts)
+
+    def test_shared_leaf_private_frame_requires_proof_and_exact_return_bytes(self):
+        from armport.sr_contract import get_sr_contract
+        from armport.sr_function import (EmitLibrary, _Function, _Pc, _Resolver,
+            _FunctionEmitter, product_registry, local_subroutine_targets)
+        root=_Function(0,'fixture:root','root',0x1000,'arm',[
+            _Pc(0x1000,'A32',4,(0xeb000001).to_bytes(4,'little'),None,'owned_packet'),
+            _Pc(0x1004,'A32',4,(0xe12fff1e).to_bytes(4,'little'),None,'owned_packet'),
+            _Pc(0x100c,'A32',4,(0xea0003fc).to_bytes(4,'little'),None,'owned_packet')],
+            [(0x1000,'arm','primary_function_entry')],returns={0x1004})
+        leaf=_Function(1,'fixture:leaf','leaf',0x2000,'arm',[
+            _Pc(0x2000,'A32',4,(0xe1a00000).to_bytes(4,'little'),None,'owned_packet'),
+            _Pc(0x2004,'A32',4,(0xe12fff1e).to_bytes(4,'little'),None,'owned_packet')],
+            [(0x2000,'arm','primary_function_entry')],returns={0x2004})
+        resolver=_Resolver(EmitLibrary('fixture',Path('x'),Path('x'),Path('x'),0x10000000),
+                           [root,leaf],{},{});resolver.build()
+        self.assertEqual(local_subroutine_targets(resolver,root),{0x100c})
+        census={(pc.isa,pc.encoding.hex(),None):dict(
+            instance_key=dict(isa=pc.isa,encoding=pc.encoding.hex(),it_cond=None),
+            form_key=dict(base_mnemonic='bx' if pc.rva==0x2004 else 'mov'))
+            for pc in leaf.pcs}
+        emitted=_FunctionEmitter(resolver,leaf,census,product_registry(),get_sr_contract()).emit()
+        v=_Violations()
+        _audit_transfer_rules(leaf,emitted.records,emitted.text,v,
+                             require_product_bindings=True,private_frame=True)
+        self.assertEqual(v.total,0,v.first)
+        for proved,text in ((False,emitted.text),(True,emitted.text.replace(
+                'eor w17, w17, w27','eor w17, w17, w26'))):
+            v=_Violations()
+            _audit_transfer_rules(leaf,emitted.records,text,v,
+                                 require_product_bindings=True,private_frame=proved)
+            self.assertGreater(v.total,0)
 
     def test_unrecorded_return_requires_exact_activation_and_dispatch_binding(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -835,6 +992,71 @@ bl sr_dispatch_call
             function, record, frozenset({"sr_f_10000110"}),
         ))
 
+    def test_proved_branch_call_overrides_tail_only_with_exact_binding(self) -> None:
+        from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM, arm_const
+
+        for base, rva, target in ((0x10000000, 0x100, 0x180),
+                                  (0x14000000, 0x480, 0x300)):
+            word = 0xea000000 | (((target - rva - 8) // 4) & 0xffffff)
+            raw = word.to_bytes(4, 'little')
+            # Independent source execution establishes the link and branch
+            # effects of the MOV LR, PC / B idiom, including a backward edge.
+            uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+            uc.mem_map(base, 0x1000)
+            uc.mem_write(base + rva - 4, bytes.fromhex('0fe0a0e1') + raw)
+            uc.emu_start(base + rva - 4, base + target, count=2)
+            self.assertEqual(uc.reg_read(arm_const.UC_ARM_REG_LR), base + rva + 4)
+            self.assertEqual(uc.reg_read(arm_const.UC_ARM_REG_PC), base + target)
+            function = SimpleNamespace(
+                function_id='fixture:branch_call',
+                pcs=[SimpleNamespace(rva=rva, isa='A32', size=4,
+                                     encoding=raw, it_cond=None)],
+                call_branches={rva}, returns=set(), jump_tables={},
+                tail_edges={rva: 'cold_or_shared_fragment'}, catch_owner=False,
+            )
+            record = dict(rva=rva, guest_pc=base+rva, transfer='call')
+            symbol = f'sr_f_{base+target:08x}'
+            source = f'.Lg_{rva:08x}:\nbl {symbol}\n.Lge_{rva:08x}:\n'
+            for candidate, proof, entries, valid in (
+                    (source, {rva}, {symbol}, True),
+                    (source.replace('bl ', 'b '), {rva}, {symbol}, False),
+                    (source.replace(symbol, 'sr_f_deadbeef'), {rva}, {symbol}, False),
+                    (source, set(), {symbol}, False),
+                    (source, {rva}, set(), False)):
+                with self.subTest(base=base, rva=rva, valid=valid, proof=proof):
+                    function.call_branches = proof
+                    v = _Violations()
+                    checked = _audit_transfer_rules(function, (record,), candidate, v,
+                        product_entries=entries, require_product_bindings=True)
+                    self.assertEqual(v.total == 0, valid)
+                    self.assertEqual(rva in checked, valid)
+            # A record with no independent product audit cannot satisfy it.
+            function.call_branches = {rva}
+            v = _Violations()
+            _audit_transfer_rules(function, (record,), source, v)
+            self.assertEqual(v.counts['cross_function_binding'], 1)
+
+    def test_call_to_next_function_entry_binds_link_value_and_call(self) -> None:
+        # __cxa_pure_virtual: bl to the next PC, which starts another function.
+        pc = SimpleNamespace(rva=0x153c, isa="A32", size=4,
+                             encoding=bytes.fromhex("ffffffeb"), it_cond=None)
+        function = SimpleNamespace(
+            function_id="fixture:function", pcs=[pc], call_branches={0x153c},
+            indirect_call_idioms=set(), returns=set(), jump_tables={},
+            terminal_indirect={}, tail_edges={}, catch_owner=False,
+        )
+        record = {"rva": 0x153c, "guest_pc": 0x1500153c, "transfer": "call_fallthrough_entry"}
+        self.assertEqual(
+            _expected_product_control_lines(function, record, frozenset({"sr_f_15001540"})),
+            ("movz w10, #0x1540", "movk w10, #0x1500, lsl #16", "bl sr_f_15001540"),
+        )
+        self.assertIsNone(_expected_product_control_lines(function, record, frozenset()))
+        # The next PC inside the function is a fall-through, not an entry call.
+        function.pcs = [pc, SimpleNamespace(rva=0x1540, isa="A32", size=4,
+                                            encoding=bytes.fromhex("1eff2fe1"), it_cond=None)]
+        self.assertIsNone(_expected_product_control_lines(
+            function, record, frozenset({"sr_f_15001540"})))
+
     def test_branch_decoder_handles_forward_and_backward_forms(self) -> None:
         self.assertEqual(_direct_branch_target(0x14000002, 0x10), 0x18)
         self.assertEqual(_direct_branch_target(0x17FFFFFF, 0x10), 0x0C)
@@ -852,29 +1074,42 @@ bl sr_dispatch_call
         self.assertEqual(_missing_f_tier_disposition({}), "missing_required")
 
     def test_exact_pc_promotion_requires_every_shared_owner(self) -> None:
-        shared = {
-            "rva": 0x100, "guest_pc": 0x10000100, "isa": "A32", "size": 4,
-        }
-        records = {
-            "one": (shared, {
-                "rva": 0x104, "guest_pc": 0x10000104, "isa": "A32", "size": 4,
-            }),
-            "two": (shared, {
-                "rva": 0x108, "guest_pc": 0x10000108, "isa": "A32", "size": 4,
-            }),
-        }
-        promoted, denominator = _s_tier_exact_records("lib.so", records, {"one"})
-        self.assertEqual(denominator, 3)
+        def pc(function, rva):
+            return {
+                "function": function, "rva": rva, "guest_pc": 0x10000000 + rva,
+                "isa": "A32", "size": 4,
+            }
+
+        map_records = [
+            pc("one", 0x100), pc("one", 0x104), pc("two", 0x100), pc("two", 0x108),
+        ]
+        resolver = SimpleNamespace(owners={0x100: [0, 1], 0x104: [0], 0x108: [1]})
+
+        def ledger() -> _ExactPcLedger:
+            value = _ExactPcLedger(resolver, {"one": None, "two": None})
+            for record in map_records:
+                value.observe(record["function"], record)
+            return value
+
+        partial = ledger()
+        promoted = list(partial.exact_records("lib.so", map_records, {"one"}))
+        self.assertEqual(partial.denominator, 3)
+        self.assertEqual(partial.published, 1)
         self.assertEqual([item["rva"] for item in promoted], [0x104])
-        all_promoted, _ = _s_tier_exact_records("lib.so", records, {"one", "two"})
-        self.assertEqual([item["rva"] for item in all_promoted], [0x100, 0x104, 0x108])
-        self.assertEqual(all_promoted[0]["owners"], ["one", "two"])
+
+        full = ledger()
+        everything = list(full.exact_records("lib.so", map_records, {"one", "two"}))
+        self.assertEqual(sorted(item["rva"] for item in everything), [0x100, 0x104, 0x108])
+        shared = next(item for item in everything if item["rva"] == 0x100)
+        self.assertEqual(shared["owners"], ["one", "two"])
+        self.assertEqual(full.shared_rva_owners, {0x100: {"one", "two"}})
 
     def test_f_tier_requires_complete_qualified_byte_evidence(self) -> None:
         base = {
             "library": "lib.so",
             "rva": 0x100,
             "instance": {"isa": "A32", "encoding": "00000000", "it_cond": None},
+            "template_hash": "0" * 56 + "0000abcd",
         }
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

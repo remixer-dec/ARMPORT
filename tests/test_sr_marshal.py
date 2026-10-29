@@ -60,6 +60,73 @@ class SrMarshalTests(unittest.TestCase):
              "DeleteLocalRef", "NewLocalRef"},
         )
 
+    def test_stat_buffers_are_output_only_and_written_on_success(self):
+        """A failed stat leaves the guest buffer untouched; the old bytes are
+        never converted (they are garbage, e.g. a 64-bit full st_ino)."""
+        from armport.sr_marshal import _marshal_calls_c
+        selected = [e for e in self.ledger['entries'] if e['kind'] == 'import' and
+                    e['symbol'] in {'stat', 'fstat'}]
+        self.assertEqual(len(selected), 2)
+        source = _marshal_calls_c('independent', selected)
+        self.assertNotIn('sr_rt_marshal_wide_in', source)
+        harness = r'''
+#include "sr_marshal.h"
+#include <assert.h>
+#include <errno.h>
+#include <string.h>
+static unsigned char memory[1024];
+static int fail;
+int sr_rt_window_readable(uint32_t a,uint32_t n) { return a <= 1024 && n <= 1024-a; }
+void *sr_rt_marshal_guest_pointer(struct sr_marshal_frame *f,uint32_t a,int w,int s) {
+ (void)w;(void)s; return a ? f->window+a : 0;
+}
+int sr_rt_capture_host_errno(void) { return errno; }
+void sr_rt_marshal_sync_errno(struct sr_marshal_frame *f,int e) { (void)f;(void)e; }
+int sr_rt_marshal_wide_in(struct sr_marshal_frame *f,const char *n,uint32_t g,void *h,size_t s) {
+ (void)f;(void)n;(void)g;(void)h;(void)s; assert(!"stat buffer read in"); return 0;
+}
+int sr_rt_marshal_wide_out(struct sr_marshal_frame *f,const char *n,const void *h,size_t s,uint32_t g) {
+ const struct sr_marshal_family *family=sr_marshal_family_find(n);
+ return sr_marshal_wide_to_guest(family,h,s,f->window+g,family->source_size,0);
+}
+static uint32_t fill(void *b) {
+ if (fail) { errno=ENOENT; return (uint32_t)-1; }
+ unsigned char *s=b; uint64_t inode=0x123456789abcdef0ull; uint32_t mode=0100644; int64_t size=4096;
+ for (int i=0;i<128;++i) assert(s[i]==0);
+ memcpy(s+8,&inode,8); memcpy(s+16,&mode,4); memcpy(s+48,&size,8); return 0;
+}
+uint32_t host_stat(void *p,void *b) __asm__("stat");
+uint32_t host_stat(void *p,void *b) { assert(strcmp(p,"/x")==0); return fill(b); }
+uint32_t host_fstat(uint32_t fd,void *b) __asm__("fstat");
+uint32_t host_fstat(uint32_t fd,void *b) { assert(fd==7); return fill(b); }
+void sr_marshal_hostcall_stat(struct sr_marshal_frame *);
+void sr_marshal_hostcall_fstat(struct sr_marshal_frame *);
+int main(void) {
+ unsigned char before[104]; memset(memory+512,0xa5,104); memcpy(before,memory+512,104);
+ strcpy((char *)memory+16,"/x");
+ struct sr_marshal_frame f={.core={16,512},.window=memory};
+ fail=1; sr_marshal_hostcall_stat(&f);
+ assert(!f.status && f.result[0]==UINT32_MAX && memcmp(memory+512,before,104)==0);
+ f=(struct sr_marshal_frame){.core={7,512},.window=memory};
+ sr_marshal_hostcall_fstat(&f);
+ assert(!f.status && f.result[0]==UINT32_MAX && memcmp(memory+512,before,104)==0);
+ fail=0; sr_marshal_hostcall_fstat(&f);
+ uint32_t legacy,mode; uint64_t inode; int64_t size;
+ memcpy(&legacy,memory+512+12,4); memcpy(&mode,memory+512+16,4);
+ memcpy(&size,memory+512+48,8); memcpy(&inode,memory+512+96,8);
+ assert(!f.status && f.result[0]==0 && legacy==0x9abcdef0u && mode==0100644 &&
+        size==4096 && inode==0x123456789abcdef0ull);
+ return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='sr-stat-out-') as temporary:
+            root = Path(temporary); (root/'calls.c').write_text(source); (root/'test.c').write_text(harness)
+            subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                '-Inative/sr_marshal', '-Inative/sr_runtime', str(root/'calls.c'),
+                str(root/'test.c'), 'native/sr_marshal/sr_marshal_wide.c', '-o', str(root/'gate')],
+                check=True, capture_output=True)
+            subprocess.run([str(root/'gate')], check=True, capture_output=True)
+
     def test_framebuffer_diagnostics_preserve_legacy_and_execute_real_abi(self):
         from armport.sr_marshal import _marshal_calls_c, _GL_FRAMEBUFFER_CALLS
         old = build_marshal_plan(self.ledger, self.thunks)
@@ -212,13 +279,52 @@ int main(void) {
             result = run_sr_marshal_linux_gate(root/'gate', file_entries=entries)
             kit = root/'kit'; generate_marshal_kit(LEDGER, THUNK_KIT, kit, file_views=True)
             self.assertEqual((kit/'thunk-plan.json').read_bytes(), THUNKS.read_bytes())
-            self.assertIn('sr_rt_marshal_file_prebind(window, sr_data_sf)',
+            self.assertIn('status = sr_rt_marshal_file_prebind(window, UINT32_C(0x00010a80))',
                           (kit/'sr_boundary_data.c').read_text())
             self.assertIn('sr_rt_marshal_file_create', (kit/'libMBExpMobile_so/sr_marshal_calls.c').read_text())
             compiled = compile_marshal_kit(kit)
         self.assertEqual(result['decision'], 'PASS')
         self.assertIn('bionic_file_view_bridge', result['families'])
         self.assertEqual(compiled['decision'], 'PASS')
+
+    def test_boundary_data_entry_commits_backing_and_initializes_once(self) -> None:
+        # The product maps only the zero boundary image; the generated entry
+        # must commit the table backing and fill every libc DATA object.
+        import platform
+        if platform.machine() != 'aarch64':
+            self.skipTest('native AArch64 fixture')
+        objects = {o['symbol']: o for o in load_thunk_plan(THUNKS)['data_objects']}
+        ctype, tolower = objects['_ctype_'], objects['_tolower_tab_']
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            kit = root/'kit'; generate_marshal_kit(LEDGER, THUNK_KIT, kit, file_views=True)
+            source = (kit/'sr_boundary_data.c').read_text()
+            self.assertEqual(source.count('int sr_boundary_data_initialize(uint8_t *window)'), 1)
+            defines = dict(BACKING_LOW=0x800000, BACKING_HIGH=0x810000,
+                SF_OBJECT=objects['__sF']['guest_address'],
+                GUARD_OBJECT=objects['__stack_chk_guard']['guest_address'],
+                CTYPE_OBJECT=ctype['guest_address'], CTYPE_BACKING=ctype['backing_guest_address'],
+                TOLOWER_OBJECT=tolower['guest_address'], TOLOWER_BACKING=tolower['backing_guest_address'])
+            binary = root/'boundary-data'
+            subprocess.run(['gcc', '-std=c11', '-D_GNU_SOURCE', '-O2', '-Wall', '-Wextra', '-Werror',
+                *(f'-D{k}=UINT32_C({v})' for k, v in defines.items()),
+                '-I', str(kit/'include'), str(kit/'sr_boundary_data.c'), str(kit/'sr_thunk_support.c'),
+                'native/sr_marshal/tests/boundary_data_init_tests.c', '-o', str(binary)],
+                check=True, capture_output=True, text=True)
+            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            # Android adds the load-time constructor (no M0 loader call there).
+            subprocess.run(['gcc', '-std=c11', '-D__ANDROID__', '-O2', '-Wall', '-Wextra', '-Werror',
+                '-I', str(kit/'include'), '-c', str(kit/'sr_boundary_data.c'),
+                '-o', str(root/'android-data.o')], check=True, capture_output=True, text=True)
+            symbols = subprocess.run(['nm', str(root/'android-data.o')], check=True,
+                                     capture_output=True, text=True).stdout
+            sections = subprocess.run(['objdump', '-h', str(root/'android-data.o')], check=True,
+                                      capture_output=True, text=True).stdout
+        self.assertIn('sr_boundary_data_constructor', symbols)
+        self.assertIn('.init_array', sections)
+        self.assertNotIn('.init_array.', sections)   # unprioritized: runs after registration
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('BOUNDARY_DATA_INIT decision=PASS', result.stdout)
 
     def test_shader_sources_preserve_old_plan_and_convert_native_arrays(self) -> None:
         old = build_marshal_plan(self.ledger,self.thunks,pointer_slots=True,error_strings=True,file_views=True)
@@ -244,15 +350,28 @@ int main(void) {
 
     def test_caller_scoped_special_imports_use_live_native_got_and_preserve_plans(self):
         import re
-        from armport.sr_marshal import (_SPECIAL_OPERATIONS, _marshal_calls_c,
+        from armport.sr_marshal import (_SPECIAL_OPERATIONS, _GL_OWNED_OPERATIONS,
+                                       _GL_LIFETIME_OPERATIONS, _GL_SHADOW_OPERATIONS, _LOCAL_OPERATIONS, _marshal_calls_c,
                                        _special_import_body, refresh_special_import_calls)
         entries = [e for e in self.ledger['entries']
                    if e['kind'] == 'import' and e['symbol'] in _SPECIAL_OPERATIONS]
+        # The retained Warband ledger cannot contain contracts first imported
+        # by another game. Still audit every native GOT route using an actual
+        # independent ARM import fixture for the additional symbols.
+        from tests.sr_boundary_fixtures import import_ledger
+        missing = set(_SPECIAL_OPERATIONS) - {e['symbol'] for e in entries}
+        if missing:
+            with tempfile.TemporaryDirectory() as temporary:
+                extra = import_ledger(Path(temporary), sorted(missing))
+                entries += [e for e in extra['entries'] if e['kind'] == 'import']
         self.assertEqual({e['symbol'] for e in entries}, set(_SPECIAL_OPERATIONS))
         header = Path('native/sr_marshal/sr_marshal.h').read_text()
-        self.assertEqual(set(re.findall(r'X\([A-Z_]+, (\w+)\)', header)), set(_SPECIAL_OPERATIONS))
+        self.assertEqual(set(re.findall(r'X\([A-Z0-9_]+, (\w+)\)', header)),
+                         set(_SPECIAL_OPERATIONS) | set(_GL_OWNED_OPERATIONS) |
+                         set(_GL_LIFETIME_OPERATIONS) | set(_GL_SHADOW_OPERATIONS) | set(_LOCAL_OPERATIONS))
         native = '\n'.join(Path(p).read_text() for p in (
             'native/sr_marshal/sr_marshal_bridge.c', 'native/sr_hle/sr_hle_core.c',
+            'native/sr_marshal/sr_marshal_zlib.inc', 'native/sr_marshal/sr_marshal_printf.inc', 'native/sr_marshal/sr_marshal_scanf.inc',
             'native/sr_hle/sr_hle_thread.c', 'native/sr_hle/sr_hle_width.c'))
         calls = set(re.findall(r'SR_HOST_CALL\((\w+)\)', native))
         calls.update(re.findall(r'sr_hle_import_target\(\s*"(\w+)"', native))

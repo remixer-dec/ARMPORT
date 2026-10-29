@@ -30,7 +30,7 @@ extern "C" int __android_log_vprint(int, const char*, const char*, va_list);
 ''')
         (cls.root/'EGL/egl.h').write_text('extern "C" void (*eglGetProcAddress(const char*))(void);\n')
         cpp = STARTER/'src/app/src/main/cpp'
-        cls.flags = ['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+        cls.flags = ['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-attributes',
                      '-I'+str(cls.root), '-I'+str(cpp), '-I'+str(REPO/'native/sr_hook'),
                      '-I'+str(REPO/'native/sr_runtime'),
                      '-I'+str(cpp/'third_party/shadowhook/include'),
@@ -40,8 +40,7 @@ extern "C" int __android_log_vprint(int, const char*, const char*, va_list);
         jobs = [
             [*cls.flags, str(REPO/'native/sr_hook/sr_mod_compat.cpp'),
              str(REPO/'native/sr_hook/sr_mod_game_call.cpp'),
-             str(REPO/'native/sr_hook/sr_mod_memory.cpp'),
-             str(REPO/'native/sr_hook/sr_mod_native_stack.S'), str(cpp/'modding/callbacks.cpp'),
+             str(REPO/'native/sr_hook/sr_mod_memory.cpp'), str(cpp/'modding/callbacks.cpp'),
              str(REPO/'native/sr_hook/tests/mod_compat_tests.cpp'), '-o', str(cls.binary)],
             [*cls.flags, '-fPIC', '-shared', str(REPO/'native/sr_hook/tests/framework_compat_tests.cpp'),
              str(REPO/'native/sr_hook/tests/framework_sdk_hook_tests.cpp'),

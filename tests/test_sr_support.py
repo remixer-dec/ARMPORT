@@ -22,6 +22,8 @@ from armport.sr_support import (
     SR_SUPPORT_ORACLE_OUTPUT_MAGIC,
     SR_SUPPORT_TABLE_BYTES,
     SR_SUPPORT_TABLE_MAGIC,
+    SrSupportHttpClient,
+    SupportExport,
     SupportFamilyRequest,
     SupportLoadRange,
     SupportOracleResult,
@@ -32,6 +34,7 @@ from armport.sr_support import (
     encode_support_batch,
     equivalence_family_plan,
     fill_support_image_table,
+    layout_dependent_support_batch,
     locate_support_image_table,
     merge_support_results,
     parse_readelf_symbols,
@@ -328,6 +331,67 @@ class SupportDiffAndResultTests(unittest.TestCase):
                              0, len(families), 104, len(mismatches), 104 + len(body), 9, 0,
                              digest, 5_000_000, 0, 0, 0, 0)
         return header + body + records
+
+    def _client(self, cache: Path, policy: str, outputs: list[bytes]) -> tuple[SrSupportHttpClient, list[str]]:
+        client = SrSupportHttpClient.__new__(SrSupportHttpClient)
+        client.cache_dir, client.cache_read_policy = cache, policy
+        client.capabilities = {
+            "provider_identity": "provider", "capability_identity": "capability",
+            "worker_session_generation": 1,
+            "limits": {"max_batch_bytes": 1 << 20, "max_output_bytes": 1 << 20,
+                       "max_wall_time_ms": 1000},
+        }
+        calls: list[str] = []
+        submitted: dict[str, str] = {}
+
+        def request(method: str, path: str, value: object = None, **_: object) -> dict:
+            calls.append(path)
+            if path == "/v1/sr-support/jobs":
+                submitted["identity"] = value["request_identity"]
+                return {"request_identity": value["request_identity"], "job_id": "support-1"}
+            if path.endswith("/wait"):
+                raw = outputs.pop(0)
+                return {"request_identity": submitted["identity"], "job_id": "support-1",
+                        "status": "completed", "output_hex": raw.hex(), "output_bytes": len(raw)}
+            return {}
+        client._request_idempotent = request
+        return client, calls
+
+    def test_layout_dependent_results_are_never_cached_or_replay_compared(self) -> None:
+        # find_exidx answers with live module addresses: a reboot between
+        # fresh runs changes the bytes without any semantic change.
+        exidx = encode_support_batch(
+            b"\x7fELF-image", table_rva=0x100,
+            exports=[SupportExport(FAMILY_FIND_EXIDX, 1, 0x200, "__gnu_Unwind_Find_exidx")],
+            families=[SupportFamilyRequest(FAMILY_FIND_EXIDX, 7, 0, 5)])
+        memcpy = encode_support_batch(
+            b"\x7fELF-image", table_rva=0x100,
+            exports=[SupportExport(FAMILY_MEMCPY, 1, 0x200, "__aeabi_memcpy")],
+            families=[SupportFamilyRequest(FAMILY_MEMCPY, 7, 0, 5)])
+        self.assertTrue(layout_dependent_support_batch(exidx))
+        self.assertFalse(layout_dependent_support_batch(memcpy))
+        before = self._output([(FAMILY_FIND_EXIDX, 0, 0, 5, 5, 0)], digest=b"\x11" * 32)
+        after = self._output([(FAMILY_FIND_EXIDX, 0, 0, 5, 5, 0)], digest=b"\x33" * 32)
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory)
+            for policy in ("fresh", "reuse"):
+                client, calls = self._client(cache, policy, [before, after])
+                first, first_hit, _ = client.execute(exidx, run_label="exidx")
+                second, second_hit, _ = client.execute(exidx, run_label="exidx")
+                self.assertFalse(first_hit or second_hit)
+                self.assertNotEqual(first, second)
+                self.assertEqual(calls.count("/v1/sr-support/jobs"), 2)
+            self.assertFalse((cache / "accepted").exists())
+            # Batch-determined families keep the cache and its replay guard.
+            plain = [self._output([(FAMILY_MEMCPY, 0, 0, 5, 5, 0)], digest=d)
+                     for d in (b"\x11" * 32, b"\x33" * 32)]
+            client, calls = self._client(cache, "reuse", [plain[0]])
+            client.execute(memcpy, run_label="memcpy")
+            self.assertTrue(client.execute(memcpy, run_label="memcpy")[1])
+            self.assertEqual(calls.count("/v1/sr-support/jobs"), 1)
+            client, _ = self._client(cache, "fresh", [plain[1]])
+            with self.assertRaisesRegex(InputError, "fresh replay differs"):
+                client.execute(memcpy, run_label="memcpy")
 
     def test_equivalence_report_requires_complete_matching_trials(self) -> None:
         requests = [SupportFamilyRequest(FAMILY_MEMCPY, 1, 0, 100_000),

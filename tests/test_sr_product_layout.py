@@ -46,7 +46,7 @@ class SrProductLayoutTests(unittest.TestCase):
                 '--defsym=sr_opaque_text_end_size=sr_opaque_text_end-sr_opaque_text_begin '
                 + names + ' -o fixture.so && cat fixture.so')
             result = subprocess.run(['ssh', '-i', '/root/.ssh/id_dropbear', '-p', '2222',
-                '-o', 'BatchMode=yes', 'root@172.17.0.4', script], input=buffer.getvalue(),
+                '-o', 'BatchMode=yes', os.environ['ARMPORT_WORKER_HOST'], script], input=buffer.getvalue(),
                 capture_output=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', 'replace')[-2000:])
             image.write_bytes(result.stdout)
