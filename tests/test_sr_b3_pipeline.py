@@ -78,6 +78,105 @@ def fake_driver(args, state):
 
 
 class SrB3PipelineTests(unittest.TestCase):
+    def test_slot_recycling_cannot_interleave_shared_input_read_or_result_write(self):
+        import multiprocessing
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        from armport.sr_verify_fn import _OUTPUT_HEADER, SR_FUNCTION_OUTPUT_MAGIC
+        raw = _OUTPUT_HEADER.pack(SR_FUNCTION_OUTPUT_MAGIC,1,96,96,0,0,0,0,0,
+            96,96,96,0,0,0,0,1000,0,0,0,0,0,0)
+        for operation in ('read', 'write'):
+            with self.subTest(operation=operation):
+                sequences = multiprocessing.get_context('fork').Array('Q', [1])
+                entered, attempting, recycled = (threading.Event() for _ in range(3))
+
+                def race():
+                    entered.set()
+                    if not attempting.wait(2):
+                        raise AssertionError('recycler did not start')
+                    # With no atomic sequence guard, recycling happens here
+                    # and either replaces the input or loses the new input.
+                    recycled.wait(0.05)
+
+                class Arena(bytearray):
+                    def __getitem__(self, key):
+                        if operation == 'read':
+                            race()
+                        return super().__getitem__(key)
+
+                    def __setitem__(self, key, value):
+                        if operation == 'write':
+                            race()
+                        return super().__setitem__(key, value)
+
+                arena = Arena(b'old!' + bytes(124))
+
+                def recycle():
+                    if not entered.wait(2):
+                        return
+                    attempting.set()
+                    with sequences.get_lock():
+                        sequences[0] += 1
+                        bytearray.__setitem__(arena, slice(0,4), b'next')
+                    recycled.set()
+
+                recycler = threading.Thread(target=recycle)
+                client = Mock()
+                client.execute.return_value = (raw,False,0.01)
+                broker = RemoteBroker(client,queue.Queue(),[queue.Queue(maxsize=1)],
+                    threading.Event(),1,arena,sequences)
+                request = (0,4,'run',False,False,1)
+                recycler.start()
+                try:
+                    if operation == 'read':
+                        broker.execute(request)
+                        self.assertEqual(client.execute.call_args.args[0],b'old!')
+                    else:
+                        future = Future()
+                        future.set_result((raw,False,0.01))
+                        broker.active = 1
+                        # This test isolates the memory write; reply sequence
+                        # rejection is covered separately below.
+                        broker.reply = lambda *args: None
+                        self.assertTrue(broker.deliver(request,future))
+                finally:
+                    recycler.join(3)
+                self.assertFalse(recycler.is_alive())
+                self.assertTrue(recycled.is_set())
+                self.assertEqual(bytearray.__getitem__(arena,slice(0,4)),b'next')
+
+    def test_stale_invocation_is_rejected_before_shared_memory_or_remote_execution(self):
+        import mmap
+        import multiprocessing
+        from unittest.mock import Mock
+        from armport.sr_b3_pipeline import RemoteProxy
+        from armport.sr_verify_fn import SR_FUNCTION_MAX_BATCH_BYTES
+        sequences = multiprocessing.get_context('fork').Array('Q', 1)
+        sequences[0] = 2
+        requests, responses, stopped = queue.Queue(), queue.Queue(), threading.Event()
+        client = Mock()
+        broker = RemoteBroker(client, requests, [responses], stopped, 1, sequences=sequences)
+        with self.assertRaisesRegex(InputError, 'stale invocation'):
+            broker.execute((0, b'old', 'run', True, False, 1))
+        client.execute.assert_not_called()
+        with mmap.mmap(-1, SR_FUNCTION_MAX_BATCH_BYTES) as arena:
+            proxy = RemoteProxy(0, requests, responses, stopped, 1, arena,
+                                fault_source_isas={}, sequences=sequences)
+            responses.put((1, True, (10, False, 0.001)))
+            with self.assertRaisesRegex(InputError, 'stale invocation response'):
+                proxy.execute(b'current', run_label='run')
+            self.assertEqual(sequences[0], 3)
+            self.assertEqual(arena[:7], b'current')
+
+    def test_execution_eta_excludes_setup_and_restored_checkpoint_work(self):
+        from tools.sr_function_pilot_run import function_execution_eta
+        self.assertIsNone(function_execution_eta(100, {}, 0, 100))
+        state = dict(execution_started_at=100, restored_functions=60)
+        self.assertIsNone(function_execution_eta(110, state, 60, 100))
+        # Ten newly checked functions in ten seconds, thirty still to run.
+        self.assertEqual(function_execution_eta(110, state, 70, 100), 30)
+        self.assertEqual(function_execution_eta(130, state, 100, 100), 0)
+
     def test_broken_pool_snapshot_names_dead_worker_and_inflight_function(self):
         import multiprocessing
         active = multiprocessing.get_context('fork').Array('i', 2)
@@ -111,6 +210,69 @@ class SrB3PipelineTests(unittest.TestCase):
         finally:
             gc.unfreeze()
             (gc.enable if original_enabled else gc.disable)()
+
+    def test_unreachable_setup_cycles_are_released_before_workers_inherit_them(self):
+        import weakref
+        class SetupCycle:
+            pass
+        gc.collect()
+        enabled=gc.isenabled()
+        gc.disable()
+        try:
+            value=SetupCycle()
+            value.owner=value
+            reference=weakref.ref(value)
+            del value
+            self.assertIsNotNone(reference())
+            with shared_fork_heap():
+                self.assertIsNone(reference())
+        finally:
+            if enabled:
+                gc.enable()
+
+    def test_parent_collections_do_not_copy_live_pool_graph_and_transients_are_collected(self):
+        import weakref
+        graph = [[i, []] for i in range(100000)]
+        enabled = gc.isenabled()
+        gc.enable()
+        ready_read, ready_write = os.pipe()
+        release_read, release_write = os.pipe()
+        child = None
+        try:
+            with shared_fork_heap(collect_transients=True):
+                child = os.fork()
+                if child == 0:
+                    os.close(ready_read); os.close(release_write)
+                    os.write(ready_write,b'R')
+                    os.read(release_read,1)
+                    os._exit(0)
+                os.close(ready_write); ready_write = -1
+                os.close(release_read); release_read = -1
+                self.assertEqual(os.read(ready_read,1),b'R')
+                self.assertTrue(gc.isenabled())
+                def private_kib():
+                    return sum(int(line.split()[1]) for line in
+                        Path('/proc/self/smaps_rollup').read_text().splitlines()
+                        if line.startswith(('Private_Clean:', 'Private_Dirty:')))
+                class Transient:
+                    pass
+                before = private_kib()
+                value = Transient(); value.cycle = value
+                reference = weakref.ref(value)
+                del value
+                for _ in range(3):
+                    gc.collect()
+                self.assertIsNone(reference())
+                self.assertLess(private_kib()-before,2048)
+                self.assertEqual(graph[7][0],7)
+                os.write(release_write,b'X')
+                _, status = os.waitpid(child,0); child = None
+                self.assertEqual(status,0)
+        finally:
+            for fd in (ready_read,ready_write,release_read,release_write):
+                if fd >= 0: os.close(fd)
+            if child is not None: os.waitpid(child,0)
+            (gc.enable if enabled else gc.disable)()
 
     def test_forked_workers_share_inherited_graph_and_collect_new_cycles(self):
         # Measure the actual regression: a full child collection must not copy
@@ -165,7 +327,9 @@ class SrB3PipelineTests(unittest.TestCase):
     def test_large_output_budgets_scale_private_memory_without_changing_legacy_capacity(self):
         self.assertEqual(function_capacity(10,9*1024**3,cpus=10,output_bytes=4*1024**2),10)
         self.assertEqual(function_capacity(10,9*1024**3,cpus=10,output_bytes=16*1024**2),10)
-        self.assertEqual(function_capacity(10,9*1024**3,cpus=10,output_bytes=64*1024**2),7)
+        self.assertEqual(function_capacity(10,9*1024**3,cpus=10,output_bytes=64*1024**2),10)
+        self.assertEqual(function_capacity(4,5*1024**3,cpus=10,output_bytes=64*1024**2),4)
+        self.assertEqual(function_capacity(8,4*1024**3,cpus=10,output_bytes=64*1024**2),4)
         for size in (True,95,64*1024**2+1):
             with self.assertRaises(InputError):function_capacity(10,9*1024**3,output_bytes=size)
 
@@ -242,7 +406,7 @@ class SrB3PipelineTests(unittest.TestCase):
     def run_fake_pipeline(self,root,fail_at,payload_bytes=1,hang_at=None,call_timeout=300,
                           fault_fixture=None,source_isas=None,checkpoint_cache=None,cohort_size=6,
                           function_workers=3,remote_workers=2,client=None,memory_bytes=9*1024**3,
-                          crash_at=None):
+                          crash_at=None,headroom_low=lambda: False):
         args = Namespace(function_workers=function_workers,output_dir=root,start=0,limit=cohort_size,cohort_mode='pilot',fail_at=fail_at,payload_bytes=payload_bytes,hang_at=hang_at,crash_at=crash_at,coverage_call_timeout_seconds=call_timeout,
                          stage_checkpoint_cache=checkpoint_cache, execution_pass='campaign-forward',
                          max_output_bytes=64*1024**2)
@@ -259,6 +423,7 @@ class SrB3PipelineTests(unittest.TestCase):
         reports = []
         from armport.sr_stage_checkpoint import StageCheckpointCache
         with patch('armport.sr_b3_pipeline.available_memory_bytes',return_value=memory_bytes), \
+             patch('armport.sr_b3_pipeline.memory_headroom_low',side_effect=headroom_low), \
              patch('armport.sr_stage_checkpoint.StageCheckpointCache',
                    side_effect=lambda path: StageCheckpointCache(path, reserve_bytes=0)):
             code = run_function_pipeline(args,state,context,tuple(enumerate(context['pilot_records'])),remote_workers,
@@ -314,10 +479,12 @@ class SrB3PipelineTests(unittest.TestCase):
             code, _, summary, reports = self.run_fake_pipeline(Path(raw)/'run', None,
                 function_workers=8, remote_workers=8, memory_bytes=4*1024**3)
         self.assertEqual(code, 0)
-        self.assertEqual(summary['function_workers'], 2)
+        self.assertEqual(summary['function_workers'], 4)
         self.assertEqual(summary['remote_workers'], 8)
         self.assertEqual(summary['scheduling']['jobs'], 12)
-        self.assertTrue(all(record.get('active_workers', 0) <= 2 for _, record in reports))
+        self.assertTrue(all(record.get('active_workers', 0) <= 4 for _, record in reports))
+        self.assertEqual(summary['resource_admission']['requested_workers'], 8)
+        self.assertEqual(summary['resource_admission']['admitted_workers'], 4)
 
     def test_pipeline_saves_ten_percent_chunks_and_restores_identical_inputs(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -372,7 +539,7 @@ class SrB3PipelineTests(unittest.TestCase):
             self.assertTrue(records)
             saved = sum(len(record['evidence']) for record in records)
             self.assertEqual(summary['checkpoint_progress']['saved_functions'], saved)
-            self.assertEqual(saved % 2, 0)  # Whole 10% boundaries only.
+            self.assertEqual(saved, len(state['evidence']))  # Terminal suffix is saved once.
             self.assertLessEqual(saved, len(state['evidence']))
             self.assertLessEqual(len(state['evidence']), 18)
             # Concurrent completion order may stop the canonical prefix before
@@ -430,6 +597,26 @@ class SrB3PipelineTests(unittest.TestCase):
         self.assertEqual(summary['scheduling']['jobs'],12)
         self.assertEqual(reports[-1][0][0],'complete')
 
+    def test_low_memory_headroom_drains_and_reforks_pool_without_losing_order(self):
+        pressure = iter([True])
+        with tempfile.TemporaryDirectory() as raw, \
+                patch('armport.sr_b3_pipeline.POOL_RECYCLE_MIN_GROWTH_BYTES', -1):
+            code,state,summary,_ = self.run_fake_pipeline(Path(raw)/'run',-1,
+                headroom_low=lambda: next(pressure, False))
+        self.assertEqual(code,0)
+        self.assertEqual([r['ordinal'] for r in state['evidence']],list(range(6)))
+        self.assertTrue(summary['predeclared_pilot_completed'])
+        self.assertEqual(summary['scheduling']['pool_recycles'],1)
+        self.assertEqual(summary['scheduling']['jobs'],12)
+
+    def test_low_headroom_without_worker_growth_does_not_thrash_the_pool(self):
+        with tempfile.TemporaryDirectory() as raw, \
+                patch('armport.sr_b3_pipeline.POOL_RECYCLE_MIN_GROWTH_BYTES', 1 << 62):
+            code,state,summary,_ = self.run_fake_pipeline(Path(raw)/'run',-1,
+                headroom_low=lambda: True)
+        self.assertEqual(code,0)
+        self.assertEqual(summary['scheduling']['pool_recycles'],0)
+
     def test_first_failed_shard_cannot_promote_or_launch_entire_cohort(self):
         with tempfile.TemporaryDirectory() as raw:
             code,state,summary,reports = self.run_fake_pipeline(Path(raw)/'run',1)
@@ -468,6 +655,21 @@ class SrB3PipelineTests(unittest.TestCase):
         self.assertEqual(code,2)
         self.assertEqual(summary['decision'],'FAIL')
         self.assertFalse(summary['predeclared_cohort_completed'])
+
+    def test_final_acknowledgment_failure_prevents_pass_after_all_functions_complete(self):
+        class AckFailureClient(Client):
+            capabilities = dict(function_transport=dict(result_recovery_lease_version=1))
+            def finish_result_acknowledgements(self):
+                raise InputError('final result lease rejected')
+        with tempfile.TemporaryDirectory() as raw:
+            code, state, summary, reports = self.run_fake_pipeline(
+                Path(raw)/'run', None, client=AckFailureClient())
+        self.assertEqual(code, 2)
+        self.assertEqual(summary['decision'], 'FAIL')
+        self.assertEqual(summary['functions_completed'], summary['functions_planned'])
+        self.assertFalse(summary['predeclared_cohort_completed'])
+        self.assertEqual(summary['failure']['stage'], 'result_recovery')
+        self.assertIn('final result lease rejected', summary['failure']['message'])
         self.assertEqual(reports[-1][0][0],'failed:pipeline')
 
     def test_cleanup_failure_cannot_mask_original_failed_gate(self):

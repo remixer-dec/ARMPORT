@@ -93,6 +93,13 @@ def _inline_switch(start, index_register=0, maximum=1):
 
 
 class TransferRuleTests(unittest.TestCase):
+    def test_construction_reuse_requires_current_frame_policy(self):
+        from armport.sr_function import PRIVATE_CALL_FRAME_POLICY, require_current_frame_policy
+        require_current_frame_policy(dict(private_call_frame_policy=PRIVATE_CALL_FRAME_POLICY))
+        for value in (None,'owner-local-v1','unknown'):
+            with self.subTest(policy=value),self.assertRaises(InputError):
+                require_current_frame_policy(dict(private_call_frame_policy=value))
+
     def setUp(self) -> None:
         # fn0 at 0x1000: b local, b fn1 (proved tail), b fn2+4 (fragment),
         # bl fn1, bl fn2+8 (call into a non-entry), bx lr (return)
@@ -440,14 +447,16 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
                              'trap:SR_ISA_MISMATCH' if wrong_isa else 'trap:SR_UNOWNED')
             self.assertIn('b .Lsr_trap_',emitted.text)
 
-    def assemble(self, functions, resolver, *, handler_rvas=()):
+    def assemble(self, functions, resolver, *, handler_rvas=(), emitter_options=None):
+        emitter_options = emitter_options or {}
         census = {}
         for f in functions:
             for pc in f.pcs:
                 census[(pc.isa, pc.encoding.hex(), None)] = dict(
                     instance_key=dict(isa=pc.isa, encoding=pc.encoding.hex(), it_cond=None),
                     form_key=dict(base_mnemonic=decode(pc.isa, pc.encoding, BASE+pc.rva).mnemonic))
-        emitters = [_FunctionEmitter(resolver, f, census, product_registry(), get_sr_contract())
+        emitters = [_FunctionEmitter(resolver, f, census, product_registry(), get_sr_contract(),
+                                    **emitter_options)
                     for f in functions]
         for emitter in emitters:
             emitter.discover()
@@ -457,7 +466,7 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
             for i, emitter in enumerate(emitters):
                 source = root/f'{i}.s'; obj = root/f'{i}.o'
                 assembly = _FunctionEmitter(resolver,functions[i],census,
-                    product_registry(),get_sr_contract()).emit().text
+                    product_registry(),get_sr_contract(),**emitter_options).emit().text
                 for rva in handler_rvas:
                     assembly = assembly.replace(f'.Lg_{rva:08x}:',
                         f'.globl handler_{rva:x}\nhandler_{rva:x}:\n.Lg_{rva:08x}:')
@@ -501,12 +510,23 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
         target.reg_write(arm64_const.UC_ARM64_REG_X10,image_base+0x800)
         target.reg_write(arm64_const.UC_ARM64_REG_X30,symbols['finish'])
         for address, data in memory:
+            if image_base <= address < image_base + 0x100000:
+                # Literal pools are guest image data in both machines.
+                # Map the target image lazily, once, independently of codegen.
+                if not any(low <= address < high for low, high, _ in target.mem_regions()):
+                    target.mem_map(image_base, 0x100000)
             source.mem_write(address, data)
             target.mem_write(address, data)
         def dispatch(uc, pc, size, user):
             if pc == symbols['sr_dispatch_call']:
                 guest = uc.reg_read(arm64_const.UC_ARM64_REG_X16)
-                uc.reg_write(arm64_const.UC_ARM64_REG_PC, symbols[f'sr_f_{guest:08x}'])
+                owned = [p for f in functions for p in f.pcs
+                         if image_base+p.rva == guest & ~1]
+                self.assertTrue(owned)
+                self.assertTrue(all((p.isa != 'A32') == bool(guest & 1) for p in owned))
+                # Published host labels use aligned RVAs; the source pointer's
+                # low bit is separately required to match the owned ISA.
+                uc.reg_write(arm64_const.UC_ARM64_REG_PC, symbols[f'sr_f_{guest & ~1:08x}'])
         target.hook_add(UC_HOOK_CODE, dispatch)
         for i in range(13):
             value=inputs[i] if i<len(inputs) else 0x76543210+i
@@ -550,8 +570,41 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
     def library_for_calls(self):
         return EmitLibrary('fixture',Path('x'),Path('x'),Path('x'),BASE)
 
-    def test_source_call_proof_rejects_conditional_indexed_writeback_join_and_gap(self):
-        for load in (0x1593f000,0xe5b3f004,0xe59ff000,0xe793f001):
+    def test_optimized_synthetic_call_loops_match_independent_arm_execution(self):
+        from types import SimpleNamespace
+        from tests.test_sr_guest_optimizations import assemble_arm
+        from armport.sr_guest_flags import library_flag_liveness
+        for register, limit in ((4, 7), (5, 23), (9, 61)):
+            with self.subTest(register=register, limit=limit):
+                code = assemble_arm([
+                    f'push {{r{register}, lr}}', f'mov r{register}, #0', 'b 2f',
+                    '1: mov lr, pc', 'ldr pc, [r6, r7]',
+                    f'2: add r{register}, r{register}, #1',
+                    f'cmp r{register}, #{limit}', 'bne 1b',
+                    f'pop {{r{register}, pc}}',
+                ])
+                caller = _function(0, 0x1400, struct.unpack('<'+'I'*(len(code)//4), code),
+                                   returns={0x1420})
+                callee = _function(1, 0x2800, [0xe2800007, 0xe12fff1e], returns={0x2804})
+                functions = [caller, callee]
+                self.assertEqual(bind_source_indirect_calls(functions), 1)
+                resolver = _Resolver(self.library_for_calls(), functions, {}, {})
+                resolver.build()
+                _, flags, _ = library_flag_liveness(functions, resolver)
+                facts = dict(image_words=SimpleNamespace(read=lambda *args: None),
+                    functions={ordinal: dict(flags=(row.live_in, row.live_out))
+                               for ordinal, row in flags.items()})
+                text, symbols = self.assemble(functions, resolver,
+                    emitter_options=dict(engine_lowering_version='region-v2', guest_facts=facts))
+                for initial in (0, 19, 0xfffffff0):
+                    inputs = [initial]+[0]*12
+                    inputs[6], inputs[7] = 0x8c00, 4
+                    pcs = self.compare_arm(functions, 0x1400, text, symbols, inputs,
+                                           memory=[(0x8c04, _word(BASE+0x2800))])
+                    self.assertEqual(pcs.count(BASE+0x2800), limit-1)
+
+    def test_source_call_proof_rejects_conditional_lsr_writeback_join_and_gap(self):
+        for load in (0x1593f000,0xe5b3f004,0xe59ff000,0xe793f0a1):
             caller=_function(0,0x1000,[0xe1a00000,0xe1a0e00f,load,0xe12fff1e])
             self.assertEqual(bind_source_indirect_calls([caller]),0)
         caller=_function(0,0x1000,[0xe1a0e00f,0xe1a00000,0xe593f000,0xe12fff1e])
@@ -564,6 +617,76 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
         self.assertEqual(bind_source_indirect_calls([caller,incoming]),0)
         caller.pcs.pop()
         self.assertEqual(bind_source_indirect_calls([caller]),0)
+
+    def test_register_index_call_matches_arm_for_dynamic_signed_and_aliased_indices(self):
+        for base, index, subtract, shift in ((4,3,False,0),(12,2,True,0),
+                (0,1,False,0),(4,4,False,0),(4,3,False,1),(12,2,True,3),(0,1,False,2)):
+            with self.subTest(base=base, index=index, subtract=subtract, shift=shift):
+                load=0xe710f000 | base << 16 | index | shift << 7
+                if not subtract: load |= 1 << 23
+                caller=_function(0,0x1400,[0xe92d4010,0xe1a0e00f,load,
+                    0xe280000b,0xe8bd8010],returns={0x1410})
+                callee=_function(1,0x2800,[0xe2800007,0xe12fff1e],returns={0x2804})
+                functions=[caller,callee]
+                self.assertEqual(bind_source_indirect_calls(functions),1)
+                resolver=_Resolver(self.library_for_calls(),functions,{},{});resolver.build()
+                text,symbols=self.assemble(functions,resolver)
+                for offset in ((0,4,28,0xfffffff8) if base != index else (0x4600,)):
+                    inputs=[0x12345670+i for i in range(13)]
+                    inputs[base]=0x8c00 if base != index else offset
+                    inputs[index]=offset
+                    scaled=(offset << shift) & 0xffffffff
+                    address=(inputs[base]+(-scaled if subtract else scaled)) & 0xffffffff
+                    self.compare_arm(functions,0x1400,text,symbols,inputs,
+                                     memory=[(address,_word(BASE+0x2800))])
+
+    def test_literal_loaded_index_call_matches_arm_and_keeps_return_continuation(self):
+        for start, base, index in ((0x1600,4,3),(0x3200,12,2)):
+            with self.subTest(start=start, base=base, index=index):
+                # LDR index,[PC,#12] reads the literal after the terminal POP.
+                caller=_function(0,start,[0xe92d4010,0xe59f000c | index << 12,
+                    0xe1a0e00f,0xe790f000 | base << 16 | index,
+                    0xe280000b,0xe8bd8010],returns={start+20})
+                callee=_function(1,0x4800,[0xe2800007,0xe12fff1e],returns={0x4804})
+                functions=[caller,callee]
+                self.assertEqual(bind_source_indirect_calls(functions),1)
+                resolver=_Resolver(self.library_for_calls(),functions,{},{});resolver.build()
+                text,symbols=self.assemble(functions,resolver)
+                for offset in (0,4,28,0xfffffff8):
+                    inputs=[0x12345670+i for i in range(13)];inputs[base]=0x8c00
+                    pcs=self.compare_arm(functions,start,text,symbols,inputs,
+                        memory=[(BASE+start+24,_word(offset)),
+                                ((0x8c00+offset)&0xffffffff,_word(BASE+0x4800))])
+                    self.assertIn(BASE+start+16,pcs)
+
+    def test_indexed_call_interworks_with_thumb_and_preserves_callee_flags(self):
+        caller=_function(0,0x1400,[0xe92d4010,0xe1a0e00f,0xe794f003,
+            0xe280000b,0xe8bd8010],returns={0x1410})
+        callee=_Function(1,'lib:thumb','thumb',0x2800,'thumb',[
+            _Pc(0x2800,'T16',2,bytes.fromhex('0730'),None,'owned_packet'),
+            _Pc(0x2802,'T16',2,bytes.fromhex('7047'),None,'owned_packet')],
+            [(0x2800,'thumb','primary_function_entry')],returns={0x2802})
+        functions=[caller,callee]
+        self.assertEqual(bind_source_indirect_calls(functions),1)
+        resolver=_Resolver(self.library_for_calls(),functions,{},{});resolver.build()
+        text,symbols=self.assemble(functions,resolver)
+        for value in (0,19,0xfffffffd):
+            inputs=[value]+[0]*12;inputs[3]=4;inputs[4]=0x8c00
+            self.compare_arm(functions,0x1400,text,symbols,inputs,
+                             memory=[(0x8c04,_word(BASE+0x2801))])
+
+    def test_indexed_calls_use_updated_lr_or_guest_sp_as_the_base(self):
+        for base,offset,address in ((13,32,0x8f18),(14,(0x8d00-(BASE+0x140c))&0xffffffff,0x8d00)):
+            caller=_function(0,0x1400,[0xe92d4010,0xe1a0e00f,
+                0xe790f003 | base << 16,0xe280000b,0xe8bd8010],returns={0x1410})
+            callee=_function(1,0x2800,[0xe2800007,0xe12fff1e],returns={0x2804})
+            functions=[caller,callee]
+            self.assertEqual(bind_source_indirect_calls(functions),1)
+            resolver=_Resolver(self.library_for_calls(),functions,{},{});resolver.build()
+            text,symbols=self.assemble(functions,resolver)
+            inputs=[9]+[0]*12;inputs[3]=offset
+            self.compare_arm(functions,0x1400,text,symbols,inputs,
+                             memory=[(address,_word(BASE+0x2800))])
 
     def test_callback_entry_join_revokes_only_new_source_call_proof(self):
         for entry in (0x1004,0x1008):
@@ -596,6 +719,53 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
         resolver.build();self.assertEqual(local_subroutine_targets(resolver,owner),{0x1020,0x1040})
         text,symbols=self.assemble([owner],resolver)
         for value in (0,1):self.compare_arm([owner],0x1000,text,symbols,(value,))
+
+    def test_private_calls_share_return_frame_across_owner_continuations(self):
+        from armport.sr_function import uses_private_call_frame
+        for start, shared_start, saved in ((0x1000,0x3000,4),(0x2400,0x4800,6)):
+            branch = 0xea000000 | (((shared_start+4-(start+0x28)-8)//4)&0xffffff)
+            root=_function(0,start,[
+                0xe92d4000 | 1 << saved,0xe3500000,0x0b000004,
+                0xe2800001,0xe8bd8000 | 1 << saved,
+                0xe1a00000,0xe1a00000,0xe1a00000,
+                0xe3510000,0x012fff1e,branch],
+                returns={start+0x10,start+0x24})
+            leaf=_function(1,shared_start,[0xe12fff1e,0xe3a00007,
+                0xe8bd8000 | 1 << saved],returns={shared_start,shared_start+8})
+            functions=[root,leaf]
+            resolver=_Resolver(self.library_for_calls(),functions,{},{});resolver.build()
+            self.assertEqual(local_subroutine_targets(resolver,root),{start+0x20})
+            self.assertFalse(local_subroutine_targets(resolver,leaf))
+            self.assertTrue(uses_private_call_frame(resolver,leaf))
+            text,symbols=self.assemble(functions,resolver)
+            for values in ((0,0),(0,1),(9,0),(9,1)):
+                with self.subTest(start=start,values=values):
+                    self.compare_arm(functions,start,text,symbols,values)
+
+    def test_private_continuation_closure_rejects_unproved_contracts(self):
+        for mutation in ('public_entry','wrong_isa','catch','unknown_jump','missing'):
+            root=_function(0,0x1000,[0xeb000001,0xe12fff1e,0xe1a00000,0xea0003fc],
+                           returns={0x1004})
+            leaf=_function(1,0x2000,[0xe1a00000,0xe12fff1e],returns={0x2004})
+            if mutation=='public_entry':leaf.entries.append((0x2004,'arm','abi_callback_entry'))
+            elif mutation=='wrong_isa':leaf.pcs[1].isa='T32'
+            elif mutation=='catch':leaf.catch_pads[0x2000]='lsda'
+            elif mutation=='unknown_jump':leaf.pcs[0].encoding=_word(0xe12fff13)
+            elif mutation=='missing':leaf.pcs.pop()
+            resolver=_Resolver(self.library_for_calls(),[root,leaf],{},{});resolver.build()
+            with self.subTest(mutation=mutation):
+                self.assertFalse(local_subroutine_targets(resolver,root))
+                self.assertFalse(resolver.private_frame_owners)
+
+    def test_rejected_closure_cannot_fall_back_to_incompatible_private_epilogue(self):
+        from armport.sr_function import require_compatible_private_continuations
+        root=_function(0,0x1000,[0xeb000001,0xe12fff13,0xe1a00000,0xea0003fc])
+        leaf=_function(1,0x2000,[0xe1a00000,0xe12fff1e],returns={0x2004})
+        resolver=_Resolver(self.library_for_calls(),[root,leaf],{},{});resolver.build()
+        self.assertFalse(local_subroutine_targets(resolver,root))
+        resolver.private_frame_owners.add(leaf.ordinal)
+        with self.assertRaisesRegex(InputError,'FRAME_CONFLICT'):
+            require_compatible_private_continuations(resolver,root)
 
     def test_private_return_rejects_unrestored_stack_wrong_isa_and_inactive_call(self):
         for words in ([0xe59d3004,0xe12fff13], # outer target, but guest SP still owns stack
@@ -652,14 +822,17 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
             functions,plt,shared=load_library_functions(library)
         attach_landing_pads(library,functions)
         resolver=_Resolver(library,functions,plt,shared);resolver.build()
-        owner=next(f for f in functions if f.start==0xcc04c)
-        self.assertTrue(local_subroutine_targets(resolver,owner))
-        text,symbols=self.assemble([owner],resolver)
-        for left,right in ((-0.0,-4294967296.0),(1.5,2.0),(0.0,float('inf')),
-                           (float('inf'),-2.0),(float('nan'),2.0),(5e-324,2.0),(5e-324,5e-324)):
-            values=struct.unpack('<IIII',struct.pack('<dd',left,right))
-            with self.subTest(left=left,right=right):
-                self.compare_arm([owner],owner.start,text,symbols,values,image_base=library.image_base)
+        owners=[next(f for f in functions if f.symbol==name)
+                for name in ('__muldf3','__divdf3')]
+        for owner in owners:self.assertTrue(local_subroutine_targets(resolver,owner))
+        text,symbols=self.assemble(owners,resolver)
+        for owner in owners:
+            for left,right in ((-0.0,-4294967296.0),(1.5,2.0),(0.0,float('inf')),
+                               (float('inf'),-2.0),(float('nan'),2.0),(5e-324,2.0),(5e-324,5e-324),
+                               (0.0,0.0),(1.0,0.0),(float('inf'),float('inf'))):
+                values=struct.unpack('<IIII',struct.pack('<dd',left,right))
+                with self.subTest(owner=owner.symbol,left=left,right=right):
+                    self.compare_arm(owners,owner.start,text,symbols,values,image_base=library.image_base)
 
     def test_coalesced_pop_return_through_cross_owner_tail_matches_arm(self):
         functions = [

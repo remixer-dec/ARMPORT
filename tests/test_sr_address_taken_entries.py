@@ -6,7 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM
-from unicorn.arm_const import UC_ARM_REG_SP, UC_ARM_REG_R4, UC_ARM_REG_PC
+from unicorn.arm_const import (UC_ARM_REG_SP, UC_ARM_REG_R0, UC_ARM_REG_R4,
+                                UC_ARM_REG_R12, UC_ARM_REG_PC)
 
 from armport.sr_address_taken_entries import pic_pointer_escapes
 from armport.sr_callback_entries import bind_callback_entries
@@ -33,6 +34,9 @@ str r1, [r4, #20]
 bx lr
 literal: .word {target} - .Lafter - 4 - {base}
 '''
+        return self.assemble(source, base)
+
+    def assemble(self, source, base):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root/'x.s').write_text(source)
@@ -70,10 +74,14 @@ literal: .word {target} - .Lafter - 4 - {base}
             self.assertEqual([r['pointer'] for r in rows], [actual])
 
     def test_unknown_alias_partial_write_and_call_invalidate_spills(self):
-        for clobber in ('str r2, [r0]', 'strb r2, [sp, #4]', 'bl .Lreturn',
-                        'mov r8, r0\nstr r2, [r8]'):
+        for clobber in ('str r2, [r0]', 'strb r2, [sp, #4]', 'mov r8, r0\nstr r2, [r8]'):
             body, pcs = self.fixture(clobber=clobber)
             self.assertEqual(self.prove(body, pcs, 0x1000), [])
+        # At a call the slot is in the AAPCS outgoing argument area, so the
+        # value escapes there; the call still ends the spill for reloads.
+        body, pcs = self.fixture(clobber='bl .Lreturn')
+        self.assertEqual([r['escape_kind'] for r in self.prove(body, pcs, 0x1000)],
+                         ['stack_call_argument'])
 
     def test_unknown_conditional_and_shifted_pointer_not_admitted(self):
         for operation in ('mov r7, r2', 'addne r7, pc, r7', 'add r7, pc, r7, lsl #1'):
@@ -125,4 +133,85 @@ literal: .word {target} - .Lafter - 4 - {base}
             return int.from_bytes(body[offset:offset+4],'little') if 0<=offset<=len(body)-4 else None
         self.assertEqual(pic_pointer_escapes(pcs,word), [])
         rows=pic_pointer_escapes(pcs,word,{pc})
-        self.assertEqual([(r['pointer'],r['escape_kind']) for r in rows],[(0x2000,'call_argument')])
+        self.assertEqual([(r['pointer'],r['escape_kind']) for r in rows],
+                         [(0x2000,'call_argument'),(0x2000,'stack_call_argument')])
+
+    def test_stack_call_argument_matches_independent_arm_execution(self):
+        # libfmodex FLAC__bitreader_init: read_callback_ is the 14th argument
+        # word, spilled before a by-value struct copy from unknown memory.
+        for base, target in ((0x1000, 0x2000), (0x4000, 0x6001)):
+            body, pcs = self.assemble(f'''.syntax unified
+.arm
+ldr r2, literal
+add r2, pc, r2
+.Lafter:
+str r2, [sp, #48]
+ldm ip!, {{r0, r1, r2, r3}}
+mov lr, sp
+stmia lr!, {{r0, r1, r2, r3}}
+.Lcall:
+bl .Lcallee
+.Lcallee:
+bx lr
+literal: .word {target} - .Lafter - 4 - {base}
+''', base)
+            rows = self.prove(body, pcs, base)
+            self.assertEqual([(r['pointer'], r['escape_kind']) for r in rows],
+                             [(target, 'stack_call_argument')])
+            emulator = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+            emulator.mem_map(base, 0x1000); emulator.mem_write(base, body)
+            emulator.mem_map(0x8000, 0x2000)
+            emulator.reg_write(UC_ARM_REG_SP, 0x8800)
+            emulator.reg_write(UC_ARM_REG_R12, 0x9000)
+            emulator.emu_start(base, rows[0]['escape_pc'])
+            self.assertEqual(int.from_bytes(emulator.mem_read(0x8800+48, 4), 'little'), target)
+
+    def test_released_stack_slot_is_not_a_call_argument(self):
+        # Near miss: the slot lies below SP when the call executes. Without
+        # the release it is the second stack argument word.
+        body, pcs = self.assemble('''.syntax unified
+.arm
+sub sp, sp, #8
+ldr r2, literal
+add r2, pc, r2
+.Lafter:
+str r2, [sp, #4]
+mov r2, #0
+add sp, sp, #8
+bl .Lcallee
+.Lcallee:
+bx lr
+literal: .word 0x2000 - .Lafter - 4 - 0x1000
+''', 0x1000)
+        self.assertEqual(self.prove(body, pcs, 0x1000), [])
+        for pc in pcs:
+            if pc.encoding == bytes.fromhex('08d08de2'):  # add sp, sp, #8 -> nop
+                pc.encoding = bytes.fromhex('00f020e3')
+        self.assertEqual([r['escape_kind'] for r in self.prove(body, pcs, 0x1000)],
+                         ['stack_call_argument'])
+
+    def test_store_multiple_increment_before_matches_independent_arm_execution(self):
+        body, pcs = self.assemble('''.syntax unified
+.arm
+ldr r6, literal
+add r6, pc, r6
+.Lafter:
+stmib sp, {r5, r6}
+ldr r1, [sp, #8]
+str r1, [r4]
+stmib r0, {r5, r6}
+bx lr
+literal: .word 0x2000 - .Lafter - 4 - 0x1000
+''', 0x1000)
+        rows = self.prove(body, pcs, 0x1000)
+        self.assertEqual([(r['pointer'], r['escape_kind']) for r in rows],
+                         [(0x2000, 'store'), (0x2000, 'store_multiple')])
+        emulator = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+        emulator.mem_map(0x1000, 0x1000); emulator.mem_write(0x1000, body)
+        emulator.mem_map(0x8000, 0x2000)
+        emulator.reg_write(UC_ARM_REG_SP, 0x8800)
+        emulator.reg_write(UC_ARM_REG_R4, 0x9000)
+        emulator.reg_write(UC_ARM_REG_R0, 0x9100)
+        emulator.emu_start(0x1000, rows[-1]['escape_pc']+4)
+        self.assertEqual(int.from_bytes(emulator.mem_read(0x9000, 4), 'little'), 0x2000)
+        self.assertEqual(int.from_bytes(emulator.mem_read(0x9108, 4), 'little'), 0x2000)

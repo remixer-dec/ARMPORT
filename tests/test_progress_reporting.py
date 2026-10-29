@@ -73,6 +73,28 @@ class ProgressReporterTests(unittest.TestCase):
         self.assertGreater(left['eta'],0)
         self.assertEqual(left['phase'], 'proof')
 
+    def test_named_leaf_in_aggregate_campaign_shows_its_own_progress(self):
+        # B2 (stage 1 of 19 in opt-qualify) at 40% must not display 40%/19.
+        payload=self._campaign_payload(dict(stage='sr-b2-structural-verifier',
+            phase='load functions', progress=40, eta_scope='phase'),
+            completed_stages=0, total_stages=19, aggregate_progress=True)
+        self.assertEqual(payload['stage'], 'sr-b2-structural-verifier')
+        self.assertEqual(payload['progress'], 40)
+        self.assertEqual(payload['phase'], 'load functions · step 1/19')
+        self.assertAlmostEqual(payload['total_progress_all_tasks'], 40/19)
+
+    def test_phase_eta_is_not_extrapolated_from_aggregate_stage_weights(self):
+        payload = self._campaign_payload(dict(phase='source decoding', progress=49.9,
+            eta_scope='phase', eta=7), aggregate_progress=True,
+            initial_progress=.25, remaining_stages_seconds=3600)
+        self.assertEqual(payload['eta'], 7)
+        self.assertGreater(payload['total_progress_all_tasks'], 25)
+
+    def test_unknown_phase_eta_stays_pending_during_repeated_discovery_rounds(self):
+        payload = self._campaign_payload(dict(phase='discovery', progress=49.99,
+            eta_scope='phase'), aggregate_progress=True, remaining_stages_seconds=3600)
+        self.assertEqual(payload['eta'], 0)
+
     def test_logger_outage_still_updates_local_heartbeat_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)

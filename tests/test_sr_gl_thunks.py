@@ -6,11 +6,16 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from elftools.elf.elffile import ELFFile
 
-from armport.sr_boundary import PROTOTYPES
+from armport.sr_boundary import (
+    PROTOTYPES, Prototype, _import_entry,
+    generate_prototype_proof,
+)
 from armport.sr_thunkgen import _assembly, _direct_c, _register_gl_arguments
+from tests.sr_boundary_fixtures import import_ledger
 
 
 def gl_entry(symbol):
@@ -20,6 +25,82 @@ def gl_entry(symbol):
                 parameters=[dict(**{"class": "f32_softfp" if kind in {"GLfloat", "GLclampf"}
                                     else "int32"}) for kind, _ in prototype.parameters],
                 return_class="void" if prototype.return_type == "void" else "int32")
+
+
+# This cohort is declared before building or executing any fixture. Its complete
+# import set must pass; executable results never narrow the accepted category.
+GLES_SCALAR_ADDITIONS = (
+    "glBlendColor", "glBlendEquationSeparate", "glBlendFuncSeparate", "glClearDepthf",
+    "glClearStencil", "glColorMask", "glDepthRangef", "glDisableVertexAttribArray",
+    "glFinish", "glFrontFace", "glGetError", "glPolygonOffset", "glStencilFunc",
+    "glStencilFuncSeparate", "glStencilMask", "glStencilOp", "glStencilOpSeparate",
+)
+
+
+class SrGlesScalarContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temporary = tempfile.TemporaryDirectory(prefix="sr-gles-contract-")
+        cls.addClassCleanup(cls.temporary.cleanup)
+        cls.ledger = import_ledger(Path(cls.temporary.name), GLES_SCALAR_ADDITIONS)
+        cls.entries = [e for e in cls.ledger["entries"] if e["kind"] == "import"]
+
+    def test_all_imports_construct_and_share_proved_scalar_admission(self):
+        self.assertEqual({e["symbol"] for e in self.entries}, set(GLES_SCALAR_ADDITIONS))
+        for entry in self.entries:
+            self.assertEqual(entry["boundary_class"], "HLE_DIRECT")
+            self.assertEqual(entry["errno"], "preserve")
+            self.assertIsNotNone(_register_gl_arguments(entry), entry["symbol"])
+        proof = generate_prototype_proof(self.ledger)
+        self.assertIn("#include <GLES2/gl2.h>", proof)
+        for symbol in GLES_SCALAR_ADDITIONS:
+            self.assertIn(f"= &{symbol};", proof)
+        color = next(e for e in self.entries if e["symbol"] == "glBlendColor")
+        self.assertEqual([p["class"] for p in color["parameters"]], ["f32_softfp"]*4)
+
+    def test_alias_types_generalize_and_unsupported_shapes_fail_closed(self):
+        # A clamp typedef has the same PCS as GLfloat. Unsupported widths,
+        # pointers, stack arguments and FP returns cannot enter this bridge.
+        for c_type, result, count, accepted in (
+            ("GLclampf", "void", 2, True), ("GLfloat", "void", 4, True),
+            ("GLfloat", "void", 5, False), ("GLintptr", "void", 1, False),
+            ("GLfloat *", "void", 1, False), ("GLdouble", "void", 1, False),
+            ("GLfloat", "GLfloat", 1, False),
+        ):
+            prototype = Prototype("GLES2/gl2.h", result,
+                                  tuple((c_type, f"p{i}") for i in range(count)))
+            with patch.dict(PROTOTYPES, {"fixture_gl": prototype}):
+                entry = _import_entry("fixture_gl", ["independent.so"], "HLE_DIRECT", prototype)
+                self.assertEqual(_register_gl_arguments(entry) is not None, accepted, (c_type, result, count))
+        for entry in self.entries:
+            for field, bad in (("prototype_header", "GLES2/gl2ext.h"),
+                               ("boundary_class", "HLE_MARSHAL"), ("errno", "guest_errno"),
+                               ("return_class", "f64_softfp")):
+                self.assertIsNone(_register_gl_arguments({**entry, field: bad}))
+            if entry["parameters"]:
+                changed = {**entry, "parameters": [{"class": "gptr(in,object)"}, *entry["parameters"][1:]]}
+                self.assertIsNone(_register_gl_arguments(changed))
+
+    @unittest.skipUnless(platform.machine() == "aarch64", "native AArch64 bridge")
+    def test_complete_cohort_executes_against_independent_native_providers(self):
+        fixture = Path("native/sr_thunk/tests")
+        full = _assembly(self.entries, stub_mode=False,
+                         marshal_symbols=frozenset(GLES_SCALAR_ADDITIONS))
+        full = full.replace("sr_thunk_", "sr_full_").replace("sr_marshal_hostcall_", "sr_hostcall_")
+        with tempfile.TemporaryDirectory(prefix="sr-gles-execute-") as temporary:
+            root = Path(temporary)
+            for name, source in (("thin.S", _assembly(self.entries, stub_mode=False)),
+                                 ("full.S", full), ("calls.c", _direct_c("independent.so", self.entries))):
+                (root / name).write_text(source)
+            command = ["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                       "-ffunction-sections", "-fdata-sections", "-Inative/sr_runtime",
+                       *(str(root / name) for name in ("thin.S", "full.S", "calls.c")),
+                       str(fixture / "gles_scalar_invoke.S"), str(fixture / "gles_scalar_contracts.c"),
+                       "-Wl,--gc-sections", "-o", str(root / "gate")]
+            compiled = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            executed = subprocess.run([str(root / "gate")], capture_output=True, text=True, timeout=30)
+            self.assertEqual(executed.returncode, 0, executed.stderr)
 
 
 class SrRegisterGlThunkTests(unittest.TestCase):
@@ -54,55 +135,7 @@ class SrRegisterGlThunkTests(unittest.TestCase):
         full = _assembly(entries, stub_mode=False,
                          marshal_symbols=frozenset(e["symbol"] for e in entries))
         full = full.replace("sr_thunk_", "sr_full_").replace("sr_marshal_hostcall_", "sr_hostcall_")
-        wrapper = r'''
-.text
-.global invoke_bridge
-.type invoke_bridge,%function
-invoke_bridge:
- stp x29,x30,[sp,#-208]!
- mov x29,sp
- stp x19,x20,[sp,#16]
- stp x21,x22,[sp,#32]
- stp x23,x24,[sp,#48]
- stp x25,x26,[sp,#64]
- stp x27,x28,[sp,#80]
- stp q4,q5,[sp,#96]
- stp q6,q7,[sp,#128]
- mov x19,x0
- mov x20,x1
- mov x21,x2
- mov x22,x3
- mov x15,x21
- mov w10,#0xabcd
- mov w27,#0x1230
- mov x28,#0x5670
- movi v4.16b,#0x14
- movi v5.16b,#0x25
- movi v6.16b,#0x36
- movi v7.16b,#0x47
- ldp w0,w1,[x20]
- ldp w2,w3,[x20,#8]
- blr x19
- stp w0,w1,[x22]
- str w10,[x22,#8]
- cmp x15,x21
- cset w9,eq
- str w9,[x22,#12]
- stp q4,q5,[x22,#16]
- stp q6,q7,[x22,#48]
- stp w27,w28,[x22,#80]
- ldp q4,q5,[sp,#96]
- ldp q6,q7,[sp,#128]
- ldp x19,x20,[sp,#16]
- ldp x21,x22,[sp,#32]
- ldp x23,x24,[sp,#48]
- ldp x25,x26,[sp,#64]
- ldp x27,x28,[sp,#80]
- ldp x29,x30,[sp],#208
- ret
-.size invoke_bridge,.-invoke_bridge
-.section .note.GNU-stack,"",%progbits
-'''
+        wrapper = Path('native/sr_thunk/tests/gles_scalar_invoke.S').read_text()
         harness = r'''
 #include "sr_runtime.h"
 #include <assert.h>

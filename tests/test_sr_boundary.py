@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from armport.errors import InputError
@@ -20,6 +21,52 @@ PRODUCT_ROOT = Path(
     "mnb_noobb_3-1-5ec62d1760c8-20260801-073731/"
     "source-libraries/armeabi-v7a"
 )
+
+
+class OptionalCxxHookTests(unittest.TestCase):
+    def test_only_weak_unprovided_cxx_hooks_bind_to_zero(self) -> None:
+        for symbol in ("__cxa_begin_cleanup", "__cxa_call_unexpected"):
+            with self.subTest(symbol=symbol), tempfile.TemporaryDirectory() as temporary:
+                path = Path(temporary) / "guest.so"
+                path.touch()
+                image = BoundaryImage(path.name, path)
+                for weak, expected in (({symbol}, "WEAK_ABSENT"), (set(), "G2G")):
+                    with patch("armport.sr_boundary._dynamic_symbols",
+                               return_value=({symbol}, weak, set())):
+                        ledger = build_boundary_ledger([image])
+                    entry = next(e for e in ledger["entries"] if e["key"] == "import:" + symbol)
+                    self.assertEqual(entry["boundary_class"], expected)
+
+    def test_real_guest_provider_wins_and_mixed_strong_import_stays_required(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            images = []
+            for name in ("weak.so", "strong.so", "runtime.so"):
+                path = Path(temporary) / name
+                path.touch()
+                images.append(BoundaryImage(name, path))
+            for symbol in ("__cxa_begin_cleanup", "__cxa_call_unexpected"):
+                inventories = [({symbol}, {symbol}, set()), ({symbol}, set(), set()),
+                               (set(), set(), {symbol})]
+                by_path = dict(zip((i.path for i in images), inventories))
+                with patch("armport.sr_boundary._dynamic_symbols", side_effect=by_path.__getitem__):
+                    ledger = build_boundary_ledger(images)
+                entry = next(e for e in ledger["entries"] if e["key"] == "import:" + symbol)
+                self.assertEqual((entry["boundary_class"], entry["target_image"]),
+                                 ("G2G", "runtime.so"))
+                with patch("armport.sr_boundary._dynamic_symbols", side_effect=by_path.__getitem__):
+                    ledger = build_boundary_ledger(images[:2])
+                entry = next(e for e in ledger["entries"] if e["key"] == "import:" + symbol)
+                self.assertEqual((entry["boundary_class"], entry["target_image"]),
+                                 ("G2G", "sr_guest_support"))
+
+    def test_unknown_weak_symbol_is_not_assumed_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "guest.so"
+            path.touch()
+            with patch("armport.sr_boundary._dynamic_symbols",
+                       return_value=({"unknown_hook"}, {"unknown_hook"}, set())):
+                with self.assertRaisesRegex(InputError, "PROTOTYPE_MISSING"):
+                    build_boundary_ledger([BoundaryImage(path.name, path)])
 
 
 class SrBoundaryTests(unittest.TestCase):

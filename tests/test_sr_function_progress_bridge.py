@@ -18,19 +18,27 @@ class ProgressBridgeTests(unittest.TestCase):
         self.assertEqual(snapshot(root,records,300),(0,'FAIL'))
 
     def test_new_run_directory_and_final_summary_arrive_without_polling(self):
+        # The bridge publishes nothing before the first measured progress, so
+        # the writer cannot wait for a report; it creates the run once the
+        # bridge is running. A bridge that never sees the summary fails the
+        # test instead of blocking the suite.
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary)/'run'
-            started=threading.Event(); events=[]
+            events=[]
             class Reporter:
                 def report(self,**event):
-                    events.append(event); started.set(); return True
-            def finish():
-                if not started.wait(3): return
-                root.mkdir()
-                (root/'pilot-summary.json').write_text(json.dumps(
-                    {'decision':'PASS','functions_completed':1,'functions_planned':1}))
-            writer=threading.Thread(target=finish,daemon=True); writer.start()
-            bridge([root],1,Reporter())
-            writer.join(3)
+                    events.append(event); return True
+            failures=[]
+            def run_bridge():
+                try: bridge([root],1,Reporter())
+                except Exception as error: failures.append(error)
+            watcher=threading.Thread(target=run_bridge,daemon=True); watcher.start()
+            watcher.join(0.3)
+            root.mkdir()
+            (root/'pilot-summary.json').write_text(json.dumps(
+                {'decision':'PASS','functions_completed':1,'functions_planned':1}))
+            watcher.join(10)
+            self.assertFalse(watcher.is_alive(), 'bridge did not observe the final summary')
+            self.assertEqual(failures, [])
             self.assertEqual(events[-1]['progress'],100)
             self.assertEqual(events[-1]['phase'],'run complete; canonical gate pending')

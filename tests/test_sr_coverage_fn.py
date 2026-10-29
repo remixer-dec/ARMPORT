@@ -6,9 +6,12 @@ import platform
 import json
 import struct
 import unittest
+import os
+import shutil
+import subprocess
 from pathlib import Path
 
-from armport.errors import InputError
+from armport.errors import InputError, ToolchainError
 from armport.sr_coverage_fn import (
     coverage_artifact_identity,
     coverage_guided_inputs,
@@ -23,6 +26,75 @@ from armport.sr_coverage_fn import (
 
 
 class SrFunctionCoverageTests(unittest.TestCase):
+    def test_batched_symbol_scan_matches_independent_object_reads(self):
+        from armport.sr_coverage_fn import _coverage_symbols
+        nm = shutil.which('aarch64-linux-gnu-nm')
+        assembler = shutil.which('aarch64-linux-gnu-as')
+        if nm is None or assembler is None:
+            self.skipTest('AArch64 binutils unavailable')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, obj = root/'fixture.s', root/'fixture.o'
+            source.write_text('.text\n.globl sr_f_defined\nsr_f_defined:\n'
+                'bl sr_thunk_missing\nret\n.globl sr_fc_defined\nsr_fc_defined:\nret\n'
+                '.data\n.globl sr_cov_counter\nsr_cov_counter:\n.word 0\n')
+            subprocess.run([assembler, '-o', str(obj), str(source)], check=True,
+                           capture_output=True)
+            objects = []
+            for index in range(205):
+                path = root/('sr_object_%d.o' % index)
+                os.link(obj, path)
+                objects.append(path)
+            for option in ('-u', '--defined-only'):
+                expected = set()
+                for path in objects:
+                    result = subprocess.run([nm, option, str(path)], check=True,
+                                            text=True, capture_output=True)
+                    for line in result.stdout.splitlines():
+                        fields = line.split()
+                        if fields and fields[-1].startswith('sr_'):
+                            if option == '-u' or fields[-1].startswith(('sr_f_', 'sr_fc_')):
+                                expected.add(fields[-1])
+                progress = []
+                actual = _coverage_symbols(nm, objects, option, workers=3,
+                    progress_callback=lambda done, total: progress.append((done, total)))
+                self.assertEqual(actual, expected)
+                self.assertEqual(progress, [(200, 205), (205, 205)])
+            with self.assertRaises(ToolchainError):
+                _coverage_symbols(nm, objects + [root/'missing.o'], '-u', workers=2)
+
+    def test_scalar_edges_precede_costly_page_rejections_for_each_argument(self):
+        from armport.sr_vectors import function_scalar_edge_indices, SR_FUNCTION_BOUNDED_SCALAR_EDGES
+        edges = SR_FUNCTION_BOUNDED_SCALAR_EDGES
+        for seed in (17, 0xffffffffffffffff):
+            for reg in (2, 3):
+                calls = []
+                elapsed = [0.0]
+                def execute(candidate):
+                    calls.append(candidate)
+                    elapsed[0] += 10.0
+                    value = edges[(candidate.first_vector_index + reg - 1) % len(edges)]
+                    return (0,) if value == 0 else SrCoverageUnavailable(6)
+                result = coverage_guided_inputs(1, execute, vector_seed=seed,
+                    initial_vector_indices=function_scalar_edge_indices('bounded-arguments-v1'),
+                    budget_seconds=60, clock=lambda: elapsed[0])
+                self.assertEqual(result.covered_blocks, (0,))
+                self.assertEqual(len(result.selected), 1)
+                self.assertTrue(all(c.writable_page_variant == 0 for c in calls))
+                self.assertLessEqual(len(calls), 3)
+
+    def test_scalar_edge_sweep_cannot_admit_unexecutable_inputs(self):
+        result = coverage_guided_inputs(2, lambda _: SrCoverageUnavailable(6),
+            vector_seed=17, initial_vector_indices=(0, 11, 10),
+            max_batches=6, max_rejected_batches=3)
+        self.assertFalse(result.selected)
+        self.assertFalse(result.covered_blocks)
+        self.assertEqual(result.uncovered_blocks, (0, 1))
+        for indices in ((True,), (-1,), (1, 1), (2**64,)):
+            with self.subTest(indices=indices), self.assertRaises(InputError):
+                coverage_guided_inputs(1, lambda _: (0,), vector_seed=17,
+                                      initial_vector_indices=indices)
+
     def test_rejected_inputs_retain_exact_bytes_with_one_copy_of_shared_pages(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw);templates = {}

@@ -20,6 +20,8 @@ from armport.sr_exports import (
     run_export_linux_gate,
     scan_apk_dex,
     validate_export_plan,
+    _descriptor_types,
+    _natives_c,
 )
 from armport.sr_marshal import load_marshal_plan
 from armport.sr_thunkgen import load_thunk_plan
@@ -52,6 +54,61 @@ class SrExportRuntimeTests(unittest.TestCase):
             checked = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(checked.returncode, 0, checked.stderr)
             self.assertIn("SR-D5 runtime bridge gate PASS", checked.stdout)
+
+    @unittest.skipUnless(platform.machine() == "aarch64" and shutil.which("gcc"),
+                         "native ARM64 compiler required")
+    def test_universal_surface_onload_register_natives_and_softfp_packing(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        native = root / "native"
+        with tempfile.TemporaryDirectory(prefix="sr-jni-surface-") as temporary:
+            binary = Path(temporary) / "jni-surface"
+            command = ["gcc", "-std=c11", "-D_GNU_SOURCE", "-march=armv8-a", "-O2",
+                       "-Wall", "-Wextra", "-Werror", "-pthread"]
+            for component in ("sr_runtime", "sr_marshal", "sr_export"):
+                command += ["-I", str(native / component)]
+            command += [str(native / source) for source in (
+                "sr_export/sr_export_bridge.c", "sr_marshal/sr_marshal_handle.c",
+                "sr_marshal/sr_marshal_activity.c", "sr_marshal/sr_marshal_jni.c",
+                "sr_export/tests/jni_surface_linux_tests.c")]
+            compiled = subprocess.run([*command, "-o", str(binary)], capture_output=True, text=True)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            checked = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertIn("SR-D5 JNI surface gate PASS", checked.stdout)
+
+    def test_surface_descriptors_and_generated_typed_entries(self) -> None:
+        self.assertEqual(_descriptor_types("(IJ[[Ljava/lang/String;FZ)[B"),
+                         (["I", "J", "L", "F", "Z"], "L"))
+        for bad in ("(V)V", "(I", "()", "(Lbroken)V", "()VV", "([)V"):
+            with self.assertRaises(InputError):
+                _descriptor_types(bad)
+        owner = "libgame.so"
+        plan = {"runtime_owner": owner,
+                "jni_trampolines": [{"slot": 4, "guest_address": 0x10000}],
+                "reverse_entries": [{"owner": owner, "entry_kind": "jni_onload", "value": 0x1235}],
+                "natives": [
+                    {"owner": owner, "class": "Lx/App;", "name": "add", "descriptor": "(IJFD)J",
+                     "static": False, "binding": "register", "value": 0, "symbol": None},
+                    {"owner": owner, "class": "Lx/App;", "name": "name",
+                     "descriptor": "(Ljava/lang/String;)Ljava/lang/String;", "static": True,
+                     "binding": "export", "value": 0x2001, "symbol": "Java_x_App_name"}]}
+        source = _natives_c(owner, plan)
+        self.assertIn("static int64_t sr_d5_native_0(void *env, void *self, int32_t a0, "
+                      "int64_t a1, float a2, double a3)", source)
+        self.assertIn('__attribute__((visibility("default"))) void * Java_x_App_name(', source)
+        self.assertIn("SR_D5_NATIVE_EXPORTED | SR_D5_NATIVE_STATIC", source)
+        self.assertIn("sr_rt_export_jni_onload(&sr_d5_surface, UINT32_C(0x00001235)", source)
+        if platform.machine() == "aarch64" and shutil.which("gcc"):
+            native = Path(__file__).resolve().parents[1] / "native"
+            with tempfile.TemporaryDirectory(prefix="sr-jni-natives-") as temporary:
+                path = Path(temporary) / "sr_jni_natives.c"
+                path.write_text(source)
+                compiled = subprocess.run(
+                    ["gcc", "-std=c11", "-O2", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra",
+                     "-Werror", "-I", str(native / "sr_runtime"), "-I", str(native / "sr_marshal"),
+                     "-I", str(native / "sr_export"), "-c", str(path), "-o", str(path.with_suffix(".o"))],
+                    capture_output=True, text=True)
+                self.assertEqual(compiled.returncode, 0, compiled.stderr)
 
 
 class SrExportTests(unittest.TestCase):

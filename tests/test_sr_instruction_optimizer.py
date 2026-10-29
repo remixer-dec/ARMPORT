@@ -15,6 +15,26 @@ from armport.sr_templates_int import emit_integer
 
 
 class InstructionOptimizerTests(unittest.TestCase):
+    def test_logical_result_test_preserves_live_results_and_rejects_near_misses(self):
+        for width in ('w', 'x'):
+            for destination in (0, 4, 19):
+                for op in ('and', 'bic'):
+                    for operand in (f'{width}2', f'{width}2, lsr #7', f'{width}zr'):
+                        first = f'{op} {width}{destination}, {width}1, {operand}'
+                        before = (first, f'tst {width}{destination}, {width}{destination}',
+                                  'b.eq .Lexit', f'str x{destination}, [x15]', '.Lexit:')
+                        after, counts = optimize_instruction(before)
+                        self.assertEqual(after, (op+'s'+first[len(op):], *before[2:]))
+                        self.assertEqual(counts.get('logical-result-test'), 1)
+        self.assertEqual(optimize_instruction(('and w0, w1, #255', 'tst w0, w0'))[0],
+                         ('ands w0, w1, #255',))
+        for second in ('cmp w0, #0', 'tst x0, x0', 'tst w0, w1', 'tst w0, w0, lsl #1'):
+            before = ('and w0, w1, w2', second)
+            self.assertEqual(optimize_instruction(before)[0], before)
+        for middle in ('mrs x14, nzcv', 'str w0, [x15]', '.Lentry:'):
+            before = ('and w0, w1, w2', middle, 'tst w0, w0', 'str x14, [x15]')
+            self.assertNotIn('logical-result-test', optimize_instruction(before)[1])
+
     def test_nzcv_forwarding_uses_value_identity_and_rejects_unknown_aliases_and_joins(self):
         for register in (4,12,14):
             original=(f'mrs x{register}, nzcv','add w0, w0, #1',f'msr nzcv, x{register}',
@@ -138,6 +158,55 @@ class InstructionExecutionTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.temporary.cleanup()
+
+    def test_logical_test_fusion_matches_results_full_flags_and_branch_outcomes(self):
+        states = [replace(deterministic_selftest_state(flags), nzcv=flags,
+                  core=(0, left, right, *deterministic_selftest_state(flags).core[3:]))
+                  for flags in range(16) for left, right in
+                  ((0, 0), (0xffffffff, 0), (0x80000000, 0xffffffff),
+                   (0x12345678, 0xff00ff00), (0x7fffffff, 0xffffffff))]
+        for width in ('w', 'x'):
+            for op in ('and', 'bic'):
+                for shift in ('', ', lsl #3', ', ror #7'):
+                    original = ('mov w5, w1', 'mov w6, w2',
+                        f'{op} {width}4, {width}5, {width}6{shift}',
+                        f'tst {width}4, {width}4', 'mov w0, w4', 'b.eq .Lzero', 'mov w3, #1',
+                        'b .Ldone', '.Lzero:', 'mov w3, #0', '.Ldone:')
+                    after, rules = optimize_instruction(original)
+                    self.assertEqual(rules.get('logical-result-test'), 1)
+                    observed = [self.executor.execute(assemble_template(TemplateResult(lines=body)),
+                        states, guest_pc=0x10000000, guest_instruction_size=4)
+                        for body in (original, after)]
+                    self.assertEqual(*observed)
+                    for result in observed[1]:
+                        self.assertEqual(result.outcome, 1)
+                        self.assertEqual(result.nzcv & 3, 0)
+                        self.assertEqual(result.core[3], int(result.core[0] != 0))
+
+    def test_nzcv_word_insert_matches_published_fpscr_and_rejects_near_misses(self):
+        publish = ('ldr w12, [x15, #0]', 'and w12, w12, #0x0fffffff',
+                   'orr w12, w12, w11', 'str w12, [x15, #0]')
+        states = [replace(deterministic_selftest_state(i), fpscr=fpscr,
+                  core=(0, left, right, *deterministic_selftest_state(i).core[3:]))
+                  for i, (fpscr, (left, right)) in enumerate(
+                      (f, pair) for f in (0, 0xffffffff, 0x03c00000, 0xa0000000)
+                      for pair in ((0, 0), (1, 2), (0x80000000, 1), (0x7fffffff, 0xffffffff)))]
+        for compare in ('cmp w1, w2', 'cmn w1, w2', 'tst w1, w2'):
+            original = (compare, 'mrs x11, nzcv', *publish, 'mov w0, w1')
+            after, rules = optimize_instruction(original)
+            self.assertEqual(rules.get('nzcv-word-insert'), 1)
+            self.assertIn('bfxil w11, w12, #0, #28', after)
+            observed = [self.executor.execute(assemble_template(TemplateResult(lines=body)),
+                states, guest_pc=0x10000000, guest_instruction_size=4) for body in (original, after)]
+            self.assertEqual(*observed)
+        # Near misses: a live word or flags register, a non-NZCV source, a
+        # different mask, or a join between definition and merge.
+        for lines in (('mrs x11, nzcv', *publish, 'mov w0, w12'),
+                      ('mrs x11, nzcv', *publish, 'mov w0, w11'),
+                      ('mov w11, w3', *publish),
+                      ('mrs x11, nzcv', publish[0], 'and w12, w12, #0x0ffffff0', *publish[2:]),
+                      ('mrs x11, nzcv', '.Ljoin:', *publish)):
+            self.assertNotIn('nzcv-word-insert', optimize_instruction(lines)[1], lines)
 
     def test_carry_orr_preserves_set_destination_when_inserted_bit_is_zero(self):
         for bit in (0,1):

@@ -2500,6 +2500,30 @@ class MilestoneHTests(unittest.TestCase):
             ["RULE_FLAG_PROVENANCE_UNSUPPORTED"],
         )
 
+    def test_zero_adjusted_pc_call_proof_lowers_and_rejects_changed_semantics(self):
+        from armport.rule_control import _plan_a32_mov_lr_pc_call_rules
+        from armport.rule_operands import _RuleDecline
+        branch = _instruction(4,"b",{"type":"target","label":"helper"})
+        evidence = dict(kind="a32_pc_to_lr_branch_call",producer_instruction_offset=0,
+            branch_instruction_offset=4,return_instruction_offset=8,target_mode="arm",
+            proof="adjacent_unconditional_a32_pc_to_lr_and_branch")
+        for mnemonic in ("add","sub"):
+            producer = _instruction(0,mnemonic,_register("lr"),_register("pc"),
+                                    {"type":"immediate","value":0})
+            producer.update(registers_read=["pc"],registers_written=["lr"])
+            packet = dict(extraction_evidence=dict(direct_call_idioms=[evidence]))
+            def plan(item):
+                return _plan_a32_mov_lr_pc_call_rules(packet,[item,branch],
+                    call_targets=frozenset({"helper"}),call_lowerings={})
+            rules,skipped,branches,owners=plan(producer)
+            self.assertEqual(rules[0],("call.a32_pc_to_lr.direct",["bl helper"]))
+            self.assertEqual((skipped,branches,owners),(frozenset({4}),frozenset({4}),{4:0}))
+            for changed in (dict(producer,mnemonic=mnemonic+"s"),
+                            dict(producer,registers_written=["lr","cpsr"]),
+                            dict(producer,writeback=True),
+                            dict(producer,operands=producer["operands"][:2]+[{"type":"immediate","value":4}])):
+                with self.assertRaises(_RuleDecline): plan(changed)
+
     def test_a32_mov_lr_pc_branch_call_lowers_to_verified_bl(self) -> None:
         instructions = [
             _instruction(0, "push", _register("lr")),

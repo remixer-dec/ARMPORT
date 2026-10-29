@@ -39,6 +39,10 @@ class SrHookTrampolineTests(unittest.TestCase):
         completed = self.run_case("stack_spans")
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
+    def test_by_value_guest_call_matches_call_guest_and_reports_misses(self) -> None:
+        completed = self.run_case("call_guest4")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
     def test_typed_stack_restores_words_across_real_nested_guest_calls(self) -> None:
         completed = self.run_case("typed_stack")
         self.assertEqual(completed.returncode, 0, completed.stderr)
@@ -47,6 +51,12 @@ class SrHookTrampolineTests(unittest.TestCase):
     def test_typed_stack_restore_rechecks_permissions_after_native_call(self) -> None:
         completed = self.run_case("stack_restore_denied")
         self.assertEqual(completed.returncode, -signal.SIGABRT, completed.stderr)
+        self.assertIn("cannot restore the caller's ARM32 stack arguments", completed.stderr)
+
+    def test_originals_replayed_outside_their_call_get_their_stack_arguments(self) -> None:
+        completed = self.run_case("detached_original")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("detached_original=PASS", completed.stdout)
 
     def test_nested_chain_on_four_threads(self) -> None:
         completed = self.run_case("threads")

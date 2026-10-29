@@ -1,12 +1,63 @@
 from email.message import Message
 import http.client
+import os
+from pathlib import Path
+import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import unittest
 from unittest.mock import patch
 
 from armport.errors import InputError
-from armport.sr_http_transport import WorkerHttpTransport
+from armport.sr_http_transport import WorkerHttpTransport, worker_endpoint
+
+
+class WorkerEndpointRouteTests(unittest.TestCase):
+    def test_route_is_exact_one_hop_and_existing_clients_stay_bound(self):
+        source, target = 'http://worker:49321', 'http://usb-host:49322'
+        with patch.dict(os.environ, ARMPORT_WORKER_ROUTE_FROM='', ARMPORT_WORKER_ROUTE_TO=''):
+            original = worker_endpoint(source)
+            with patch.dict(os.environ, ARMPORT_WORKER_ROUTE_FROM=source,
+                            ARMPORT_WORKER_ROUTE_TO=target):
+                self.assertEqual(worker_endpoint(source + '/'), target)
+                self.assertEqual(worker_endpoint(target), target)
+                self.assertEqual(worker_endpoint(source + '/other'), source + '/other')
+                self.assertEqual(worker_endpoint('http://other:49321'), 'http://other:49321')
+                self.assertEqual(original, source)
+
+    def test_invalid_or_partial_routes_fail_without_echoing_credentials(self):
+        for source, target in (('', 'http://host:49322'), ('http://host:49321', ''),
+                              ('http://host:49321', 'http://user:secret@host:49322'),
+                              ('http://host:49321', 'http://host:70000'),
+                              ('http://host:49321', 'file:///tmp/worker'),
+                              ('http://host:49321', 'http://host:49322?token=secret')):
+            with self.subTest(source=source), patch.dict(os.environ,
+                    ARMPORT_WORKER_ROUTE_FROM=source, ARMPORT_WORKER_ROUTE_TO=target):
+                with self.assertRaises(InputError) as caught:
+                    worker_endpoint('http://host:49321')
+                self.assertNotIn('secret', str(caught.exception))
+
+    def test_all_worker_clients_route_before_capability_request(self):
+        from armport.sr_qualify import SrOracleHttpClient
+        from armport.sr_verify_fn import SrFunctionHttpClient
+        from armport.sr_support import SrSupportHttpClient
+        from armport.sr_loader import SrLoaderHttpClient
+
+        class CapabilityReached(Exception):
+            pass
+
+        source, target = 'http://worker:49321', 'http://usb-host:49322'
+        def capability(client, *_args, **_kwargs):
+            self.assertEqual(client.endpoint, target)
+            raise CapabilityReached
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,
+                ARMPORT_WORKER_ROUTE_FROM=source, ARMPORT_WORKER_ROUTE_TO=target):
+            for cls in (SrOracleHttpClient, SrFunctionHttpClient, SrSupportHttpClient, SrLoaderHttpClient):
+                args = (source, 'token') if cls is SrLoaderHttpClient else (source, 'token', Path(tmp))
+                with self.subTest(client=cls.__name__), patch.object(cls, '_request', capability):
+                    with self.assertRaises(CapabilityReached):
+                        cls(*args)
 
 
 class FakeSocket:

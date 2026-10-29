@@ -35,6 +35,7 @@ struct Runtime {
     bool hook_built_in_function(const char*, const char*, std::uintptr_t, void*, void**);
     bool patch_built_in_bytes(const char*, const char*, std::uintptr_t, const void*, const void*, std::size_t, bool*);
 };
+void log_built_in(const char*, int, const char*, ...);
 }
 '''
 
@@ -76,10 +77,22 @@ void test_free(void* value) { if (value) assert(live.erase(value) == 1); }
 #undef realloc
 #undef free
 using namespace builtin::flaw_audit_fixes;
+// The active query lives in the unit's per-thread record.
+#define current_query (modframework::thread_state<ThreadState>().current_query)
 static unsigned hook_count, patch_count, fail_hook, fail_patch;
 static bool bad_word;
 static std::map<std::uintptr_t, std::uint32_t> words;
 namespace modframework {
+void log_built_in(const char*, int, const char*, ...) {}
+namespace detail {
+// One record per type and thread, as the runtime's thread-state table does.
+void* get_thread_state(ThreadStateType& type) {
+    thread_local std::map<ThreadStateType*, void*> records;
+    void*& record = records[&type];
+    if (!record) { record = std::aligned_alloc(type.alignment, (type.size + type.alignment - 1) / type.alignment * type.alignment); type.construct(record); }
+    return record;
+}
+}
 Runtime& Runtime::instance() { static Runtime runtime; return runtime; }
 std::uintptr_t Runtime::game_memory_base() const { return reinterpret_cast<std::uintptr_t>(window); }
 void* Runtime::resolve_built_in_game_function(const char*, const char*, std::uintptr_t offset) {
@@ -103,6 +116,11 @@ bool Runtime::patch_built_in_bytes(const char*, const char*, std::uintptr_t offs
     *applied = true;
     return true;
 }
+}
+// The recompiled scene-visibility path is a separate unit; the harness takes
+// the original route, which never reaches the game in this model.
+namespace builtin::engine_recompile {
+bool scene_visibility_if_enabled(void*, const void*, const void*, float, void*, bool&) { return false; }
 }
 static Query* query;
 static int total;
@@ -168,6 +186,8 @@ class BodyMerge(unittest.TestCase):
         path = Path(cls.temp.name)
         (path/'modframework').mkdir()
         (path/'modframework/runtime.h').write_text(RUNTIME)
+        (path/'android').mkdir()
+        (path/'android/log.h').write_text('#pragma once\n#define ANDROID_LOG_WARN 5\n')
         (path/'modframework/policy.h').write_text('#pragma once\nnamespace modframework { inline constexpr char kGameLibrary[] = "game"; }\n')
         (path/'check.cpp').write_text(HARNESS)
         build = subprocess.run(['g++', '-std=c++17', '-shared', '-fPIC', '-O2', '-pthread',

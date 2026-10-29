@@ -39,7 +39,51 @@ from tools import sr_function_pilot_run as pilot_runner
 from tools import sr_function_alignment_canary as alignment_runner
 
 
+class SrSelfEntryTests(unittest.TestCase):
+    def _bindings(self, input_contract):
+        from types import SimpleNamespace
+        entry = SimpleNamespace(host_address=0x4000, guest_address=0x10a383ac, isa=1)
+        image = SimpleNamespace(configure=lambda *a, **k: None,
+            primary_by_function={'f': SimpleNamespace(symbol='f', host_address=0x4000)},
+            entries_by_function={'f': (entry,)})
+        context = {'native_reference_index': {('lib', 'f'): {}}, 'candidates': {('lib', 'f'): None},
+                   'packets': {'f': None}, 'target_boundaries': {'lib': ()},
+                   'target_maps': {'lib': SimpleNamespace(transfers={})},
+                   'input_contract': input_contract}
+        with patch.object(pilot_runner, 'target_bindings', return_value=(None, ())):
+            return pilot_runner.composed_target_bindings(
+                context, image, 'lib', 'f', ('f',), (), None, None)
+
+    def test_tested_function_entry_resolves_natively_for_recursion(self) -> None:
+        _, _, entries = self._bindings({'self_entry_policy': pilot_runner.SELF_ENTRY_POLICY})
+        self.assertEqual([(e.guest_address, e.isa) for e in entries], [(0x10a383ac, 1)])
+
+    def test_without_policy_no_native_entries(self) -> None:
+        self.assertEqual(self._bindings({})[2], ())
+
+
 class SrB3PreparationTests(unittest.TestCase):
+    def test_packet_string_sharing_preserves_content_and_container_ownership(self):
+        from armport.sr_b3 import packet_index
+        instruction = dict(mnemonic='load_shared_value', operands=[
+            dict(type='register', name='r11')], registers_written=['r11'])
+        records = [dict(function_id='owner_%d' % n, instructions=[instruction],
+                        assembly='unique assembly %d' % n) for n in range(2)]
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)/'packets.jsonl'
+            path.write_text(''.join(json.dumps(r)+'\n' for r in records))
+            by_path = {}
+            loaded = packet_index((path,), by_path=by_path)
+        self.assertEqual(list(loaded.values()), records)
+        self.assertEqual(by_path[path], tuple(loaded.values()))
+        left, right = (r['instructions'][0] for r in loaded.values())
+        self.assertIs(left['mnemonic'], right['mnemonic'])
+        self.assertIs(next(iter(left)), next(iter(right)))
+        self.assertIsNot(left, right)
+        self.assertIsNot(left['operands'], right['operands'])
+        left['operands'][0]['name'] = 'changed'
+        self.assertEqual(right['operands'][0]['name'], 'r11')
+
     def test_shipped_product_bindings_require_the_complete_static_library_set(self):
         libraries = {'libMBExpMobile.so', 'libfmodex.so'}
         valid = ['libMBExpMobile.so=/build/mb.so', 'libfmodex.so=/build/fm.so']
@@ -281,11 +325,50 @@ class SrB3PreparationTests(unittest.TestCase):
                         self.assertEqual(source_call_returns(candidate, packet, synthetic_call_links=True),
                                          (entry+prefix+8,))
         ctx = dict(candidates={('lib','owner'):candidate}, packets={'owner':packet},
-                   input_contract={'synthetic_call_link_policy':'proved-a32-pc-to-lr-links-v1'})
+                   input_contract={'synthetic_call_link_policy':'proved-a32-pc-to-lr-links-v2'})
         self.assertEqual(pilot_runner.composed_call_returns(ctx,'lib',('owner',)), (entry+prefix+8,))
         ctx['input_contract']['synthetic_call_link_policy'] = 'unsupported'
         with self.assertRaises(InputError):
             pilot_runner.composed_call_returns(ctx,'lib',('owner',))
+
+    def test_zero_adjusted_pc_links_preserve_architectural_return_sites(self):
+        from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM
+        from unicorn.arm_const import UC_ARM_REG_LR
+        for word, mnemonic in ((0xE28FE000,"add"), (0xE24FE000,"sub"), (0xE28FE700,"add")):
+            for entry in (0x1000,0x7000):
+                uc = Uc(UC_ARCH_ARM,UC_MODE_ARM)
+                uc.mem_map(entry,4096)
+                uc.mem_write(entry,word.to_bytes(4,"little"))
+                uc.emu_start(entry,entry+4,count=1)
+                packet = dict(source_isa="arm",instructions=[dict(offset=0,size=4,mnemonic=mnemonic,
+                    operands=[dict(type="register",name="lr"),dict(type="register",name="pc"),
+                              dict(type="immediate",value=0)],registers_read=["pc"],registers_written=["lr"]),
+                    dict(offset=4,size=4,mnemonic="b",operands=[dict(type="target",label="callee")],
+                         registers_written=["pc"])])
+                candidate = SimpleNamespace(entry=entry,code_size=8)
+                self.assertEqual(source_call_returns(candidate,packet,synthetic_call_links=True),
+                                 (uc.reg_read(UC_ARM_REG_LR),))
+                for change in (dict(mnemonic=mnemonic+"eq"), dict(mnemonic=mnemonic+"s"),
+                               dict(registers_written=["lr","cpsr"]), dict(writeback=True),
+                               dict(operands=packet["instructions"][0]["operands"][:2]+[dict(type="immediate",value=4)])):
+                    changed = dict(packet,instructions=[dict(packet["instructions"][0],**change),packet["instructions"][1]])
+                    self.assertEqual(source_call_returns(candidate,changed,synthetic_call_links=True),())
+
+    def test_synthetic_links_admit_proved_indirect_load_call_idioms(self):
+        # DMTest hidden_5ad9f9a5f157: mov lr, pc; ldr pc, [r4, r3] at +456/+460.
+        idiom = dict(kind='a32_mov_lr_pc_indirect_load_call', producer_instruction_offset=456,
+                     branch_instruction_offset=460, return_instruction_offset=464)
+        candidate = SimpleNamespace(entry=0x106e87e0, code_size=0x1000)
+        packet = dict(source_isa='arm', instructions=[],
+                      extraction_evidence=dict(direct_call_idioms=[idiom]))
+        self.assertEqual(source_call_returns(candidate, packet), ())
+        self.assertEqual(source_call_returns(candidate, packet, synthetic_call_links=True),
+                         (0x106e89b0,))
+        for bad in (dict(idiom, return_instruction_offset=468), dict(idiom, kind='other'),
+                    dict(idiom, branch_instruction_offset=464)):
+            with self.subTest(bad=bad), self.assertRaises(InputError):
+                source_call_returns(candidate, dict(packet, extraction_evidence=dict(
+                    direct_call_idioms=[bad])), synthetic_call_links=True)
 
     def test_synthetic_links_reject_unproved_predicates_effects_and_control_paths(self):
         copy = dict(offset=4,size=4,mnemonic='mov',registers_read=['pc'],registers_written=['lr'],
@@ -651,6 +734,39 @@ class SrB3PreparationTests(unittest.TestCase):
             )
             self.assertEqual(function_targets, (0x14002000,))
 
+    def test_direct_control_continuation_is_owned_by_overlapping_body(self) -> None:
+        # __subdf3 owns a shared tail that other helpers branch into; the
+        # overlapping __adddf3 body reaches it by fall-through with LR as scratch.
+        with tempfile.TemporaryDirectory(prefix="armport-sr-b3-") as raw:
+            root = Path(raw)
+            emit = root / "emit"
+            prelinked = root / "prelinked"
+            emit.mkdir()
+            prelinked.mkdir()
+            rows = (
+                ("sub", 0x14001000, "primary_function_entry"),
+                ("add", 0x14001004, "primary_function_entry"),
+                ("sub", 0x14001008, "continuation"),
+                ("sub", 0x14001008, "direct_control_entry"),
+                ("sub", 0x1400100c, "continuation"),
+                ("sub", 0x1400100c, "primary_function_entry"),
+            )
+            (emit / "entries.jsonl").write_text("".join(json.dumps({
+                "function": function, "guest": guest, "kind": kind, "mode": "arm",
+                "symbol": f"sr_f_{guest:08x}"}) + "\n" for function, guest, kind in rows),
+                encoding="utf-8")
+            index = build_source_intercept_index((emit,), prelinked)
+            result = index.for_function(
+                active_function_id="add", active_entry=0x14001004,
+                packet={"source_isa": "arm", "instructions": [
+                    {"offset": offset, "size": 4, "mnemonic": "nop"} for offset in (0, 4, 8)]},
+            )
+            function_targets = tuple(
+                item.target for item in result
+                if item.intercept_kind == SR_FUNCTION_INTERCEPT_FUNCTION
+            )
+            self.assertEqual(function_targets, (0x14001000, 0x1400100c))
+
     def test_pilot_summary_distinguishes_diagnostic_slice_from_full_pilot(self) -> None:
         diagnostic = summarize_scope(
             start=0, planned=1, completed=1, stop_reason="completed",
@@ -708,6 +824,39 @@ class SrB3PreparationTests(unittest.TestCase):
             "first", "second", "third",
         ))
         self.assertEqual(client.maximum, 2)
+
+    def test_lazy_remote_inputs_materialize_only_the_active_window_and_replay_exactly(self):
+        started, release = threading.Event(), threading.Event()
+        materialized, received = [], []
+        def factory(index):
+            materialized.append(index)
+            return ('immutable input %d' % index).encode()
+        class Client:
+            def execute(self, encoded, *, run_label, force_fresh=False):
+                received.append((encoded,run_label,force_fresh))
+                if run_label=='forward-0':
+                    started.set()
+                    if not release.wait(5):
+                        raise RuntimeError('test input was not released')
+                return encoded,False,0.0
+        jobs=tuple((lambda index=index:factory(index),'forward-%d' % index)
+                   for index in range(5))
+        with ThreadPoolExecutor(max_workers=2) as workers, ThreadPoolExecutor(max_workers=1) as control:
+            future=control.submit(execute_remote_batches,workers,Client(),jobs,max_pending=2)
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertNotIn(2,materialized)
+            finally:
+                release.set()
+            forward=future.result(timeout=5)
+            reverse_jobs=tuple((lambda index=index:factory(index),'reverse-%d' % index)
+                               for index in reversed(range(5)))
+            reverse=execute_remote_batches(workers,Client(),reverse_jobs,
+                                           max_pending=2,force_fresh=True)
+        self.assertEqual(materialized,list(range(5))+list(reversed(range(5))))
+        self.assertEqual([item[0] for item in reverse],
+                         list(reversed([item[0] for item in forward])))
+        self.assertEqual([fresh for _,label,fresh in received if label.startswith('reverse')], [True]*5)
 
     def test_remote_submission_window_waits_for_delayed_recovery_before_advancing(self) -> None:
         slow_started, fast_finished, release, later_started = (threading.Event() for _ in range(4))

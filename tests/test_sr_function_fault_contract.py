@@ -120,6 +120,26 @@ class StoreAbortContractTests(unittest.TestCase):
             self.assertFalse(function_cache_results_equivalent(a,bad,**kwargs))
         self.assertNotEqual(a.results[0].final.memory_delta,b.results[0].final.memory_delta)
 
+    def test_lazy_batch_is_only_materialized_for_the_unchanged_abort_contract(self):
+        from unittest.mock import Mock
+        batch,left,right=self.fixture()
+        a=SrFunctionBatchResult(0,7,1,0,(left,))
+        b=SrFunctionBatchResult(0,99,1,0,(right,))
+        factory=Mock(return_value=batch)
+        self.assertEqual(compare_function_batches(a,a,batch=factory),0)
+        factory.assert_not_called()
+        for source_isas in ({PC:'A32'}, {}, {PC:'T32'}):
+            with self.subTest(source_isas=source_isas):
+                factory.reset_mock()
+                usage={}
+                eager_usage={}
+                self.assertEqual(compare_function_batches(a,b,batch=factory,
+                    source_isas=source_isas,contract_usage=usage),
+                    compare_function_batches(a,b,batch=batch,
+                    source_isas=source_isas,contract_usage=eager_usage))
+                self.assertEqual(usage,eager_usage)
+                factory.assert_called_once_with()
+
     def test_source_ownership_index_rejects_ambiguous_thumb_and_invalid_boundaries(self):
         arm=dict(source_isa='arm',instructions=[dict(offset=8,size=4,mnemonic='vst1.32')])
         thumb=dict(source_isa='thumb',instructions=[dict(offset=10,size=2,mnemonic='nop')])

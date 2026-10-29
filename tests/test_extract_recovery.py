@@ -116,6 +116,60 @@ class DirectCallRecoveryTests(unittest.TestCase):
                 self.assertNotEqual(packet['symbol'], 'stale_export')
                 self.assertEqual(proof['incoming'][0]['pc'], 0)
 
+    def test_index_recovers_static_candidates_and_preserves_rejections(self):
+        from armport.extract_recovery import DirectCallRecoveryIndex
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'source.o'
+            packets, rejected, target = self.fixture(path)
+            original = copy.deepcopy(rejected)
+            with path.open('rb') as handle:
+                index = DirectCallRecoveryIndex(ELFFile(handle), 'fixture')
+                for packet in packets:
+                    index.add_packet(packet)
+                recovered = index.recover(rejected)
+            self.assertEqual(len(recovered), 1)
+            self.assertEqual(recovered[0]['extraction_evidence']['direct_call_recovery']['address'], target)
+            self.assertEqual(rejected, original)
+
+    def test_release_closure_blocks_recoverable_calls_and_preserves_failed_evidence(self):
+        from armport.extract_recovery import audit_recoverable_unowned_calls
+        for target in (16, 28):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)/'source.o'
+                packets, rejected, target = self.fixture(path, target=target)
+                before = copy.deepcopy((packets, rejected))
+                with path.open('rb') as handle:
+                    elf = ELFFile(handle)
+                    row = dict(rva=0, encoding=elf.get_section(1).data()[:4].hex(),
+                               isa='A32', function=packets[0]['function_id'])
+                    result = audit_recoverable_unowned_calls(elf, packets, rejected, [row])
+                self.assertEqual((result['decision'], result['recoverable_calls']), ('STOP', 1))
+                self.assertEqual((packets, rejected), before)
+                # The same bytes may not use recovery without a bounded
+                # rejected extent. Unresolved is diagnostic, never promotion.
+                with path.open('rb') as handle:
+                    result = audit_recoverable_unowned_calls(ELFFile(handle), packets, [], [row])
+                self.assertEqual((result['decision'], result['recoverable_calls']), ('PASS', 0))
+                self.assertTrue(result['unresolved_reasons'])
+                row['encoding'] = '000000eb'
+                with path.open('rb') as handle, self.assertRaisesRegex(InputError, 'bytes differ'):
+                    audit_recoverable_unowned_calls(ELFFile(handle), packets, rejected, [row])
+
+    def test_index_rejects_jump_only_and_source_mapping_conflict(self):
+        from armport.extract_recovery import DirectCallRecoveryIndex
+        for link in (False, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)/'source.o'
+                packets, rejected, _ = self.fixture(path, link=link)
+                if link:
+                    # Independent ownership cannot be overlaid by a recovered entry.
+                    packets[0]['extraction_evidence']['regions'].append(dict(offset=16,size=4,kind='code'))
+                with path.open('rb') as handle:
+                    index = DirectCallRecoveryIndex(ELFFile(handle), 'fixture')
+                    for packet in packets:
+                        index.add_packet(packet)
+                    self.assertEqual(index.recover(rejected), [])
+
     def test_thumb_call_has_its_own_state_contract(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/'thumb.o'

@@ -18,12 +18,13 @@ from .helpers import write_arm_elf
 
 
 class CallbackRecoveryTests(unittest.TestCase):
-    def fixture(self, path, *, target=32, branch=0xea000000, register=2, operation=None):
+    def fixture(self, path, *, target=32, branch=0xea000000, register=2, operation=None,
+                callback=False):
         veneer = target + 8
         anchor = veneer + 4
         words = [0xe59f0008 | register << 12,
                  0xe08f0000 | register << 12 | register,
-                 0xe5840014 | register << 12, 0xe12fff1e, veneer - 12]
+                 0xe5840014 | register << 12, 0xe12fff1e, (target if callback else veneer) - 12]
         if operation is not None:
             words[1] = operation
         text = b''.join(word.to_bytes(4, 'little') for word in words)
@@ -66,6 +67,73 @@ class CallbackRecoveryTests(unittest.TestCase):
                 uc.reg_write(UC_ARM_REG_R0,9);uc.emu_start(veneer,anchor,count=10)
                 self.assertEqual(uc.reg_read(UC_ARM_REG_R0),10)
                 self.assertEqual(uc.reg_read(UC_ARM_REG_LR),anchor)
+
+    def test_veneer_target_prefix_with_literals_leaves_unreferenced_suffix_unowned(self):
+        for target, suffix_words in ((32, 3), (60, 7)):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)/'source.o'
+                text, packets, _, _, _ = self.fixture(path, target=target)
+                # LDR r0,[pc]; BX lr; literal, unrelated non-padding data,
+                # then the escaped veneer and an already owned anchor.
+                body = struct.pack('<III', 0xe59f0000, 0xe12fff1e, 123)
+                veneer = target + len(body) + 4*suffix_words
+                anchor = veneer + 4
+                text = (text[:target] + body + struct.pack('<I', 0x12345678)*suffix_words
+                        + struct.pack('<I', 0xea000000 | (((target-veneer-8)//4)&0xffffff))
+                        + bytes.fromhex('1eff2fe1'))
+                text = text[:16] + struct.pack('<I', veneer-12) + text[20:]
+                write_arm_elf(path, text=text)
+                packets[-1]['extraction_evidence']['boundary']['section_offset'] = anchor
+                recovered = self.recover(path, packets)
+                self.assertEqual([p['extraction_evidence']['boundary']['size'] for p in recovered], [12, 4])
+                evidence = recovered[0]['extraction_evidence']['callback_branch_recovery']
+                self.assertEqual(evidence['extent_refinement']['unowned_suffix_size'], 4*suffix_words)
+                uc = Uc(UC_ARCH_ARM, UC_MODE_ARM); uc.mem_map(0,0x2000); uc.mem_write(0,text)
+                uc.reg_write(UC_ARM_REG_LR, anchor); uc.emu_start(veneer, anchor, count=10)
+                self.assertEqual(uc.reg_read(UC_ARM_REG_R0), 123)
+
+    def test_veneer_target_with_internal_unexplained_gap_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'source.o'
+            text, packets, target, _, _ = self.fixture(path)
+            # Skip one non-padding word, then return: the hole is internal.
+            veneer, anchor = target+12, target+16
+            text = (text[:target] + struct.pack('<III', 0xea000000, 0x12345678, 0xe12fff1e)
+                    + struct.pack('<I', 0xea000000 | (((target-veneer-8)//4)&0xffffff))
+                    + bytes.fromhex('1eff2fe1'))
+            text = text[:16] + struct.pack('<I', veneer-12) + text[20:]
+            write_arm_elf(path, text=text)
+            packets[-1]['extraction_evidence']['boundary']['section_offset'] = anchor
+            with self.assertRaisesRegex(InputError, 'unexplained range'):
+                self.recover(path, packets)
+
+    def test_escaped_function_entry_in_hidden_gap_is_recovered(self):
+        for target, register in ((32, 2), (60, 7)):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)/'source.o'
+                text, packets, target, _, anchor = self.fixture(path, target=target, register=register,
+                                                                callback=True)
+                recovered = self.recover(path, packets)
+                self.assertEqual([(p['extraction_evidence']['callback_branch_recovery']['address'],
+                                   p['extraction_evidence']['callback_branch_recovery']['method'],
+                                   len(p['instructions'])) for p in recovered],
+                                 [(target, 'source_pic_escape_a32_function_entry_v1', 2)])
+                uc = Uc(UC_ARCH_ARM, UC_MODE_ARM); uc.mem_map(0, 0x2000); uc.mem_write(0, text)
+                uc.reg_write(UC_ARM_REG_R4, 0x1000); uc.reg_write(UC_ARM_REG_LR, anchor)
+                uc.emu_start(0, 8, count=2)
+                self.assertEqual(uc.reg_read(getattr(arm_const, f'UC_ARM_REG_R{register}')), target)
+                uc.reg_write(UC_ARM_REG_R0, 9); uc.emu_start(target, anchor, count=10)
+                self.assertEqual(uc.reg_read(UC_ARM_REG_R0), 10)
+
+    def test_escaped_data_in_hidden_gap_is_left_alone(self):
+        # Undecodable bytes, and a body that runs into owned code.
+        for body in ('ffffffff', '010080e2010080e2010080e2'):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)/'source.o'
+                text, packets, target, _, _ = self.fixture(path, callback=True)
+                raw = bytes.fromhex(body)
+                write_arm_elf(path, text=text[:target] + raw + text[target+len(raw):])
+                self.assertEqual(self.recover(path, packets), [])
 
     def test_conditional_link_interworking_and_literal_integer_are_not_recovered(self):
         for branch, operation in ((0x1a000000,None),(0xeb000000,None),
