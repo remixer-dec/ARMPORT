@@ -46,6 +46,8 @@ SR_HIDDEN extern struct sr_runtime_state sr_state;
 SR_HIDDEN int sr_window_reserve(void);
 SR_HIDDEN void *sr_guest_pointer(uint32_t guest);
 SR_HIDDEN int sr_window_map_image(const struct sr_image_descriptor *image);
+/* Sparse run layout is ordered, disjoint, inside span and sums to byte_count. */
+SR_HIDDEN bool sr_image_runs_valid(const struct sr_image_descriptor *image);
 SR_HIDDEN int sr_window_map_boundary(uint32_t guest_base, const uint8_t *bytes, uint32_t size);
 SR_HIDDEN int sr_window_install_eh_boundary(void);
 /* Bounds-checked guest reads for diagnostics; safe in signal handlers. */

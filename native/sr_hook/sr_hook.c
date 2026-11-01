@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -394,20 +395,209 @@ done:
     return result;
 }
 
-static void *sr_hook_stack_span(uint32_t index, uint32_t bytes, bool writable) {
-    struct sr_thread_context *context = sr_rt_thread_context_current();
-    if (context == NULL) return NULL;
+/* The embedded runtime's window state (sr_mod_window_view.c), linked into the
+   same DSO: the granule checks below are sr_rt_window_readable/writable's,
+   without their exported calls. Absent (weak) in builds without it. */
+struct sr_mod_window_view {
+    uint8_t *const *window;
+    const uint64_t *readable;
+    const uint64_t *writable;
+};
+extern const struct sr_mod_window_view sr_mod_window_view __attribute__((weak, visibility("hidden")));
+
+static void *sr_hook_guest_span(uint64_t address, uint32_t bytes, bool writable) {
+    if (!bytes || address + bytes > UINT64_C(0x100000000)) return NULL;
+    if (&sr_mod_window_view != NULL) {
+        uint8_t *const window = *sr_mod_window_view.window;
+        if (window == NULL) return NULL;
+        const uint64_t last = (address + bytes - 1U) / SR_WINDOW_GRANULE;
+        for (uint64_t granule = address / SR_WINDOW_GRANULE; granule <= last; ++granule) {
+            const uint64_t mask = UINT64_C(1) << (granule % 64U);
+            if (!(__atomic_load_n(&sr_mod_window_view.readable[granule / 64U], __ATOMIC_ACQUIRE) & mask) ||
+                (writable &&
+                 !(__atomic_load_n(&sr_mod_window_view.writable[granule / 64U], __ATOMIC_ACQUIRE) & mask)))
+                return NULL;
+        }
+        return window + address;
+    }
+    if (!sr_rt_window_readable((uint32_t)address, bytes) ||
+        (writable && !sr_rt_window_writable((uint32_t)address, bytes))) return NULL;
+    return (uint8_t *)sr_rt_window_base() + address;
+}
+
+static const struct sr_shadow_record *sr_hook_innermost_call(const struct sr_thread_context *context) {
     for (const struct sr_shadow_record *record =
              (const struct sr_shadow_record *)(uintptr_t)context->shadow_stack_pointer;
          record != NULL; record = record->link) {
-        if (record->kind != SR_SHADOW_HOOK) continue;
-        const uint64_t address = (uint64_t)record->guest_sp_high + 4U * (uint64_t)index;
-        if (!bytes || address + bytes > UINT64_C(0x100000000) ||
-            !sr_rt_window_readable((uint32_t)address, bytes) ||
-            (writable && !sr_rt_window_writable((uint32_t)address, bytes))) return NULL;
-        return (uint8_t *)sr_rt_window_base() + address;
+        if (record->kind == SR_SHADOW_HOOK) return record;
     }
     return NULL;
+}
+
+#define SR_HOOK_STACK_WORDS 60U
+
+/* The ARM32 stack words of one call made through sr_hook_call_original.
+   Until another shadow record is pushed (a hook entry, guest call or the
+   original's own boundary), they are the current call's stack arguments:
+   sr_hook_stack_* reads and writes them, and the trampoline passes them on.
+   So a framework chain link -- a typed entry called as the previous link's
+   original -- reads the words it was called with, never a slot of whatever
+   hooked call happens to be innermost. */
+struct sr_hook_stage {
+    uint64_t shadow;             /* context shadow stack when staged */
+    uint32_t count;              /* words given or written */
+    uint32_t reserved;
+    uint32_t words[SR_HOOK_STACK_WORDS];
+};
+
+static struct sr_hook_stage *sr_hook_visible_stage(const struct sr_thread_context *context) {
+    struct sr_hook_stage *stage = (struct sr_hook_stage *)(uintptr_t)context->hook_stage;
+    return stage != NULL && stage->shadow == context->shadow_stack_pointer ? stage : NULL;
+}
+
+static void *sr_hook_stack_span(uint32_t index, uint32_t bytes, bool writable) {
+    struct sr_thread_context *context = sr_rt_thread_context_current();
+    if (context == NULL) return NULL;
+    struct sr_hook_stage *stage = sr_hook_visible_stage(context);
+    if (stage != NULL) {
+        const uint64_t end = 4U * (uint64_t)index + bytes;
+        if (!bytes || end > sizeof(stage->words)) return NULL;
+        if (writable && stage->count < (end + 3U) / 4U) stage->count = (uint32_t)((end + 3U) / 4U);
+        return (uint8_t *)stage->words + 4U * index;
+    }
+    const struct sr_shadow_record *record = sr_hook_innermost_call(context);
+    if (record == NULL) return NULL;
+    return sr_hook_guest_span((uint64_t)record->guest_sp_high + 4U * (uint64_t)index, bytes, writable);
+}
+
+/* ---- Original calls (sr_hook_original_common) ----------------------------- */
+
+/* Laid out at offset 272 of sr_hook_original_common's frame. */
+struct sr_hook_original_frame {
+    uint32_t guest_sp;           /* context guest sp before the call */
+    uint32_t restore_sp;         /* attached call: the caller's replaced words */
+    uint32_t restore_count;
+    uint32_t reserved;
+    uint32_t saved[SR_HOOK_STACK_WORDS];
+};
+_Static_assert(sizeof(struct sr_hook_original_frame) == 256, "sr_hook_trampoline.S frame");
+
+uint32_t sr_hook_original_enter(struct sr_thread_context *context, const struct sr_hook *hook,
+                                struct sr_hook_original_frame *frame);
+void sr_hook_original_leave(struct sr_thread_context *context,
+                            const struct sr_hook_original_frame *frame);
+
+__attribute__((noreturn)) static void sr_hook_fail(const char *reason, uint32_t guest) {
+    sr_log(SR_LOG_ERROR, "SR-HOOK fatal: %s (guest 0x%08x)", reason, guest);
+    abort();
+}
+
+/* The ARM32 sp for one call of `hook`'s original.
+
+   Attached: this hook's own call is the innermost activation on the thread
+   (its replacement continuing the call). The original runs on the caller's
+   ARM32 stack, unchanged except for staged words, which replace the
+   caller's argument words until sr_hook_original_leave restores them.
+
+   Detached: anything else -- a replay from another hook's body, a call made
+   while this hook's own original is still running guest code, a framework
+   chain link's call, a mod thread. The original gets a fresh frame below
+   everything live on the guest stack: the staged words, or for an unstaged
+   caller the words it wrote into the innermost hooked call
+   (sr_hook_stack_write*), else zeros. Nothing above the frame is written. */
+uint32_t sr_hook_original_enter(struct sr_thread_context *context, const struct sr_hook *hook,
+                                struct sr_hook_original_frame *frame) {
+    const struct sr_hook_stage *stage = sr_hook_visible_stage(context);
+    frame->guest_sp = context->guest_sp;
+    frame->restore_count = 0;
+    const struct sr_shadow_record *innermost =
+        (const struct sr_shadow_record *)(uintptr_t)context->shadow_stack_pointer;
+    uint32_t sp;
+    if (innermost != NULL && innermost->kind == SR_SHADOW_HOOK &&
+        innermost->reserved == (uint64_t)(uintptr_t)hook) {
+        sp = innermost->guest_sp_high;
+        if (stage != NULL && stage->count != 0) {
+            uint8_t *span = sr_hook_guest_span(sp, 4U * stage->count, true);
+            if (span == NULL) sr_hook_fail("original arguments outside the writable ARM32 stack", sp);
+            memcpy(frame->saved, span, 4U * stage->count);
+            memcpy(span, stage->words, 4U * stage->count);
+            frame->restore_sp = sp;
+            frame->restore_count = stage->count;
+        }
+    } else {
+        /* The live guest stack ends at the published sp, or higher up at the
+           newest shadow record when that is lower. */
+        uint32_t base = context->guest_sp;
+        for (const struct sr_shadow_record *record = innermost; record != NULL; record = record->link) {
+            if (record->guest_sp_high == 0) continue;
+            if (record->guest_sp_high < base) base = record->guest_sp_high;
+            break;
+        }
+        const uint8_t *source = NULL;
+        uint32_t count = SR_HOOK_STACK_WORDS, copied = 0;
+        if (stage != NULL) {
+            source = (const uint8_t *)stage->words;
+            count = copied = stage->count;
+        } else {
+            const struct sr_shadow_record *call = sr_hook_innermost_call(context);
+            if (call != NULL && call->guest_sp_high < context->stack_high) {
+                copied = (context->stack_high - call->guest_sp_high) / 4U;
+                if (copied > SR_HOOK_STACK_WORDS) copied = SR_HOOK_STACK_WORDS;
+                source = copied ? sr_hook_guest_span(call->guest_sp_high, 4U * copied, false) : NULL;
+                if (source == NULL) copied = 0;
+            }
+        }
+        const uint32_t bytes = 4U * count;
+        if (base < context->stack_low || base - context->stack_low < bytes + 8U)
+            sr_hook_fail("no ARM32 stack left for a detached original", base);
+        sp = (base - bytes) & ~7U;
+        if (bytes != 0) {
+            uint8_t *span = sr_hook_guest_span(sp, bytes, true);
+            if (span == NULL) sr_hook_fail("detached original frame is not writable", sp);
+            if (copied != 0) memmove(span, source, 4U * copied);
+            memset(span + 4U * copied, 0, bytes - 4U * copied);
+        }
+    }
+    context->guest_sp = sp;
+    return sp;
+}
+
+void sr_hook_original_leave(struct sr_thread_context *context,
+                            const struct sr_hook_original_frame *frame) {
+    if (frame->restore_count != 0) {
+        uint8_t *span = sr_hook_guest_span(frame->restore_sp, 4U * frame->restore_count, true);
+        if (span == NULL) sr_hook_fail("cannot restore the caller's ARM32 stack arguments",
+                                       frame->restore_sp);
+        memcpy(span, frame->saved, 4U * frame->restore_count);
+    }
+    context->guest_sp = frame->guest_sp;
+}
+
+uint64_t sr_hook_call_original(sr_hook_function original, const uint32_t *words, uint32_t count) {
+    struct sr_thread_context *context = sr_rt_thread_context_current();
+    if (original == NULL || words == NULL || count < 4U || count > 4U + SR_HOOK_STACK_WORDS ||
+        context == NULL) sr_hook_fail("invalid original call", count);
+    struct sr_hook_stage stage = {.shadow = context->shadow_stack_pointer, .count = count - 4U};
+    memcpy(stage.words, words + 4, 4U * (count - 4U));
+    const uint64_t outer = context->hook_stage;
+    context->hook_stage = (uint64_t)(uintptr_t)&stage;
+    const uint64_t result = original(words[0], words[1], words[2], words[3]);
+    context->hook_stage = outer;
+    return result;
+}
+
+uint64_t sr_hook_call_original4(sr_hook_function original, uint32_t r0, uint32_t r1,
+                                uint32_t r2, uint32_t r3) {
+    const uint32_t words[4] = {r0, r1, r2, r3};
+    return sr_hook_call_original(original, words, 4U);
+}
+
+struct sr_hook_guest_result sr_hook_call_guest4(uint32_t target, uint32_t r0, uint32_t r1,
+                                                uint32_t r2, uint32_t r3) {
+    struct sr_guest_call call = {.target = target, .arguments = {r0, r1, r2, r3}};
+    const int status = sr_rt_call_guest(&call);
+    return (struct sr_hook_guest_result){
+        .result = (uint64_t)call.result[0] | (uint64_t)call.result[1] << 32, .status = status};
 }
 
 int sr_hook_stack_read(uint32_t index, uint32_t *value) {
@@ -427,6 +617,10 @@ int sr_hook_stack_write(uint32_t index, uint32_t value) {
 static void *sr_hook_stack_words(uint32_t index, uint32_t count, bool writable) {
     if (index >= 60 || !count || count > 60 - index) return NULL;
     return sr_hook_stack_span(index, 4 * count, writable);
+}
+
+const uint32_t *sr_hook_stack_view(uint32_t index, uint32_t count) {
+    return sr_hook_stack_words(index, count, false);
 }
 
 int sr_hook_stack_read_words(uint32_t index, uint32_t *values, uint32_t count) {

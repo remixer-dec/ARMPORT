@@ -137,6 +137,7 @@ int sr_hle_mutexattr_settype(uint32_t guest_object, int type);
 int sr_hle_mutexattr_destroy(uint32_t guest_object);
 int sr_hle_once(uint32_t guest_object, uint32_t guest_callback);
 int sr_hle_pthread_join(uint32_t guest_thread, uint32_t *guest_result);
+int sr_hle_pthread_detach(uint32_t guest_thread);
 int sr_hle_pthread_kill(uint32_t guest_thread, int signal_number);
 SR_API uint32_t sr_rt_hle_pthread_self(void);
 SR_API void *sr_rt_hle_thread_current(uint32_t token);

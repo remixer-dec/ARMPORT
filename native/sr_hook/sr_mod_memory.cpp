@@ -152,9 +152,13 @@ struct UnsafeStack {
 };
 pthread_key_t unsafe_key;
 pthread_once_t unsafe_once = PTHREAD_ONCE_INIT;
-std::atomic<bool> unsafe_key_ready{false};  // keeps pthread_once off the per-call path
+// Keeps pthread_once off the per-call path. The fast path uses only builtins
+// and always-inline helpers: under -fsanitize=safe-stack clang never inlines
+// a safe-stack function (std::atomic members, plain helpers) into this
+// no_sanitize one, which made it three calls instead of one.
+bool unsafe_key_ready = false;
 size_t native_extent() { return stack_bytes+static_cast<size_t>(sysconf(_SC_PAGESIZE)); }
-bool in_window(const UnsafeStack& state) {
+__attribute__((no_sanitize("safe-stack"), always_inline)) inline bool in_window(const UnsafeStack& state) {
     return state.pointer-state.window.low-1 < stack_bytes;  // (low, high]
 }
 __attribute__((no_sanitize("safe-stack"))) void release_unsafe_stack(void* pointer) {
@@ -165,7 +169,7 @@ __attribute__((no_sanitize("safe-stack"))) void release_unsafe_stack(void* point
 }
 __attribute__((no_sanitize("safe-stack"))) void create_unsafe_key() {
     if (pthread_key_create(&unsafe_key, release_unsafe_stack)) std::abort();
-    unsafe_key_ready.store(true, std::memory_order_release);
+    __atomic_store_n(&unsafe_key_ready, true, __ATOMIC_RELEASE);
 }
 __attribute__((no_sanitize("safe-stack"))) UnsafeStack* unsafe_stack_slow(UnsafeStack* state) {
     if (!state) {
@@ -193,7 +197,7 @@ __attribute__((no_sanitize("safe-stack"))) UnsafeStack* unsafe_stack_slow(Unsafe
 }
 }
 extern "C" __attribute__((no_sanitize("safe-stack"))) void** __safestack_pointer_address() {
-    auto* state = unsafe_key_ready.load(std::memory_order_acquire)
+    auto* state = __atomic_load_n(&unsafe_key_ready, __ATOMIC_ACQUIRE)
         ? static_cast<UnsafeStack*>(pthread_getspecific(unsafe_key)) : nullptr;
     if (__builtin_expect(!state || !in_window(*state), 0)) state = unsafe_stack_slow(state);
     return reinterpret_cast<void**>(&state->pointer);

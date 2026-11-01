@@ -122,6 +122,10 @@ extern "C" int sr_hook_install_leaf(void*, void*, sr_hook**) { return 1; }
 // Patches have their own native gate; this binary checks addresses and calls.
 mf_result_v1 sr_mod_patch_resolve(const char*, uint64_t, const void*, const void*, size_t,
                                   modframework::GamePatchPlan*) { return MF_ERROR_NOT_FOUND; }
+// One GOT slot folded into translated code (SRCF).
+bool sr_mod_patch_folded(uint32_t guest, size_t size) {
+    return guest <= 0x10002020 && 0x10002020 < uint64_t{guest} + size;
+}
 extern "C" int sr_hook_uninstall(sr_hook*) { return 0; }
 extern "C" int sr_hook_stack_read(uint32_t index, uint32_t* value) {
     if (!stack_available || !value || index >= 12) return 0;
@@ -187,6 +191,11 @@ int main() {
     assert(data("libMBExpMobile.so", 0x2010, 4, true) == reinterpret_cast<void*>(base + 0x10002010));
     assert(data("libMBExpMobile.so", 0x1010, 4, false));
     assert(!data("libMBExpMobile.so", 0x1010, 4, true));
+    // A folded word is readable but never handed out for writing.
+    assert(data("libMBExpMobile.so", 0x2020, 4, false));
+    assert(!data("libMBExpMobile.so", 0x2020, 4, true));
+    assert(!data("libMBExpMobile.so", 0x2010, 0x14, true));
+    assert(data("libMBExpMobile.so", 0x2010, 0x10, true));
     assert(!data("libfmodex.so", 0x2010, 4, true));
     assert(!data("libMBExpMobile.so", 0x3010, 4, false)); // committed, outside this image
     assert(!data("libMBExpMobile.so", 0x1fff, 2, false)); // crosses a source region

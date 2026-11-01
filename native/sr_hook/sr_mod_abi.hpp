@@ -8,6 +8,8 @@
 #include "modding/callbacks.h"
 #include <array>
 #include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <type_traits>
 #include <utility>
 
@@ -98,12 +100,43 @@ struct CoreHook<Result (*)(Args...), Replacement, Tag, Codec> {
         } else return Codec::result_encode(modding::invoke_callback(Replacement,
             argument(std::integral_constant<size_t,Indices>{}, static_cast<Args*>(nullptr))...));
     }
-    static uint64_t entry(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
-        Words words{};
+    // The call's words: r0-r3, then a copy of its checked stack words.
+    __attribute__((always_inline)) static void load(Words& words, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
         words[0]=r0; words[1]=r1; words[2]=r2; words[3]=r3;
-        if constexpr (words_count>4)
-            if (!sr_hook_stack_read_words(0, words.data()+4, words_count-4)) std::abort();
+        if constexpr (words_count>4) {
+            const uint32_t* stack = sr_hook_stack_view(0, words_count-4);
+            if (!stack) std::abort();
+            std::memcpy(words.data()+4, stack, 4*(words_count-4));
+        }
+    }
+    // Rare: a callback executor is installed. Its task object lives here.
+    __attribute__((noinline)) static uint64_t invoke_scheduled(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+        Words words{};
+        load(words, r0, r1, r2, r3);
         return invoke(words, std::index_sequence_for<Args...>{});
+    }
+    // Without an executor, invoke_callback is std::invoke. Calling it here
+    // keeps every address-taken object out of entry's frame, so a SafeStack
+    // build of entry needs no unsafe-stack lookup per hooked call.
+    template<size_t... Indices>
+    __attribute__((always_inline)) static uint64_t invoke_direct(const Words& words, std::index_sequence<Indices...>) {
+        auto argument = [&](auto position, auto* type) {
+            constexpr size_t index = decltype(position)::value;
+            using T = std::remove_pointer_t<decltype(type)>;
+            uint64_t bits = words[offsets[index]];
+            if constexpr (source_words<T> == 2) bits |= uint64_t(words[offsets[index]+1]) << 32;
+            return Codec::template argument_decode<index,T>(bits);
+        };
+        if constexpr (std::is_void_v<Result>) {
+            std::invoke(Replacement, argument(std::integral_constant<size_t,Indices>{}, static_cast<Args*>(nullptr))...); return 0;
+        } else return Codec::result_encode(std::invoke(Replacement,
+            argument(std::integral_constant<size_t,Indices>{}, static_cast<Args*>(nullptr))...));
+    }
+    static uint64_t entry(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
+        if (__builtin_expect(modding::get_callback_executor() != nullptr, 0)) return invoke_scheduled(r0, r1, r2, r3);
+        Words words{};
+        load(words, r0, r1, r2, r3);
+        return invoke_direct(words, std::index_sequence_for<Args...>{});
     }
     template<size_t... Indices> static Words encode_arguments(std::index_sequence<Indices...>, Args... args) {
         Words words{};
@@ -115,24 +148,16 @@ struct CoreHook<Result (*)(Args...), Replacement, Tag, Codec> {
         };
         (argument(std::integral_constant<size_t,Indices>{}, args), ...); return words;
     }
-    struct StackRestore {
-        std::array<uint32_t, words_count-4> saved{};
-        bool changed = false;
-        ~StackRestore() {
-            if constexpr (words_count>4)
-                if (changed && !sr_hook_stack_write_words(0, saved.data(), words_count-4)) std::abort();
-        }
-    };
+    // The trampoline places the stack words: the caller's slots inside this
+    // hook's own call (restored after), a fresh frame anywhere else, as in a
+    // replay of held calls from another hook (sr_hook.h).
     static Result previous(Args... args) {
         auto original = reinterpret_cast<sr_hook_function>(__atomic_load_n(&previous_raw, __ATOMIC_ACQUIRE));
         if (!original) std::abort();
         Words words = encode_arguments(std::index_sequence_for<Args...>{}, args...);
-        StackRestore restore;
-        if constexpr (words_count>4) {
-            if (!sr_hook_stack_exchange_words(0, words.data()+4, restore.saved.data(), words_count-4)) std::abort();
-            restore.changed = true;
-        }
-        uint64_t result = original(words[0], words[1], words[2], words[3]);
+        uint64_t result;
+        if constexpr (words_count==4) result = sr_hook_call_original4(original, words[0], words[1], words[2], words[3]);
+        else result = sr_hook_call_original(original, words.data(), static_cast<uint32_t>(words_count));
         if constexpr (!std::is_void_v<Result>) return Codec::template result_decode<Result>(result);
     }
 };

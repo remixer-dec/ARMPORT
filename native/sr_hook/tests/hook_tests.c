@@ -27,6 +27,9 @@
 #define LOOP UINT32_C(0x10005000)
 #define STATUS_CALLER UINT32_C(0x10006000)
 #define STATUS_WORKER UINT32_C(0x10007000)
+#define SUM8 UINT32_C(0x10008000)
+#define DRAW UINT32_C(0x10009000)
+#define FLUSH UINT32_C(0x1000A000)
 
 extern const uint8_t hook_guest_text_begin[];
 extern const uint8_t hook_guest_text_end[];
@@ -38,6 +41,9 @@ DECLARE_GUEST(hook_guest_catcher);
 DECLARE_GUEST(hook_guest_loop);
 DECLARE_GUEST(hook_guest_status_caller);
 DECLARE_GUEST(hook_guest_status_worker);
+DECLARE_GUEST(hook_guest_sum8);
+DECLARE_GUEST(hook_guest_draw);
+DECLARE_GUEST(hook_guest_flush);
 extern const uint8_t hook_direct_status[];
 uint32_t hook_status_seen[2];
 extern const uint8_t hook_direct_target[];
@@ -57,6 +63,9 @@ static const struct {
     {LOOP, hook_guest_loop, hook_guest_loop_end},
     {STATUS_CALLER, hook_guest_status_caller, hook_guest_status_caller_end},
     {STATUS_WORKER, hook_guest_status_worker, hook_guest_status_worker_end},
+    {SUM8, hook_guest_sum8, hook_guest_sum8_end},
+    {DRAW, hook_guest_draw, hook_guest_draw_end},
+    {FLUSH, hook_guest_flush, hook_guest_flush_end},
 };
 #define DEFINITIONS (sizeof(definitions) / sizeof(definitions[0]))
 
@@ -182,8 +191,13 @@ static int test_stack_spans(void) {
     CHECK(!sr_hook_stack_write_words(0, NULL, 1));
     CHECK(!sr_hook_stack_exchange_words(0, words, NULL, 1));
     CHECK(!sr_hook_stack_exchange_words(0, NULL, saved, 1));
+    /* The view is the span read_words copies, under the same checks. */
+    CHECK(sr_hook_stack_view(0, 60) == guest && sr_hook_stack_view(59, 1) == guest + 59);
+    CHECK(!sr_hook_stack_view(60, 1) && !sr_hook_stack_view(UINT32_MAX, 1));
+    CHECK(!sr_hook_stack_view(0, 0) && !sr_hook_stack_view(0, 61) && !sr_hook_stack_view(1, 60));
     CHECK(sr_window_commit(low, high, SR_PROT_READ) == 0);
     CHECK(sr_hook_stack_read_words(0, output, 60));
+    CHECK(sr_hook_stack_view(0, 60) == guest);  /* read-only suffices */
     CHECK(!sr_hook_stack_exchange_words(0, words, saved, 60));
     CHECK(saved[0] == 0xa5a5a5a5 && !memcmp(guest, words, sizeof(words)));
     CHECK(!sr_hook_stack_write_words(0, words, 60));
@@ -193,6 +207,7 @@ static int test_stack_spans(void) {
     CHECK(!sr_hook_stack_exchange_words(0, words, saved, 2));
     CHECK(guest[59] == words[59] && saved[0] == 0xa5a5a5a5);
     CHECK(!sr_hook_stack_read_words(0, output, 2));
+    CHECK(sr_hook_stack_view(0, 1) != NULL && !sr_hook_stack_view(0, 2));
     CHECK(sr_window_commit(high, high + SR_WINDOW_GRANULE, SR_PROT_READ_WRITE) == 0);
     CHECK(sr_hook_stack_exchange_words(0, words, saved, 2));
     CHECK(sr_hook_stack_write_words(0, saved, 2));
@@ -261,6 +276,12 @@ extern int hook_typed_stack_test(int revoke);
 static int test_typed_stack(int revoke) {
     CHECK(setup() == 0);
     return hook_typed_stack_test(revoke);
+}
+
+extern int hook_detached_original_test(void);
+static int test_detached_original(void) {
+    CHECK(setup() == 0);
+    return hook_detached_original_test();
 }
 
 static uint64_t chain_hook_b(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) {
@@ -696,6 +717,40 @@ static double loop_ns(uint32_t iterations, uint32_t value, uint32_t expected) {
     return best;
 }
 
+/* sr_hook_call_guest4 is sr_rt_call_guest without stack words, by value. */
+static int test_call_guest4(void) {
+    CHECK(setup() == 0);
+    uint32_t result[2];
+    CHECK(call(SUM5, 1, 2, 3, 4, result) == SR_CALL_OK);
+    const struct sr_hook_guest_result direct = sr_hook_call_guest4(SUM5, 1, 2, 3, 4);
+    CHECK(direct.status == SR_CALL_OK);
+    CHECK(direct.result == ((uint64_t)result[1] << 32 | result[0]));
+    const struct sr_hook_guest_result miss = sr_hook_call_guest4(SUM5 + 4U, 1, 2, 3, 4);
+    CHECK(miss.status == SR_CALL_INDIRECT_MISS && miss.result == 0);
+    CHECK(call(SUM5 + 4U, 1, 2, 3, 4, result) == SR_CALL_INDIRECT_MISS);
+    return 0;
+}
+
+/* Nanoseconds per native-to-guest call (sr_rt_call_guest of sum5), or -1. */
+static double guest_call_ns(uint32_t iterations) {
+    uint32_t result[2], first = 0;
+    struct timespec start, end;
+    double best = -1;
+    for (int round = 0; round < 5; ++round) {
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (uint32_t i = 0; i < iterations; ++i) {
+            if (call(SUM5, 1, 2, 3, 4, result) != SR_CALL_OK) return -1;
+            if (round == 0 && i == 0) first = result[0];
+            else if (result[0] != first) return -1;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        const double ns = ((double)(end.tv_sec - start.tv_sec) * 1e9 +
+                           (double)(end.tv_nsec - start.tv_nsec)) / iterations;
+        if (best < 0 || ns < best) best = ns;
+    }
+    return best;
+}
+
 /* Per-call cost of each hook kind; prints a table, checks only results. */
 static int bench(void) {
     CHECK(setup() == 0);
@@ -724,7 +779,10 @@ static int bench(void) {
     CHECK(direct_handled > 0 && direct_declined > 0 && bridge_handled > 0 &&
           bridge_declined > 0 && bridge_chain > 0);
 
+    const double guest_call = guest_call_ns(n / 4);
+    CHECK(guest_call > 0);
     printf("unhooked call      %6.2f ns\n", plain_declined);
+    printf("native guest call  %6.2f ns\n", guest_call);
     printf("direct, handled    %6.2f ns (%+.2f)\n", direct_handled, direct_handled - plain_handled);
     printf("direct, declined   %6.2f ns (%+.2f)\n", direct_declined, direct_declined - plain_declined);
     printf("leaf, handled      %6.2f ns (%+.2f)\n", leaf_handled, leaf_handled - plain_handled);
@@ -739,8 +797,10 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "hooks") == 0) return test_hooks();
     if (strcmp(argv[1], "stack_spans") == 0) return test_stack_spans();
     if (strcmp(argv[1], "stack_bench") == 0) return bench_stack_spans();
+    if (strcmp(argv[1], "call_guest4") == 0) return test_call_guest4();
     if (strcmp(argv[1], "typed_stack") == 0) return test_typed_stack(0);
     if (strcmp(argv[1], "stack_restore_denied") == 0) return test_typed_stack(1);
+    if (strcmp(argv[1], "detached_original") == 0) return test_detached_original();
     if (strcmp(argv[1], "direct") == 0) return test_direct();
     if (strcmp(argv[1], "status_boundaries") == 0) return test_status_boundaries();
     if (strcmp(argv[1], "leaf") == 0) return test_leaf();

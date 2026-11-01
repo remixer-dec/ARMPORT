@@ -2,6 +2,7 @@
 #include "sr_mod_abi.hpp"
 #include "sr_runtime.h"
 #include <cstdio>
+#include <unistd.h>
 
 namespace {
 thread_local bool nested;
@@ -25,22 +26,29 @@ uint32_t replacement(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e,
     return result;
 }
 
+// An older hook under the typed one: while the typed hook's original runs,
+// the caller's argument words become read-only.
 uint64_t revoke_permissions(uint32_t, uint32_t, uint32_t, uint32_t) {
-    if (sr_window_commit(0x30000000, 0x30010000, SR_PROT_READ)) std::abort();
+    auto* context = sr_rt_thread_context_current();
+    auto* record = context ? reinterpret_cast<const sr_shadow_record*>(context->shadow_stack_pointer) : nullptr;
+    if (!record || record->kind != SR_SHADOW_HOOK) _exit(3);
+    const uint32_t low = record->guest_sp_high & ~uint32_t{SR_WINDOW_GRANULE - 1};
+    if (sr_window_commit(low, low + SR_WINDOW_GRANULE, SR_PROT_READ)) _exit(4);
     return 0;
 }
 }
 
 extern "C" int hook_typed_stack_test(int revoke) {
     if (revoke) {
-        auto* context = sr_rt_thread_context_current();
-        if (!context || sr_window_commit(0x30000000, 0x30010000, SR_PROT_READ_WRITE)) return 1;
-        sr_shadow_record record{};
-        record.kind = SR_SHADOW_HOOK;
-        record.guest_sp_high = 0x30000000;
-        sr_shadow_push(context, &record);
-        Adapter::previous_raw = reinterpret_cast<void*>(revoke_permissions);
-        (void)Adapter::previous(1, 2, 3, 4, 5, 6);
+        sr_hook *older = nullptr, *newer = nullptr;
+        sr_hook_function ignored = nullptr, original = nullptr;
+        if (sr_hook_install_guest(0x10001000, revoke_permissions, &ignored, &older) ||
+            sr_hook_install_guest(0x10001000, &Adapter::entry, &original, &newer)) return 1;
+        Adapter::previous_raw = reinterpret_cast<void*>(original);
+        nested = true;
+        sr_guest_call call{};
+        call.target = 0x10002000;
+        (void)sr_rt_call_guest(&call);
         return 2; // Restoration must reject the changed permissions and abort.
     }
     sr_hook* hook = nullptr;

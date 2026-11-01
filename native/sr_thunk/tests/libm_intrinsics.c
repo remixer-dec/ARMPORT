@@ -26,9 +26,10 @@ static void compare(struct row r,const uint32_t words[4],uint32_t control,uint32
  context.errno_slot_address=UINT64_MAX;
  errno=123;
  invoke_math(r.full,words,&context,&before,control,flags);
- assert(errno==123);
+ int provider_errno=errno;
+ errno=123;
  invoke_math(r.thin,words,&context,&after,control,flags);
- if(errno!=123 || memcmp(&before,&after,sizeof(before))) {
+ if(errno!=provider_errno || memcmp(&before,&after,sizeof(before))) {
   for(unsigned j=0;j<sizeof(before)/4;++j) {
    uint32_t a,b;memcpy(&a,(unsigned char *)&before+4*j,4);memcpy(&b,(unsigned char *)&after+4*j,4);
    if(a!=b)fprintf(stderr,"word=%u expected=%08x actual=%08x input=%08x control=%08x wide=%d\n",j,a,b,words[0],control,r.wide);

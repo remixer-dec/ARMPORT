@@ -118,13 +118,21 @@ struct TypedGuestCall<Result (*)(Args...),Tag,Borrowed,Codec,PointerBytes...> {
         std::tuple<decltype(hold<Index>(args))...> held{hold<Index>(args)...};
         typename Core::Words words{};
         (encode<Index,Args>(words,std::get<Index>(held)),...);
-        sr_guest_call call{};
-        call.target=destination;
-        for (size_t i=0;i<4;++i) call.arguments[i]=words[i];
-        call.stack_argument_count=static_cast<uint32_t>(Core::words_count-4);
-        call.stack_arguments=call.stack_argument_count ? words.data()+4 : nullptr;
-        if (!destination || sr_rt_call_guest(&call)!=SR_CALL_OK) std::abort();
-        if constexpr (!std::is_void_v<Result>) return Codec::template result_decode<Result>(uint64_t(call.result[0]) | uint64_t(call.result[1])<<32);
+        if constexpr (Core::words_count==4) {
+            // Register-only call: no argument block leaves this frame.
+            if (!destination) std::abort();
+            const sr_hook_guest_result call=sr_hook_call_guest4(destination,words[0],words[1],words[2],words[3]);
+            if (call.status!=SR_CALL_OK) std::abort();
+            if constexpr (!std::is_void_v<Result>) return Codec::template result_decode<Result>(call.result);
+        } else {
+            sr_guest_call call{};
+            call.target=destination;
+            for (size_t i=0;i<4;++i) call.arguments[i]=words[i];
+            call.stack_argument_count=static_cast<uint32_t>(Core::words_count-4);
+            call.stack_arguments=words.data()+4;
+            if (!destination || sr_rt_call_guest(&call)!=SR_CALL_OK) std::abort();
+            if constexpr (!std::is_void_v<Result>) return Codec::template result_decode<Result>(uint64_t(call.result[0]) | uint64_t(call.result[1])<<32);
+        }
     }
     static Result entry(Args... args) { return invoke_target(target,std::index_sequence_for<Args...>{},args...); }
 };

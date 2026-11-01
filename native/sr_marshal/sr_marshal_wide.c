@@ -7,16 +7,19 @@
 #define FIELD(so, to, sw, tw, kind) \
     {(so), (to), (sw), (tw), (kind), 0}
 
+/* Field tables are verified against both Bionic ABIs by
+ * tools/sr_bionic_abi_check.py (native/sr_hle/tests/bionic_abi_probe.c). */
 static const struct sr_marshal_field activity_fields[] = {
-    FIELD(0, 0, 4, 8, SR_FIELD_POINTER),
-    FIELD(4, 8, 4, 8, SR_FIELD_HANDLE),
-    FIELD(8, 16, 4, 8, SR_FIELD_HANDLE),
-    FIELD(12, 24, 4, 8, SR_FIELD_HANDLE),
-    FIELD(16, 32, 4, 8, SR_FIELD_POINTER),
-    FIELD(20, 40, 4, 8, SR_FIELD_POINTER),
-    FIELD(24, 48, 4, 8, SR_FIELD_HANDLE),
-    FIELD(28, 56, 4, 8, SR_FIELD_POINTER),
-    FIELD(32, 64, 4, 4, SR_FIELD_SIGNED),
+    FIELD(0, 0, 4, 8, SR_FIELD_POINTER),    /* callbacks */
+    FIELD(4, 8, 4, 8, SR_FIELD_HANDLE),     /* vm */
+    FIELD(8, 16, 4, 8, SR_FIELD_HANDLE),    /* env */
+    FIELD(12, 24, 4, 8, SR_FIELD_HANDLE),   /* clazz */
+    FIELD(16, 32, 4, 8, SR_FIELD_POINTER),  /* internalDataPath */
+    FIELD(20, 40, 4, 8, SR_FIELD_POINTER),  /* externalDataPath */
+    FIELD(24, 48, 4, 4, SR_FIELD_SIGNED),   /* sdkVersion */
+    FIELD(28, 56, 4, 8, SR_FIELD_POINTER),  /* instance */
+    FIELD(32, 64, 4, 8, SR_FIELD_HANDLE),   /* assetManager */
+    FIELD(36, 72, 4, 8, SR_FIELD_POINTER),  /* obbPath */
 };
 
 static const struct sr_marshal_field activity_callback_fields[] = {
@@ -54,28 +57,30 @@ static const struct sr_marshal_field msghdr_fields[] = {
     FIELD(24, 48, 4, 4, SR_FIELD_SIGNED),
 };
 
+/* LP32 Bionic passwd has no pw_gecos; the LP64 one sits at 24. */
 static const struct sr_marshal_field passwd_fields[] = {
     FIELD(0, 0, 4, 8, SR_FIELD_POINTER), FIELD(4, 8, 4, 8, SR_FIELD_POINTER),
     FIELD(8, 16, 4, 4, SR_FIELD_UNSIGNED), FIELD(12, 20, 4, 4, SR_FIELD_UNSIGNED),
-    FIELD(16, 24, 4, 8, SR_FIELD_POINTER), FIELD(20, 32, 4, 8, SR_FIELD_POINTER),
-    FIELD(24, 40, 4, 8, SR_FIELD_POINTER),
+    FIELD(16, 32, 4, 8, SR_FIELD_POINTER), FIELD(20, 40, 4, 8, SR_FIELD_POINTER),
 };
 
-/* Android armeabi-v7a stat64-compatible public layout.  The adapter copies
- * named logical fields only; padding and reserved words are never evidence. */
+/* Android armeabi-v7a stat (stat64 body) to AArch64 Bionic stat.  The adapter
+ * copies named logical fields only; padding and reserved words are never
+ * evidence. Both inode words map to the one 64-bit host st_ino; the legacy
+ * word keeps its low 32 bits, as the kernel stat64 does. */
 static const struct sr_marshal_field stat_fields[] = {
     FIELD(0, 0, 8, 8, SR_FIELD_UNSIGNED),   /* st_dev */
-    FIELD(12, 8, 4, 8, SR_FIELD_UNSIGNED),  /* legacy st_ino */
+    FIELD(12, 8, 4, 8, SR_FIELD_LOW_BITS),  /* legacy st_ino */
     FIELD(16, 16, 4, 4, SR_FIELD_UNSIGNED), FIELD(20, 20, 4, 4, SR_FIELD_UNSIGNED),
     FIELD(24, 24, 4, 4, SR_FIELD_UNSIGNED), FIELD(28, 28, 4, 4, SR_FIELD_UNSIGNED),
     FIELD(32, 32, 8, 8, SR_FIELD_UNSIGNED), /* st_rdev */
-    FIELD(48, 40, 8, 8, SR_FIELD_SIGNED),   /* st_size */
-    FIELD(56, 48, 4, 8, SR_FIELD_SIGNED),   /* st_blksize */
-    FIELD(64, 56, 8, 8, SR_FIELD_SIGNED),   /* st_blocks */
-    FIELD(72, 64, 4, 8, SR_FIELD_SIGNED), FIELD(76, 72, 4, 8, SR_FIELD_SIGNED),
-    FIELD(80, 80, 4, 8, SR_FIELD_SIGNED), FIELD(84, 88, 4, 8, SR_FIELD_SIGNED),
-    FIELD(88, 96, 4, 8, SR_FIELD_SIGNED), FIELD(92, 104, 4, 8, SR_FIELD_SIGNED),
-    FIELD(96, 112, 8, 8, SR_FIELD_UNSIGNED), /* full st_ino */
+    FIELD(48, 48, 8, 8, SR_FIELD_SIGNED),   /* st_size */
+    FIELD(56, 56, 4, 4, SR_FIELD_SIGNED),   /* st_blksize */
+    FIELD(64, 64, 8, 8, SR_FIELD_SIGNED),   /* st_blocks */
+    FIELD(72, 72, 4, 8, SR_FIELD_SIGNED), FIELD(76, 80, 4, 8, SR_FIELD_SIGNED),
+    FIELD(80, 88, 4, 8, SR_FIELD_SIGNED), FIELD(84, 96, 4, 8, SR_FIELD_SIGNED),
+    FIELD(88, 104, 4, 8, SR_FIELD_SIGNED), FIELD(92, 112, 4, 8, SR_FIELD_SIGNED),
+    FIELD(96, 8, 8, 8, SR_FIELD_UNSIGNED),  /* full st_ino */
 };
 
 static const struct sr_marshal_field time_pair_fields[] = {
@@ -100,7 +105,7 @@ static const struct sr_marshal_field scalar_same_field[] = {
 };
 
 static const struct sr_marshal_family families[] = {
-    {"ANativeActivity32", 36, 72, 9, 0, activity_fields},
+    {"ANativeActivity32", 40, 80, 10, 0, activity_fields},
     {"ANativeActivityCallbacks32", 64, 128, 16, 0, activity_callback_fields},
     {"addrinfo32", 32, 48, 8, 0, addrinfo_fields},
     {"fd_set32", 128, 128, 0, SR_FAMILY_OPAQUE_COPY, NULL},
@@ -108,7 +113,7 @@ static const struct sr_marshal_family families[] = {
     {"iovec32", 8, 16, 2, 0, iovec_fields},
     {"mbstate32", 4, 8, 1, 0, scalar_same_field},
     {"msghdr32", 28, 56, 7, 0, msghdr_fields},
-    {"passwd32", 28, 48, 7, 0, passwd_fields},
+    {"passwd32", 24, 48, 6, 0, passwd_fields},
     {"pollfd32", 8, 8, 0, SR_FAMILY_OPAQUE_COPY, NULL},
     {"pthread32", 4, 8, 1, 0, scalar_key_field},
     {"sem32", 4, 8, 1, 0, scalar_key_field},
@@ -190,7 +195,7 @@ int sr_marshal_wide_to_host(const struct sr_marshal_family *family,
         uint64_t value;
         if (field->role == SR_FIELD_SIGNED) {
             value = (uint64_t)read_signed(source + field->source_offset, field->source_width);
-        } else if (field->role == SR_FIELD_UNSIGNED) {
+        } else if (field->role == SR_FIELD_UNSIGNED || field->role == SR_FIELD_LOW_BITS) {
             value = read_unsigned(source + field->source_offset, field->source_width);
         } else {
             uint32_t guest_value = (uint32_t)read_unsigned(
@@ -230,6 +235,8 @@ int sr_marshal_wide_to_guest(const struct sr_marshal_family *family,
             narrowed = (uint64_t)signed_value;
         } else if (field->role == SR_FIELD_UNSIGNED) {
             if (!fits_unsigned(value, field->source_width)) return EOVERFLOW;
+            narrowed = value;
+        } else if (field->role == SR_FIELD_LOW_BITS) {
             narrowed = value;
         } else if (value == 0) {
             narrowed = 0;
@@ -278,7 +285,10 @@ int sr_marshal_logical_snapshot(const struct sr_marshal_family *family,
         unsigned width = target_side ? field->target_width : field->source_width;
         uint64_t value = field->role == SR_FIELD_SIGNED ?
             (uint64_t)read_signed(source + offset, width) : read_unsigned(source + offset, width);
-        if (target_side && field->role >= SR_FIELD_POINTER && value != 0) {
+        if (target_side && field->role == SR_FIELD_LOW_BITS && width > field->source_width)
+            value &= (UINT64_C(1) << (8U * field->source_width)) - 1U;
+        if (target_side && field->role >= SR_FIELD_POINTER && field->role <= SR_FIELD_CALLBACK &&
+            value != 0) {
             uint32_t logical;
             if (pointers == NULL || pointers->to_guest == NULL ||
                 pointers->to_guest(pointers->opaque, value, field->role, &logical) != 0)

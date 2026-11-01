@@ -142,6 +142,7 @@ int sr_validate_tables(const struct sr_runtime_tables *tables) {
             image->guest_base % SR_WINDOW_GRANULE != 0 || image->span == 0 ||
             image->byte_count > image->span ||
             (image->byte_count != 0 && image->bytes == NULL) ||
+            !sr_image_runs_valid(image) ||
             (image->init_function != 0 &&
              !sr_u32_range_inside(image->init_function & ~1U, 2, image->guest_base, image->span)) ||
             (image->init_array != 0 &&

@@ -45,6 +45,7 @@ enum sr_marshal_handle_kind {
     SR_HANDLE_JFIELD_ID,
     SR_HANDLE_HOSTENT,
     SR_HANDLE_PASSWD,
+    SR_HANDLE_DIR,
 };
 
 enum sr_marshal_lifetime {
@@ -74,10 +75,13 @@ _Static_assert(sizeof(struct sr_marshal_frame) == 48, "SR-D2/D4 thunk frame ABI"
 
 /* Reset is used before runtime publication and by the isolated Linux gate. */
 void sr_marshal_handles_reset(void);
+/* Quiescent process storage reset; no outstanding time-result borrowers. */
+void sr_marshal_time_reset(void);
 uint32_t sr_marshal_handle_create(void *host, enum sr_marshal_handle_kind kind,
                                   enum sr_marshal_lifetime lifetime);
 /* Owned backing references keep guest JNI scope independently of native JNI
- * local tables. Cleanup runs once, outside the handle lock, on retirement. */
+ * local tables; owned DIR states also use cleanup. Cleanup runs once, outside
+ * the handle lock, on retirement. */
 typedef void (*sr_marshal_handle_cleanup)(void *context, void *host);
 uint32_t sr_marshal_handle_create_managed(void *host, enum sr_marshal_handle_kind kind,
     enum sr_marshal_lifetime lifetime, sr_marshal_handle_cleanup cleanup, void *context);
@@ -100,6 +104,8 @@ size_t sr_marshal_handle_live_count(void);
 SR_API uint32_t sr_rt_marshal_file_create(struct sr_marshal_frame *, void *host);
 SR_API uint32_t sr_rt_marshal_file_borrow(struct sr_marshal_frame *, void *host);
 SR_API int sr_rt_marshal_file_close(void *host);
+/* Borrowed wchar32 line storage belongs to the native stream until close. */
+SR_API uint32_t sr_rt_marshal_file_line_reserve(struct sr_marshal_frame *, void *, uint32_t);
 SR_API void *sr_rt_marshal_file_resolve(struct sr_marshal_frame *, uint32_t guest);
 SR_API void sr_rt_marshal_file_sync(struct sr_marshal_frame *, uint32_t guest);
 SR_API int sr_rt_marshal_file_release(struct sr_marshal_frame *, uint32_t guest);
@@ -111,6 +117,9 @@ enum sr_marshal_field_role {
     SR_FIELD_POINTER = 3,
     SR_FIELD_HANDLE = 4,
     SR_FIELD_CALLBACK = 5,
+    /* Unsigned legacy word that keeps only the low bits when narrowed, as
+     * the kernel does for the ARM32 stat64 __st_ino. */
+    SR_FIELD_LOW_BITS = 6,
 };
 
 struct sr_marshal_field {
@@ -289,7 +298,84 @@ enum sr_marshal_callback_kind {
     X(STRTOUL, strtoul) \
     X(TIME, time) \
     X(PTHREAD_SELF, pthread_self) \
-    X(GL_SHADER_SOURCE, glShaderSource)
+    X(GL_SHADER_SOURCE, glShaderSource) \
+    X(GL_GET_STRING, glGetString) \
+    X(GL_MAP_BUFFER_OES, glMapBufferOES) \
+    X(GL_UNMAP_BUFFER_OES, glUnmapBufferOES) \
+    X(GL_GET_BUFFER_POINTER_OES, glGetBufferPointervOES) \
+    X(GL_BUFFER_DATA, glBufferData) \
+    X(GL_DELETE_BUFFERS, glDeleteBuffers) \
+    X(GL_BUFFER_DATA_TRACKED, glBufferData) \
+    X(GL_BUFFER_SUB_DATA, glBufferSubData) \
+    X(ATOMIC_CMPXCHG, __atomic_cmpxchg) \
+    X(ATOMIC_DEC, __atomic_dec) \
+    X(ATOMIC_INC, __atomic_inc) \
+    X(ATOMIC_SWAP, __atomic_swap) \
+    X(STRTOIMAX, strtoimax) \
+    X(STRTOUMAX, strtoumax) \
+    X(LRAND48, lrand48) \
+    X(SRAND48, srand48) \
+    X(MBRLEN, mbrlen) \
+    X(MBSRTOWCS, mbsrtowcs) \
+    X(WCSRTOMBS, wcsrtombs) \
+    X(WCSCPY, wcscpy) \
+    X(ACCESS, access) \
+    X(CHDIR, chdir) \
+    X(FTRUNCATE, ftruncate) \
+    X(LSTAT, lstat) \
+    X(RMDIR, rmdir) \
+    X(OPENDIR, opendir) \
+    X(READDIR, readdir) \
+    X(CLOSEDIR, closedir) \
+    X(GETHOSTNAME, gethostname) \
+    X(GETPID, getpid) \
+    X(ISATTY, isatty) \
+    X(SCHED_YIELD, sched_yield) \
+    X(SYSCONF, sysconf) \
+    X(PAUSE, pause) \
+    X(PROCESS_EXIT, _exit) \
+    X(RECVFROM, recvfrom) \
+    X(SENDTO, sendto) \
+    X(SYSINFO, sysinfo) \
+    X(UNAME, uname) \
+    X(SYSTEM_PROPERTY_GET, __system_property_get) \
+    X(GMTIME, gmtime) \
+    X(LOCALTIME, localtime) \
+    X(LOCALTIME_R, localtime_r) \
+    X(MKTIME, mktime) \
+    X(UTIMES, utimes) \
+    X(PTHREAD_MUTEXATTR_DESTROY, pthread_mutexattr_destroy) \
+    X(PTHREAD_DETACH, pthread_detach) \
+    X(PTHREAD_EXIT, pthread_exit) \
+    X(SIGPROCMASK, sigprocmask) \
+    X(BSD_SIGNAL, bsd_signal) \
+    X(CXX_NEW, _Znwj) \
+    X(CXX_NEW_ARRAY, _Znaj) \
+    X(CXX_DELETE_ARRAY, _ZdaPv) \
+    X(CXX_DELETE, _ZdlPv) \
+    X(ASSERT, __assert) \
+    X(FGETWLN, _fgetwln) \
+    X(FPARSELN, _fparseln) \
+    X(FILENO, _fileno) \
+    X(VFPRINTF, vfprintf) \
+    X(VFSCANF, vfscanf) \
+    X(SVFSCANF, __svfscanf) \
+    X(COMPRESS, compress) \
+    X(UNCOMPRESS, uncompress) \
+    X(CRC32, crc32) \
+    X(GET_CRC_TABLE, get_crc_table) \
+    X(GZOPEN, gzopen) \
+    X(GZGETS, gzgets) \
+    X(GZCLOSE, gzclose) \
+    X(INFLATE_INIT2, inflateInit2_) \
+    X(INFLATE, inflate) \
+    X(INFLATE_END, inflateEnd) \
+    X(STRDUP, strdup) \
+    X(REALPATH, realpath) \
+    X(GETENV, getenv) \
+    X(SETLOCALE, setlocale) \
+    X(INET_NTOA, inet_ntoa) \
+    X(BASENAME, basename)
 
 enum sr_marshal_operation {
     SR_MARSHAL_OP_ZERO = 0,
@@ -297,6 +383,30 @@ enum sr_marshal_operation {
     SR_MARSHAL_IMPORTS(SR_MARSHAL_ENUM)
 #undef SR_MARSHAL_ENUM
 };
+
+enum sr_gl_context_event {
+    SR_GL_CONTEXT_CREATE, SR_GL_CONTEXT_DESTROY,
+    SR_GL_CONTEXT_CURRENT, SR_GL_CONTEXT_TERMINATE,
+};
+/* Called only after successful native EGL operations. Shared contexts retain
+ * their buffer leases until the last context actually leaves the share group. */
+SR_API void sr_rt_marshal_gl_context(struct sr_marshal_frame *, unsigned event,
+                                     void *display, void *context, void *share);
+/* Native frontends report successful EGL operations through this entry point.
+ * CREATE precedes first use, including each root and shared context. CURRENT
+ * with NULL context also reports release-thread/unbind. Returns a trap reason
+ * on failure; it never calls EGL or consumes EGL/GL errors. */
+SR_API uint32_t sr_rt_gl_context_event(unsigned event, void *display,
+                                       void *context, void *share);
+/* Frontends without public native handles register opaque, nonzero tokens.
+ * CURRENT resolves the real EGL handles on the calling render thread. Tokens
+ * must remain unique until successful destruction/termination. */
+SR_API uint32_t sr_rt_gl_frontend_event(unsigned event, uintptr_t display_token,
+                                        uintptr_t context_token, uintptr_t share_token);
+/* Call before any buffer mutation outside the tracked guest upload boundary.
+ * The current share group's shadow and live guest lease are revoked. */
+SR_API uint32_t sr_rt_gl_external_buffer_write(uint32_t object);
+void sr_marshal_gl_dispatch(struct sr_marshal_frame *, uint32_t operation);
 
 /* Process-owner bridge used by generated per-importer host-call bodies. */
 SR_API void *sr_rt_marshal_guest_pointer(struct sr_marshal_frame *frame,

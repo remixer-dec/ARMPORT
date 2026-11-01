@@ -2,6 +2,7 @@
 #define ARMPORT_SR_HLE_INTERNAL_H
 
 #include "sr_hle.h"
+#include "sr_guest_abi32.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -57,6 +58,10 @@ struct sr_hle_cursor {
 SR_HLE_HIDDEN void sr_hle_fail(struct sr_hle_frame *frame, uint32_t trap);
 SR_HLE_HIDDEN void sr_hle_finish(struct sr_hle_frame *frame, uint64_t result);
 SR_HLE_HIDDEN void sr_hle_sync_errno(struct sr_hle_frame *frame, int value);
+/* Immutable signal callback identities; native pointers never escape as guest
+ * function addresses. Unknown previous host callbacks fail closed. */
+SR_HLE_HIDDEN int sr_hle_bsd_signal(int signal_number, uint32_t target, uint32_t *previous);
+
 /* Diagnostics must not change the host errno later copied into guest TLS. */
 SR_HLE_HIDDEN void sr_hle_log(int level, const char *format, ...)
     __attribute__((format(printf, 2, 3)));

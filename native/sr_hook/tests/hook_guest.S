@@ -235,6 +235,129 @@ hook_guest_status_caller_end:
 hook_guest_status_worker_end:
     .size hook_guest_status_worker, .-hook_guest_status_worker
 
+/* 0x10008000: r0 + 2*r1 + 3*r2 + 4*r3 + 5*s0 + 6*s1 + 7*s2 + 8*s3 for its
+   stack words s0-s3, returned through sum5(x, 0, 0, 0, 0) called from a
+   deeper frame. Then overwrites its incoming stack words, as AAPCS lets a
+   callee do. */
+    SR_BEGIN hook_guest_sum8
+    sub w27, w27, #32
+    add x17, x28, w27, uxtw
+    stp w19, w10, [x17, #24]
+    mov w19, w0
+    add w19, w19, w1, lsl #1
+    mov w13, #3
+    madd w19, w2, w13, w19
+    add w19, w19, w3, lsl #2
+    ldr w12, [x17, #32]
+    mov w13, #5
+    madd w19, w12, w13, w19
+    ldr w12, [x17, #36]
+    mov w13, #6
+    madd w19, w12, w13, w19
+    ldr w12, [x17, #40]
+    mov w13, #7
+    madd w19, w12, w13, w19
+    ldr w12, [x17, #44]
+    add w19, w19, w12, lsl #3
+    SR_MOV32 w12, 0xdeadbeef
+    stp w12, w12, [x17, #32]
+    stp w12, w12, [x17, #40]
+    str wzr, [x17]
+    mov w0, w19
+    mov w1, #0
+    mov w2, #0
+    mov w3, #0
+    SR_MOV32 w10, 0x10008080
+    bl sr_f_10001000
+    mov w1, #0
+    add x17, x28, w27, uxtw
+    ldp w19, w16, [x17, #24]
+    add w27, w27, #32
+    SR_RETURN_W16 0x100080a0
+hook_guest_sum8_end:
+    .size hook_guest_sum8, .-hook_guest_sum8
+
+/* 0x10009000: a text renderer's shape: sum8(a, b, c, d, a+1, b+1, c+1, d+1)
+   + sum8(d, c, b, a, 9, 8, 7, 6) + flush(0), or 0xbad when a word of its own
+   frame changed meanwhile. */
+    SR_BEGIN hook_guest_draw
+    sub w27, w27, #64
+    add x17, x28, w27, uxtw
+    stp w19, w20, [x17, #32]
+    stp w21, w22, [x17, #40]
+    stp w23, w10, [x17, #48]
+    mov w19, w0
+    mov w20, w1
+    mov w21, w2
+    mov w22, w3
+    SR_MOV32 w12, 0x51515151
+    SR_MOV32 w13, 0x52525252
+    stp w12, w13, [x17, #16]
+    SR_MOV32 w12, 0x53535353
+    SR_MOV32 w13, 0x54545454
+    stp w12, w13, [x17, #24]
+    add w12, w19, #1
+    add w13, w20, #1
+    stp w12, w13, [x17]
+    add w12, w21, #1
+    add w13, w22, #1
+    stp w12, w13, [x17, #8]
+    SR_MOV32 w10, 0x10009080
+    bl sr_f_10008000
+    mov w23, w0
+    add x17, x28, w27, uxtw
+    mov w12, #9
+    mov w13, #8
+    stp w12, w13, [x17]
+    mov w12, #7
+    mov w13, #6
+    stp w12, w13, [x17, #8]
+    mov w0, w22
+    mov w1, w21
+    mov w2, w20
+    mov w3, w19
+    SR_MOV32 w10, 0x100090c0
+    bl sr_f_10008000
+    add w23, w23, w0
+    mov w0, #0
+    SR_MOV32 w10, 0x10009100
+    bl sr_f_1000a000
+    add w0, w23, w0
+    add x17, x28, w27, uxtw
+    ldp w12, w13, [x17, #16]
+    SR_MOV32 w14, 0x51515151
+    cmp w12, w14
+    b.ne 1f
+    SR_MOV32 w14, 0x52525252
+    cmp w13, w14
+    b.ne 1f
+    ldp w12, w13, [x17, #24]
+    SR_MOV32 w14, 0x53535353
+    cmp w12, w14
+    b.ne 1f
+    SR_MOV32 w14, 0x54545454
+    cmp w13, w14
+    b.eq 2f
+1:
+    mov w0, #0xbad
+2:
+    mov w1, #0
+    ldp w19, w20, [x17, #32]
+    ldp w21, w22, [x17, #40]
+    ldp w23, w16, [x17, #48]
+    add w27, w27, #64
+    SR_RETURN_W16 0x10009180
+hook_guest_draw_end:
+    .size hook_guest_draw, .-hook_guest_draw
+
+/* 0x1000a000: flush(x) = x. */
+    SR_BEGIN hook_guest_flush
+    mov w1, #0
+    ldr w16, [x29, #16]
+    SR_RETURN_W16 0x1000a010
+hook_guest_flush_end:
+    .size hook_guest_flush, .-hook_guest_flush
+
     .global hook_guest_text_end
     .hidden hook_guest_text_end
 hook_guest_text_end:
@@ -267,6 +390,10 @@ hook_direct_far_end:
     .set sr_f_10001000, hook_guest_sum5
     .global sr_f_10003000
     .set sr_f_10003000, hook_guest_thrower
+    .global sr_f_10008000
+    .set sr_f_10008000, hook_guest_sum8
+    .global sr_f_1000a000
+    .set sr_f_1000a000, hook_guest_flush
 
     .section .data.rel.ro,"aw",%progbits
     .p2align 3

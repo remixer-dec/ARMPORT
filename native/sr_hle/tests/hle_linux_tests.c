@@ -11,6 +11,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -106,7 +112,8 @@ void sr_rt_heap_free(uint32_t guest) { (void)guest; }
 static uint32_t shadow_pushes;
 static uint32_t shadow_pops;
 static uint32_t shadow_kind;
-static uint32_t calls_while_signal_marked;
+/* Written from the signal handler. */
+static volatile uint32_t calls_while_signal_marked;
 void sr_rt_shadow_push(struct sr_thread_context *owner, struct sr_shadow_record *record) {
     if (owner == &context && record != NULL) { ++shadow_pushes; shadow_kind = record->kind; }
 }
@@ -124,9 +131,12 @@ void sr_rt_longjmp(struct sr_thread_context *owner, uint32_t env, uint32_t value
 }
 
 static void test_observe_callback(const struct sr_guest_call *call);
+static volatile uint32_t signal_call_sp, signal_call_info;
 int sr_rt_call_guest(struct sr_guest_call *call) {
     if (shadow_pushes != shadow_pops && shadow_kind == SR_SHADOW_SIGNAL) {
         ++calls_while_signal_marked;
+        signal_call_sp = context.guest_sp;
+        signal_call_info = call != NULL ? call->arguments[1] : 0;
     }
     if (call == NULL || call->target == 0) return SR_CALL_INDIRECT_MISS;
     if (call->target==0x2000 || call->target==0x2004) test_observe_callback(call);
@@ -194,6 +204,21 @@ static int test_format_n_rejected(void) {
         f.core[0]=0x1400;f.core[1]=32;f.core[2]=0x1300;f.core[3]=0x1500;
         sr_hle_snprintf(&f);
         CHECK(f.status!=0 && memory[0x1400]==0xa5);
+    }
+    return 0;
+}
+
+/* Game text used as a format (skill descriptions): a stray '%' behaves like bionic,
+   printing the next character as %c, or nothing at the end. */
+static int test_format_stray_percent(void) {
+    const struct { const char *format, *expected; } vectors[]={
+        {"up 5%","up 5"},{"5%\xe7\x9a\x84 %d","5\xe7\x9a\x84 7"},{"10%) %d","10) 7"},{"%3)","  )"},
+    };
+    for(size_t i=0;i<sizeof(vectors)/sizeof(*vectors);++i) {
+        put_string(0x1300,vectors[i].format);struct sr_hle_frame f=frame();
+        f.core[0]=0x1400;f.core[1]=64;f.core[2]=0x1300;f.core[3]=7;
+        sr_hle_snprintf(&f);
+        CHECK(f.status==0 && strcmp((char *)memory+0x1400,vectors[i].expected)==0);
     }
     return 0;
 }
@@ -457,6 +482,20 @@ static int test_dispatch_near_miss(void) {
     return 0;
 }
 
+/* SIGUSR2 sent to this thread from an svc with x27 = sp, so the handler
+   sees what it sees when it interrupts translated code whose ARM32 sp is sp. */
+static long raise_with_guest_sp(uint32_t sp) {
+    const long pid = getpid(), tid = syscall(SYS_gettid);
+    register long x0 __asm__("x0") = pid;
+    register long x1 __asm__("x1") = tid;
+    register long x2 __asm__("x2") = SIGUSR2;
+    register long x8 __asm__("x8") = SYS_tgkill;
+    register uint64_t x9 __asm__("x9") = sp;
+    __asm__ volatile("mov x16, x27\n\tmov x27, x9\n\tsvc #0\n\tmov x27, x16"
+                     : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8), "r"(x9) : "x16", "memory");
+    return x0;
+}
+
 static int test_signal_and_handle_near_misses(void) {
     uint32_t ignored[5] = {1, 0, 0, 0, 0}; memcpy(memory + 0x2500, ignored, sizeof(ignored));
     struct sr_hle_frame f = frame();
@@ -472,12 +511,121 @@ static int test_signal_and_handle_near_misses(void) {
     CHECK(raise(SIGUSR2) == 0);
     CHECK(shadow_pushes == 1 && shadow_pops == 1 && shadow_kind == SR_SHADOW_SIGNAL);
     CHECK(calls_while_signal_marked == 1);
+    CHECK(signal_call_sp == signal_call_info && context.guest_sp == 0x9000);
+    /* Interrupted translated code can be below the published sp, mid-push:
+       the handler builds below its w27 and a red zone, its frame below the
+       siginfo block, and the published sp comes back. */
+    context.guest_sp = 0x40000;
+    CHECK(raise_with_guest_sp(0x30000) == 0);
+    CHECK(calls_while_signal_marked == 2 && signal_call_info != 0 &&
+          signal_call_info + 128 <= 0x30000 - 4096 && signal_call_sp == signal_call_info);
+    int32_t delivered = 0; memcpy(&delivered, memory + signal_call_info, 4);
+    CHECK(delivered == SIGUSR2 && context.guest_sp == 0x40000);
+    /* A w27 above the published sp is host code's own: the published sp wins. */
+    CHECK(raise_with_guest_sp(0x50000) == 0);
+    CHECK(calls_while_signal_marked == 3 && signal_call_info + 128 <= 0x40000 - 4096 &&
+          signal_call_info > 0x30000 && context.guest_sp == 0x40000);
+    /* bsd_signal replacing a sigaction handler is what sigaction reports next. */
+    f = frame(); f.core[0] = SIGUSR1; f.core[1] = 0x2540; sr_hle_sigaction(&f);
+    CHECK(f.status == 0 && f.result[0] == 0);
+    uint32_t bsd_previous = 0;
+    CHECK(sr_hle_bsd_signal(SIGUSR1, 1, &bsd_previous) == 0 && bsd_previous == 0x2000);
+    memset(memory + 0x2580, 0xff, 20);
+    f = frame(); f.core[0] = SIGUSR1; f.core[2] = 0x2580; sr_hle_sigaction(&f);
+    uint32_t reported = 0; memcpy(&reported, memory + 0x2580, 4);
+    CHECK(f.status == 0 && f.result[0] == 0 && reported == 1);
+    memcpy(&reported, memory + 0x2580 + SR_G32_SIGACTION_SIZE, 4);
+    CHECK(reported == 0xffffffffU);
     /* siglongjmp hands the guest buffer to the runtime resume. */
     if (sigsetjmp(longjmp_return, 1) == 0) {
         f = frame(); f.core[0] = 0x2600; f.core[1] = 5; sr_hle_siglongjmp(&f);
         return 1;
     }
     CHECK(longjmp_context == &context && longjmp_env == 0x2600 && longjmp_value == 5);
+    return 0;
+}
+
+static uint32_t get_u32(uint32_t at) { uint32_t value; memcpy(&value, memory + at, 4); return value; }
+
+/* ARM32 Bionic struct sigaction is {handler, sa_mask, sa_flags, sa_restorer}
+ * (16 bytes): mask and flags reach the host action and come back exactly. */
+static int test_sigaction_bionic_layout(void) {
+    uint32_t action[4] = {0x2000, UINT32_C(1) << (SIGUSR2 - 1),
+                          (uint32_t)(SA_RESTART | SA_NODEFER), 0};
+    memcpy(memory + 0x2700, action, sizeof(action));
+    struct sr_hle_frame f = frame();
+    f.core[0] = SIGALRM; f.core[1] = 0x2700; sr_hle_sigaction(&f);
+    CHECK(f.status == 0 && f.result[0] == 0);
+    struct sigaction host;
+    CHECK(sigaction(SIGALRM, NULL, &host) == 0);
+    CHECK((host.sa_flags & SA_SIGINFO) && (host.sa_flags & SA_RESTART) &&
+          (host.sa_flags & SA_NODEFER));
+    CHECK(sigismember(&host.sa_mask, SIGUSR2) == 1 && sigismember(&host.sa_mask, SIGUSR1) == 0);
+    memset(memory + 0x2740, 0xee, 24);
+    f = frame(); f.core[0] = SIGALRM; f.core[2] = 0x2740; sr_hle_sigaction(&f);
+    CHECK(f.status == 0 && f.result[0] == 0);
+    CHECK(get_u32(0x2740) == 0x2000 && get_u32(0x2744) == action[1] &&
+          get_u32(0x2748) == (uint32_t)(SA_RESTART | SA_NODEFER) && get_u32(0x274c) == 0);
+    CHECK(get_u32(0x2750) == 0xeeeeeeeeU && get_u32(0x2754) == 0xeeeeeeeeU); /* 16 bytes only */
+    /* libcurl's alarm pattern: install SIG_DFL without SA_RESTART, read old. */
+    memset(memory + 0x2700, 0, 16);
+    f = frame(); f.core[0] = SIGALRM; f.core[1] = 0x2700; f.core[2] = 0x2740; sr_hle_sigaction(&f);
+    CHECK(f.status == 0 && f.result[0] == 0 && get_u32(0x2740) == 0x2000);
+    CHECK(sigaction(SIGALRM, NULL, &host) == 0 && host.sa_handler == SIG_DFL &&
+          !(host.sa_flags & SA_RESTART));
+    return 0;
+}
+
+/* Socket ioctls take ARM32 payloads: int, struct ifreq (32 bytes) and struct
+ * ifconf (8 bytes) pointing at an ARM32 ifreq array. */
+static int test_ioctl_payloads(void) {
+    int pair[2]; CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    CHECK(write(pair[1], "abc", 3) == 3);
+    put_u32(0x2800, 0xdeadbeefU);
+    struct sr_hle_frame f = frame();
+    f.core[0] = (uint32_t)pair[0]; f.core[1] = FIONREAD; f.core[2] = 0x2800; sr_hle_ioctl(&f);
+    CHECK(f.status == 0 && f.result[0] == 0 && get_u32(0x2800) == 3);
+    close(pair[0]); close(pair[1]);
+
+    int inet = socket(AF_INET, SOCK_DGRAM, 0); CHECK(inet >= 0);
+    struct ifreq native[16]; struct ifconf query = {.ifc_len = sizeof(native), .ifc_req = native};
+    CHECK(ioctl(inet, SIOCGIFCONF, &query) == 0);
+    uint32_t count = (uint32_t)query.ifc_len / sizeof(struct ifreq);
+    CHECK(count >= 1 && count < 16);
+    put_u32(0x2900 + SR_G32_IFCONF_LEN, 16 * SR_G32_IFREQ_SIZE);
+    put_u32(0x2900 + SR_G32_IFCONF_BUF, 0x3000);
+    memset(memory + 0x3000, 0xcc, 17 * SR_G32_IFREQ_SIZE);
+    f = frame(); f.core[0] = (uint32_t)inet; f.core[1] = SIOCGIFCONF; f.core[2] = 0x2900;
+    sr_hle_ioctl(&f);
+    CHECK(f.status == 0 && f.result[0] == 0 && get_u32(0x2900) == count * SR_G32_IFREQ_SIZE);
+    uint32_t loopback = UINT32_MAX;
+    for (uint32_t index = 0; index < count; ++index) {
+        uint8_t *record = memory + 0x3000 + index * SR_G32_IFREQ_SIZE;
+        CHECK(memcmp(record, native[index].ifr_name, IFNAMSIZ) == 0);
+        CHECK(memcmp(record + SR_G32_IFREQ_UNION, &native[index].ifr_addr, 16) == 0);
+        if (strcmp(native[index].ifr_name, "lo") == 0) loopback = index;
+    }
+    CHECK(memory[0x3000 + count * SR_G32_IFREQ_SIZE] == 0xcc);
+    /* A NULL buffer asks for the ARM32 byte length. */
+    put_u32(0x2900, 0); put_u32(0x2904, 0);
+    f = frame(); f.core[0] = (uint32_t)inet; f.core[1] = SIOCGIFCONF; f.core[2] = 0x2900;
+    sr_hle_ioctl(&f);
+    CHECK(f.status == 0 && f.result[0] == 0 && get_u32(0x2900) == count * SR_G32_IFREQ_SIZE);
+    /* One 32-byte ifreq in, the same 32 bytes out (libcurl Curl_if2ip). */
+    if (loopback != UINT32_MAX) {
+        memset(memory + 0x2a00, 0, SR_G32_IFREQ_SIZE); memset(memory + 0x2a20, 0xcc, 8);
+        strcpy((char *)memory + 0x2a00, "lo");
+        f = frame(); f.core[0] = (uint32_t)inet; f.core[1] = SIOCGIFADDR; f.core[2] = 0x2a00;
+        sr_hle_ioctl(&f);
+        struct sockaddr_in address; memcpy(&address, memory + 0x2a00 + SR_G32_IFREQ_UNION, 16);
+        CHECK(f.status == 0 && f.result[0] == 0 && address.sin_family == AF_INET &&
+              address.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+        CHECK(get_u32(0x2a20) == 0xccccccccU && get_u32(0x2a24) == 0xccccccccU);
+    }
+    close(inet);
+    /* A request without a declared payload is never handed a guest pointer. */
+    f = frame(); f.core[0] = 0; f.core[1] = TIOCSTI; f.core[2] = 0x2800; sr_hle_ioctl(&f);
+    CHECK(f.status == SR_TRAP_IMPORT_UNIMPLEMENTED);
     return 0;
 }
 
@@ -546,16 +694,17 @@ int main(void) {
     memset(memory, 0, sizeof(memory)); memset(&context, 0, sizeof(context));
     context.errno_slot_address = 0x100;
     int (*tests[])(void) = {test_allocator_errno, test_format_register_stack,
-        test_format_n_rejected, test_va_list_forwarding, test_scan,
+        test_format_n_rejected, test_format_stray_percent, test_va_list_forwarding, test_scan,
         test_strtol_overflow, test_mutex_recursive_and_near_miss, test_tls_values,
         test_pthread_create, test_syscall_table, test_width_structs,
         test_width_functions, test_attr_cond_side_tables, test_dispatch_near_miss,
-        test_signal_and_handle_near_misses, test_guest_cpuinfo, test_opensl_contract};
+        test_signal_and_handle_near_misses, test_sigaction_bionic_layout, test_ioctl_payloads,
+        test_guest_cpuinfo, test_opensl_contract};
     for (size_t index = 0; index < sizeof(tests) / sizeof(tests[0]); ++index)
         if (tests[index]() != 0) return 1;
 #ifdef __ANDROID__
     if (test_android_logging()) return 1;
 #endif
-    puts("SR-D3 Linux HLE gate PASS cases=17");
+    puts("SR-D3 Linux HLE gate PASS cases=20");
     return 0;
 }

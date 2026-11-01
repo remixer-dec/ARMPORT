@@ -248,6 +248,7 @@ uint32_t sr_function_target_noreturn_boundary_version_v1(void) {
 }
 
 uint32_t sr_function_target_import_veneer_version_v1(void) { return 1U; }
+uint32_t sr_function_target_native_thunk_version_v1(void) { return 1U; }
 
 uint32_t sr_function_target_source_image_version_v1(void) { return 1U; }
 
@@ -823,6 +824,17 @@ static void capture_target_signal(int signal_number, siginfo_t* info,
     }
     uint32_t effective_kind = intercept->kind;
     uint32_t event_target = intercept->target;
+    if ((intercept->flags & SR_FUNCTION_TARGET_NATIVE_THUNK) != 0U) {
+        const uintptr_t destination = native_destination(run, intercept->target);
+        if (destination == 0U || resolve_dynamic_boundary(run, intercept->target) != NULL) {
+            internal_failure(run, 4U, (uint32_t)context->uc_mcontext.regs[27], intercept->target);
+            siglongjmp(run->recovery, 1);
+        }
+        if ((intercept->flags & SR_FUNCTION_TARGET_IMPORT_VENEER_R12) != 0U)
+            context->uc_mcontext.regs[9] = intercept->reserved;
+        context->uc_mcontext.pc = destination;
+        return;
+    }
     if ((intercept->flags & SR_FUNCTION_TARGET_FROM_W16) != 0U) {
         const uint32_t target = (uint32_t)context->uc_mcontext.regs[16];
         const struct sr_function_intercept_v1* boundary = resolve_dynamic_boundary(run, target);
@@ -1259,6 +1271,10 @@ static bool validate_intercepts(
     const struct sr_function_intercept_v1* source,
     const struct sr_function_target_intercept_v1* target,
     size_t target_count) {
+    const struct target_run_v1 declarations = {
+        .header = header, .source_intercepts = source,
+        .native_entries = g_native_entries, .native_entry_count = g_native_entry_count,
+    };
     uintptr_t previous_host = 0U;
     uintptr_t previous_return = 0U;
     const uint32_t brk = UINT32_C(0xd4200000) |
@@ -1272,7 +1288,12 @@ static bool validate_intercepts(
                  item->caller_return_address <= previous_return))) ||
             ((item->flags & SR_FUNCTION_TARGET_IMPORT_VENEER_R12) == 0U && item->reserved != 0U) ||
             (item->flags & ~(SR_FUNCTION_TARGET_FROM_W16 | SR_FUNCTION_TARGET_IMPORT_VENEER_R12 |
-                            SR_FUNCTION_TARGET_CONTINUATION_FRAME)) != 0U ||
+                            SR_FUNCTION_TARGET_CONTINUATION_FRAME | SR_FUNCTION_TARGET_NATIVE_THUNK)) != 0U ||
+            ((item->flags & SR_FUNCTION_TARGET_NATIVE_THUNK) != 0U &&
+             ((item->flags & (SR_FUNCTION_TARGET_FROM_W16 | SR_FUNCTION_TARGET_CONTINUATION_FRAME)) != 0U ||
+              item->kind != SR_FUNCTION_INTERCEPT_FUNCTION || item->caller_return_address != 0U ||
+              item->resume_address != 0U ||
+              (item->guest_address & ~UINT32_C(1)) != (item->target & ~UINT32_C(1)))) ||
             ((item->flags & SR_FUNCTION_TARGET_CONTINUATION_FRAME) != 0U &&
              ((item->flags & SR_FUNCTION_TARGET_FROM_W16) != 0U ||
               item->caller_return_address != 0U ||
@@ -1297,6 +1318,12 @@ static bool validate_intercepts(
         previous_host = item->host_address;
         previous_return = item->caller_return_address;
         if ((item->flags & SR_FUNCTION_TARGET_FROM_W16) != 0U) continue;
+        if ((item->flags & SR_FUNCTION_TARGET_NATIVE_THUNK) != 0U) {
+            /* Composition executes real code, never an abstract substitute. */
+            if (native_destination(&declarations, item->target) == 0U ||
+                    resolve_dynamic_boundary(&declarations, item->target) != NULL) return false;
+            continue;
+        }
         bool found = false;
         for (uint32_t source_index = 0U; source_index < header->intercept_count;
              ++source_index) {

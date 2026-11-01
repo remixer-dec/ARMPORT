@@ -1,7 +1,9 @@
 #include "sr_marshal.h"
 #include "sr_hle.h"
+#include "sr_guest_abi32.h"
 
 #include <errno.h>
+#include <assert.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <limits.h>
@@ -11,6 +13,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <pwd.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -20,23 +26,61 @@
     fprintf(stderr, "bridge check failed at line %d: %s\n", __LINE__, #value); return 1; \
 } } while (0)
 
-static uint8_t memory[MEMORY_SIZE];
+static _Alignas(16) uint8_t memory[MEMORY_SIZE];
 static uint32_t heap_next = 0x100000;
 static struct sr_thread_context context;
 
+/* This standalone runtime has no translated callback entries. Fixtures with
+ * real callback targets provide a strong registry implementation. */
+__attribute__((weak)) void *sr_rt_guest_entry(uint32_t target) {
+    (void)target;
+    return NULL;
+}
+
+#ifdef SR_TEST_LEGACY_ATOMICS
+int sr_test_atomic_deny_read, sr_test_atomic_deny_write;
+#endif
+#ifdef SR_TEST_EXTRA_CONTRACTS
+uint32_t sr_test_read_low, sr_test_read_high, sr_test_write_low, sr_test_write_high;
+#endif
 int sr_rt_window_readable(uint32_t address, uint32_t size) {
+#ifdef SR_TEST_EXTRA_CONTRACTS
+    if (address < sr_test_read_high && (uint64_t)address + size > sr_test_read_low) return 0;
+#endif
+#ifdef SR_TEST_LEGACY_ATOMICS
+    if (sr_test_atomic_deny_read) return 0;
+#endif
     return address != 0 && address <= MEMORY_SIZE && size <= MEMORY_SIZE - address;
 }
 int sr_rt_window_writable(uint32_t address, uint32_t size) {
+#ifdef SR_TEST_EXTRA_CONTRACTS
+    if (address < sr_test_write_high && (uint64_t)address + size > sr_test_write_low) return 0;
+    return address != 0 && address <= MEMORY_SIZE && size <= MEMORY_SIZE - address;
+#endif
+#ifdef SR_TEST_LEGACY_ATOMICS
+    if (sr_test_atomic_deny_write) return 0;
+#endif
     return sr_rt_window_readable(address, size);
 }
 void *sr_rt_window_base(void) { return memory; }
+/* This legacy fixture models only its small heap window. GL lease allocation
+ * uses the real reservation/permission maps in gl_owned_pointer_tests.c. */
+int sr_rt_window_commit(uint32_t low, uint32_t high, int protection) {
+    (void)low; (void)high; (void)protection; return ENOMEM;
+}
+int sr_rt_window_release(uint32_t low, uint32_t high) {
+    (void)low; (void)high; return EINVAL;
+}
 struct sr_thread_context *sr_rt_thread_context_current(void) { return &context; }
 struct sr_thread_context *sr_rt_thread_context_create(uint32_t size) { (void)size; return &context; }
 int sr_rt_capture_host_errno(void) { return errno; }
 void sr_rt_log(int level, const char *format, ...) { (void)level; (void)format; }
 
 uint32_t sr_rt_heap_malloc(uint64_t size) {
+#ifdef SR_TEST_EXTRA_CONTRACTS
+    extern int sr_test_extra_heap_deny(uint64_t) __attribute__((weak));
+    if (sr_test_extra_heap_deny && sr_test_extra_heap_deny(size)) return 0;
+#endif
     if (size == 0) size = 1;
     if (size > UINT32_MAX || heap_next > MEMORY_SIZE - size) return 0;
     uint32_t result = (heap_next + 15U) & ~UINT32_C(15);
@@ -49,16 +93,48 @@ uint32_t sr_rt_heap_realloc(uint32_t guest, uint64_t size) {
     if (result != 0 && guest != 0) memcpy(memory + result, memory + guest, size < 256 ? size : 256);
     return result;
 }
-void sr_rt_heap_free(uint32_t guest) { (void)guest; }
+void sr_rt_heap_free(uint32_t guest) {
+#ifdef SR_TEST_EXTRA_CONTRACTS
+    extern void sr_test_extra_heap_free(uint32_t) __attribute__((weak));
+    if (sr_test_extra_heap_free) sr_test_extra_heap_free(guest);
+#else
+    (void)guest;
+#endif
+}
 
 int sr_rt_call_guest(struct sr_guest_call *call) {
     if (call == NULL || call->target == 0) return SR_CALL_INDIRECT_MISS;
+#ifdef SR_TEST_EXTRA_CONTRACTS
+    /* Optional controlled thread entries. Other fixture callbacks retain
+     * their independent comparison implementation below. */
+    extern int sr_test_extra_guest_call(struct sr_guest_call *, int *) __attribute__((weak));
+    int status;
+    if (sr_test_extra_guest_call && sr_test_extra_guest_call(call, &status)) return status;
+#endif
     int32_t left, right;
     memcpy(&left, memory + call->arguments[0], 4);
     memcpy(&right, memory + call->arguments[1], 4);
     call->result[0] = (uint32_t)((left > right) - (left < right));
     call->result[1] = 0;
     return SR_CALL_OK;
+}
+
+/* Controlled signal entries use the fixture's existing context/window. The
+ * full-runtime signal checkpoint separately exercises real reverse entry. */
+uint32_t sr_rt_host_to_guest(const void *host) {
+    uintptr_t p = (uintptr_t)host, low = (uintptr_t)memory;
+    return p >= low && p - low < MEMORY_SIZE ? (uint32_t)(p - low) : 0;
+}
+void sr_rt_shadow_push(struct sr_thread_context *owner, struct sr_shadow_record *record) {
+    record->link = (void *)(uintptr_t)owner->shadow_stack_pointer;
+    owner->shadow_stack_pointer = (uintptr_t)record;
+}
+void sr_rt_shadow_pop(struct sr_thread_context *owner, struct sr_shadow_record *record) {
+    assert(owner->shadow_stack_pointer == (uintptr_t)record);
+    owner->shadow_stack_pointer = (uintptr_t)record->link;
+}
+__attribute__((noreturn)) void sr_rt_signal_unsupported(uint32_t signal_number) {
+    (void)signal_number; abort();
 }
 
 SR_API uint32_t eglGetConfigs(void *display, void **configs, int32_t capacity, int32_t *count) {
@@ -137,16 +213,62 @@ static int test_netdb_graphs(void) {
     sr_rt_marshal_dispatch(&f, SR_MARSHAL_OP_GETHOSTBYNAME);
     CHECK(f.status == 0 && f.result[0] == first);
 
+    /* ARM32 Bionic passwd: {name, passwd, uid, gid, dir, shell}, no gecos. */
+    struct passwd *native = getpwuid(getuid());
+    CHECK(native != NULL);
+    char name[256], dir[512], shell[256];
+    snprintf(name, sizeof(name), "%s", native->pw_name);
+    snprintf(dir, sizeof(dir), "%s", native->pw_dir);
+    snprintf(shell, sizeof(shell), "%s", native->pw_shell);
+    uid_t uid = native->pw_uid; gid_t gid = native->pw_gid;
     f = frame(); f.core[0] = (uint32_t)getuid();
     sr_rt_marshal_dispatch(&f, SR_MARSHAL_OP_GETPWUID);
-    CHECK(f.status == 0 && f.result[0] != 0 && get_u32(f.result[0]) >= f.result[0]);
+    CHECK(f.status == 0 && f.result[0] != 0);
+    uint32_t record = f.result[0];
+    CHECK(strcmp((char *)memory + get_u32(record + SR_G32_PASSWD_NAME), name) == 0);
+    CHECK(get_u32(record + SR_G32_PASSWD_UID) == (uint32_t)uid);
+    CHECK(get_u32(record + SR_G32_PASSWD_GID) == (uint32_t)gid);
+    CHECK(strcmp((char *)memory + get_u32(record + SR_G32_PASSWD_DIR), dir) == 0);
+    CHECK(strcmp((char *)memory + get_u32(record + SR_G32_PASSWD_SHELL), shell) == 0);
+    CHECK(get_u32(record + SR_G32_PASSWD_SIZE) == 0 ||
+          get_u32(record + SR_G32_PASSWD_NAME) == record + SR_G32_PASSWD_SIZE);
 
-    put_string(0x2200, "localhost"); put_string(0x2220, "80"); put_u32(0x2240, 0);
-    f = frame(); f.core[0] = 0x2200; f.core[1] = 0x2220; f.core[3] = 0x2240;
+    /* ARM32 Bionic addrinfo is BSD-ordered: ai_canonname (20) precedes
+     * ai_addr (24). libcurl reads ai_addr at 24; glibc order breaks DNS. */
+    put_string(0x2200, "127.0.0.1"); put_string(0x2220, "80"); put_u32(0x2240, 0);
+    memset(memory + 0x2260, 0, SR_G32_ADDRINFO_SIZE);
+    put_u32(0x2260 + SR_G32_ADDRINFO_FAMILY, AF_INET);
+    put_u32(0x2260 + SR_G32_ADDRINFO_SOCKTYPE, SOCK_STREAM);
+    f = frame(); f.core[0] = 0x2200; f.core[1] = 0x2220; f.core[2] = 0x2260; f.core[3] = 0x2240;
     sr_rt_marshal_dispatch(&f, SR_MARSHAL_OP_GETADDRINFO);
     CHECK(f.status == 0 && f.result[0] == 0 && get_u32(0x2240) != 0);
     uint32_t graph = get_u32(0x2240);
-    CHECK(get_u32(graph + 20) >= graph);
+    CHECK(get_u32(graph + SR_G32_ADDRINFO_FAMILY) == AF_INET);
+    CHECK(get_u32(graph + SR_G32_ADDRINFO_SOCKTYPE) == SOCK_STREAM);
+    CHECK(get_u32(graph + SR_G32_ADDRINFO_ADDRLEN) == sizeof(struct sockaddr_in));
+    CHECK(get_u32(graph + SR_G32_ADDRINFO_CANONNAME) == 0);
+    uint32_t address = get_u32(graph + SR_G32_ADDRINFO_ADDR);
+    CHECK(address > graph);
+    struct sockaddr_in resolved;
+    memcpy(&resolved, memory + address, sizeof(resolved));
+    CHECK(resolved.sin_family == AF_INET && resolved.sin_port == htons(80) &&
+          resolved.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    f = frame(); f.core[0] = graph;
+    sr_rt_marshal_dispatch(&f, SR_MARSHAL_OP_FREEADDRINFO);
+    CHECK(f.status == 0);
+
+    put_string(0x2200, "localhost");
+    memset(memory + 0x2260, 0, SR_G32_ADDRINFO_SIZE);
+    put_u32(0x2260 + SR_G32_ADDRINFO_FLAGS, AI_CANONNAME);
+    put_u32(0x2260 + SR_G32_ADDRINFO_FAMILY, AF_INET);
+    f = frame(); f.core[0] = 0x2200; f.core[1] = 0; f.core[2] = 0x2260; f.core[3] = 0x2240;
+    sr_rt_marshal_dispatch(&f, SR_MARSHAL_OP_GETADDRINFO);
+    CHECK(f.status == 0 && f.result[0] == 0);
+    graph = get_u32(0x2240);
+    uint32_t canonical = get_u32(graph + SR_G32_ADDRINFO_CANONNAME);
+    CHECK(canonical > graph && memory[canonical] != 0);
+    CHECK(get_u32(graph + SR_G32_ADDRINFO_ADDR) > graph &&
+          get_u32(graph + SR_G32_ADDRINFO_ADDR) != canonical);
     f = frame(); f.core[0] = graph;
     sr_rt_marshal_dispatch(&f, SR_MARSHAL_OP_FREEADDRINFO);
     CHECK(f.status == 0);
@@ -184,6 +306,63 @@ static int test_vector_and_message_io(void) {
     sr_rt_marshal_dispatch(&f, SR_MARSHAL_OP_SENDMSG);
     CHECK(f.status == 0 && f.result[0] == 2);
     CHECK(recv(sockets[1], bytes, sizeof(bytes), 0) == 2 && memcmp(bytes, "go", 2) == 0);
+
+    /* Ancillary data in ARM32 form: 12-byte cmsghdr, 4-byte alignment. A
+     * descriptor sent through the guest's SCM_RIGHTS arrives intact. */
+    int carried[2]; CHECK(pipe(carried) == 0);
+    memset(memory + 0x3500, 0, 64);
+    put_u32(0x3500 + SR_G32_CMSGHDR_LEN, SR_G32_CMSGHDR_SIZE + sizeof(int));
+    put_u32(0x3500 + SR_G32_CMSGHDR_LEVEL, SOL_SOCKET);
+    put_u32(0x3500 + SR_G32_CMSGHDR_TYPE, SCM_RIGHTS);
+    put_u32(0x3500 + SR_G32_CMSGHDR_SIZE, (uint32_t)carried[1]);
+    memcpy(memory + 0x3400, "fd", 2); put_u32(0x3344, 2);
+    memset(memory + 0x3300, 0, 28); put_u32(0x3308, 0x3340); put_u32(0x330c, 1);
+    put_u32(0x3300 + SR_G32_MSGHDR_CONTROL, 0x3500);
+    put_u32(0x3300 + SR_G32_MSGHDR_CONTROLLEN, SR_G32_CMSGHDR_SIZE + sizeof(int));
+    f = frame(); f.core[0] = (uint32_t)sockets[0]; f.core[1] = 0x3300;
+    sr_rt_marshal_dispatch(&f, SR_MARSHAL_OP_SENDMSG);
+    CHECK(f.status == 0 && f.result[0] == 2);
+    close(carried[1]);
+
+    /* Receive it back in ARM32 form. */
+    {
+        char payload[2]; struct iovec vector = {payload, sizeof(payload)};
+        union { char buffer[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } control;
+        struct msghdr message = {.msg_iov = &vector, .msg_iovlen = 1,
+                                 .msg_control = control.buffer, .msg_controllen = sizeof(control.buffer)};
+        CHECK(recvmsg(sockets[1], &message, 0) == 2);
+        struct cmsghdr *item = CMSG_FIRSTHDR(&message);
+        CHECK(item != NULL && item->cmsg_type == SCM_RIGHTS);
+        int received; memcpy(&received, CMSG_DATA(item), sizeof(int));
+        CHECK(write(received, "x", 1) == 1); char byte;
+        CHECK(read(carried[0], &byte, 1) == 1 && byte == 'x');
+        /* Echo it to the guest through recvmsg. */
+        union { char buffer[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } outgoing;
+        memset(&outgoing, 0, sizeof(outgoing));
+        struct msghdr reply = {.msg_iov = &vector, .msg_iovlen = 1,
+                               .msg_control = outgoing.buffer, .msg_controllen = sizeof(outgoing.buffer)};
+        struct cmsghdr *out = CMSG_FIRSTHDR(&reply);
+        out->cmsg_len = CMSG_LEN(sizeof(int)); out->cmsg_level = SOL_SOCKET; out->cmsg_type = SCM_RIGHTS;
+        memcpy(CMSG_DATA(out), &received, sizeof(int));
+        CHECK(sendmsg(sockets[1], &reply, 0) == 2);
+        close(received);
+    }
+    memset(memory + 0x3500, 0xa5, 64);
+    put_u32(0x3344, 16);
+    memset(memory + 0x3300, 0, 28); put_u32(0x3308, 0x3340); put_u32(0x330c, 1);
+    put_u32(0x3300 + SR_G32_MSGHDR_CONTROL, 0x3500);
+    put_u32(0x3300 + SR_G32_MSGHDR_CONTROLLEN, 64);
+    f = frame(); f.core[0] = (uint32_t)sockets[0]; f.core[1] = 0x3300;
+    sr_rt_marshal_dispatch(&f, SR_MARSHAL_OP_RECVMSG);
+    CHECK(f.status == 0 && f.result[0] == 2);
+    CHECK(get_u32(0x3300 + SR_G32_MSGHDR_CONTROLLEN) == SR_G32_CMSGHDR_SIZE + sizeof(int));
+    CHECK(get_u32(0x3500 + SR_G32_CMSGHDR_LEN) == SR_G32_CMSGHDR_SIZE + sizeof(int));
+    CHECK(get_u32(0x3500 + SR_G32_CMSGHDR_LEVEL) == SOL_SOCKET);
+    CHECK(get_u32(0x3500 + SR_G32_CMSGHDR_TYPE) == SCM_RIGHTS);
+    int delivered = (int)get_u32(0x3500 + SR_G32_CMSGHDR_SIZE);
+    CHECK(write(delivered, "y", 1) == 1);
+    { char byte; CHECK(read(carried[0], &byte, 1) == 1 && byte == 'y'); }
+    close(delivered); close(carried[0]);
     close(sockets[0]); close(sockets[1]);
     return 0;
 }
@@ -328,6 +507,36 @@ static int test_file_views(void) {
     f=frame(); CHECK(sr_rt_marshal_file_resolve(&f,view)==NULL && f.status==SR_TRAP_HANDLE_INVALID);
     unlink(path);
 
+    /* Native import hooks may return memory streams (the shader mod does).
+       Their FILE is valid even though fileno returns -1/EBADF. Compare real
+       stdio behavior and retain the signed no-descriptor sentinel in LP32. */
+    const char *memory_modes[] = {"r", "w", "r+"};
+    const uint16_t memory_flags[] = {4, 8, 16};
+    for (unsigned mode=0; mode<3; ++mode) {
+        char contents[16]="abc\n";
+        host=fmemopen(contents, sizeof(contents), memory_modes[mode]); CHECK(host!=NULL);
+        errno=0; CHECK(fileno(host)==-1 && errno==EBADF);
+        f=frame(); view=sr_rt_marshal_file_create(&f,host);
+        CHECK(!f.status && view);
+        memcpy(&descriptor,memory+view+14,2);
+        memcpy(&flags,memory+view+12,2);
+        CHECK(descriptor==-1 && (flags&28)==memory_flags[mode]);
+        f=frame(); CHECK(sr_rt_marshal_file_resolve(&f,view)==host && !f.status);
+        if (mode!=1) {
+            f=frame(); f.core[0]=view; sr_marshal_hostcall_fgetc(&f);
+            CHECK(!f.status && f.result[0]=='a' && fgetc(host)=='b');
+        }
+        if (mode!=0) {
+            CHECK(fseek(host,0,SEEK_SET)==0);
+            put_string(0x4600,"changed"); f=frame(); f.core[0]=0x4600; f.core[1]=view;
+            sr_marshal_hostcall_fputs(&f);
+            CHECK(!f.status && fflush(host)==0 && !memcmp(contents,"changed",7));
+        }
+        f=frame(); f.core[0]=view; sr_marshal_hostcall_fclose(&f);
+        CHECK(!f.status && f.result[0]==0);
+        f=frame(); CHECK(sr_rt_marshal_file_resolve(&f,view)==NULL && f.status==SR_TRAP_HANDLE_INVALID);
+    }
+
     /* Native producers obtain checked views too. Closing in native mod code
        retires views and old opaque aliases before libc recycles FILE*. */
     host=tmpfile(); CHECK(host!=NULL);
@@ -401,6 +610,64 @@ static int test_file_views(void) {
         CHECK(fcntl(high_fd,F_GETFD)==-1 && errno==EBADF);
     }
     printf("source-file-view descriptor-offset=14 size=84 PASS\n");
+    return 0;
+}
+
+/* A stream locked elsewhere (a long read) must not stall view syncs, neither
+   of that stream nor of any other: refresh runs under the global file lock. */
+struct locked_stream { FILE *host; sem_t locked, release; };
+struct stream_sync { uint32_t views[2]; volatile int done; uint32_t status; };
+
+static void *hold_stream_lock(void *value) {
+    struct locked_stream *held = value;
+    flockfile(held->host);
+    sem_post(&held->locked);
+    while (sem_wait(&held->release) != 0) {}
+    funlockfile(held->host);
+    return NULL;
+}
+
+static void *sync_views(void *value) {
+    struct stream_sync *sync = value;
+    for (unsigned i = 0; i < 2; ++i) {
+        struct sr_marshal_frame f = frame();
+        sr_rt_marshal_file_sync(&f, sync->views[i]);
+        if (f.status) sync->status = f.status;
+    }
+    __atomic_store_n(&sync->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static int test_file_sync_locked_stream(void) {
+    FILE *locked = tmpfile(), *other = tmpfile();
+    CHECK(locked != NULL && other != NULL);
+    CHECK(fgetc(locked) == EOF && feof(locked));
+    struct sr_marshal_frame f = frame();
+    struct stream_sync sync = {{sr_rt_marshal_file_create(&f, locked),
+                                sr_rt_marshal_file_create(&f, other)}, 0, 0};
+    CHECK(!f.status && sync.views[0] && sync.views[1]);
+    struct locked_stream held; memset(&held, 0, sizeof(held)); held.host = locked;
+    CHECK(sem_init(&held.locked, 0, 0) == 0 && sem_init(&held.release, 0, 0) == 0);
+    pthread_t holder, syncer;
+    CHECK(pthread_create(&holder, NULL, hold_stream_lock, &held) == 0);
+    while (sem_wait(&held.locked) != 0) {}
+    CHECK(pthread_create(&syncer, NULL, sync_views, &sync) == 0);
+    for (unsigned i = 0; i < 200 && !__atomic_load_n(&sync.done, __ATOMIC_ACQUIRE); ++i)
+        usleep(10000);
+    int finished = __atomic_load_n(&sync.done, __ATOMIC_ACQUIRE);
+    sem_post(&held.release);  /* Unblock a stalled syncer before failing. */
+    CHECK(pthread_join(holder, NULL) == 0 && pthread_join(syncer, NULL) == 0);
+    CHECK(finished && sync.status == 0);
+    uint16_t flags; memcpy(&flags, memory + sync.views[0] + 12, 2);
+    CHECK((flags & 32) != 0);  /* The unlocked snapshot still reports EOF. */
+    memcpy(&flags, memory + sync.views[1] + 12, 2);
+    CHECK((flags & (32 | 64)) == 0);
+    for (unsigned i = 0; i < 2; ++i) {
+        FILE *host = i ? other : locked;
+        f = frame(); CHECK(fclose(host) == 0 && sr_rt_marshal_file_release(&f, sync.views[i]) == 0);
+    }
+    sem_destroy(&held.locked); sem_destroy(&held.release);
+    printf("file-view sync with a stream locked elsewhere PASS\n");
     return 0;
 }
 #endif
@@ -664,6 +931,25 @@ static int test_error_strings(void) {
 }
 #endif
 
+#ifdef SR_TEST_GL_OWNED_DISPATCH
+static unsigned gl_owned_import_calls;
+static const unsigned char *owned_string_null(uint32_t name) {
+    ++gl_owned_import_calls;
+    return name == 0x1f01 ? NULL : (const unsigned char *)"fixture-owned-string";
+}
+static int test_gl_owned_dispatch(void) {
+    struct sr_marshal_frame f = frame(); f.core[0] = 0x1f01;
+    uint32_t guest_errno = get_u32(context.errno_slot_address);
+    sr_rt_marshal_dispatch_import(&f, SR_MARSHAL_OP_GL_GET_STRING, (void *)owned_string_null);
+    CHECK(f.status == 0 && f.result[0] == 0 && f.result[1] == 0 && gl_owned_import_calls == 1);
+    CHECK(get_u32(context.errno_slot_address) == guest_errno);
+    f = frame(); f.core[0] = 0x1f00;
+    sr_rt_marshal_dispatch_import(&f, SR_MARSHAL_OP_GL_GET_STRING, (void *)owned_string_null);
+    CHECK(f.status == SR_TRAP_WINDOW_RANGE && gl_owned_import_calls == 2);
+    return 0;
+}
+#endif
+
 int main(void) {
     memset(memory, 0, sizeof(memory)); memset(&context, 0, sizeof(context));
     context.errno_slot_address = 0x100; sr_marshal_handles_reset();
@@ -672,6 +958,9 @@ int main(void) {
     CHECK(test_vector_and_message_io() == 0);
     CHECK(test_callbacks_stdio_egl_and_multibyte() == 0);
     CHECK(test_width_results() == 0);
+#ifdef SR_TEST_GL_OWNED_DISPATCH
+    CHECK(test_gl_owned_dispatch() == 0);
+#endif
 #ifdef SR_TEST_GL_BUFFER_OFFSETS
     CHECK(test_gl_buffer_offsets() == 0);
 #endif
@@ -680,6 +969,7 @@ int main(void) {
 #endif
 #ifdef SR_TEST_FILE_VIEWS
     CHECK(test_file_views() == 0);
+    CHECK(test_file_sync_locked_stream() == 0);
 #endif
 #ifdef SR_TEST_POINTER_SLOTS
     CHECK(test_pointer_slots() == 0);
@@ -690,6 +980,14 @@ int main(void) {
 #ifdef SR_TEST_CALLER_IMPORTS
     extern void sr_test_caller_imports(uint8_t *, struct sr_thread_context *);
     sr_test_caller_imports(memory, &context);
+#endif
+#ifdef SR_TEST_LEGACY_ATOMICS
+    extern int sr_test_legacy_atomics(uint8_t *, size_t, struct sr_thread_context *);
+    CHECK(sr_test_legacy_atomics(memory, sizeof(memory), &context) == 0);
+#endif
+#ifdef SR_TEST_EXTRA_CONTRACTS
+    extern int sr_test_extra_contracts(uint8_t *, size_t, struct sr_thread_context *);
+    CHECK(sr_test_extra_contracts(memory, sizeof(memory), &context) == 0);
 #endif
     puts("SR-D4 Linux marshal bridge gate PASS");
     return 0;

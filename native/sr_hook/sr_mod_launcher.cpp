@@ -15,6 +15,8 @@
 #include <jni.h>
 #include <android/log.h>
 extern "C" const unsigned char sr_product_code_map[], sr_product_code_map_end[];
+extern "C" const unsigned char sr_product_code_facts[] __attribute__((weak));
+extern "C" const unsigned char sr_product_code_facts_end[] __attribute__((weak));
 
 namespace {
 sr_mod_memory_backend memory{};
@@ -84,6 +86,12 @@ int sr_mod_launcher_bind_game(uintptr_t host, sr_mod_entry_lookup lookup) {
         if (!sr_mod_patch_bind(sr_product_code_map, static_cast<size_t>(sr_product_code_map_end - sr_product_code_map),
                                host, sr_product_guest_base, guests, hosts, std::size(sr_product_entries)))
             __android_log_print(ANDROID_LOG_ERROR, "SR-M1P", "instruction map does not match the game; byte patches disabled");
+        // Rewrites that rely on source facts need them before any patch.
+        else if (!sr_mod_patch_bind_facts(sr_product_code_facts,
+                     sr_product_code_facts ? static_cast<size_t>(sr_product_code_facts_end - sr_product_code_facts) : 0)) {
+            sr_mod_patch_bind(nullptr, 0, 0, 0, nullptr, nullptr, 0);
+            __android_log_print(ANDROID_LOG_ERROR, "SR-M1P", "instruction facts do not match the map; byte patches disabled");
+        }
     }
     if (sr_product_activity_startup.guest) {
         const auto& abi = sr_product_activity_startup;

@@ -252,11 +252,26 @@ static uint32_t sr_round_granule(uint64_t value) {
     return (uint32_t)((value + SR_WINDOW_GRANULE - 1) & ~(uint64_t)(SR_WINDOW_GRANULE - 1));
 }
 
+bool sr_image_runs_valid(const struct sr_image_descriptor *image) {
+    if (image->run_count == 0) return image->runs == NULL;
+    if (image->runs == NULL) return false;
+    uint64_t next = 0, total = 0;
+    for (uint32_t index = 0; index < image->run_count; ++index) {
+        const struct sr_image_run *run = &image->runs[index];
+        const uint64_t end = (uint64_t)run->offset + run->size;
+        if (run->size == 0 || run->offset < next || end > image->span) return false;
+        next = end;
+        total += run->size;
+    }
+    return total == image->byte_count;
+}
+
 int sr_window_map_image(const struct sr_image_descriptor *image) {
     const uint64_t end = (uint64_t)image->guest_base + image->span;
     if (image->guest_base % SR_WINDOW_GRANULE != 0 || image->span == 0 ||
         image->byte_count > image->span || image->guest_base < SR_GUEST_IMAGES_LO ||
-        end > SR_GUEST_IMAGES_HI || (image->byte_count != 0 && image->bytes == NULL)) {
+        end > SR_GUEST_IMAGES_HI || (image->byte_count != 0 && image->bytes == NULL) ||
+        !sr_image_runs_valid(image)) {
         return EINVAL;
     }
     const uint32_t high = sr_round_granule(end);
@@ -265,7 +280,17 @@ int sr_window_map_image(const struct sr_image_descriptor *image) {
     }
     int result = sr_window_commit(image->guest_base, high, SR_PROT_READ_WRITE);
     if (result != 0) return result;
-    memcpy(sr_state.window + image->guest_base, image->bytes, image->byte_count);
+    if (image->run_count == 0) {
+        memcpy(sr_state.window + image->guest_base, image->bytes, image->byte_count);
+    } else {
+        /* Freshly committed window bytes are zero; only the runs differ. */
+        const uint8_t *bytes = image->bytes;
+        for (uint32_t index = 0; index < image->run_count; ++index) {
+            const struct sr_image_run *run = &image->runs[index];
+            memcpy(sr_state.window + image->guest_base + run->offset, bytes, run->size);
+            bytes += run->size;
+        }
+    }
     if (image->readonly_high > image->readonly_low) {
         if (image->readonly_low < image->guest_base || image->readonly_high > high ||
             image->readonly_low % SR_WINDOW_GRANULE != 0 ||

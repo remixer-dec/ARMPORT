@@ -54,6 +54,12 @@ void* resolve_data(const char* library, uint64_t offset, size_t size, bool writa
         }
     }
     if (!in_image) return nullptr;
+    if (writable && sr_mod_patch_folded(guest, size)) {
+        __android_log_print(ANDROID_LOG_ERROR, "SR-M1P",
+                            "writable data 0x%llx+%zu rejected: folded-image-constant",
+                            static_cast<unsigned long long>(offset), size);
+        return nullptr;
+    }
     // The guest address space is half-open [0, 2^32). Never wrap a range.
     if (size > UINT64_C(0x100000000) - guest ||
         !window_readable(guest, static_cast<uint32_t>(size)) ||
@@ -257,7 +263,8 @@ mf_result_v1 resolve_patch(const char* library, uint64_t offset, const void* exp
 const modframework::GameCompatibility compatibility = {resolve, is_entry, install, uninstall, resolve_data, resolve_guest_call,
     &image_memory, resolve_allocator, resolve_patch, MF_GAME_ABI_ARM32_BASE,
     sr_hook_stack_read, sr_hook_stack_write, decode_pointer, encode_pointer, call_function,
-    resolve_symbol, bind_call, game_pointer, install_direct, game_window, install_leaf};
+    resolve_symbol, bind_call, game_pointer, install_direct, game_window, install_leaf,
+    sr_hook_stack_read_words, sr_hook_stack_write_words};
 }
 
 extern "C" uint32_t sr_mod_game_code_address(uint32_t offset) {

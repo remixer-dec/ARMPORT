@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,8 @@ struct side_object {
     uint32_t kind;
     uint32_t state;
     bool ready;
+    bool destroying;
+    uint32_t users;
     pthread_t creator;
     pthread_mutex_t mutex;
     pthread_cond_t cond;
@@ -56,6 +59,9 @@ retry:
     for (uint32_t index = 0; index < SR_SIDE_OBJECTS; ++index) {
         struct side_object *item = side_objects[index];
         if (item != NULL && item->guest == guest && item->kind == (uint32_t)kind) {
+            if (item->destroying) {
+                pthread_mutex_unlock(&side_lock); *error = EBUSY; return NULL;
+            }
             if (!item->ready) {
                 if (pthread_equal(item->creator, pthread_self())) {
                     pthread_mutex_unlock(&side_lock); *error = EDEADLK; return NULL;
@@ -64,6 +70,7 @@ retry:
                 pthread_mutex_unlock(&side_lock);
                 goto retry;
             }
+            if (kind == SIDE_MUTEXATTR) ++item->users;
             pthread_mutex_unlock(&side_lock); return item;
         }
         if (item == NULL && free_slot == SR_SIDE_OBJECTS) free_slot = index;
@@ -103,10 +110,30 @@ retry:
     }
     pthread_mutex_lock(&side_lock);
     if (status != 0) { side_objects[free_slot] = NULL; free(created); created = NULL; *error = status; }
-    else created->ready = true;
+    else {
+        created->ready = true;
+        if (kind == SIDE_MUTEXATTR) created->users = 1;
+    }
     pthread_cond_broadcast(&side_ready);
     pthread_mutex_unlock(&side_lock);
     return created;
+}
+
+/* Only explicit mutexattr_init may create an attribute lifetime. Consumers
+ * must not resurrect an attribute after a concurrent successful destroy. */
+static struct side_object *mutexattr_acquire(uint32_t guest, int *error) {
+    struct side_object *found = NULL;
+    *error = EINVAL;
+    pthread_mutex_lock(&side_lock);
+    for (uint32_t index = 0; index < SR_SIDE_OBJECTS; ++index) {
+        struct side_object *item = side_objects[index];
+        if (item == NULL || item->guest != guest || item->kind != SIDE_MUTEXATTR) continue;
+        if (!item->ready || item->destroying) *error = EBUSY;
+        else { ++item->users; found = item; *error = 0; }
+        break;
+    }
+    pthread_mutex_unlock(&side_lock);
+    return found;
 }
 
 int sr_hle_mutex_lock(uint32_t guest_object, uint32_t initializer) {
@@ -118,10 +145,13 @@ int sr_hle_mutex_init(uint32_t guest_object, uint32_t guest_attribute) {
     uint32_t initializer = 0;
     if (guest_attribute != 0) {
         int error;
-        struct side_object *attribute = side_get(guest_attribute, SIDE_MUTEXATTR, 0, &error);
+        struct side_object *attribute = mutexattr_acquire(guest_attribute, &error);
         if (attribute == NULL) return error;
+        pthread_mutex_lock(&side_lock);
         if (attribute->state == PTHREAD_MUTEX_RECURSIVE) initializer = 0x4000;
         else if (attribute->state == PTHREAD_MUTEX_ERRORCHECK) initializer = 0x8000;
+        --attribute->users;
+        pthread_mutex_unlock(&side_lock);
     }
     int error;
     return side_get(guest_object, SIDE_MUTEX, initializer, &error) != NULL ? 0 : error;
@@ -213,14 +243,13 @@ int sr_hle_attr_setstacksize(uint32_t guest_object, uint32_t stack_size) {
     return status;
 }
 
-static int side_destroy_simple(uint32_t guest_object, enum side_kind kind) {
+int sr_hle_attr_destroy(uint32_t guest_object) {
     pthread_mutex_lock(&side_lock);
     for (uint32_t index = 0; index < SR_SIDE_OBJECTS; ++index) {
         struct side_object *item = side_objects[index];
-        if (item != NULL && item->guest == guest_object && item->kind == (uint32_t)kind) {
+        if (item != NULL && item->guest == guest_object && item->kind == SIDE_ATTR) {
             if (!item->ready) { pthread_mutex_unlock(&side_lock); return EBUSY; }
-            int status = kind == SIDE_ATTR ? SR_HOST_CALL(pthread_attr_destroy)(&item->attr) :
-                         pthread_mutexattr_destroy(&item->mutexattr);
+            int status = SR_HOST_CALL(pthread_attr_destroy)(&item->attr);
             if (status == 0) { side_objects[index] = NULL; free(item); }
             pthread_mutex_unlock(&side_lock); return status;
         }
@@ -228,26 +257,55 @@ static int side_destroy_simple(uint32_t guest_object, enum side_kind kind) {
     pthread_mutex_unlock(&side_lock); return EINVAL;
 }
 
-int sr_hle_attr_destroy(uint32_t guest_object) {
-    return side_destroy_simple(guest_object, SIDE_ATTR);
-}
-
 int sr_hle_mutexattr_init(uint32_t guest_object) {
-    int error; return side_get(guest_object, SIDE_MUTEXATTR, 0, &error) != NULL ? 0 : error;
+    int error;
+    struct side_object *item = side_get(guest_object, SIDE_MUTEXATTR, 0, &error);
+    if (item == NULL) return error;
+    pthread_mutex_lock(&side_lock);
+    --item->users;
+    pthread_mutex_unlock(&side_lock);
+    return 0;
 }
 
 int sr_hle_mutexattr_settype(uint32_t guest_object, int type) {
     if (type != PTHREAD_MUTEX_NORMAL && type != PTHREAD_MUTEX_RECURSIVE &&
         type != PTHREAD_MUTEX_ERRORCHECK) return EINVAL;
-    int error; struct side_object *item = side_get(guest_object, SIDE_MUTEXATTR, 0, &error);
+    int error; struct side_object *item = mutexattr_acquire(guest_object, &error);
     if (item == NULL) return error;
     int status = SR_HOST_CALL(pthread_mutexattr_settype)(&item->mutexattr, type);
+    pthread_mutex_lock(&side_lock);
     if (!status) item->state = (uint32_t)type;
+    --item->users;
+    pthread_mutex_unlock(&side_lock);
     return status;
 }
 
 int sr_hle_mutexattr_destroy(uint32_t guest_object) {
-    return side_destroy_simple(guest_object, SIDE_MUTEXATTR);
+    /* Pin identity before entering a mod hook, and never hold side_lock over
+     * user code. Every mutexattr reader leases the record under the same lock,
+     * so a destroy cannot race a setter or a mutex initializer's snapshot. */
+    int saved = errno, status = EINVAL;
+    pthread_mutex_lock(&side_lock);
+    for (uint32_t index = 0; index < SR_SIDE_OBJECTS; ++index) {
+        struct side_object *item = side_objects[index];
+        if (item == NULL || item->guest != guest_object || item->kind != SIDE_MUTEXATTR)
+            continue;
+        if (!item->ready || item->destroying || item->users) { status = EBUSY; break; }
+        item->destroying = true;
+        pthread_mutexattr_t snapshot = item->mutexattr;
+        pthread_mutex_unlock(&side_lock);
+        status = SR_HOST_CALL(pthread_mutexattr_destroy)(&item->mutexattr);
+        pthread_mutex_lock(&side_lock);
+        if (status == 0) { side_objects[index] = NULL; free(item); }
+        else {
+            item->mutexattr = snapshot;
+            item->destroying = false;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&side_lock);
+    errno = saved;
+    return status;
 }
 
 struct once_call {
@@ -285,13 +343,17 @@ struct key_record { bool used; pthread_key_t host; uint32_t destructor; };
 struct key_value { uint32_t value; uint32_t destructor; };
 static struct key_record keys[SR_GUEST_KEYS];
 static pthread_mutex_t key_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Older standalone HLE consumers may lack the scoped native-TLS entry. */
+extern int sr_rt_call_guest_thread_destructor(struct sr_guest_call *) __attribute__((weak));
 
 static void key_destructor(void *opaque) {
     struct key_value *value = opaque;
     if (value == NULL) return;
     if (value->destructor != 0) {
         struct sr_guest_call call = {.target = value->destructor, .arguments = {value->value}};
-        (void)sr_rt_call_guest(&call);
+        if (sr_rt_call_guest_thread_destructor != NULL)
+            (void)sr_rt_call_guest_thread_destructor(&call);
+        else (void)sr_rt_call_guest(&call);
     }
     free(value);
 }
@@ -351,13 +413,22 @@ struct thread_start {
     bool started;
     int error;
 };
+struct thread_use {
+    struct thread_use *next;
+    uint32_t token;
+    pthread_t owner;
+};
 struct thread_record {
-    bool used, detached, external, joining;
+    bool used, detached, external, joining, detaching, exited;
+    uint32_t users;
     uint32_t generation;
     pthread_t host;
+    pthread_t detach_owner;
+    struct thread_use *uses;
 };
 static struct thread_record threads[SR_GUEST_THREADS];
 static pthread_mutex_t thread_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t thread_idle = PTHREAD_COND_INITIALIZER;
 static pthread_key_t thread_identity_key;
 static pthread_once_t thread_identity_once = PTHREAD_ONCE_INIT;
 static int thread_identity_error;
@@ -389,7 +460,15 @@ static void thread_identity_exit(void *opaque) {
     uint32_t token = (uint32_t)(uintptr_t)opaque;
     pthread_mutex_lock(&thread_lock);
     struct thread_record *record = thread_find(token);
-    if (record && record->detached) thread_retire(record);
+    if (record) record->exited = true;
+    /* A detached native pthread_t stops being valid after exit. Keep this
+     * final TLS destructor alive until any already-claimed kill has returned.
+     * The condition wait releases the table lock across native mod hooks. */
+    while (record && record->detached && record->users) {
+        pthread_cond_wait(&thread_idle, &thread_lock);
+        record = thread_find(token);
+    }
+    if (record && record->detached && !record->detaching) thread_retire(record);
     pthread_mutex_unlock(&thread_lock);
 }
 
@@ -545,39 +624,166 @@ static void thread_join_cancel(void *opaque) {
     pthread_mutex_lock(&thread_lock);
     struct thread_record *record = thread_find(token);
     if (record) record->joining = false;
+    pthread_cond_broadcast(&thread_idle);
     pthread_mutex_unlock(&thread_lock);
+}
+
+/* Claimed kills and an in-flight detach still use the native pthread_t. A
+ * valid join or detach waits for them rather than failing spuriously. */
+#if defined(SR_TEST_EXTRA_CONTRACTS)
+extern void sr_test_thread_claim_wait(uint32_t) __attribute__((weak));
+#endif
+static void thread_claim_wait(uint32_t token) {
+#if defined(SR_TEST_EXTRA_CONTRACTS)
+    if (sr_test_thread_claim_wait) sr_test_thread_claim_wait(token);
+#else
+    (void)token;
+#endif
+    pthread_cond_wait(&thread_idle, &thread_lock);
+}
+static struct thread_record *thread_wait_unclaimed(uint32_t token, bool detaching) {
+    struct thread_record *record = thread_find(token);
+    while (record && !record->detached && !record->external && !record->joining &&
+           (record->users || (detaching && record->detaching))) {
+        pthread_t self = pthread_self();
+        if (record->detaching && pthread_equal(record->detach_owner, self)) break;
+        struct thread_use *use = record->uses;
+        while (use && !pthread_equal(use->owner, self)) use = use->next;
+        if (use) break;
+        thread_claim_wait(token);
+        record = thread_find(token);
+    }
+    return record;
 }
 
 int sr_hle_pthread_join(uint32_t guest_thread, uint32_t *guest_result) {
     pthread_t host;
+#if !defined(__ANDROID__)
+    int old_cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
+#endif
     pthread_mutex_lock(&thread_lock);
-    struct thread_record *record = thread_find(guest_thread);
+    struct thread_record *record = thread_wait_unclaimed(guest_thread, true);
     if (!record) {
-        pthread_mutex_unlock(&thread_lock); return ESRCH;
+        pthread_mutex_unlock(&thread_lock);
+#if !defined(__ANDROID__)
+        pthread_setcancelstate(old_cancel_state, NULL);
+#endif
+        return ESRCH;
     }
-    if (record->detached || record->external || record->joining) {
-        pthread_mutex_unlock(&thread_lock); return EINVAL;
+    if (record->detached || record->external || record->joining || record->detaching || record->users) {
+        pthread_mutex_unlock(&thread_lock);
+#if !defined(__ANDROID__)
+        pthread_setcancelstate(old_cancel_state, NULL);
+#endif
+        return EINVAL;
     }
     record->joining = true; host = record->host;
     pthread_mutex_unlock(&thread_lock);
     void *result = NULL;
     int status;
     pthread_cleanup_push(thread_join_cancel, &guest_thread);
+#if !defined(__ANDROID__)
+    pthread_setcancelstate(old_cancel_state, NULL);
+#endif
     status = SR_HOST_CALL(pthread_join)(host, &result);
     pthread_cleanup_pop(0);
     pthread_mutex_lock(&thread_lock);
     record = thread_find(guest_thread);
     if (record) { if (!status) thread_retire(record); else record->joining = false; }
+    pthread_cond_broadcast(&thread_idle);
     pthread_mutex_unlock(&thread_lock);
     if (!status && guest_result != NULL) *guest_result = (uint32_t)(uintptr_t)result;
     return status;
 }
 
+int sr_hle_pthread_detach(uint32_t guest_thread) {
+    int saved = errno, status;
+#if !defined(__ANDROID__)
+    /* The real operation is not a cancellation point. A native hook can be,
+     * so defer Linux cancellation until native effect and registry agree. */
+    int old_cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
+#endif
+    pthread_t host = (pthread_t)0;
+    pthread_mutex_lock(&thread_lock);
+    struct thread_record *record = thread_wait_unclaimed(guest_thread, false);
+    if (!record) status = ESRCH;
+    else if (record->detached || record->external || record->joining ||
+             record->detaching || record->users) status = EINVAL;
+    else { record->detaching = true; record->detach_owner = pthread_self(); host = record->host; status = 0; }
+    pthread_mutex_unlock(&thread_lock);
+    if (!status) {
+        status = SR_HOST_CALL(pthread_detach)(host);
+        pthread_mutex_lock(&thread_lock);
+        record = thread_find(guest_thread);
+        /* Exit records the event while the reservation pins this lifetime. */
+        if (record) {
+            record->detaching = false;
+            if (!status) record->detached = true;
+            if (record->detached && record->exited) thread_retire(record);
+        }
+        pthread_cond_broadcast(&thread_idle);
+        pthread_mutex_unlock(&thread_lock);
+    }
+#if !defined(__ANDROID__)
+    pthread_setcancelstate(old_cancel_state, NULL);
+#endif
+    errno = saved;
+    return status;
+}
+
+static void thread_use_release(void *opaque) {
+    struct thread_use *use = opaque;
+    pthread_mutex_lock(&thread_lock);
+    struct thread_record *record = thread_find(use->token);
+    if (record) {
+        struct thread_use **at = &record->uses;
+        while (*at && *at != use) at = &(*at)->next;
+        if (*at) *at = use->next;
+        --record->users;
+        if (!record->users) pthread_cond_broadcast(&thread_idle);
+    }
+    pthread_mutex_unlock(&thread_lock);
+}
+
 int sr_hle_pthread_kill(uint32_t guest_thread, int signal_number) {
+    int saved = errno;
+    pthread_t host;
+    struct thread_use use = {.token = guest_thread, .owner = pthread_self()};
+#if !defined(__ANDROID__)
+    int old_cancel_state;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel_state);
+#endif
     pthread_mutex_lock(&thread_lock);
     struct thread_record *record = thread_find(guest_thread);
-    int status = record ? SR_HOST_CALL(pthread_kill)(record->host, signal_number) : ESRCH;
+    /* Detach completes promptly; a join is reaping the thread, so its
+     * pthread_t may already be gone (the join linearizes first). */
+    while (record && record->detaching) {
+        if (pthread_equal(record->detach_owner, use.owner)) break;
+        thread_claim_wait(guest_thread);
+        record = thread_find(guest_thread);
+    }
+    int status = !record || record->joining ||
+        (record->detached && record->exited) ? ESRCH : record->detaching ? EINVAL : 0;
+    if (!status) { ++record->users; use.next = record->uses; record->uses = &use; host = record->host; }
     pthread_mutex_unlock(&thread_lock);
+    if (!status) {
+#if !defined(__ANDROID__)
+        pthread_cleanup_push(thread_use_release, &use);
+        pthread_setcancelstate(old_cancel_state, NULL);
+#endif
+        status = SR_HOST_CALL(pthread_kill)(host, signal_number);
+#if !defined(__ANDROID__)
+        pthread_cleanup_pop(1);
+#else
+        thread_use_release(&use);
+#endif
+    }
+#if !defined(__ANDROID__)
+    else pthread_setcancelstate(old_cancel_state, NULL);
+#endif
+    errno = saved;
     return status;
 }
 
@@ -635,18 +841,53 @@ int sr_hle_sem_destroy(uint32_t guest_object) {
     return status;
 }
 
+/* The Android armeabi-v7a userspace struct sigaction: one-word sa_mask
+ * (signals 1..32) before sa_flags; not the kernel rt_sigaction layout. */
 struct sigaction32 {
     uint32_t handler;
+    uint32_t mask;
     uint32_t flags;
     uint32_t restorer;
-    uint32_t mask_low;
-    uint32_t mask_high;
 };
+_Static_assert(sizeof(struct sigaction32) == SR_G32_SIGACTION_SIZE &&
+               offsetof(struct sigaction32, handler) == SR_G32_SIGACTION_HANDLER &&
+               offsetof(struct sigaction32, mask) == SR_G32_SIGACTION_MASK &&
+               offsetof(struct sigaction32, flags) == SR_G32_SIGACTION_FLAGS &&
+               offsetof(struct sigaction32, restorer) == SR_G32_SIGACTION_RESTORER,
+               "ARM32 Bionic sigaction layout");
+_Static_assert(SR_JMPBUF_BYTES <= SR_G32_SIGJMP_BUF_SIZE,
+               "the inline sigsetjmp record must fit an ARM32 sigjmp_buf");
+/* Flags with one meaning on both ABIs that the host action can honour. The
+ * runtime's own delivery always uses SA_SIGINFO; SA_ONSTACK would select a
+ * host alternate stack the guest never installed; SA_RESTORER is libc's. */
+#define GUEST_SIGACTION_FLAGS (SA_RESTART | SA_NODEFER | SA_RESETHAND | \
+                               SA_NOCLDSTOP | SA_NOCLDWAIT)
 static _Atomic uint32_t guest_handlers[SR_SIGNAL_LIMIT];
+static _Atomic uint32_t guest_action_masks[SR_SIGNAL_LIMIT];
+static _Atomic uint32_t guest_action_flags[SR_SIGNAL_LIMIT];
 
-static void guest_signal_handler(int signal_number, siginfo_t *info, void *opaque) {
-    uint32_t target = signal_number >= 0 && signal_number < SR_SIGNAL_LIMIT ?
-        atomic_load_explicit(&guest_handlers[signal_number], memory_order_relaxed) : 0;
+/* One ARM32 instruction stores below sp and writes sp back at once; its
+   translation stores first (stmdb/vpush sp!, str [sp, #-imm]!), at most this
+   far below the sp it has not yet written. */
+#define SR_SIGNAL_RED_ZONE 4352U
+
+/* Where a guest handler may build: below the live ARM32 sp. The published sp
+   is exact at host boundaries; translated code between them holds the live
+   sp in w27. Lower is always safe, since only dead stack lies below. */
+static uint32_t guest_signal_base(const struct sr_thread_context *context, const ucontext_t *frame,
+                                  uint32_t interrupted) {
+    uint32_t sp = context->guest_sp;
+    if (frame != NULL) interrupted = (uint32_t)frame->uc_mcontext.regs[27];
+    if (interrupted != 0) {
+        if (interrupted >= context->stack_low && interrupted < sp) sp = interrupted;
+    }
+    if (sp < context->stack_low) return 0;
+    return sp - context->stack_low > SR_SIGNAL_RED_ZONE + 256U ? sp - SR_SIGNAL_RED_ZONE : sp;
+}
+
+static void guest_signal_dispatch(uint32_t target, int signal_number,
+                                  siginfo_t *info, void *opaque, bool strict, uint32_t interrupted, uint32_t native_fpsr) {
+    int saved_errno = errno;
     if (target > 1) {
         uint32_t guest_info = 0;
         struct sr_thread_context *context = sr_rt_thread_context_current();
@@ -656,12 +897,14 @@ static void guest_signal_handler(int signal_number, siginfo_t *info, void *opaqu
             const ucontext_t *frame = (const ucontext_t *)opaque;
             interrupted_fpscr = frame != NULL ? sr_fp_status_signal(context->fpscr_image,
                 interrupted_mode, frame->uc_mcontext.__reserved,
-                sizeof(frame->uc_mcontext.__reserved)) : context->fpscr_image;
+                sizeof(frame->uc_mcontext.__reserved)) :
+                sr_fp_status_materialized(context->fpscr_image, native_fpsr, interrupted_mode);
             context->fpscr_image = interrupted_fpscr;
             context->reserved0 &= ~(SR_FP_STATUS_LAZY | SR_FP_LANES_CACHED);
         }
-        if (context != NULL && context->guest_sp >= context->stack_low + 128) {
-            guest_info = (context->guest_sp - 128U) & ~UINT32_C(7);
+        const uint32_t base = context != NULL ? guest_signal_base(context, opaque, interrupted) : 0;
+        if (context != NULL && base >= context->stack_low + 128) {
+            guest_info = (base - 128U) & ~UINT32_C(7);
             if (sr_rt_window_writable(guest_info, 128)) {
                 uint8_t *bytes = (uint8_t *)sr_rt_window_base() + guest_info;
                 memset(bytes, 0, 128);
@@ -680,9 +923,19 @@ static void guest_signal_handler(int signal_number, siginfo_t *info, void *opaqu
         /* Marks the host signal frame so a guest siglongjmp out of the
            handler may discard it (SR-C4); exceptions still trap. */
         struct sr_shadow_record delivery = {.kind = SR_SHADOW_SIGNAL};
-        if (context != NULL) sr_rt_shadow_push(context, &delivery);
-        (void)sr_rt_call_guest(&call);
-        if (context != NULL) sr_rt_shadow_pop(context, &delivery);
+        uint32_t published = 0;
+        if (context != NULL) {
+            /* The handler's frame goes below its siginfo block. */
+            published = context->guest_sp;
+            if (base != 0) context->guest_sp = guest_info != 0 ? guest_info : base & ~UINT32_C(7);
+            sr_rt_shadow_push(context, &delivery);
+        }
+        int callback_status = sr_rt_call_guest(&call);
+        if (strict && callback_status != SR_CALL_OK) sr_rt_signal_unsupported((uint32_t)signal_number);
+        if (context != NULL) {
+            sr_rt_shadow_pop(context, &delivery);
+            context->guest_sp = published;
+        }
         if (context != NULL && (interrupted_mode & SR_FP_STATUS_LAZY) != 0) {
             /* Normal signal return resumes the interrupted FP environment.
              * A guest longjmp does not reach this restoration. */
@@ -690,8 +943,112 @@ static void guest_signal_handler(int signal_number, siginfo_t *info, void *opaqu
             context->reserved0 = interrupted_mode;
         }
     }
+    errno = saved_errno;
     if (signal_number == SIGSEGV || signal_number == SIGBUS || signal_number == SIGILL ||
         signal_number == SIGFPE) sr_rt_signal_unsupported((uint32_t)signal_number);
+}
+
+static void guest_signal_handler(int signal_number, siginfo_t *info, void *opaque) {
+    uint32_t target = signal_number >= 0 && signal_number < SR_SIGNAL_LIMIT ?
+        atomic_load_explicit(&guest_handlers[signal_number], memory_order_relaxed) : 0;
+    guest_signal_dispatch(target, signal_number, info, opaque, false, 0, 0);
+}
+
+/* Each native function denotes one immutable guest target for the process
+ * lifetime. Old handlers may already be executing on another thread when a
+ * registration is replaced. Reusing those slots would retarget live callbacks.
+ * CAS publication makes registration safe even when reentered by a signal. */
+#define BSD_SIGNAL_SLOTS 64U
+static _Atomic uint32_t bsd_targets[BSD_SIGNAL_SLOTS];
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal callback publication must be lock free");
+/* A one-argument BSD callback has no public ucontext parameter. Capture the
+ * interrupted callee-saved guest SP before a compiler prologue can use x27.
+ * This cold assembly entry adds no work to normal guest or mod calls. */
+#define BSD_SLOT(n) extern void bsd_handler_##n(int); \
+    __asm__(".text\n.p2align 2\n.local bsd_handler_" #n "\n" \
+            ".type bsd_handler_" #n ", %function\nbsd_handler_" #n ":\n" \
+            "hint #34\nmov w1, w27\nmrs x3, fpsr\nmov w2, #" #n "\nb sr_hle_bsd_signal_deliver\n" \
+            ".size bsd_handler_" #n ", .-bsd_handler_" #n "\n");
+BSD_SLOT(0) BSD_SLOT(1) BSD_SLOT(2) BSD_SLOT(3) BSD_SLOT(4) BSD_SLOT(5) BSD_SLOT(6) BSD_SLOT(7)
+BSD_SLOT(8) BSD_SLOT(9) BSD_SLOT(10) BSD_SLOT(11) BSD_SLOT(12) BSD_SLOT(13) BSD_SLOT(14) BSD_SLOT(15)
+BSD_SLOT(16) BSD_SLOT(17) BSD_SLOT(18) BSD_SLOT(19) BSD_SLOT(20) BSD_SLOT(21) BSD_SLOT(22) BSD_SLOT(23)
+BSD_SLOT(24) BSD_SLOT(25) BSD_SLOT(26) BSD_SLOT(27) BSD_SLOT(28) BSD_SLOT(29) BSD_SLOT(30) BSD_SLOT(31)
+BSD_SLOT(32) BSD_SLOT(33) BSD_SLOT(34) BSD_SLOT(35) BSD_SLOT(36) BSD_SLOT(37) BSD_SLOT(38) BSD_SLOT(39)
+BSD_SLOT(40) BSD_SLOT(41) BSD_SLOT(42) BSD_SLOT(43) BSD_SLOT(44) BSD_SLOT(45) BSD_SLOT(46) BSD_SLOT(47)
+BSD_SLOT(48) BSD_SLOT(49) BSD_SLOT(50) BSD_SLOT(51) BSD_SLOT(52) BSD_SLOT(53) BSD_SLOT(54) BSD_SLOT(55)
+BSD_SLOT(56) BSD_SLOT(57) BSD_SLOT(58) BSD_SLOT(59) BSD_SLOT(60) BSD_SLOT(61) BSD_SLOT(62) BSD_SLOT(63)
+#undef BSD_SLOT
+static void (*const bsd_handlers[BSD_SIGNAL_SLOTS])(int) = {
+    bsd_handler_0, bsd_handler_1, bsd_handler_2, bsd_handler_3, bsd_handler_4, bsd_handler_5, bsd_handler_6, bsd_handler_7,
+    bsd_handler_8, bsd_handler_9, bsd_handler_10, bsd_handler_11, bsd_handler_12, bsd_handler_13, bsd_handler_14, bsd_handler_15,
+    bsd_handler_16, bsd_handler_17, bsd_handler_18, bsd_handler_19, bsd_handler_20, bsd_handler_21, bsd_handler_22, bsd_handler_23,
+    bsd_handler_24, bsd_handler_25, bsd_handler_26, bsd_handler_27, bsd_handler_28, bsd_handler_29, bsd_handler_30, bsd_handler_31,
+    bsd_handler_32, bsd_handler_33, bsd_handler_34, bsd_handler_35, bsd_handler_36, bsd_handler_37, bsd_handler_38, bsd_handler_39,
+    bsd_handler_40, bsd_handler_41, bsd_handler_42, bsd_handler_43, bsd_handler_44, bsd_handler_45, bsd_handler_46, bsd_handler_47,
+    bsd_handler_48, bsd_handler_49, bsd_handler_50, bsd_handler_51, bsd_handler_52, bsd_handler_53, bsd_handler_54, bsd_handler_55,
+    bsd_handler_56, bsd_handler_57, bsd_handler_58, bsd_handler_59, bsd_handler_60, bsd_handler_61, bsd_handler_62, bsd_handler_63,
+};
+SR_HLE_HIDDEN __attribute__((used))
+void sr_hle_bsd_signal_deliver(int signal_number, uint32_t interrupted, unsigned slot, uint32_t native_fpsr) {
+    guest_signal_dispatch(atomic_load_explicit(&bsd_targets[slot], memory_order_acquire),
+                          signal_number, NULL, NULL, true, interrupted, native_fpsr);
+}
+static int bsd_previous_guest(void (*native)(int), uint32_t *guest) {
+    for (unsigned i = 0; i < BSD_SIGNAL_SLOTS; ++i) {
+        if (native == bsd_handlers[i]) {
+            *guest = atomic_load_explicit(&bsd_targets[i], memory_order_acquire);
+            return *guest > 1 ? 0 : -1;
+        }
+    }
+    return -1;
+}
+
+int sr_hle_bsd_signal(int signal_number, uint32_t target, uint32_t *previous) {
+    typedef void (*handler_type)(int);
+    handler_type native;
+    if (target == 0) native = SIG_DFL;
+    else if (target == 1) native = SIG_IGN;
+    else if (target == UINT32_MAX) return -1; /* SIG_ERR is not a handler. */
+    else {
+        unsigned slot;
+        for (slot = 0; slot < BSD_SIGNAL_SLOTS; ++slot) {
+            uint32_t value = atomic_load_explicit(&bsd_targets[slot], memory_order_acquire);
+            if (value == target) break;
+            if (!value && atomic_compare_exchange_strong_explicit(&bsd_targets[slot],
+                    &value, target, memory_order_acq_rel, memory_order_acquire)) break;
+            if (value == target) break;
+        }
+        if (slot == BSD_SIGNAL_SLOTS) { errno = ENOMEM; *previous = UINT32_MAX; return 0; }
+        native = bsd_handlers[slot];
+    }
+    /* Bionic LP64 retains signal with the same BSD/SA_RESTART semantics but
+     * omits bsd_signal. Generated imports keep a weak, patchable legacy GOT
+     * slot; NULL uses this native fallback without inventing a host pointer. */
+    handler_type (*provider)(int, handler_type) =
+        (handler_type (*)(int, handler_type))sr_hle_import_target("bsd_signal", (void *)&signal);
+    handler_type old = provider(signal_number, native);
+    if (old == SIG_DFL) *previous = 0;
+    else if (old == SIG_IGN) *previous = 1;
+    else if (old == SIG_ERR) *previous = UINT32_MAX;
+    else if (bsd_previous_guest(old, previous) == 0) { /* immutable callback */ }
+    else if ((void *)old == (void *)guest_signal_handler &&
+             signal_number > 0 && signal_number < SR_SIGNAL_LIMIT)
+        *previous = atomic_load_explicit(&guest_handlers[signal_number], memory_order_relaxed);
+    else return -1; /* Never truncate an arbitrary native handler into ARM32. */
+    return 0;
+}
+
+static void guest_mask_to_host(uint32_t guest, sigset_t *host) {
+    sigemptyset(host);
+    for (int signal_number = 1; signal_number <= 32; ++signal_number)
+        if (guest & (UINT32_C(1) << (signal_number - 1))) sigaddset(host, signal_number);
+}
+
+static uint32_t host_mask_to_guest(const sigset_t *host) {
+    uint32_t guest = 0;
+    for (int signal_number = 1; signal_number <= 32; ++signal_number)
+        if (sigismember(host, signal_number) == 1) guest |= UINT32_C(1) << (signal_number - 1);
+    return guest;
 }
 
 void sr_hle_sigaction(struct sr_hle_frame *frame) {
@@ -705,16 +1062,46 @@ void sr_hle_sigaction(struct sr_hle_frame *frame) {
         sr_hle_guest(frame, frame->core[2], sizeof(*output), true) : NULL;
     if (frame->status != SR_HLE_OK) return;
     uint32_t previous = atomic_load(&guest_handlers[signal_number]);
-    if (output != NULL) *output = (struct sigaction32){.handler = previous};
+    uint32_t previous_mask = atomic_load(&guest_action_masks[signal_number]);
+    uint32_t previous_flags = atomic_load(&guest_action_flags[signal_number]);
+    /* Input/output may alias. Stage before publishing the old action. */
+    struct sigaction32 staged = input != NULL ? *input : (struct sigaction32){0};
+    struct sigaction old;
     if (input != NULL) {
         struct sigaction action;
-        memset(&action, 0, sizeof(action)); sigemptyset(&action.sa_mask);
-        if (input->handler <= 1) action.sa_handler = input->handler == 0 ? SIG_DFL : SIG_IGN;
-        else { action.sa_sigaction = guest_signal_handler; action.sa_flags = SA_SIGINFO; }
-        if (sigaction(signal_number, &action, NULL) != 0) {
-            sr_hle_finish(frame, (uint32_t)-1); sr_hle_sync_errno(frame, errno); return;
+        memset(&action, 0, sizeof(action));
+        guest_mask_to_host(staged.mask, &action.sa_mask);
+        action.sa_flags = (int)(staged.flags & GUEST_SIGACTION_FLAGS);
+        if (staged.handler <= 1) action.sa_handler = staged.handler == 0 ? SIG_DFL : SIG_IGN;
+        else { action.sa_sigaction = guest_signal_handler; action.sa_flags |= SA_SIGINFO; }
+        /* Publish the target before the kernel can deliver to it. */
+        uint32_t replaced = atomic_exchange(&guest_handlers[signal_number], staged.handler);
+        if (sigaction(signal_number, &action, output != NULL ? &old : NULL) != 0) {
+            int error = errno;
+            atomic_store(&guest_handlers[signal_number], replaced);
+            sr_hle_finish(frame, (uint32_t)-1); sr_hle_sync_errno(frame, error); return;
         }
-        atomic_store(&guest_handlers[signal_number], input->handler);
+        atomic_store(&guest_action_masks[signal_number], staged.mask);
+        atomic_store(&guest_action_flags[signal_number],
+                     staged.flags & (GUEST_SIGACTION_FLAGS | SA_SIGINFO | SA_ONSTACK));
+    } else if (output != NULL && sigaction(signal_number, NULL, &old) != 0) {
+        sr_hle_finish(frame, (uint32_t)-1); sr_hle_sync_errno(frame, errno); return;
+    }
+    if (output != NULL) {
+        /* bsd_signal may have replaced a sigaction handler; report the
+         * native action, not a stale guest_handlers entry. */
+        struct sigaction32 reported = {0};
+        if (!(old.sa_flags & SA_SIGINFO) && old.sa_handler == SIG_DFL) previous = 0;
+        else if (!(old.sa_flags & SA_SIGINFO) && old.sa_handler == SIG_IGN) previous = 1;
+        else if ((old.sa_flags & SA_SIGINFO) && old.sa_sigaction == guest_signal_handler) {
+            reported.flags = previous_flags; reported.mask = previous_mask;
+        } else (void)bsd_previous_guest(old.sa_handler, &previous);
+        reported.handler = previous;
+        if (!((old.sa_flags & SA_SIGINFO) && old.sa_sigaction == guest_signal_handler)) {
+            reported.flags = (uint32_t)old.sa_flags & GUEST_SIGACTION_FLAGS;
+            reported.mask = host_mask_to_guest(&old.sa_mask);
+        }
+        *output = reported;
     }
     sr_hle_finish(frame, 0); sr_hle_sync_errno(frame, errno);
 }

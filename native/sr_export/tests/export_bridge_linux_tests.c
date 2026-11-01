@@ -551,8 +551,9 @@ static int instance_field_checks(uint32_t clazz, uint32_t object, uint32_t metho
         strcpy((char *)window + 0x75100, bad[i]); sr_rt_export_jni_dispatch(&f, 94);
         CHECK(f.status == SR_TRAP_HANDLE_INVALID && field_lookups == lookups); f.status = 0;
     }
+    /* Static fields of every type are part of the universal surface. */
     strcpy((char *)window + 0x75100, "I"); sr_rt_export_jni_dispatch(&f, 144);
-    CHECK(f.status == SR_TRAP_HANDLE_INVALID); f.status = 0;
+    CHECK(f.status == 0 && f.result[0] != 0); f.status = 0;
     strcpy((char *)window + 0x75000, "missing"); sr_rt_export_jni_dispatch(&f, 94);
     CHECK(f.status == 0 && f.result[0] == 0);
     return 0;

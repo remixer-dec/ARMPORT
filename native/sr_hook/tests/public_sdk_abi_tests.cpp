@@ -9,7 +9,7 @@ int payload = 91;
 unsigned callbacks, decodes, encodes;
 bool allow_pointer = true;
 mf_mod_context_v1 context{sizeof(context), MF_NATIVE_ABI_VERSION, "external.words", "1",
-                          nullptr, "test", MF_REVIEW_REVIEWED, nullptr};
+                          nullptr, "test", 0, nullptr};
 void log(const mf_mod_context_v1* ctx, mf_log_priority_v1 level, const char* reason) {
     assert(ctx == &context && level == MF_LOG_ERROR && reason && *reason);
 }

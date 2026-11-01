@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
@@ -140,6 +141,9 @@ static const struct guest_definition guest_definitions[] = {
 
 static uint8_t image1[IMAGE_BYTES];
 static uint8_t image2[IMAGE_BYTES];
+/* image-two is sparse: two runs, stored back to back. */
+static const struct sr_image_run image2_runs[] = {{0x100, 4}, {0x200, 4}};
+static uint8_t image2_run_bytes[8];
 static const uint8_t boundary_bytes[64] = {0x53, 0x52, 0x43, 0x33};
 static struct sr_dispatch_entry dispatch_entries[sizeof(guest_definitions) /
                                                   sizeof(guest_definitions[0])];
@@ -251,6 +255,9 @@ static int configure_runtime(bool initializers, bool readonly_image) {
         store_u32(image1, 0x10c, 0x1000f000);
         store_u32(image2, 0x100, 0x10011000);
     }
+    store_u32(image2, 0x200, 0x5352494dU);
+    memcpy(image2_run_bytes, image2 + 0x100, 4);
+    memcpy(image2_run_bytes + 4, image2 + 0x200, 4);
     images[0] = (struct sr_image_descriptor){
         .name = "image-one",
         .bytes = image1,
@@ -265,8 +272,10 @@ static int configure_runtime(bool initializers, bool readonly_image) {
     };
     images[1] = (struct sr_image_descriptor){
         .name = "image-two",
-        .bytes = image2,
-        .byte_count = sizeof(image2),
+        .bytes = image2_run_bytes,
+        .byte_count = sizeof(image2_run_bytes),
+        .runs = image2_runs,
+        .run_count = 2,
         .guest_base = IMAGE2_BASE,
         .span = IMAGE_BYTES,
         .init_array = initializers ? IMAGE2_BASE + 0x100 : 0,
@@ -431,6 +440,25 @@ static int test_window(void) {
     CHECK(sr_guest_base("image-one") == IMAGE1_BASE);
     CHECK(sr_guest_base("missing") == 0);
     CHECK(*(uint8_t *)sr_guest_pointer(IMAGE1_BASE) == image1[0]);
+    CHECK(*(uint32_t *)sr_guest_pointer(IMAGE2_BASE + 0x200) == 0x5352494dU);
+    CHECK(*(uint32_t *)sr_guest_pointer(IMAGE2_BASE + 0x1fc) == 0);
+    CHECK(*(uint32_t *)sr_guest_pointer(IMAGE2_BASE + 0x204) == 0);
+    {
+        struct sr_image_descriptor sparse = images[1];
+        struct sr_image_run runs[2] = {{0x200, 4}, {0x100, 4}};
+        CHECK(sr_image_runs_valid(&sparse));
+        sparse.runs = runs;                      /* out of order */
+        CHECK(!sr_image_runs_valid(&sparse));
+        runs[0] = (struct sr_image_run){0x100, 4};
+        runs[1] = (struct sr_image_run){0x102, 4};  /* overlapping */
+        CHECK(!sr_image_runs_valid(&sparse));
+        runs[1] = (struct sr_image_run){IMAGE_BYTES - 2, 4};  /* past span */
+        CHECK(!sr_image_runs_valid(&sparse));
+        runs[1] = (struct sr_image_run){0x200, 2};  /* sizes differ from byte_count */
+        CHECK(!sr_image_runs_valid(&sparse));
+        sparse.run_count = 0;                    /* runs without a count */
+        CHECK(!sr_image_runs_valid(&sparse));
+    }
     CHECK(*(uint8_t *)sr_guest_pointer(SR_GUEST_BOUNDARY_LO) == boundary_bytes[0]);
     CHECK(sr_window_readable(IMAGE1_BASE, IMAGE_BYTES));
     CHECK(!sr_window_writable(IMAGE1_BASE, IMAGE_BYTES));
@@ -1017,6 +1045,29 @@ static int trap_case(uint32_t target) {
     return 2;
 }
 
+/* A crash reporter's SIGABRT handler (Android's debuggerd) set before the
+ * runtime starts must see a fatal trap; one set afterwards (as by guest code)
+ * must not. */
+static void crash_reporter_abort(int signal_number) {
+    (void)signal_number;
+    static const char line[] = "crash-reporter SIGABRT\n";
+    if (write(STDERR_FILENO, line, sizeof(line) - 1) < 0) _exit(43);
+    _exit(42);
+}
+
+static int trap_case_with_crash_reporter(bool before_runtime) {
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = crash_reporter_abort;
+    sigemptyset(&action.sa_mask);
+    if (before_runtime) CHECK(sigaction(SIGABRT, &action, NULL) == 0);
+    CHECK(setup_runtime(true, false, false) == 0);
+    if (!before_runtime) CHECK(sigaction(SIGABRT, &action, NULL) == 0);
+    uint32_t ignored = 0;
+    (void)call_guest(0x10006000, 0, 0, &ignored);
+    return 2;
+}
+
 static int test_host_crash(void) {
     CHECK(setup_runtime(true, false, false) == 0);
     volatile uint32_t *null_pointer = (volatile uint32_t *)0;
@@ -1091,6 +1142,8 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "trap_dispatch_isa") == 0) return trap_case(0x10008000);
     if (strcmp(argv[1], "trap_return") == 0) return trap_case(0x10005000);
     if (strcmp(argv[1], "trap_guest_fault") == 0) return trap_case(0x10006000);
+    if (strcmp(argv[1], "trap_crash_reporter") == 0) return trap_case_with_crash_reporter(true);
+    if (strcmp(argv[1], "trap_late_abort_handler") == 0) return trap_case_with_crash_reporter(false);
     if (strcmp(argv[1], "trap_guest_fault_nomap") == 0) {
         CHECK(setup_runtime(true, false, false) == 0);
         tables.host_map_count = 0;

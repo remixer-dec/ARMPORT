@@ -66,6 +66,13 @@ if [ -f "$kit/native-integration.json" ]; then
         sr_compile -std=c11 -fno-builtin -pthread -c "$kit/runtime/$source" -o "$object"
         set -- "$@" "$object"
     done
+    # Frozen kits predating GL ownership remain buildable. Current source kits
+    # include this owner; a missing owner makes its new operations fail closed.
+    if [ -f "$kit/runtime/sr_marshal_gl.c" ]; then
+        object=$output/objects/runtime/sr_marshal_gl.o
+        sr_compile -std=c11 -fno-builtin -pthread -c "$kit/runtime/sr_marshal_gl.c" -o "$object"
+        set -- "$@" "$object"
+    fi
     object=$output/objects/runtime/sr_opensl_thunks.o
     sr_compile -c "$kit/runtime/sr_opensl.S" -o "$object"
     set -- "$@" "$object"
@@ -157,7 +164,7 @@ sr_link_owner() {
         set -- "$@" "$output/objects/$owner/sr_e2_calls.o"
     fi
     if [ -f "$kit/native-integration.json" ]; then
-        for source in sr_marshal_calls.c sr_exports.c sr_exports.S sr_jni_calls.c sr_jni_thunks.S; do
+        for source in sr_marshal_calls.c sr_exports.c sr_exports.S sr_jni_calls.c sr_jni_thunks.S sr_jni_natives.c sr_gl_frontend_jni.c; do
             [ -f "$directory/$source" ] || continue
             object=$output/objects/$owner/$(printf '%s' "$source" | tr . _).o
             case "$source" in

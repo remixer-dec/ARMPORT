@@ -132,9 +132,18 @@ static int render_conversion(struct sr_hle_frame *frame, struct sr_hle_cursor *c
     else if (*at == 'l') { length = LEN_L; ++at; }
     else if (*at == 'j') { length = LEN_LL; ++at; }
     else if (*at == 'z' || *at == 't') { length = LEN_L; ++at; }
+    else if (*at == 'q') { length = LEN_LL; ++at; }
+    else if (*at == 'L') ++at; /* long double is double on ARM32 */
     char conversion = *at;
-    if (conversion == '\0' || strchr("diuoxXcspnfFeEgGaA%", conversion) == NULL)
-        return ENOTSUP;
+    /* Bionic: "%" at the end prints nothing, an unknown conversion prints itself as %c.
+     * Game text used as a format (skill descriptions with "5%") relies on this. */
+    if (conversion == '\0') { *format_pointer = at; return 0; }
+    if (strchr("CSm", conversion) != NULL) return ENOTSUP;
+    if (strchr("diuoxXcspnfFeEgGaA%", conversion) == NULL) {
+        token[used++] = 'c'; token[used] = '\0';
+        *format_pointer = at + 1;
+        return output_host_format(out, token, (int)(unsigned char)conversion);
+    }
     ++at;
     if (conversion == 'n') return EPERM;
     if (strchr("csp", conversion) && length != LEN_DEFAULT) return ENOTSUP;

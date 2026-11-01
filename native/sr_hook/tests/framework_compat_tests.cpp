@@ -18,6 +18,10 @@ mf_result_v1 read_motion(mf_motion_v1*) { return MF_ERROR_DENIED; }
 }
 extern "C" int __android_log_vprint(int, const char*, const char*, va_list) { return 0; }
 extern "C" void (*eglGetProcAddress(const char*))(void) { return nullptr; }
+#if defined(__aarch64__)
+// runtime.cpp resolves it for safe-stack mod code; sr_mod_memory.cpp owns it in the game.
+extern "C" void** __safestack_pointer_address() { static thread_local void* pointer; return &pointer; }
+#endif
 extern "C" int shadowhook_init(shadowhook_mode_t, bool) { return 0; }
 extern "C" shadowhook_mode_t shadowhook_get_mode() { return SHADOWHOOK_MODE_UNIQUE; }
 extern "C" int shadowhook_get_errno() { return 0; }

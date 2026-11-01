@@ -31,6 +31,20 @@ struct sr_mod_code_long { uint32_t index, words; };
 bool sr_mod_patch_bind(const void* map, size_t map_bytes, uintptr_t host_base, uint32_t guest_base,
                        const uint32_t* entry_guests, const uintptr_t* entry_hosts, size_t entry_count);
 
+/* Optional source facts stored after the map ("SRCF", sr_mod_code_map.py
+   build_facts): live NZCV per instruction, registers and host state that
+   later rewrites rely on, and image words folded into code. With them bound,
+   a patch that would break such a rewrite is rejected instead of applied.
+   SRCF v2 also carries qualified bounded-switch edges and frozen proof words.
+   Those words are checked at bind time and protected against later writes;
+   other indirect control flow retains conservative admission. */
+bool sr_mod_patch_bind_facts(const void* facts, size_t bytes);
+
+/* True when [guest, guest + size) holds an image word folded into translated
+   code. Translated code no longer reads such a word, so it must never change:
+   writable data views over it are refused like data patches. */
+bool sr_mod_patch_folded(uint32_t guest, size_t size);
+
 mf_result_v1 sr_mod_patch_resolve(const char* library, uint64_t offset, const void* expected,
                                   const void* replacement, size_t size,
                                   modframework::GamePatchPlan* plan);

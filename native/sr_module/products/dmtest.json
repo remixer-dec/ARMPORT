@@ -1,0 +1,22 @@
+{
+  "schema": "armport_sr_product_v1",
+  "runtime_owner": "libUnrealEngine3.so",
+  "boundary_owner": "libUnrealEngine3.so",
+  "boundary_base": 65536,
+  "lookup_owners": [],
+  "libraries": [
+    {
+      "name": "libUnrealEngine3.so",
+      "tag": "ue3",
+      "dependencies": [],
+      "android_libraries": ["m", "log", "dl", "android", "EGL", "GLESv2", "z"]
+    }
+  ],
+  "images": [
+    {"name": "libUnrealEngine3.so", "owner": "libUnrealEngine3.so", "guest_base": 268435456},
+    {"name": "sr_guest_support", "owner": "libUnrealEngine3.so", "guest_base": 369098752}
+  ],
+  "gl_uploads": {
+    "libUnrealEngine3.so": ["glTexImage2D", "glCompressedTexImage2D", "glBufferData", "glBufferSubData"]
+  }
+}

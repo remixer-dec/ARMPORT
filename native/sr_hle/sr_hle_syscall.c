@@ -11,7 +11,10 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <net/if.h>
+#include <stddef.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -235,22 +238,109 @@ void sr_hle_fcntl(struct sr_hle_frame *frame) {
     sr_hle_finish(frame, (uint32_t)result); sr_hle_sync_errno(frame, errno);
 }
 
+/* Request numbers are identical on both Android ABIs; payloads are not.
+ * Only requests with a known payload are admitted: an ioctl argument may be
+ * a guest pointer, which the kernel must never see untranslated. */
+static int ioctl_int_payload(unsigned long request) {
+    return request == FIONREAD || request == FIONBIO || request == TIOCOUTQ ||
+           request == SIOCATMARK;
+}
+
+/* struct ifreq queries whose result fits the ARM32 16-byte union
+ * (sockaddr, flags, index, mtu, metric, hardware address, queue length). */
+static int ioctl_ifreq_payload(unsigned long request) {
+    switch (request) {
+    case SIOCGIFADDR: case SIOCGIFBRDADDR: case SIOCGIFNETMASK: case SIOCGIFDSTADDR:
+    case SIOCGIFFLAGS: case SIOCGIFINDEX: case SIOCGIFMTU: case SIOCGIFMETRIC:
+    case SIOCGIFHWADDR: case SIOCGIFNAME: case SIOCGIFTXQLEN:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+_Static_assert(sizeof(struct ifreq) == 40 && offsetof(struct ifreq, ifr_addr) == 16 &&
+               SR_G32_IFREQ_UNION == 16 && SR_G32_IFREQ_SIZE == 32,
+               "ifreq: name and the first 16 union bytes are shared");
+
+static int ioctl_ifconf(struct sr_hle_frame *frame, int descriptor, uint32_t guest) {
+    uint8_t *header = sr_hle_guest(frame, guest, SR_G32_IFCONF_SIZE, true);
+    if (header == NULL) return -1;
+    int32_t guest_length; uint32_t guest_buffer;
+    memcpy(&guest_length, header + SR_G32_IFCONF_LEN, 4);
+    memcpy(&guest_buffer, header + SR_G32_IFCONF_BUF, 4);
+    struct ifconf host = {0};
+    uint8_t *records = NULL;
+    size_t count = 0;
+    if (guest_buffer != 0) {
+        if (guest_length < 0) { errno = EINVAL; return -1; }
+        count = (size_t)guest_length / SR_G32_IFREQ_SIZE;
+        records = count == 0 ? NULL :
+            sr_hle_guest(frame, guest_buffer, (uint32_t)(count * SR_G32_IFREQ_SIZE), true);
+        if (count != 0 && records == NULL) return -1;
+        host.ifc_req = count == 0 ? NULL : calloc(count, sizeof(struct ifreq));
+        if (count != 0 && host.ifc_req == NULL) { errno = ENOMEM; return -1; }
+        host.ifc_len = (int)(count * sizeof(struct ifreq));
+    }
+    int result = ioctl(descriptor, SIOCGIFCONF, &host);
+    int error = errno;
+    if (result == 0) {
+        size_t produced = (size_t)host.ifc_len / sizeof(struct ifreq);
+        if (host.ifc_req != NULL) {
+            if (produced > count) produced = count;
+            for (size_t index = 0; index < produced; ++index) {
+                uint8_t *record = records + index * SR_G32_IFREQ_SIZE;
+                memcpy(record + SR_G32_IFREQ_NAME, host.ifc_req[index].ifr_name, IFNAMSIZ);
+                memcpy(record + SR_G32_IFREQ_UNION, &host.ifc_req[index].ifr_addr,
+                       SR_G32_IFREQ_SIZE - SR_G32_IFREQ_UNION);
+            }
+        }
+        int32_t length = (int32_t)(produced * SR_G32_IFREQ_SIZE);
+        memcpy(header + SR_G32_IFCONF_LEN, &length, 4);
+    }
+    free(host.ifc_req);
+    errno = error;
+    return result;
+}
+
 void sr_hle_ioctl(struct sr_hle_frame *frame) {
-    /* Pointer-bearing ioctl payloads require a declared D4 layout family. */
+    int descriptor = (int)frame->core[0];
     unsigned long request = frame->core[1];
-#if defined(_IOC_DIR) && defined(_IOC_NONE)
-    if (_IOC_DIR(request) != _IOC_NONE) {
+    uint32_t argument = frame->core[2];
+    int result;
+    errno = 0;
+    if (ioctl_int_payload(request)) {
+        uint8_t *guest = sr_hle_guest(frame, argument, 4, true);
+        if (guest == NULL) return;
+        int value; memcpy(&value, guest, 4);
+        result = ioctl(descriptor, request, &value);
+        int error = errno;
+        if (result == 0) memcpy(guest, &value, 4);
+        errno = error;
+    } else if (ioctl_ifreq_payload(request)) {
+        uint8_t *guest = sr_hle_guest(frame, argument, SR_G32_IFREQ_SIZE, true);
+        if (guest == NULL) return;
+        struct ifreq host;
+        memset(&host, 0, sizeof(host));
+        memcpy(&host, guest, SR_G32_IFREQ_SIZE);
+        result = ioctl(descriptor, request, &host);
+        int error = errno;
+        if (result == 0) memcpy(guest, &host, SR_G32_IFREQ_SIZE);
+        errno = error;
+    } else if (request == SIOCGIFCONF) {
+        result = ioctl_ifconf(frame, descriptor, argument);
+        if (frame->status != SR_HLE_OK) return;
+    } else {
+        sr_hle_log(SR_LOG_ERROR, "HLE ioctl request 0x%lx has no declared payload", request);
         sr_hle_fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return;
     }
-#else
-    (void)request;
-#endif
-    int result = ioctl((int)frame->core[0], request, (unsigned long)frame->core[2]);
     sr_hle_finish(frame, (uint32_t)result); sr_hle_sync_errno(frame, errno);
 }
 
 /* Linux ARM EABI numbers admitted by this runtime.  The table is intentionally
- * explicit: adding a number requires defining its pointer/width conversion. */
+ * explicit: adding a number requires defining its pointer/width conversion.
+ * mprotect/mremap/MAP_FIXED mmap must refuse loaded image spans: translated
+ * code may hold RX literals and GOT slots as constants (sr_image_constants). */
 enum {
     ARM_NR_EXIT = 1, ARM_NR_READ = 3, ARM_NR_WRITE = 4, ARM_NR_CLOSE = 6,
     ARM_NR_GETPID = 20, ARM_NR_KILL = 37, ARM_NR_DUP = 41,

@@ -85,23 +85,29 @@ sr_hook_entry_common:
 
 /* Entered from a per-hook `original` stub with x17 = the hook record, as an
    ordinary AArch64 function of (w0, w1, w2, w3) returning (r1 << 32) | r0.
-   Recovers the ARM32 state of the innermost call of this hook on this
-   thread, enters `next` with the ARM32 stack unchanged and the native-caller
-   return sentinel as ARM32 lr, under a host-boundary shadow record.
+   sr_hook_original_enter (sr_hook.c) chooses the ARM32 sp: the stack of
+   this hook's own call when that call is the innermost activation on this
+   thread, otherwise a fresh frame below everything live, holding the
+   adapter's staged stack words. `next` runs there with the native-caller
+   return sentinel as ARM32 lr, under a host-boundary shadow record and
+   with the context's guest sp published; sr_hook_original_leave restores
+   replaced caller words and the previous guest sp.
 
-   Frame (272 bytes):
+   Frame (528 bytes):
      0   x29, x30
      16  x19-x28
      96  d8-d15
-     160 w0-w3
+     160 w0-w3, then the result
      176 record, context
      192 caller fpcr, fpsr
-     208 boundary shadow record (48 bytes) */
+     208 boundary shadow record (48 bytes)
+     272 struct sr_hook_original_frame (256 bytes) */
     .global sr_hook_original_common
     .hidden sr_hook_original_common
     .type sr_hook_original_common, %function
 sr_hook_original_common:
-    stp x29, x30, [sp, #-272]!
+    sub sp, sp, #528
+    stp x29, x30, [sp]
     mov x29, sp
     stp x19, x20, [sp, #16]
     stp x21, x22, [sp, #32]
@@ -117,33 +123,14 @@ sr_hook_original_common:
     str x17, [sp, #176]
     bl sr_rt_thread_context_current
     cbz x0, 9f
-    mov x15, x0
-    str x15, [sp, #184]
+    str x0, [sp, #184]
+    /* Before this call's boundary record: the innermost record decides. */
+    ldr x1, [sp, #176]
+    add x2, sp, #272
+    bl sr_hook_original_enter
+    mov w27, w0
+    ldr x15, [sp, #184]
     ldr x17, [sp, #176]
-    /* The innermost hook shadow record that this hook pushed. */
-    ldr x16, [x15, #SR_CTX_SHADOW_STACK]
-1:
-    cbz x16, 5f
-    ldr w14, [x16, #8]
-    cmp w14, #SR_SHADOW_KIND_HOOK
-    b.ne 2f
-    ldr x13, [x16, #40]
-    cmp x13, x17
-    b.eq 3f
-2:
-    ldr x16, [x16]
-    b 1b
-5:
-    /* No hooked call of this hook is active on this thread (for example a
-       mod calling the original directly): enter like sr_call_guest, below
-       the ARM32 sp of the thread's current host boundary, without stack
-       arguments. */
-    ldr w27, [x15, #SR_CTX_GUEST_SP]
-    and w27, w27, #0xfffffff8
-    b 4f
-3:
-    ldr w27, [x16, #12]
-4:
     ldr x28, [x17, #SR_HOOK_WINDOW]
     /* Host-boundary record: the original runs as a host-to-guest entry. */
     add x16, sp, #208
@@ -156,15 +143,17 @@ sr_hook_original_common:
     stp x14, x29, [x16, #24]
     str xzr, [x16, #40]
     str x16, [x15, #SR_CTX_SHADOW_STACK]
-    /* The ARM32 FP mode is the context's FPSCR image. */
+    /* The ARM32 FP mode is the context's FPSCR image. Its status bits never
+       reach FPCR, so the write is skipped when the controls already match. */
     mrs x13, fpcr
     mrs x12, fpsr
     stp x13, x12, [sp, #192]
     ldr w14, [x15, #SR_CTX_FPSCR]
     msr fpsr, x14
-    cmp x13, x14
+    and w11, w14, #SR_FPSCR_FPCR_BITS
+    cmp x13, x11
     b.eq 6f
-    msr fpcr, x14
+    msr fpcr, x11
 6:
     ldp w0, w1, [sp, #160]
     ldp w2, w3, [sp, #168]
@@ -177,6 +166,11 @@ sr_hook_original_common:
     SR_FP_STATUS_OBSERVE
     ldr x14, [sp, #208]
     str x14, [x15, #SR_CTX_SHADOW_STACK]
+    stp w0, w1, [sp, #160]
+    mov x0, x15
+    add x1, sp, #272
+    bl sr_hook_original_leave
+    ldp w0, w1, [sp, #160]
     ldp x14, x12, [sp, #192]
     msr fpsr, x12
     mrs x13, fpcr
@@ -195,7 +189,8 @@ sr_hook_original_common:
     ldp d10, d11, [sp, #112]
     ldp d12, d13, [sp, #128]
     ldp d14, d15, [sp, #144]
-    ldp x29, x30, [sp], #272
+    ldp x29, x30, [sp]
+    add sp, sp, #528
     ret
 9:
     /* No SR thread context could be created for this thread. */

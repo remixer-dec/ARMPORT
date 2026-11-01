@@ -141,7 +141,12 @@ void sr_test_caller_imports(uint8_t *memory, struct sr_thread_context *context) 
     caller_a = (import_call)dlsym(a, "sr_test_import");
     caller_b = (import_call)dlsym(b, "sr_test_import"); CHECK(caller_a && caller_b);
     unsigned slots = 0;
-#define CHECK_SLOT(name, symbol) CHECK(slot(a, #symbol) && slot(b, #symbol)); ++slots;
+    /* These two DSOs deliberately retain the original caller cohort. New
+     * operation families have independent providers and must not extend it. */
+#define CHECK_SLOT(name, symbol) \
+    if (SR_MARSHAL_OP_##name <= SR_MARSHAL_OP_GL_SHADER_SOURCE) { \
+        CHECK(slot(a, #symbol) && slot(b, #symbol)); ++slots; \
+    }
     SR_MARSHAL_IMPORTS(CHECK_SLOT)
 #undef CHECK_SLOT
     CHECK(slots == SR_MARSHAL_OP_GL_SHADER_SOURCE);

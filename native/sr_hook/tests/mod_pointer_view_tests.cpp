@@ -1,5 +1,6 @@
 #include "sr_mod_guest_pointer.hpp"
 #include "sr_mod_call.hpp"
+#include "guest_call4_mock.hpp"
 #include <cassert>
 #include <cstdio>
 #include <thread>

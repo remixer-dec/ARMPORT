@@ -16,7 +16,7 @@
 
 /* ---- Contract v1 window layout (guest addresses) ------------------------ */
 
-#define SR_RUNTIME_ABI_VERSION 2
+#define SR_RUNTIME_ABI_VERSION 3
 #define SR_RUNTIME_MAX_LIBRARIES 8
 #define SR_WINDOW_GRANULE 0x10000
 #define SR_WINDOW_HIGH_GUARD 0x10000
@@ -34,6 +34,11 @@
 #define SR_THREAD_STACK_GUARD 0x00010000
 #define SR_GUEST_TLS_BYTES 256
 #define SR_INITIAL_FPSCR 0x60000000
+/* FPSCR image bits that are FPCR controls (AHP..IOE, bits 26:8; 14:13 are
+   RES0 in both). The rest is status: in FPCR it lands in RES0 bits or, with
+   FEAT_AFP, in FIZ/AH/NEP (bits 2:0), which ARM32 does not have. Bridges
+   compare and write only these bits, so an unchanged FPCR is never rewritten. */
+#define SR_FPSCR_FPCR_BITS 0x07ffff00
 /* Guest lr for host-to-guest entries.  In the high guard, never code. */
 #define SR_GUEST_RETURN_SENTINEL 0xFFFFFFF0
 
@@ -113,6 +118,7 @@
 #define SR_CTX_RESUME_TARGET 196
 #define SR_CTX_RESUME_KIND 200
 #define SR_CTX_RESUME_VECTORS 208
+#define SR_CTX_HOOK_STAGE 464
 #define SR_CTX_BYTES 480
 #define SR_CTX_MAGIC_VALUE 0x58435253 /* "SRCX" */
 
@@ -192,10 +198,17 @@ extern "C" {
 
 /* ---- Generated tables (SR-C5) --------------------------------------------- */
 
+/* One byte run of a sparse image: bytes[offset..offset+size) of the guest
+   image, stored back to back in the descriptor's bytes. */
+struct sr_image_run {
+    uint32_t offset;             /* from guest_base */
+    uint32_t size;
+};
+
 /* One guest image at its fixed contract base, in initialization order. */
 struct sr_image_descriptor {
     const char *name;
-    const uint8_t *bytes;        /* prelinked .srimg bytes */
+    const uint8_t *bytes;        /* prelinked .srimg bytes, or the runs' bytes */
     uint32_t byte_count;         /* <= span; the remainder is zero */
     uint32_t guest_base;         /* 64 KiB aligned, inside the images region */
     uint32_t span;               /* guest bytes owned from guest_base */
@@ -206,6 +219,12 @@ struct sr_image_descriptor {
     uint32_t exidx_count;        /* 8-byte entries */
     uint32_t readonly_low;       /* optional read-only hardening range */
     uint32_t readonly_high;
+    /* Optional sparse layout: run_count ascending, disjoint runs whose sizes
+       sum to byte_count; every byte outside them is zero. With no runs,
+       bytes is the image prefix [0, byte_count). */
+    const struct sr_image_run *runs;
+    uint32_t run_count;
+    uint32_t reserved;
 };
 
 #define SR_ISA_ARM 1u
@@ -400,7 +419,8 @@ struct sr_thread_context {
     uint32_t resume_kind;            /* enum sr_resume_kind */
     uint32_t reserved1;
     uint8_t resume_vectors[16][16];  /* 16-byte aligned for STP/LDP Q */
-    uint64_t reserved2[2];
+    uint64_t hook_stage;             /* sr_hook: stack words for the next original call */
+    uint64_t reserved2;
 } __attribute__((aligned(16)));
 
 /* The calling host thread's context, created on first use. */
@@ -442,6 +462,9 @@ struct sr_guest_call {
 #define SR_CALL_STACK_IMBALANCE 5
 
 SR_API int sr_call_guest(struct sr_guest_call *call);
+/* Native TLS destructor entry only: abandoned guest frames are no longer live.
+ * Reclaim a temporary context even on the final native destructor round. */
+SR_API int sr_rt_call_guest_thread_destructor(struct sr_guest_call *call);
 
 /* ---- Non-local control primitives (SR-C4 builds on these) ---------------------- */
 

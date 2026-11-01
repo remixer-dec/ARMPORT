@@ -16,6 +16,8 @@ enum sr_function_target_intercept_flags_v1 {
     SR_FUNCTION_TARGET_IMPORT_VENEER_R12 = 2,
     /* A direct sr_fc_ boundary runs inside a retained 32-byte SR frame. */
     SR_FUNCTION_TARGET_CONTINUATION_FRAME = 4,
+    /* A resolved G2G thunk forwards to an exact predeclared native owner. */
+    SR_FUNCTION_TARGET_NATIVE_THUNK = 8,
 };
 
 /* Local pointer-bearing binding between linked product code and the portable

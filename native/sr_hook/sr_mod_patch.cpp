@@ -8,8 +8,8 @@
    SRCM v3 instead redirects only affected region-entry guards to cold code;
    unrelated regions and libraries keep their optimized paths.
    Supported forms are the ones byte patches use:
-   data processing, MOVW/MOVT, loads/stores, B/BL, hints and the literal
-   `ldr pc` callout. Anything else rejects the patch. */
+   data processing, MOVW/MOVT, loads/stores, VLDR/VSTR, B/BL, hints and the
+   literal `ldr pc` callout. Anything else rejects the patch. */
 #include "sr_mod_patch.h"
 #include "sr_near_memory.h"
 #include "sr_runtime.h"
@@ -171,6 +171,222 @@ bool locate(uint32_t guest, Location* out, bool cold = true) {
     return true;
 }
 
+// ---- Source facts (SRCF) ---------------------------------------------------
+constexpr uint32_t kFactsMagic = 0x46435253;  // "SRCF"
+constexpr uint32_t kHostStateDefiner = 0x8000;  // relied-out bit: host cache set here
+struct FactPair { uint32_t guest, relied; };
+const uint8_t* fact_flags;
+bool facts_valid = true;
+uint32_t fact_flag_count;
+const FactPair* fact_pairs;
+uint32_t fact_pair_count;
+const uint32_t* folded_words;
+uint32_t folded_count;
+
+// NZCV facts: live-in << 4 | live-out, 0xff when unknown (all live).
+uint8_t flag_facts(uint32_t guest) {
+    if (!fact_flags || !map_header) return 0xff;
+    size_t low = 0, high = map_header->run_count;
+    while (low < high) {
+        const size_t middle = low + (high - low) / 2;
+        if (map_runs[middle].guest <= guest) low = middle + 1;
+        else high = middle;
+    }
+    if (!low) return 0xff;
+    const sr_mod_code_run& run = map_runs[low - 1];
+    const uint32_t delta = guest - run.guest;
+    if (delta & 3 || delta / 4 >= run.count) return 0xff;
+    const uint32_t index = run.first_length + delta / 4;
+    return index < fact_flag_count ? fact_flags[index] : 0xff;
+}
+
+uint32_t relied_facts(uint32_t guest) {
+    size_t low = 0, high = fact_pair_count;
+    while (low < high) {
+        const size_t middle = low + (high - low) / 2;
+        if (fact_pairs[middle].guest < guest) low = middle + 1;
+        else high = middle;
+    }
+    return low < fact_pair_count && fact_pairs[low].guest == guest ? fact_pairs[low].relied : 0;
+}
+
+bool folds_overlap(uint32_t begin, uint64_t end) {
+    size_t low = 0, high = folded_count;
+    const uint32_t first = begin & ~3u;
+    while (low < high) {
+        const size_t middle = low + (high - low) / 2;
+        if (folded_words[middle] < first) low = middle + 1;
+        else high = middle;
+    }
+    return low < folded_count && folded_words[low] < end;
+}
+
+// Flags, registers and edges of one A32 word. `known` is false for forms
+// this layer does not model; callers then assume every effect.
+struct Effects {
+    unsigned reads = 0, kills = 0, clobbers = 0;
+    uint32_t writes = 0;
+    bool known = true, falls = true;
+    uint32_t target = 0;
+    bool branches = false;
+};
+
+Effects effects(uint32_t word, uint32_t pc) {
+    static const unsigned condition_reads[14] = {4, 4, 2, 2, 8, 8, 1, 1, 6, 6, 9, 9, 13, 13};
+    Effects out;
+    const uint32_t cond = word >> 28;
+    if (cond == 15) { out.known = false; return out; }
+    const bool always = cond == 14;
+    if (!always) out.reads = condition_reads[cond];
+    const unsigned rn = (word >> 16) & 15, rd = (word >> 12) & 15;
+    const bool load = word & (1u << 20);
+    if ((word & 0x0fffff00) == 0x0320f000) return out;                                   // hints
+    if ((word & 0x0ff00000) == 0x03000000 || (word & 0x0ff00000) == 0x03400000) {        // movw/movt
+        if (rd == 15) out.known = false;
+        out.writes = 1u << rd;
+        return out;
+    }
+    if ((word & 0x0e000000) == 0x0a000000) {                                              // b/bl
+        const int32_t offset = static_cast<int32_t>(word << 8) >> 6;
+        if (word & (1u << 24)) {
+            out.writes = 0x500f;  // AAPCS: r0-r3, r12 and lr; flags belong to the callee
+            out.clobbers = 15;
+            return out;
+        }
+        out.branches = true;
+        out.target = pc + 8 + static_cast<uint32_t>(offset);
+        out.falls = !always;
+        return out;
+    }
+    if ((word & 0x0e000000) == 0x08000000) {                                              // ldm/stm
+        if (load && (word & 0x8000)) out.known = false;
+        if (load) out.writes = word & 0x7fff;
+        if (word & (1u << 21)) out.writes |= 1u << rn;
+        return out;
+    }
+    const bool pre = word & (1u << 24), writeback = !pre || (word & (1u << 21));
+    if ((word & 0x0e000090) == 0x00000090 && (word & 0x60)) {                            // halfword
+        const unsigned kind = (word >> 5) & 3;
+        if (!load && kind != 1) out.known = false;                                        // ldrd/strd
+        if (load) out.writes = 1u << rd;
+        if (writeback) out.writes |= 1u << rn;
+        if (rd == 15) out.known = false;
+        return out;
+    }
+    if ((word & 0x0c000000) == 0x04000000) {                                              // ldr/str
+        if ((word & (1u << 25)) && (word & 0x10)) { out.known = false; return out; }
+        if ((word & (1u << 25)) && ((word >> 5) & 3) == 3 && !((word >> 7) & 31)) out.reads |= 2;
+        if (load) out.writes = 1u << rd;
+        if (writeback) out.writes |= 1u << rn;
+        if (load && rd == 15) out.known = false;
+        return out;
+    }
+    if ((word & 0x0c000000) == 0 && !((word & 0x02000090) == 0x90)) {                    // data processing
+        const unsigned opcode = (word >> 21) & 15;
+        const bool flags = word & (1u << 20), immediate = word & (1u << 25);
+        if (opcode >= 8 && opcode <= 11 && !flags) { out.known = false; return out; }
+        if (!immediate && (word & 0x10) && (word & 0x80)) { out.known = false; return out; }
+        if (rd == 15 && !(opcode >= 8 && opcode <= 11)) { out.known = false; return out; }
+        const unsigned type = (word >> 5) & 3, amount = (word >> 7) & 31;
+        if (opcode >= 5 && opcode <= 7) out.reads |= 2;
+        if (!immediate && !(word & 0x10) && type == 3 && !amount) out.reads |= 2;       // rrx
+        if (flags && always) {
+            const bool logical = opcode <= 1 || opcode == 8 || opcode == 9 || opcode >= 12;
+            bool carry = !logical;
+            if (logical)
+                carry = immediate ? ((word >> 8) & 15) != 0 : !(word & 0x10) && (amount || type);
+            out.kills = logical ? (12u | (carry ? 2u : 0u)) : 15u;
+        }
+        if (!(opcode >= 8 && opcode <= 11)) out.writes = 1u << rd;
+        return out;
+    }
+    if ((word & 0x0fbf0fd0) == 0x0eb00a40 ||
+        (word & 0x0fb00ff0) == 0x0eb00a00) return out;                                  // vmov.f32
+    if ((word & 0x0f200e00) == 0x0d000a00) return out;                                   // vldr/vstr: no core register
+    out.known = false;
+    return out;
+}
+
+// Original direct edges and callable entries are frozen before mods patch the
+// source window. New planned edges are retained conservatively even if their
+// transaction later fails. This index is built once, never by rescanning the
+// library for each patch or by assuming the middle of a span is unreachable.
+struct SourceEdge { uint32_t target, from; };
+std::vector<SourceEdge> source_edges;
+std::vector<uint32_t> source_entries, uncertain_functions;
+struct SourceControl { uint32_t pc; std::vector<uint32_t> targets; };
+std::vector<SourceControl> source_controls;
+std::vector<uint32_t> control_words;
+
+bool control_overlap(uint32_t begin, uint64_t end) {
+    auto i=std::lower_bound(control_words.begin(),control_words.end(),begin&~3u);
+    return i!=control_words.end() && *i<end;
+}
+struct EntryNeed { uint32_t guest; unsigned flags; };
+std::vector<EntryNeed> patched_needs;
+
+unsigned live_in(uint32_t pc) {
+    const uint8_t facts = flag_facts(pc);
+    return facts == 0xff ? 15u : facts >> 4;
+}
+
+bool source_word(uint32_t pc, uint32_t* word) {
+    auto* window = static_cast<const uint8_t*>(sr_rt_window_base());
+    if (!window || !sr_rt_window_readable(pc, 4)) return false;
+    std::memcpy(word, window + pc, 4);
+    return true;
+}
+
+void index_source_edges(const uint32_t* entries, size_t count) {
+    source_edges.clear(); patched_needs.clear(); uncertain_functions.clear();
+    source_entries.assign(entries, entries + count);
+    std::sort(source_entries.begin(), source_entries.end());
+    for (uint32_t r = 0; r < map_header->run_count; ++r) {
+        const auto& run = map_runs[r];
+        for (uint32_t i = 0; i < run.count; ++i) {
+            const uint32_t pc = run.guest + 4 * i;
+            uint32_t word;
+            if (!source_word(pc, &word)) { uncertain_functions.push_back(run.function); break; }
+            if ((word & 0x0e000000) == 0x0a000000) {
+                const int32_t offset = static_cast<int32_t>(word << 8) >> 6;
+                // BLX immediate uses H and changes ISA; it is still an entry.
+                const uint32_t target = pc + 8 + static_cast<uint32_t>(offset) +
+                    ((word & 0xfe000000) == 0xfa000000 ? ((word >> 23) & 2) : 0);
+                source_edges.push_back({target, pc});
+                continue;
+            }
+            auto control=std::lower_bound(source_controls.begin(),source_controls.end(),pc,
+                [](const auto& item,uint32_t at) { return item.pc<at; });
+            if (control!=source_controls.end() && control->pc==pc) {
+                for (uint32_t target:control->targets) source_edges.push_back({target,pc});
+                continue;
+            }
+            if ((word & 0x0ffffff0) == 0x012fff30) continue; // indirect call, callable-entry contract
+            if ((word & 0x0ffffff0) == 0x012fff10) {
+                if ((word & 15) != 14) uncertain_functions.push_back(run.function);
+                continue;
+            }
+            // Ordinary returns cannot enter an interior PC. Other indirect
+            // PC writes require a richer target proof; seed every PC there.
+            const bool block_pc = (word & 0x0e108000) == 0x08108000;
+            const bool load_pc = (word & 0x0c10f000) == 0x0410f000;
+            const bool alu_pc = (word & 0x0c00f000) == 0x0000f000 &&
+                !(((word >> 21) & 15) >= 8 && ((word >> 21) & 15) <= 11);
+            const bool stack_return = (block_pc && ((word >> 16) & 15) == 13) ||
+                (load_pc && ((word >> 16) & 15) == 13);
+            const bool mov_return = (word & 0x0fffffff) == 0x01a0f00e;
+            if ((block_pc || load_pc || alu_pc) && !stack_return && !mov_return)
+                uncertain_functions.push_back(run.function);
+        }
+    }
+    std::sort(source_edges.begin(), source_edges.end(), [](auto a, auto b) {
+        return a.target < b.target || (a.target == b.target && a.from < b.from);
+    });
+    std::sort(uncertain_functions.begin(), uncertain_functions.end());
+    uncertain_functions.erase(std::unique(uncertain_functions.begin(), uncertain_functions.end()),
+                              uncertain_functions.end());
+}
+
 bool in_thumb(uint32_t guest) {
     for (uint32_t index = 0; index < map_thumb_count; ++index)
         if (guest >= map_thumb[index].begin && guest < map_thumb[index].end) return true;
@@ -223,6 +439,9 @@ struct Span {
     uint32_t count;
     uint32_t function;             // translated owner of the site
     std::vector<bool> literal;     // words consumed as `ldr pc` literals
+    std::vector<int64_t> call_return; // only populated by validated call lowering
+    std::vector<bool> island_valid; // independently lowered entry at each word
+    uint32_t retain_from = 0;      // byte-identical suffix keeps accepted host code
 };
 
 enum class Step { kNext, kEnd, kContinue, kReject };
@@ -415,6 +634,43 @@ struct Translator {
         return Step::kNext;
     }
 
+    // VLDR/VSTR, as the translator lowers them: ARM32 s(n) is lane n%4 of
+    // v(n/4), d(n) lane n%2 of v(n/2). Both widths need word alignment.
+    Step vfp_transfer(uint32_t word, uint32_t pc) {
+        const bool up = word & (1u << 23), load = word & (1u << 20), wide = word & (1u << 8);
+        const unsigned vd = (word >> 12) & 15, d = (word >> 22) & 1;
+        const unsigned number = wide ? (d << 4 | vd) : (vd << 1 | d);
+        const unsigned lanes = wide ? 2 : 4, lane = number % lanes;
+        const unsigned base = read((word >> 16) & 15, pc, 16);
+        code.mov32(17, (word & 0xff) * 4);
+        code.shifted(up ? kAdd : kSub, 16, base, 17);
+        code.put(0x8b204000u | 16u << 16 | 28u << 5 | 12u);  // add x12, x28, w16, uxtw
+        code.put(0x92400591u);                               // and x17, x12, #3
+        code.put(0xb4000071u);                               // cbz x17, +12
+        code.put(0xd4200000u | 32800u << 5);                 // the runtime's alignment BRK
+        code.put(pc);
+        // LD1/ST1 (single lane) {v.s|d}[lane], [x12]; sibling lanes keep.
+        const uint32_t q = wide ? lane : lane >> 1, s = wide ? 0 : lane & 1;
+        code.put((load ? 0x0d408000u : 0x0d008000u) | (wide ? 0x400u : 0) |
+                 q << 30 | s << 12 | 12u << 5 | number / lanes);
+        return Step::kNext;
+    }
+
+    Step vfp_move(uint32_t word) {
+        const unsigned dest = ((word >> 12) & 15) * 2 + ((word >> 22) & 1);
+        if ((word & 0x0fbf0fd0) == 0x0eb00a40) {
+            const unsigned source = (word & 15) * 2 + ((word >> 5) & 1);
+            code.put(0x0e003c00u | ((source % 4) * 8 + 4) << 16 | (source / 4) << 5 | 16u);
+        } else {
+            const unsigned imm = ((word >> 16) & 15) * 16 + (word & 15);
+            const uint32_t value = (imm & 0x80) << 24 | ((~imm & 0x40) << 24) |
+                ((imm & 0x40) ? 0x3e000000u : 0) | (imm & 0x3f) << 19;
+            code.mov32(16, value);
+        }
+        code.put(0x4e001c00u | ((dest % 4) * 8 + 4) << 16 | 16u << 5 | dest / 4);
+        return Step::kNext;
+    }
+
     // `ldr pc, [pc, #imm]` whose literal lies in the patch: a call when lr
     // statically names where execution continues, else rejected.
     Step load_pc(uint32_t word, uint32_t pc, uint32_t index) {
@@ -425,8 +681,8 @@ struct Translator {
         if (literal < span.site || (literal - span.site) / 4 >= span.count || (literal - span.site) & 3)
             return reject("pc-load-outside-patch");
         if (lr < 0) return reject("pc-load-without-return");
+        if (lr <= pc || (lr & 3) || lr == literal) return reject("pc-load-return");
         const_cast<Span&>(span).literal[(literal - span.site) / 4] = true;
-        (void)index;
         const uint32_t target = span.words[(literal - span.site) / 4];
         if (target >= kTokenBase && target < kTokenBase + 8 * kTokenCount && !(target & 7)) {
             const uint32_t slot = (target - kTokenBase) / 8;
@@ -441,6 +697,7 @@ struct Translator {
         } else {
             return reject("pc-load-target");
         }
+        const_cast<Span&>(span).call_return[index] = lr;
         resume = static_cast<uint32_t>(lr);
         lr = -1;  // the callee may change lr
         return Step::kContinue;
@@ -485,9 +742,13 @@ struct Translator {
         else if ((word & 0x0e000090) == 0x00000090 && (word & 0x60)) step = halfword(word, pc);
         else if ((word & 0x0c000000) == 0x04000000) step = load_store(word, pc, index);
         else if ((word & 0x0c000000) == 0 && !((word & 0x02000090) == 0x90)) step = data_processing(word, pc);
+        else if ((word & 0x0fbf0fd0) == 0x0eb00a40 ||
+                 (word & 0x0fb00ff0) == 0x0eb00a00) step = vfp_move(word);
+        else if ((word & 0x0f200e00) == 0x0d000a00) step = vfp_transfer(word, pc);          // vldr/vstr
         else return reject("instruction-form");
         if (step == Step::kReject) return step;
         if (cond != 14) {
+            if (effects(word, pc).writes & (1u << 14)) lr = -1;
             if (step == Step::kContinue) return reject("conditional-callout");
             const uint32_t distance = static_cast<uint32_t>(code.words.size() - skip);
             code.words[skip] = 0x54000000u | (distance & 0x7ffff) << 5 | (cond ^ 1);
@@ -500,7 +761,7 @@ struct Translator {
     // the original code after it.
     bool run(uint32_t start) {
         uint32_t index = start;
-        while (index < span.count) {
+        while (index < span.retain_from) {
             const uint32_t pc = span.site + 4 * index;
             const Step step = one(span.words[index], pc, index);
             if (step == Step::kReject) return false;
@@ -515,7 +776,7 @@ struct Translator {
             }
             ++index;
         }
-        const uint32_t next = index >= span.count ? span.site + 4 * span.count : resume;
+        const uint32_t next = index >= span.retain_from ? span.site + 4 * index : resume;
         Location location;
         if (!locate(next, &location) || location.function != span.function) {
             reason = "resume-target";
@@ -525,6 +786,133 @@ struct Translator {
         return true;
     }
 };
+
+// Validate the complete replacement graph after code/literal classification.
+// Availability is intersected at joins and at every independently reachable
+// interior entry. Arithmetic definitions add flags; ABI call clobbers do not.
+// Literal data is excluded only after a supported call has proved its use.
+const char* validate_span(const Span& span, const uint32_t* original) {
+    const uint64_t end = uint64_t{span.site} + 4ull * span.count;
+    auto inside = [&](uint32_t pc) { return pc >= span.site && pc < end && !((pc-span.site)&3); };
+    std::vector<Effects> after(span.count), before(span.count);
+    std::vector<bool> external(span.count, false), reached(span.count, false);
+    std::vector<unsigned> available(span.count, 15u), need(span.count, 0u);
+    std::vector<int64_t> lr(span.count, -1);
+    external[0] = true;
+    const bool uncertain = std::binary_search(uncertain_functions.begin(), uncertain_functions.end(), span.function);
+    for (uint32_t i=0; i<span.count; ++i) {
+        const uint32_t pc = span.site + 4*i;
+        external[i] = external[i] || uncertain || std::binary_search(source_entries.begin(), source_entries.end(), pc);
+        auto edge=std::lower_bound(source_edges.begin(), source_edges.end(), pc,
+            [](auto e, uint32_t target) { return e.target < target; });
+        for (; edge!=source_edges.end() && edge->target==pc; ++edge)
+            if (!inside(edge->from)) external[i]=true;
+        if (span.literal[i]) {
+            if (external[i]) return "literal-entry";
+            continue;
+        }
+        if (external[i] && !span.island_valid[i]) return "patch-entry-lowering";
+        before[i]=effects(original[i], pc);
+        after[i]=effects(span.words[i], pc);
+        if (span.call_return[i]>=0) {
+            // load_pc validated target/token, literal and forward continuation.
+            after[i]=Effects{};
+            after[i].writes=0x500f; after[i].clobbers=15;
+            after[i].falls=false; after[i].branches=true;
+            after[i].target=static_cast<uint32_t>(span.call_return[i]);
+        }
+        if (!after[i].known) return "patch-effects-unknown";
+        if (!before[i].known) { before[i].writes=0x7fff; before[i].kills=15; }
+        const uint32_t relied=relied_facts(pc);
+        if (relied & kHostStateDefiner) return "rewrite-definer";
+        if (i < span.retain_from && ((relied & 0x7fff) & (before[i].writes | after[i].writes)))
+            return "folded-register";
+        // No new host lowering is emitted for the identical suffix. Enter
+        // it only at a boundary with no outstanding folded-register inputs;
+        // its original native definitions then retain their source proofs.
+        if (i == span.retain_from && (relied >> 16)) return "folded-register";
+        if (external[i]) { available[i]=live_in(pc); reached[i]=true; }
+    }
+    auto target_need = [&](uint32_t pc) {
+        unsigned value=live_in(pc);
+        for (auto item:patched_needs) if (item.guest==pc) value |= item.flags;
+        return value;
+    };
+    // A monotone worklist: each bit can be removed only once per PC. LR can
+    // only change from a proved constant to unknown at a join.
+    std::vector<uint32_t> work;
+    for (uint32_t i=0; i<span.count; ++i) if (reached[i]) work.push_back(i);
+    for (size_t cursor=0; cursor<work.size(); ++cursor) {
+        const uint32_t i=work[cursor], pc=span.site+4*i;
+        if (span.literal[i]) return "literal-entry";
+        const auto& e=after[i];
+        if (e.reads & ~available[i]) return "flag-liveness";
+        if (span.call_return[i]>=0 && lr[i]!=span.call_return[i]) return "callout-return-flow";
+        const unsigned provided=(available[i] & ~e.clobbers) | e.kills;
+        int64_t next_lr=lr[i];
+        if (e.writes & (1u<<14)) {
+            next_lr=-1;
+            const uint32_t word=span.words[i];
+            if ((word>>28)==14 && (word & 0x0e000000)==0x02000000 && !(word & (1u<<20)) &&
+                ((word>>12)&15)==14) {
+                const uint32_t value=rotate(word&0xff,((word>>8)&15)*2);
+                const unsigned opcode=(word>>21)&15;
+                if (opcode==13) next_lr=value;
+                if (((word>>16)&15)==15 && opcode==4) next_lr=uint32_t(pc+8+value);
+                if (((word>>16)&15)==15 && opcode==2) next_lr=uint32_t(pc+8-value);
+            }
+        }
+        uint32_t targets[2]; unsigned count=0;
+        if (e.falls) targets[count++]=pc+4;
+        if (e.branches) targets[count++]=e.target;
+        for (unsigned n=0;n<count;++n) {
+            const uint32_t target=targets[n];
+            if (inside(target)) {
+                const uint32_t j=(target-span.site)/4;
+                if (span.literal[j]) return "literal-entry";
+                if (i<span.retain_from && j>=span.retain_from && (relied_facts(target)>>16))
+                    return "folded-register";
+                if (e.branches && target==e.target && !span.island_valid[j])
+                    return "patch-entry-lowering";
+                const unsigned merged=reached[j] ? available[j]&provided : provided;
+                const int64_t merged_lr=reached[j] && lr[j]!=next_lr ? -1 : next_lr;
+                if (!reached[j] || merged!=available[j] || merged_lr!=lr[j]) {
+                    available[j]=merged; lr[j]=merged_lr; reached[j]=true; work.push_back(j);
+                }
+            } else {
+                if (target_need(target) & ~provided) return "flag-liveness";
+                const bool old_edge=(before[i].falls && target==pc+4) ||
+                    (before[i].branches && target==before[i].target);
+                if (!old_edge && control_overlap(target,uint64_t{target}+1))
+                    return "source-control-entry";
+                if (!old_edge && (relied_facts(target)>>16)) return "folded-register";
+            }
+        }
+    }
+    // Remember replacement entry requirements for later patches adding an
+    // incoming edge. Publication is conservative even if apply later fails.
+    bool changed=true;
+    while (changed) {
+        changed=false;
+        for (uint32_t i=span.count;i-- >0;) {
+            if (span.literal[i]) continue;
+            const auto& e=after[i]; const uint32_t pc=span.site+4*i;
+            unsigned successor=0;
+            if (e.falls) successor |= inside(pc+4) ? need[i+1] : target_need(pc+4);
+            if (e.branches) successor |= inside(e.target) ? need[(e.target-span.site)/4] : target_need(e.target);
+            const unsigned value=e.reads | (successor & ~e.kills);
+            if (value!=need[i]) { need[i]=value; changed=true; }
+        }
+    }
+    for (uint32_t i=0;i<span.count;++i) if (!span.literal[i]) {
+        patched_needs.push_back({span.site+4*i, need[i]});
+        if (after[i].branches) source_edges.push_back({after[i].target, span.site+4*i});
+    }
+    std::sort(source_edges.begin(), source_edges.end(), [](auto a, auto b) {
+        return a.target < b.target || (a.target==b.target && a.from<b.from);
+    });
+    return nullptr;
+}
 
 // One fresh page per patch within B reach of every site: islands are never
 // rewritten while another thread may execute them.
@@ -552,6 +940,10 @@ bool sr_mod_patch_bind(const void* blob, size_t bytes, uintptr_t host_base, uint
                        const uint32_t* entry_guests, const uintptr_t* entry_hosts, size_t entry_count) {
     const auto* header = static_cast<const sr_mod_code_map_header*>(blob);
     map_header = nullptr;
+    fact_flags = nullptr; fact_pairs = nullptr; folded_words = nullptr;
+    fact_flag_count = fact_pair_count = folded_count = 0;
+    facts_valid = true;
+    source_controls.clear(); control_words.clear();
     map_cold = nullptr;
     map_cold_count = 0;
     bound_guards.clear();
@@ -701,13 +1093,14 @@ bool sr_mod_patch_bind(const void* blob, size_t bytes, uintptr_t host_base, uint
         if (location.host - entry == 20 || location.host - entry == 68) ++framed;
     }
     if (!covered || framed * 10 < covered * 9) map_header = nullptr;
+    if (map_header) index_source_edges(entry_guests, entry_count);
     return map_header != nullptr;
 }
 
 mf_result_v1 sr_mod_patch_resolve(const char* library, uint64_t offset, const void* expected,
                                   const void* replacement, size_t size,
                                   modframework::GamePatchPlan* plan) {
-    if (!map_header || !library || !expected || !replacement || !plan || !size ||
+    if (!map_header || !facts_valid || !library || !expected || !replacement || !plan || !size ||
         offset > UINT32_MAX - bound_guest || size > UINT32_MAX - offset - bound_guest)
         return MF_ERROR_INVALID_ARGUMENT;
     std::lock_guard<std::mutex> lock(patch_mutex);
@@ -722,32 +1115,54 @@ mf_result_v1 sr_mod_patch_resolve(const char* library, uint64_t offset, const vo
     Location first;
     const bool code = locate(site & ~3u, &first);
     if (in_thumb(site)) { delete stored; return fail("thumb-code", offset); }
+    // Image words folded into translated code would no longer be read.
+    if (folds_overlap(site, uint64_t{site} + size)) { delete stored; return fail("folded-image-constant", offset); }
+    if (control_overlap(site, uint64_t{site} + size)) { delete stored; return fail("source-control-proof", offset); }
     if (code) {
         if (site & 3 || size & 3) { delete stored; return fail("partial-instruction", offset); }
         if (sr_rt_guest_entry(site)) { delete stored; return fail("function-entry (use a hook)", offset); }
+        for (uint32_t index=0; index<size/4; ++index) {
+            Location member;
+            if (!locate(site+4*index, &member) || member.function!=first.function) {
+                delete stored; return fail("patch-owner-boundary", offset);
+            }
+        }
         Span span{site, nullptr, static_cast<uint32_t>(size / 4), first.function, {}};
         std::vector<uint32_t> words(span.count);
         std::memcpy(words.data(), replacement, size);
+        std::vector<uint32_t> originals(span.count);
+        std::memcpy(originals.data(), expected, size);
+        span.retain_from=span.count;
+        while (span.retain_from>1 && words[span.retain_from-1]==originals[span.retain_from-1])
+            --span.retain_from;
         span.words = words.data();
         span.literal.assign(span.count, false);
+        span.call_return.assign(span.count, -1);
+        span.island_valid.assign(span.count, false);
         Translator main{span};
         if (!main.run(0)) { const char* why = main.reason; delete stored; return fail(why, offset); }
+        span.island_valid[0]=true;
         // Every patched instruction gets an island, so a branch into the
         // middle of the span runs the replacement from there.
         std::vector<std::vector<uint32_t>> islands{main.code.words};
         std::vector<uintptr_t> sites{first.host};
         for (uint32_t index = 1; index < span.count; ++index) {
+            if (index>=span.retain_from) { span.island_valid[index]=true; continue; }
             Location location;
             if (!locate(site + 4 * index, &location)) continue;
             Translator suffix{span};
-            if (span.literal[index] || !suffix.run(index)) suffix.code.words = {0xd4200000u | 0x5350u << 5};  // brk
+            span.island_valid[index]=!span.literal[index] && suffix.run(index);
+            if (!span.island_valid[index]) suffix.code.words = {0xd4200000u | 0x5350u << 5};  // brk
             islands.push_back(suffix.code.words);
             sites.push_back(location.host);
+        }
+        if (const char* why=validate_span(span, originals.data())) {
+            delete stored; return fail(why, offset);
         }
         if (map_header->version >= 3) {
             for (uint32_t i=0; i<map_cold_count; ++i) {
                 const auto entry=scoped_entry(i);
-                if (entry.guest < site || entry.guest >= uint64_t{site}+size) continue;
+                if (entry.guest < site || entry.guest >= uint64_t{site}+4*span.retain_from) continue;
                 const uintptr_t guard=bound_host+entry.guard_offset;
                 bool seen=false;
                 for (auto value:stored->guard_sites) seen |= value==guard;
@@ -817,6 +1232,80 @@ mf_result_v1 sr_mod_patch_resolve(const char* library, uint64_t offset, const vo
     plan->edits = stored->edits.data();
     plan->count = stored->edits.size();
     return MF_OK;
+}
+
+bool sr_mod_patch_bind_facts(const void* blob, size_t bytes) {
+    facts_valid = false;
+    fact_flags = nullptr; fact_pairs = nullptr; folded_words = nullptr;
+    fact_flag_count = fact_pair_count = folded_count = 0;
+    source_controls.clear(); control_words.clear();
+    // Rebinding must first revoke any previously certified indirect targets.
+    const auto entries=source_entries;
+    if (map_header) index_source_edges(entries.data(),entries.size());
+    if (!blob || !bytes) { facts_valid=true; return true; } // legacy unoptimized map
+    uint32_t header[6];
+    if (!map_header || bytes < sizeof(header) || reinterpret_cast<uintptr_t>(blob) % 4) return false;
+    std::memcpy(header, blob, sizeof(header));
+    if (header[0] != kFactsMagic || (header[1] != 1 && header[1] != 2) ||
+        (header[1]==1 && header[5]) || header[2] != map_header->length_count ||
+        header[2] % 4) return false;
+    const uint64_t need = sizeof(header) + uint64_t{header[2]} + 8ull * header[3] + 4ull * header[4];
+    if (need > bytes || (header[1]==1 && need!=bytes)) return false;
+    const auto* base = static_cast<const uint8_t*>(blob) + sizeof(header);
+    const auto* pairs = reinterpret_cast<const FactPair*>(base + header[2]);
+    const auto* words = reinterpret_cast<const uint32_t*>(base + header[2] + 8ull * header[3]);
+    for (uint32_t i = 1; i < header[3]; ++i) if (pairs[i-1].guest >= pairs[i].guest) return false;
+    for (uint32_t i = 1; i < header[4]; ++i) if (words[i-1] >= words[i]) return false;
+    std::vector<SourceControl> controls;
+    std::vector<uint32_t> protected_words;
+    size_t cursor=static_cast<size_t>(need);
+    const auto* raw=static_cast<const uint8_t*>(blob);
+    for (uint32_t i=0;i<header[5];++i) {
+        if (bytes-cursor<16) return false;
+        uint32_t c[4]; std::memcpy(c,raw+cursor,16); cursor+=16;
+        const uint64_t extent=8ull*c[2]+4ull*c[3];
+        Location owner;
+        uint32_t actual;
+        if (!c[2] || !c[3] || extent>bytes-cursor || (c[0]&3) ||
+            (!controls.empty() && controls.back().pc>=c[0]) ||
+            !locate(c[0],&owner,false) || !source_word(c[0],&actual) || actual!=c[1] ||
+            (actual>>28)!=14 || (actual&0x0c00f000)!=0x0000f000 ||
+            (((actual>>21)&15)!=4 && ((actual>>21)&15)!=2)) return false;
+        bool has_site=false;
+        uint32_t previous=0;
+        for (uint32_t j=0;j<c[2];++j) {
+            uint32_t pair[2]; std::memcpy(pair,raw+cursor,8); cursor+=8;
+            if ((pair[0]&3) || (j && previous>=pair[0]) ||
+                !source_word(pair[0],&actual) || actual!=pair[1]) return false;
+            previous=pair[0]; has_site|=pair[0]==c[0]; protected_words.push_back(pair[0]);
+        }
+        if (!has_site) return false;
+        SourceControl control{c[0],{}};
+        for (uint32_t j=0;j<c[3];++j) {
+            uint32_t target; std::memcpy(&target,raw+cursor,4); cursor+=4;
+            Location destination;
+            if ((target&3) || (!control.targets.empty() && control.targets.back()>=target) ||
+                !locate(target,&destination,false) || destination.function!=owner.function) return false;
+            control.targets.push_back(target);
+        }
+        controls.push_back(std::move(control));
+    }
+    if (cursor!=bytes) return false;
+    std::sort(protected_words.begin(),protected_words.end());
+    protected_words.erase(std::unique(protected_words.begin(),protected_words.end()),protected_words.end());
+    source_controls=std::move(controls); control_words=std::move(protected_words);
+    index_source_edges(entries.data(),entries.size());
+    fact_flags = base; fact_flag_count = header[2];
+    fact_pairs = pairs; fact_pair_count = header[3];
+    folded_words = words; folded_count = header[4];
+    facts_valid = true;
+    return true;
+}
+
+bool sr_mod_patch_folded(uint32_t guest, size_t size) {
+    std::lock_guard<std::mutex> lock(patch_mutex);
+    return size && (folds_overlap(guest, uint64_t{guest} + size) ||
+                    control_overlap(guest, uint64_t{guest} + size));
 }
 
 extern "C" uint32_t sr_mod_patch_callout(sr_hook_function adapter) {

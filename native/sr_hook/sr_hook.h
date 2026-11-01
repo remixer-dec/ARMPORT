@@ -17,7 +17,15 @@
  *   - the result is returned as (r1 << 32) | r0.
  *
  * `original` calls the next older hook, or the recompiled original after its
- * patch site, with the ARM32 stack unchanged.  The trampoline preserves the
+ * patch site.  Called by the hook's replacement during its own call (that
+ * call is the innermost activation on the thread), it runs on the ARM32
+ * stack unchanged.  Called anywhere else -- from another hook's body (a
+ * deferred replay), while this hook's own original is still running guest
+ * code, or from a thread with no hooked call -- it runs in a fresh ARM32
+ * frame below everything live, so it never builds over a suspended guest
+ * frame.  Stack arguments travel with sr_hook_call_original; a plain
+ * four-word call there sees the words last written into the innermost
+ * hooked call (sr_hook_stack_write*), else zeros.  The trampoline preserves the
  * per-thread context (x15), all 128 bits of V4-V7 (ARM32 d8-d15), and FPCR
  * across the hook; x19-x28 are preserved by the AArch64 ABI.  An exception
  * or longjmp that would unwind out of the original into the hook traps
@@ -91,8 +99,11 @@ int sr_hook_install_leaf(void *entry, void *kernel, struct sr_hook **handle);
    thread may still be executing them; they then continue to `original`. */
 int sr_hook_uninstall(struct sr_hook *handle);
 
-/* ARM32 stack argument `index` (0 = the fifth argument) of the innermost
-   hooked call on this thread, or 0 when no hook is active. */
+/* ARM32 stack argument `index` (0 = the fifth argument) of the current call:
+   the words of a call made through sr_hook_call_original while no shadow
+   record was pushed since (a framework chain link called as the previous
+   link's original), else those of the innermost hooked call on this thread;
+   0 when there is neither. */
 uint32_t sr_hook_stack_argument(uint32_t index);
 /* Checked access for typed adapters. Original-call adapters restore all words
    they temporarily write. Both require an active hook record. */
@@ -109,6 +120,34 @@ int sr_hook_stack_read_words(uint32_t index, uint32_t *values, uint32_t count);
 int sr_hook_stack_write_words(uint32_t index, const uint32_t *values, uint32_t count);
 int sr_hook_stack_exchange_words(uint32_t index, const uint32_t *values,
                                 uint32_t *saved, uint32_t count);
+/* The span sr_hook_stack_read_words would copy (same checks), read-only, or
+   NULL. For a typed adapter's immediate copy into its own words: no native
+   buffer address leaves the adapter, so its SafeStack frame needs no
+   unsafe-stack lookup. Valid until the next native call or shadow record. */
+const uint32_t *sr_hook_stack_view(uint32_t index, uint32_t count);
+
+/* Call `original` with `count` ARM32 argument words: words[0..3] in r0-r3,
+   the rest (at most 60) as its stack arguments.  `original` is one from an
+   install above or any four-word function that reads its stack arguments
+   with sr_hook_stack_* (a framework chain link).  Reaching the trampoline,
+   in the hook's own innermost call the words replace the caller's argument
+   words for the call and are restored after it; anywhere else they fill the
+   fresh frame.  Returns (r1 << 32) | r0.  Aborts on a count out of range or
+   an ARM32 stack that cannot hold or restore the words. */
+uint64_t sr_hook_call_original(sr_hook_function original, const uint32_t *words, uint32_t count);
+
+/* By-value forms for typed adapters without stack words, identical to
+   sr_hook_call_original(original, {r0..r3}, 4) and sr_rt_call_guest of a call
+   with no stack arguments (status: an SR_CALL_* code). Arguments and result
+   stay in registers, so the caller's SafeStack frame keeps no unsafe object. */
+uint64_t sr_hook_call_original4(sr_hook_function original, uint32_t r0, uint32_t r1,
+                                uint32_t r2, uint32_t r3);
+struct sr_hook_guest_result {
+    uint64_t result;             /* (r1 << 32) | r0 */
+    int64_t status;
+};
+struct sr_hook_guest_result sr_hook_call_guest4(uint32_t target, uint32_t r0, uint32_t r1,
+                                                uint32_t r2, uint32_t r3);
 
 /* Host address of a 32-bit game address (NULL for 0). */
 void *sr_hook_pointer(uint32_t guest);

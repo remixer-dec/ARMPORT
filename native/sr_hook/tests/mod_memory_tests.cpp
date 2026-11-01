@@ -1,5 +1,6 @@
 #include "sr_mod_memory.h"
 #include "sr_mod_call.hpp"
+#include "guest_call4_mock.hpp"
 #include "modding/callbacks.h"
 #include <algorithm>
 #include <atomic>

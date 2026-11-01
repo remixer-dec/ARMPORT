@@ -142,8 +142,13 @@ static int test_all_wide_families(void) {
         } else {
             for (unsigned index = 0; index < family->field_count; ++index) {
                 const struct sr_marshal_field *field = &family->fields[index];
-                uint64_t value = field->role >= SR_FIELD_POINTER ?
+                uint64_t value = field->role >= SR_FIELD_POINTER && field->role <= SR_FIELD_CALLBACK ?
                     UINT64_C(0x2000) + index * 0x100U : index + 1U;
+                /* Guest fields sharing one host field (stat's legacy and
+                 * full inode) carry one logical value. */
+                for (unsigned earlier = 0; earlier < index; ++earlier)
+                    if (family->fields[earlier].target_offset == field->target_offset)
+                        value = earlier + 1U;
                 put_value(source, field->source_offset, field->source_width, value);
             }
         }
@@ -182,6 +187,28 @@ static int test_logical_object(void) {
     put_value(host, 8, 8, UINT64_C(0x100000000));
     CHECK(sr_marshal_wide_to_guest(family, host, sizeof(host), guest, sizeof(guest),
                                    &pointer_ops) == EOVERFLOW);
+    return 0;
+}
+
+/* A 64-bit host inode (FUSE, overlay) narrows like the kernel's stat64: the
+ * legacy word keeps the low bits, the full word keeps everything. */
+static int test_stat_wide_inode(void) {
+    const struct sr_marshal_family *family = sr_marshal_family_find("stat32");
+    uint8_t host[128] = {0}, guest[104], expected[104] = {0};
+    const uint64_t inode = UINT64_C(0x123456789abcdef0);
+    put_value(host, 8, 8, inode);
+    memset(guest, 0xa5, sizeof(guest));
+    CHECK(sr_marshal_wide_to_guest(family, host, sizeof(host), guest, sizeof(guest),
+                                   &pointer_ops) == 0);
+    put_value(expected, 12, 4, inode & 0xffffffffU); put_value(expected, 96, 8, inode);
+    CHECK(memcmp(guest, expected, sizeof(guest)) == 0);
+    struct sr_marshal_logical_snapshot source, target;
+    CHECK(sr_marshal_logical_snapshot(family, 0, guest, sizeof(guest), &pointer_ops,
+                                      &source) == 0);
+    CHECK(sr_marshal_logical_snapshot(family, 1, host, sizeof(host), &pointer_ops,
+                                      &target) == 0);
+    CHECK(memcmp(source.fields, target.fields,
+                 source.field_count * sizeof(source.fields[0])) == 0);
     return 0;
 }
 
@@ -225,13 +252,17 @@ static int test_jni_tables_and_direct_buffer(void) {
 
 static int test_activity_callbacks(void) {
     const struct sr_marshal_family *activity = sr_marshal_family_find("ANativeActivity32");
-    CHECK(activity != NULL && activity->field_count == 9);
+    /* NDK ANativeActivity: sdkVersion is an int32 at 24/48, assetManager a
+     * handle at 32/64, obbPath the tenth field (40/80 bytes). */
+    CHECK(activity != NULL && activity->field_count == 10 &&
+          activity->source_size == 40 && activity->target_size == 80);
     CHECK(activity->fields[6].source_offset == 24 &&
-          activity->fields[6].role == SR_FIELD_HANDLE &&
-          activity->fields[6].target_width == 8);
+          activity->fields[6].role == SR_FIELD_SIGNED &&
+          activity->fields[6].target_offset == 48 && activity->fields[6].target_width == 4);
     CHECK(activity->fields[8].source_offset == 32 &&
-          activity->fields[8].role == SR_FIELD_SIGNED &&
-          activity->fields[8].target_width == 4);
+          activity->fields[8].role == SR_FIELD_HANDLE &&
+          activity->fields[8].target_offset == 64 && activity->fields[8].target_width == 8);
+    CHECK(activity->fields[9].source_offset == 36 && activity->fields[9].target_offset == 72);
     struct sr_activity_callback_state state = {0};
     uint32_t callbacks[SR_ACTIVITY_CALLBACK_COUNT] = {0};
     uint32_t changed;
@@ -251,6 +282,7 @@ int main(void) {
     CHECK(test_jni_lifetimes() == 0);
     CHECK(test_all_wide_families() == 0);
     CHECK(test_logical_object() == 0);
+    CHECK(test_stat_wide_inode() == 0);
     CHECK(test_jni_tables_and_direct_buffer() == 0);
     CHECK(test_activity_callbacks() == 0);
     puts("SR-D4 Linux marshal gate PASS");

@@ -17,8 +17,15 @@ struct handle_entry {
 };
 
 static struct handle_entry handles[SR_MARSHAL_HANDLE_CAPACITY];
+/* DIR generations advance independently of other kinds. Retired streams never
+ * resurrect after wrap, and exhausted DIR generations do not consume the
+ * capacity used by ordinary/JNI/mod handles. */
+static uint8_t directory_generations[SR_MARSHAL_HANDLE_CAPACITY];
 static pthread_mutex_t handle_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local uint32_t local_scope;
+/* Standalone handle consumers may omit the optional time adapter. */
+extern void sr_marshal_time_reset(void) __attribute__((weak));
+extern void sr_marshal_zlib_reset(void) __attribute__((weak));
 
 /* Caller holds the lock. Preserve the generation and retire before running a
  * destructor: JNI cleanup may reenter runtime services. */
@@ -58,6 +65,7 @@ void sr_marshal_handles_reset(void) {
     for (unsigned index = 4; index < SR_MARSHAL_HANDLE_CAPACITY; ++index)
         if (handles[index].live) retire(&handles[index]);
     memset(handles, 0, sizeof(handles));
+    memset(directory_generations, 0, sizeof(directory_generations));
     /* Generation zero is never encoded.  Prebound stdio tokens are process
        handles and occupy stable slots 1..3. */
     for (unsigned index = 1; index <= 3; ++index) {
@@ -69,6 +77,8 @@ void sr_marshal_handles_reset(void) {
     }
     pthread_mutex_unlock(&handle_lock);
     local_scope = 0;
+    if (sr_marshal_time_reset != NULL) sr_marshal_time_reset();
+    if (sr_marshal_zlib_reset != NULL) sr_marshal_zlib_reset();
 }
 
 uint32_t sr_marshal_handle_create(void *host, enum sr_marshal_handle_kind kind,
@@ -78,10 +88,11 @@ uint32_t sr_marshal_handle_create(void *host, enum sr_marshal_handle_kind kind,
 
 uint32_t sr_marshal_handle_create_managed(void *host, enum sr_marshal_handle_kind kind,
     enum sr_marshal_lifetime lifetime, sr_marshal_handle_cleanup cleanup, void *context) {
-    if (host == NULL || kind <= SR_HANDLE_INVALID || kind > SR_HANDLE_PASSWD ||
+    if (host == NULL || kind <= SR_HANDLE_INVALID || kind > SR_HANDLE_DIR ||
         lifetime < SR_LIFETIME_BORROWED || lifetime > SR_LIFETIME_PROCESS) return 0;
     if (cleanup != NULL &&
-        (lifetime != SR_LIFETIME_JNI_LOCAL && lifetime != SR_LIFETIME_JNI_GLOBAL)) return 0;
+        (lifetime != SR_LIFETIME_JNI_LOCAL && lifetime != SR_LIFETIME_JNI_GLOBAL &&
+         !(kind == SR_HANDLE_DIR && lifetime == SR_LIFETIME_OWNED))) return 0;
     pthread_mutex_lock(&handle_lock);
     uint32_t result = 0;
     /* Borrowing preserves resource identity. JNI references have distinct
@@ -105,7 +116,11 @@ uint32_t sr_marshal_handle_create_managed(void *host, enum sr_marshal_handle_kin
         unsigned index = cursor;
         cursor = cursor + 1 < SR_MARSHAL_HANDLE_CAPACITY ? cursor + 1 : 4;
         if (!handles[index].live) {
-            uint8_t generation = (uint8_t)(handles[index].generation % UINT8_MAX + 1U);
+            /* DIR ownership must never resurrect a stale stream after wrap.
+             * Older handle families retain their existing recycling contract. */
+            if (kind == SR_HANDLE_DIR && directory_generations[index] == UINT8_MAX) continue;
+            uint8_t generation = kind == SR_HANDLE_DIR ? ++directory_generations[index] :
+                (uint8_t)(handles[index].generation % UINT8_MAX + 1U);
             handles[index] = (struct handle_entry){
                 .host = host, .owner = current_owner(), .scope = local_scope,
                 .cleanup = cleanup, .context = context,

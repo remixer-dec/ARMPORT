@@ -2,28 +2,50 @@
 #include "sr_hle_internal.h"
 
 #include <errno.h>
+#include <dirent.h>
+#include <inttypes.h>
+#include <arpa/inet.h>
+#include <locale.h>
 #include <netdb.h>
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
+#include <sched.h>
+#include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysinfo.h>
+#include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/utsname.h>
 #include <time.h>
+#include <unistd.h>
 #include <wchar.h>
 #if defined(__ANDROID__)
+#include <assert.h>
 #include <android/log.h>
+#include <sys/system_properties.h>
+#else
+/* Linux has no Android property service. Optional native test providers may
+ * supply it; an absent service must never become an invented empty property. */
+extern int __system_property_get(const char *, char *) __attribute__((weak));
 #endif
 
 #define CALLBACK_SLOTS 16U
 #define RETURN_STRING_LIMIT (UINT32_C(1) << 20)
 
-/* Error text must not overwrite a mounted path retained by guest code. */
-static _Thread_local uint32_t return_string_guest[2];
-static _Thread_local uint32_t return_string_capacity[2];
+/* Older standalone marshal consumers may omit the optional GL lease owner. */
+extern void sr_marshal_gl_dispatch(struct sr_marshal_frame *, uint32_t) __attribute__((weak));
+
+/* Error text must not overwrite a mounted path retained by guest code.
+ * Channels: 0 returned paths, 1 strerror, 2 inet_ntoa, 3 basename. */
+static _Thread_local uint32_t return_string_guest[4];
+static _Thread_local uint32_t return_string_capacity[4];
 static _Thread_local uint32_t qsort_target;
 static int qsort_callback(const void *left, const void *right);
 
@@ -64,25 +86,33 @@ void *sr_rt_marshal_guest_pointer(struct sr_marshal_frame *frame,
     return frame->window + guest;
 }
 
-static uint32_t stage_string(struct sr_marshal_frame *frame, const char *text, unsigned channel) {
+/* minimum sizes a fixed provider buffer once, so the guest address of a
+ * per-thread result never moves between calls. */
+static uint32_t stage_string_sized(struct sr_marshal_frame *frame, const char *text,
+                                   unsigned channel, uint32_t minimum) {
     size_t length = strnlen(text, RETURN_STRING_LIMIT);
     if (length == RETURN_STRING_LIMIT) {
         fail(frame, SR_TRAP_WINDOW_RANGE); return 0;
     }
     uint32_t required = (uint32_t)length + 1;
     if (required > return_string_capacity[channel]) {
-        uint32_t resized = sr_rt_heap_realloc(return_string_guest[channel], required);
+        uint32_t capacity = required < minimum ? minimum : required;
+        uint32_t resized = sr_rt_heap_realloc(return_string_guest[channel], capacity);
         if (resized == 0) {
             fail(frame, SR_TRAP_WINDOW_RANGE); return 0;
         }
         return_string_guest[channel] = resized;
-        return_string_capacity[channel] = required;
+        return_string_capacity[channel] = capacity;
     }
     if (!sr_rt_window_writable(return_string_guest[channel], required)) {
         fail(frame, SR_TRAP_WINDOW_RANGE); return 0;
     }
     memcpy((uint8_t *)sr_rt_window_base() + return_string_guest[channel], text, required);
     return return_string_guest[channel];
+}
+
+static uint32_t stage_string(struct sr_marshal_frame *frame, const char *text, unsigned channel) {
+    return stage_string_sized(frame, text, channel, 0);
 }
 
 uint32_t sr_rt_marshal_return_pointer(struct sr_marshal_frame *frame,
@@ -321,7 +351,7 @@ static void put_u32(void *destination, uint32_t value) {
 static uint32_t marshal_hostent(struct sr_marshal_frame *frame,
                                 const struct hostent *host) {
     if (host == NULL) return 0;
-    size_t aliases = 0, addresses = 0, total = 20, name_length;
+    size_t aliases = 0, addresses = 0, total = SR_G32_HOSTENT_SIZE, name_length;
     if (bounded_length(host->h_name, &name_length) != 0) {
         fail(frame, SR_TRAP_WINDOW_RANGE); return 0;
     }
@@ -354,11 +384,12 @@ static uint32_t marshal_hostent(struct sr_marshal_frame *frame,
     if (bytes == NULL) return 0;
     memset(bytes, 0, total);
     size_t cursor = address_table + 4U * (addresses + 1U);
-    put_u32(bytes + 0, host->h_name != NULL ? hostent_storage.guest + (uint32_t)cursor : 0);
-    put_u32(bytes + 4, hostent_storage.guest + (uint32_t)alias_table);
-    put_u32(bytes + 8, (uint32_t)host->h_addrtype);
-    put_u32(bytes + 12, (uint32_t)host->h_length);
-    put_u32(bytes + 16, hostent_storage.guest + (uint32_t)address_table);
+    put_u32(bytes + SR_G32_HOSTENT_NAME,
+            host->h_name != NULL ? hostent_storage.guest + (uint32_t)cursor : 0);
+    put_u32(bytes + SR_G32_HOSTENT_ALIASES, hostent_storage.guest + (uint32_t)alias_table);
+    put_u32(bytes + SR_G32_HOSTENT_ADDRTYPE, (uint32_t)host->h_addrtype);
+    put_u32(bytes + SR_G32_HOSTENT_LENGTH, (uint32_t)host->h_length);
+    put_u32(bytes + SR_G32_HOSTENT_ADDR_LIST, hostent_storage.guest + (uint32_t)address_table);
     if (host->h_name != NULL) { memcpy(bytes + cursor, host->h_name, name_length); cursor += name_length; }
     for (size_t index = 0; index < aliases; ++index) {
         size_t length = 0;
@@ -380,13 +411,16 @@ overflow:
     fail(frame, SR_TRAP_WINDOW_RANGE); return 0;
 }
 
+/* LP32 Bionic passwd is {name, passwd, uid, gid, dir, shell}: it has no
+ * pw_gecos member, so the host's gecos string is not published. */
 static uint32_t marshal_passwd(struct sr_marshal_frame *frame,
                                const struct passwd *host) {
     if (host == NULL) return 0;
-    const char *strings[] = {host->pw_name, host->pw_passwd, host->pw_gecos,
-                             host->pw_dir, host->pw_shell};
-    size_t lengths[5], total = 28;
-    for (size_t index = 0; index < 5; ++index)
+    const char *strings[] = {host->pw_name, host->pw_passwd, host->pw_dir, host->pw_shell};
+    static const unsigned offsets[] = {SR_G32_PASSWD_NAME, SR_G32_PASSWD_PASSWD,
+                                       SR_G32_PASSWD_DIR, SR_G32_PASSWD_SHELL};
+    size_t lengths[4], total = SR_G32_PASSWD_SIZE;
+    for (size_t index = 0; index < 4; ++index)
         if (bounded_length(strings[index], &lengths[index]) != 0 ||
             size_add(&total, lengths[index]) != 0) {
             fail(frame, SR_TRAP_WINDOW_RANGE); return 0;
@@ -394,10 +428,10 @@ static uint32_t marshal_passwd(struct sr_marshal_frame *frame,
     uint8_t *bytes = thread_storage_reserve(frame, &passwd_storage, total);
     if (bytes == NULL) return 0;
     memset(bytes, 0, total);
-    put_u32(bytes + 8, (uint32_t)host->pw_uid); put_u32(bytes + 12, (uint32_t)host->pw_gid);
-    static const unsigned offsets[] = {0, 4, 16, 20, 24};
-    size_t cursor = 28;
-    for (size_t index = 0; index < 5; ++index) {
+    put_u32(bytes + SR_G32_PASSWD_UID, (uint32_t)host->pw_uid);
+    put_u32(bytes + SR_G32_PASSWD_GID, (uint32_t)host->pw_gid);
+    size_t cursor = SR_G32_PASSWD_SIZE;
+    for (size_t index = 0; index < 4; ++index) {
         if (strings[index] != NULL) {
             put_u32(bytes + offsets[index], passwd_storage.guest + (uint32_t)cursor);
             memcpy(bytes + cursor, strings[index], lengths[index]); cursor += lengths[index];
@@ -406,11 +440,21 @@ static uint32_t marshal_passwd(struct sr_marshal_frame *frame,
     return passwd_storage.guest;
 }
 
+/* Bionic keeps BSD order: ai_canonname precedes ai_addr (glibc swaps them). */
 struct guest_addrinfo32 {
     int32_t flags, family, socktype, protocol;
-    uint32_t address_length, address, canonical_name, next;
+    uint32_t address_length, canonical_name, address, next;
 };
-_Static_assert(sizeof(struct guest_addrinfo32) == 32, "ARM32 addrinfo layout");
+_Static_assert(sizeof(struct guest_addrinfo32) == SR_G32_ADDRINFO_SIZE &&
+               offsetof(struct guest_addrinfo32, flags) == SR_G32_ADDRINFO_FLAGS &&
+               offsetof(struct guest_addrinfo32, family) == SR_G32_ADDRINFO_FAMILY &&
+               offsetof(struct guest_addrinfo32, socktype) == SR_G32_ADDRINFO_SOCKTYPE &&
+               offsetof(struct guest_addrinfo32, protocol) == SR_G32_ADDRINFO_PROTOCOL &&
+               offsetof(struct guest_addrinfo32, address_length) == SR_G32_ADDRINFO_ADDRLEN &&
+               offsetof(struct guest_addrinfo32, canonical_name) == SR_G32_ADDRINFO_CANONNAME &&
+               offsetof(struct guest_addrinfo32, address) == SR_G32_ADDRINFO_ADDR &&
+               offsetof(struct guest_addrinfo32, next) == SR_G32_ADDRINFO_NEXT,
+               "ARM32 Bionic addrinfo layout");
 
 /* Keep the native allocation until the matching guest freeaddrinfo. Hooks
  * must receive libc's original graph, never a fabricated native allocation. */
@@ -718,7 +762,113 @@ struct guest_msghdr32 {
     uint32_t control, control_length;
     int32_t flags;
 };
-_Static_assert(sizeof(struct guest_msghdr32) == 28, "ARM32 msghdr layout");
+_Static_assert(sizeof(struct guest_msghdr32) == SR_G32_MSGHDR_SIZE &&
+               offsetof(struct guest_msghdr32, name) == SR_G32_MSGHDR_NAME &&
+               offsetof(struct guest_msghdr32, name_length) == SR_G32_MSGHDR_NAMELEN &&
+               offsetof(struct guest_msghdr32, vectors) == SR_G32_MSGHDR_IOV &&
+               offsetof(struct guest_msghdr32, vector_count) == SR_G32_MSGHDR_IOVLEN &&
+               offsetof(struct guest_msghdr32, control) == SR_G32_MSGHDR_CONTROL &&
+               offsetof(struct guest_msghdr32, control_length) == SR_G32_MSGHDR_CONTROLLEN &&
+               offsetof(struct guest_msghdr32, flags) == SR_G32_MSGHDR_FLAGS,
+               "ARM32 Bionic msghdr layout");
+
+/* Ancillary data: ARM32 cmsghdr is {u32 len, int level, int type} with 4-byte
+ * CMSG alignment; AArch64 uses a 64-bit cmsg_len and 8-byte alignment.
+ * Timestamp payloads carry time_t/long and change width; every other
+ * payload (fds, ucred, pktinfo, errors) is identical on both ABIs. */
+#define G32_CMSG_ALIGN(n) (((n) + (SR_G32_CMSG_ALIGN - 1U)) & ~(size_t)(SR_G32_CMSG_ALIGN - 1U))
+#ifndef SO_TIMESTAMPING
+#define SO_TIMESTAMPING 37
+#endif
+
+/* Number of 32-bit (time, fraction) pairs in a width-changing payload. */
+static size_t control_time_pairs(int level, int type) {
+    if (level != SOL_SOCKET) return 0;
+    if (type == SCM_TIMESTAMP || type == SCM_TIMESTAMPNS) return 1;
+    if (type == SO_TIMESTAMPING) return 3;
+    return 0;
+}
+
+static int control_to_host(const uint8_t *guest, uint32_t length,
+                           uint8_t **output, size_t *output_length) {
+    *output = NULL; *output_length = 0;
+    if (length == 0) return 0;
+    size_t capacity = (size_t)length * 2U + CMSG_SPACE(0);
+    uint8_t *host = calloc(1, capacity);
+    if (host == NULL) return ENOMEM;
+    size_t in = 0, out = 0;
+    while (in + SR_G32_CMSGHDR_SIZE <= length) {
+        uint32_t item_length; int32_t level, type;
+        memcpy(&item_length, guest + in + SR_G32_CMSGHDR_LEN, 4);
+        memcpy(&level, guest + in + SR_G32_CMSGHDR_LEVEL, 4);
+        memcpy(&type, guest + in + SR_G32_CMSGHDR_TYPE, 4);
+        if (item_length < SR_G32_CMSGHDR_SIZE || item_length > length - in) {
+            free(host); return EINVAL;
+        }
+        size_t payload = item_length - SR_G32_CMSGHDR_SIZE, pairs = control_time_pairs(level, type);
+        if (pairs != 0 && payload != pairs * 8U) { free(host); return EINVAL; }
+        size_t host_payload = pairs != 0 ? pairs * 16U : payload;
+        if (out + CMSG_SPACE(host_payload) > capacity) { free(host); return EINVAL; }
+        struct cmsghdr *item = (struct cmsghdr *)(void *)(host + out);
+        item->cmsg_len = CMSG_LEN(host_payload); item->cmsg_level = level; item->cmsg_type = type;
+        const uint8_t *data = guest + in + SR_G32_CMSGHDR_SIZE;
+        if (pairs == 0) memcpy(CMSG_DATA(item), data, payload);
+        else for (size_t index = 0; index < pairs * 2U; ++index) {
+            int32_t narrow; int64_t wide;
+            memcpy(&narrow, data + index * 4U, 4); wide = narrow;
+            memcpy(CMSG_DATA(item) + index * 8U, &wide, 8);
+        }
+        out += CMSG_SPACE(host_payload);
+        in += G32_CMSG_ALIGN(item_length);
+    }
+    *output = host; *output_length = out;
+    return 0;
+}
+
+/* Returns the guest bytes used; sets MSG_CTRUNC and closes any received
+ * descriptors that do not fit, exactly as the kernel does for a short buffer. */
+static uint32_t control_to_guest(struct msghdr *message, uint8_t *guest, uint32_t capacity) {
+    size_t out = 0;
+    if (message->msg_controllen == 0 || message->msg_control == NULL) return 0;
+    for (struct cmsghdr *item = CMSG_FIRSTHDR(message); item != NULL;
+         item = CMSG_NXTHDR(message, item)) {
+        if (item->cmsg_len < CMSG_LEN(0)) break;
+        size_t payload = item->cmsg_len - CMSG_LEN(0);
+        size_t pairs = control_time_pairs(item->cmsg_level, item->cmsg_type);
+        if (pairs != 0 && payload != pairs * 16U) pairs = 0;
+        size_t guest_payload = pairs != 0 ? pairs * 8U : payload;
+        size_t fit = capacity > out + SR_G32_CMSGHDR_SIZE ?
+            capacity - out - SR_G32_CMSGHDR_SIZE : 0;
+        if (guest_payload > fit) {
+            message->msg_flags |= MSG_CTRUNC;
+            if (item->cmsg_level == SOL_SOCKET && item->cmsg_type == SCM_RIGHTS) {
+                size_t keep = pairs == 0 ? fit / sizeof(int) : 0;
+                for (size_t index = keep; index < payload / sizeof(int); ++index) {
+                    int descriptor;
+                    memcpy(&descriptor, CMSG_DATA(item) + index * sizeof(int), sizeof(int));
+                    close(descriptor);
+                }
+                if (keep == 0) break;
+                guest_payload = keep * sizeof(int); payload = guest_payload;
+            } else break;
+        }
+        uint32_t item_length = (uint32_t)(SR_G32_CMSGHDR_SIZE + guest_payload);
+        int32_t level = item->cmsg_level, type = item->cmsg_type;
+        memcpy(guest + out + SR_G32_CMSGHDR_LEN, &item_length, 4);
+        memcpy(guest + out + SR_G32_CMSGHDR_LEVEL, &level, 4);
+        memcpy(guest + out + SR_G32_CMSGHDR_TYPE, &type, 4);
+        uint8_t *data = guest + out + SR_G32_CMSGHDR_SIZE;
+        if (pairs == 0) memcpy(data, CMSG_DATA(item), guest_payload);
+        else for (size_t index = 0; index < pairs * 2U; ++index) {
+            int64_t wide; memcpy(&wide, CMSG_DATA(item) + index * 8U, 8);
+            int32_t narrow = (int32_t)wide; memcpy(data + index * 4U, &narrow, 4);
+        }
+        out += G32_CMSG_ALIGN(item_length);
+        if (out > capacity) { out = capacity; break; }
+        if (message->msg_flags & MSG_CTRUNC) break;
+    }
+    return (uint32_t)out;
+}
 
 static void dispatch_message(struct sr_marshal_frame *frame, int receive) {
     struct guest_msghdr32 *guest = guest_span(frame, frame->core[1], sizeof(*guest), receive);
@@ -728,29 +878,44 @@ static void dispatch_message(struct sr_marshal_frame *frame, int receive) {
     struct iovec *vectors = marshal_iovecs(frame, input.vectors, input.vector_count, receive);
     void *name = input.name_length == 0 ? NULL :
         guest_span(frame, input.name, input.name_length, receive);
-    void *control = input.control_length == 0 ? NULL :
+    uint8_t *control = input.control_length == 0 ? NULL :
         guest_span(frame, input.control, input.control_length, receive);
     if (frame->status != 0) { free(vectors); return; }
+    uint8_t *host_control = NULL; size_t host_control_length = 0;
+    if (control != NULL) {
+        int status = receive ? 0 : control_to_host(control, input.control_length,
+                                                   &host_control, &host_control_length);
+        if (receive) {
+            host_control_length = (size_t)input.control_length * 2U + CMSG_SPACE(0);
+            host_control = calloc(1, host_control_length);
+            if (host_control == NULL) status = ENOMEM;
+        }
+        if (status != 0) {
+            free(vectors); syscall_result(frame, -1, status); return;
+        }
+    }
     struct msghdr message;
     memset(&message, 0, sizeof(message));
     message.msg_name = name; message.msg_namelen = (socklen_t)input.name_length;
     message.msg_iov = vectors; message.msg_iovlen = input.vector_count;
-    message.msg_control = control; message.msg_controllen = input.control_length;
+    message.msg_control = host_control; message.msg_controllen = host_control_length;
     message.msg_flags = input.flags;
     errno = 0;
     ssize_t result = receive ? SR_HOST_CALL(recvmsg)((int)frame->core[0], &message, (int)frame->core[2]) :
                                SR_HOST_CALL(sendmsg)((int)frame->core[0], &message, (int)frame->core[2]);
     int host_errno = sr_rt_capture_host_errno();
     if (receive && result >= 0) {
-        if (message.msg_namelen > UINT32_MAX || message.msg_controllen > UINT32_MAX) {
+        if (message.msg_namelen > UINT32_MAX) {
             result = -1; host_errno = EOVERFLOW;
         } else {
             input.name_length = (uint32_t)message.msg_namelen;
-            input.control_length = (uint32_t)message.msg_controllen;
+            input.control_length = control != NULL ?
+                control_to_guest(&message, control, input.control_length) : 0;
             input.flags = message.msg_flags;
             memcpy(guest, &input, sizeof(input));
         }
     }
+    free(host_control);
     free(vectors); syscall_result(frame, result, host_errno);
 }
 
@@ -874,6 +1039,1034 @@ union aligned_marshal_storage {
     uint8_t bytes[128];
 };
 
+/* Seed errno from guest TLS only after validating the complete output slot.
+ * Restore native-thread errno after the provider; successful libc calls may
+ * leave errno unchanged, so clearing it before a call loses guest state. */
+static int libc_errno_begin(struct sr_marshal_frame *frame, int *saved) {
+    if (frame->context == NULL || frame->context->errno_slot_address > UINT32_MAX) {
+        fail(frame, SR_TRAP_WINDOW_RANGE); return 0;
+    }
+    uint32_t at = (uint32_t)frame->context->errno_slot_address;
+    if (!at || !sr_hle_window_valid(frame->window, at, 4, false) ||
+        !sr_hle_window_valid(frame->window, at, 4, true)) {
+        fail(frame, SR_TRAP_WINDOW_RANGE); return 0;
+    }
+    int32_t guest_errno;
+    memcpy(&guest_errno, frame->window + at, 4);
+    *saved = errno; errno = guest_errno; return 1;
+}
+
+/* Bionic identifiers are part of the guest ABI, not portable host enum values.
+ * The four V7 model queries describe the translated ARM32 program itself. */
+static long process_sysconf(int32_t guest) {
+    switch (guest) {
+    case 0x89: return 1; /* _POSIX_V7_ILP32_OFF32 */
+    case 0x8a: case 0x8b: case 0x8c: return -1;
+    }
+    int native;
+    switch (guest) {
+#define X(name, value) case value: native = name; break;
+#include "sr_marshal_sysconf.inc"
+#undef X
+    default: errno = EINVAL; return -1;
+    }
+    long result = SR_HOST_CALL(sysconf)(native);
+    if (result < INT32_MIN || result > INT32_MAX) { errno = EOVERFLOW; return -1; }
+    return result;
+}
+
+/* Bionic LP32 sigset_t contains signals 1..32. Construct native sets with
+ * libc rather than exposing its ABI-dependent storage to the guest/provider. */
+static void dispatch_sigprocmask(struct sr_marshal_frame *frame) {
+    if (frame->status) return;
+    sigset_t input, output;
+    uint32_t bits = 0;
+    if (frame->core[1]) {
+        const void *source = guest_span(frame, frame->core[1], 4, 0);
+        if (frame->status) return;
+        memcpy(&bits, source, 4);
+    }
+    if (frame->core[2]) (void)guest_span(frame, frame->core[2], 4, 1);
+    if (frame->status) return;
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) return;
+    int seeded = errno;
+    sigemptyset(&input); sigemptyset(&output);
+    for (unsigned signal = 1; signal <= 32; ++signal)
+        if ((bits >> (signal - 1)) & 1U) sigaddset(&input, (int)signal);
+    errno = seeded;
+    int result = SR_HOST_CALL(sigprocmask)((int32_t)frame->core[0],
+        frame->core[1] ? &input : NULL, frame->core[2] ? &output : NULL);
+    int result_errno = errno;
+    if (result != 0 && result != -1) fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED);
+    void *destination = NULL;
+    if (!frame->status && result == 0 && frame->core[2]) {
+        bits = 0;
+        for (unsigned signal = 1; signal <= 32; ++signal)
+            if (sigismember(&output, (int)signal) == 1) bits |= UINT32_C(1) << (signal - 1);
+        destination = guest_span(frame, frame->core[2], 4, 1);
+    }
+    if (!frame->status) {
+        sr_rt_marshal_sync_errno(frame, result_errno);
+        if (!frame->status) {
+            if (destination) memcpy(destination, &bits, 4);
+            frame->result[0] = (uint32_t)result; frame->result[1] = 0;
+        }
+    }
+    errno = saved;
+}
+
+static void dispatch_bsd_signal(struct sr_marshal_frame *frame) {
+    if (frame->status) return;
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) return;
+    uint32_t previous;
+    int status = sr_hle_bsd_signal((int32_t)frame->core[0], frame->core[1], &previous);
+    int result_errno = errno;
+    if (status) fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED);
+    if (!frame->status) {
+        sr_rt_marshal_sync_errno(frame, result_errno);
+        if (!frame->status) { frame->result[0] = previous; frame->result[1] = 0; }
+    }
+    errno = saved;
+}
+
+static int socket_spans_overlap(uint32_t a, uint32_t an, uint32_t b, uint32_t bn) {
+    return an && bn && (uint64_t)a + an > b && (uint64_t)b + bn > a;
+}
+
+static char *libc_string_copy(struct sr_marshal_frame *frame, uint32_t guest) {
+    uint32_t length = 0;
+    while (length < MARSHAL_GRAPH_LIMIT) {
+        uint64_t at = (uint64_t)guest + length;
+        if (!guest || at > UINT32_MAX) break;
+        uint32_t span = SR_WINDOW_GRANULE - ((uint32_t)at & (SR_WINDOW_GRANULE - 1));
+        if (span > MARSHAL_GRAPH_LIMIT - length) span = MARSHAL_GRAPH_LIMIT - length;
+        const char *bytes = guest_span(frame, (uint32_t)at, span, 0);
+        if (frame->status) return NULL;
+        const char *end = memchr(bytes, 0, span);
+        if (end) {
+            uint32_t size = length + (uint32_t)(end - bytes) + 1;
+            char *name = malloc(size);
+            if (!name) break;
+            memcpy(name, frame->window + guest, size);
+            name[size - 1] = 0;
+            return name;
+        }
+        length += span;
+    }
+    fail(frame, SR_TRAP_WINDOW_RANGE); return NULL;
+}
+
+/* NetBSD namespace aliases: native FILE objects stay opaque. The line readers
+ * use public stdio operations when Android has no alias provider. Their graph
+ * budget includes skipped physical input, preventing an unbounded comment scan. */
+static int stdio_append(char **buffer, size_t *size, size_t *capacity,
+                        const void *bytes, size_t count) {
+    if (count > MARSHAL_GRAPH_LIMIT - 1U - *size) { errno = EOVERFLOW; return 0; }
+    size_t needed = *size + count + 1U;
+    if (needed > *capacity) {
+        size_t next = *capacity ? *capacity : 512U;
+        while (next < needed) next *= 2U;
+        if (next > MARSHAL_GRAPH_LIMIT) next = MARSHAL_GRAPH_LIMIT;
+        void *grown = realloc(*buffer, next);
+        if (!grown) { errno = ENOMEM; return 0; }
+        *buffer = grown; *capacity = next;
+    }
+    memcpy(*buffer + *size, bytes, count); *size += count;
+    (*buffer)[*size] = 0;
+    return 1;
+}
+
+static int stdio_escaped(const char *begin, const char *at, unsigned char escape) {
+    if (!escape) return 0;
+    unsigned odd = 0;
+    while (at > begin && (unsigned char)at[-1] == escape) { --at; odd ^= 1U; }
+    return (int)odd;
+}
+
+static char *stdio_parseln(FILE *file, size_t *length, size_t *line,
+                           const char *delimiters, int flags) {
+    const unsigned char defaults[3] = {'\\','\\','#'};
+    const unsigned char *d = delimiters ? (const unsigned char *)delimiters : defaults;
+    char *result = NULL, *physical = NULL;
+    size_t used = 0, capacity = 0, physical_capacity = 0, consumed = 0;
+    int again = 1;
+    while (again) {
+        again = 0;
+        if (line) ++*line;
+        size_t size = 0;
+        int ch;
+        while ((ch = getc_unlocked(file)) != EOF) {
+            if (++consumed > MARSHAL_GRAPH_LIMIT) { errno = EOVERFLOW; goto error; }
+            char byte = (char)ch;
+            if (!stdio_append(&physical, &size, &physical_capacity, &byte, 1)) goto error;
+            if (ch == '\n') break;
+        }
+        if (!size) break;
+        if (d[2]) {
+            for (size_t i = 0; i < size; ++i) {
+                if ((unsigned char)physical[i] == d[2] && !stdio_escaped(physical, physical+i, d[0])) {
+                    size = i; again = !size && !result; break;
+                }
+            }
+        }
+        if (size && physical[size-1] == '\n') --size;
+        if (size && d[1] && (unsigned char)physical[size-1] == d[1] &&
+            !stdio_escaped(physical, physical+size-1, d[0])) { --size; again = 1; }
+        if (!size && (again || result)) continue;
+        if (!stdio_append(&result, &used, &capacity, physical, size)) goto error;
+    }
+    free(physical);
+    if ((flags & 15) && d[0] && result && strchr(result, d[0])) {
+        size_t in = 0, out = 0;
+        while (result[in]) {
+            if ((unsigned char)result[in] != d[0]) { result[out++] = result[in++]; continue; }
+            if (!result[in+1]) break;
+            unsigned char next = (unsigned char)result[in+1];
+            int remove = ((next == d[2]) && (flags & 4)) ||
+                         ((next == d[1]) && (flags & 2)) ||
+                         ((next == d[0]) && (flags & 1)) ||
+                         ((next != d[2] && next != d[1] && next != d[0]) && (flags & 8));
+            if (!remove) result[out++] = result[in];
+            ++in; result[out++] = result[in++];
+        }
+        result[out] = 0; used = strlen(result);
+    }
+    if (length) *length = used;
+    return result;
+error:
+    free(physical); free(result); return NULL;
+}
+
+static wchar_t *stdio_wide_line(FILE *file, size_t *length) {
+    _Static_assert(sizeof(wchar_t) == 4, "guest/native wchar32 transport");
+    wchar_t *result = NULL;
+    size_t count = 0, capacity = 0;
+    (void)fwide(file, 1);
+    wint_t ch;
+    while ((ch = fgetwc(file)) != WEOF) {
+        if (count == MARSHAL_GRAPH_LIMIT / sizeof(wchar_t)) { errno = EOVERFLOW; goto error; }
+        if (count == capacity) {
+            size_t next = capacity + 512U;
+            void *grown = realloc(result, next * sizeof(wchar_t));
+            if (!grown) { errno = ENOMEM; goto error; }
+            result = grown; capacity = next;
+        }
+        result[count++] = (wchar_t)ch;
+        if (ch == L'\n') break;
+    }
+    *length = count;
+    if (count) return result;
+error:
+    *length = 0; free(result); return NULL;
+}
+
+static void dispatch_stdio_owned(struct sr_marshal_frame *frame, uint32_t operation) {
+    if (frame->status) return;
+    if (!frame->window || frame->window != sr_rt_window_base()) {
+        fail(frame, SR_TRAP_WINDOW_RANGE); return;
+    }
+    int saved = errno, seeded, result_errno;
+    uint32_t size_at = 0, line_at = 0, flags = 0, initial_line = 0;
+    char delimiters[3], *delimiter = NULL;
+    FILE *file = resolve_file(frame, frame->core[0]);
+    if (frame->status) { errno = saved; return; }
+    if (operation != SR_MARSHAL_OP_FILENO) {
+        size_at = frame->core[1];
+        if (operation == SR_MARSHAL_OP_FGETWLN && !size_at) fail(frame, SR_TRAP_WINDOW_RANGE);
+        if (size_at) (void)guest_span(frame, size_at, 4, 1);
+        if (operation == SR_MARSHAL_OP_FPARSELN) {
+            line_at = frame->core[2];
+            if (line_at) {
+                const void *input = guest_span(frame, line_at, 4, 0);
+                (void)guest_span(frame, line_at, 4, 1);
+                if (!frame->status) memcpy(&initial_line, input, 4);
+            }
+            if (frame->core[3]) {
+                const void *input = guest_span(frame, frame->core[3], 3, 0);
+                if (!frame->status) { memcpy(delimiters, input, 3); delimiter = delimiters; }
+            }
+            (void)frame_stack_u32(frame, 0, &flags);
+            if (size_at != line_at && socket_spans_overlap(size_at, size_at ? 4 : 0, line_at, line_at ? 4 : 0))
+                fail(frame, SR_TRAP_WINDOW_RANGE);
+        }
+    }
+    if (frame->status || !libc_errno_begin(frame, &seeded)) { errno = saved; return; }
+    result_errno = errno;
+    uint32_t error_at = (uint32_t)frame->context->errno_slot_address;
+    if (socket_spans_overlap(error_at, 4, size_at, size_at ? 4 : 0) ||
+        socket_spans_overlap(error_at, 4, line_at, line_at ? 4 : 0) ||
+        (frame->core[0] < SR_MARSHAL_HANDLE_MAGIC &&
+         (socket_spans_overlap(frame->core[0], SR_MARSHAL_FILE_BYTES, size_at, size_at ? 4 : 0) ||
+          socket_spans_overlap(frame->core[0], SR_MARSHAL_FILE_BYTES, line_at, line_at ? 4 : 0)))) {
+        fail(frame, SR_TRAP_WINDOW_RANGE); errno = saved; return;
+    }
+    size_t length = SIZE_MAX, line = initial_line;
+    size_t *native_size = size_at ? (size_at == line_at ? &line : &length) : NULL;
+    void *host = NULL;
+    int owns_host = 0;
+    uint32_t returned = 0, bytes = 0;
+    int size_changed = 0;
+    /* The native stream lock protects the provider's borrowed data through the
+     * snapshot. No runtime registry lock is held across a mod hook. */
+    flockfile(file);
+    errno = result_errno;
+    if (operation == SR_MARSHAL_OP_FILENO) {
+        int (*provider)(FILE *) = (int (*)(FILE *))sr_hle_import_target("_fileno", (void *)&fileno);
+        returned = (uint32_t)provider(file); result_errno = errno;
+    } else if (operation == SR_MARSHAL_OP_FGETWLN) {
+        wchar_t *(*provider)(FILE *, size_t *) = (wchar_t *(*)(FILE *, size_t *))
+            sr_hle_import_target("_fgetwln", (void *)&stdio_wide_line);
+        host = provider(file, &length); result_errno = errno;
+        owns_host = provider == &stdio_wide_line;
+        size_changed = 1;
+        if (length > MARSHAL_GRAPH_LIMIT / 4U || (!host && length)) fail(frame, SR_TRAP_WINDOW_RANGE);
+        else if (host && !length) fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED);
+        else if (host) bytes = (uint32_t)length * 4U;
+    } else {
+        char *(*provider)(FILE *, size_t *, size_t *, const char *, int) =
+            (char *(*)(FILE *, size_t *, size_t *, const char *, int))
+            sr_hle_import_target("_fparseln", (void *)&stdio_parseln);
+        host = provider(file, native_size, line_at ? &line : NULL, delimiter, (int32_t)flags);
+        result_errno = errno; owns_host = 1;
+        if (size_at == line_at && size_at) length = line;
+        size_changed = native_size && length != SIZE_MAX;
+        if (host) {
+            /* NULL size is legal: the source still returns owned C text. */
+            if (!native_size) length = strnlen(host, MARSHAL_GRAPH_LIMIT);
+            if (length >= MARSHAL_GRAPH_LIMIT || ((char *)host)[length]) fail(frame, SR_TRAP_WINDOW_RANGE);
+            else bytes = (uint32_t)length + 1U;
+        } else if (native_size && length != SIZE_MAX && length && size_at != line_at)
+            fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED);
+    }
+    /* Hooks may revoke guest mappings. Revalidate every output before copying
+     * any native result, including guest errno and the FILE status view. */
+    if (!frame->status) {
+        if (size_at) (void)guest_span(frame, size_at, 4, 1);
+        if (line_at) (void)guest_span(frame, line_at, 4, 1);
+        (void)guest_span(frame, error_at, 4, 1);
+    }
+    if (!frame->status) sr_rt_marshal_file_sync(frame, frame->core[0]);
+    if (!frame->status && host) {
+        errno = result_errno;
+        returned = operation == SR_MARSHAL_OP_FGETWLN ?
+            sr_rt_marshal_file_line_reserve(frame, file, bytes) : sr_rt_heap_malloc(bytes);
+        if (!returned) {
+            result_errno = errno == EMFILE ? EMFILE : ENOMEM;
+            if (operation == SR_MARSHAL_OP_FGETWLN) length = 0;
+        }
+        else if (!guest_span(frame, returned, bytes, 1) ||
+                 socket_spans_overlap(returned, bytes, size_at, size_at ? 4 : 0) ||
+                 socket_spans_overlap(returned, bytes, line_at, line_at ? 4 : 0) ||
+                 socket_spans_overlap(returned, bytes, error_at, 4)) {
+            fail(frame, SR_TRAP_WINDOW_RANGE);
+            if (operation == SR_MARSHAL_OP_FPARSELN) sr_rt_heap_free(returned);
+            returned = 0;
+        } else memmove(frame->window + returned, host, bytes);
+    }
+    if (owns_host) free(host);
+    funlockfile(file);
+    if (!frame->status) {
+        if (line_at) put_u32(frame->window + line_at, (uint32_t)line);
+        if (size_changed && (returned || !host || operation == SR_MARSHAL_OP_FGETWLN)) put_u32(frame->window + size_at, (uint32_t)length);
+        frame->result[0] = returned; frame->result[1] = 0;
+        sr_rt_marshal_sync_errno(frame, result_errno);
+    }
+    errno = saved;
+}
+
+/* glibc's __assert has a different argument order. Android always uses the
+ * public Bionic provider; standalone Linux consumers retain Bionic's diagnostic
+ * and process termination without calling the incompatible glibc symbol. */
+#if !defined(__ANDROID__)
+static void platform_assert(const char *file, int line, const char *expression) {
+    fprintf(stderr, "%s:%d: assertion \"%s\" failed\n", file, line, expression);
+    abort();
+}
+#endif
+
+static void dispatch_assert(struct sr_marshal_frame *frame) {
+    if (frame->status) return;
+    int saved = errno;
+    if (!frame->window || frame->window != sr_rt_window_base()) {
+        fail(frame, SR_TRAP_WINDOW_RANGE);
+        errno = saved;
+        return;
+    }
+    char *file = libc_string_copy(frame, frame->core[0]);
+    char *expression = frame->status ? NULL : libc_string_copy(frame, frame->core[2]);
+    if (!frame->status) {
+#if defined(__ANDROID__)
+        void *fallback = (void *)&__assert;
+#else
+        void *fallback = (void *)&platform_assert;
+#endif
+        /* Keep the call type returning so a broken mod hook cannot turn the
+         * noreturn declaration into compiler-unreachable cleanup/trap code. */
+        void (*terminate)(const char *, int, const char *) =
+            (void (*)(const char *, int, const char *))sr_hle_import_target("__assert", fallback);
+        errno = saved;
+        terminate(file, (int32_t)frame->core[1], expression);
+        fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED);
+    }
+    free(expression); free(file);
+    errno = saved;
+}
+
+/* Process-owned calendar results. Only metadata/publication is locked: native
+ * GOT hooks may recursively enter any time adapter without a runtime lock. */
+struct time_zone_entry { uint32_t guest, size; char text[]; };
+static struct {
+    uint8_t *window;
+    uint32_t result, count, bytes;
+    struct time_zone_entry *zones[MARSHAL_GRAPH_ITEMS];
+} time_storage;
+static pthread_mutex_t time_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void sr_marshal_time_reset(void) {
+    pthread_mutex_lock(&time_lock);
+    uint8_t *window = time_storage.window;
+    uint32_t result = time_storage.result, count = time_storage.count;
+    struct time_zone_entry *zones[MARSHAL_GRAPH_ITEMS];
+    memcpy(zones, time_storage.zones, count * sizeof(*zones));
+    memset(&time_storage, 0, sizeof(time_storage));
+    pthread_mutex_unlock(&time_lock);
+    /* Quiescent reset never frees addresses in a replacement runtime window. */
+    int saved = errno;
+    int same_window = window && window == sr_rt_window_base();
+    if (same_window && result) sr_rt_heap_free(result);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (same_window) sr_rt_heap_free(zones[i]->guest);
+        free(zones[i]);
+    }
+    errno = saved;
+}
+
+/* Caller holds time_lock. The sorted index bounds lookup work even when mods
+ * provide many distinct zone names. Interned strings live until process reset. */
+static int time_zone_guest(struct sr_marshal_frame *frame, const char *zone, uint32_t *guest) {
+    *guest = 0;
+    if (!zone) return 0;
+    size_t length;
+    if (bounded_length(zone, &length)) return EOVERFLOW;
+    uint32_t low = 0, high = time_storage.count;
+    while (low < high) {
+        uint32_t mid = low + (high - low) / 2;
+        int order = strcmp(time_storage.zones[mid]->text, zone);
+        if (order < 0) low = mid + 1; else high = mid;
+    }
+    if (low < time_storage.count && !strcmp(time_storage.zones[low]->text, zone)) {
+        struct time_zone_entry *entry = time_storage.zones[low];
+        (void)guest_span(frame, entry->guest, entry->size, 0);
+        if (!frame->status && memcmp(frame->window + entry->guest, entry->text, entry->size))
+            fail(frame, SR_TRAP_WINDOW_RANGE);
+        *guest = entry->guest; return 0;
+    }
+    if (time_storage.count == MARSHAL_GRAPH_ITEMS ||
+        length > MARSHAL_GRAPH_LIMIT - time_storage.bytes) return EOVERFLOW;
+    struct time_zone_entry *entry = malloc(sizeof(*entry) + length);
+    if (!entry) return ENOMEM;
+    memcpy(entry->text, zone, length);
+    entry->size = (uint32_t)length; entry->guest = sr_rt_heap_malloc(length);
+    if (!entry->guest) { free(entry); return ENOMEM; }
+    uint8_t *out = guest_span(frame, entry->guest, entry->size, 1);
+    (void)guest_span(frame, entry->guest, entry->size, 0);
+    if (frame->status) { sr_rt_heap_free(entry->guest); free(entry); return 0; }
+    memcpy(out, entry->text, length);
+    memmove(time_storage.zones + low + 1, time_storage.zones + low,
+            (time_storage.count - low) * sizeof(entry));
+    time_storage.zones[low] = entry; ++time_storage.count;
+    time_storage.bytes += entry->size; *guest = entry->guest;
+    return 0;
+}
+
+static void time_tm_in(const uint8_t input[44], struct tm *native) {
+    int32_t v[11]; memcpy(v, input, 44);
+    *native = (struct tm){.tm_sec=v[0], .tm_min=v[1], .tm_hour=v[2],
+        .tm_mday=v[3], .tm_mon=v[4], .tm_year=v[5], .tm_wday=v[6],
+        .tm_yday=v[7], .tm_isdst=v[8], .tm_gmtoff=v[9], .tm_zone=NULL};
+    /* mktime ignores tm_zone; an uninitialized guest pointer is not an input. */
+}
+
+static int time_tm_out(struct sr_marshal_frame *frame, const struct tm *native,
+                        uint8_t output[44]) {
+    _Static_assert(sizeof(int) == 4, "native calendar integer width");
+    if (native->tm_gmtoff < INT32_MIN || native->tm_gmtoff > INT32_MAX) return EOVERFLOW;
+    uint32_t zone;
+    int error = time_zone_guest(frame, native->tm_zone, &zone);
+    if (error || frame->status) return error;
+    int32_t v[10] = {native->tm_sec, native->tm_min, native->tm_hour,
+        native->tm_mday, native->tm_mon, native->tm_year, native->tm_wday,
+        native->tm_yday, native->tm_isdst, (int32_t)native->tm_gmtoff};
+    memcpy(output, v, 40); put_u32(output + 40, zone); return 0;
+}
+
+static void dispatch_time_record(struct sr_marshal_frame *frame, uint32_t operation) {
+    int saved = errno, ignored, result_errno = 0, error = 0;
+    int converting = operation != SR_MARSHAL_OP_MKTIME;
+    int borrowed = operation == SR_MARSHAL_OP_GMTIME || operation == SR_MARSHAL_OP_LOCALTIME;
+    uint32_t destination = converting ? (borrowed ? 0 : frame->core[1]) : frame->core[0];
+    uint8_t input[44], output[44];
+    struct tm native = {0}; time_t seconds = 0, result_time = -1;
+    uint32_t result = converting ? 0 : UINT32_MAX;
+    uint8_t *source = guest_span(frame, frame->core[0], converting ? 4 : 44, 0);
+    if (frame->status) goto done;
+    memcpy(input, source, converting ? 4 : 44);
+    if (converting) { int32_t value; memcpy(&value, input, 4); seconds = value; }
+    else time_tm_in(input, &native);
+    if (!borrowed) (void)guest_span(frame, destination, 44, 1);
+    if (frame->status || !libc_errno_begin(frame, &ignored)) goto done;
+    int seeded = errno;
+    uint32_t error_at = (uint32_t)frame->context->errno_slot_address;
+    pthread_mutex_lock(&time_lock);
+    if (time_storage.window && time_storage.window != frame->window)
+        fail(frame, SR_TRAP_WINDOW_RANGE);
+    if (!frame->status) {
+        time_storage.window = frame->window;
+        if (borrowed && !time_storage.result) time_storage.result = sr_rt_heap_malloc(44);
+        if (borrowed) {
+            destination = time_storage.result;
+            if (!destination) error = ENOMEM;
+            else (void)guest_span(frame, destination, 44, 1);
+        }
+    }
+    pthread_mutex_unlock(&time_lock);
+    if (frame->status) goto done;
+    if (socket_spans_overlap(destination, 44, error_at, 4)) {
+        fail(frame, SR_TRAP_WINDOW_RANGE); goto done;
+    }
+    if (!error) {
+        errno = seeded;
+        struct tm *returned = NULL;
+        switch (operation) {
+        case SR_MARSHAL_OP_GMTIME: returned = SR_HOST_CALL(gmtime)(&seconds); break;
+        case SR_MARSHAL_OP_LOCALTIME: returned = SR_HOST_CALL(localtime)(&seconds); break;
+        case SR_MARSHAL_OP_LOCALTIME_R: returned = SR_HOST_CALL(localtime_r)(&seconds, &native); break;
+        case SR_MARSHAL_OP_MKTIME: result_time = SR_HOST_CALL(mktime)(&native); break;
+        }
+        result_errno = errno;
+        if (!converting) {
+            /* Retained Bionic explicitly labels every -1 as EOVERFLOW. */
+            if (result_time < INT32_MIN || result_time > INT32_MAX || result_time == (time_t)-1)
+                error = EOVERFLOW;
+            else result = (uint32_t)(int32_t)result_time;
+        } else if (returned) {
+            if (!borrowed && returned != &native) { fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); goto done; }
+            native = *returned; result = destination;
+        }
+        if (!error && (!converting || result)) {
+            pthread_mutex_lock(&time_lock);
+            error = time_tm_out(frame, &native, output);
+            if (!error && !frame->status) {
+                (void)guest_span(frame, destination, 44, 1);
+                (void)guest_span(frame, error_at, 4, 0);
+                (void)guest_span(frame, error_at, 4, 1);
+                if (!frame->status) memcpy(frame->window + destination, output, 44);
+            }
+            pthread_mutex_unlock(&time_lock);
+        }
+    }
+    if (error) { result = converting ? 0 : UINT32_MAX; result_errno = error; }
+    (void)guest_span(frame, error_at, 4, 0);
+    (void)guest_span(frame, error_at, 4, 1);
+    if (!frame->status) {
+        frame->result[0] = result; frame->result[1] = 0;
+        sr_rt_marshal_sync_errno(frame, result_errno);
+    }
+done:
+    errno = saved;
+}
+
+static void dispatch_utimes(struct sr_marshal_frame *frame) {
+    int saved = errno, ignored;
+    char *path = libc_string_copy(frame, frame->core[0]);
+    struct timeval values[2];
+    if (!frame->status && frame->core[1]) {
+        const uint8_t *input = guest_span(frame, frame->core[1], 16, 0);
+        if (!frame->status) {
+            int32_t words[4]; memcpy(words, input, 16);
+            values[0] = (struct timeval){words[0], words[1]};
+            values[1] = (struct timeval){words[2], words[3]};
+        }
+    }
+    if (frame->status || !libc_errno_begin(frame, &ignored)) goto done;
+    int result = SR_HOST_CALL(utimes)(path, frame->core[1] ? values : NULL);
+    int result_errno = errno;
+    uint32_t error_at = (uint32_t)frame->context->errno_slot_address;
+    (void)guest_span(frame, error_at, 4, 0);
+    (void)guest_span(frame, error_at, 4, 1);
+    if (!frame->status) {
+        frame->result[0] = (uint32_t)result; frame->result[1] = 0;
+        sr_rt_marshal_sync_errno(frame, result_errno);
+    }
+done:
+    free(path); errno = saved;
+}
+
+static void dispatch_system_property(struct sr_marshal_frame *frame) {
+    enum { VALUE_CAPACITY = 92 };
+#if defined(__ANDROID__)
+    _Static_assert(PROP_VALUE_MAX == VALUE_CAPACITY, "public property buffer capacity");
+#endif
+    int saved = errno;
+    char *name = NULL;
+    uint8_t *destination = guest_span(frame, frame->core[1], VALUE_CAPACITY, 1);
+    if (frame->status) goto done;
+    name = libc_string_copy(frame, frame->core[0]);
+    if (frame->status) goto done;
+    __typeof__(&__system_property_get) provider = SR_HOST_CALL(__system_property_get);
+    if (!provider) { fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); goto done; }
+    char value[VALUE_CAPACITY];
+    memset(value, 0xa5, sizeof(value));
+    errno = saved;
+    int result = provider(name, value);
+    if (result < 0 || result >= VALUE_CAPACITY ||
+        memchr(value, 0, sizeof(value)) != value + result) {
+        fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); goto done;
+    }
+    /* A nested hook may revoke the output. Publish only after checking the
+     * original full capacity again, even when the returned string is empty. */
+    (void)guest_span(frame, frame->core[1], VALUE_CAPACITY, 1);
+    if (frame->status) goto done;
+    memcpy(destination, value, (size_t)result + 1);
+    frame->result[0] = (uint32_t)result; frame->result[1] = 0;
+done:
+    free(name); errno = saved;
+}
+
+/* The ARM public sysinfo record differs from the LP64 native object. Match
+ * Linux compat memory-unit scaling, then reject every narrowing that would
+ * otherwise wrap. Padding is initialized separately from provider storage. */
+static int system_info_out(const struct sysinfo *s, uint8_t output[64]) {
+    uint64_t memory[] = {s->totalram, s->freeram, s->sharedram, s->bufferram,
+                         s->totalswap, s->freeswap, s->totalhigh, s->freehigh};
+    uint32_t unit = s->mem_unit;
+    unsigned shift = 0;
+    if (!unit || s->uptime < INT32_MIN || s->uptime > INT32_MAX ||
+        s->loads[0] > UINT32_MAX || s->loads[1] > UINT32_MAX || s->loads[2] > UINT32_MAX)
+        return EOVERFLOW;
+    if (s->totalram > UINT32_MAX || s->totalswap > UINT32_MAX) {
+        /* PAGE_SIZE is a native ABI fact, not a guest capability hook. */
+        long page = sysconf(_SC_PAGESIZE);
+        if (page <= 0 || (uint64_t)page > UINT32_MAX) return EOVERFLOW;
+        while (unit < (uint32_t)page) {
+            if (unit > UINT32_MAX / 2U) return EOVERFLOW;
+            unit *= 2U; ++shift;
+        }
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        memory[i] >>= shift;
+        if (memory[i] > UINT32_MAX) return EOVERFLOW;
+    }
+    memset(output, 0, 64);
+    put_u32(output, (uint32_t)s->uptime);
+    for (unsigned i = 0; i < 3; ++i) put_u32(output + 4 + i * 4, (uint32_t)s->loads[i]);
+    for (unsigned i = 0; i < 6; ++i) put_u32(output + 16 + i * 4, (uint32_t)memory[i]);
+    uint16_t processes = s->procs;
+    memcpy(output + 40, &processes, sizeof(processes));
+    put_u32(output + 44, (uint32_t)memory[6]);
+    put_u32(output + 48, (uint32_t)memory[7]);
+    put_u32(output + 52, unit);
+    return 0;
+}
+
+static int system_name_out(const struct utsname *s, uint8_t output[390]) {
+    const char *fields[] = {s->sysname, s->nodename, s->release,
+                            s->version, s->machine, s->domainname};
+    _Static_assert(sizeof(s->sysname) == 65 && sizeof(s->nodename) == 65 &&
+                   sizeof(s->release) == 65 && sizeof(s->version) == 65 &&
+                   sizeof(s->machine) == 65 && sizeof(s->domainname) == 65,
+                   "native utsname field widths");
+    for (unsigned i = 0; i < 6; ++i) {
+        if (!memchr(fields[i], 0, 65)) return EIO;
+        memcpy(output + i * 65, fields[i], 65);
+    }
+    return 0;
+}
+
+static void dispatch_system_record(struct sr_marshal_frame *frame, uint32_t operation) {
+    uint32_t size = operation == SR_MARSHAL_OP_SYSINFO ? 64 : 390;
+    uint8_t *destination = guest_span(frame, frame->core[0], size, 1);
+    if (frame->status) return;
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) return;
+    uint32_t error_at = (uint32_t)frame->context->errno_slot_address;
+    if (socket_spans_overlap(frame->core[0], size, error_at, 4)) {
+        errno = saved; fail(frame, SR_TRAP_WINDOW_RANGE); return;
+    }
+    uint8_t output[390];
+    int result, error = 0;
+    if (operation == SR_MARSHAL_OP_SYSINFO) {
+        struct sysinfo native = {0};
+        result = SR_HOST_CALL(sysinfo)(&native);
+        int captured = errno;
+        if (result == 0) error = system_info_out(&native, output);
+        errno = captured;
+    } else {
+        struct utsname native = {0};
+        result = SR_HOST_CALL(uname)(&native);
+        int captured = errno;
+        if (result == 0) error = system_name_out(&native, output);
+        errno = captured;
+    }
+    int result_errno = error ? error : errno;
+    if (error) result = -1;
+    errno = saved;
+    /* Hooks can revoke mappings during nested runtime calls. Validate all
+     * publications before copying even the first output byte. */
+    if (result == 0) (void)guest_span(frame, frame->core[0], size, 1);
+    (void)guest_span(frame, error_at, 4, 0);
+    (void)guest_span(frame, error_at, 4, 1);
+    if (frame->status) return;
+    if (result == 0) memcpy(destination, output, size);
+    frame->result[0] = (uint32_t)result; frame->result[1] = 0;
+    sr_rt_marshal_sync_errno(frame, result_errno);
+}
+
+static void dispatch_socket_payload(struct sr_marshal_frame *frame, int receive) {
+    _Static_assert(sizeof(socklen_t) == 4, "socket length ABI");
+    uint32_t address_guest, length_arg, address_capacity = 0;
+    uint32_t capacity = frame->core[2];
+    if (frame_stack_u32(frame, 0, &address_guest) ||
+        frame_stack_u32(frame, 1, &length_arg)) return;
+    if (capacity > MARSHAL_GRAPH_LIMIT) { fail(frame, SR_TRAP_WINDOW_RANGE); return; }
+    void *payload_guest = capacity ? guest_span(frame, frame->core[1], capacity, receive) : NULL;
+    void *address_out = NULL, *length_out = NULL;
+    if (address_guest) {
+        if (receive && length_arg) {
+            length_out = guest_span(frame, length_arg, 4, 0);
+            (void)guest_span(frame, length_arg, 4, 1);
+            if (frame->status) return;
+            memcpy(&address_capacity, length_out, 4);
+        } else if (!receive) address_capacity = length_arg;
+        if (address_capacity > MARSHAL_GRAPH_LIMIT) { fail(frame, SR_TRAP_WINDOW_RANGE); return; }
+        if (address_capacity) address_out = guest_span(frame, address_guest, address_capacity, receive);
+    }
+    if (frame->status) return;
+    /* Kernel receive order can change a later capacity when guest outputs
+     * alias. Reject that shape before effects rather than invent semantics. */
+    if (receive && (socket_spans_overlap(frame->core[1], capacity, address_guest, address_capacity) ||
+        (length_out && (socket_spans_overlap(frame->core[1], capacity, length_arg, 4) ||
+                       socket_spans_overlap(address_guest, address_capacity, length_arg, 4))))) {
+        fail(frame, SR_TRAP_WINDOW_RANGE); return;
+    }
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) return;
+    int seeded = errno;
+    uint8_t empty_payload = 0;
+    union aligned_marshal_storage empty_address = {0};
+    void *payload = capacity ? calloc(1, capacity) : (frame->core[1] ? &empty_payload : NULL);
+    void *address = address_capacity ? calloc(1, address_capacity) :
+                    (address_guest ? &empty_address : NULL);
+    ssize_t result = -1;
+    int result_errno = ENOMEM;
+    if ((capacity && !payload) || (address_capacity && !address)) goto done;
+    if (!receive) {
+        if (capacity) memcpy(payload, payload_guest, capacity);
+        if (address_capacity) memcpy(address, address_out, address_capacity);
+    }
+    socklen_t length = address_capacity;
+    errno = seeded;
+    result = receive ? SR_HOST_CALL(recvfrom)((int32_t)frame->core[0], payload, (size_t)capacity,
+        (int32_t)frame->core[3], address, length_out ? &length : NULL) :
+        SR_HOST_CALL(sendto)((int32_t)frame->core[0], payload, (size_t)capacity,
+        (int32_t)frame->core[3], address, (socklen_t)length_arg);
+    result_errno = errno;
+    if (result < -1 || result > INT32_MAX) { result = -1; result_errno = EOVERFLOW; }
+    if (receive && result >= 0) {
+        /* Hooks may reenter the runtime: check every output again before the
+         * first publication, retaining all staged bytes if a mapping changed. */
+        if (capacity) (void)guest_span(frame, frame->core[1], capacity, 1);
+        if (address_capacity) (void)guest_span(frame, address_guest, address_capacity, 1);
+        if (length_out) (void)guest_span(frame, length_arg, 4, 1);
+        if (!frame->status) {
+            size_t copied = (size_t)result < capacity ? (size_t)result : capacity;
+            if (copied) memcpy(payload_guest, payload, copied);
+            copied = length < address_capacity ? length : address_capacity;
+            if (copied) memcpy(address_out, address, copied);
+            if (length_out) memcpy(length_out, &length, 4);
+        }
+    }
+done:
+    if (capacity) free(payload);
+    if (address_capacity) free(address);
+    frame->result[0] = (uint32_t)result; frame->result[1] = 0;
+    if (!frame->status) sr_rt_marshal_sync_errno(frame, result_errno);
+    errno = saved;
+}
+
+static void dispatch_process(struct sr_marshal_frame *frame, uint32_t operation) {
+    _Static_assert(sizeof(pid_t) == 4, "native pid ABI");
+    if (operation == SR_MARSHAL_OP_PROCESS_EXIT) {
+        int saved = errno;
+        /* Strip noreturn from the provider pointer: a broken mod hook must trap
+         * if it returns, rather than falling through compiler-unreachable code. */
+        void (*terminate)(int) = (void (*)(int))SR_HOST_CALL(_exit);
+        terminate((int32_t)frame->core[0]);
+        errno = saved;
+        fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return;
+    }
+    char *destination = NULL;
+    uint32_t capacity = frame->core[1];
+    if (operation == SR_MARSHAL_OP_GETHOSTNAME) {
+        if (capacity > RETURN_STRING_LIMIT) { fail(frame, SR_TRAP_WINDOW_RANGE); return; }
+        if (capacity) destination = guest_span(frame, frame->core[0], capacity, 1);
+    }
+    if (frame->status) return;
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) return;
+    int result_errno = errno;
+    long result;
+    switch (operation) {
+    case SR_MARSHAL_OP_GETPID:
+        result = SR_HOST_CALL(getpid)(); break;
+    case SR_MARSHAL_OP_ISATTY: result = SR_HOST_CALL(isatty)((int32_t)frame->core[0]); break;
+    case SR_MARSHAL_OP_SCHED_YIELD: result = SR_HOST_CALL(sched_yield)(); break;
+    case SR_MARSHAL_OP_PAUSE: result = SR_HOST_CALL(pause)(); break;
+    case SR_MARSHAL_OP_SYSCONF: result = process_sysconf((int32_t)frame->core[0]); break;
+    case SR_MARSHAL_OP_GETHOSTNAME: {
+        char *buffer = capacity ? calloc(1, capacity) : NULL;
+        if (capacity && !buffer) { result = -1; errno = ENOMEM; break; }
+        errno = result_errno;
+        result = SR_HOST_CALL(gethostname)(buffer, (size_t)capacity);
+        int captured = errno;
+        if (result == 0 && capacity) {
+            size_t length = strnlen(buffer, capacity);
+            if (length == capacity) { result = -1; captured = EIO; }
+            else memcpy(destination, buffer, length + 1);
+        } else if (result == 0) { result = -1; captured = EIO; }
+        free(buffer); errno = captured; break;
+    }
+    default: errno = saved; fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return;
+    }
+    result_errno = errno;
+    errno = saved;
+    frame->result[0] = (uint32_t)result; frame->result[1] = 0;
+    sr_rt_marshal_sync_errno(frame, result_errno);
+}
+
+/* A DIR owns exactly one borrowed guest snapshot. The handle table owns the
+ * state, and this lock pins it while resolving/reserving an operation. Native
+ * calls run outside both locks so hooks may enter a different stream. POSIX
+ * requires callers to synchronize operations on the same stream; reject such
+ * overlap, including hook reentry, instead of racing native destruction. */
+#define DIRECTORY_ENTRY_BYTES 280U
+struct directory_state {
+    DIR *host;
+    uint8_t *window;
+    uint32_t guest;
+    int busy;
+};
+static pthread_mutex_t directory_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void directory_cleanup(void *unused, void *host) {
+    (void)unused;
+    int saved = errno;
+    struct directory_state *state = host;
+    /* Reset runs only before runtime publication / at quiescence. Normal close
+     * clears host first because even a failed Bionic closedir destroys DIR. */
+    /* The token is already retired. Explicit close owns the busy reservation;
+     * reset requires quiescence. Keep native destruction outside our locks so
+     * a patched destructor may enter other runtime services. */
+    if (state->host != NULL) (void)closedir(state->host);
+    sr_rt_heap_free(state->guest);
+    free(state);
+    errno = saved;
+}
+
+static void dispatch_directory(struct sr_marshal_frame *frame, uint32_t operation) {
+    if (frame->window != sr_rt_window_base()) { fail(frame, SR_TRAP_WINDOW_RANGE); return; }
+    const char *path = NULL;
+    if (operation == SR_MARSHAL_OP_OPENDIR) {
+        if (!frame->core[0]) { fail(frame, SR_TRAP_WINDOW_RANGE); return; }
+        path = sr_rt_marshal_guest_pointer(frame, frame->core[0], 0, 1);
+    }
+    if (frame->status) return;
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) return;
+    int result_errno = errno;
+    frame->result[0] = operation == SR_MARSHAL_OP_CLOSEDIR ? UINT32_MAX : 0;
+    frame->result[1] = 0;
+    struct directory_state *state;
+    uint32_t token = frame->core[0];
+    if (operation == SR_MARSHAL_OP_OPENDIR) {
+        state = calloc(1, sizeof(*state));
+        if (!state) { result_errno = ENOMEM; goto done; }
+        state->window = frame->window;
+        state->guest = sr_rt_heap_malloc(DIRECTORY_ENTRY_BYTES);
+        if (!state->guest) { free(state); result_errno = ENOMEM; goto done; }
+        if (!guest_span(frame, state->guest, DIRECTORY_ENTRY_BYTES, 1)) {
+            directory_cleanup(NULL, state); goto done;
+        }
+        token = sr_marshal_handle_create_managed(state, SR_HANDLE_DIR,
+            SR_LIFETIME_OWNED, directory_cleanup, NULL);
+        if (!token) { directory_cleanup(NULL, state); result_errno = EMFILE; goto done; }
+        /* Allocation/runtime helpers must not change the provider's errno seed. */
+        errno = result_errno;
+        state->host = SR_HOST_CALL(opendir)(path);
+        result_errno = errno;
+        if (state->host == NULL) (void)sr_marshal_handle_release(token, SR_HANDLE_DIR);
+        else frame->result[0] = token;
+        goto done;
+    }
+    pthread_mutex_lock(&directory_lock);
+    state = sr_marshal_handle_resolve(token, SR_HANDLE_DIR);
+    if (!state || state->window != frame->window || state->busy) {
+        pthread_mutex_unlock(&directory_lock);
+        fail(frame, SR_TRAP_HANDLE_INVALID); goto done;
+    }
+    if (operation == SR_MARSHAL_OP_READDIR &&
+        !guest_span(frame, state->guest, DIRECTORY_ENTRY_BYTES, 1)) {
+        pthread_mutex_unlock(&directory_lock); goto done;
+    }
+    state->busy = 1;
+    pthread_mutex_unlock(&directory_lock);
+    errno = result_errno;
+    if (operation == SR_MARSHAL_OP_CLOSEDIR) {
+        int result = SR_HOST_CALL(closedir)(state->host);
+        result_errno = errno;
+        state->host = NULL;
+        frame->result[0] = (uint32_t)result;
+        (void)sr_marshal_handle_release(token, SR_HANDLE_DIR);
+    } else {
+        struct dirent *entry = SR_HOST_CALL(readdir)(state->host);
+        result_errno = errno;
+        if (entry != NULL) {
+            /* Read only within the native provider's declared record. Kernel
+             * records can be shorter than sizeof(struct dirent). */
+            size_t prefix = offsetof(struct dirent, d_name);
+            size_t available = entry->d_reclen > prefix ? entry->d_reclen - prefix : 0;
+            if (available > sizeof(entry->d_name)) available = sizeof(entry->d_name);
+            size_t length = strnlen(entry->d_name, available);
+            if (!available || length == available) result_errno = EIO;
+            else {
+                uint8_t bytes[DIRECTORY_ENTRY_BYTES] = {0};
+                uint64_t inode = entry->d_ino;
+                int64_t offset = entry->d_off;
+                memcpy(bytes, &inode, 8); memcpy(bytes + 8, &offset, 8);
+                memcpy(bytes + 16, &entry->d_reclen, 2);
+                bytes[18] = entry->d_type;
+                memcpy(bytes + 19, entry->d_name, length + 1);
+                memcpy(frame->window + state->guest, bytes, sizeof(bytes));
+                frame->result[0] = state->guest;
+            }
+        }
+        pthread_mutex_lock(&directory_lock);
+        state->busy = 0;
+        pthread_mutex_unlock(&directory_lock);
+    }
+done:
+    errno = saved;
+    if (!frame->status) sr_rt_marshal_sync_errno(frame, result_errno);
+}
+
+/* ARM Bionic stat is the 104-byte stat64 layout, even though off_t arguments
+ * are signed32. Serialize actual native fields: the existing generic stat32
+ * family describes an older wire view, not the native C struct on every host.
+ * The legacy inode word intentionally contains only the low32 inode bits.
+ * Convert locally so overflow never publishes a partially converted object. */
+static int filesystem_stat_out(const struct stat *s, uint8_t output[SR_G32_STAT_SIZE]) {
+    _Static_assert(sizeof(s->st_nlink) <= 4 && sizeof(s->st_uid) <= 4 &&
+                   sizeof(s->st_gid) <= 4 && sizeof(s->st_mode) <= 4,
+                   "AArch64 native stat scalar widths");
+    if (s->st_blksize < 0 || (uint64_t)s->st_blksize > UINT32_MAX || s->st_blocks < 0 ||
+        s->st_atim.tv_sec < INT32_MIN || s->st_atim.tv_sec > INT32_MAX ||
+        s->st_mtim.tv_sec < INT32_MIN || s->st_mtim.tv_sec > INT32_MAX ||
+        s->st_ctim.tv_sec < INT32_MIN || s->st_ctim.tv_sec > INT32_MAX ||
+        s->st_atim.tv_nsec < 0 || s->st_atim.tv_nsec > INT32_MAX ||
+        s->st_mtim.tv_nsec < 0 || s->st_mtim.tv_nsec > INT32_MAX ||
+        s->st_ctim.tv_nsec < 0 || s->st_ctim.tv_nsec > INT32_MAX) return EOVERFLOW;
+    memset(output, 0, SR_G32_STAT_SIZE);
+#define STAT_WORD(at, value) put_u32(output + (at), (uint32_t)(value))
+#define STAT_QUAD(at, value) do { uint64_t bits = (uint64_t)(value); \
+    memcpy(output + (at), &bits, 8); } while (0)
+    STAT_QUAD(SR_G32_STAT_DEV, s->st_dev); STAT_WORD(SR_G32_STAT_LEGACY_INO, s->st_ino);
+    STAT_WORD(SR_G32_STAT_MODE, s->st_mode); STAT_WORD(SR_G32_STAT_NLINK, s->st_nlink);
+    STAT_WORD(SR_G32_STAT_UID, s->st_uid); STAT_WORD(SR_G32_STAT_GID, s->st_gid);
+    STAT_QUAD(SR_G32_STAT_RDEV, s->st_rdev); STAT_QUAD(SR_G32_STAT_SIZE_FIELD, s->st_size);
+    STAT_WORD(SR_G32_STAT_BLKSIZE, s->st_blksize); STAT_QUAD(SR_G32_STAT_BLOCKS, s->st_blocks);
+    STAT_WORD(SR_G32_STAT_ATIM, s->st_atim.tv_sec); STAT_WORD(SR_G32_STAT_ATIM + 4, s->st_atim.tv_nsec);
+    STAT_WORD(SR_G32_STAT_MTIM, s->st_mtim.tv_sec); STAT_WORD(SR_G32_STAT_MTIM + 4, s->st_mtim.tv_nsec);
+    STAT_WORD(SR_G32_STAT_CTIM, s->st_ctim.tv_sec); STAT_WORD(SR_G32_STAT_CTIM + 4, s->st_ctim.tv_nsec);
+    STAT_QUAD(SR_G32_STAT_INO, s->st_ino);
+#undef STAT_QUAD
+#undef STAT_WORD
+    return 0;
+}
+
+static void dispatch_filesystem(struct sr_marshal_frame *frame, uint32_t operation) {
+    const char *path = NULL;
+    uint8_t *destination = NULL;
+    if (operation != SR_MARSHAL_OP_FTRUNCATE) {
+        if (!frame->core[0]) { fail(frame, SR_TRAP_WINDOW_RANGE); return; }
+        path = sr_rt_marshal_guest_pointer(frame, frame->core[0], 0, 1);
+    }
+    if (operation == SR_MARSHAL_OP_LSTAT)
+        destination = guest_span(frame, frame->core[1], SR_G32_STAT_SIZE, 1);
+    if (frame->status) return;
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) return;
+    int result;
+    struct stat native_stat;
+    switch (operation) {
+    case SR_MARSHAL_OP_ACCESS: result = SR_HOST_CALL(access)(path, (int32_t)frame->core[1]); break;
+    case SR_MARSHAL_OP_CHDIR: result = SR_HOST_CALL(chdir)(path); break;
+    case SR_MARSHAL_OP_RMDIR: result = SR_HOST_CALL(rmdir)(path); break;
+    case SR_MARSHAL_OP_FTRUNCATE:
+        result = SR_HOST_CALL(ftruncate)((int32_t)frame->core[0], (off_t)(int32_t)frame->core[1]); break;
+    case SR_MARSHAL_OP_LSTAT:
+        memset(&native_stat, 0, sizeof(native_stat));
+        result = SR_HOST_CALL(lstat)(path, &native_stat); break;
+    default: errno = saved; fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return;
+    }
+    int result_errno = errno;
+    errno = saved;
+    if (operation == SR_MARSHAL_OP_LSTAT && result == 0) {
+        uint8_t output[SR_G32_STAT_SIZE];
+        int error = filesystem_stat_out(&native_stat, output);
+        if (error) { result = -1; result_errno = error; }
+        else memcpy(destination, output, sizeof(output));
+    }
+    frame->result[0] = (uint32_t)result; frame->result[1] = 0;
+    sr_rt_marshal_sync_errno(frame, result_errno);
+}
+
+static void dispatch_integer_parse(struct sr_marshal_frame *frame, int is_unsigned) {
+    _Static_assert(sizeof(intmax_t) == 8 && sizeof(uintmax_t) == 8, "integer parse ABI");
+    if (frame->core[0] == 0) { fail(frame, SR_TRAP_WINDOW_RANGE); return; }
+    const char *text = sr_rt_marshal_guest_pointer(frame, frame->core[0], 0, 1);
+    if (frame->core[1]) (void)sr_rt_marshal_pointer_slot_in(frame, frame->core[1], 0);
+    if (frame->status) return;
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) return;
+    char *end = NULL;
+    uint64_t value = is_unsigned ? SR_HOST_CALL(strtoumax)(text, &end, (int)frame->core[2]) :
+        (uint64_t)SR_HOST_CALL(strtoimax)(text, &end, (int)frame->core[2]);
+    int result_errno = sr_rt_capture_host_errno();
+    errno = saved;
+    sr_rt_marshal_pointer_slot_out(frame, frame->core[1], end);
+    if (frame->status) return;
+    frame->result[0] = (uint32_t)value;
+    frame->result[1] = (uint32_t)(value >> 32);
+    sr_rt_marshal_sync_errno(frame, result_errno);
+}
+
+static void dispatch_random48(struct sr_marshal_frame *frame, int seed) {
+    int saved = errno;
+    if (seed) {
+        SR_HOST_CALL(srand48)((long)(int32_t)frame->core[0]);
+        frame->result[0] = 0;
+    } else {
+        long value = SR_HOST_CALL(lrand48)();
+        /* POSIX lrand48 is bounded to [0, 2^31), even on LP64. */
+        if (value < 0 || (uint64_t)value > INT32_MAX) fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED);
+        else frame->result[0] = (uint32_t)value;
+    }
+    errno = saved;
+    frame->result[1] = 0;
+}
+
 static mbstate_t *marshal_mbstate_in(struct sr_marshal_frame *frame, uint32_t guest,
                                      union aligned_marshal_storage *storage) {
     if (guest == 0) return NULL;
@@ -881,6 +2074,10 @@ static mbstate_t *marshal_mbstate_in(struct sr_marshal_frame *frame, uint32_t gu
     memset(storage, 0, sizeof(*storage));
     if (sr_rt_marshal_wide_in(frame, "mbstate32", guest, storage->bytes, 8) != 0)
         return NULL;
+    /* State is in/out even when the provider reports an incomplete sequence. */
+    if (!sr_hle_window_valid(frame->window, guest, 4, true)) {
+        fail(frame, SR_TRAP_WINDOW_RANGE); return NULL;
+    }
     return (mbstate_t *)(void *)storage->bytes;
 }
 
@@ -892,7 +2089,8 @@ static void marshal_mbstate_out(struct sr_marshal_frame *frame, uint32_t guest,
 
 static void multibyte_result(struct sr_marshal_frame *frame, size_t result,
                              int host_errno) {
-    if (result <= UINT32_MAX) frame->result[0] = (uint32_t)result;
+    if (result == (size_t)-1 || result == (size_t)-2 || result <= UINT32_MAX)
+        frame->result[0] = (uint32_t)result;
     else { frame->result[0] = UINT32_MAX; host_errno = EOVERFLOW; }
     frame->result[1] = 0;
     if (frame->status == 0) sr_rt_marshal_sync_errno(frame, host_errno);
@@ -947,6 +2145,104 @@ static int guest_wide_length(struct sr_marshal_frame *frame, uint32_t guest,
     fail(frame, SR_TRAP_WINDOW_RANGE); return EOVERFLOW;
 }
 
+static void dispatch_mbrlen(struct sr_marshal_frame *frame) {
+    const char *input = frame->core[0] == 0 ? NULL :
+        guest_span(frame, frame->core[0], frame->core[1], 0);
+    union aligned_marshal_storage storage;
+    mbstate_t *state = marshal_mbstate_in(frame, frame->core[2], &storage);
+    int saved;
+    if (frame->status || !libc_errno_begin(frame, &saved)) return;
+    size_t result = SR_HOST_CALL(mbrlen)(input, frame->core[1], state);
+    int result_errno = errno; errno = saved;
+    marshal_mbstate_out(frame, frame->core[2], &storage);
+    multibyte_result(frame, result, result_errno);
+}
+
+static void dispatch_wcscpy(struct sr_marshal_frame *frame) {
+    _Static_assert(sizeof(wchar_t) == 4, "wide character ABI");
+    size_t units;
+    if (guest_wide_length(frame, frame->core[1], &units)) return;
+    size_t bytes = units * 4;
+    void *destination = guest_span(frame, frame->core[0], bytes, 1);
+    if (frame->core[0] == 0) fail(frame, SR_TRAP_WINDOW_RANGE);
+    if (frame->status) return;
+    wchar_t *source = malloc(bytes), *output = malloc(bytes);
+    if (!source || !output) {
+        free(source); free(output); fail(frame, SR_TRAP_WINDOW_RANGE); return;
+    }
+    memcpy(source, frame->window + frame->core[1], bytes);
+    int saved = errno;
+    wchar_t *result = SR_HOST_CALL(wcscpy)(output, source);
+    errno = saved;
+    if (result != output) fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED);
+    else { memcpy(destination, output, bytes); frame->result[0] = frame->core[0]; frame->result[1] = 0; }
+    free(source); free(output);
+}
+
+/* Stage aligned native buffers. Source slots always contain four guest bytes;
+ * a length-only call leaves that slot unchanged, including after errors.
+ * The declared destination span is in/out so provider partial writes on error
+ * and untouched tail bytes survive exactly. All permissions precede the call. */
+static void dispatch_restartable_string(struct sr_marshal_frame *frame, int to_bytes) {
+    uint32_t slot = frame->core[1], source_guest;
+    if (!slot || !sr_hle_window_valid(frame->window, slot, 4, false)) {
+        fail(frame, SR_TRAP_WINDOW_RANGE); return;
+    }
+    memcpy(&source_guest, frame->window + slot, 4);
+    size_t input_bytes;
+    if (to_bytes) {
+        size_t units;
+        if (guest_wide_length(frame, source_guest, &units)) return;
+        input_bytes = units * 4;
+    } else {
+        const char *text = sr_rt_marshal_guest_pointer(frame, source_guest, 0, 1);
+        if (!text) { fail(frame, SR_TRAP_WINDOW_RANGE); return; }
+        input_bytes = strlen(text) + 1;
+    }
+    uint64_t output_bytes = (uint64_t)frame->core[2] * (to_bytes ? 1 : 4);
+    void *destination = NULL;
+    if (frame->core[0]) {
+        if (output_bytes > MARSHAL_GRAPH_LIMIT ||
+            !sr_hle_window_valid(frame->window, slot, 4, true)) {
+            fail(frame, SR_TRAP_WINDOW_RANGE); return;
+        }
+        destination = guest_span(frame, frame->core[0], (size_t)output_bytes, 1);
+        (void)guest_span(frame, frame->core[0], (size_t)output_bytes, 0);
+    }
+    union aligned_marshal_storage storage;
+    mbstate_t *state = marshal_mbstate_in(frame, frame->core[3], &storage);
+    if (frame->status) return;
+    void *input = malloc(input_bytes), *output = destination ? malloc(output_bytes ? (size_t)output_bytes : 1) : NULL;
+    if (!input || (destination && !output)) {
+        free(input); free(output); fail(frame, SR_TRAP_WINDOW_RANGE); return;
+    }
+    memcpy(input, frame->window + source_guest, input_bytes);
+    if (destination) memcpy(output, destination, (size_t)output_bytes);
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) { free(input); free(output); return; }
+    const char *byte_source = input;
+    const wchar_t *wide_source = input;
+    size_t result = to_bytes ? SR_HOST_CALL(wcsrtombs)(output, &wide_source, frame->core[2], state) :
+        SR_HOST_CALL(mbsrtowcs)(output, &byte_source, frame->core[2], state);
+    int result_errno = errno; errno = saved;
+    const void *next = to_bytes ? (const void *)wide_source : (const void *)byte_source;
+    uintptr_t start = (uintptr_t)input, finish = (uintptr_t)next;
+    if ((next && (finish < start || finish - start >= input_bytes ||
+                  (to_bytes && (finish - start) % 4))) ||
+        (destination && result != (size_t)-1 && result > frame->core[2])) {
+        fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED);
+    } else {
+        if (destination) {
+            uint32_t updated = next ? source_guest + (uint32_t)(finish - start) : 0;
+            memcpy(destination, output, (size_t)output_bytes);
+            memcpy(frame->window + slot, &updated, 4);
+        }
+        marshal_mbstate_out(frame, frame->core[3], &storage);
+        multibyte_result(frame, result, result_errno);
+    }
+    free(input); free(output);
+}
+
 static void dispatch_wcsftime(struct sr_marshal_frame *frame) {
     _Static_assert(sizeof(wchar_t) == 4, "guest and host wchar_t widths differ");
     uint64_t output_bytes = (uint64_t)frame->core[1] * sizeof(wchar_t);
@@ -977,12 +2273,262 @@ static void dispatch_wcsftime(struct sr_marshal_frame *frame) {
     multibyte_result(frame, result, host_errno);
 }
 
+/* Bionic ARM atomics_arm.c (Android 4.4 through 11): old-value inc/dec/swap,
+ * cmpxchg returns 0/1, full barriers even on cmpxchg failure. Unsigned words
+ * preserve ARM wraparound without signed C overflow. Never copy to a staging
+ * cell or emulate with a private mutex: translated exclusive instructions and
+ * other native users must observe the same atomic object. */
+static void dispatch_atomic(struct sr_marshal_frame *frame, uint32_t operation) {
+    if (frame == NULL || frame->status != 0) return;
+    unsigned index = operation == SR_MARSHAL_OP_ATOMIC_CMPXCHG ? 2 :
+                     operation == SR_MARSHAL_OP_ATOMIC_SWAP ? 1 : 0;
+    uint32_t address = frame->core[index];
+    if (address == 0 || (address & 3U) ||
+        !sr_hle_window_valid(frame->window, address, 4, false) ||
+        !sr_hle_window_valid(frame->window, address, 4, true) ||
+        ((uintptr_t)(frame->window + address) & 3U)) {
+        fail(frame, SR_TRAP_WINDOW_RANGE); return;
+    }
+    uint32_t *word = (uint32_t *)(frame->window + address);
+    uint32_t result;
+    switch (operation) {
+    case SR_MARSHAL_OP_ATOMIC_CMPXCHG: {
+        uint32_t expected = frame->core[0];
+        result = !__atomic_compare_exchange_n(word, &expected, frame->core[1], 0,
+                                               __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        break;
+    }
+    case SR_MARSHAL_OP_ATOMIC_DEC:
+        result = __atomic_fetch_sub(word, 1U, __ATOMIC_SEQ_CST); break;
+    case SR_MARSHAL_OP_ATOMIC_INC:
+        result = __atomic_fetch_add(word, 1U, __ATOMIC_SEQ_CST); break;
+    case SR_MARSHAL_OP_ATOMIC_SWAP:
+        result = __atomic_exchange_n(word, frame->core[0], __ATOMIC_SEQ_CST); break;
+    default: fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return;
+    }
+    frame->result[0] = result;
+    frame->result[1] = 0;
+}
+
+/* Native libc results in heap, static or TLS storage outside the window.
+ * strdup/realpath(NULL) results are guest-heap owned (guest free releases
+ * them); getenv/setlocale results are interned per distinct value and stay
+ * valid; inet_ntoa/basename reuse one fixed per-thread buffer, as Bionic. */
+struct interned_string {
+    struct interned_string *next;
+    uint32_t guest, size;
+    char text[];
+};
+static struct interned_string *interned_strings;
+static pthread_mutex_t interned_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint32_t intern_string(struct sr_marshal_frame *frame, const char *text) {
+    size_t length = strnlen(text, RETURN_STRING_LIMIT);
+    if (length == RETURN_STRING_LIMIT) { fail(frame, SR_TRAP_WINDOW_RANGE); return 0; }
+    uint32_t size = (uint32_t)length + 1, guest = 0;
+    pthread_mutex_lock(&interned_lock);
+    for (struct interned_string *at = interned_strings; at && !guest; at = at->next)
+        if (at->size == size && memcmp(at->text, text, size) == 0) guest = at->guest;
+    if (!guest) {
+        struct interned_string *entry = malloc(sizeof(*entry) + size);
+        uint32_t copy = entry ? sr_rt_heap_malloc(size) : 0;
+        if (copy && sr_rt_window_writable(copy, size)) {
+            memcpy(entry->text, text, size);
+            memcpy((uint8_t *)sr_rt_window_base() + copy, text, size);
+            entry->guest = copy; entry->size = size;
+            entry->next = interned_strings; interned_strings = entry;
+            guest = copy;
+        } else {
+            if (copy) sr_rt_heap_free(copy);
+            free(entry);
+        }
+    }
+    pthread_mutex_unlock(&interned_lock);
+    if (!guest) fail(frame, SR_TRAP_WINDOW_RANGE);
+    return guest;
+}
+
+static uint32_t guest_heap_string(const char *text, size_t size) {
+    uint32_t copy = size <= UINT32_MAX ? sr_rt_heap_malloc(size) : 0;
+    if (copy && sr_rt_window_writable(copy, (uint32_t)size))
+        memcpy((uint8_t *)sr_rt_window_base() + copy, text, size);
+    else if (copy) { sr_rt_heap_free(copy); copy = 0; }
+    return copy;
+}
+
+/* Bionic's POSIX basename (libgen.h). The bridge builds with _GNU_SOURCE, whose
+ * basename has different trailing-slash results, so this is computed here. */
+static const char *posix_basename(const char *path, char output[PATH_MAX]) {
+    if (path == NULL || *path == 0) return ".";
+    const char *end = path + strlen(path) - 1;
+    while (end > path && *end == '/') --end;
+    if (end == path && *end == '/') return "/";
+    const char *start = end;
+    while (start > path && start[-1] != '/') --start;
+    size_t length = (size_t)(end - start) + 1;
+    if (length + 1 > PATH_MAX) { errno = ENAMETOOLONG; return NULL; }
+    memcpy(output, start, length); output[length] = 0;
+    return output;
+}
+
+static void dispatch_host_result(struct sr_marshal_frame *frame, uint32_t operation) {
+    const char *text = NULL;
+    uint32_t path_guest = operation == SR_MARSHAL_OP_SETLOCALE ? frame->core[1] : frame->core[0];
+    if (operation != SR_MARSHAL_OP_INET_NTOA) {
+        if (path_guest == 0 && (operation == SR_MARSHAL_OP_STRDUP ||
+                                operation == SR_MARSHAL_OP_GETENV)) {
+            fail(frame, SR_TRAP_WINDOW_RANGE); return;   /* Bionic faults */
+        }
+        text = sr_rt_marshal_guest_pointer(frame, path_guest, 0, 1);
+    }
+    if (frame->status) return;
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) return;
+    uint32_t result = 0;
+    const char *native = NULL;
+    char buffer[PATH_MAX];
+    switch (operation) {
+    case SR_MARSHAL_OP_STRDUP: {
+        result = guest_heap_string(text, strlen(text) + 1);
+        if (!result) errno = ENOMEM;
+        break;
+    }
+    case SR_MARSHAL_OP_REALPATH:
+        native = SR_HOST_CALL(realpath)(text, buffer);
+        if (native != NULL && native != buffer) {
+            errno = saved; fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return;
+        }
+        break;
+    case SR_MARSHAL_OP_GETENV: native = SR_HOST_CALL(getenv)(text); break;
+    case SR_MARSHAL_OP_SETLOCALE:
+        native = SR_HOST_CALL(setlocale)((int32_t)frame->core[0], text); break;
+    case SR_MARSHAL_OP_INET_NTOA: {
+        struct in_addr address = {.s_addr = frame->core[0]};
+        native = SR_HOST_CALL(inet_ntoa)(address); break;
+    }
+    case SR_MARSHAL_OP_BASENAME: native = posix_basename(text, buffer); break;
+    default: errno = saved; fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return;
+    }
+    int result_errno = errno;
+    errno = saved;
+    if (native != NULL) {
+        switch (operation) {
+        case SR_MARSHAL_OP_REALPATH: {
+            size_t size = strlen(native) + 1;
+            if (frame->core[1] == 0) {
+                result = guest_heap_string(native, size);
+                if (!result) result_errno = ENOMEM;
+            } else {
+                void *destination = guest_span(frame, frame->core[1], size, 1);
+                if (frame->status) return;
+                memcpy(destination, native, size);
+                result = frame->core[1];
+            }
+            break;
+        }
+        case SR_MARSHAL_OP_GETENV:
+        case SR_MARSHAL_OP_SETLOCALE: result = intern_string(frame, native); break;
+        case SR_MARSHAL_OP_INET_NTOA: result = stage_string_sized(frame, native, 2, 16); break;
+        case SR_MARSHAL_OP_BASENAME: result = stage_string_sized(frame, native, 3, PATH_MAX); break;
+        }
+        if (frame->status) return;
+    }
+    frame->result[0] = result; frame->result[1] = 0;
+    sr_rt_marshal_sync_errno(frame, result_errno);
+}
+
+#include "sr_marshal_printf.inc"
+#include "sr_marshal_scanf.inc"
+#include "sr_marshal_zlib.inc"
+
 static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation) {
     if (frame == NULL) return;
     struct sr_hle_frame hle = hle_frame(frame);
     int status = 0;
     uint32_t initializer;
     switch (operation) {
+    case SR_MARSHAL_OP_COMPRESS:
+    case SR_MARSHAL_OP_UNCOMPRESS:
+    case SR_MARSHAL_OP_CRC32:
+    case SR_MARSHAL_OP_GET_CRC_TABLE:
+    case SR_MARSHAL_OP_GZOPEN:
+    case SR_MARSHAL_OP_GZGETS:
+    case SR_MARSHAL_OP_GZCLOSE:
+    case SR_MARSHAL_OP_INFLATE_INIT2:
+    case SR_MARSHAL_OP_INFLATE:
+    case SR_MARSHAL_OP_INFLATE_END:
+        dispatch_zlib(frame, operation); return;
+    case SR_MARSHAL_OP_VFSCANF:
+    case SR_MARSHAL_OP_SVFSCANF:
+        dispatch_vfscanf(frame, operation); return;
+    case SR_MARSHAL_OP_VFPRINTF:
+        dispatch_vfprintf(frame); return;
+    case SR_MARSHAL_OP_FGETWLN:
+    case SR_MARSHAL_OP_FPARSELN:
+    case SR_MARSHAL_OP_FILENO:
+        dispatch_stdio_owned(frame, operation); return;
+    case SR_MARSHAL_OP_ASSERT:
+        dispatch_assert(frame); return;
+    case SR_MARSHAL_OP_SIGPROCMASK:
+        dispatch_sigprocmask(frame); return;
+    case SR_MARSHAL_OP_BSD_SIGNAL:
+        dispatch_bsd_signal(frame); return;
+    case SR_MARSHAL_OP_GMTIME:
+    case SR_MARSHAL_OP_LOCALTIME:
+    case SR_MARSHAL_OP_LOCALTIME_R:
+    case SR_MARSHAL_OP_MKTIME:
+        dispatch_time_record(frame, operation); return;
+    case SR_MARSHAL_OP_UTIMES:
+        dispatch_utimes(frame); return;
+    case SR_MARSHAL_OP_STRDUP:
+    case SR_MARSHAL_OP_REALPATH:
+    case SR_MARSHAL_OP_GETENV:
+    case SR_MARSHAL_OP_SETLOCALE:
+    case SR_MARSHAL_OP_INET_NTOA:
+    case SR_MARSHAL_OP_BASENAME:
+        dispatch_host_result(frame, operation); return;
+    case SR_MARSHAL_OP_SYSTEM_PROPERTY_GET:
+        dispatch_system_property(frame); return;
+    case SR_MARSHAL_OP_SYSINFO:
+    case SR_MARSHAL_OP_UNAME:
+        dispatch_system_record(frame, operation); return;
+    case SR_MARSHAL_OP_RECVFROM:
+    case SR_MARSHAL_OP_SENDTO:
+        dispatch_socket_payload(frame, operation == SR_MARSHAL_OP_RECVFROM); return;
+    case SR_MARSHAL_OP_GETHOSTNAME:
+    case SR_MARSHAL_OP_GETPID:
+    case SR_MARSHAL_OP_ISATTY:
+    case SR_MARSHAL_OP_SCHED_YIELD:
+    case SR_MARSHAL_OP_SYSCONF:
+    case SR_MARSHAL_OP_PAUSE:
+    case SR_MARSHAL_OP_PROCESS_EXIT:
+        dispatch_process(frame, operation); return;
+    case SR_MARSHAL_OP_OPENDIR:
+    case SR_MARSHAL_OP_READDIR:
+    case SR_MARSHAL_OP_CLOSEDIR:
+        dispatch_directory(frame, operation); return;
+    case SR_MARSHAL_OP_ACCESS:
+    case SR_MARSHAL_OP_CHDIR:
+    case SR_MARSHAL_OP_FTRUNCATE:
+    case SR_MARSHAL_OP_LSTAT:
+    case SR_MARSHAL_OP_RMDIR:
+        dispatch_filesystem(frame, operation); return;
+    case SR_MARSHAL_OP_ATOMIC_CMPXCHG:
+    case SR_MARSHAL_OP_ATOMIC_DEC:
+    case SR_MARSHAL_OP_ATOMIC_INC:
+    case SR_MARSHAL_OP_ATOMIC_SWAP:
+        dispatch_atomic(frame, operation); return;
+    case SR_MARSHAL_OP_GL_GET_STRING:
+    case SR_MARSHAL_OP_GL_MAP_BUFFER_OES:
+    case SR_MARSHAL_OP_GL_UNMAP_BUFFER_OES:
+    case SR_MARSHAL_OP_GL_GET_BUFFER_POINTER_OES:
+    case SR_MARSHAL_OP_GL_BUFFER_DATA:
+    case SR_MARSHAL_OP_GL_DELETE_BUFFERS:
+    case SR_MARSHAL_OP_GL_BUFFER_DATA_TRACKED:
+    case SR_MARSHAL_OP_GL_BUFFER_SUB_DATA:
+        if (sr_marshal_gl_dispatch) sr_marshal_gl_dispatch(frame, operation);
+        else fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED);
+        return;
     case SR_MARSHAL_OP_ACCEPT:
     case SR_MARSHAL_OP_BIND:
     case SR_MARSHAL_OP_CONNECT:
@@ -1077,6 +2623,19 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
                                                   (int)frame->core[2],
                                                   operation == SR_MARSHAL_OP_STRTOUL);
         hle.result[1] = 0; hle_commit(frame, &hle); return;
+    case SR_MARSHAL_OP_STRTOIMAX:
+    case SR_MARSHAL_OP_STRTOUMAX:
+        dispatch_integer_parse(frame, operation == SR_MARSHAL_OP_STRTOUMAX); return;
+    case SR_MARSHAL_OP_LRAND48:
+    case SR_MARSHAL_OP_SRAND48:
+        dispatch_random48(frame, operation == SR_MARSHAL_OP_SRAND48); return;
+    case SR_MARSHAL_OP_MBRLEN:
+        dispatch_mbrlen(frame); return;
+    case SR_MARSHAL_OP_MBSRTOWCS:
+    case SR_MARSHAL_OP_WCSRTOMBS:
+        dispatch_restartable_string(frame, operation == SR_MARSHAL_OP_WCSRTOMBS); return;
+    case SR_MARSHAL_OP_WCSCPY:
+        dispatch_wcscpy(frame); return;
     case SR_MARSHAL_OP_TIME: {
         int32_t now = -1;
         status = sr_hle_time32(&hle, frame->core[0], &now);
@@ -1128,6 +2687,24 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
         frame->result[0] = sr_rt_hle_pthread_self(); frame->result[1] = 0;
         if (!frame->result[0]) fail(frame, SR_TRAP_HANDLE_INVALID);
         return;
+    case SR_MARSHAL_OP_PTHREAD_EXIT: {
+        if (frame->status != 0) return;
+        int saved = errno;
+        /* Thread results are opaque ARM32 values, as in create/join. A mod
+         * hook may return despite the public noreturn prototype: trap then. */
+        void (*terminate)(void *) = (void (*)(void *))SR_HOST_CALL(pthread_exit);
+        terminate((void *)(uintptr_t)frame->core[0]);
+        errno = saved;
+        fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return;
+    }
+    case SR_MARSHAL_OP_PTHREAD_DETACH: {
+        if (frame->status != 0) return;
+        int saved = errno;
+        status = sr_hle_pthread_detach(frame->core[0]);
+        errno = saved;
+        if (status < 0) fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED);
+        pthread_result(frame, status); return;
+    }
     case SR_MARSHAL_OP_PTHREAD_JOIN: {
         uint32_t result = 0;
         status = sr_hle_pthread_join(frame->core[0], frame->core[1] ? &result : NULL);
@@ -1164,6 +2741,24 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
         break;
     case SR_MARSHAL_OP_PTHREAD_MUTEXATTR_INIT:
         status = sr_hle_mutexattr_init(frame->core[0]); break;
+    case SR_MARSHAL_OP_PTHREAD_MUTEXATTR_DESTROY: {
+        if (frame->status != 0) return;
+        /* The native side record owns the attribute. Bionic's observable
+         * guest effect is an output-only, four-byte -1, even on LP64 hosts. */
+        int saved = errno;
+        uint32_t *output;
+        if (frame_u32(frame, frame->core[0], 1, &output) != 0) {
+            errno = saved; return;
+        }
+        status = sr_hle_mutexattr_destroy(frame->core[0]);
+        if (status < 0) fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED);
+        else if (status == 0 && frame_u32(frame, frame->core[0], 1, &output) == 0) {
+            const uint32_t destroyed = UINT32_MAX;
+            memcpy(output, &destroyed, sizeof(destroyed));
+        }
+        errno = saved;
+        pthread_result(frame, status); return;
+    }
     case SR_MARSHAL_OP_PTHREAD_MUTEXATTR_SETTYPE:
         status = sr_hle_mutexattr_settype(frame->core[0], (int)frame->core[1]); break;
     case SR_MARSHAL_OP_PTHREAD_ONCE:
@@ -1214,8 +2809,45 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
 static void *import_defaults[1 SR_MARSHAL_IMPORTS(SR_MARSHAL_COUNT)];
 #undef SR_MARSHAL_COUNT
 
+#if !defined(__ANDROID__)
+static void import_scope_leave(void *scope) {
+    sr_hle_import_leave(scope);
+}
+#endif
+
 void sr_rt_marshal_dispatch_import(struct sr_marshal_frame *frame,
                                     uint32_t operation, void *target) {
+    /* Local compatibility owners never enter a native import scope. */
+    switch (operation) {
+    case SR_MARSHAL_OP_CXX_NEW:
+    case SR_MARSHAL_OP_CXX_NEW_ARRAY:
+    case SR_MARSHAL_OP_CXX_DELETE:
+    case SR_MARSHAL_OP_CXX_DELETE_ARRAY: {
+        /* Bionic system new delegates bytes to malloc/free and is fatal on
+         * failure. Native process pointers cannot be truncated or copied into
+         * a guest allocation. Array cookies/destructors belong to the caller. */
+        if (frame == NULL || frame->status) return;
+        if (target != NULL) { fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return; }
+        int saved = errno;
+        if (operation == SR_MARSHAL_OP_CXX_DELETE || operation == SR_MARSHAL_OP_CXX_DELETE_ARRAY) {
+            sr_rt_heap_free(frame->core[0]);
+            frame->result[0] = frame->result[1] = 0;
+        } else {
+            uint32_t guest = sr_rt_heap_malloc((uint64_t)frame->core[0]);
+            if (guest == 0) fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED);
+            else { frame->result[0] = guest; frame->result[1] = 0; }
+        }
+        errno = saved;
+        return;
+    }
+    case SR_MARSHAL_OP_ATOMIC_CMPXCHG:
+    case SR_MARSHAL_OP_ATOMIC_DEC:
+    case SR_MARSHAL_OP_ATOMIC_INC:
+    case SR_MARSHAL_OP_ATOMIC_SWAP:
+        if (target != NULL) fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED);
+        else dispatch_atomic(frame, operation);
+        return;
+    }
     const char *symbol;
     switch (operation) {
 #define SR_MARSHAL_NAME(name, imported) case SR_MARSHAL_OP_##name: symbol = #imported; break;
@@ -1231,8 +2863,22 @@ void sr_rt_marshal_dispatch_import(struct sr_marshal_frame *frame,
     struct sr_host_import_scope scope = {.symbol = symbol, .target = target,
                                          .learned = &import_defaults[operation]};
     sr_hle_import_enter(&scope);
-    marshal_dispatch(frame, operation);
-    sr_hle_import_leave(&scope);
+#if !defined(__ANDROID__)
+    if (operation == SR_MARSHAL_OP_PTHREAD_DETACH ||
+        operation == SR_MARSHAL_OP_PTHREAD_EXIT ||
+        operation == SR_MARSHAL_OP_PTHREAD_JOIN ||
+        operation == SR_MARSHAL_OP_PTHREAD_KILL) {
+        /* Lifetime hooks can cancel a Linux caller. Release both their own
+         * claims and the outer import scope, including nested scope stacks. */
+        pthread_cleanup_push(import_scope_leave, &scope);
+        marshal_dispatch(frame, operation);
+        pthread_cleanup_pop(1);
+    } else
+#endif
+    {
+        marshal_dispatch(frame, operation);
+        sr_hle_import_leave(&scope);
+    }
 }
 
 void sr_rt_marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation) {

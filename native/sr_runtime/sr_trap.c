@@ -8,6 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ucontext.h>
+#if defined(__ANDROID__)
+#include <android/set_abort_message.h>
+#endif
 #include "sr_fp_status.h"
 #include <unistd.h>
 
@@ -18,6 +21,9 @@
 
 static const int sr_signals[SR_SIGNAL_COUNT] = {SIGTRAP, SIGSEGV, SIGBUS, SIGILL, SIGFPE};
 static struct sigaction sr_previous[SR_SIGNAL_COUNT];
+/* SIGABRT as the process had it before guest code ran (Android: its crash
+ * handler, which writes the tombstone). Zero, i.e. SIG_DFL, until install. */
+static struct sigaction sr_abort_previous;
 static atomic_bool sr_handlers_installed;
 static atomic_flag sr_reporting = ATOMIC_FLAG_INIT;
 
@@ -228,6 +234,10 @@ static void sr_emit_header(uint32_t code, const char *reason, uint32_t detail) {
     sr_text_string(&text, reason != NULL ? reason : "unspecified");
     sr_field_hex(&text, "detail", detail, 8);
     sr_emit_line(&text, 1);
+#if defined(__ANDROID__)
+    /* The tombstone (crash buffer) then names the cause when the log has rotated. */
+    android_set_abort_message(text.buffer);
+#endif
 }
 
 static void sr_emit_thread(const struct sr_guest_snapshot *snapshot) {
@@ -467,11 +477,9 @@ __attribute__((noreturn)) void sr_trap_fatal(uint32_t code, const char *reason,
     struct sr_text closing;
     sr_line_start(&closing, "end");
     sr_emit_line(&closing, 1);
-    struct sigaction action;
-    memset(&action, 0, sizeof(action));
-    action.sa_handler = SIG_DFL;
-    sigemptyset(&action.sa_mask);
-    sigaction(SIGABRT, &action, NULL);
+    /* Not SIG_DFL: that bypasses Android's crash handler, so the exit has no
+     * tombstone and is recorded as a plain signal. Never a guest handler. */
+    sigaction(SIGABRT, &sr_abort_previous, NULL);
     abort();
 }
 
@@ -557,6 +565,10 @@ void sr_trap_install(void) {
     action.sa_sigaction = sr_signal_handler;
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
+    if (sigaction(SIGABRT, NULL, &sr_abort_previous) != 0) {
+        memset(&sr_abort_previous, 0, sizeof(sr_abort_previous));
+        sr_abort_previous.sa_handler = SIG_DFL;
+    }
     for (uint32_t index = 0; index < SR_SIGNAL_COUNT; ++index) {
         sigaddset(&action.sa_mask, sr_signals[index]);
     }

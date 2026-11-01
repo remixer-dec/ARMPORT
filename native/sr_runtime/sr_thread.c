@@ -122,7 +122,12 @@ static int64_t sr_granules_find(uint32_t count) {
 }
 
 static void sr_thread_destructor(void *value) {
-    sr_thread_context_release(value);
+    struct sr_thread_context *context = value;
+    /* Native exit can abandon translated frames. This callback is invoked
+     * only at native TLS teardown; explicit live-entry releases still reject. */
+    context->entry_depth = 0;
+    context->shadow_stack_pointer = 0;
+    sr_thread_context_release(context);
 }
 
 int sr_thread_initialize(void) {
@@ -248,6 +253,21 @@ struct sr_thread_context *sr_thread_context_current(void) {
 struct sr_thread_context *sr_thread_context_peek(void) {
     if (!__atomic_load_n(&sr_threads.ready, __ATOMIC_ACQUIRE)) return NULL;
     return pthread_getspecific(sr_threads.key);
+}
+
+int sr_rt_call_guest_thread_destructor(struct sr_guest_call *call) {
+    /* Native TLS key order is unspecified. If the context owner has already
+     * run, keep this callback's fresh context local to this invocation. A key
+     * rearmed on the last native destructor round would otherwise leak it. */
+    const bool temporary = sr_thread_context_peek() == NULL;
+    struct sr_thread_context *context = sr_thread_context_current();
+    if (context == NULL) return SR_CALL_NO_CONTEXT;
+    context->entry_depth = 0;
+    context->shadow_stack_pointer = 0;
+    context->guest_sp = context->stack_high;
+    int status = sr_call_guest(call);
+    if (temporary) sr_thread_context_release(context);
+    return status;
 }
 
 void sr_thread_context_release(struct sr_thread_context *context) {

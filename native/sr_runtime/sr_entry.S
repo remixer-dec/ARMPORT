@@ -93,6 +93,8 @@ sr_entry_text_begin:
     .hidden sr_dispatch_slow
     .type sr_dispatch_slow, %function
 sr_dispatch_slow:
+    /* Host code runs below: publish the live ARM32 sp as thunks do. */
+    str w27, [x15, #SR_CTX_GUEST_SP]
     SR_SPILL_STORE
     mov w0, w16
     mov x1, x11
@@ -129,12 +131,15 @@ sr_enter_guest:
     mov w27, w3
     ldr w9, [x15, #SR_CTX_FPSCR]
     /* FP control writes can stall the pipeline: skip one that would leave
-       the register unchanged. */
-    cmp x9, x11
+       the register unchanged. Compare only the image's FPCR (or FPSR) bits:
+       the image always carries status, so a whole-word compare never matched. */
+    and w13, w9, #SR_FPSCR_FPCR_BITS
+    cmp x13, x11
     b.eq 1f
-    msr fpcr, x9
+    msr fpcr, x13
 1:
-    cmp x9, x12
+    bic w13, w9, #SR_FPSCR_FPCR_BITS
+    cmp x13, x12
     b.eq 2f
     msr fpsr, x9
 2:
@@ -199,6 +204,7 @@ sr_enter_guest:
     .global sr_rt_resume
     .type sr_rt_resume, %function
 sr_rt_resume:
+    str w27, [x15, #SR_CTX_GUEST_SP]
     stp w0, w1, [x15, #SR_CTX_RESUME_CORE]
     stp w2, w3, [x15, #SR_CTX_RESUME_CORE + 8]
     stp w19, w20, [x15, #SR_CTX_RESUME_CORE + 16]
@@ -323,6 +329,8 @@ sr_eh_boundary_end:
     .global sr_rt_svc
     .type sr_rt_svc, %function
 sr_rt_svc:
+    /* A syscall may deliver a signal to a guest handler on this thread. */
+    str w27, [x15, #SR_CTX_GUEST_SP]
     SR_SPILL_STORE
     mov x0, sp
     bl sr_svc_dispatch

@@ -11,6 +11,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdio_ext.h>
 #include <string.h>
 
 #define FILE_READ 4U
@@ -30,6 +31,8 @@ struct file_view {
 
 static struct file_view files[SR_MARSHAL_HANDLE_CAPACITY];
 static pthread_mutex_t file_lock = PTHREAD_MUTEX_INITIALIZER;
+struct line_buffer { void *host; uint8_t *window; uint32_t guest, capacity; };
+static struct line_buffer lines[SR_MARSHAL_HANDLE_CAPACITY];
 
 static void reject(struct sr_marshal_frame *frame, uint32_t reason) {
     if (frame != NULL && !frame->status) frame->status = reason;
@@ -56,6 +59,11 @@ static void forget(struct sr_marshal_frame *frame, void *host) {
             memset(frame->window + files[i].guest, 0, SR_MARSHAL_FILE_BYTES);
         files[i].host = NULL;
     }
+    for (unsigned i = 0; i < SR_MARSHAL_HANDLE_CAPACITY; ++i) {
+        if (lines[i].host != host) continue;
+        if (lines[i].window == sr_rt_window_base()) sr_rt_heap_free(lines[i].guest);
+        memset(&lines[i], 0, sizeof(lines[i]));
+    }
     sr_marshal_handle_forget(host, SR_HANDLE_FILE);
 }
 
@@ -72,24 +80,35 @@ static int validate(struct sr_marshal_frame *frame, const struct file_view *entr
     return 0;
 }
 
+/* Caller holds file_lock. The view flags are an advisory snapshot (the guest's
+   own feof/ferror imports still lock the stream), so read them unlocked: a
+   stream locked by a long read elsewhere must not stall every file call. */
 static void refresh(struct sr_marshal_frame *frame, struct file_view *entry) {
     entry->flags &= ~(FILE_EOF | FILE_ERROR);
-    if (feof(entry->host)) entry->flags |= FILE_EOF;
-    if (ferror(entry->host)) entry->flags |= FILE_ERROR;
+    if (feof_unlocked(entry->host)) entry->flags |= FILE_EOF;
+    if (ferror_unlocked(entry->host)) entry->flags |= FILE_ERROR;
     uint8_t bytes[SR_MARSHAL_FILE_BYTES]; image(entry, bytes);
     memcpy(frame->window + entry->guest, bytes, sizeof(bytes));
 }
 
 static int bind(struct sr_marshal_frame *frame, uint32_t guest, FILE *host, int process) {
     int fd = fileno(host);
-    if (fd < 0 || fd > INT16_MAX) {
+    if (fd < -1 || fd > INT16_MAX) {
         reject(frame, SR_TRAP_HANDLE_INVALID); return -1;
     }
-    int mode = fcntl(fd, F_GETFL);
-    if (mode < 0) { reject(frame, SR_TRAP_HANDLE_INVALID); return -1; }
-    uint16_t flags = (mode & O_ACCMODE) == O_RDONLY ? FILE_READ :
-                     (mode & O_ACCMODE) == O_WRONLY ? FILE_WRITE : FILE_READ_WRITE;
-    if (mode & O_APPEND) flags |= FILE_APPEND;
+    /* fmemopen/funopen streams have no descriptor. Their native FILE still
+       owns all stdio operations; LP32 bionic represents that case with -1.
+       Query stream access instead of inventing an fd or probing with I/O. */
+    int readable = __freadable(host), writable = __fwritable(host);
+    if (!readable && !writable) {
+        reject(frame, SR_TRAP_HANDLE_INVALID); return -1;
+    }
+    uint16_t flags = readable && writable ? FILE_READ_WRITE : readable ? FILE_READ : FILE_WRITE;
+    if (fd >= 0) {
+        int mode = fcntl(fd, F_GETFL);
+        if (mode < 0) { reject(frame, SR_TRAP_HANDLE_INVALID); return -1; }
+        if (mode & O_APPEND) flags |= FILE_APPEND;
+    }
     for (unsigned i = 0; i < SR_MARSHAL_HANDLE_CAPACITY; ++i) {
         if (files[i].host == NULL) {
             files[i] = (struct file_view){host,guest,flags,(int16_t)fd,(uint8_t)process};
@@ -114,6 +133,38 @@ static uint32_t create(struct sr_marshal_frame *frame, void *host, int owned) {
         return 0;
     }
     return guest;
+}
+
+uint32_t sr_rt_marshal_file_line_reserve(struct sr_marshal_frame *frame,
+                                         void *host, uint32_t bytes) {
+    if (!frame || frame->status || !host || !bytes || bytes > (UINT32_C(1) << 20) ||
+        !frame->window || frame->window != sr_rt_window_base()) {
+        reject(frame, SR_TRAP_WINDOW_RANGE); return 0;
+    }
+    pthread_mutex_lock(&file_lock);
+    struct line_buffer *entry = NULL, *unused = NULL;
+    for (unsigned i = 0; i < SR_MARSHAL_HANDLE_CAPACITY; ++i) {
+        if (lines[i].host == host && lines[i].window == frame->window) entry = &lines[i];
+        if (!lines[i].host && !unused) unused = &lines[i];
+    }
+    if (!entry) entry = unused;
+    uint32_t result = 0;
+    if (!entry) { errno = EMFILE; goto done; }
+    if (entry->capacity < bytes) {
+        uint32_t capacity = (bytes + 2047U) & ~UINT32_C(2047);
+        uint32_t allocated = sr_rt_heap_malloc(capacity);
+        if (!allocated) { errno = ENOMEM; goto done; }
+        if (!sr_rt_window_writable(allocated, capacity)) {
+            sr_rt_heap_free(allocated); reject(frame, SR_TRAP_WINDOW_RANGE); goto done;
+        }
+        if (entry->guest) sr_rt_heap_free(entry->guest);
+        *entry = (struct line_buffer){host,frame->window,allocated,capacity};
+    }
+    if (!sr_rt_window_writable(entry->guest, bytes)) reject(frame, SR_TRAP_WINDOW_RANGE);
+    else result = entry->guest;
+done:
+    pthread_mutex_unlock(&file_lock);
+    return result;
 }
 
 uint32_t sr_rt_marshal_file_create(struct sr_marshal_frame *frame, void *host) {
