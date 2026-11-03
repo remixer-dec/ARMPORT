@@ -84,7 +84,7 @@ def benchmark(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input',type=Path,required=True)
-    parser.add_argument('--endpoint',default='http://192.168.172.153:49321')
+    parser.add_argument('--endpoint',default=os.environ.get("ARMPORT_ENDPOINT"))
     parser.add_argument('--cache',type=Path,default=Path('armport-workspace/cache/sr-function-results'))
     parser.add_argument('--iterations',type=int,default=6)
     parser.add_argument('--minimum-speedup',type=float,default=5.0)

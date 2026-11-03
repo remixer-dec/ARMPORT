@@ -4,6 +4,7 @@
 This proves compilation/object admission only. It never activates a mod, builds
 an APK, or promotes game compatibility. Existing remote scratch is reused.
 """
+import os
 import argparse
 import io
 import json
@@ -19,7 +20,7 @@ from armport.workflow_progress import WorkflowProgress
 REPO = Path(__file__).resolve().parents[1]
 STARTER = Path('/workspace/android-mod-starter')
 REMOTE = '/workspace/armport-android-remote-worker/m1p-variant'
-SSH = ['ssh', '-i', '/root/.ssh/id_dropbear', '-p', '2222', '-o', 'BatchMode=yes', 'root@172.17.0.4']
+SSH = ['ssh', '-i', '/root/.ssh/id_dropbear', '-p', '2222', '-o', 'BatchMode=yes', os.environ['ARMPORT_WORKER_HOST']]
 PACKAGES = ('mods/debug-overlay', 'mods/dynamic-clouds', 'mods/postfx-restore',
             'mods/screen-hdr', 'mods/taa', 'mods/wind', 'diagnostics/memory-diagnostics')
 STAGES = ('ARM64 SDK canary build', 'ARM64 loader canary admission',

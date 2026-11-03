@@ -135,7 +135,7 @@ def save_backup(client: Client, package: str, output: Path, limit: int, *, sleep
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--endpoint", default=os.environ.get("ARMPORT_ENDPOINT", "http://192.168.172.153:49321"))
+    parser.add_argument("--endpoint", default=os.environ.get("ARMPORT_ENDPOINT"))
     parser.add_argument("--token-env", default="ARMPORT_TOKEN")
     parser.add_argument("--package", required=True)
     parser.add_argument("--output", required=True, type=Path)

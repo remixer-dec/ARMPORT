@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Bind canonical remote APK and installed bytes without a local APK copy."""
+import os
 import argparse
 import hashlib
 import json
@@ -69,7 +70,7 @@ def main():
     c.add_argument('--remote-apk', required=True)
     c.add_argument('--libraries', required=True, type=Path)
     c.add_argument('--build-id', required=True)
-    c.add_argument('--host', default='root@172.17.0.4')
+    c.add_argument('--host', default=os.environ.get("ARMPORT_WORKER_HOST"))
     c.add_argument('--port', default=2222, type=int)
     c.add_argument('--ssh-key', type=Path, default=Path('/root/.ssh/id_dropbear'))
     i = sub.add_parser('installed')

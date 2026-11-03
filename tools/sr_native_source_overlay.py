@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Audit retained native kit sources and prepare a current-source overlay.
 
-The baseline is a tar of a kit's runtime/ and include/ directories. Compare
+The baseline is a tar of a kit's runtime/, include/ and frontend/ directories. Compare
 bytes against the same source inventory used by native-product construction;
 never change translated objects, generated boundaries or cache identities.
 With no --output, stale sources fail the check. With --output, write only the
-changed sources to a new tar; the caller retains the baseline and builds a
+changed and newly introduced sources to a new tar; the caller retains the baseline and builds a
 new kit before publishing. Audit a fresh snapshot after applying the overlay.
 """
 import argparse
@@ -22,6 +22,7 @@ def main():
     args = parser.parse_args()
     paths = source_inventory(Path(__file__).resolve().parents[1])
     changed = []
+    added = []
     with tarfile.open(args.baseline) as baseline:
         members = {}
         for member in baseline.getmembers():
@@ -30,12 +31,16 @@ def main():
             members[member.name] = member
         for name, source in sorted(paths.items()):
             member = members.get(name)
-            if member is None or not member.isfile():
-                raise ValueError('NATIVE_SOURCE_BASELINE_MISSING ' + name)
+            if member is None:
+                changed.append(name)
+                added.append(name)
+                continue
+            if not member.isfile():
+                raise ValueError('NATIVE_SOURCE_BASELINE_NOT_FILE ' + name)
             if baseline.extractfile(member).read() != source.read_bytes():
                 changed.append(name)
-    print('native_sources=%d current=%d stale=%d' %
-          (len(paths), len(paths) - len(changed), len(changed)))
+    print('native_sources=%d current=%d stale=%d added=%d' %
+          (len(paths), len(paths) - len(changed), len(changed), len(added)))
     for name in changed:
         print('stale=' + name)
     if args.output:

@@ -96,7 +96,7 @@ def check_pair(control, actual, *, condition: int | None, flags: int, passes: bo
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--endpoint',default='http://192.168.172.153:49321')
+    parser.add_argument('--endpoint',default=os.environ.get("ARMPORT_ENDPOINT"))
     parser.add_argument('--auth-token-env',default='ARMPORT_TOKEN')
     parser.add_argument('--cache',type=Path,required=True)
     parser.add_argument('--cache-max-mib',type=int,default=1024)

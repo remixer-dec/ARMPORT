@@ -20,12 +20,12 @@ from armport.sr_native_product import native_source_inventory
 from armport.workflow_progress import WorkflowProgress
 
 if __package__:
-    from .sr_mod_patch_binding_audit import audit_product as audit_patch_binding
+    from .sr_mod_patch_binding_audit import audit_product_isolated as audit_patch_binding
     from .sr_direct_audit import audit as audit_direct
     from .sr_mod_object_build import REPO, STARTER, REMOTE, TC, SAFE_STACK_FLAGS, remote, RemoteBuildError
     from .sr_product_pair_audit import translated_text
 else:
-    from sr_mod_patch_binding_audit import audit_product as audit_patch_binding
+    from sr_mod_patch_binding_audit import audit_product_isolated as audit_patch_binding
     from sr_direct_audit import audit as audit_direct
     from sr_mod_object_build import REPO, STARTER, REMOTE, TC, SAFE_STACK_FLAGS, remote, RemoteBuildError
     from sr_product_pair_audit import translated_text
@@ -33,6 +33,16 @@ else:
 WORK = REMOTE+'/launcher-revive'
 INPUTS = '/workspace/android-mod-starter-inputs'
 
+
+
+# Same normalization as android-mod-starter/tools/arm64-full-rebuild.py code(): a comment edit
+# never rebuilds an object there, so it must not invalidate the admitted object here.
+_TOKENS = re.compile(rb'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/|\s+', re.S)
+
+
+def _code(data):
+    stripped = _TOKENS.sub(lambda m: m.group() if m.group()[:1] in (b'"', b"'") else b' ', data)
+    return re.sub(rb' +', b' ', stripped).strip()
 
 def audit_load_alignment(data, name):
     """Check every load before publishing, including auxiliary TLS libraries."""
@@ -155,6 +165,18 @@ def registered_descriptor_cohort(cpp, plan):
     return ids
 
 
+def builtin_exports():
+    """Symbols built-in mods export to packaged mods (BuiltInMods.kt `exports`).
+    resolve_mod_symbol finds them with dlsym in libmodlauncher.so, so the
+    launcher's version script must keep each one global."""
+    text = (STARTER/'src/app/src/main/kotlin/com/taleworlds/mbwarband/mods/BuiltInMods.kt').read_text()
+    names = [name for group in re.findall(r'\bexports\s*=\s*listOf\(([^)]*)\)', text)
+             for name in re.findall(r'"([A-Za-z_][A-Za-z_0-9]*)"', group)]
+    if not names or len(names) != len(set(names)):
+        raise ValueError('BUILTIN_EXPORTS_UNREADABLE')
+    return sorted(names)
+
+
 def declare_plan(path):
     """Freeze the current native build list before attempting construction."""
     excluded = {
@@ -223,7 +245,9 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         raise ValueError('LAUNCHER_RUNTIME_OWNER_REQUIRED')
     if declaration.get('caller_scoped_imports') != 'native-got-v1':
         raise ValueError('LAUNCHER_CALLER_IMPORT_REFRESH_REQUIRED')
-    snapshot=remote('cd '+shlex.quote(runtime_kit)+' && tar -cf - runtime include build-android.sh').stdout
+    snapshot=remote('cd '+shlex.quote(runtime_kit)+
+        ' && if test -d frontend; then tar -cf - runtime include build-android.sh frontend; '
+        'else tar -cf - runtime include build-android.sh; fi').stdout
     with tarfile.open(fileobj=io.BytesIO(snapshot)) as frozen:
         inventory=native_source_inventory(REPO)
         inventory['build-android.sh']=REPO/'native/sr_module/build-android.sh'
@@ -341,7 +365,7 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
                 if frozen.extractfile('compatible.o').read() != (folder/'compatible.o').read_bytes():
                     raise ValueError('ADMITTED_OBJECT_BYTES_CHANGED '+unit)
                 with tarfile.open(fileobj=io.BytesIO(frozen.extractfile('object-sources.tar').read())) as original:
-                    if original.extractfile(source).read() != (cpp/source).read_bytes():
+                    if _code(original.extractfile(source).read()) != _code((cpp/source).read_bytes()):
                         raise ValueError('CURRENT_SOURCE_CHANGED '+unit)
             tar.add(folder/'compatible.o', arcname='cohort-current/'+unit+'.o', recursive=False)
         direct_sources = plan.get('direct_sources', [])
@@ -357,7 +381,7 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
                 raise ValueError('LEAF_SOURCE_MARKER_MISSING '+source)
             tar.add(cpp/source, arcname=source, recursive=False)
         for path in sorted(cpp.rglob('*.h')):
-            tar.add(path, arcname=str(path.relative_to(cpp)), recursive=False)
+            tar.add(path.resolve(), arcname=str(path.relative_to(cpp)), recursive=False)
         # The session subtree: headers are already covered above, the translation
         # units and the vendor/generated sources are not.
         for path in sorted((cpp/'session').rglob('*')):
@@ -392,7 +416,7 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         for name, data in (
             ('mods/cohort_registry.cpp',registry.encode()),
             ('modframework/mod_api.h',b'#pragma once\n#include "../modsdk/mod_api.h"\n'),
-            ('host-exports.map',b'SR_PRODUCT_1 { global: JNI_OnLoad; Java_*; sr_rt_*; sr_mod_launcher_bind_memory; sr_mod_launcher_bind_game; sr_mod_launcher_bind_handles; sr_mod_launcher_bind_creation; sr_mod_launcher_bind_threads; local: *; };\n')):
+            ('host-exports.map',('SR_PRODUCT_1 { global: JNI_OnLoad; Java_*; sr_rt_*; sr_mod_launcher_bind_memory; sr_mod_launcher_bind_game; sr_mod_launcher_bind_handles; sr_mod_launcher_bind_creation; sr_mod_launcher_bind_threads; '+''.join(name+'; ' for name in builtin_exports())+'local: *; };\n').encode())):
             item=tarfile.TarInfo(name);item.size=len(data);tar.addfile(item,io.BytesIO(data))
     q=shlex.quote
     with archive.open('rb') as stream:
@@ -496,7 +520,7 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         'sr_mod_handle.cpp','sr_mod_texture.cpp','native_mods.cpp','mods/cohort_registry.cpp',
         'sr_hook.o','sr_hook_trampoline.o','sr_mod_code_map.o','sr_mod_window.o','sr_mod_window_view.o',
         'sr_mod_android_bootstrap.cpp']
-    host += ['modframework/'+n+'.cpp' for n in ('runtime','elf_loader','policy','text_template','thread_state','jni_bridge','device_services')]
+    host += ['modframework/'+n+'.cpp' for n in ('runtime','elf_loader','game_folder','policy','text_template','thread_state','jni_bridge','device_services')]
     host += ['modding/hooks.cpp','modding/callbacks.cpp']
     # The session's own translation units, staged by packaging at
     # cpp/session/{,generated,vendor}. Absent means this target's sources carry
@@ -522,6 +546,9 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         for name in ('memory','game','handles','creation','threads'):
             if not re.search(r'\bT sr_mod_launcher_bind_'+name+r'(?:@@?\S+)?$',exports,re.M):
                 raise ValueError('REQUIRED_BINDING_EXPORT_MISSING '+name)
+        for name in builtin_exports():
+            if not re.search(r'\b[TDRB] '+re.escape(name)+r'(?:@@?\S+)?$',exports,re.M):
+                raise ValueError('BUILTIN_MOD_EXPORT_MISSING '+name)
         # Audit the complete dependency graph before publishing any new inputs.
         library_names=[row['name'] for row in declaration['libraries']]
         payload=remote('cd '+q(product_output+'/libraries')+' && tar -cf - '+shlex.join(library_names)).stdout

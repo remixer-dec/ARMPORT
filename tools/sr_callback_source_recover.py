@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Append source-proved PIC branch callbacks without changing old packets."""
+"""Append source-proved PIC callbacks (branch veneers, hidden functions) without changing old packets."""
 import argparse
 from pathlib import Path
 
@@ -34,7 +34,7 @@ def main():
     with source.open('rb') as handle:
         recovered=recover_callback_branches(ELFFile(handle),module_id=inventory['module_id'],packets=packets)
     if not recovered:
-        raise InputError('SR_CALLBACK_RECOVERY: no missing source-proved branch callbacks')
+        raise InputError('SR_CALLBACK_RECOVERY: no missing source-proved callbacks')
     combined=packets+recovered
     reporter.report(stage='source-recovery',phase='ownership-validation',progress=60)
     ownership=build_executable_ownership(inventory,combined,rejected,image=source.read_bytes())

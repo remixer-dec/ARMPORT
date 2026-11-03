@@ -5,6 +5,7 @@ Original source -> ARM32 compiler contract -> native ARM64 object -> typed
 relocation routing + adapter companion -> compatible ARM64 object. All build
 files live in the existing worker scratch, never another remote build root.
 """
+import os
 import argparse
 import hashlib
 import json
@@ -26,7 +27,7 @@ from armport.sr_mod_records import RecordIndex
 REPO = Path(__file__).resolve().parents[1]
 STARTER = Path('/workspace/android-mod-starter')
 REMOTE = '/workspace/armport-android-remote-worker/m1p-variant'
-SSH = ['ssh', '-i', '/root/.ssh/id_dropbear', '-p', '2222', '-o', 'BatchMode=yes', 'root@172.17.0.4']
+SSH = ['ssh', '-i', '/root/.ssh/id_dropbear', '-p', '2222', '-o', 'BatchMode=yes', os.environ['ARMPORT_WORKER_HOST']]
 TC = '/workspace/android-ndk-r23/toolchains/llvm/prebuilt/linux-aarch64/bin/'
 # Mod code keeps sp on the thread's own stack: locals whose address may escape
 # go to the launcher's per-thread unsafe stack in the game window
@@ -64,13 +65,24 @@ SOURCE_FLAGS = ['-std=c++17', '-DANDROID', '-DMF_TRANSLATED_ARM64=1', '-I.', '-I
                 '-fno-rtti', '-fno-strict-aliasing', '-Wall', '-Wextra', '-Werror']
 
 
+def _unit_warning_flags(source):
+    # NDK Clang diagnoses structured-binding copies in an existing header
+    # included by engine_recompile. Keep that warning visible without making
+    # this non-semantic warning fatal for this unit.
+    return (['-Wno-error=range-loop-construct']
+            if source == 'mods/builtin/engine_recompile.cpp' else [])
+
+
 def native_compile_flags(source, native_tls=False):
     """The ARM64 compile flags of a built-in unit; each object's report records
     them, so a flag change rebuilds the units (tools/arm64-full-rebuild.py)."""
     kernel_flags = ['-O3', '-ffp-contract=off'] if source == 'mods/builtin/engine_recompile.cpp' else ['-O2']
-    return (SOURCE_FLAGS + kernel_flags + ['-c', '-fPIC', '-mno-outline-atomics',
+    return (SOURCE_FLAGS + _unit_warning_flags(source) + kernel_flags + ['-c', '-fPIC', '-mno-outline-atomics',
             '-fno-unwind-tables', '-fno-asynchronous-unwind-tables'] + SAFE_STACK_FLAGS +
             (['-fno-emulated-tls'] if native_tls else []))
+
+
+AST_SCOPE = "shared-builtins-v1"
 
 
 def build(run, source, *, native_tls=False):
@@ -79,7 +91,16 @@ def build(run, source, *, native_tls=False):
     if Path(source).parent != Path('mods/builtin') or not source.endswith('.cpp'):
         raise ValueError('EXISTING_BUILTIN_SOURCE_REQUIRED')
     source_bytes = (cpp/source).read_bytes()
-    match = re.search(rb'namespace\s+builtin::([A-Za-z_][A-Za-z_0-9]*)(?:::[A-Za-z_][A-Za-z_0-9]*)*\s*\{', source_bytes)
+    matches = list(re.finditer(
+        rb'namespace\s+builtin::([A-Za-z_][A-Za-z_0-9]*)(?:::[A-Za-z_][A-Za-z_0-9]*)*\s*\{',
+        source_bytes))
+    # Some translation units declare a weak helper in another built-in
+    # namespace before their own namespace. Prefer the unit's matching
+    # namespace as the analysis root. Keep shared built-in declarations in
+    # the dump so cross-namespace header helpers are still visible.
+    unit = Path(source).stem
+    match = next((candidate for candidate in matches
+                  if candidate[1].decode() == unit), matches[0] if matches else None)
     namespace_parent = 'builtin'
     if not match:
         # Plain native support units can live outside the built-in namespace.
@@ -91,15 +112,16 @@ def build(run, source, *, native_tls=False):
         raise ValueError('SOURCE_NAMESPACE_REQUIRED')
     namespace = match[1].decode()
     ast_filter = namespace_parent+'::' if namespace_parent else namespace
-    unit = Path(source).stem
     folder = 'compat-objects/'+unit
     report = dict(schema='armport_native_mod_build_v1', source=source, decision='STOP',
-                  original_source_changes=False, game_verified=False, promotion=0,
+                  ast_scope=AST_SCOPE, original_source_changes=False, game_verified=False, promotion=0,
                   translation_defines={'MF_TRANSLATED_ARM64': 1})
     (run/'declared-source.json').write_text(json.dumps(report, indent=2)+'\n')
     with tarfile.open(run/'object-sources.tar', 'w') as archive:
         for path in sorted(cpp.rglob('*.h')):
-            archive.add(path, arcname=str(path.relative_to(cpp)), recursive=False)
+            # The remote source tree is flat. Preserve include names and
+            # bundle the contents of headers linked into the public SDK.
+            archive.add(path.resolve(), arcname=str(path.relative_to(cpp)), recursive=False)
         archive.add(cpp/source, arcname=source, recursive=False)
         archive.add(STARTER/'public/mod_api.h', arcname='modsdk/mod_api.h', recursive=False)
         for name in ('sr_mod_abi.hpp', 'sr_mod_data.hpp', 'sr_mod_object_support.hpp', 'sr_mod_guest_pointer.hpp', 'sr_mod_handle.hpp', 'sr_mod_resource_abi.hpp', 'sr_mod_call.hpp', 'sr_hook.h'):
@@ -115,7 +137,7 @@ def build(run, source, *, native_tls=False):
     with (run/'object-sources.tar').open('rb') as stream:
         remote('cd '+shlex.quote(REMOTE)+' && tar -xf - && mkdir -p '+shlex.quote(folder), stdin=stream)
     q = shlex.quote
-    flags = list(SOURCE_FLAGS)
+    flags = SOURCE_FLAGS + _unit_warning_flags(source)
     compile_flags = native_compile_flags(source, native_tls)
     native_target = TC+('aarch64-linux-android29-clang++' if native_tls else 'aarch64-linux-android24-clang++')
     workflow = WorkflowProgress(run/'progress-context.json', campaign='M1P / SR-M1 compatible ARM64 object',
@@ -126,7 +148,7 @@ def build(run, source, *, native_tls=False):
                        '-Xclang', '-ast-dump=json', '-Xclang', '-ast-dump-filter', '-Xclang', ast_filter, source]
             output = remote('cd '+q(REMOTE)+' && '+shlex.join(command)).stdout.decode()
             roots = compiler_roots(output)
-            root = source_root(roots, source, namespace_parent=namespace_parent)
+            root = source_root(roots, source, namespace_parent=namespace_parent, namespace=namespace)
             # Shared-header helpers are analysed at their call sites: expand
             # them in the unit's compilation source until none remain.
             from armport.sr_mod_inline import expand
@@ -139,7 +161,7 @@ def build(run, source, *, native_tls=False):
                 put(run/'expanded-source.cpp', source)
                 output = remote('cd '+q(REMOTE)+' && '+shlex.join(command)).stdout.decode()
                 roots = compiler_roots(output)
-                root = source_root(roots, source, namespace_parent=namespace_parent)
+                root = source_root(roots, source, namespace_parent=namespace_parent, namespace=namespace)
             requests = signature_requests(root)
             abi_probe = run/'abi-probe.cpp'
             abi_probe.write_bytes(compiler_probe(source_bytes, root, requests))
@@ -211,7 +233,7 @@ def build(run, source, *, native_tls=False):
                               '-Xclang', '-ast-dump=json', '-Xclang', '-ast-dump-filter',
                               '-Xclang', ast_filter, native_source]
             native_roots = compiler_roots(remote('cd '+q(REMOTE)+' && '+shlex.join(native_command)).stdout.decode())
-            native_root = source_root(native_roots, native_source, namespace_parent=namespace_parent)
+            native_root = source_root(native_roots, native_source, namespace_parent=namespace_parent, namespace=namespace)
             native_requests = signature_requests(native_root)
             native_probe = run/'native-abi-probe.cpp'
             native_probe.write_bytes(compiler_probe(transformed, native_root, native_requests))
@@ -237,15 +259,23 @@ def build(run, source, *, native_tls=False):
                 table = elf.get_section_by_name('.symtab')
                 symbols = {symbol.name for symbol in table.iter_symbols() if symbol.name}
             routes = object_routes(plan, symbols)
-            command = [TC+'llvm-objcopy']
-            for old, new in routes:
-                command += ['--redefine-sym', old+'='+new]
             # llvm-objcopy applies binding changes to the original symbol name
             # before applying --redefine-sym. Changing the renamed spelling
             # would leave a local definition beside an unresolved global.
             hook_symbols={hook.get('native_symbol', hook['symbol']) for hook in plan['hooks']}
-            for old, _ in routes:
-                if old in hook_symbols: command += ['--globalize-symbol', old]
+            # Symbol lists can exceed the worker's SSH command-length limit.
+            command = [TC+'llvm-objcopy']
+            if routes:
+                names = run/'redefine-symbols.txt'
+                names.write_text(''.join(f'{old} {new}\n' for old, new in routes))
+                put(names, folder+'/'+names.name)
+                command.append('--redefine-syms='+folder+'/'+names.name)
+            globals_to_export = [old for old, _ in routes if old in hook_symbols]
+            if globals_to_export:
+                names = run/'globalize-symbols.txt'
+                names.write_text(''.join(name+'\n' for name in globals_to_export))
+                put(names, folder+'/'+names.name)
+                command.append('--globalize-symbols='+folder+'/'+names.name)
             command += [folder+'/compilation-view.o', folder+'/routed.o']
             remote('cd '+q(REMOTE)+' && '+shlex.join(command))
             remote('cd '+q(REMOTE)+' && '+shlex.join([TC+'ld.lld', '-r', folder+'/routed.o',

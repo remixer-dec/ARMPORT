@@ -3,21 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import sys
 from pathlib import Path
 
 
-REQUIRED_STAGES = {
-    "target-libMBExpMobile.so",
-    "coverage-libMBExpMobile.so",
-    "target-libfmodex.so",
-    "coverage-libfmodex.so",
-    "target-libsr_guest_support.so",
-    "coverage-libsr_guest_support.so",
-    "b2-libMBExpMobile.so",
-    "b2-libfmodex.so",
-    "b2-libsr_guest_support.so",
+# Per-library stages come from the qualified configuration's libraries.
+LIBRARY_STAGES = ("target-", "coverage-", "b2-")
+SHARED_STAGES = {
     "affected-plan",
     "static-admission",
     "canary-forward",
@@ -29,6 +23,16 @@ REQUIRED_STAGES = {
     "campaign-replay",
     "campaign-replay-gate",
 }
+
+
+def required_stages(config: dict) -> set[str]:
+    libraries = config.get("libraries")
+    names = [row.get("name") for row in libraries] if isinstance(libraries, list) else []
+    if not names or not all(isinstance(name, str) and name for name in names):
+        raise ValueError("qualification config declares no libraries")
+    return SHARED_STAGES | {prefix + name for name in names for prefix in LIBRARY_STAGES}
+
+
 GATES = (
     "canary-forward-gate.json",
     "canary-replay-gate.json",
@@ -47,28 +51,119 @@ def read_json(path: Path) -> dict:
     return value
 
 
+QUALIFICATION_DRIVERS = (
+    'sr_performance_pipeline.py', 'sr_fp_status_batching_construct.py',
+    'sr_fp_status_qualify.py', 'sr_function_pilot_plan.py',
+    'sr_structural_verify.py', 'sr_function_target_link.py',
+    'sr_function_coverage_build.py', 'sr_function_pilot_run.py',
+    'sr_function_campaign_gate.py',
+)
+
+
+def qualification_python_inputs(root: Path) -> set[Path]:
+    """Follow the region-v2 producers and verifiers, including nested imports.
+
+    Mod compilation/publication does not produce qualified game instructions.
+    Unknown loaders or unresolved local imports retain the whole-tree boundary.
+    importlib.metadata.version reads package versions; it cannot load a local
+    translator module and is the only admitted importlib operation here.
+    """
+    package, scripts = root/'src/armport', root/'tools'
+    pending = [scripts/name for name in QUALIFICATION_DRIVERS]
+    paths = set()
+
+    def module(name, *, required=True):
+        if name == 'armport' or name.startswith('armport.'):
+            path = package.joinpath(*name.split('.')[1:])
+            path = path/'__init__.py' if path.is_dir() else path.with_suffix('.py')
+            if not path.is_file():
+                if required:
+                    raise ValueError('unresolved qualification import')
+                return
+            pending.append(path)
+            if name != 'armport':
+                module(name.rpartition('.')[0])
+        elif '.' not in name and (scripts/(name+'.py')).is_file():
+            pending.append(scripts/(name+'.py'))
+
+    try:
+        module('armport')
+        while pending:
+            path = pending.pop()
+            if path in paths:
+                continue
+            paths.add(path)
+            tree = ast.parse(path.read_text(), filename=str(path))
+            parents = {id(child): parent for parent in ast.walk(tree)
+                       for child in ast.iter_child_nodes(parent)}
+            if package in path.parents:
+                parts = list(path.relative_to(package).with_suffix('').parts)
+                namespace = ['armport', *parts[:-1]]
+            else:
+                namespace = []
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name) and node.id in ('__import__', 'eval', 'exec'):
+                    raise ValueError('dynamic qualification dependency')
+                if isinstance(node, ast.Name) and node.id == 'importlib':
+                    outer = node
+                    while isinstance(parents.get(id(outer)), ast.Attribute):
+                        outer = parents[id(outer)]
+                    if (ast.unparse(outer) not in ('importlib.metadata.version',
+                                                 'importlib.metadata.PackageNotFoundError')
+                            or not isinstance(outer.ctx, ast.Load)):
+                        raise ValueError('dynamic qualification loader')
+                if isinstance(node, ast.Attribute) and node.attr in (
+                        '__import__', 'import_module', 'exec_module', 'run_module', 'run_path'):
+                    raise ValueError('dynamic qualification loader')
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name in ('builtins', 'runpy') or (
+                                alias.name.startswith('importlib') and
+                                (alias.name != 'importlib.metadata' or alias.asname)):
+                            raise ValueError('dynamic qualification import')
+                        module(alias.name)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level:
+                        if node.level > len(namespace):
+                            raise ValueError('unresolved qualification import')
+                        prefix = namespace[:len(namespace)-node.level+1]
+                        name = '.'.join([*prefix, *([node.module] if node.module else [])])
+                    else:
+                        name = node.module or ''
+                    if name in ('builtins', 'runpy') or name.startswith('importlib'):
+                        raise ValueError('dynamic qualification import')
+                    module(name)
+                    for alias in node.names:
+                        if alias.name != '*':
+                            module(name+'.'+alias.name, required=False)
+        return paths
+    except (OSError, ValueError, SyntaxError):
+        return {p for p in package.rglob('*.py') if p.is_file()} | {
+            p for p in scripts.glob('sr_*.py') if p.is_file()}
+
+
 def translator_inputs(root: Path):
+    yield from sorted(qualification_python_inputs(root))
     for path in (root / "src/armport").rglob("*"):
-        if path.is_file() and path.suffix in {".py", ".c", ".h", ".S"}:
-            yield path
-    for path in (root / "tools").glob("sr_*.py"):
-        if path.is_file():
-            yield path
-    for path in (root / "native/sr_runtime").rglob("*"):
         if path.is_file() and path.suffix in {".c", ".h", ".S"}:
             yield path
+    for directory in ('sr_runtime', 'sr_function', 'sr_vectors', 'sr_form_exec', 'sr_prepare'):
+        for path in (root / 'native' / directory).rglob('*'):
+            if path.is_file() and path.suffix in {'.c', '.cpp', '.h', '.hpp', '.S'}:
+                yield path
 
 
 def validate(run: Path, source_root: Path) -> tuple[int, int]:
     status_path = run / "qualification-status.json"
     status = read_json(status_path)
+    config = read_json(run / "qualification-config.json")
+    required = required_stages(config)
     completed = status.get("completed")
     if (status.get("decision") != "PASS" or status.get("through") != "campaign"
-            or not isinstance(completed, list) or set(completed) != REQUIRED_STAGES
+            or not isinstance(completed, list) or set(completed) != required
             or status.get("failed_gate") is not None):
-        raise ValueError("qualification must be a complete 19-stage campaign PASS")
+        raise ValueError(f"qualification must be a complete {len(required)}-stage campaign PASS")
 
-    config = read_json(run / "qualification-config.json")
     if config.get("engine_lowering") != "region-v2" or config.get("progress_through") != "campaign":
         raise ValueError("qualification does not cover the current region-v2 campaign contract")
 

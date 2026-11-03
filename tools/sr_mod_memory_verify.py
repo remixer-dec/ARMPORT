@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Freeze and compile the shared mod memory proof in the fixed Android builder."""
+import os
 import argparse
 import hashlib
 import io
@@ -22,7 +23,7 @@ else:
 REPO=Path(__file__).resolve().parents[1]
 STARTER=Path('/workspace/android-mod-starter')
 REMOTE='/workspace/armport-android-remote-worker/m1p-variant/memory-contract'
-SSH=['ssh','-i','/root/.ssh/id_dropbear','-p','2222','-o','BatchMode=yes','root@172.17.0.4']
+SSH=['ssh','-i','/root/.ssh/id_dropbear','-p','2222','-o','BatchMode=yes',os.environ['ARMPORT_WORKER_HOST']]
 COMPILER='/workspace/android-ndk-r23/toolchains/llvm/prebuilt/linux-aarch64/bin/aarch64-linux-android24-clang++'
 
 

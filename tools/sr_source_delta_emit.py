@@ -8,6 +8,7 @@ import argparse
 import shutil
 import os
 from collections import Counter
+import copy
 from pathlib import Path
 
 from armport.errors import InputError
@@ -22,6 +23,34 @@ from armport.sr_function import (EmitLibrary, _Resolver, _FunctionEmitter,
     local_subroutine_targets)
 
 
+def rebind_row_summary(summary, rows):
+    """Recompute map-derived summary fields after owners are re-emitted.
+
+    Re-emission can drop lowering (e.g. patchable owners lose image folding),
+    so counts copied from the baseline would contradict the merged map.
+    Emitter-internal savings statistics cannot be rebuilt from rows; they stay
+    labelled as baseline statistics instead of being presented as current.
+    """
+    if 'engine_lowering' in summary:
+        changed = [row for row in rows if 'engine_lowering' in row]
+        summary['engine_lowering'].update(
+            changed_pc_copies=len(changed),
+            unique_changed_pcs=len({row['rva'] for row in changed}),
+            functions=len({row['function'] for row in changed}),
+            rules=dict(sorted(Counter(rule for row in changed
+                                      for rule in row['engine_lowering']['rules']).items())),
+            counts_scope='baseline-emission')
+    if 'vfp_alignment' in summary:
+        summary['vfp_alignment']['changed_pc_copies'] = sum('vfp_alignment' in row for row in rows)
+    if 'fp_status_batching' in summary:
+        deferred = [row for row in rows if 'fp_status_batch' in row]
+        summary['fp_status_batching'].update(
+            deferred_commits=len(deferred),
+            guarded_runs=sum(row['fp_status_batch']['first'] for row in deferred),
+            functions=len({row['function'] for row in deferred}))
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('source','packets','census','ownership','baseline','output'):
@@ -29,6 +58,8 @@ def main():
     parser.add_argument('--library', required=True)
     parser.add_argument('--guest-base', type=lambda s:int(s,0), required=True)
     parser.add_argument('--workers', type=int, default=4)
+    parser.add_argument('--patchable-spans', type=Path,
+        help='Predeclared source-relative [start, byte_count] ranges; rebuild complete owners without image folding')
     parser.add_argument('--census-delta', type=Path,
         help='add new encoding keys while preserving every baseline census record')
     parser.add_argument('--repair-indirect-returns', action='store_true',
@@ -41,11 +72,20 @@ def main():
     baseline_summary = read_json(args.baseline/'emit-summary.json')
     if baseline_summary.get('decision') != 'PASS' or baseline_summary['assembly']['failures']:
         raise InputError('SR_ENTRY_DELTA: baseline emission failed')
-    library = EmitLibrary(args.library,args.source,args.packets,args.census,args.guest_base,args.ownership)
+    spans = read_json(args.patchable_spans)['patchable_spans'] if args.patchable_spans else ()
+    from armport.progress_reporting import ProgressReporter
+    reporter = ProgressReporter(script_name='sr-source-delta-emit')
+    def phase(name, progress):
+        reporter.report(stage='source delta emission '+args.output.parent.name, phase=name,
+                        progress=progress, cpus_active=1, cpus_total=max(1, args.workers))
+    phase('load source owners, resolver and census', 5)
+    library = EmitLibrary(args.library,args.source,args.packets,args.census,args.guest_base,args.ownership,
+                          tuple(tuple(row) for row in spans))
     functions, plt, shared = load_library_functions(library)
     attach_landing_pads(library,functions)
     resolver = _Resolver(library,functions,plt,shared);resolver.build()
     census=load_census_instances(args.census,args.census_delta)
+    phase('bind baseline map', 30)
     old_entries=list(read_jsonl(args.baseline/'entries.jsonl'))
     old_map=list(read_jsonl(args.baseline/'sr-map.jsonl.gz'))
     by_id={f.function_id:f for f in functions}
@@ -61,6 +101,11 @@ def main():
             raise InputError('SR_ENTRY_DELTA: existing source instruction changed')
     added={f.ordinal for f in functions if f.function_id not in old_ids}
     selected=set(added)
+    for start, size in library.patchable_spans:
+        owners = {resolver.sole_owner(pc) for pc in range(start, start+size, 4)}
+        if None in owners or len(owners) != 1:
+            raise InputError('SR_PATCHABLE_SPANS: complete single-owner source range required')
+        selected.update(owners)
     declared_old = {(r['function'], r['rva'], r['mode']) for r in old_entries
                     if r['kind'] != 'continuation'}
     selected.update(f.ordinal for f in functions
@@ -106,15 +151,22 @@ def main():
         # A newly required entry into an old owner requires that owner's re-emission.
         for table,original in ((resolver.extra_entries,original_extra),(resolver.continuations,original_cont)):
             selected.update(k for k,v in table.items() if v-original.get(k,set()))
+    phase(f'emit {len(selected)} owners', 45)
     args.output.mkdir(parents=True);directory=args.output/'functions';directory.mkdir()
     fresh=[];sources=[]
     snapshot=({k:set(v) for k,v in resolver.extra_entries.items()},{k:set(v) for k,v in resolver.continuations.items()})
     for ordinal in sorted(selected):
-        item=_FunctionEmitter(resolver,functions[ordinal],census,registry,contract,range_optimizer_version='v1').emit()
+        item=_FunctionEmitter(resolver,functions[ordinal],census,registry,contract,
+            range_optimizer_version=baseline_summary.get('peephole', {}).get('version', 'v1'),
+            engine_lowering_version=baseline_summary.get('engine_lowering', {}).get('version'),
+            fp_status_liveness=bool(baseline_summary.get('fp_status_liveness')),
+            fp_status_unobserved=baseline_summary.get('fp_status_liveness', {}).get('contract') == 'fpscr-cumulative-status-unobserved-v1',
+            vfp_alignment=baseline_summary.get('vfp_alignment', {}).get('policy', 'strict')).emit()
         source=directory/(item.symbol+'.s');source.write_text(item.text);sources.append(source)
         fresh.extend({**row,'symbol':item.symbol} for row in item.records)
     if snapshot!=({k:set(v) for k,v in resolver.extra_entries.items()},{k:set(v) for k,v in resolver.continuations.items()}):
         raise InputError('SR_ENTRY_DELTA: entry fixpoint changed during emission')
+    phase(f'assemble {len(sources)} owners', 60)
     assembly=_assemble_all(sources,assembler='aarch64-linux-gnu-as',workers=args.workers)
     if assembly['failures']:
         raise InputError('SR_ENTRY_DELTA: assembly failed')
@@ -122,6 +174,7 @@ def main():
     selected_ids={functions[i].function_id for i in selected}
     retained=[r for r in old_map if r['function'] not in selected_ids]
     rows=retained+fresh
+    phase('construction coverage and retained objects', 75)
     coverage=_coverage_gate(resolver,functions,rows)
     if coverage['status']!='passed':
         print('source-entry-delta coverage',coverage)
@@ -151,18 +204,28 @@ def main():
         library=args.library,address_basis='function_object_relative',functions=build_function_table(rows,entries,validate_nonoverlap=False)))
     if len(list(directory.glob('*.o')))!=len(functions):
         raise InputError('SR_ENTRY_DELTA: object count differs')
-    summary=dict(schema_version=1,library=args.library,image_base=args.guest_base,decision='PASS',
-        functions=len(functions),assembly=dict(assembled=assembly['assembled'],
-            retained_objects=len(functions)-len(selected),failures=0),coverage=coverage,
-        range_optimizer=_range_optimizer_summary(rows,'v1'),diagnostic_map=False,
+    from armport.io import sha256_files, stable_digest
+    summary=copy.deepcopy(baseline_summary)
+    source_paths=sorted(directory.glob('*.s'))
+    summary.update(decision='PASS',functions=len(functions),
+        assembly=dict(assembled=len(functions),newly_assembled=assembly['assembled'],
+                      retained_objects=len(functions)-len(selected),failures=0),coverage=coverage,
+        source_digest=stable_digest(dict(zip((p.name for p in source_paths),sha256_files(source_paths)))),
         reemitted_functions=len(selected),retained_functions=len(functions)-len(selected),
         changed_owner_exact_pcs=len({r['guest_pc'] for r in fresh}),accepted_exact_pcs=0,
         transfers=dict(Counter(r.get('transfer','') for r in rows)))
+    rebind_row_summary(summary,rows)
+    version=baseline_summary.get('peephole',{}).get('version','v1')
+    summary['peephole']=_range_optimizer_summary(rows,version)
+    summary['patchability'] = dict(policy='complete-source-owner-without-image-folding-v1',
+                                  spans=[list(row) for row in library.patchable_spans],
+                                  owner_count=len(selected))
     if summary['peephole']['top_five_gate']['decision']!='PASS':
         summary['decision']='FAIL'
         write_json(args.output/'emit-summary.json',summary)
         raise InputError('SR_ENTRY_DELTA: peephole gate failed')
     write_json(args.output/'emit-summary.json',summary)
+    phase('complete', 100)
     print(f"source-entry-delta=PASS functions={len(functions)} reemitted={len(selected)} retained={len(functions)-len(selected)} changed_owner_pcs={summary['changed_owner_exact_pcs']} promotion=0")
 
 

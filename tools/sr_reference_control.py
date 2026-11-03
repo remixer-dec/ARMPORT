@@ -16,7 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
-DEFAULT_ENDPOINT = "http://192.168.172.153:49321"
+DEFAULT_ENDPOINT = os.environ.get("ARMPORT_ENDPOINT")
 MAX_CHUNK = 256 * 1024
 OPERATION_TIMEOUT_SECONDS = 120
 

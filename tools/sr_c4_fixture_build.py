@@ -232,7 +232,7 @@ def main() -> int:
     parser.add_argument("--libfmodex", type=Path, required=True)
     parser.add_argument("--boundary-ledger", type=Path, required=True)
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
-    parser.add_argument("--remote-host", default=os.environ.get("ARMPORT_WORKER_HOST", "root@172.17.0.4"))
+    parser.add_argument("--remote-host", default=os.environ.get("ARMPORT_WORKER_HOST"))
     parser.add_argument("--remote-port", type=int, default=int(os.environ.get("ARMPORT_WORKER_PORT", "2222")))
     parser.add_argument("--ssh-key", type=Path, default=Path(os.environ.get(
         "ARMPORT_WORKER_SSH_KEY", str(Path.home() / ".ssh" / "id_dropbear"))))

@@ -9,6 +9,7 @@ import io
 import json
 import multiprocessing
 import os
+import shutil
 import sys
 import time
 from collections import defaultdict, deque
@@ -131,7 +132,7 @@ def main() -> int:
                 "eta": elapsed * (100.0 - progress) / progress if progress else 0.0,
                 "items_completed": completed,
                 "items_total": total,
-                "cpus_active": args.workers if phase in ("instrument", "assemble") else 1,
+                "cpus_active": args.workers if phase in ("instrument", "assemble", "symbols") else 1,
                 "cpus_total": args.workers,
             })
 
@@ -178,9 +179,15 @@ def main() -> int:
             "assemble", 35.0 + 40.0 * completed / total, completed, total,
         ),
     )
-    report("link", 77.0, 0, 1)
+    report("symbols", 75.0, 0, 2 * len(objects))
     image_path = args.output_dir / "coverage-intercept.so"
-    stubs = link_coverage_image(objects, image_path)
+    def symbol_progress(completed, total):
+        report("symbols", 75.0 + 10.0 * completed / max(1, total), completed, total)
+        if completed == total:
+            report("link", 85.0, 0, 1)
+    stubs = link_coverage_image(objects, image_path, workers=args.workers,
+        progress_callback=symbol_progress)
+    report("audit counters", 90.0, 0, groups)
     runner_path = args.output_dir / "function-target-runner.so"
     build_native_function_target(runner_path)
     runner = NativeFunctionTargetRunner(runner_path)
@@ -190,10 +197,12 @@ def main() -> int:
     by_function = defaultdict(list)
     for block in all_blocks:
         by_function[block.function_id].append(block)
-    for function_id in sorted(by_function):
+    for audited, function_id in enumerate(sorted(by_function), 1):
         counters = SrCoverageCounters(image.native_library, by_function[function_id])
         if counters.covered():
             raise SystemExit("coverage image has a nonzero initial counter")
+        if audited % 128 == 0:
+            report("audit counters", 90.0 + 6.0 * audited / groups, audited, groups)
     report("audit", 96.0, groups, groups)
     summary = {
         "schema_version": 1,
@@ -217,6 +226,10 @@ def main() -> int:
     )
     write_json(args.output_dir / "coverage-summary.json", summary)
     cache.report(reporter, hit=False, publication=cache.publish(args.output_dir))
+    # The instrumented sources and objects only feed the link above; a cache
+    # restore never recreates them and no consumer reads them (GiBs per run).
+    report("cleanup intermediates", 99.0, groups, groups)
+    shutil.rmtree(coverage_sources)
     report("complete", 100.0, groups, groups)
     print(
         f"sr-b3-coverage-build=PASS library={summary['library']} "

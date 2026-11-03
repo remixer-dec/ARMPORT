@@ -58,7 +58,8 @@ def benchmark(args):
     requested = presets(args.presets)
     if args.output_dir.exists() or not 1 <= args.repeats <= 5 or args.limit is None or not 1 <= args.limit <= 32:
         raise InputError('new namespace, 1..5 repeats and explicit diagnostic limit 1..32 required')
-    if not 0 <= args.start or args.cache_max_mib < 0 or args.cache_reserve_mib < 0:
+    if (not 0 <= args.start or (args.cache_max_mib is not None and args.cache_max_mib < 0)
+            or args.cache_reserve_mib < 0):
         raise InputError('invalid sample/cache limits')
     args.cache_read_policy = 'fresh'
     args.preparation_workers = 1

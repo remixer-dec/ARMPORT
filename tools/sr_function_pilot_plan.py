@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 from armport.io import read_jsonl, stable_digest, write_json, write_jsonl
@@ -38,8 +39,42 @@ def parser() -> argparse.ArgumentParser:
                        help='freeze every changed generated function; explicit emitter qualification scope, no D-tier')
     value.add_argument('--canary', action='store_true',
                        help='freeze a stratified canary from the complete affected-function cohort')
+    value.add_argument('--include-source-additions', action='store_true',
+                       help='predeclare every added source owner alongside changed owners')
+    value.add_argument('--require-function', action='append', default=[], metavar='LIBRARY:FUNCTION',
+                       help='include a statically required owner in the canary')
     value.add_argument("-o", "--output-dir", type=Path, required=True)
     return value
+
+
+class PhaseProgress:
+    """Forward-only stage bar; each counted pass reports a measured phase ETA."""
+
+    SPANS = {'bind persistent cache inputs': (0, 40), 'load candidates': (40, 50),
+             'hash emitted sources': (50, 92), 'runtime owner contract': (92, 97),
+             'freeze plan': (97, 100)}
+
+    def __init__(self, reporter):
+        self.reporter, self.phase, self.started, self.last = reporter, None, 0.0, 0.0
+
+    def __call__(self, phase, completed=0, total=0, workers=1):
+        now = time.monotonic()
+        if phase != self.phase:
+            self.phase, self.started = phase, now
+        elif now - self.last < 1 and completed < total:
+            return
+        self.last = now
+        low, high = self.SPANS[phase]
+        fraction = completed / total if total else 0.0
+        values = dict(stage='static plan', phase=phase, eta_scope='phase',
+                      progress=low + (high - low) * fraction,
+                      cpus_active=workers if completed < total or not total else 0,
+                      cpus_total=workers)
+        if total:
+            values.update(items_completed=completed, items_total=total)
+            if completed:
+                values['eta'] = (now - self.started) * (total - completed) / completed
+        self.reporter.report(**values)
 
 
 def library_spec(value: str) -> tuple[str, Path, Path, Path]:
@@ -51,6 +86,8 @@ def library_spec(value: str) -> tuple[str, Path, Path, Path]:
 
 def main() -> int:
     args = parser().parse_args()
+    if args.include_source_additions and not args.affected_baseline:
+        raise SystemExit('--include-source-additions requires the complete affected baseline composition')
     if args.canary and not args.affected_baseline:
         raise SystemExit('--canary requires the complete affected baseline composition')
     if args.output_dir.exists() and any(args.output_dir.iterdir()):
@@ -71,7 +108,8 @@ def main() -> int:
     if args.defer_curl or args.defer_curl_private:
         files.append('deferred-functions.jsonl')
     reporter = ProgressReporter(script_name='sr-function-pilot-plan')
-    reporter.report(stage='static plan', phase='bind persistent cache inputs', progress=0)
+    phases = PhaseProgress(reporter)
+    phases('bind persistent cache inputs')
     cache = StaticStageCache(stage='sr-static-plan', parameters={
         **{key: value for key, value in vars(args).items()
            if key not in ('output_dir', 'library', 'affected_baseline')},
@@ -80,14 +118,17 @@ def main() -> int:
         'emission_locations': emission_locations,
         'baseline_locations': baseline_locations},
         inputs=inputs, script=Path(__file__), files=files,
-        summary='pilot-summary.json', decision='READY')
+        summary='pilot-summary.json', decision='READY',
+        progress=lambda done, total, workers: phases(
+            'bind persistent cache inputs', done, total, workers))
     if cache.restore(args.output_dir) is not None:
         cache.report(reporter, hit=True)
         return 0
     candidates = []
     s_tier_records = []
     packets_by_library = {}
-    for raw in args.library:
+    for index, raw in enumerate(args.library):
+        phases('load candidates', index, len(args.library))
         name, packets, emit, s_tier = library_spec(raw)
         records = tuple(read_jsonl(packets))
         packets_by_library[name] = records
@@ -103,7 +144,8 @@ def main() -> int:
         fields = [raw.split(':', 1) for raw in args.affected_baseline]
         if any(len(row) != 2 for row in fields) or len({r[0] for r in fields}) != len(fields):
             raise SystemExit('affected baseline needs unique NAME:EMIT_LIBRARY bindings')
-        cohort, affected = affected_function_cohort(candidates, dict(fields))
+        cohort, affected = affected_function_cohort(candidates, dict(fields), progress=phases,
+            include_source_additions=args.include_source_additions)
     else:
         cohort = admit_s_tier_candidates(candidates, s_tier_records)
     deferral = None
@@ -111,9 +153,19 @@ def main() -> int:
         helpers = private_curl_helpers(packets_by_library) if args.defer_curl_private else None
         cohort, deferred, deferral = defer_curl_candidates(cohort, private_helpers=helpers)
     from armport.sr_runtime_owner_baseline import require_isolated_runtime_contract
+    phases('runtime owner contract')
     require_isolated_runtime_contract(cohort)
+    phases('freeze plan')
     pilot = (cohort if args.all_s_tier or affected is not None and not args.canary
              else select_stratified_pilot(cohort, count=args.count))
+    if args.require_function:
+        required = {tuple(value.split(':',1)) for value in args.require_function}
+        members = {(item.library,item.function_id):item for item in cohort}
+        if not args.canary or any(len(key) != 2 for key in required) or not required <= members.keys():
+            raise SystemExit('required canary owner is outside the predeclared cohort')
+        selected = {(item.library,item.function_id):item for item in pilot}
+        selected.update((key,members[key]) for key in required)
+        pilot = tuple(sorted(selected.values(), key=lambda c:(c.library,c.entry,c.function_id)))
     promotion = pilot_promotion_report(pilot, cohort)
     if affected is not None:
         promotion['affected_functions'] = affected

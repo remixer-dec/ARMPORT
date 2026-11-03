@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from armport.errors import ArmportError
+from armport.sr_product import load_product_profile
 from armport.sr_thunkgen import (
     audit_linux_linkage,
     audit_prebuilt_linkage,
@@ -26,6 +27,8 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--stub-mode", action="store_true")
     build.add_argument("--ctype-data", type=Path)
     build.add_argument("--tolower-data", type=Path)
+    build.add_argument("--product-profile", type=Path,
+                       help="link owned images' imports through their owner library")
     check = commands.add_parser("check")
     check.add_argument("--output", type=Path, required=True)
     check.add_argument("--compiler", type=Path)
@@ -63,11 +66,13 @@ def main(argv: list[str] | None = None) -> int:
                       f"bundled_host_overlaps={audit['bundled_host_plt_overlaps']}")
             return 0
         if args.command == "build":
-            if (args.ctype_data is None) != (args.tolower_data is None):
-                raise ValueError("both device libc tables must be supplied together")
             plan = generate_thunk_kit_from_paths(
                 args.ledger, args.output, stub_mode=args.stub_mode,
                 ctype_path=args.ctype_data, tolower_path=args.tolower_data,
+                owners=None if args.product_profile is None else {
+                    item["name"]: item["owner"]
+                    for item in load_product_profile(args.product_profile)["images"]
+                },
             )
             summary = plan["summary"]
             print(

@@ -21,25 +21,32 @@ from armport.sr_decode import UnsupportedEncoding, VReg
 from armport.sr_template_core import TemplateInstance
 from armport.sr_templates_ctl import ControlUnsupported, decode_instance
 from armport.sr_verify_fn import load_function_candidates, pilot_promotion_report, select_stratified_pilot
+from armport.sr_function_worker_pool import validate_devices
 
 
 def build_function_run_settings(config):
     """Build execution settings while honoring the configured remote cap."""
-    remote_workers = config.get('remote_workers', 8)
+    devices = validate_devices(config['remote_devices']) if 'remote_devices' in config else []
+    capacity = sum(row['workers'] for row in devices) if devices else 8
+    remote_workers = config.get('remote_workers', capacity)
     if type(remote_workers) is not int or remote_workers <= 0:
         raise InputError('SR_FP_QUALIFICATION: workers must be a positive integer')
+    if devices and remote_workers > capacity:
+        raise InputError('SR_FP_QUALIFICATION: worker cap exceeds configured device slots')
     settings = dict(input_profile=config.get('input_profile', 'bounded-arguments-v1'),
         max_output_bytes=64*1024**2, max_events_per_vector=32768,
         coverage_budget_seconds=config.get('coverage_budget_seconds', 60),
         coverage_max_batches=config.get('coverage_max_batches', 4096),
-        preparation_workers=1, function_workers=config.get('function_workers', 4),
+        preparation_workers=1, function_workers=config.get('function_workers', capacity if devices else 4),
         workers=remote_workers, cache_read_policy='fresh',
-        cache='armport-workspace/cache/sr-function-results', cache_max_mib=512,
+        cache='armport-workspace/cache/sr-function-results', cache_max_mib=None,
         cache_reserve_mib=2048,
         stage_checkpoint_cache='armport-workspace/cache/sr-function-stage-checkpoints',
-        endpoint=config.get('endpoint', 'http://192.168.181.205:49321'),
+        endpoint=config.get('endpoint', os.environ.get('ARMPORT_ENDPOINT')),
         noreturn_boundaries=True, import_veneers=True,
         synthetic_call_links=True)
+    if config.get('init_cache_read_policy'):
+        settings['init_cache_read_policy'] = config['init_cache_read_policy']
     if config.get('coverage_stop_policy'):
         settings['coverage_stop_policy'] = config['coverage_stop_policy']
     if config.get('math_input_contracts'):
@@ -53,8 +60,9 @@ def validate_reused_construction(config, constructed, construction_root=None):
     # canary run. The oracle endpoint likewise selects execution transport,
     # never emission inputs; devices can reconnect with a different address.
     # Every actual construction input remains bound.
-    execution_keys = {'progress_through', 'endpoint', 'construction_root',
-                      'preparation_root', 'target_runner', 'remote_workers'}
+    execution_keys = {'progress_through', 'endpoint', 'construction_root', 'prelinked_dir',
+                      'preparation_root', 'target_runner', 'remote_workers', 'remote_devices',
+                      'init_cache_read_policy', 'function_workers', 'f_tier'}
     # Compare both directions: a newly requested emission option absent from
     # the frozen config must not silently reuse older construction bytes.
     if any(config.get(key) != constructed.get(key)
@@ -67,6 +75,7 @@ def validate_reused_construction(config, constructed, construction_root=None):
     # before importing any linked or coverage preparation built from it.
     from armport.sr_vfp_alignment import VFP_ALIGNMENT_CONTRACT
     from armport.sr_engine_lowering import lowering_contract
+    from armport.sr_function import require_current_frame_policy
     for emission in config['emissions']:
         for library in config['libraries']:
             summary_path = Path(construction_root) / emission / library['name'] / 'emit-summary.json'
@@ -76,6 +85,7 @@ def validate_reused_construction(config, constructed, construction_root=None):
                 raise InputError('SR_FP_QUALIFICATION: reused construction artifact is missing or invalid') from error
             if summary.get('decision') != 'PASS':
                 raise InputError('SR_FP_QUALIFICATION: reused construction artifact is not PASS')
+            require_current_frame_policy(summary)
             if config.get('vfp_alignment', 'strict') == 'host':
                 alignment = summary.get('vfp_alignment')
                 if (not isinstance(alignment, dict)
@@ -98,8 +108,15 @@ def validate_reused_construction(config, constructed, construction_root=None):
 def _freeze_canaries(root, config, emit_root):
     """Choose source shapes before execution, independently of outcome data."""
     if config.get('engine_lowering') in {'instruction-v2', 'region-v2'}:
+        # A 300-function canary can cover at most ~14% of the cohort's exact PCs
+        # (top-300 mass on the DMTest v3 cohort), so a 0.4 floor is unsatisfiable.
+        # Full coverage is enforced by the affected-plan gate, not by this sample.
         command = [sys.executable, 'tools/sr_function_pilot_plan.py', '--canary',
-                   '--min-exact-pc-ratio', '0.4', '-o', str(root/'canary-plan')]
+                   '--min-exact-pc-ratio', '0.05', '-o', str(root/'canary-plan')]
+        if config.get('include_source_additions'):
+            command += ['--include-source-additions']
+        for owner in config.get('canary_required_functions', []):
+            command += ['--require-function', owner]
         for library in config['libraries']:
             name = library['name']
             command += ['--library', ':'.join(map(str, (name, library['packets'],
@@ -280,14 +297,52 @@ def freeze_canaries(root, config, emit_root):
             shutil.rmtree(temporary)
 
 
+class _GateDone(Exception):
+    """The single requested gate passed; later gates belong to other stages."""
+
+
+def gate_labels(config):
+    names = [library['name'] for library in config['libraries']]
+    return ([f'b2-{name}' for name in names] + ['affected-plan', 'static-admission']
+            + [f'{kind}-{name}' for name in names for kind in ('target', 'coverage')]
+            + [f'{phase}-{step}' for phase in ('canary', 'campaign')
+               for step in ('forward', 'forward-gate', 'replay', 'replay-gate')])
+
+
+def independent_gate(requested, label):
+    """Per-library gates of different libraries do not depend on each other."""
+    def split(name):
+        for kind in ('b2-', 'target-', 'coverage-'):
+            if name.startswith(kind):
+                return kind, name[len(kind):]
+        return None, None
+    requested_kind, requested_library = split(requested)
+    kind, library = split(label)
+    return (requested_kind is not None and kind is not None and library != requested_library
+            and (requested_kind == 'b2-') == (kind == 'b2-'))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
-    parser.add_argument('--through', choices=('static', 'canary', 'campaign'), required=True)
+    parser.add_argument('--through', choices=('static', 'canary', 'campaign'))
+    parser.add_argument('--gate', help='run exactly this gate (earlier gates must be complete); '
+                        'writes gates/<gate>.json on PASS')
     parser.add_argument('--detach', action='store_true',
                         help='launch qualification in a session independent of this terminal')
     args = parser.parse_args()
     root, config = args.config.parent, read_json(args.config)
+    if args.gate is not None:
+        if args.gate not in gate_labels(config):
+            parser.error('unknown gate %s' % args.gate)
+        if args.detach:
+            parser.error('--gate runs in the foreground')
+        args.through = 'canary' if args.gate.startswith('canary-') else 'campaign'
+        if args.gate in gate_labels(config)[:len(config['libraries']) + 2]:
+            args.through = 'static'
+        (root/'gates'/(args.gate+'.json')).unlink(missing_ok=True)
+    elif args.through is None:
+        parser.error('--through or --gate is required')
     if args.detach:
         root.mkdir(parents=True, exist_ok=True)
         launch_path = root/'qualification-launch.json'
@@ -316,10 +371,22 @@ def main():
         print('fp_qualification_launch=RUNNING pid=%d root=%s' % (child.pid, root))
         return 0
     reporter = ProgressReporter(script_name='sr-fp-status-qualification')
+    # Gate stages may be scheduled concurrently; one driver owns the state file.
+    import fcntl
+    lock = (root/'.qualification.lock').open('a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('fp_qualification waiting for another gate of this run', flush=True)
+        fcntl.flock(lock, fcntl.LOCK_EX)
     state_path = root/'qualification-status.json'
     state = read_json(state_path) if state_path.exists() else dict(decision='RUNNING', completed=[], failed_gate=None)
     if state['decision'] == 'STOP':
-        raise InputError('SR_FP_QUALIFICATION: prior failed gate requires a new qualified continuation')
+        # Completed gates carry PASS evidence; only the failed gate reruns.
+        print('fp_qualification resume after failed gate=%s completed=%d' % (
+            state.get('failed_gate'), len(state['completed'])), flush=True)
+        state.update(decision='RUNNING', failed_gate=None)
+        state.pop('failure', None)
     reserve_path = root/'.qualification-status-reserve'
     progress_through = config.get('progress_through', args.through)
     scope_order = {'static': 0, 'canary': 1, 'campaign': 2}
@@ -351,6 +418,9 @@ def main():
             campaign_started_at=reporter.started_at,
             stage_started_at=time.monotonic(), event_path=str(event_path.resolve()),
             aggregate_progress=True,
+            # Stages are equal-count, not equal-time (B2 setup vs cached
+            # replays); only a stage's own measured ETA is meaningful.
+            eta_scope='phase',
             parent_context=(read_json(Path(os.environ['ARMPORT_PROGRESS_CONTEXT']))
                             if os.environ.get('ARMPORT_PROGRESS_CONTEXT') else None)))
         snapshot = None
@@ -409,10 +479,20 @@ def main():
         if shutil.disk_usage(root).free < config.get('disk_reserve_gib', 2) * 1024**3:
             raise InputError('SR_FP_QUALIFICATION: disk reserve exhausted before '+state['current_stage'])
 
-    def run(label, command):
+    def run(label, command, output=None):
+        if args.gate is not None and label != args.gate:
+            if label not in state['completed'] and not independent_gate(args.gate, label):
+                state['current_stage'] = args.gate
+                raise InputError('SR_FP_QUALIFICATION: prerequisite gate not complete: '+label)
+            return
         if label in state['completed']:
+            if args.gate is not None:
+                raise _GateDone()
             return
         state.update(current_stage=label, decision='RUNNING')
+        if output is not None and Path(output).exists():
+            # An unfinished gate's namespace holds only its own stale attempt.
+            shutil.rmtree(output)
         save_state()
         require_capacity()
         publish, child_env = stage_progress(label)
@@ -427,12 +507,32 @@ def main():
                     publish()
         if code:
             raise InputError('canonical child failed; retained log='+label+'.log')
+        if label.startswith('b2-'):
+            library = label[len('b2-'):]
+            summary_path = root/'b2'/library/'sr-b2-summary.json'
+            try:
+                summary = read_json(summary_path)
+            except (OSError, ValueError) as error:
+                raise InputError('SR_FP_QUALIFICATION: B2 summary missing or unreadable for '
+                                 +library) from error
+            if summary.get('decision') != 'PASS':
+                decision = summary.get('decision', 'MISSING')
+                required = summary.get('f_tier', {}).get('missing_required_pc_copies')
+                detail = (' missing_required_pc_copies='+str(required)
+                          if required is not None else '')
+                raise InputError('SR_FP_QUALIFICATION: B2 gate is not promotable for '
+                                 +library+' decision='+str(decision)+detail)
         publish(dict(phase='complete', progress=100))
         state['completed'].append(label)
         save_state()
         print('fp_qualification gate=%s decision=PASS' % label, flush=True)
+        if args.gate is not None:
+            raise _GateDone()
 
+    gate_passed = False
     try:
+        if args.gate is not None and args.gate in state['completed']:
+            raise _GateDone()
         state['current_stage'] = 'capacity-admission'
         require_capacity()
         with reserve_path.open('wb') as reserve:
@@ -440,9 +540,9 @@ def main():
             reserve.flush()
             os.fsync(reserve.fileno())
         construction_root = Path(config.get('construction_root', root))
-        if construction_root.resolve() != root.resolve():
-            constructed = read_json(construction_root/'construction-config.json')
-            validate_reused_construction(config, constructed, construction_root)
+        constructed = (read_json(construction_root/'construction-config.json')
+                       if construction_root.resolve() != root.resolve() else config)
+        validate_reused_construction(config, constructed, construction_root)
         if read_json(construction_root/'construction-status.json')['decision'] != 'PASS':
             raise InputError('SR_FP_QUALIFICATION: complete deterministic construction required')
         emit = construction_root/'emission-1'
@@ -485,29 +585,48 @@ def main():
                 '--source', library['source'], '--packets', library['packets'], '--census', library['census'],
                 '--ownership', library['executable_ownership'], '--emit-library', emit/name,
                 '--workers', str(config.get('structural_workers', config.get('workers', 4))),
-                '--f-tier', config['f_tier'], '-o', root/'b2'/name])
+                '--f-tier', config['f_tier'], '-o', root/'b2'/name,
+                *(['--product-profile', config['product_profile']] if config.get('product_profile') else [])],
+                output=root/'b2'/name)
+        if args.gate is not None and args.gate != 'static-admission' and (
+                gate_labels(config).index(args.gate) > gate_labels(config).index('static-admission')
+                and 'static-admission' not in state['completed']):
+            state['current_stage'] = args.gate
+            raise InputError('SR_FP_QUALIFICATION: prerequisite gate not complete: static-admission')
+        if args.gate == 'static-admission' and 'static-admission' in state['completed']:
+            raise _GateDone()
         if 'static-admission' not in state['completed']:
             command = ['tools/sr_function_pilot_plan.py', '-o', root/'affected-plan', '--min-exact-pc-ratio', '1']
+            if config.get('include_source_additions'):
+                command += ['--include-source-additions']
             for library in config['libraries']:
                 name = library['name']
                 command += ['--library', ':'.join(map(str, (name, library['packets'], emit/name,
                     root/'b2'/name/'sr-s-tier-functions.jsonl'))),
                     '--affected-baseline', name+':'+str(Path(config['baseline_emission'])/name)]
-            run('affected-plan', command)
+            run('affected-plan', command, output=root/'affected-plan')
             state['current_stage'] = 'static-admission'
             publish, _ = stage_progress('static-admission')
             freeze_canaries(root, config, emit)
             publish(dict(phase='complete', progress=100))
             state['completed'].append('static-admission')
             save_state()
+            if args.gate is not None:
+                raise _GateDone()
         if args.through != 'static':
             for library in config['libraries']:
                 name = library['name']
-                run('target-'+name, ['tools/sr_function_target_link.py', emit/name, '-o', root/'target'/name])
+                run('target-'+name, ['tools/sr_function_target_link.py', emit/name, '-o', root/'target'/name],
+                    output=root/'target'/name)
                 run('coverage-'+name, ['tools/sr_function_coverage_build.py', emit/name,
                     '--workers', str(config.get('coverage_workers', config.get('workers', 4))),
-                    '-o', root/'coverage'/name])
+                    '-o', root/'coverage'/name], output=root/'coverage'/name)
             settings = build_function_run_settings(config)
+            if 'remote_devices' in config:
+                devices_path = root/'remote-devices.json'
+                write_json(devices_path, dict(devices=validate_devices(config['remote_devices'])))
+                settings['remote_devices'] = str(devices_path)
+            settings['native_helper_plan'] = str(root/'affected-plan')
             write_json(root/'function-run-config.json', settings)
             admission = read_json(root/'static-admission.json')
             for phase in ('canary', 'campaign'):
@@ -515,12 +634,17 @@ def main():
                     break
                 plan = root/(admission['canary_plan'] if phase == 'canary' else 'affected-plan')
                 scope = read_json(plan/'pilot-summary.json')['scope']
+                # The product's own prelinked images and first library's runner;
+                # the legacy defaults are the Warband inputs this tool began with.
                 common = ['tools/sr_function_pilot_run.py', '--pilot', plan, '--cohort-mode',
                     'affected' if scope == 'affected_functions' else 'pilot', '--prelinked-dir',
-                    'armport-workspace/runs/sr-c2-real-prelink-v4-20261001/prelinked',
+                    config.get('prelinked_dir', 'armport-workspace/runs/sr-c2-real-prelink-v4-20261001/prelinked'),
                     '--support-emit', emit/'libsr_guest_support.so', '--target-runner',
-                    config.get('target_runner', prepared/'target/libMBExpMobile.so/function-target-runner.so')]
+                    config.get('target_runner', prepared/'target'/config['libraries'][0]['name']
+                               /'function-target-runner.so')]
                 for key, value in settings.items():
+                    if value is None:
+                        continue  # Omitted optional limits retain unlimited defaults.
                     common += ['--'+key.replace('_', '-')] + ([] if value is True else [str(value)])
                 gate = ['tools/sr_function_campaign_gate.py', '--plan', plan, '--scope', scope,
                         '--run', root/(phase+'-forward')]
@@ -530,13 +654,21 @@ def main():
                         prepared/'target'/name, prepared/'coverage'/name)))]
                     gate += ['--library', ':'.join(map(str, (name, library['packets'], emit/name)))]
                 run(phase+'-forward', [*common, '--execution-pass', phase+'-forward',
-                    '-o', root/(phase+'-forward')])
+                    '-o', root/(phase+'-forward')], output=root/(phase+'-forward'))
                 run(phase+'-forward-gate', [*gate, '--output', root/(phase+'-forward-gate.json')])
                 run(phase+'-replay', [*common, '--execution-pass', phase+'-replay',
-                    '-o', root/(phase+'-replay')])
+                    '-o', root/(phase+'-replay')], output=root/(phase+'-replay'))
                 run(phase+'-replay-gate', [*gate, '--replay-run', root/(phase+'-replay'),
                     '--output', root/(phase+'-replay-gate.json')])
+        if args.gate is not None:
+            raise InputError('SR_FP_QUALIFICATION: gate was not reached: '+args.gate)
         state.update(decision='PASS', through=args.through)
+    except _GateDone:
+        gate_passed = True
+        # One gate passed; the whole qualification decides PASS only in the
+        # final full-mode stage, after every gate is complete.
+        state.update(decision='RUNNING', current_stage=None)
+        write_json(root/'gates'/(args.gate+'.json'), dict(gate=args.gate, decision='PASS'))
     except Exception as error:
         state.update(decision='STOP', failed_gate=state.get('current_stage', 'construction'), failure=str(error))
         summary_path = root/state['failed_gate']/'pilot-summary.json'
@@ -555,6 +687,8 @@ def main():
         progress=100.0 if state['decision'] == 'PASS' and state['completed'] else 0.0,
         total_progress_all_tasks=overall_progress,
         cpus_active=0, cpus_total=1, eta=0)
+    if gate_passed:
+        terminal.update(phase='gate %s PASS' % args.gate, progress=100.0)
     if state['decision'] == 'STOP':
         terminal['phase'] = 'STOP: %s; %s' % (state['failed_gate'], state['failure'])
         event_path = root/'qualification-child-progress.json'
@@ -572,6 +706,8 @@ def main():
             pass
     reporter.report(terminal)
     print('fp_qualification=%s through=%s completed=%d' % (state['decision'], args.through, len(state['completed'])))
+    if args.gate is not None:
+        return 0 if gate_passed else 1
     return 0 if state['decision'] == 'PASS' else 1
 
 

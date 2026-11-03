@@ -11,7 +11,8 @@ from pathlib import Path
 from armport.progress_reporting import ProgressReporter
 from armport.sr_contract import get_sr_contract
 from armport.sr_function import EmitLibrary
-from armport.sr_verify_struct import verify_structural_library
+from armport.sr_verify_struct import STRUCTURAL_CACHE_SPAN, verify_structural_library
+from armport.sr_product import load_product_profile, product_image_bases
 from armport.sr_static_stage_cache import StaticStageCache, STRUCTURAL_FILES, structural_inputs
 
 
@@ -27,6 +28,8 @@ def main() -> int:
     parser.add_argument("--ownership", type=Path, required=True)
     parser.add_argument("--emit-library", type=Path, required=True)
     parser.add_argument("--f-tier", type=Path)
+    parser.add_argument("--product-profile", type=Path,
+                        help="explicit image bases; omitted uses the Warband contract")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
     parser.add_argument(
@@ -39,10 +42,13 @@ def main() -> int:
     args = parser.parse_args()
     if args.workers < 1:
         parser.error('--workers must be positive')
-    bases = {
-        item["name"]: int(item["base"])
-        for item in get_sr_contract()["window"]["guest_images"]
-    }
+    if args.product_profile is not None:
+        bases = product_image_bases(load_product_profile(args.product_profile))
+    else:
+        bases = {
+            item["name"]: int(item["base"])
+            for item in get_sr_contract()["window"]["guest_images"]
+        }
     if "sr_guest_support" in bases:
         bases["libsr_guest_support.so"] = bases["sr_guest_support"]
     if args.library not in bases:
@@ -55,6 +61,11 @@ def main() -> int:
     cache = StaticStageCache(stage='sr-b2-structural', parameters=dict(library=args.library),
         inputs=structural_inputs(args), script=Path(__file__), files=STRUCTURAL_FILES,
         summary='sr-b2-summary.json', decision='PASS')
+    if reporter is not None:
+        # Binding hashed every input (~60% of the cache span); lookup may rehash for legacy keys.
+        low, high = STRUCTURAL_CACHE_SPAN
+        reporter.report(stage='sr-b2-structural', phase='look up persistent cache',
+                        progress=low + 0.6 * (high - low))
     summary = cache.restore(args.output_dir)
     hit = summary is not None
     if summary is None:

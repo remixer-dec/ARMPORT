@@ -41,6 +41,9 @@ def extract(config, output):
     if output.exists(): raise ValueError('NEW_PATCH_SOURCE_NAMESPACE_REQUIRED')
     sources = config['sources']
     if not sources or len(set(sources)) != len(sources): raise ValueError('UNIQUE_PATCH_SOURCE_COHORT_REQUIRED')
+    record_arrays = config.get('record_arrays', {})
+    if set(record_arrays) - set(sources) or record_arrays and config.get('require_complete_metadata'):
+        raise ValueError('RECORD_ARRAY_SCOPE_IS_NOT_COMPLETE_API_EXTRACTION')
     package = config.get('package_root')
     cpp = Path(package).resolve() if package else STARTER/'src/app/src/main/cpp'
     include_dirs = config.get('include_dirs', ['.']) if package else ['.', 'mods/builtin']
@@ -131,7 +134,12 @@ def extract(config, output):
                     root = roots[0]
                 else:
                     root = source_root(roots, name)
-                patches = extract_patch_buffers(root)
+                if name in record_arrays:
+                    from sr_mod_patch_record_sources import extract_record_buffers
+                    patches = extract_record_buffers(root, record_arrays[name])
+                    report.setdefault('record_array_sources', []).append(name)
+                else:
+                    patches = extract_patch_buffers(root)
                 for patch in patches:
                     if package and patch.get('target_library') != config.get('game_library'):
                         raise ValueError('PATCH_TARGET_LIBRARY_NOT_BOUND '+name)

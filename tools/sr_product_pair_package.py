@@ -6,6 +6,7 @@ in memory; local scratch contains binary bytes and is removed on completion.
 """
 from __future__ import annotations
 
+import os
 import argparse
 import atexit
 import json
@@ -126,6 +127,6 @@ if __name__ == '__main__':
     parser.add_argument('--build-id',required=True)
     parser.add_argument('--config',type=Path,default=Path('/root/.codex_2/config.toml'))
     parser.add_argument('--ssh-key',type=Path,default=Path('/root/.ssh/id_dropbear'))
-    parser.add_argument('--host',default='root@172.17.0.4')
+    parser.add_argument('--host',default=os.environ.get("ARMPORT_WORKER_HOST"))
     parser.add_argument('--port',type=int,default=2222)
     package(parser.parse_args())

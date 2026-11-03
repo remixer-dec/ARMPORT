@@ -26,7 +26,7 @@ from armport.sr_verify_fn import (
 
 def parser() -> argparse.ArgumentParser:
     value = argparse.ArgumentParser(description=__doc__)
-    value.add_argument("--endpoint", default="http://192.168.172.153:49321")
+    value.add_argument("--endpoint", default=os.environ.get("ARMPORT_ENDPOINT"))
     value.add_argument("--auth-token-env", default="ARMPORT_TOKEN")
     value.add_argument("--cache", type=Path, required=True)
     value.add_argument("--prelinked-dir", type=Path, required=True)

@@ -13,8 +13,10 @@ import shutil
 import tarfile
 import tempfile
 
+from armport.errors import InputError
 from armport.io import read_jsonl, write_json
 from armport.sr_activity_startup import product_activity_startup
+from armport.sr_guest_optimizations import fp_status_product
 from armport.sr_hook import build_hook_map
 from armport.sr_mod_imports import product_import_calls
 from armport.sr_module import _tree_identity, _validate_emit_dir, _partial_link, load_product_module_inputs
@@ -22,7 +24,7 @@ from armport.sr_product import safe_library_name
 from armport.sr_symbolizer import _rebase_records_to_linked_image
 from armport.sr_verify_fn import load_function_candidates
 from sr_function_campaign_gate import check_run
-from sr_mod_code_map import build_rows as build_code_map
+from sr_mod_code_map import build_rows as build_code_map, build_facts as build_code_facts, map_assembly
 from sr_mod_launcher_build import binding_header
 
 
@@ -30,11 +32,27 @@ SCHEMA = 'armport_sr_qualified_translation_release_v1'
 BINDINGS = ('sr-mod-product-binding.h', 'sr_mod_code_map.S', 'sr-product-code-map.bin')
 
 
+def validate_fresh_execution(summary):
+    # Preparation maps contain no execution observations. Their reuse is
+    # independent of the fresh source/target result policy checked here and
+    # the complete canonical evidence validation below.
+    if (summary.get('cache_read_policy', 'fresh') != 'fresh'
+            or any(type(summary.get(k)) is not int or summary[k] != 0
+                   for k in ('cache_hits', 'source_cache_hits'))):
+        raise ValueError('QUALIFIED_TRANSLATION_FRESH_REPLAY_REQUIRED')
+
+
 def validate_qualification(record):
     """Recompute the canonical exact-PC gate, including independent replay."""
     config_path = Path(record['module_config'])
     config = json.loads(config_path.read_text())
     inputs = load_product_module_inputs(config_path)
+    # Lifecycle/import proofs use the legacy flat view. Resolve both config
+    # versions through the canonical image loader before supplying that view.
+    config.update(mb_source=str(inputs.images['libMBExpMobile.so']['source']),
+                  prelink_dir=str(inputs.prelink_dir),
+                  boundary_ledger=str(inputs.boundary_ledger),
+                  thunk_kit=str(inputs.thunk_kit))
     gate = json.loads(Path(record['qualification_gate']).read_text())
     if (gate.get('decision') != 'PASS' or gate.get('scope') != 'affected_functions'
             or gate.get('fresh_replay') != 'PASS'
@@ -45,6 +63,12 @@ def validate_qualification(record):
     if ({Path(r['emit']).resolve() for r in libraries} != expected_emissions
             or len(libraries) != len(inputs.images) or len({r['name'] for r in libraries}) != len(libraries)):
         raise ValueError('QUALIFIED_TRANSLATION_COMPLETE_IMAGE_COMPOSITION_REQUIRED')
+    # Per-library proofs become one product claim here (T2).
+    try:
+        fp_status_product({name: json.loads((v['emit_dir']/'emit-summary.json').read_text())
+                           for name, v in inputs.images.items()})
+    except InputError as error:
+        raise ValueError('QUALIFIED_TRANSLATION_FP_STATUS_PRODUCT '+str(error)) from error
     candidates, packets = {}, {}
     for row in libraries:
         name = row['name']
@@ -63,14 +87,37 @@ def validate_qualification(record):
     for key in ('forward_run', 'replay_run'):
         run = Path(gate[key])
         run_summary = json.loads((run/'pilot-summary.json').read_text())
-        if any(run_summary.get(k) != 0 for k in ('cache_hits', 'source_cache_hits', 'preparation_cache_hits')):
-            raise ValueError('QUALIFIED_TRANSLATION_FRESH_REPLAY_REQUIRED')
+        validate_fresh_execution(run_summary)
         _, actual = check_run(plan, summary, run, candidates, 'affected_functions', packets)
         if any(gate.get(k) != value for k, value in actual.items()):
             raise ValueError('QUALIFIED_TRANSLATION_CANONICAL_GATE_DIFFERS')
         computed.append(actual)
     if computed[0] != computed[1]:
         raise ValueError('QUALIFIED_TRANSLATION_REPLAY_DIFFERS')
+    # Old frozen scans may predate recovery rules now used by extraction.
+    # A replayed caller need not exercise every call: do not publish an
+    # avoidable unowned trap merely because its owner passed sampled replay.
+    from armport.extract_recovery import audit_recoverable_unowned_calls
+    from elftools.elf.elffile import ELFFile
+    for row in libraries:
+        unowned = [r for r in read_jsonl(Path(row['emit'])/'sr-map.jsonl.gz')
+                   if r.get('transfer') == 'trap:SR_UNOWNED']
+        if not unowned:
+            continue
+        scan = Path(row['packets']).parent
+        rejection = next((scan/name for name in ('rejected_decode.jsonl.gz', 'rejected_decode.jsonl')
+                          if (scan/name).is_file()), None)
+        if rejection is None:
+            raise ValueError('QUALIFIED_TRANSLATION_UNOWNED_SOURCE_AUDIT_REQUIRED')
+        image = next(v for v in inputs.images.values()
+                     if v['emit_dir'].resolve() == Path(row['emit']).resolve())
+        with image['source'].open('rb') as stream:
+            closure = audit_recoverable_unowned_calls(ELFFile(stream), packets[row['name']],
+                        list(read_jsonl(rejection)), unowned)
+        if closure['decision'] != 'PASS':
+            raise ValueError('QUALIFIED_TRANSLATION_RECOVERABLE_UNOWNED_CALLS '
+                             'library=%s entries=%d calls=%d' %
+                             (row['name'], closure['recoverable_entries'], closure['recoverable_calls']))
     kit = Path(record['launcher_kit'])
     manifest = json.loads((kit/'manifest.json').read_text())
     if (manifest.get('artifact_identity') != record['launcher_kit_identity']
@@ -122,20 +169,24 @@ def prepare(module_config, qualification_gate, libraries, kit, linked, output):
     # Derive instruction coordinates from the same qualified emission and
     # linked image as the entry/import maps, never a separately supplied map.
     fields = ('symbol', 'function', 'rva', 'guest_pc', 'isa', 'size', 'host_start', 'host_end',
-              'engine_lowering', 'engine_region', 'fp_status_batch')
+              'engine_lowering', 'engine_region', 'fp_status_batch',
+              'nzcv_live', 'fact_regs', 'folded_words')
     emit_dir = inputs.images['libMBExpMobile.so']['emit_dir']
     rows = [{k:r[k] for k in fields if k in r} for r in read_jsonl(
         emit_dir/'sr-map.jsonl.gz')]
     lowering = json.loads((emit_dir/'emit-summary.json').read_text()).get('engine_lowering')
-    blob, counts = build_code_map(
-        _rebase_records_to_linked_image(rows, linked/'libMBExpMobile.so'),
-        engine_lowering=lowering, scoped_regions=True)
-    assembly = (
-        '    .section .rodata.sr_product_code_map,"a"\n    .p2align 3\n'
-        '    .global sr_product_code_map\n    .hidden sr_product_code_map\n'
-        '    .global sr_product_code_map_end\n    .hidden sr_product_code_map_end\n'
-        'sr_product_code_map:\n    .incbin "sr-product-code-map.bin"\nsr_product_code_map_end:\n'
-        '    .section .note.GNU-stack,"",%progbits\n').encode()
+    linked_rows = _rebase_records_to_linked_image(rows, linked/'libMBExpMobile.so')
+    blob, counts = build_code_map(linked_rows, engine_lowering=lowering, scoped_regions=True)
+    # Patch-layer facts (T3/T4/T6) follow the map in the same binary.
+    from sr_mod_source_control import source_controls
+    game_packets = next(row for row in libraries if row['name'] == 'libMBExpMobile.so')
+    controls = source_controls(read_jsonl(Path(game_packets['packets'])),
+        inputs.images['libMBExpMobile.so']['source'], image['guest_base'])
+    facts = build_code_facts(linked_rows, source_controls=controls)
+    counts['bounded_source_switches'] = len(controls)
+    counts['fact_bytes'] = len(facts)
+    assembly = map_assembly('sr-product-code-map.bin', len(blob), len(facts)).encode()
+    blob += facts
     output.mkdir()
     write_json(output/'hook-map.json', hook_map)
     artifact = output/'translation-baseline.tar'

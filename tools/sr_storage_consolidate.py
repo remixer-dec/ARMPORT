@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import time
 import uuid
 
 
@@ -40,6 +41,20 @@ def same_bytes(left: Path, right: Path) -> bool:
                 return True
 
 
+def settled_same_bytes(left: Path, right: Path, *, attempts: int = 3) -> bool:
+    """Byte equality that tolerates a transiently inconsistent read.
+
+    Under heavy linking the host mount has served a differing read for files
+    whose digests and later reads match. Retrying never admits different bytes.
+    """
+    for attempt in range(attempts):
+        if same_bytes(left, right):
+            return True
+        if attempt + 1 < attempts:
+            time.sleep(0.5 * (attempt + 1))
+    return False
+
+
 def share_bytes(source: Path, target: Path) -> int:
     """Replace one identical frozen file atomically; reject changing writers."""
     before_source, before_target = stamp(source), stamp(target)
@@ -49,7 +64,7 @@ def share_bytes(source: Path, target: Path) -> int:
         raise ValueError('STORAGE_INCOMPATIBLE_FILE')
     if before_source[5:] != before_target[5:]:
         raise ValueError('STORAGE_METADATA_DIFFERS')
-    if not same_bytes(source, target):
+    if not settled_same_bytes(source, target):
         raise ValueError('STORAGE_BYTES_DIFFER')
     if stamp(source) != before_source or stamp(target) != before_target:
         raise ValueError('STORAGE_FILE_CHANGED')
@@ -84,7 +99,7 @@ def share_bytes(source: Path, target: Path) -> int:
 
 def merge_function_cache(source: Path, destination: Path, *, apply: bool) -> Counter:
     from armport.sr_verify_fn import SR_FUNCTION_OK, parse_function_output
-    from armport.sr_work_cache import BoundedWorkCache
+    from armport.sr_work_cache import BoundedWorkCache, read_cache_bytes
     source, destination = source.resolve(strict=True), destination.resolve(strict=True)
     if source == destination:
         raise ValueError('STORAGE_SAME_CACHE')
@@ -105,7 +120,7 @@ def merge_function_cache(source: Path, destination: Path, *, apply: bool) -> Cou
     for path in sorted((source/'accepted').glob('*/*')):
         if path.is_symlink() or not KEY.fullmatch(path.name) or path.parent.name != path.name[:2]:
             raise ValueError('STORAGE_INVALID_CACHE_LAYOUT')
-        raw = path.read_bytes()
+        raw = read_cache_bytes(path)
         record = parse_function_output(raw)
         if record.status != SR_FUNCTION_OK:
             raise ValueError('STORAGE_INCOMPLETE_ACCEPTED_RESULT')
@@ -127,6 +142,11 @@ def merge_function_cache(source: Path, destination: Path, *, apply: bool) -> Cou
                     continue
                 result['merged_entries'] += 1
         if apply:
+            if not same_bytes(path, target):
+                # Publication may compress a legacy raw result. Preserve that
+                # original artifact; sharing requires exact storage bytes.
+                retain_original(path)
+                continue
             if stamp(target)[5:] == stamp(path)[5:]:
                 result['released_bytes'] += share_bytes(target, path)
                 result['shared_entries'] += 1
@@ -174,15 +194,23 @@ def deduplicate(roots: list[Path], *, apply: bool, minimum_bytes: int = 4096) ->
     for paths in sizes.values():
         if len(paths) < 2:
             continue
-        contents = {}
+        contents, hashed_inodes = {}, set()
         for path in paths:
             before = stamp(path)
+            # Another name of an inode already hashed here is shared already;
+            # repeated consolidation then costs a walk, not a full re-read.
+            if before[:2] in hashed_inodes:
+                result['already_shared_files'] += 1
+                continue
+            hashed_inodes.add(before[:2])
             digest = hashlib.sha256()
             with path.open('rb') as stream:
                 for chunk in iter(lambda: stream.read(1024*1024), b''):
                     digest.update(chunk)
             if stamp(path) != before:
-                raise ValueError('STORAGE_FILE_CHANGED')
+                # A frozen root should not change; leave the file unshared.
+                result['changed_files'] += 1
+                continue
             key = digest.digest()
             source = contents.get(key)
             if source is None:
@@ -191,8 +219,10 @@ def deduplicate(roots: list[Path], *, apply: bool, minimum_bytes: int = 4096) ->
             if source.stat().st_ino == path.stat().st_ino:
                 result['already_shared_files'] += 1
                 continue
-            if not same_bytes(source, path):
-                raise ValueError('STORAGE_CONTENT_INDEX_COLLISION')
+            if not settled_same_bytes(source, path):
+                # Equal digests with unequal reads: the pair is left unshared.
+                result['unverified_files'] += 1
+                continue
             result['duplicate_files'] += 1
             if path.stat().st_nlink == 1:
                 result['candidate_bytes'] += path.stat().st_blocks*512
@@ -201,9 +231,15 @@ def deduplicate(roots: list[Path], *, apply: bool, minimum_bytes: int = 4096) ->
                     result['released_bytes'] += share_bytes(source, path)
                     result['shared_files'] += 1
                 except ValueError as error:
-                    if str(error) != 'STORAGE_LINK_UNAVAILABLE':
+                    if str(error) == 'STORAGE_LINK_UNAVAILABLE':
+                        result['hardlink_unavailable_files'] += 1
+                    elif str(error) == 'STORAGE_BYTES_DIFFER':
+                        result['unverified_files'] += 1
+                    elif str(error) == 'STORAGE_FILE_CHANGED':
+                        # Raised before the replace: both names are unchanged.
+                        result['changed_files'] += 1
+                    else:
                         raise
-                    result['hardlink_unavailable_files'] += 1
     return result
 
 
@@ -213,6 +249,9 @@ def main() -> int:
     parser.add_argument('--merge-function-cache', type=Path)
     parser.add_argument('--function-cache', type=Path)
     parser.add_argument('--frozen-root', type=Path, action='append', default=[])
+    # Per-function objects are mostly below one 4 KiB block yet each still
+    # allocates one; frozen emission trees can share them too.
+    parser.add_argument('--minimum-bytes', type=int, default=4096)
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args()
     if bool(args.merge_function_cache) != bool(args.function_cache):
@@ -221,7 +260,9 @@ def main() -> int:
         result = merge_function_cache(args.merge_function_cache, args.function_cache, apply=args.apply)
         print('cache-consolidation', ' '.join(f'{k}={v}' for k,v in sorted(result.items())))
     if args.frozen_root:
-        result = deduplicate(args.frozen_root, apply=args.apply)
+        if args.minimum_bytes < 1:
+            parser.error('--minimum-bytes must be positive')
+        result = deduplicate(args.frozen_root, apply=args.apply, minimum_bytes=args.minimum_bytes)
         print('artifact-deduplication', ' '.join(f'{k}={v}' for k,v in sorted(result.items())))
     return 0
 

@@ -31,7 +31,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=5000000)
     parser.add_argument("--passes", type=int, default=11)
     parser.add_argument("--cpu", type=int, default=min(os.sched_getaffinity(0)))
-    parser.add_argument("--remote-host", default="root@172.17.0.4")
+    parser.add_argument("--remote-host", default=os.environ.get("ARMPORT_WORKER_HOST"))
     parser.add_argument("--ssh-key", default="/root/.ssh/id_dropbear")
     parser.add_argument("--remote-port", default="2222")
     args = parser.parse_args()

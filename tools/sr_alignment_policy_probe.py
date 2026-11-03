@@ -251,7 +251,7 @@ filename:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--endpoint', default='http://192.168.84.3:49321')
+    parser.add_argument('--endpoint', default=os.environ.get("ARMPORT_ENDPOINT"))
     parser.add_argument('--cache', type=Path, default=Path('armport-workspace/cache/sr-oracle-v2'))
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--prepare-only', action='store_true')

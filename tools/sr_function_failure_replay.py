@@ -43,11 +43,12 @@ from armport.sr_verify_fn import (
     SrFunctionPage,
     parse_function_output,
     compare_function_results,
+    load_observation_contracts, observation_contract_label,
 )
 try:
-    from .sr_function_pilot_run import spec, load_blocks, target_bindings, compare_batches, first_comparison_difference, COVERAGE_CPU_BUDGET_US
+    from .sr_function_pilot_run import spec, load_blocks, target_bindings, composed_target_bindings, compare_batches, first_comparison_difference, COVERAGE_CPU_BUDGET_US
 except ImportError:
-    from sr_function_pilot_run import spec, load_blocks, target_bindings, compare_batches, first_comparison_difference, COVERAGE_CPU_BUDGET_US
+    from sr_function_pilot_run import spec, load_blocks, target_bindings, composed_target_bindings, compare_batches, first_comparison_difference, COVERAGE_CPU_BUDGET_US
 
 
 def saved_input_profile(header):
@@ -66,10 +67,10 @@ def source_diagnostic_summary(result, expected_status, hit, seconds, input_profi
                 exact_pcs_promoted=0, exact_pcs_planned=exact_pcs)
 
 
-def comparison_context(reference, actual):
+def comparison_context(reference, actual, *, observation=None):
     """Retain bounded event/state diagnostics for the first failing vector."""
     for expected, observed in zip(reference.results, actual.results):
-        differences = compare_function_results(expected, observed)
+        differences = compare_function_results(expected, observed, observation=observation)
         if not differences:
             continue
         def events(result):
@@ -153,7 +154,7 @@ def owner_guest_base(assembly, guest_entry):
     return (guest_entry & ~1)-rva
 
 
-def diagnostic_owner(assembly, directory, guest_entry):
+def diagnostic_owner(assembly, directory, guest_entry, dependencies=()):
     """Link one rebuilt owner for fault diagnosis; callees deliberately trap.
 
     This cannot replace a canonical image or qualify a function that calls a
@@ -167,11 +168,20 @@ def diagnostic_owner(assembly, directory, guest_entry):
     guest_base = owner_guest_base(assembly.read_text(), guest_entry)
     obj, stubs, product = (directory/name for name in ('owner.o', 'owner-stubs.s', 'owner.so'))
     subprocess.run(['aarch64-linux-gnu-as', '-L', '-o', str(obj), str(assembly)], check=True)
-    unresolved = undefined_symbols((obj,), 'aarch64-linux-gnu-nm')
+    objects = [obj]
+    for index, path in enumerate(dependencies):
+        target = directory/('owner-dependency-%d.o' % index)
+        subprocess.run(['aarch64-linux-gnu-as', '-L', '-o', str(target), str(path)], check=True)
+        objects.append(target)
+    unresolved = undefined_symbols(tuple(objects), 'aarch64-linux-gnu-nm')
+    # nm -u reports cross-object references too; the linker resolves those.
+    defined = subprocess.run(['aarch64-linux-gnu-nm', '--defined-only', *map(str, objects)],
+        check=True, capture_output=True, text=True).stdout
+    unresolved -= {line.split()[-1] for line in defined.splitlines() if len(line.split()) >= 3}
     policy = 'sr_rt_region_cache_enabled' in unresolved
     stubs.write_text(stub_source(tuple(sorted(unresolved-{'sr_rt_region_cache_enabled'})), region_policy=policy))
     subprocess.run(['gcc', '-shared', '-fPIC', '-nostdlib', '-Wl,-Bsymbolic,--no-undefined,--discard-none,--build-id=none',
-                    str(obj), str(stubs), '-o', str(product)], check=True)
+                    *map(str, objects), str(stubs), '-o', str(product)], check=True)
     image = ctypes.CDLL(str(product.resolve()))
     name = f'sr_f_{guest_entry:08x}'
     entry = int(ctypes.cast(getattr(image, name), ctypes.c_void_p).value)
@@ -196,6 +206,10 @@ def main() -> int:
     parser.add_argument("--source", action="store_true")
     parser.add_argument('--owner-assembly', type=Path,
                         help='diagnostic only: rebuild one faulting owner; any callee execution traps')
+    parser.add_argument('--owner-dependency-assembly', type=Path, action='append', default=[],
+                        help='diagnostic only: source-bound rebuilt dependency of --owner-assembly')
+    parser.add_argument('--native-owner', action='append', default=[], metavar='FUNCTION_ID',
+                        help='diagnostic only: execute this generated helper body on both architectures')
     parser.add_argument("--source-only", action="store_true",
                         help="diagnose retained input on fresh original ARM even when target coverage cannot complete")
     parser.add_argument("--expected-source-status", type=int, choices=range(8), default=0,
@@ -224,17 +238,23 @@ def main() -> int:
                         help='diagnostic only: remove continuation-only roles decoded by the active owner')
     parser.add_argument('--max-output-bytes',type=int,
                         help='explicit diagnostic resource-budget refresh after exact retained-byte validation')
-    parser.add_argument("--endpoint", default="http://192.168.172.153:49321")
+    parser.add_argument("--endpoint", default=os.environ.get("ARMPORT_ENDPOINT"))
     parser.add_argument("--cache", type=Path, default=Path("armport-workspace/cache/sr-function-results"))
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
     args = parser.parse_args()
     if args.source_stop_at is not None and not args.source_only:
         parser.error('--source-stop-at requires --source-only; it never qualifies a product')
+    if args.native_owner and args.owner_assembly:
+        parser.error('native helper composition requires canonical product bodies')
+    if args.owner_dependency_assembly and not args.owner_assembly:
+        parser.error('--owner-dependency-assembly requires --owner-assembly')
     if args.max_output_bytes is not None and not 96 <= args.max_output_bytes <= SR_FUNCTION_MAX_OUTPUT_BYTES:
         parser.error('output budget must be 96..67108864 bytes')
     if args.output_dir.exists():
         parser.error("new diagnostic namespace required")
     args.output_dir.mkdir(parents=True)
+    reporter = ProgressReporter(script_name='sr-retained-function-diagnosis')
+    reporter.report(phase='reconstruct retained source input', progress=0)
     name, packets, emit, target_link, coverage = spec(args.library)
     raw = bytearray(load_retained_coverage_input(args.input))
     header = struct.unpack_from("<16I2Q12I", raw)
@@ -243,8 +263,23 @@ def main() -> int:
     if len(matches) != 1:
         raise InputError("failure input primary function is not unique")
     candidate = matches[0]
-    packet_records = tuple(read_jsonl(packets))
-    packet = next(p for p in packet_records if p["function_id"] == candidate.function_id)
+    # Whole-program math indexing needs every packet. Ordinary retained-input
+    # diagnosis needs one owner; retaining the complete decoded image can exceed
+    # the memory available to the diagnostic before any execution starts.
+    packet_records = tuple(read_jsonl(packets)) if args.math_admission_only else None
+    requested_owners = {candidate.function_id, *args.native_owner}
+    candidate_by_owner = {c.function_id:c for c in candidates}
+    if not requested_owners <= candidate_by_owner.keys():
+        raise InputError('diagnostic native owner is not a generated function in this library')
+    owner_packets = {}
+    for p in (read_jsonl(packets) if packet_records is None else packet_records):
+        if p['function_id'] in requested_owners:
+            owner_packets[p['function_id']] = p
+            if len(owner_packets) == len(requested_owners):
+                break
+    if requested_owners != owner_packets.keys():
+        raise InputError('diagnostic native owner lacks a source packet')
+    packet = owner_packets[candidate.function_id]
     source, _ = saved_batch_bindings(raw, candidate)
     original_stack_bytes = header[23] - header[22]
     batch = build_real_batch(candidate, packet, pages=load_prelinked_pages(args.prelinked_dir, stack_bytes=original_stack_bytes),
@@ -254,7 +289,7 @@ def main() -> int:
     batch = replace(batch, max_output_bytes=header[27])
     batch = restore_retained_guards(batch, raw)
     repaired_returns = batch.call_returns
-    if args.refresh_call_returns or args.source_only:
+    if args.refresh_call_returns or args.source_only or args.synthetic_call_links:
         retained_returns = struct.unpack_from('<' + str(header[15]) + 'I', raw, header[20])
         # A retained native-owner composition has qualified helper return
         # sites outside the primary owner. Source-only diagnosis preserves
@@ -341,6 +376,29 @@ def main() -> int:
             intercepts=tuple(sorted((*retained, stop),
                 key=lambda item: (item.guest_address & ~1, item.isa))))
         raw = bytearray(encode_function_batch(batch))
+    native_owners = tuple(sorted(requested_owners)) if args.native_owner else (candidate.function_id,)
+    if args.native_owner:
+        from armport.sr_b3 import build_source_intercept_index
+        index = build_source_intercept_index((emit,), args.prelinked_dir)
+        owners = tuple((o,candidate_by_owner[o].entry,owner_packets[o]) for o in native_owners)
+        excluded = frozenset().union(*(index.owner_keys.get(o, ()) for o in native_owners))
+        excluded |= index.owned_continuations(owners)
+        # Keep every retained role outside the declared owners, including
+        # other libraries and terminal contracts. Add helpers' real SVC sites.
+        roles = {(i.guest_address & ~1,i.isa):i for i in batch.intercepts
+                 if (i.guest_address & ~1,i.isa) not in excluded}
+        for _,entry,owner_packet in owners:
+            for i in index._svc_entries(entry,owner_packet):
+                key = (i.guest_address & ~1,i.isa)
+                if key in roles and roles[key] != i:
+                    raise InputError('diagnostic helper source roles conflict')
+                roles[key] = i
+        source = tuple(roles[k] for k in sorted(roles))
+        returns = tuple(sorted({r for _,entry,owner_packet in owners for r in source_call_returns(
+            candidate_by_owner[owner_packet['function_id']],owner_packet,
+            synthetic_call_links=args.synthetic_call_links)}))
+        batch = replace(batch,intercepts=source,call_returns=returns)
+        raw = bytearray(encode_function_batch(batch))
     (args.output_dir / "replay-input.bin").write_bytes(raw)
     if args.source_only:
         reporter = ProgressReporter(script_name='sr-retained-source-diagnosis')
@@ -381,39 +439,51 @@ def main() -> int:
             summary['decision'], result.status, result.vector_runs, int(hit), len(candidate.exact_pc_values)))
         return 0 if summary['decision'] == 'REPRODUCED' else 2
     runner = NativeFunctionTargetRunner(args.target_runner)
-    owner = diagnostic_owner(args.owner_assembly, args.output_dir, candidate.entry) if args.owner_assembly else None
+    owner = diagnostic_owner(args.owner_assembly, args.output_dir, candidate.entry,
+                             args.owner_dependency_assembly) if args.owner_assembly else None
     boundaries = load_target_boundaries(args.prelinked_dir, target_link)
     maps = load_target_map_index(emit)
+    observation = load_observation_contracts(emit)(candidate.function_id)
     blocks = load_blocks(coverage / "coverage-map.jsonl.gz")[candidate.function_id]
     summary = {"scope": "diagnostic_only", "vector_generator_version": SR_FUNCTION_VECTOR_GENERATOR_VERSION,
                "call_returns_refreshed": args.refresh_call_returns,
                "original_generator_version": header[5], "exact_pcs_planned": len(candidate.exact_pc_values),
                "stack_fixture": stack_plan, "original_stack_bytes": original_stack_bytes,
+               "observation_contract": observation_contract_label(emit),
                "exact_pcs_promoted": 0, "source_validation": "NOT_RUN"}
     if args.synthetic_call_links:
         from armport.sr_b3 import SYNTHETIC_CALL_LINK_POLICY
         summary['synthetic_call_link_policy'] = SYNTHETIC_CALL_LINK_POLICY
+    if args.native_owner:
+        summary['native_owners'] = list(native_owners)
     for label, path in (("coverage", coverage / "coverage-intercept.so"),
                         ("product", target_link / "product-intercept.so")):
+        reporter.report(phase='execute retained '+label, progress=50 if label == 'coverage' else 75)
         image = SrProductFunctionImage(path, emit / "entries.jsonl", runner,
                                        instrumented=label == 'coverage')
         try:
-            image.configure(candidate.function_id)
-            entry, bindings = target_bindings(image, candidate, packet, source, boundaries,
-                maps.transfers.get(candidate.function_id, ()), args.prelinked_dir, emit,
-                target_map=maps)
-            pc_map = () if label == "coverage" else bind_target_pc_map(maps,
-                image.primary_by_function[candidate.function_id].symbol, entry,
-                source_fault_alignments(packet, candidate.entry,
-                    page_contents={p.guest_address:p.contents for p in batch.pages if p.contents is not None}))
+            context = dict(candidates={(name,o):candidate_by_owner[o] for o in native_owners},
+                packets=owner_packets,target_boundaries={name:boundaries},
+                target_maps={name:maps},native_helpers=True if args.native_owner else None,
+                input_contract={})
+            entry, bindings, native_entries = composed_target_bindings(context,image,name,
+                candidate.function_id,native_owners,source,args.prelinked_dir,emit)
+            pc_map = () if label == 'coverage' else tuple(sorted((item
+                for o in native_owners for item in bind_target_pc_map(maps,
+                    image.primary_by_function[o].symbol,image.primary_by_function[o].host_address,
+                    source_fault_alignments(owner_packets[o],candidate_by_owner[o].entry,
+                        page_contents={p.guest_address:p.contents for p in batch.pages if p.contents is not None}))),
+                key=lambda item:item.host_start))
             if label == 'product' and owner is not None:
                 _, entry, pc_map = owner
                 bindings = ()
-                summary['diagnostic_owner'] = dict(callees='unsupported_traps', source=str(args.owner_assembly))
+                summary['diagnostic_owner'] = dict(callees='declared_dependencies_then_unsupported_traps',
+                    source=str(args.owner_assembly), dependencies=list(map(str,args.owner_dependency_assembly)))
             if label == "coverage":
                 counters = SrCoverageCounters(image.native_library, blocks)
                 counters.reset()
             result = runner.execute(raw, function_entry=entry, intercepts=bindings, pc_map=pc_map,
+                native_entries=native_entries,
                 coverage_cpu_budget_us=COVERAGE_CPU_BUDGET_US if label == 'coverage' else 0)
             summary[label] = {"status":result.status, "vectors":result.vector_runs,
                               "seconds":round(result.elapsed_nanoseconds/1e9, 6),
@@ -428,28 +498,32 @@ def main() -> int:
                 guarded = add_target_fault_guards(batch, result)
                 encoded = encode_function_batch(guarded)
                 if guarded is not batch:
-                    result = runner.execute(encoded, function_entry=entry, intercepts=bindings, pc_map=pc_map)
+                    result = runner.execute(encoded, function_entry=entry, intercepts=bindings, pc_map=pc_map,
+                                            native_entries=native_entries)
                 (args.output_dir / "source-input.bin").write_bytes(encoded)
                 from armport.sr_function_fault_contract import store_abort_source_isas, STORE_ABORT_MEMORY_POLICY
-                source_isas = store_abort_source_isas(((candidate.entry,packet),))
+                source_isas = store_abort_source_isas(tuple((candidate_by_owner[o].entry,owner_packets[o])
+                                                           for o in native_owners))
                 client = SrFunctionHttpClient(args.endpoint, os.environ["ARMPORT_TOKEN"], args.cache,
                     cache_read_policy="fresh", fault_source_isas=source_isas)
                 expected, hit, seconds = client.execute(encoded, run_label="sr-b3-retained-failure-replay")
-                differences = compare_batches(expected, result, batch=encoded, source_isas=source_isas)
+                differences = compare_batches(expected, result, batch=encoded, source_isas=source_isas,
+                                              observation=observation)
                 summary['abort_memory_contract'] = STORE_ABORT_MEMORY_POLICY
                 summary['raw_difference_count'] = compare_batches(expected, result)
                 passed = expected.status == result.status == 0 and expected.vector_runs == batch.vector_count and not differences
                 summary["source_validation"] = "PASS" if passed else "FAIL"
                 summary["source"] = {"status":expected.status, "vectors":expected.vector_runs,
                                      "cache_hit":hit, "seconds":round(seconds, 6), "differences":differences,
-                                     "first_difference":first_comparison_difference(expected, result, batch=encoded, source_isas=source_isas) if differences else None}
+                                     "first_difference":first_comparison_difference(expected, result, batch=encoded, source_isas=source_isas, observation=observation) if differences else None}
                 if differences:
-                    summary["comparison_context"] = comparison_context(expected, result)
+                    summary["comparison_context"] = comparison_context(expected, result, observation=observation)
                 summary["decision"] = "PASS" if passed else "FAIL"
         finally:
             image.restore()
     summary.setdefault("decision", "PASS")
     write_json(args.output_dir / "failure-replay-summary.json", summary)
+    reporter.report(phase='retained diagnosis '+summary['decision'], progress=100)
     print(f"sr-b3-failure-replay={summary['decision']} source={summary['source_validation']} "
           f"coverage_status={summary['coverage']['status']} product_status={summary.get('product',{}).get('status','NOT_RUN')} "
           f"blocks={summary.get('covered_blocks',0)}/{len(blocks)} exact_pc_promotion=0/{len(candidate.exact_pc_values)}")

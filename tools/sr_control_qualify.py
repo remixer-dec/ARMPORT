@@ -21,12 +21,25 @@ def _image(value: str) -> tuple[str, Path]:
     return library, Path(path)
 
 
+def _link_base(value: str) -> tuple[str, int]:
+    library, separator, address = value.partition("=")
+    if not separator or not library or not address:
+        raise argparse.ArgumentTypeError("link base must be LIBRARY=ADDRESS")
+    return library, int(address, 0)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--auth-token-env", default="ARMPORT_TOKEN")
     parser.add_argument("--census", type=Path, action="append", required=True)
+    parser.add_argument("--baseline-census", type=Path, action="append",
+                        help="preserve accepted baseline IDs and append new source instances")
     parser.add_argument("--image", type=_image, action="append", required=True)
+    parser.add_argument(
+        "--link-base", type=_link_base, action="append", default=[], metavar="LIB=ADDR",
+        help="host-side relocation of a census library's link addresses, e.g. libUnrealEngine3.so=0x10000000",
+    )
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--phase", choices=("canary", "campaign"), required=True)
@@ -55,6 +68,8 @@ def main() -> int:
         cache_dir=args.cache, output_dir=args.output_dir, phase=args.phase,
         cache_read_policy=args.cache_read_policy, progress_callback=reporter.report,
         workers=args.workers,
+        link_address_bias=dict(args.link_base),
+        baseline_censuses=args.baseline_census,
     )
     exact = report["exact_pc"]
     print(

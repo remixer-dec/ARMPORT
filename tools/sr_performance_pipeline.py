@@ -14,6 +14,7 @@ import sys
 
 from armport.errors import InputError
 from armport.io import read_json, write_json
+from armport.sr_guest_optimizations import OPTIMIZATIONS
 from armport.workflow_progress import WorkflowProgress
 
 
@@ -30,6 +31,11 @@ def prepare(source, output, through, engine_intrinsics=None):
     for key in ('construction_root', 'reuse_construction', 'preparation_root', 'target_runner'):
         config.pop(key, None)
     config.update(OPTIONS, progress_through=through)
+    # New product candidates enable every supported source-fact rewrite.
+    # Explicit lists (including []) remain useful for controlled A/B runs.
+    config.setdefault('guest_optimizations', sorted(OPTIMIZATIONS))
+    if 'flag-liveness' in config['guest_optimizations']:
+        config.setdefault('guest_flag_boundary', 'aapcs')
     if engine_intrinsics is not None:
         if not engine_intrinsics.is_file():
             raise InputError('SR_PERFORMANCE_PIPELINE: source-bound intrinsic input is missing')

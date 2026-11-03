@@ -14,11 +14,20 @@ from armport.sr_qualify_int import run_integer_qualification
 DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 
 
+def _link_base(value: str) -> tuple[str, int]:
+    library, separator, address = value.partition("=")
+    if not separator or not library or not address:
+        raise argparse.ArgumentTypeError("link base must be LIBRARY=ADDRESS")
+    return library, int(address, 0)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--auth-token-env", default="ARMPORT_TOKEN")
     parser.add_argument("--census", type=Path, action="append", required=True)
+    parser.add_argument("--baseline-census", type=Path, action="append",
+                        help="retain qualification IDs and seeds from an accepted census")
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--phase", choices=("canary", "campaign"), required=True)
@@ -27,6 +36,10 @@ def main() -> int:
         choices=("reuse", "fresh", "cache-only"),
         default="reuse",
         help="reuse records, require fresh device execution, or require cache hits only",
+    )
+    parser.add_argument(
+        "--link-base", type=_link_base, action="append", default=[], metavar="LIB=ADDR",
+        help="host-side relocation of a census library's link addresses, e.g. libUnrealEngine3.so=0x10000000",
     )
     parser.add_argument("--range-optimizer", dest="range_optimizer", choices=("v1", "v2"))
     parser.add_argument("--peephole", dest='range_optimizer', choices=('v1', 'v2'), help=argparse.SUPPRESS)
@@ -53,6 +66,8 @@ def main() -> int:
         cache_read_policy=args.cache_read_policy,
         range_optimizer_version=args.range_optimizer,
         progress_callback=reporter.report,
+        link_address_bias=dict(args.link_base),
+        baseline_censuses=args.baseline_census,
     )
     exact = report["exact_pc"]
     range_optimizer = report.get("peephole")

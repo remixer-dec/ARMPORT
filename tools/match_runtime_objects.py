@@ -15,6 +15,7 @@ from pathlib import Path
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 from elftools.elf.sections import SymbolTableSection
+from armport.io import read_jsonl
 
 
 def members(raw: bytes):
@@ -50,6 +51,8 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--all-entries", action="store_true")
+    parser.add_argument("--include-known-state", action="store_true",
+                        help="also match rejected functions whose ISA state is already proved")
     parser.add_argument(
         "--allow-contained-functions",
         action="store_true",
@@ -71,19 +74,23 @@ def main():
         elf = ELFFile(handle)
         sections = {i: (int(s["sh_addr"]), s.data()) for i, s in enumerate(elf.iter_sections()) if int(s["sh_flags"]) & 4}
     candidates = {}
-    with (args.scan / "rejected_decode.jsonl").open() as handle:
-        for line in handle:
-            record = json.loads(line)
-            evidence = record.get("entry_evidence", {})
-            if not args.all_entries and evidence.get("entry_mode_proof", {}).get("selected_mode") is not None:
-                continue
-            boundary = evidence["boundary"]
-            candidates[(boundary["section_index"], boundary["section_offset"])] = boundary["size"]
+    rejected_path = args.scan / "rejected_decode.jsonl"
+    if not rejected_path.exists():
+        rejected_path = rejected_path.with_suffix('.jsonl.gz')
+    for record in read_jsonl(rejected_path):
+        evidence = record.get("entry_evidence", {})
+        if (not args.all_entries and not args.include_known_state
+                and evidence.get("entry_mode_proof", {}).get("selected_mode") is not None):
+            continue
+        boundary = evidence["boundary"]
+        candidates[(boundary["section_index"], boundary["section_offset"])] = boundary["size"]
     if args.all_entries:
-        with (args.scan / "functions.jsonl").open() as handle:
-            for line in handle:
-                boundary = json.loads(line)["extraction_evidence"]["boundary"]
-                candidates[(boundary["section_index"], boundary["section_offset"])] = boundary["size"]
+        functions_path = args.scan / "functions.jsonl"
+        if not functions_path.exists():
+            functions_path = functions_path.with_suffix('.jsonl.gz')
+        for record in read_jsonl(functions_path):
+            boundary = record["extraction_evidence"]["boundary"]
+            candidates[(boundary["section_index"], boundary["section_offset"])] = boundary["size"]
     matches = defaultdict(list)
     relocation_types = Counter()
     functions = objects = 0

@@ -7,7 +7,7 @@ import argparse
 import os
 from pathlib import Path
 
-from armport.io import read_jsonl
+from armport.io import read_json, read_jsonl
 from armport.progress_reporting import ProgressReporter
 from armport.sr_contract import get_sr_contract
 from armport.sr_f_tier import publish_f_tier
@@ -35,17 +35,34 @@ def _bindings(
     return result
 
 
+def _link_base(value: str) -> tuple[str, int]:
+    library, separator, address = value.partition("=")
+    if not separator or not library or not address:
+        raise argparse.ArgumentTypeError("link base must be LIBRARY=ADDRESS")
+    return library, int(address, 0)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--census", type=Path, action="append", required=True)
     parser.add_argument("--baseline-census", type=Path, action="append", help="preserve the frozen qualification IDs and seeds")
+    parser.add_argument("--control-baseline-census", type=Path, action="append",
+                        help="A8-specific frozen ordering, matching its campaign")
     parser.add_argument("--campaign", type=_binding, action="append", required=True)
     parser.add_argument("--source", type=_binding, action="append", required=True)
     parser.add_argument("--packets", type=_binding, action="append", required=True)
     parser.add_argument("--ownership", type=_binding, action="append", required=True)
     parser.add_argument("--exact-pcs", type=_binding, action="append", required=True)
     parser.add_argument("--p3-ir", type=Path, action="append", default=[])
+    parser.add_argument(
+        "--link-base", type=_link_base, action="append", default=[], metavar="LIB=ADDR",
+        help="the link base the A5-A8 campaigns relocated this library with",
+    )
     parser.add_argument("--range-optimizer", dest="range_optimizer", choices=("v1", "v2"))
+    parser.add_argument(
+        "--product-profile", type=Path,
+        help="take guest bases from this product profile (default: the SR contract images)",
+    )
     parser.add_argument("--peephole", dest='range_optimizer', choices=('v1', 'v2'), help=argparse.SUPPRESS)
     parser.add_argument(
         "--workers", type=int,
@@ -68,14 +85,20 @@ def main() -> int:
     names = set(sources)
     if not names or set(packets) != names or set(ownership) != names:
         parser.error("source, packets, and ownership must bind the same non-empty library set")
-    bases = {
-        item["name"]: int(item["base"])
-        for item in get_sr_contract()["window"]["guest_images"]
-    }
+    if args.product_profile is not None:
+        bases = {
+            item["name"]: int(item["guest_base"])
+            for item in read_json(args.product_profile).get("images", [])
+        }
+    else:
+        bases = {
+            item["name"]: int(item["base"])
+            for item in get_sr_contract()["window"]["guest_images"]
+        }
     if "sr_guest_support" in bases:
         bases["libsr_guest_support.so"] = bases["sr_guest_support"]
     if not names <= set(bases):
-        parser.error("a requested library has no contract guest base")
+        parser.error("a requested library has no guest base in the contract or product profile")
     census_by_library = {
         str(next(read_jsonl(path))["library"]): path for path in args.census
     }
@@ -106,6 +129,8 @@ def main() -> int:
         progress_callback=None if reporter is None else reporter.report,
         workers=args.workers,
         baseline_censuses=args.baseline_census,
+        control_baseline_censuses=args.control_baseline_census,
+        link_address_bias=dict(args.link_base),
     )
     exact = report["exact_pc"]
     print(

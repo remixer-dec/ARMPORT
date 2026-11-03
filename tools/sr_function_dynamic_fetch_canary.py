@@ -70,7 +70,7 @@ def fetch_batch(index: int, target: int, operation: str = 'a32-blx') -> SrFuncti
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--endpoint',default='http://192.168.172.153:49321')
+    parser.add_argument('--endpoint',default=os.environ.get("ARMPORT_ENDPOINT"))
     parser.add_argument('--cache',type=Path,required=True)
     parser.add_argument('--workers',type=int,default=4)
     parser.add_argument('-o','--output-dir',type=Path,required=True)

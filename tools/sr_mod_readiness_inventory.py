@@ -51,12 +51,20 @@ def audit_builtin_patch_spans(text, declarations):
 
 def inventory(framework, hook_map):
     text = (framework/'src/app/src/main/kotlin/com/taleworlds/mbwarband/mods/BuiltInMods.kt').read_text()
+    constants = {}
+    for match in re.finditer(r'\bconst\s+val\s+([A-Z][A-Z0-9_]*)\s*=\s*"([^"\\\n$]+)"', text):
+        if match[1] in constants:
+            raise ValueError('AMBIGUOUS_BUILTIN_CONSTANT')
+        constants[match[1]] = match[2]
     entries = {row['arm32_offset'] for row in hook_map['map']}
     rows = []
     for block in builtin_blocks(text):
-        identifier = re.search(r'\bid\s*=\s*"([^"\n]+)"', block)
+        identifier = re.search(r'\bid\s*=\s*(?:"([^"\\\n$]+)"|([A-Z][A-Z0-9_]*))\s*,', block)
         if not identifier:
             raise ValueError('BUILTIN_ID_REQUIRED')
+        identifier = identifier[1] or constants.get(identifier[2])
+        if not identifier:
+            raise ValueError('LITERAL_BUILTIN_ID_CONSTANT_REQUIRED')
         functions = [dict(label=m[1], offset=int(m[2], 0), map_entry=int(m[2], 0) in entries)
                      for m in re.finditer(r'\bfunctionHook\s*\(\s*"([^"\n]+)"\s*,\s*(0x[0-9a-fA-F]+|[0-9]+)', block)]
         patches = patch_hooks(block)
@@ -64,8 +72,8 @@ def inventory(framework, hook_map):
             r'\bimportHook\s*\(\s*"([^"\n]+)"\s*,\s*"([^"\n]+)"\s*,\s*"([^"\n]+)"', block)]
         for name, records in [('functionHook', functions), ('patchHook', patches), ('importHook', imports)]:
             if len(records) != len(re.findall(r'\b'+name+r'\s*\(', block)):
-                raise ValueError('NONLITERAL_HOOK_DECLARATION_'+identifier[1])
-        rows.append(dict(id=identifier[1], origin='compiled_builtin', status='UNVERIFIED', function_hooks=functions,
+                raise ValueError('NONLITERAL_HOOK_DECLARATION_'+identifier)
+        rows.append(dict(id=identifier, origin='compiled_builtin', status='UNVERIFIED', function_hooks=functions,
                          source_patches=patches, import_hooks=imports, compile_verified=False,
                          abi_verified=False, device_verified=False))
     if not rows or len({row['id'] for row in rows}) != len(rows):

@@ -4,6 +4,7 @@
 Full symbol tables and note data stay inside this process. No hashes are read
 or reported. Remote inspection uses the already provisioned NDK readelf.
 """
+import os
 import argparse
 from collections import Counter
 import json
@@ -105,7 +106,7 @@ def main():
     parser.add_argument("--objects", type=Path, help="scan compatible.o under one frozen cohort")
     parser.add_argument("--remote-images")
     parser.add_argument("--remote-packages")
-    parser.add_argument("--remote-host", default="root@172.17.0.4")
+    parser.add_argument("--remote-host", default=os.environ.get("ARMPORT_WORKER_HOST"))
     parser.add_argument("--remote-port", default="2222")
     parser.add_argument("--ssh-key", default="/root/.ssh/id_dropbear")
     parser.add_argument("--output", type=Path, required=True)

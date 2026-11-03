@@ -80,7 +80,10 @@ def _remote_build(remote: Remote, remote_dir: str, plan_dir: Path, destination: 
     quoted = shlex.quote(remote_dir)
     remote.run(f"test ! -e {quoted} && mkdir -p {quoted} && tar -C {quoted} -xf -",
                stdin=_source_tar(plan_dir))
-    remote.run(f"cd {quoted} && bash ./build.sh . ./required-symbols.txt ./out")
+    # Compiler temporaries stay on the build volume; the builder's root overlay can be full.
+    temporary = shlex.quote(remote_dir + ".tmp")
+    remote.run(f"mkdir -p {temporary} && cd {quoted} && TMPDIR={temporary} "
+               f"bash ./build.sh . ./required-symbols.txt ./out; status=$?; rmdir {temporary} 2>/dev/null; exit $status")
     payload = remote.run(f"tar -C {quoted}/out -cf - .")
     destination.mkdir(parents=True)
     with tempfile.TemporaryFile() as buffer:
@@ -98,7 +101,7 @@ def main() -> int:
     parser.add_argument("--image", action="append", type=_image, required=True,
                         metavar="NAME:PATH", help="product guest image named as in the ledger")
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
-    parser.add_argument("--remote-host", default=os.environ.get("ARMPORT_WORKER_HOST", "root@172.17.0.4"))
+    parser.add_argument("--remote-host", default=os.environ.get("ARMPORT_WORKER_HOST"))
     parser.add_argument("--remote-port", type=int, default=int(os.environ.get("ARMPORT_WORKER_PORT", "2222")))
     parser.add_argument("--ssh-key", type=Path, default=Path(os.environ.get(
         "ARMPORT_WORKER_SSH_KEY", str(Path.home() / ".ssh" / "id_dropbear"))))
@@ -136,7 +139,7 @@ def main() -> int:
         builds = []
         for index in range(1, args.builds + 1):
             destination = output / f"build-{index}"
-            _remote_build(remote, f"{args.remote_root}/{output.name}-build{index}",
+            _remote_build(remote, f"{args.remote_root}/{output.parent.name}/{output.name}-build{index}",
                           output / "plan", destination)
             builds.append(destination)
             progress("remote-build", 10.0 + 70.0 * index / args.builds)

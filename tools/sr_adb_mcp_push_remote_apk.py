@@ -7,6 +7,7 @@ Installation is a separate ADB MCP action after complete byte validation.
 """
 from __future__ import annotations
 
+import os
 import argparse
 import base64
 import hashlib
@@ -185,7 +186,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--remote-apk', required=True)
     parser.add_argument('--device-apk', required=True)
-    parser.add_argument('--host', default='root@172.17.0.4')
+    parser.add_argument('--host', default=os.environ.get("ARMPORT_WORKER_HOST"))
     parser.add_argument('--port', type=int, default=2222)
     parser.add_argument('--ssh-key', type=Path, default=Path('/root/.ssh/id_dropbear'))
     parser.add_argument('--config', type=Path, default=Path('/root/.codex_2/config.toml'))

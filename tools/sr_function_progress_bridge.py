@@ -109,7 +109,11 @@ def bridge(runs, total, reporter):
                     relevant=path in runs or any(path.is_relative_to(run) for run in runs)
                     if not relevant: continue
                     if event & 0x40000000:
+                        # A summary written before this directory's watch
+                        # existed is found by the scan, not by an event.
+                        known=len(records)
                         add_tree(path)
+                        changed = changed or len(records) != known
                     elif name=='pilot-summary.json' and event & (0x8|0x80):
                         row=read_summary(path)
                         if row is not None:

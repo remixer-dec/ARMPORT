@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build a separate M1P APK remotely with the existing ModFramework."""
+import os
 import argparse
 import hashlib
 import json
@@ -104,7 +105,7 @@ def prepare(run, baseline, framework, binaries):
 
 def build(run, baseline):
     if shutil.disk_usage(run).free < 2 * 1024**3: raise ValueError('M1P_WORKSPACE_RESERVE_REQUIRED')
-    ssh = ['ssh','-i','/root/.ssh/id_dropbear','-p','2222','-o','BatchMode=yes','root@172.17.0.4']
+    ssh = ['ssh','-i','/root/.ssh/id_dropbear','-p','2222','-o','BatchMode=yes',os.environ['ARMPORT_WORKER_HOST']]
     q = shlex.quote
     reporter = ProgressReporter(script_name='M1P / SR-M1')
     def remote(command):

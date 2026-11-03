@@ -277,21 +277,9 @@ def main():
             try:
                 serial = ensure_forward(args)
                 relay.ensure(serial)
-                try:
-                    ensure_worker(args)
-                except OSError:
-                    # ADB may reconnect before Android has restarted the
-                    # worker's foreground service. Launching its existing
-                    # activity is idempotent and starts that service without
-                    # clearing the app's durable job ledger.
-                    now = time.monotonic()
-                    if now - getattr(guard, 'last_worker_start', 0.0) >= 30.0:
-                        shell_output(args, serial,
-                            'am start -n com.armport.remote.worker/.MainActivity',
-                            max_bytes=2048)
-                        guard.last_worker_start = now
-                        print('worker_service=START_REQUESTED', flush=True)
-                    raise
+                # Repair transport without opening UI on the phone. Worker
+                # availability is checked, never changed by a USB reconnect.
+                ensure_worker(args)
                 if previous_error:
                     print('adb_transport=AVAILABLE', flush=True)
                 previous_error = None

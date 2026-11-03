@@ -10,10 +10,12 @@ from bisect import bisect_right
 from collections import Counter
 import ctypes
 import json
+import os
 from pathlib import Path
 import re
 import struct
 import subprocess
+import sys
 import tempfile
 
 from elftools.elf.elffile import ELFFile
@@ -24,15 +26,17 @@ from armport.progress_reporting import ProgressReporter
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def embedded_map(path):
+def embedded_block(path, symbol):
     with path.open('rb') as stream:
         elf = ELFFile(stream)
         table = elf.get_section_by_name('.symtab')
         if elf['e_machine'] != 'EM_AARCH64' or not elf.little_endian or table is None:
             raise ValueError('AARCH64_SYMBOL_TABLE_REQUIRED')
-        wanted = {'sr_product_code_map', 'sr_product_code_map_end'}
+        wanted = {symbol, symbol + '_end'}
         symbols = {s.name: s['st_value'] for s in table.iter_symbols() if s.name in wanted}
-        low, high = (symbols[n] for n in ('sr_product_code_map', 'sr_product_code_map_end'))
+        if symbols.keys() != wanted:
+            raise ValueError('EMBEDDED_PATCH_BLOCK_REQUIRED ' + symbol)
+        low, high = symbols[symbol], symbols[symbol + '_end']
         if low >= high:
             raise ValueError('EMBEDDED_MAP_EXTENT_INVALID')
         for section in elf.iter_sections():
@@ -41,6 +45,10 @@ def embedded_map(path):
                 at = low - section['sh_addr']
                 return section.data()[at:at + high - low]
         raise ValueError('EMBEDDED_MAP_NOT_FILE_BACKED')
+
+
+def embedded_map(path):
+    return embedded_block(path, 'sr_product_code_map')
 
 
 def decode_map(blob):
@@ -277,6 +285,19 @@ def audit_product(game, launcher, header, starter, output):
     return result
 
 
+def audit_product_isolated(game, launcher, header, starter, output):
+    # The native planner allocates executable islands near the fixture's
+    # linked image. Keep that address space independent of the build process.
+    env = os.environ.copy()
+    env['PYTHONPATH'] = os.pathsep.join(filter(None, (str(ROOT/'src'), env.get('PYTHONPATH'))))
+    subprocess.run([
+        sys.executable, str(Path(__file__).resolve()), '--require-linked-product',
+        '--game', str(game), '--launcher', str(launcher), '--binding-header', str(header),
+        '--starter', str(starter), '--output', str(output),
+    ], env=env, check=True, timeout=120)
+    return json.loads(output.read_text())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--game', type=Path, required=True)
@@ -284,9 +305,15 @@ def main():
     parser.add_argument('--binding-header', type=Path)
     parser.add_argument('--starter', type=Path, default=Path('/workspace/android-mod-starter'))
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--require-linked-product', action='store_true')
     args = parser.parse_args()
     if args.output.exists():
         parser.error('use a new output file; retain earlier evidence')
+    if args.require_linked_product:
+        if args.binding_header is None:
+            parser.error('--require-linked-product requires --binding-header')
+        audit_product(args.game, args.launcher, args.binding_header, args.starter, args.output)
+        return
     reporter = ProgressReporter(script_name='SR mod patch binding audit')
     reporter.report(stage='Mod patch binding audit [1/1]', phase='Linked map audit', progress=0)
     blob = embedded_map(args.launcher)

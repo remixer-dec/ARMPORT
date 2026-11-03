@@ -72,8 +72,11 @@ def build_rows(instructions, *, engine_lowering=None, scoped_regions=False):
         raise ValueError('SR_MOD_CODE_MAP_OUTLINED_REQUIRES_SCOPED_REGIONS')
     for row in rows:
         region = row.get('engine_region')
+        # Every region-forming lowering pass, including coalesced FP status
+        # marker runs (sr_engine_status.lower_status_runs).
         region_rules = {'source-ordered-low-lanes', 'native-simd-expression', 'atomic-simd-dag',
-                        'adjacent-memory', 'compare-context-forwarding', 'cached-guest-values'}
+                        'adjacent-memory', 'compare-context-forwarding', 'cached-guest-values',
+                        'coalesced-status-marker'}
         rules=row.get('engine_lowering', {}).get('rules', ())
         needs_cold = bool(region_rules.intersection(rules)) or any(
             rule.startswith('native-intrinsic:') for rule in rules)
@@ -142,6 +145,62 @@ def build_rows(instructions, *, engine_lowering=None, scoped_regions=False):
                       long_lengths=len(longs), bytes=len(blob))
 
 
+
+FACTS_MAGIC = 0x46435253  # "SRCF"
+
+
+def build_facts(instructions, *, source_controls=()):
+    """Source facts the patch layer checks (OPTIMIZATION_REPORT T3/T4/T6).
+
+    Header, then one NZCV byte per A32 instruction in length-table order
+    (live-in << 4 | live-out; 0xff = unknown), the (guest, relied) pairs of
+    PCs whose registers or host state later rewrites rely on, and the sorted
+    image words folded into code. Returns b'' when no row carries facts.
+    """
+    rows = sorted(instructions, key=lambda row: row['guest_pc'])
+    if not any('nzcv_live' in row or 'fact_regs' in row or 'folded_words' in row for row in rows):
+        return b''
+    flags = bytearray()
+    facts, folded = [], set()
+    for row in rows:
+        if row.get('fact_regs'):
+            facts.append((row['guest_pc'], row['fact_regs']))
+        folded.update(row.get('folded_words', ()))
+        if row['isa'] == 'A32':
+            flags.append(row.get('nzcv_live', 0xFF))
+    flags += b'\0' * (-len(flags) % 4)
+    facts.sort()
+    if any(left[0] == right[0] for left, right in zip(facts, facts[1:])):
+        merged = {}
+        for guest, relied in facts:
+            merged[guest] = merged.get(guest, 0) | relied
+        facts = sorted(merged.items())
+    blob = struct.pack('<6I', FACTS_MAGIC, 2 if source_controls else 1,
+                       len(flags), len(facts), len(folded), len(source_controls))
+    blob += bytes(flags)
+    blob += b''.join(struct.pack('<2I', *item) for item in facts)
+    blob += b''.join(struct.pack('<I', word) for word in sorted(folded))
+    for control in source_controls:
+        blob += struct.pack('<4I', control['pc'], control['word'],
+                            len(control['words']), len(control['targets']))
+        blob += b''.join(struct.pack('<2I', *item) for item in control['words'])
+        blob += b''.join(struct.pack('<I', target) for target in control['targets'])
+    return blob
+
+
+def map_assembly(map_name, map_bytes, facts_bytes):
+    """The embedded map, then its optional facts, from one binary file."""
+    text = ('    .section .rodata.sr_product_code_map,"a"\n    .p2align 3\n'
+            '    .global sr_product_code_map\n    .hidden sr_product_code_map\n'
+            '    .global sr_product_code_map_end\n    .hidden sr_product_code_map_end\n'
+            '    .global sr_product_code_facts\n    .hidden sr_product_code_facts\n'
+            '    .global sr_product_code_facts_end\n    .hidden sr_product_code_facts_end\n'
+            f'sr_product_code_map:\n    .incbin "{map_name}", 0, {map_bytes}\n'
+            'sr_product_code_map_end:\n    .p2align 2\nsr_product_code_facts:\n')
+    if facts_bytes:
+        text += f'    .incbin "{map_name}", {map_bytes}, {facts_bytes}\n'
+    return text + 'sr_product_code_facts_end:\n    .section .note.GNU-stack,"",%progbits\n'
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('map', type=Path)
@@ -149,13 +208,13 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     blob, summary = build(args.map, args.library)
-    args.output.write_bytes(blob)
+    data = json.load(gzip.open(args.map))
+    lib = next(row for row in data['libraries'] if row['library'] == args.library)
+    facts = build_facts(lib['instructions'])
+    args.output.write_bytes(blob + facts)
     (args.output.parent / 'sr_mod_code_map.S').write_text(
-        '    .section .rodata.sr_product_code_map,"a"\n    .p2align 3\n'
-        '    .global sr_product_code_map\n    .hidden sr_product_code_map\n'
-        '    .global sr_product_code_map_end\n    .hidden sr_product_code_map_end\n'
-        'sr_product_code_map:\n    .incbin "' + args.output.name + '"\nsr_product_code_map_end:\n'
-        '    .section .note.GNU-stack,"",%progbits\n')
+        map_assembly(args.output.name, len(blob), len(facts)))
+    summary['fact_bytes'] = len(facts)
     print(' '.join('%s=%s' % item for item in summary.items()))
 
 

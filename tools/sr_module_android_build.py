@@ -24,6 +24,7 @@ from typing import Any
 from armport.errors import InputError
 from armport.progress_reporting import ProgressReporter
 from armport.sr_module import audit_product_link
+from armport.sr_guest_symbols import write_named_library
 from armport.io import read_json
 from armport.sr_product import load_product_profile, profile_from_manifest, render_android_product_config
 
@@ -72,7 +73,7 @@ class Remote:
         return completed.stdout
 
 
-def _link_kit_tar(link_kit: Path) -> bytes:
+def _link_kit_tar(link_kit: Path, scratch: Path | None = None) -> bytes:
     required = (
         link_kit / "build-android.sh",
         link_kit / "manifest.json",
@@ -81,7 +82,7 @@ def _link_kit_tar(link_kit: Path) -> bytes:
     )
     if any(not path.exists() for path in required):
         raise InputError("SR_C5_REMOTE: link kit is incomplete")
-    with tempfile.TemporaryFile() as buffer:
+    with tempfile.TemporaryFile(dir=scratch) as buffer:
         with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
             for path in sorted(link_kit.rglob("*")):
                 archive.add(path, arcname=path.relative_to(link_kit), recursive=False)
@@ -93,7 +94,7 @@ def _retrieve_build(remote: Remote, remote_dir: str, destination: Path,
                     expected_libraries: set[str]) -> None:
     payload = remote.run(f"tar -C {shlex.quote(remote_dir)}/out -cf - .")
     destination.mkdir(parents=True, exist_ok=False)
-    with tempfile.TemporaryFile() as buffer:
+    with tempfile.TemporaryFile(dir=destination.parent) as buffer:
         buffer.write(payload)
         buffer.seek(0)
         with tarfile.open(fileobj=buffer, mode="r") as archive:
@@ -115,7 +116,7 @@ def main() -> int:
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
     parser.add_argument(
         "--remote-host",
-        default=os.environ.get("ARMPORT_WORKER_HOST", "root@172.17.0.4"),
+        default=os.environ.get("ARMPORT_WORKER_HOST"),
     )
     parser.add_argument(
         "--remote-port",
@@ -137,6 +138,11 @@ def main() -> int:
     )
     parser.add_argument(
         "--remote-progress", action=argparse.BooleanOptionalAction, default=True,
+    )
+    parser.add_argument(
+        "--guest-symbols", action="append", default=[], metavar="NAME=SOURCE:BASE",
+        help="opt-in: after the audit, write named-libraries/NAME whose .symtab carries the "
+             "ARM32 source function names (libraries/ keeps sr_f_ names)",
     )
     args = parser.parse_args()
 
@@ -172,7 +178,8 @@ def main() -> int:
             manifest_data, load_product_profile(args.product_profile) if args.product_profile else None,
         )
         progress("package", 0.0)
-        payload = _link_kit_tar(link_kit)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        payload = _link_kit_tar(link_kit, output.parent)
         remote = Remote(args.remote_host, args.remote_port, args.ssh_key)
         remote_dir = f"{args.remote_root.rstrip('/')}/{output.parent.name}-{output.name}"
         quoted = shlex.quote(remote_dir)
@@ -215,6 +222,19 @@ def main() -> int:
             product=product,
             progress_callback=lambda event: _report_audit_progress(reporter, event),
         )
+        if report["decision"] == "PASS" and args.guest_symbols:
+            named = output / "named-libraries"
+            named.mkdir()
+            for item in args.guest_symbols:
+                name, _, rest = item.partition("=")
+                source, _, base = rest.rpartition(":")
+                if not (output / "libraries" / name).is_file() or not source or not base:
+                    raise InputError(f"SR_GUEST_SYMBOLS: invalid or unbuilt library: {item}")
+                counts = write_named_library(output / "libraries" / name, Path(source),
+                                             named / name, int(base, 0))
+                print(f"guest-symbols={name} function_starts={counts['function_starts']} "
+                      f"inner_entries={counts['inner_entries']} hinted={counts['hinted']} "
+                      f"unnamed={counts['unnamed']}")
     except (InputError, OSError) as failure:
         print(f"sr-c5-android=FAIL reason={failure}", file=sys.stderr)
         return 2

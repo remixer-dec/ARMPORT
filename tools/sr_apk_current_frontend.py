@@ -37,7 +37,10 @@ ROOTS = (
     'src/app/src/main/assets/module-edits',
     'src/app/src/main/assets/ai',
 )
-EXCLUDED = {'node_modules', 'dist', '.vite', '.git', '.DS_Store'}
+# Vite rebuilds these outputs from the declared Vue/TypeScript inputs. The
+# generated packaged page is checked separately against the APK's exact bytes.
+EXCLUDED = {'node_modules', 'dist', 'dist-single', 'dist-single-modern',
+            '.vite', '.git', '.DS_Store'}
 
 
 def local_sources():
@@ -88,7 +91,7 @@ def apk_identity():
     return remote(shlex.join(['sha256sum', APK])).stdout.decode().split()[0]
 
 
-def build(output, *, thread_booster=False, native_tls=False):
+def build(output, *, thread_booster=False, native_tls=False, full_apk=False):
     output.mkdir(exist_ok=False)
     names = ('Declare current sources', 'Fresh remote APK build', 'Bind sources and APK')
     # The release parent owns the tracker item and its heartbeat. Children
@@ -108,7 +111,7 @@ def build(output, *, thread_booster=False, native_tls=False):
     state = dict(decision='RUNNING', contract='current-source-frontend-v1',
                  canonical_remote_apk=APK, source_roots=list(ROOTS), dex_transplanted=False,
                  installation='NOT_RUN', thread_booster=thread_booster, native_tls=native_tls,
-                 min_sdk=29 if native_tls else 24)
+                 min_sdk=29 if native_tls else 24, small_apk=not full_apk)
     write_json(output/'build-receipt.json', state)
     try:
         with stage('Declare current sources'):
@@ -127,7 +130,7 @@ def build(output, *, thread_booster=False, native_tls=False):
             # source snapshots and rejected release artifacts remain intact.
             result = remote('cd '+shlex.quote(PROJECT+'/src')+' && ./gradlew :app:clean --no-daemon')
             (output/'clean.log').write_bytes(result.stdout+result.stderr)
-            environment = dict(os.environ, SMALL_APK='1', FETCH_APK='0')
+            environment = dict(os.environ, SMALL_APK='0' if full_apk else '1', FETCH_APK='0')
             with (output/'remote-build.log').open('xb') as log:
                 command = ['bash', str(STARTER/'remote-build.sh'), '--arm64', '--debug']
                 if thread_booster:
@@ -187,5 +190,8 @@ if __name__ == '__main__':
     parser.add_argument('--thread-booster', action='store_true',
                         help='package the freshly built Android 10+ native TLS helper')
     parser.add_argument('--native-tls', action='store_true', help='Android 10+ native ELF TLS variant')
+    parser.add_argument('--full-apk', action='store_true',
+                        help='include bundled localization and resource textures')
     args = parser.parse_args()
-    build(args.output, thread_booster=args.thread_booster, native_tls=args.native_tls)
+    build(args.output, thread_booster=args.thread_booster, native_tls=args.native_tls,
+          full_apk=args.full_apk)

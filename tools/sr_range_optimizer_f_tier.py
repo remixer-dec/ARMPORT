@@ -169,7 +169,7 @@ def load_owned_source(root, candidates, label):
         'request_identity':request['request_identity']}
 
 
-def validate_closure_witness(row, form, qualified, registry, cache):
+def validate_closure_witness(row, form, qualified, registry, cache, *, image_bases=None):
     """Reuse an accepted encoding contract, never just an exact-PC row."""
     if (row.get('tier')!='F' or row.get('status')!='qualified'
             or qualified.get('status')!='qualified'
@@ -183,13 +183,15 @@ def validate_closure_witness(row, form, qualified, registry, cache):
                               row['instance'].get('it_cond'),form,row['library'])
     # Baseline exact-PC records use the contract image base, not a stored PC.
     from armport.sr_contract import get_sr_contract
-    bases={image['name']:int(image['base']) for image in get_sr_contract()['window']['guest_images']}
+    bases=(dict(image_bases) if image_bases is not None else
+           {image['name']:int(image['base']) for image in get_sr_contract()['window']['guest_images']})
     if 'sr_guest_support' in bases:bases['libsr_guest_support.so']=bases['sr_guest_support']
     guest=(bases[row['library']]+int(row['rva']))&0xffffffff
     result,_=_product_emission(instance,guest,registry)
+    if row.get('template_hash')!=template_identity_hash(result,guest):
+        raise InputError('SR_O2_F_CLOSURE: preserved template changed; replay required')
     encoded=_qualified_encoding(instance,guest,registry,cache)
-    if (row.get('template_hash')!=template_identity_hash(result,guest)
-            or encoded[0].hex()!=row.get('qualified_bytes')
+    if (encoded[0].hex()!=row.get('qualified_bytes')
             or encoded[1].hex()!=row.get('byte_mask')):
         raise InputError('SR_O2_F_CLOSURE: preserved template changed; replay required')
     return _ExactPcEvidence(qualified['qualification_family'],instance,'qualified',None,
@@ -197,11 +199,13 @@ def validate_closure_witness(row, form, qualified, registry, cache):
 
 
 def closure_evidence(baseline, base_summary, candidates, registry, selected_evidence,
-                     *, component_inputs=None, request_path=None):
+                     *, component_inputs=None, request_path=None, source_evidence=()):
     """Validate immutable accepted form evidence and a byte-bound witness."""
     ledger=read_json(baseline/'form-ledger.json');_validate_ledger_identity(ledger)
     if ledger['form_ledger_id']!=base_summary['artifacts']['form_ledger_id']:
         raise InputError('SR_O2_F_CLOSURE: accepted form artifact changed')
+    contract={field:ledger.get(field) for field in (
+        'sr_contract_id','execution_semantics_version','vector_generator_version')}
     wanted={source_key(row) for row in candidates.values()}
     qualified={}
     for form in ledger['forms']:
@@ -211,20 +215,124 @@ def closure_evidence(baseline, base_summary, candidates, registry, selected_evid
                 if key in qualified:raise InputError('SR_O2_F_CLOSURE: duplicate qualification')
                 qualified[key]=(form['form_key'],row)
     del ledger
-    evidence=dict(selected_evidence);cache=_EncodingCache()
+    evidence=dict(selected_evidence);cache=_EncodingCache();deferred={}
+    bases=None if component_inputs is None else {
+        component['name']:component['image_base'] for component in component_inputs}
     for row in read_jsonl(baseline/'sr-f-tier-exact-pcs.jsonl.gz'):
         key=source_key(row)
         if key not in wanted or key in evidence:continue
         if key not in qualified:
-            raise InputError('SR_O2_F_CLOSURE: missing accepted source contract')
+            deferred.setdefault(key,row)
+            continue
         form,record=qualified[key]
-        evidence[key]=validate_closure_witness(row,form,record,registry,cache)
+        try:
+            evidence[key]=validate_closure_witness(row,form,record,registry,cache,image_bases=bases)
+        except InputError as error:
+            # An obsolete product witness is unavailable evidence. Keep looking
+            # for an independently accepted witness for the current bytes.
+            if str(error)!='SR_O2_F_CLOSURE: preserved template changed; replay required':raise
+        if wanted <= evidence.keys():
+            break
     missing=wanted-set(evidence)
+    sources=[*base_summary.get('source_evidence',()),*source_evidence]
+    checked=set()
+    while missing and sources:
+        source=sources.pop(0)
+        root=Path(source['f_tier']);ledger_path=Path(source['ledger'])
+        identity=(root.resolve(),ledger_path.resolve())
+        if identity in checked:continue
+        checked.add(identity)
+        supplement,summary=accepted_source_evidence(root,ledger_path,
+            {key:row for key,row in candidates.items() if source_key(row) in missing},
+            registry,component_inputs=component_inputs,expected_contract=contract)
+        evidence.update(supplement)
+        sources.extend(summary.get('source_evidence',()))
+        missing=wanted-set(evidence)
     if missing:
         if component_inputs is not None and request_path is not None:
             write_closure_request(candidates,missing,component_inputs,request_path)
         raise InputError('SR_O2_F_CLOSURE: '+str(len(missing))+' encodings lack validated source contracts')
+    for key,row in deferred.items():
+        item=evidence[key]
+        record=dict(library=item.instance.library,instance=dict(isa=item.instance.isa,
+            encoding=item.instance.encoding.hex(),it_cond=item.instance.it_cond),status=item.status,
+            qualification_family=item.family,template_hash=item.qualification_template_hash,
+            vector_count=item.vector_count)
+        try:
+            evidence[key]=validate_closure_witness(row,dict(item.instance.form_key),record,
+                registry,cache,image_bases=bases)
+        except InputError as error:
+            # The inherited contract has already supplied a current byte-bound
+            # witness. A stale location cannot replace it or grant promotion.
+            if str(error)!='SR_O2_F_CLOSURE: preserved template changed; replay required':raise
     return {key:evidence[key] for key in wanted}
+
+
+def accepted_source_evidence(root, ledger_path, candidates, registry, *, component_inputs=None,
+                             expected_contract=None):
+    """Reuse immutable published witnesses bound to their accepted source ledger.
+
+    A range-optimizer delta binds its canonical candidate ledger separately from
+    its baseline ledger. Its exact-PC artifact supplies the library binding;
+    the matching qualified template contract must come from that bound ledger.
+    Older templates that differ from the current product are ineligible.
+    """
+    summary=read_json(root/'sr-a9-summary.json')
+    body={k:v for k,v in summary.items() if k!='report_id'}
+    exact=root/'sr-f-tier-exact-pcs.jsonl.gz'
+    if (summary.get('decision')!='PASS' or stable_digest(body)!=summary.get('report_id')
+            or sha256_file(exact)!=summary.get('artifacts',{}).get('exact_pc_sha256')):
+        raise InputError('SR_O2_F_CLOSURE: accepted source artifact changed')
+    ledger=read_json(ledger_path);_validate_ledger_identity(ledger)
+    if expected_contract is not None and any(
+            ledger.get(field)!=value for field,value in expected_contract.items()):
+        raise InputError('SR_O2_F_CLOSURE: accepted source execution contract differs')
+    delta=summary.get('schema')=='sr_o2_f_tier_delta_publication_v1'
+    expected=(summary.get('candidate_ledger_identity') if delta else
+              summary.get('artifacts',{}).get('form_ledger_id'))
+    if ledger['form_ledger_id']!=expected:
+        raise InputError('SR_O2_F_CLOSURE: accepted source ledger binding differs')
+    wanted={source_key(row) for row in candidates.values()}
+    wanted_encodings={key[1:] for key in wanted}
+    qualified={}
+    for form in ledger['forms']:
+        for row in form['instances']:
+            if row.get('status')!='qualified':continue
+            instance_key=(row['instance']['isa'],row['instance']['encoding'],row['instance'].get('it_cond'))
+            if (instance_key not in wanted_encodings if delta else source_key(row) not in wanted):continue
+            key=((row['instance']['isa'],row['instance']['encoding'],row['instance'].get('it_cond'),
+                  row['template_hash'],row['vector_count']) if delta else source_key(row))
+            if key in qualified:
+                # Family ledgers can qualify identical templates in several
+                # source libraries. The accepted exact-PC artifact binds the
+                # library; equivalent contracts share the same form and bytes.
+                if not delta or qualified[key][0]!=form['form_key']:
+                    raise InputError('SR_O2_F_CLOSURE: ambiguous accepted source contract')
+                continue
+            qualified[key]=(form['form_key'],row)
+    del ledger
+    evidence={};cache=_EncodingCache()
+    bases=None if component_inputs is None else {
+        component['name']:component['image_base'] for component in component_inputs}
+    for row in read_jsonl(exact):
+        key=source_key(row)
+        if key not in wanted or key in evidence or row.get('tier')!='F':continue
+        lookup=((row['instance']['isa'],row['instance']['encoding'],row['instance'].get('it_cond'),
+                 row['qualification_template_hash'],row['vector_count']) if delta else key)
+        if lookup not in qualified or (delta and row.get('qualification_family')!='a5'):continue
+        form,record=qualified[lookup]
+        if delta:
+            if (record.get('device_result_digest')!=record.get('host_result_digest')
+                    or not isinstance(record.get('device_result_digest'),str)
+                    or len(record['device_result_digest'])!=64):
+                raise InputError('SR_O2_F_CLOSURE: accepted native/source replay differs')
+            record={**record,'library':row['library'],'qualification_family':'a5'}
+        try:
+            evidence[key]=validate_closure_witness(row,form,record,registry,cache,image_bases=bases)
+        except InputError as error:
+            if str(error)!='SR_O2_F_CLOSURE: preserved template changed; replay required':raise
+        if wanted<=evidence.keys():break
+    return evidence,summary
 
 
 def current_closure_forms(candidates, inputs):
