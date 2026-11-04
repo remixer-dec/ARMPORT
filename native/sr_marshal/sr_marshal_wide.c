@@ -67,7 +67,10 @@ static const struct sr_marshal_field passwd_fields[] = {
 /* Android armeabi-v7a stat (stat64 body) to AArch64 Bionic stat.  The adapter
  * copies named logical fields only; padding and reserved words are never
  * evidence. Both inode words map to the one 64-bit host st_ino; the legacy
- * word keeps its low 32 bits, as the kernel stat64 does. */
+ * word keeps its low 32 bits, as the kernel stat64 does. The 32-bit time
+ * seconds keep their low bits too: the kernel's stat64 for ARM32 callers
+ * truncates them, so a file dated before 1901 or after 2038 (archive and copy
+ * tools write such dates) stats successfully instead of failing. */
 static const struct sr_marshal_field stat_fields[] = {
     FIELD(0, 0, 8, 8, SR_FIELD_UNSIGNED),   /* st_dev */
     FIELD(12, 8, 4, 8, SR_FIELD_LOW_BITS),  /* legacy st_ino */
@@ -77,9 +80,9 @@ static const struct sr_marshal_field stat_fields[] = {
     FIELD(48, 48, 8, 8, SR_FIELD_SIGNED),   /* st_size */
     FIELD(56, 56, 4, 4, SR_FIELD_SIGNED),   /* st_blksize */
     FIELD(64, 64, 8, 8, SR_FIELD_SIGNED),   /* st_blocks */
-    FIELD(72, 72, 4, 8, SR_FIELD_SIGNED), FIELD(76, 80, 4, 8, SR_FIELD_SIGNED),
-    FIELD(80, 88, 4, 8, SR_FIELD_SIGNED), FIELD(84, 96, 4, 8, SR_FIELD_SIGNED),
-    FIELD(88, 104, 4, 8, SR_FIELD_SIGNED), FIELD(92, 112, 4, 8, SR_FIELD_SIGNED),
+    FIELD(72, 72, 4, 8, SR_FIELD_LOW_BITS), FIELD(76, 80, 4, 8, SR_FIELD_SIGNED),   /* st_atim */
+    FIELD(80, 88, 4, 8, SR_FIELD_LOW_BITS), FIELD(84, 96, 4, 8, SR_FIELD_SIGNED),   /* st_mtim */
+    FIELD(88, 104, 4, 8, SR_FIELD_LOW_BITS), FIELD(92, 112, 4, 8, SR_FIELD_SIGNED), /* st_ctim */
     FIELD(96, 8, 8, 8, SR_FIELD_UNSIGNED),  /* full st_ino */
 };
 

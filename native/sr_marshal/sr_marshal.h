@@ -117,8 +117,9 @@ enum sr_marshal_field_role {
     SR_FIELD_POINTER = 3,
     SR_FIELD_HANDLE = 4,
     SR_FIELD_CALLBACK = 5,
-    /* Unsigned legacy word that keeps only the low bits when narrowed, as
-     * the kernel does for the ARM32 stat64 __st_ino. */
+    /* Output word that keeps only the low bits when narrowed, as the kernel
+     * does for the ARM32 stat64 __st_ino and time seconds. Read back
+     * zero-extended, so only for fields the host fills. */
     SR_FIELD_LOW_BITS = 6,
 };
 

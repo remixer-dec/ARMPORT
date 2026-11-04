@@ -212,6 +212,28 @@ static int test_stat_wide_inode(void) {
     return 0;
 }
 
+/* Time seconds outside int32 (a 1601 date from a FILETIME-zero archive, a
+ * date past 2106) narrow like the kernel's stat64; nanoseconds keep the
+ * signed range check. */
+static int test_stat_wide_times(void) {
+    const struct sr_marshal_family *family = sr_marshal_family_find("stat32");
+    uint8_t host[128] = {0}, guest[104];
+    const int64_t before = INT64_C(-11644473600), after = INT64_C(0x100000005);
+    put_value(host, 72, 8, (uint64_t)before); put_value(host, 88, 8, (uint64_t)after);
+    put_value(host, 104, 8, 7); put_value(host, 96, 8, 999999999);
+    CHECK(sr_marshal_wide_to_guest(family, host, sizeof(host), guest, sizeof(guest),
+                                   &pointer_ops) == 0);
+    uint32_t word;
+    memcpy(&word, guest + 72, 4); CHECK(word == (uint32_t)before);
+    memcpy(&word, guest + 80, 4); CHECK(word == (uint32_t)after);
+    memcpy(&word, guest + 88, 4); CHECK(word == 7);
+    memcpy(&word, guest + 84, 4); CHECK(word == 999999999);
+    put_value(host, 96, 8, UINT64_C(0x100000000));
+    CHECK(sr_marshal_wide_to_guest(family, host, sizeof(host), guest, sizeof(guest),
+                                   &pointer_ops) == EOVERFLOW);
+    return 0;
+}
+
 static int test_jni_tables_and_direct_buffer(void) {
     uint32_t env[SR_JNI_TABLE_SLOTS] = {0};
     uint32_t vm[SR_JAVA_VM_TABLE_SLOTS] = {0};
@@ -283,6 +305,7 @@ int main(void) {
     CHECK(test_all_wide_families() == 0);
     CHECK(test_logical_object() == 0);
     CHECK(test_stat_wide_inode() == 0);
+    CHECK(test_stat_wide_times() == 0);
     CHECK(test_jni_tables_and_direct_buffer() == 0);
     CHECK(test_activity_callbacks() == 0);
     puts("SR-D4 Linux marshal gate PASS");

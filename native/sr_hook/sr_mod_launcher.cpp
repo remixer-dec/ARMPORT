@@ -116,10 +116,12 @@ int sr_mod_launcher_bind_threads(sr_mod_guest_thread_creator create) {
     return 0;
 }
 namespace modding {
-std::uint32_t create_game_thread(std::uint32_t entry, std::uint32_t stack_size, void* argument) {
-    std::uint32_t guest = 0, token = 0;
-    if (!thread_creator || !sr_mod::encode_pointer(argument, &guest)) return 0;
-    int error = thread_creator(&token, entry, stack_size, guest);
+// The argument is the game's opaque word: Network_manager::start_server_search passes its
+// search kind (1, 2), which no pointer check admits.
+std::uint32_t create_game_thread(std::uint32_t entry, std::uint32_t stack_size, std::uint32_t argument) {
+    std::uint32_t token = 0;
+    if (!thread_creator) return 0;
+    int error = thread_creator(&token, entry, stack_size, argument);
     if (error) __android_log_print(ANDROID_LOG_ERROR, "SR-ModHost", "game thread creation failed (%d)", error);
     return error ? 0 : token;
 }
