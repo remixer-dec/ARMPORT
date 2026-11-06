@@ -1,3 +1,5 @@
+#include "oracle_guest_ranges.h"
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -12,23 +14,15 @@
 #include <unistd.h>
 #include <vector>
 
-#ifndef MAP_FIXED_NOREPLACE
-#define MAP_FIXED_NOREPLACE 0x100000
-#endif
-
 namespace {
-constexpr size_t kGranule = UINT32_C(0x00010000);
+
+using armport::oracle::RangeSegment;
+using armport::oracle::kRangeGranule;
+using armport::oracle::kRangeSegments;
+using armport::oracle::reserve_exact;
+using armport::oracle::supports_map_fixed_noreplace;
+
 constexpr size_t kMaxFailureSamples = 8U;
-
-struct RangeSegment {
-    uintptr_t start;
-    uintptr_t end;
-};
-
-constexpr std::array<RangeSegment, 2> kRangeSegments{{
-    {UINT32_C(0x00010000), UINT32_C(0x01000000)},
-    {UINT32_C(0x10000000), UINT32_C(0x2c000000)},
-}};
 
 bool read_cpuinfo(std::string* cpu_part, std::vector<std::string>* features) {
     FILE* input = fopen("/proc/cpuinfo", "re");
@@ -78,32 +72,9 @@ struct RangeResult {
 uint32_t expected_regions() {
     uint32_t result = 0U;
     for (const RangeSegment& segment : kRangeSegments) {
-        result += static_cast<uint32_t>((segment.end - segment.start) / kGranule);
+        result += static_cast<uint32_t>((segment.end - segment.start) / kRangeGranule);
     }
     return result;
-}
-
-bool supports_map_fixed_noreplace() {
-    void* occupied = mmap(nullptr, kGranule, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (occupied == MAP_FAILED) return false;
-    errno = 0;
-    void* duplicate = mmap(occupied, kGranule, PROT_NONE,
-                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    const bool supported = duplicate == MAP_FAILED && errno == EEXIST;
-    if (duplicate != MAP_FAILED) munmap(duplicate, kGranule);
-    munmap(occupied, kGranule);
-    return supported;
-}
-
-void* reserve_exact(uintptr_t address, size_t size, bool fixed_noreplace, int* failure_errno) {
-    errno = 0;
-    const int flags = MAP_PRIVATE | MAP_ANONYMOUS |
-                      (fixed_noreplace ? MAP_FIXED_NOREPLACE : 0);
-    void* mapped = mmap(reinterpret_cast<void*>(address), size, PROT_NONE, flags, -1, 0);
-    if (mapped != MAP_FAILED && reinterpret_cast<uintptr_t>(mapped) == address) return mapped;
-    *failure_errno = mapped == MAP_FAILED ? errno : 0;
-    if (mapped != MAP_FAILED) munmap(mapped, size);
-    return MAP_FAILED;
 }
 
 RangeResult probe_range() {
@@ -145,10 +116,10 @@ RangeResult probe_range() {
     // Successful diagnostic mappings are released immediately, so the probe
     // cannot collide with itself as it advances through the range.
     for (const RangeSegment& segment : kRangeSegments) {
-        for (uintptr_t address = segment.start; address < segment.end; address += kGranule) {
+        for (uintptr_t address = segment.start; address < segment.end; address += kRangeGranule) {
             ++result.checked;
             int failure_errno = 0;
-            void* mapped = reserve_exact(address, kGranule, result.fixed_noreplace_supported,
+            void* mapped = reserve_exact(address, kRangeGranule, result.fixed_noreplace_supported,
                                          &failure_errno);
             if (mapped == MAP_FAILED) {
                 if (result.sample_count < kMaxFailureSamples) {
@@ -158,7 +129,7 @@ RangeResult probe_range() {
                 }
                 ++result.unmappable;
             } else {
-                munmap(mapped, kGranule);
+                munmap(mapped, kRangeGranule);
             }
         }
     }
@@ -198,7 +169,7 @@ int main() {
     if (cpu_part.empty()) printf("null"); else print_json_string(cpu_part);
     printf(",\"device_reproducible_range\":{\"granule\":%zu,\"mapping_mode\":\"%s\","
            "\"regions_checked\":%u,\"reservation_errno\":%d,\"segments\":[",
-           kGranule, range.fixed_noreplace_supported ? "fixed_noreplace" : "verified_hint",
+           kRangeGranule, range.fixed_noreplace_supported ? "fixed_noreplace" : "verified_hint",
            range.checked, range.reservation_errno);
     for (size_t index = 0; index < kRangeSegments.size(); ++index) {
         if (index != 0U) putchar(',');

@@ -12,6 +12,8 @@
 // subprocesses: libc's atexit list is process-global, and __stack_chk_fail
 // terminates its caller.
 
+#include "oracle_child_io.h"
+#include "oracle_guest_ranges.h"
 #include "sha256.h"
 #include "sr_guest_support_abi.h"
 #include "support_oracle_abi.h"
@@ -32,15 +34,18 @@
 #include <cstring>
 #include <vector>
 
-#ifndef MAP_FIXED_NOREPLACE
-#define MAP_FIXED_NOREPLACE 0x100000
-#endif
-
 #if !defined(__arm__) || __SIZEOF_POINTER__ != 4 || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "the SR support oracle must be built for little-endian 32-bit ARM"
 #endif
 
 namespace {
+
+using armport::oracle::elapsed_nanoseconds;
+using armport::oracle::read_exact;
+using armport::oracle::reserve_exact;
+using armport::oracle::supports_map_fixed_noreplace;
+using armport::oracle::write_all;
+
 
 constexpr size_t kMaximumInputBytes = 4U * 1024U * 1024U;
 constexpr uint32_t kMaximumOutputBytes = 1U * 1024U * 1024U;
@@ -78,45 +83,6 @@ constexpr uint32_t kDetailExport = UINT32_C(0x08000000);
 constexpr uint32_t kDetailTable = UINT32_C(0x09000000);
 constexpr uint32_t kDetailRequest = UINT32_C(0x0a000000);
 constexpr uint32_t kDetailFamily = UINT32_C(0x0b000000);
-
-// ---------------------------------------------------------------------------
-// Byte I/O
-
-bool read_exact(int descriptor, void* destination, size_t size) {
-    auto* output = static_cast<uint8_t*>(destination);
-    while (size != 0U) {
-        const ssize_t count = read(descriptor, output, size);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return false;
-        output += count;
-        size -= static_cast<size_t>(count);
-    }
-    return true;
-}
-
-bool write_all(int descriptor, const void* source, size_t size) {
-    const auto* input = static_cast<const uint8_t*>(source);
-    while (size != 0U) {
-        const ssize_t count = write(descriptor, input, size);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return false;
-        input += count;
-        size -= static_cast<size_t>(count);
-    }
-    return true;
-}
-
-uint64_t elapsed_nanoseconds(const timespec& begin, const timespec& end) {
-    int64_t seconds = static_cast<int64_t>(end.tv_sec) - begin.tv_sec;
-    int64_t nanos = static_cast<int64_t>(end.tv_nsec) - begin.tv_nsec;
-    if (nanos < 0) {
-        --seconds;
-        nanos += INT64_C(1000000000);
-    }
-    if (seconds < 0) return 0U;
-    return static_cast<uint64_t>(seconds) * UINT64_C(1000000000) +
-        static_cast<uint64_t>(nanos);
-}
 
 // ---------------------------------------------------------------------------
 // Deterministic trial generation (semantics version 1): splitmix64 keyed by
@@ -216,26 +182,9 @@ void finish_family(FamilyRun* run) {
 // kernel proves support, otherwise a non-destructive hint that must return
 // the exact start; never MAP_FIXED over an address this process does not own.
 
-bool supports_map_fixed_noreplace() {
-    void* occupied = mmap(nullptr, 0x10000U, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (occupied == MAP_FAILED) return false;
-    errno = 0;
-    void* duplicate = mmap(occupied, 0x10000U, PROT_NONE,
-                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    const bool supported = duplicate == MAP_FAILED && errno == EEXIST;
-    if (duplicate != MAP_FAILED) munmap(duplicate, 0x10000U);
-    munmap(occupied, 0x10000U);
-    return supported;
-}
-
 bool reserve_support_range() {
-    const uintptr_t address = SR_SUPPORT_ORACLE_GUEST_BASE;
-    const int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE |
-        (supports_map_fixed_noreplace() ? MAP_FIXED_NOREPLACE : 0);
-    void* result = mmap(reinterpret_cast<void*>(address), kSpanLimit, PROT_NONE, flags, -1, 0);
-    if (result != MAP_FAILED && reinterpret_cast<uintptr_t>(result) == address) return true;
-    if (result != MAP_FAILED) munmap(result, kSpanLimit);
-    return false;
+    return reserve_exact(SR_SUPPORT_ORACLE_GUEST_BASE, kSpanLimit,
+                         supports_map_fixed_noreplace(), nullptr, MAP_NORESERVE) != MAP_FAILED;
 }
 
 // ---------------------------------------------------------------------------
