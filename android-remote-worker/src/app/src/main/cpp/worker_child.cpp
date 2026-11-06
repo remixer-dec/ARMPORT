@@ -1,5 +1,6 @@
 #include "armport_fixture.h"
 #include "fixture_build_manifest.h"
+#include "oracle_child_io.h"
 #include "sha256.h"
 
 #include <android/dlext.h>
@@ -96,26 +97,6 @@ bool open_descriptor_mask(uint64_t* result) {
     return true;
 }
 
-bool fill_isolation_audit(uint64_t descriptors_before_load,
-                          uint64_t descriptors_after_load,
-                          ArmportChildIsolationAuditV1* audit) {
-    if (audit == nullptr || !helper_isolation_state_is_initial() ||
-        descriptors_before_load != descriptors_after_load) return false;
-    memset(audit, 0, sizeof(*audit));
-    audit->magic = ARMPORT_CHILD_ISOLATION_MAGIC;
-    audit->version = ARMPORT_CHILD_ISOLATION_VERSION;
-    audit->struct_size = sizeof(*audit);
-    audit->constructor_count = g_constructor_count;
-    audit->global_state = g_global_state;
-    audit->tls_state = g_tls_state;
-    memcpy(audit->memory_words, g_memory_state, sizeof(audit->memory_words));
-    audit->descriptor_mask_before_load[0] = static_cast<uint32_t>(descriptors_before_load);
-    audit->descriptor_mask_before_load[1] = static_cast<uint32_t>(descriptors_before_load >> 32U);
-    audit->descriptor_mask_after_load[0] = static_cast<uint32_t>(descriptors_after_load);
-    audit->descriptor_mask_after_load[1] = static_cast<uint32_t>(descriptors_after_load >> 32U);
-    return true;
-}
-
 bool contaminate_helper_isolation_state() {
     g_global_state = UINT32_C(0xfedcba98);
     g_tls_state = UINT32_C(0x89abcdef);
@@ -125,35 +106,6 @@ bool contaminate_helper_isolation_state() {
         g_global_state != ARMPORT_ISOLATION_GLOBAL_INITIAL &&
         g_tls_state != ARMPORT_ISOLATION_TLS_INITIAL &&
         g_memory_state[0] != ARMPORT_ISOLATION_MEMORY_0;
-}
-
-bool read_all(int fd, void* destination, size_t size) {
-    auto* bytes = static_cast<uint8_t*>(destination);
-    while (size != 0U) {
-        const ssize_t count = read(fd, bytes, size);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return false;
-        bytes += count;
-        size -= static_cast<size_t>(count);
-    }
-    uint8_t extra = 0;
-    for (;;) {
-        const ssize_t count = read(fd, &extra, 1U);
-        if (count < 0 && errno == EINTR) continue;
-        return count == 0;
-    }
-}
-
-bool write_all(int fd, const void* source, size_t size) {
-    const auto* bytes = static_cast<const uint8_t*>(source);
-    while (size != 0U) {
-        const ssize_t count = write(fd, bytes, size);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return false;
-        bytes += count;
-        size -= static_cast<size_t>(count);
-    }
-    return true;
 }
 
 int open_verified_file(const char* path) {
@@ -258,15 +210,6 @@ LoadStatus load_verified_fixture(const char* path, const char* expected_entry_sy
     return kLoadOk;
 }
 
-ArmportChildResultV1 initial_result(int32_t status) {
-    ArmportChildResultV1 result {};
-    result.magic = ARMPORT_CHILD_RESULT_MAGIC;
-    result.version = ARMPORT_CHILD_RESULT_VERSION;
-    result.struct_size = sizeof(result);
-    result.status = status;
-    return result;
-}
-
 bool valid_fixture_output(const ArmportFixtureInputV1& input,
                           const ArmportFixtureOutputV1& output,
                           const LoadedFixture& fixture) {
@@ -320,12 +263,8 @@ int main(int argc, char** argv) {
     const bool probe = strcmp(argv[1], "--probe") == 0;
     const bool entry_mismatch_probe = strcmp(argv[1], "--probe-entry-mismatch") == 0;
     const bool abi_mismatch_probe = strcmp(argv[1], "--probe-abi-mismatch") == 0;
-    const bool execute = strcmp(argv[1], "--execute") == 0;
-    const bool execute_isolation_success =
-        strcmp(argv[1], "--execute-isolation-success") == 0;
     const bool abnormal = selftest_fail || selftest_crash || selftest_hang;
-    if (!probe && !entry_mismatch_probe && !abi_mismatch_probe && !execute &&
-        !execute_isolation_success && !abnormal) return 2;
+    if (!probe && !entry_mismatch_probe && !abi_mismatch_probe && !abnormal) return 2;
 
     uint64_t descriptor_mask_before_load = 0U;
     if (!open_descriptor_mask(&descriptor_mask_before_load) ||
@@ -337,31 +276,19 @@ int main(int argc, char** argv) {
     LoadedFixture fixture;
     const LoadStatus load_status = load_verified_fixture(
         argv[2], expected_entry_symbol, expected_abi_version, &fixture);
-    if (load_status != kLoadOk) {
-        if (execute || execute_isolation_success) {
-            const ArmportChildResultV1 result = initial_result(
-                load_status == kLoadLoaderFailed ? ARMPORT_CHILD_LOADER_FAILED : ARMPORT_CHILD_BINDING_INVALID);
-            return write_all(STDOUT_FILENO, &result, sizeof(result)) ? 0 : 4;
-        }
-        return load_status == kLoadLoaderFailed ? 4 : 3;
-    }
+    if (load_status != kLoadOk) return load_status == kLoadLoaderFailed ? 4 : 3;
     uint64_t descriptor_mask_after_load = 0U;
-    ArmportChildIsolationAuditV1 isolation {};
-    if (!open_descriptor_mask(&descriptor_mask_after_load) || !fill_isolation_audit(
-            descriptor_mask_before_load, descriptor_mask_after_load, &isolation)) {
+    if (!open_descriptor_mask(&descriptor_mask_after_load) ||
+        descriptor_mask_before_load != descriptor_mask_after_load ||
+        !helper_isolation_state_is_initial()) {
         dlclose(fixture.handle);
-        if (execute || execute_isolation_success) {
-            const ArmportChildResultV1 result = initial_result(ARMPORT_CHILD_ISOLATION_INVALID);
-            return write_all(STDOUT_FILENO, &result, sizeof(result)) ? 0 : 4;
-        }
         return 7;
     }
-
+    if (!probe_capture(fixture)) {
+        dlclose(fixture.handle);
+        return 5;
+    }
     if (abnormal) {
-        if (!probe_capture(fixture)) {
-            dlclose(fixture.handle);
-            return 5;
-        }
         if (!contaminate_helper_isolation_state()) {
             dlclose(fixture.handle);
             return 7;
@@ -373,49 +300,7 @@ int main(int argc, char** argv) {
         }
         for (;;) pause();
     }
-    if (probe || entry_mismatch_probe || abi_mismatch_probe) {
-        const bool captured = probe_capture(fixture);
-        if (!captured) {
-            dlclose(fixture.handle);
-            return 5;
-        }
-        const bool written = write_all(STDOUT_FILENO, &kProbeOk, sizeof(kProbeOk));
-        dlclose(fixture.handle);
-        return written ? 0 : 6;
-    }
-
-    ArmportFixtureInputV1 input {};
-    ArmportChildResultV1 result = initial_result(ARMPORT_CHILD_INPUT_INVALID);
-    result.isolation = isolation;
-    if (!read_all(STDIN_FILENO, &input, sizeof(input)) ||
-        input.native_source_address != 0U || input.native_return_address != 0U) {
-        write_all(STDOUT_FILENO, &result, sizeof(result));
-        dlclose(fixture.handle);
-        return 0;
-    }
-    input.native_source_address = fixture.source_address;
-    input.native_return_address = fixture.return_address;
-    const int status = fixture.entry(&input, &result.output);
-    result.status = status == ARMPORT_FIXTURE_OK ? ARMPORT_CHILD_OK : ARMPORT_CHILD_ENTRY_FAILED;
-    if (status == ARMPORT_FIXTURE_OK && !valid_fixture_output(input, result.output, fixture)) {
-        result.status = ARMPORT_CHILD_OUTPUT_INVALID;
-    }
-    if (result.status == ARMPORT_CHILD_OK) {
-        ArmportFixtureOutputV1 repeated {};
-        if (fixture.entry(&input, &repeated) != ARMPORT_FIXTURE_CAPTURE_FAILED ||
-            repeated.status != ARMPORT_FIXTURE_CAPTURE_FAILED || repeated.failure_detail != 8U) {
-            result.status = ARMPORT_CHILD_ISOLATION_INVALID;
-        }
-    }
-    if (execute_isolation_success && result.status == ARMPORT_CHILD_OK) {
-        // Leave every mutable helper category dirty, including one descriptor,
-        // before returning a valid A result. The next B must still start from
-        // the exact audit baseline in a separately execed helper.
-        if (!contaminate_helper_isolation_state()) {
-            result.status = ARMPORT_CHILD_ISOLATION_INVALID;
-        }
-    }
-    const bool written = write_all(STDOUT_FILENO, &result, sizeof(result));
+    const bool written = armport::oracle::write_all(STDOUT_FILENO, &kProbeOk, sizeof(kProbeOk));
     dlclose(fixture.handle);
-    return written ? 0 : 5;
+    return written ? 0 : 6;
 }

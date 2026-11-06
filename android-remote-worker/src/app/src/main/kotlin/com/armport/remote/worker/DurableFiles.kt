@@ -5,6 +5,15 @@ import android.system.OsConstants
 import java.io.File
 import java.io.FileOutputStream
 
+internal fun syncDirectory(directory: File) {
+    val fd = Os.open(directory.path, OsConstants.O_RDONLY, 0)
+    try {
+        Os.fsync(fd)
+    } finally {
+        Os.close(fd)
+    }
+}
+
 internal fun readBounded(file: File, limit: Int): ByteArray {
     require(file.isFile && file.length() <= limit.toLong()) { "stored record exceeds its limit or is unavailable" }
     return file.inputStream().use { input ->
