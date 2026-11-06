@@ -1,5 +1,6 @@
 // a32_loader_dump_v1 child: independent SR-C2 evidence from Android's linker.
 
+#include "oracle_child_io.h"
 #include "loader_oracle_abi.h"
 #include "sha256.h"
 
@@ -30,6 +31,13 @@
 #endif
 
 namespace {
+
+using armport::oracle::elapsed_nanoseconds;
+using armport::oracle::isolate_protocol_output;
+using armport::oracle::read_exact;
+using armport::oracle::sibling_directory;
+using armport::oracle::write_all;
+
 
 constexpr size_t kMaximumInputBytes = 4096U;
 constexpr size_t kMaximumImageBytes = 16U * 1024U * 1024U;
@@ -92,55 +100,6 @@ bool fail(Failure* failure, uint32_t status, uint32_t detail) {
     return false;
 }
 
-bool read_exact(int descriptor, void* destination, size_t size) {
-    auto* output = static_cast<uint8_t*>(destination);
-    while (size != 0U) {
-        const ssize_t count = read(descriptor, output, size);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return false;
-        output += count;
-        size -= static_cast<size_t>(count);
-    }
-    return true;
-}
-
-bool write_all(int descriptor, const void* source, size_t size) {
-    const auto* input = static_cast<const uint8_t*>(source);
-    while (size != 0U) {
-        const ssize_t count = write(descriptor, input, size);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return false;
-        input += count;
-        size -= static_cast<size_t>(count);
-    }
-    return true;
-}
-
-bool isolate_protocol_output() {
-    // Product constructors are untrusted with respect to the oracle transport:
-    // legacy libraries may write diagnostics to stdout/stderr.  Retain a
-    // private copy of the parent pipe and give the loaded images only a sink.
-    // This must happen before dlopen(), while stdin remains the request pipe.
-    const int protocol = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
-    if (protocol < 0) return false;
-    g_protocol_fd = protocol;
-    const int sink = open("/dev/null", O_WRONLY | O_CLOEXEC);
-    if (sink < 0) return false;
-    const bool ok = dup2(sink, STDOUT_FILENO) >= 0 &&
-        dup2(sink, STDERR_FILENO) >= 0;
-    if (sink != STDOUT_FILENO && sink != STDERR_FILENO) close(sink);
-    return ok;
-}
-
-uint64_t elapsed_nanoseconds(const timespec& begin, const timespec& end) {
-    int64_t seconds = static_cast<int64_t>(end.tv_sec) - begin.tv_sec;
-    int64_t nanos = static_cast<int64_t>(end.tv_nsec) - begin.tv_nsec;
-    if (nanos < 0) { --seconds; nanos += INT64_C(1000000000); }
-    if (seconds < 0) return 0U;
-    return static_cast<uint64_t>(seconds) * UINT64_C(1000000000) +
-        static_cast<uint64_t>(nanos);
-}
-
 bool bounded_range(uint64_t offset, uint64_t size, uint64_t total) {
     return offset <= total && size <= total - offset;
 }
@@ -187,18 +146,6 @@ std::string basename_of(const char* path) {
     if (path == nullptr) return {};
     const char* slash = strrchr(path, '/');
     return slash == nullptr ? std::string(path) : std::string(slash + 1);
-}
-
-bool sibling_directory(std::string* directory) {
-    char path[1024];
-    const ssize_t count = readlink("/proc/self/exe", path, sizeof(path) - 1U);
-    if (count <= 0 || static_cast<size_t>(count) >= sizeof(path)) return false;
-    path[count] = '\0';
-    char* slash = strrchr(path, '/');
-    if (slash == nullptr) return false;
-    *slash = '\0';
-    *directory = path;
-    return true;
 }
 
 bool read_image(ParsedImage* image, Failure* failure, uint32_t index) {
@@ -560,10 +507,6 @@ bool collect_results(std::vector<ParsedImage>* images,
                     SR_LOADER_DLSYM_FOUND;
                 result.expected_word = relocation.type == kRArmAbs32
                     ? resolved + relocation.addend : resolved;
-                if (!weak_absent &&
-                    (result.loaded_word == resolved || result.expected_word == resolved)) {
-                    result.resolution_flags |= SR_LOADER_DLSYM_MATCH;
-                }
             }
             const uint64_t relro_end = static_cast<uint64_t>(image.relro_rva) +
                 image.relro_size;
@@ -728,7 +671,8 @@ int main() {
     timespec begin{};
     clock_gettime(CLOCK_MONOTONIC, &begin);
     signal(SIGPIPE, SIG_IGN);
-    if (!isolate_protocol_output()) return 126;
+    g_protocol_fd = isolate_protocol_output();
+    if (g_protocol_fd < 0) return 126;
     struct sigaction action{};
     sigemptyset(&action.sa_mask);
     action.sa_sigaction = loader_signal_handler;
@@ -783,7 +727,7 @@ int main() {
     }
     for (uint32_t index = 0U; index < images.size(); ++index) {
         g_loader_stage = static_cast<sig_atomic_t>(0x20U + index);
-        images[index].handle = dlopen(images[index].path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+        images[index].handle = dlopen(images[index].path.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (images[index].handle == nullptr) {
             if (failure.status == SR_LOADER_OK) {
                 failure.status = SR_LOADER_DLOPEN_FAILED;

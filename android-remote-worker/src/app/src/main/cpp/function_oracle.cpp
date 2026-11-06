@@ -1,5 +1,9 @@
+#include "oracle_child_io.h"
+#include "oracle_guest_ranges.h"
+
 #include "function_batch_abi.h"
 #include "function_svc_intercept.h"
+#include "oracle_signal_stack.h"
 #include "function_memory_guards.h"
 #include "instance_oracle_trampoline_bytes.h"
 
@@ -22,15 +26,19 @@
 #include <unistd.h>
 #include <vector>
 
-#ifndef MAP_FIXED_NOREPLACE
-#define MAP_FIXED_NOREPLACE 0x100000
-#endif
-
 #if !defined(__arm__) || __SIZEOF_POINTER__ != 4 || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "the SR function oracle must be built for little-endian 32-bit ARM"
 #endif
 
 namespace {
+
+using armport::oracle::elapsed_nanoseconds;
+using armport::oracle::range_is_owned;
+using armport::oracle::read_exact;
+using armport::oracle::reserve_exact;
+using armport::oracle::supports_map_fixed_noreplace;
+using armport::oracle::write_all;
+
 constexpr size_t kMaximumInputBytes = 128U * 1024U * 1024U;
 constexpr size_t kMaximumOutputBytes = 64U * 1024U * 1024U;
 constexpr uint32_t kMaximumPages = 32768U;
@@ -43,12 +51,6 @@ constexpr uint32_t kArmUdf = UINT32_C(0xe7f000f0);
 constexpr uint16_t kThumbUdf = UINT16_C(0xde00);
 constexpr uint32_t kDualUdf = UINT32_C(0xe7f0def0);
 constexpr uint32_t kCpsrThumb = UINT32_C(0x20);
-
-struct RangeSegment { uintptr_t start; uintptr_t end; };
-constexpr std::array<RangeSegment, 2> kRangeSegments{{
-    {UINT32_C(0x00010000), UINT32_C(0x01000000)},
-    {UINT32_C(0x10000000), UINT32_C(0x2c000000)},
-}};
 
 struct alignas(8) OracleLaunch {
     uint32_t core_and_pc[16];
@@ -71,7 +73,6 @@ struct MappedPage {
     std::vector<uint8_t> baseline;
     std::vector<uint8_t> shadow;
     bool generated;
-    bool dirty;
     bool initialized;
     bool modified;
 };
@@ -103,12 +104,10 @@ static sigjmp_buf g_recovery;
 static volatile sig_atomic_t g_armed;
 static volatile sig_atomic_t g_capture_valid;
 static volatile sig_atomic_t g_capture_isa;
+static volatile sig_atomic_t g_capture_in_it;
+static stack_t g_signal_stack;
 static sr_exec_observation_v1 g_observation;
-static MappedPage* g_mapped_pages;
-static size_t g_mapped_page_count;
 static const uint32_t* g_guest_page_index;
-static uint32_t* g_dirty_pages;
-static size_t g_dirty_page_count;
 
 // A demand-zero 4 MiB address index needs physical storage only for populated
 // regions. Slots name whole descriptors, including multi-page descriptors;
@@ -119,7 +118,6 @@ class PageLookup {
         slots_ = static_cast<uint32_t*>(mmap(nullptr, kIndexBytes, PROT_READ | PROT_WRITE,
                                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
         if (slots_ == MAP_FAILED) return false;
-        dirty_.resize(pages.size());
         for (size_t index = 0U; index < pages.size(); ++index) {
             const auto& page = *pages[index].record;
             const uint64_t end = static_cast<uint64_t>(page.guest_address) + page.size;
@@ -128,22 +126,17 @@ class PageLookup {
             }
         }
         g_guest_page_index = slots_;
-        g_dirty_pages = dirty_.data();
-        g_dirty_page_count = 0U;
         return true;
     }
 
     ~PageLookup() {
         g_guest_page_index = nullptr;
-        g_dirty_pages = nullptr;
-        g_dirty_page_count = 0U;
         if (slots_ != MAP_FAILED) munmap(slots_, kIndexBytes);
     }
 
  private:
     static constexpr size_t kIndexBytes = (size_t(1) << 20U) * sizeof(uint32_t);
     uint32_t* slots_ = static_cast<uint32_t*>(MAP_FAILED);
-    std::vector<uint32_t> dirty_;
 };
 
 template <typename T>
@@ -151,70 +144,6 @@ const T* array_at(const std::vector<uint8_t>& bytes, uint32_t offset, uint32_t c
     const uint64_t size = static_cast<uint64_t>(sizeof(T)) * count;
     if (offset > bytes.size() || size > bytes.size() - offset) return nullptr;
     return reinterpret_cast<const T*>(bytes.data() + offset);
-}
-
-bool read_all(int descriptor, void* destination, size_t size) {
-    auto* output = static_cast<uint8_t*>(destination);
-    while (size != 0U) {
-        const ssize_t count = read(descriptor, output, size);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return false;
-        output += count;
-        size -= static_cast<size_t>(count);
-    }
-    return true;
-}
-
-bool write_all(int descriptor, const void* source, size_t size) {
-    const auto* input = static_cast<const uint8_t*>(source);
-    while (size != 0U) {
-        const ssize_t count = write(descriptor, input, size);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return false;
-        input += count;
-        size -= static_cast<size_t>(count);
-    }
-    return true;
-}
-
-uint64_t elapsed_nanoseconds(const timespec& begin, const timespec& end) {
-    int64_t seconds = static_cast<int64_t>(end.tv_sec) - begin.tv_sec;
-    int64_t nanos = static_cast<int64_t>(end.tv_nsec) - begin.tv_nsec;
-    if (nanos < 0) { --seconds; nanos += INT64_C(1000000000); }
-    if (seconds < 0) return 0U;
-    return static_cast<uint64_t>(seconds) * UINT64_C(1000000000) +
-        static_cast<uint64_t>(nanos);
-}
-
-bool supports_map_fixed_noreplace() {
-    void* occupied = mmap(nullptr, UINT32_C(0x10000), PROT_NONE,
-                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (occupied == MAP_FAILED) return false;
-    errno = 0;
-    void* duplicate = mmap(occupied, UINT32_C(0x10000), PROT_NONE,
-                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    const bool supported = duplicate == MAP_FAILED && errno == EEXIST;
-    if (duplicate != MAP_FAILED) munmap(duplicate, UINT32_C(0x10000));
-    munmap(occupied, UINT32_C(0x10000));
-    return supported;
-}
-
-void* reserve_exact(uintptr_t address, size_t size, bool fixed_noreplace) {
-    const int flags = MAP_PRIVATE | MAP_ANONYMOUS |
-        (fixed_noreplace ? MAP_FIXED_NOREPLACE : 0);
-    void* result = mmap(reinterpret_cast<void*>(address), size, PROT_NONE, flags, -1, 0);
-    if (result != MAP_FAILED && reinterpret_cast<uintptr_t>(result) == address) return result;
-    if (result != MAP_FAILED) munmap(result, size);
-    return MAP_FAILED;
-}
-
-bool range_is_owned(uint32_t address, uint32_t size) {
-    if (size == 0U || address > UINT32_MAX - size) return false;
-    const uintptr_t end = static_cast<uintptr_t>(address) + size;
-    for (const RangeSegment& segment : kRangeSegments) {
-        if (address >= segment.start && end <= segment.end) return true;
-    }
-    return false;
 }
 
 bool reserve_kernel_guard(uint64_t start, uint64_t end) {
@@ -300,28 +229,6 @@ int page_protection(uint32_t permissions) {
     return result;
 }
 
-int tracked_page_protection(uint32_t permissions) {
-    return page_protection(permissions & ~SR_FUNCTION_PAGE_WRITE);
-}
-
-bool admit_tracked_write(int signal_number, const siginfo_t* info) {
-    if (signal_number != SIGSEGV || info == nullptr) return false;
-    const uintptr_t fault = reinterpret_cast<uintptr_t>(info->si_addr);
-    const uint32_t indexed = g_guest_page_index[fault >> 12U];
-    if (indexed == 0U || indexed > g_mapped_page_count) return false;
-    MappedPage& page = g_mapped_pages[indexed - 1U];
-    if ((page.record->permissions & SR_FUNCTION_PAGE_WRITE) == 0U || page.dirty ||
-        fault < reinterpret_cast<uintptr_t>(page.address) ||
-        fault >= reinterpret_cast<uintptr_t>(page.address) + page.record->size ||
-        g_dirty_page_count >= g_mapped_page_count) return false;
-    if (mprotect(page.address, page.record->size,
-                 page_protection(page.record->permissions)) != 0) return false;
-    page.dirty = true;
-    page.modified = true;
-    g_dirty_pages[g_dirty_page_count++] = indexed - 1U;
-    return true;
-}
-
 bool map_trampoline(OracleTrampoline* result) {
     const long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0 || static_cast<size_t>(page_size) < SR_ORACLE_TRAMPOLINE_SIZE) return false;
@@ -364,7 +271,6 @@ const ArmVfpSignalFrame* find_vfp_frame(const ucontext_t* context) {
 
 void capture_signal(int signal_number, siginfo_t* info, void* raw_context) {
     if (!g_armed || raw_context == nullptr) _exit(126);
-    if (admit_tracked_write(signal_number, info)) return;
     auto* context = static_cast<ucontext_t*>(raw_context);
     const mcontext_t& machine = context->uc_mcontext;
     const uint32_t values[16] = {
@@ -392,6 +298,7 @@ void capture_signal(int signal_number, siginfo_t* info, void* raw_context) {
     g_observation.guest_pc = machine.arm_pc & ~UINT32_C(1);
     g_capture_isa = (machine.arm_cpsr & kCpsrThumb) != 0U
         ? SR_VECTOR_ISA_T16 : SR_VECTOR_ISA_A32;
+    g_capture_in_it = (machine.arm_cpsr & UINT32_C(0x0600fc00)) != 0U;
     g_armed = 0;
     siglongjmp(g_recovery, 1);
 }
@@ -401,10 +308,10 @@ bool install_signal_capture(std::array<struct sigaction, 5>* previous,
     *signal_mapping = mmap(nullptr, kSignalStackBytes, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (*signal_mapping == MAP_FAILED) return false;
-    stack_t signal_stack{};
-    signal_stack.ss_sp = *signal_mapping;
-    signal_stack.ss_size = kSignalStackBytes;
-    if (sigaltstack(&signal_stack, previous_stack) != 0) return false;
+    g_signal_stack = {};
+    g_signal_stack.ss_sp = *signal_mapping;
+    g_signal_stack.ss_size = kSignalStackBytes;
+    if (armport_arm_oracle_signal_stack(&g_signal_stack, previous_stack) != 0) return false;
     static constexpr std::array<int, 5> signals{{SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE}};
     struct sigaction action{};
     action.sa_sigaction = capture_signal;
@@ -469,7 +376,7 @@ bool map_pages(const std::vector<uint8_t>& input,
         const bool writable = (page.permissions & SR_FUNCTION_PAGE_WRITE) != 0U;
         MappedPage item{&page, address, std::vector<uint8_t>(page.size),
                         std::vector<uint8_t>(writable ? page.size : 0U),
-                        generated, false, false, false};
+                        generated, false, false};
         if (!generated) {
             memcpy(item.baseline.data(), input.data() + page.content_offset, page.size);
         }
@@ -556,10 +463,9 @@ bool generated_range_valid(const sr_function_input_header_v1& header,
 
 bool restore_vector_pages(const sr_function_input_header_v1& header,
                           uint64_t vector_index, uint32_t initial_sp, std::vector<MappedPage>* pages) {
-    g_dirty_page_count = 0U;
     for (MappedPage& page : *pages) {
         // Read-only/static pages retain the patched baseline and protection.
-        // Generated input and every page that admitted a write are reset.
+        // Generated input and static pages changed by a vector are reset.
         if (page.initialized && !page.generated && !page.modified) continue;
         if (mprotect(page.address, page.record->size, PROT_READ | PROT_WRITE) != 0) return false;
         if (page.generated && sr_fill_function_memory_profile_v1(
@@ -573,34 +479,32 @@ bool restore_vector_pages(const sr_function_input_header_v1& header,
         if ((page.record->permissions & SR_FUNCTION_PAGE_WRITE) != 0U) {
             memcpy(page.shadow.data(), page.baseline.data(), page.record->size);
         }
-        page.dirty = false;
         if ((page.record->permissions & SR_FUNCTION_PAGE_EXECUTE) != 0U) {
             __builtin___clear_cache(reinterpret_cast<char*>(page.address),
                                     reinterpret_cast<char*>(page.address + page.record->size));
         }
         if (mprotect(page.address, page.record->size,
-                     tracked_page_protection(page.record->permissions)) != 0) return false;
+                     page_protection(page.record->permissions)) != 0) return false;
         page.initialized = true;
         page.modified = false;
     }
     return true;
 }
 
-bool capture_changes(std::vector<MappedPage>* pages,
+bool capture_changes(const std::vector<MappedPage*>& writable_pages,
                      std::vector<sr_exec_memory_change_v1>* changes) {
-    // Signal handlers append once per dirty descriptor. Sort outside the
-    // handler to preserve ascending guest-address/event serialization exactly.
-    std::sort(g_dirty_pages, g_dirty_pages + g_dirty_page_count);
-    for (size_t index = 0U; index < g_dirty_page_count; ++index) {
-        MappedPage& page = (*pages)[g_dirty_pages[index]];
-        if ((page.record->permissions & SR_FUNCTION_PAGE_WRITE) == 0U || !page.dirty) continue;
+    // Compare snapshots in guest address order. A write-protection fault at
+    // any instruction between LDREX and STREX can clear the exclusive monitor.
+    for (MappedPage* item : writable_pages) {
+        MappedPage& page = *item;
         const bool add_read =
             (page.record->permissions & SR_FUNCTION_PAGE_READ) == 0U;
-        if (add_read &&
-            mprotect(page.address, page.record->size, PROT_READ | PROT_WRITE) != 0) {
+        const int protection = page_protection(page.record->permissions);
+        if (add_read && mprotect(page.address, page.record->size, protection | PROT_READ) != 0) {
             return false;
         }
         if (memcmp(page.address, page.shadow.data(), page.record->size) != 0) {
+            page.modified = true;
             for (uint32_t block = 0U; block < page.record->size; block += 64U) {
                 const uint32_t end = block + std::min(64U, page.record->size - block);
                 if (memcmp(page.address + block, page.shadow.data() + block, end - block) == 0) continue;
@@ -614,11 +518,8 @@ bool capture_changes(std::vector<MappedPage>* pages,
                 }
             }
         }
-        page.dirty = false;
-        if (mprotect(page.address, page.record->size,
-                     tracked_page_protection(page.record->permissions)) != 0) return false;
+        if (add_read && mprotect(page.address, page.record->size, protection) != 0) return false;
     }
-    g_dirty_page_count = 0U;
     return true;
 }
 
@@ -696,6 +597,7 @@ VectorCapture execute_vector(const sr_function_input_header_v1& header,
                              const uint32_t* call_returns,
                              OracleRun trampoline,
                              std::vector<MappedPage>* pages,
+                             const std::vector<MappedPage*>& writable_pages,
                              uint64_t vector_index,
                              bool* valid) {
     VectorCapture capture;
@@ -709,6 +611,8 @@ VectorCapture execute_vector(const sr_function_input_header_v1& header,
         *valid = false;
         return capture;
     }
+    state.nzcv ^= header.entry_nzcv_xor;
+    state.fpscr ^= header.entry_fpscr_xor;
     if (!restore_vector_pages(header, vector_index,state.core[13], pages)) {
         *valid = false;
         return capture;
@@ -726,6 +630,10 @@ VectorCapture execute_vector(const sr_function_input_header_v1& header,
         g_observation.fault_guest_address = SR_EXEC_INVALID_GUEST_ADDRESS;
         g_capture_valid = 1;
         if (sigsetjmp(g_recovery, 1) == 0) {
+            if (armport_arm_oracle_signal_stack(&g_signal_stack, nullptr) != 0) {
+                *valid = false;
+                return capture;
+            }
             g_armed = 1;
             trampoline(&launch);
             g_armed = 0;
@@ -744,21 +652,28 @@ VectorCapture execute_vector(const sr_function_input_header_v1& header,
             capture.result.final_memory_change_offset =
                 static_cast<uint32_t>(capture.changes.size());
             const size_t before = capture.changes.size();
-            if (!capture_changes(pages, &capture.changes)) { *valid = false; return capture; }
+            if (!capture_changes(writable_pages, &capture.changes)) { *valid = false; return capture; }
             g_observation.memory_change_offset = static_cast<uint32_t>(before);
             g_observation.memory_change_count =
                 static_cast<uint32_t>(capture.changes.size() - before);
             capture.result.final_observation = g_observation;
             return capture;
         }
+        // The trampoline cannot restore ITSTATE on a synthetic continuation.
+        if (isa == SR_VECTOR_ISA_T16 && g_capture_in_it) {
+            *valid = false;
+            return capture;
+        }
+        const uint32_t svc_resume = isa == SR_VECTOR_ISA_A32
+            ? g_observation.guest_pc + 4U : (g_observation.guest_pc + 2U) | 1U;
         if (intercept->kind == SR_FUNCTION_INTERCEPT_SVC &&
             !sr_function_condition_passes_v1(
                 svc_conditions[static_cast<size_t>(intercept - intercepts)], g_observation.nzcv)) {
             /* A predicate-false SVC has no architectural effect. Preserve
-             * registers/flags/memory and the event/random index; dirty-memory
+             * registers/flags/memory and the event/random index; memory
              * snapshots remain deferred to the next genuine event/fault. */
             observation_to_state(g_observation, &state);
-            resume = g_observation.guest_pc + 4U;
+            resume = svc_resume;
             continue;
         }
         if (event_index == header.max_events_per_vector) {
@@ -777,7 +692,7 @@ VectorCapture execute_vector(const sr_function_input_header_v1& header,
             return capture;
         }
         event.memory_change_offset = static_cast<uint32_t>(capture.changes.size());
-        if (!capture_changes(pages, &capture.changes)) { *valid = false; return capture; }
+        if (!capture_changes(writable_pages, &capture.changes)) { *valid = false; return capture; }
         event.memory_change_count = static_cast<uint32_t>(capture.changes.size()) -
             event.memory_change_offset;
         const uint32_t link = g_observation.core[14];
@@ -796,9 +711,7 @@ VectorCapture execute_vector(const sr_function_input_header_v1& header,
         }
         if (intercept->kind == SR_FUNCTION_INTERCEPT_SVC) {
             event.kind = SR_FUNCTION_EVENT_SVC;
-            const uint32_t size = intercept->isa == SR_VECTOR_ISA_A32 ? 4U : 2U;
-            event.resume_address = (g_observation.guest_pc + size) |
-                (intercept->isa == SR_VECTOR_ISA_A32 ? 0U : 1U);
+            event.resume_address = svc_resume;
         } else if (intercept->kind == SR_FUNCTION_INTERCEPT_IMPORT ||
                    intercept->kind == SR_FUNCTION_INTERCEPT_IMPORT_NORETURN) {
             event.kind = SR_FUNCTION_EVENT_IMPORT;
@@ -867,7 +780,7 @@ int main() {
     timespec started{};
     clock_gettime(CLOCK_MONOTONIC, &started);
     sr_function_input_header_v1 header{};
-    if (!read_all(STDIN_FILENO, &header, sizeof(header)) ||
+    if (!read_exact(STDIN_FILENO, &header, sizeof(header)) ||
         header.magic != SR_FUNCTION_INPUT_MAGIC ||
         header.abi_version != SR_FUNCTION_ABI_VERSION ||
         header.header_size != sizeof(header) ||
@@ -886,13 +799,14 @@ int main() {
         header.max_events_per_vector > kMaximumEventsPerVector ||
         header.max_output_bytes < sizeof(sr_function_output_header_v1) ||
         header.max_output_bytes > kMaximumOutputBytes ||
-        header.reserved[0] != 0U || header.reserved[1] != 0U ||
+        (header.entry_nzcv_xor & ~UINT32_C(0xf)) != 0U ||
+        (header.entry_fpscr_xor & ~UINT32_C(0x0800009f)) != 0U ||
         header.first_vector_index > UINT64_MAX - (header.vector_count - 1U)) {
         return emit_failure(SR_FUNCTION_INPUT_INVALID, 0U, started) ? 0 : 74;
     }
     std::vector<uint8_t> input(header.total_size);
     memcpy(input.data(), &header, sizeof(header));
-    if (!read_all(STDIN_FILENO, input.data() + sizeof(header), input.size() - sizeof(header))) {
+    if (!read_exact(STDIN_FILENO, input.data() + sizeof(header), input.size() - sizeof(header))) {
         return emit_failure(SR_FUNCTION_INPUT_INVALID, 0U, started) ? 0 : 74;
     }
     uint8_t trailing = 0U;
@@ -939,6 +853,10 @@ int main() {
         !prepare_intercepts(header, intercepts, &mapped, &svc_conditions)) {
         return emit_failure(SR_FUNCTION_MAPPING_FAILED, 0U, started) ? 0 : 74;
     }
+    std::vector<MappedPage*> writable_pages;
+    for (MappedPage& page : mapped) {
+        if (page.record->permissions & SR_FUNCTION_PAGE_WRITE) writable_pages.push_back(&page);
+    }
     OracleTrampoline trampoline;
     if (!map_trampoline(&trampoline)) {
         return emit_failure(SR_FUNCTION_MAPPING_FAILED, 0U, started) ? 0 : 74;
@@ -956,13 +874,12 @@ int main() {
     results.reserve(header.vector_count);
     uint32_t failure_status = SR_FUNCTION_OK;
     uint64_t failure_vector = 0U;
-    g_mapped_pages = mapped.data();
-    g_mapped_page_count = mapped.size();
     for (uint32_t offset = 0U; offset < header.vector_count; ++offset) {
         const uint64_t vector_index = header.first_vector_index + offset;
         bool valid = true;
         VectorCapture captured = execute_vector(
-            header, intercepts, svc_conditions, call_returns, trampoline.run, &mapped, vector_index, &valid);
+            header, intercepts, svc_conditions, call_returns, trampoline.run, &mapped,
+            writable_pages, vector_index, &valid);
         if (!valid || captured.result.status != SR_FUNCTION_OK) {
             failure_status = !valid ? SR_FUNCTION_INTERNAL_ERROR : captured.result.status;
             failure_vector = vector_index;
@@ -985,8 +902,6 @@ int main() {
             break;
         }
     }
-    g_mapped_pages = nullptr;
-    g_mapped_page_count = 0U;
     restore_signal_capture(previous, previous_stack, signal_mapping);
     release_trampoline(&trampoline);
     if (failure_status != SR_FUNCTION_OK) {

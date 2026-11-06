@@ -7,6 +7,7 @@
 // the return value, and the complete log.  The SR-translated run on the
 // linux flavor must reproduce the log byte for byte.
 
+#include "oracle_child_io.h"
 #include "sha256.h"
 
 #include <dlfcn.h>
@@ -26,21 +27,14 @@
 
 namespace {
 
+using armport::oracle::isolate_protocol_output;
+using armport::oracle::sibling_directory;
+using armport::oracle::write_all;
+
+
 constexpr size_t kMaximumImageBytes = 16U * 1024U * 1024U;
 constexpr size_t kMaximumLogBytes = 24U * 1024U;
 int g_protocol_fd = STDOUT_FILENO;
-
-bool sibling_directory(std::string* directory) {
-    char path[1024];
-    const ssize_t count = readlink("/proc/self/exe", path, sizeof(path) - 1U);
-    if (count <= 0 || static_cast<size_t>(count) >= sizeof(path)) return false;
-    path[count] = '\0';
-    char* slash = strrchr(path, '/');
-    if (slash == nullptr) return false;
-    *slash = '\0';
-    *directory = path;
-    return true;
-}
 
 bool file_digest(const std::string& path, std::string* hex) {
     const int descriptor = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -72,19 +66,6 @@ bool file_digest(const std::string& path, std::string* hex) {
     return true;
 }
 
-bool write_all(int descriptor, const std::string& text) {
-    const char* cursor = text.data();
-    size_t size = text.size();
-    while (size != 0U) {
-        const ssize_t count = write(descriptor, cursor, size);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return false;
-        cursor += count;
-        size -= static_cast<size_t>(count);
-    }
-    return true;
-}
-
 [[noreturn]] void finish(const char* status, const std::string& fixture_sha256,
                          const std::string& fmodex_sha256, uint32_t result,
                          const std::vector<uint8_t>& log) {
@@ -101,7 +82,7 @@ bool write_all(int descriptor, const std::string& text) {
         "\",\"log_hex\":\"" + log_hex +
         "\",\"return_value\":" + std::to_string(result) +
         ",\"schema\":\"armport_sr_c4_eh_reference_v1\",\"status\":\"" + status + "\"}";
-    const bool ok = write_all(g_protocol_fd, record);
+    const bool ok = write_all(g_protocol_fd, record.data(), record.size());
     // Never run image destructors after the evidence is written.
     _exit(ok ? 0 : 1);
 }
@@ -109,14 +90,8 @@ bool write_all(int descriptor, const std::string& text) {
 }  // namespace
 
 int main() {
-    // Image constructors are untrusted with respect to the protocol pipe.
-    const int protocol = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
-    const int sink = open("/dev/null", O_WRONLY | O_CLOEXEC);
-    if (protocol < 0 || sink < 0 || dup2(sink, STDOUT_FILENO) < 0 ||
-        dup2(sink, STDERR_FILENO) < 0) {
-        return 126;
-    }
-    g_protocol_fd = protocol;
+    g_protocol_fd = isolate_protocol_output();
+    if (g_protocol_fd < 0) return 126;
     std::string directory;
     std::string fixture_sha256;
     std::string fmodex_sha256;
@@ -127,7 +102,7 @@ int main() {
     if (!file_digest(fmodex, &fmodex_sha256) || !file_digest(fixture, &fixture_sha256)) {
         finish("IMAGE_UNREADABLE", fixture_sha256, fmodex_sha256, 0U, empty);
     }
-    if (dlopen(fmodex.c_str(), RTLD_NOW | RTLD_GLOBAL) == nullptr) {
+    if (dlopen(fmodex.c_str(), RTLD_NOW | RTLD_LOCAL) == nullptr) {
         finish("FMODEX_DLOPEN_FAILED", fixture_sha256, fmodex_sha256, 0U, empty);
     }
     void* handle = dlopen(fixture.c_str(), RTLD_NOW | RTLD_LOCAL);

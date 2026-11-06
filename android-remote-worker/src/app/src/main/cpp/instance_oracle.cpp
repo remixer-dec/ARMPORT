@@ -1,3 +1,6 @@
+#include "oracle_child_io.h"
+#include "oracle_guest_ranges.h"
+
 #include "instance_oracle_abi.h"
 #include "instance_oracle_trampoline_bytes.h"
 #include "sha256.h"
@@ -20,15 +23,21 @@
 #include <utility>
 #include <vector>
 
-#ifndef MAP_FIXED_NOREPLACE
-#define MAP_FIXED_NOREPLACE 0x100000
-#endif
-
 #if !defined(__arm__) || __SIZEOF_POINTER__ != 4 || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "the SR instance oracle must be built for little-endian 32-bit ARM"
 #endif
 
 namespace {
+
+using armport::oracle::RangeSegment;
+using armport::oracle::elapsed_nanoseconds;
+using armport::oracle::kRangeSegments;
+using armport::oracle::range_is_owned;
+using armport::oracle::read_exact;
+using armport::oracle::reserve_exact;
+using armport::oracle::supports_map_fixed_noreplace;
+using armport::oracle::write_all;
+
 constexpr size_t kMaximumInputBytes = 16U * 1024U * 1024U;
 constexpr size_t kMaximumOutputBytes = 64U * 1024U * 1024U;
 constexpr uint32_t kMaximumInstances = 4096U;
@@ -63,16 +72,6 @@ constexpr uint32_t kDifferenceControl = UINT32_C(1) << 9U;
 constexpr uint32_t kDifferenceMemory = UINT32_C(1) << 10U;
 
 stack_t g_signal_stack{};
-
-struct RangeSegment {
-    uintptr_t start;
-    uintptr_t end;
-};
-
-constexpr std::array<RangeSegment, 2> kRangeSegments{{
-    {UINT32_C(0x00010000), UINT32_C(0x01000000)},
-    {UINT32_C(0x10000000), UINT32_C(0x2c000000)},
-}};
 
 struct alignas(8) OracleLaunch {
     uint32_t core_and_pc[16];
@@ -128,65 +127,7 @@ const T* array_at(const std::vector<uint8_t>& bytes, uint32_t offset, uint32_t c
     return reinterpret_cast<const T*>(bytes.data() + offset);
 }
 
-bool read_all(int fd, void* destination, size_t size) {
-    auto* output = static_cast<uint8_t*>(destination);
-    while (size != 0U) {
-        const ssize_t count = read(fd, output, size);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return false;
-        output += count;
-        size -= static_cast<size_t>(count);
-    }
-    return true;
-}
-
-bool write_all(int fd, const void* source, size_t size) {
-    const auto* input = static_cast<const uint8_t*>(source);
-    while (size != 0U) {
-        const ssize_t count = write(fd, input, size);
-        if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) return false;
-        input += count;
-        size -= static_cast<size_t>(count);
-    }
-    return true;
-}
-
-uint64_t elapsed_nanoseconds(const timespec& begin, const timespec& end) {
-    int64_t seconds = static_cast<int64_t>(end.tv_sec) - begin.tv_sec;
-    int64_t nanos = static_cast<int64_t>(end.tv_nsec) - begin.tv_nsec;
-    if (nanos < 0) {
-        --seconds;
-        nanos += INT64_C(1000000000);
-    }
-    if (seconds < 0) return 0U;
-    return static_cast<uint64_t>(seconds) * UINT64_C(1000000000) +
-        static_cast<uint64_t>(nanos);
-}
-
-bool supports_map_fixed_noreplace() {
-    void* occupied = mmap(nullptr, UINT32_C(0x10000), PROT_NONE,
-                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (occupied == MAP_FAILED) return false;
-    errno = 0;
-    void* duplicate = mmap(occupied, UINT32_C(0x10000), PROT_NONE,
-                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    const bool supported = duplicate == MAP_FAILED && errno == EEXIST;
-    if (duplicate != MAP_FAILED) munmap(duplicate, UINT32_C(0x10000));
-    munmap(occupied, UINT32_C(0x10000));
-    return supported;
-}
-
-void* reserve_exact(uintptr_t address, size_t size, bool fixed_noreplace) {
-    const int flags = MAP_PRIVATE | MAP_ANONYMOUS |
-        (fixed_noreplace ? MAP_FIXED_NOREPLACE : 0);
-    void* result = mmap(reinterpret_cast<void*>(address), size, PROT_NONE, flags, -1, 0);
-    if (result != MAP_FAILED && reinterpret_cast<uintptr_t>(result) == address) return result;
-    if (result != MAP_FAILED) munmap(result, size);
-    return MAP_FAILED;
-}
-
-bool reserve_guest_ranges(std::array<void*, 2>* reservations) {
+bool reserve_guest_ranges(std::array<void*, kRangeSegments.size()>* reservations) {
     reservations->fill(MAP_FAILED);
     const bool fixed_noreplace = supports_map_fixed_noreplace();
     for (size_t index = 0; index < kRangeSegments.size(); ++index) {
@@ -240,21 +181,12 @@ void release_trampolines(OracleTrampolines* trampolines) {
     }
 }
 
-void release_guest_ranges(const std::array<void*, 2>& reservations) {
+void release_guest_ranges(const std::array<void*, kRangeSegments.size()>& reservations) {
     for (size_t index = 0; index < reservations.size(); ++index) {
         if (reservations[index] != MAP_FAILED) {
             munmap(reservations[index], kRangeSegments[index].end - kRangeSegments[index].start);
         }
     }
-}
-
-bool range_is_owned(uint32_t address, uint32_t size) {
-    if (size == 0U || address > UINT32_MAX - size) return false;
-    const uintptr_t end = static_cast<uintptr_t>(address) + size;
-    for (const RangeSegment& segment : kRangeSegments) {
-        if (address >= segment.start && end <= segment.end) return true;
-    }
-    return false;
 }
 
 /* Execution semantics 11: sr_oracle_landing_v1.control_aux names the owning
@@ -823,6 +755,11 @@ bool valid_memory_vector_profile(const sr_oracle_instance_v1& instance) {
     const uint32_t value = instance.reserved1 >> 16U;
     if (is_control_vector_profile(instance)) return valid_control_vector_profile(instance);
     if (kind == 0U) return !seed_exclusive && base == 0U && instance.reserved1 == 0U;
+    if (kind == SR_MEMORY_PROFILE_INDEX_AXIS) {
+        sr_exec_state_v1 probe{};
+        return !seed_exclusive && sr_apply_memory_vector_profile_v1(
+            kind, base, index, value, alignment, 0U, &probe) == 0;
+    }
     if (kind < 1U || kind > 3U ||
         (kind == 3U ? base != UINT32_C(0xff) : base >= 15U) ||
         (index != UINT32_C(0xff) && index >= 15U) ||
@@ -870,14 +807,14 @@ bool emit_failure(uint32_t status, uint32_t instance_id, const timespec& begin,
 int main() {
     timespec started{};
     clock_gettime(CLOCK_MONOTONIC, &started);
-    std::array<void*, 2> reservations{};
+    std::array<void*, kRangeSegments.size()> reservations{};
     if (!reserve_guest_ranges(&reservations)) {
         release_guest_ranges(reservations);
         return emit_failure(SR_ORACLE_ADDRESS_BUSY, 0U, started) ? 0 : 74;
     }
 
     sr_oracle_input_header_v1 header{};
-    if (!read_all(STDIN_FILENO, &header, sizeof(header)) ||
+    if (!read_exact(STDIN_FILENO, &header, sizeof(header)) ||
         header.magic != SR_ORACLE_INPUT_MAGIC ||
         header.abi_version != SR_ORACLE_ABI_VERSION ||
         header.header_size != sizeof(header) ||
@@ -892,7 +829,7 @@ int main() {
     }
     std::vector<uint8_t> input(header.total_size);
     memcpy(input.data(), &header, sizeof(header));
-    if (!read_all(STDIN_FILENO, input.data() + sizeof(header), input.size() - sizeof(header))) {
+    if (!read_exact(STDIN_FILENO, input.data() + sizeof(header), input.size() - sizeof(header))) {
         release_guest_ranges(reservations);
         return emit_failure(SR_ORACLE_INPUT_INVALID, 0U, started) ? 0 : 74;
     }
