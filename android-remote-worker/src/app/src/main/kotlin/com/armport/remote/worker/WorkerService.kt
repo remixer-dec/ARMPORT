@@ -45,11 +45,6 @@ class WorkerService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onDestroy() {
-        (application as RemoteWorkerApplication).stopServer()
-        super.onDestroy()
-    }
-
     companion object {
         private const val CHANNEL = "armport-worker"
         private const val NOTIFICATION_ID = 49321

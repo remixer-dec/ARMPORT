@@ -21,6 +21,30 @@ internal fun checkReferenceCaptureStorage() {
         val rejected = File(directory, "rejected")
         val metadata = retainReferenceStream(rejected, null, 64, 32) { _, _ -> SrReferenceChunk(source, 29, false, 2) }
         check(!metadata.complete && metadata.errors == 2L && rejected.readBytes().contentEquals(source))
+        for (expected in listOf(null, source.size.toLong())) {
+            val file = File(directory, "retry-$expected")
+            fun read(offset: Long, limit: Int): SrReferenceChunk {
+                val start = offset.toInt()
+                val end = minOf(source.size, start + limit)
+                return SrReferenceChunk(source.copyOfRange(start, end), source.size.toLong(), true, 0)
+            }
+            check(runCatching {
+                retainReferenceStream(file, expected, 64, 4) { offset, limit ->
+                    if (offset == 8L) error("transient read failure")
+                    read(offset, limit)
+                }
+            }.isFailure)
+            check(file.readBytes().contentEquals(source.copyOf(8)))
+            val resumed = retainReferenceStream(file, expected, 64, 4, resume = true) { offset, limit ->
+                check(offset >= 8L) { "retry reread an already retained prefix" }
+                read(offset, limit)
+            }
+            check(resumed.total == source.size.toLong() && file.readBytes().contentEquals(source))
+            retainReferenceStream(file, expected, 64, 4, resume = true) { offset, limit ->
+                check(offset == source.size.toLong())
+                read(offset, limit)
+            }
+        }
         for (failure in listOf("empty", "total", "complete", "errors", "oversized", "negative_errors", "read")) {
             val file = File(directory, failure)
             check(runCatching {
