@@ -62,6 +62,7 @@ private data class SrReferenceSession(
     var gameProcess: SrReferenceProcess? = null,
     var stopStage: String? = null,
     var frozenStatus: String? = null,
+    var retentionDirectory: File? = null,
 )
 
 internal class SrReferenceController(context: Context) : AutoCloseable {
@@ -84,12 +85,19 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
             "height" to jNumber(minOf(size.x, size.y).toLong()))
     }
 
-    fun active(): Boolean = synchronized(lock) {
-        session?.state in setOf("starting", "running", "replaying", "stopping")
+    private fun sessionActiveLocked(): Boolean {
+        val current = session ?: return false
+        return current.state in setOf("starting", "running", "replaying", "stopping") ||
+            (current.state == "failed" && current.stopStage != null &&
+                current.gameProcess?.let { referenceProcessExists(it.pid) } == true)
     }
 
+    fun active(): Boolean = synchronized(lock) { sessionActiveLocked() }
+
+    private fun captureDirectory(id: String) = File(applicationContext.filesDir, "sr-reference/$id")
+
     fun capabilities(): JObject = jObject(
-        "accessibility_ready" to jBool(SrReferenceAccessibilityService.refresh(applicationContext)),
+        "accessibility_ready" to jBool(SrReferenceAccessibilityService.isReady()),
         "max_actions" to jNumber(SR_REFERENCE_MAX_ACTIONS.toLong()),
         "max_trace_chunk_bytes" to jNumber(SR_REFERENCE_MAX_TRACE_CHUNK.toLong()),
         "package" to jString(referencePackage()),
@@ -132,7 +140,7 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
     }
 
     fun status(): JObject {
-        val accessibilityReady = SrReferenceAccessibilityService.refresh(applicationContext)
+        val accessibilityReady = SrReferenceAccessibilityService.isReady()
         val current = synchronized(lock) { session }
             ?: return jObject(
                 "accessibility_ready" to jBool(accessibilityReady),
@@ -157,22 +165,24 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
             throw ProtocolFailure("PROTOCOL_FIELD_INVALID", "scenario label is invalid")
         }
         val tokenBytes = ByteArray(32).also(random::nextBytes)
-        val current = SrReferenceSession(
-            id = if (suppliedId) request.string("session_id", 64) else "reference-%08d".format(nextSession.getAndIncrement()),
-            packageName = referencePackage(),
-            scenario = scenario,
-            token = tokenBytes.hex(),
-            startedElapsedMs = SystemClock.elapsedRealtime(),
-            glRequested = glRequested,
-        )
-        if (!current.id.matches(Regex("reference-[A-Za-z0-9_-]+"))) {
+        val requestedId = if (suppliedId) request.string("session_id", 64) else null
+        if (requestedId != null && !requestedId.matches(Regex("reference-[A-Za-z0-9_-]+"))) {
             throw ProtocolFailure("PROTOCOL_FIELD_INVALID", "reference session identity is invalid")
         }
-        synchronized(lock) {
-            if (session?.id == current.id || session?.state in setOf("starting", "running", "replaying", "stopping")) {
+        val packageName = referencePackage()
+        val current = synchronized(lock) {
+            if (sessionActiveLocked()) {
                 throw ProtocolFailure("SR_REFERENCE_SESSION_ACTIVE", "stop the active reference session first")
             }
-            session = current
+            val id = requestedId ?: generateSequence {
+                "reference-" + nextSession.getAndIncrement().toString().padStart(8, '0')
+            }
+                .first { it != session?.id && !captureDirectory(it).exists() }
+            if (id == session?.id || captureDirectory(id).exists()) {
+                throw ProtocolFailure("SR_REFERENCE_SESSION_EXISTS", "reference session identity is already in use")
+            }
+            SrReferenceSession(id, packageName, scenario, tokenBytes.hex(),
+                SystemClock.elapsedRealtime(), glRequested).also { session = it }
         }
         executor.submit { launchReference(current) }
         return synchronized(lock) { sessionObject(current, null) }
@@ -271,23 +281,26 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
         try {
             if (current.capture == null) {
                 synchronized(lock) { current.stopStage = "freeze" }
-                val target = targetCommand(current, "FREEZE")
+                val target = current.frozenStatus ?: targetCommand(current, "FREEZE")
                 val fields = target.trim().split(' ')
                 if (fields.size != 5 || fields[0] != "OK" || fields[2] != "1")
                     throw IllegalStateException("freeze status is invalid")
                 val traceBytes = fields[1].toLong()
                 if (traceBytes !in 64..(512L * 1024 * 1024)) throw IllegalStateException("trace size is invalid")
                 synchronized(lock) { current.frozenStatus = target }
-                val directory = File(applicationContext.filesDir, "sr-reference/${current.id}")
-                if (!directory.mkdirs()) throw IllegalStateException("fresh capture directory required")
+                val resume = current.retentionDirectory != null
+                val directory = current.retentionDirectory ?: captureDirectory(current.id).also {
+                    check(it.mkdirs()) { "fresh capture directory required" }
+                    current.retentionDirectory = it
+                }
                 val trace = File(directory, "capture.trace")
                 val payloads = File(directory, "capture.payload")
                 synchronized(lock) { current.stopStage = "retain_trace" }
-                retainReferenceStream(trace, traceBytes, 512L * 1024 * 1024, SR_REFERENCE_MAX_TRACE_CHUNK) {
+                retainReferenceStream(trace, traceBytes, 512L * 1024 * 1024, SR_REFERENCE_MAX_TRACE_CHUNK, resume) {
                     offset, length -> targetRead(current, offset, length, "trace")
                 }
                 synchronized(lock) { current.stopStage = "retain_payloads" }
-                val payload = retainReferenceStream(payloads, null, 64L * 1024 * 1024, SR_REFERENCE_MAX_TRACE_CHUNK) {
+                val payload = retainReferenceStream(payloads, null, 64L * 1024 * 1024, SR_REFERENCE_MAX_TRACE_CHUNK, resume) {
                     offset, length -> targetRead(current, offset, length, "payloads")
                 }
                 var glFile: File? = null
@@ -297,12 +310,15 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
                     synchronized(lock) { current.glStatus = gl }
                     check(gl.enabled) { "GL diagnostics not enabled" }
                     glFile = File(directory, "capture.gl")
-                    val retained = retainReferenceStream(glFile, null, 64L * 1024 * 1024, SR_REFERENCE_MAX_TRACE_CHUNK) {
+                    val retained = retainReferenceStream(glFile, null, 64L * 1024 * 1024, SR_REFERENCE_MAX_TRACE_CHUNK, resume) {
                         offset, length -> targetRead(current, offset, length, "gl")
                     }
                     val retainedStatus = retainedReferenceGlStatus(gl, retained)
                     synchronized(lock) { current.glStatus = retainedStatus }
                 }
+                syncDirectory(directory)
+                syncDirectory(checkNotNull(directory.parentFile))
+                syncDirectory(applicationContext.filesDir)
                 synchronized(lock) {
                     current.capture = SrReferenceCapture(trace, payloads, target, payload.complete, payload.errors, glFile)
                 }
@@ -311,10 +327,20 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
             // durable BEFORE the only game-process exit. No acceptance here.
             synchronized(lock) { current.stopStage = "game_exit" }
             val process = current.gameProcess ?: throw IllegalStateException("reference process identity unavailable")
-            if (targetCommand(current, "EXIT") != "OK") throw IllegalStateException("game exit rejected")
+            if (referenceProcessExists(process.pid) && targetCommand(current, "EXIT") != "OK") {
+                throw IllegalStateException("game exit rejected")
+            }
             synchronized(lock) { current.stopStage = "verify_game_exit" }
             awaitReferenceProcessExit(process, ::referenceProcessExists, SystemClock::elapsedRealtime, Thread::sleep)
-            synchronized(lock) { current.gameProcessEnded = true; current.state = "stopped"; current.stopStage = "done" }
+            synchronized(lock) {
+                current.gameProcessEnded = true
+                current.state = "stopped"
+                current.stopStage = "done"
+                if (current.failure == "SR_REFERENCE_STOP_FAILED") {
+                    current.failure = null
+                    current.failureReason = null
+                }
+            }
         } catch (failure: Throwable) {
             synchronized(lock) {
                 current.state = "failed"
@@ -474,7 +500,7 @@ internal class SrReferenceController(context: Context) : AutoCloseable {
             )
         } else JNull
         return jObject(
-            "accessibility_ready" to jBool(SrReferenceAccessibilityService.refresh(applicationContext)),
+            "accessibility_ready" to jBool(SrReferenceAccessibilityService.isReady()),
             "actions_completed" to jNumber(current.actionsCompleted.toLong()),
             "actions_submitted" to jNumber(current.actionsSubmitted.toLong()),
             "failure" to (current.failure?.let(::jString) ?: JNull),

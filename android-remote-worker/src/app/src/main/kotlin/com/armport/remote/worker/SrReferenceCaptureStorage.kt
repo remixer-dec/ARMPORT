@@ -10,26 +10,30 @@ internal data class SrReferenceChunk(val bytes: ByteArray, val total: Long, val 
 // Failed prefixes and existing artifacts are never overwritten or deleted.
 internal fun retainReferenceStream(
     file: File, expected: Long?, maximum: Long, chunkSize: Int,
+    resume: Boolean = false,
     read: (Long, Int) -> SrReferenceChunk,
 ): SrReferenceChunk {
     require(maximum > 0 && chunkSize > 0 && (expected == null || expected in 1..maximum))
-    check(file.createNewFile()) { "fresh capture file required" }
-    var offset = 0L
-    var first: SrReferenceChunk? = null
-    FileOutputStream(file).use { output ->
-        do {
+    check(file.createNewFile() || (resume && file.isFile)) { "fresh capture file required" }
+    var offset = file.length()
+    check(offset <= (expected ?: maximum)) { "retained capture exceeds frozen stream bound" }
+    var metadata = expected?.let { SrReferenceChunk(ByteArray(0), it, false, 0) }
+    FileOutputStream(file, true).use { output ->
+        while (metadata == null || offset < metadata.total) {
             val chunk = read(offset, chunkSize)
-            if (first == null) first = chunk
-            val total = expected ?: first!!.total
-            check(total in 1..maximum && chunk.bytes.size in 1..chunkSize && offset + chunk.bytes.size <= total &&
-                (expected != null || (chunk.total == first!!.total && chunk.complete == first!!.complete &&
-                                     chunk.errors == first!!.errors && chunk.errors >= 0))) {
+            val total = expected ?: chunk.total
+            check(total in 1..maximum && offset <= total &&
+                chunk.bytes.size <= minOf(chunkSize.toLong(), total - offset) &&
+                (chunk.bytes.isNotEmpty() || offset == total) &&
+                (expected != null || (chunk.errors >= 0 && (metadata == null ||
+                    (total == metadata.total && chunk.complete == metadata.complete && chunk.errors == metadata.errors))))) {
                 "frozen capture transfer is invalid"
             }
+            if (metadata == null) metadata = chunk.copy(bytes = ByteArray(0))
             output.write(chunk.bytes)
             offset += chunk.bytes.size
-        } while (offset < (expected ?: first!!.total))
+        }
         output.fd.sync()
     }
-    return first!!.copy(bytes = ByteArray(0))
+    return checkNotNull(metadata)
 }

@@ -1,16 +1,11 @@
 package com.armport.remote.worker
 
 import android.accessibilityservice.AccessibilityService
-import android.accessibilityservice.AccessibilityServiceInfo
-import android.content.ComponentName
-import android.content.Context
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.os.Handler
 import android.os.Looper
-import android.os.Build
 import android.view.accessibility.AccessibilityEvent
-import android.view.accessibility.AccessibilityManager
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -33,34 +28,6 @@ class SrReferenceAccessibilityService : AccessibilityService() {
         private var instance: SrReferenceAccessibilityService? = null
 
         fun isReady(): Boolean = instance != null
-
-        /**
-         * Android can leave an enabled accessibility service unbound after the
-         * worker process is recreated. Refresh the binding before reporting
-         * readiness so the control endpoint does not remain stale forever.
-         */
-        fun refresh(context: Context): Boolean {
-            if (instance != null) return true
-            val manager = context.getSystemService(AccessibilityManager::class.java) ?: return false
-            val component = ComponentName(context, SrReferenceAccessibilityService::class.java)
-            val enabled = runCatching {
-                manager.isEnabled && manager.getEnabledAccessibilityServiceList(
-                    AccessibilityServiceInfo.FEEDBACK_ALL_MASK,
-                ).any { info: AccessibilityServiceInfo ->
-                    val service = info.resolveInfo?.serviceInfo
-                    service?.packageName == component.packageName &&
-                        service.name == component.className
-                }
-            }.getOrDefault(false)
-            if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                runCatching {
-                    AccessibilityService::class.java
-                        .getMethod("requestRebind", ComponentName::class.java)
-                        .invoke(null, component)
-                }
-            }
-            return instance != null
-        }
 
         fun tap(x: Int, y: Int, durationMs: Long = 50L): Boolean = gesture(
             Path().apply { moveTo(x.toFloat(), y.toFloat()) }, durationMs,

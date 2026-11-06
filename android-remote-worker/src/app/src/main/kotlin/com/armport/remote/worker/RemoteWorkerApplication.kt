@@ -5,8 +5,8 @@ import java.io.File
 import java.security.SecureRandom
 
 class RemoteWorkerApplication : Application() {
-    private var server: ExecutionWorkerServer? = null
-    private var startupFailure: String? = null
+    @Volatile private var server: ExecutionWorkerServer? = null
+    @Volatile private var startupFailure: String? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -24,7 +24,6 @@ class RemoteWorkerApplication : Application() {
         }
     }
 
-    @Synchronized
     fun statusText(): String {
         val failure = startupFailure
         return if (failure != null) {
@@ -36,10 +35,8 @@ class RemoteWorkerApplication : Application() {
                 "Bind: ${stats.boundInterface} ${stats.boundAddress}:${active.port}\n" +
                 "IPv6 listener: ${if (stats.ipv6Listener) "yes" else "disabled"}\n" +
                 "Authentication: configured\n" +
-                "Profile: ${WorkerConfig.providerProfile}\n" +
-                "ABI: ${WorkerConfig.fixtureAbiVersion}\n" +
-                "Mode: ARM32 ARM\n" +
-                "Execution: ${if (stats.executionAvailable) "available" else "UNSUPPORTED"} [${stats.readinessCode}" +
+                "Process: ARM32\n" +
+                "Startup self-test: [${stats.readinessCode}" +
                 "${stats.readinessProbeReasonCode?.let { ": $it" } ?: ""}]\n\n" +
                 "Requests: ${stats.requests}\n" +
                 "Jobs accepted: ${stats.acceptedJobs}\n" +
@@ -51,10 +48,8 @@ class RemoteWorkerApplication : Application() {
         }
     }
 
-    @Synchronized
     fun selectedInterfaceName(): String? = selectedNetworkInterface(filesDir)
 
-    @Synchronized
     fun workerCount(): Int = server?.schedulingStatus()?.number("worker_count")?.toInt() ?: 4
 
     @Synchronized
