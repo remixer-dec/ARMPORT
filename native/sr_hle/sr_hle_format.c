@@ -17,6 +17,9 @@
  * historical formatter retains its existing linkage and contract. */
 extern int sr_rt_marshal_file_output(struct sr_hle_frame *, const char *, size_t)
     __attribute__((weak));
+extern int sr_rt_marshal_render_printf(struct sr_hle_frame *, uint32_t, unsigned,
+                                       uint32_t, char **, size_t *) __attribute__((weak));
+extern void sr_rt_marshal_scan_string(struct sr_hle_frame *) __attribute__((weak));
 
 enum {
     SR_FORMAT_PRINTF,
@@ -111,16 +114,20 @@ static int render_conversion(struct sr_hle_frame *frame, struct sr_hle_cursor *c
             token[used++] = *at++;
         }
     }
+    int precision = -1;
     if (*at == '.') {
         if (used + 5 >= sizeof(token)) return EOVERFLOW;
         token[used++] = *at++;
         if (*at == '*') {
-            int precision = (int32_t)sr_hle_cursor_u32(cursor); ++at;
+            precision = (int32_t)sr_hle_cursor_u32(cursor); ++at;
             if (precision >= 0 && token_number(token, &used, precision) != 0) return EOVERFLOW;
             if (precision < 0) --used; /* A negative star means omitted precision. */
         } else {
+            precision = 0;
             while (isdigit((unsigned char)*at)) {
                 if (used + 5 >= sizeof(token)) return EOVERFLOW;
+                if (precision > (INT_MAX - (*at - '0')) / 10) return EOVERFLOW;
+                precision = precision * 10 + (*at - '0');
                 token[used++] = *at++;
             }
         }
@@ -173,7 +180,8 @@ static int render_conversion(struct sr_hle_frame *frame, struct sr_hle_cursor *c
     } else if (conversion == 'c') {
         status = output_host_format(out, token, (int)sr_hle_cursor_u32(cursor));
     } else if (conversion == 's') {
-        char *string = sr_hle_string(frame, sr_hle_cursor_u32(cursor));
+        uint32_t guest = sr_hle_cursor_u32(cursor);
+        const char *string = guest ? sr_hle_string_precision(frame, guest, precision) : "(null)";
         if (string == NULL) return EFAULT;
         status = output_host_format(out, token, string);
     } else if (conversion == 'p') {
@@ -233,11 +241,21 @@ void sr_hle_format_call(struct sr_hle_frame *frame, unsigned kind) {
     char *format = sr_hle_string(frame, format_guest);
     if (format == NULL) return;
     struct output out = {0};
-    int status = format_words(frame, format, &cursor, &out);
+    int status = ENOTSUP;
+    if (sr_rt_marshal_render_printf != NULL && strchr(format, '%') != NULL) {
+        unsigned first_word = kind == SR_FORMAT_VSPRINTF || kind == SR_FORMAT_VSNPRINTF ?
+            UINT_MAX : cursor.word;
+        status = sr_rt_marshal_render_printf(frame, format_guest, first_word, cursor.va_guest,
+                                             &out.bytes, &out.length);
+    }
+    /* Retain the standalone renderer and Bionic's legacy handling of unknown
+       conversions and a trailing percent until the shared parser covers them. */
+    if (status == ENOTSUP || status == EINVAL)
+        status = format_words(frame, format, &cursor, &out);
     if (status != 0) {
         free(out.bytes);
-        sr_hle_fail(frame, status == EPERM ? SR_TRAP_IMPORT_UNIMPLEMENTED :
-                                           SR_TRAP_WINDOW_RANGE);
+        sr_hle_fail(frame, status == EPERM || status == ENOTSUP ?
+                           SR_TRAP_IMPORT_UNIMPLEMENTED : SR_TRAP_WINDOW_RANGE);
         return;
     }
     uint32_t result=out.length>INT_MAX?INT_MAX:(uint32_t)out.length;
@@ -405,4 +423,7 @@ cleanup:
     free(normalized.bytes);
 }
 
-void sr_hle_sscanf(struct sr_hle_frame *frame) { sr_hle_scan_call(frame); }
+void sr_hle_sscanf(struct sr_hle_frame *frame) {
+    if (sr_rt_marshal_scan_string != NULL) sr_rt_marshal_scan_string(frame);
+    else sr_hle_scan_call(frame);
+}

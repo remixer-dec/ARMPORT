@@ -418,6 +418,7 @@ static void *sr_d5_on_save_state(struct sr_d5_host_activity *activity, size_t *o
     uint32_t size = sr_d5_get32(sr_d5_window(), guest_size);
     sr_rt_heap_free(guest_size);
     if (result[0] == 0 || size == 0) {
+        if (result[0] != 0) sr_rt_heap_free(result[0]);
         *out_size = 0;
         return NULL;
     }
@@ -425,6 +426,7 @@ static void *sr_d5_on_save_state(struct sr_d5_host_activity *activity, size_t *o
     void *host = malloc(size);
     if (host == NULL) sr_d5_fail();
     memcpy(host, sr_d5_window() + result[0], size);
+    sr_rt_heap_free(result[0]);
     *out_size = size;
     return host;
 }
@@ -1840,14 +1842,14 @@ void sr_rt_export_jni_dispatch(struct sr_marshal_frame *frame, uint32_t slot) {
     }
     if (frame != NULL && sr_d5_jni.env == NULL) sr_d5_thread_adopt(frame->core[0]);
     if (frame == NULL || sr_d5_jni.env == NULL) {
-        if (frame != NULL) sr_rt_log(6, "JNI reject: slot=%u reason=thread-not-attached env=0x%08x", slot, frame->core[0]);
+        if (frame != NULL) sr_rt_log(SR_LOG_ERROR, "JNI reject: slot=%u reason=thread-not-attached env=0x%08x", slot, frame->core[0]);
         if (frame != NULL) frame->status = SR_TRAP_HANDLE_INVALID;
         return;
     }
     /* Activity and process facades share one trampoline set; either table is
      * a valid name for this thread's native environment. */
     if (frame->core[0] != sr_d5_jni.guest_env && !sr_d5_process_facade(frame->core[0], 0, NULL, NULL)) {
-        sr_rt_log(6, "JNI reject: slot=%u reason=environment-mismatch env=0x%08x expected=0x%08x",
+        sr_rt_log(SR_LOG_ERROR, "JNI reject: slot=%u reason=environment-mismatch env=0x%08x expected=0x%08x",
             slot, frame->core[0], sr_d5_jni.guest_env);
         frame->status = SR_TRAP_HANDLE_INVALID;
         return;
@@ -1858,7 +1860,7 @@ void sr_rt_export_jni_dispatch(struct sr_marshal_frame *frame, uint32_t slot) {
     if (slot == SR_JNI_SLOT_GET_DIRECT_BUFFER_ADDRESS &&
         (sr_d5_jni.direct_token == 0 || frame->core[1] != sr_d5_jni.direct_token)) {
         if (sr_d5_direct_address(frame) != 0) {
-            sr_rt_log(6, "JNI reject: slot=230 reason=direct-buffer token=0x%08x", frame->core[1]);
+            sr_rt_log(SR_LOG_ERROR, "JNI reject: slot=230 reason=direct-buffer token=0x%08x", frame->core[1]);
             frame->status = SR_TRAP_HANDLE_INVALID;
         }
         return;
@@ -1866,7 +1868,7 @@ void sr_rt_export_jni_dispatch(struct sr_marshal_frame *frame, uint32_t slot) {
     if (slot != 21 && slot != 22 && slot != 23 && slot != 25 && slot != 230) {
         int error = sr_d5_jni_extra(frame, slot);
         if (error != 0) {
-            sr_rt_log(6, "JNI reject: slot=%u reason=argument-contract error=%d token=0x%08x",
+            sr_rt_log(SR_LOG_ERROR, "JNI reject: slot=%u reason=argument-contract error=%d token=0x%08x",
                 slot, error, frame->core[1]);
             frame->status = SR_TRAP_HANDLE_INVALID;
         }

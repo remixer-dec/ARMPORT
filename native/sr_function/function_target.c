@@ -1388,8 +1388,8 @@ static bool validate_input(const uint8_t* input, size_t input_size,
         !range_fits(input_size, header->intercepts_offset, header->intercept_count,
                     sizeof(struct sr_function_intercept_v1)) ||
         !range_fits(input_size, header->call_returns_offset, header->call_return_count,
-                    sizeof(uint32_t)) || header->reserved[0] != 0U ||
-        header->reserved[1] != 0U) return false;
+                    sizeof(uint32_t)) || header->entry_nzcv_xor != 0U ||
+        header->entry_fpscr_xor != 0U) return false;
     const struct sr_function_intercept_v1* intercepts =
         (const struct sr_function_intercept_v1*)(input + header->intercepts_offset);
     const uint32_t* returns = (const uint32_t*)(input + header->call_returns_offset);

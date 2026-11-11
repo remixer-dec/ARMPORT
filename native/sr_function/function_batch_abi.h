@@ -81,7 +81,9 @@ struct sr_function_input_header_v1 {
     uint32_t heap_high;
     uint32_t max_events_per_vector;
     uint32_t max_output_bytes;
-    uint32_t reserved[2];
+    /* Optional source-only observation canary. Zero preserves legacy input. */
+    uint32_t entry_nzcv_xor;
+    uint32_t entry_fpscr_xor;
 };
 
 struct sr_function_page_v1 {

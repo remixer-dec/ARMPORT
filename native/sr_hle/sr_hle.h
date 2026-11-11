@@ -128,6 +128,19 @@ int sr_hle_cond_wait(uint32_t guest_cond, uint32_t cond_initializer,
 int sr_hle_cond_init(uint32_t guest_object, uint32_t guest_attribute);
 int sr_hle_cond_signal(uint32_t guest_object, uint32_t initializer, int broadcast);
 int sr_hle_cond_destroy(uint32_t guest_object);
+/* The checked guest word owns the lifetime of these native objects. */
+enum sr_hle_mutex_action {
+    SR_HLE_MUTEX_INIT, SR_HLE_MUTEX_DESTROY, SR_HLE_MUTEX_LOCK,
+    SR_HLE_MUTEX_TRYLOCK, SR_HLE_MUTEX_UNLOCK,
+};
+enum sr_hle_cond_action {
+    SR_HLE_COND_INIT, SR_HLE_COND_DESTROY, SR_HLE_COND_SIGNAL, SR_HLE_COND_BROADCAST,
+};
+int sr_hle_mutex_word(uint32_t guest, uint32_t *word, enum sr_hle_mutex_action, uint32_t attribute);
+int sr_hle_cond_word(uint32_t guest, uint32_t *word, enum sr_hle_cond_action, uint32_t attribute);
+int sr_hle_cond_wait_words(uint32_t cond, uint32_t *cond_word, uint32_t mutex, uint32_t *mutex_word,
+                           const struct timespec *deadline);
+int sr_hle_once_word(uint32_t guest, uint32_t *word, uint32_t guest_callback);
 int sr_hle_attr_init(uint32_t guest_object);
 int sr_hle_attr_setdetachstate(uint32_t guest_object, int state);
 int sr_hle_attr_setstacksize(uint32_t guest_object, uint32_t stack_size);

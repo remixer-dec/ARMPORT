@@ -114,26 +114,40 @@ void *sr_hle_guest(struct sr_hle_frame *frame, uint32_t guest,
     return frame->window + guest;
 }
 
-char *sr_hle_string(struct sr_hle_frame *frame, uint32_t guest) {
+char *sr_hle_string_precision(struct sr_hle_frame *frame, uint32_t guest, int precision) {
     if (guest == 0) return NULL;
-    for (uint32_t length = 0; length < SR_HLE_STRING_LIMIT;) {
+    const bool bounded = precision >= 0 && (uint32_t)precision <= SR_HLE_STRING_LIMIT;
+    const uint32_t limit = bounded ? (uint32_t)precision : SR_HLE_STRING_LIMIT;
+    if (limit == 0) return "";
+    for (uint32_t length = 0; length < limit;) {
         const uint32_t at = guest + length;
         uint32_t span = SR_WINDOW_GRANULE - (at & (SR_WINDOW_GRANULE - 1));
-        if (span > SR_HLE_STRING_LIMIT - length) span = SR_HLE_STRING_LIMIT - length;
+        if (span > limit - length) span = limit - length;
         const char *bytes = sr_hle_guest(frame, at, span, false);
         if (bytes == NULL) return NULL;
         if (memchr(bytes, '\0', span) != NULL) return (char *)frame->window + guest;
-        if ((uint64_t)at + span == (UINT64_C(1) << 32)) break;
         length += span;
+        if (bounded && length == limit) return (char *)frame->window + guest;
+        if ((uint64_t)at + span == (UINT64_C(1) << 32)) break;
     }
     sr_hle_fail(frame, SR_TRAP_WINDOW_RANGE);
     return NULL;
 }
 
+char *sr_hle_string(struct sr_hle_frame *frame, uint32_t guest) {
+    return sr_hle_string_precision(frame, guest, -1);
+}
+
 uint32_t sr_hle_cursor_u32(struct sr_hle_cursor *cursor) {
     if (cursor->frame->status != SR_HLE_OK) return 0;
     uint32_t value = 0;
-    if (cursor->va_guest != 0) {
+    if (cursor->svc_words != NULL) {
+        if (cursor->word >= 7) {
+            sr_hle_fail(cursor->frame, SR_TRAP_SYSCALL_UNSUPPORTED);
+            return 0;
+        }
+        value = cursor->svc_words[cursor->word];
+    } else if (cursor->va_guest != 0) {
         uint32_t *source = sr_hle_guest(cursor->frame, cursor->va_guest, 4, false);
         if (source != NULL) value = *source;
         cursor->va_guest += 4;
@@ -160,24 +174,38 @@ uint64_t sr_hle_cursor_u64(struct sr_hle_cursor *cursor) {
 }
 
 void sr_hle_malloc(struct sr_hle_frame *frame) {
-    sr_hle_finish(frame, sr_rt_heap_malloc(frame->core[0]));
-    sr_hle_sync_errno(frame, errno);
+    int saved = errno;
+    uint32_t result = sr_rt_heap_malloc(frame->core[0]);
+    int error = errno;
+    sr_hle_finish(frame, result);
+    if (result == 0) sr_hle_sync_errno(frame, error);
+    errno = saved;
 }
 
 void sr_hle_calloc(struct sr_hle_frame *frame) {
-    sr_hle_finish(frame, sr_rt_heap_calloc(frame->core[0], frame->core[1]));
-    sr_hle_sync_errno(frame, errno);
+    int saved = errno;
+    uint32_t result = sr_rt_heap_calloc(frame->core[0], frame->core[1]);
+    int error = errno;
+    sr_hle_finish(frame, result);
+    if (result == 0) sr_hle_sync_errno(frame, error);
+    errno = saved;
 }
 
 void sr_hle_realloc(struct sr_hle_frame *frame) {
-    sr_hle_finish(frame, sr_rt_heap_realloc(frame->core[0], frame->core[1]));
-    sr_hle_sync_errno(frame, errno);
+    int saved = errno;
+    uint32_t result = sr_rt_heap_realloc(frame->core[0], frame->core[1]);
+    int error = errno;
+    sr_hle_finish(frame, result);
+    if (result == 0 && (frame->core[0] == 0 || frame->core[1] != 0))
+        sr_hle_sync_errno(frame, error);
+    errno = saved;
 }
 
 void sr_hle_free(struct sr_hle_frame *frame) {
+    int saved = errno;
     sr_rt_heap_free(frame->core[0]);
     sr_hle_finish(frame, 0);
-    sr_hle_sync_errno(frame, errno);
+    errno = saved;
 }
 
 void sr_rt_hle_dispatch(struct sr_hle_frame *frame, uint32_t operation) {
@@ -222,6 +250,8 @@ int32_t sr_hle_strtol32(struct sr_hle_frame *frame, uint32_t text_guest,
                         uint32_t end_pointer, int base, int is_unsigned) {
     char *text = sr_hle_string(frame, text_guest);
     if (text == NULL) return 0;
+    int saved = errno;
+    /* The limits are valid results as well as error sentinels. */
     errno = 0;
     char *end = NULL;
     uint64_t raw;
@@ -240,12 +270,13 @@ int32_t sr_hle_strtol32(struct sr_hle_frame *frame, uint32_t text_guest,
         raw = (uint64_t)value;
         overflow = errno == ERANGE || value < INT32_MIN || value > INT32_MAX;
     }
-    if (overflow) errno = ERANGE;
+    int error = overflow ? ERANGE : errno;
     if (end_pointer != 0) {
         uint32_t *out = sr_hle_guest(frame, end_pointer, 4, true);
-        if (out != NULL) *out = text_guest + (uint32_t)(end - text);
+        if (out != NULL) *out = end ? text_guest + (uint32_t)(end - text) : text_guest;
     }
-    sr_hle_sync_errno(frame, errno);
+    if (error != 0) sr_hle_sync_errno(frame, error);
+    errno = saved;
     if (overflow) return is_unsigned ? (int32_t)UINT32_MAX :
         (raw & (UINT64_C(1) << 63) ? INT32_MIN : INT32_MAX);
     return (int32_t)(uint32_t)raw;
