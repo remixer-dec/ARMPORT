@@ -32,7 +32,7 @@ static unsigned sr_scan_capacity(struct sr_marshal_frame *frame, uint32_t guest)
 }
 
 static int sr_scan_parse(struct sr_scan_plan *plan, struct sr_marshal_frame *frame,
-                          const char *format) {
+                          const char *format, struct sr_hle_cursor *incoming) {
     const size_t source_bytes = strlen(format) + 1;
     struct sr_va32_cursor cursor = {.window = frame->window, .next = frame->core[2],
                                     .opaque = frame, .readable = sr_printf_readable};
@@ -108,9 +108,14 @@ static int sr_scan_parse(struct sr_scan_plan *plan, struct sr_marshal_frame *fra
         arg->before = arg->after = -1;
         arg->unit = unit;
         if (!suppress) {
-            union sr_vararg_value value;
-            if ((error = sr_va32_next(&cursor, SR_VARARG_POINTER, &value))) return error;
-            arg->guest = value.u32;
+            if (incoming) {
+                arg->guest = sr_hle_cursor_u32(incoming);
+                if (incoming->frame->status) return EFAULT;
+            } else {
+                union sr_vararg_value value;
+                if ((error = sr_va32_next(&cursor, SR_VARARG_POINTER, &value))) return error;
+                arg->guest = value.u32;
+            }
             if (!arg->guest) return EFAULT;
         }
         unsigned native_width = width;
@@ -201,32 +206,47 @@ static int sr_scan_storage(struct sr_scan_plan *plan, struct sr_marshal_frame *f
     return 0;
 }
 
-static void dispatch_vfscanf(struct sr_marshal_frame *frame, unsigned operation) {
+struct sr_scan_string { const char *input, *format; };
+
+static int sr_scan_consume_string(void *opaque, va_list arguments) {
+    struct sr_scan_string *scan = opaque;
+    return vsscanf(scan->input, scan->format, arguments);
+}
+
+static void dispatch_scan(struct sr_marshal_frame *frame, unsigned operation,
+                          struct sr_hle_cursor *incoming) {
     if (!frame || frame->status) return;
     const int saved = errno;
     struct sr_scan_plan plan = {0};
-    char *source = NULL;
+    char *source = NULL, *input = NULL;
     uint8_t *packet = NULL;
     FILE *file = NULL;
+    struct file_view *view = NULL;
     int error = 0, old_locking = -1;
     if (!frame->window || frame->window != sr_rt_window_base()) { fail(frame, SR_TRAP_WINDOW_RANGE); return; }
-    const uint32_t file_guest = frame->core[0];
-    file = resolve_file(frame, file_guest);
-    if (frame->status) goto cleanup;
+    const uint32_t file_guest = incoming ? 0 : frame->core[0];
     size_t budget = 0;
+    if (incoming) {
+        if (!frame->core[0]) { error = EFAULT; goto cleanup; }
+        error = sr_printf_string(frame, frame->core[0], -1, 1, &budget, (void **)&input);
+        if (error) goto cleanup;
+    } else {
+        file = resolve_file(frame, file_guest, &view);
+        if (frame->status) goto cleanup;
+    }
     if (!frame->core[1]) { error = EFAULT; goto cleanup; }
     if ((error = sr_printf_string(frame, frame->core[1], -1, 1, &budget, (void **)&source))) goto cleanup;
     plan.args = calloc(MARSHAL_GRAPH_ITEMS, sizeof(*plan.args));
     plan.blocks = calloc(MARSHAL_GRAPH_ITEMS, sizeof(*plan.blocks));
     if (!plan.args || !plan.blocks) { error = ENOMEM; goto cleanup; }
-    if ((error = sr_scan_parse(&plan, frame, source))) goto cleanup;
+    if ((error = sr_scan_parse(&plan, frame, source, incoming))) goto cleanup;
     int ignored;
     if (!libc_errno_begin(frame, &ignored)) goto cleanup;
     const uint64_t errno_at = frame->context->errno_slot_address;
     for (unsigned i = 0; i < plan.count; ++i) {
         struct sr_scan_arg *arg = &plan.args[i];
         if (socket_spans_overlap(arg->guest, arg->bytes, (uint32_t)errno_at, 4) ||
-            (file_guest < SR_MARSHAL_HANDLE_MAGIC &&
+            (file_guest != 0 && file_guest < SR_MARSHAL_HANDLE_MAGIC &&
              socket_spans_overlap(arg->guest, arg->bytes, file_guest, SR_MARSHAL_FILE_BYTES))) {
             error = EFAULT; goto cleanup;
         }
@@ -252,15 +272,19 @@ static void dispatch_vfscanf(struct sr_marshal_frame *frame, unsigned operation)
             if ((error = sr_va64_push(&builder, SR_VARARG_POINTER, &value))) goto cleanup;
         }
     }
-    struct sr_printf_call call = {.file = file, .format = plan.text.format ? plan.text.format : "",
-        .provider = (int (*)(FILE *, const char *, va_list))(
-            operation == SR_MARSHAL_OP_VFSCANF ?
-                sr_hle_import_target("vfscanf", (void *)&vfscanf) :
-                sr_hle_import_target("__svfscanf", (void *)&vfscanf))};
-    if (operation == SR_MARSHAL_OP_SVFSCANF) old_locking = __fsetlocking(file, FSETLOCKING_BYCALLER);
     /* Allocations and symbol lookup precede the final errno seed. */
+    const char *format = plan.text.format ? plan.text.format : "";
+    struct sr_scan_string scan = {.input = input, .format = format};
+    struct sr_printf_call call = {.file = file, .format = format};
+    if (!incoming) {
+        call.provider = operation == SR_MARSHAL_OP_VFSCANF ?
+            sr_hle_import_target("vfscanf", (void *)&vfscanf) :
+            sr_hle_import_target("__svfscanf", (void *)&vfscanf);
+        if (operation == SR_MARSHAL_OP_SVFSCANF) old_locking = __fsetlocking(file, FSETLOCKING_BYCALLER);
+    }
     if (!libc_errno_begin(frame, &ignored)) goto cleanup;
-    int result = sr_va64_call(&builder, sr_printf_consume, &call);
+    int result = incoming ? sr_va64_call(&builder, sr_scan_consume_string, &scan) :
+                            sr_va64_call(&builder, sr_printf_consume, &call);
     int result_errno = errno;
     if (frame->window != sr_rt_window_base() || !frame->context ||
         frame->context->errno_slot_address != errno_at ||
@@ -272,7 +296,7 @@ static void dispatch_vfscanf(struct sr_marshal_frame *frame, unsigned operation)
         if (arg->bytes && (!sr_hle_window_valid(frame->window, arg->guest, arg->bytes, false) ||
                           !sr_hle_window_valid(frame->window, arg->guest, arg->bytes, true))) { error = EFAULT; goto cleanup; }
     }
-    sr_rt_marshal_file_sync(frame, file_guest);
+    if (!incoming) sr_marshal_file_refresh_view(frame, file_guest, view);
     if (!frame->status) {
         for (unsigned i = 0; i < plan.count; ++i) {
             struct sr_scan_arg *arg = &plan.args[i];
@@ -291,6 +315,18 @@ cleanup:
         }
     } else if (error) fail(frame, error == EFAULT ? SR_TRAP_WINDOW_RANGE : SR_TRAP_IMPORT_UNIMPLEMENTED);
     if (plan.blocks) for (unsigned i = 0; i < plan.block_count; ++i) free(plan.blocks[i].allocation);
-    free(plan.blocks); free(plan.args); free(plan.text.format); free(source); free(packet);
+    free(plan.blocks); free(plan.args); free(plan.text.format); free(source); free(packet); free(input);
     errno = saved;
+}
+
+static void dispatch_vfscanf(struct sr_marshal_frame *frame, unsigned operation) {
+    dispatch_scan(frame, operation, NULL);
+}
+
+void sr_rt_marshal_scan_string(struct sr_hle_frame *hle) {
+    struct sr_marshal_frame frame;
+    memcpy(&frame, hle, sizeof(frame));
+    struct sr_hle_cursor incoming = {.frame = hle, .word = 2};
+    dispatch_scan(&frame, 0, &incoming);
+    if (hle->status == 0) memcpy(hle, &frame, sizeof(frame));
 }

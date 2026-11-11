@@ -36,6 +36,9 @@ fi
 mkdir -p "$output/objects/runtime" "$output/libraries"
 flags="-D_GNU_SOURCE -march=armv8-a -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror"
 library_flags=$flags
+if [ "${SR_ENABLE_LIVE_LOG:-0}" = 1 ]; then
+    flags="$flags -DSR_ENABLE_LIVE_LOG"
+fi
 if [ -f "$kit/launcher-integration.json" ]; then
     # The combined host wraps native built-in fclose calls. Runtime close
     # implementations must still reach libc, never recurse into that wrapper.

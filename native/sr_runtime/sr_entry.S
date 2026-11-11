@@ -133,15 +133,15 @@ sr_enter_guest:
     /* FP control writes can stall the pipeline: skip one that would leave
        the register unchanged. Compare only the image's FPCR (or FPSR) bits:
        the image always carries status, so a whole-word compare never matched. */
-    and w13, w9, #SR_FPSCR_FPCR_BITS
+    SR_FPSCR_CONTROL 13, 9
     cmp x13, x11
     b.eq 1f
     msr fpcr, x13
 1:
-    bic w13, w9, #SR_FPSCR_FPCR_BITS
+    SR_FPSCR_STATUS 13, 9, 10
     cmp x13, x12
     b.eq 2f
-    msr fpsr, x9
+    msr fpsr, x13
 2:
     ldp w0, w1, [x2, #0]
     ldp w2, w3, [x2, #8]
@@ -246,8 +246,10 @@ sr_resume_from_context:
     cbz w14, 1f
     /* longjmp restores the saved FPSCR like a guest vmsr. */
     ldr w14, [x15, #SR_CTX_FPSCR]
-    msr fpcr, x14
-    msr fpsr, x14
+    SR_FPSCR_CONTROL 13, 14
+    msr fpcr, x13
+    SR_FPSCR_STATUS 13, 14, 12
+    msr fpsr, x13
 1:
     ldr x20, [x15, #SR_CTX_RESUME_HOST_SP]
     ldr x29, [x15, #SR_CTX_RESUME_HOST_FP]

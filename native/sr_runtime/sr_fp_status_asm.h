@@ -1,6 +1,16 @@
 #ifndef ARMPORT_SR_FP_STATUS_ASM_H
 #define ARMPORT_SR_FP_STATUS_ASM_H
 
+    .macro SR_FPSCR_CONTROL out, image
+    and w\out, w\image, #SR_FPSCR_FPCR_BITS
+    .endm
+
+    .macro SR_FPSCR_STATUS out, image, mask
+    movz w\mask, #0x009f
+    movk w\mask, #0x0800, lsl #16
+    and w\out, w\image, w\mask
+    .endm
+
 /* Guest-to-native observation. x15 is the live context. Only x11-x13 are
  * scratch; NZCV, x16/x17, guest values and FPCR are preserved. Guest register
  * regions must already have written back their lanes at a transfer. Keeping

@@ -1,6 +1,5 @@
-/* Included by the marshal owner after its FILE/span/errno helpers. Only the
- * vfprintf boundary invokes this code; existing formatter and entry paths keep
- * their published behavior. Native formats consume converted arguments in use
+/* Shared HLE and stream formatting, included after the marshal span and
+ * errno helpers. Native formats consume converted arguments in use
  * order, so positional pointers can have distinct %s and %p representations. */
 #include "sr_marshal_varargs.h"
 #include <ctype.h>
@@ -264,68 +263,150 @@ static int sr_printf_consume(void *opaque, va_list arguments) {
     return call->provider(call->file, call->format, arguments);
 }
 
-static void dispatch_vfprintf(struct sr_marshal_frame *frame) {
-    if (!frame || frame->status) return;
-    const int saved = errno;
-    struct sr_printf_plan plan = {0};
-    char *source = NULL;
-    uint8_t *packet = NULL;
-    int error = 0;
-    if (!frame->window || frame->window != sr_rt_window_base()) {
-        fail(frame, SR_TRAP_WINDOW_RANGE); return;
-    }
-    const uint32_t file_guest = frame->core[0];
-    FILE *file = resolve_file(frame, file_guest);
-    if (frame->status) goto cleanup;
-    if (!frame->core[1]) { error = EFAULT; goto cleanup; }
-    size_t budget = 0;
-    error = sr_printf_string(frame, frame->core[1], -1, 1, &budget, (void **)&source);
-    if (error) goto cleanup;
-    plan.arguments = calloc(MARSHAL_GRAPH_ITEMS, sizeof(*plan.arguments));
-    plan.uses = calloc(MARSHAL_GRAPH_ITEMS, sizeof(*plan.uses));
-    if (!plan.arguments || !plan.uses) { error = ENOMEM; goto cleanup; }
-    if ((error = sr_printf_parse(&plan, source))) goto cleanup;
-    struct sr_va32_cursor cursor = {.window = frame->window, .next = frame->core[2],
-                                   .opaque = frame, .readable = sr_printf_readable};
-    for (unsigned i = 0; i < plan.count; ++i) {
-        error = sr_va32_next(&cursor, plan.arguments[i].type, &plan.arguments[i].value);
-        if (error) goto cleanup;
-    }
-    packet = malloc(plan.used ? plan.used*8 : 16);
-    if (!packet) { error = ENOMEM; goto cleanup; }
+struct sr_printf_prepared {
+    struct sr_printf_plan plan;
+    char *source;
+    uint8_t *packet;
     struct sr_va64_builder builder;
-    if ((error = sr_va64_init(&builder, packet, plan.used*8))) goto cleanup;
-    for (unsigned i = 0; i < plan.used; ++i) {
-        struct sr_printf_use *use = &plan.uses[i];
-        struct sr_printf_arg *argument = &plan.arguments[use->argument];
+};
+
+static void sr_printf_free(struct sr_printf_prepared *prepared) {
+    struct sr_printf_plan *plan = &prepared->plan;
+    if (plan->uses)
+        for (unsigned i = 0; i < plan->used; ++i) free(plan->uses[i].owned);
+    free(prepared->packet);
+    free(plan->arguments);
+    free(plan->uses);
+    free(plan->format);
+    free(prepared->source);
+}
+
+static int sr_printf_prepare(struct sr_marshal_frame *frame, uint32_t format_guest,
+                             uint32_t va_guest, struct sr_hle_cursor *incoming,
+                             bool hle, struct sr_printf_prepared *prepared) {
+    if (!format_guest) return EFAULT;
+    struct sr_printf_plan *plan = &prepared->plan;
+    int error;
+    size_t budget = 0;
+    error = sr_printf_string(frame, format_guest, -1, 1, &budget, (void **)&prepared->source);
+    if (error) return error;
+    plan->arguments = calloc(MARSHAL_GRAPH_ITEMS, sizeof(*plan->arguments));
+    plan->uses = calloc(MARSHAL_GRAPH_ITEMS, sizeof(*plan->uses));
+    if (!plan->arguments || !plan->uses) return ENOMEM;
+    if ((error = sr_printf_parse(plan, prepared->source))) return error;
+    struct sr_va32_cursor cursor = {.window = frame->window, .next = va_guest,
+                                   .opaque = frame, .readable = sr_printf_readable};
+    for (unsigned i = 0; i < plan->count; ++i) {
+        struct sr_printf_arg *argument = &plan->arguments[i];
+        if (incoming) {
+            if (argument->type == SR_VARARG_U64) {
+                argument->value.u64 = sr_hle_cursor_u64(incoming);
+            } else if (argument->type == SR_VARARG_DOUBLE) {
+                uint64_t bits = sr_hle_cursor_u64(incoming);
+                memcpy(&argument->value.real, &bits, sizeof(bits));
+            } else {
+                argument->value.u32 = sr_hle_cursor_u32(incoming);
+            }
+            error = incoming->frame->status ? EFAULT : 0;
+        } else {
+            error = sr_va32_next(&cursor, argument->type, &argument->value);
+        }
+        if (error) return error;
+    }
+    prepared->packet = malloc(plan->used ? plan->used*8 : 16);
+    if (!prepared->packet) return ENOMEM;
+    if ((error = sr_va64_init(&prepared->builder, prepared->packet, plan->used*8))) return error;
+    for (unsigned i = 0; i < plan->used; ++i) {
+        struct sr_printf_use *use = &plan->uses[i];
+        struct sr_printf_arg *argument = &plan->arguments[use->argument];
         union sr_vararg_value value = argument->value;
         if (use->role != SR_PRINTF_VALUE) {
             uint32_t guest = value.u32;
             if (use->role == SR_PRINTF_ADDRESS) value.pointer = (void *)(uintptr_t)guest;
             else {
                 int precision = use->precision_argument ?
-                    (int32_t)plan.arguments[use->precision_argument - 1].value.u32 : use->precision;
+                    (int32_t)plan->arguments[use->precision_argument - 1].value.u32 : use->precision;
                 error = sr_printf_string(frame, guest, precision,
                     use->role == SR_PRINTF_WIDE ? 4 : 1, &budget, &use->owned);
-                if (error) goto cleanup;
-                value.pointer = use->owned;
+                if (error) return error;
+                value.pointer = !guest && hle && use->role == SR_PRINTF_STRING ?
+                    (void *)"(null)" : use->owned;
             }
         }
-        if ((error = sr_va64_push(&builder, argument->type, &value))) goto cleanup;
+        if ((error = sr_va64_push(&prepared->builder, argument->type, &value))) return error;
     }
+    return 0;
+}
+
+struct sr_printf_buffer { const char *format; char *data; size_t capacity; };
+
+static int sr_printf_consume_buffer(void *opaque, va_list arguments) {
+    struct sr_printf_buffer *buffer = opaque;
+    return vsnprintf(buffer->data, buffer->capacity, buffer->format, arguments);
+}
+
+int sr_rt_marshal_render_printf(struct sr_hle_frame *hle, uint32_t format_guest,
+                                unsigned first_word, uint32_t va_guest,
+                                char **output, size_t *length) {
+    struct sr_marshal_frame frame;
+    memcpy(&frame, hle, sizeof(frame));
+    struct sr_hle_cursor incoming = {.frame = hle, .word = first_word};
+    struct sr_printf_prepared prepared = {0};
+    char local[256];
+    struct sr_printf_buffer buffer = {.data = local, .capacity = sizeof(local)};
+    int saved = errno;
+    int error = sr_printf_prepare(&frame, format_guest, va_guest,
+                                   first_word == UINT_MAX ? NULL : &incoming, true, &prepared);
+    if (error) goto cleanup;
+    buffer.format = prepared.plan.format ? prepared.plan.format : "";
+    int size = sr_va64_call(&prepared.builder, sr_printf_consume_buffer, &buffer);
+    if (size < 0) { error = EINVAL; goto cleanup; }
+    if ((unsigned)size > SR_HLE_STRING_LIMIT) { error = EOVERFLOW; goto cleanup; }
+    buffer.capacity = (size_t)size + 1;
+    buffer.data = malloc(buffer.capacity);
+    if (!buffer.data) { error = ENOMEM; goto cleanup; }
+    if ((size_t)size < sizeof(local)) {
+        memcpy(buffer.data, local, buffer.capacity);
+    } else if (sr_va64_call(&prepared.builder, sr_printf_consume_buffer, &buffer) != size) {
+        free(buffer.data);
+        error = EINVAL;
+        goto cleanup;
+    }
+    *output = buffer.data;
+    *length = (size_t)size;
+cleanup:
+    sr_printf_free(&prepared);
+    errno = saved;
+    return error;
+}
+
+static void dispatch_vfprintf(struct sr_marshal_frame *frame) {
+    if (!frame || frame->status) return;
+    const int saved = errno;
+    struct sr_printf_prepared prepared = {0};
+    int error = 0;
+    if (!frame->window || frame->window != sr_rt_window_base()) {
+        fail(frame, SR_TRAP_WINDOW_RANGE); return;
+    }
+    const uint32_t file_guest = frame->core[0];
+    struct file_view *view;
+    FILE *file = resolve_file(frame, file_guest, &view);
+    if (frame->status) goto cleanup;
+    error = sr_printf_prepare(frame, frame->core[1], frame->core[2], NULL, false, &prepared);
+    if (error) goto cleanup;
     int ignored;
     if (!libc_errno_begin(frame, &ignored)) goto cleanup;
     const uint64_t errno_at = frame->context->errno_slot_address;
-    struct sr_printf_call call = {.file = file, .format = plan.format ? plan.format : "",
+    struct sr_printf_call call = {.file = file, .format = prepared.plan.format ? prepared.plan.format : "",
         .provider = (int (*)(FILE *, const char *, va_list))sr_hle_import_target("vfprintf", (void *)&vfprintf)};
-    int result = sr_va64_call(&builder, sr_printf_consume, &call);
+    int result = sr_va64_call(&prepared.builder, sr_printf_consume, &call);
     int result_errno = errno;
     if (frame->window != sr_rt_window_base() || !frame->context ||
         frame->context->errno_slot_address != errno_at ||
         !sr_hle_window_valid(frame->window, (uint32_t)errno_at, 4, true)) {
         error = EFAULT; goto cleanup;
     }
-    sr_rt_marshal_file_sync(frame, file_guest);
+    sr_marshal_file_refresh_view(frame, file_guest, view);
     if (!frame->status) {
         sr_rt_marshal_sync_errno(frame, result_errno);
         frame->result[0] = (uint32_t)result;
@@ -340,11 +421,6 @@ cleanup:
             frame->result[1] = 0;
         }
     } else if (error) fail(frame, error == EFAULT ? SR_TRAP_WINDOW_RANGE : SR_TRAP_IMPORT_UNIMPLEMENTED);
-    if (plan.uses) for (unsigned i = 0; i < plan.used; ++i) free(plan.uses[i].owned);
-    free(packet);
-    free(plan.arguments);
-    free(plan.uses);
-    free(plan.format);
-    free(source);
+    sr_printf_free(&prepared);
     errno = saved;
 }
