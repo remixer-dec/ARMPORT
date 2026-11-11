@@ -368,8 +368,13 @@ long sr_hle_syscall_words(struct sr_hle_frame *frame, uint32_t number,
     }
     case ARM_NR_CLOSE: result = close((int)sr_hle_cursor_u32(cursor)); break;
     case ARM_NR_GETPID: result = getpid(); break;
-    case ARM_NR_KILL:
-        result = kill((pid_t)sr_hle_cursor_u32(cursor), (int)sr_hle_cursor_u32(cursor)); break;
+    case ARM_NR_KILL: {
+        pid_t pid = (pid_t)sr_hle_cursor_u32(cursor);
+        int signal_number = (int)sr_hle_cursor_u32(cursor);
+        if (frame->status != SR_HLE_OK) return -1;
+        result = kill(pid, signal_number);
+        break;
+    }
     case ARM_NR_DUP: result = dup((int)sr_hle_cursor_u32(cursor)); break;
     case ARM_NR_GETPPID: result = getppid(); break;
     case ARM_NR_FSYNC: result = fsync((int)sr_hle_cursor_u32(cursor)); break;
@@ -378,24 +383,60 @@ long sr_hle_syscall_words(struct sr_hle_frame *frame, uint32_t number,
         uint32_t address = sr_hle_cursor_u32(cursor);
         int operation = (int)sr_hle_cursor_u32(cursor);
         uint32_t value = sr_hle_cursor_u32(cursor);
-        uint32_t timeout_guest = sr_hle_cursor_u32(cursor);
-        uint32_t address2 = sr_hle_cursor_u32(cursor);
-        uint32_t value3 = sr_hle_cursor_u32(cursor);
+        bool has_timeout = false, has_count = false, has_second_word = false, has_value3 = false;
+        switch (operation & FUTEX_CMD_MASK) {
+        case FUTEX_WAIT:
+        case FUTEX_LOCK_PI:
+            has_timeout = true;
+            break;
+        case FUTEX_WAIT_BITSET:
+            has_timeout = has_value3 = true;
+            break;
+        case FUTEX_WAIT_REQUEUE_PI:
+            has_timeout = has_second_word = true;
+            break;
+        case FUTEX_REQUEUE:
+            has_count = has_second_word = true;
+            break;
+        case FUTEX_CMP_REQUEUE:
+        case FUTEX_CMP_REQUEUE_PI:
+        case FUTEX_WAKE_OP:
+            has_count = has_second_word = has_value3 = true;
+            break;
+        case FUTEX_WAKE_BITSET:
+            has_value3 = true;
+            break;
+        case FUTEX_WAKE:
+        case FUTEX_UNLOCK_PI:
+        case FUTEX_TRYLOCK_PI:
+            break;
+        default:
+            sr_hle_fail(frame, SR_TRAP_SYSCALL_UNSUPPORTED);
+            return -1;
+        }
+        uint32_t fourth = has_timeout || has_count ? sr_hle_cursor_u32(cursor) : 0;
+        uint32_t address2 = 0, value3 = 0;
+        if (has_second_word || has_value3) {
+            if (!has_timeout && !has_count) ++cursor->word;
+            if (has_second_word) address2 = sr_hle_cursor_u32(cursor);
+            else ++cursor->word;
+            if (has_value3) value3 = sr_hle_cursor_u32(cursor);
+        }
+        if (frame->status != SR_HLE_OK) return -1;
         uint32_t *word = sr_hle_guest(frame, address, 4, true);
         if (word == NULL) return -1;
-        struct timespec timeout, *timeout_pointer = NULL;
-        int command = operation & FUTEX_CMD_MASK;
-        if (timeout_guest != 0 && (command == FUTEX_WAIT || command == FUTEX_WAIT_BITSET ||
-                                   command == FUTEX_LOCK_PI || command == FUTEX_WAIT_REQUEUE_PI)) {
-            if (sr_hle_timespec_to_host(frame, timeout_guest, &timeout) != 0) return -1;
-            timeout_pointer = &timeout;
+        struct timespec timeout;
+        uintptr_t argument4 = has_count ? fourth : 0;
+        if (has_timeout && fourth != 0) {
+            if (sr_hle_timespec_to_host(frame, fourth, &timeout) != 0) return -1;
+            argument4 = (uintptr_t)&timeout;
         }
         uint32_t *word2 = NULL;
-        if (address2 != 0) {
+        if (has_second_word) {
             word2 = sr_hle_guest(frame, address2, 4, true);
             if (word2 == NULL) return -1;
         }
-        result = syscall(SYS_futex, word, operation, value, timeout_pointer, word2, value3);
+        result = syscall(SYS_futex, word, operation, value, argument4, word2, value3);
         break;
     }
     case ARM_NR_EXIT:
@@ -412,7 +453,7 @@ void sr_hle_syscall(struct sr_hle_frame *frame) {
     long result = sr_hle_syscall_words(frame, frame->core[0], &cursor);
     if (frame->status == SR_HLE_OK) {
         sr_hle_finish(frame, (uint32_t)result);
-        sr_hle_sync_errno(frame, errno);
+        if (result == -1) sr_hle_sync_errno(frame, errno);
     }
 }
 
@@ -424,31 +465,18 @@ static uint32_t spill_register(const struct sr_guest_spill *spill, unsigned reg)
 
 int sr_hle_svc_handler(struct sr_thread_context *context, uint32_t immediate,
                        struct sr_guest_spill *spill) {
-    if (context == NULL || spill == NULL || (immediate != 0 && immediate != 0x900000U)) return 1;
-    struct sr_hle_frame frame = {.guest_sp = (uint32_t)spill->x19_x28[8],
-                                 .context = context, .window = sr_rt_window_base()};
-    for (unsigned index = 0; index < 4; ++index) frame.core[index] = spill_register(spill, index);
-    uint32_t stack_words[3] = {spill_register(spill, 4), spill_register(spill, 5),
-                               spill_register(spill, 6)};
-    /* SVC uses r7 for EABI, or the legacy immediate minus 0x900000. */
-    uint32_t number = immediate == 0 ? spill_register(spill, 7) : immediate - 0x900000U;
-    uint32_t stack_guest = frame.guest_sp;
-    frame.guest_sp = stack_guest;
-    struct sr_hle_cursor cursor = {.frame = &frame};
-    /* Present r0-r3 first, then the captured r4-r6 through a private buffer. */
-    long result;
-    if (number == ARM_NR_READ || number == ARM_NR_WRITE) {
-        cursor.word = 0;
-        result = sr_hle_syscall_words(&frame, number, &cursor);
-    } else {
-        (void)stack_words;
-        cursor.word = 0;
-        result = sr_hle_syscall_words(&frame, number, &cursor);
-    }
+    if (context == NULL || spill == NULL || immediate != 0) return 1;
+    struct sr_hle_frame frame = {.context = context, .window = sr_rt_window_base()};
+    uint32_t registers[7];
+    for (unsigned index = 0; index < 7; ++index) registers[index] = spill_register(spill, index);
+    struct sr_hle_cursor cursor = {.frame = &frame, .svc_words = registers};
+    const int incoming_errno = errno;
+    long result = sr_hle_syscall_words(&frame, spill_register(spill, 7), &cursor);
+    const int error = errno;
+    errno = incoming_errno;
     if (frame.status != SR_HLE_OK) return 1;
-    spill->x[0] = (uint32_t)result;
-    sr_hle_sync_errno(&frame, errno);
-    return frame.status == SR_HLE_OK ? 0 : 1;
+    spill->x[0] = (uint32_t)(result == -1 ? -error : result);
+    return 0;
 }
 
 int sr_hle_install_svc(void) {

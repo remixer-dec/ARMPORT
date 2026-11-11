@@ -11,7 +11,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SL_BRIDGE_HANDLES 1024U
 #define SL_BRIDGE_ARRAY 32U
 enum { K_OBJECT, K_ENGINE, K_QUEUE, K_CONFIG, K_PLAY, K_RECORD, K_COUNT };
 #define SL_ENUM(name,n) OP_##name=n,
@@ -37,19 +36,27 @@ struct sl_interface {
     unsigned kind;
     uint32_t guest;
     const void *host;
-    struct sl_interface *root;
-    atomic_bool alive;
+    struct sl_interface *root, *next, *sibling;
+    bool alive;
+    unsigned users; /* Root only, protected by lock. */
+    bool registering;
+    uintptr_t callback_id;
 };
 struct sl_callback {
+    uintptr_t id;
+    struct sl_callback *next;
     struct sl_interface *interface;
     uint32_t target, context;
 };
-/* Cookies remain immutable while native callbacks may still be in flight.
-   Retaining bounded tombstones also protects late callbacks after Destroy. */
-static unsigned callback_count;
-#define SL_BRIDGE_CALLBACKS 4096U
-static struct sl_interface *handles[SL_BRIDGE_HANDLES];
-static unsigned handle_count;
+#define SL_BUCKETS 256U
+static struct sl_interface *handles[SL_BUCKETS];
+static struct sl_callback *callbacks[SL_BUCKETS];
+/* Native code carries an opaque ID, never a pointer to reclaimable storage. */
+static uintptr_t next_callback_id;
+struct sl_dispatch {
+    unsigned count;
+    struct sl_interface *roots[3]; /* Engine and up to two data locators. */
+};
 static uint32_t tables[K_COUNT];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -60,18 +67,68 @@ static uint32_t argument(struct sr_hle_frame *f, unsigned n) {
     }
     struct sr_hle_cursor c={.frame=f,.word=n}; return sr_hle_cursor_u32(&c);
 }
-static struct sl_interface *lookup(struct sr_hle_frame *f,uint32_t guest,unsigned kind) {
-    struct sl_interface *result=NULL;
+static unsigned handle_bucket(uint32_t guest) {
+    return ((guest >> 2) ^ (guest >> 10)) % SL_BUCKETS;
+}
+
+static struct sl_interface *lookup(struct sr_hle_frame *f, struct sl_dispatch *scope,
+                                   uint32_t guest, unsigned kind) {
+    struct sl_interface *result = NULL;
     pthread_mutex_lock(&lock);
-    for (unsigned i=0;i<handle_count;i++)
-        if (handles[i]->guest==guest && handles[i]->kind==kind &&
-            atomic_load_explicit(&handles[i]->root->alive,memory_order_acquire)) {
-            result=handles[i]; break;
-        }
+    for (struct sl_interface *item = handles[handle_bucket(guest)]; item; item = item->next) {
+        if (item->guest != guest || item->kind != kind ||
+            !item->root->alive) continue;
+        result = item;
+        scope->roots[scope->count++] = item->root;
+        ++item->root->users;
+        break;
+    }
     pthread_mutex_unlock(&lock);
-    if (result==NULL) sr_hle_fail(f,SR_TRAP_HANDLE_INVALID);
+    if (result == NULL) sr_hle_finish(f, SL_RESULT_PRECONDITIONS_VIOLATED);
     return result;
 }
+
+static struct sl_callback **callback_slot(uintptr_t id) {
+    struct sl_callback **slot = &callbacks[id % SL_BUCKETS];
+    while (*slot && (*slot)->id != id) slot = &(*slot)->next;
+    return slot;
+}
+
+static void remove_callback(uintptr_t id) {
+    if (!id) return;
+    struct sl_callback **slot = callback_slot(id);
+    struct sl_callback *cookie = *slot;
+    if (cookie != NULL) {
+        *slot = cookie->next;
+        free(cookie);
+    }
+}
+
+static void dispatch_release(struct sl_dispatch *scope) {
+    SLObjectItf destroy[3];
+    unsigned count = 0;
+    if (!scope->count) return;
+    pthread_mutex_lock(&lock);
+    for (unsigned i = 0; i < scope->count; ++i) {
+        struct sl_interface *root = scope->roots[i];
+        if (--root->users || root->alive) continue;
+        destroy[count++] = (SLObjectItf)root->host;
+        for (struct sl_interface *item = root; item;) {
+            struct sl_interface *next = item->sibling;
+            struct sl_interface **slot = &handles[handle_bucket(item->guest)];
+            while (*slot != item) slot = &(*slot)->next;
+            *slot = item->next;
+            remove_callback(item->callback_id);
+            free(item);
+            item = next;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    /* Never call into the provider with the registry locked. Any callbacks
+     * still queued carry IDs that no longer resolve. */
+    for (unsigned i = 0; i < count; ++i) (*destroy[i])->Destroy(destroy[i]);
+}
+
 static uint32_t *output(struct sr_hle_frame *f,uint32_t guest) {
     uint32_t *value=sr_hle_guest(f,guest,4,true);
     if (value==NULL) sr_hle_fail(f,SR_TRAP_WINDOW_RANGE);
@@ -124,18 +181,23 @@ static const struct method_table methods[K_COUNT] = {
     TABLE(object),TABLE(engine),TABLE(queue),TABLE(config),TABLE(play),TABLE(record)
 };
 
-/* lock is held only for side-table publication, never across native calls or
-   guest callbacks. Tokens and callback metadata are retained as tombstones so
-   stale handles can never become a different live object. */
+/* Keep the four-byte guest token allocated so stale pointers cannot alias
+   a new player. Native metadata is reclaimed after the last in-flight call. */
 static uint32_t publish(struct sr_hle_frame *f,const void *host,unsigned kind,struct sl_interface *root) {
     if (host==NULL) { sr_hle_fail(f,SR_TRAP_HANDLE_INVALID); return 0; }
     pthread_mutex_lock(&lock);
-    for (unsigned i=0;i<handle_count;i++)
-        if (handles[i]->host==host && handles[i]->kind==kind && handles[i]->root==root && root!=NULL) {
-            uint32_t guest=handles[i]->guest; pthread_mutex_unlock(&lock); return guest;
+    if (root != NULL) {
+        if (!root->alive) {
+            pthread_mutex_unlock(&lock);
+            return 0;
         }
-    if (handle_count==SL_BRIDGE_HANDLES) {
-        pthread_mutex_unlock(&lock); unsupported(f); return 0;
+        for (struct sl_interface *item = root->sibling; item; item = item->sibling) {
+            if (item->host == host && item->kind == kind) {
+                uint32_t guest = item->guest;
+                pthread_mutex_unlock(&lock);
+                return guest;
+            }
+        }
     }
     if (tables[kind]==0) {
         size_t count=methods[kind].count;
@@ -153,11 +215,17 @@ static uint32_t publish(struct sr_hle_frame *f,const void *host,unsigned kind,st
     }
     struct sl_interface *value=calloc(1,sizeof(*value));
     uint32_t guest=value!=NULL ? sr_rt_heap_calloc(1,4) : 0;
-    if (guest==0) { free(value); pthread_mutex_unlock(&lock); unsupported(f); return 0; }
+    if (guest==0) { free(value); pthread_mutex_unlock(&lock); return 0; }
     value->host=host;value->kind=kind;value->guest=guest;value->root=root!=NULL ? root : value;
-    atomic_init(&value->alive,true);
+    value->alive = true;
+    if (root) {
+        value->sibling = root->sibling;
+        root->sibling = value;
+    }
     memcpy((uint8_t *)sr_rt_window_base()+guest,&tables[kind],4);
-    handles[handle_count++]=value;
+    unsigned bucket = handle_bucket(guest);
+    value->next = handles[bucket];
+    handles[bucket] = value;
     pthread_mutex_unlock(&lock);
     return guest;
 }
@@ -225,7 +293,8 @@ struct sl_data {
             SLDataLocator_BufferQueue queue; } locator;
     uint32_t format[8];
 };
-static bool data_description(struct sr_hle_frame *f,uint32_t guest,struct sl_data *d) {
+static bool data_description(struct sr_hle_frame *f, struct sl_dispatch *scope,
+                             uint32_t guest, struct sl_data *d) {
     const uint32_t *in=sr_hle_guest(f,guest,8,false);
     if (in==NULL) { sr_hle_fail(f,SR_TRAP_WINDOW_RANGE);return false; }
     uint32_t locator_address=in[0],format_address=in[1];
@@ -235,7 +304,7 @@ static bool data_description(struct sr_hle_frame *f,uint32_t guest,struct sl_dat
     if (*tag==SL_DATALOCATOR_OUTPUTMIX) {
         locator=sr_hle_guest(f,locator_address,8,false);
         if (locator==NULL) return false;
-        struct sl_interface *mix=lookup(f,locator[1],K_OBJECT);
+        struct sl_interface *mix=lookup(f,scope,locator[1],K_OBJECT);
         if (mix==NULL) return false;
         d->locator.mix=(SLDataLocator_OutputMix){*tag,(SLObjectItf)mix->host};
     } else if (*tag==SL_DATALOCATOR_BUFFERQUEUE || *tag==SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE) {
@@ -247,7 +316,7 @@ static bool data_description(struct sr_hle_frame *f,uint32_t guest,struct sl_dat
         if (locator==NULL) return false;
         SLObjectItf device=NULL;
         if (locator[3]!=0) {
-            struct sl_interface *object=lookup(f,locator[3],K_OBJECT);
+            struct sl_interface *object=lookup(f,scope,locator[3],K_OBJECT);
             if (object==NULL) return false;
             device=(SLObjectItf)object->host;
         }
@@ -267,18 +336,25 @@ static bool data_description(struct sr_hle_frame *f,uint32_t guest,struct sl_dat
     return true;
 }
 
-static void callback_guest(struct sl_callback *cookie,uint32_t event,bool event_argument) {
-    struct sl_interface *value=cookie->interface;
-    struct sr_guest_call call={0};
-    bool alive=atomic_load_explicit(&value->root->alive,memory_order_acquire);
-    call.target=cookie->target;call.arguments[0]=value->guest;call.arguments[1]=cookie->context;
-    if (!alive || call.target==0) return;
-    if (event_argument) call.arguments[2]=event;
-    int status=sr_rt_call_guest(&call);
-    if (status!=SR_CALL_OK) {
+static void callback_guest(void *opaque, uint32_t event, bool event_argument) {
+    struct sr_guest_call call = {0};
+    pthread_mutex_lock(&lock);
+    struct sl_callback *cookie = *callback_slot((uintptr_t)opaque);
+    if (cookie && cookie->interface->root->alive) {
+        call.target = cookie->target;
+        call.arguments[0] = cookie->interface->guest;
+        call.arguments[1] = cookie->context;
+    }
+    pthread_mutex_unlock(&lock);
+    if (!call.target) return;
+    if (event_argument) call.arguments[2] = event;
+    int status = sr_rt_call_guest(&call);
+    if (status != SR_CALL_OK) {
         sr_hle_log(SR_LOG_ERROR,"OpenSL callback failed: handle=0x%08x target=0x%08x status=%d",
-                   value->guest,call.target,status);
-        abort();
+                   call.arguments[0], call.target, status);
+        /* Entry failures occur before guest code runs. A missed audio
+         * notification is recoverable. A corrupt guest return is fatal. */
+        if (status == SR_CALL_STACK_IMBALANCE) abort();
     }
 }
 static void queue_callback(SLAndroidSimpleBufferQueueItf self,void *ctx) {
@@ -291,38 +367,55 @@ static void record_callback(SLRecordItf self,void *ctx,SLuint32 event) {
     (void)self;callback_guest(ctx,event,true);
 }
 static SLresult register_callback(struct sr_hle_frame *f,struct sl_interface *value) {
-    uint32_t callback=f->core[1];
-    if (callback!=0 && sr_rt_guest_entry(callback)==NULL) {
-        sr_hle_fail(f,SR_TRAP_HANDLE_INVALID);return 0;
-    }
-    struct sl_callback *cookie=NULL;
-    if (callback!=0) {
-        pthread_mutex_lock(&lock);
-        if (callback_count<SL_BRIDGE_CALLBACKS) cookie=malloc(sizeof(*cookie));
-        if (cookie!=NULL) ++callback_count;
+    uint32_t callback = f->core[1];
+    if (callback && sr_rt_guest_entry(callback) == NULL) return SL_RESULT_PARAMETER_INVALID;
+    uintptr_t id = 0;
+    pthread_mutex_lock(&lock);
+    if (value->registering || !value->root->alive) {
         pthread_mutex_unlock(&lock);
-        if (cookie==NULL) return SL_RESULT_MEMORY_FAILURE;
-        *cookie=(struct sl_callback){value,callback,f->core[2]};
+        return SL_RESULT_PRECONDITIONS_VIOLATED;
     }
+    if (callback) {
+        struct sl_callback *cookie = next_callback_id != UINTPTR_MAX ? malloc(sizeof(*cookie)) : NULL;
+        if (!cookie) {
+            pthread_mutex_unlock(&lock);
+            return SL_RESULT_MEMORY_FAILURE;
+        }
+        id = ++next_callback_id;
+        struct sl_callback **slot = &callbacks[id % SL_BUCKETS];
+        *cookie = (struct sl_callback){id, *slot, value, callback, f->core[2]};
+        *slot = cookie;
+    }
+    value->registering = true;
+    pthread_mutex_unlock(&lock);
+    void *context = (void *)id;
     SLresult result;
     if (value->kind==K_QUEUE) {
         SLAndroidSimpleBufferQueueItf host=(SLAndroidSimpleBufferQueueItf)value->host;
-        result=(*host)->RegisterCallback(host,callback ? queue_callback : NULL,cookie);
+        result=(*host)->RegisterCallback(host,callback ? queue_callback : NULL,context);
     } else if (value->kind==K_PLAY) {
         SLPlayItf host=(SLPlayItf)value->host;
-        result=(*host)->RegisterCallback(host,callback ? play_callback : NULL,cookie);
+        result=(*host)->RegisterCallback(host,callback ? play_callback : NULL,context);
     } else {
         SLRecordItf host=(SLRecordItf)value->host;
-        result=(*host)->RegisterCallback(host,callback ? record_callback : NULL,cookie);
+        result=(*host)->RegisterCallback(host,callback ? record_callback : NULL,context);
     }
-    if (result!=SL_RESULT_SUCCESS && cookie!=NULL) {
-        free(cookie);pthread_mutex_lock(&lock);--callback_count;pthread_mutex_unlock(&lock);
+    pthread_mutex_lock(&lock);
+    value->registering = false;
+    if (result == SL_RESULT_SUCCESS &&
+        value->root->alive) {
+        remove_callback(value->callback_id);
+        value->callback_id = id;
+    } else {
+        remove_callback(id);
     }
+    pthread_mutex_unlock(&lock);
     return result;
 }
 
 void sr_hle_opensl_dispatch(struct sr_hle_frame *f,uint32_t op) {
     if (f==NULL || f->status!=SR_HLE_OK) return;
+    struct sl_dispatch scope __attribute__((cleanup(dispatch_release))) = {0};
     uint32_t a=f->core[0],b=f->core[1],c=f->core[2],d=f->core[3];
     SLresult result=0;
     if (op==OP_create || op==OP_player || op==OP_recorder || op==OP_mix) {
@@ -341,13 +434,13 @@ void sr_hle_opensl_dispatch(struct sr_hle_frame *f,uint32_t op) {
             if (b && options==NULL) { sr_hle_fail(f,SR_TRAP_WINDOW_RANGE);return; }
             result=create(&object,b,options,n,list,required);
         } else {
-            struct sl_interface *value=lookup(f,a,K_ENGINE);
+            struct sl_interface *value=lookup(f,&scope,a,K_ENGINE);
             if (value==NULL) return;
             SLEngineItf engine=(SLEngineItf)value->host;
             if (op==OP_mix) result=(*engine)->CreateOutputMix(engine,&object,n,list,required);
             else {
                 struct sl_data source={0},sink={0};
-                if (!data_description(f,c,&source) || !data_description(f,d,&sink)) return;
+                if (!data_description(f,&scope,c,&source) || !data_description(f,&scope,d,&sink)) return;
                 if (op==OP_player)
                     result=(*engine)->CreateAudioPlayer(engine,&object,&source.description,(SLDataSink *)&sink.description,n,list,required);
                 else result=(*engine)->CreateAudioRecorder(engine,&object,&source.description,(SLDataSink *)&sink.description,n,list,required);
@@ -356,10 +449,13 @@ void sr_hle_opensl_dispatch(struct sr_hle_frame *f,uint32_t op) {
         if (result==SL_RESULT_SUCCESS) {
             uint32_t guest=publish(f,object,K_OBJECT,NULL);
             if (guest!=0) memcpy(out,&guest,4);
-            else if (object!=NULL) (*object)->Destroy(object);
+            else {
+                if (object!=NULL) (*object)->Destroy(object);
+                result = SL_RESULT_MEMORY_FAILURE;
+            }
         }
     } else if (op>=OP_realize && op<=OP_abort) {
-        struct sl_interface *value=lookup(f,a,K_OBJECT);
+        struct sl_interface *value=lookup(f,&scope,a,K_OBJECT);
         if (value==NULL) return;
         SLObjectItf host=(SLObjectItf)value->host;
         if (op==OP_realize) result=(*host)->Realize(host,b);
@@ -374,13 +470,15 @@ void sr_hle_opensl_dispatch(struct sr_hle_frame *f,uint32_t op) {
             if (result==SL_RESULT_SUCCESS) {
                 uint32_t guest=publish(f,interface,kind,value);
                 if (guest!=0) memcpy(out,&guest,4);
+                else result = SL_RESULT_RESOURCE_LOST;
             }
         } else if (op==OP_destroy) {
-            atomic_store_explicit(&value->alive,false,memory_order_release);
-            (*host)->Destroy(host);
+            pthread_mutex_lock(&lock);
+            value->alive = false;
+            pthread_mutex_unlock(&lock);
         } else (*host)->AbortAsyncOperation(host);
     } else if (op>=OP_enqueue && op<=OP_queue_callback) {
-        struct sl_interface *value=lookup(f,a,K_QUEUE);if (value==NULL) return;
+        struct sl_interface *value=lookup(f,&scope,a,K_QUEUE);if (value==NULL) return;
         SLAndroidSimpleBufferQueueItf host=(SLAndroidSimpleBufferQueueItf)value->host;
         if (op==OP_enqueue) {
             const void *buffer=sr_hle_guest(f,b,c,false);
@@ -393,7 +491,7 @@ void sr_hle_opensl_dispatch(struct sr_hle_frame *f,uint32_t op) {
             result=(*host)->GetState(host,out);
         } else result=register_callback(f,value);
     } else if (op==OP_config_set || op==OP_config_get) {
-        struct sl_interface *value=lookup(f,a,K_CONFIG);if (value==NULL) return;
+        struct sl_interface *value=lookup(f,&scope,a,K_CONFIG);if (value==NULL) return;
         char *key=sr_hle_string(f,b);
         if (key==NULL) { sr_hle_fail(f,SR_TRAP_WINDOW_RANGE);return; }
         if (strcmp(key,"androidPlaybackStreamType") && strcmp(key,"androidRecordingPreset") &&
@@ -412,7 +510,7 @@ void sr_hle_opensl_dispatch(struct sr_hle_frame *f,uint32_t op) {
     } else if (op>=OP_play_set && op<=OP_record_period_get) {
         bool record=op>=OP_record_set;
         unsigned index=op-(record ? OP_record_set : OP_play_set);
-        struct sl_interface *value=lookup(f,a,record ? K_RECORD : K_PLAY);if (value==NULL) return;
+        struct sl_interface *value=lookup(f,&scope,a,record ? K_RECORD : K_PLAY);if (value==NULL) return;
         SLPlayItf play=(SLPlayItf)value->host;SLRecordItf rec=(SLRecordItf)value->host;
         uint32_t *out=NULL;
         if (index==1 || (index==2 && !record) || index==3 || index==6 || index==9 || index==11) {

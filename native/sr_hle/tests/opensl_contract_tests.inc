@@ -162,9 +162,12 @@ static int test_opensl_contract(void) {
     memset(memory+0x4000,0x5a,64);f=test_sl_call(TEST_enqueue,guest_queue,0x4000,64,0);
     CHECK(f.status==0 && f.result[0]==0 && test_queue_bytes==64);
     f=test_sl_call(TEST_queue_callback,guest_queue,0x2000,0xdeadbeef,0);CHECK(f.status==0 && f.result[0]==0);
-    f=test_sl_call(TEST_queue_callback,guest_queue,0xdead0000,0,0);CHECK(f.status==SR_TRAP_HANDLE_INVALID);
+    f=test_sl_call(TEST_queue_callback,guest_queue,0xdead0000,0,0);CHECK(f.status==0 && f.result[0]==SL_RESULT_PARAMETER_INVALID);
     pthread_t thread;CHECK(pthread_create(&thread,NULL,test_invoke_queue,NULL)==0);CHECK(pthread_join(thread,NULL)==0);
     CHECK(test_callback_count==1 && test_last_callback.target==0x2000);
+    test_callback_failure=SR_CALL_NO_CONTEXT;
+    test_invoke_queue(NULL);CHECK(test_callback_count==1);
+    test_callback_failure=SR_CALL_OK;
     CHECK(test_last_callback.arguments[0]==guest_queue && test_last_callback.arguments[1]==0xdeadbeef);
     test_native_result=SL_RESULT_RESOURCE_ERROR;
     f=test_sl_call(TEST_enqueue,guest_queue,0x4000,64,0);
@@ -173,13 +176,40 @@ static int test_opensl_contract(void) {
     CHECK(f.status==0 && f.result[0]==SL_RESULT_RESOURCE_ERROR);
     test_invoke_queue(NULL);CHECK(test_last_callback.target==0x2000 && test_last_callback.arguments[1]==0xdeadbeef);
     test_native_result=0;
+    slAndroidSimpleBufferQueueCallback stale_cb=test_queue_cb;
+    void *stale_context=test_queue_context;
+    for (unsigned n=0;n<5000;++n) {
+        f=test_sl_call(TEST_queue_callback,guest_queue,0x2004,n,0);
+        CHECK(f.status==0 && f.result[0]==0);
+    }
+    stale_cb(&test_queue_interface,stale_context);CHECK(test_callback_count==2);
+    test_invoke_queue(NULL);CHECK(test_callback_count==3 && test_last_callback.arguments[1]==4999);
+    f=test_sl_call(TEST_queue_callback,guest_queue,0,0,0);
+    CHECK(f.status==0 && f.result[0]==0 && test_queue_cb==NULL);
+    stale_cb(&test_queue_interface,stale_context);CHECK(test_callback_count==3);
+    f=test_sl_call(TEST_queue_callback,guest_queue,0x2000,0,0);
+    CHECK(f.status==0 && f.result[0]==0);
     test_store_word(0x3100,SL_DATALOCATOR_URI);
     f=test_sl_call(TEST_player,engine,0x300c,0x3160,0x3180);
     CHECK(f.status==SR_TRAP_IMPORT_UNIMPLEMENTED && test_player_calls==1);
-    f=test_sl_call(TEST_enqueue,play,0x4000,64,0);CHECK(f.status==SR_TRAP_HANDLE_INVALID);
+    f=test_sl_call(TEST_enqueue,play,0x4000,64,0);CHECK(f.status==0 && f.result[0]==SL_RESULT_PRECONDITIONS_VIOLATED);
     f=test_sl_call(TEST_create,0,0,0,0);CHECK(f.status==SR_TRAP_WINDOW_RANGE && test_create_calls==1);
     f=test_sl_call(TEST_destroy,player,0,0,0);CHECK(f.status==0 && test_destroy_calls==1);
-    f=test_sl_call(TEST_play_get,play,0x3030,0,0);CHECK(f.status==SR_TRAP_HANDLE_INVALID);
-    test_invoke_queue(NULL);CHECK(test_callback_count==2);
+    f=test_sl_call(TEST_play_get,play,0x3030,0,0);CHECK(f.status==0 && f.result[0]==SL_RESULT_PRECONDITIONS_VIOLATED);
+    test_invoke_queue(NULL);CHECK(test_callback_count==3);
+    test_store_word(0x3100,SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE);
+    for (unsigned n=0;n<10000;++n) {
+        f=test_sl_call(TEST_player,engine,0x300c,0x3160,0x3180);
+        CHECK(f.status==0 && f.result[0]==0);
+        uint32_t current=test_load_word(0x300c);
+        CHECK(current!=player);
+        f=test_sl_call(TEST_interface,current,test_load_word(symbols[1]),0x3010,0);
+        CHECK(f.status==0 && f.result[0]==0);
+        f=test_sl_call(TEST_queue_callback,test_load_word(0x3010),0x2004,n,0);
+        CHECK(f.status==0 && f.result[0]==0);
+        f=test_sl_call(TEST_destroy,current,0,0,0);
+        CHECK(f.status==0);
+    }
+    CHECK(test_destroy_calls==10001);
     return 0;
 }

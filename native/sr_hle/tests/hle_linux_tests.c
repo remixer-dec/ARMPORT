@@ -131,6 +131,7 @@ void sr_rt_longjmp(struct sr_thread_context *owner, uint32_t env, uint32_t value
 }
 
 static void test_observe_callback(const struct sr_guest_call *call);
+static int test_callback_failure;
 static volatile uint32_t signal_call_sp, signal_call_info;
 int sr_rt_call_guest(struct sr_guest_call *call) {
     if (shadow_pushes != shadow_pops && shadow_kind == SR_SHADOW_SIGNAL) {
@@ -139,7 +140,10 @@ int sr_rt_call_guest(struct sr_guest_call *call) {
         signal_call_info = call != NULL ? call->arguments[1] : 0;
     }
     if (call == NULL || call->target == 0) return SR_CALL_INDIRECT_MISS;
-    if (call->target==0x2000 || call->target==0x2004) test_observe_callback(call);
+    if (call->target==0x2000 || call->target==0x2004) {
+        if (test_callback_failure) return test_callback_failure;
+        test_observe_callback(call);
+    }
     call->result[0] = call->target == 0x10003 ? sr_rt_hle_pthread_self() : call->arguments[0] + 1;
     call->result[1] = 0;
     return SR_CALL_OK;
@@ -464,14 +468,25 @@ static int test_attr_cond_side_tables(void) {
     CHECK(sr_hle_attr_destroy(0x2a00) == 0);
     CHECK(sr_hle_mutexattr_init(0x2a10) == 0);
     CHECK(sr_hle_mutexattr_settype(0x2a10, PTHREAD_MUTEX_RECURSIVE) == 0);
+    CHECK(sr_hle_mutex_init(0x2a20, 0) == 0);
     CHECK(sr_hle_mutex_init(0x2a20, 0x2a10) == 0);
     CHECK(sr_hle_mutex_lock(0x2a20, 0) == 0);
+    CHECK(sr_hle_mutex_trylock(0x2a20, 0) == 0);
+    CHECK(sr_hle_mutex_unlock(0x2a20, 0) == 0);
     CHECK(sr_hle_mutex_unlock(0x2a20, 0) == 0);
     CHECK(sr_hle_mutex_destroy(0x2a20) == 0);
     CHECK(sr_hle_mutexattr_destroy(0x2a10) == 0);
     CHECK(sr_hle_cond_signal(0x2a30, 0, 0) == 0);
     CHECK(sr_hle_cond_signal(0x2a30, 0, 1) == 0);
     CHECK(sr_hle_cond_destroy(0x2a30) == 0);
+    for (uint32_t i = 0; i < 10000; ++i)
+        CHECK(sr_hle_mutex_init(0x10000 + i * 4, 0) == 0);
+    for (uint32_t i = 0; i < 10000; ++i) {
+        uint32_t guest = 0x10000 + i * 4;
+        CHECK(sr_hle_mutex_lock(guest, 0) == 0);
+        CHECK(sr_hle_mutex_unlock(guest, 0) == 0);
+        CHECK(sr_hle_mutex_destroy(guest) == 0);
+    }
     return 0;
 }
 

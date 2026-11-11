@@ -11,7 +11,8 @@
 #include <string.h>
 #include <ucontext.h>
 
-#define SR_SIDE_OBJECTS 1024U
+#define SR_SIDE_SHARDS 64U
+#define SR_SIDE_BUCKETS 64U
 #define SR_GUEST_KEYS 128U
 #define SR_GUEST_THREADS 256U
 #define SR_SIGNAL_LIMIT 64
@@ -22,9 +23,10 @@
 enum side_kind { SIDE_MUTEX = 1, SIDE_ONCE = 2, SIDE_COND = 3,
                  SIDE_ATTR = 4, SIDE_MUTEXATTR = 5 };
 struct side_object {
+    struct side_object *next;
     uint32_t guest;
     uint32_t kind;
-    uint32_t state;
+    uint32_t state, token;
     bool ready;
     bool destroying;
     uint32_t users;
@@ -36,9 +38,68 @@ struct side_object {
     pthread_once_t once;
 };
 
-static pthread_mutex_t side_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t side_ready = PTHREAD_COND_INITIALIZER;
-static struct side_object *side_objects[SR_SIDE_OBJECTS];
+struct side_shard {
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    uint32_t next_token;
+    struct side_object *buckets[SR_SIDE_BUCKETS];
+};
+
+static struct side_shard side_shards[SR_SIDE_SHARDS];
+static pthread_once_t side_once = PTHREAD_ONCE_INIT;
+static int side_init_error;
+
+static void side_initialize(void) {
+    for (unsigned i = 0; i < SR_SIDE_SHARDS; ++i) {
+        struct side_shard *shard = &side_shards[i];
+        side_init_error = pthread_mutex_init(&shard->lock, NULL);
+        if (side_init_error) return;
+        side_init_error = pthread_cond_init(&shard->ready, NULL);
+        if (side_init_error) {
+            pthread_mutex_destroy(&shard->lock);
+            return;
+        }
+    }
+}
+
+static uint32_t side_hash(uint32_t guest, enum side_kind kind) {
+    uint32_t value = (guest >> 2) ^ ((uint32_t)kind * UINT32_C(0x9e3779b9));
+    value ^= value >> 16;
+    value *= UINT32_C(0x7feb352d);
+    return value ^ (value >> 15);
+}
+
+static struct side_shard *side_shard(uint32_t guest, enum side_kind kind) {
+    return &side_shards[side_hash(guest, kind) & (SR_SIDE_SHARDS - 1U)];
+}
+
+/* Hold the shard lock while reading or updating its address index. */
+static struct side_object **side_slot(struct side_shard *shard, uint32_t guest,
+                                      enum side_kind kind) {
+    unsigned bucket = (side_hash(guest, kind) / SR_SIDE_SHARDS) & (SR_SIDE_BUCKETS - 1U);
+    struct side_object **slot = &shard->buckets[bucket];
+    while (*slot && ((*slot)->guest != guest || (*slot)->kind != (uint32_t)kind))
+        slot = &(*slot)->next;
+    return slot;
+}
+
+static void side_release(void *opaque) {
+    struct side_object *item = opaque;
+    struct side_shard *shard = side_shard(item->guest, item->kind);
+    pthread_mutex_lock(&shard->lock);
+    --item->users;
+    pthread_mutex_unlock(&shard->lock);
+}
+
+static void side_unlock(void *opaque) {
+    pthread_mutex_unlock(opaque);
+}
+
+static void side_wait_ready(struct side_shard *shard) {
+    pthread_cleanup_push(side_unlock, &shard->lock);
+    pthread_cond_wait(&shard->ready, &shard->lock);
+    pthread_cleanup_pop(0);
+}
 
 static int decode_mutex_initializer(uint32_t value, int *type) {
     switch (value) {
@@ -49,41 +110,84 @@ static int decode_mutex_initializer(uint32_t value, int *type) {
     }
 }
 
-static struct side_object *side_get(uint32_t guest, enum side_kind kind,
-                                    uint32_t initializer, int *error) {
-    *error = 0;
-    if (guest == 0) { *error = EINVAL; return NULL; }
-retry:
-    pthread_mutex_lock(&side_lock);
-    uint32_t free_slot = SR_SIDE_OBJECTS;
-    for (uint32_t index = 0; index < SR_SIDE_OBJECTS; ++index) {
-        struct side_object *item = side_objects[index];
-        if (item != NULL && item->guest == guest && item->kind == (uint32_t)kind) {
-            if (item->destroying) {
-                pthread_mutex_unlock(&side_lock); *error = EBUSY; return NULL;
-            }
-            if (!item->ready) {
-                if (pthread_equal(item->creator, pthread_self())) {
-                    pthread_mutex_unlock(&side_lock); *error = EDEADLK; return NULL;
-                }
-                pthread_cond_wait(&side_ready, &side_lock);
-                pthread_mutex_unlock(&side_lock);
-                goto retry;
-            }
-            if (kind == SIDE_MUTEXATTR) ++item->users;
-            pthread_mutex_unlock(&side_lock); return item;
-        }
-        if (item == NULL && free_slot == SR_SIDE_OBJECTS) free_slot = index;
+/* Plain process-private mutexes have no native allocation behind the object.
+ * An abandoned locked mutex can be dropped once no native operation uses it. */
+static int side_destroy_native(struct side_object *item) {
+    int saved = errno;
+    int status;
+    switch (item->kind) {
+    case SIDE_MUTEX: status = SR_HOST_CALL(pthread_mutex_destroy)(&item->mutex); break;
+    case SIDE_COND: status = SR_HOST_CALL(pthread_cond_destroy)(&item->cond); break;
+    case SIDE_ATTR: status = SR_HOST_CALL(pthread_attr_destroy)(&item->attr); break;
+    case SIDE_MUTEXATTR: {
+        pthread_mutexattr_t snapshot = item->mutexattr;
+        status = SR_HOST_CALL(pthread_mutexattr_destroy)(&item->mutexattr);
+        if (status) item->mutexattr = snapshot;
+        break;
     }
-    if (free_slot == SR_SIDE_OBJECTS) { pthread_mutex_unlock(&side_lock); *error = ENOMEM; return NULL; }
+    default: status = EINVAL; break;
+    }
+    errno = saved;
+    return status;
+}
+
+static struct side_object *side_get_word(uint32_t guest, enum side_kind kind,
+                                         uint32_t initializer, uint32_t *word,
+                                         bool reset, int *error) {
+    *error = EINVAL;
+    if (guest == 0) return NULL;
+    pthread_once(&side_once, side_initialize);
+    if (side_init_error) { *error = side_init_error; return NULL; }
+    struct side_shard *shard = side_shard(guest, kind);
+    pthread_mutex_lock(&shard->lock);
+    for (;;) {
+        if (word && !reset) initializer = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+        struct side_object *item = *side_slot(shard, guest, kind);
+        if (!item) break;
+        if (item->destroying) {
+            pthread_mutex_unlock(&shard->lock); *error = EBUSY; return NULL;
+        }
+        if (item->ready) {
+            if (reset || (word && item->token != initializer)) {
+                if (item->users) {
+                    pthread_mutex_unlock(&shard->lock); *error = EBUSY; return NULL;
+                }
+                item->destroying = true;
+                pthread_mutex_unlock(&shard->lock);
+                int status = 0;
+                if (kind == SIDE_ONCE) status = pthread_mutex_destroy(&item->mutex);
+                else status = side_destroy_native(item);
+                pthread_mutex_lock(&shard->lock);
+                if (status && !(kind == SIDE_MUTEX && status == EBUSY)) {
+                    item->destroying = false;
+                    pthread_mutex_unlock(&shard->lock); *error = status; return NULL;
+                }
+                *side_slot(shard, guest, kind) = item->next;
+                free(item);
+                break;
+            }
+            ++item->users;
+            pthread_mutex_unlock(&shard->lock); *error = 0; return item;
+        }
+        if (pthread_equal(item->creator, pthread_self())) {
+            pthread_mutex_unlock(&shard->lock); *error = EDEADLK; return NULL;
+        }
+        side_wait_ready(shard);
+    }
     struct side_object *created = calloc(1, sizeof(*created));
-    if (created == NULL) { pthread_mutex_unlock(&side_lock); *error = ENOMEM; return NULL; }
+    if (created == NULL) { pthread_mutex_unlock(&shard->lock); *error = ENOMEM; return NULL; }
     created->guest = guest; created->kind = kind;
+    if (word) {
+        /* Static initializers occupy the low halfword. This distinct token
+         * identifies the native object while the guest storage owns its life. */
+        shard->next_token = (shard->next_token % UINT32_C(0x7ffffffe)) + 1;
+        created->token = UINT32_C(0x80000000) | shard->next_token;
+    }
     created->creator = pthread_self();
-    side_objects[free_slot] = created;
+    *side_slot(shard, guest, kind) = created;
     /* A native import hook may reenter the game. Reserve identity under the
      * table lock, then invoke user code without holding that internal lock. */
-    pthread_mutex_unlock(&side_lock);
+    pthread_mutex_unlock(&shard->lock);
     int status = 0;
     if (kind == SIDE_MUTEX || kind == SIDE_ONCE) {
         pthread_mutexattr_t attribute;
@@ -108,204 +212,292 @@ retry:
         status = SR_HOST_CALL(pthread_mutexattr_init)(&created->mutexattr);
         created->state = PTHREAD_MUTEX_NORMAL;
     }
-    pthread_mutex_lock(&side_lock);
-    if (status != 0) { side_objects[free_slot] = NULL; free(created); created = NULL; *error = status; }
-    else {
-        created->ready = true;
-        if (kind == SIDE_MUTEXATTR) created->users = 1;
+    if (status == 0 && word) {
+        /* A provider hook can revoke the mapping or reenter the guest. */
+        if (!sr_rt_window_writable(guest, 4)) status = EFAULT;
+        else if (reset) __atomic_store_n(word, created->token, __ATOMIC_RELEASE);
+        else if (!__atomic_compare_exchange_n(word, &initializer, created->token, false,
+                                              __ATOMIC_RELEASE, __ATOMIC_RELAXED)) status = EAGAIN;
+        if (status != 0) {
+            if (kind == SIDE_ONCE) pthread_mutex_destroy(&created->mutex);
+            else side_destroy_native(created);
+        }
     }
-    pthread_cond_broadcast(&side_ready);
-    pthread_mutex_unlock(&side_lock);
+    pthread_mutex_lock(&shard->lock);
+    if (status != 0) {
+        *side_slot(shard, guest, kind) = created->next;
+        free(created);
+        created = NULL;
+    } else {
+        created->ready = true;
+        created->users = 1;
+    }
+    pthread_cond_broadcast(&shard->ready);
+    pthread_mutex_unlock(&shard->lock);
+    *error = status;
     return created;
 }
 
-/* Only explicit mutexattr_init may create an attribute lifetime. Consumers
- * must not resurrect an attribute after a concurrent successful destroy. */
+static struct side_object *side_get(uint32_t guest, enum side_kind kind,
+                                    uint32_t initializer, int *error) {
+    return side_get_word(guest, kind, initializer, NULL, false, error);
+}
+
 static struct side_object *mutexattr_acquire(uint32_t guest, int *error) {
-    struct side_object *found = NULL;
     *error = EINVAL;
-    pthread_mutex_lock(&side_lock);
-    for (uint32_t index = 0; index < SR_SIDE_OBJECTS; ++index) {
-        struct side_object *item = side_objects[index];
-        if (item == NULL || item->guest != guest || item->kind != SIDE_MUTEXATTR) continue;
-        if (!item->ready || item->destroying) *error = EBUSY;
-        else { ++item->users; found = item; *error = 0; }
-        break;
+    if (!guest) return NULL;
+    pthread_once(&side_once, side_initialize);
+    if (side_init_error) { *error = side_init_error; return NULL; }
+    struct side_shard *shard = side_shard(guest, SIDE_MUTEXATTR);
+    pthread_mutex_lock(&shard->lock);
+    struct side_object *item = *side_slot(shard, guest, SIDE_MUTEXATTR);
+    if (item && (!item->ready || item->destroying)) {
+        item = NULL;
+        *error = EBUSY;
+    } else if (item) {
+        ++item->users;
+        *error = 0;
     }
-    pthread_mutex_unlock(&side_lock);
-    return found;
+    pthread_mutex_unlock(&shard->lock);
+    return item;
+}
+
+static int side_destroy_word(uint32_t guest, enum side_kind kind, uint32_t *word) {
+    if (!guest) return EINVAL;
+    pthread_once(&side_once, side_initialize);
+    if (side_init_error) return side_init_error;
+    struct side_shard *shard = side_shard(guest, kind);
+    pthread_mutex_lock(&shard->lock);
+    struct side_object *item = *side_slot(shard, guest, kind);
+    if (!item) {
+        pthread_mutex_unlock(&shard->lock);
+        return kind == SIDE_MUTEX || kind == SIDE_COND ? 0 : EINVAL;
+    }
+    if (!item->ready || item->destroying || item->users) {
+        pthread_mutex_unlock(&shard->lock);
+        return EBUSY;
+    }
+    bool abandoned = word && __atomic_load_n(word, __ATOMIC_RELAXED) != item->token;
+    item->destroying = true;
+    pthread_mutex_unlock(&shard->lock);
+
+    /* Import hooks may call back into guest code. The destroying flag keeps
+     * this entry reserved while the native operation runs outside the index. */
+    int status = side_destroy_native(item);
+    pthread_mutex_lock(&shard->lock);
+    if (status == EBUSY && kind == SIDE_MUTEX && abandoned) status = 0;
+    if (status == 0) {
+        if (word && sr_rt_window_writable(guest, 4)) {
+            uint32_t token = item->token;
+            __atomic_compare_exchange_n(word, &token, 0, false,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        }
+        *side_slot(shard, guest, kind) = item->next;
+        free(item);
+    } else {
+        item->destroying = false;
+    }
+    pthread_mutex_unlock(&shard->lock);
+    return status;
+}
+
+static int side_destroy(uint32_t guest, enum side_kind kind) {
+    return side_destroy_word(guest, kind, NULL);
+}
+
+typedef int (*side_mutex_operation)(pthread_mutex_t *);
+
+static int run_side_mutex(uint32_t guest, uint32_t initializer, uint32_t *word,
+                          side_mutex_operation operation) {
+    int status;
+    struct side_object *item = side_get_word(guest, SIDE_MUTEX, initializer, word, false, &status);
+    if (!item) return status;
+    pthread_cleanup_push(side_release, item);
+    status = operation(&item->mutex);
+    pthread_cleanup_pop(1);
+    return status;
+}
+
+static int side_init(uint32_t guest, enum side_kind kind, uint32_t initializer) {
+    int status;
+    struct side_object *item = side_get(guest, kind, initializer, &status);
+    if (item) side_release(item);
+    return status;
 }
 
 int sr_hle_mutex_lock(uint32_t guest_object, uint32_t initializer) {
-    int error; struct side_object *object = side_get(guest_object, SIDE_MUTEX, initializer, &error);
-    return object != NULL ? SR_HOST_CALL(pthread_mutex_lock)(&object->mutex) : error;
+    return run_side_mutex(guest_object, initializer, NULL, SR_HOST_CALL(pthread_mutex_lock));
 }
 
-int sr_hle_mutex_init(uint32_t guest_object, uint32_t guest_attribute) {
+static int init_side_mutex(uint32_t guest_object, uint32_t guest_attribute, uint32_t *word) {
     uint32_t initializer = 0;
     if (guest_attribute != 0) {
         int error;
         struct side_object *attribute = mutexattr_acquire(guest_attribute, &error);
-        if (attribute == NULL) return error;
-        pthread_mutex_lock(&side_lock);
-        if (attribute->state == PTHREAD_MUTEX_RECURSIVE) initializer = 0x4000;
-        else if (attribute->state == PTHREAD_MUTEX_ERRORCHECK) initializer = 0x8000;
-        --attribute->users;
-        pthread_mutex_unlock(&side_lock);
+        if (!attribute) return error;
+        uint32_t type = __atomic_load_n(&attribute->state, __ATOMIC_ACQUIRE);
+        if (type == PTHREAD_MUTEX_RECURSIVE) initializer = 0x4000;
+        else if (type == PTHREAD_MUTEX_ERRORCHECK) initializer = 0x8000;
+        side_release(attribute);
     }
-    int error;
-    return side_get(guest_object, SIDE_MUTEX, initializer, &error) != NULL ? 0 : error;
+    int status;
+    struct side_object *item = side_get_word(guest_object, SIDE_MUTEX, initializer, word, true, &status);
+    if (item) side_release(item);
+    return status;
+}
+
+int sr_hle_mutex_init(uint32_t guest_object, uint32_t guest_attribute) {
+    return init_side_mutex(guest_object, guest_attribute, NULL);
+}
+
+int sr_hle_mutex_word(uint32_t guest, uint32_t *word, enum sr_hle_mutex_action action,
+                      uint32_t attribute) {
+    switch (action) {
+    case SR_HLE_MUTEX_INIT: return init_side_mutex(guest, attribute, word);
+    case SR_HLE_MUTEX_DESTROY: return side_destroy_word(guest, SIDE_MUTEX, word);
+    case SR_HLE_MUTEX_LOCK: return run_side_mutex(guest, 0, word, SR_HOST_CALL(pthread_mutex_lock));
+    case SR_HLE_MUTEX_TRYLOCK: return run_side_mutex(guest, 0, word, SR_HOST_CALL(pthread_mutex_trylock));
+    case SR_HLE_MUTEX_UNLOCK: return run_side_mutex(guest, 0, word, SR_HOST_CALL(pthread_mutex_unlock));
+    }
+    return EINVAL;
 }
 
 int sr_hle_mutex_trylock(uint32_t guest_object, uint32_t initializer) {
-    int error; struct side_object *object = side_get(guest_object, SIDE_MUTEX, initializer, &error);
-    return object != NULL ? SR_HOST_CALL(pthread_mutex_trylock)(&object->mutex) : error;
+    return run_side_mutex(guest_object, initializer, NULL, SR_HOST_CALL(pthread_mutex_trylock));
 }
 
 int sr_hle_mutex_unlock(uint32_t guest_object, uint32_t initializer) {
-    int error; struct side_object *object = side_get(guest_object, SIDE_MUTEX, initializer, &error);
-    return object != NULL ? SR_HOST_CALL(pthread_mutex_unlock)(&object->mutex) : error;
+    return run_side_mutex(guest_object, initializer, NULL, SR_HOST_CALL(pthread_mutex_unlock));
 }
 
 int sr_hle_mutex_destroy(uint32_t guest_object) {
-    pthread_mutex_lock(&side_lock);
-    for (uint32_t index = 0; index < SR_SIDE_OBJECTS; ++index) {
-        struct side_object *item = side_objects[index];
-        if (item != NULL && item->guest == guest_object && item->kind == SIDE_MUTEX) {
-            if (!item->ready) { pthread_mutex_unlock(&side_lock); return EBUSY; }
-            int status = SR_HOST_CALL(pthread_mutex_destroy)(&item->mutex);
-            if (status == 0) { side_objects[index] = NULL; free(item); }
-            pthread_mutex_unlock(&side_lock); return status;
-        }
+    return side_destroy(guest_object, SIDE_MUTEX);
+}
+
+static int wait_side_cond(uint32_t guest_cond, uint32_t cond_initializer, uint32_t *cond_word,
+                          uint32_t guest_mutex, uint32_t mutex_initializer, uint32_t *mutex_word,
+                          const struct timespec *deadline) {
+    int status;
+    struct side_object *cond = side_get_word(guest_cond, SIDE_COND, cond_initializer, cond_word, false, &status);
+    if (!cond) return status;
+    pthread_cleanup_push(side_release, cond);
+    struct side_object *mutex = side_get_word(guest_mutex, SIDE_MUTEX, mutex_initializer, mutex_word, false, &status);
+    if (mutex) {
+        pthread_cleanup_push(side_release, mutex);
+        status = deadline ? SR_HOST_CALL(pthread_cond_timedwait)(&cond->cond, &mutex->mutex, deadline) :
+                            SR_HOST_CALL(pthread_cond_wait)(&cond->cond, &mutex->mutex);
+        pthread_cleanup_pop(1);
     }
-    pthread_mutex_unlock(&side_lock); return EINVAL;
+    pthread_cleanup_pop(1);
+    return status;
 }
 
 int sr_hle_cond_wait(uint32_t guest_cond, uint32_t cond_initializer,
                      uint32_t guest_mutex, uint32_t mutex_initializer,
                      const struct timespec *deadline) {
-    int error;
-    struct side_object *cond = side_get(guest_cond, SIDE_COND, cond_initializer, &error);
-    if (cond == NULL) return error;
-    struct side_object *mutex = side_get(guest_mutex, SIDE_MUTEX, mutex_initializer, &error);
-    if (mutex == NULL) return error;
-    return deadline != NULL ? SR_HOST_CALL(pthread_cond_timedwait)(&cond->cond, &mutex->mutex, deadline) :
-                              SR_HOST_CALL(pthread_cond_wait)(&cond->cond, &mutex->mutex);
+    return wait_side_cond(guest_cond, cond_initializer, NULL, guest_mutex, mutex_initializer, NULL,
+                          deadline);
+}
+
+int sr_hle_cond_wait_words(uint32_t guest_cond, uint32_t *cond_word,
+                           uint32_t guest_mutex, uint32_t *mutex_word,
+                           const struct timespec *deadline) {
+    return wait_side_cond(guest_cond, 0, cond_word, guest_mutex, 0, mutex_word, deadline);
 }
 
 int sr_hle_cond_init(uint32_t guest_object, uint32_t guest_attribute) {
     if (guest_attribute != 0) return ENOTSUP;
-    int error;
-    return side_get(guest_object, SIDE_COND, 0, &error) != NULL ? 0 : error;
+    int status = side_destroy(guest_object, SIDE_COND);
+    return status ? status : side_init(guest_object, SIDE_COND, 0);
+}
+
+static int signal_side_cond(uint32_t guest_object, uint32_t initializer, uint32_t *word,
+                            int broadcast) {
+    int status;
+    struct side_object *item = side_get_word(guest_object, SIDE_COND, initializer, word, false, &status);
+    if (!item) return status;
+    pthread_cleanup_push(side_release, item);
+    status = broadcast ? SR_HOST_CALL(pthread_cond_broadcast)(&item->cond) :
+                         SR_HOST_CALL(pthread_cond_signal)(&item->cond);
+    pthread_cleanup_pop(1);
+    return status;
 }
 
 int sr_hle_cond_signal(uint32_t guest_object, uint32_t initializer, int broadcast) {
-    int error; struct side_object *cond = side_get(guest_object, SIDE_COND, initializer, &error);
-    if (cond == NULL) return error;
-    return broadcast ? SR_HOST_CALL(pthread_cond_broadcast)(&cond->cond) : SR_HOST_CALL(pthread_cond_signal)(&cond->cond);
+    return signal_side_cond(guest_object, initializer, NULL, broadcast);
+}
+
+int sr_hle_cond_word(uint32_t guest, uint32_t *word, enum sr_hle_cond_action action,
+                     uint32_t attribute) {
+    switch (action) {
+    case SR_HLE_COND_INIT: {
+        if (attribute) return ENOTSUP;
+        int status;
+        struct side_object *item = side_get_word(guest, SIDE_COND, 0, word, true, &status);
+        if (item) side_release(item);
+        return status;
+    }
+    case SR_HLE_COND_DESTROY: return side_destroy_word(guest, SIDE_COND, word);
+    case SR_HLE_COND_SIGNAL: return signal_side_cond(guest, 0, word, 0);
+    case SR_HLE_COND_BROADCAST: return signal_side_cond(guest, 0, word, 1);
+    }
+    return EINVAL;
 }
 
 int sr_hle_cond_destroy(uint32_t guest_object) {
-    pthread_mutex_lock(&side_lock);
-    for (uint32_t index = 0; index < SR_SIDE_OBJECTS; ++index) {
-        struct side_object *item = side_objects[index];
-        if (item != NULL && item->guest == guest_object && item->kind == SIDE_COND) {
-            if (!item->ready) { pthread_mutex_unlock(&side_lock); return EBUSY; }
-            int status = SR_HOST_CALL(pthread_cond_destroy)(&item->cond);
-            if (status == 0) { side_objects[index] = NULL; free(item); }
-            pthread_mutex_unlock(&side_lock); return status;
-        }
-    }
-    pthread_mutex_unlock(&side_lock); return EINVAL;
+    return side_destroy(guest_object, SIDE_COND);
 }
 
 int sr_hle_attr_init(uint32_t guest_object) {
-    int error; return side_get(guest_object, SIDE_ATTR, 0, &error) != NULL ? 0 : error;
+    return side_init(guest_object, SIDE_ATTR, 0);
 }
 
 int sr_hle_attr_setdetachstate(uint32_t guest_object, int state) {
-    int error; struct side_object *item = side_get(guest_object, SIDE_ATTR, 0, &error);
-    return item != NULL ? SR_HOST_CALL(pthread_attr_setdetachstate)(&item->attr, state) : error;
+    int status;
+    struct side_object *item = side_get(guest_object, SIDE_ATTR, 0, &status);
+    if (!item) return status;
+    status = SR_HOST_CALL(pthread_attr_setdetachstate)(&item->attr, state);
+    side_release(item);
+    return status;
 }
 
 int sr_hle_attr_setstacksize(uint32_t guest_object, uint32_t stack_size) {
     if (stack_size < SR_GUEST_THREAD_STACK_MIN) return EINVAL;
-    int error; struct side_object *item = side_get(guest_object, SIDE_ATTR, 0, &error);
-    if (item == NULL) return error;
-    /* Guest frames live in the runtime's separate stack window. Native
-     * translated frames and HLE calls need their own reserve, even when the
-     * guest asks for a valid stack smaller than the host pthread minimum. */
+    int status;
+    struct side_object *item = side_get(guest_object, SIDE_ATTR, 0, &status);
+    if (!item) return status;
+    /* Guest frames have a separate stack and native HLE calls need a reserve. */
     size_t host_size = stack_size;
     if (host_size < SR_THREAD_STACK_DEFAULT) host_size = SR_THREAD_STACK_DEFAULT;
     if (host_size < (size_t)PTHREAD_STACK_MIN) host_size = PTHREAD_STACK_MIN;
-    int status = SR_HOST_CALL(pthread_attr_setstacksize)(&item->attr, host_size);
-    if (!status) item->state = stack_size;
+    status = SR_HOST_CALL(pthread_attr_setstacksize)(&item->attr, host_size);
+    if (!status) __atomic_store_n(&item->state, stack_size, __ATOMIC_RELEASE);
+    side_release(item);
     return status;
 }
 
 int sr_hle_attr_destroy(uint32_t guest_object) {
-    pthread_mutex_lock(&side_lock);
-    for (uint32_t index = 0; index < SR_SIDE_OBJECTS; ++index) {
-        struct side_object *item = side_objects[index];
-        if (item != NULL && item->guest == guest_object && item->kind == SIDE_ATTR) {
-            if (!item->ready) { pthread_mutex_unlock(&side_lock); return EBUSY; }
-            int status = SR_HOST_CALL(pthread_attr_destroy)(&item->attr);
-            if (status == 0) { side_objects[index] = NULL; free(item); }
-            pthread_mutex_unlock(&side_lock); return status;
-        }
-    }
-    pthread_mutex_unlock(&side_lock); return EINVAL;
+    return side_destroy(guest_object, SIDE_ATTR);
 }
 
 int sr_hle_mutexattr_init(uint32_t guest_object) {
-    int error;
-    struct side_object *item = side_get(guest_object, SIDE_MUTEXATTR, 0, &error);
-    if (item == NULL) return error;
-    pthread_mutex_lock(&side_lock);
-    --item->users;
-    pthread_mutex_unlock(&side_lock);
-    return 0;
+    return side_init(guest_object, SIDE_MUTEXATTR, 0);
 }
 
 int sr_hle_mutexattr_settype(uint32_t guest_object, int type) {
     if (type != PTHREAD_MUTEX_NORMAL && type != PTHREAD_MUTEX_RECURSIVE &&
         type != PTHREAD_MUTEX_ERRORCHECK) return EINVAL;
-    int error; struct side_object *item = mutexattr_acquire(guest_object, &error);
-    if (item == NULL) return error;
-    int status = SR_HOST_CALL(pthread_mutexattr_settype)(&item->mutexattr, type);
-    pthread_mutex_lock(&side_lock);
-    if (!status) item->state = (uint32_t)type;
-    --item->users;
-    pthread_mutex_unlock(&side_lock);
+    int status;
+    struct side_object *item = mutexattr_acquire(guest_object, &status);
+    if (!item) return status;
+    status = SR_HOST_CALL(pthread_mutexattr_settype)(&item->mutexattr, type);
+    if (!status) __atomic_store_n(&item->state, (uint32_t)type, __ATOMIC_RELEASE);
+    side_release(item);
     return status;
 }
 
 int sr_hle_mutexattr_destroy(uint32_t guest_object) {
-    /* Pin identity before entering a mod hook, and never hold side_lock over
-     * user code. Every mutexattr reader leases the record under the same lock,
-     * so a destroy cannot race a setter or a mutex initializer's snapshot. */
-    int saved = errno, status = EINVAL;
-    pthread_mutex_lock(&side_lock);
-    for (uint32_t index = 0; index < SR_SIDE_OBJECTS; ++index) {
-        struct side_object *item = side_objects[index];
-        if (item == NULL || item->guest != guest_object || item->kind != SIDE_MUTEXATTR)
-            continue;
-        if (!item->ready || item->destroying || item->users) { status = EBUSY; break; }
-        item->destroying = true;
-        pthread_mutexattr_t snapshot = item->mutexattr;
-        pthread_mutex_unlock(&side_lock);
-        status = SR_HOST_CALL(pthread_mutexattr_destroy)(&item->mutexattr);
-        pthread_mutex_lock(&side_lock);
-        if (status == 0) { side_objects[index] = NULL; free(item); }
-        else {
-            item->mutexattr = snapshot;
-            item->destroying = false;
-        }
-        break;
-    }
-    pthread_mutex_unlock(&side_lock);
-    errno = saved;
-    return status;
+    return side_destroy(guest_object, SIDE_MUTEXATTR);
 }
 
 struct once_call {
@@ -320,23 +512,44 @@ static void once_callback(void) {
     once_call->status = sr_rt_call_guest(&call);
 }
 
-int sr_hle_once(uint32_t guest_object, uint32_t guest_callback) {
-    int error; struct side_object *object = side_get(guest_object, SIDE_ONCE, 0, &error);
+static void once_cancel(void *opaque) {
+    struct side_object *object = opaque;
+    once_call = once_call->previous;
+    object->state = 0;
+    pthread_mutex_unlock(&object->mutex);
+    side_release(object);
+}
+
+int sr_hle_once_word(uint32_t guest_object, uint32_t *word, uint32_t guest_callback) {
+    int error;
+    struct side_object *object = side_get_word(guest_object, SIDE_ONCE, 0, word, false, &error);
     if (object == NULL) return error;
     pthread_mutex_lock(&object->mutex);
-    if (object->state == 1) { pthread_mutex_unlock(&object->mutex); return EDEADLK; }
+    if (object->state == 1) {
+        pthread_mutex_unlock(&object->mutex);
+        side_release(object);
+        return EDEADLK;
+    }
     object->state = 1;
     struct once_call call = {.previous = once_call, .callback = guest_callback,
                              .status = SR_CALL_OK};
     once_call = &call;
-    int result = SR_HOST_CALL(pthread_once)(&object->once, once_callback);
+    int result;
+    pthread_cleanup_push(once_cancel, object);
+    result = SR_HOST_CALL(pthread_once)(&object->once, once_callback);
+    pthread_cleanup_pop(0);
     once_call = call.previous;
     if (call.status != SR_CALL_OK) object->once = (pthread_once_t)PTHREAD_ONCE_INIT;
     object->state = result == 0 && call.status == SR_CALL_OK ? 2 : 0;
     pthread_mutex_unlock(&object->mutex);
+    side_release(object);
     if (call.status != SR_CALL_OK)
         sr_hle_log(SR_LOG_ERROR,"HLE pthread_once callback=0x%08x status=%d",guest_callback,call.status);
     return call.status == SR_CALL_OK ? result : EFAULT;
+}
+
+int sr_hle_once(uint32_t guest_object, uint32_t guest_callback) {
+    return sr_hle_once_word(guest_object, NULL, guest_callback);
 }
 
 struct key_record { bool used; pthread_key_t host; uint32_t destructor; };
@@ -604,16 +817,18 @@ int sr_rt_hle_thread_create(uint32_t *token, uint32_t target,
 void sr_hle_pthread_create(struct sr_hle_frame *frame) {
     uint32_t *guest_thread = sr_hle_guest(frame, frame->core[0], 4, true);
     if (!guest_thread) return;
-    pthread_attr_t *attribute = NULL;
+    struct side_object *item = NULL;
     uint32_t stack_size = SR_THREAD_STACK_DEFAULT;
     if (frame->core[1]) {
         int error;
-        struct side_object *item = side_get(frame->core[1], SIDE_ATTR, 0, &error);
+        item = side_get(frame->core[1], SIDE_ATTR, 0, &error);
         if (!item) { sr_hle_finish(frame, (uint32_t)error); return; }
-        attribute = &item->attr;
-        if (item->state) stack_size = item->state;
+        uint32_t requested = __atomic_load_n(&item->state, __ATOMIC_ACQUIRE);
+        if (requested) stack_size = requested;
     }
-    int status = thread_create(guest_thread, attribute, frame->core[2], frame->core[3], stack_size);
+    int status = thread_create(guest_thread, item ? &item->attr : NULL,
+                               frame->core[2], frame->core[3], stack_size);
+    if (item) side_release(item);
     if (status)
         sr_hle_log(SR_LOG_ERROR,"HLE pthread_create target=0x%08x error=%d",frame->core[2],status);
     sr_hle_finish(frame, (uint32_t)status);

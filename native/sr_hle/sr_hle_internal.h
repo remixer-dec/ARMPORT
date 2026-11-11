@@ -53,6 +53,7 @@ struct sr_hle_cursor {
     struct sr_hle_frame *frame;
     uint32_t word;
     uint32_t va_guest;
+    const uint32_t *svc_words;
 };
 
 SR_HLE_HIDDEN void sr_hle_fail(struct sr_hle_frame *frame, uint32_t trap);
@@ -68,6 +69,8 @@ SR_HLE_HIDDEN void sr_hle_log(int level, const char *format, ...)
 SR_HLE_HIDDEN void *sr_hle_guest(struct sr_hle_frame *frame, uint32_t guest,
                                  uint32_t size, bool write);
 SR_HLE_HIDDEN char *sr_hle_string(struct sr_hle_frame *frame, uint32_t guest);
+SR_HLE_HIDDEN char *sr_hle_string_precision(struct sr_hle_frame *frame, uint32_t guest,
+                                          int precision);
 SR_HLE_HIDDEN uint32_t sr_hle_cursor_u32(struct sr_hle_cursor *cursor);
 SR_HLE_HIDDEN uint64_t sr_hle_cursor_u64(struct sr_hle_cursor *cursor);
 SR_HLE_HIDDEN void sr_hle_format_call(struct sr_hle_frame *frame, unsigned kind);
