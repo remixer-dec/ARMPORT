@@ -10,8 +10,10 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdio_ext.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define FILE_READ 4U
@@ -23,14 +25,20 @@
 
 struct file_view {
     FILE *host;
-    uint32_t guest;
+    struct file_view *next_at_bucket;
+    _Atomic uint32_t guest;
     uint16_t flags;
     int16_t descriptor;
     uint8_t process;
 };
 
 static struct file_view files[SR_MARSHAL_HANDLE_CAPACITY];
+#define FILE_VIEW_BUCKETS 4096U
+#define FILE_VIEW_SHARDS 64U
+static struct file_view *file_views_by_address[FILE_VIEW_BUCKETS];
 static pthread_mutex_t file_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t file_view_locks[FILE_VIEW_SHARDS];
+static pthread_once_t file_view_once = PTHREAD_ONCE_INIT;
 struct line_buffer { void *host; uint8_t *window; uint32_t guest, capacity; };
 static struct line_buffer lines[SR_MARSHAL_HANDLE_CAPACITY];
 
@@ -44,10 +52,33 @@ static void image(const struct file_view *entry, uint8_t bytes[SR_MARSHAL_FILE_B
     memcpy(bytes + 14, &entry->descriptor, 2);
 }
 
+static unsigned file_view_bucket(uint32_t guest) {
+    return ((guest >> 2) ^ (guest >> 14)) & (FILE_VIEW_BUCKETS - 1U);
+}
+
+static void file_view_initialize(void) {
+    for (unsigned i = 0; i < FILE_VIEW_SHARDS; ++i)
+        if (pthread_mutex_init(&file_view_locks[i], NULL) != 0) abort();
+}
+
+static pthread_mutex_t *lock_file_view(uint32_t guest) {
+    pthread_once(&file_view_once, file_view_initialize);
+    pthread_mutex_t *lock = &file_view_locks[file_view_bucket(guest) % FILE_VIEW_SHARDS];
+    pthread_mutex_lock(lock);
+    return lock;
+}
+
+/* Hold the address shard while accessing its index. The global lock orders
+   registry mutations and reverse lookups by host FILE. */
+static struct file_view **address_slot(uint32_t guest) {
+    unsigned bucket = file_view_bucket(guest);
+    struct file_view **slot = &file_views_by_address[bucket];
+    while (*slot != NULL && (*slot)->guest != guest) slot = &(*slot)->next_at_bucket;
+    return slot;
+}
+
 static struct file_view *find(uint32_t guest) {
-    for (unsigned i = 0; i < SR_MARSHAL_HANDLE_CAPACITY; ++i)
-        if (files[i].guest == guest && files[i].host != NULL) return &files[i];
-    return NULL;
+    return *address_slot(guest);
 }
 
 /* Caller holds file_lock. A stream may have both an old opaque token and a
@@ -55,9 +86,13 @@ static struct file_view *find(uint32_t guest) {
 static void forget(struct sr_marshal_frame *frame, void *host) {
     for (unsigned i = 0; i < SR_MARSHAL_HANDLE_CAPACITY; ++i) {
         if (files[i].host != host) continue;
+        pthread_mutex_t *view_lock = lock_file_view(files[i].guest);
         if (frame && frame->window && sr_rt_window_writable(files[i].guest, SR_MARSHAL_FILE_BYTES))
             memset(frame->window + files[i].guest, 0, SR_MARSHAL_FILE_BYTES);
+        *address_slot(files[i].guest) = files[i].next_at_bucket;
+        files[i].guest = 0;
         files[i].host = NULL;
+        pthread_mutex_unlock(view_lock);
     }
     for (unsigned i = 0; i < SR_MARSHAL_HANDLE_CAPACITY; ++i) {
         if (lines[i].host != host) continue;
@@ -80,7 +115,7 @@ static int validate(struct sr_marshal_frame *frame, const struct file_view *entr
     return 0;
 }
 
-/* Caller holds file_lock. The view flags are an advisory snapshot (the guest's
+/* Caller holds the address shard. The view flags are an advisory snapshot (the guest's
    own feof/ferror imports still lock the stream), so read them unlocked: a
    stream locked by a long read elsewhere must not stall every file call. */
 static void refresh(struct sr_marshal_frame *frame, struct file_view *entry) {
@@ -111,8 +146,17 @@ static int bind(struct sr_marshal_frame *frame, uint32_t guest, FILE *host, int 
     }
     for (unsigned i = 0; i < SR_MARSHAL_HANDLE_CAPACITY; ++i) {
         if (files[i].host == NULL) {
-            files[i] = (struct file_view){host,guest,flags,(int16_t)fd,(uint8_t)process};
-            refresh(frame, &files[i]); return 0;
+            pthread_mutex_t *view_lock = lock_file_view(guest);
+            files[i].host = host;
+            files[i].next_at_bucket = NULL;
+            files[i].guest = guest;
+            files[i].flags = flags;
+            files[i].descriptor = (int16_t)fd;
+            files[i].process = (uint8_t)process;
+            *address_slot(guest) = &files[i];
+            refresh(frame, &files[i]);
+            pthread_mutex_unlock(view_lock);
+            return 0;
         }
     }
     reject(frame, SR_TRAP_HANDLE_INVALID); return -1;
@@ -181,9 +225,11 @@ uint32_t sr_rt_marshal_file_borrow(struct sr_marshal_frame *frame, void *host) {
     uint32_t guest = 0;
     for (unsigned i = 0; i < SR_MARSHAL_HANDLE_CAPACITY; ++i) {
         if (files[i].host != host) continue;
+        pthread_mutex_t *view_lock = lock_file_view(files[i].guest);
         if (validate(frame, &files[i]) == 0) {
             refresh(frame, &files[i]); guest = files[i].guest;
         }
+        pthread_mutex_unlock(view_lock);
         pthread_mutex_unlock(&file_lock);
         return guest;
     }
@@ -206,7 +252,9 @@ int sr_rt_marshal_file_close(void *host) {
     return fclose(host);
 }
 
-void *sr_rt_marshal_file_resolve(struct sr_marshal_frame *frame, uint32_t guest) {
+void *sr_marshal_file_resolve_view(struct sr_marshal_frame *frame, uint32_t guest,
+                                   struct file_view **view) {
+    *view = NULL;
     if (guest == 0) return NULL;
     /* Retain the existing opaque handle contract for old callers/tests. */
     if ((guest & UINT32_C(0xff000000)) == SR_MARSHAL_HANDLE_MAGIC) {
@@ -214,21 +262,40 @@ void *sr_rt_marshal_file_resolve(struct sr_marshal_frame *frame, uint32_t guest)
         if (host == NULL) reject(frame, SR_TRAP_HANDLE_INVALID);
         return host;
     }
-    pthread_mutex_lock(&file_lock);
+    pthread_mutex_t *view_lock = lock_file_view(guest);
     struct file_view *entry = find(guest);
     FILE *host = entry != NULL && validate(frame, entry) == 0 ? entry->host : NULL;
     if (entry == NULL) reject(frame, SR_TRAP_HANDLE_INVALID);
-    pthread_mutex_unlock(&file_lock);
+    if (host != NULL) *view = entry;
+    pthread_mutex_unlock(view_lock);
     return host;
+}
+
+void *sr_rt_marshal_file_resolve(struct sr_marshal_frame *frame, uint32_t guest) {
+    struct file_view *view;
+    return sr_marshal_file_resolve_view(frame, guest, &view);
+}
+
+void sr_marshal_file_refresh_view(struct sr_marshal_frame *frame, uint32_t guest,
+                                  struct file_view *view) {
+    if (view == NULL) return; /* An opaque legacy token has no view. */
+    pthread_mutex_t *view_lock = lock_file_view(guest);
+    /* A concurrently closed slot can be reused under a different shard.
+     * Only its atomic address can be read until identity is confirmed. */
+    if (atomic_load_explicit(&view->guest, memory_order_relaxed) != guest)
+        reject(frame, SR_TRAP_HANDLE_INVALID);
+    else if (validate(frame, view) == 0)
+        refresh(frame, view);
+    pthread_mutex_unlock(view_lock);
 }
 
 void sr_rt_marshal_file_sync(struct sr_marshal_frame *frame, uint32_t guest) {
     if (guest == 0 || (guest & UINT32_C(0xff000000)) == SR_MARSHAL_HANDLE_MAGIC) return;
-    pthread_mutex_lock(&file_lock);
+    pthread_mutex_t *view_lock = lock_file_view(guest);
     struct file_view *entry = find(guest);
     if (entry != NULL && validate(frame, entry) == 0) refresh(frame, entry);
     else if (entry == NULL) reject(frame, SR_TRAP_HANDLE_INVALID);
-    pthread_mutex_unlock(&file_lock);
+    pthread_mutex_unlock(view_lock);
 }
 
 int sr_rt_marshal_file_release(struct sr_marshal_frame *frame, uint32_t guest) {
@@ -243,14 +310,18 @@ int sr_rt_marshal_file_release(struct sr_marshal_frame *frame, uint32_t guest) {
         return 0;
     }
     pthread_mutex_lock(&file_lock);
+    pthread_mutex_t *view_lock = lock_file_view(guest);
     struct file_view *entry = find(guest);
     int status = -1;
+    FILE *host = NULL;
     if (entry != NULL && validate(frame, entry) == 0) {
         /* Keep the small guest allocation as a tombstone, but reuse the
            registry slot. Closed addresses are never returned by a later open. */
-        forget(frame, entry->host);
+        host = entry->host;
         status = 0;
     } else reject(frame, SR_TRAP_HANDLE_INVALID);
+    pthread_mutex_unlock(view_lock);
+    if (host != NULL) forget(frame, host);
     pthread_mutex_unlock(&file_lock);
     return status;
 }
@@ -263,9 +334,11 @@ int sr_rt_marshal_file_prebind(uint8_t *window, uint32_t guest) {
     pthread_mutex_lock(&file_lock);
     for (unsigned i = 0; i < 3 && !frame.status; ++i) {
         uint32_t at = guest + i * SR_MARSHAL_FILE_BYTES;
+        pthread_mutex_t *view_lock = lock_file_view(at);
         struct file_view *entry = find(at);
         if (entry != NULL) { if (validate(&frame, entry) == 0) refresh(&frame, entry); }
-        else (void)bind(&frame, at, i == 0 ? stdin : i == 1 ? stdout : stderr, 1);
+        pthread_mutex_unlock(view_lock);
+        if (entry == NULL) (void)bind(&frame, at, i == 0 ? stdin : i == 1 ? stdout : stderr, 1);
     }
     pthread_mutex_unlock(&file_lock);
     return frame.status ? EINVAL : 0;
@@ -276,13 +349,14 @@ int sr_rt_marshal_file_prebind(uint8_t *window, uint32_t guest) {
 int sr_rt_marshal_file_output(struct sr_hle_frame *frame, const char *bytes, size_t length) {
     struct sr_marshal_frame marshal;
     memcpy(&marshal, frame, sizeof(marshal));
-    FILE *host = sr_rt_marshal_file_resolve(&marshal, frame->core[0]);
+    struct file_view *view;
+    FILE *host = sr_marshal_file_resolve_view(&marshal, frame->core[0], &view);
     if (host == NULL && !marshal.status) marshal.status = SR_TRAP_HANDLE_INVALID;
     if (marshal.status) { frame->status = marshal.status; return -1; }
     errno = 0;
     size_t written = fwrite(bytes, 1, length, host);
     int saved = errno;
-    sr_rt_marshal_file_sync(&marshal, frame->core[0]);
+    sr_marshal_file_refresh_view(&marshal, frame->core[0], view);
     sr_rt_marshal_sync_errno(&marshal, saved);
     frame->status = marshal.status;
     return written != length || written > INT_MAX ? -1 : (int)written;

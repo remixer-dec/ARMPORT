@@ -107,6 +107,10 @@ SR_API int sr_rt_marshal_file_close(void *host);
 /* Borrowed wchar32 line storage belongs to the native stream until close. */
 SR_API uint32_t sr_rt_marshal_file_line_reserve(struct sr_marshal_frame *, void *, uint32_t);
 SR_API void *sr_rt_marshal_file_resolve(struct sr_marshal_frame *, uint32_t guest);
+/* A resolved view can be refreshed after a host call without another lookup. */
+struct file_view;
+void *sr_marshal_file_resolve_view(struct sr_marshal_frame *, uint32_t, struct file_view **);
+void sr_marshal_file_refresh_view(struct sr_marshal_frame *, uint32_t, struct file_view *);
 SR_API void sr_rt_marshal_file_sync(struct sr_marshal_frame *, uint32_t guest);
 SR_API int sr_rt_marshal_file_release(struct sr_marshal_frame *, uint32_t guest);
 SR_API int sr_rt_marshal_file_prebind(uint8_t *window, uint32_t guest);
@@ -235,6 +239,7 @@ enum sr_marshal_callback_kind {
     SR_CALLBACK_ALOOPER = 1,
     SR_CALLBACK_STORAGE = 2,
     SR_CALLBACK_QSORT = 3,
+    SR_CALLBACK_PACKED_DATA = 0x100,
 };
 
 #define SR_MARSHAL_IMPORTS(X) \

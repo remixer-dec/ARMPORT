@@ -5,8 +5,8 @@
    r12 = w9, sp = w27, lr = w10, window = x28, flags = NZCV). SRCM v1
    enters independent PC bodies directly. SRCM v2 enters retained independent
    cold bodies and disables shared-state regions in the patch transaction.
-   SRCM v3 instead redirects only affected region-entry guards to cold code;
-   unrelated regions and libraries keep their optimized paths.
+   SRCM v3 and later redirect only affected region-entry guards to cold code.
+   In v5, this is a single NOP replaced with B to the entry's cold body.
    Supported forms are the ones byte patches use:
    data processing, MOVW/MOVT, loads/stores, VLDR/VSTR, B/BL, hints and the
    literal `ldr pc` callout. Anything else rejects the patch. */
@@ -105,17 +105,27 @@ bool branch_word(uint32_t from, uint32_t to, unsigned bits, uint32_t base, uint3
     return true;
 }
 
-// Decode exactly the producer's policy guard. The same validated encoding is
-// checked again when planning a patch; no changed prefix or relaxed tail is
-// silently accepted. Deoptimization changes only the conditional word.
+bool legacy_guard_prefix(uintptr_t start) {
+    uint32_t prefix[3];
+    std::memcpy(prefix, reinterpret_cast<void*>(start), sizeof(prefix));
+    return (prefix[0]&0x9f00001fu)==0x9000000bu &&
+        (prefix[1]&0xffc003ffu)==0xf940016bu && prefix[2]==0xb940016bu;
+}
+
 bool decode_guard(const ScopedColdEntry& item, const Location& first, BoundGuard* out) {
-    if (item.guard_offset != first.host-bound_host+12 || first.bytes < 16) return false;
-    uint32_t prefix[3], current, direct, replacement;
-    std::memcpy(prefix, reinterpret_cast<void*>(first.host), sizeof(prefix));
+    const bool single_word = map_header->version >= 5;
+    const uint32_t prefix_bytes = single_word ? 0 : 12;
+    if (item.guard_offset != first.host-bound_host+prefix_bytes ||
+        first.bytes < prefix_bytes+4) return false;
+    uint32_t current, direct, replacement;
     std::memcpy(&current, reinterpret_cast<void*>(bound_host+item.guard_offset), 4);
-    if ((prefix[0]&0x9f00001fu)!=0x9000000bu ||
-        (prefix[1]&0xffc003ffu)!=0xf940016bu || prefix[2]!=0xb940016bu ||
-        !branch_word(item.guard_offset,item.guard_cold_offset,26,0x14000000u,&replacement)) return false;
+    if (!branch_word(item.guard_offset,item.guard_cold_offset,26,0x14000000u,&replacement)) return false;
+    if (single_word) {
+        if (current != 0xd503201fu) return false;  // A64 NOP
+        *out = {item.guard_offset,current,replacement,false,0};
+        return true;
+    }
+    if (!legacy_guard_prefix(first.host)) return false;
     if (branch_word(item.guard_offset,item.guard_cold_offset,19,0x3400000bu,&direct) && current == direct) {
         *out = {item.guard_offset,current,replacement,false,0};
         return true;
@@ -948,7 +958,7 @@ bool sr_mod_patch_bind(const void* blob, size_t bytes, uintptr_t host_base, uint
     map_cold_count = 0;
     bound_guards.clear();
     if (!blob || bytes < sizeof(*header) || header->magic != kMapMagic ||
-        header->version < 1 || header->version > 4) return false;
+        header->version < 1 || header->version > 5) return false;
     const size_t header_bytes = sizeof(*header) + (header->version >= 2 ? 8 : 0);
     if (bytes < header_bytes) return false;
     const size_t runs = header->run_count * sizeof(sr_mod_code_run);
@@ -1057,7 +1067,8 @@ bool sr_mod_patch_bind(const void* blob, size_t bytes, uintptr_t host_base, uint
         for (uint32_t i = 0; i < map_cold_count; ++i) {
             const auto item = scoped_entry(i);
             Location member;
-            if (item.guard_offset < 12 || item.guard_offset % 4 || item.guard_cold_offset % 4 ||
+            if ((header->version < 5 && item.guard_offset < 12) ||
+                item.guard_offset % 4 || item.guard_cold_offset % 4 ||
                 item.guard_cold_offset <= item.guard_offset ||
                 !locate(item.guest,&member,false)) { map_header=nullptr; return false; }
             if (item.guard_offset != previous_guard) {
@@ -1172,11 +1183,9 @@ mf_result_v1 sr_mod_patch_resolve(const char* library, uint64_t offset, const vo
                 if (qualified==bound_guards.end() || qualified->offset!=entry.guard_offset) {
                     delete stored; return fail("region-guard-unbound",offset);
                 }
-                uint32_t prefix[3], tail=0;
-                std::memcpy(prefix,reinterpret_cast<void*>(guard-12),sizeof(prefix));
+                uint32_t tail=0;
                 if (qualified->relaxed) std::memcpy(&tail,reinterpret_cast<void*>(guard+4),4);
-                if ((prefix[0]&0x9f00001fu)!=0x9000000bu ||
-                    (prefix[1]&0xffc003ffu)!=0xf940016bu || prefix[2]!=0xb940016bu ||
+                if ((map_header->version < 5 && !legacy_guard_prefix(guard-12)) ||
                     (qualified->relaxed && tail!=qualified->tail)) {
                     delete stored; return fail("region-guard-changed",offset);
                 }

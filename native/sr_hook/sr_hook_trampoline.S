@@ -72,6 +72,7 @@ sr_hook_entry_common:
     /* Native hook arithmetic is private. Guest calls made by the hook have
        updated the context image; resume with that exact sticky state. */
     ldr w11, [x15, #SR_CTX_FPSCR]
+    SR_FPSCR_STATUS 11, 11, 12
     msr fpsr, x11
     ldr q4, [sp, #48]
     ldr q5, [sp, #64]
@@ -149,8 +150,12 @@ sr_hook_original_common:
     mrs x12, fpsr
     stp x13, x12, [sp, #192]
     ldr w14, [x15, #SR_CTX_FPSCR]
-    msr fpsr, x14
-    and w11, w14, #SR_FPSCR_FPCR_BITS
+    SR_FPSCR_STATUS 11, 14, 10
+    cmp x12, x11
+    b.eq 5f
+    msr fpsr, x11
+5:
+    SR_FPSCR_CONTROL 11, 14
     cmp x13, x11
     b.eq 6f
     msr fpcr, x11
@@ -231,6 +236,7 @@ sr_hook_leaf_template:
     blr x16
     ldr x15, [sp, #80]
     ldr w11, [x15, #SR_CTX_FPSCR]
+    SR_FPSCR_STATUS 11, 11, 12
     msr fpsr, x11
     ldr q4, [sp, #16]
     ldr q5, [sp, #32]
@@ -264,6 +270,7 @@ sr_hook_direct_template:
     blr x16
     SR_FP_STATUS_OBSERVE
     ldr w11, [x15, #SR_CTX_FPSCR]
+    SR_FPSCR_STATUS 11, 11, 12
     msr fpsr, x11
     ldp x29, x30, [sp], #16
     ret
@@ -286,6 +293,7 @@ sr_hook_direct_template_end:
     .p2align 3
 sr_hook_direct_original_template:
     ldr w11, [x15, #SR_CTX_FPSCR]
+    SR_FPSCR_STATUS 11, 11, 12
     msr fpsr, x11
     ldr x16, sr_hook_direct_original_literal
     br x16

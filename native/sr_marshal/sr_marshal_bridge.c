@@ -293,12 +293,9 @@ static int frame_stack_u32(struct sr_marshal_frame *frame, uint32_t word,
     return 0;
 }
 
-static uint32_t guest_initializer(struct sr_marshal_frame *frame, uint32_t guest) {
-    uint32_t *value;
-    if (frame_u32(frame, guest, 0, &value) != 0) return 0;
-    uint32_t result;
-    memcpy(&result, value, sizeof(result));
-    return result;
+static uint32_t *pthread_word(struct sr_marshal_frame *frame, uint32_t guest) {
+    if (!guest || (guest & 3) || !frame->window || !sr_rt_window_writable(guest, 4)) return NULL;
+    return (uint32_t *)(void *)(frame->window + guest);
 }
 
 static void pthread_result(struct sr_marshal_frame *frame, int status) {
@@ -683,19 +680,24 @@ static void syscall_result(struct sr_marshal_frame *frame, int64_t result,
         result = -1; host_errno = EOVERFLOW;
     }
     frame->result[0] = (uint32_t)result; frame->result[1] = 0;
-    if (frame->status == 0) sr_rt_marshal_sync_errno(frame, host_errno);
+    if (frame->status == 0 && result == -1) sr_rt_marshal_sync_errno(frame, host_errno);
 }
 
+static int libc_errno_begin(struct sr_marshal_frame *frame, int *saved);
+
 static void dispatch_sockaddr(struct sr_marshal_frame *frame, uint32_t operation) {
-    errno = 0;
+    int saved;
     if (operation == SR_MARSHAL_OP_BIND || operation == SR_MARSHAL_OP_CONNECT) {
         socklen_t length = (socklen_t)frame->core[2];
         void *address = guest_span(frame, frame->core[1], length, 0);
-        if (frame->status != 0) return;
+        if (frame->status != 0 || !libc_errno_begin(frame, &saved)) return;
         int result = operation == SR_MARSHAL_OP_BIND ?
             SR_HOST_CALL(bind)((int)frame->core[0], address, length) :
             SR_HOST_CALL(connect)((int)frame->core[0], address, length);
-        syscall_result(frame, result, sr_rt_capture_host_errno()); return;
+        int host_errno = sr_rt_capture_host_errno();
+        errno = saved;
+        syscall_result(frame, result, host_errno);
+        return;
     }
     if ((frame->core[1] == 0) != (frame->core[2] == 0)) {
         syscall_result(frame, -1, EFAULT); return;
@@ -710,6 +712,7 @@ static void dispatch_sockaddr(struct sr_marshal_frame *frame, uint32_t operation
         address = guest_span(frame, frame->core[1], length, 1);
         if (frame->status != 0) return;
     }
+    if (!libc_errno_begin(frame, &saved)) return;
     int result;
     if (operation == SR_MARSHAL_OP_ACCEPT)
         result = SR_HOST_CALL(accept)((int)frame->core[0], address, guest_length ? &length : NULL);
@@ -718,7 +721,8 @@ static void dispatch_sockaddr(struct sr_marshal_frame *frame, uint32_t operation
     else
         result = SR_HOST_CALL(getsockname)((int)frame->core[0], address, guest_length ? &length : NULL);
     int host_errno = sr_rt_capture_host_errno();
-    if (guest_length != NULL) {
+    errno = saved;
+    if (result != -1 && guest_length != NULL) {
         uint32_t raw_length = (uint32_t)length;
         memcpy(guest_length, &raw_length, sizeof(raw_length));
     }
@@ -751,9 +755,11 @@ static void dispatch_writev(struct sr_marshal_frame *frame) {
     uint32_t count = frame->core[2];
     struct iovec *vectors = marshal_iovecs(frame, frame->core[1], count, 0);
     if (frame->status != 0) return;
-    errno = 0;
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) { free(vectors); return; }
     ssize_t result = SR_HOST_CALL(writev)((int)frame->core[0], vectors, (int)count);
     int host_errno = sr_rt_capture_host_errno();
+    errno = saved;
     free(vectors); syscall_result(frame, result, host_errno);
 }
 
@@ -900,10 +906,16 @@ static void dispatch_message(struct sr_marshal_frame *frame, int receive) {
     message.msg_iov = vectors; message.msg_iovlen = input.vector_count;
     message.msg_control = host_control; message.msg_controllen = host_control_length;
     message.msg_flags = input.flags;
-    errno = 0;
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) {
+        free(host_control);
+        free(vectors);
+        return;
+    }
     ssize_t result = receive ? SR_HOST_CALL(recvmsg)((int)frame->core[0], &message, (int)frame->core[2]) :
                                SR_HOST_CALL(sendmsg)((int)frame->core[0], &message, (int)frame->core[2]);
     int host_errno = sr_rt_capture_host_errno();
+    errno = saved;
     if (receive && result >= 0) {
         if (message.msg_namelen > UINT32_MAX) {
             result = -1; host_errno = EOVERFLOW;
@@ -928,9 +940,12 @@ static void dispatch_poll(struct sr_marshal_frame *frame) {
     struct pollfd *descriptors = count == 0 ? NULL :
         guest_span(frame, frame->core[0], count * sizeof(*descriptors), 1);
     if (frame->status != 0) return;
-    errno = 0;
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) return;
     int result = SR_HOST_CALL(poll)(descriptors, count, (int)frame->core[2]);
-    syscall_result(frame, result, sr_rt_capture_host_errno());
+    int host_errno = sr_rt_capture_host_errno();
+    errno = saved;
+    syscall_result(frame, result, host_errno);
 }
 
 static void dispatch_qsort(struct sr_marshal_frame *frame) {
@@ -944,8 +959,9 @@ static void dispatch_qsort(struct sr_marshal_frame *frame) {
     frame->result[0] = 0; frame->result[1] = 0;
 }
 
-static FILE *resolve_file(struct sr_marshal_frame *frame, uint32_t guest) {
-    FILE *file = sr_rt_marshal_file_resolve(frame, guest);
+static FILE *resolve_file(struct sr_marshal_frame *frame, uint32_t guest,
+                          struct file_view **view) {
+    FILE *file = sr_marshal_file_resolve_view(frame, guest, view);
     if (file == NULL && frame->status == 0) fail(frame, SR_TRAP_HANDLE_INVALID);
     return file;
 }
@@ -958,45 +974,57 @@ static int buffer_product(struct sr_marshal_frame *frame, uint32_t left,
 }
 
 static void dispatch_fread_write(struct sr_marshal_frame *frame, int write) {
-    FILE *file = resolve_file(frame, frame->core[3]);
+    struct file_view *view;
+    FILE *file = resolve_file(frame, frame->core[3], &view);
     size_t bytes;
     if (file == NULL || buffer_product(frame, frame->core[1], frame->core[2], &bytes) != 0)
         return;
     void *buffer = bytes == 0 ? NULL : guest_span(frame, frame->core[0], bytes, !write);
     if (frame->status != 0) return;
-    errno = 0;
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) return;
     size_t result = write ? SR_HOST_CALL(fwrite)(buffer, frame->core[1], frame->core[2], file) :
                             SR_HOST_CALL(fread)(buffer, frame->core[1], frame->core[2], file);
     int host_errno = sr_rt_capture_host_errno();
-    if (result > UINT32_MAX) { result = UINT32_MAX; host_errno = EOVERFLOW; }
-    sr_rt_marshal_file_sync(frame, frame->core[3]);
+    errno = saved;
+    bool failed = result < frame->core[2] && ferror(file);
+    if (result > UINT32_MAX) { result = UINT32_MAX; host_errno = EOVERFLOW; failed = true; }
+    sr_marshal_file_refresh_view(frame, frame->core[3], view);
     frame->result[0] = (uint32_t)result; frame->result[1] = 0;
-    if (frame->status == 0) sr_rt_marshal_sync_errno(frame, host_errno);
+    if (frame->status == 0 && failed) sr_rt_marshal_sync_errno(frame, host_errno);
 }
 
 static void dispatch_fgets(struct sr_marshal_frame *frame) {
-    FILE *file = resolve_file(frame, frame->core[2]);
+    struct file_view *view;
+    FILE *file = resolve_file(frame, frame->core[2], &view);
     int capacity = (int)frame->core[1];
     char *buffer = capacity > 0 ? guest_span(frame, frame->core[0], (size_t)capacity, 1) : NULL;
     if (file == NULL || frame->status != 0) return;
-    errno = 0;
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) return;
     char *result = SR_HOST_CALL(fgets)(buffer, capacity, file);
     int host_errno = sr_rt_capture_host_errno();
-    sr_rt_marshal_file_sync(frame, frame->core[2]);
+    errno = saved;
+    sr_marshal_file_refresh_view(frame, frame->core[2], view);
     frame->result[0] = result != NULL ? frame->core[0] : 0; frame->result[1] = 0;
-    sr_rt_marshal_sync_errno(frame, host_errno);
+    if (frame->status == 0 && result == NULL && ferror(file))
+        sr_rt_marshal_sync_errno(frame, host_errno);
 }
 
 static void dispatch_setvbuf(struct sr_marshal_frame *frame) {
-    FILE *file = resolve_file(frame, frame->core[0]);
+    struct file_view *view;
+    FILE *file = resolve_file(frame, frame->core[0], &view);
     char *buffer = frame->core[1] == 0 ? NULL :
         guest_span(frame, frame->core[1], frame->core[3], 1);
     if (file == NULL || frame->status != 0) return;
-    errno = 0;
+    int saved;
+    if (!libc_errno_begin(frame, &saved)) return;
     int result = SR_HOST_CALL(setvbuf)(file, buffer, (int)frame->core[2], frame->core[3]);
     int host_errno = sr_rt_capture_host_errno();
-    sr_rt_marshal_file_sync(frame, frame->core[0]);
-    syscall_result(frame, result, host_errno);
+    errno = saved;
+    sr_marshal_file_refresh_view(frame, frame->core[0], view);
+    frame->result[0] = (uint32_t)result; frame->result[1] = 0;
+    if (frame->status == 0 && result != 0) sr_rt_marshal_sync_errno(frame, host_errno);
 }
 
 extern uint32_t sr_host_egl_get_configs(void *, void **, int32_t, int32_t *)
@@ -1270,7 +1298,8 @@ static void dispatch_stdio_owned(struct sr_marshal_frame *frame, uint32_t operat
     int saved = errno, seeded, result_errno;
     uint32_t size_at = 0, line_at = 0, flags = 0, initial_line = 0;
     char delimiters[3], *delimiter = NULL;
-    FILE *file = resolve_file(frame, frame->core[0]);
+    struct file_view *view;
+    FILE *file = resolve_file(frame, frame->core[0], &view);
     if (frame->status) { errno = saved; return; }
     if (operation != SR_MARSHAL_OP_FILENO) {
         size_at = frame->core[1];
@@ -1347,7 +1376,7 @@ static void dispatch_stdio_owned(struct sr_marshal_frame *frame, uint32_t operat
         if (line_at) (void)guest_span(frame, line_at, 4, 1);
         (void)guest_span(frame, error_at, 4, 1);
     }
-    if (!frame->status) sr_rt_marshal_file_sync(frame, frame->core[0]);
+    if (!frame->status) sr_marshal_file_refresh_view(frame, frame->core[0], view);
     if (!frame->status && host) {
         errno = result_errno;
         returned = operation == SR_MARSHAL_OP_FGETWLN ?
@@ -1964,16 +1993,13 @@ done:
 /* ARM Bionic stat is the 104-byte stat64 layout, even though off_t arguments
  * are signed32. Serialize actual native fields: the existing generic stat32
  * family describes an older wire view, not the native C struct on every host.
- * The legacy inode word intentionally contains only the low32 inode bits.
+ * The legacy inode and timestamp seconds use the low 32 bits.
  * Convert locally so overflow never publishes a partially converted object. */
 static int filesystem_stat_out(const struct stat *s, uint8_t output[SR_G32_STAT_SIZE]) {
     _Static_assert(sizeof(s->st_nlink) <= 4 && sizeof(s->st_uid) <= 4 &&
                    sizeof(s->st_gid) <= 4 && sizeof(s->st_mode) <= 4,
                    "AArch64 native stat scalar widths");
     if (s->st_blksize < 0 || (uint64_t)s->st_blksize > UINT32_MAX || s->st_blocks < 0 ||
-        s->st_atim.tv_sec < INT32_MIN || s->st_atim.tv_sec > INT32_MAX ||
-        s->st_mtim.tv_sec < INT32_MIN || s->st_mtim.tv_sec > INT32_MAX ||
-        s->st_ctim.tv_sec < INT32_MIN || s->st_ctim.tv_sec > INT32_MAX ||
         s->st_atim.tv_nsec < 0 || s->st_atim.tv_nsec > INT32_MAX ||
         s->st_mtim.tv_nsec < 0 || s->st_mtim.tv_nsec > INT32_MAX ||
         s->st_ctim.tv_nsec < 0 || s->st_ctim.tv_nsec > INT32_MAX) return EOVERFLOW;
@@ -2445,7 +2471,6 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
     if (frame == NULL) return;
     struct sr_hle_frame hle = hle_frame(frame);
     int status = 0;
-    uint32_t initializer;
     switch (operation) {
     case SR_MARSHAL_OP_COMPRESS:
     case SR_MARSHAL_OP_UNCOMPRESS:
@@ -2650,35 +2675,33 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
         status = sr_hle_attr_setdetachstate(frame->core[0], (int)frame->core[1]); break;
     case SR_MARSHAL_OP_PTHREAD_ATTR_SETSTACKSIZE:
         status = sr_hle_attr_setstacksize(frame->core[0], frame->core[1]); break;
-    case SR_MARSHAL_OP_PTHREAD_COND_BROADCAST:
-        initializer = guest_initializer(frame, frame->core[0]);
-        if (frame->status != 0) return;
-        status = sr_hle_cond_signal(frame->core[0], initializer, 1); break;
-    case SR_MARSHAL_OP_PTHREAD_COND_DESTROY:
-        status = sr_hle_cond_destroy(frame->core[0]); break;
     case SR_MARSHAL_OP_PTHREAD_COND_INIT:
-        status = sr_hle_cond_init(frame->core[0], frame->core[1]); break;
+    case SR_MARSHAL_OP_PTHREAD_COND_DESTROY:
     case SR_MARSHAL_OP_PTHREAD_COND_SIGNAL:
-        initializer = guest_initializer(frame, frame->core[0]);
-        if (frame->status != 0) return;
-        status = sr_hle_cond_signal(frame->core[0], initializer, 0); break;
-    case SR_MARSHAL_OP_PTHREAD_COND_TIMEDWAIT: {
-        uint32_t cond_init = guest_initializer(frame, frame->core[0]);
-        uint32_t mutex_init = guest_initializer(frame, frame->core[1]);
-        struct timespec deadline;
-        if (frame->status != 0 ||
-            sr_hle_timespec_to_host(&hle, frame->core[2], &deadline) != 0) {
-            hle_commit(frame, &hle); return;
-        }
-        status = sr_hle_cond_wait(frame->core[0], cond_init, frame->core[1],
-                                  mutex_init, &deadline); break;
+    case SR_MARSHAL_OP_PTHREAD_COND_BROADCAST: {
+        uint32_t *word = pthread_word(frame, frame->core[0]);
+        enum sr_hle_cond_action action =
+            operation == SR_MARSHAL_OP_PTHREAD_COND_INIT ? SR_HLE_COND_INIT :
+            operation == SR_MARSHAL_OP_PTHREAD_COND_DESTROY ? SR_HLE_COND_DESTROY :
+            operation == SR_MARSHAL_OP_PTHREAD_COND_SIGNAL ? SR_HLE_COND_SIGNAL :
+            SR_HLE_COND_BROADCAST;
+        status = word ? sr_hle_cond_word(frame->core[0], word, action, frame->core[1]) : EINVAL;
+        break;
     }
+    case SR_MARSHAL_OP_PTHREAD_COND_TIMEDWAIT:
     case SR_MARSHAL_OP_PTHREAD_COND_WAIT: {
-        uint32_t cond_init = guest_initializer(frame, frame->core[0]);
-        uint32_t mutex_init = guest_initializer(frame, frame->core[1]);
-        if (frame->status != 0) return;
-        status = sr_hle_cond_wait(frame->core[0], cond_init, frame->core[1],
-                                  mutex_init, NULL); break;
+        uint32_t *cond = pthread_word(frame, frame->core[0]);
+        uint32_t *mutex = pthread_word(frame, frame->core[1]);
+        if (!cond || !mutex) { status = EINVAL; break; }
+        struct timespec deadline, *when = NULL;
+        if (operation == SR_MARSHAL_OP_PTHREAD_COND_TIMEDWAIT) {
+            if (sr_hle_timespec_to_host(&hle, frame->core[2], &deadline) != 0) {
+                hle_commit(frame, &hle); return;
+            }
+            when = &deadline;
+        }
+        status = sr_hle_cond_wait_words(frame->core[0], cond, frame->core[1], mutex, when);
+        break;
     }
     case SR_MARSHAL_OP_PTHREAD_GETSPECIFIC:
         frame->result[0] = sr_hle_pthread_getspecific(frame->core[0]);
@@ -2724,21 +2747,21 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
         status = sr_hle_pthread_key_delete(frame->core[0]); break;
     case SR_MARSHAL_OP_PTHREAD_KILL:
         status = sr_hle_pthread_kill(frame->core[0], (int)frame->core[1]); break;
-    case SR_MARSHAL_OP_PTHREAD_MUTEX_DESTROY:
-        status = sr_hle_mutex_destroy(frame->core[0]); break;
     case SR_MARSHAL_OP_PTHREAD_MUTEX_INIT:
-        status = sr_hle_mutex_init(frame->core[0], frame->core[1]); break;
+    case SR_MARSHAL_OP_PTHREAD_MUTEX_DESTROY:
     case SR_MARSHAL_OP_PTHREAD_MUTEX_LOCK:
     case SR_MARSHAL_OP_PTHREAD_MUTEX_TRYLOCK:
-    case SR_MARSHAL_OP_PTHREAD_MUTEX_UNLOCK:
-        initializer = guest_initializer(frame, frame->core[0]);
-        if (frame->status != 0) return;
-        status = operation == SR_MARSHAL_OP_PTHREAD_MUTEX_LOCK ?
-            sr_hle_mutex_lock(frame->core[0], initializer) :
-            operation == SR_MARSHAL_OP_PTHREAD_MUTEX_TRYLOCK ?
-            sr_hle_mutex_trylock(frame->core[0], initializer) :
-            sr_hle_mutex_unlock(frame->core[0], initializer);
+    case SR_MARSHAL_OP_PTHREAD_MUTEX_UNLOCK: {
+        uint32_t *word = pthread_word(frame, frame->core[0]);
+        enum sr_hle_mutex_action action =
+            operation == SR_MARSHAL_OP_PTHREAD_MUTEX_INIT ? SR_HLE_MUTEX_INIT :
+            operation == SR_MARSHAL_OP_PTHREAD_MUTEX_DESTROY ? SR_HLE_MUTEX_DESTROY :
+            operation == SR_MARSHAL_OP_PTHREAD_MUTEX_LOCK ? SR_HLE_MUTEX_LOCK :
+            operation == SR_MARSHAL_OP_PTHREAD_MUTEX_TRYLOCK ? SR_HLE_MUTEX_TRYLOCK :
+            SR_HLE_MUTEX_UNLOCK;
+        status = word ? sr_hle_mutex_word(frame->core[0], word, action, frame->core[1]) : EINVAL;
         break;
+    }
     case SR_MARSHAL_OP_PTHREAD_MUTEXATTR_INIT:
         status = sr_hle_mutexattr_init(frame->core[0]); break;
     case SR_MARSHAL_OP_PTHREAD_MUTEXATTR_DESTROY: {
@@ -2761,8 +2784,11 @@ static void marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation)
     }
     case SR_MARSHAL_OP_PTHREAD_MUTEXATTR_SETTYPE:
         status = sr_hle_mutexattr_settype(frame->core[0], (int)frame->core[1]); break;
-    case SR_MARSHAL_OP_PTHREAD_ONCE:
-        status = sr_hle_once(frame->core[0], frame->core[1]); break;
+    case SR_MARSHAL_OP_PTHREAD_ONCE: {
+        uint32_t *word = pthread_word(frame, frame->core[0]);
+        status = word ? sr_hle_once_word(frame->core[0], word, frame->core[1]) : EINVAL;
+        break;
+    }
     case SR_MARSHAL_OP_PTHREAD_SETSPECIFIC:
         status = sr_hle_pthread_setspecific(frame->core[0], frame->core[1]); break;
     case SR_MARSHAL_OP_POLL:
@@ -2885,37 +2911,65 @@ void sr_rt_marshal_dispatch(struct sr_marshal_frame *frame, uint32_t operation) 
     sr_rt_marshal_dispatch_import(frame, operation, NULL);
 }
 
-static int call_alooper(unsigned slot, int descriptor, int events) {
-    struct callback_slot value;
-    pthread_mutex_lock(&callback_lock); value = callback_slots[slot];
-    pthread_mutex_unlock(&callback_lock);
+static void callback_failed(const char *kind, uint32_t target, int status) {
+    sr_rt_log(SR_LOG_ERROR, "%s callback failed: target=0x%08x status=%d", kind, target, status);
+    abort();
+}
+
+static void dispatch_callback(const char *kind, struct sr_guest_call *call) {
+    int status = sr_rt_call_guest(call);
+    if (status != SR_CALL_OK) callback_failed(kind, call->target, status);
+}
+
+static int call_alooper(struct callback_slot value, int descriptor, int events) {
     struct sr_guest_call call = {
         .target = value.target,
         .arguments = {(uint32_t)descriptor, (uint32_t)events, value.data},
     };
-    return sr_rt_call_guest(&call) == SR_CALL_OK ? (int)call.result[0] : 0;
+    dispatch_callback("ALooper", &call);
+    return (int)call.result[0];
 }
 
-static void call_storage(unsigned slot, const char *path, int state) {
+static struct callback_slot legacy_callback(unsigned slot) {
     struct callback_slot value;
     pthread_mutex_lock(&callback_lock); value = callback_slots[slot];
     pthread_mutex_unlock(&callback_lock);
+    return value;
+}
+
+static void call_storage(struct callback_slot value, const char *path, int state) {
     struct sr_marshal_frame frame = {.window = sr_rt_window_base(),
                                      .context = sr_rt_thread_context_current()};
     uint32_t guest_path = path != NULL ? stage_string(&frame, path, 0) : 0;
-    if (frame.status != 0) return;
+    if (frame.status != 0) callback_failed("storage path", value.target, (int)frame.status);
     struct sr_guest_call call = {
         .target = value.target,
         .arguments = {guest_path, (uint32_t)state, value.data},
     };
-    (void)sr_rt_call_guest(&call);
+    dispatch_callback("storage", &call);
+}
+
+/* The Android APIs return this opaque value verbatim to the callback.
+   The guest code address and user data fit in one host word. */
+static struct callback_slot unpack_callback(void *data) {
+    _Static_assert(sizeof(uintptr_t) == 8, "callback data requires a 64-bit host");
+    uint64_t packed = (uintptr_t)data;
+    return (struct callback_slot){.target = (uint32_t)(packed >> 32), .data = (uint32_t)packed};
+}
+
+static int alooper_callback(int descriptor, int events, void *data) {
+    return call_alooper(unpack_callback(data), descriptor, events);
+}
+
+static void storage_callback(const char *path, int state, void *data) {
+    call_storage(unpack_callback(data), path, state);
 }
 
 #define CALLBACK_SLOT(n) \
     static int alooper_##n(int descriptor, int events, void *data) \
-        { (void)data; return call_alooper(n, descriptor, events); } \
+        { (void)data; return call_alooper(legacy_callback(n), descriptor, events); } \
     static void storage_##n(const char *path, int state, void *data) \
-        { (void)data; call_storage(n, path, state); }
+        { (void)data; call_storage(legacy_callback(n), path, state); }
 CALLBACK_SLOT(0) CALLBACK_SLOT(1) CALLBACK_SLOT(2) CALLBACK_SLOT(3)
 CALLBACK_SLOT(4) CALLBACK_SLOT(5) CALLBACK_SLOT(6) CALLBACK_SLOT(7)
 CALLBACK_SLOT(8) CALLBACK_SLOT(9) CALLBACK_SLOT(10) CALLBACK_SLOT(11)
@@ -2934,12 +2988,13 @@ static int qsort_callback(const void *left, const void *right) {
     uint8_t *base = sr_rt_window_base();
     uintptr_t a = (uintptr_t)left, b = (uintptr_t)right, low = (uintptr_t)base;
     if (qsort_target == 0 || a < low || b < low || a - low > UINT32_MAX ||
-        b - low > UINT32_MAX) return 0;
+        b - low > UINT32_MAX) callback_failed("qsort", qsort_target, SR_CALL_INDIRECT_MISS);
     struct sr_guest_call call = {
         .target = qsort_target,
         .arguments = {(uint32_t)(a - low), (uint32_t)(b - low)},
     };
-    return sr_rt_call_guest(&call) == SR_CALL_OK ? (int)call.result[0] : 0;
+    dispatch_callback("qsort", &call);
+    return (int)call.result[0];
 }
 
 void *sr_rt_marshal_callback_bind(struct sr_marshal_frame *frame,
@@ -2950,6 +3005,10 @@ void *sr_rt_marshal_callback_bind(struct sr_marshal_frame *frame,
         qsort_target = target;
         return (void *)(uintptr_t)qsort_callback;
     }
+    if (kind == (SR_CALLBACK_ALOOPER | SR_CALLBACK_PACKED_DATA))
+        return (void *)(uintptr_t)alooper_callback;
+    if (kind == (SR_CALLBACK_STORAGE | SR_CALLBACK_PACKED_DATA))
+        return (void *)(uintptr_t)storage_callback;
     if (kind != SR_CALLBACK_ALOOPER && kind != SR_CALLBACK_STORAGE) {
         fail(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return NULL;
     }

@@ -174,5 +174,38 @@ int main() {
     commit(0x1004,2);
     commit(0x1010,3);
     assert(host[416/4]==jump(416,1600) && sr_rt_region_cache_enabled==1);
+
+    // SRCM v5: the first host word is a patchable NOP. Allow both outlined
+    // and interleaved cold bodies in the same map.
+    constexpr uint32_t nop=0xd503201f;
+    for (unsigned i=0;i<1024;++i) host[i]=nop;
+    outlined.header.version=5;
+    const uint32_t single_cold[] = {
+        0x1004,1536,1568,148,1536, 0x1008,1568,1600,148,1536,
+        0x100c,468,532,404,468, 0x1010,596,660,404,468,
+    };
+    std::memcpy(outlined.cold,single_cold,sizeof(single_cold));
+    assert(outlined_bind());
+    outlined.cold[3]=152; // An interior NOP cannot be a guard.
+    assert(!outlined_bind());
+    outlined.cold[3]=148;
+    outlined.cold[9]=1568; // Every member must name the entry's cold PC.
+    assert(!outlined_bind());
+    outlined.cold[9]=1536;
+    host[148/4]=jump(148,1536);
+    assert(!outlined_bind()); // Require a pristine guard at bind time.
+    host[148/4]=nop;
+    assert(outlined_bind());
+    for (unsigned at=0x1004;at<=0x1018;at+=4) std::memcpy(window+at,&expected,4);
+    host[148/4]=jump(148,1568);
+    assert(sr_mod_patch_resolve("game",0x1008,&expected,&replacement,4,&plan)!=MF_OK);
+    assert(host[1568/4]==nop);
+    host[148/4]=nop;
+    commit(0x1008,3);
+    assert(host[148/4]==jump(148,1536) && host[152/4]==nop && host[404/4]==nop);
+    assert(host[1568/4]!=nop && host[276/4]==nop);
+    commit(0x1004,2);
+    commit(0x1010,3);
+    assert(host[404/4]==jump(404,468) && host[408/4]==nop && host[596/4]!=nop);
     assert(!munmap(host,4096));
 }
