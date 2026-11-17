@@ -17,6 +17,16 @@ uint64_t sr_w0_fnv1a(const void *data, uint64_t size) {
     return hash;
 }
 
+SR_W0_EXPORT const unsigned char *glGetString(GLenum name) {
+    if (name == 0x1f02) return (const unsigned char *)"OpenGL ES 2.0 W0";
+    if (name == 0x1f03) return (const unsigned char *)"";
+    return 0;
+}
+
+SR_W0_EXPORT void glGetIntegerv(GLenum name, GLint *value) {
+    if (name == 0x0cf5) *value = 4; /* GL_UNPACK_ALIGNMENT */
+}
+
 static uint32_t pixel_bytes(GLenum format, GLenum type) {
     if (type == SR_W0_GL_UNSIGNED_SHORT_5_6_5)
         return format == SR_W0_GL_RGB ? 2u : 0u;

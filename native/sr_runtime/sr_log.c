@@ -13,7 +13,11 @@
 
 #define SR_LOG_TAG "armport-sr"
 
+#if !defined(__ANDROID__) || defined(SR_ENABLE_LIVE_LOG)
 static atomic_int sr_log_level = SR_LOG_INFO;
+#else
+static atomic_int sr_log_level = SR_LOG_WARN;
+#endif
 
 void sr_log_set_level(int level) {
     if (level < SR_LOG_ERROR) level = SR_LOG_ERROR;

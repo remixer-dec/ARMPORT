@@ -21,7 +21,7 @@ enum sr_initializer_state {
 static struct {
     pthread_mutex_t lock;
     pthread_cond_t condition;
-    enum sr_initializer_state state[SR_RUNTIME_MAX_LIBRARIES];
+    _Atomic enum sr_initializer_state state[SR_RUNTIME_MAX_LIBRARIES];
     pthread_t owner[SR_RUNTIME_MAX_LIBRARIES];
     int result[SR_RUNTIME_MAX_LIBRARIES];
 } sr_initializers = {
@@ -310,7 +310,9 @@ int sr_rt_register(const struct sr_runtime_tables *tables) {
         if (result == 0) {
             sr_trap_install();
             atomic_store_explicit(&sr_state.initialized, 1, memory_order_release);
+#ifdef SR_ENABLE_LIVE_LOG
             sr_live_start();
+#endif
         }
     }
     if (result == 0) {
@@ -384,6 +386,8 @@ static int sr_run_guest_initializers(const struct sr_runtime_tables *tables,
     if (!atomic_load_explicit(&sr_state.initialized, memory_order_acquire)) return EINVAL;
     const int slot = sr_registration_index(tables);
     if (slot < 0) return EINVAL;
+    if (atomic_load_explicit(&sr_initializers.state[slot], memory_order_acquire) ==
+        SR_INITIALIZERS_DONE) return sr_initializers.result[slot];
     pthread_mutex_lock(&sr_initializers.lock);
     if (sr_initializers.state[slot] == SR_INITIALIZERS_RUNNING &&
         pthread_equal(sr_initializers.owner[slot], pthread_self())) {
@@ -398,7 +402,7 @@ static int sr_run_guest_initializers(const struct sr_runtime_tables *tables,
         pthread_mutex_unlock(&sr_initializers.lock);
         return result;
     }
-    sr_initializers.state[slot] = SR_INITIALIZERS_RUNNING;
+    atomic_store_explicit(&sr_initializers.state[slot], SR_INITIALIZERS_RUNNING, memory_order_release);
     sr_initializers.owner[slot] = pthread_self();
     pthread_mutex_unlock(&sr_initializers.lock);
 
@@ -424,8 +428,9 @@ static int sr_run_guest_initializers(const struct sr_runtime_tables *tables,
 
     pthread_mutex_lock(&sr_initializers.lock);
     sr_initializers.result[slot] = result;
-    sr_initializers.state[slot] = result == EAGAIN ? SR_INITIALIZERS_NOT_STARTED :
-                                                    SR_INITIALIZERS_DONE;
+    atomic_store_explicit(&sr_initializers.state[slot],
+                          result == EAGAIN ? SR_INITIALIZERS_NOT_STARTED : SR_INITIALIZERS_DONE,
+                          memory_order_release);
     pthread_cond_broadcast(&sr_initializers.condition);
     pthread_mutex_unlock(&sr_initializers.lock);
     return result;
@@ -460,7 +465,7 @@ int sr_call_guest(struct sr_guest_call *call) {
         // entry does (sr_rt_enter): a mod host may call in before the first entry.
         const int slot = sr_registration_index(tables);
         if (slot >= 0 &&
-            __atomic_load_n(&sr_initializers.state[slot], __ATOMIC_ACQUIRE) != SR_INITIALIZERS_DONE &&
+            atomic_load_explicit(&sr_initializers.state[slot], memory_order_acquire) != SR_INITIALIZERS_DONE &&
             sr_run_guest_initializers(tables, false) != 0) {
             return SR_CALL_NO_CONTEXT;
         }
@@ -469,7 +474,7 @@ int sr_call_guest(struct sr_guest_call *call) {
         host = sr_dispatch_host(tables, entry);
         // An initializer's own nested calls stay unbound until the library is done.
         if (slot < 0 ||
-            __atomic_load_n(&sr_initializers.state[slot], __ATOMIC_ACQUIRE) == SR_INITIALIZERS_DONE) {
+            atomic_load_explicit(&sr_initializers.state[slot], memory_order_acquire) == SR_INITIALIZERS_DONE) {
             sr_call_bind(call->target, tables, entry);
         }
     }

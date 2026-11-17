@@ -30,6 +30,12 @@
 #define SR_TLS_SLOT_THREAD 1U
 #define SR_TLS_SLOT_ERRNO 2U
 
+/* Keep libc's stack_t out of the published translator context layout. */
+struct sr_owned_thread_context {
+    struct sr_thread_context context;
+    stack_t previous_signal_stack;
+};
+
 static struct {
     pthread_mutex_t lock;
     pthread_key_t key;
@@ -147,7 +153,8 @@ static void sr_signal_stack_install(struct sr_thread_context *context) {
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (stack == MAP_FAILED) return;
     stack_t alternate = {.ss_sp = stack, .ss_size = SR_SIGNAL_STACK_BYTES, .ss_flags = 0};
-    if (sigaltstack(&alternate, NULL) != 0) {
+    struct sr_owned_thread_context *owner = (struct sr_owned_thread_context *)context;
+    if (sigaltstack(&alternate, &owner->previous_signal_stack) != 0) {
         munmap(stack, SR_SIGNAL_STACK_BYTES);
         return;
     }
@@ -157,10 +164,11 @@ static void sr_signal_stack_install(struct sr_thread_context *context) {
 static void sr_signal_stack_remove(struct sr_thread_context *context) {
     if (context->signal_stack == 0) return;
     stack_t current;
-    if (sigaltstack(NULL, &current) == 0 &&
+    if (sigaltstack(NULL, &current) != 0) return;
+    if (!(current.ss_flags & SS_DISABLE) &&
         (uintptr_t)current.ss_sp == (uintptr_t)context->signal_stack) {
-        stack_t disable = {.ss_sp = NULL, .ss_size = 0, .ss_flags = SS_DISABLE};
-        sigaltstack(&disable, NULL);
+        struct sr_owned_thread_context *owner = (struct sr_owned_thread_context *)context;
+        if (sigaltstack(&owner->previous_signal_stack, NULL) != 0) return;
     }
     munmap((void *)(uintptr_t)context->signal_stack, SR_SIGNAL_STACK_BYTES);
     context->signal_stack = 0;
@@ -181,12 +189,13 @@ struct sr_thread_context *sr_thread_context_create(uint32_t stack_bytes) {
         errno = ENOMEM;
         return NULL;
     }
-    struct sr_thread_context *context = NULL;
-    if (posix_memalign((void **)&context, 64, sizeof(*context)) != 0) {
+    struct sr_owned_thread_context *owner = NULL;
+    if (posix_memalign((void **)&owner, 64, sizeof(*owner)) != 0) {
         errno = ENOMEM;
         return NULL;
     }
-    memset(context, 0, sizeof(*context));
+    memset(owner, 0, sizeof(*owner));
+    struct sr_thread_context *context = &owner->context;
     pthread_mutex_lock(&sr_threads.lock);
     const int64_t first = sr_granules_find((uint32_t)granules + 1U);
     uint32_t slot = SR_MAX_CONTEXTS;

@@ -159,6 +159,27 @@ int sr_generate_vector_batch_v1(
     return 0;
 }
 
+/* Index axis word: shift kind [2:0], amount [8:3], subtract [9], post-index [10]. */
+static int sr_index_axis_offset(uint32_t spec, uint32_t index, uint32_t *offset) {
+    const uint32_t kind = spec & 7U;
+    const uint32_t amount = (spec >> 3) & 63U;
+    if (spec > UINT32_C(0x7ff) || kind > 4U ||
+        (kind == 0U && amount != 0U) ||
+        ((kind == 1U || kind == 4U) && amount >= 32U) ||
+        ((kind == 2U || kind == 3U) && (amount == 0U || amount > 32U))) return -1;
+    uint32_t result = index;
+    if (kind == 1U) result = index << amount;
+    else if (kind == 2U) result = amount == 32U ? 0U : index >> amount;
+    else if (kind == 3U) {
+        const uint32_t sign = 0U - (index >> 31);
+        result = amount == 32U ? sign : (index >> amount) | (sign << (32U - amount));
+    } else if (kind == 4U && amount != 0U) {
+        result = (index >> amount) | (index << (32U - amount));
+    }
+    *offset = (spec & UINT32_C(0x200)) ? 0U - result : result;
+    return 0;
+}
+
 int sr_apply_memory_vector_profile_v1(
     uint32_t profile_kind,
     uint32_t base_register,
@@ -172,13 +193,26 @@ int sr_apply_memory_vector_profile_v1(
         UINT32_C(0x28002002), UINT32_C(0x28002003),
         UINT32_C(0x28002ff8), UINT32_C(0x28002ffc),
     };
-    if (state == NULL || (profile_kind < 1U || profile_kind > 3U) ||
+    static const uint32_t index_axis[] = {
+        1U, UINT32_MAX, UINT32_C(0x80000000), UINT32_C(0x7fffffff),
+        0U, UINT32_C(0x80000001), UINT32_C(0x55555555), UINT32_MAX,
+    };
+    const int indexed = profile_kind == SR_MEMORY_PROFILE_INDEX_AXIS;
+    if (state == NULL || (!indexed && (profile_kind < 1U || profile_kind > 3U)) ||
         (profile_kind == 3U ? base_register != UINT32_MAX : base_register >= 15U) ||
         (index_register != UINT32_MAX && index_register >= 15U) ||
         index_value > UINT32_C(0x0000ffff) ||
         (minimum_alignment != 1U && minimum_alignment != 2U &&
          minimum_alignment != 4U && minimum_alignment != 8U &&
          minimum_alignment != 16U)) return -1;
+    uint32_t offset = 0;
+    if (indexed) {
+        if (base_register >= 13U || index_register >= 13U || base_register == index_register) return -1;
+        const uint32_t index = index_axis[vector_index % 8U];
+        if (sr_index_axis_offset(index_value, index, &offset) != 0) return -1;
+        if (index_value & UINT32_C(0x400)) offset = 0; /* Post-index accesses the original base. */
+        index_value = index;
+    }
 
     if (profile_kind == 3U) {
         if (index_register == UINT32_MAX) return -1;
@@ -209,8 +243,10 @@ int sr_apply_memory_vector_profile_v1(
         state->core[base_register] = mapped_bases[selected];
     }
     if (index_register != UINT32_MAX) state->core[index_register] = index_value;
+    const uint32_t access_base = state->core[base_register];
+    state->core[base_register] -= offset;
     if (state->exclusive_valid != 0U) {
-        const uint32_t address = state->core[base_register];
+        const uint32_t address = access_base;
         const uint32_t offset = address & UINT32_C(0x0fff);
         const uint32_t page_seed = address >> 12U;
         uint32_t value = 0U;

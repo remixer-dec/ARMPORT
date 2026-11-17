@@ -6,6 +6,7 @@
 #include "../sr_form_exec/sr_exec_abi.h"
 
 #define SR_VECTOR_GENERATOR_VERSION UINT32_C(7)
+#define SR_MEMORY_PROFILE_INDEX_AXIS UINT32_C(7)
 #define SR_FUNCTION_VECTOR_GENERATOR_VERSION UINT32_C(2)
 
 /* Additive input fixture, not a new callee or execution oracle. Flags-zero

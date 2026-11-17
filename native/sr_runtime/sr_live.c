@@ -4,7 +4,7 @@
 #include <pthread.h>
 #include <time.h>
 
-#if defined(__ANDROID__) || defined(SR_LIVE_TEST)
+#if (defined(__ANDROID__) && defined(SR_ENABLE_LIVE_LOG)) || defined(SR_LIVE_TEST)
 #define SR_LIVE_SURFACES 32
 struct sr_live_surface {
     uint32_t display, surface;
