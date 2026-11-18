@@ -6,7 +6,6 @@ never undercharge it. Existing accepted cache names/bytes remain unchanged.
 """
 from __future__ import annotations
 
-import fcntl
 import gzip
 import hashlib
 import json
@@ -19,7 +18,8 @@ import tempfile
 import zlib
 
 from .errors import InputError
-from .io import stable_digest
+from .io import atomic_bytes_once, stable_digest
+from .locks import acquire_lock
 
 MIB = 1024**2
 _FRAME = struct.Struct('<8s32s')
@@ -53,13 +53,15 @@ def read_cache_bytes(path: Path) -> bytes:
 
 
 class BoundedWorkCache:
-    def __init__(self, root: Path, *, max_bytes: int | None = None, reserve_bytes: int = 1024*MIB):
+    def __init__(self, root: Path, *, max_bytes: int | None = None,
+                 reserve_bytes: int = 1024*MIB, disk_usage=None):
         if (max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0)
                 or type(reserve_bytes) is not int or reserve_bytes < 0):
             raise InputError('SR_WORK_CACHE: invalid storage budget')
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_bytes, self.reserve_bytes = max_bytes, reserve_bytes
+        self.disk_usage = disk_usage
         self.writes = self.skipped = self.hits = 0
         self.raw_bytes = self.stored_bytes = 0
         with self._locked():
@@ -69,13 +71,7 @@ class BoundedWorkCache:
                 self._write_budget(used)
 
     def _locked(self):
-        from contextlib import contextmanager
-        @contextmanager
-        def locked():
-            with (self.root/'.budget.lock').open('ab') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                yield
-        return locked()
+        return acquire_lock(self.root / '.budget.lock')
 
     def _used(self):
         try:
@@ -104,7 +100,6 @@ class BoundedWorkCache:
                 os.unlink(temporary)
 
     def publish(self, path: Path, data: bytes) -> str:
-        from .sr_verify_fn import _atomic_bytes_once
         path = path.resolve()
         relative = path.relative_to(self.root)
         if len(relative.parts) != 3 or relative.parts[0] not in ('accepted','validated-work','prepared-index'):
@@ -121,12 +116,12 @@ class BoundedWorkCache:
             used = self._used()
             # Headroom includes temporary publication bytes and metadata margin.
             if (self.max_bytes is not None and used+charge > self.max_bytes or
-                shutil.disk_usage(self.root).free < self.reserve_bytes+charge+MIB):
+                (self.disk_usage or shutil.disk_usage)(self.root).free < self.reserve_bytes+charge+MIB):
                 self.skipped += 1
                 return 'budget'
             self._write_budget(used+charge)  # Durable reservation before creating artifact bytes.
             try:
-                published = _atomic_bytes_once(path,data)
+                published = atomic_bytes_once(path,data)
             except BaseException:
                 # Keep a conservative charge if a partially published file exists.
                 if not path.exists():

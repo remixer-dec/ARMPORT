@@ -32,6 +32,16 @@ def _buffers(records: Sequence[Mapping[str, Any]]) -> dict[BufferKey, Mapping[st
             for r in records for b in r["buffers"]}
 
 
+def required_payload_keys(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]]) -> set[BufferKey]:
+    expected = {(r["thread"], r["sequence"], b["argument"], "post")
+                for r in records for b in r["buffers"] if b["phase"] == "post"}
+    if plan.get("replay_capture", {}).get("pre_format_payloads") is True:
+        formats = {m["symbol"]: m["variadic"]["format_argument"] for m in plan["imports"] if m.get("variadic")}
+        expected.update((r["thread"], r["sequence"], formats[r["name"]], "pre")
+                        for r in records if r["kind"] == "call" and r["name"] in formats)
+    return expected
+
+
 def _validate(data: Mapping[BufferKey, bytes], records: Sequence[Mapping[str, Any]]) -> None:
     expected = _buffers(records)
     total = 0
@@ -104,7 +114,7 @@ def load_payloads(path: Path, plan: Mapping[str, Any], trace_id: str,
 
 
 def materialize_payloads(raw: Path, plan: Mapping[str, Any], trace: Path, output: Path) -> dict[str, Any]:
-    """Accept only a bounded, finalized stream with exact post-buffer coverage.
+    """Accept only a bounded, finalized stream with exact required buffer coverage.
 
     Raw bytes and E1 are paired by existing buffer digests/coordinates. The output
     uses the existing complete-artifact trace binding, without nested identities.
@@ -142,13 +152,8 @@ def materialize_payloads(raw: Path, plan: Mapping[str, Any], trace: Path, output
             if len(value) != length:
                 raise TraceError("SR_E2_PAYLOAD_CAPTURE: truncated native bytes")
             data[key] = value
-    expected = {key for key in _buffers(records) if key[3] == "post"}
-    if plan.get('replay_capture', {}).get('pre_format_payloads') is True:
-        formats = {m['symbol']: m['variadic']['format_argument'] for m in plan['imports'] if m.get('variadic')}
-        expected.update((r['thread'], r['sequence'], formats[r['name']], 'pre')
-                        for r in records if r['name'] in formats)
-    if set(data) != expected:
-        raise TraceError("SR_E2_PAYLOAD_CAPTURE: native post-buffer coverage incomplete/orphaned")
+    if data.keys() != required_payload_keys(plan, records):
+        raise TraceError("SR_E2_PAYLOAD_CAPTURE: native payload coverage incomplete/orphaned")
     _validate(data, records)
     write_payloads(output, plan, trace, data)
     return {"decision": "PASS", "buffers": len(data), "bytes": total}

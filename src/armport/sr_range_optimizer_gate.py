@@ -12,6 +12,7 @@ from elftools.elf.elffile import ELFFile
 from .errors import InputError
 from .io import read_json, write_json
 from .sr_function import validate_range_optimizer_size_scope
+from .sr_range_optimizer import read_range_optimizer_report
 
 
 MBEXP_BASELINE_TEXT_BYTES: Final = 18_173_552
@@ -110,7 +111,7 @@ def run_range_optimizer_emission_gate(
             comparison["first_difference"] = comparison["first_difference"] or (
                 f"{path.name}/emit-summary.json"
             )
-        range_optimizer = summary.get("peephole", {})
+        range_optimizer = read_range_optimizer_report(summary, {})
         instructions = range_optimizer.get("instructions", {})
         top = range_optimizer.get("top_five_gate", {})
         size = _object_text_size(path)

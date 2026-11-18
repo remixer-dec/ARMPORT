@@ -9,11 +9,15 @@ the default generator remains a fail-closed trap.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from .errors import InputError
-from .sr_contract import SR_CONTRACT_ID, get_sr_contract, validate_sr_contract
+from .sr_decode import Decoded, UnsupportedEncoding, decode
+from .sr_host_ir import HostOp, parse_line, print_op
+from .sr_contract import (
+    GUEST_CORE_INDEX, HOST_W_TO_GUEST, SR_CONTRACT_ID, get_sr_contract, validate_sr_contract,
+)
 
 
 SR_TEMPLATE_SCHEMA_VERSION = 1
@@ -36,6 +40,39 @@ _CONTROL_KINDS = frozenset(
 _MEMORY_EFFECTS = frozenset(
     {"none", "read", "write", "read_write", "barrier", "exclusive"}
 )
+
+
+_GUEST_EFFECT_NAMES = frozenset({
+    *(f"r{i}" for i in range(16)),
+    *(f"{kind}{i}" for kind, count in (("s", 32), ("d", 32), ("q", 16)) for i in range(count)),
+    "nzcv", "fpscr", "q", "ge", "memory",
+})
+_EFFECT_ALIASES = {
+    **{name: (f"r{index}",) for name, index in GUEST_CORE_INDEX.items()},
+    **{name: (guest,) for host, guest in HOST_W_TO_GUEST.items()
+       for name in (host, "x" + host[1:])},
+    "apsr_nzcv": ("nzcv",),
+    "apsr": ("nzcv", "q", "ge"),
+    "cpsr": ("nzcv", "q", "ge"),
+}
+_PRIVATE_EFFECT_NAMES = frozenset({
+    name for host in _FROZEN_CONTRACT["register_map"]["integer_scratch"]
+    for name in (host, "w" + host[1:])
+}) | {"wzr", "xzr"}
+
+
+def _guest_effects(effects: frozenset[str]) -> frozenset[str]:
+    if effects <= _GUEST_EFFECT_NAMES:
+        return effects
+    normalized = set()
+    for name in effects:
+        if name in _GUEST_EFFECT_NAMES:
+            normalized.add(name)
+        elif name in _EFFECT_ALIASES:
+            normalized.update(_EFFECT_ALIASES[name])
+        elif name not in _PRIVATE_EFFECT_NAMES:
+            raise InputError(f"SR_TEMPLATE_EFFECT: unknown register effect {name!r}")
+    return frozenset(normalized)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,11 +127,28 @@ class TemplateContext:
     instance_id: int
     contract: Mapping[str, Any]
     guest_pc: int = 0
-    guest_flags_live: bool = True
     resolved_targets: tuple[int, ...] = ()
     # NZCV live after this instruction (N=8, Z=4, C=2, V=1), from
     # sr_guest_flags. Templates may leave dead flags with any value.
     guest_nzcv_live: int = 15
+    # None means a standalone caller has not prepared a decode. A string
+    # retains the decoder's rejection so unsupported inputs are not retried.
+    decoded: Decoded | str | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.instance_id) is not int or not 0 <= self.instance_id <= 0xFFFF_FFFF:
+            raise InputError("SR_TEMPLATE_CONTEXT: instance ID must fit one data word")
+        if type(self.guest_pc) is not int or not 0 <= self.guest_pc <= 0xFFFF_FFFF:
+            raise InputError("SR_TEMPLATE_CONTEXT: guest PC must be a 32-bit address")
+        if type(self.guest_nzcv_live) is not int or not 0 <= self.guest_nzcv_live <= 15:
+            raise InputError("SR_TEMPLATE_CONTEXT: NZCV liveness must be a four-bit mask")
+
+    def decode(self, instance: TemplateInstance) -> Decoded:
+        if isinstance(self.decoded, str):
+            raise UnsupportedEncoding(self.decoded)
+        if self.decoded is not None:
+            return self.decoded
+        return decode(instance.isa, instance.encoding, self.guest_pc, instance.it_cond)
 
     @classmethod
     def create(
@@ -102,14 +156,10 @@ class TemplateContext:
         instance_id: int,
         *,
         guest_pc: int = 0,
-        guest_flags_live: bool = True,
+        guest_nzcv_live: int = 15,
         resolved_targets: Sequence[int] = (),
         contract: Mapping[str, Any] | None = None,
     ) -> "TemplateContext":
-        if type(instance_id) is not int or not 0 <= instance_id <= 0xFFFF_FFFF:
-            raise InputError("SR_TEMPLATE_CONTEXT: instance ID must fit one data word")
-        if type(guest_pc) is not int or not 0 <= guest_pc <= 0xFFFF_FFFF:
-            raise InputError("SR_TEMPLATE_CONTEXT: guest PC must be a 32-bit address")
         if contract is None:
             # The frozen contract is validated at import; templates only read it.
             materialized = _FROZEN_CONTRACT
@@ -123,19 +173,22 @@ class TemplateContext:
             instance_id=instance_id,
             contract=materialized,
             guest_pc=guest_pc,
-            guest_flags_live=bool(guest_flags_live),
+            guest_nzcv_live=guest_nzcv_live,
             resolved_targets=normalized_targets,
         )
 
 
 @dataclass(frozen=True, slots=True)
 class TemplateResult:
-    """Assembly text plus the conservative effects of one template."""
+    """Assembly and guest effects. Memory access kinds are tracked separately.
+
+    Incoming aliases and mapped host registers are normalized at construction.
+    Private scratch registers do not describe any guest register effect.
+    """
 
     lines: tuple[str, ...]
     reads: frozenset[str] = frozenset()
     writes: frozenset[str] = frozenset()
-    clobbers_nzcv: bool = False
     memory_effects: frozenset[str] = frozenset({"none"})
     control_kind: str = "fallthrough"
     trap_code: str | None = None
@@ -143,10 +196,16 @@ class TemplateResult:
     # This is descriptive metadata; a later pass must revalidate the fragment
     # after any other template transformation. Ordinary emission retains it.
     fp_status_commit: tuple[str, ...] = ()
+    internal_error: str | None = None
+
+    ops: tuple[HostOp, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not self.lines or any(not isinstance(line, str) or "\n" in line for line in self.lines):
             raise InputError("SR_TEMPLATE_RESULT: lines must be non-empty single lines")
+        ops = tuple(parse_line(line) for line in self.lines)
+        object.__setattr__(self, "ops", ops)
+        object.__setattr__(self, "lines", tuple(print_op(op) for op in ops))
         if self.control_kind not in _CONTROL_KINDS:
             raise InputError("SR_TEMPLATE_RESULT: invalid control kind")
         if not self.memory_effects or not self.memory_effects <= _MEMORY_EFFECTS:
@@ -155,6 +214,8 @@ class TemplateResult:
             raise InputError("SR_TEMPLATE_RESULT: trap code requires trap control")
         if self.control_kind == "trap" and self.trap_code is None:
             raise InputError("SR_TEMPLATE_RESULT: trap control requires a trap code")
+        object.__setattr__(self, "reads", _guest_effects(frozenset(self.reads)))
+        object.__setattr__(self, "writes", _guest_effects(frozenset(self.writes)))
 
 
 class TemplateGenerator(Protocol):
@@ -220,6 +281,13 @@ def emit_unsupported_trap(
     return emit_trap(instance, context, "SR_UNSUPPORTED_INSTANCE")
 
 
+def emit_template_error(
+    instance: TemplateInstance, context: TemplateContext, error: Exception,
+) -> TemplateResult:
+    """Retain a fail-closed body while distinguishing an internal template error."""
+    return replace(emit_unsupported_trap(instance, context), internal_error=type(error).__name__)
+
+
 def emit_identity(
     instance: TemplateInstance, context: TemplateContext
 ) -> TemplateResult:
@@ -272,26 +340,6 @@ def wrap_condition_csel(
         lines=(*body.lines, f"csel {destination}, {computed}, {destination}, {normalized}"),
         reads=body.reads | {computed, destination, "nzcv"},
         writes=body.writes | {destination},
-    )
-
-
-def preserve_nzcv(
-    body: TemplateResult,
-    context: TemplateContext,
-    *,
-    scratch: str = "x14",
-) -> TemplateResult:
-    """Preserve live guest flags around a host sequence that clobbers NZCV."""
-
-    if not body.clobbers_nzcv or not context.guest_flags_live:
-        return body
-    _require_contract_scratch(scratch, context.contract)
-    return replace(
-        body,
-        lines=(f"mrs {scratch}, nzcv", *body.lines, f"msr nzcv, {scratch}"),
-        reads=body.reads | {"nzcv", scratch},
-        writes=body.writes | {scratch, "nzcv"},
-        clobbers_nzcv=False,
     )
 
 

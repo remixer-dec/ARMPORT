@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import struct
@@ -16,8 +17,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+from .sr_compact_index import read_published_jsonl
 from .errors import InputError
-from .io import read_jsonl, stable_digest, write_json, write_jsonl
+from .io import stable_digest, write_json, write_jsonl
+from .sr_http_transport import (WORKER_LOSS_SECONDS, WorkerHttpTransport, WorkerJobClient,
+                                WorkerRecovery, append_recovery_record, run_inline_job, worker_endpoint)
 from .sr_contract import SR_CONTRACT_ID
 from .sr_device_oracle import (
     SR_ORACLE_OK,
@@ -59,7 +63,7 @@ from .sr_vectors import (
 SR_QUALIFICATION_SCHEMA_VERSION: Final = 1
 SR_ORACLE_EXECUTION_SEMANTICS_VERSION: Final = 11
 SR_ORACLE_ADDRESS_RESERVATION_ATTEMPTS: Final = 3
-SR_ORACLE_TRANSPORT_RECOVERY_SECONDS: Final = 180.0
+SR_ORACLE_TRANSPORT_RECOVERY_SECONDS: Final = WORKER_LOSS_SECONDS
 SR_ORACLE_HTTP_RESPONSE_BYTES: Final = 8 * 1024 * 1024
 # Oracle results are returned as hexadecimal JSON text.  Leave a bounded
 # envelope allowance so the encoded response cannot exceed the worker's HTTP
@@ -93,15 +97,17 @@ SAFE_PILOT_MNEMONICS: Final = frozenset({
     "rsb", "ror", "sbc", "sub", "teq", "tst", "ubfx", "uxtb", "uxth",
 })
 ALLOWED_WAIVERS: Final = frozenset({
-    "folded_address_wrap",
-    "fpscr_cumulative_bits",
     "misaligned_multi_register",
-    "unpredictable_encoding",
 })
 
 
 class _SrOracleTransportError(InputError):
     """A retryable connection failure at the authenticated oracle boundary."""
+
+
+class _OracleHttpTransport(WorkerHttpTransport):
+    # A 64 MiB native result is represented as hex plus the JSON envelope.
+    RESPONSE_LIMIT_BYTES = 129 * 1024**2
 
 
 def _cache_compatible_capability_identity(capabilities: Mapping[str, Any]) -> str:
@@ -135,7 +141,7 @@ def _cache_compatible_capability_identity(capabilities: Mapping[str, Any]) -> st
 
     body = {
         key: value for key, value in capabilities.items()
-        if key not in {"capability_identity", "worker_session_generation"}
+        if key not in {"capability_identity", "worker_session_generation", "memory_index_axis_version"}
     }
     limits = body.get("limits")
     if not isinstance(limits, dict):
@@ -211,7 +217,7 @@ def canonical_census_bindings(
     for path in censuses:
         if not path.is_file():
             raise InputError(f"{reason_prefix}: census is missing: {path}")
-        first = next(read_jsonl(path), None)
+        first = next(read_published_jsonl(path), None)
         library = first.get("library") if isinstance(first, Mapping) else None
         if library not in bindings:
             raise InputError(f"{reason_prefix}: census has no canonical library binding")
@@ -286,7 +292,7 @@ def census_bindings_for(
     for census in censuses:
         if not census.is_file():
             continue
-        first = next(read_jsonl(census), None)
+        first = next(read_published_jsonl(census), None)
         library = first.get("library") if isinstance(first, Mapping) else None
         if isinstance(library, str) and (
                 library not in fixed or not _fixed_binding_applies(library, census)):
@@ -323,7 +329,7 @@ def qualification_census_records(
     selected = canonical_census_bindings(censuses, bindings, reason_prefix=reason_prefix)
     if baseline_censuses is None:
         for library, path in selected:
-            for record in read_jsonl(path):
+            for record in read_published_jsonl(path):
                 yield library, record
         return
 
@@ -336,7 +342,7 @@ def qualification_census_records(
 
     current = {}
     for library, path in selected:
-        for record in read_jsonl(path):
+        for record in read_published_jsonl(path):
             identity = key(library, record)
             if identity in current:
                 raise InputError(f"{reason_prefix}: duplicate current source instance")
@@ -348,7 +354,7 @@ def qualification_census_records(
     # Validate the entire baseline before yielding an extension plan.
     order = []
     for library, path in baseline:
-        for record in read_jsonl(path):
+        for record in read_published_jsonl(path):
             identity = key(library, record)
             if identity in seen or identity not in current:
                 raise InputError(f"{reason_prefix}: missing, reclassified or repeated baseline instance")
@@ -756,7 +762,7 @@ def select_a3_pilot_cases(
         raise InputError("SR_A4_PILOT: cohort is fixed at 20 forms x 1,000 vectors")
     selected: list[SrQualificationCase] = []
     seen: set[str] = set()
-    for record in read_jsonl(census):
+    for record in read_published_jsonl(census):
         ownership = record.get("ownership_pc_counts", {})
         fallback = ownership.get("fallback_lookup_qualified", 0)
         accepted = record.get("pc_count", 0) - fallback
@@ -833,9 +839,10 @@ class SrOracleHttpClient:
             raise InputError("SR_ORACLE_CLIENT: endpoint and token are required")
         if cache_read_policy not in {"reuse", "fresh", "cache-only"}:
             raise InputError("SR_ORACLE_CLIENT: cache-read policy is invalid")
-        from .sr_http_transport import worker_endpoint
         self.endpoint = worker_endpoint(endpoint)
+        self._transport = _OracleHttpTransport(self.endpoint)
         self.token = token
+        self._job_client = WorkerJobClient(self.endpoint, token, transport=self._transport)
         self.cache_dir = cache_dir.resolve()
         self.census_binding = census_binding
         self.cache_read_policy = cache_read_policy
@@ -1044,6 +1051,9 @@ class SrOracleHttpClient:
                 "SR_ORACLE_CACHE_ONLY: required device result is missing"
             )
 
+        if (any(case.memory_vector_profile is not None and case.memory_vector_profile.indexed_axis
+                for case in cases) and self.capabilities.get("memory_index_axis_version") != 1):
+            raise InputError("SR_ORACLE_CLIENT: worker does not support indexed memory vectors")
         started = time.monotonic()
         raw = self._submit(
             batch, run_label, cache_key,
@@ -1077,32 +1087,9 @@ class SrOracleHttpClient:
 
     def _append_cache(self, cache_key: str, raw: bytes, *, rejected: bool = False) -> None:
         parent = self.cache_dir / "rejected" if rejected else self.cache_dir
-        parent.mkdir(parents=True, exist_ok=True)
-        base = parent / f"{cache_key}.bin"
-        if not base.exists():
-            target = base
-        else:
-            ordinal = 1
-            while True:
-                target = parent / f"{cache_key}.recovery-{ordinal:04d}.bin"
-                if not target.exists():
-                    break
-                ordinal += 1
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
-        )
-        try:
-            with os.fdopen(descriptor, "wb") as output:
-                output.write(raw)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary_name, target)
-        except BaseException:
-            try:
-                os.unlink(temporary_name)
-            except FileNotFoundError:
-                pass
-            raise
+        append_recovery_record(raw, lambda index: parent / (
+            f"{cache_key}.recovery-{index:04d}.bin" if index else f"{cache_key}.bin"
+        ))
 
     def _submit(
         self,
@@ -1158,38 +1145,7 @@ class SrOracleHttpClient:
             "run_label": run_label,
         }
         body["request_identity"] = stable_digest(body)
-        submission = self._request_idempotent("POST", "/v1/sr-oracle/jobs", body)
-        request_identity = body["request_identity"]
-        job_id = submission.get("job_id")
-        if (
-            submission.get("request_identity") != request_identity
-            or not isinstance(job_id, str)
-            or not job_id
-        ):
-            raise InputError("SR_ORACLE_CLIENT: job submission binding is invalid")
-        terminal = self._request_idempotent(
-            "POST",
-            f"/v1/sr-oracle/jobs/{job_id}/wait",
-            {"timeout_ms": body["limits"]["max_wall_time_ms"] + 5000},
-            timeout=(body["limits"]["max_wall_time_ms"] + 15_000) / 1000,
-        )
-        if (
-            terminal.get("request_identity") != request_identity
-            or terminal.get("job_id") != job_id
-            or terminal.get("status") != "completed"
-            or not isinstance(terminal.get("output_hex"), str)
-        ):
-            reason = terminal.get("reason_code", "ORACLE_JOB_FAILED")
-            label = terminal.get("short_label")
-            detail = f" ({label[:120]})" if isinstance(label, str) else ""
-            raise InputError(f"SR_ORACLE_CLIENT: job did not complete: {reason}{detail}")
-        try:
-            raw = bytes.fromhex(terminal["output_hex"])
-        except ValueError as failure:
-            raise InputError("SR_ORACLE_CLIENT: result encoding is invalid") from failure
-        if terminal.get("output_bytes") != len(raw):
-            raise InputError("SR_ORACLE_CLIENT: result size binding is invalid")
-        return raw
+        return run_inline_job(self._request_idempotent, "oracle", body, label="SR_ORACLE_CLIENT")
 
     def _request_idempotent(
         self,
@@ -1207,27 +1163,12 @@ class SrOracleHttpClient:
         not retried.
         """
 
-        # A refused connection fails immediately. Counting a few such failures
-        # exhausted recovery before the USB guard's next three-second check.
-        # Give that guard time to restore the selected transport, replaying the
-        # exact same request; session and response bindings still fail closed.
-        deadline = None
-        delay = 1.0
-        while True:
-            try:
-                remaining = timeout if deadline is None else deadline - time.monotonic()
-                return self._request(method, path, value, timeout=min(timeout, max(0.001, remaining)))
-            except _SrOracleTransportError:
-                now = time.monotonic()
-                if deadline is None:
-                    deadline = now + SR_ORACLE_TRANSPORT_RECOVERY_SECONDS
-                    print("oracle_transport=RECOVERING method=" + method +
-                          " path=" + path + " deadline_seconds=" +
-                          str(int(SR_ORACLE_TRANSPORT_RECOVERY_SECONDS)), flush=True)
-                if now >= deadline:
-                    raise
-                time.sleep(min(delay, deadline - now))
-                delay = min(delay * 2, 5.0)
+        job_client = getattr(self, "_job_client", None)
+        recovery = job_client.recovery() if job_client else WorkerRecovery()
+        return recovery.replay(
+            lambda: self._request(method, path, value, timeout=timeout, connect_timeout=3.0),
+            _SrOracleTransportError,
+        )
 
     def _request(
         self,
@@ -1236,37 +1177,19 @@ class SrOracleHttpClient:
         value: object | None = None,
         *,
         timeout: float = 20.0,
+        connect_timeout: float = 3.0,
     ) -> dict[str, Any]:
-        body = b"" if value is None else json.dumps(
-            value, ensure_ascii=True, sort_keys=True, separators=(",", ":")
-        ).encode("ascii")
-        request = urllib.request.Request(
-            self.endpoint + path,
-            data=body if method != "GET" else None,
-            method=method,
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": "application/json",
-                "Content-Length": str(len(body)),
-            },
-        )
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                parsed = json.loads(response.read())
-        except urllib.error.HTTPError as failure:
-            label = failure.read().decode("utf-8", "replace")[:160]
-            raise InputError(
-                f"SR_ORACLE_CLIENT: {method} {path} failed with HTTP {failure.code}: {label}"
-            ) from failure
-        except OSError as failure:
+            return self._job_client.request_json(
+                method, path, value, label="SR_ORACLE_CLIENT", timeout=timeout,
+                connect_timeout=connect_timeout,
+                limit=(self._transport.RESPONSE_LIMIT_BYTES if path.endswith("/wait")
+                       else self._transport.MAX_RESPONSE_BYTES),
+            )
+        except (OSError, http.client.HTTPException) as failure:
             raise _SrOracleTransportError(
                 f"SR_ORACLE_CLIENT: {method} {path} transport failed"
             ) from failure
-        except json.JSONDecodeError as failure:
-            raise InputError(f"SR_ORACLE_CLIENT: {method} {path} failed") from failure
-        if not isinstance(parsed, dict):
-            raise InputError("SR_ORACLE_CLIENT: response is not an object")
-        return parsed
 
 
 def require_same_oracle_worker_session(
@@ -1462,8 +1385,6 @@ def _waiver_applies(
         "stm", "stmia", "stmib", "stmda", "stmdb", "push",
         "ldrd", "strd", "vldr", "vstr", "vld1", "vst1",
     }
-    if reason == "fpscr_cumulative_bits":
-        return bool(fields) and fields <= {"fpscr"}
     if reason == "misaligned_multi_register":
         allowed_fields = {
             "r0-r15", "memory_delta", "control_outcome", "guest_pc",
@@ -1482,15 +1403,6 @@ def _waiver_applies(
                 for record in mismatch_records
             )
         )
-    if reason == "folded_address_wrap":
-        width = case.form_key.get("width_signedness")
-        is_memory = isinstance(width, Mapping) and width.get("memory") is not None
-        return is_memory and fields <= {
-            "r0-r15", "memory_delta", "control_outcome", "guest_pc",
-            "fault_kind", "fault_address",
-        }
-    if reason == "unpredictable_encoding":
-        return case.form_key.get("unpredictable") is True
     return False
 
 

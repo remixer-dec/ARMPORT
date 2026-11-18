@@ -69,7 +69,14 @@ def check_w0_boundary(kit: Path) -> dict[str, Any]:
             if len(calls) != 1:
                 raise InputError(f"SR_W0_THUNK: {symbol} must make exactly one host call")
             before, after = body[:calls[0]], body[calls[0] + 1:]
-            if not any("sr_guest_pointer_checked(" in line for line in before):
+            if symbol in {"glTexImage2D", "glTexSubImage2D"} and "static int sr_pixel_upload(" in source:
+                if not any("!sr_pixel_upload(" in line for line in before):
+                    raise InputError(f"SR_W0_THUNK: {symbol} does not validate unpack rows")
+            elif (symbol in {"glBufferData", "glBufferSubData", "glCompressedTexImage2D"}
+                  and "static __attribute__((unused)) void *sr_guest_span_checked(" in source):
+                if not any(" = sr_guest_span_checked(" in line for line in before):
+                    raise InputError(f"SR_W0_THUNK: {symbol} does not validate its upload extent")
+            elif not any("sr_guest_pointer_checked(" in line for line in before):
                 raise InputError(f"SR_W0_THUNK: {symbol} does not convert its data pointer")
             unexpected = [line for line in after if line not in _POST_CALL_ALLOWED]
             if unexpected:

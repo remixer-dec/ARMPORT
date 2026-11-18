@@ -21,10 +21,8 @@ import json
 import os
 import re
 import struct
-import tempfile
 import time
-import urllib.error
-import urllib.request
+import http.client
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -36,9 +34,11 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
 from .errors import InputError
+from .sr_http_transport import run_inline_job
 from .io import stable_digest
 from .sr_boundary import validate_boundary_ledger
-from .sr_contract import SR_CONTRACT_ID, get_sr_contract
+from .sr_contract import SR_CONTRACT_ID
+from .sr_product import load_product_profile, product_image_ranges
 
 
 SR_SUPPORT_SCHEMA_VERSION: Final = 1
@@ -66,7 +66,6 @@ SR_SUPPORT_ORACLE_STACK_CHECK_MAX_TRIALS: Final = 256
 SR_SUPPORT_ORACLE_SYMBOL_BYTES: Final = 48
 SR_SUPPORT_ORACLE_MAX_BATCH_BYTES: Final = 2 * 1024 * 1024
 SR_SUPPORT_ORACLE_MAX_OUTPUT_BYTES: Final = 1024 * 1024
-SR_SUPPORT_ORACLE_TRANSPORT_ATTEMPTS: Final = 3
 
 SR_SUPPORT_OK: Final = 0
 SR_SUPPORT_STATUS_NAMES: Final = {
@@ -440,12 +439,8 @@ def audit_support_image(
 ) -> dict[str, Any]:
     """Fail-closed structural audit of the built support image."""
 
-    contract = get_sr_contract()
-    reservation = next(
-        item for item in contract["window"]["guest_images"]
-        if item["name"] == SR_SUPPORT_IMAGE_NAME
-    )
-    reserved_bytes = int(reservation["reserved_end"]) - int(reservation["base"])
+    guest_base, reserved_end = product_image_ranges(load_product_profile())[SR_SUPPORT_IMAGE_NAME]
+    reserved_bytes = reserved_end - guest_base
     ledger_imports = {
         str(item["symbol"]): item for item in ledger["entries"] if item.get("kind") == "import"
     }
@@ -470,7 +465,7 @@ def audit_support_image(
                loads=len(loads), writable_executable=writable_executable,
                tls=kinds["PT_TLS"], interp=kinds["PT_INTERP"])
         _check(checks, "span", 0 < high <= reserved_bytes, measured_span=high,
-               reserved_bytes=reserved_bytes, guest_base=int(reservation["base"]))
+               reserved_bytes=reserved_bytes, guest_base=guest_base)
         dynamic = next(
             (item for item in elf.iter_sections() if isinstance(item, DynamicSection)), None
         )
@@ -830,10 +825,7 @@ def layout_dependent_support_batch(batch: bytes) -> bool:
 
 
 def _support_guest_base() -> int:
-    return int(next(
-        item["base"] for item in get_sr_contract()["window"]["guest_images"]
-        if item["name"] == SR_SUPPORT_IMAGE_NAME
-    ))
+    return product_image_ranges(load_product_profile())[SR_SUPPORT_IMAGE_NAME][0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1004,13 +996,14 @@ class SrSupportHttpClient:
             raise InputError("SR_SUPPORT_CLIENT: endpoint and token are required")
         if cache_read_policy not in {"reuse", "fresh"}:
             raise InputError("SR_SUPPORT_CLIENT: cache-read policy is invalid")
-        from .sr_http_transport import worker_endpoint
+        from .sr_http_transport import WorkerHttpTransport, WorkerJobClient, worker_endpoint
         self.endpoint = worker_endpoint(endpoint)
         self.token = token
+        self._job_client = WorkerJobClient(self.endpoint, token, transport=WorkerHttpTransport(self.endpoint))
         self.cache_dir = cache_dir.resolve()
         self.cache_read_policy = cache_read_policy
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.capabilities = self._request("GET", "/v1/sr-support/capabilities")
+        self.capabilities = self._request_idempotent("GET", "/v1/sr-support/capabilities")
         limits = self.capabilities.get("limits")
         if (
             self.capabilities.get("provider_profile") != SR_SUPPORT_ORACLE_PROFILE
@@ -1086,30 +1079,7 @@ class SrSupportHttpClient:
             "run_label": run_label,
         }
         body["request_identity"] = stable_digest(body)
-        submission = self._request_idempotent("POST", "/v1/sr-support/jobs", body)
-        job_id = submission.get("job_id")
-        if submission.get("request_identity") != body["request_identity"] or not isinstance(
-            job_id, str
-        ):
-            raise InputError("SR_SUPPORT_CLIENT: job submission binding is invalid")
-        terminal = self._request_idempotent(
-            "POST", f"/v1/sr-support/jobs/{job_id}/wait", {"timeout_ms": wall + 5000},
-            timeout=(wall + 15_000) / 1000,
-        )
-        if (
-            terminal.get("request_identity") != body["request_identity"]
-            or terminal.get("job_id") != job_id
-            or terminal.get("status") != "completed"
-            or not isinstance(terminal.get("output_hex"), str)
-        ):
-            reason = terminal.get("reason_code", "SUPPORT_JOB_FAILED")
-            raise InputError(f"SR_SUPPORT_CLIENT: job did not complete: {reason}")
-        try:
-            raw = bytes.fromhex(terminal["output_hex"])
-        except ValueError as failure:
-            raise InputError("SR_SUPPORT_CLIENT: result encoding is invalid") from failure
-        if terminal.get("output_bytes") != len(raw):
-            raise InputError("SR_SUPPORT_CLIENT: result size binding is invalid")
+        raw = run_inline_job(self._request_idempotent, "support", body, label="SR_SUPPORT_CLIENT")
         result = parse_support_output(raw)
         rejected = self.cache_dir / "rejected" / cache_key
         if result.status == SR_SUPPORT_OK:
@@ -1127,70 +1097,34 @@ class SrSupportHttpClient:
         # Immutable, request-identity-bound POSTs: repeating one after
         # transport loss recovers the retained response.  Protocol failures
         # are never retried and job status is never polled.
-        for attempt in range(SR_SUPPORT_ORACLE_TRANSPORT_ATTEMPTS):
-            try:
-                return self._request(method, path, value, timeout=timeout)
-            except _SupportTransportError:
-                if attempt + 1 == SR_SUPPORT_ORACLE_TRANSPORT_ATTEMPTS:
-                    raise
-        raise AssertionError("unreachable transport retry state")
+        return self._job_client.recovery().replay(
+            lambda: self._request(method, path, value, timeout=timeout), _SupportTransportError,
+        )
 
     def _request(self, method: str, path: str, value: object | None = None,
                  *, timeout: float = 20.0) -> dict[str, Any]:
-        body = b"" if value is None else json.dumps(
-            value, ensure_ascii=True, sort_keys=True, separators=(",", ":"),
-        ).encode("ascii")
-        request = urllib.request.Request(
-            self.endpoint + path,
-            data=body if method != "GET" else None,
-            method=method,
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": "application/json",
-                "Content-Length": str(len(body)),
-            },
-        )
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                parsed = json.loads(response.read())
-        except urllib.error.HTTPError as failure:
-            label = failure.read().decode("utf-8", "replace")[:160]
-            raise InputError(
-                f"SR_SUPPORT_CLIENT: {method} {path} failed with HTTP {failure.code}: {label}"
-            ) from failure
-        except OSError as failure:
+            limit = (2 * SR_SUPPORT_ORACLE_MAX_OUTPUT_BYTES + 16 * 1024
+                     if path.endswith("/wait") else 8 * 1024**2)
+            return self._job_client.request_json(
+                method, path, value, label="SR_SUPPORT_CLIENT", timeout=timeout, limit=limit,
+            )
+        except (OSError, http.client.HTTPException) as failure:
             raise _SupportTransportError(
                 f"SR_SUPPORT_CLIENT: {method} {path} transport failed"
             ) from failure
-        except json.JSONDecodeError as failure:
-            raise InputError(f"SR_SUPPORT_CLIENT: {method} {path} failed") from failure
-        if not isinstance(parsed, dict):
-            raise InputError("SR_SUPPORT_CLIENT: response is not an object")
-        return parsed
 
 
 def _write_once(path: Path, data: bytes) -> bool:
     """Publish immutable bytes once; False when the path already exists."""
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(data)
-            output.flush()
-            os.fsync(output.fileno())
-        os.link(temporary, path)
-        return True
-    except FileExistsError:
-        return False
-    finally:
-        os.unlink(temporary)
+    from .io import atomic_bytes_once
+    return atomic_bytes_once(path, data)
 
 
 def _write_recovery(path: Path, data: bytes) -> None:
-    ordinal = 0
-    while not _write_once(path.with_name(f"{path.name}.recovery-{ordinal:04d}.bin"), data):
-        ordinal += 1
+    from .sr_http_transport import append_recovery_record
+    append_recovery_record(data, lambda index: path.with_name(f"{path.name}.recovery-{index:04d}.bin"))
 
 
 # ---------------------------------------------------------------------------

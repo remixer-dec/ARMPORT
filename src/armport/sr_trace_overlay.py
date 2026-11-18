@@ -259,12 +259,12 @@ def audit_product_replay_cohort(link_kit: Path, plan_path: Path) -> dict[str, An
     Route availability is never guest-PC promotion or permission to execute.
     """
     from collections import Counter
-    from .sr_module import _tree_identity
+    from .io import tree_identity
     from .sr_product import safe_library_name
 
     manifest = read_json(link_kit / "manifest.json")
     if (manifest.get("schema") != "armport_sr_c5_link_kit_v1" or manifest.get("thunk_mode") != "full" or
-            manifest.get("artifact_identity") != _tree_identity(link_kit, exclude=("manifest.json",))):
+            manifest.get("artifact_identity") != tree_identity(link_kit, exclude=("manifest.json",))):
         raise TraceError("SR_E2_PRODUCT_BINDING: original full link-kit bytes differ")
     plan = load_trace_plan(plan_path)
     imports = trace_imports(plan)
@@ -304,13 +304,13 @@ def integrate_product_trace(link_kit: Path, overlay: Path, output: Path, *,
     The new boundary identity covers all integrated code and original objects.
     Binding a backend remains a host responsibility BEFORE guest execution.
     """
-    from .sr_module import _tree_identity
+    from .io import tree_identity
     from .sr_product import (profile_from_manifest, render_android_product_config,
                              render_product_version_script, safe_library_name)
 
     base = read_json(link_kit / "manifest.json")
     if (base.get("schema") != "armport_sr_c5_link_kit_v1" or base.get("thunk_mode") != "full" or
-            base.get("artifact_identity") != _tree_identity(link_kit, exclude=("manifest.json",))):
+            base.get("artifact_identity") != tree_identity(link_kit, exclude=("manifest.json",))):
         raise TraceError("SR_E2_PRODUCT_BINDING: original full link-kit bytes differ")
     profile = profile_from_manifest(base, product)
     manifest = read_json(overlay / "trace-overlay.json")
@@ -392,6 +392,6 @@ def integrate_product_trace(link_kit: Path, overlay: Path, output: Path, *,
     write_json(output / "trace-integration.json", report)
     shutil.copyfile(overlay / "trace-plan.json", output / "trace-plan.json")
     base = dict(base, product=profile, diagnostic_trace=True)
-    base["artifact_identity"] = _tree_identity(output)
+    base["artifact_identity"] = tree_identity(output)
     write_json(output / "manifest.json", base)
     return report

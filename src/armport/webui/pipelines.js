@@ -127,6 +127,8 @@
     const resultCell = el("td", { class: "result" }, [
       stage.reason ? el("div", { class: "reason", text: stage.reason }) : null,
       stage.result ? el("div", { text: stage.result }) : null,
+      gate.counts ? el("div", { text: Object.entries(gate.counts).map(
+        ([label, count]) => `${label} ${count.toLocaleString()}`).join(" · ") }) : null,
       gate.detail ? el("div", { class: "gate", text: `gate: ${gate.decision} · ${gate.detail}` }) : null,
       stage.status === "running" ? el("div", { class: "gate", text: stageProgress(stage) }) : null,
       stage.status === "running" && stage.progress && typeof stage.progress.progress === "number"

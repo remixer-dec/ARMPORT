@@ -9,7 +9,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import InputError, ToolchainError
-from .sr_device_oracle import SR_VECTOR_ISA_A32, SR_VECTOR_ISA_T16, SR_VECTOR_ISA_T32
+from .sr_device_oracle import (
+    SR_MEMORY_PROFILE_INDEX_AXIS, SR_VECTOR_ISA_A32, SR_VECTOR_ISA_T16, SR_VECTOR_ISA_T32,
+    valid_index_axis,
+)
 from .sr_target_exec import SR_STATE_BYTES, SrExecutionState, _NativeState
 
 
@@ -77,6 +80,7 @@ class SrMemoryVectorProfile:
     index_value: int = 0
     base_index_alias: bool = False
     minimum_alignment: int = 1
+    indexed_axis: bool = False
 
     def __post_init__(self) -> None:
         if self.base_register is not None and not 0 <= self.base_register < 15:
@@ -93,12 +97,30 @@ class SrMemoryVectorProfile:
             self.base_register is not None and self.index_register == self.base_register
         ):
             raise InputError("SR_MEMORY_VECTOR_PROFILE: alias classification is inconsistent")
+        if self.indexed_axis and (
+            self.base_register is None or self.index_register is None or self.base_index_alias
+            or self.base_register >= 13 or self.index_register >= 13
+            or not valid_index_axis(self.index_value)
+        ):
+            raise InputError("SR_MEMORY_VECTOR_PROFILE: indexed axis is invalid")
 
     @property
     def profile_kind(self) -> int:
+        if self.indexed_axis:
+            return SR_MEMORY_PROFILE_INDEX_AXIS
         if self.base_register is None:
             return 3
         return 2 if self.base_index_alias else 1
+
+
+def encode_index_axis(shift: str | None, amount: int, *, add: bool, pre_index: bool) -> int:
+    shifts = {None: 0, "lsl": 1, "lsr": 2, "asr": 3, "ror": 4}
+    if shift not in shifts or not 0 <= amount < 64:
+        raise InputError("SR_MEMORY_VECTOR_PROFILE: unsupported index transform")
+    value = shifts[shift] | (amount << 3) | (int(not add) << 9) | (int(not pre_index) << 10)
+    if not valid_index_axis(value):
+        raise InputError("SR_MEMORY_VECTOR_PROFILE: unsupported index shift")
+    return value
 
 
 @dataclass(frozen=True, slots=True)

@@ -43,7 +43,10 @@ def implementation_inputs(script, package):
                  for path in sorted(package.rglob('*.py'))}
     opaque = {'armport.sr_static_stage_cache', 'armport.sr_work_cache'}
     paths, visited = {}, set()
-    pending = [('driver', Path(script), '')]
+    script = Path(script)
+    module = ('armport.' + '.'.join(script.relative_to(package).with_suffix('').parts)
+              if script.is_relative_to(package) else '')
+    pending = [('driver', script, module)]
 
     def add_module(name, *, required=True):
         if name != 'armport' and not name.startswith('armport.'):

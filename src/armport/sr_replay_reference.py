@@ -13,7 +13,7 @@ from typing import Sequence
 from .io import sha256_file, write_json
 from .sr_replay import read_trace, scalar_replay_reason, trace_imports
 from .sr_replay_adapters import SCALAR_CLASSES
-from .sr_replay_payloads import load_payloads
+from .sr_replay_payloads import load_payloads, required_payload_keys
 from .sr_trace import EVENT_NAMES, TraceError, load_trace_plan, _LENGTH_KIND
 
 
@@ -29,10 +29,9 @@ def prepare_native_reference(plan_path: Path, trace: Path, payloads: Path,
     records = sorted(read_trace(trace, plan), key=lambda r: (r["thread"], r["sequence"]))
     trace_id = sha256_file(trace)
     data = load_payloads(payloads, plan, trace_id, records)
-    expected = {(r["thread"], r["sequence"], b["argument"], "post")
-                for r in records for b in r["buffers"] if b["phase"] == "post"}
-    if set(data) != expected:
-        raise TraceError("SR_E2_REFERENCE_PAYLOAD: exact post-buffer coverage required")
+    expected = required_payload_keys(plan, records)
+    if data.keys() != expected:
+        raise TraceError("SR_E2_REFERENCE_PAYLOAD: exact required buffer coverage required")
     # Type/canonical metadata checks precede creation of any output artifact.
     policies = {"always": 1, "sample": 2, "passthrough": 3}
     source = ['#include "sr_e2_reference.h"', 'const struct sr_e2_cursor_import sr_e2_reference_imports[] = {']
@@ -124,7 +123,8 @@ def prepare_native_reference(plan_path: Path, trace: Path, payloads: Path,
               "trace_plan_id": plan["trace_plan_id"], "reference_sha256": trace_id,
               "selected_imports": sorted(selected), "unobserved_imports": sorted(selected - observed),
               "imports": len(imports), "rows": len(rows), "threads": len(threads),
-              "post_buffers": len(data), "post_bytes": payload_bytes, "native_semantics": "HOST_REQUIRED",
+              "post_buffers": sum(key[3] == "post" for key in expected),
+              "post_bytes": payload_bytes, "native_semantics": "HOST_REQUIRED",
               "replay_admission": "NOT_RUN", "game_replay": "NOT_RUN"}
     output.mkdir(parents=True, exist_ok=False)
     # Exclusive namespace and source creation; rejected bytes are never replaced.

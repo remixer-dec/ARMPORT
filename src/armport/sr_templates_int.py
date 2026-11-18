@@ -14,14 +14,16 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
-from capstone import CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_LITTLE_ENDIAN, CS_MODE_THUMB, Cs
+from capstone import CS_ARCH_ARM, CS_MODE_ARM, CS_MODE_LITTLE_ENDIAN, CS_MODE_THUMB, Cs, CsError
 from capstone import arm_const
 
+from .sr_decode import Imm, Reg, UnsupportedEncoding
 from .sr_template_core import (
     TemplateContext,
     TemplateInstance,
     TemplateRegistry,
     TemplateResult,
+    emit_template_error,
     emit_unsupported_trap,
     wrap_condition_csel,
     wrap_condition_skip,
@@ -141,10 +143,25 @@ def integer_template_registry() -> TemplateRegistry:
 def emit_integer(instance: TemplateInstance, context: TemplateContext) -> TemplateResult:
     """Lower one supported integer instance, trapping every unsupported shape."""
 
+    family = str(instance.form_key.get("base_mnemonic", "")).lower()
+    if instance.isa in {"A32", "T32"} and family in _MOV_HALF:
+        try:
+            decoded = context.decode(instance)
+        except UnsupportedEncoding:
+            return emit_unsupported_trap(instance, context)
+        if (decoded.mnemonic != family or decoded.unpredictable is not None
+                or len(decoded.operands) != 2):
+            return emit_unsupported_trap(instance, context)
+        dest, immediate = decoded.operands
+        if not isinstance(dest, Reg) or not isinstance(immediate, Imm) or dest.n == 15:
+            return emit_unsupported_trap(instance, context)
+        mapped = context.contract["register_map"]["guest_core"].get(f"r{dest.n}")
+        if mapped is None:
+            return emit_unsupported_trap(instance, context)
+        return _mov_half(family, decoded.cond, mapped, immediate.value)
+
     decoded = _decode(instance, context)
-    if decoded is None or decoded.mnemonic != str(
-        instance.form_key.get("base_mnemonic", "")
-    ).lower():
+    if decoded is None or decoded.mnemonic != family:
         return emit_unsupported_trap(instance, context)
     try:
         if decoded.mnemonic in _ARITHMETIC:
@@ -165,8 +182,8 @@ def emit_integer(instance: TemplateInstance, context: TemplateContext) -> Templa
             result = _emit_multiply(decoded, instance, context)
         else:
             return emit_unsupported_trap(instance, context)
-    except (IndexError, KeyError, TypeError, ValueError):
-        return emit_unsupported_trap(instance, context)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, CsError) as error:
+        return emit_template_error(instance, context, error)
     return result if result is not None else emit_unsupported_trap(instance, context)
 
 
@@ -471,18 +488,20 @@ def _emit_mov_half(decoded: _Decoded, context: TemplateContext) -> TemplateResul
     destination = _destination_register(instruction, operands[0], context)
     if destination is None:
         return None
-    immediate = int(operands[1].imm) & 0xFFFF
-    if decoded.mnemonic == "movw":
+    return _mov_half(decoded.mnemonic, decoded.condition, destination, int(operands[1].imm))
+
+
+def _mov_half(mnemonic, condition, destination, immediate):
+    immediate &= 0xffff
+    if mnemonic == "movw":
         lines = (f"movz w4, #{immediate}",)
     else:
         lines = (f"mov w4, {destination}", f"movk w4, #{immediate}, lsl #16")
     result = TemplateResult(
         lines=lines,
-        reads=frozenset({destination} if decoded.mnemonic == "movt" else ()),
+        reads=frozenset({destination} if mnemonic == "movt" else ()),
     )
-    return wrap_condition_csel(
-        result, decoded.condition, destination=destination, computed="w4"
-    )
+    return wrap_condition_csel(result, condition, destination=destination, computed="w4")
 
 
 def _emit_bitfield(
@@ -1122,10 +1141,7 @@ def _shift_name(value: int) -> str | None:
 
 
 def _read_names(instruction: Any) -> set[str]:
-    try:
-        reads, _ = instruction.regs_access()
-    except Exception:
-        return set()
+    reads, _ = instruction.regs_access()
     return {instruction.reg_name(value).lower() for value in reads}
 
 

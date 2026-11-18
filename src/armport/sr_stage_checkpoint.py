@@ -1,15 +1,18 @@
 """Compressed identity-bound checkpoints of completely checked SR functions."""
 from __future__ import annotations
 
-import fcntl
 import gzip
 import json
 import os
 from pathlib import Path
 import shutil
+import time
+import warnings
+import zlib
 
 from .errors import InputError
-from .io import stable_digest
+from .io import atomic_bytes_once, stable_digest
+from .locks import acquire_lock
 from .sr_work_cache import validate_reusable_evidence
 
 
@@ -22,7 +25,7 @@ class StageCheckpointCache:
     """Read legacy terminal prefixes and append immutable progress chunks."""
 
     def __init__(self, root: Path, *, max_bytes: int | None = None,
-                 reserve_bytes: int = 2*1024*MIB):
+                 reserve_bytes: int = 2*1024*MIB, disk_usage=None):
         if (max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0)
                 or type(reserve_bytes) is not int or reserve_bytes < 0):
             raise InputError('SR_STAGE_CHECKPOINT: invalid storage budget')
@@ -30,7 +33,8 @@ class StageCheckpointCache:
         self.root.mkdir(parents=True, exist_ok=True)
         self.max_bytes = max_bytes
         self.reserve_bytes = reserve_bytes
-        self.hits = self.writes = self.skipped = 0
+        self.disk_usage = disk_usage
+        self.hits = self.writes = self.skipped = self.rejected = 0
 
     def _directory(self, binding) -> Path:
         key = stable_digest(binding)
@@ -38,54 +42,24 @@ class StageCheckpointCache:
 
     def load(self, binding):
         best = None
-        for path in sorted(self._directory(binding).glob('*.json.gz')):
-            try:
-                if path.stat().st_size > MAX_COMPRESSED_BYTES:
-                    raise ValueError('compressed checkpoint exceeds bound')
-                with gzip.open(path, 'rb') as handle:
-                    raw = handle.read(MAX_DECOMPRESSED_BYTES+1)
-                if len(raw) > MAX_DECOMPRESSED_BYTES:
-                    raise ValueError('expanded checkpoint exceeds bound')
-                record = json.loads(raw)
-                evidence = record.get('evidence')
-                if (record.get('schema') != 'sr-stage-checkpoint-v1'
-                        or record.get('binding') != binding
-                        or not isinstance(evidence, list)
-                        or record.get('evidence_identity') != stable_digest({'evidence': evidence})):
-                    raise ValueError('checkpoint binding differs')
-                for item in evidence:
-                    validate_reusable_evidence(item)
-                if best is None or (len(evidence), bool(record.get('complete'))) > (
-                        len(best['evidence']), bool(best.get('complete'))):
-                    best = record
-            except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError, InputError) as error:
-                raise InputError('SR_STAGE_CHECKPOINT: rejected bytes preserved') from error
         chunks = []
-        for path in sorted((self._directory(binding)/'chunks').glob('*.json.gz')):
-            try:
-                if path.stat().st_size > MAX_COMPRESSED_BYTES:
-                    raise ValueError('compressed checkpoint exceeds bound')
-                with gzip.open(path, 'rb') as handle:
-                    raw = handle.read(MAX_DECOMPRESSED_BYTES+1)
-                if len(raw) > MAX_DECOMPRESSED_BYTES:
-                    raise ValueError('expanded checkpoint exceeds bound')
-                record = json.loads(raw)
-                identity = record.pop('artifact_identity', None)
-                values, start = record.get('evidence'), record.get('start')
-                if (record.get('schema') != 'sr-stage-checkpoint-chunk-v1'
-                        or record.get('binding') != binding
-                        or type(start) is not int or start < 0
-                        or not isinstance(values, list) or not values
-                        or type(binding.get('functions')) is not int
-                        or start+len(values) > binding['functions']
-                        or identity != stable_digest(record)
-                        or path.name != self._chunk_name(start, len(values), identity)):
-                    raise ValueError('checkpoint chunk binding differs')
-                for item in values:
-                    validate_reusable_evidence(item)
-                chunks.append((start, values))
-            except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError, InputError) as error:
-                raise InputError('SR_STAGE_CHECKPOINT: rejected chunk bytes preserved') from error
+        directory = self._directory(binding)
+        for path in sorted(directory.glob('*.json.gz')):
+            record = self._read_record(path, binding, chunk=False)
+            if record is None:
+                continue
+            if best is not None:
+                previous, evidence = best['evidence'], record['evidence']
+                overlap = min(len(previous), len(evidence))
+                if previous[:overlap] != evidence[:overlap]:
+                    raise InputError('SR_STAGE_CHECKPOINT: conflicting prefix evidence; bytes preserved')
+            if best is None or (len(record['evidence']), bool(record.get('complete'))) > (
+                    len(best['evidence']), bool(best.get('complete'))):
+                best = record
+        for path in sorted((directory/'chunks').glob('*.json.gz')):
+            record = self._read_record(path, binding, chunk=True)
+            if record is not None:
+                chunks.append((record['start'], record['evidence']))
         if chunks:
             values = list(best['evidence']) if best is not None else []
             for start, additions in sorted(chunks, key=lambda item: (item[0], len(item[1]))):
@@ -101,6 +75,62 @@ class StageCheckpointCache:
         if best is not None:
             self.hits += len(best['evidence'])
         return best
+
+    def _read_record(self, path, binding, *, chunk):
+        stat = None
+        try:
+            stat = path.stat()
+            if stat.st_size > MAX_COMPRESSED_BYTES:
+                raise ValueError('compressed checkpoint exceeds bound')
+            with gzip.open(path, 'rb') as handle:
+                stat = os.fstat(handle.fileno())
+                raw = handle.read(MAX_DECOMPRESSED_BYTES+1)
+            if len(raw) > MAX_DECOMPRESSED_BYTES:
+                raise ValueError('expanded checkpoint exceeds bound')
+            record = json.loads(raw)
+            evidence = record.get('evidence')
+            schema = 'sr-stage-checkpoint-chunk-v1' if chunk else 'sr-stage-checkpoint-v1'
+            if (record.get('schema') != schema or record.get('binding') != binding
+                    or not isinstance(evidence, list)
+                    or type(binding.get('functions')) is not int
+                    or len(evidence) > binding['functions']):
+                raise ValueError('checkpoint binding differs')
+            if chunk:
+                identity = record.pop('artifact_identity', None)
+                start = record.get('start')
+                if (type(start) is not int or start < 0 or not evidence
+                        or start+len(evidence) > binding['functions']
+                        or identity != stable_digest(record)
+                        or path.name != self._chunk_name(start, len(evidence), identity)):
+                    raise ValueError('checkpoint chunk extent or identity differs')
+            elif record.get('evidence_identity') != stable_digest({'evidence': evidence}):
+                raise ValueError('checkpoint evidence identity differs')
+            for item in evidence:
+                validate_reusable_evidence(item)
+            return record
+        except FileNotFoundError:
+            return None
+        except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError, InputError, zlib.error) as error:
+            self.rejected += 1
+            self._quarantine(path, stat, type(error).__name__)
+            return None
+
+    def _quarantine(self, path, stat, reason):
+        # Coordinate with publication and leave a concurrent replacement alone.
+        quarantined = False
+        try:
+            with acquire_lock(self.root/'.stage-checkpoint.lock'):
+                current = path.stat()
+                if stat is not None and (current.st_dev, current.st_ino) == (stat.st_dev, stat.st_ino):
+                    path.rename(path.with_name(f'{path.name}.rejected-{time.time_ns()}-{os.getpid()}'))
+                    quarantined = True
+        except FileNotFoundError:
+            return
+        except OSError:
+            pass
+        action = 'quarantined' if quarantined else 'skipped'
+        warnings.warn(f'SR_STAGE_CHECKPOINT: {action} unreadable checkpoint ({reason})',
+                      RuntimeWarning, stacklevel=2)
 
     @staticmethod
     def _chunk_name(start, count, identity):
@@ -148,20 +178,18 @@ class StageCheckpointCache:
 
     def _publish(self, path, payload):
         lock_path = self.root/'.stage-checkpoint.lock'
-        with lock_path.open('ab') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with acquire_lock(lock_path):
             if path.exists():
                 return 'exists'
             # Unlimited retention needs no repeated whole-cache inventory.
-            used = (sum(item.stat().st_blocks*512 for item in self.root.glob('*/*/**/*.json.gz'))
+            used = (sum(item.stat().st_blocks*512 for item in self.root.glob('*/*/**/*.json.gz*'))
                     if self.max_bytes is not None else 0)
             charge = ((len(payload)+4095)//4096)*4096
             if (self.max_bytes is not None and used+charge > self.max_bytes or
-                    shutil.disk_usage(self.root).free < self.reserve_bytes+charge+MIB):
+                    (self.disk_usage or shutil.disk_usage)(self.root).free < self.reserve_bytes+charge+MIB):
                 self.skipped += 1
                 return 'budget'
-            from .sr_verify_fn import _atomic_bytes_once
-            if not _atomic_bytes_once(path, payload):
+            if not atomic_bytes_once(path, payload):
                 return 'exists'
             directory = path.parent
             while True:
@@ -179,6 +207,6 @@ class StageCheckpointCache:
     def snapshot(self):
         return dict(policy='identity-bound-terminal-prefix-v1', hits=self.hits,
                     progress_interval_percent=10,
-                    writes=self.writes, skipped_writes=self.skipped,
+                    writes=self.writes, skipped_writes=self.skipped, rejected=self.rejected,
                     capacity_policy='unlimited' if self.max_bytes is None else 'explicit-limit',
                     max_bytes=self.max_bytes, reserve_bytes=self.reserve_bytes)

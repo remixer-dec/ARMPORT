@@ -24,7 +24,7 @@ from .sr_device_oracle import (
     SR_ORACLE_PAGE_WRITE,
     SrOraclePage,
 )
-from .sr_range_optimizer import _legacy_optimizer_keywords
+from .sr_range_optimizer import legacy_optimizer_keywords
 from .sr_range_optimizer import RangeOptimizerTemplateRegistry, qualification_summary
 from .sr_qualify import (
     SrOracleHttpClient,
@@ -60,9 +60,13 @@ from .sr_qualify_mem import (
     _patched_host_pages,
 )
 from .sr_target_exec import NativeTargetExecutor, SrMappedPage, build_native_executor
+from .sr_product import bundled_product_libraries
 from .sr_template_core import TemplateContext, TemplateInstance
 from .sr_template_lint import lint_template_text
-from .sr_templates_fp import FP_MNEMONICS, fp_literal_guest_address, fp_template_registry
+from .sr_templates_fp import (
+    FP_MNEMONICS, _SCALAR_MEMORY, _scalar_memory_operands, fp_literal_guest_address,
+    fp_template_registry,
+)
 from .sr_templates_int import _decode
 from .sr_vectors import NativeVectorGenerator, SrMemoryVectorProfile, build_native_vector_generator
 
@@ -252,7 +256,7 @@ def shard_fp_cases(cases: Sequence[SrQualificationCase]) -> tuple[tuple[SrQualif
     return tuple(shards)
 
 
-@_legacy_optimizer_keywords
+@legacy_optimizer_keywords
 def run_fp_qualification(
     *, endpoint: str, token: str, censuses: Sequence[Path], images: Mapping[str, Path],
     cache_dir: Path, output_dir: Path, phase: str, cache_read_policy: str = "reuse",
@@ -269,7 +273,7 @@ def run_fp_qualification(
     # depend on the range optimizer: cached results are read first and missing
     # ones fall back to the device ("reuse"). "fresh" would discard the cache.
     if range_optimizer_version is not None and cache_read_policy not in {"cache-only", "reuse"}:
-        raise InputError("SR_B4_HOST_ONLY: peephole replay requires cached or reused evidence")
+        raise InputError("SR_B4_HOST_ONLY: range optimizer replay requires cached or reused evidence")
     selected = dict(canonical_census_bindings(
         censuses, bindings, reason_prefix="SR_A7_RUN",
     ))
@@ -288,9 +292,7 @@ def run_fp_qualification(
     if phase == "canary":
         representatives, strata = select_fp_canary(
             plan,
-            require_all_strata=set(selected) == {
-                "libMBExpMobile.so", "libfmodex.so",
-            },
+            require_all_strata=set(selected) == set(bundled_product_libraries()),
         )
         if range_optimizer_version is not None:
             shards, campaign_shard_ordinals = select_complete_campaign_shards(
@@ -329,7 +331,7 @@ def run_fp_qualification(
         "libraries": [bindings[name].to_record() for name in sorted(selected)],
     }
     if range_optimizer is not None:
-        plan_record["peephole"] = range_optimizer
+        plan_record["range_optimizer"] = range_optimizer
         if phase == "canary":
             plan_record["cache_identity_cohort"] = {
                 "policy": "complete_campaign_shards_v1",
@@ -368,7 +370,7 @@ def run_fp_qualification(
             "empty_family": True,
         })
         if range_optimizer is not None:
-            report["peephole"] = range_optimizer
+            report["range_optimizer"] = range_optimizer
         write_json(output_dir / "qualification-summary.json", report)
         _progress(
             progress_callback,
@@ -511,7 +513,7 @@ def run_fp_qualification(
         "wall_seconds": time.monotonic() - started,
     })
     if range_optimizer is not None:
-        report["peephole"] = range_optimizer
+        report["range_optimizer"] = range_optimizer
     if stopped or len(executed_cases) != len(cases):
         report["decision"] = "STOP"
     write_json(output_dir / "qualification-summary.json", report)
@@ -560,6 +562,13 @@ def _fp_memory_vector_profile(
     instance: TemplateInstance,
     context: TemplateContext,
 ) -> SrMemoryVectorProfile | None:
+    family = str(instance.form_key.get("base_mnemonic", "")).lower()
+    if family in _SCALAR_MEMORY:
+        operands = _scalar_memory_operands(instance, context, family)
+        if operands is None:
+            return None
+        _, memory, _ = operands
+        return SrMemoryVectorProfile(memory.base, minimum_alignment=4)
     decoded = _decode(instance, context)
     if decoded is None or decoded.mnemonic not in FP_MEMORY_MNEMONICS:
         return None
@@ -580,7 +589,7 @@ def _fp_memory_vector_profile(
     else:
         return None
     alignment = 1
-    if decoded.mnemonic in {"vldr", "vstr"} or decoded.mnemonic.startswith(("vldm", "vstm")) or decoded.mnemonic in {"vpush", "vpop"}:
+    if decoded.mnemonic.startswith(("vldm", "vstm")) or decoded.mnemonic in {"vpush", "vpop"}:
         alignment = 4
     elif memory is not None and int(memory.mem.disp) in {32, 64, 128}:
         alignment = {32: 4, 64: 8, 128: 16}[int(memory.mem.disp)]

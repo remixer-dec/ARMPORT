@@ -26,6 +26,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final
 
+from .sr_contract import GUEST_INDEX_TO_HOST_W
 from .sr_decode import (
     Coproc,
     Decoded,
@@ -34,11 +35,10 @@ from .sr_decode import (
     Reg,
     RegList,
     Shifted,
+    Target,
     UnsupportedEncoding,
     VRegList,
     decode,
-    decode_t16,
-    decode_t32,
 )
 from .sr_target_exec import SrLandingPad
 from .sr_memory_alignment import memory_alignment_guard
@@ -59,7 +59,7 @@ HARNESS_DYNAMIC_PAD: Final = "sr_land_dynamic"
 # Families that SR-A8 owns outright.  PC-destination instances of integer and
 # memory families (``add pc``, ``pop {pc}``, ``ldr pc``) are control too; the
 # decoder's control record, not the family name, routes them here.
-CONTROL_MNEMONICS: Final = ("b", "bl", "blx", "bx")
+CONTROL_MNEMONICS: Final = ("b", "bl", "blx", "bx", "cbz", "cbnz", "tbb", "tbh")
 # Non-control families no earlier card owns.  They are admitted here so every
 # census family has exactly one generator.
 _COPROCESSOR_MNEMONICS: Final = (
@@ -77,12 +77,6 @@ RESIDUAL_MNEMONICS: Final = ("fldmiax", "fstmiax", "movs", "nop", "udf", *_HINT_
 _ABSENT_COPROCESSORS: Final = frozenset({0, 1})
 SR_GUEST_UNDEFINED_BRK: Final = 0x8021
 
-_GUEST: Final = {
-    0: "w0", 1: "w1", 2: "w2", 3: "w3",
-    4: "w19", 5: "w20", 6: "w21", 7: "w22",
-    8: "w23", 9: "w24", 10: "w25", 11: "w26",
-    12: "w9", 13: "w27", 14: "w10",
-}
 _INVERSE: Final = {
     "eq": "ne", "ne": "eq", "cs": "cc", "cc": "cs", "mi": "pl", "pl": "mi",
     "vs": "vc", "vc": "vs", "hi": "ls", "ls": "hi", "ge": "lt", "lt": "ge",
@@ -110,6 +104,7 @@ class ControlTemplate:
     reads: frozenset[str] = frozenset()
     writes: frozenset[str] = frozenset()
     memory_read: bool = False
+    register_branch: tuple[str, str] | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in _TRANSFER_KINDS:
@@ -142,16 +137,7 @@ class ControlTemplate:
 def decode_instance(instance: TemplateInstance, guest_pc: int) -> Decoded:
     """Decode the exact census bytes, including Thumb IT context."""
 
-    if instance.it_cond is None:
-        return decode(instance.isa, instance.encoding, guest_pc)
-    if instance.isa == "T16":
-        return decode_t16(int.from_bytes(instance.encoding, "little"), guest_pc,
-                          instance.it_cond)
-    if instance.isa == "T32":
-        return decode_t32(int.from_bytes(instance.encoding[:2], "little"),
-                          int.from_bytes(instance.encoding[2:], "little"),
-                          guest_pc, instance.it_cond)
-    raise UnsupportedEncoding("an A32 instance cannot carry IT context")
+    return decode(instance.isa, instance.encoding, guest_pc, instance.it_cond)
 
 
 def is_control_instance(instance: TemplateInstance, guest_pc: int) -> bool:
@@ -165,7 +151,7 @@ def control_template(instance: TemplateInstance, context: TemplateContext) -> Co
     """Build the value part and transfer description for one control instance."""
 
     try:
-        decoded = decode_instance(instance, context.guest_pc)
+        decoded = context.decode(instance)
     except UnsupportedEncoding as failure:
         raise ControlUnsupported(str(failure)) from failure
     control = decoded.control
@@ -182,6 +168,15 @@ def control_template(instance: TemplateInstance, context: TemplateContext) -> Co
         "pc_write": control.pc_write,
         "condition": condition,
     }
+    if control.kind == "compare_branch":
+        register, target = decoded.operands
+        if (not isinstance(register, Reg) or not isinstance(target, Target)
+                or decoded.mnemonic not in {"cbz", "cbnz"}):
+            raise ControlUnsupported("invalid register-conditional branch")
+        host = GUEST_INDEX_TO_HOST_W[register.n]
+        return ControlTemplate(kind="direct", value=(), static_target=target.address | 1,
+                               reads=frozenset({host}), register_branch=(decoded.mnemonic, host),
+                               **common)
     if control.kind in {"branch", "call"}:
         if control.target is None:
             raise ControlUnsupported("immediate branch has no decoded target")
@@ -208,8 +203,8 @@ def control_template(instance: TemplateInstance, context: TemplateContext) -> Co
             value = _load_u32("w16", _pc_read(decoded))
             reads: frozenset[str] = frozenset()
         else:
-            value = (f"mov w16, {_GUEST[register]}",)
-            reads = frozenset({_GUEST[register]})
+            value = (f"mov w16, {GUEST_INDEX_TO_HOST_W[register]}",)
+            reads = frozenset({GUEST_INDEX_TO_HOST_W[register]})
         if control.kind == "indirect_branch":
             return ControlTemplate(kind="indirect", value=value, reads=reads,
                                    writes=frozenset({"w16"}), **common)
@@ -227,7 +222,34 @@ def control_template(instance: TemplateInstance, context: TemplateContext) -> Co
         return _pc_alu(decoded, common)
     if control.kind == "pc_load":
         return _pc_load(decoded, common, context)
+    if control.kind == "table_branch":
+        return _table_branch(decoded, common)
     raise ControlUnsupported(f"unknown control kind {control.kind!r}")
+
+
+def _table_branch(decoded: Decoded, common: dict[str, object]) -> ControlTemplate:
+    memory, = decoded.operands
+    if not isinstance(memory, Mem) or memory.reg is None:
+        raise ControlUnsupported("table branch needs a register index")
+    index = GUEST_INDEX_TO_HOST_W[memory.reg]
+    reads = {index}
+    lines = list(_load_u32("w16", _pc_read(decoded)))
+    base = "w16"
+    if memory.base != 15:
+        base = GUEST_INDEX_TO_HOST_W[memory.base]
+        reads.add(base)
+    halfword = decoded.mnemonic == "tbh"
+    scaled_index = f"{index}, lsl #1" if halfword else index
+    load = "ldrh" if halfword else "ldrb"
+    lines.extend((
+        f"add w8, {base}, {scaled_index}",
+        "add x12, x28, w8, uxtw",
+        f"{load} w17, [x12]",
+        "add w16, w16, w17, lsl #1",
+        "orr w16, w16, #1",
+    ))
+    return ControlTemplate(kind="indirect", value=tuple(lines), reads=frozenset(reads),
+                           writes=frozenset({"w16"}), memory_read=True, **common)
 
 
 def bind_control(
@@ -243,7 +265,11 @@ def bind_control(
     transfer = () if template.elided and elide_fallthrough else tuple(transfer)
     body = (*template.value, *transfer)
     condition = template.condition
-    if condition is None:
+    if template.register_branch is not None and body:
+        mnemonic, register = template.register_branch
+        inverse = "cbnz" if mnemonic == "cbz" else "cbz"
+        lines = (f"{inverse} {register}, {skip_label}", *body, f"{skip_label}:")
+    elif condition is None:
         lines = body or ("nop",)
     elif (
         not long_form
@@ -327,7 +353,11 @@ class ControlHarnessRegistry(TemplateRegistry):
     """Routes decoded control instances to A8 and residual families here."""
 
     def emit(self, instance: TemplateInstance, context: TemplateContext) -> TemplateResult:
-        if is_control_instance(instance, context.guest_pc):
+        try:
+            control = context.decode(instance).control
+        except UnsupportedEncoding:
+            control = None
+        if control is not None:
             return emit_control_harness(instance, context)
         return super().emit(instance, context)
 
@@ -353,7 +383,7 @@ def emit_guest_undefined(
 ) -> TemplateResult | None:
     """Architectural faults only; unknown instructions remain unsupported."""
     try:
-        decoded = decode_instance(instance, context.guest_pc)
+        decoded = context.decode(instance)
     except UnsupportedEncoding:
         return None
     if (decoded.mnemonic != instance.form_key.get("base_mnemonic") or
@@ -391,7 +421,7 @@ def emit_residual(instance: TemplateInstance, context: TemplateContext) -> Templ
     if fault is not None:
         return fault
     try:
-        decoded = decode_instance(instance, context.guest_pc)
+        decoded = context.decode(instance)
     except UnsupportedEncoding:
         return emit_unsupported_trap(instance, context)
     if decoded.control is not None or decoded.unpredictable is not None:
@@ -421,7 +451,7 @@ def _residual_movs(decoded: Decoded) -> TemplateResult:
         raise ControlUnsupported("MOVS with PC or SP roles is not residual")
     return TemplateResult(
         lines=(
-            f"mov w4, {_GUEST[source]}",
+            f"mov w4, {GUEST_INDEX_TO_HOST_W[source]}",
             "mrs x5, nzcv",
             "and x5, x5, #0x30000000",
             "cmp w4, #0",
@@ -429,10 +459,10 @@ def _residual_movs(decoded: Decoded) -> TemplateResult:
             "and x6, x6, #0xc0000000",
             "orr x5, x5, x6",
             "msr nzcv, x5",
-            f"mov {_GUEST[destination]}, w4",
+            f"mov {GUEST_INDEX_TO_HOST_W[destination]}, w4",
         ),
-        reads=frozenset({_GUEST[source], "nzcv"}),
-        writes=frozenset({_GUEST[destination], "nzcv"}),
+        reads=frozenset({GUEST_INDEX_TO_HOST_W[source], "nzcv"}),
+        writes=frozenset({GUEST_INDEX_TO_HOST_W[destination], "nzcv"}),
     )
 
 
@@ -447,7 +477,7 @@ def _residual_fldmx(decoded: Decoded, context: TemplateContext) -> TemplateResul
     if registers.kind != "d" or base_operand.n > 14 or decoded.writeback:
         raise ControlUnsupported("only non-writeback D-register FLDMX/FSTMX is residual")
     load = decoded.mnemonic == "fldmiax"
-    lines = [f"add x12, x28, {_GUEST[base_operand.n]}, uxtw", *memory_alignment_guard(4, context)]
+    lines = [f"add x12, x28, {GUEST_INDEX_TO_HOST_W[base_operand.n]}, uxtw", *memory_alignment_guard(4, context)]
     for index in range(registers.count):
         number = registers.first + index
         vector, lane = divmod(number, 2)
@@ -461,7 +491,7 @@ def _residual_fldmx(decoded: Decoded, context: TemplateContext) -> TemplateResul
             lines.extend((f"mov x13, v{vector}.d[1]", f"str x13, {address}"))
     return TemplateResult(
         lines=tuple(lines),
-        reads=frozenset({_GUEST[base_operand.n]}),
+        reads=frozenset({GUEST_INDEX_TO_HOST_W[base_operand.n]}),
         memory_effects=frozenset({"read" if load else "write"}),
     )
 
@@ -482,8 +512,8 @@ def _pc_alu(decoded: Decoded, common: dict[str, object]) -> ControlTemplate:
     if decoded.mnemonic == "mov" and len(operands) == 2:
         source = operands[1]
         if isinstance(source, Reg) and source.n != 15:
-            lines.append(f"mov w16, {_GUEST[source.n]}")
-            reads.add(_GUEST[source.n])
+            lines.append(f"mov w16, {GUEST_INDEX_TO_HOST_W[source.n]}")
+            reads.add(GUEST_INDEX_TO_HOST_W[source.n])
         elif isinstance(source, Imm):
             lines.extend(_load_u32("w16", source.value))
         else:
@@ -496,7 +526,7 @@ def _pc_alu(decoded: Decoded, common: dict[str, object]) -> ControlTemplate:
             lines.extend(_load_u32("w16", _pc_read(decoded)))
             base_name = "w16"
         else:
-            base_name = _GUEST[base.n]
+            base_name = GUEST_INDEX_TO_HOST_W[base.n]
             reads.add(base_name)
         operation = decoded.mnemonic
         if isinstance(operand2, Imm):
@@ -510,18 +540,18 @@ def _pc_alu(decoded: Decoded, common: dict[str, object]) -> ControlTemplate:
                 lines.extend(_load_u32("w17", _pc_read(decoded)))
                 lines.append(f"{operation} w16, {base_name}, w17")
             else:
-                lines.append(f"{operation} w16, {base_name}, {_GUEST[operand2.n]}")
-                reads.add(_GUEST[operand2.n])
+                lines.append(f"{operation} w16, {base_name}, {GUEST_INDEX_TO_HOST_W[operand2.n]}")
+                reads.add(GUEST_INDEX_TO_HOST_W[operand2.n])
         elif isinstance(operand2, Shifted):
             if (operand2.amount_reg is not None or operand2.reg == 15
                     or operand2.kind not in {"lsl", "lsr", "asr"}
                     or operand2.amount is None or not 0 < operand2.amount < 32):
                 raise ControlUnsupported("unsupported shifted ALU PC operand")
             lines.append(
-                f"{operation} w16, {base_name}, {_GUEST[operand2.reg]}, "
+                f"{operation} w16, {base_name}, {GUEST_INDEX_TO_HOST_W[operand2.reg]}, "
                 f"{operand2.kind} #{operand2.amount}"
             )
-            reads.add(_GUEST[operand2.reg])
+            reads.add(GUEST_INDEX_TO_HOST_W[operand2.reg])
         else:
             raise ControlUnsupported("unsupported ALU PC operand")
     else:
@@ -561,15 +591,15 @@ def _load_multiple(
         raise ControlUnsupported("writeback base in the register list")
     count = len(registers)
     start = {"ia": 0, "ib": 4, "da": -4 * (count - 1), "db": -4 * count}[mode]
-    base_name = _GUEST[base]
+    base_name = GUEST_INDEX_TO_HOST_W[base]
     lines = list(_host_address("x12", base_name, start))
     lines.extend(memory_alignment_guard(4, context))
     for index, register in enumerate(registers):
         offset = 4 * index
         address = "[x12]" if offset == 0 else f"[x12, #{offset}]"
-        destination = "w16" if register == 15 else _GUEST[register]
+        destination = "w16" if register == 15 else GUEST_INDEX_TO_HOST_W[register]
         lines.append(f"ldr {destination}, {address}")
-    writes = {"w16", *(_GUEST[register] for register in registers if register != 15)}
+    writes = {"w16", *(GUEST_INDEX_TO_HOST_W[register] for register in registers if register != 15)}
     if writeback:
         delta = 4 * count
         lines.append(f"{'add' if mode in {'ia', 'ib'} else 'sub'} {base_name}, {base_name}, #{delta}")
@@ -596,11 +626,11 @@ def _load_single(decoded: Decoded, memory: Mem, common: dict[str, object],
         lines.append("ldr w16, [x12]")
         return ControlTemplate(kind="indirect", value=tuple(lines), writes=frozenset({"w16"}),
                                memory_read=True, **common)  # type: ignore[arg-type]
-    base_name = _GUEST[memory.base]
+    base_name = GUEST_INDEX_TO_HOST_W[memory.base]
     reads = {base_name}
     operation = "add" if memory.add else "sub"
     if memory.reg is not None:
-        index_name = _GUEST[memory.reg]
+        index_name = GUEST_INDEX_TO_HOST_W[memory.reg]
         reads.add(index_name)
         if memory.shift_kind is None or memory.shift_amount == 0:
             offset_text = index_name

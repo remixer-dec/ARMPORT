@@ -13,10 +13,12 @@ import shutil
 import subprocess
 import tempfile
 import time
+from bisect import bisect_left
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final
 
@@ -24,10 +26,10 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 from elftools.elf.sections import SymbolTableSection
 
+from .sr_compact_index import read_published_jsonl
 from .errors import InputError
 from .io import (
     read_json,
-    read_jsonl,
     stable_digest,
     write_gzip_jsonl,
     write_json,
@@ -37,6 +39,7 @@ from .sr_coverage_fn import iter_map_groups
 from .sr_contract import get_sr_contract
 from .sr_decode import Mem, Reg, UnsupportedEncoding
 from .sr_aarch64_literals import local_literal_references, mapping_data_ranges
+from .sr_engine_lowering import lowering_contract, valid_lowering_contract
 from .sr_fp_status_proof import audit_status_batches, normalize_status_bytes
 from .sr_fp_liveness import FP_STATUS_LIVENESS_RULES
 from .sr_guest_optimizations import FP_STATUS_CONTRACT, FP_UNOBSERVED_RULE
@@ -192,6 +195,7 @@ def _verify_structural_function(task, context):
     function_records = []
     promotable_functions = set()
     batch_counts = Counter()
+    single_region_guard = bool(engine_summary and engine_summary.get('contract') == lowering_contract('region-v2'))
     for symbol, records in (task,):
         function_id = str(records[0].get("function", ""))
         function = functions_by_id.get(function_id)
@@ -282,6 +286,15 @@ def _verify_structural_function(task, context):
                         or not valid_cold
                         or not region.get('entry_rva', -1) <= record['rva'] <= region.get('last_rva', -1)):
                     violations.add('engine_region', function_id, 'invalid cold PC entry')
+                elif single_region_guard:
+                    guard = region.get('guard_offset')
+                    if record['rva'] == region['entry_rva']:
+                        if type(guard) is not int or guard != 0:
+                            violations.add('engine_region_guard', function_id, 'entry guard required')
+                    elif 'guard_offset' in region:
+                        violations.add('engine_region_guard', function_id, 'guard on nonentry PC')
+                elif 'guard_offset' in region:
+                    violations.add('engine_region_guard', function_id, 'legacy contract with new guard')
                 if isinstance(region, Mapping) and 'observation_offset' in region:
                     from .sr_engine_observation import observation_records
                     try:
@@ -530,10 +543,7 @@ def verify_structural_library(
                        and guest_optimizations.get('stack_alignment_contract') == STACK_ALIGNMENT_CONTRACT)
     engine_summary = read_json(summary_path).get('engine_lowering') if summary_path.is_file() else None
     if engine_summary is not None:
-        from .sr_engine_lowering import lowering_contract
-        expected_contract = lowering_contract(engine_summary.get('version'))
-        if (engine_summary.get('version') not in {'instruction-v2', 'region-v2'}
-                or engine_summary.get('contract') != expected_contract):
+        if not valid_lowering_contract(engine_summary.get('version'), engine_summary.get('contract')):
             raise InputError('SR_B2_ENGINE_CONTRACT_REQUIRED: unsupported engine lowering contract')
     batch_summary = (read_json(summary_path).get('fp_status_batching')
                      if summary_path.is_file() else None)
@@ -560,7 +570,7 @@ def verify_structural_library(
     entries_by_function: dict[str, list[dict[str, Any]]] = defaultdict(list)
     product_entries: set[str] = set()
     tail_targets = {rva: resolver.pc_isa[rva] for rva in resolver.entries}
-    for record in read_jsonl(emit_library / "entries.jsonl"):
+    for record in read_published_jsonl(emit_library / "entries.jsonl"):
         function = str(record.get("function", ""))
         if not function:
             raise InputError("SR_B2_INPUT: entry owner is invalid")
@@ -632,7 +642,7 @@ def verify_structural_library(
         item for item in function_records if item["function_id"] in promotable_functions
     ]
     exact_records = exact.exact_records(
-        library.name, read_jsonl(emit_library / "sr-map.jsonl.gz"), promotable_functions,
+        library.name, read_published_jsonl(emit_library / "sr-map.jsonl.gz"), promotable_functions,
     )
     if decision == "PASS":
         ordered = sorted(
@@ -822,6 +832,7 @@ def _audit_object(
                     continue
                 if symbol.name == 'sr_rt_region_cache_enabled':
                     owner = next((row for row in records if row.get('engine_region')
+                                  and 'guard_offset' not in row['engine_region']
                                   and row['rva'] == row['engine_region']['entry_rva']
                                   and int(row['host_start']) <= relocation_offset < int(row['host_start'])+8), None)
                     if (owner is not None and (relocation_offset-int(owner['host_start']),
@@ -866,6 +877,18 @@ def _audit_object(
         previous_end = end
         spans.append((start, end))
         region = record.get('engine_region')
+        if isinstance(region, Mapping) and 'guard_offset' in region:
+            suffix = f"{record['rva']:08x}"
+            guard = symbols.get(f"sr_region_guard_{suffix}")
+            cold = symbols.get(f"sr_region_cold_{suffix}")
+            displacement = region.get('cold_offset')
+            if (region['guard_offset'] != 0 or guard is None or guard['st_value'] != start
+                    or guard['st_shndx'] != text_index or start in relocation_offsets
+                    or text[start:start+4] != b'\x1f\x20\x03\xd5'
+                    or type(displacement) is not int or not 0 < displacement < 1 << 27
+                    or cold is None or cold['st_shndx'] != text_index
+                    or cold['st_value'] != start + displacement):
+                violations.add('engine_region_guard', function_id, f'invalid guard=record={index}')
         if isinstance(region, Mapping) and region.get('outlined') is True:
             from .sr_engine_observation import cold_extent
             try:
@@ -1033,14 +1056,25 @@ def _sign_extend(value: int, bits: int) -> int:
     return (value ^ sign) - sign
 
 
-def _source_body(source: str, rva: int) -> str:
-    start_marker = f".Lg_{rva:08x}:"
-    end_marker = f".Lge_{rva:08x}:"
-    start = source.find(start_marker)
-    end = source.find(end_marker, start + len(start_marker))
-    if start < 0 or end < 0:
-        return ""
-    return source[start + len(start_marker):end]
+_SOURCE_RANGE_MARKER = re.compile(r"\.Lg(e?)_([0-9a-f]{8}):")
+
+
+def _source_body_lookup(source: str) -> Callable[[int], str]:
+    """Index the first start and its first following end for each guest PC."""
+    starts = {}
+    ranges = {}
+    for marker in _SOURCE_RANGE_MARKER.finditer(source):
+        rva = int(marker[2], 16)
+        if not marker[1]:
+            starts.setdefault(rva, marker.end())
+        elif rva in starts:
+            ranges.setdefault(rva, (starts[rva], marker.start()))
+
+    def body_at(rva: int) -> str:
+        start, end = ranges.get(rva, (0, 0))
+        return source[start:end]
+
+    return body_at
 
 
 def _private_capture_relocation(text, records, offset, kind, addend):
@@ -1105,6 +1139,8 @@ def _audit_product_transfer_relocations(
 
     mapped_starts = {start for start, _ in spans}
     by_rva = {int(record["rva"]): record for record in records}
+    by_offset = sorted(enumerate(relocations), key=lambda pair: pair[1][0])
+    offsets = [item[0] for _, item in by_offset]
     for record in records:
         transfer = str(record.get("transfer", ""))
         if transfer not in _PRODUCT_PREFIX_TRANSFERS:
@@ -1114,9 +1150,10 @@ def _audit_product_transfer_relocations(
         end = int(record.get("host_end", -1))
         if start < 0 or end > len(text) or end <= start:
             continue
-        local_relocations = [
-            item for item in relocations if start <= item[0] < end
-        ]
+        first = bisect_left(offsets, start)
+        last = bisect_left(offsets, end, lo=first)
+        # Preserve the object relocation order within each audited range.
+        local_relocations = [item for _, item in sorted(by_offset[first:last])]
         valid = False
         if transfer == 'local_call':
             valid = (len(local_relocations) == 2
@@ -1197,6 +1234,21 @@ def _audit_product_transfer_relocations(
             )
 
 
+@dataclass(frozen=True)
+class _SourceControlIndex:
+    pcs: Mapping[int, Any]
+    long_function: bool
+
+    @classmethod
+    def for_function(cls, function):
+        pcs = {}
+        size = 0
+        for pc in getattr(function, "pcs", ()):
+            pcs.setdefault(pc.rva, pc)
+            size += pc.size
+        return cls(pcs, size >= LONG_BRANCH_GUEST_BYTES)
+
+
 def _expected_product_control_lines(
     function: Any,
     record: Mapping[str, Any],
@@ -1206,11 +1258,14 @@ def _expected_product_control_lines(
     *,
     stack_alignment: bool = False,
     private_frame: bool | None = None,
+    source_index: _SourceControlIndex | None = None,
 ) -> tuple[str, ...] | None:
     """Regenerate the exact binding, applying only a declared SP rewrite."""
 
     private_frame = bool(local_subroutines) if private_frame is None else private_frame
-    lines = _template_control_lines(function, record, product_entries, local_subroutines, tail_targets, private_frame=private_frame)
+    index = source_index or _SourceControlIndex.for_function(function)
+    lines = _template_control_lines(function, record, product_entries, local_subroutines, tail_targets,
+                                   private_frame=private_frame, source_index=index)
     from .sr_guest_optimizations import STACK_RULE
     # Runtime owners may retain their complete guarded baseline bodies even
     # when the library enables stack optimization. A library option alone
@@ -1218,7 +1273,7 @@ def _expected_product_control_lines(
     # selects the expected form; source decoding still proves eligibility.
     if (lines is None or not stack_alignment
             or STACK_RULE not in record.get('engine_lowering', {}).get('rules', ())
-            or not _stack_aligned_access(function, record)):
+            or not _stack_aligned_access(index, record)):
         return lines
     from .sr_guest_optimizations import drop_stack_alignment
     from .sr_memory_alignment import memory_alignment_guard
@@ -1228,11 +1283,11 @@ def _expected_product_control_lines(
     return tuple(dropped)
 
 
-def _stack_aligned_access(function: Any, record: Mapping[str, Any]) -> bool:
+def _stack_aligned_access(index: _SourceControlIndex, record: Mapping[str, Any]) -> bool:
     """Mirror the emitter's rule: the word-alignment guard is dropped for SP-relative PCs."""
     from .sr_guest_optimizations import stack_word_aligned
     rva = int(record["rva"])
-    pc = next((item for item in function.pcs if item.rva == rva), None)
+    pc = index.pcs.get(rva)
     if pc is None:
         return False
     try:
@@ -1248,14 +1303,15 @@ def _template_control_lines(
     product_entries: set[str] | frozenset[str],
     local_subroutines: frozenset[int] = frozenset(),
     tail_targets: Mapping[int, str] | None = None,
-    *, private_frame: bool | None = None,
+    *, private_frame: bool | None = None, source_index: _SourceControlIndex | None = None,
 ) -> tuple[str, ...] | None:
     """Rebuild one prefix-only binding from decoded semantics and packet facts."""
 
     private_frame = bool(local_subroutines) if private_frame is None else private_frame
     rva = int(record["rva"])
     transfer = str(record.get("transfer", ""))
-    pc = next((item for item in function.pcs if item.rva == rva), None)
+    index = source_index or _SourceControlIndex.for_function(function)
+    pc = index.pcs.get(rva)
     guest = record.get("guest_pc")
     if pc is None or type(guest) is not int:
         return None
@@ -1267,7 +1323,7 @@ def _template_control_lines(
         )
     except (UnsupportedEncoding, ControlUnsupported):
         return None
-    labels = {item.rva for item in function.pcs}
+    labels = index.pcs.keys()
     if transfer == "call_fallthrough_entry":
         # BL to the next guest PC where the packet ends: the emitter binds the
         # qualified link value, then calls the next function's product entry.
@@ -1284,7 +1340,7 @@ def _template_control_lines(
                        and pc.rva + pc.size not in labels)
     if template.elided and not boundary_branch:
         return None
-    long_function = sum(item.size for item in function.pcs) >= LONG_BRANCH_GUEST_BYTES
+    long_function = index.long_function
     transfer_lines: tuple[str, ...]
     long_form = True
     if transfer in {"call", "local", "continuation", "local_call", "tail"}:
@@ -1293,7 +1349,7 @@ def _template_control_lines(
         target_guest = template.static_target & ~1
         image_base = (guest - rva) & 0xFFFF_FFFF
         target_rva = (target_guest - image_base) & 0xFFFF_FFFF
-        target_pc = next((item for item in function.pcs if item.rva == target_rva), None)
+        target_pc = index.pcs.get(target_rva)
         is_call = template.links or rva in function.call_branches
         if transfer == 'local_call':
             if not is_call or target_pc is None or target_rva not in local_subroutines or (
@@ -1421,7 +1477,7 @@ def _template_control_lines(
     else:
         return None
     bound = bind_control(
-        replace(template, condition=None) if boundary_branch else template,
+        replace(template, condition=None, register_branch=None) if boundary_branch else template,
         transfer_lines,
         skip_label=f".Lsr_cond_skip_{guest:08x}",
         elide_fallthrough=not boundary_branch,
@@ -1529,10 +1585,13 @@ def _audit_transfer_rules(
 ) -> frozenset[int]:
     private_frame = bool(local_subroutines) if private_frame is None else private_frame
     by_rva = {int(record["rva"]): record for record in records}
+    source_index = _SourceControlIndex.for_function(function)
+    body_at = _source_body_lookup(source)
     verified_product_bindings: set[int] = set()
     from .sr_verify_region_cfg import regional_branch_bindings
     regional_expected = {int(record['rva']):_expected_product_control_lines(
-        function,record,product_entries,local_subroutines,tail_targets, private_frame=private_frame)
+        function,record,product_entries,local_subroutines,tail_targets, private_frame=private_frame,
+        source_index=source_index)
         for record in records if record.get('transfer') == 'local'
         and record.get('engine_region',{}).get('control_flow') is True}
     regional_bindings = regional_branch_bindings(function,records,source,regional_expected,product_entries)
@@ -1540,11 +1599,13 @@ def _audit_transfer_rules(
     for record in records:
         transfer = record.get("transfer")
         rva = int(record["rva"])
-        body = _source_body(source, rva)
+        if transfer not in _PRODUCT_PREFIX_TRANSFERS and transfer not in _CATCH_EXITS and transfer != "setjmp":
+            continue
+        body = body_at(rva)
         if require_product_bindings and transfer in _PRODUCT_PREFIX_TRANSFERS:
             expected = _expected_product_control_lines(
                 function, record, product_entries, local_subroutines, tail_targets,
-                stack_alignment=stack_alignment, private_frame=private_frame,
+                stack_alignment=stack_alignment, private_frame=private_frame, source_index=source_index,
             )
             actual = _product_body_lines(body, record)
             if (expected is not None and actual != expected
@@ -1569,7 +1630,7 @@ def _audit_transfer_rules(
                                    f"rva=0x{int(record['rva']):x}")
     for rva in function.returns:
         record = by_rva.get(rva)
-        body = _source_body(source, rva)
+        body = body_at(rva)
         required = (
             "ldr w17, [x29, #16]", "eor w17, w17, w16",
             "ldp x29, x30, [sp], #32", "ret",
@@ -1588,14 +1649,14 @@ def _audit_transfer_rules(
             # replay without being admitted as old F-tier evidence.
             expected = _expected_product_control_lines(
                 function, record, product_entries, local_subroutines, tail_targets,
-                stack_alignment=stack_alignment, private_frame=private_frame)
+                stack_alignment=stack_alignment, private_frame=private_frame, source_index=source_index)
             if expected is None or _product_body_lines(body, record) != expected:
                 violations.add('return_binding', function.function_id, f'rva=0x{rva:x}')
             else:
                 verified_product_bindings.add(rva)
     for rva, status in function.tail_edges.items():
         record = by_rva.get(rva)
-        body = _source_body(source, rva)
+        body = body_at(rva)
         transfer = str(record.get("transfer", "")) if record else ""
         if (rva in getattr(function, "call_branches", ())
                 and transfer in {"call", "local_call"}):
@@ -1620,11 +1681,11 @@ def _audit_transfer_rules(
             violations.add("cross_function_binding", function.function_id, f"rva=0x{rva:x}")
     for rva, targets in function.jump_tables.items():
         record = by_rva.get(rva)
-        body = _source_body(source, rva)
-        if require_product_bindings:
+        body = body_at(rva)
+        if require_product_bindings and record is not None:
             expected = _expected_product_control_lines(
                 function, record, product_entries, local_subroutines, tail_targets,
-                stack_alignment=stack_alignment, private_frame=private_frame)
+                stack_alignment=stack_alignment, private_frame=private_frame, source_index=source_index)
             valid = expected is not None and _product_body_lines(body, record) == expected
         else:
             actual = {int(value, 16) for value in re.findall(
@@ -1718,10 +1779,14 @@ def _verified_return_rewrite_disposition(
 
 def _verified_pc_load_rewrite_disposition(pc: Any, *, product_binding_verified: bool) -> bool:
     """Hold out changed LDR-to-PC bytes only after full binding verification."""
-    if not product_binding_verified:
-        return False
+    return product_binding_verified and _is_pc_load_encoding(pc.isa, pc.encoding, pc.it_cond)
+
+
+@lru_cache(maxsize=65536)
+def _is_pc_load_encoding(isa: str, encoding: bytes, it_cond: str | None) -> bool:
+    """This classification depends on opcode and IT context, not the guest address."""
     try:
-        decoded = decode_instance(TemplateInstance(pc.isa, pc.encoding, pc.it_cond, {}), 0)
+        decoded = decode_instance(TemplateInstance(isa, encoding, it_cond, {}), 0)
     except (UnsupportedEncoding, ControlUnsupported):
         return False
     return (decoded.mnemonic == 'ldr' and decoded.control is not None
@@ -1808,7 +1873,7 @@ def _load_f_tier(path: Path, library: str) -> dict[int, dict[str, Any]]:
     records: dict[int, dict[str, Any]] = {}
     shared: dict[Any, Any] = {}
     instances: dict[tuple[Any, Any, Any], dict[str, Any]] = {}
-    for record in read_jsonl(path):
+    for record in read_published_jsonl(path):
         if record.get("library") != library:
             continue
         instance = record.get("instance")

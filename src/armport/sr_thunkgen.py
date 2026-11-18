@@ -23,12 +23,13 @@ from elftools.elf.elffile import ELFFile
 
 from .errors import InputError, ToolchainError
 from .io import read_json, stable_digest, write_json
-from .sr_boundary import PROTOTYPES, load_boundary_ledger
+from .sr_boundary import load_boundary_ledger
+from .sr_import_contracts import HLE_NATIVE_IDS as _HLE_NATIVE_IDS, PROTOTYPES
 from .sr_libc_abi import WIDE_PREDICATES
 from .sr_data_abi import (DATA_SIZES, LEGACY_DATA_SIZES, NEW_DATA_SIZES, POINTER_DATA_SIZES,
                           GUEST_PAGE_SIZE, bionic_toupper_table)
 from .sr_gl_abi import GL_SCALAR_CLASSES, GL_UNIFORM_ARRAYS, GL_PIXEL_READBACKS, UniformArray
-from .sr_gl_pixels import pixel_readback_helpers
+from .sr_gl_pixels import pixel_transfer_helpers
 from .sr_native_frame import initial_native_frame, native_call_frame, safe_native_return, step_native_frame
 from .sr_libm_intrinsics import math_binding_source, math_signature, math_thunk
 from .sr_thunk_validation import FAST_CHECKS, STRING_SCAN, checked_source
@@ -42,6 +43,31 @@ _SLOT_BASE = 0x0080_0000
 _SLOT_SIZE = 8
 _DATA_ALIGNMENT = 16
 _C_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_BYTE_SPAN_RULE = re.compile(r"bytes_arg(\d+)(?:_optional)?")
+# Older ledgers describe these as prototype objects. Retain their serialized
+# identities while giving the generated call the same extent contract.
+_LEGACY_BYTE_SPANS = {
+    "memcpy": {0: 2, 1: 2}, "memmove": {0: 2, 1: 2},
+    "memcmp": {0: 2, 1: 2}, "memset": {0: 2},
+    "memchr": {0: 2}, "memrchr": {0: 2},
+    "read": {1: 2}, "write": {1: 2},
+    "recv": {1: 2}, "send": {1: 2},
+    "memmem": {0: 1, 2: 3}, "gethostbyaddr": {0: 1},
+    "setsockopt": {3: 4},
+    "glBufferData": {2: 1}, "glBufferSubData": {3: 2},
+    "glCompressedTexImage2D": {7: 6},
+    "glCompressedTexSubImage2D": {8: 7},
+    "glGetProgramInfoLog": {3: 1}, "glGetShaderInfoLog": {3: 1},
+}
+_GL_NAME_ARRAYS = frozenset(
+    f"gl{operation}{objects}" for operation in ("Gen", "Delete")
+    for objects in ("Buffers", "Framebuffers", "Renderbuffers", "Textures")
+)
+_FIXED_BYTE_SPANS = {
+    ("pipe", 0): 8, ("frexp", 1): 4, ("inet_aton", 1): 4,
+    ("glGetProgramiv", 2): 4, ("glGetShaderiv", 2): 4,
+    ("glGetProgramInfoLog", 2): 4, ("glGetShaderInfoLog", 2): 4,
+}
 # One-word guest scalars whose AArch64 host type is 64 bits wide.  Signed
 # values are sign-extended from the guest word; unsigned ones zero-extended.
 _LP64_SIGNED_TYPES: Final = frozenset({
@@ -59,15 +85,6 @@ _GL_BUFFER_OFFSETS: Final = {
 }
 _LP64_UNSIGNED_TYPES: Final = frozenset({"size_t", "uintptr_t", "khronos_usize_t",
                                          "khronos_uintptr_t"})
-_HLE_NATIVE_SYMBOLS: Final = (
-    "__android_log_print", "__errno", "calloc", "dlclose", "dlopen", "dlsym",
-    "fcntl", "fprintf", "free", "ioctl", "malloc", "open", "printf",
-    "pthread_create", "realloc", "sigaction", "siglongjmp", "snprintf",
-    "sprintf", "sscanf", "syscall", "vsnprintf", "vsprintf",
-)
-_HLE_NATIVE_IDS: Final = {
-    symbol: index for index, symbol in enumerate(_HLE_NATIVE_SYMBOLS, start=1)
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -494,6 +511,17 @@ def _pixel_readback_contract(entry: Mapping[str, Any]):
     return pixels
 
 
+_PIXEL_UPLOAD_DIMENSIONS = {"glTexImage2D": (3, 4), "glTexSubImage2D": (4, 5)}
+
+
+def _pixel_upload_dimensions(entry: Mapping[str, Any]) -> tuple[int, int] | None:
+    dimensions = _PIXEL_UPLOAD_DIMENSIONS.get(str(entry["symbol"]))
+    parameters = entry["parameters"]
+    if dimensions is not None and len(parameters) == 9 and parameters[8]["class"].startswith("gptr("):
+        return dimensions
+    return None
+
+
 def _direct_c(image: str, entries: Sequence[Mapping[str, Any]], *,
               math_intrinsics: bool = False, fast_validation: bool = False) -> str:
     if not entries:
@@ -527,6 +555,15 @@ def _direct_c(image: str, entries: Sequence[Mapping[str, Any]], *,
         "    if (at == UINT32_MAX) {",
         "      f->status = SR_TRAP_WINDOW_RANGE; return 0; } ++at; } }"]),
         *(STRING_SCAN.splitlines() if fast_validation else []),
+        "  return f->window + guest;", "}",
+        "static __attribute__((unused)) void *sr_guest_span_checked(struct sr_thunk_frame *f, uint32_t guest,",
+        "                                   uint64_t size, int write) {",
+        "  if (f->status || guest == 0) return 0;",
+        "  if (size > UINT32_MAX || (size != 0 &&",
+        "      (!sr_rt_window_readable(guest, (uint32_t)size) ||",
+        "       (write && !sr_rt_window_writable(guest, (uint32_t)size))))) {",
+        "    f->status = SR_TRAP_WINDOW_RANGE; return 0;",
+        "  }",
         "  return f->window + guest;", "}",
         "static __attribute__((unused)) void sr_sync_errno(struct sr_thunk_frame *f, int value) {",
         "  uint64_t raw = f->context->errno_slot_address;",
@@ -587,7 +624,9 @@ def _direct_c(image: str, entries: Sequence[Mapping[str, Any]], *,
             "    { f->status = SR_TRAP_WINDOW_RANGE; return 0; }",
             "  return f->window + guest;", "}", "",
         ])
-    has_pixels = any(str(entry["symbol"]) in GL_PIXEL_READBACKS for entry in entries)
+    pixel_readback = any(str(entry["symbol"]) in GL_PIXEL_READBACKS for entry in entries)
+    pixel_upload = any(_pixel_upload_dimensions(entry) for entry in entries)
+    has_pixels = pixel_readback or pixel_upload
     if has_pixels or any((str(entry["symbol"]), index) in _GL_BUFFER_OFFSETS
            for entry in entries for index in range(len(entry["parameters"]))):
         lines.extend([
@@ -599,11 +638,12 @@ def _direct_c(image: str, entries: Sequence[Mapping[str, Any]], *,
         if has_pixels:
             lines = [line.replace("static int sr_gl_buffer_bound", "static __attribute__((unused)) int sr_gl_buffer_bound") for line in lines]
     if has_pixels:
-        lines.extend(pixel_readback_helpers())
+        lines.extend(pixel_transfer_helpers(upload=pixel_upload, readback=pixel_readback))
     for index, entry in enumerate(entries):
         symbol = str(entry["symbol"])
         uniform = _uniform_array_contract(entry)
         pixels = _pixel_readback_contract(entry)
+        upload_dimensions = _pixel_upload_dimensions(entry)
         prototype = PROTOTYPES.get(symbol)
         if prototype is None:
             raise InputError(f"SR_D2_PROTOTYPE: direct entry has no catalog prototype: {symbol}")
@@ -626,6 +666,7 @@ def _direct_c(image: str, entries: Sequence[Mapping[str, Any]], *,
                 f"  if (!sr_rt_window_readable(f->guest_sp, {4*stack_words})) {{ f->status = SR_TRAP_WINDOW_RANGE; return; }}",
                 f"  memcpy(sr_stack_values, f->window + f->guest_sp, {4*stack_words});"])
         stores: list[str] = []
+        spans: list[str] = []
         for arg_index, ((c_type, _), cls, host_type, location) in enumerate(
                 zip(prototype.parameters, classes, host_types, locations, strict=True)):
             place, word, words = location
@@ -642,6 +683,12 @@ def _direct_c(image: str, entries: Sequence[Mapping[str, Any]], *,
                 lines.append(f"  double arg_{arg_index}; memcpy(&arg_{arg_index}, &bits_{arg_index}, 8);")
             elif cls == "int64_pair":
                 lines.append(f"  uint64_t arg_{arg_index} = bits_{arg_index};")
+            elif upload_dimensions is not None and arg_index == 8:
+                width, height = upload_dimensions
+                lines.append(f"  uint32_t guest_{arg_index} = {fetch};")
+                spans.append(f"  void *arg_{arg_index};")
+                spans.append(f"  if (f->status || !sr_pixel_upload(f, guest_{arg_index}, "
+                             f"(int32_t)arg_{width}, (int32_t)arg_{height}, arg_6, arg_7, &arg_{arg_index})) return;")
             elif pixels is not None and arg_index == pixels.pointer_index:
                 lines.append(f"  uint32_t guest_{arg_index} = {fetch};")
                 lines.append(f"  void *arg_{arg_index} = sr_pixel_readback_write(f, guest_{arg_index}, (int32_t)arg_2, (int32_t)arg_3, arg_4, arg_5);")
@@ -675,10 +722,36 @@ def _direct_c(image: str, entries: Sequence[Mapping[str, Any]], *,
                 write = 1 if cls.startswith("gptr(inout,") or cls.startswith("gptr(out,") else 0
                 string = 1 if "nul_terminated" in cls else 0
                 lines.append(f"  uint32_t guest_{arg_index} = {fetch};")
-                lines.append(f"  void *arg_{arg_index} = sr_guest_pointer_checked(f, guest_{arg_index}, {write}, {string});")
+                rule = cls.partition(",")[2].removesuffix(")")
+                match = _BYTE_SPAN_RULE.fullmatch(rule)
+                size_index = int(match[1]) if match else _LEGACY_BYTE_SPANS.get(symbol, {}).get(arg_index)
+                scale = 1
+                if arg_index == 1 and symbol in _GL_NAME_ARRAYS:
+                    size_index, scale = 0, 4
+                fixed_size = _FIXED_BYTE_SPANS.get((symbol, arg_index))
+                if size_index is None:
+                    if fixed_size is not None:
+                        lines.append(f"  void *arg_{arg_index} = sr_guest_span_checked(f, guest_{arg_index}, {fixed_size}, {write});")
+                    else:
+                        lines.append(f"  void *arg_{arg_index} = sr_guest_pointer_checked(f, guest_{arg_index}, {write}, {string});")
+                else:
+                    if not 0 <= size_index < len(classes) or host_types[size_index] not in {
+                        "int32_t", "uint32_t", "int64_t", "uint64_t",
+                    }:
+                        raise InputError(f"SR_D2_POINTER_SPAN: invalid size argument: {symbol}")
+                    length = f"arg_{size_index}"
+                    if symbol.startswith("gl") and host_types[size_index] == "uint32_t":
+                        length = f"(int32_t){length}"
+                    size = f"(uint64_t)({length})"
+                    if scale != 1:
+                        size += f" * {scale}u"
+                    if symbol.startswith("gl"):
+                        size = f"({length} > 0 ? {size} : 0)"
+                    spans.append(f"  void *arg_{arg_index} = sr_guest_span_checked(f, guest_{arg_index}, {size}, {write});")
             else:
                 cast = "(int64_t)(int32_t)" if host_type == "int64_t" else f"({host_type})"
                 lines.append(f"  {host_type} arg_{arg_index} = {cast}({fetch});")
+        lines.extend(spans)
         lines.append("  if (f->status) return;")
         args = ", ".join(f"arg_{item}" for item in range(len(classes)))
         if return_type == "void":

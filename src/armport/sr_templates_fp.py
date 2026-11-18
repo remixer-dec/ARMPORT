@@ -18,23 +18,25 @@ from .sr_template_core import (
     TemplateInstance,
     TemplateRegistry,
     TemplateResult,
+    emit_template_error,
     emit_unsupported_trap,
     fp_lane_extract,
     fp_lane_insert,
     wrap_condition_skip,
 )
 from .sr_templates_int import _decode
-from .sr_decode import UnsupportedEncoding
+from .sr_decode import Mem, VReg, Reg, SysReg, UnsupportedEncoding
+from .sr_fp_status_asm import fp_status_lines, restore_guest_fpscr
 from .sr_memory_alignment import memory_alignment_guard, structure_memory_alignment
 from .sr_templates_mem import (
     _add_signed,
-    _address,
     _guest_destination_name,
     _guest_source,
     _is_imm,
     _is_mem,
     _is_reg,
     _load_u32,
+    _semantic_address,
 )
 
 
@@ -72,8 +74,35 @@ def fp_template_registry() -> TemplateRegistry:
 def emit_fp(instance: TemplateInstance, context: TemplateContext) -> TemplateResult:
     """Lower one supported VFP/NEON instance and trap every near miss."""
 
-    decoded = _decode(instance, context)
     family = str(instance.form_key.get("base_mnemonic", "")).lower()
+    if family in {"vmrs", "vmsr"}:
+        return _emit_status(instance, context, family)
+    if family in _SCALAR_MEMORY:
+        operands = _scalar_memory_operands(instance, context, family)
+        if operands is None:
+            return emit_unsupported_trap(instance, context)
+        register, memory, condition = operands
+        result = _emit_scalar_memory(register, memory, family == "vldr", instance, context)
+        if result is None:
+            return emit_unsupported_trap(instance, context)
+        return wrap_condition_skip(result, condition, context)
+    if family in _SCALAR_ARITHMETIC:
+        try:
+            semantic = context.decode(instance)
+        except UnsupportedEncoding:
+            semantic = None
+        if (semantic is not None and semantic.mnemonic == family
+                and semantic.datatypes in {("f32",), ("f64",)}
+                and all(isinstance(item, VReg) and item.kind in {"s", "d"}
+                        for item in semantic.operands)):
+            names = [f"{item.kind}{item.n}" for item in semantic.operands]
+            result = _emit_scalar_arithmetic(family, names, semantic.datatypes[0])
+            if result is None or semantic.unpredictable is not None:
+                return emit_unsupported_trap(instance, context)
+            if semantic.cond in {None, "al"}:
+                result = replace(result, fp_status_commit=fp_status_lines())
+            return wrap_condition_skip(result, semantic.cond, context)
+    decoded = _decode(instance, context)
     if decoded is None or decoded.mnemonic != family or family not in FP_MNEMONICS:
         return emit_unsupported_trap(instance, context)
     try:
@@ -89,12 +118,6 @@ def emit_fp(instance: TemplateInstance, context: TemplateContext) -> TemplateRes
             result = _emit_move(decoded, instance, context)
         elif family == "vdup":
             result = _emit_duplicate(decoded, instance, context)
-        elif family == "vmrs":
-            result = _emit_vmrs(decoded, context)
-        elif family == "vmsr":
-            result = _emit_vmsr(decoded, instance, context)
-        elif family in _SCALAR_MEMORY:
-            result = _emit_scalar_memory(decoded, instance, context)
         elif family in _MULTI_MEMORY:
             result = _emit_multi_memory(decoded, instance, context)
         elif family in _STRUCTURE_MEMORY:
@@ -103,8 +126,8 @@ def emit_fp(instance: TemplateInstance, context: TemplateContext) -> TemplateRes
             result = _emit_neon(decoded, instance, context)
         else:
             result = None
-    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
-        result = None
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+        return emit_template_error(instance, context, error)
     if result is None:
         return emit_unsupported_trap(instance, context)
     # Only unconditional scalar arithmetic has this deferrable effect. Memory,
@@ -116,9 +139,28 @@ def emit_fp(instance: TemplateInstance, context: TemplateContext) -> TemplateRes
             and _suffix(decoded) in {"f32", "f64"}
             and all(_is_reg(item) and _scalar_shape(_reg_name(decoded.instruction, item) or "")
                     is not None for item in decoded.instruction.operands)
-            and result.lines[-len(_fp_status_lines()):] == _fp_status_lines()):
-        result = replace(result, fp_status_commit=_fp_status_lines())
+            and result.lines[-len(fp_status_lines()):] == fp_status_lines()):
+        result = replace(result, fp_status_commit=fp_status_lines())
     return wrap_condition_skip(result, decoded.condition, context)
+
+
+def _scalar_memory_operands(instance, context, family):
+    if family not in _SCALAR_MEMORY:
+        return None
+    try:
+        decoded = context.decode(instance)
+    except UnsupportedEncoding:
+        return None
+    if (decoded.mnemonic != family or decoded.unpredictable is not None
+            or len(decoded.operands) != 2 or decoded.writeback):
+        return None
+    register, memory = decoded.operands
+    if (not isinstance(register, VReg) or register.kind not in {"s", "d"}
+            or not 0 <= register.n < 32 or not isinstance(memory, Mem)
+            or memory.reg is not None or memory.imm is None
+            or not memory.index or memory.wback):
+        return None
+    return register, memory, decoded.cond
 
 
 def fp_literal_guest_address(
@@ -126,19 +168,18 @@ def fp_literal_guest_address(
 ) -> int | None:
     """Return the exact guest address of a scalar VFP literal load/store."""
 
-    decoded = _decode(instance, context)
-    if decoded is None or decoded.mnemonic not in _SCALAR_MEMORY:
+    family = str(instance.form_key.get("base_mnemonic", "")).lower()
+    operands = _scalar_memory_operands(instance, context, family)
+    if operands is None:
         return None
-    operands = list(decoded.instruction.operands)
-    if len(operands) != 2 or not _is_mem(operands[1]):
-        return None
-    memory = operands[1].mem
-    if decoded.instruction.reg_name(memory.base).lower() != "pc" or memory.index:
+    _, memory, _ = operands
+    if memory.base != 15:
         return None
     pc = context.guest_pc + (8 if instance.isa == "A32" else 4)
     if instance.isa != "A32":
         pc &= ~3
-    return (pc + int(memory.disp)) & 0xFFFF_FFFF
+    displacement = memory.imm if memory.add else -memory.imm
+    return (pc + displacement) & 0xFFFF_FFFF
 
 
 def _suffix(decoded: Any) -> str:
@@ -329,19 +370,6 @@ def _arrangement(name: str, bits: int) -> str | None:
     return f"{lanes}{suffix}"
 
 
-def _fp_status_lines() -> tuple[str, ...]:
-    """Merge AArch64 cumulative FPSR fields into the guest FPSCR image."""
-
-    return (
-        "mrs x11, fpsr",
-        "ldr w12, [x15, #0]",
-        "movz w13, #0x009f",
-        "movk w13, #0x0800, lsl #16",
-        "and w11, w11, w13",
-        "bic w12, w12, w13",
-        "orr w12, w12, w11",
-        "str w12, [x15, #0]",
-    )
 
 
 def _result(lines: list[str], *, reads: set[str] | None = None,
@@ -367,26 +395,7 @@ def _emit_arithmetic(
     suffix = _suffix(decoded)
 
     if all(_scalar_shape(name) is not None for name in names) and suffix in {"f32", "f64"}:
-        kind = "s" if suffix == "f32" else "d"
-        if any(name[0] != kind for name in names):
-            return None
-        lines = [*_extract_scalar(names[1], 16)]
-        if not unary:
-            lines.extend(_extract_scalar(names[2], 17))
-        operation = {
-            "vabs": "fabs", "vadd": "fadd", "vdiv": "fdiv", "vmul": "fmul",
-            "vneg": "fneg", "vsqrt": "fsqrt", "vsub": "fsub",
-        }.get(decoded.mnemonic)
-        if decoded.mnemonic == "vnmul":
-            lines.extend((f"fmul {kind}18, {kind}16, {kind}17", f"fneg {kind}18, {kind}18"))
-        elif operation is not None:
-            sources = f"{kind}16" if unary else f"{kind}16, {kind}17"
-            lines.append(f"{operation} {kind}18, {sources}")
-        else:
-            return None
-        lines.extend(_insert_scalar(names[0], 18))
-        lines.extend(_fp_status_lines())
-        return _result(lines, reads=set(names[1:]), writes={names[0], "fpscr"})
+        return _emit_scalar_arithmetic(decoded.mnemonic, names, suffix)
 
     if decoded.mnemonic in {"vadd", "vsub", "vmul"} and suffix == "f32" and all(
         name.startswith("q") for name in names[:2]
@@ -402,13 +411,39 @@ def _emit_arithmetic(
         lines = [*_neon_fpcr_enter(), *right_lines,
                  f"{operation} v18.4s, v{names[1][1:]}.4s, {right}"]
         lines.extend(_insert_vector(names[0], 18) or ())
-        lines.extend(_fp_status_lines())
+        lines.extend(fp_status_lines())
         lines.extend(_neon_fpcr_leave())
         return _result(lines, reads=set(names[1:]), writes={names[0], "fpscr"})
 
     if decoded.mnemonic == "vadd" and suffix == "i32":
         return _emit_vector_binary(names, "add", 32)
     return None
+
+
+def _emit_scalar_arithmetic(mnemonic, names, suffix):
+    unary = mnemonic in {"vabs", "vneg", "vsqrt"}
+    if len(names) != (2 if unary else 3):
+        return None
+    kind = "s" if suffix == "f32" else "d"
+    if any(name[0] != kind for name in names):
+        return None
+    lines = [*_extract_scalar(names[1], 16)]
+    if not unary:
+        lines.extend(_extract_scalar(names[2], 17))
+    operation = {
+        "vabs": "fabs", "vadd": "fadd", "vdiv": "fdiv", "vmul": "fmul",
+        "vneg": "fneg", "vsqrt": "fsqrt", "vsub": "fsub",
+    }.get(mnemonic)
+    if mnemonic == "vnmul":
+        lines.extend((f"fmul {kind}18, {kind}16, {kind}17", f"fneg {kind}18, {kind}18"))
+    elif operation is not None:
+        sources = f"{kind}16" if unary else f"{kind}16, {kind}17"
+        lines.append(f"{operation} {kind}18, {sources}")
+    else:
+        return None
+    lines.extend(_insert_scalar(names[0], 18))
+    lines.extend(fp_status_lines())
+    return _result(lines, reads=set(names[1:]), writes={names[0], "fpscr"})
 
 
 def _neon_fpcr_enter() -> tuple[str, ...]:
@@ -448,8 +483,8 @@ def _emit_accumulate(
         lines = [*_neon_fpcr_enter(), f"mov v16.16b, v{names[0][1:]}.16b",
                  f"mov v17.16b, v{names[1][1:]}.16b", *right_lines]
         if decoded.mnemonic in {"vfma", "vfms"}:
-            operation = "fmadd" if decoded.mnemonic == "vfma" else "fmsub"
-            lines.append(f"{operation} v20.4s, v17.4s, {right}, v16.4s")
+            operation = "fmla" if decoded.mnemonic == "vfma" else "fmls"
+            lines.extend(("mov v20.16b, v16.16b", f"{operation} v20.4s, v17.4s, {right}"))
         else:
             if decoded.mnemonic in {"vnmla", "vnmls"}:
                 lines.append("fneg v16.4s, v16.4s")
@@ -457,7 +492,7 @@ def _emit_accumulate(
             lines.extend((f"{product} v19.4s, v17.4s, {right}",
                           "fadd v20.4s, v16.4s, v19.4s"))
         lines.extend((_insert_vector(names[0], 20) or ()))
-        lines.extend(_fp_status_lines())
+        lines.extend(fp_status_lines())
         lines.extend(_neon_fpcr_leave())
         return _result(lines, reads=set(names), writes={names[0], "fpscr"})
     if any(_scalar_shape(name) is None or name[0] != kind for name in names):
@@ -473,7 +508,7 @@ def _emit_accumulate(
         lines.extend((f"{product} {kind}19, {kind}17, {kind}18",
                       f"fadd {kind}20, {kind}16, {kind}19"))
     lines.extend(_insert_scalar(names[0], 20))
-    lines.extend(_fp_status_lines())
+    lines.extend(fp_status_lines())
     return _result(lines, reads=set(names), writes={names[0], "fpscr"})
 
 
@@ -531,7 +566,7 @@ def _emit_compare(decoded: Any) -> TemplateResult | None:
         "bic w12, w12, w13",
         "orr w12, w12, w11",
         "str w12, [x15, #0]",
-        *_fp_status_lines(),
+        *fp_status_lines(),
         "msr nzcv, x14",
     ))
     return _result(lines, reads=reads | {"nzcv"}, writes={"fpscr", "nzcv"})
@@ -555,7 +590,7 @@ def _emit_convert(decoded: Any, context: TemplateContext) -> TemplateResult | No
         operation = "scvtf" if source_type == "s32" else "ucvtf"
         lines = [*_neon_fpcr_enter(), f"{operation} v18.4s, v{source[1:]}.4s"]
         lines.extend(_insert_vector(destination, 18) or ())
-        lines.extend(_fp_status_lines())
+        lines.extend(fp_status_lines())
         lines.extend(_neon_fpcr_leave())
         return _result(lines, reads={source}, writes={destination, "fpscr"})
 
@@ -588,7 +623,7 @@ def _emit_convert(decoded: Any, context: TemplateContext) -> TemplateResult | No
                 f"{label}_plus:", f"fcvtp{signed} w11, {expected_source}16", f"b {label}_done",
                 f"{label}_minus:", f"fcvtm{signed} w11, {expected_source}16",
                 f"{label}_done:", "fmov s18, w11", *_insert_scalar(destination, 18),
-                *_fp_status_lines()))
+                *fp_status_lines()))
             return _result(lines, reads={source}, writes={destination, "fpscr"})
         else:
             operation = "fcvtzs" if destination_type == "s32" else "fcvtzu"
@@ -601,7 +636,7 @@ def _emit_convert(decoded: Any, context: TemplateContext) -> TemplateResult | No
     else:
         lines.append(f"{operation} {expected_destination}18, {expected_source}16")
     lines.extend(_insert_scalar(destination, 18))
-    lines.extend(_fp_status_lines())
+    lines.extend(fp_status_lines())
     return _result(lines, reads={source}, writes={destination, "fpscr"})
 
 
@@ -723,13 +758,31 @@ def _emit_duplicate(decoded: Any, instance: TemplateInstance, context: TemplateC
     return _result(lines, reads={source}, writes={destination})
 
 
-def _emit_vmrs(decoded: Any, context: TemplateContext) -> TemplateResult | None:
-    ins = decoded.instruction
-    operands = list(ins.operands)
-    if len(operands) != 2 or not all(_is_reg(item) for item in operands):
-        return None
-    destination = str(_reg_name(ins, operands[0]))
-    source = str(_reg_name(ins, operands[1]))
+def _emit_status(instance, context, family):
+    try:
+        decoded = context.decode(instance)
+    except UnsupportedEncoding:
+        return emit_unsupported_trap(instance, context)
+    if (decoded.mnemonic != family or decoded.unpredictable is not None
+            or len(decoded.operands) != 2):
+        return emit_unsupported_trap(instance, context)
+
+    def name(operand):
+        if isinstance(operand, Reg):
+            return f"r{operand.n}"
+        return operand.name if isinstance(operand, SysReg) else ""
+
+    destination, source = map(name, decoded.operands)
+    if family == "vmrs":
+        result = _vmrs(destination, source, context)
+    else:
+        result = _vmsr(destination, source, instance, context)
+    if result is None:
+        return emit_unsupported_trap(instance, context)
+    return wrap_condition_skip(result, decoded.cond, context)
+
+
+def _vmrs(destination, source, context):
     if destination == "apsr_nzcv" and source == "fpscr":
         return _result(["ldr w11, [x15, #0]", "msr nzcv, x11"], reads={"fpscr"}, writes={"nzcv"})
     mapped = _core_destination(destination, context)
@@ -738,49 +791,31 @@ def _emit_vmrs(decoded: Any, context: TemplateContext) -> TemplateResult | None:
     return None
 
 
-def _emit_vmsr(decoded: Any, instance: TemplateInstance, context: TemplateContext) -> TemplateResult | None:
-    ins = decoded.instruction
-    operands = list(ins.operands)
-    if len(operands) != 2 or not all(_is_reg(item) for item in operands):
-        return None
-    destination = str(_reg_name(ins, operands[0]))
-    source_name = str(_reg_name(ins, operands[1]))
+def _vmsr(destination, source_name, instance, context):
     source_lines, source = _core_source(source_name, instance, context, "w11")
     if destination != "fpscr" or source is None:
         return None
-    lines = [*source_lines, f"str {source}, [x15, #0]", f"msr fpcr, x{source[1:]}", f"msr fpsr, x{source[1:]}"]
+    lines = [*source_lines, f"str {source}, [x15, #0]", *restore_guest_fpscr(source)]
     return _result(lines, reads={source_name}, writes={"fpscr"})
 
 
-def _emit_scalar_memory(decoded: Any, instance: TemplateInstance, context: TemplateContext) -> TemplateResult | None:
-    ins = decoded.instruction
-    operands = list(ins.operands)
-    if len(operands) < 2 or not _is_reg(operands[0]) or not _is_mem(operands[1]):
-        return None
-    register = _reg_name(ins, operands[0])
-    if register is None or _scalar_shape(register) is None:
-        return None
-    address = _address(ins, operands[1], operands[2:], instance, context)
+def _emit_scalar_memory(register: VReg, memory: Mem, load: bool,
+                        instance: TemplateInstance, context: TemplateContext) -> TemplateResult | None:
+    name = f"{register.kind}{register.n}"
+    address = _semantic_address(memory, instance, context)
     if address is None:
         return None
-    load = decoded.mnemonic == "vldr"
     lines = [*address.lines, *memory_alignment_guard(4, context)]
     if load:
-        lines.extend((f"ldr {register[0]}16, [{address.host}]", *_insert_scalar(register, 16)))
+        lines.extend((f"ldr {register.kind}16, [{address.host}]", *_insert_scalar(name, 16)))
     else:
-        lines.extend((*_extract_scalar(register, 16), f"str {register[0]}16, [{address.host}]"))
-    if address.writeback is not None:
-        if address.base_destination is None:
-            return None
-        lines.append(f"mov {address.base_destination}, {address.writeback}")
+        lines.extend((*_extract_scalar(name, 16), f"str {register.kind}16, [{address.host}]"))
     reads = set(address.reads)
     writes: set[str] = set()
     if load:
-        writes.add(register)
+        writes.add(name)
     else:
-        reads.add(register)
-    if address.base_destination is not None and address.writeback is not None:
-        writes.add(address.base_destination)
+        reads.add(name)
     return _result(lines, reads=reads, writes=writes, memory="read" if load else "write")
 
 

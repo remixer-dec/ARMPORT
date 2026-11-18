@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Final, Protocol, Sequence
 
 from .errors import InputError
-from .sr_decode import Decoded, Imm, Mem, Reg, UnsupportedEncoding, decode
+from .sr_decode import Decoded, Imm, Mem, Reg, UnsupportedEncoding
 from .sr_template_core import TemplateContext, TemplateInstance, TemplateResult
 
 
@@ -27,7 +27,12 @@ SR_RANGE_OPTIMIZER_VERSIONS: Final = frozenset({"v1", "v2"})
 SR_RANGE_OPTIMIZER_V2_FAMILIES: Final = frozenset({"ldr", "mov", "add", "str", "cmp"})
 
 
-def _legacy_optimizer_keywords(function):
+def read_range_optimizer_report(record, default=None):
+    """Read qualification and emission reports published before or after the rename."""
+    return record.get("range_optimizer", record.get("peephole", default))
+
+
+def legacy_optimizer_keywords(function):
     """Keep historical Python entrypoints usable without changing identities."""
     @wraps(function)
     def compatible(*args, **kwargs):
@@ -311,7 +316,7 @@ def classify_shape(decoded: Decoded | None, instance: TemplateInstance) -> str:
 
 def _decode(instance: TemplateInstance, context: TemplateContext) -> Decoded | None:
     try:
-        return decode(instance.isa, instance.encoding, context.guest_pc)
+        return context.decode(instance)
     except UnsupportedEncoding:
         return None
 
@@ -446,11 +451,10 @@ def _collapse_addresses(lines: list[str]) -> tuple[list[str], bool]:
         # The source templates deliberately commit writeback after the access
         # so an address fault has the established architectural register
         # state. Keep that ordering while removing only the x12 materialization.
-        destination = "w8" if writeback is not None else "w8"
         start, expression = _address_expression(
             rewritten, index - 2, address.group("offset").lower(),
             address.group("base").lower(), address.group("op").lower(),
-            destination,
+            "w8",
         )
         if expression is None:
             index += 1

@@ -19,7 +19,7 @@ from .sr_device_oracle import (
     SR_ORACLE_PAGE_READ,
     SR_ORACLE_PAGE_WRITE,
 )
-from .sr_range_optimizer import _legacy_optimizer_keywords
+from .sr_range_optimizer import legacy_optimizer_keywords
 from .sr_range_optimizer import RangeOptimizerTemplateRegistry, qualification_summary
 from .sr_qualify import (
     SrOracleCensusBinding,
@@ -39,6 +39,7 @@ from .sr_target_exec import (
     assemble_template_group,
     build_native_executor,
 )
+from .sr_product import bundled_product_libraries
 from .sr_template_core import TemplateContext, TemplateInstance
 from .sr_template_lint import lint_template_text
 from .sr_templates_int import INTEGER_MNEMONICS, integer_template_registry
@@ -310,7 +311,7 @@ def select_complete_campaign_shards(
     return tuple(selected), tuple(ordinals)
 
 
-@_legacy_optimizer_keywords
+@legacy_optimizer_keywords
 def run_integer_qualification(
     *,
     endpoint: str,
@@ -334,7 +335,7 @@ def run_integer_qualification(
     # depend on the range optimizer: cached results are read first and missing
     # ones fall back to the device ("reuse"). "fresh" would discard the cache.
     if range_optimizer_version is not None and cache_read_policy not in {"cache-only", "reuse"}:
-        raise InputError("SR_B4_HOST_ONLY: peephole replay requires cached or reused evidence")
+        raise InputError("SR_B4_HOST_ONLY: range optimizer replay requires cached or reused evidence")
     selected = canonical_census_bindings(
         censuses, bindings, reason_prefix="SR_A5_RUN",
     )
@@ -356,9 +357,7 @@ def run_integer_qualification(
     if phase == "canary":
         representatives, strata = select_integer_canary(
             plan,
-            require_all_strata=set(dict(selected)) == {
-                "libMBExpMobile.so", "libfmodex.so",
-            },
+            require_all_strata=set(dict(selected)) == set(bundled_product_libraries()),
         )
         if range_optimizer_version is not None:
             shards, campaign_shard_ordinals = select_complete_campaign_shards(
@@ -404,7 +403,7 @@ def run_integer_qualification(
         "libraries": [bindings[name].to_record() for name, _ in selected],
     }
     if range_optimizer is not None:
-        plan_record["peephole"] = range_optimizer
+        plan_record["range_optimizer"] = range_optimizer
         if phase == "canary":
             plan_record["cache_identity_cohort"] = {
                 "policy": "complete_campaign_shards_v1",
@@ -534,7 +533,7 @@ def run_integer_qualification(
     report["planned_shards"] = len(shards)
     report["wall_seconds"] = time.monotonic() - started
     if range_optimizer is not None:
-        report["peephole"] = range_optimizer
+        report["range_optimizer"] = range_optimizer
     if stopped or len(executed_cases) != len(cases):
         report["decision"] = "STOP"
     write_json(output_dir / "qualification-summary.json", report)

@@ -52,8 +52,20 @@ class TemplateLinter:
         self._forbidden = frozenset(_physical(str(value)) for value in registers['forbidden'])
 
     def lint(self, result: TemplateResult) -> tuple[TemplateLintIssue, ...]:
-        return _lint_with_registers(result, self._guest_integer, self._dedicated,
-                                    self._scratch, self._forbidden)
+        issues = self.lint_lowered(result.lines)
+        if result.internal_error:
+            return (TemplateLintIssue('SR_TEMPLATE_INTERNAL_ERROR', 1, result.internal_error),
+                    *issues)
+        return issues
+
+    def lint_lowered(self, lines, *, bound_control=()):
+        """Check rewrites while retaining frame operations in the bound transfer."""
+        allowed_frame_lines = frozenset(bound_control)
+        issues = _lint_with_registers(lines, self._guest_integer, self._dedicated,
+                                     self._scratch, self._forbidden)
+        return tuple(issue for issue in issues
+                     if issue.reason_code != "SR_TEMPLATE_HOST_FRAME_REGISTER"
+                     or lines[issue.line_number - 1] not in allowed_frame_lines)
 
 
 def lint_template_text(
@@ -71,10 +83,10 @@ def lint_template_text(
 _DEFAULT_LINTER: TemplateLinter | None = None
 
 
-def _lint_with_registers(result, guest_integer, dedicated, scratch, forbidden):
+def _lint_with_registers(lines, guest_integer, dedicated, scratch, forbidden):
     issues: list[TemplateLintIssue] = []
 
-    for line_number, source_line in enumerate(result.lines, 1):
+    for line_number, source_line in enumerate(lines, 1):
         line = source_line.split("//", 1)[0]
         for match in _REGISTER.finditer(line):
             name = match.group(0).lower()
@@ -129,12 +141,12 @@ def _lint_with_registers(result, guest_integer, dedicated, scratch, forbidden):
                     )
                 )
 
-    if any(_instruction(line) == "bl" for line in result.lines):
+    if any(_instruction(line) == "bl" for line in lines):
         branch_index = next(
-            index for index, line in enumerate(result.lines) if _instruction(line) == "bl"
+            index for index, line in enumerate(lines) if _instruction(line) == "bl"
         )
-        before = _physical_registers(result.lines[:branch_index])
-        after = _physical_registers(result.lines[branch_index + 1 :])
+        before = _physical_registers(lines[:branch_index])
+        after = _physical_registers(lines[branch_index + 1 :])
         for physical in sorted({"x16", "x17"} & before & after):
             issues.append(
                 TemplateLintIssue(

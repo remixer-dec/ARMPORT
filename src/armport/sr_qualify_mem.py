@@ -27,7 +27,7 @@ from .sr_device_oracle import (
     SR_ORACLE_PAGE_WRITE,
     SrOraclePage,
 )
-from .sr_range_optimizer import _legacy_optimizer_keywords
+from .sr_range_optimizer import legacy_optimizer_keywords
 from .sr_range_optimizer import RangeOptimizerTemplateRegistry, qualification_summary
 from .sr_qualify import (
     SrOracleCensusBinding,
@@ -53,6 +53,7 @@ from .sr_qualify_int import (
     select_complete_campaign_shards,
 )
 from .sr_target_exec import NativeTargetExecutor, SrMappedPage, build_native_executor
+from .sr_product import bundled_product_libraries
 from .sr_template_core import TemplateContext, TemplateInstance
 from .sr_template_lint import lint_template_text
 from .sr_templates_mem import (
@@ -61,8 +62,9 @@ from .sr_templates_mem import (
     memory_template_registry,
 )
 from .sr_templates_int import _decode
+from .sr_decode import Mem, UnsupportedEncoding, decode
 from .sr_vectors import NativeVectorGenerator, build_native_vector_generator
-from .sr_vectors import SrMemoryVectorProfile
+from .sr_vectors import SrMemoryVectorProfile, encode_index_axis
 
 
 MEMORY_BINDINGS: Final = {
@@ -304,7 +306,7 @@ def shard_memory_cases(cases: Sequence[SrQualificationCase]) -> tuple[tuple[SrQu
     return tuple(shards)
 
 
-@_legacy_optimizer_keywords
+@legacy_optimizer_keywords
 def run_memory_qualification(
     *, endpoint: str, token: str, censuses: Sequence[Path], images: Mapping[str, Path],
     cache_dir: Path, output_dir: Path, phase: str, cache_read_policy: str = "reuse",
@@ -321,7 +323,7 @@ def run_memory_qualification(
     # depend on the range optimizer: cached results are read first and missing
     # ones fall back to the device ("reuse"). "fresh" would discard the cache.
     if range_optimizer_version is not None and cache_read_policy not in {"cache-only", "reuse"}:
-        raise InputError("SR_B4_HOST_ONLY: peephole replay requires cached or reused evidence")
+        raise InputError("SR_B4_HOST_ONLY: range optimizer replay requires cached or reused evidence")
     selected = dict(_canonical_memory_censuses(censuses))
     if set(images) != set(selected):
         raise InputError("SR_A6_RUN: source images must match the admitted census cohort")
@@ -338,9 +340,7 @@ def run_memory_qualification(
     if phase == "canary":
         representatives, strata = select_memory_canary(
             plan,
-            require_all_strata=set(selected) == {
-                "libMBExpMobile.so", "libfmodex.so",
-            },
+            require_all_strata=set(selected) == set(bundled_product_libraries()),
         )
         if range_optimizer_version is not None:
             shards, campaign_shard_ordinals = select_complete_campaign_shards(
@@ -378,7 +378,7 @@ def run_memory_qualification(
         "libraries": [bindings[name].to_record() for name in sorted(selected)],
     }
     if range_optimizer is not None:
-        plan_record["peephole"] = range_optimizer
+        plan_record["range_optimizer"] = range_optimizer
         if phase == "canary":
             plan_record["cache_identity_cohort"] = {
                 "policy": "complete_campaign_shards_v1",
@@ -528,7 +528,7 @@ def run_memory_qualification(
         "wall_seconds": time.monotonic() - started,
     })
     if range_optimizer is not None:
-        report["peephole"] = range_optimizer
+        report["range_optimizer"] = range_optimizer
     if stopped or len(executed_cases) != len(cases):
         report["decision"] = "STOP"
     write_json(output_dir / "qualification-summary.json", report)
@@ -733,6 +733,16 @@ def _memory_vector_profile(
     if alias:
         index_value = 0
     minimum_alignment = 4 if decoded.mnemonic in MISALIGNED_MULTI_MNEMONICS or decoded.mnemonic.startswith(("ldrex", "strex")) else 1
+    if base is not None and index is not None and base < 13 and index < 13 and not alias:
+        try:
+            semantic = decode(instance.isa, instance.encoding, context.guest_pc, instance.it_cond)
+            memory = next((operand for operand in semantic.operands if isinstance(operand, Mem)), None)
+            if memory is not None and memory.base == base and memory.reg == index:
+                axis = encode_index_axis(memory.shift_kind, memory.shift_amount,
+                                         add=memory.add, pre_index=memory.index)
+                return SrMemoryVectorProfile(base, index, axis, False, minimum_alignment, indexed_axis=True)
+        except (UnsupportedEncoding, InputError):
+            pass
     return SrMemoryVectorProfile(base, index, index_value, alias, minimum_alignment)
 
 

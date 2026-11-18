@@ -78,6 +78,7 @@ from .sr_target_exec import (
     assemble_template_group,
     build_native_executor,
 )
+from .sr_product import bundled_product_libraries
 from .sr_template_core import TemplateContext, TemplateInstance
 from .sr_template_lint import lint_template_text
 from .sr_templates_ctl import (
@@ -98,6 +99,7 @@ from .sr_vectors import (
     SrMemoryVectorProfile,
     build_native_vector_generator,
     control_landing_slots,
+    encode_index_axis,
 )
 
 
@@ -420,8 +422,19 @@ def _load_profile(decoded: Any) -> SrMemoryVectorProfile:
             return SrMemoryVectorProfile(memory.base, minimum_alignment=4)
         if memory.reg == memory.base:
             return SrMemoryVectorProfile(memory.base, memory.reg, 0, True, 4)
-        # A word-multiple index keeps LoadWritePC aligned for every shift the
-        # census contains (none, or LSL).
+        if memory.base < 13 and memory.reg < 13:
+            try:
+                axis = encode_index_axis(memory.shift_kind, memory.shift_amount,
+                                         add=memory.add, pre_index=memory.index)
+            except InputError:
+                pass
+            else:
+                # Compensate for the shifted index in the base so the actual
+                # word load remains aligned even with odd or negative indexes.
+                return SrMemoryVectorProfile(
+                    memory.base, memory.reg, axis, minimum_alignment=4, indexed_axis=True,
+                )
+        # Preserve the fixed aligned profile for unmodeled register shapes.
         if memory.shift_kind not in {None, "lsl"} or memory.shift_amount > 8:
             raise InputError("SR_A8_PLAN: unsupported PC load index shift")
         return SrMemoryVectorProfile(memory.base, memory.reg, 4, False, 4)
@@ -778,9 +791,7 @@ def run_control_qualification(
     cases, strata = (
         select_control_canary(
             plan,
-            require_all_strata=set(selected) == {
-                "libMBExpMobile.so", "libfmodex.so",
-            },
+            require_all_strata=set(selected) == set(bundled_product_libraries()),
         )
         if phase == "canary" else (plan.cases, {})
     )
