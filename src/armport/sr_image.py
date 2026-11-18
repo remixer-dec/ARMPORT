@@ -13,11 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+from elftools.elf.dynamic import DynamicSegment
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
 from .errors import InputError
-from .io import read_json, stable_digest, write_json, write_jsonl
+from .io import atomic_bytes_once, read_json, stable_digest, write_json, write_jsonl
 from .sr_support import (
     SR_SUPPORT_TABLE_SECTION,
     SupportLoadRange,
@@ -37,6 +38,8 @@ SR_IMAGE_RELOCATION_TYPES: Final = {
     23: "R_ARM_RELATIVE",
 }
 SR_BOUNDARY_CLASSES: Final = {"G2G", "IMPORT", "DATA", "WEAK_ABSENT"}
+_EXPORTED_BINDINGS: Final = frozenset({"STB_GLOBAL", "STB_WEAK", "STB_GNU_UNIQUE", "STB_LOOS"})
+_DF_SYMBOLIC: Final = 0x2
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +105,9 @@ def run_sr_image(
     write_jsonl(output_dir / "required-boundary-symbols.jsonl", required)
     plan_summary = {**plan, "required_boundary_symbols": len(required)}
     write_json(output_dir / "relocation-plan-summary.json", plan_summary)
+    if boundary_ledger is not None and plan["decision"] == "BLOCKED_ON_SYMBOL_PREEMPTION":
+        _image_progress(progress_callback, "blocked", 100.0)
+        raise InputError("SR_IMAGE_SYMBOL_PREEMPTION: see relocation-plan.jsonl")
     if boundary_ledger is None:
         result = {
             "schema_version": SR_IMAGE_SCHEMA_VERSION,
@@ -185,10 +191,12 @@ def relocation_plan(specs: Sequence[SrGuestImageSpec]) -> dict[str, Any]:
             symbol = relocation["symbol"]
             classification = ""
             target_image = None
+            competing_images = ()
             if kind == "R_ARM_RELATIVE":
                 classification = "RELATIVE"
             elif symbol and relocation["defined"]:
-                classification = "INTERNAL"
+                competing_images = _competing_definitions(spec, relocation, exports)
+                classification = "BLOCKED_SYMBOL_PREEMPTION" if competing_images else "INTERNAL"
             elif symbol and len([
                 value for value in exports.get(symbol, ()) if value[0] != spec.name
             ]) == 1:
@@ -224,6 +232,7 @@ def relocation_plan(specs: Sequence[SrGuestImageSpec]) -> dict[str, Any]:
                 "symbol": symbol,
                 "classification": classification,
                 "target_image": target_image,
+                **({"competing_images": list(competing_images)} if competing_images else {}),
             })
     required_records = []
     for symbol in sorted(required):
@@ -234,9 +243,14 @@ def relocation_plan(specs: Sequence[SrGuestImageSpec]) -> dict[str, Any]:
             "relocation_types": sorted(item["relocation_types"]),
             "importers": sorted(item["importers"]),
         })
+    decision = "READY"
+    if counts["BLOCKED_SYMBOL_PREEMPTION"]:
+        decision = "BLOCKED_ON_SYMBOL_PREEMPTION"
+    elif required_records or unsupported:
+        decision = "BLOCKED_ON_SR_C1_SR_D1"
     return {
         "schema_version": SR_IMAGE_SCHEMA_VERSION,
-        "decision": "READY" if not required_records and not unsupported else "BLOCKED_ON_SR_C1_SR_D1",
+        "decision": decision,
         "images": len(specs),
         "relocations": len(records),
         "classification_counts": dict(sorted(counts.items())),
@@ -427,7 +441,8 @@ def _build_one(
         fill_support_image_table(image, table_rva - low, table_ranges)
         filled_ranges = len(table_ranges)
     image_path = output_dir / f"{spec.name}.srimg"
-    image_path.write_bytes(image)
+    if not atomic_bytes_once(image_path, image):
+        raise InputError("SR_IMAGE_OUTPUT: image already exists")
     audit_path = output_dir / f"{spec.name}.relocations.jsonl.gz"
     _write_jsonl_gzip(audit_path, audits)
     identity = stable_digest({
@@ -471,6 +486,10 @@ def _resolve_symbol(
 ) -> tuple[int, str]:
     symbol = str(relocation["symbol"])
     if relocation["defined"]:
+        competing_images = _competing_definitions(spec, relocation, exports)
+        if competing_images:
+            raise InputError(f"SR_IMAGE_SYMBOL_PREEMPTION: {spec.name}:{symbol} has competing "
+                             f"guest definitions in {', '.join(competing_images)}")
         return (spec.guest_base + int(relocation["symbol_value"])) & 0xFFFF_FFFF, "INTERNAL"
     binding = bindings.get(symbol)
     if binding is None:
@@ -490,6 +509,19 @@ def _resolve_symbol(
     return binding.guest_address, binding.boundary_class
 
 
+def _competing_definitions(
+    spec: SrGuestImageSpec,
+    relocation: Mapping[str, Any],
+    exports: Mapping[str, Sequence[tuple[str, int]]],
+) -> tuple[str, ...]:
+    if not relocation.get("preemptible_definition"):
+        return ()
+    # The image list provides placement, not the guest loader's lookup scope.
+    # Refuse competing visible definitions until precedence is established.
+    return tuple(sorted({name for name, _ in exports.get(relocation["symbol"], ())
+                         if name != spec.name}))
+
+
 def _guest_exports(specs: Sequence[SrGuestImageSpec]) -> dict[str, tuple[tuple[str, int], ...]]:
     collected: dict[str, list[tuple[str, int]]] = {}
     for spec in specs:
@@ -500,7 +532,9 @@ def _guest_exports(specs: Sequence[SrGuestImageSpec]) -> dict[str, tuple[tuple[s
                 continue
             for symbol in dynsym.iter_symbols():
                 name = symbol.name
-                if not name or symbol["st_shndx"] == "SHN_UNDEF":
+                if (not name or symbol["st_shndx"] == "SHN_UNDEF"
+                        or symbol["st_info"]["bind"] not in _EXPORTED_BINDINGS
+                        or symbol["st_other"]["visibility"] not in {"STV_DEFAULT", "STV_PROTECTED"}):
                     continue
                 value = (spec.name, int(symbol["st_value"]))
                 values = collected.setdefault(name, [])
@@ -511,10 +545,49 @@ def _guest_exports(specs: Sequence[SrGuestImageSpec]) -> dict[str, tuple[tuple[s
     }
 
 
+# pyelftools versions differ in which Android constants they name.
+_PACKED_RELOCATION_SECTIONS = {
+    19: 'SHT_RELR',
+    0x60000001: 'SHT_ANDROID_REL',
+    0x60000002: 'SHT_ANDROID_RELA',
+    0x6fffff00: 'SHT_ANDROID_RELR',
+}
+_PACKED_RELOCATION_TAGS = {
+    35: 'DT_RELRSZ', 36: 'DT_RELR', 37: 'DT_RELRENT',
+    0x6000000f: 'DT_ANDROID_REL', 0x60000010: 'DT_ANDROID_RELSZ',
+    0x60000011: 'DT_ANDROID_RELA', 0x60000012: 'DT_ANDROID_RELASZ',
+    0x6fffe000: 'DT_ANDROID_RELR', 0x6fffe001: 'DT_ANDROID_RELRSZ',
+    0x6fffe003: 'DT_ANDROID_RELRENT', 0x6fffe005: 'DT_ANDROID_RELRCOUNT',
+}
+
+
+def reject_packed_relocations(elf):
+    """Refuse images whose packed relocations the guest loader cannot apply."""
+    def reject(value, types):
+        name = types.get(value, value)
+        if name in types.values():
+            raise InputError(f'SR_IMAGE_PACKED_RELOCATIONS: unsupported {name}')
+
+    for section in elf.iter_sections():
+        reject(section['sh_type'], _PACKED_RELOCATION_SECTIONS)
+    # A stripped image may have no section headers.
+    for segment in elf.iter_segments():
+        if isinstance(segment, DynamicSegment):
+            for tag in segment.iter_tags():
+                reject(tag.entry.d_tag, _PACKED_RELOCATION_TAGS)
+
+
 def _relocations(spec: SrGuestImageSpec) -> list[dict[str, Any]]:
     records = []
     with spec.source.open("rb") as handle:
         elf = ELFFile(handle)
+        reject_packed_relocations(elf)
+        symbolic = any(
+            tag.entry.d_tag == "DT_SYMBOLIC"
+            or (tag.entry.d_tag == "DT_FLAGS" and int(tag.entry.d_val) & _DF_SYMBOLIC)
+            for segment in elf.iter_segments() if isinstance(segment, DynamicSegment)
+            for tag in segment.iter_tags()
+        )
         for section in elf.iter_sections():
             if not isinstance(section, RelocationSection):
                 continue
@@ -526,13 +599,19 @@ def _relocations(spec: SrGuestImageSpec) -> list[dict[str, Any]]:
                     raise InputError(f"SR_IMAGE_RELOCATION: unsupported ARM type {type_number}")
                 symbol = symbols.get_symbol(relocation["r_info_sym"])
                 info = symbol["st_info"]
+                defined = symbol["st_shndx"] != "SHN_UNDEF"
                 records.append({
                     "offset": int(relocation["r_offset"]),
                     "symbol_index": int(relocation["r_info_sym"]),
                     "type": type_name,
                     "symbol": symbol.name,
                     "symbol_value": int(symbol["st_value"]),
-                    "defined": symbol["st_shndx"] != "SHN_UNDEF",
+                    "defined": defined,
+                    "preemptible_definition": (
+                        defined and not symbolic
+                        and info["bind"] in _EXPORTED_BINDINGS
+                        and symbol["st_other"]["visibility"] == "STV_DEFAULT"
+                    ),
                     "weak": info["bind"] == "STB_WEAK",
                     "symbol_type": info["type"],
                 })

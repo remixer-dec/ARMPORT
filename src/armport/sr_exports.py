@@ -25,6 +25,7 @@ from .errors import InputError, ToolchainError
 from .io import read_json, stable_digest, write_json
 from .sr_boundary import load_boundary_ledger
 from .sr_marshal import load_marshal_plan
+from .sr_product import load_product_profile
 from .sr_thunkgen import load_thunk_plan
 
 
@@ -467,6 +468,7 @@ def build_export_plan(apk: Path, ledger: Mapping[str, Any],
         })
 
     next_slot = (int(thunk_plan["data_backing_end"]) + 7) & ~7
+    runtime_owner = load_product_profile()["runtime_owner"]
     jni_trampolines = []
     slots = (_ACTIVITY_VOID_JNI_SLOTS if activity_jni_void else
              _ACTIVITY_ARRAY_JNI_SLOTS if activity_jni_arrays else
@@ -475,7 +477,7 @@ def build_export_plan(apk: Path, ledger: Mapping[str, Any],
     for slot in slots:
         jni_trampolines.append({
             "slot": slot, "guest_address": next_slot,
-            "thunk_symbol": f"sr_d5_jni_thunk_{slot}", "owner": "libfmodex.so",
+            "thunk_symbol": f"sr_d5_jni_thunk_{slot}", "owner": runtime_owner,
         })
         next_slot += 8
     body: dict[str, Any] = {
@@ -833,9 +835,14 @@ def _plt_symbols(path: Path) -> set[str]:
 
 def run_export_linux_gate(kit: Path, output: Path, *,
                           compiler: Path | None = None) -> dict[str, Any]:
-    """Link two proof DSOs and enter every export through a fake JNI env."""
+    """Run the original two-library JNI and activity fixture."""
 
     plan = load_export_plan(kit / "export-plan.json")
+    profile = load_product_profile()
+    runtime_owner = profile["runtime_owner"]
+    activity_owner, = profile["lookup_owners"]
+    if set(plan["loaded_libraries"]) != {runtime_owner, activity_owner}:
+        raise InputError("SR_D5_FIXTURE_SCOPE: use the universal JNI surface for other products")
     selected = str(compiler) if compiler is not None else shutil.which("gcc")
     if not selected:
         raise ToolchainError("SR_D5_COMPILER_MISSING")
@@ -850,21 +857,22 @@ def run_export_linux_gate(kit: Path, output: Path, *,
     flags = [selected, "-std=c11", "-D_GNU_SOURCE", "-march=armv8-a", "-O2",
              "-fno-builtin", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra",
              "-Werror", "-I", str(include), "-pthread"]
-    fmod = kit / _safe_name("libfmodex.so")
-    mb = kit / _safe_name("libMBExpMobile.so")
-    fmod_sources = [fmod / "sr_exports.c", fmod / "sr_exports.S",
-                    fmod / "sr_jni_calls.c", fmod / "sr_jni_thunks.S",
-                    fmod / "sr_jni_trampolines.c", fixture / "export_fixture_table.c",
-                    fixture / "export_fixture_bridge.c", fixture / "export_fixture_guest.S"]
+    runtime_dir = kit / _safe_name(runtime_owner)
+    activity_dir = kit / _safe_name(activity_owner)
+    runtime_sources = [runtime_dir / name for name in (
+        "sr_exports.c", "sr_exports.S", "sr_jni_calls.c", "sr_jni_thunks.S", "sr_jni_trampolines.c",
+    )] + [fixture / name for name in (
+        "export_fixture_table.c", "export_fixture_bridge.c", "export_fixture_guest.S",
+    )]
     commands = [
-        [*flags, "-shared", *(str(item) for item in fmod_sources),
-         "-Wl,-z,max-page-size=16384", "-Wl,-soname,libfmodex.so",
-         "-o", str(output / "libfmodex.so")],
-        [*flags, "-shared", str(mb / "sr_exports.c"), str(mb / "sr_exports.S"),
+        [*flags, "-shared", *map(str, runtime_sources),
+         "-Wl,-z,max-page-size=16384", f"-Wl,-soname,{runtime_owner}",
+         "-o", str(output / runtime_owner)],
+        [*flags, "-shared", str(activity_dir / "sr_exports.c"), str(activity_dir / "sr_exports.S"),
          str(fixture / "export_fixture_table.c"), "-L", str(output),
-         "-Wl,--no-as-needed", "-Wl,-rpath,$ORIGIN", "-l:libfmodex.so",
-         "-Wl,-z,max-page-size=16384", "-Wl,-soname,libMBExpMobile.so",
-         "-o", str(output / "libMBExpMobile.so")],
+         "-Wl,--no-as-needed", "-Wl,-rpath,$ORIGIN", f"-l:{runtime_owner}",
+         "-Wl,-z,max-page-size=16384", f"-Wl,-soname,{activity_owner}",
+         "-o", str(output / activity_owner)],
         [selected, "-std=c11", "-D_GNU_SOURCE", "-march=armv8-a", "-O2",
          "-Wall", "-Wextra", "-Werror", str(fixture / "export_fixture_runner.c"),
          "-ldl", "-o", str(output / "sr-d5-linux-gate")],
@@ -906,7 +914,7 @@ def run_export_linux_gate(kit: Path, output: Path, *,
         if relevant != expected.get(library, set()):
             raise InputError(f"SR_D5_GATE_EXPORT_SET: {library}")
         providers += int("sr_rt_export_jni" in exports)
-        if library == "libMBExpMobile.so":
+        if library == activity_owner:
             importer_edges = len(_plt_symbols(path) & {
                 "sr_rt_export_activity", "sr_rt_export_activity_jni", "sr_rt_export_jni"
             })

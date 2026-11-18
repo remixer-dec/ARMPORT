@@ -31,10 +31,10 @@ from typing import Any, Final
 
 from elftools.elf.elffile import ELFFile
 
+from .sr_compact_index import read_published_jsonl
 from .errors import InputError
 from .io import (
     read_json,
-    read_jsonl,
     sha256_file,
     stable_digest,
     write_gzip_jsonl,
@@ -46,7 +46,7 @@ from .sr_function import EmitLibrary, load_library_functions, product_registry
 from .sr_function import template_identity_hash
 from .sr_memory_alignment import SR_MEMORY_ALIGNMENT_BRK
 from .sr_templates_ctl import SR_GUEST_UNDEFINED_BRK
-from .sr_range_optimizer import _legacy_optimizer_keywords
+from .sr_range_optimizer import legacy_optimizer_keywords
 from .sr_range_optimizer import RangeOptimizerTemplateRegistry, require_range_optimizer_version
 from .sr_qualify import _template_hash
 from .sr_qualify_ctl import build_control_qualification_plan
@@ -226,7 +226,7 @@ def _canonical_censuses(
     for path in censuses:
         if not path.is_file():
             raise InputError(f"SR_A9_INPUT: census is missing: {path}")
-        first = next(read_jsonl(path), None)
+        first = next(read_published_jsonl(path), None)
         library = first.get("library") if isinstance(first, Mapping) else None
         if not isinstance(library, str) or not library:
             raise InputError("SR_A9_INPUT: census has no library binding")
@@ -314,7 +314,7 @@ def _campaign_mismatches(
     mismatch_path = path / "mismatches.jsonl"
     if not mismatch_path.is_file():
         raise InputError("SR_A9_INPUT: campaign mismatch stream is missing")
-    for mismatch in read_jsonl(mismatch_path):
+    for mismatch in read_published_jsonl(mismatch_path):
         instance_id = mismatch.get("instance_id")
         fields = mismatch.get("fields")
         if type(instance_id) is not int or not isinstance(fields, list):
@@ -342,7 +342,7 @@ def _campaign_mismatches(
 _RANGE_EVIDENCE_POLICIES = ("cache-only", "reuse")
 
 
-@_legacy_optimizer_keywords
+@legacy_optimizer_keywords
 def _validate_campaign(
     family: str,
     path: Path,
@@ -362,12 +362,12 @@ def _validate_campaign(
     if plan.get("phase") != "campaign":
         raise InputError(f"SR_A9_CAMPAIGN: {family.upper()} is not a campaign plan")
     if range_optimizer_version is not None and (
-        summary.get("peephole", {}).get("version") != range_optimizer_version
-        or plan.get("peephole", {}).get("version") != range_optimizer_version
-        or summary.get("peephole", {}).get("evidence_policy") not in _RANGE_EVIDENCE_POLICIES
-        or plan.get("peephole", {}).get("evidence_policy") not in _RANGE_EVIDENCE_POLICIES
+        summary.get("range_optimizer", summary.get("peephole", {})).get("version") != range_optimizer_version
+        or plan.get("range_optimizer", plan.get("peephole", {})).get("version") != range_optimizer_version
+        or summary.get("range_optimizer", summary.get("peephole", {})).get("evidence_policy") not in _RANGE_EVIDENCE_POLICIES
+        or plan.get("range_optimizer", plan.get("peephole", {})).get("evidence_policy") not in _RANGE_EVIDENCE_POLICIES
     ):
-        raise InputError(f"SR_A9_CAMPAIGN: {family.upper()} peephole version differs")
+        raise InputError(f"SR_A9_CAMPAIGN: {family.upper()} range optimizer version differs")
     records = _flatten_records(ledger)
     by_id = {int(case.instance_id): case for case in cases}
     if set(records) != set(by_id):
@@ -436,7 +436,7 @@ def _census_records(censuses: Sequence[Path]) -> tuple[dict[str, Any], ...]:
     result = []
     seen: set[tuple[str, str, str, str | None]] = set()
     for path in censuses:
-        for record in read_jsonl(path):
+        for record in read_published_jsonl(path):
             instance = TemplateInstance.from_census_record(record)
             key = (record["library"], instance.isa, instance.encoding.hex(), instance.it_cond)
             if key in seen:
@@ -1096,7 +1096,7 @@ def _exact_pc_records(
     sources = {name: _SourceSections(library.source) for name, library in libraries.items()}
     if scope_totals is None:
         totals = {
-            name: sum(1 for _ in read_jsonl(exact_scopes[name]))
+            name: sum(1 for _ in read_published_jsonl(exact_scopes[name]))
             for name in sorted(exact_scopes)
         }
     else:
@@ -1142,7 +1142,7 @@ def _exact_pc_records(
         batch_size = 0
         for library_name in sorted(exact_scopes):
             library = libraries[library_name]
-            for value in read_jsonl(exact_scopes[library_name]):
+            for value in read_published_jsonl(exact_scopes[library_name]):
                 rva = value.get("rva")
                 mode = value.get("mode")
                 size = value.get("size")
@@ -1282,7 +1282,7 @@ def _p3_index(
     for path in paths:
         if not path.is_file():
             raise InputError("SR_A9_INPUT: P3 IR census is missing")
-        for record in read_jsonl(path):
+        for record in read_published_jsonl(path):
             mode = record.get("mode")
             size = record.get("size")
             encoding = record.get("encoding")
@@ -1344,7 +1344,28 @@ def _require_complete_p3_triage(records: Sequence[Mapping[str, Any]]) -> None:
         raise InputError(f"SR_A9_P3: {missing} mismatch instances lack a P3 IR hint")
 
 
-@_legacy_optimizer_keywords
+def build_publication_plans(
+    censuses, *, baseline_censuses=None, control_baseline_censuses=None,
+    independent_control_baseline=False, link_address_bias=None, after_family=None,
+):
+    """Build the exact input binding for every campaign before publication."""
+    control_baseline = control_baseline_censuses
+    if control_baseline is None and not independent_control_baseline:
+        control_baseline = baseline_censuses
+    plans = []
+    for build, baseline in (
+        (build_integer_qualification_plan, baseline_censuses),
+        (build_memory_qualification_plan, baseline_censuses),
+        (build_fp_qualification_plan, baseline_censuses),
+        (build_control_qualification_plan, control_baseline),
+    ):
+        plans.append(build(censuses, baseline_censuses=baseline, link_address_bias=link_address_bias))
+        if after_family:
+            after_family(len(plans))
+    return tuple(plans)
+
+
+@legacy_optimizer_keywords
 def publish_f_tier(
     *,
     censuses: Sequence[Path],
@@ -1358,6 +1379,7 @@ def publish_f_tier(
     workers: int | None = None,
     baseline_censuses: Sequence[Path] | None = None,
     control_baseline_censuses: Sequence[Path] | None = None,
+    independent_control_baseline: bool = False,
     link_address_bias: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Validate A5-A8 and atomically publish the canonical SR-A9 artifacts.
@@ -1382,24 +1404,15 @@ def publish_f_tier(
         require_range_optimizer_version(range_optimizer_version)
     _report(progress_callback, started=started, phase="campaign validation", progress=0.0, completed=0, total=4)
 
-    integer = build_integer_qualification_plan(
-        canonical, baseline_censuses=baseline_censuses, link_address_bias=link_address_bias,
-    )
-    _report(progress_callback, started=started, phase="campaign validation", progress=7.0, completed=1, total=4)
-    memory = build_memory_qualification_plan(
-        canonical, baseline_censuses=baseline_censuses, link_address_bias=link_address_bias,
-    )
-    _report(progress_callback, started=started, phase="campaign validation", progress=14.0, completed=2, total=4)
-    fp = build_fp_qualification_plan(
-        canonical, baseline_censuses=baseline_censuses, link_address_bias=link_address_bias,
-    )
-    _report(progress_callback, started=started, phase="campaign validation", progress=21.0, completed=3, total=4)
-    control = build_control_qualification_plan(
-        canonical, baseline_censuses=(baseline_censuses if control_baseline_censuses is None
-                                     else control_baseline_censuses),
+    integer, memory, fp, control = build_publication_plans(
+        canonical, baseline_censuses=baseline_censuses,
+        control_baseline_censuses=control_baseline_censuses,
+        independent_control_baseline=independent_control_baseline,
         link_address_bias=link_address_bias,
+        after_family=lambda count: _report(
+            progress_callback, started=started, phase="campaign validation",
+            progress=7.0 * count, completed=count, total=4),
     )
-    _report(progress_callback, started=started, phase="campaign validation", progress=28.0, completed=4, total=4)
 
     integer_registry = integer_template_registry()
     memory_registry = memory_template_registry()
@@ -1528,6 +1541,8 @@ def publish_f_tier(
             "status_counts": dict(sorted(status_counts.items())),
             "exact_pc": exact,
             "f_tier_exact_pcs": f_tier_exact_pcs,
+            "qualified_exact_pcs": exact["status_counts"].get("qualified", 0),
+            "waived_exact_pcs": exact["status_counts"].get("waived", 0),
             "trap_gate": trap_gate,
             "mismatch_triage": {
                 "instances": triage_instances,
@@ -1536,11 +1551,14 @@ def publish_f_tier(
             "artifacts": {
                 "form_ledger_id": form_ledger_id,
                 "exact_pc_sha256": sha256_file(exact_path),
+                "census_sha256": {
+                    name: sha256_file(path) for name, path in zip(sorted(expected_libraries), canonical)
+                },
             },
             "wall_seconds": time.monotonic() - started,
         }
         if range_optimizer_version is not None:
-            report_body["peephole_version"] = range_optimizer_version
+            report_body["range_optimizer_version"] = range_optimizer_version
         report = {**report_body, "report_id": stable_digest(report_body)}
         write_json(temporary / "sr-a9-summary.json", report)
         os.replace(temporary, output_dir)

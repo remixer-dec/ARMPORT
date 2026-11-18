@@ -297,6 +297,9 @@ def _review_flag_function(function, resolver, summaries, rows, boundary, *, prep
 
 
 def _decode(pc, image_base):
+    prepared = getattr(pc, "decoded", None)
+    if prepared is not None:
+        return None if isinstance(prepared, str) else prepared
     try:
         return decode_instance(TemplateInstance(pc.isa, bytes(pc.encoding), pc.it_cond, {}),
                                (image_base + pc.rva) & 0xFFFF_FFFF)

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from elftools.elf.elffile import ELFFile
 
 from .errors import InputError, ToolchainError
 from .io import read_json, write_json
+from .sr_product import load_product_profile, product_link_order, safe_library_name, validate_product_profile
 
 
 HLE_SOURCES: Final = (
@@ -64,53 +66,56 @@ def run_sr_hle_linux_gate(output_dir: Path) -> dict[str, object]:
     return report
 
 
-def _link_linux_product_fixture(kit: Path, output: Path) -> None:
-    compiler = shutil.which("gcc")
-    if compiler is None:
-        raise ToolchainError("SR_D3_COMPILER_MISSING: gcc")
-    root = Path(__file__).resolve().parents[2]
-    native = root / "native" / "sr_hle"
-    runtime = root / "native" / "sr_runtime"
+def link_linux_thunk_fixture(
+    kit: Path, output: Path, product: Mapping[str, Any], flags: Sequence[str],
+    runtime_sources: Sequence[Path], *, error_code: str, overlay_sources: Sequence[str] = (),
+) -> None:
+    """Link the generated thunks against one runtime in profile dependency order."""
+    validate_product_profile(product)
+    libraries = {item["name"]: item for item in product["libraries"]}
+    owner = product["runtime_owner"]
     output.mkdir(parents=True)
-    flags = [compiler, "-std=c11", "-D_GNU_SOURCE", "-march=armv8-a", "-O2",
-             "-fno-builtin", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra",
-             "-Werror", "-pthread", "-I", str(runtime), "-I", str(native)]
-    fmod = kit / "libfmodex_so"
-    mbexp = kit / "libMBExpMobile_so"
-    commands = [
-        [*flags, "-shared", str(fmod / "sr_thunks.c"), str(fmod / "sr_thunks.S"),
-         str(fmod / "sr_trampolines.c"), *(str(native / source) for source in HLE_SOURCES),
-         "-ldl", "-Wl,-soname,libfmodex.so", "-Wl,-z,max-page-size=16384",
-         "-o", str(output / "libfmodex.so")],
-        [*flags, "-shared", str(mbexp / "sr_thunks.c"), str(mbexp / "sr_thunks.S"),
-         str(mbexp / "sr_trampolines.c"), "-L", str(output), "-Wl,--no-as-needed",
-         "-Wl,-rpath,$ORIGIN", "-l:libfmodex.so", "-Wl,-soname,libMBExpMobile.so",
-         "-Wl,-z,max-page-size=16384", "-o", str(output / "libMBExpMobile.so")],
-    ]
-    for command in commands:
+    generated = ("sr_thunks.c", "sr_thunks.S", "sr_trampolines.c", *overlay_sources)
+    for name in product_link_order(product):
+        directory = kit / safe_library_name(name)
+        command = [*flags, "-shared", *(str(directory / source) for source in generated)]
+        if name == owner:
+            command.extend([*map(str, runtime_sources), "-ldl"])
+        dependencies = libraries[name]["dependencies"]
+        if dependencies:
+            command.extend(["-L", str(output), "-Wl,--no-as-needed", "-Wl,-rpath,$ORIGIN",
+                            *(f"-l:{dependency}" for dependency in dependencies)])
+        command.extend([f"-Wl,-soname,{name}", "-Wl,-z,max-page-size=16384", "-o", str(output / name)])
         completed = subprocess.run(command, check=False, capture_output=True, text=True)
         if completed.returncode:
             detail = next((line.strip() for line in completed.stderr.splitlines() if line.strip()),
-                          "HLE product fixture link failed")
-            raise ToolchainError(f"SR_D3_LINK_FAILED: {detail}")
+                          "thunk fixture link failed")
+            raise ToolchainError(f"{error_code}: {name}: {detail}")
 
 
 def audit_sr_hle_linkage(kit: Path, libraries: Path, report_path: Path, *,
-                         target: str) -> dict[str, object]:
+                         target: str, product: Mapping[str, Any] | None = None) -> dict[str, object]:
     plan = read_json(kit / "thunk-plan.json")
+    legacy_fixture = product is None
+    if product is None:
+        product = load_product_profile()
+    validate_product_profile(product)
+    owner = product["runtime_owner"]
+    names = {item["name"] for item in product["libraries"]}
+    native_slots = [item for item in plan["trampolines"] if item["implementation"] == "native_runtime"]
     native_symbols = {
-        str(item["symbol"]) for item in plan["trampolines"]
-        if item["implementation"] == "native_runtime"
+        str(item["symbol"]) for item in native_slots
     }
-    if len(native_symbols) != 23:
+    importers = {item["image"] for item in native_slots} - {owner}
+    if (legacy_fixture and len(native_symbols) != 23) or not importers <= names:
         raise InputError("SR_D3_AUDIT: HLE_NATIVE symbol coverage differs")
-    providers = 0
-    mb_dispatch_plt = 0
+    providers = []
+    dispatch_importers = set()
     importer_native_plt = 0
     runtime_host_plt = 0
     helper_exports = 0
     alignment_violations = 0
-    for name in ("libfmodex.so", "libMBExpMobile.so"):
+    for name in sorted(names):
         path = libraries / name
         if not path.is_file():
             raise InputError(f"SR_D3_AUDIT: missing {name}")
@@ -126,8 +131,8 @@ def audit_sr_hle_linkage(kit: Path, libraries: Path, report_path: Path, *,
             if dynsym is None:
                 raise InputError(f"SR_D3_AUDIT: no dynamic symbols in {name}")
             symbols = list(dynsym.iter_symbols())
-            providers += sum(symbol.name == "sr_rt_hle_dispatch" and
-                             symbol["st_shndx"] != "SHN_UNDEF" for symbol in symbols)
+            providers.extend(name for symbol in symbols if symbol.name == "sr_rt_hle_dispatch" and
+                             symbol["st_shndx"] != "SHN_UNDEF")
             helper_exports += sum(symbol.name.startswith("sr_hle_") for symbol in symbols)
             plt: set[str] = set()
             for section in elf.iter_sections():
@@ -136,29 +141,43 @@ def audit_sr_hle_linkage(kit: Path, libraries: Path, report_path: Path, *,
                 symbol_table = elf.get_section(section["sh_link"])
                 plt.update(symbol_table.get_symbol(reloc["r_info_sym"]).name
                            for reloc in section.iter_relocations())
-            if name == "libMBExpMobile.so":
-                mb_dispatch_plt = int("sr_rt_hle_dispatch" in plt)
+            if name != owner:
+                if "sr_rt_hle_dispatch" in plt:
+                    dispatch_importers.add(name)
                 importer_native_plt += len(native_symbols & plt)
             else:
                 runtime_host_plt += len(native_symbols & plt)
-    if (providers, mb_dispatch_plt, importer_native_plt,
-            helper_exports, alignment_violations) != (1, 1, 0, 0, 0):
+    if (providers != [owner] or not importers <= dispatch_importers
+            or (legacy_fixture and len(dispatch_importers) != 1)
+            or importer_native_plt or helper_exports or alignment_violations):
         raise InputError("SR_D3_AUDIT: HLE ownership or linkage differs")
     report: dict[str, object] = {
         "schema": "armport_sr_d3_link_audit_v1", "decision": "PASS", "target": target,
-        "native_symbols": len(native_symbols), "native_slots": sum(
-            item["implementation"] == "native_runtime" for item in plan["trampolines"]),
-        "dispatch_providers": providers, "mbexp_dispatch_plt": mb_dispatch_plt,
+        "native_symbols": len(native_symbols), "native_slots": len(native_slots),
+        "dispatch_providers": len(providers), "importer_dispatch_plt": len(dispatch_importers),
         "importer_native_plt": importer_native_plt,
         "runtime_host_plt": runtime_host_plt,
         "hidden_helper_exports": helper_exports,
         "load_alignment_violations": alignment_violations,
     }
+    if legacy_fixture:
+        report["mbexp_dispatch_plt"] = len(dispatch_importers)
     write_json(report_path, report)
     return report
 
 
-def run_sr_hle_linux_link_gate(kit: Path, output: Path) -> dict[str, object]:
-    _link_linux_product_fixture(kit, output)
+def run_sr_hle_linux_link_gate(kit: Path, output: Path, *,
+                              product: Mapping[str, Any] | None = None) -> dict[str, object]:
+    compiler = shutil.which("gcc")
+    if compiler is None:
+        raise ToolchainError("SR_D3_COMPILER_MISSING: gcc")
+    root = Path(__file__).resolve().parents[2]
+    native, runtime = root / "native/sr_hle", root / "native/sr_runtime"
+    flags = [compiler, "-std=c11", "-D_GNU_SOURCE", "-march=armv8-a", "-O2",
+             "-fno-builtin", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra",
+             "-Werror", "-pthread", "-I", str(runtime), "-I", str(native)]
+    profile = load_product_profile() if product is None else product
+    link_linux_thunk_fixture(kit, output, profile, flags, [native / name for name in HLE_SOURCES],
+                             error_code="SR_D3_LINK_FAILED")
     return audit_sr_hle_linkage(kit, output, output / "link-audit.json",
-                                target="linux-aarch64")
+                                target="linux-aarch64", product=product)

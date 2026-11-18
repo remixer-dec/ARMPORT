@@ -9,17 +9,20 @@ independent observation and structural admission remain mandatory.
 from collections import Counter
 import re
 
-from .sr_engine_ir import _overlap, _EXTRACT, _INSERT
+from .sr_engine_ir import (
+    PATCHABLE_REGION_GUARD_WORDS, _overlap, _EXTRACT, _INSERT, patchable_region_guard, patchable_region_metadata,
+    region_cold_label,
+)
 from .sr_engine_lanes import (_shape, rewrite_scalar_region, future_home_uses,
                               optimize_scalar_fragments)
 from .sr_engine_registers import lane_layout
 from .sr_range_optimizer import count_instructions
-from .sr_templates_fp import _fp_status_lines
+from .sr_fp_status_asm import fp_status_lines
 from .sr_fp_liveness import _EXACT_SCALAR
 from .sr_instruction_optimizer import optimize_instruction
 from .sr_engine_cfg import AllocationCFG
 from .sr_engine_compare import apsr_observer, forward_compare_flags
-from .sr_engine_lowering import local_instruction_cost
+from .sr_engine_local import local_instruction_cost
 
 _GPR = re.compile(r'\b([wx])(14|16|17)\b')
 _LOCAL = re.compile(r'\.L[A-Za-z0-9_]+')
@@ -79,7 +82,7 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
     run = []
     run_homes = set()
     previous = None
-    status = _fp_status_lines()
+    status = fp_status_lines()
     branches = cfg.branches if cfg is not None else {}
     predicates = cfg.predicates if cfg is not None else frozenset()
     leaders = cfg.leaders if cfg is not None else frozenset()
@@ -221,7 +224,7 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
                     # Price it before choosing: a cheaper lane-only candidate
                     # can otherwise hide a more profitable complete region.
                     rewritten, address_setup, address_saved = cache_region_addresses(
-                        rewritten, results, pcs, f'.Lsr_promoted_cold_{pcs[first].rva:08x}')
+                        rewritten, results, pcs, region_cold_label(pcs[first].rva, 'promoted'))
                     rewritten, constant_setup, constant_saved = hoist_region_constants(
                         {**rewritten, -1: address_setup})
                     rewritten.pop(-1)
@@ -245,7 +248,8 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
             # Write-through preserves each original FP status commit as well
             # as every lane write; there is no private state to retire.
             commit = ()
-        after = (4+len(address_setup)+len(constant_setup)+len(prologue)+len(epilogue)+count_instructions(commit)+routing_cost*len(run)
+        guard_cost = PATCHABLE_REGION_GUARD_WORDS if patch_safe else 4
+        after = (guard_cost+len(address_setup)+len(constant_setup)+len(prologue)+len(epilogue)+count_instructions(commit)+routing_cost*len(run)
                  +sum(count_instructions(body) for body in rewritten.values()))
         if after >= before:
             counts['promotion_candidate_unprofitable'] += 1
@@ -254,7 +258,7 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
         def fast_label(index):
             return f'.Lsr_promoted_{pcs[index].rva:08x}'
         def cold_label(index):
-            return f'.Lsr_promoted_cold_{pcs[index].rva:08x}'
+            return region_cold_label(pcs[index].rva, 'promoted')
         branch_count = sum(i in branches for i,_,_ in run)
         predicate_count = sum(i in predicates for i,_,_ in run)
         targets = {f'.Lg_{pcs[j].rva:08x}':(fast_label(j),cold_label(j)) for j,_,_ in run}
@@ -266,9 +270,7 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
             if cfg is not None:
                 fast=list(retarget(fast,0));cold=retarget(cold,1)
             if index == first:
-                guard = (('adrp x11, :got:sr_rt_region_cache_enabled',
-                          'ldr x11, [x11, :got_lo12:sr_rt_region_cache_enabled]',
-                          'ldr w11, [x11]', f'cbz w11, {cold_label(first)}')
+                guard = (patchable_region_guard(pcs[first].rva)
                          if patch_safe else
                          ('mrs x11, fpcr', 'movz w12, #0x9f00', 'and w11, w11, w12',
                           f'cbnz w11, {cold_label(first)}'))
@@ -281,12 +283,12 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
                 following = run[offset+1][0]
                 fast.append(f'b {fast_label(following)}')
                 cold = (*cold, f'b {cold_label(following)}')
-            cold_alias = (f'sr_region_cold_{pcs[index].rva:08x}:',) if patch_safe else ()
+            metadata = patchable_region_metadata(pcs[index], pcs[first], pcs[last]) if patch_safe else None
+            cold_alias = (metadata['cold_symbol']+':',) if metadata is not None else ()
             output[index] = (*setup, fast_label(index)+':', *fast,
                              *cold_alias, cold_label(index)+':', *cold)
-            if patch_safe and region_metadata is not None:
-                region_metadata[index] = dict(entry_rva=pcs[first].rva,
-                    last_rva=pcs[last].rva, cold_symbol=f'sr_region_cold_{pcs[index].rva:08x}')
+            if metadata is not None and region_metadata is not None:
+                region_metadata[index] = metadata
                 if branch_count or predicate_count:
                     region_metadata[index]['control_flow'] = True
             rules[index] = ('source-ordered-low-lanes',) + (

@@ -465,12 +465,6 @@ def _build_census(
         "expected_base_instances": _expectation_gate(
             base_instance_count, expected_base_instances
         ),
-        "accepted_exact_pc_mapping": {
-            "status": "passed",
-            "numerator": accepted_exact_pcs,
-            "denominator": accepted_exact_pcs,
-            "excluded_qualified_fallback_lookup_pcs": fallback_lookup_pcs,
-        },
     }
     failed_gates = [name for name, value in gates.items() if value["status"] == "failed"]
     summary_body: dict[str, Any] = {

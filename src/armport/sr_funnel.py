@@ -12,12 +12,21 @@ import time
 from .errors import InputError
 from .extract import scan_elf
 from .inventory import inventory_elf
-from .io import _jsonl_record, read_jsonl, sha256_file, write_gzip_jsonl, write_json
+from .io import _jsonl_record, read_json, read_jsonl, sha256_file, write_gzip_jsonl, write_json
 from .ownership import build_executable_ownership
 from .progress_reporting import ProgressReporter
 from .sr_boundary import BoundaryImage, survey_boundary_imports
+from .sr_compact_index import publish_compact_index
 from .sr_forms import run_sr_form_census
+from .sr_static_stage_cache import STATIC_CACHE, StaticStageCache
 from .workflow_progress import WorkflowProgress
+
+
+SURVEY_ARTIFACTS = (
+    'functions.jsonl.gz', 'rejected_decode.jsonl.gz', 'executable-ownership.json',
+    'census/instances.jsonl.gz', 'census/forms.jsonl', 'census/census-summary.json',
+    'extraction-summary.json',
+)
 
 
 def format_static_funnel(report):
@@ -47,8 +56,7 @@ def format_static_funnel(report):
         *(f'- {name}: {count:,}' for name, count in sorted(extraction['reason_counts'].items(),
                                                         key=lambda item: (-item[1], item[0]))[:5]), '',
         'Phase times: '+', '.join(f'{name}={seconds:.2f}s' for name, seconds in report['phase_seconds'].items())+'.', '',
-        'Result cache reads and hits: zero. Per-open ELF indexes preserve the existing '
-        'artifact format and identities. The strict linker still requires complete '
+        f"Static survey cache hits: {report['cache']['hits']}. The strict linker requires complete "
         'import contracts; Java/JNI startup and runtime qualification remain separate work.', '',
     ]
     return '\n'.join(rows)
@@ -56,8 +64,9 @@ def format_static_funnel(report):
 
 def run_static_funnel(source: Path, output: Path, *, library: str | None = None,
                       reporter=None, workers: int | None = None,
-                      runtime_reference: tuple[Path, Path] | None = None):
-    workers = min(6, len(os.sched_getaffinity(0))) if workers is None else workers
+                      runtime_reference: tuple[Path, Path] | None = None,
+                      cache_root: Path = STATIC_CACHE, compact_index: bool = False):
+    workers = len(os.sched_getaffinity(0)) if workers is None else workers
     if workers < 1:
         raise InputError('SR_FUNNEL_WORKERS: workers must be positive')
     source, output = source.resolve(), output.resolve()
@@ -96,6 +105,27 @@ def run_static_funnel(source: Path, output: Path, *, library: str | None = None,
                 native_activity=any(s['name']=='ANativeActivity_onCreate' for s in symbols['exports']))
             report['phase_seconds'][phase] = round(time.monotonic()-started, 3)
         phase, started = 'extraction', time.monotonic()
+        reporter.report(stage=phase, phase='Checking static survey cache', progress=0)
+        inputs = {'source': source}
+        if runtime_reference is not None:
+            inputs.update(zip(('runtime-object', 'runtime-evidence'), runtime_reference, strict=True))
+        cache = StaticStageCache(
+            stage='sr-static-funnel', parameters=dict(library=library, source_name=source.name),
+            inputs=inputs, script=Path(__file__), files=SURVEY_ARTIFACTS,
+            summary='extraction-summary.json', decision='SURVEY_COMPLETE', cache_root=cache_root,
+        )
+        restored = output/'.restored-survey'
+        cached = cache.restore(restored)
+        hit = cached is not None
+        report['cache'] = dict(hits=int(hit), misses=int(not hit), accessed=True,
+                               binding_seconds=round(cache.binding_seconds, 3))
+        if hit:
+            for name in SURVEY_ARTIFACTS:
+                destination = output/name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                (restored/name).rename(destination)
+            (restored/'census').rmdir()
+            restored.rmdir()
         packet_path = output/'functions.jsonl.gz'
         packet_count = 0
         decode_rounds = []
@@ -110,36 +140,46 @@ def run_static_funnel(source: Path, output: Path, *, library: str | None = None,
                 final_redecodes = detail["final_redecodes"]
             reporter.report(stage="extraction", **detail)
         with workflow.stage(phase):
-            reporter.report(stage=phase, phase='Strict source extraction; streaming packets', progress=0)
-            incomplete = output/'functions.incomplete.jsonl.gz'
-            with incomplete.open('wb') as raw, gzip.GzipFile(fileobj=raw, mode='wb', filename='', mtime=0) as stream:
-                def sink(packet):
-                    nonlocal packet_count
-                    stream.write(_jsonl_record(packet))
-                    packet_count += 1
-                _, rejected = scan_elf(source, packet_sink=sink, workers=workers,
-                    progress=scan_progress, runtime_reference=runtime_reference)
-            incomplete.rename(packet_path)
-            write_gzip_jsonl(output/'rejected_decode.jsonl.gz', rejected)
-            report['extraction'] = dict(function_packets=packet_count, rejected_candidates=len(rejected),
-                reason_counts=dict(Counter(r['reason'] for r in rejected).most_common()))
+            if hit:
+                reporter.report(stage=phase, phase='Restored complete static extraction', progress=100)
+                report['extraction'] = cached['extraction']
+            else:
+                reporter.report(stage=phase, phase='Strict source extraction; streaming packets', progress=0)
+                incomplete = output/'functions.incomplete.jsonl.gz'
+                with incomplete.open('wb') as raw, gzip.GzipFile(fileobj=raw, mode='wb', filename='', mtime=0) as stream:
+                    def sink(packet):
+                        nonlocal packet_count
+                        stream.write(_jsonl_record(packet))
+                        packet_count += 1
+                    _, rejected = scan_elf(source, packet_sink=sink, workers=workers,
+                        progress=scan_progress, runtime_reference=runtime_reference)
+                incomplete.rename(packet_path)
+                write_gzip_jsonl(output/'rejected_decode.jsonl.gz', rejected)
+                report['extraction'] = dict(function_packets=packet_count, rejected_candidates=len(rejected),
+                    reason_counts=dict(Counter(r['reason'] for r in rejected).most_common()))
             report['decode_work'] = dict(rounds=decode_rounds, final_redecodes=final_redecodes,
                                          configured_workers=workers)
             report['phase_seconds'][phase] = round(time.monotonic()-started, 3)
         phase, started = 'ownership', time.monotonic()
         with workflow.stage(phase):
             reporter.report(stage=phase, phase='Partitioning executable bytes from source evidence', progress=0)
-            ownership = build_executable_ownership(inventory, read_jsonl(packet_path), rejected,
-                                                    image=source.read_bytes())
             ownership_path = output/'executable-ownership.json'
-            write_json(ownership_path, ownership)
+            if hit:
+                ownership = read_json(ownership_path)
+            else:
+                ownership = build_executable_ownership(inventory, read_jsonl(packet_path), rejected,
+                                                        image=source.read_bytes())
+                write_json(ownership_path, ownership)
             report['executable_bytes'] = ownership['denominator']
             report['phase_seconds'][phase] = round(time.monotonic()-started, 3)
         phase, started = 'census', time.monotonic()
         with workflow.stage(phase):
             reporter.report(stage=phase, phase='Canonical SR census over extracted source PCs', progress=0)
-            census = run_sr_form_census(source=source, packets=packet_path, library=library,
-                                       executable_ownership=ownership_path, output_dir=output/'census')
+            if hit:
+                census = read_json(output/'census'/'census-summary.json')
+            else:
+                census = run_sr_form_census(source=source, packets=packet_path, library=library,
+                                           executable_ownership=ownership_path, output_dir=output/'census')
             report['census'] = dict(decision=census['gate']['decision'], counts=census['counts'],
                                      failed_checks=census['gate']['failed'])
             report['phase_seconds'][phase] = round(time.monotonic()-started, 3)
@@ -159,6 +199,17 @@ def run_static_funnel(source: Path, output: Path, *, library: str | None = None,
                 raise InputError('SR_FUNNEL_ACCOUNTING: dynamic import accounting is incomplete')
             if sha256_file(source) != inventory['input_sha256']:
                 raise InputError('SR_FUNNEL_SOURCE: source changed during survey')
+            if not hit:
+                write_json(output/'extraction-summary.json', dict(
+                    decision='SURVEY_COMPLETE', extraction=report['extraction']))
+            publication = None if hit else cache.publish(output)
+            if compact_index:
+                report['jsonl_indexes'] = {}
+                for member in ('functions.jsonl.gz', 'census/instances.jsonl.gz'):
+                    reporter.report(stage=phase, phase=f'Index {member}', progress=0)
+                    report['jsonl_indexes'][member] = publish_compact_index(output/member)
+            report['cache']['publication'] = publication
+            cache.report(reporter, hit=hit, publication=publication)
             report['decision'] = 'SURVEY_COMPLETE'
             report['readiness'] = 'QUALIFICATION_REQUIRED'
             report['phase_seconds'][phase] = round(time.monotonic()-started, 3)

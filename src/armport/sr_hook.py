@@ -90,6 +90,41 @@ def _linked_symbols(image: Path) -> dict[str, int]:
     return symbols
 
 
+def hook_entries(library_dir: Path) -> list[dict]:
+    """Validate callable entry classifications and source coordinates."""
+
+    from .errors import InputError
+    from .io import read_jsonl
+
+    rows = []
+    seen = set()
+    for record in read_jsonl(library_dir / "entries.jsonl"):
+        kind = str(record.get("kind", ""))
+        symbol = str(record.get("symbol", ""))
+        if kind in {"continuation", "direct_control_entry"}:
+            continue
+        if kind not in _HOOKABLE_KINDS or not symbol.startswith("sr_f_"):
+            raise InputError(f"SR_HOOK_MAP: unknown entry class {kind!r} for {symbol!r}")
+        guest = record.get("guest")
+        rva = record.get("rva")
+        mode = record.get("mode")
+        if (type(guest) is not int or type(rva) is not int or guest < 0 or rva < 0
+                or mode not in {"arm", "thumb"} or not isinstance(record.get("function"), str)):
+            raise InputError(f"SR_HOOK_MAP: invalid source coordinates for {symbol}")
+        if guest in seen:
+            raise InputError(f"SR_HOOK_MAP: duplicate guest entry 0x{guest:x}")
+        seen.add(guest)
+        rows.append({
+            "arm32_offset": rva,
+            "guest": guest | int(mode == "thumb"),
+            "isa": mode,
+            "kind": kind,
+            "function": record["function"],
+            "symbol": symbol,
+        })
+    return sorted(rows, key=lambda row: row["arm32_offset"])
+
+
 def build_hook_map(library_dir: Path, linked_image: Path, *, build_id: str) -> dict:
     """Map every hookable ARM32 entry of one library to its arm64 entry.
 
@@ -102,37 +137,17 @@ def build_hook_map(library_dir: Path, linked_image: Path, *, build_id: str) -> d
     """
 
     from .errors import InputError
-    from .io import read_jsonl, stable_digest
+    from .io import stable_digest
 
     if not build_id:
         raise InputError("SR_HOOK_MAP: build ID is required")
     linked = _linked_symbols(linked_image)
-    rows = []
-    seen: set[int] = set()
-    for record in read_jsonl(library_dir / "entries.jsonl"):
-        kind = str(record.get("kind", ""))
-        symbol = str(record.get("symbol", ""))
-        if kind in {"continuation", "direct_control_entry"}:
-            continue
-        if kind not in _HOOKABLE_KINDS or not symbol.startswith("sr_f_"):
-            raise InputError(f"SR_HOOK_MAP: unknown entry class {kind!r} for {symbol!r}")
-        guest = int(record["guest"])
-        if guest in seen:
-            raise InputError(f"SR_HOOK_MAP: duplicate guest entry 0x{guest:x}")
-        seen.add(guest)
+    rows = hook_entries(library_dir)
+    for row in rows:
+        symbol = row["symbol"]
         if symbol not in linked:
             raise InputError(f"SR_HOOK_MAP: linked library lacks {symbol}")
-        thumb = str(record.get("mode")) == "thumb"
-        rows.append({
-            "arm32_offset": int(record["rva"]),
-            "guest": guest | int(thumb),
-            "isa": "thumb" if thumb else "arm",
-            "kind": kind,
-            "function": str(record["function"]),
-            "symbol": symbol,
-            "arm64_offset": linked[symbol],
-        })
-    rows.sort(key=lambda row: row["arm32_offset"])
+        row["arm64_offset"] = linked[symbol]
     if len({row["arm64_offset"] for row in rows}) != len(rows):
         raise InputError("SR_HOOK_MAP: two entries share an arm64 offset")
     library = library_dir.name
@@ -200,9 +215,9 @@ def build_sr_m1_real_gate(emit_dir: Path, image: ModuleImage, output_dir: Path,
         raise InputError(f"SR_M1_GATE_SYMBOLS: unexpected undefined symbols {sorted(other)[:5]}")
     del defined
     tables, summary = render_library_tables(
-        ModuleLibrary("libMBExpMobile.so", emit_dir, (image,)),
+        ModuleLibrary(image.name, emit_dir, (image,)),
         build_id=build_id,
-        expected_libraries=("libMBExpMobile.so", "sr-m1-probe"),
+        expected_libraries=(image.name, "sr-m1-probe"),
         text_begin="sr_module_text_begin",
         text_end="sr_module_text_end",
     )

@@ -33,30 +33,36 @@ def _relax_guarded_branches(hot, targets, references=None):
     return tuple(output), removed
 
 
+def line_size(line):
+    code = line.partition('//')[0].strip()
+    if not code or code.endswith(':'):
+        return 0
+    if not code.startswith('.'):
+        return 4
+    directive, _, value = code.partition(' ')
+    widths = {'.word': 4, '.quad': 8, '.xword': 8, '.hword': 2, '.byte': 1}
+    if directive in widths:
+        return widths[directive] * (value.count(',') + 1)
+    if directive == '.p2align' and value.isdigit() and int(value) <= 4:
+        return (1 << int(value)) - 1
+    return None
+
+
 def _size_bound(lines):
     size = 0
     for line in lines:
-        code = line.partition('//')[0].strip()
-        if not code or code.endswith(':'):
-            continue
-        if code.startswith('.'):
-            directive, _, value = code.partition(' ')
-            if directive in {'.word','.quad','.xword','.hword','.byte'}:
-                size += {'.word':4,'.quad':8,'.xword':8,'.hword':2,'.byte':1}[directive]*(value.count(',')+1)
-            elif directive=='.p2align' and value.isdigit() and int(value)<=4:
-                size += (1<<int(value))-1
-            else:
-                return None
-        else:
-            size += 4
+        width = line_size(line)
+        if width is None:
+            return None
+        size += width
     return size
 
 
 def outline_cold_fragments(pcs, lowering):
     """Place cold bodies after the function, remove only proved routing edges.
 
-    Preserve the four-word patch guard ABI. Functions outside its CBZ range
-    retain their original layout; never rely on an assembler range accident.
+    Keep the owner inside the range of the conditional branches shortened
+    below. Larger or unmeasurable owners retain their interleaved cold PCs.
     """
     if not lowering.regions:
         return lowering

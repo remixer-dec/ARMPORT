@@ -8,10 +8,9 @@ them (``nzcv_live``, ``folded_words``).
 """
 from __future__ import annotations
 
-import re
-
 from .errors import InputError
-from .sr_templates_fp import _fp_status_lines
+from .sr_fp_status_asm import fp_status_lines
+from .sr_host_ir import numbered_registers, parse_line
 
 VERSION = 'guest-opt-v1'
 # One vocabulary for producers, B2 and the code map.
@@ -27,8 +26,7 @@ OPTIMIZATIONS = frozenset({'fp-status-unobserved', 'flag-liveness', 'image-const
 # AAPCS: SP is word-aligned at all times, not only at public interfaces.
 STACK_ALIGNMENT_CONTRACT = 'aapcs-sp-word-aligned-v1'
 
-_STATUS = _fp_status_lines()
-_X14 = re.compile(r'\b[wx]14\b')
+_STATUS = fp_status_lines()
 
 
 def fp_status_product(summaries):
@@ -80,32 +78,34 @@ def strip_fp_status(lines):
 
 def _scratch_read(rest):
     """True when x11, x12 or x13 is read before being redefined."""
-    pending = {'11', '12', '13'}
-    for text in rest:
-        line = text.partition('//')[0].strip()
-        if not line:
+    pending = {11, 12, 13}
+    ops = tuple(map(parse_line, rest))
+    labels = {op.label for op in ops if op.kind == 'label'}
+    for op in ops:
+        if op.kind in {'empty', 'label'}:
             continue
-        if line.endswith(':'):
-            continue
-        mnemonic = line.split(' ', 1)[0]
+        mnemonic = op.op
+        names = [number for operand in op.operands
+                 for kind, number in numbered_registers(operand)
+                 if kind in 'wx' and number in {11, 12, 13}]
         if mnemonic in {'b', 'bl', 'blr', 'br', 'ret'} or mnemonic.startswith(('b.', 'cb', 'tb')):
+            if set(names) & pending:
+                return True
             # Scratch values never cross a source PC. Only a branch to a
             # private label later in this body could still read them.
-            targets = re.findall(r'(\.L[A-Za-z0-9_.$]+)', line)
-            if any(f'{target}:' in (item.strip() for item in rest) for target in targets):
+            target = op.operands[-1].strip() if op.operands else ''
+            if target.startswith('.L') and target in labels:
                 return bool(pending)
             if mnemonic in {'b', 'br', 'ret'}:
                 return False
             if mnemonic.startswith(('bl', 'blr')):
                 return False
             continue
-        names = re.findall(r'\b[wx](1[123])\b', line)
         if not names:
             continue
-        operands = line.split(' ', 1)[1] if ' ' in line else ''
-        first = re.match(r'[wx](\d+)', operands)
-        mnemonic = line.split(' ', 1)[0]
-        writes = (first[1] if first and not mnemonic.startswith(('st', 'cmp', 'cmn', 'tst', 'msr'))
+        first = op.operands[0].strip()
+        writes = (int(first[1:]) if first[:1] in {'w', 'x'} and first[1:].isdigit()
+                  and not mnemonic.startswith(('st', 'cmp', 'cmn', 'tst', 'msr'))
                   else None)
         reads = set(names) - ({writes} if writes and names.count(writes) == 1 else set())
         if reads & pending:
@@ -128,7 +128,9 @@ def drop_dead_flag_save(lines):
     restores = [i for i, line in enumerate(code) if line == 'msr nzcv, x14']
     if len(saves) != 1 or len(restores) != 1 or saves[0] > restores[0]:
         return tuple(lines), False
-    if any(_X14.search(line) for i, line in enumerate(code) if i not in (saves[0], restores[0])):
+    if any(kind in 'wx' and number == 14
+           for i, line in enumerate(code) if i not in (saves[0], restores[0])
+           for kind, number in numbered_registers(line)):
         return tuple(lines), False
     return tuple(line for i, line in enumerate(lines) if i not in (saves[0], restores[0])), True
 

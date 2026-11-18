@@ -7,26 +7,30 @@ complete independent scalar bodies.
 """
 from collections import Counter
 
-from .sr_engine_ir import _scalar_graph, _simd
+from .sr_engine_ir import (
+    pack_scalar_graphs, patchable_region_guard, patchable_region_metadata,
+    region_cold_label, scalar_graph_lookup,
+)
 from .sr_engine_registers import _constant
 from .sr_fp_liveness import materialize_status
 from .sr_range_optimizer import count_instructions
-from .sr_templates_fp import _fp_status_lines
+from .sr_fp_status_asm import fp_status_lines
 
 
-def lower_simd_regions(pcs, bodies, results, decoded, entries, *, lazy=False):
+def lower_simd_regions(pcs, bodies, results, decoded, entries, *, lazy=False, graph_at=None):
+    if graph_at is None:
+        graph_at = scalar_graph_lookup(results)
     output, rules, regions, counts = list(bodies), {}, {}, Counter()
-    status = _fp_status_lines()
+    status = fp_status_lines()
     at = 0
     while at < len(pcs):
-        shape = _scalar_graph(results.get(pcs[at].rva))
+        shape = graph_at(pcs[at].rva)
         width = (4 if shape.kind == 's' else 2) if shape else 0
         end = at+width
         if not width or end >= len(pcs):
             at += 1
             continue
-        group = [results.get(pc.rva) for pc in pcs[at:end]]
-        shapes = [_scalar_graph(result) for result in group]
+        shapes = [shape, *(graph_at(pc.rva) for pc in pcs[at+1:end])]
         if (any(value is None or len(value.operations) != 1 for value in shapes)
                 or any(pcs[i+1].rva != pcs[i].rva+pcs[i].size for i in range(at,end))
                 or any(pcs[i].rva in entries for i in range(at+1,end))
@@ -39,21 +43,17 @@ def lower_simd_regions(pcs, bodies, results, decoded, entries, *, lazy=False):
             (destination,shape.kind,lane) for lane in range(width)}
         # Naturally order a complete destination, keeping its input operands
         # together. Independence is checked again by the expression packer.
-        if complete:
-            group = [result for _,result in sorted(zip(
-                (value.destination[2] for value in shapes),group))]
-        packed = _simd(group)
+        group = sorted(shapes, key=lambda value: value.destination[2]) if complete else shapes
+        packed = pack_scalar_graphs(group)
         if packed is None:
             at += 1
             continue
         first, last = pcs[at], pcs[end-1]
         def cold(i):
-            return f'.Lsr_simd_cold_{pcs[i].rva:08x}'
+            return region_cold_label(pcs[i].rva, 'simd')
         # Guest control bits are already in the context image: no FPCR read.
         # Guards preserve guest NZCV, as do gathers and vector arithmetic.
-        guard = ('adrp x11, :got:sr_rt_region_cache_enabled',
-                 'ldr x11, [x11, :got_lo12:sr_rt_region_cache_enabled]',
-                 'ldr w11, [x11]', f'cbz w11, {cold(at)}',
+        guard = (*patchable_region_guard(first.rva),
                  'ldr w11, [x15]', 'mov w12, #0x9f00', 'and w11, w11, w12',
                  f'cbnz w11, {cold(at)}')
         commit = () if lazy else (*status, 'str wzr, [x15, #12]')
@@ -95,14 +95,11 @@ def lower_simd_regions(pcs, bodies, results, decoded, entries, *, lazy=False):
             continue
         for i in range(at,end):
             prefix = (f'b {cold(i)}',)
-            metadata = dict(entry_rva=first.rva,last_rva=last.rva,
-                            cold_symbol=f'sr_region_cold_{pcs[i].rva:08x}')
+            metadata = patchable_region_metadata(pcs[i], first, last, following=pcs[end])
             if i == at:
-                observed = f'sr_region_observed_{first.rva:08x}'
+                observed = metadata['observation_symbol']
                 prefix = (*guard,*arithmetic,*retirement,observed+':',*scatter,*commit,
                           f'b .Lge_{last.rva:08x}')
-                metadata.update(observation_symbol=observed,observation_rva=pcs[end].rva,
-                                observation_isa=pcs[end].isa,observation_size=pcs[end].size)
             original = tuple(bodies[i])
             if i+1 < end:
                 original = (*original,f'b {cold(i+1)}')

@@ -9,6 +9,7 @@ import mmap
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import InputError
+from .remote_builder import RemoteBuilder
 
 
 SR_ENV_SCHEMA = "armport_sr_environment_v1"
@@ -276,28 +278,18 @@ def probe_remote_build_over_ssh(
 
     if not host or port <= 0 or port > 65535 or not ndk_root.startswith("/"):
         raise InputError("remote host, port, and absolute NDK root are required")
-    command = [
-        "ssh",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=5",
-        "-p",
-        str(port),
-    ]
-    if identity_file is not None:
-        command.extend(["-i", str(identity_file)])
-    command.extend([host, "sh", "-s", "--", ndk_root])
     try:
-        completed = command_runner(
-            command,
+        remote = RemoteBuilder(host, port, identity_file, connect_timeout=5)
+        completed = remote.execute(
+            shlex.join(["sh", "-s", "--", ndk_root]),
+            runner=command_runner,
             input=_REMOTE_PROBE.encode("utf-8"),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
             timeout=20,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except InputError:
         return _remote_gap("REMOTE_BUILD_UNREACHABLE")
     if completed.returncode != 0:
         return _remote_gap("REMOTE_BUILD_UNREACHABLE")

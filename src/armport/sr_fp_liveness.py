@@ -12,7 +12,7 @@ from .sr_decode import SysReg, UnsupportedEncoding, VReg
 from .sr_decode_status import excludes_fp_status_access
 from .sr_template_core import TemplateInstance
 from .sr_templates_ctl import ControlUnsupported, decode_instance
-from .sr_templates_fp import _fp_status_lines
+from .sr_fp_status_asm import fp_status_lines
 
 STATUS_MASK = 0x0800009f
 # This vocabulary is part of the emission metadata contract. Keep producers
@@ -45,6 +45,59 @@ def library_status_proof(functions, source, image_base, *, progress_callback=Non
                                   total=sum(len(fn.pcs) for fn in functions))
 
 
+_STATUS_CACHE_FILE = "fp-status-proof.json"
+
+
+def emission_analysis_inputs(library):
+    inputs = {"source": library.source, "packets": library.packets, "census": library.census}
+    if library.executable_ownership is not None:
+        inputs["ownership"] = library.executable_ownership
+    return inputs
+
+
+def bind_library_status_cache(library, cache_root):
+    from pathlib import Path
+
+    from .sr_static_stage_cache import StaticStageCache
+
+    # Bind the packet loader and preparation as well as the proof's code.
+    return StaticStageCache(
+        stage="sr-emit-fp-status-proof",
+        parameters={"library": library.name, "image_base": library.image_base,
+                    "patchable_spans": [list(span) for span in library.patchable_spans]},
+        inputs=emission_analysis_inputs(library), script=Path(__file__).with_name("sr_function.py"),
+        files=(_STATUS_CACHE_FILE,), summary=_STATUS_CACHE_FILE,
+        decision="PASS", cache_root=cache_root,
+    )
+
+
+def cached_library_status_proof(functions, library, cache, *, progress_callback=None):
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    from .errors import InputError
+    from .io import write_json
+
+    with TemporaryDirectory(prefix="sr-emit-fp-proof-") as temporary:
+        output = Path(temporary)
+        restored = cache.restore(output)
+        if restored is not None:
+            proof = restored.get("proof")
+            if (not isinstance(proof, dict)
+                    or proof.get("schema") != "armport_fp_status_liveness_v1"
+                    or proof.get("decision") not in {"PROVED", "EAGER"}):
+                raise InputError("SR_FP_LIVENESS: invalid cached status proof")
+            cache.report(None, hit=True)
+            return proof
+        proof = library_status_proof(
+            functions, library.source, library.image_base, progress_callback=progress_callback,
+        )
+        write_json(output / _STATUS_CACHE_FILE, {"decision": "PASS", "proof": proof})
+        publication = cache.publish(output)
+        cache.report(None, hit=False, publication=publication)
+        return proof
+
+
 def prove_no_status_readers(pcs, imports, *, image_base=0, progress_callback=None, total=0):
     """Scan each canonical instruction once, including Thumb and IT state.
 
@@ -70,10 +123,14 @@ def prove_no_status_readers(pcs, imports, *, image_base=0, progress_callback=Non
                 reasons['conflicting-source-pc'] += 1
             continue
         seen[pc.rva] = identity
-        try:
-            instruction = decode_instance(TemplateInstance(*identity, {}),
-                                          (image_base + pc.rva) & 0xffffffff)
-        except (UnsupportedEncoding, ControlUnsupported):
+        instruction = getattr(pc, "decoded", None)
+        if instruction is None:
+            try:
+                instruction = decode_instance(TemplateInstance(*identity, {}),
+                                              (image_base + pc.rva) & 0xffffffff)
+            except (UnsupportedEncoding, ControlUnsupported):
+                pass
+        if instruction is None or isinstance(instruction, str):
             if excludes_fp_status_access(*identity):
                 status_only += 1
             else:
@@ -96,7 +153,7 @@ def prove_no_status_readers(pcs, imports, *, image_base=0, progress_callback=Non
 def materialize_status(label):
     """A disposable context marker; no scratch value survives a source PC."""
     return ('ldr w11, [x15, #12]', f'tbz w11, #0, {label}',
-            *_fp_status_lines(), 'str wzr, [x15, #12]', label + ':')
+            *fp_status_lines(), 'str wzr, [x15, #12]', label + ':')
 
 
 def _transparent_body(body):
@@ -159,8 +216,8 @@ def lower_lazy_status(pc, body, result, instruction, *, transfer=None,
             from dataclasses import replace
             inner_result = result
             if (result is not None and instruction.mnemonic in _DEFERRED_SCALAR
-                    and body[-1-len(_fp_status_lines()):-1] == _fp_status_lines()):
-                inner_result = replace(result, fp_status_commit=_fp_status_lines())
+                    and body[-1-len(fp_status_lines()):-1] == fp_status_lines()):
+                inner_result = replace(result, fp_status_commit=fp_status_lines())
             inner, rule = lower_lazy_status(pc, body[1:-1], inner_result,
                 replace(instruction, cond=None), transfer=transfer,
                 guest_transfers=guest_transfers)
@@ -169,10 +226,10 @@ def lower_lazy_status(pc, body, result, instruction, *, transfer=None,
     end = len(body)
     while end and (not body[end-1].strip() or body[end-1].lstrip().startswith('//')):
         end -= 1
-    status = _fp_status_lines()
+    status = fp_status_lines()
     eligible = (result is not None and instruction is not None
         and not instruction.conditional and instruction.mnemonic in _DEFERRED_SCALAR
-        and result.fp_status_commit == _fp_status_lines()
+        and result.fp_status_commit == fp_status_lines()
         and body[max(0, end-len(status)):end] == status
         and instruction.operands
         and all(isinstance(op, VReg) and op.kind in {'s', 'd'}

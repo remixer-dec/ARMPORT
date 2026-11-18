@@ -16,6 +16,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from .errors import InputError
 from .io import read_json, stable_digest
+from .sr_http_transport import WORKER_TEMPFAIL, is_worker_loss
 
 
 def validate_devices(records):
@@ -108,6 +109,7 @@ class SrFunctionWorkerPool:
         self.cache_store = primary.cache_store
         self.condition = threading.Condition()
         self.stopped = False
+        self.worker_lost = False
         self.cursor = 0
         self.active = [0]*len(devices)
         self.jobs = [0]*len(devices)
@@ -136,6 +138,8 @@ class SrFunctionWorkerPool:
         with self.condition:
             while True:
                 if self.stopped:
+                    if self.worker_lost:
+                        raise SystemExit(WORKER_TEMPFAIL)
                     raise InputError('SR_WORKER_POOL: stopped after a device failure')
                 available = [i for i, (_, _, cap) in enumerate(self.devices) if self.active[i] < cap]
                 if available:
@@ -148,9 +152,11 @@ class SrFunctionWorkerPool:
         started = time.monotonic()
         try:
             result = self.devices[index][1].execute(batch, **options)
-        except BaseException:
+        except BaseException as error:
             with self.condition:
                 self.failures[index] += 1
+                if not self.stopped:
+                    self.worker_lost = is_worker_loss(error)
                 self.stopped = True
             raise
         else:
@@ -168,7 +174,7 @@ class SrFunctionWorkerPool:
         for _, client, _ in self.devices:
             try:
                 getattr(client, method)(*args)
-            except Exception as error:
+            except (Exception, SystemExit) as error:
                 first_error = first_error or error
         if first_error is not None:
             raise first_error

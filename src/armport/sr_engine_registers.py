@@ -4,7 +4,7 @@ The layout is published in x14/x17 while context bit 1 is set. Signal and
 qualification snapshots can reconstruct guest lanes from v16-v31. Regions
 with mixed-width aliases or excessive register pressure use ordinary lowering.
 """
-from .sr_engine_ir import _SCALAR_OP, _overlap
+from .sr_engine_ir import _overlap
 
 
 def _constant(register, value):
@@ -46,7 +46,7 @@ def fixed_register_body(shapes):
     # Intermediate values live separately from architectural guest values.
     # Even a signal between two operations of VMLA sees the old destination.
     intermediates = max(len(shape.operations)-1+
-        (int(_SCALAR_OP.fullmatch(shape.operations[-1])[3]) != shape.output_register)
+        (shape.operations[-1].destination != shape.output_register)
         for shape in shapes)
     if len(homes)+intermediates > 16:
         return None
@@ -57,19 +57,18 @@ def fixed_register_body(shapes):
     for shape in shapes:
         mapping = dict(zip(shape.input_registers,
                            (assignment[home] for home in shape.sources), strict=True))
-        for index, line in enumerate(shape.operations):
-            op = _SCALAR_OP.fullmatch(line)
-            original = int(op[3])
-            arguments = [mapping[int(argument[1:])] for argument in op[4].split(', ')]
+        for index, op in enumerate(shape.operations):
+            original = op.destination
+            arguments = [mapping[source] for source in op.sources]
             last = index == len(shape.operations)-1
             if last and original == shape.output_register:
                 destination = assignment[shape.destination]
             else:
                 destination = temporary_pool[index]
-            arithmetic.append(f'{op[1]} {shape.kind}{destination}, '+', '.join(
+            arithmetic.append(f'{op.opcode} {shape.kind}{destination}, '+', '.join(
                 f'{shape.kind}{source}' for source in arguments))
             mapping[original] = destination
-        if int(op[3]) != shape.output_register:
+        if shape.operations[-1].destination != shape.output_register:
             arithmetic.append(f'fmov {shape.kind}{assignment[shape.destination]}, '
                               f'{shape.kind}{mapping[shape.output_register]}')
     return setup, tuple(arithmetic), stores, len(homes)

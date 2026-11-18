@@ -2,7 +2,7 @@
 from collections import Counter
 import re
 
-from .sr_instruction_optimizer import _code, _facts, _live_after, _PURE
+from .sr_instruction_optimizer import instruction_code, instruction_facts, instruction_liveness, PURE_GPR_OPS
 
 _MOV = re.compile(r'(movz|movn|movk|mov) ([wx])([0-9]+), #(-?0x[0-9a-f]+|-?[0-9]+)(?:, lsl #(16|32|48))?$')
 _LOGICAL = re.compile(r'orr ([wx])([0-9]+), [wx]zr, #(0x[0-9a-f]+|[0-9]+)$')
@@ -12,7 +12,7 @@ _CONSTANT_SCRATCH = frozenset({4,5,6,7,8,11,12,13,16})
 def hoist_region_constants(bodies):
     occurrences, uses = {}, Counter()
     for index, lines in bodies.items():
-        live,_ = _live_after(lines)
+        live,_ = instruction_liveness(lines)
         at = 0
         while at<len(lines):
             first = _MOV.fullmatch(lines[at])
@@ -44,11 +44,11 @@ def hoist_region_constants(bodies):
             # hoisting; replacing them with one MOV would save nothing.
             forward = None
             if end<len(lines):
-                code=_code(lines[end])
+                code=instruction_code(lines[end])
                 op,_,operands=code.partition(' ')
-                read,defined,_=_facts(code)
+                read,defined,_=instruction_facts(code)
                 register=int(first[3])
-                if (op in _PURE and register in read and register not in defined
+                if (op in PURE_GPR_OPS and register in read and register not in defined
                         and read|defined<=set(range(32)) and register not in live[end]
                         and not re.search(rf'\b{"x" if first[2]=="w" else "w"}{register}\b',code)):
                     forward=lines[end]
@@ -120,7 +120,7 @@ def reuse_region_constants(bodies):
     for index, lines in bodies.items():
         if index < 0:
             continue
-        live,_ = _live_after(lines)
+        live,_ = instruction_liveness(lines)
         at = 0
         while at<len(lines):
             first = _MOV.fullmatch(lines[at])
@@ -152,11 +152,11 @@ def reuse_region_constants(bodies):
             # hoisting; replacing them with one MOV would save nothing.
             forward = None
             if end<len(lines):
-                code=_code(lines[end])
+                code=instruction_code(lines[end])
                 op,_,operands=code.partition(' ')
-                read,defined,_=_facts(code)
+                read,defined,_=instruction_facts(code)
                 register=int(first[3])
-                if (op in _PURE and register in read and register not in defined
+                if (op in PURE_GPR_OPS and register in read and register not in defined
                         and read|defined<=set(range(32)) and register not in live[end]
                         and not re.search(rf'\b{"x" if first[2]=="w" else "w"}{register}\b',code)):
                     forward=lines[end]
