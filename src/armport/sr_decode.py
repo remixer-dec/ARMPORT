@@ -17,7 +17,8 @@ consume (``sr_decode_consensus``).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from typing import Final, Union
 
 
@@ -171,7 +172,8 @@ class Control:
     * ``alu``: ALUWritePC, BXWritePC in ARM state, BranchWritePC in Thumb.
     """
 
-    kind: str  # branch, call, indirect_branch, indirect_call, pc_load, pc_alu
+    kind: str  # branch, compare_branch, table_branch, call, indirect_branch,
+               # indirect_call, pc_load, pc_alu
     pc_write: str
     link: bool = False
     target: Target | None = None
@@ -197,7 +199,8 @@ class Decoded:
 
     @property
     def conditional(self) -> bool:
-        return self.cond not in (None, "al")
+        return (self.cond not in (None, "al")
+                or (self.control is not None and self.control.kind == "compare_branch"))
 
 
 # --------------------------------------------------------------------------
@@ -260,8 +263,38 @@ def _shifted(reg: int, kind: int, imm5: int) -> Reg | Shifted:
 # --------------------------------------------------------------------------
 
 
-def decode(isa: str, encoding: bytes, address: int = 0) -> Decoded:
-    """Decode one instance from its exact little-endian bytes."""
+def decode(isa: str, encoding: bytes, address: int = 0,
+           it_cond: str | None = None) -> Decoded:
+    """Decode exact little-endian bytes in their architectural context."""
+    result = _cached_decode(isa, bytes(encoding), address, it_cond)
+    if isinstance(result, str):
+        raise UnsupportedEncoding(result)
+    return result
+
+
+def thumb_it_prefix(condition: str) -> bytes:
+    """Encode a one-slot IT prefix for an independently decoded Thumb slot."""
+    try:
+        index = CONDITIONS.index(condition)
+    except ValueError as failure:
+        raise UnsupportedEncoding("invalid Thumb IT context") from failure
+    return (0xBF08 | (index << 4)).to_bytes(2, "little")
+
+
+@lru_cache(maxsize=1 << 15)
+def _cached_decode(isa: str, encoding: bytes, address: int,
+                   it_cond: str | None) -> Decoded | str:
+    # Cache failures as messages so no traceback or frame stays alive.
+    try:
+        return _decode_exact(isa, encoding, address, it_cond)
+    except UnsupportedEncoding as failure:
+        return str(failure)
+
+
+def _decode_exact(isa: str, encoding: bytes, address: int,
+                  it_cond: str | None) -> Decoded:
+    if it_cond is not None and (isa == "A32" or it_cond not in CONDITIONS):
+        raise UnsupportedEncoding("invalid Thumb IT context")
 
     if isa == "A32":
         if len(encoding) != 4:
@@ -270,13 +303,13 @@ def decode(isa: str, encoding: bytes, address: int = 0) -> Decoded:
     if isa == "T16":
         if len(encoding) != 2:
             raise UnsupportedEncoding("T16 encodings are two bytes")
-        return decode_t16(int.from_bytes(encoding, "little"), address)
+        return decode_t16(int.from_bytes(encoding, "little"), address, it_cond)
     if isa == "T32":
         if len(encoding) != 4:
             raise UnsupportedEncoding("T32 encodings are four bytes")
         first = int.from_bytes(encoding[:2], "little")
         second = int.from_bytes(encoding[2:], "little")
-        return decode_t32(first, second, address)
+        return decode_t32(first, second, address, it_cond)
     raise UnsupportedEncoding(f"unknown ISA {isa!r}")
 
 
@@ -1093,12 +1126,14 @@ def _t16_misc(half: int, address: int, it_cond: str | None) -> Decoded:
         names = ("sxth", "sxtb", "uxth", "uxtb")
         return make(names[_bits(half, 7, 6)], (Reg(_bits(half, 2, 0)), Reg(_bits(half, 5, 3))))
     if (op & 0b0101000) == 0b0001000:
+        if it_cond is not None:
+            raise UnsupportedEncoding("CBZ or CBNZ inside IT block")
         nonzero = bool(_bit(half, 11))
         rn = _bits(half, 2, 0)
         imm = (_bit(half, 9) << 6) | (_bits(half, 7, 3) << 1)
         target = (address + 4 + imm) & 0xFFFF_FFFF
         return make("cbnz" if nonzero else "cbz", (Reg(rn), Target(target, "thumb")),
-                    control=Control("branch", "branch", target=Target(target, "thumb")))
+                    control=Control("compare_branch", "branch", target=Target(target, "thumb")))
     if (op & 0b1110000) == 0b0100000:
         registers = tuple(index for index in range(8) if _bit(half, index))
         if _bit(half, 8):
@@ -1125,13 +1160,38 @@ def _t16_misc(half: int, address: int, it_cond: str | None) -> Decoded:
             if value in hints:
                 return make(hints[value], ())
             raise UnsupportedEncoding("T16 hint")
-        return make("it", (Imm(_bits(half, 7, 4)), Imm(mask)))
+        condition = _bits(half, 7, 4)
+        if it_cond is not None or condition == 15 or (condition == 14 and mask.bit_count() != 1):
+            raise UnsupportedEncoding("invalid IT instruction")
+        return make("it", (Imm(condition), Imm(mask)))
     raise UnsupportedEncoding("T16 miscellaneous")
 
 
 # --------------------------------------------------------------------------
-# T32 (only the forms present in Thumb-1 style code are admitted)
+# T32
 # --------------------------------------------------------------------------
+
+_THUMB_DP = {
+    0: "and", 1: "bic", 2: "orr", 3: "orn", 4: "eor", 8: "add",
+    10: "adc", 11: "sbc", 13: "sub", 14: "rsb",
+}
+_THUMB_TEST = {"and": "tst", "eor": "teq", "add": "cmn", "sub": "cmp"}
+_THUMB_MOVE_HALF = {0xF240: "movw", 0xF2C0: "movt"}
+_THUMB_PLAIN_IMM = {0xF200: "add", 0xF2A0: "sub"}
+_THUMB_BITFIELD_EXTRACT = {0xF340: "sbfx", 0xF3C0: "ubfx"}
+_THUMB_EXTEND = {
+    0xFA00: ("sxth", "sxtah"), 0xFA10: ("uxth", "uxtah"),
+    0xFA20: ("sxtb16", "sxtab16"), 0xFA30: ("uxtb16", "uxtab16"),
+    0xFA40: ("sxtb", "sxtab"), 0xFA50: ("uxtb", "uxtab"),
+}
+_THUMB_LONG_MULTIPLY = {
+    (0xFB80, 0): "smull", (0xFBA0, 0): "umull", (0xFBC0, 0): "smlal",
+    (0xFBE0, 0): "umlal", (0xFBE0, 6): "umaal",
+}
+_THUMB_SINGLE_TRANSFER = {
+    0xF800: "strb", 0xF810: "ldrb", 0xF820: "strh", 0xF830: "ldrh",
+    0xF840: "str", 0xF850: "ldr", 0xF910: "ldrsb", 0xF930: "ldrsh",
+}
 
 
 def decode_t32(first: int, second: int, address: int = 0,
@@ -1141,21 +1201,123 @@ def decode_t32(first: int, second: int, address: int = 0,
     raw = (first << 16) | second
     if _bits(first, 15, 11) not in (0b11101, 0b11110, 0b11111):
         raise UnsupportedEncoding("not a 32-bit Thumb encoding")
+    # VFP shares the A32 fields in the conditional coprocessor space.
+    if (first & 0xFE00 == 0xEC00 or first & 0xFF00 == 0xEE00) and second & 0x0E00 == 0x0A00:
+        from .sr_decode_simd import decode_vfp
+
+        return decode_vfp(raw, address, it_cond, "T32")
+    if first & 0xEF00 == 0xEF00:
+        from .sr_decode_simd import decode_neon_data_processing
+
+        # Thumb puts U at bit 28. The remaining operand fields are shared.
+        shared = 0xF2000000 | (_bit(raw, 28) << 24) | (raw & 0x00FFFFFF)
+        decoded = decode_neon_data_processing(shared, address, "T32")
+        return replace(decoded, raw=raw, cond=it_cond)
+    if first & 0xFF10 == 0xF900:
+        from .sr_decode_simd import decode_neon_load_store
+
+        shared = 0xF4000000 | (raw & 0x00FFFFFF)
+        decoded = decode_neon_load_store(shared, address, "T32")
+        return replace(decoded, raw=raw, cond=it_cond)
+    if not _bit(second, 15):
+        half_move = _THUMB_MOVE_HALF.get(first & 0xFBF0)
+        if half_move is not None:
+            dest = _bits(second, 11, 8)
+            if dest in (13, 15):
+                raise UnsupportedEncoding("invalid wide immediate move destination")
+            immediate = (_bits(first, 3, 0) << 12) | _t32_immediate(first, second)
+            return _make(raw, address, half_move, (Reg(dest), Imm(immediate)),
+                         isa="T32", cond=it_cond)
+        plain = _THUMB_PLAIN_IMM.get(first & 0xFBF0)
+        if plain is not None:
+            source = _bits(first, 3, 0)
+            dest = _bits(second, 11, 8)
+            if source == 15 or dest == 15 or (dest == 13 and source != 13):
+                raise UnsupportedEncoding("unsupported wide plain immediate registers")
+            operands = (Reg(dest), Reg(source), Imm(_t32_immediate(first, second)))
+            return _make(raw, address, plain, operands, isa="T32",
+                         cond=it_cond, variant="plain-imm")
+        if first & 0xFA00 == 0xF000:
+            operand = _thumb_expand_imm(_t32_immediate(first, second))
+            return _t32_data_processing(first, second, address, it_cond, operand, "modified-imm")
+        if first & 0xFE00 == 0xEA00:
+            register = _bits(second, 3, 0)
+            if register in (13, 15):
+                raise UnsupportedEncoding("unsupported wide shifted operand register")
+            amount = (_bits(second, 14, 12) << 2) | _bits(second, 7, 6)
+            operand = _shifted(register, _bits(second, 5, 4), amount)
+            return _t32_data_processing(first, second, address, it_cond, operand, "shifted-reg")
+        extract = _THUMB_BITFIELD_EXTRACT.get(first & 0xFFF0)
+        if extract is not None and not _bit(second, 5):
+            source, dest = _bits(first, 3, 0), _bits(second, 11, 8)
+            lsb = (_bits(second, 14, 12) << 2) | _bits(second, 7, 6)
+            width = _bits(second, 4, 0) + 1
+            if source in (13, 15) or dest in (13, 15) or lsb + width > 32:
+                raise UnsupportedEncoding("invalid wide bitfield extract")
+            return _make(raw, address, extract, (Reg(dest), Reg(source), Imm(lsb), Imm(width)),
+                         isa="T32", cond=it_cond)
+    if first & 0xFFF0 == 0xFAB0 and second & 0xF0F0 == 0xF080:
+        source, dest = _bits(first, 3, 0), _bits(second, 11, 8)
+        if source != _bits(second, 3, 0) or source in (13, 15) or dest in (13, 15):
+            raise UnsupportedEncoding("invalid wide count-leading-zeros registers")
+        return _make(raw, address, "clz", (Reg(dest), Reg(source)), isa="T32", cond=it_cond)
+    if first & 0xFF80 == 0xFA00 and second & 0xF0F0 == 0xF000:
+        source, dest, amount = _bits(first, 3, 0), _bits(second, 11, 8), _bits(second, 3, 0)
+        if any(register in (13, 15) for register in (source, dest, amount)):
+            raise UnsupportedEncoding("invalid wide register shift")
+        return _make(raw, address, _SHIFT_KINDS[_bits(first, 6, 5)],
+                     (Reg(dest), Reg(source), Reg(amount)), isa="T32", cond=it_cond,
+                     setflags=bool(_bit(first, 4)), variant="register-shift")
+    extend = _THUMB_EXTEND.get(first & 0xFFF0)
+    if extend is not None and second & 0xF0C0 == 0xF080:
+        base, dest, source = first & 15, _bits(second, 11, 8), second & 15
+        if base == 13 or any(register in (13, 15) for register in (dest, source)):
+            raise UnsupportedEncoding("invalid wide extend registers")
+        rotation = _bits(second, 5, 4) * 8
+        operand = Shifted(source, "ror", rotation) if rotation else Reg(source)
+        plain, accumulate = extend
+        if base == 15:
+            return _make(raw, address, plain, (Reg(dest), operand), isa="T32", cond=it_cond)
+        return _make(raw, address, accumulate,
+                     (Reg(dest), Reg(base), operand), isa="T32", cond=it_cond)
+    if first & 0xFF00 == 0xFB00:
+        return _t32_multiply(first, second, address, it_cond)
+    if first == 0xF3BF:
+        if second == 0x8F2F:
+            return _make(raw, address, "clrex", (), isa="T32", cond=it_cond)
+        barrier = {0x8F40: "dsb", 0x8F50: "dmb", 0x8F60: "isb"}.get(second & 0xFFF0)
+        if barrier is not None:
+            return _make(raw, address, barrier, (SysReg(_barrier_option(second & 15)),),
+                         isa="T32", cond=it_cond)
     if _bits(first, 15, 11) == 0b11110 and _bit(second, 15):
-        op = _bits(second, 14, 12)
+        op = second & 0xD000
         sign = _bit(first, 10)
         j1 = _bit(second, 13)
         j2 = _bit(second, 11)
         i1 = 1 - (j1 ^ sign)
         i2 = 1 - (j2 ^ sign)
         imm10 = _bits(first, 9, 0)
-        if op in (0b101, 0b111):
+        if op == 0x8000:
+            condition = _bits(first, 9, 6)
+            if condition < 14:
+                if it_cond is not None:
+                    raise UnsupportedEncoding("conditional wide branch inside IT block")
+                offset = _sext(
+                    (sign << 20) | (j2 << 19) | (j1 << 18)
+                    | (_bits(first, 5, 0) << 12) | (_bits(second, 10, 0) << 1), 21
+                )
+                target = Target((address + 4 + offset) & 0xFFFF_FFFF, "thumb")
+                return _make(raw, address, "b", (target,), isa="T32",
+                             cond=CONDITIONS[condition],
+                             control=Control("branch", "branch", target=target),
+                             variant="t3")
+        if op in (0x9000, 0xD000):
             imm11 = _bits(second, 10, 0)
             offset = _sext(
                 (sign << 24) | (i1 << 23) | (i2 << 22) | (imm10 << 12) | (imm11 << 1), 25
             )
             target = (address + 4 + offset) & 0xFFFF_FFFF
-            if op == 0b111:
+            if op == 0xD000:
                 return _make(raw, address, "bl", (Target(target, "thumb"),), isa="T32",
                              cond=it_cond, control=Control(
                                  "call", "branch", link=True, target=Target(target, "thumb"),
@@ -1164,7 +1326,7 @@ def decode_t32(first: int, second: int, address: int = 0,
                          cond=it_cond, control=Control(
                              "branch", "branch", target=Target(target, "thumb")),
                          variant="t4")
-        if op in (0b100, 0b110):
+        if op == 0xC000:
             if _bit(second, 0):
                 raise UnsupportedEncoding("blx immediate with H=1")
             imm10l = _bits(second, 10, 1)
@@ -1176,12 +1338,30 @@ def decode_t32(first: int, second: int, address: int = 0,
                          cond=it_cond, control=Control(
                              "call", "bx", link=True, target=Target(target, "arm"),
                              return_address=((address + 4) | 1) & 0xFFFF_FFFF))
+    if first & 0xFFF0 == 0xE8D0 and second & 0xFFE0 == 0xF000:
+        base, index = _bits(first, 3, 0), _bits(second, 3, 0)
+        if base == 13 or index in (13, 15):
+            raise UnsupportedEncoding("invalid table branch registers")
+        halfword = bool(_bit(second, 4))
+        memory = Mem(base, reg=index, shift_kind="lsl" if halfword else None,
+                     shift_amount=int(halfword))
+        return _make(raw, address, "tbh" if halfword else "tbb", (memory,),
+                     isa="T32", cond=it_cond, control=Control("table_branch", "branch"))
+    transfer = _THUMB_SINGLE_TRANSFER.get(first & 0xFF70)
+    if transfer is not None:
+        return _t32_single_transfer(first, second, address, it_cond, transfer)
+    if first & 0xFE40 == 0xE840 and first & 0x0120:
+        return _t32_double_transfer(first, second, address, it_cond)
     if _bits(first, 15, 9) == 0b1110100 and _bits(first, 8, 6) in (0b100, 0b010):
         # Load/store multiple (T2): STMDB/LDMIA with optional writeback.
         load = bool(_bit(first, 4))
         wback = bool(_bit(first, 5))
         rn = _bits(first, 3, 0)
         registers = tuple(index for index in range(16) if _bit(second, index))
+        if (len(registers) < 2 or rn == 15 or 13 in registers
+                or (15 in registers and (not load or 14 in registers))
+                or (wback and rn in registers)):
+            raise UnsupportedEncoding("invalid wide multiple-transfer registers")
         increment = _bits(first, 8, 7) == 0b01
         if increment:
             name = "ldm" if load else "stm"
@@ -1196,4 +1376,126 @@ def decode_t32(first: int, second: int, address: int = 0,
         control = Control("pc_load", "load") if load and 15 in registers else None
         return _make(raw, address, name, operands, isa="T32", cond=it_cond,
                      writeback=wback, control=control, variant="t2")
-    raise UnsupportedEncoding("T32 encoding outside the admitted Thumb-1 subset")
+    raise UnsupportedEncoding("T32 encoding outside the implemented tables")
+
+
+def _t32_multiply(first: int, second: int, address: int, it_cond: str | None) -> Decoded:
+    group, opcode = first & 0xFFF0, _bits(second, 7, 4)
+    left, right = first & 15, second & 15
+    upper, lower = _bits(second, 15, 12), _bits(second, 11, 8)
+    if any(register in (13, 15) for register in (left, right, lower)) or upper == 13:
+        raise UnsupportedEncoding("invalid wide multiply registers")
+    if group == 0xFB00 and opcode == 0 and upper == 15:
+        name, operands = "mul", (Reg(lower), Reg(left), Reg(right))
+    elif group == 0xFB00 and opcode in (0, 1) and upper != 15:
+        name = "mla" if opcode == 0 else "mls"
+        operands = (Reg(lower), Reg(left), Reg(right), Reg(upper))
+    else:
+        name = _THUMB_LONG_MULTIPLY.get((group, opcode))
+        if name is None or upper in (lower, 15):
+            raise UnsupportedEncoding("unsupported wide multiply form or register pair")
+        operands = (Reg(upper), Reg(lower), Reg(left), Reg(right))
+    return _make((first << 16) | second, address, name, operands, isa="T32", cond=it_cond)
+
+
+def _t32_immediate(first: int, second: int) -> int:
+    return (_bit(first, 10) << 11) | (_bits(second, 14, 12) << 8) | _bits(second, 7, 0)
+
+
+def _thumb_expand_imm(immediate: int) -> Imm:
+    pattern, byte = immediate >> 8, immediate & 255
+    if pattern < 4:
+        if pattern and not byte:
+            raise UnsupportedEncoding("zero replicated Thumb immediate")
+        return Imm(byte * (1, 0x00010001, 0x01000100, 0x01010101)[pattern])
+    rotation = immediate >> 7
+    value = 0x80 | (immediate & 127)
+    return Imm(_ror32(value, rotation), carry_from_rotation=True)
+
+
+def _t32_data_processing(first, second, address, it_cond, operand, variant):
+    name = _THUMB_DP.get(_bits(first, 8, 5))
+    if name is None:
+        raise UnsupportedEncoding("unallocated wide data processing opcode")
+    flags = bool(_bit(first, 4))
+    source, dest = _bits(first, 3, 0), _bits(second, 11, 8)
+    if source == 15 and name in {"orr", "orn"} and dest not in (13, 15):
+        name = "mov" if name == "orr" else "mvn"
+        operands = (Reg(dest), operand)
+        if name == "mov" and isinstance(operand, Shifted):
+            name = operand.kind
+            operands = (Reg(dest), Reg(operand.reg))
+            if name != "rrx":
+                operands += (Imm(operand.amount),)
+    elif dest == 15 and flags and name in _THUMB_TEST and source != 15:
+        if source == 13 and name not in {"add", "sub"}:
+            raise UnsupportedEncoding("invalid wide test source register")
+        name, operands = _THUMB_TEST[name], (Reg(source), operand)
+    else:
+        if (source == 15 or dest == 15
+                or (source == 13 and name not in {"add", "sub"})
+                or (dest == 13 and source != 13)
+                or (dest == 13 and isinstance(operand, Shifted)
+                    and (operand.kind != "lsl" or operand.amount > 3))):
+            raise UnsupportedEncoding("invalid wide data processing registers")
+        operands = (Reg(dest), Reg(source), operand)
+    return _make((first << 16) | second, address, name, operands, isa="T32",
+                 cond=it_cond, setflags=flags, variant=variant)
+
+
+def _t32_double_transfer(first: int, second: int, address: int,
+                         it_cond: str | None) -> Decoded:
+    base = _bits(first, 3, 0)
+    left, right = _bits(second, 15, 12), _bits(second, 11, 8)
+    load = bool(_bit(first, 4))
+    pre, add, writeback = (bool(_bit(first, bit)) for bit in (8, 7, 5))
+    if (left in (13, 15) or right in (13, 15) or (load and left == right)
+            or (base == 15 and (not load or writeback))
+            or (writeback and base in (left, right))):
+        raise UnsupportedEncoding("invalid wide doubleword transfer registers")
+    memory = Mem(base, imm=4 * _bits(second, 7, 0), add=add, index=pre, wback=writeback)
+    return _make((first << 16) | second, address, "ldrd" if load else "strd",
+                 (Reg(left), Reg(right), memory), isa="T32", cond=it_cond, writeback=writeback)
+
+
+def _t32_single_transfer(first: int, second: int, address: int,
+                         it_cond: str | None, mnemonic: str) -> Decoded:
+    load = mnemonic.startswith("ldr")
+    word = mnemonic in {"ldr", "str"}
+    base, register = _bits(first, 3, 0), _bits(second, 15, 12)
+    if not word and register in (13, 15):
+        raise UnsupportedEncoding("unsupported wide narrow transfer register or hint")
+    imm12 = _bits(second, 11, 0)
+    if base == 15:
+        if not load:
+            raise UnsupportedEncoding("wide store with PC base")
+        memory = Mem(base, imm=imm12, add=bool(_bit(first, 7)))
+    elif _bit(first, 7):
+        memory = Mem(base, imm=imm12)
+    elif _bit(second, 11):
+        index, add, writeback = (bool(_bit(second, bit)) for bit in (10, 9, 8))
+        if (not index and not writeback) or (index and add and not writeback):
+            raise UnsupportedEncoding("unallocated or unprivileged wide word transfer")
+        if writeback and base == register:
+            raise UnsupportedEncoding("wide word transfer writes back to its value register")
+        memory = Mem(base, imm=imm12 & 0xFF, add=add, index=index, wback=writeback)
+    elif second & 0xFC0 == 0:
+        offset = _bits(second, 3, 0)
+        if offset in (13, 15):
+            raise UnsupportedEncoding("invalid wide word transfer index")
+        shift = _bits(second, 5, 4)
+        memory = Mem(base, reg=offset, shift_kind="lsl" if shift else None,
+                     shift_amount=shift)
+    else:
+        raise UnsupportedEncoding("unallocated wide word transfer")
+    if not load and register == 15:
+        raise UnsupportedEncoding("wide store with PC value")
+    operands: tuple[Operand, ...] = (Reg(register), memory)
+    if word and base == 13 and memory.imm == 4 and memory.wback:
+        if load and not memory.index and memory.add:
+            mnemonic, operands = "pop", (RegList((register,)),)
+        elif not load and memory.index and not memory.add:
+            mnemonic, operands = "push", (RegList((register,)),)
+    control = Control("pc_load", "load") if load and register == 15 else None
+    return _make((first << 16) | second, address, mnemonic, operands, isa="T32",
+                 cond=it_cond, writeback=memory.wback, control=control)

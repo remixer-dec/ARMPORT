@@ -106,7 +106,8 @@ def _write_platform(output: Path, compiler: str, missing: set[str]) -> list[str]
     fixture = root / "native" / "sr_wide" / "tests"
     owners: dict[str, list[str]] = {library: [] for _, library in _PLATFORM_LIBRARIES}
     owners[_BIONIC_DELTA] = []
-    for name in sorted(missing - set(W0_ENTRIES)):
+    provided = {*W0_ENTRIES, "glGetString", "glGetIntegerv"}
+    for name in sorted(missing - provided):
         owners[_platform_owner(name)].append(name)
     stubs = output / "platform-stubs"
     stubs.mkdir()

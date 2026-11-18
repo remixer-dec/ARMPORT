@@ -381,3 +381,56 @@ def _section_containing(
         if section[1] <= address < section[2]:
             return section
     return None
+
+
+def collect_plt_symbols(
+    elf: Any, relocation_type: Any, symbol_table_type: Any
+) -> dict[int, str]:
+    """Map ARM PLT entry addresses to their dynamic relocation symbols."""
+
+    names: list[str] = []
+    for section in elf.iter_sections():
+        if not isinstance(section, relocation_type) or "plt" not in section.name:
+            continue
+        symbol_table = elf.get_section(int(section["sh_link"]))
+        if not isinstance(symbol_table, symbol_table_type):
+            continue
+        for relocation in section.iter_relocations():
+            symbol_index = int(relocation["r_info_sym"])
+            if symbol_index:
+                name = symbol_table.get_symbol(symbol_index).name
+                if name:
+                    names.append(name)
+    if not names:
+        return {}
+    plt = elf.get_section_by_name(".plt.sec") or elf.get_section_by_name(".plt")
+    if plt is None:
+        return {}
+    layout = _proven_plt_layout(plt.name, int(plt["sh_size"]), len(names))
+    if layout is None:
+        return {}
+    header_size, entry_size = layout
+    start = int(plt["sh_addr"]) + header_size
+    return {
+        start + ordinal * entry_size: name
+        for ordinal, name in enumerate(names)
+    }
+
+
+def _proven_plt_layout(
+    section_name: str, section_size: int, entry_count: int
+) -> tuple[int, int] | None:
+    if entry_count <= 0:
+        return None
+    if section_name == ".plt.sec":
+        return (0, 16) if section_size == entry_count * 16 else None
+    candidates = [
+        (32, 16),  # LLVM lld ARM PLT
+        (20, 12),  # GNU ld ARM PLT
+    ]
+    matches = [
+        (header, entry)
+        for header, entry in candidates
+        if section_size == header + entry_count * entry
+    ]
+    return matches[0] if len(matches) == 1 else None

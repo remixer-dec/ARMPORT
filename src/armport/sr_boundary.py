@@ -16,6 +16,7 @@ import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final
 
@@ -23,12 +24,10 @@ from elftools.elf.elffile import ELFFile
 
 from .errors import InputError
 from .io import read_json, stable_digest, write_json
-from .sr_contract import SR_CONTRACT_ID
-from .sr_atomic_abi import LEGACY_ATOMICS
-from .sr_cxx_abi import CXX_ALLOCATIONS
+from .sr_contract import SR_CONTRACT_ID, get_sr_contract, validate_sr_contract
 from .sr_data_abi import DATA_SIZES, LEGACY_DATA_SIZES, NEW_DATA_SIZES
-from .sr_libc_abi import NATIVE_LIBC_CONTRACTS
-from .sr_gl_abi import GL_SCALAR_CLASSES, GL_UNIFORM_ARRAYS, GL_PIXEL_READBACKS, GL_OWNED_POINTERS
+from .sr_gl_abi import GL_SCALAR_CLASSES
+from .sr_import_contracts import IMPORT_CONTRACTS, PROTOTYPES, Prototype
 
 
 SR_BOUNDARY_SCHEMA: Final = "armport_sr_boundary_ledger_v1"
@@ -51,42 +50,10 @@ _WEAK_ABSENT = frozenset({"nv_android_init", "__cxa_type_match"})
 # gets the Android loader's null binding. Strong references still require a
 # provider, and arbitrary unknown weak imports remain undeclared.
 _OPTIONAL_CXX_HOOKS = frozenset({"__cxa_begin_cleanup", "__cxa_call_unexpected"})
-_INLINE = frozenset({"sigsetjmp", "setjmp", "_setjmp"})
-_NATIVE = frozenset({
-    "malloc", "calloc", "realloc", "free", "__errno", "pthread_create",
-    "sigaction", "siglongjmp", "longjmp", "syscall", "dlopen", "dlclose",
-    "dlsym", "printf", "fprintf", "sprintf", "snprintf", "vsprintf",
-    "vsnprintf", "sscanf", "__android_log_print", "fcntl", "ioctl",
-})
-_ERRNO = frozenset({
-    "accept", "bind", "calloc", "chmod", "chown", "clock_gettime", "close",
-    "connect", "fcntl", "fopen", "fseeko", "fstat", "ftello", "getaddrinfo",
-    "getpeername", "getsockname", "getsockopt", "gettimeofday", "ioctl",
-    "listen", "lseek", "malloc", "mkdir", "open", "pipe", "poll", "read",
-    "realloc", "recv", "recvmsg", "remove", "rename", "select", "sem_init",
-    "sem_post", "sem_wait", "send", "sendmsg", "setsockopt", "sigaction",
-    "socket", "stat", "strtod", "strtol", "strtoll", "strtoul", "syscall",
-    "unlink", "usleep", "utime", "write", "writev",
-} | {s for s, c in NATIVE_LIBC_CONTRACTS.items() if c.errno == 'guest_errno'})
 _WIDTH_TOKENS = re.compile(
     r"\b(?:unsigned\s+long|long|size_t|ssize_t|off_t|time_t|clock_t|"
     r"intptr_t|uintptr_t|ptrdiff_t)\b"
 )
-
-
-@dataclass(frozen=True, slots=True)
-class Prototype:
-    header: str
-    return_type: str
-    parameters: tuple[tuple[str, str], ...] = ()
-    variadic: bool = False
-    proof: str = "assignment"
-
-    def declaration(self, symbol: str) -> str:
-        arguments = [f"{kind} {name}" for kind, name in self.parameters]
-        if self.variadic:
-            arguments.append("...")
-        return f"{self.return_type} {symbol}({', '.join(arguments) or 'void'})"
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,363 +66,7 @@ class BoundaryImage:
             raise InputError("SR_BOUNDARY_IMAGE: invalid image specification")
 
 
-def _catalog() -> dict[str, Prototype]:
-    result: dict[str, Prototype] = {}
 
-    def add(header: str, return_type: str, parameters: str, names: str) -> None:
-        parsed: tuple[tuple[str, str], ...]
-        if not parameters:
-            parsed = ()
-        else:
-            types = tuple(item.strip() for item in parameters.split("|"))
-            param_names = tuple(item.strip() for item in names.split("|"))
-            if len(types) != len(param_names):
-                raise AssertionError((header, return_type, parameters, names))
-            parsed = tuple(zip(types, param_names, strict=True))
-        for name in param_names if parameters else names.split():
-            if name in result:
-                raise AssertionError(f"duplicate boundary prototype {name}")
-            result[name] = Prototype(header, return_type, parsed)
-
-    def one(header: str, return_type: str, parameters: str, symbol: str,
-            *, variadic: bool = False, proof: str = "assignment") -> None:
-        types = tuple(item.strip() for item in parameters.split("|") if item.strip())
-        parsed = tuple((kind, f"p{index}") for index, kind in enumerate(types))
-        result[symbol] = Prototype(header, return_type, parsed, variadic, proof)
-
-    # Android native_app_glue-facing APIs.
-    one("android/configuration.h", "AConfiguration *", "", "AConfiguration_new")
-    one("android/configuration.h", "void", "AConfiguration *", "AConfiguration_delete")
-    one("android/configuration.h", "void", "AConfiguration *|AAssetManager *", "AConfiguration_fromAssetManager")
-    for name in (
-        "AConfiguration_getMcc AConfiguration_getMnc AConfiguration_getOrientation "
-        "AConfiguration_getTouchscreen AConfiguration_getDensity AConfiguration_getKeyboard "
-        "AConfiguration_getNavigation AConfiguration_getKeysHidden AConfiguration_getNavHidden "
-        "AConfiguration_getScreenSize AConfiguration_getScreenLong AConfiguration_getUiModeType "
-        "AConfiguration_getUiModeNight AConfiguration_getSdkVersion"
-    ).split():
-        one("android/configuration.h", "int32_t", "AConfiguration *", name)
-    for name in ("AConfiguration_getLanguage", "AConfiguration_getCountry"):
-        one("android/configuration.h", "void", "AConfiguration *|char *", name)
-    for name in ("AInputEvent_getType", "AInputEvent_getSource"):
-        one("android/input.h", "int32_t", "const AInputEvent *", name)
-    for name in ("AKeyEvent_getAction", "AKeyEvent_getKeyCode"):
-        one("android/input.h", "int32_t", "const AInputEvent *", name)
-    one("android/input.h", "int32_t", "const AInputEvent *", "AMotionEvent_getAction")
-    one("android/input.h", "size_t", "const AInputEvent *", "AMotionEvent_getPointerCount")
-    one("android/input.h", "int32_t", "const AInputEvent *|size_t", "AMotionEvent_getPointerId")
-    for name in ("AMotionEvent_getX", "AMotionEvent_getY"):
-        one("android/input.h", "float", "const AInputEvent *|size_t", name)
-    one("android/input.h", "float", "const AInputEvent *|int32_t|size_t", "AMotionEvent_getAxisValue")
-    one("android/input.h", "void", "AInputQueue *|ALooper *|int|ALooper_callbackFunc|void *", "AInputQueue_attachLooper")
-    one("android/input.h", "void", "AInputQueue *", "AInputQueue_detachLooper")
-    one("android/input.h", "int32_t", "AInputQueue *|AInputEvent **", "AInputQueue_getEvent")
-    one("android/input.h", "int32_t", "AInputQueue *|AInputEvent *", "AInputQueue_preDispatchEvent")
-    one("android/input.h", "void", "AInputQueue *|AInputEvent *|int", "AInputQueue_finishEvent")
-    one("android/looper.h", "ALooper *", "int", "ALooper_prepare")
-    one("android/looper.h", "int", "ALooper *|int|int|int|ALooper_callbackFunc|void *", "ALooper_addFd")
-    one("android/looper.h", "int", "int|int *|int *|void **", "ALooper_pollAll")
-    one("android/native_activity.h", "void", "ANativeActivity *", "ANativeActivity_finish")
-    for name in ("ANativeWindow_getWidth", "ANativeWindow_getHeight"):
-        one("android/native_window.h", "int32_t", "ANativeWindow *", name)
-    one("android/native_window.h", "int32_t", "ANativeWindow *|int32_t|int32_t|int32_t", "ANativeWindow_setBuffersGeometry")
-    one("android/storage_manager.h", "AStorageManager *", "", "AStorageManager_new")
-    one("android/storage_manager.h", "void", "AStorageManager *", "AStorageManager_delete")
-    one("android/storage_manager.h", "void", "AStorageManager *|const char *|const char *|AStorageManager_obbCallbackFunc|void *", "AStorageManager_mountObb")
-    one("android/storage_manager.h", "void", "AStorageManager *|const char *|int|AStorageManager_obbCallbackFunc|void *", "AStorageManager_unmountObb")
-    one("android/storage_manager.h", "int", "AStorageManager *|const char *", "AStorageManager_isObbMounted")
-    one("android/storage_manager.h", "const char *", "AStorageManager *|const char *", "AStorageManager_getMountedObbPath")
-    one("android/log.h", "int", "int|const char *|const char *", "__android_log_print", variadic=True)
-    one("android/log.h", "int", "int|const char *|const char *", "__android_log_write")
-
-    # EGL 1.4 and GLES2.  EGL's pointer-valued tokens are handles, never guest pointers.
-    egl = "EGL/egl.h"
-    one(egl, "EGLDisplay", "EGLNativeDisplayType", "eglGetDisplay")
-    one(egl, "EGLBoolean", "EGLDisplay|EGLint *|EGLint *", "eglInitialize")
-    one(egl, "EGLBoolean", "EGLDisplay|EGLConfig *|EGLint|EGLint *", "eglGetConfigs")
-    one(egl, "EGLBoolean", "EGLDisplay|EGLConfig|EGLint|EGLint *", "eglGetConfigAttrib")
-    one(egl, "EGLSurface", "EGLDisplay|EGLConfig|EGLNativeWindowType|const EGLint *", "eglCreateWindowSurface")
-    one(egl, "EGLContext", "EGLDisplay|EGLConfig|EGLContext|const EGLint *", "eglCreateContext")
-    one(egl, "EGLBoolean", "EGLDisplay|EGLSurface|EGLSurface|EGLContext", "eglMakeCurrent")
-    one(egl, "EGLBoolean", "EGLDisplay|EGLSurface|EGLint|EGLint *", "eglQuerySurface")
-    for symbol, target in (("eglDestroyContext", "EGLContext"), ("eglDestroySurface", "EGLSurface")):
-        one(egl, "EGLBoolean", f"EGLDisplay|{target}", symbol)
-    one(egl, "EGLBoolean", "EGLDisplay|EGLSurface", "eglSwapBuffers")
-    one(egl, "EGLBoolean", "EGLDisplay", "eglTerminate")
-
-    gl = "GLES2/gl2.h"
-    for name in "glActiveTexture glBlendEquation glClear glCompileShader glCullFace glDepthFunc glDisable glEnable glEnableVertexAttribArray glGenerateMipmap glLinkProgram glUseProgram".split():
-        one(gl, "void", "GLenum" if name not in {"glCompileShader", "glLinkProgram", "glUseProgram", "glEnableVertexAttribArray"} else "GLuint", name)
-    for name in "glBindBuffer glBindFramebuffer glBindRenderbuffer glBindTexture".split():
-        one(gl, "void", "GLenum|GLuint", name)
-    one(gl, "void", "GLuint|GLuint", "glAttachShader")
-    one(gl, "void", "GLenum|GLenum", "glBlendFunc")
-    one(gl, "void", "GLenum|GLsizeiptr|const void *|GLenum", "glBufferData")
-    one(gl, "void", "GLenum|GLintptr|GLsizeiptr|const void *", "glBufferSubData")
-    one(gl, "void", "GLfloat|GLfloat|GLfloat|GLfloat", "glClearColor")
-    one(gl, "void", "GLenum|GLint|GLenum|GLsizei|GLsizei|GLint|GLsizei|const void *", "glCompressedTexImage2D")
-    one(gl, "GLuint", "", "glCreateProgram")
-    one(gl, "GLuint", "GLenum", "glCreateShader")
-    for name in "glGenBuffers glGenFramebuffers glGenRenderbuffers glGenTextures".split():
-        one(gl, "void", "GLsizei|GLuint *", name)
-    for name in "glDeleteBuffers glDeleteFramebuffers glDeleteRenderbuffers glDeleteTextures".split():
-        one(gl, "void", "GLsizei|const GLuint *", name)
-    for name in ("glDeleteProgram", "glDeleteShader"):
-        one(gl, "void", "GLuint", name)
-    one(gl, "void", "GLboolean", "glDepthMask")
-    one(gl, "void", "GLenum|GLint|GLsizei", "glDrawArrays")
-    one(gl, "void", "GLenum|GLsizei|GLenum|const void *", "glDrawElements")
-    one(gl, "void", "GLenum|GLenum|GLenum|GLuint", "glFramebufferRenderbuffer")
-    one(gl, "void", "GLenum|GLenum|GLenum|GLuint|GLint", "glFramebufferTexture2D")
-    one(gl, "GLint", "GLuint|const GLchar *", "glGetAttribLocation")
-    one(gl, "void", "GLenum|GLfloat *", "glGetFloatv")
-    one(gl, "void", "GLenum|GLint *", "glGetIntegerv")
-    for name in ("glGetProgramInfoLog", "glGetShaderInfoLog"):
-        one(gl, "void", "GLuint|GLsizei|GLsizei *|GLchar *", name)
-    for name in ("glGetProgramiv", "glGetShaderiv"):
-        one(gl, "void", "GLuint|GLenum|GLint *", name)
-    one(gl, "GLint", "GLuint|const GLchar *", "glGetUniformLocation")
-    one(gl, "void", "GLenum|GLint", "glPixelStorei")
-    for symbol, pixels in GL_PIXEL_READBACKS.items():
-        one(gl, "void", "|".join(pixels.parameter_types), symbol)
-    for symbol, (header, returned, arguments) in GL_OWNED_POINTERS.items():
-        one(header, returned, "|".join(arguments), symbol)
-    one(gl, "void", "GLenum|GLenum|GLsizei|GLsizei", "glRenderbufferStorage")
-    one(gl, "void", "GLint|GLint|GLsizei|GLsizei", "glScissor")
-    one(gl, "void", "GLuint|GLsizei|const GLchar *const *|const GLint *", "glShaderSource")
-    one(gl, "void", "GLenum|GLint|GLint|GLsizei|GLsizei|GLint|GLenum|GLenum|const void *", "glTexImage2D")
-    one(gl, "void", "GLenum|GLint|GLint|GLint|GLsizei|GLsizei|GLenum|GLenum|const void *", "glTexSubImage2D")
-    one(gl, "void", "GLenum|GLenum|GLfloat", "glTexParameterf")
-    one(gl, "void", "GLenum|GLenum|GLint", "glTexParameteri")
-    one(gl, "void", "GLint|GLfloat", "glUniform1f")
-    one(gl, "void", "GLint|GLint", "glUniform1i")
-    for symbol, array in GL_UNIFORM_ARRAYS.items():
-        one(gl, "void", "|".join(array.parameter_types), symbol)
-    one(gl, "void", "GLuint|GLint|GLenum|GLboolean|GLsizei|const void *", "glVertexAttribPointer")
-    one(gl, "void", "GLint|GLint|GLsizei|GLsizei", "glViewport")
-
-    # Pointer-free GLES2 state/query calls use the same checked scalar bridge
-    # as existing GLES imports. Signatures are public GLES2 header types;
-    # pointer and extension APIs must be admitted by their own contracts.
-    for result_type, parameters, symbols in (
-        ("void", "GLfloat|GLfloat|GLfloat|GLfloat", "glBlendColor"),
-        ("void", "GLenum|GLenum", "glBlendEquationSeparate"),
-        ("void", "GLenum|GLenum|GLenum|GLenum", "glBlendFuncSeparate glStencilOpSeparate"),
-        ("void", "GLfloat", "glClearDepthf"),
-        ("void", "GLint", "glClearStencil"),
-        ("void", "GLboolean|GLboolean|GLboolean|GLboolean", "glColorMask"),
-        ("void", "GLfloat|GLfloat", "glDepthRangef glPolygonOffset"),
-        ("void", "GLuint", "glDisableVertexAttribArray glStencilMask"),
-        ("void", "", "glFinish"),
-        ("void", "GLenum", "glFrontFace"),
-        ("GLenum", "", "glGetError"),
-        ("void", "GLenum|GLint|GLuint", "glStencilFunc"),
-        ("void", "GLenum|GLenum|GLint|GLuint", "glStencilFuncSeparate"),
-        ("void", "GLenum|GLenum|GLenum", "glStencilOp"),
-    ):
-        for symbol in symbols.split():
-            one(gl, result_type, parameters, symbol)
-
-    # AArch64 libc has no legacy atomic exports; the marshal runtime owns them.
-    for symbol, (_, parameters) in LEGACY_ATOMICS.items():
-        one("sys/atomics.h", "int", "|".join(parameters), symbol, proof="guest_assignment")
-
-    # Still exported by Bionic libc but no longer declared in modern math.h.
-    # Signatures are checked against the retained fpclassify.cpp definitions.
-    for symbol, parameter in (("__isfinitef", "float"), ("__isinff", "float"),
-                              ("__isinf", "double")):
-        one("math.h", "int", parameter, symbol, proof="bionic_definition")
-    for symbol, contract in NATIVE_LIBC_CONTRACTS.items():
-        one(contract.header, contract.result, '|'.join(contract.parameters), symbol, proof=contract.proof)
-    for symbol, (_, result_type, parameters) in CXX_ALLOCATIONS.items():
-        one('new', result_type, '|'.join(parameters), symbol, proof='bionic_definition')
-
-    # Bionic/POSIX declarations.  Types are kept in their public-header spelling
-    # so the same proof source tests LP32 and LP64 header views.
-    specs = {
-        "assert.h": [("void", "const char *|int|const char *|const char *", "__assert2")],
-        "errno.h": [("int *", "", "__errno")],
-        "stdlib.h": [
-            ("void", "", "abort"), ("void", "int", "exit"),
-            ("int", "const char *", "atoi"), ("void *", "size_t|size_t", "calloc"),
-            ("char *", "const char *", "getenv"),
-            ("void", "void *", "free"), ("void *", "size_t", "malloc"),
-            ("void *", "void *|size_t", "realloc"),
-            ("void", "void *|size_t|size_t|int (*)(const void *, const void *)", "qsort"),
-            ("double", "const char *|char **", "strtod"),
-            ("long", "const char *|char **|int", "strtol"),
-            ("long long", "const char *|char **|int", "strtoll"),
-            ("unsigned long", "const char *|char **|int", "strtoul"),
-            ("char *", "const char *|char *", "realpath"),
-        ],
-        "math.h": [
-            *( ("double", "double", name) for name in "acos ceil cos exp fabs floor log log10 rint sin sqrt tan trunc".split()),
-            *( ("float", "float", name) for name in "acosf asinf atanf ceilf cosf exp2f expf fabsf floorf log10f logf roundf sinf sqrtf tanf truncf".split()),
-            *( ("double", "double|double", name) for name in "atan2 fmod pow".split()),
-            *( ("float", "float|float", name) for name in "atan2f fmodf powf".split()),
-            ("double", "double|int", "ldexp"), ("double", "double|int *", "frexp"),
-            ("long", "float", "lrintf"),
-        ],
-        "string.h": [
-            ("void *", "const void *|int|size_t", "memchr"),
-            ("int", "const void *|const void *|size_t", "memcmp"),
-            ("void *", "void *|const void *|size_t", "memcpy memmove"),
-            ("void *", "void *|int|size_t", "memset"),
-            ("void *", "const void *|int|size_t", "memrchr"),
-            ("void *", "const void *|size_t|const void *|size_t", "memmem"),
-            ("char *", "char *|const char *", "strcat strcpy"),
-            ("char *", "const char *|int", "strchr strrchr"),
-            ("int", "const char *|const char *", "strcmp strcoll"),
-            ("char *", "const char *", "strdup"),
-            ("char *", "int", "strerror"),
-            ("size_t", "char *|const char *|size_t", "strlcat"),
-            ("size_t", "const char *", "strlen"),
-            ("char *", "char *|const char *|size_t", "strncat strncpy"),
-            ("int", "const char *|const char *|size_t", "strncmp"),
-            ("char *", "const char *|const char *", "strstr"),
-            ("char *", "char *|const char *", "strtok"),
-            ("char *", "char *|const char *|char **", "strtok_r"),
-            ("size_t", "char *|const char *|size_t", "strxfrm"),
-        ],
-        "strings.h": [("int", "const char *|const char *", "strcasecmp"),
-                      ("int", "const char *|const char *|size_t", "strncasecmp")],
-        "stdio.h": [
-            ("int", "FILE *", "fclose feof fflush fgetc getc"),
-            ("FILE *", "int|const char *", "fdopen"),
-            ("char *", "char *|int|FILE *", "fgets"),
-            ("FILE *", "const char *|const char *", "fopen"),
-            ("int", "int|FILE *", "fputc putc ungetc"),
-            ("int", "const char *|FILE *", "fputs"),
-            ("size_t", "void *|size_t|size_t|FILE *", "fread"),
-            ("int", "FILE *|long|int", "fseek"), ("int", "FILE *|off_t|int", "fseeko"),
-            ("long", "FILE *", "ftell"), ("off_t", "FILE *", "ftello"),
-            ("size_t", "const void *|size_t|size_t|FILE *", "fwrite"),
-            ("int", "const char *", "puts"),
-            ("int", "FILE *|char *|size_t|int", "setvbuf"),
-            ("wint_t", "FILE *", "getwc"), ("wint_t", "wchar_t|FILE *", "putwc"),
-            ("wint_t", "wint_t|FILE *", "ungetwc"),
-        ],
-        "unistd.h": [
-            ("unsigned int", "unsigned int", "alarm"), ("int", "int", "close"),
-            ("int", "const char *|uid_t|gid_t", "chown"),
-            ("uid_t", "", "geteuid"), ("off_t", "int|off_t|int", "lseek"),
-            ("int", "int *", "pipe"), ("ssize_t", "int|void *|size_t", "read"),
-            ("int", "useconds_t", "usleep"), ("ssize_t", "int|const void *|size_t", "write"),
-            ("long", "long", "syscall"), ("int", "const char *", "unlink"),
-        ],
-        "fcntl.h": [("int", "const char *|int", "open"), ("int", "int|int", "fcntl")],
-        "sys/stat.h": [("int", "const char *|mode_t", "mkdir chmod"),
-                       ("int", "int|struct stat *", "fstat"),
-                       ("int", "const char *|struct stat *", "stat")],
-        "sys/time.h": [("int", "struct timeval *|struct timezone *", "gettimeofday")],
-        "time.h": [("double", "time_t|time_t", "difftime"),
-                   ("int", "clockid_t|struct timespec *", "clock_gettime"),
-                   ("struct tm *", "const time_t *|struct tm *", "gmtime_r"),
-                   ("time_t", "time_t *", "time"),
-                   ("size_t", "char *|size_t|const char *|const struct tm *", "strftime")],
-        "pthread.h": [
-            ("int", "pthread_attr_t *", "pthread_attr_init pthread_attr_destroy"),
-            ("int", "pthread_attr_t *|int", "pthread_attr_setdetachstate"),
-            ("int", "pthread_attr_t *|size_t", "pthread_attr_setstacksize"),
-            ("int", "pthread_cond_t *", "pthread_cond_broadcast pthread_cond_destroy pthread_cond_signal"),
-            ("int", "pthread_cond_t *|const pthread_condattr_t *", "pthread_cond_init"),
-            ("int", "pthread_cond_t *|pthread_mutex_t *", "pthread_cond_wait"),
-            ("int", "pthread_cond_t *|pthread_mutex_t *|const struct timespec *", "pthread_cond_timedwait"),
-            ("int", "pthread_t *|const pthread_attr_t *|void *(*)(void *)|void *", "pthread_create"),
-            ("void *", "pthread_key_t", "pthread_getspecific"),
-            ("int", "pthread_t|void **", "pthread_join"),
-            ("int", "pthread_key_t *|void (*)(void *)", "pthread_key_create"),
-            ("int", "pthread_key_t", "pthread_key_delete"),
-            ("int", "pthread_t|int", "pthread_kill"),
-            ("int", "pthread_mutex_t *", "pthread_mutex_destroy pthread_mutex_lock pthread_mutex_trylock pthread_mutex_unlock"),
-            ("int", "pthread_mutex_t *|const pthread_mutexattr_t *", "pthread_mutex_init"),
-            ("int", "pthread_mutexattr_t *", "pthread_mutexattr_init"),
-            ("int", "pthread_mutexattr_t *|int", "pthread_mutexattr_settype"),
-            ("int", "pthread_once_t *|void (*)(void)", "pthread_once"),
-            ("pthread_t", "", "pthread_self"),
-            ("int", "pthread_key_t|const void *", "pthread_setspecific"),
-        ],
-        "signal.h": [("int", "int", "raise"),
-                     ("int", "int|const struct sigaction *|struct sigaction *", "sigaction")],
-        "setjmp.h": [("void", "sigjmp_buf|int", "siglongjmp")],
-        "semaphore.h": [("int", "sem_t *", "sem_destroy sem_post sem_wait"),
-                        ("int", "sem_t *|int|unsigned int", "sem_init")],
-        "sys/socket.h": [
-            ("int", "int|struct sockaddr *|socklen_t *", "accept"),
-            ("int", "int|const struct sockaddr *|socklen_t", "bind connect"),
-            ("int", "int|int", "listen"),
-            ("int", "int|struct sockaddr *|socklen_t *", "getpeername getsockname"),
-            ("int", "int|int|int|void *|socklen_t *", "getsockopt"),
-            ("int", "int|int|int|const void *|socklen_t", "setsockopt"),
-            ("ssize_t", "int|void *|size_t|int", "recv"),
-            ("ssize_t", "int|struct msghdr *|int", "recvmsg"),
-            ("ssize_t", "int|const void *|size_t|int", "send"),
-            ("ssize_t", "int|const struct msghdr *|int", "sendmsg"),
-            ("int", "int|int|int", "socket"),
-        ],
-        "arpa/inet.h": [("int", "const char *|struct in_addr *", "inet_aton"),
-                        ("in_addr_t", "const char *", "inet_addr"),
-                        ("char *", "struct in_addr", "inet_ntoa")],
-        "netdb.h": [("void", "struct addrinfo *", "freeaddrinfo"),
-                    ("int", "const char *|const char *|const struct addrinfo *|struct addrinfo **", "getaddrinfo"),
-                    ("struct hostent *", "const void *|socklen_t|int", "gethostbyaddr"),
-                    ("struct hostent *", "const char *", "gethostbyname")],
-        "poll.h": [("int", "struct pollfd *|nfds_t|int", "poll")],
-        "sys/select.h": [("int", "int|fd_set *|fd_set *|fd_set *|struct timeval *", "select")],
-        "sys/ioctl.h": [("int", "int|int", "ioctl")],
-        "sys/uio.h": [("ssize_t", "int|const struct iovec *|int", "writev")],
-        "dlfcn.h": [("void *", "const char *|int", "dlopen"), ("int", "void *", "dlclose"),
-                    ("void *", "void *|const char *", "dlsym")],
-        "libgen.h": [("char *", "const char *", "basename")],
-        "sys/cdefs.h": [("void", "", "__stack_chk_fail")],
-        "ctype.h": [("int", "int", "isalnum isalpha isspace tolower")],
-        "wchar.h": [
-            ("wint_t", "int", "btowc"), ("int", "wint_t", "wctob"),
-            ("size_t", "wchar_t *|const char *|size_t|mbstate_t *", "mbrtowc"),
-            ("size_t", "char *|wchar_t|mbstate_t *", "wcrtomb"),
-            ("int", "const wchar_t *|const wchar_t *", "wcscoll"),
-            ("size_t", "wchar_t *|size_t|const wchar_t *|const struct tm *", "wcsftime"),
-            ("size_t", "const wchar_t *", "wcslen"),
-            ("size_t", "wchar_t *|const wchar_t *|size_t", "wcsxfrm"),
-            ("wchar_t *", "const wchar_t *|wchar_t|size_t", "wmemchr"),
-            ("int", "const wchar_t *|const wchar_t *|size_t", "wmemcmp"),
-            ("wchar_t *", "wchar_t *|const wchar_t *|size_t", "wmemcpy wmemmove"),
-            ("wchar_t *", "wchar_t *|wchar_t|size_t", "wmemset"),
-        ],
-        "wctype.h": [("int", "wint_t|wctype_t", "iswctype"),
-                     ("int", "wint_t", "iswalnum iswalpha iswdigit iswspace iswupper iswxdigit"),
-                     ("wint_t", "wint_t", "towlower towupper"),
-                     ("wctype_t", "const char *", "wctype")],
-        "locale.h": [("char *", "int|const char *", "setlocale")],
-        "pwd.h": [("struct passwd *", "uid_t", "getpwuid")],
-        "utime.h": [("int", "const char *|const struct utimbuf *", "utime")],
-    }
-    variadic = {"open", "fcntl", "ioctl", "syscall"}
-    for header, rows in specs.items():
-        for return_type, parameters, symbols in rows:
-            for symbol in symbols.split():
-                one(header, return_type, parameters, symbol, variadic=symbol in variadic)
-    # Varargs stdio declarations cannot be represented in the grouped table.
-    for symbol, return_type, parameters in (
-        ("printf", "int", "const char *"), ("fprintf", "int", "FILE *|const char *"),
-        ("sprintf", "int", "char *|const char *"),
-        ("snprintf", "int", "char *|size_t|const char *"),
-        ("sscanf", "int", "const char *|const char *"),
-    ):
-        one("stdio.h", return_type, parameters, symbol, variadic=True)
-    one("stdio.h", "int", "char *|const char *|va_list", "vsprintf")
-    one("stdio.h", "int", "char *|size_t|const char *|va_list", "vsnprintf")
-    one("stdio.h", "int", "FILE *|const char *", "fprintf", variadic=True)
-    one("string.h", "int", "int|char *|size_t", "strerror_r")
-    one("stdio.h", "int", "const char *", "remove")
-    one("stdio.h", "int", "const char *|const char *", "rename")
-    one("stdio.h", "int", "FILE *|char *|int|size_t", "setvbuf")
-    one("stdio.h", "int", "const char *", "printf", variadic=True)
-    one("setjmp.h", "int", "sigjmp_buf|int", "sigsetjmp", proof="macro")
-    return result
-
-
-PROTOTYPES: Final = _catalog()
 
 
 def _dynamic_symbols(path: Path) -> tuple[set[str], set[str], set[str]]:
@@ -605,11 +216,10 @@ def _return_class(c_type: str) -> str:
 
 
 def _boundary_class(symbol: str, prototype: Prototype) -> str:
-    if symbol in GL_OWNED_POINTERS or symbol in LEGACY_ATOMICS or symbol in NATIVE_LIBC_CONTRACTS or symbol in CXX_ALLOCATIONS:
-        return "HLE_MARSHAL"
-    if symbol in _INLINE:
-        return "INLINE"
-    if symbol in _NATIVE or prototype.variadic:
+    row = IMPORT_CONTRACTS.get(symbol)
+    if row is not None and row.boundary_override is not None:
+        return row.boundary_override
+    if prototype.variadic:
         return "HLE_NATIVE"
     classes = [_parameter_class(symbol, index, kind, name)
                for index, (kind, name) in enumerate(prototype.parameters)]
@@ -648,6 +258,7 @@ def _import_entry(symbol: str, importers: Sequence[str], boundary_class: str,
             if width_sensitive else None
         )
         proof = prototype.proof
+    contract = IMPORT_CONTRACTS.get(symbol)
     return {
         "key": f"import:{symbol}",
         "kind": "import",
@@ -662,7 +273,7 @@ def _import_entry(symbol: str, importers: Sequence[str], boundary_class: str,
         "target_image": target_image,
         "width_sensitive": width_sensitive,
         "width_rule": width_rule,
-        "errno": "guest_errno" if symbol in _ERRNO else "preserve",
+        "errno": contract.errno if contract else "preserve",
         "thread_affinity": (
             "calling_GL_context_thread" if symbol.startswith(("gl", "egl")) else
             "calling_looper_thread" if symbol.startswith(("ALooper", "AInput")) else
@@ -911,11 +522,28 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+@lru_cache(maxsize=1)
+def _legacy_boundary_contract_id() -> str | None:
+    """Accept the archived declarative ledger only while its ABI still matches."""
+    previous = validate_sr_contract(get_sr_contract(version=1), version=1)
+    identity = previous.pop("sr_contract_id")
+    previous.pop("output_layout")
+    previous["window"].pop("guest_images")
+    current = get_sr_contract()
+    for document in (previous, current):
+        document.pop("schema")
+        document.pop("contract_version")
+    current.pop("sr_contract_id")
+    return identity if current == previous else None
+
+
 def validate_boundary_ledger(ledger: Mapping[str, Any], *,
                              expected_images: Sequence[BoundaryImage] | None = None) -> None:
     if ledger.get("schema") != SR_BOUNDARY_SCHEMA or ledger.get("schema_version") != 1:
         raise InputError("SR_BOUNDARY_LEDGER: invalid schema")
-    if ledger.get("sr_contract_id") != SR_CONTRACT_ID:
+    contract_id = ledger.get("sr_contract_id")
+    if (not isinstance(contract_id, str)
+            or (contract_id != SR_CONTRACT_ID and contract_id != _legacy_boundary_contract_id())):
         raise InputError("SR_BOUNDARY_LEDGER: SR contract identity differs")
     entries = ledger.get("entries")
     if not isinstance(entries, list) or not entries:

@@ -10,14 +10,16 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Mapping
+from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from .errors import InputError
 from .io import stable_digest
 
 
-SR_CONTRACT_SCHEMA = "armport_sr_contract_v1"
-SR_CONTRACT_VERSION = 1
+SR_CONTRACT_SCHEMA = "armport_sr_contract_v2"
+SR_CONTRACT_VERSION = 2
 SR_INITIAL_FPSCR = 0x6000_0000
 SR_WINDOW_GRANULE = 0x1_0000
 SR_WINDOW_BYTES = 1 << 32
@@ -211,27 +213,6 @@ _SR_CONTRACT_BODY: dict[str, Any] = {
             "guest_ANativeActivity_copies",
             "per_thread_errno_slots",
         ],
-        "guest_images": [
-            {
-                "name": "libMBExpMobile.so",
-                "base": 0x1000_0000,
-                "measured_span": 0x0278_D8CC,
-                "reserved_end": 0x1400_0000,
-            },
-            {
-                "name": "libfmodex.so",
-                "base": 0x1400_0000,
-                "measured_span": 0x0013_C474,
-                "reserved_end": 0x1600_0000,
-            },
-            {
-                "name": "sr_guest_support",
-                "base": 0x1600_0000,
-                "measured_span": None,
-                "reserved_end": 0x1800_0000,
-                "span_status": "measured_by_SR_C1_before_admission",
-            },
-        ],
         "thread_stack": {
             "default_bytes": 0x0010_0000,
             "guard_below_bytes": SR_WINDOW_GRANULE,
@@ -411,32 +392,6 @@ _SR_CONTRACT_BODY: dict[str, Any] = {
         ],
         "width_sensitive_requires_explicit_32_bit_rule": True,
     },
-    "output_layout": {
-        "abi_directory": "lib/arm64-v8a/",
-        "libraries": {
-            "libarmport_sr.so": {
-                "role": "runtime_translated_code_guest_blobs_dispatch_maps_thunks",
-                "constructor": "reserve_window_and_map_images_only",
-            },
-            "libMBExpMobile.so": {
-                "role": "ANativeActivity_onCreate_facade",
-                "needed": "libarmport_sr.so",
-            },
-            "libfmodex.so": {
-                "role": "jni_native_facade_optional_JNI_OnLoad",
-                "needed": "libarmport_sr.so",
-            },
-        },
-        "guest_initializer_trigger": "first_export_entry",
-        "guest_initializer_order": ["sr_guest_support", "libfmodex.so", "libMBExpMobile.so"],
-        "guest_initializers_under_host_loader_lock": False,
-        "max_page_size": 0x4000,
-        "apk_native_library_alignment": 0x4000,
-        "apk_native_libraries_uncompressed": True,
-        "preserve_armeabi_v7a_libraries_byte_for_byte": True,
-        "arm64_gate": "primaryCpuAbi=arm64-v8a",
-        "manifest_modified": False,
-    },
 }
 
 
@@ -532,36 +487,10 @@ def _validate_window(body: Mapping[str, Any]) -> None:
     if previous_end != SR_WINDOW_BYTES:
         raise InputError("SR window regions must cover the complete 32-bit guest window")
 
-    image_region = next(
-        (item for item in regions if item["name"] == "guest_images"), None
-    )
-    if image_region is None:
+    if "guest_images" not in names:
         raise InputError("SR window must reserve a guest_images region")
-    intervals: list[tuple[int, int, str]] = []
-    for image in _require_list(window.get("guest_images"), label="guest images"):
-        if not isinstance(image, Mapping):
-            raise InputError("SR guest image must be an object")
-        name = image.get("name")
-        base = image.get("base")
-        span = image.get("measured_span")
-        reserved_end = image.get("reserved_end")
-        if not isinstance(name, str) or type(base) is not int or type(reserved_end) is not int:
-            raise InputError("SR guest image name, base, and reserved end are required")
-        if base % granule or reserved_end % granule or not base < reserved_end:
-            raise InputError(f"SR guest image {name!r} reservation is invalid")
-        if not image_region["start"] <= base < reserved_end <= image_region["end"]:
-            raise InputError(f"SR guest image {name!r} lies outside the image region")
-        if span is None:
-            continue
-        if type(span) is not int or span <= 0 or base + span > reserved_end:
-            raise InputError(f"SR guest image {name!r} measured span exceeds its reservation")
-        intervals.append((base, base + span, name))
-    intervals.sort()
-    for left, right in zip(intervals, intervals[1:]):
-        if left[1] > right[0]:
-            raise InputError(
-                f"SR guest image measured spans overlap: {left[2]!r} and {right[2]!r}"
-            )
+    if "guest_images" in window:
+        raise InputError("SR guest image assignments belong to the product profile")
 
     segments = _require_list(
         window.get("device_reproducible_segments"),
@@ -619,7 +548,7 @@ def _walk_scalars(value: Any, *, parent_key: str = ""):
         yield parent_key, value
 
 
-def _validate_frame_and_output(body: Mapping[str, Any]) -> None:
+def _validate_frame(body: Mapping[str, Any]) -> None:
     frame = body.get("frame")
     if not isinstance(frame, Mapping):
         raise InputError("SR contract frame must be an object")
@@ -642,14 +571,6 @@ def _validate_frame_and_output(body: Mapping[str, Any]) -> None:
             or not 0 <= slot["offset"] < frame_size
         ):
             raise InputError("SR frame slot lies outside the host frame")
-    output = body.get("output_layout")
-    if not isinstance(output, Mapping):
-        raise InputError("SR contract output_layout must be an object")
-    if (
-        output.get("max_page_size") != 0x4000
-        or output.get("apk_native_library_alignment") != 0x4000
-    ):
-        raise InputError("SR output libraries must use 16 KiB alignment")
 
 
 def validate_sr_contract_body(body: Mapping[str, Any]) -> None:
@@ -669,10 +590,9 @@ def validate_sr_contract_body(body: Mapping[str, Any]) -> None:
         "non_local_control",
         "traps",
         "boundary",
-        "output_layout",
     }
     if set(body) != required:
-        raise InputError("SR contract body fields do not match contract v1")
+        raise InputError("SR contract body fields do not match contract v2")
     if body.get("schema") != SR_CONTRACT_SCHEMA:
         raise InputError("unsupported SR contract schema")
     if body.get("contract_version") != SR_CONTRACT_VERSION:
@@ -683,10 +603,20 @@ def validate_sr_contract_body(body: Mapping[str, Any]) -> None:
     _validate_registers(body)
     _validate_window(body)
     _validate_registry(body)
-    _validate_frame_and_output(body)
+    _validate_frame(body)
 
 
 validate_sr_contract_body(_SR_CONTRACT_BODY)
+GUEST_TO_HOST_W = MappingProxyType(_SR_CONTRACT_BODY["register_map"]["guest_core"])
+HOST_W_TO_GUEST = MappingProxyType({host: guest for guest, host in GUEST_TO_HOST_W.items()})
+GUEST_CORE_INDEX = MappingProxyType({
+    **{f"r{index}": index for index in range(16)},
+    "sb": 9, "sl": 10, "fp": 11, "ip": 12, "sp": 13, "lr": 14, "pc": 15,
+})
+GUEST_INDEX_TO_HOST_W = MappingProxyType({
+    GUEST_CORE_INDEX[guest]: host for guest, host in GUEST_TO_HOST_W.items()
+})
+
 SR_CONTRACT_ID = stable_digest(_SR_CONTRACT_BODY)
 sr_contract_id = SR_CONTRACT_ID
 SR_CONTRACT: dict[str, Any] = {
@@ -695,8 +625,14 @@ SR_CONTRACT: dict[str, Any] = {
 }
 
 
-def get_sr_contract() -> dict[str, Any]:
-    """Return an isolated copy of the frozen SR contract document."""
+def get_sr_contract(*, version: int = SR_CONTRACT_VERSION) -> dict[str, Any]:
+    """Return the current ABI or an explicitly requested historical contract."""
+
+    if version == 1:
+        with Path(__file__).with_name("sr_contract_v1.json").open(encoding="utf-8") as stream:
+            return json.load(stream)
+    if version != SR_CONTRACT_VERSION:
+        raise InputError("unsupported SR contract version")
 
     return {
         **copy.deepcopy(_SR_CONTRACT_BODY),
@@ -705,9 +641,9 @@ def get_sr_contract() -> dict[str, Any]:
 
 
 def validate_sr_contract(
-    value: Mapping[str, Any], *, require_frozen: bool = True
+    value: Mapping[str, Any], *, require_frozen: bool = True, version: int = SR_CONTRACT_VERSION
 ) -> dict[str, Any]:
-    """Validate a contract document and, by default, require frozen v1 content."""
+    """Validate a contract document and, by default, require frozen content for the requested version."""
 
     if not isinstance(value, Mapping):
         raise InputError("SR contract document must be an object")
@@ -716,12 +652,18 @@ def validate_sr_contract(
         for key, item in value.items()
         if key != "sr_contract_id"
     }
-    validate_sr_contract_body(body)
+    if version == 1:
+        if value != get_sr_contract(version=1):
+            raise InputError("SR historical contract differs from frozen v1")
+    elif version == SR_CONTRACT_VERSION:
+        validate_sr_contract_body(body)
+    else:
+        raise InputError("unsupported SR contract version")
     identity = value.get("sr_contract_id")
     if not isinstance(identity, str) or identity != stable_digest(body):
         raise InputError("SR contract identity does not match its content")
-    if require_frozen and identity != SR_CONTRACT_ID:
-        raise InputError("SR contract v1 content differs from the frozen contract")
+    if version == SR_CONTRACT_VERSION and require_frozen and identity != SR_CONTRACT_ID:
+        raise InputError("SR contract content differs from the frozen contract")
     return {**body, "sr_contract_id": identity}
 
 
@@ -756,10 +698,13 @@ def require_sr_environment_contract_inputs(value: Mapping[str, Any]) -> None:
         raise InputError("SR-0.1 device ranges differ from the frozen contract")
 
 
-def serialize_sr_contract(value: Mapping[str, Any] | None = None) -> bytes:
+def serialize_sr_contract(
+    value: Mapping[str, Any] | None = None, *, version: int = SR_CONTRACT_VERSION
+) -> bytes:
     """Return deterministic JSON bytes for the artifact-boundary document."""
 
-    document = get_sr_contract() if value is None else validate_sr_contract(value)
+    document = (get_sr_contract(version=version) if value is None
+                else validate_sr_contract(value, version=version))
     return json.dumps(
         document,
         sort_keys=True,

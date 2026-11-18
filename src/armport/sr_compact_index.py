@@ -1,156 +1,193 @@
-"""Immutable typed preparation indexes, shared by forked SR function workers.
+"""Seekable storage for immutable SR JSONL artifacts.
 
-These are in-memory representations only. Source, cache and evidence formats
-stay unchanged; callers decode at most the packet or PC range they consume.
+The canonical gzip remains the evidence input. A producer can publish a
+separately bound copy with independently compressed blocks for mapped reads.
 """
+
 from __future__ import annotations
 
-from array import array
-from collections.abc import Mapping, Sequence
-from io import BytesIO
+import gzip
+import hashlib
 import json
-import operator
+import mmap
+import os
 import struct
-import sys
+import tempfile
 import zlib
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from io import BytesIO
+from pathlib import Path
+from typing import Any
 
-from .errors import InputError
-from .io import read_jsonl
+from .io import read_json, read_jsonl, sha256_file
 
-
-class _TypedSequence(Sequence):
-    __slots__ = ('_wire',)
-    record = None
-
-    def __len__(self):
-        return len(self._wire) // self.record.size
-
-    @property
-    def storage_bytes(self):
-        return len(self._wire)
-
-    def __getitem__(self, index):
-        if isinstance(index, slice):
-            return tuple(self[i] for i in range(*index.indices(len(self))))
-        index = operator.index(index)
-        if index < 0:
-            index += len(self)
-        if not 0 <= index < len(self):
-            raise IndexError(index)
-        return self.record.unpack_from(self._wire, index*self.record.size)
-
-    def __iter__(self):
-        return self.record.iter_unpack(self._wire)
-
-    def __eq__(self, other):
-        if type(other) is type(self):
-            return self._wire == other._wire
-        if not isinstance(other, tuple):
-            return NotImplemented
-        return len(self) == len(other) and all(a == b for a, b in zip(self, other))
-
-    def __hash__(self):
-        return hash(tuple(self))
+_MAGIC = b"SRJSONL1"
+_HEADER = struct.Struct("<8sQ")
+_BLOCK = struct.Struct("<QQ")
+_BLOCK_BYTES = 1024 * 1024
 
 
-class UInt32Index(_TypedSequence):
-    """Four bytes per PC, without a retained Python integer per entry."""
-    __slots__ = ()
-    record = struct.Struct('<I')
-
-    def __init__(self, values):
-        data = array('I')
-        for value in values:
-            if type(value) is not int or not 0 <= value <= 0xffffffff:
-                raise InputError('SR_COMPACT_INDEX: invalid unsigned PC')
-            data.append(value)
-        if sys.byteorder != 'little':
-            data.byteswap()
-        self._wire = data.tobytes()
-
-    def __getitem__(self, index):
-        value = super().__getitem__(index)
-        return value if isinstance(index, slice) else value[0]
-
-    def __iter__(self):
-        return (value for value, in self.record.iter_unpack(self._wire))
+def _index_path(source: Path) -> Path:
+    return source.with_name(source.name + ".sridx")
 
 
-class PcRangeIndex(_TypedSequence):
-    """Typed host offsets and guest PCs; only accessed rows become tuples."""
-    __slots__ = ()
-    record = struct.Struct('<QQI')
+def publish_compact_index(source: Path) -> dict[str, str]:
+    """Bind a mapped copy to the original file and publish it atomically."""
+    target = _index_path(source)
+    source_identity = sha256_file(source)
+    blocks = []
+    with tempfile.NamedTemporaryFile(
+        dir=target.parent, prefix=".sridx-", delete=False
+    ) as index:
+        temporary = Path(index.name)
+        try:
+            index.write(_HEADER.pack(_MAGIC, 0))
 
-    def __init__(self, rows):
-        data = bytearray()
-        previous = 0
-        for row in rows:
-            if len(row) != 3 or any(type(value) is not int for value in row):
-                raise InputError('SR_COMPACT_INDEX: invalid PC range shape')
-            start, end, guest = row
-            if (start < previous or end <= start or end > 0xffffffffffffffff
-                    or start % 4 or end % 4 or not 0 <= guest <= 0xffffffff):
-                raise InputError('SR_COMPACT_INDEX: invalid PC range extent/order')
-            data.extend(self.record.pack(start, end, guest))
-            previous = end
-        self._wire = bytes(data)
+            def write_block(raw: bytearray) -> None:
+                compressed = zlib.compress(raw, level=1)
+                blocks.append((index.tell(), len(compressed)))
+                index.write(compressed)
+
+            buffer = bytearray()
+            with gzip.open(source, "rb") as stream:
+                for line in stream:
+                    if buffer and len(buffer) + len(line) > _BLOCK_BYTES:
+                        write_block(buffer)
+                        buffer.clear()
+                    buffer.extend(line)
+            if buffer:
+                write_block(buffer)
+            table = index.tell()
+            for extent in blocks:
+                index.write(_BLOCK.pack(*extent))
+            index.seek(0)
+            index.write(_HEADER.pack(_MAGIC, table))
+            index.flush()
+            os.fsync(index.fileno())
+            if sha256_file(source) != source_identity:
+                raise ValueError(
+                    "SR_COMPACT_INDEX: canonical input changed during indexing"
+                )
+            binding = {
+                "source_sha256": source_identity,
+                "index_sha256": sha256_file(temporary),
+            }
+            index.close()
+            # The stage owns the fresh namespace. A previous file is evidence.
+            os.link(temporary, target)
+            return binding
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
-class _PacketRecords(Sequence):
-    __slots__ = ('_index', '_keys')
+class _MappedRecords:
+    def __init__(self, data: mmap.mmap):
+        self.data = data
+        magic, self.table = _HEADER.unpack_from(data)
+        remaining = len(data) - self.table
+        if (
+            magic != _MAGIC
+            or self.table < _HEADER.size
+            or remaining < 0
+            or remaining % _BLOCK.size
+        ):
+            raise ValueError("SR_COMPACT_INDEX: invalid block table")
+        self.count = remaining // _BLOCK.size
+        end = _HEADER.size
+        for offset, size in _BLOCK.iter_unpack(data[self.table :]):
+            if offset != end or size <= 0:
+                raise ValueError("SR_COMPACT_INDEX: invalid block extent")
+            end = offset + size
+        if end != self.table:
+            raise ValueError("SR_COMPACT_INDEX: incomplete block coverage")
 
-    def __init__(self, index, keys):
-        self._index, self._keys = index, tuple(keys)
-
-    def __len__(self):
-        return len(self._keys)
-
-    def __getitem__(self, index):
-        if isinstance(index, slice):
-            return tuple(self._index[key] for key in self._keys[index])
-        return self._index[self._keys[index]]
+    def raw_records(self) -> Iterator[bytes]:
+        for index in range(self.count):
+            offset, size = _BLOCK.unpack_from(
+                self.data, self.table + index * _BLOCK.size
+            )
+            yield from BytesIO(zlib.decompress(self.data[offset : offset + size]))
 
 
-class PackedPacketIndex(Mapping):
-    """One immutable compressed blob plus typed offsets, no decoded corpus."""
-    __slots__ = ('_wire', '_offsets', '_owners', 'by_path', 'decoded_bytes')
+def published_index_binding(source: Path) -> Mapping[str, str] | None:
+    """Use indexes declared by the producer of the complete artifact."""
+    name = source.name
+    parent = source.parent
+    if name == "functions.jsonl.gz":
+        report, member, decision = (
+            parent / "funnel-report.json",
+            name,
+            "SURVEY_COMPLETE",
+        )
+    elif name == "instances.jsonl.gz" and parent.name == "census":
+        report = parent.parent / "funnel-report.json"
+        member, decision = f"census/{name}", "SURVEY_COMPLETE"
+    elif name == "sr-map.jsonl.gz":
+        report, member, decision = parent / "emit-summary.json", name, "PASS"
+    else:
+        return None
+    if not _index_path(source).is_file() or not report.is_file():
+        return None
+    try:
+        document = read_json(report)
+        if document.get("decision") == decision:
+            return document["jsonl_indexes"][member]
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
 
-    def __init__(self, paths):
-        self._owners, groups = {}, {}
-        offsets = array('Q', [0])
-        decoded_bytes = 0
-        with BytesIO() as storage:
-            for path in paths:
-                owners = []
-                for packet in read_jsonl(path):
-                    owner = str(packet.get('function_id', ''))
-                    if not owner or owner in self._owners:
-                        raise InputError('SR_FUNCTION_PACKETS: function is absent or duplicated')
-                    self._owners[owner] = len(self._owners)
-                    owners.append(owner)
-                    raw = json.dumps(packet, ensure_ascii=True, separators=(',', ':')).encode('utf-8')
-                    decoded_bytes += len(raw)
-                    storage.write(zlib.compress(raw, level=1))
-                    offsets.append(storage.tell())
-                groups[path] = owners
-            self._wire = storage.getvalue()
-        if sys.byteorder != 'little':
-            offsets.byteswap()
-        self._offsets = offsets.tobytes()
-        self.decoded_bytes = decoded_bytes
-        self.by_path = {path: _PacketRecords(self, owners) for path, owners in groups.items()}
 
-    @property
-    def storage_bytes(self):
-        return len(self._wire) + len(self._offsets)
+@contextmanager
+def _bound_index(source: Path, binding: Mapping[str, str] | None):
+    """Fall back to the canonical file when a derived index is unavailable."""
+    mapped = None
+    rows = None
+    try:
+        if isinstance(binding, Mapping) and sha256_file(source) == binding.get(
+            "source_sha256"
+        ):
+            with _index_path(source).open("rb") as index:
+                mapped = mmap.mmap(index.fileno(), length=0, access=mmap.ACCESS_READ)
+            if hashlib.sha256(mapped).hexdigest() == binding.get("index_sha256"):
+                rows = _MappedRecords(mapped)
+    except (OSError, ValueError, struct.error):
+        pass
+    try:
+        yield rows
+    finally:
+        if mapped is not None:
+            mapped.close()
 
-    def __len__(self):
-        return len(self._owners)
 
-    def __iter__(self):
-        return iter(self._owners)
+def indexed_raw_records(
+    source: Path, binding: Mapping[str, str] | None = None
+) -> Iterator[bytes]:
+    with _bound_index(source, binding) as indexed:
+        if indexed is not None:
+            yield from indexed.raw_records()
+            return
+    with source.open("rb") as raw:
+        compressed = source.suffix == ".gz" or raw.read(2) == b"\x1f\x8b"
+        raw.seek(0)
+        with gzip.GzipFile(fileobj=raw, mode="rb") if compressed else raw as stream:
+            yield from stream
 
-    def __getitem__(self, owner):
-        ordinal = self._owners[owner]
-        start, end = struct.unpack_from('<QQ', self._offsets, ordinal*8)
-        return json.loads(zlib.decompress(self._wire[start:end]))
+
+def indexed_jsonl(
+    source: Path, binding: Mapping[str, str] | None = None
+) -> Iterator[dict[str, Any]]:
+    if binding is None:
+        yield from read_jsonl(source)
+        return
+    for line in indexed_raw_records(source, binding):
+        if not line.strip():
+            continue
+        value = json.loads(line.decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ValueError(f"{source} contains a non-object JSONL row")
+        yield value
+
+
+def read_published_jsonl(source: Path) -> Iterator[dict[str, Any]]:
+    yield from indexed_jsonl(source, published_index_binding(source))

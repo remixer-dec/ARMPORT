@@ -111,7 +111,8 @@ def validate_runtime_matches(
     from elftools.elf.elffile import ELFFile
     from elftools.elf.sections import SymbolTableSection
     from elftools.elf.relocation import RelocationSection
-    from .extract import _collect_address_relocations, _collect_plt_symbols
+    from .extract import _collect_address_relocations
+    from .extract_elf import collect_plt_symbols
 
     archive_id = sha256_file(archive)
     objects = {name: ELFFile(io.BytesIO(raw)) for name, raw in archive_members(archive.read_bytes()) if raw.startswith(b"\x7fELF")}
@@ -247,7 +248,7 @@ def validate_runtime_matches(
             for symbol in section.iter_symbols():
                 if isinstance(symbol["st_shndx"], int) and symbol.name:
                     named_addresses[symbol.name].add(int(symbol["st_value"]))
-    for address, name in _collect_plt_symbols(elf, RelocationSection, SymbolTableSection).items():
+    for address, name in collect_plt_symbols(elf, RelocationSection, SymbolTableSection).items():
         named_addresses[name].add(address)
     address_relocations = _collect_address_relocations(elf, RelocationSection, SymbolTableSection)
     got = elf.get_section_by_name(".got")

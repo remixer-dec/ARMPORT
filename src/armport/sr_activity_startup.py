@@ -14,7 +14,7 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 from elftools.elf.sections import SymbolTableSection
 
-from .extract import _collect_plt_symbols
+from .extract_elf import collect_plt_symbols
 
 
 def _instructions(data, address):
@@ -155,9 +155,7 @@ def _register_number(name):
     return getattr(arm, 'ARM_REG_' + name.upper())
 
 
-def product_activity_startup(configuration, hook_map):
-    source = Path(configuration['mb_source'])
-    image_path = Path(configuration['prelink_dir']) / 'libMBExpMobile.so.srimg'
+def product_activity_startup(source: Path, image_path: Path, hook_map):
     image = json.loads(image_path.with_name(image_path.name+'.json').read_text())
     with source.open('rb') as stream:
         elf = ELFFile(stream)
@@ -181,7 +179,7 @@ def product_activity_startup(configuration, hook_map):
             if address & 3 or not size or data != contents[address:address+size]:
                 raise ValueError('ACTIVITY_SOURCE_IMAGE_BINDING')
             code.append((address, data))
-        imports = _collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
+        imports = collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
         contract = prove_nv_activity_protocol(code[0][1], code[1][1],
             constructor_address=code[1][0], imports=imports)
     guest = image['guest_base'] + code[0][0]

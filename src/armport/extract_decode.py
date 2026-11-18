@@ -2377,6 +2377,9 @@ def _a32_unwinder_register_restore(
     extra instruction remains unresolved indirect control flow.
     """
 
+    if function_end - function_start != 5 * 4:
+        return None
+
     instructions = sorted(
         (
             item
@@ -2386,8 +2389,7 @@ def _a32_unwinder_register_restore(
         key=lambda item: item.address,
     )
     if (
-        function_end - function_start != 20
-        or len(instructions) != 5
+        len(instructions) != 5
         or [item.address for item in instructions]
         != [function_start + offset for offset in range(0, 20, 4)]
         or any(item.mode != "arm" or item.size != 4 for item in instructions)

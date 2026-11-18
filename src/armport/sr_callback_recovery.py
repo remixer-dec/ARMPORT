@@ -101,7 +101,7 @@ class CallbackRecoveryIndex:
 
     def recover(self):
         from .extract import (_arm_architecture_contract, _collect_address_relocations,
-                              _collect_plt_symbols, _executable_sections,
+                              collect_plt_symbols, _executable_sections,
                               _extract_function, _hidden_name, _load_dependencies)
         from .extract_decode import _decode_reachable
         from .extract_elf import _collect_relocations, _collect_symbols
@@ -149,7 +149,7 @@ class CallbackRecoveryIndex:
         capstone, arm, types = _load_dependencies()
         _, symbol_type, relocation_type = types
         _, _, mappings, names = _collect_symbols(self.elf, symbol_type)
-        known_names = {**names, **_collect_plt_symbols(self.elf, relocation_type, symbol_type), **self.names}
+        known_names = {**names, **collect_plt_symbols(self.elf, relocation_type, symbol_type), **self.names}
         pending = dict.fromkeys(veneers)
         for target in veneers.values():
             owned = self.owners.get(target, ())

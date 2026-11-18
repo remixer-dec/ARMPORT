@@ -128,6 +128,12 @@ def pic_pointer_escapes(pcs, read_word, indirect_calls=()):
                 escape(stored, address, 'store')
                 if location is None:
                     slots.clear()
+        elif name in ('str', 'strt', 'strd'):
+            # Read the stored words before any writeback invalidates the
+            # base register. These addressing modes do not establish spills.
+            for op in ops[:2 if name == 'strd' else 1]:
+                escape(operand(op), address, 'store')
+            slots.clear()
         elif name[:3] in ('ldm', 'stm') and ops and ops[0].type == arm.ARM_OP_REG:
             load = name.startswith('ldm')
             base = before.get(ops[0].reg)
@@ -159,6 +165,9 @@ def pic_pointer_escapes(pcs, read_word, indirect_calls=()):
                     step = 4*count if mode in ('ia', 'ib') else -4*count
                     values[ops[0].reg] = (base[0], base[1]+step, base[2])
         elif name in ('push', 'pop'):
+            if name == 'push':
+                for op in ops:
+                    escape(operand(op), address, 'store')
             slots.clear()
             old = before.get(arm.ARM_REG_SP)
             if old and old[0] == 'stack':

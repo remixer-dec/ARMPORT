@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+from .sr_compact_index import indexed_raw_records, published_index_binding
 from .errors import InputError, ToolchainError
 from .io import stable_digest
 
@@ -64,6 +65,26 @@ class SrCoverageBlock:
             "guest_pc": self.guest_pc,
             "rva": self.rva,
         }
+
+
+def pcs_in_covered_blocks(
+    mapped_pcs: Sequence[int], blocks: Sequence[SrCoverageBlock], covered: Sequence[int],
+) -> tuple[int, ...]:
+    """Attribute exact mapped PCs to the conservative instrumented blocks."""
+    leaders = sorted((block.guest_pc, block.counter_index) for block in blocks)
+    addresses = {address for address, _ in leaders}
+    if (not mapped_pcs or not leaders or mapped_pcs[0] != leaders[0][0]
+            or len(addresses) != len(leaders) or not addresses.issubset(mapped_pcs)):
+        raise InputError("SR_COVERAGE_MAP: block leaders differ from mapped PCs")
+    visited = set(covered)
+    result = []
+    block = 0
+    for pc in mapped_pcs:
+        while block + 1 < len(leaders) and leaders[block + 1][0] <= pc:
+            block += 1
+        if leaders[block][1] in visited:
+            result.append(pc)
+    return tuple(result)
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,6 +356,7 @@ def coverage_guided_inputs(
     max_rejected_batches: int | None = None,
     max_post_selection_rejected_batches: int | None = None,
     initial_vector_indices: Sequence[int] = (),
+    min_selected_batches: int = 1,
 ) -> SrCoverageGuidance:
     """Choose deterministic generator coordinates that increase block coverage."""
 
@@ -346,6 +368,8 @@ def coverage_guided_inputs(
         raise InputError("SR_COVERAGE_GUIDANCE: budget is invalid")
     if stop_policy not in ('wall-time-v1', 'deterministic-batches-v1'):
         raise InputError('SR_COVERAGE_GUIDANCE: unknown stopping policy')
+    if type(min_selected_batches) is not int or not 1 <= min_selected_batches <= max_batches:
+        raise InputError('SR_COVERAGE_GUIDANCE: invalid comparison batch floor')
     if max_rejected_batches is not None and (
         type(max_rejected_batches) is not int or max_rejected_batches < 1
     ):
@@ -489,12 +513,15 @@ def coverage_guided_inputs(
                         queued.add(key)
                         queue.append(mutation)
                 continue
-            if not observed - covered:
+            novel = observed - covered
+            if not novel and (not observed or len(selected) >= min_selected_batches):
                 continue
             covered.update(observed)
             selected.append(candidate)
-            if len(covered) == total_blocks:
+            if len(covered) == total_blocks and len(selected) >= min_selected_batches:
                 break
+            if not novel:
+                continue
             if candidate.writable_page_variant > 0:
                 page_mutation = SrCoverageInputBatch(
                     candidate.vector_seed,
@@ -524,7 +551,7 @@ def coverage_guided_inputs(
                 if key not in queued:
                     queued.add(key)
                     queue.append(mutation)
-        if len(covered) == total_blocks:
+        if len(covered) == total_blocks and len(selected) >= min_selected_batches:
             break
         # Stop at a predeclared count, independent of wall time. Rejecting an
         # input never contributes counters; all remaining blocks stay explicit.
@@ -617,26 +644,24 @@ class SrCoverageCounters:
 def iter_map_groups(path: Path) -> Iterable[tuple[str, tuple[dict[str, Any], ...]]]:
     """Stream canonical consecutive function groups without loading the map."""
 
-    opener = gzip.open if path.suffix == ".gz" else open
     current: str | None = None
     records: list[dict[str, Any]] = []
     seen: set[str] = set()
-    with opener(path, "rt", encoding="utf-8") as handle:
-        for line in handle:
-            record = json.loads(line)
-            symbol = record.get("symbol")
-            if not isinstance(symbol, str):
-                raise InputError("SR_COVERAGE_BUILD: map symbol is invalid")
-            if current is None:
-                current = symbol
-            if symbol != current:
-                if symbol in seen:
-                    raise InputError("SR_COVERAGE_BUILD: map groups are not consecutive")
-                seen.add(current)
-                yield current, tuple(records)
-                current = symbol
-                records = []
-            records.append(record)
+    for line in indexed_raw_records(path, published_index_binding(path)):
+        record = json.loads(line.decode("utf-8"))
+        symbol = record.get("symbol")
+        if not isinstance(symbol, str):
+            raise InputError("SR_COVERAGE_BUILD: map symbol is invalid")
+        if current is None:
+            current = symbol
+        if symbol != current:
+            if symbol in seen:
+                raise InputError("SR_COVERAGE_BUILD: map groups are not consecutive")
+            seen.add(current)
+            yield current, tuple(records)
+            current = symbol
+            records = []
+        records.append(record)
     if current is not None:
         yield current, tuple(records)
 

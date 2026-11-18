@@ -25,6 +25,7 @@ from pathlib import Path
 
 from .errors import InputError
 from .io import stable_digest, write_json, write_jsonl
+from .sr_http_transport import WORKER_TEMPFAIL, is_worker_loss
 from .sr_verify_fn import (SR_FUNCTION_MAX_BATCH_BYTES, SR_FUNCTION_MAX_OUTPUT_BYTES,
                            SR_FUNCTION_HTTP_OUTPUT_BYTES, RemoteAdmissionLimit,
                            parse_function_output, _OUTPUT_HEADER)
@@ -254,6 +255,7 @@ class RemoteBroker:
         self.worker_queue_seconds = 0.0
         self.worker_child_seconds = 0.0
         self.failure = None
+        self.worker_lost = False
         # Worker memory pressure lowers this bound below capacity; it regrows
         # after successes. Scheduling only: results and identities are unchanged.
         enable = getattr(client, 'enable_remote_admission', None)
@@ -268,9 +270,20 @@ class RemoteBroker:
         """Quiesce HTTP threads (idle pool only) so a new pool can be forked."""
         self.requests.put(None)
         self.thread.join()
+        self.check_failure()
+        self.thread = threading.Thread(target=self.run, name='sr-b3-arm-broker')
+
+    def check_failure(self):
+        if self.worker_lost:
+            raise SystemExit(WORKER_TEMPFAIL)
         if self.failure is not None:
             raise InputError(f'SR_FUNCTION_PIPELINE: broker failed: {self.failure}')
-        self.thread = threading.Thread(target=self.run, name='sr-b3-arm-broker')
+
+    def record_failure(self, error):
+        if self.failure is None:
+            self.worker_lost = is_worker_loss(error)
+            self.failure = f'{type(error).__name__}: {error}'
+        self.stopped.set()
 
     def snapshot(self):
         with self.lock:
@@ -348,17 +361,14 @@ class RemoteBroker:
             else:
                 self.run_windows()
         except BaseException as exc:
-            self.failure = f'{type(exc).__name__}: {exc}'
-            self.stopped.set()
+            self.record_failure(exc)
         finally:
             try:
                 # No acknowledgment thread or unrecovered lease may survive
                 # a successful campaign or the next worker-pool fork.
                 getattr(self.client, 'finish_result_acknowledgements', lambda: None)()
             except BaseException as exc:
-                if self.failure is None:
-                    self.failure = f'{type(exc).__name__}: {exc}'
-                self.stopped.set()
+                self.record_failure(exc)
             getattr(self.client,'close_idle_connections',lambda:None)()
 
     def deliver(self, request, future):
@@ -381,8 +391,12 @@ class RemoteBroker:
             success = True
         except Exception as exc:
             success,result = False,f'{type(exc).__name__}: {exc}'
-        with self.lock:
-            self.active -= 1
+        except SystemExit as exc:
+            self.record_failure(exc)
+            return False
+        finally:
+            with self.lock:
+                self.active -= 1
         if not self.stopped.is_set():
             self.reply(request,success,result)
         return success
@@ -452,8 +466,12 @@ class RemoteBroker:
                                 if self.arena is not None else result[0].elapsed_nanoseconds) / 1e9
                     except Exception as exc:
                         replies.append((request, False, f'{type(exc).__name__}: {exc}'))
-                    with self.lock:
-                        self.active -= 1
+                    except SystemExit as exc:
+                        self.record_failure(exc)
+                        return
+                    finally:
+                        with self.lock:
+                            self.active -= 1
                 for request, success, result in replies:
                     slot = request[0]
                     if success and self.arena is not None:
@@ -755,6 +773,7 @@ def _run_function_pipeline(args, state, context, selected, remote_workers, *, ru
     state['restored_functions'] = resumed
     last_report = 0.0
     failure = None
+    worker_lost = False
     stop_reason = 'completed'
     failed_ordinal = None
     previous_handlers = {}
@@ -791,9 +810,9 @@ def _run_function_pipeline(args, state, context, selected, remote_workers, *, ru
                 active[pool.submit(execute_shard,ordinal)] = ordinal
         broker.thread.start()
         while active:
-            if broker.failure is not None:
-                raise InputError(f'SR_FUNCTION_PIPELINE: broker failed: {broker.failure}')
+            broker.check_failure()
             done,_ = wait(active,timeout=0.2,return_when=FIRST_COMPLETED)
+            broker.check_failure()
             for future in sorted(done, key=active.__getitem__):
                 ordinal = active.pop(future)
                 try:
@@ -924,9 +943,12 @@ def _run_function_pipeline(args, state, context, selected, remote_workers, *, ru
                        reported_capacity=capacity,
                        overall_completed=merge_next-first,overall_total=len(selected))
                 last_report = now
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
+        worker_lost = is_worker_loss(exc)
+        if isinstance(exc, SystemExit) and not worker_lost:
+            raise
         failure = failure or dict(stage='pipeline',error_type=type(exc).__name__,message=str(exc))
-        stop_reason = 'pipeline_exception'
+        stop_reason = 'worker_lost' if worker_lost else 'pipeline_exception'
     finally:
         for signum, handler in previous_handlers.items():
             signal.signal(signum, handler)
@@ -963,7 +985,8 @@ def _run_function_pipeline(args, state, context, selected, remote_workers, *, ru
         watchdog.close()
     if broker.failure is not None and failure is None:
         failure = dict(stage='result_recovery', message=broker.failure)
-        stop_reason = 'broker_failed'
+        worker_lost = broker.worker_lost
+        stop_reason = 'worker_lost' if worker_lost else 'broker_failed'
     for image in (*context['coverage_images'].values(),*context['product_images'].values()):
         image.restore()
     planned = len(selected)
@@ -984,7 +1007,8 @@ def _run_function_pipeline(args, state, context, selected, remote_workers, *, ru
         unknown_store_memory_comparisons=sum(item.get('unknown_store_memory_comparisons',0) for item in evidence),
         differential_differences=(sum(item['event_differences'] for item in evidence)
                                   + int((failure or {}).get('differences',0))),
-        coverage_below_90_with_explicit_list=sum(item['coverage']['ratio']<0.9 for item in evidence),
+        functions_with_uncovered_blocks=sum(bool(item['coverage']['uncovered_blocks']) for item in evidence),
+        masked_only_differences=sum(item['masked_only_differences'] for item in evidence),
         stop_reason=stop_reason,failure=failure,
         shutdown_cancellation=state.get('shutdown_cancellation',{}),
         stopped_at=None if failed_ordinal is None else context['pilot_records'][failed_ordinal]['function_id'],
@@ -1027,4 +1051,4 @@ def _run_function_pipeline(args, state, context, selected, remote_workers, *, ru
            overall_completed=len(evidence),overall_total=planned)
     print(f'sr-b3-pipeline={summary["decision"]} functions={len(evidence)}/{planned} '
           f'local_workers={capacity} remote_workers={remote_workers} reason={stop_reason}',flush=True)
-    return 0 if passed else 2
+    return WORKER_TEMPFAIL if worker_lost else 0 if passed else 2

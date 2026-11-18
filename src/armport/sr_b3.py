@@ -50,6 +50,7 @@ _LINK_BRANCH: Final = re.compile(
 _SVC: Final = re.compile(
     r"^svc(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?$"
 )
+_THUMB_IT: Final = re.compile(r"it[te]{0,3}")
 _DIRECT_BRANCH: Final = re.compile(
     r"^b(?:eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?$"
 )
@@ -240,13 +241,23 @@ class SrSourceInterceptIndex:
     @staticmethod
     def _svc_entries(active_entry, packet):
         isa = _packet_isa(packet)
+        it_remaining = 0
+        it_next = None
         for instruction in packet.get("instructions", ()):
             mnemonic = str(instruction.get("mnemonic", "")).lower()
+            offset, size = instruction.get("offset"), instruction.get("size")
+            if offset != it_next:
+                it_remaining = 0
+            in_it = it_remaining > 0
+            if isa == 2 and _THUMB_IT.fullmatch(mnemonic):
+                it_remaining = len(mnemonic) - 1
+            elif in_it:
+                it_remaining -= 1
+            it_next = (offset + size if it_remaining and type(offset) is int and size in (2, 4) else None)
             if _SVC.fullmatch(mnemonic) is None and not (isa == 2 and mnemonic == "svc.n"):
                 continue
-            if isa == 2 and mnemonic not in {"svc", "svc.n"}:
+            if isa == 2 and (in_it or mnemonic not in {"svc", "svc.n"}):
                 raise InputError("SR_FUNCTION_INTERCEPTS: conditional Thumb SVC requires IT-state qualification")
-            offset, size = instruction.get("offset"), instruction.get("size")
             extent = packet.get("code_size")
             width = 4 if isa == 1 else 2
             if (type(offset) is not int or type(size) is not int or type(extent) is not int

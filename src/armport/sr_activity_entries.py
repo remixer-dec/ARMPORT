@@ -5,7 +5,7 @@ from typing import Any
 
 from .errors import InputError
 from .extract import (_admit_reachable_with_deferred_unreachable,
-    _arm_architecture_contract, _collect_address_relocations, _collect_plt_symbols,
+    _arm_architecture_contract, _collect_address_relocations, collect_plt_symbols,
     _executable_sections, _extract_function, _hidden_name, _load_dependencies)
 from .extract_decode import _decode_reachable
 from .extract_elf import _collect_relocations, _collect_symbols
@@ -97,7 +97,7 @@ def recover_activity_entries(elf, *, module_id, packets) -> tuple[list[dict], li
     _, symbol_type, relocation_type = types
     sections = {i: (int(s['sh_addr']), s.data()) for i, s in enumerate(elf.iter_sections())}
     _, _, mappings, names = _collect_symbols(elf, symbol_type)
-    plt = _collect_plt_symbols(elf, relocation_type, symbol_type)
+    plt = collect_plt_symbols(elf, relocation_type, symbol_type)
     logging = {pc for pc, name in plt.items() if name == '__android_log_print'}
     sources = [p for p in packets if p.get('symbol') == 'ANativeActivity_onCreate' and p.get('exported')]
     if len(sources) != 1 or sources[0].get('source_isa') != 'arm':

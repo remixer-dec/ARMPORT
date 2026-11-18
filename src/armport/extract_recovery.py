@@ -110,8 +110,8 @@ class DirectCallRecoveryIndex:
         if self._metadata is None:
             _, st, rt = self.types
             symbols, zero, mappings, names = _collect_symbols(self.elf, st)
-            from .extract import _collect_plt_symbols
-            known_names = {**names, **_collect_plt_symbols(self.elf, rt, st)}
+            from .extract_elf import collect_plt_symbols
+            known_names = {**names, **collect_plt_symbols(self.elf, rt, st)}
             relocations = _collect_relocations(self.elf, rt, st)
             addresses = _collect_address_relocations(self.elf, rt, st)
             unwind, _ = _collect_exidx_seeds(self.elf, rt, st, mappings)

@@ -7,13 +7,13 @@ import re
 from typing import Any, Iterable
 
 from .io import stable_digest
+from .sr_contract import GUEST_TO_HOST_W
 
 OWNERSHIP_SCHEMA_VERSION = 1
 NATIVE_OWNERSHIP_PLAN_SCHEMA_VERSION = 2
 _SYMBOL_NAME = re.compile(r"^[A-Za-z_.$][A-Za-z0-9_.$]*$")
 _STATEFUL_NATIVE_REGISTERS = {
-    **{f"r{number}": f"w{number}" for number in range(4)},
-    **{f"r{number}": f"w{number + 15}" for number in range(4, 12)},
+    **{f"r{number}": GUEST_TO_HOST_W[f"r{number}"] for number in range(12)},
     "r12": "w16",
     "ip": "w16",
     "sp": "sp",

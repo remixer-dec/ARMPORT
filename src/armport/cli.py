@@ -337,7 +337,10 @@ def build_parser() -> argparse.ArgumentParser:
                            help='independently validate linked runtime bytes and relocations for extraction')
     sr_funnel.add_argument('--library')
     sr_funnel.add_argument('--workers', type=int, default=None,
-                           help='parallel source decoders (default: up to six available CPUs)')
+                           help='parallel source decoders (default: available CPUs)')
+    sr_funnel.add_argument('--compact-index', action='store_true',
+                           help='publish optional mapped packet and census indexes')
+    sr_funnel.add_argument('--cache-root', type=Path, default=Path('armport-workspace/cache/sr-static-stages'))
     sr_funnel.add_argument('-o', '--output-dir', type=Path, required=True)
     sr_project = sr_commands.add_parser("project", help="prepare and inspect isolated SR game inputs")
     project_commands = sr_project.add_subparsers(dest="project_command", required=True)
@@ -410,7 +413,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sr_emit.add_argument(
         "--progress-server",
-        default=os.environ.get("LOG_SERVER", "http://192.168.64.1:8765"),
+        default=None,
         help="best-effort remote progress base URL",
     )
     sr_emit.add_argument(
@@ -435,13 +438,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("v1", "v2"),
         help="apply the range-local SR-B4 post-processing pass",
     )
-    sr_emit.add_argument("--peephole", dest='range_optimizer', choices=('v1', 'v2'), help=argparse.SUPPRESS)
     sr_emit.add_argument(
         "--range-optimizer-size-gate-library", dest="range_optimizer_size_gate_library", action="append",
         help="predeclare the size cohort; supplied game libraries remain required (default: all)",
     )
-    sr_emit.add_argument("--peephole-size-gate-library", dest='range_optimizer_size_gate_library', action='append', help=argparse.SUPPRESS)
-    sr_emit.add_argument('--engine-lowering', choices=('instruction-v1', 'instruction-v2', 'region-v2', 'v1'),
+    sr_emit.add_argument('--engine-lowering', choices=('region-v2',),
                          help='construct instruction-local or experimental region candidate; qualification required')
     sr_emit.add_argument('--engine-intrinsics', type=Path,
                          help='predeclared source-bound helper contracts for engine lowering')
@@ -462,7 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sr_build.add_argument(
         "--progress-server",
-        default=os.environ.get("LOG_SERVER", "http://192.168.64.1:8765"),
+        default=None,
         help="best-effort remote progress base URL",
     )
     sr_symbolize = sr_commands.add_parser(
@@ -509,7 +510,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sr_image.add_argument(
         "--progress-server",
-        default=os.environ.get("LOG_SERVER", "http://192.168.64.1:8765"),
+        default=None,
         help="best-effort remote progress base URL",
     )
     sr_qualify = sr_commands.add_parser(
@@ -529,6 +530,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sr_boundary.add_argument("-o", "--output", type=Path, required=True)
     sr_boundary.add_argument("--proof-output", type=Path, required=True)
+    sr_boundary.add_argument("--gate-output", type=Path)
     sr_boundary.add_argument("--guest-api", type=_positive_int, default=15)
     sr_boundary.add_argument("--host-api", type=_positive_int, default=24)
     sr_boundary.add_argument("--guest-compiler", type=Path)
@@ -579,12 +581,12 @@ def _emit_library_spec(value: str, image_bases: dict[str, int] | None = None) ->
     parts = value.split(":")
     if len(parts) not in {4, 5} or not all(parts):
         raise InputError(f"SR_EMIT_LIBRARY: expected NAME:SOURCE:PACKETS:CENSUS[:OWNERSHIP]: {value}")
-    images = (dict(image_bases) if image_bases is not None else
-              {item["name"]: item["base"] for item in get_sr_contract()["window"]["guest_images"]})
+    images = (dict(image_bases) if image_bases is not None
+              else product_image_bases(load_product_profile()))
     if "sr_guest_support" in images:
         images["libsr_guest_support.so"] = images["sr_guest_support"]
     if parts[0] not in images:
-        raise InputError(f"SR_EMIT_LIBRARY: library has no contract image base: {parts[0]}")
+        raise InputError(f"SR_EMIT_LIBRARY: library has no product image base: {parts[0]}")
     return EmitLibrary(
         name=parts[0],
         source=Path(parts[1]),
@@ -810,7 +812,8 @@ def main(arguments: list[str] | None = None) -> int:
         if args.command == "sr":
             if args.sr_command == 'funnel':
                 result = run_static_funnel(args.source, args.output_dir, library=args.library,
-                                           workers=args.workers,
+                                           workers=args.workers, cache_root=args.cache_root,
+                                           compact_index=args.compact_index,
                                            runtime_reference=(tuple(args.runtime_reference)
                                                               if args.runtime_reference else None))
                 imports, pcs = result['imports'], result['census']['counts']
@@ -933,6 +936,8 @@ def main(arguments: list[str] | None = None) -> int:
                         sysroot=sysroot,
                     )
                     proof_decision = "PASS"
+                if args.gate_output is not None:
+                    write_json(args.gate_output, {"decision": "PASS", "compile": proof_decision})
                 summary = report["summary"]
                 imports = summary["kind_counts"].get("import", 0)
                 print(
@@ -1061,12 +1066,12 @@ def main(arguments: list[str] | None = None) -> int:
                         f"{item['packet_pcs']} assembled={item['assembly']['assembled']} "
                         f"failures={item['assembly']['failures']}"
                     )
-                    if "peephole" in item:
-                        gate = item["peephole"]["top_five_gate"]
-                        promotion = item["peephole"]["promotion"]
+                    if "range_optimizer" in item:
+                        gate = item["range_optimizer"]["top_five_gate"]
+                        promotion = item["range_optimizer"]["promotion"]
                         print(
                             f"sr-b4 library={item['library']} gate={gate['decision']} "
-                            f"required={item['peephole'].get('size_gate_required', True)} "
+                            f"required={item['range_optimizer'].get('size_gate_required', True)} "
                             f"exact_pc={promotion['exact_pcs']}/"
                             f"{promotion['exact_pc_denominator']} "
                             f"top_five_average={gate['average_after']:.3f}"

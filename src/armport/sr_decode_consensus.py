@@ -38,6 +38,7 @@ from .sr_decode import (
     VReg,
     VRegList,
     decode,
+    thumb_it_prefix,
 )
 
 
@@ -90,11 +91,13 @@ def _capstone(thumb: bool) -> Cs:
     return decoder
 
 
-def capstone_instruction(isa: str, encoding: bytes, address: int) -> Any:
-    decoded = list(_capstone(isa != "A32").disasm(encoding, address))
-    if len(decoded) != 1 or int(decoded[0].size) != len(encoding):
+def capstone_instruction(isa: str, encoding: bytes, address: int,
+                         it_cond: str | None = None) -> Any:
+    prefix = thumb_it_prefix(it_cond) if isa != "A32" and it_cond is not None else b""
+    decoded = list(_capstone(isa != "A32").disasm(prefix + encoding, address - len(prefix)))
+    if len(decoded) != (2 if prefix else 1) or int(decoded[-1].size) != len(encoding):
         return None
-    return decoded[0]
+    return decoded[-1]
 
 
 # --------------------------------------------------------------------------
@@ -123,7 +126,7 @@ def _is(operand: Any, kind: str) -> bool:
 def _mnemonic_parts(ins: Any) -> tuple[str, str | None, bool, tuple[str, ...]]:
     text = str(ins.mnemonic).lower()
     stem, _, suffix = text.partition(".")
-    datatypes = tuple(value for value in suffix.split(".") if value) if suffix else ()
+    datatypes = tuple(value for value in suffix.split(".") if value and value not in {"w", "n"})
     cond = _CC.get(int(ins.cc))
     if cond and stem.endswith(cond):
         stem = stem[: -len(cond)]
@@ -135,10 +138,11 @@ def _mnemonic_parts(ins: Any) -> tuple[str, str | None, bool, tuple[str, ...]]:
     return stem, cond, setflags, datatypes
 
 
-def capstone_record(isa: str, encoding: bytes, address: int) -> Decoded:
+def capstone_record(isa: str, encoding: bytes, address: int,
+                    it_cond: str | None = None) -> Decoded:
     """Rebuild an SR-shaped record from the Capstone fields templates consume."""
 
-    ins = capstone_instruction(isa, encoding, address)
+    ins = capstone_instruction(isa, encoding, address, it_cond)
     if ins is None:
         raise CapstoneUnmapped("capstone did not decode exactly one instruction")
     stem, cond, setflags, datatypes = _mnemonic_parts(ins)
@@ -151,7 +155,17 @@ def capstone_record(isa: str, encoding: bytes, address: int) -> Decoded:
         base = stem[:-1]
     if base == "neg":
         base = "rsb"
-    operands = _convert_operands(ins, base, ops, isa)
+    if isa == "T16" and stem.startswith("it") and len(stem) <= 5 and set(stem[2:]) <= {"t", "e"}:
+        if cond is None and ins.op_str != "al":
+            raise CapstoneUnmapped("invalid Capstone IT condition")
+        first = CONDITIONS.index(cond or "al")
+        suffix = stem[2:]
+        mask = 1 << (3 - len(suffix))
+        for slot, letter in enumerate(suffix, 1):
+            mask |= ((first & 1) ^ (letter == "e")) << (4 - slot)
+        base, cond, operands = "it", None, [Imm(first), Imm(mask)]
+    else:
+        operands = _convert_operands(ins, base, ops, isa)
     writeback = bool(ins.writeback)
     if base in {"push", "pop"}:
         writeback = True
@@ -359,6 +373,7 @@ def _normalize_sr(decoded: Decoded, capstone: Decoded) -> Decoded:
             operand = replace(operand, add=True)
         normalized_memory.append(operand)
     return replace(decoded, mnemonic=mnemonic, operands=tuple(normalized_memory), variant="",
+                   cond=None if decoded.cond == "al" else decoded.cond,
                    control=None, unpredictable=None, setflags=setflags,
                    datatypes=_sr_datatypes(decoded))
 
@@ -473,20 +488,21 @@ def _brief(value: Any) -> str:
 # --------------------------------------------------------------------------
 
 
-def consensus_for_instance(isa: str, encoding: bytes, address: int) -> ConsensusResult:
+def consensus_for_instance(isa: str, encoding: bytes, address: int,
+                           it_cond: str | None = None) -> ConsensusResult:
     try:
-        sr = decode(isa, encoding, address)
+        sr = decode(isa, encoding, address, it_cond)
     except UnsupportedEncoding as error:
         return ConsensusResult("sr_unsupported", "", detail=str(error))
     try:
-        capstone = capstone_record(isa, encoding, address)
+        capstone = capstone_record(isa, encoding, address, it_cond)
     except CapstoneUnmapped as error:
         return ConsensusResult("capstone_unmapped", sr.mnemonic, detail=str(error))
     left = _normalize_sr(sr, capstone)
     right = _normalize_capstone(capstone, left)
     if left.mnemonic in {"dmb", "dsb", "isb"}:
         option = sr.operands[0].name if sr.operands else "sy"  # type: ignore[union-attr]
-        ins = capstone_instruction(isa, encoding, address)
+        ins = capstone_instruction(isa, encoding, address, it_cond)
         text = str(ins.op_str).strip().lower() or "sy"
         if text != option:
             return ConsensusResult("disagree", sr.mnemonic,
@@ -575,12 +591,13 @@ class _DecoderProxy:
 
 
 def corrected_capstone_fields(
-    isa: str, encoding: bytes, address: int, disagreements: tuple[FieldDisagreement, ...]
+    isa: str, encoding: bytes, address: int, disagreements: tuple[FieldDisagreement, ...],
+    it_cond: str | None = None,
 ) -> tuple[dict[str, Any], dict[int, dict[str, Any]]] | None:
     """Return Capstone field overrides that carry SR truth, or None if unmodeled."""
 
-    sr = decode(isa, encoding, address)
-    ins = capstone_instruction(isa, encoding, address)
+    sr = decode(isa, encoding, address, it_cond)
+    ins = capstone_instruction(isa, encoding, address, it_cond)
     overrides: dict[str, Any] = {}
     operand_overrides: dict[int, dict[str, Any]] = {}
     for item in disagreements:
@@ -621,7 +638,7 @@ def template_depends_on_disagreement(
     from . import sr_templates_int
 
     corrections = corrected_capstone_fields(
-        instance.isa, instance.encoding, context.guest_pc, disagreements)
+        instance.isa, instance.encoding, context.guest_pc, disagreements, instance.it_cond)
     if corrections is None:
         return None
     overrides, operand_overrides = corrections
@@ -636,4 +653,6 @@ def template_depends_on_disagreement(
         corrected = registry.emit(instance, context)
     finally:
         sr_templates_int._decoder = real  # type: ignore[assignment]
+    if original.internal_error or corrected.internal_error:
+        return None
     return original.lines != corrected.lines
