@@ -20,11 +20,13 @@ from typing import Any
 from elftools.elf.elffile import ELFFile
 
 from .errors import InputError, ToolchainError
+from .locks import acquire_lock
 from .io import read_json, write_json
 from .sr_boundary import load_boundary_ledger
 from .sr_exports import generate_export_kit, generate_jni_surface_kit
 from .sr_marshal import generate_marshal_kit
-from .sr_module import (SR_DISPATCH_TRAMPOLINE, SR_ISA_ARM, SR_ISA_THUMB, _tree_identity,
+from .io import tree_identity
+from .sr_module import (SR_DISPATCH_TRAMPOLINE, SR_ISA_ARM, SR_ISA_THUMB,
                         _partial_link, _require_tool, _validate_emit_dir, load_product_module_inputs)
 from .sr_product import (profile_from_manifest, render_android_product_config,
                          render_product_version_script, safe_library_name)
@@ -196,7 +198,7 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
         raise InputError("SR_NATIVE_CONFIGURATION: framebuffer tracing requires diagnostic configuration")
     base = read_json(link_kit / "manifest.json")
     if (base.get("schema") != "armport_sr_c5_link_kit_v1" or base.get("thunk_mode") != "full" or
-            base.get("artifact_identity") != _tree_identity(link_kit, exclude=("manifest.json",))):
+            base.get("artifact_identity") != tree_identity(link_kit, exclude=("manifest.json",))):
         raise InputError("SR_NATIVE_BINDING: accepted product bytes differ")
     if output.exists():
         raise InputError("SR_NATIVE_OUTPUT: fresh namespace required")
@@ -228,8 +230,11 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
     compiler = shutil.which("gcc")
     if not compiler:
         raise ToolchainError("SR_NATIVE_COMPILER: AArch64 compiler required")
-    with tempfile.TemporaryDirectory(prefix="sr-native-product-") as temporary:
+    destination = output
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".sr-native-product-", dir=destination.parent) as temporary:
         work = Path(temporary)
+        output = work / "kit"
         marshal = generate_marshal_kit(ledger_path, thunk_kit, work / "d4", pointer_slots=True,
                                        error_strings=True, live_observations=True, file_views=True,
                                        shader_sources=True, gl_buffer_offsets=True,
@@ -314,40 +319,44 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
             shutil.copyfile(work / "d4" / name, output / name)
         shutil.copyfile(work / "d4/sr_boundary_data.c", output / "shared/sr_boundary_data.c")
         shutil.copyfile(work / "d5/export-plan.json", output / "export-plan.json")
-    shutil.copyfile(root / "native/sr_module/build-android.sh", output / "build-android.sh")
-    (output / "product-build.conf").write_text(render_android_product_config(profile))
-    report = {"schema": "armport_sr_native_product_v1", "decision": "GENERATED",
-        "base_link_kit_identity": base["artifact_identity"], "marshal_plan_id": marshal["marshal_plan_id"],
-        "export_plan_id": exports["export_plan_id"], "native_sources": len(NATIVE_SOURCES),
-        "marshal_slots": marshal["summary"]["per_importer_slots"],
-        "reverse_exports": len(exports["reverse_entries"]), "jni_slots": len(exports["jni_trampolines"]),
-        "jni_surface": jni_surface, "jni_natives": len(exports.get("natives", exports.get("native_methods", []))),
-        "exact_instruction_map_rows": sum(r[2] for r in tables.values()),
-        "translated_objects": "PRESERVED", "provider_admission": "NOT_RUN", "guest_execution": "NOT_RUN"}
-    if 'gl_buffer_shadows' in marshal:
-        report['frontend_egl'] = dict(contract='egl10_public_tokens_v1',
-            java_class='org.armport.runtime.SrEgl', java_source='frontend/org/armport/runtime/SrEgl.java',
-            jni_source='frontend/sr_gl_frontend_jni.c', jni_owner=profile['runtime_owner'],
-            jni_export='Java_org_armport_runtime_SrEgl_nativeEvent', native_service='sr_rt_gl_frontend_event')
-    manifest.update(product=profile, native_boundary=True, diagnostic_context=bool(inputs))
-    if math_intrinsics:
-        manifest['libm_intrinsics'] = 'guarded-provider-body-v1'
-        report['libm_intrinsics'] = 'guarded-provider-body-v1'
-    if fast_validation:
-        manifest['boundary_validation'] = 'acquire-granule-and-stack-block-v1'
-        report['boundary_validation'] = 'acquire-granule-and-stack-block-v1'
-    if configuration is not None:
-        manifest.update(build_configuration=configuration,
-                        diagnostic_context=configuration == "diagnostic")
-        report['build_configuration'] = configuration
-        from armport.sr_product_layout import write_layout_assets
-        write_layout_assets(output, base['libraries'])
-        manifest['stable_translation_layout'] = True
-    write_json(output / "native-integration.json", report)
-    if framebuffer_trace:
-        manifest['framebuffer_trace'] = 'guest_host_post_call_status_v1'
-    manifest["artifact_identity"] = _tree_identity(output)
-    write_json(output / "manifest.json", manifest)
+        shutil.copyfile(root / "native/sr_module/build-android.sh", output / "build-android.sh")
+        (output / "product-build.conf").write_text(render_android_product_config(profile))
+        report = {"schema": "armport_sr_native_product_v1", "decision": "GENERATED",
+            "base_link_kit_identity": base["artifact_identity"], "marshal_plan_id": marshal["marshal_plan_id"],
+            "export_plan_id": exports["export_plan_id"], "native_sources": len(NATIVE_SOURCES),
+            "marshal_slots": marshal["summary"]["per_importer_slots"],
+            "reverse_exports": len(exports["reverse_entries"]), "jni_slots": len(exports["jni_trampolines"]),
+            "jni_surface": jni_surface, "jni_natives": len(exports.get("natives", exports.get("native_methods", []))),
+            "exact_instruction_map_rows": sum(r[2] for r in tables.values()),
+            "translated_objects": "PRESERVED", "provider_admission": "NOT_RUN", "guest_execution": "NOT_RUN"}
+        if 'gl_buffer_shadows' in marshal:
+            report['frontend_egl'] = dict(contract='egl10_public_tokens_v1',
+                java_class='org.armport.runtime.SrEgl', java_source='frontend/org/armport/runtime/SrEgl.java',
+                jni_source='frontend/sr_gl_frontend_jni.c', jni_owner=profile['runtime_owner'],
+                jni_export='Java_org_armport_runtime_SrEgl_nativeEvent', native_service='sr_rt_gl_frontend_event')
+        manifest.update(product=profile, native_boundary=True, diagnostic_context=bool(inputs))
+        if math_intrinsics:
+            manifest['libm_intrinsics'] = 'guarded-provider-body-v1'
+            report['libm_intrinsics'] = 'guarded-provider-body-v1'
+        if fast_validation:
+            manifest['boundary_validation'] = 'acquire-granule-and-stack-block-v1'
+            report['boundary_validation'] = 'acquire-granule-and-stack-block-v1'
+        if configuration is not None:
+            manifest.update(build_configuration=configuration,
+                            diagnostic_context=configuration == "diagnostic")
+            report['build_configuration'] = configuration
+            from armport.sr_product_layout import write_layout_assets
+            write_layout_assets(output, base['libraries'])
+            manifest['stable_translation_layout'] = True
+        write_json(output / "native-integration.json", report)
+        if framebuffer_trace:
+            manifest['framebuffer_trace'] = 'guest_host_post_call_status_v1'
+        manifest["artifact_identity"] = tree_identity(output)
+        write_json(output / "manifest.json", manifest)
+        with acquire_lock(destination):
+            if destination.exists() or destination.is_symlink():
+                raise InputError("SR_NATIVE_OUTPUT: fresh namespace required")
+            output.rename(destination)
     return report
 
 
@@ -360,7 +369,7 @@ def audit_native_context(link_kit: Path, libraries: Path, report_path: Path) -> 
     manifest = read_json(link_kit / "manifest.json")
     if (manifest.get("schema") != "armport_sr_c5_link_kit_v1" or not manifest.get("diagnostic_context") or
             not manifest.get("native_boundary") or manifest.get("artifact_identity") !=
-            _tree_identity(link_kit, exclude=("manifest.json",))):
+            tree_identity(link_kit, exclude=("manifest.json",))):
         raise InputError("SR_NATIVE_CONTEXT_AUDIT: diagnostic artifact binding differs")
     if report_path.exists() or {p.name for p in libraries.glob("*.so")} != set(manifest["libraries"]):
         raise InputError("SR_NATIVE_CONTEXT_AUDIT: output or library set differs")

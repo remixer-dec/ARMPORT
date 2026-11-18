@@ -26,8 +26,10 @@ from dataclasses import dataclass, replace
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 
+from .sr_contract import GUEST_INDEX_TO_HOST_W
 from .sr_decode import Imm, Mem, Reg, RegList, Shifted, VReg
 from .sr_guest_flags import _decode, is_call_site
+from .sr_image import reject_packed_relocations
 
 R_ARM_RELATIVE = 23
 _SHF_ALLOC, _SHF_EXECINSTR = 0x2, 0x4
@@ -35,8 +37,6 @@ _GOT_SECTIONS = frozenset({'.got', '.got.plt'})
 # Imports that can make loaded image pages writable again.
 PROTECTION_IMPORTS = frozenset({'mprotect', 'pkey_mprotect'})
 _PC = 15
-_HOST = {**{n: f'w{n}' for n in range(4)}, **{n: f'w{n + 15}' for n in range(4, 12)},
-         12: 'w9', 13: 'w27', 14: 'w10'}
 
 
 class ImageWords:
@@ -47,6 +47,7 @@ class ImageWords:
         with open(source, 'rb') as handle:
             data = handle.read()
             elf = ELFFile(handle)
+            reject_packed_relocations(elf)
             loads = [s for s in elf.iter_segments() if s['p_type'] == 'PT_LOAD']
             relro = [s for s in elf.iter_segments() if s['p_type'] == 'PT_GNU_RELRO']
             relative, other = {}, set()
@@ -446,7 +447,7 @@ def fold_lines(fold):
                 lines.append(f'movk {register}, #{part}, lsl #{shift}')
         return lines
     if fold.kind == 'core':
-        return tuple(constant(_HOST[fold.register], fold.value, 32))
+        return tuple(constant(GUEST_INDEX_TO_HOST_W[fold.register], fold.value, 32))
     if fold.kind == 's':
         vector, lane = divmod(fold.register, 4)
         return (*constant('w11', fold.value, 32), 'fmov s16, w11',

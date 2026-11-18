@@ -89,8 +89,8 @@ def validate_product_profile(profile: Mapping[str, Any]) -> None:
                 or name in image_names or not isinstance(owner, str) or owner not in names
                 or type(base) is not int or not 0 <= base < 2**32 or base % 65536):
             fail("invalid image ownership or layout")
-        if item.get("guest_code", "embed") not in ("embed", "omit"):
-            fail("image guest_code must be embed or omit")
+        if item.get("guest_code", "embed") != "embed":
+            fail("image guest_code must be embed until sparse code omission has an address-use proof")
         image_names.add(name)
         owners.add(owner)
     if owners != names:
@@ -132,25 +132,40 @@ def load_product_profile(path: Path = LEGACY_PROFILE) -> dict[str, Any]:
     return profile
 
 
-def product_image_bases(profile: Mapping[str, Any]) -> dict[str, int]:
-    """Select explicit images inside the existing SR guest-image region.
+def bundled_product_libraries() -> tuple[str, ...]:
+    return product_link_order(load_product_profile())
 
-    This opt-in layout does not edit the frozen default contract or its ID.
-    Source extents and relocation/ownership admission still need SR-C2 checks.
-    """
+
+def product_image_ranges(profile: Mapping[str, Any]) -> dict[str, tuple[int, int]]:
+    """Return the product's reserved guest intervals within the translator window."""
     from .sr_contract import get_sr_contract
 
     validate_product_profile(profile)
     region = next(item for item in get_sr_contract()["window"]["regions"]
                   if item["name"] == "guest_images")
-    bases = {item["name"]: item["guest_base"] for item in profile["images"]}
-    if any(not region["start"] <= base < region["end"] for base in bases.values()):
-        raise InputError("SR_PRODUCT_PROFILE: image base outside the SR guest-image region")
-    if "sr_guest_support" in bases:
-        if "libsr_guest_support.so" in bases:
+    images = sorted(profile["images"], key=lambda item: item["guest_base"])
+    limits = [image["guest_base"] for image in images[1:]] + [region["end"]]
+    ranges = {}
+    for image, limit in zip(images, limits, strict=True):
+        base = image["guest_base"]
+        if not region["start"] <= base < region["end"]:
+            raise InputError("SR_PRODUCT_PROFILE: image base outside the SR guest-image region")
+        end = image.get("reserved_end", limit)
+        if type(end) is not int or end % 65536 or not base < end <= limit:
+            raise InputError("SR_PRODUCT_PROFILE: invalid or overlapping image reservation")
+        span = image.get("measured_span")
+        if span is not None and (type(span) is not int or not 0 < span <= end - base):
+            raise InputError("SR_PRODUCT_PROFILE: measured image span exceeds the reservation")
+        ranges[image["name"]] = (base, end)
+    if "sr_guest_support" in ranges:
+        if "libsr_guest_support.so" in ranges:
             raise InputError("SR_PRODUCT_PROFILE: ambiguous support image alias")
-        bases["libsr_guest_support.so"] = bases["sr_guest_support"]
-    return bases
+        ranges["libsr_guest_support.so"] = ranges["sr_guest_support"]
+    return ranges
+
+
+def product_image_bases(profile: Mapping[str, Any]) -> dict[str, int]:
+    return {name: base for name, (base, _) in product_image_ranges(profile).items()}
 
 
 def profile_from_manifest(manifest: Mapping[str, Any], profile: Mapping[str, Any] | None = None) -> dict[str, Any]:

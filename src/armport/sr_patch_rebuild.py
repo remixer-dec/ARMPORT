@@ -11,7 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 import re
 
-from .sr_range_optimizer import _legacy_optimizer_keywords
+from .sr_range_optimizer import legacy_optimizer_keywords
 from .errors import InputError
 from .io import read_json, read_jsonl, sha256_file, stable_digest, write_json
 from .sr_contract import SR_CONTRACT_ID
@@ -155,7 +155,7 @@ def prepare_patch_rebuild(*, library: EmitLibrary, emitted: Path, build_id: str,
     return report
 
 
-@_legacy_optimizer_keywords
+@legacy_optimizer_keywords
 def reemit_patch_rebuild(*, request: Path, library: EmitLibrary, structural: Path, a9: Path, output: Path,
                         assembler: str = "aarch64-linux-gnu-as", workers: int | None = None,
                         range_optimizer: str | None = None) -> dict:

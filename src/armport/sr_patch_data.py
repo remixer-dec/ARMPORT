@@ -132,11 +132,12 @@ class LiteralBinding:
                  guest_base: int, build_id: str, census: dict, instruction_ranges):
         # The C5 identity covers the entire immutable link kit, including tables
         # and their source inputs. Reuse it; do not invent per-table identities.
-        from .sr_module import SR_RUNTIME_ABI_VERSION, _tree_identity
+        from .io import tree_identity
+        from .sr_module import SR_RUNTIME_ABI_VERSION
 
         manifest = read_json(binding.link_kit / "manifest.json")
         if (manifest.get("build_id") != build_id
-                or manifest.get("artifact_identity") != _tree_identity(binding.link_kit, exclude=("manifest.json",))):
+                or manifest.get("artifact_identity") != tree_identity(binding.link_kit, exclude=("manifest.json",))):
             raise InputError("SR_PATCH_LITERAL_BUILD: C5 link kit differs")
         table = manifest.get("tables", {}).get(library)
         if not isinstance(table, dict):
@@ -227,6 +228,6 @@ class LiteralBinding:
                 "file_offset": linked.offset(address, size), "expected": before.hex(), "replacement": after.hex()}
 
     def unchanged(self) -> bool:
-        from .sr_module import _tree_identity
+        from .io import tree_identity
         return (read_json(self.binding.link_kit / "manifest.json") == self.kit_manifest
-                and self.kit_identity == _tree_identity(self.binding.link_kit, exclude=("manifest.json",)))
+                and self.kit_identity == tree_identity(self.binding.link_kit, exclude=("manifest.json",)))

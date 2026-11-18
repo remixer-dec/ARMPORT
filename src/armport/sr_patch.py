@@ -491,7 +491,7 @@ def plan_instruction_patches(*, library: str, build_id: str, guest_base: int,
         # A later F2 optimizer must provide an explicit patch-exclusion contract.
         if (emission.get("schema_version") != 1 or emission.get("literal_folds")
                 or emission.get("range_merges")
-                or emission.get("peephole", {}).get("version") not in {None, "v1"}):
+                or emission.get("range_optimizer", emission.get("peephole", {})).get("version") not in {None, "v1"}):
             raise InputError("SR_PATCH_LITERAL_REBUILD_REQUIRED: literal-fold exclusion is not established")
         literals = LiteralBinding(literal_image, source=source_elf, linked=linked_elf,
                                   library=library, guest_base=guest_base, build_id=build_id,

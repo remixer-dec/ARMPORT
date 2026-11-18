@@ -17,7 +17,7 @@ from elftools.elf.elffile import ELFFile
 from armport.errors import InputError
 from armport.sr_aarch64_literals import local_literal_references, mapping_data_ranges
 from armport.io import read_json, write_json
-from armport.sr_module import _tree_identity
+from armport.io import tree_identity
 from armport.sr_product import safe_library_name
 
 
@@ -193,7 +193,7 @@ def integrate_stable_layout(kit: Path, output: Path) -> dict:
     """Derive a fresh configured boundary; leave all earlier evidence untouched."""
     manifest = read_json(kit / 'manifest.json')
     if (manifest.get('build_configuration') not in {'product', 'diagnostic'}
-            or manifest.get('artifact_identity') != _tree_identity(kit, exclude=('manifest.json',))):
+            or manifest.get('artifact_identity') != tree_identity(kit, exclude=('manifest.json',))):
         raise InputError('SR_STABLE_LAYOUT: bound explicit configuration required')
     if output.exists():
         raise InputError('SR_STABLE_LAYOUT: fresh output required')
@@ -206,6 +206,6 @@ def integrate_stable_layout(kit: Path, output: Path) -> dict:
     root = Path(__file__).resolve().parents[2]
     shutil.copyfile(root / 'native/sr_module/build-android.sh', output / 'build-android.sh')
     manifest['stable_translation_layout'] = True
-    manifest['artifact_identity'] = _tree_identity(output, exclude=('manifest.json',))
+    manifest['artifact_identity'] = tree_identity(output, exclude=('manifest.json',))
     write_json(output / 'manifest.json', manifest)
     return report

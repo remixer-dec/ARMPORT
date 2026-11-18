@@ -15,7 +15,6 @@ each emission and each trampoline still has exactly one declared owner.
 from __future__ import annotations
 
 import gzip
-import hashlib
 import json
 import os
 import platform
@@ -33,7 +32,7 @@ from typing import Any, Final
 from elftools.elf.elffile import ELFFile
 
 from .errors import InputError, ToolchainError
-from .io import read_json, read_jsonl, stable_digest, write_json
+from .io import read_json, read_jsonl, stable_digest, tree_identity, write_json
 from .sr_thunkgen import load_thunk_plan
 from .sr_product import (load_product_profile, profile_from_manifest, product_link_order,
                          render_android_product_config, render_product_version_script,
@@ -597,6 +596,15 @@ def _validate_emit_dir(emit_dir: Path, layout_profile: Path | Mapping | None = N
     return objects
 
 
+def translated_emission_identity(emit_dir: Path, objects: Sequence[Path]) -> str:
+    """Bind the exact input objects and summary at the image emission boundary."""
+    from .sr_work_cache import work_environment_identity
+
+    inputs = {f'functions/{path.name}': path for path in objects}
+    inputs['emit-summary.json'] = emit_dir / 'emit-summary.json'
+    return work_environment_identity(inputs)
+
+
 def _assemble(compiler: str, source: Path, output: Path, include: Path) -> None:
     _run(
         [
@@ -899,20 +907,6 @@ def _copy_file(source: Path, destination: Path) -> None:
     shutil.copy2(source, destination)
 
 
-def _tree_identity(root: Path, *, exclude: tuple[str, ...] = ()) -> str:
-    """One identity for the complete link-kit boundary, without per-file digests."""
-
-    digest = hashlib.sha256()
-    for path in sorted(item for item in root.rglob("*") if item.is_file()):
-        if path.relative_to(root).as_posix() in exclude:
-            continue
-        relative = path.relative_to(root).as_posix().encode("utf-8")
-        digest.update(len(relative).to_bytes(4, "big"))
-        digest.update(relative)
-        with path.open("rb") as handle:
-            while chunk := handle.read(1024 * 1024):
-                digest.update(chunk)
-    return digest.hexdigest()
 
 
 def build_product_link_kit(
@@ -1022,6 +1016,10 @@ def build_product_link_kit(
             for item in objects_by_emit[emit_name]
         ]
         for name, emit_names in owned_image_names.items()
+    }
+    emission_identities = {
+        name: translated_emission_identity(inputs.images[name]["emit_dir"], objects)
+        for name, objects in sorted(objects_by_emit.items())
     }
     object_counts = {name: len(values) for name, values in owned_objects.items()}
     directories = {
@@ -1146,6 +1144,7 @@ def build_product_link_kit(
         "libraries": list(product_libraries),
         "product": dict(product),
         "translated_objects": object_counts,
+        "translated_emission_identities": emission_identities,
         "translated_text_only": True,
         "tables": summaries,
         "direct_imports": direct_counts,
@@ -1166,7 +1165,7 @@ def build_product_link_kit(
                 'profile': str(target.relative_to(kit)),
                 'ordered_functions': len(objects_by_emit[name]),
             }
-    manifest["artifact_identity"] = _tree_identity(kit)
+    manifest["artifact_identity"] = tree_identity(kit)
     write_json(kit / "manifest.json", manifest)
     _module_progress(progress_callback, started=started, phase="linux-m0", progress=75.0)
     linux = build_linux_flavor(kit, output / "linux")

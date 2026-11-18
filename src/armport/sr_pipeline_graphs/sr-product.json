@@ -3,13 +3,12 @@
   "id": "sr-product",
   "title": "SR product chain: survey, link, construction, A5-A9, S-tier, opt-in construction and qualification",
   "vars": {
-    "PROGRESS": "http://192.168.64.1:8765",
     "CACHE": "armport-workspace/cache",
     "GUEST_API": "16",
     "HOST_API": "24",
-    "FUNNEL_WORKERS": "4",
+    "FUNNEL_WORKERS": "{nproc}",
     "EMIT_WORKERS": "8",
-    "B2_WORKERS": "2",
+    "B2_WORKERS": "{nproc}",
     "REMOTE_BUILD_HOST": "",
     "ENGINE_LOWERING": "region-v2",
     "FP_STATUS_LIVENESS": "auto",
@@ -31,10 +30,17 @@
     "RANGE_OPTIMIZER": [],
     "RUNTIME_REFERENCES": [],
     "QUALIFICATION_BASELINE_CENSUSES": [],
-    "CONTROL_BASELINE_CENSUSES": []
+    "CONTROL_BASELINE_CENSUSES": [],
+    "MOD_STARTER": "",
+    "CHIHUAI_BUILD": "",
+    "OPT_B2_WORKERS": "{half_cpus}",
+    "OPT_DETERMINISM_WORKERS": "{half_cpus}",
+    "QUALIFICATION_RUNNER_LIBRARY": ""
   },
   "env_vars": {
-    "REMOTE_BUILD_HOST": "ARMPORT_WORKER_HOST"
+    "REMOTE_BUILD_HOST": "ARMPORT_WORKER_HOST",
+    "MOD_STARTER": "MOD_STARTER",
+    "CHIHUAI_BUILD": "CHIHUAI_BUILD"
   },
   "stages": [
     {
@@ -44,7 +50,7 @@
       "group": "survey",
       "family": "funnel-{item.key}",
       "command": [
-        "python3",
+        "{python}",
         "-m",
         "armport",
         "sr",
@@ -66,7 +72,9 @@
           ]
         },
         "-o",
-        "{dir}/survey"
+        "{dir}/survey",
+        "--cache-root",
+        "{CACHE}/sr-static-stages"
       ],
       "gate": {
         "json": [
@@ -86,7 +94,33 @@
           }
         ]
       },
-      "description": "Reads {item.name} and splits its machine code into functions, listing every ARM32 instruction inside, so later stages know exactly what has to be translated."
+      "description": "Reads {item.name} and splits its machine code into functions, listing every ARM32 instruction inside, so later stages know exactly what has to be translated.",
+      "cpu": "{FUNNEL_WORKERS}"
+    },
+    {
+      "id": "decode-gate",
+      "each": "LIBRARIES",
+      "title": "SR decode consensus {item.name}",
+      "group": "survey",
+      "family": "decode-gate-{item.key}",
+      "after": ["funnel.{item.key}"],
+      "command": [
+        "{python}", "tools/sr_decode_gate.py",
+        "--census", "{dir:funnel.{item.key}}/survey/census/instances.jsonl.gz",
+        "--output-dir", "{dir}/decode",
+        "--cache-root", "{CACHE}/sr-static-stages"
+      ],
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/decode/decode-consensus-summary.json",
+            "field": "decision",
+            "in": ["PASS"]
+          }
+        ]
+      },
+      "description": "Checks census encodings against the independent decoder, GNU objdump, and the Capstone fields used by templates.",
+      "cpu": 1
     },
     {
       "id": "guest-cxx",
@@ -95,7 +129,7 @@
       "group": "link",
       "family": "sr-guest-stdcpp",
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_guest_stdcpp_build.py",
         "--remote-host",
         "{REMOTE_BUILD_HOST}",
@@ -116,7 +150,10 @@
       "description": "Builds the C++ startup-guard helpers ({item.name}) the game imports from Android's libstdc++ as 32-bit code, twice, and checks both copies match. Android's 64-bit copy can't serve 32-bit guard objects.",
       "where": {
         "build": "guest-cxx"
-      }
+      },
+      "resources": [
+        "remote-builder"
+      ]
     },
     {
       "id": "boundary",
@@ -124,7 +161,7 @@
       "group": "link",
       "family": "sr-c1-ledger",
       "command": [
-        "python3",
+        "{python}",
         "-m",
         "armport",
         "sr",
@@ -149,9 +186,22 @@
         "-o",
         "{dir}/product-boundary-ledger.json",
         "--proof-output",
-        "{dir}/product-prototype-proof.c"
+        "{dir}/product-prototype-proof.c",
+        "--gate-output",
+        "{dir}/boundary-gate.json"
       ],
-      "description": "Lists every function the game libraries borrow from Android or from each other, and how each of those calls must be handed over."
+      "description": "Lists every function the game libraries borrow from Android or from each other, and how each of those calls must be handed over.",
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/boundary-gate.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "support-build",
@@ -159,7 +209,7 @@
       "group": "link",
       "family": "sr-c1-support",
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_support_build.py",
         "--boundary-ledger",
         "{dir:boundary}/product-boundary-ledger.json",
@@ -178,8 +228,6 @@
         },
         "--remote-host",
         "{REMOTE_BUILD_HOST}",
-        "--progress-server",
-        "{PROGRESS}",
         "-o",
         "{dir}/support"
       ],
@@ -194,7 +242,10 @@
           }
         ]
       },
-      "description": "Builds the small helper library that provides those borrowed functions to translated code. It builds it twice and checks both copies are byte-identical."
+      "description": "Builds the small helper library that provides those borrowed functions to translated code. It builds it twice and checks both copies are byte-identical.",
+      "resources": [
+        "remote-builder"
+      ]
     },
     {
       "id": "final-ledger",
@@ -206,7 +257,7 @@
         "support-build"
       ],
       "command": [
-        "python3",
+        "{python}",
         "-m",
         "armport",
         "sr",
@@ -225,9 +276,22 @@
         "-o",
         "{dir}/boundary-ledger.json",
         "--proof-output",
-        "{dir}/prototype-proof.c"
+        "{dir}/prototype-proof.c",
+        "--gate-output",
+        "{dir}/boundary-gate.json"
       ],
-      "description": "Redoes the list of borrowed functions with the helper library included, so every call has a known destination."
+      "description": "Redoes the list of borrowed functions with the helper library included, so every call has a known destination.",
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/boundary-gate.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "prelink",
@@ -238,7 +302,7 @@
       ],
       "dir_of": "final-ledger",
       "command": [
-        "python3",
+        "{python}",
         "-m",
         "armport",
         "sr",
@@ -253,12 +317,21 @@
         "--boundary-ledger",
         "{dir}/boundary-ledger.json",
         "--remote-progress",
-        "--progress-server",
-        "{PROGRESS}",
         "-o",
         "{dir}/sr-c2"
       ],
-      "description": "Places all libraries at fixed addresses and connects their calls ahead of time, the way Android's loader would at startup."
+      "description": "Places all libraries at fixed addresses and connects their calls ahead of time, the way Android's loader would at startup.",
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/sr-c2/sr-c2-run-summary.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "emit",
@@ -266,10 +339,10 @@
       "group": "construction",
       "family": "translation",
       "after": [
-        "funnel"
+        "decode-gate"
       ],
       "command": [
-        "python3",
+        "{python}",
         "-m",
         "armport",
         "sr",
@@ -292,8 +365,6 @@
         "--vfp-alignment",
         "strict",
         "--remote-progress",
-        "--progress-server",
-        "{PROGRESS}",
         {
           "each": "RANGE_OPTIMIZER",
           "args": [
@@ -315,7 +386,8 @@
           }
         ]
       },
-      "description": "Translates every ARM32 function into arm64 code. This is the plain, unoptimized baseline."
+      "description": "Translates every ARM32 function into arm64 code. This is the plain, unoptimized baseline.",
+      "cpu": "{EMIT_WORKERS}"
     },
     {
       "id": "b2",
@@ -327,7 +399,7 @@
         "emit"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_structural_verify.py",
         "--library",
         "{item.name}",
@@ -360,7 +432,8 @@
           }
         ]
       },
-      "description": "Checks, without running anything, that the translated {item.name} covers every original instruction exactly once."
+      "description": "Checks, without running anything, that the translated {item.name} covers every original instruction exactly once.",
+      "cpu": "{B2_WORKERS}"
     },
     {
       "id": "worker-bindings",
@@ -375,7 +448,7 @@
         "device:{ENDPOINT}"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_worker_census_register.py",
         "--endpoint",
         "{ENDPOINT}",
@@ -385,7 +458,7 @@
           "each": "LIBRARIES",
           "args": [
             "--census",
-            "{dir:funnel.{each.key}}/survey/census/instances.jsonl.gz"
+            "{each.survey}/census/instances.jsonl.gz"
           ]
         },
         "--cache",
@@ -407,21 +480,16 @@
       "description": "Registers each library's instruction census with the test phone's worker app, so it accepts jobs for them without an APK rebuild."
     },
     {
-      "id": "a5-canary",
-      "title": "A5 integer canary",
-      "group": "qualification",
-      "family": "sr-a5-int",
+      "id": "bindings-precheck",
+      "title": "Validate instruction campaign bindings",
+      "family": "sr-bindings-precheck",
       "after": [
-        "b2",
-        "worker-bindings",
-        "link-inputs"
-      ],
-      "resources": [
-        "device:{ENDPOINT}"
+        "funnel"
       ],
       "command": [
-        "python3",
-        "tools/sr_integer_qualify.py",
+        "{python}",
+        "tools/sr_f_tier_publish.py",
+        "--independent-control-baseline",
         {
           "each": "QUALIFICATION_BASELINE_CENSUSES",
           "args": [
@@ -429,15 +497,18 @@
             "{each.path}"
           ]
         },
-        "--endpoint",
-        "{ENDPOINT}",
-        "--auth-token-env",
-        "ARMPORT_TOKEN",
+        {
+          "each": "CONTROL_BASELINE_CENSUSES",
+          "args": [
+            "--control-baseline-census",
+            "{each.path}"
+          ]
+        },
         {
           "each": "LIBRARIES",
           "args": [
             "--census",
-            "{dir:funnel.{each.key}}/survey/census/instances.jsonl.gz"
+            "{each.survey}/census/instances.jsonl.gz"
           ]
         },
         {
@@ -448,24 +519,38 @@
             "{each.name}={each.link_base}"
           ]
         },
-        "--cache",
-        "{CACHE}",
-        {
-          "each": "RANGE_OPTIMIZER",
-          "args": [
-            "--range-optimizer",
-            "{each.version}",
-            "--cache-read-policy",
-            "reuse"
-          ]
-        },
-        "--output-dir",
-        "{dir}/canary",
-        "--phase",
-        "canary",
-        "--progress-server",
-        "{PROGRESS}"
+        "--bindings-precheck",
+        "-o",
+        "{dir}/bindings"
       ],
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/bindings/bindings-summary.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "a5-canary",
+      "title": "A5 integer canary",
+      "group": "qualification",
+      "family": "sr-a5-int",
+      "after": [
+        "b2",
+        "worker-bindings",
+        "link-inputs",
+        "bindings-precheck"
+      ],
+      "description": "Quick sample: runs a few integer instructions (math, shifts, comparisons) both on the real ARM32 phone and translated, and compares the results.",
+      "optional": {
+        "setting": "instruction_canaries",
+        "replace_with": "a5-campaign"
+      },
       "gate": {
         "json": [
           {
@@ -477,7 +562,11 @@
           }
         ]
       },
-      "description": "Quick sample: runs a few integer instructions (math, shifts, comparisons) both on the real ARM32 phone and translated, and compares the results."
+      "extends": "instruction-integer",
+      "template_vars": {
+        "instruction_script": "tools/sr_integer_qualify.py",
+        "instruction_phase": "canary"
+      }
     },
     {
       "id": "a5-campaign",
@@ -487,56 +576,7 @@
       "after": [
         "a5-canary"
       ],
-      "resources": [
-        "device:{ENDPOINT}"
-      ],
-      "command": [
-        "python3",
-        "tools/sr_integer_qualify.py",
-        {
-          "each": "QUALIFICATION_BASELINE_CENSUSES",
-          "args": [
-            "--baseline-census",
-            "{each.path}"
-          ]
-        },
-        "--endpoint",
-        "{ENDPOINT}",
-        "--auth-token-env",
-        "ARMPORT_TOKEN",
-        {
-          "each": "LIBRARIES",
-          "args": [
-            "--census",
-            "{dir:funnel.{each.key}}/survey/census/instances.jsonl.gz"
-          ]
-        },
-        {
-          "each": "LIBRARIES",
-          "when": "link_base",
-          "args": [
-            "--link-base",
-            "{each.name}={each.link_base}"
-          ]
-        },
-        "--cache",
-        "{CACHE}",
-        {
-          "each": "RANGE_OPTIMIZER",
-          "args": [
-            "--range-optimizer",
-            "{each.version}",
-            "--cache-read-policy",
-            "reuse"
-          ]
-        },
-        "--output-dir",
-        "{dir}/campaign",
-        "--phase",
-        "campaign",
-        "--progress-server",
-        "{PROGRESS}"
-      ],
+      "description": "Full run: does the same for every distinct integer instruction in the libraries.",
       "gate": {
         "json": [
           {
@@ -548,7 +588,11 @@
           }
         ]
       },
-      "description": "Full run: does the same for every distinct integer instruction in the libraries."
+      "extends": "instruction-integer",
+      "template_vars": {
+        "instruction_script": "tools/sr_integer_qualify.py",
+        "instruction_phase": "campaign"
+      }
     },
     {
       "id": "a6-canary",
@@ -558,63 +602,11 @@
       "after": [
         "a5-campaign"
       ],
-      "resources": [
-        "device:{ENDPOINT}"
-      ],
-      "command": [
-        "python3",
-        "tools/sr_memory_qualify.py",
-        {
-          "each": "QUALIFICATION_BASELINE_CENSUSES",
-          "args": [
-            "--baseline-census",
-            "{each.path}"
-          ]
-        },
-        "--endpoint",
-        "{ENDPOINT}",
-        "--auth-token-env",
-        "ARMPORT_TOKEN",
-        {
-          "each": "LIBRARIES",
-          "args": [
-            "--census",
-            "{dir:funnel.{each.key}}/survey/census/instances.jsonl.gz"
-          ]
-        },
-        {
-          "each": "LIBRARIES",
-          "args": [
-            "--image",
-            "{each.name}={each.source}"
-          ]
-        },
-        {
-          "each": "LIBRARIES",
-          "when": "link_base",
-          "args": [
-            "--link-base",
-            "{each.name}={each.link_base}"
-          ]
-        },
-        "--cache",
-        "{CACHE}",
-        {
-          "each": "RANGE_OPTIMIZER",
-          "args": [
-            "--range-optimizer",
-            "{each.version}",
-            "--cache-read-policy",
-            "reuse"
-          ]
-        },
-        "--output-dir",
-        "{dir}/canary",
-        "--phase",
-        "canary",
-        "--progress-server",
-        "{PROGRESS}"
-      ],
+      "description": "Quick sample: compares memory instructions (loads and stores) between the real phone and the translation.",
+      "optional": {
+        "setting": "instruction_canaries",
+        "replace_with": "a6-campaign"
+      },
       "gate": {
         "json": [
           {
@@ -626,7 +618,11 @@
           }
         ]
       },
-      "description": "Quick sample: compares memory instructions (loads and stores) between the real phone and the translation."
+      "extends": "instruction-data",
+      "template_vars": {
+        "instruction_script": "tools/sr_memory_qualify.py",
+        "instruction_phase": "canary"
+      }
     },
     {
       "id": "a6-campaign",
@@ -636,63 +632,7 @@
       "after": [
         "a6-canary"
       ],
-      "resources": [
-        "device:{ENDPOINT}"
-      ],
-      "command": [
-        "python3",
-        "tools/sr_memory_qualify.py",
-        {
-          "each": "QUALIFICATION_BASELINE_CENSUSES",
-          "args": [
-            "--baseline-census",
-            "{each.path}"
-          ]
-        },
-        "--endpoint",
-        "{ENDPOINT}",
-        "--auth-token-env",
-        "ARMPORT_TOKEN",
-        {
-          "each": "LIBRARIES",
-          "args": [
-            "--census",
-            "{dir:funnel.{each.key}}/survey/census/instances.jsonl.gz"
-          ]
-        },
-        {
-          "each": "LIBRARIES",
-          "args": [
-            "--image",
-            "{each.name}={each.source}"
-          ]
-        },
-        {
-          "each": "LIBRARIES",
-          "when": "link_base",
-          "args": [
-            "--link-base",
-            "{each.name}={each.link_base}"
-          ]
-        },
-        "--cache",
-        "{CACHE}",
-        {
-          "each": "RANGE_OPTIMIZER",
-          "args": [
-            "--range-optimizer",
-            "{each.version}",
-            "--cache-read-policy",
-            "reuse"
-          ]
-        },
-        "--output-dir",
-        "{dir}/campaign",
-        "--phase",
-        "campaign",
-        "--progress-server",
-        "{PROGRESS}"
-      ],
+      "description": "Full run: compares every distinct memory instruction.",
       "gate": {
         "json": [
           {
@@ -704,7 +644,11 @@
           }
         ]
       },
-      "description": "Full run: compares every distinct memory instruction."
+      "extends": "instruction-data",
+      "template_vars": {
+        "instruction_script": "tools/sr_memory_qualify.py",
+        "instruction_phase": "campaign"
+      }
     },
     {
       "id": "a7-canary",
@@ -714,63 +658,11 @@
       "after": [
         "a6-campaign"
       ],
-      "resources": [
-        "device:{ENDPOINT}"
-      ],
-      "command": [
-        "python3",
-        "tools/sr_fp_qualify.py",
-        {
-          "each": "QUALIFICATION_BASELINE_CENSUSES",
-          "args": [
-            "--baseline-census",
-            "{each.path}"
-          ]
-        },
-        "--endpoint",
-        "{ENDPOINT}",
-        "--auth-token-env",
-        "ARMPORT_TOKEN",
-        {
-          "each": "LIBRARIES",
-          "args": [
-            "--census",
-            "{dir:funnel.{each.key}}/survey/census/instances.jsonl.gz"
-          ]
-        },
-        {
-          "each": "LIBRARIES",
-          "args": [
-            "--image",
-            "{each.name}={each.source}"
-          ]
-        },
-        {
-          "each": "LIBRARIES",
-          "when": "link_base",
-          "args": [
-            "--link-base",
-            "{each.name}={each.link_base}"
-          ]
-        },
-        "--cache",
-        "{CACHE}",
-        {
-          "each": "RANGE_OPTIMIZER",
-          "args": [
-            "--range-optimizer",
-            "{each.version}",
-            "--cache-read-policy",
-            "reuse"
-          ]
-        },
-        "--output-dir",
-        "{dir}/canary",
-        "--phase",
-        "canary",
-        "--progress-server",
-        "{PROGRESS}"
-      ],
+      "description": "Quick sample: compares floating-point instructions, including rounding and error flags.",
+      "optional": {
+        "setting": "instruction_canaries",
+        "replace_with": "a7-campaign"
+      },
       "gate": {
         "json": [
           {
@@ -782,7 +674,11 @@
           }
         ]
       },
-      "description": "Quick sample: compares floating-point instructions, including rounding and error flags."
+      "extends": "instruction-data",
+      "template_vars": {
+        "instruction_script": "tools/sr_fp_qualify.py",
+        "instruction_phase": "canary"
+      }
     },
     {
       "id": "a7-campaign",
@@ -792,63 +688,7 @@
       "after": [
         "a7-canary"
       ],
-      "resources": [
-        "device:{ENDPOINT}"
-      ],
-      "command": [
-        "python3",
-        "tools/sr_fp_qualify.py",
-        {
-          "each": "QUALIFICATION_BASELINE_CENSUSES",
-          "args": [
-            "--baseline-census",
-            "{each.path}"
-          ]
-        },
-        "--endpoint",
-        "{ENDPOINT}",
-        "--auth-token-env",
-        "ARMPORT_TOKEN",
-        {
-          "each": "LIBRARIES",
-          "args": [
-            "--census",
-            "{dir:funnel.{each.key}}/survey/census/instances.jsonl.gz"
-          ]
-        },
-        {
-          "each": "LIBRARIES",
-          "args": [
-            "--image",
-            "{each.name}={each.source}"
-          ]
-        },
-        {
-          "each": "LIBRARIES",
-          "when": "link_base",
-          "args": [
-            "--link-base",
-            "{each.name}={each.link_base}"
-          ]
-        },
-        "--cache",
-        "{CACHE}",
-        {
-          "each": "RANGE_OPTIMIZER",
-          "args": [
-            "--range-optimizer",
-            "{each.version}",
-            "--cache-read-policy",
-            "reuse"
-          ]
-        },
-        "--output-dir",
-        "{dir}/campaign",
-        "--phase",
-        "campaign",
-        "--progress-server",
-        "{PROGRESS}"
-      ],
+      "description": "Full run: compares every distinct floating-point instruction.",
       "gate": {
         "json": [
           {
@@ -860,7 +700,11 @@
           }
         ]
       },
-      "description": "Full run: compares every distinct floating-point instruction."
+      "extends": "instruction-data",
+      "template_vars": {
+        "instruction_script": "tools/sr_fp_qualify.py",
+        "instruction_phase": "campaign"
+      }
     },
     {
       "id": "a8-canary",
@@ -870,54 +714,11 @@
       "after": [
         "a7-campaign"
       ],
-      "resources": [
-        "device:{ENDPOINT}"
-      ],
-      "command": [
-        "python3",
-        "tools/sr_control_qualify.py",
-        "--endpoint",
-        "{ENDPOINT}",
-        "--auth-token-env",
-        "ARMPORT_TOKEN",
-        {
-          "each": "LIBRARIES",
-          "args": [
-            "--census",
-            "{dir:funnel.{each.key}}/survey/census/instances.jsonl.gz"
-          ]
-        },
-        {
-          "each": "LIBRARIES",
-          "args": [
-            "--image",
-            "{each.name}={each.source}"
-          ]
-        },
-        {
-          "each": "LIBRARIES",
-          "when": "link_base",
-          "args": [
-            "--link-base",
-            "{each.name}={each.link_base}"
-          ]
-        },
-        {
-          "each": "CONTROL_BASELINE_CENSUSES",
-          "args": [
-            "--baseline-census",
-            "{each.path}"
-          ]
-        },
-        "--cache",
-        "{CACHE}",
-        "--output-dir",
-        "{dir}/canary",
-        "--phase",
-        "canary",
-        "--progress-server",
-        "{PROGRESS}"
-      ],
+      "description": "Quick sample: compares control flow (branches, calls, returns and conditional instructions).",
+      "optional": {
+        "setting": "instruction_canaries",
+        "replace_with": "a8-campaign"
+      },
       "gate": {
         "json": [
           {
@@ -929,7 +730,11 @@
           }
         ]
       },
-      "description": "Quick sample: compares control flow (branches, calls, returns and conditional instructions)."
+      "extends": "instruction-control",
+      "template_vars": {
+        "instruction_script": "tools/sr_control_qualify.py",
+        "instruction_phase": "canary"
+      }
     },
     {
       "id": "a8-campaign",
@@ -939,54 +744,7 @@
       "after": [
         "a8-canary"
       ],
-      "resources": [
-        "device:{ENDPOINT}"
-      ],
-      "command": [
-        "python3",
-        "tools/sr_control_qualify.py",
-        "--endpoint",
-        "{ENDPOINT}",
-        "--auth-token-env",
-        "ARMPORT_TOKEN",
-        {
-          "each": "LIBRARIES",
-          "args": [
-            "--census",
-            "{dir:funnel.{each.key}}/survey/census/instances.jsonl.gz"
-          ]
-        },
-        {
-          "each": "LIBRARIES",
-          "args": [
-            "--image",
-            "{each.name}={each.source}"
-          ]
-        },
-        {
-          "each": "LIBRARIES",
-          "when": "link_base",
-          "args": [
-            "--link-base",
-            "{each.name}={each.link_base}"
-          ]
-        },
-        {
-          "each": "CONTROL_BASELINE_CENSUSES",
-          "args": [
-            "--baseline-census",
-            "{each.path}"
-          ]
-        },
-        "--cache",
-        "{CACHE}",
-        "--output-dir",
-        "{dir}/campaign",
-        "--phase",
-        "campaign",
-        "--progress-server",
-        "{PROGRESS}"
-      ],
+      "description": "Full run: compares every distinct control-flow instruction.",
       "gate": {
         "json": [
           {
@@ -998,7 +756,11 @@
           }
         ]
       },
-      "description": "Full run: compares every distinct control-flow instruction."
+      "extends": "instruction-control",
+      "template_vars": {
+        "instruction_script": "tools/sr_control_qualify.py",
+        "instruction_phase": "campaign"
+      }
     },
     {
       "id": "scope",
@@ -1009,13 +771,13 @@
         "funnel"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_exact_pc_scope.py",
         {
           "each": "LIBRARIES",
           "args": [
             "--library",
-            "{each.name}:{each.source}:{dir:funnel.{each.key}}/survey/functions.jsonl.gz:{dir:funnel.{each.key}}/survey/census/instances.jsonl.gz:{dir:funnel.{each.key}}/survey/executable-ownership.json"
+            "{each.name}:{each.source}:{each.survey}/functions.jsonl.gz:{each.survey}/census/instances.jsonl.gz:{each.survey}/executable-ownership.json"
           ]
         },
         "-o",
@@ -1047,8 +809,9 @@
         "scope"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_f_tier_publish.py",
+        "--independent-control-baseline",
         {
           "each": "QUALIFICATION_BASELINE_CENSUSES",
           "args": [
@@ -1067,13 +830,13 @@
           "each": "LIBRARIES",
           "args": [
             "--census",
-            "{dir:funnel.{each.key}}/survey/census/instances.jsonl.gz",
+            "{each.survey}/census/instances.jsonl.gz",
             "--source",
             "{each.name}={each.source}",
             "--packets",
-            "{each.name}={dir:funnel.{each.key}}/survey/functions.jsonl.gz",
+            "{each.name}={each.survey}/functions.jsonl.gz",
             "--ownership",
-            "{each.name}={dir:funnel.{each.key}}/survey/executable-ownership.json",
+            "{each.name}={each.survey}/executable-ownership.json",
             "--exact-pcs",
             "{each.name}={dir:scope}/{each.name}.exact-pcs.jsonl.gz"
           ]
@@ -1096,8 +859,6 @@
         "a8={dir:a8-canary}/campaign",
         "--product-profile",
         "{PROFILE}",
-        "--progress-server",
-        "{PROGRESS}",
         {
           "each": "RANGE_OPTIMIZER",
           "args": [
@@ -1115,7 +876,12 @@
             "field": "decision",
             "in": [
               "PASS"
-            ]
+            ],
+            "counts": {
+              "F-tier exact PCs": "f_tier_exact_pcs",
+              "Qualified exact PCs": "qualified_exact_pcs",
+              "Waived exact PCs": "waived_exact_pcs"
+            }
           }
         ]
       },
@@ -1132,7 +898,7 @@
         "emit"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_structural_verify.py",
         "--library",
         "{item.name}",
@@ -1166,7 +932,8 @@
           }
         ]
       },
-      "description": "Repeats the structural check for {item.name} using the proven list, and marks functions whose every instruction is proven (S-tier)."
+      "description": "Repeats the structural check for {item.name} using the proven list, and marks functions whose every instruction is proven (S-tier).",
+      "cpu": "{B2_WORKERS}"
     },
     {
       "id": "device-data",
@@ -1180,7 +947,7 @@
         "device:{ENDPOINT}"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_d2_device_data_stage.py",
         "--endpoint",
         "{ENDPOINT}",
@@ -1190,8 +957,6 @@
         "{REMOTE_BUILD_HOST}",
         "--cache",
         "{CACHE}",
-        "--progress-server",
-        "{PROGRESS}",
         "-o",
         "{dir}/device-data"
       ],
@@ -1218,7 +983,7 @@
         "device-data"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_thunk_generate.py",
         "build",
         "--ledger",
@@ -1232,7 +997,18 @@
         "--product-profile",
         "{PROFILE}"
       ],
-      "description": "Generates the host-side functions that every import (libc, GL, Android) is routed through, one set per output library."
+      "description": "Generates the host-side functions that every import (libc, GL, Android) is routed through, one set per output library.",
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/kit/gate.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "link-inputs",
@@ -1243,35 +1019,13 @@
         "emit",
         "thunks"
       ],
-      "files": {
-        "{dir}/build-config.json": {
-          "schema": "armport_sr_c5_build_config_v2",
-          "prelink_dir": "{dir:final-ledger}/sr-c2/prelinked",
-          "boundary_ledger": "{dir:final-ledger}/boundary-ledger.json",
-          "thunk_kit": "{dir:thunks}/kit",
-          "build_id": "{BUILD_ID}",
-          "product_profile": "{PROFILE}",
-          "relative_to": "{repo}",
-          "images": {
-            "$each": "LIBRARIES",
-            "$key": "{each.image_name}",
-            "$item": {
-              "source": "{each.source}",
-              "emit_dir": "{dir:emit}/emission/{each.name}",
-              "srimg": "{dir:final-ledger}/sr-c2/prelinked/{each.image_name}.srimg"
-            }
-          }
-        }
-      },
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_link_inputs_audit.py",
         "--config",
         "{dir}/build-config.json",
         "--output",
-        "{dir}/link-inputs-summary.json",
-        "--progress-server",
-        "{PROGRESS}"
+        "{dir}/link-inputs-summary.json"
       ],
       "gate": {
         "json": [
@@ -1284,7 +1038,11 @@
           }
         ]
       },
-      "description": "Checks every translated import destination before instruction qualification, reporting all missing targets together."
+      "description": "Checks every translated import destination before instruction qualification, reporting all missing targets together.",
+      "extends": "c5-config",
+      "template_vars": {
+        "emission_root": "{dir:emit}/emission"
+      }
     },
     {
       "id": "link-kit",
@@ -1297,28 +1055,8 @@
         "b2-s",
         "link-inputs"
       ],
-      "files": {
-        "{dir}/build-config.json": {
-          "schema": "armport_sr_c5_build_config_v2",
-          "prelink_dir": "{dir:final-ledger}/sr-c2/prelinked",
-          "boundary_ledger": "{dir:final-ledger}/boundary-ledger.json",
-          "thunk_kit": "{dir:thunks}/kit",
-          "build_id": "{BUILD_ID}",
-          "product_profile": "{PROFILE}",
-          "relative_to": "{repo}",
-          "images": {
-            "$each": "LIBRARIES",
-            "$key": "{each.image_name}",
-            "$item": {
-              "source": "{each.source}",
-              "emit_dir": "{dir:emit}/emission/{each.name}",
-              "srimg": "{dir:final-ledger}/sr-c2/prelinked/{each.image_name}.srimg"
-            }
-          }
-        }
-      },
       "command": [
-        "python3",
+        "{python}",
         "-m",
         "armport",
         "sr",
@@ -1327,7 +1065,29 @@
         "-o",
         "{dir}/c5"
       ],
-      "description": "Joins the translated functions, thunks and runtime tables into one self-contained kit per output library, ready for the Android build."
+      "description": "Joins the translated functions, thunks and runtime tables into one self-contained kit per output library, ready for the Android build.",
+      "extends": "c5-config",
+      "template_vars": {
+        "emission_root": "{dir:emit}/emission"
+      },
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/c5/assembly-summary.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          },
+          {
+            "file": "{dir}/c5/assembly-summary.json",
+            "field": "linux_link",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "native",
@@ -1338,7 +1098,7 @@
         "link-kit"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_native_product.py",
         "--link-kit",
         "{dir:link-kit}/c5/link-kit",
@@ -1364,7 +1124,8 @@
           }
         ]
       },
-      "description": "Adds the host side of every boundary: libc/GL marshalling and the universal JNI surface (every Java native from the APK's DEX, JNI_OnLoad, RegisterNatives and all JNI functions)."
+      "description": "Adds the host side of every boundary: libc/GL marshalling and the universal JNI surface (every Java native from the APK's DEX, JNI_OnLoad, RegisterNatives and all JNI functions).",
+      "optional_group": "baseline-native"
     },
     {
       "id": "android",
@@ -1378,12 +1139,10 @@
         "remote-builder"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_module_android_build.py",
         "--link-kit",
         "{dir:native}/native",
-        "--progress-server",
-        "{PROGRESS}",
         {
           "each": "LIBRARIES",
           "when": "guest_symbols",
@@ -1395,7 +1154,19 @@
         "-o",
         "{dir}/android"
       ],
-      "description": "Compiles and links the ARM64 libraries with the Android NDK on the remote builder, then audits the result. Libraries flagged guest_symbols also get a named-libraries/ copy whose .symtab carries the ARM32 source function names; packaging prefers it."
+      "description": "Compiles and links the ARM64 libraries with the Android NDK on the remote builder, then audits the result. Libraries flagged guest_symbols also get a named-libraries/ copy whose .symtab carries the ARM32 source function names; packaging prefers it.",
+      "optional_group": "baseline-native",
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/android/gate.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "package",
@@ -1409,7 +1180,7 @@
         "remote-builder"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_product_package.py",
         "--build",
         "{dir:android}/android",
@@ -1419,8 +1190,6 @@
         "{APK}",
         "--name",
         "{APP_NAME}",
-        "--progress-server",
-        "{PROGRESS}",
         "-o",
         "{dir}/package"
       ],
@@ -1435,11 +1204,12 @@
           }
         ]
       },
-      "description": "Adds the ARM64 libraries to the original APK unchanged otherwise, signs it on the builder and names its builder path for installation."
+      "description": "Adds the ARM64 libraries to the original APK unchanged otherwise, signs it on the builder and names its builder path for installation.",
+      "optional_group": "baseline-native"
     },
     {
       "id": "opt-construct",
-      "title": "Opt-in construction (two emissions + determinism/size)",
+      "title": "Opt-in first emission",
       "group": "optimization",
       "family": "sr-opt-qualification",
       "after": [
@@ -1450,70 +1220,14 @@
         "prelink"
       ],
       "files": {
-        "{dir}/construction-config.json": {
-          "$merge": [
-            {
-              "prelinked_dir": "{dir:final-ledger}/sr-c2/prelinked",
-              "baseline_emission": "{dir:emit}/emission",
-              "runtime_baseline_emission": "{dir:emit}/emission",
-              "product_profile": "{PROFILE}"
-            },
-            "{QUALIFICATION_SETTINGS}",
-            {
-              "schema": "sr_fp_status_construction_v1",
-              "libraries": {
-                "$each": "LIBRARIES",
-                "$item": {
-                  "name": "{each.name}",
-                  "source": "{each.source}",
-                  "census": "{dir:funnel.{each.key}}/survey/census/instances.jsonl.gz",
-                  "packets": "{dir:funnel.{each.key}}/survey/functions.jsonl.gz",
-                  "executable_ownership": "{dir:funnel.{each.key}}/survey/executable-ownership.json",
-                  "image_base": {
-                    "$int": "{each.base}"
-                  }
-                }
-              },
-              "emissions": [
-                "emission-1",
-                "emission-2"
-              ],
-              "engine_lowering": "{ENGINE_LOWERING}",
-              "fp_status_liveness": "{FP_STATUS_LIVENESS}",
-              "vfp_alignment": "{VFP_ALIGNMENT}",
-              "guest_optimizations": "{GUEST_OPTIMIZATIONS}",
-              "guest_flag_boundary": "{GUEST_FLAG_BOUNDARY}",
-              "guest_optimization_libraries": "{GUEST_OPTIMIZATION_LIBRARIES}",
-              "f_tier": "{dir:a9}/a9/sr-f-tier-exact-pcs.jsonl.gz",
-              "endpoint": "{ENDPOINT}",
-              "progress_through": "campaign",
-              "workers": {
-                "$int": "{EMIT_WORKERS}"
-              },
-              "emission_workers": {
-                "$int": "{EMIT_WORKERS}"
-              },
-              "disk_reserve_gib": 2,
-              "size_gate_libraries": {
-                "$each": "LIBRARIES",
-                "$where": {
-                  "kind": [
-                    "product",
-                    "dependency"
-                  ]
-                },
-                "$item": "{each.name}"
-              }
-            }
-          ]
-        },
         "{dir}/qualification-config.json": {
           "$merge": [
             {
               "prelinked_dir": "{dir:final-ledger}/sr-c2/prelinked",
               "baseline_emission": "{dir:emit}/emission",
               "runtime_baseline_emission": "{dir:emit}/emission",
-              "product_profile": "{PROFILE}"
+              "product_profile": "{PROFILE}",
+              "target_runner_library": "{QUALIFICATION_RUNNER_LIBRARY}"
             },
             "{QUALIFICATION_SETTINGS}",
             {
@@ -1523,9 +1237,9 @@
                 "$item": {
                   "name": "{each.name}",
                   "source": "{each.source}",
-                  "census": "{dir:funnel.{each.key}}/survey/census/instances.jsonl.gz",
-                  "packets": "{dir:funnel.{each.key}}/survey/functions.jsonl.gz",
-                  "executable_ownership": "{dir:funnel.{each.key}}/survey/executable-ownership.json",
+                  "census": "{each.survey}/census/instances.jsonl.gz",
+                  "packets": "{each.survey}/functions.jsonl.gz",
+                  "executable_ownership": "{each.survey}/executable-ownership.json",
                   "image_base": {
                     "$int": "{each.base}"
                   }
@@ -1560,16 +1274,53 @@
                   ]
                 },
                 "$item": "{each.name}"
+              },
+              "cache_root": "{CACHE}",
+              "structural_workers": {
+                "$int": "{OPT_B2_WORKERS}"
               }
             }
           ]
         }
       },
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_fp_status_batching_construct.py",
         "--config",
-        "{dir}/construction-config.json"
+        "{dir}/qualification-config.json",
+        "--first-only"
+      ],
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/first-construction-status.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      },
+      "description": "Translates the product with the selected optimizations and publishes the first emission for structural checks.",
+      "cpu": "{EMIT_WORKERS}"
+    },
+    {
+      "id": "opt-determinism",
+      "title": "Opt-in determinism and size",
+      "group": "optimization",
+      "family": "sr-opt-determinism",
+      "after": [
+        "opt-construct"
+      ],
+      "command": [
+        "{python}",
+        "tools/sr_fp_status_batching_construct.py",
+        "--config",
+        "{dir:opt-construct}/qualification-config.json",
+        "--determinism-only",
+        "{dir}",
+        "--workers",
+        "{OPT_DETERMINISM_WORKERS}"
       ],
       "gate": {
         "json": [
@@ -1582,7 +1333,72 @@
           }
         ]
       },
-      "description": "Translates everything again with the opt-in speedups on, twice, and checks both outputs are identical and within size limits."
+      "description": "Reuses a proof for the exact first emission or independently emits and compares a second copy.",
+      "cpu": "{OPT_DETERMINISM_WORKERS}"
+    },
+    {
+      "id": "opt-link-inputs",
+      "title": "Audit optimized link inputs",
+      "group": "construction",
+      "family": "sr-opt-link-inputs",
+      "after": [
+        "opt-construct",
+        "thunks",
+        "final-ledger"
+      ],
+      "command": [
+        "{python}",
+        "tools/sr_link_inputs_audit.py",
+        "--config",
+        "{dir}/build-config.json",
+        "--output",
+        "{dir}/link-inputs-summary.json"
+      ],
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/link-inputs-summary.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      },
+      "description": "Checks every translated import destination before instruction qualification, reporting all missing targets together.",
+      "extends": "c5-config",
+      "template_vars": {
+        "emission_root": "{dir:opt-construct}/emission-1"
+      }
+    },
+    {
+      "id": "opt-release-precheck",
+      "title": "Check mod release bindings",
+      "family": "sr-opt-release-precheck",
+      "optional_group": "mod-release",
+      "after": [
+        "opt-link-inputs"
+      ],
+      "command": [
+        "{python}",
+        "tools/sr_translation_release.py",
+        "--dry-run",
+        "--module-config",
+        "{dir:opt-link-inputs}/build-config.json",
+        "--output",
+        "{dir}/release-precheck"
+      ],
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/release-precheck/bindings-summary.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "opt-b2",
@@ -1593,26 +1409,13 @@
       "after": [
         "opt-construct"
       ],
-      "command": [
-        "python3",
-        "tools/sr_fp_status_qualify.py",
-        "--config",
-        "{dir}/qualification-config.json",
-        "--gate",
-        "b2-{item.name}"
-      ],
-      "gate": {
-        "json": [
-          {
-            "file": "{dir}/gates/b2-{item.name}.json",
-            "field": "decision",
-            "in": [
-              "PASS"
-            ]
-          }
-        ]
-      },
-      "description": "Structural check of the optimized translation of {item.name} against the original."
+      "description": "Structural check of the optimized translation of {item.name} against the original.",
+      "cpu": "{OPT_B2_WORKERS}",
+      "keep_owner_on_retry": true,
+      "extends": "opt-static-gate",
+      "template_vars": {
+        "opt_gate": "b2-{item.name}"
+      }
     },
     {
       "id": "opt-affected-plan",
@@ -1623,26 +1426,12 @@
         "opt-construct",
         "opt-b2"
       ],
-      "command": [
-        "python3",
-        "tools/sr_fp_status_qualify.py",
-        "--config",
-        "{dir}/qualification-config.json",
-        "--gate",
-        "affected-plan"
-      ],
-      "gate": {
-        "json": [
-          {
-            "file": "{dir}/gates/affected-plan.json",
-            "field": "decision",
-            "in": [
-              "PASS"
-            ]
-          }
-        ]
-      },
-      "description": "Lists every function whose translation changed versus the baseline; all of them are tested in the campaign."
+      "description": "Lists every function whose translation changed versus the baseline; all of them are tested in the campaign.",
+      "keep_owner_on_retry": true,
+      "extends": "opt-static-gate",
+      "template_vars": {
+        "opt_gate": "affected-plan"
+      }
     },
     {
       "id": "opt-static-admission",
@@ -1653,26 +1442,12 @@
         "opt-construct",
         "opt-affected-plan"
       ],
-      "command": [
-        "python3",
-        "tools/sr_fp_status_qualify.py",
-        "--config",
-        "{dir}/qualification-config.json",
-        "--gate",
-        "static-admission"
-      ],
-      "gate": {
-        "json": [
-          {
-            "file": "{dir}/gates/static-admission.json",
-            "field": "decision",
-            "in": [
-              "PASS"
-            ]
-          }
-        ]
-      },
-      "description": "Checks the changed instructions are statically admitted and freezes the 300-function canary sample."
+      "description": "Checks the changed instructions are statically admitted and freezes the 300-function canary sample.",
+      "keep_owner_on_retry": true,
+      "extends": "opt-static-gate",
+      "template_vars": {
+        "opt_gate": "static-admission"
+      }
     },
     {
       "id": "opt-target",
@@ -1682,28 +1457,16 @@
       "dir_of": "opt-construct",
       "after": [
         "opt-construct",
-        "opt-static-admission"
+        "opt-static-admission",
+        "opt-link-inputs",
+        "opt-release-precheck"
       ],
-      "command": [
-        "python3",
-        "tools/sr_fp_status_qualify.py",
-        "--config",
-        "{dir}/qualification-config.json",
-        "--gate",
-        "target-{item.name}"
-      ],
-      "gate": {
-        "json": [
-          {
-            "file": "{dir}/gates/target-{item.name}.json",
-            "field": "decision",
-            "in": [
-              "PASS"
-            ]
-          }
-        ]
-      },
-      "description": "Links the optimized {item.name} functions into the local ARM64 test image."
+      "description": "Links the optimized {item.name} functions into the local ARM64 test image.",
+      "keep_owner_on_retry": true,
+      "extends": "opt-qualified-gate",
+      "template_vars": {
+        "opt_gate": "target-{item.name}"
+      }
     },
     {
       "id": "opt-coverage",
@@ -1715,26 +1478,12 @@
         "opt-construct",
         "opt-target.{item.key}"
       ],
-      "command": [
-        "python3",
-        "tools/sr_fp_status_qualify.py",
-        "--config",
-        "{dir}/qualification-config.json",
-        "--gate",
-        "coverage-{item.name}"
-      ],
-      "gate": {
-        "json": [
-          {
-            "file": "{dir}/gates/coverage-{item.name}.json",
-            "field": "decision",
-            "in": [
-              "PASS"
-            ]
-          }
-        ]
-      },
-      "description": "Builds the coverage-instrumented image of {item.name} used to pick test inputs."
+      "description": "Builds the coverage-instrumented image of {item.name} used to pick test inputs.",
+      "keep_owner_on_retry": true,
+      "extends": "opt-qualified-gate",
+      "template_vars": {
+        "opt_gate": "coverage-{item.name}"
+      }
     },
     {
       "id": "opt-canary-forward",
@@ -1748,26 +1497,12 @@
       "resources": [
         "device:{ENDPOINT}"
       ],
-      "command": [
-        "python3",
-        "tools/sr_fp_status_qualify.py",
-        "--config",
-        "{dir}/qualification-config.json",
-        "--gate",
-        "canary-forward"
-      ],
-      "gate": {
-        "json": [
-          {
-            "file": "{dir}/gates/canary-forward.json",
-            "field": "decision",
-            "in": [
-              "PASS"
-            ]
-          }
-        ]
-      },
-      "description": "Runs the 300-function canary sample on the phone (original) and here (translated); every result must match."
+      "description": "Runs the 300-function canary sample on the phone (original) and here (translated); every result must match.",
+      "keep_owner_on_retry": true,
+      "extends": "opt-qualified-gate",
+      "template_vars": {
+        "opt_gate": "canary-forward"
+      }
     },
     {
       "id": "opt-canary-forward-gate",
@@ -1778,26 +1513,12 @@
         "opt-construct",
         "opt-canary-forward"
       ],
-      "command": [
-        "python3",
-        "tools/sr_fp_status_qualify.py",
-        "--config",
-        "{dir}/qualification-config.json",
-        "--gate",
-        "canary-forward-gate"
-      ],
-      "gate": {
-        "json": [
-          {
-            "file": "{dir}/gates/canary-forward-gate.json",
-            "field": "decision",
-            "in": [
-              "PASS"
-            ]
-          }
-        ]
-      },
-      "description": "Validates the complete canary forward evidence."
+      "description": "Validates the complete canary forward evidence.",
+      "keep_owner_on_retry": true,
+      "extends": "opt-qualified-gate",
+      "template_vars": {
+        "opt_gate": "canary-forward-gate"
+      }
     },
     {
       "id": "opt-canary-replay",
@@ -1811,26 +1532,12 @@
       "resources": [
         "device:{ENDPOINT}"
       ],
-      "command": [
-        "python3",
-        "tools/sr_fp_status_qualify.py",
-        "--config",
-        "{dir}/qualification-config.json",
-        "--gate",
-        "canary-replay"
-      ],
-      "gate": {
-        "json": [
-          {
-            "file": "{dir}/gates/canary-replay.json",
-            "field": "decision",
-            "in": [
-              "PASS"
-            ]
-          }
-        ]
-      },
-      "description": "Runs the 300-function canary sample again from scratch, independently."
+      "description": "Runs the 300-function canary sample again from scratch, independently.",
+      "keep_owner_on_retry": true,
+      "extends": "opt-qualified-gate",
+      "template_vars": {
+        "opt_gate": "canary-replay"
+      }
     },
     {
       "id": "opt-canary-replay-gate",
@@ -1841,26 +1548,12 @@
         "opt-construct",
         "opt-canary-replay"
       ],
-      "command": [
-        "python3",
-        "tools/sr_fp_status_qualify.py",
-        "--config",
-        "{dir}/qualification-config.json",
-        "--gate",
-        "canary-replay-gate"
-      ],
-      "gate": {
-        "json": [
-          {
-            "file": "{dir}/gates/canary-replay-gate.json",
-            "field": "decision",
-            "in": [
-              "PASS"
-            ]
-          }
-        ]
-      },
-      "description": "The replay must reproduce the forward evidence exactly."
+      "description": "The replay must reproduce the forward evidence exactly.",
+      "keep_owner_on_retry": true,
+      "extends": "opt-qualified-gate",
+      "template_vars": {
+        "opt_gate": "canary-replay-gate"
+      }
     },
     {
       "id": "opt-campaign-forward",
@@ -1874,26 +1567,12 @@
       "resources": [
         "device:{ENDPOINT}"
       ],
-      "command": [
-        "python3",
-        "tools/sr_fp_status_qualify.py",
-        "--config",
-        "{dir}/qualification-config.json",
-        "--gate",
-        "campaign-forward"
-      ],
-      "gate": {
-        "json": [
-          {
-            "file": "{dir}/gates/campaign-forward.json",
-            "field": "decision",
-            "in": [
-              "PASS"
-            ]
-          }
-        ]
-      },
-      "description": "Runs every changed function on the phone (original) and here (translated); every result must match."
+      "description": "Runs every changed function on the phone (original) and here (translated); every result must match.",
+      "keep_owner_on_retry": true,
+      "extends": "opt-qualified-gate",
+      "template_vars": {
+        "opt_gate": "campaign-forward"
+      }
     },
     {
       "id": "opt-campaign-forward-gate",
@@ -1904,26 +1583,12 @@
         "opt-construct",
         "opt-campaign-forward"
       ],
-      "command": [
-        "python3",
-        "tools/sr_fp_status_qualify.py",
-        "--config",
-        "{dir}/qualification-config.json",
-        "--gate",
-        "campaign-forward-gate"
-      ],
-      "gate": {
-        "json": [
-          {
-            "file": "{dir}/gates/campaign-forward-gate.json",
-            "field": "decision",
-            "in": [
-              "PASS"
-            ]
-          }
-        ]
-      },
-      "description": "Validates the complete campaign forward evidence."
+      "description": "Validates the complete campaign forward evidence.",
+      "keep_owner_on_retry": true,
+      "extends": "opt-qualified-gate",
+      "template_vars": {
+        "opt_gate": "campaign-forward-gate"
+      }
     },
     {
       "id": "opt-campaign-replay",
@@ -1937,26 +1602,12 @@
       "resources": [
         "device:{ENDPOINT}"
       ],
-      "command": [
-        "python3",
-        "tools/sr_fp_status_qualify.py",
-        "--config",
-        "{dir}/qualification-config.json",
-        "--gate",
-        "campaign-replay"
-      ],
-      "gate": {
-        "json": [
-          {
-            "file": "{dir}/gates/campaign-replay.json",
-            "field": "decision",
-            "in": [
-              "PASS"
-            ]
-          }
-        ]
-      },
-      "description": "Runs every changed function again from scratch, independently."
+      "description": "Runs every changed function again from scratch, independently.",
+      "keep_owner_on_retry": true,
+      "extends": "opt-qualified-gate",
+      "template_vars": {
+        "opt_gate": "campaign-replay"
+      }
     },
     {
       "id": "opt-campaign-replay-gate",
@@ -1967,26 +1618,12 @@
         "opt-construct",
         "opt-campaign-replay"
       ],
-      "command": [
-        "python3",
-        "tools/sr_fp_status_qualify.py",
-        "--config",
-        "{dir}/qualification-config.json",
-        "--gate",
-        "campaign-replay-gate"
-      ],
-      "gate": {
-        "json": [
-          {
-            "file": "{dir}/gates/campaign-replay-gate.json",
-            "field": "decision",
-            "in": [
-              "PASS"
-            ]
-          }
-        ]
-      },
-      "description": "The replay must reproduce the forward evidence exactly."
+      "description": "The replay must reproduce the forward evidence exactly.",
+      "keep_owner_on_retry": true,
+      "extends": "opt-qualified-gate",
+      "template_vars": {
+        "opt_gate": "campaign-replay-gate"
+      }
     },
     {
       "id": "opt-qualify",
@@ -1998,12 +1635,15 @@
         "opt-campaign-replay-gate"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_fp_status_qualify.py",
         "--config",
         "{dir}/qualification-config.json",
         "--through",
-        "campaign"
+        "campaign",
+        "--construction-proof",
+        "{dir:opt-determinism}/construction-status.json",
+        "--finalize"
       ],
       "gate": {
         "json": [
@@ -2016,7 +1656,8 @@
           }
         ]
       },
-      "description": "Confirms every qualification gate passed and records the final verdict."
+      "description": "Confirms every qualification gate passed and records the final verdict.",
+      "keep_owner_on_retry": true
     },
     {
       "id": "build-check",
@@ -2028,12 +1669,25 @@
         "opt-qualify"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/check_arm64_build_qualification.py",
         "--run",
-        "{dir}"
+        "{dir}",
+        "--gate-output",
+        "{dir}/build-check.json"
       ],
-      "description": "Final check that qualification passed completely and the translator hasn't changed since. Only then may an APK be built."
+      "description": "Final check that qualification passed completely and the translator hasn't changed since. Only then may an APK be built.",
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/build-check.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "opt-link-kit",
@@ -2042,40 +1696,43 @@
       "after": [
         "build-check",
         "thunks",
-        "final-ledger"
+        "final-ledger",
+        "opt-link-inputs"
       ],
-      "files": {
-        "{dir}/build-config.json": {
-          "schema": "armport_sr_c5_build_config_v2",
-          "prelink_dir": "{dir:final-ledger}/sr-c2/prelinked",
-          "boundary_ledger": "{dir:final-ledger}/boundary-ledger.json",
-          "thunk_kit": "{dir:thunks}/kit",
-          "build_id": "{BUILD_ID}",
-          "product_profile": "{PROFILE}",
-          "relative_to": "{repo}",
-          "images": {
-            "$each": "LIBRARIES",
-            "$key": "{each.image_name}",
-            "$item": {
-              "source": "{each.source}",
-              "emit_dir": "{dir:opt-construct}/emission-1/{each.name}",
-              "srimg": "{dir:final-ledger}/sr-c2/prelinked/{each.image_name}.srimg"
-            }
-          }
-        }
-      },
       "command": [
-        "python3",
+        "{python}",
         "-m",
         "armport",
         "sr",
         "build",
-        "{dir}/build-config.json",
+        "{dir:opt-link-inputs}/build-config.json",
         "-o",
         "{dir}/c5"
       ],
       "description": "Links the qualified optimized translation (opt-construct emission-1) into the link kit.",
-      "group": "release"
+      "group": "release",
+      "extends": "c5-config",
+      "template_vars": {
+        "emission_root": "{dir:opt-construct}/emission-1"
+      },
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/c5/assembly-summary.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          },
+          {
+            "file": "{dir}/c5/assembly-summary.json",
+            "field": "linux_link",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "opt-release-check",
@@ -2086,7 +1743,7 @@
         "opt-link-kit"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_release_emission_check.py",
         "--build-config",
         "{dir}/build-config.json",
@@ -2099,7 +1756,9 @@
         "--range-optimizer",
         "v2",
         "-o",
-        "{dir}/release-check.json"
+        "{dir}/release-check.json",
+        "--construction-proof",
+        "{dir:opt-determinism}/construction-status.json"
       ],
       "gate": {
         "json": [
@@ -2123,7 +1782,7 @@
         "opt-release-check"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_native_product.py",
         "--link-kit",
         "{dir:opt-link-kit}/c5/link-kit",
@@ -2165,12 +1824,10 @@
         "remote-builder"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_module_android_build.py",
         "--link-kit",
         "{dir:opt-native}/native",
-        "--progress-server",
-        "{PROGRESS}",
         {
           "each": "LIBRARIES",
           "when": "guest_symbols",
@@ -2182,7 +1839,19 @@
         "-o",
         "{dir}/android"
       ],
-      "description": "Builds and audits the optimized ARM64 libraries on the remote NDK builder."
+      "description": "Builds and audits the optimized ARM64 libraries on the remote NDK builder.",
+      "optional_group": "optimized-native",
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/android/gate.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      }
     },
     {
       "id": "opt-package",
@@ -2196,7 +1865,7 @@
         "remote-builder"
       ],
       "command": [
-        "python3",
+        "{python}",
         "tools/sr_product_package.py",
         "--build",
         "{dir:opt-android}/android",
@@ -2206,8 +1875,6 @@
         "{APK}",
         "--name",
         "{APP_NAME}",
-        "--progress-server",
-        "{PROGRESS}",
         "-o",
         "{dir}/package"
       ],
@@ -2222,7 +1889,443 @@
           }
         ]
       },
-      "description": "Packages the optimized libraries into the original APK on the builder (path only, never copied)."
+      "description": "Packages the optimized libraries into the original APK on the builder (path only, never copied).",
+      "optional_group": "optimized-native"
+    },
+    {
+      "after": [
+        "opt-native"
+      ],
+      "command": [
+        "{python}",
+        "tools/sr_launcher_integrate.py",
+        "--kit",
+        "{dir:opt-native}/native",
+        "--output",
+        "{dir}/launcher-kit",
+        "--stage-worker"
+      ],
+      "description": "Makes libmodlauncher.so the runtime owner of the qualified native kit and stages it on the builder.",
+      "family": "sr-mod-release",
+      "group": "release",
+      "id": "mod-launcher-kit",
+      "resources": [
+        "remote-builder"
+      ],
+      "title": "Launcher kit integration",
+      "optional_group": "mod-release"
+    },
+    {
+      "after": [
+        "mod-launcher-kit"
+      ],
+      "command": [
+        "{python}",
+        "tools/sr_launcher_candidate_link.py",
+        "--kit",
+        "{dir}/launcher-kit",
+        "--output",
+        "{dir}/candidate-linked"
+      ],
+      "description": "Links the translated libraries against the staged launcher kit and audits ownership and translated text.",
+      "dir_of": "mod-launcher-kit",
+      "group": "release",
+      "id": "mod-candidate-link",
+      "resources": [
+        "remote-builder"
+      ],
+      "title": "Candidate native link",
+      "optional_group": "mod-release"
+    },
+    {
+      "after": [
+        "mod-launcher-kit",
+        "mod-candidate-link",
+        "opt-link-kit",
+        "opt-qualify"
+      ],
+      "command": [
+        "{python}",
+        "tools/sr_translation_release.py",
+        "--module-config",
+        "{dir:opt-link-kit}/build-config.json",
+        "--qualification-gate",
+        "{dir:opt-construct}/campaign-replay-gate.json",
+        {
+          "args": [
+            "--library",
+            "{each.name}:{dir:funnel.{each.key}}/survey/functions.jsonl.gz:{dir:opt-construct}/emission-1/{each.name}"
+          ],
+          "each": "LIBRARIES"
+        },
+        "--kit",
+        "{dir}/launcher-kit",
+        "--linked",
+        "{dir}/candidate-linked",
+        "--output",
+        "{dir}/translation-release"
+      ],
+      "description": "Revalidates the qualification and binds the linked libraries with their hook, import and instruction maps.",
+      "dir_of": "mod-launcher-kit",
+      "gate": {
+        "json": [
+          {
+            "field": "decision",
+            "file": "{dir}/translation-release/translation-release.json",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      },
+      "group": "release",
+      "id": "mod-translation-release",
+      "title": "Qualified translation binding",
+      "optional_group": "mod-release"
+    },
+    {
+      "after": [
+        "mod-launcher-kit",
+        "mod-translation-release"
+      ],
+      "command": [
+        "env",
+        "ARM64_BASE_RELEASE={dir}/translation-release",
+        "{python}",
+        "{MOD_STARTER}/tools/arm64-full-rebuild.py"
+      ],
+      "description": "The starter's --fullrebuild64 step: rebuilds current mods, relinks libmodlauncher against this release and publishes the ARM64 inputs.",
+      "dir_of": "mod-launcher-kit",
+      "group": "release",
+      "id": "mod-native-refresh",
+      "resources": [
+        "remote-builder"
+      ],
+      "title": "Current mods + native inputs",
+      "optional_group": "mod-release"
+    },
+    {
+      "after": [
+        "mod-launcher-kit",
+        "mod-native-refresh"
+      ],
+      "command": [
+        "env",
+        "CHIHUAI_CMAKE={CHIHUAI_BUILD}/tools/bin/cmake",
+        "CHIHUAI_NINJA={CHIHUAI_BUILD}/tools/bin/ninja",
+        "bash",
+        "{MOD_STARTER}/ai/build-chihuai.sh"
+      ],
+      "description": "Builds the AI mod libraries into the published ARM64 inputs.",
+      "dir_of": "mod-launcher-kit",
+      "group": "release",
+      "id": "mod-ai",
+      "resources": [
+        "remote-builder"
+      ],
+      "title": "AI libraries",
+      "optional_group": "mod-release"
+    },
+    {
+      "after": [
+        "mod-launcher-kit",
+        "mod-ai",
+        "build-check"
+      ],
+      "command": [
+        "env",
+        "ARMPORT_QUALIFICATION_RUN={dir:opt-construct}",
+        "{python}",
+        "tools/sr_apk_current_frontend.py",
+        "--output",
+        "{dir}/current-frontend",
+        "--thread-booster"
+      ],
+      "description": "Official remote-build.sh --arm64 --debug from the current frontend sources (qualification-gated).",
+      "dir_of": "mod-launcher-kit",
+      "gate": {
+        "json": [
+          {
+            "field": "decision",
+            "file": "{dir}/current-frontend/build-receipt.json",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      },
+      "group": "release",
+      "id": "mod-frontend-apk",
+      "resources": [
+        "remote-builder"
+      ],
+      "title": "Current frontend APK",
+      "optional_group": "mod-release"
+    },
+    {
+      "after": [
+        "mod-launcher-kit",
+        "mod-frontend-apk"
+      ],
+      "command": [
+        "{python}",
+        "tools/sr_mod_apk_audit.py",
+        "--frontend",
+        "{dir}/current-frontend",
+        "--output",
+        "{dir}/mod-apk-audit.json"
+      ],
+      "description": "Payload equals the published inputs; 16 KiB alignment and signature verified. Names the builder APK path.",
+      "dir_of": "mod-launcher-kit",
+      "gate": {
+        "json": [
+          {
+            "field": "decision",
+            "file": "{dir}/mod-apk-audit.json",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      },
+      "group": "release",
+      "id": "mod-apk-audit",
+      "resources": [
+        "remote-builder"
+      ],
+      "title": "APK payload, alignment and signature",
+      "optional_group": "mod-release"
     }
-  ]
+  ],
+  "templates": {
+    "c5-config": {
+      "files": {
+        "{dir}/build-config.json": {
+          "schema": "armport_sr_c5_build_config_v2",
+          "prelink_dir": "{dir:final-ledger}/sr-c2/prelinked",
+          "boundary_ledger": "{dir:final-ledger}/boundary-ledger.json",
+          "thunk_kit": "{dir:thunks}/kit",
+          "build_id": "{BUILD_ID}",
+          "product_profile": "{PROFILE}",
+          "relative_to": "{repo}",
+          "images": {
+            "$each": "LIBRARIES",
+            "$key": "{each.image_name}",
+            "$item": {
+              "source": "{each.source}",
+              "emit_dir": "{emission_root}/{each.name}",
+              "srimg": "{dir:final-ledger}/sr-c2/prelinked/{each.image_name}.srimg"
+            }
+          }
+        }
+      }
+    },
+    "opt-static-gate": {
+      "command": [
+        "{python}",
+        "tools/sr_fp_status_qualify.py",
+        "--config",
+        "{dir}/qualification-config.json",
+        "--gate",
+        "{opt_gate}"
+      ],
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/gates/{opt_gate}.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      }
+    },
+    "opt-qualified-gate": {
+      "command": [
+        "{python}",
+        "tools/sr_fp_status_qualify.py",
+        "--config",
+        "{dir}/qualification-config.json",
+        "--gate",
+        "{opt_gate}",
+        "--construction-proof",
+        "{dir:opt-determinism}/construction-status.json"
+      ],
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/gates/{opt_gate}.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      }
+    },
+    "instruction-integer": {
+      "command": [
+        "{python}",
+        "{instruction_script}",
+        {
+          "each": "QUALIFICATION_BASELINE_CENSUSES",
+          "args": [
+            "--baseline-census",
+            "{each.path}"
+          ]
+        },
+        "--endpoint",
+        "{ENDPOINT}",
+        "--auth-token-env",
+        "ARMPORT_TOKEN",
+        {
+          "each": "LIBRARIES",
+          "args": [
+            "--census",
+            "{each.survey}/census/instances.jsonl.gz"
+          ]
+        },
+        {
+          "each": "LIBRARIES",
+          "when": "link_base",
+          "args": [
+            "--link-base",
+            "{each.name}={each.link_base}"
+          ]
+        },
+        "--cache",
+        "{CACHE}",
+        {
+          "each": "RANGE_OPTIMIZER",
+          "args": [
+            "--range-optimizer",
+            "{each.version}",
+            "--cache-read-policy",
+            "reuse"
+          ]
+        },
+        "--output-dir",
+        "{dir}/{instruction_phase}",
+        "--phase",
+        "{instruction_phase}"
+      ],
+      "resources": [
+        "device:{ENDPOINT}"
+      ]
+    },
+    "instruction-data": {
+      "command": [
+        "{python}",
+        "{instruction_script}",
+        {
+          "each": "QUALIFICATION_BASELINE_CENSUSES",
+          "args": [
+            "--baseline-census",
+            "{each.path}"
+          ]
+        },
+        "--endpoint",
+        "{ENDPOINT}",
+        "--auth-token-env",
+        "ARMPORT_TOKEN",
+        {
+          "each": "LIBRARIES",
+          "args": [
+            "--census",
+            "{each.survey}/census/instances.jsonl.gz"
+          ]
+        },
+        {
+          "each": "LIBRARIES",
+          "args": [
+            "--image",
+            "{each.name}={each.source}"
+          ]
+        },
+        {
+          "each": "LIBRARIES",
+          "when": "link_base",
+          "args": [
+            "--link-base",
+            "{each.name}={each.link_base}"
+          ]
+        },
+        "--cache",
+        "{CACHE}",
+        {
+          "each": "RANGE_OPTIMIZER",
+          "args": [
+            "--range-optimizer",
+            "{each.version}",
+            "--cache-read-policy",
+            "reuse"
+          ]
+        },
+        "--output-dir",
+        "{dir}/{instruction_phase}",
+        "--phase",
+        "{instruction_phase}"
+      ],
+      "resources": [
+        "device:{ENDPOINT}"
+      ]
+    },
+    "instruction-control": {
+      "command": [
+        "{python}",
+        "{instruction_script}",
+        "--endpoint",
+        "{ENDPOINT}",
+        "--auth-token-env",
+        "ARMPORT_TOKEN",
+        {
+          "each": "LIBRARIES",
+          "args": [
+            "--census",
+            "{each.survey}/census/instances.jsonl.gz"
+          ]
+        },
+        {
+          "each": "LIBRARIES",
+          "args": [
+            "--image",
+            "{each.name}={each.source}"
+          ]
+        },
+        {
+          "each": "LIBRARIES",
+          "when": "link_base",
+          "args": [
+            "--link-base",
+            "{each.name}={each.link_base}"
+          ]
+        },
+        {
+          "each": "CONTROL_BASELINE_CENSUSES",
+          "args": [
+            "--baseline-census",
+            "{each.path}"
+          ]
+        },
+        "--cache",
+        "{CACHE}",
+        "--output-dir",
+        "{dir}/{instruction_phase}",
+        "--phase",
+        "{instruction_phase}"
+      ],
+      "resources": [
+        "device:{ENDPOINT}"
+      ]
+    }
+  },
+  "disabled_groups": [
+    "mod-release"
+  ],
+  "record_defaults": {
+    "LIBRARIES": {
+      "survey": "{dir:funnel.{item.key}}/survey"
+    }
+  }
 }

@@ -7,20 +7,20 @@ import hashlib
 import json
 import re
 import struct
-import time
-import urllib.error
-import urllib.request
+import http.client
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
 from .errors import InputError
+from .sr_http_transport import run_inline_job
 from .io import read_json, stable_digest
+from .sr_product import bundled_product_libraries
 
 
 SR_LOADER_PROFILE: Final = "a32_loader_dump_v1"
 SR_LOADER_ABI_VERSION: Final = 1
-SR_LOADER_SEMANTICS_VERSION: Final = 2
+SR_LOADER_SEMANTICS_VERSION: Final = 3
 SR_LOADER_HTTP_MAX_RESPONSE_BYTES: Final = 8 * 1024 * 1024
 SR_LOADER_MAX_OUTPUT_BYTES: Final = (SR_LOADER_HTTP_MAX_RESPONSE_BYTES - 16 * 1024) // 2
 SR_LOADER_INPUT_MAGIC: Final = 0x31444C53
@@ -29,13 +29,15 @@ SR_LOADER_OK: Final = 0
 SR_LOADER_IN_RELRO: Final = 1 << 0
 SR_LOADER_EXPECTED_MATCH: Final = 1 << 1
 SR_LOADER_DLSYM_FOUND: Final = 1 << 2
-SR_LOADER_DLSYM_MATCH: Final = 1 << 3
+# Kept solely to decode retained v2 results. It never proves a match.
+_SR_LOADER_LEGACY_DLSYM_MATCH: Final = 1 << 3
 SR_LOADER_DLADDR_FOUND: Final = 1 << 4
 SR_LOADER_DLADDR_SYMBOL_MATCH: Final = 1 << 5
 SR_LOADER_CONSTRUCTOR_WRITE: Final = 1 << 6
 SR_LOADER_WEAK_ABSENT: Final = 1 << 7
 SR_LOADER_EXTERNAL_PROVIDER: Final = 0xFFFF_FFFF
-SR_LOADER_IMAGE_NAMES: Final = ("libfmodex.so", "libMBExpMobile.so")
+# The v1 oracle wire format names the bundled product's images in link order.
+SR_LOADER_IMAGE_NAMES: Final = bundled_product_libraries()
 SR_LOADER_STATUS_NAMES: Final = {
     0: "OK",
     1: "INPUT_INVALID",
@@ -231,7 +233,7 @@ def parse_loader_output(raw: bytes) -> LoaderOracleResult:
         key = (result.image_index, result.target_rva)
         known_flags = (
             SR_LOADER_IN_RELRO | SR_LOADER_EXPECTED_MATCH | SR_LOADER_DLSYM_FOUND
-            | SR_LOADER_DLSYM_MATCH | SR_LOADER_DLADDR_FOUND
+            | _SR_LOADER_LEGACY_DLSYM_MATCH | SR_LOADER_DLADDR_FOUND
             | SR_LOADER_DLADDR_SYMBOL_MATCH | SR_LOADER_CONSTRUCTOR_WRITE
             | SR_LOADER_WEAK_ABSENT
         )
@@ -261,7 +263,7 @@ def parse_loader_output(raw: bytes) -> LoaderOracleResult:
                 and result.expected_word != 0
             or bool(result.resolution_flags & SR_LOADER_WEAK_ABSENT)
                 and bool(result.resolution_flags & SR_LOADER_DLSYM_FOUND)
-            or bool(result.resolution_flags & SR_LOADER_DLSYM_MATCH)
+            or bool(result.resolution_flags & _SR_LOADER_LEGACY_DLSYM_MATCH)
                 and not bool(result.resolution_flags & SR_LOADER_DLSYM_FOUND)
             or bool(result.resolution_flags & SR_LOADER_DLADDR_SYMBOL_MATCH)
                 and not bool(result.resolution_flags & SR_LOADER_DLADDR_FOUND)
@@ -424,7 +426,8 @@ def compare_loader_result(
             # remains a hard mismatch.
             if (
                 relocation.resolution_flags & SR_LOADER_DLSYM_FOUND
-                and relocation.resolution_flags & SR_LOADER_DLSYM_MATCH
+                and relocation.resolution_flags & SR_LOADER_EXPECTED_MATCH
+                and relocation.loaded_word == relocation.expected_word
             ):
                 normalized = audit_word
                 counts[name]["external_g2g_substitutions"] += 1
@@ -512,9 +515,10 @@ class SrLoaderHttpClient:
     def __init__(self, endpoint: str, token: str):
         if not endpoint or not token:
             raise InputError("SR_LOADER_CLIENT: endpoint and token are required")
-        from .sr_http_transport import worker_endpoint
+        from .sr_http_transport import WorkerHttpTransport, WorkerJobClient, worker_endpoint
         self.endpoint = worker_endpoint(endpoint)
         self.token = token
+        self._job_client = WorkerJobClient(self.endpoint, token, transport=WorkerHttpTransport(self.endpoint))
         self.capabilities = self._request("GET", "/v1/sr-loader/capabilities")
         limits = self.capabilities.get("limits")
         if (
@@ -569,67 +573,16 @@ class SrLoaderHttpClient:
             "run_label": run_label,
         }
         body["request_identity"] = stable_digest(body)
-        submission = self._request("POST", "/v1/sr-loader/jobs", body)
-        job_id = submission.get("job_id")
-        if submission.get("request_identity") != body["request_identity"] or not isinstance(
-            job_id, str,
-        ):
-            raise InputError("SR_LOADER_CLIENT: job submission binding is invalid")
-        terminal = self._request(
-            "POST", f"/v1/sr-loader/jobs/{job_id}/wait", {"timeout_ms": wall + 5000},
-            timeout=(wall + 15_000) / 1000,
-        )
-        if (
-            terminal.get("request_identity") != body["request_identity"]
-            or terminal.get("job_id") != job_id
-            or terminal.get("status") != "completed"
-            or not isinstance(terminal.get("output_hex"), str)
-        ):
-            raise InputError(
-                f"SR_LOADER_CLIENT: job did not complete: "
-                f"{terminal.get('reason_code', 'LOADER_JOB_FAILED')}",
-            )
-        try:
-            raw = bytes.fromhex(terminal["output_hex"])
-        except ValueError as failure:
-            raise InputError("SR_LOADER_CLIENT: result encoding is invalid") from failure
-        if terminal.get("output_bytes") != len(raw):
-            raise InputError("SR_LOADER_CLIENT: result size binding is invalid")
+        raw = run_inline_job(self._request, "loader", body, label="SR_LOADER_CLIENT")
         return parse_loader_output(raw)
 
     def _request(
         self, method: str, path: str, value: object | None = None, *, timeout: float = 20.0,
     ) -> dict[str, object]:
-        data = None if value is None else json.dumps(
-            value, ensure_ascii=True, sort_keys=True, separators=(",", ":"),
-        ).encode("ascii")
-        request = urllib.request.Request(
-            self.endpoint + path, data=data, method=method,
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": "application/json",
-                "Content-Length": str(len(data or b"")),
-            },
+        return self._job_client.recovery().replay(
+            lambda: self._job_client.request_json(
+                method, path, value, label="SR_LOADER_CLIENT", timeout=timeout,
+                limit=SR_LOADER_HTTP_MAX_RESPONSE_BYTES,
+            ),
+            (OSError, http.client.HTTPException),
         )
-        started = time.monotonic()
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                raw = response.read(SR_LOADER_HTTP_MAX_RESPONSE_BYTES + 1)
-        except urllib.error.HTTPError as failure:
-            detail = failure.read().decode("utf-8", "replace")[:240]
-            raise InputError(
-                f"SR_LOADER_CLIENT: {method} {path} failed with HTTP {failure.code}: {detail}",
-            ) from failure
-        except (urllib.error.URLError, TimeoutError) as failure:
-            raise InputError(
-                f"SR_LOADER_CLIENT: transport failed after {time.monotonic() - started:.3f}s",
-            ) from failure
-        if len(raw) > SR_LOADER_HTTP_MAX_RESPONSE_BYTES:
-            raise InputError("SR_LOADER_CLIENT: response exceeds the transport limit")
-        try:
-            result = json.loads(raw)
-        except (UnicodeDecodeError, json.JSONDecodeError) as failure:
-            raise InputError("SR_LOADER_CLIENT: response is not JSON") from failure
-        if not isinstance(result, dict):
-            raise InputError("SR_LOADER_CLIENT: response is not an object")
-        return result

@@ -82,3 +82,33 @@ def combine_lane_copies(lines, start):
             return end-start, (instruction,), rule
         return end-start, lines[start:end], None
     return None
+
+
+def coalesce_vector_copies(lines):
+    """Copy complete Q values once, including interleaved load/store shuffles.
+
+    Only adjacent, naturally ordered copies with identical source/destination
+    registers qualify. No access, flag update or partial guest value moves
+    across another operation. Unaligned D lists and partial lane lists retain
+    their exact copies.
+    """
+    pattern = re.compile(r'mov v(\d+)\.([sd])\[(\d+)\], v(\d+)\.\2\[(\d+)\]$')
+    output, index, groups = [], 0, 0
+    while index < len(lines):
+        first = pattern.fullmatch(lines[index])
+        width = (4 if first[2] == 's' else 2) if first else 0
+        group = [pattern.fullmatch(line) for line in lines[index:index+width]] if width else []
+        if (first is not None and len(group) == width
+                and 0 <= int(first[1]) < 32 and 0 <= int(first[4]) < 32
+                and all(item is not None and item[1] == first[1]
+                        and item[2] == first[2] and item[4] == first[4]
+                        and int(item[3]) == lane and int(item[5]) == lane
+                        for lane, item in enumerate(group))):
+            if first[1] != first[4]:
+                output.append(f'mov v{first[1]}.16b, v{first[4]}.16b')
+            index += width
+            groups += 1
+        else:
+            output.append(lines[index])
+            index += 1
+    return tuple(output), groups

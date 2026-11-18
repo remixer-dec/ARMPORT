@@ -12,13 +12,28 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 from elftools.elf.sections import SymbolTableSection
 
-from .extract import _collect_plt_symbols
+from .extract_elf import collect_plt_symbols
 from .sr_import_veneers import prove_import_veneer
 from .sr_module import SR_RUNTIME_ABI_VERSION, SR_DISPATCH_TRAMPOLINE, SR_ISA_ARM
 from .sr_patch import _Elf
 
 
 def import_call_rows(plts, *, library, guest_base, contents, bindings, trampolines, symbols, dispatch):
+    rows = []
+    for source, item in source_imports(plts, library=library, guest_base=guest_base,
+                                        contents=contents, bindings=bindings, trampolines=trampolines):
+        addresses = symbols.get(item['thunk_symbol'], ())
+        if len(addresses) != 1 or addresses[0] <= 0:
+            raise ValueError('PRODUCT_IMPORT_NATIVE_THUNK_REQUIRED')
+        route = dispatch.get(int(item['guest_address']))
+        if route is None or route[1] != SR_DISPATCH_TRAMPOLINE or not route[0] & SR_ISA_ARM or route[2] <= 0:
+            raise ValueError('PRODUCT_IMPORT_LINKED_DISPATCH_REQUIRED')
+        rows.append(dict(source_guest=source, target_guest=int(item['guest_address']),
+                         host_offset=route[2]))
+    return rows
+
+
+def source_imports(plts, *, library, guest_base, contents, bindings, trampolines):
     source_targets = {}
     for item in bindings:
         if item['class'] != 'IMPORT':
@@ -38,7 +53,6 @@ def import_call_rows(plts, *, library, guest_base, contents, bindings, trampolin
         if not target or target & 3 or item['size'] <= 0:
             raise ValueError('PRODUCT_IMPORT_THUNK_INVALID')
         targets[item['symbol']] = item
-    rows = []
     for offset, name in sorted(plts.items()):
         # No guesses for imports outside the admitted product boundary.
         if name not in source_targets or name not in targets:
@@ -47,16 +61,7 @@ def import_call_rows(plts, *, library, guest_base, contents, bindings, trampolin
         if not 0 <= source < 2**32:
             raise ValueError('PRODUCT_IMPORT_SOURCE_RANGE')
         prove_import_veneer(contents, source, source_targets[name])
-        item = targets[name]
-        addresses = symbols.get(item['thunk_symbol'], ())
-        if len(addresses) != 1 or addresses[0] <= 0:
-            raise ValueError('PRODUCT_IMPORT_NATIVE_THUNK_REQUIRED')
-        route = dispatch.get(int(item['guest_address']))
-        if route is None or route[1] != SR_DISPATCH_TRAMPOLINE or not route[0] & SR_ISA_ARM or route[2] <= 0:
-            raise ValueError('PRODUCT_IMPORT_LINKED_DISPATCH_REQUIRED')
-        rows.append(dict(source_guest=source, target_guest=int(item['guest_address']),
-                         host_offset=route[2]))
-    return rows
+        yield source, targets[name]
 
 
 def prove_thunk_route(linked, host, native):
@@ -111,7 +116,7 @@ def linked_import_dispatch(linked, trampolines, *, library, symbols):
     return dispatch
 
 
-def product_import_calls(configuration, libraries):
+def product_import_inputs(configuration):
     library = 'libMBExpMobile.so'
     image_path = Path(configuration['prelink_dir']) / (library + '.srimg')
     image = json.loads(image_path.with_name(image_path.name + '.json').read_text())
@@ -128,7 +133,14 @@ def product_import_calls(configuration, libraries):
         elf = ELFFile(stream)
         if elf.elfclass != 32 or elf['e_machine'] != 'EM_ARM':
             raise ValueError('PRODUCT_IMPORT_SOURCE_ARCHITECTURE')
-        plts = _collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
+        plts = collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
+    return plts, dict(library=library, guest_base=base, contents=contents,
+                      bindings=ledger['bindings'], trampolines=plan['trampolines'])
+
+
+def product_import_calls(configuration, libraries):
+    plts, inputs = product_import_inputs(configuration)
+    library = inputs['library']
     symbols = {}
     with (Path(libraries) / library).open('rb') as stream:
         elf = ELFFile(stream)
@@ -139,7 +151,5 @@ def product_import_calls(configuration, libraries):
             if symbol['st_info']['type'] == 'STT_FUNC' and symbol['st_shndx'] != 'SHN_UNDEF' and symbol['st_size']:
                 symbols.setdefault(symbol.name, []).append(int(symbol['st_value']))
     linked = _Elf(Path(libraries) / library, machine='EM_AARCH64', bits=64)
-    dispatch = linked_import_dispatch(linked, plan['trampolines'], library=library, symbols=symbols)
-    return import_call_rows(plts, library=library, guest_base=base, contents=contents,
-                            bindings=ledger['bindings'], trampolines=plan['trampolines'], symbols=symbols,
-                            dispatch=dispatch)
+    dispatch = linked_import_dispatch(linked, inputs['trampolines'], library=library, symbols=symbols)
+    return import_call_rows(plts, **inputs, symbols=symbols, dispatch=dispatch)

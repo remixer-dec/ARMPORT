@@ -17,7 +17,7 @@ from typing import Any
 from .apk import inventory_apk
 from .errors import InputError
 from .io import read_json, write_json
-from .sr_product import LEGACY_PROFILE, load_product_profile, product_image_bases
+from .sr_product import LEGACY_PROFILE, load_product_profile, product_image_bases, product_image_ranges
 from .sr_unsupported import scan_unsupported_elf
 
 PROJECT_SCHEMA = "armport_sr_project_v1"
@@ -193,12 +193,12 @@ def inspect_sr_project(project: dict[str, Any], *, progress_callback=None) -> di
     if not sources:
         reasons["SOURCE_INPUTS_REQUIRED"] += 1
     profile_path = project["product_profile"]
-    profile = None
+    image_ranges = {}
     if not profile_path:
         reasons["PRODUCT_PROFILE_REQUIRED"] += 1
     elif project["status"] != "LEGACY":
         profile = load_product_profile(Path(profile_path))
-        product_image_bases(profile)
+        image_ranges = product_image_ranges(profile)
         # Runtime support may be constructed separately; all game images must
         # have their own source before construction can be considered.
         for image in profile["images"]:
@@ -223,16 +223,10 @@ def inspect_sr_project(project: dict[str, Any], *, progress_callback=None) -> di
         reasons["APPLICATION_ENTRY_CONTRACT_REQUIRED"] += 1
     if any(item["jni_onload"] for item in libraries):
         reasons["JNI_ONLOAD_CONTRACT_REQUIRED"] += 1
-    if profile is not None:
-        # Each next base bounds the preceding reservation, including support
-        # images that are constructed later. Never approve overlapping layouts.
-        images = sorted(profile["images"], key=lambda image: image["guest_base"])
-        summaries = {item["name"]: item for item in libraries}
-        for index, image in enumerate(images):
-            summary = summaries.get(image["name"])
-            end = images[index + 1]["guest_base"] if index + 1 < len(images) else 0x18000000
-            if summary is not None and image["guest_base"] + summary["load_span"] > end:
-                reasons["IMAGE_RESERVATION_EXCEEDED"] += 1
+    for summary in libraries:
+        bounds = image_ranges.get(summary["name"])
+        if bounds is not None and summary["load_span"] > bounds[1] - bounds[0]:
+            reasons["IMAGE_RESERVATION_EXCEEDED"] += 1
     result = {
         "id": project["id"], "sources": len(sources),
         "decision": "BLOCKED" if reasons else "STATIC_INPUTS_ONLY",

@@ -12,17 +12,17 @@ import re
 from .sr_range_optimizer import (_NZCV_PRESERVING_OPS, _addsub_immediate,
                                  _logical_immediate, _shortest_move)
 from .sr_instruction_shuffles import combine_lane_copies
+from .sr_host_ir import numbered_registers, parse_line
 
-_REG = re.compile(r'(?<![a-zA-Z0-9_])([wxvsdqbh])(\d+)(?![a-zA-Z0-9_])')
 _SCRATCH = frozenset({4, 5, 6, 7, 8, 11, 12, 13, 14})
-_ALL = frozenset(range(64))
+ALL_HOST_REGISTERS = frozenset(range(64))
 # x16/x17 can carry a batching guard or transfer operand between instructions.
-_EXIT = _ALL - _SCRATCH - frozenset(range(48, 64))
-_PURE = frozenset('mov movz movn movk mvn add sub and orr eor bic orn eon '
+_EXIT = ALL_HOST_REGISTERS - _SCRATCH - frozenset(range(48, 64))
+PURE_GPR_OPS = frozenset('mov movz movn movk mvn add sub and orr eor bic orn eon '
     'lsl lsr asr ror lslv lsrv asrv rorv ubfx sbfx ubfiz sbfiz bfi bfxil extr clz rev rev16 rev32 '
     'rbit uxtb uxth sxtb sxth sxtw mul madd msub umull smull umaddl smaddl umsubl smsubl '
     'umulh smulh neg csel csinc csinv csneg cset csetm cinc cinv cneg'.split())
-_DEST = _PURE | frozenset('mrs adds subs ands bics adc adcs sbc sbcs lslv lsrv '
+_DEST = PURE_GPR_OPS | frozenset('mrs adds subs ands bics adc adcs sbc sbcs lslv lsrv '
     'asrv rorv ldr ldrb ldrh ldrsb ldrsh ldrsw fmov fadd fsub fmul fnmul '
     'fdiv fabs fneg fsqrt fmadd fmsub fnmadd fnmsub fcvt fcvtzs fcvtzu '
     'fcvtas fcvtau scvtf ucvtf dup ins ld1 ld1r zip1 zip2 uzp1 uzp2 trn1 trn2 ext'.split())
@@ -42,22 +42,31 @@ _INVERSE = dict(zip(('eq', 'ne', 'cs', 'cc', 'hs', 'lo', 'mi', 'pl',
                      'vc', 'vs', 'ls', 'hi', 'lt', 'ge', 'le', 'gt')))
 
 
-def _code(line):
+def instruction_code(line):
     return line.partition('//')[0].strip()
 
 
 def _registers(text):
-    return {int(m[2]) + (32 if m[1] in 'vsdqbh' else 0) for m in _REG.finditer(text)}
+    return {number + (32 if kind in 'vsdqbh' else 0)
+            for kind, number in numbered_registers(text)}
 
 
-def _facts(line, *, available=False):
+def instruction_facts(line, *, available=False):
     # Richer facts belong to the post-selection availability pass. Letting
     # them change the established admission parser can make a formerly
     # opaque run profitable and introduce unbudgeted cold copies.
-    code = _code(line)
-    op, _, operands = code.partition(' ')
-    if not code or code.endswith(':') or code.startswith('.') or op == 'nop':
+    code = instruction_code(line)
+    try:
+        parsed = parse_line(code)
+    except ValueError:
+        return set(ALL_HOST_REGISTERS), set(), False
+    op = parsed.op
+    if parsed.kind != 'instruction' or op == 'nop':
         return set(), set(), False
+    # Existing admission only recognizes the emitted space-delimited spelling.
+    if parsed.separator and not parsed.separator.startswith(' '):
+        return set(ALL_HOST_REGISTERS), set(), False
+    operands = ','.join(parsed.operands)
     if code == 'brk #32800':
         # Architectural alignment faults observe guest homes, the fault
         # address, and the published lane descriptors. Other GPR temporaries
@@ -67,16 +76,17 @@ def _facts(line, *, available=False):
     # unfamiliar loads AND stores conservative instead of losing a hidden
     # dependency. A vector lane index followed by a comma is not an address.
     if '!' in operands or re.search(r'\[(?:[wx]\d+|sp)\b[^]]*\]\s*,', operands):
-        return set(_ALL), set(), False
+        return set(ALL_HOST_REGISTERS), set(), False
     if (op in _BRANCH or op.startswith('b.') or op in _READ
             or available and (op in _AVAILABLE_READ or _ZR_COMPARE.match(code))):
         return _registers(operands), set(), False
     if op not in _DEST and not (available and op in _AVAILABLE_DEST):
-        return set(_ALL), set(), False
-    first, _, rest = operands.partition(',')
+        return set(ALL_HOST_REGISTERS), set(), False
+    first, *remaining = parsed.operands or ('',)
+    rest = ','.join(remaining)
     definitions = _registers(first)
     if len(definitions) != 1:
-        return set(_ALL), set(), False
+        return set(ALL_HOST_REGISTERS), set(), False
     uses = _registers(rest)
     if op in {'movk', 'bfi', 'bfxil', 'bfc', 'ins'} or '[' in first:
         uses.update(definitions)
@@ -84,18 +94,18 @@ def _facts(line, *, available=False):
     # and a load must still fault even when its scratch result is unused.
     # NZCV is a readable EL0 architectural value with no read side effect.
     # Other system-register reads (including FP status/control) stay in place.
-    pure = op in _PURE or (op == 'mrs' and rest.strip() == 'nzcv')
+    pure = op in PURE_GPR_OPS or (op == 'mrs' and rest.strip() == 'nzcv')
     removable = pure and not any(r >= 32 for r in definitions)
     return uses, definitions, removable
 
 
-def _live_after(lines, *, live_out=frozenset()):
+def instruction_liveness(lines, *, live_out=frozenset()):
     """Worklist liveness over labels in this PC body; external edges exit it."""
     exits = _EXIT | frozenset(live_out)
-    labels = {_code(line)[:-1]: i for i, line in enumerate(lines) if _code(line).endswith(':')}
+    labels = {instruction_code(line)[:-1]: i for i, line in enumerate(lines) if instruction_code(line).endswith(':')}
     successors, predecessors, facts = [], [[] for _ in lines], []
     for i, line in enumerate(lines):
-        code = _code(line)
+        code = instruction_code(line)
         op = code.partition(' ')[0]
         following = i + 1 if i + 1 < len(lines) else -1
         if op in _BRANCH or op.startswith('b.'):
@@ -106,7 +116,7 @@ def _live_after(lines, *, live_out=frozenset()):
         else:
             edges = {following}
         successors.append(edges)
-        facts.append(_facts(line))
+        facts.append(instruction_facts(line))
         for edge in edges:
             if edge >= 0:
                 predecessors[edge].append(i)
@@ -344,7 +354,7 @@ def _combine(first, second, live):
     """Return (replacement, rule) only for complete, shrinking local shapes."""
     # A consumer may overwrite its temporary with the final result. Liveness
     # of that new value does not keep the producer's old scratch value alive.
-    live = live - _facts(second)[1]
+    live = live - instruction_facts(second)[1]
     for combine in (_combine_select, _combine_address, _combine_shifted, _combine_multiply,
                     _combine_logical_test):
         combined = combine(first, second, live)
@@ -445,7 +455,7 @@ def _combine(first, second, live):
     # and therefore cannot be redirected by this rule.
     commit = re.fullmatch(r'mov ('+_W+r'), ('+_W+r')', second)
     producer = re.fullmatch(r'(\w+) ('+_W+r'), (.+)', first)
-    if (commit and producer and producer[1] in _PURE - {'movk', 'bfi', 'bfxil'}
+    if (commit and producer and producer[1] in PURE_GPR_OPS - {'movk', 'bfi', 'bfxil'}
             and producer[2] == commit[2] and _dead(producer[2], live)
             and commit[1] != commit[2]):
         return (f'{producer[1]} {commit[1]}, {producer[3]}',), 'direct-destination'
@@ -461,9 +471,9 @@ def _signed_accumulate(lines, at, live):
     """
     if at+2 >= len(lines):
         return None
-    product = re.fullmatch(r'smull ('+_X+r'), ('+_W+r'), ('+_W+r')', _code(lines[at]))
-    extend = re.fullmatch(r'sxtw ('+_X+r'), ('+_W+r')', _code(lines[at+1]))
-    add = re.fullmatch(r'add ('+_X+r'), ('+_X+r'), ('+_X+r')', _code(lines[at+2]))
+    product = re.fullmatch(r'smull ('+_X+r'), ('+_W+r'), ('+_W+r')', instruction_code(lines[at]))
+    extend = re.fullmatch(r'sxtw ('+_X+r'), ('+_W+r')', instruction_code(lines[at+1]))
+    add = re.fullmatch(r'add ('+_X+r'), ('+_X+r'), ('+_X+r')', instruction_code(lines[at+2]))
     if product is None or extend is None or add is None:
         return None
     destination, left, right = product.groups()
@@ -485,9 +495,9 @@ def _merge_nzcv_word(lines, at, live):
     """
     if at+2 >= len(lines):
         return None
-    mask = re.fullmatch(r'and ('+_W+r'), \1, #(0x[0-9a-f]+|\d+)', _code(lines[at]))
-    merge = re.fullmatch(r'orr ('+_W+r'), ('+_W+r'), ('+_W+r')', _code(lines[at+1]))
-    store = re.fullmatch(r'(str|stur) ('+_W+r'), (\[(?:x\d+|sp)(?:, #-?\d+)?\])', _code(lines[at+2]))
+    mask = re.fullmatch(r'and ('+_W+r'), \1, #(0x[0-9a-f]+|\d+)', instruction_code(lines[at]))
+    merge = re.fullmatch(r'orr ('+_W+r'), ('+_W+r'), ('+_W+r')', instruction_code(lines[at+1]))
+    store = re.fullmatch(r'(str|stur) ('+_W+r'), (\[(?:x\d+|sp)(?:, #-?\d+)?\])', instruction_code(lines[at+2]))
     if mask is None or merge is None or store is None or int(mask[2], 0) != 0x0fffffff:
         return None
     word = mask[1]
@@ -499,31 +509,31 @@ def _merge_nzcv_word(lines, at, live):
     # The flag register's reaching definition must be MRS NZCV in this
     # linear fragment; any label, unknown operation or other write rejects.
     for line in reversed(lines[:at]):
-        code = _code(line)
+        code = instruction_code(line)
         if not code:
             continue
         if code == f'mrs x{flags[1:]}, nzcv':
             return (f'bfxil {flags}, {word}, #0, #28', f'{store[1]} {flags}, {store[3]}')
-        uses, definitions, _ = _facts(code)
-        if code.endswith(':') or code.startswith('.') or uses == set(_ALL) or int(flags[1:]) in definitions:
+        uses, definitions, _ = instruction_facts(code)
+        if code.endswith(':') or code.startswith('.') or uses == set(ALL_HOST_REGISTERS) or int(flags[1:]) in definitions:
             return None
     return None
 
 
 def _strip_flag_roundtrip(lines):
-    saves = [i for i, line in enumerate(lines) if _code(line) == 'mrs x14, nzcv']
-    restores = [i for i, line in enumerate(lines) if _code(line) == 'msr nzcv, x14']
-    preserving = _NZCV_PRESERVING_OPS | _PURE | frozenset({'umaddl', 'smaddl', 'ld1', 'st1', 'ld1r', 'dup',
+    saves = [i for i, line in enumerate(lines) if instruction_code(line) == 'mrs x14, nzcv']
+    restores = [i for i, line in enumerate(lines) if instruction_code(line) == 'msr nzcv, x14']
+    preserving = _NZCV_PRESERVING_OPS | PURE_GPR_OPS | frozenset({'umaddl', 'smaddl', 'ld1', 'st1', 'ld1r', 'dup',
                                                        'zip1', 'zip2', 'uzp1', 'uzp2', 'trn1', 'trn2', 'ext'})
     if len(saves) != 1 or len(restores) != 1 or restores[0] <= saves[0]:
         return lines, False
     start, end = saves[0], restores[0]
-    middle = [_code(line) for line in lines[start+1:end]]
+    middle = [instruction_code(line) for line in lines[start+1:end]]
     if any(14 in _registers(line) or (line and not line.endswith(':')
             and line.partition(' ')[0] not in preserving) for line in middle):
         return lines, False
     # The saved value must not have a second use after the restore either.
-    if any(14 in _registers(_code(line)) for line in lines[end+1:]):
+    if any(14 in _registers(instruction_code(line)) for line in lines[end+1:]):
         return lines, False
     return (*lines[:start], *lines[start+1:end], *lines[end+1:]), True
 
@@ -535,11 +545,11 @@ def _forward_nzcv(lines):
     instructions and traps discard them; W/X definitions invalidate aliases.
     Nothing depends on guest flag liveness or relaxes an observation contract.
     """
-    preserving = (_NZCV_PRESERVING_OPS | _PURE | (_DEST - {'adds','subs','ands','bics','adcs','sbcs'})
+    preserving = (_NZCV_PRESERVING_OPS | PURE_GPR_OPS | (_DEST - {'adds','subs','ands','bics','adcs','sbcs'})
                   | {'str','strb','strh','st1','st2','st3','st4'}) - {'mrs'}
     flags, saved, output, removed = 0, {}, [], 0
     for text in lines:
-        code = _code(text)
+        code = instruction_code(text)
         read = re.fullmatch(r'mrs (x\d+), nzcv',code)
         write = re.fullmatch(r'msr nzcv, (x\d+)',code)
         if read:
@@ -562,8 +572,8 @@ def _forward_nzcv(lines):
                 flags += 1
                 saved.clear()
             else:
-                uses,definitions,_ = _facts(code)
-                if uses == set(_ALL):
+                uses,definitions,_ = instruction_facts(code)
+                if uses == set(ALL_HOST_REGISTERS):
                     flags += 1
                     saved.clear()
                 else:
@@ -589,10 +599,10 @@ def optimize_instruction(lines, *, fold_memory=True, live_out=frozenset()):
     # Each sweep removes at least one instruction. Recompute liveness after
     # each sweep so a newly exposed consumer never uses stale dependency facts.
     while True:
-        live, facts = _live_after(output,live_out=live_out)
+        live, facts = instruction_liveness(output,live_out=live_out)
         rewritten, changed, i = [], False, 0
         while i < len(output):
-            first = _code(output[i])
+            first = instruction_code(output[i])
             accumulate = _signed_accumulate(output, i, live[i+2]) if i+2 < len(output) else None
             if accumulate is not None:
                 rewritten.extend(accumulate)
@@ -615,7 +625,7 @@ def optimize_instruction(lines, *, fold_memory=True, live_out=frozenset()):
                 changed, i = True, i+3
                 continue
             if i+1 < len(output):
-                combined = _combine(first, _code(output[i+1]), live[i+1])
+                combined = _combine(first, instruction_code(output[i+1]), live[i+1])
                 if combined is not None and combined[1] == 'addressed-memory' and not fold_memory:
                     combined = None
                 if combined is not None:

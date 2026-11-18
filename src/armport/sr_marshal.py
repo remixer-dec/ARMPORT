@@ -20,7 +20,21 @@ from elftools.elf.elffile import ELFFile
 
 from .errors import InputError, ToolchainError
 from .io import read_json, stable_digest, write_json
-from .sr_boundary import PROTOTYPES, load_boundary_ledger, _parameter_class, _return_class
+from .sr_boundary import load_boundary_ledger, _parameter_class, _return_class
+from .sr_hle import HLE_SOURCES, link_linux_thunk_fixture
+from .sr_product import load_product_profile
+from .sr_import_contracts import (
+    ARGUMENT_RESULTS as _ARGUMENT_RESULTS,
+    CALLBACK_KINDS as _CALLBACK_KIND,
+    GL_LIFETIME_OPERATIONS as _GL_LIFETIME_OPERATIONS,
+    GL_OWNED_OPERATIONS as _GL_OWNED_OPERATIONS,
+    GL_SHADOW_OPERATIONS as _GL_SHADOW_OPERATIONS,
+    HOST_OWNED_RESULTS as _HOST_OWNED_RESULTS,
+    LOCAL_MARSHAL_OPERATIONS as _LOCAL_OPERATIONS,
+    MARSHAL_OPERATIONS as _SPECIAL_OPERATIONS,
+    PROTOTYPES,
+    RELEASED_HANDLES as _RELEASED_HANDLES,
+)
 from .sr_atomic_abi import LEGACY_ATOMICS
 from .sr_cxx_abi import CXX_ALLOCATIONS
 from .sr_libc_abi import DIRECTORY_LIBC, NATIVE_LIBC_CONTRACTS, STDIO_OWNED, ZLIB_CONTRACTS, ZLIB_STREAMS, ZLIB_GZIP
@@ -139,115 +153,6 @@ _DIRECT_STRUCT_FAMILIES: Final = frozenset({
 
 _RETURNED_STRING_SYMBOLS: Final = frozenset({"AStorageManager_getMountedObbPath"})
 
-# Direct imports whose native result is libc heap, static or TLS storage
-# outside the guest window. The runtime returns a guest copy with the
-# lifetime the contract promises (guest heap, interned, or per-thread).
-# strdup and POSIX basename are computed by the runtime itself (no native
-# call); the others call the importer's live GOT target and copy its result.
-_LOCAL_HOST_RESULTS: Final = frozenset({"basename", "strdup"})
-_HOST_OWNED_RESULTS: Final = {
-    "basename": ("SR_MARSHAL_OP_BASENAME", ["gptr(in,nul_terminated)"]),
-    "getenv": ("SR_MARSHAL_OP_GETENV", ["gptr(in,nul_terminated)"]),
-    "inet_ntoa": ("SR_MARSHAL_OP_INET_NTOA", ["int32"]),
-    "realpath": ("SR_MARSHAL_OP_REALPATH",
-                 ["gptr(in,nul_terminated)", "gptr(inout,nul_terminated)"]),
-    "setlocale": ("SR_MARSHAL_OP_SETLOCALE", ["int32", "gptr(in,nul_terminated)"]),
-    "strdup": ("SR_MARSHAL_OP_STRDUP", ["gptr(in,nul_terminated)"]),
-}
-# Direct pointer results that always address one of the guest arguments (or
-# the guest string a previous strtok call retained) and so stay in the window.
-_ARGUMENT_RESULTS: Final = frozenset({
-    "memchr", "memcpy", "memmem", "memmove", "memrchr", "memset", "strcat",
-    "strchr", "strcpy", "strncat", "strncpy", "strrchr", "strstr", "strtok",
-    "strtok_r", "wmemchr", "wmemcpy", "wmemmove", "wmemset",
-})
-
-_CALLBACK_KIND: Final = {
-    "AInputQueue_attachLooper": "SR_CALLBACK_ALOOPER",
-    "ALooper_addFd": "SR_CALLBACK_ALOOPER",
-    "AStorageManager_mountObb": "SR_CALLBACK_STORAGE",
-    "AStorageManager_unmountObb": "SR_CALLBACK_STORAGE",
-    "qsort": "SR_CALLBACK_QSORT",
-}
-
-_RELEASED_HANDLES: Final = {
-    "AConfiguration_delete": (0, "SR_HANDLE_ACONFIGURATION", "1"),
-    "AInputQueue_finishEvent": (1, "SR_HANDLE_AINPUT_EVENT", "1"),
-    "AStorageManager_delete": (0, "SR_HANDLE_ASTORAGE_MANAGER", "1"),
-    "eglDestroyContext": (1, "SR_HANDLE_EGL_CONTEXT", "host_result != 0"),
-    "eglDestroySurface": (1, "SR_HANDLE_EGL_SURFACE", "host_result != 0"),
-    "eglTerminate": (0, "SR_HANDLE_EGL_DISPLAY", "host_result != 0"),
-    "fclose": (0, "SR_HANDLE_FILE", "host_result == 0"),
-}
-
-_SPECIAL_OPERATIONS: Final = {
-    "accept": "SR_MARSHAL_OP_ACCEPT",
-    "bind": "SR_MARSHAL_OP_BIND",
-    "clock_gettime": "SR_MARSHAL_OP_CLOCK_GETTIME",
-    "connect": "SR_MARSHAL_OP_CONNECT",
-    "eglGetConfigs": "SR_MARSHAL_OP_EGL_GET_CONFIGS",
-    "glShaderSource": "SR_MARSHAL_OP_GL_SHADER_SOURCE",
-    "fgets": "SR_MARSHAL_OP_FGETS",
-    "fread": "SR_MARSHAL_OP_FREAD",
-    "fwrite": "SR_MARSHAL_OP_FWRITE",
-    "gettimeofday": "SR_MARSHAL_OP_GETTIMEOFDAY",
-    "freeaddrinfo": "SR_MARSHAL_OP_FREEADDRINFO",
-    "getaddrinfo": "SR_MARSHAL_OP_GETADDRINFO",
-    "gethostbyaddr": "SR_MARSHAL_OP_GETHOSTBYADDR",
-    "gethostbyname": "SR_MARSHAL_OP_GETHOSTBYNAME",
-    "getpeername": "SR_MARSHAL_OP_GETPEERNAME",
-    "getpwuid": "SR_MARSHAL_OP_GETPWUID",
-    "getsockname": "SR_MARSHAL_OP_GETSOCKNAME",
-    "mbrtowc": "SR_MARSHAL_OP_MBRTOWC",
-    "gmtime_r": "SR_MARSHAL_OP_GMTIME_R",
-    "pthread_attr_destroy": "SR_MARSHAL_OP_PTHREAD_ATTR_DESTROY",
-    "pthread_attr_init": "SR_MARSHAL_OP_PTHREAD_ATTR_INIT",
-    "pthread_attr_setdetachstate": "SR_MARSHAL_OP_PTHREAD_ATTR_SETDETACHSTATE",
-    "pthread_attr_setstacksize": "SR_MARSHAL_OP_PTHREAD_ATTR_SETSTACKSIZE",
-    "pthread_cond_broadcast": "SR_MARSHAL_OP_PTHREAD_COND_BROADCAST",
-    "pthread_cond_destroy": "SR_MARSHAL_OP_PTHREAD_COND_DESTROY",
-    "pthread_cond_init": "SR_MARSHAL_OP_PTHREAD_COND_INIT",
-    "pthread_cond_signal": "SR_MARSHAL_OP_PTHREAD_COND_SIGNAL",
-    "pthread_cond_timedwait": "SR_MARSHAL_OP_PTHREAD_COND_TIMEDWAIT",
-    "pthread_cond_wait": "SR_MARSHAL_OP_PTHREAD_COND_WAIT",
-    "pthread_getspecific": "SR_MARSHAL_OP_PTHREAD_GETSPECIFIC",
-    "pthread_join": "SR_MARSHAL_OP_PTHREAD_JOIN",
-    "pthread_key_create": "SR_MARSHAL_OP_PTHREAD_KEY_CREATE",
-    "pthread_key_delete": "SR_MARSHAL_OP_PTHREAD_KEY_DELETE",
-    "pthread_kill": "SR_MARSHAL_OP_PTHREAD_KILL",
-    "pthread_mutex_destroy": "SR_MARSHAL_OP_PTHREAD_MUTEX_DESTROY",
-    "pthread_mutex_init": "SR_MARSHAL_OP_PTHREAD_MUTEX_INIT",
-    "pthread_mutex_lock": "SR_MARSHAL_OP_PTHREAD_MUTEX_LOCK",
-    "pthread_mutex_trylock": "SR_MARSHAL_OP_PTHREAD_MUTEX_TRYLOCK",
-    "pthread_mutex_unlock": "SR_MARSHAL_OP_PTHREAD_MUTEX_UNLOCK",
-    "pthread_mutexattr_init": "SR_MARSHAL_OP_PTHREAD_MUTEXATTR_INIT",
-    "pthread_mutexattr_settype": "SR_MARSHAL_OP_PTHREAD_MUTEXATTR_SETTYPE",
-    "pthread_once": "SR_MARSHAL_OP_PTHREAD_ONCE",
-    "pthread_setspecific": "SR_MARSHAL_OP_PTHREAD_SETSPECIFIC",
-    "pthread_self": "SR_MARSHAL_OP_PTHREAD_SELF",
-    "poll": "SR_MARSHAL_OP_POLL",
-    "qsort": "SR_MARSHAL_OP_QSORT",
-    "recvmsg": "SR_MARSHAL_OP_RECVMSG",
-    "select": "SR_MARSHAL_OP_SELECT",
-    "sem_destroy": "SR_MARSHAL_OP_SEM_DESTROY",
-    "sem_init": "SR_MARSHAL_OP_SEM_INIT",
-    "sem_post": "SR_MARSHAL_OP_SEM_POST",
-    "sem_wait": "SR_MARSHAL_OP_SEM_WAIT",
-    "sendmsg": "SR_MARSHAL_OP_SENDMSG",
-    "setvbuf": "SR_MARSHAL_OP_SETVBUF",
-    "strftime": "SR_MARSHAL_OP_STRFTIME",
-    "writev": "SR_MARSHAL_OP_WRITEV",
-    "lseek": "SR_MARSHAL_OP_LSEEK",
-    "strtol": "SR_MARSHAL_OP_STRTOL",
-    "strtoul": "SR_MARSHAL_OP_STRTOUL",
-    "time": "SR_MARSHAL_OP_TIME",
-    "wcrtomb": "SR_MARSHAL_OP_WCRTOMB",
-    "wcsftime": "SR_MARSHAL_OP_WCSFTIME",
-    **{s: 'SR_MARSHAL_OP_'+c.operation for s, c in NATIVE_LIBC_CONTRACTS.items()},
-    **{symbol: value[0] for symbol, value in _HOST_OWNED_RESULTS.items()
-       if symbol not in _LOCAL_HOST_RESULTS},
-}
-
 
 def _check_libc_entry(entry: Mapping[str, Any]) -> None:
     symbol = str(entry['symbol'])
@@ -263,14 +168,6 @@ def _check_libc_entry(entry: Mapping[str, Any]) -> None:
             or entry.get('return_class') != _return_class(contract.result)
             or [p.get('class') for p in entry.get('parameters', ())] != classes):
         raise InputError('SR_D4_LIBC: native libc ABI differs: '+symbol)
-
-# Runtime implementations of ARM-only libc symbols. These have no native
-# AArch64 GOT edge, unlike the caller-scoped host adapters above.
-_LOCAL_OPERATIONS: Final = {
-    **{symbol: value[0] for symbol, value in LEGACY_ATOMICS.items()},
-    **{symbol: 'SR_MARSHAL_OP_'+value[0] for symbol, value in CXX_ALLOCATIONS.items()},
-    **{symbol: _HOST_OWNED_RESULTS[symbol][0] for symbol in _LOCAL_HOST_RESULTS},
-}
 
 
 def _check_cxx_allocation_entry(entry: Mapping[str, Any]) -> None:
@@ -332,21 +229,7 @@ _MARSHAL_NATIVE_SOURCES: Final = (
     "sr_marshal_jni.c", "sr_marshal_wide.c", "sr_marshal_file.c", "sr_marshal_gl.c",
 )
 
-_GL_OWNED_OPERATIONS = {
-    "glGetString": "SR_MARSHAL_OP_GL_GET_STRING",
-    "glMapBufferOES": "SR_MARSHAL_OP_GL_MAP_BUFFER_OES",
-    "glUnmapBufferOES": "SR_MARSHAL_OP_GL_UNMAP_BUFFER_OES",
-    "glGetBufferPointervOES": "SR_MARSHAL_OP_GL_GET_BUFFER_POINTER_OES",
-}
 _GL_MAPPING_SYMBOLS = GL_OWNED_POINTERS.keys() - {"glGetString"}
-_GL_LIFETIME_OPERATIONS = {
-    "glBufferData": "SR_MARSHAL_OP_GL_BUFFER_DATA",
-    "glDeleteBuffers": "SR_MARSHAL_OP_GL_DELETE_BUFFERS",
-}
-_GL_SHADOW_OPERATIONS = {
-    "glBufferData": "SR_MARSHAL_OP_GL_BUFFER_DATA_TRACKED",
-    "glBufferSubData": "SR_MARSHAL_OP_GL_BUFFER_SUB_DATA",
-}
 _GL_CONTEXT_LIFETIMES = frozenset({
     "eglCreateContext", "eglDestroyContext", "eglMakeCurrent", "eglTerminate",
 })
@@ -485,7 +368,7 @@ def _is_d4_entry(entry: Mapping[str, Any], *, pointer_slots: bool = False,
         return True
     if host_results and entry.get("boundary_class") == "HLE_DIRECT" and entry.get("symbol") in _HOST_OWNED_RESULTS:
         _, classes = _HOST_OWNED_RESULTS[str(entry["symbol"])]
-        if ([p.get("class") for p in entry.get("parameters", ())] != classes
+        if (tuple(p.get("class") for p in entry.get("parameters", ())) != classes
                 or returned != "gptr(out,returned_object)"):
             raise InputError("SR_D4_HOST_RESULT: native result ABI differs: " + str(entry["symbol"]))
         return True
@@ -719,7 +602,7 @@ def _marshal_calls_c(image: str, entries: list[Mapping[str, Any]], *, error_stri
                       f'void sr_marshal_hostcall_{_safe_name(symbol)}(struct sr_marshal_frame *f) {{',
                       f'  sr_rt_marshal_dispatch(f, {_LOCAL_OPERATIONS[symbol]});', '}', '']
             continue
-        if symbol in _LOCAL_HOST_RESULTS:
+        if symbol in _HOST_OWNED_RESULTS and symbol in _LOCAL_OPERATIONS:
             lines += ['__attribute__((visibility("hidden")))',
                       f'void sr_marshal_hostcall_{_safe_name(symbol)}(struct sr_marshal_frame *f) {{',
                       f'  sr_rt_marshal_dispatch(f, {_LOCAL_OPERATIONS[symbol]});', '}', '']
@@ -759,6 +642,10 @@ def _marshal_calls_c(image: str, entries: list[Mapping[str, Any]], *, error_stri
         lines.append(f"void sr_marshal_hostcall_{_safe_name(symbol)}(struct sr_marshal_frame *f) {{")
         post: list[str] = []
         fetched: list[str] = []
+        callback_kind = _CALLBACK_KIND.get(symbol)
+        callback_data = next((index + 1 for index, cls in enumerate(classes[:-1])
+                              if cls.startswith("gfnptr(") and classes[index + 1].startswith("gptr(")),
+                             None) if callback_kind in {"SR_CALLBACK_ALOOPER", "SR_CALLBACK_STORAGE"} else None
         for index, ((c_type, _), abi_class, host_type, location) in enumerate(zip(
                 prototype.parameters, classes, host_types, locations, strict=True)):
             low, high = _fetch(location)
@@ -770,6 +657,11 @@ def _marshal_calls_c(image: str, entries: list[Mapping[str, Any]], *, error_stri
             fetched.append(f"guest_{index}")
             if abi_class == "f32_softfp":
                 lines.append(f"  float arg_{index}; memcpy(&arg_{index}, &guest_{index}, 4);")
+            elif index == callback_data:
+                target = f"guest_{index - 1}"
+                lines.append(f"  void *arg_{index} = {target} ? "
+                             f"(void *)(uintptr_t)(((uint64_t){target} << 32) | guest_{index}) : "
+                             f"sr_rt_marshal_guest_pointer(f, guest_{index}, 1, 0);")
             elif abi_class.startswith("gptr("):
                 write = int(abi_class.startswith(("gptr(out,", "gptr(inout,")))
                 string = int(abi_class.startswith("gptr(in,") and
@@ -847,18 +739,20 @@ def _marshal_calls_c(image: str, entries: list[Mapping[str, Any]], *, error_stri
                     if "const" not in c_type:
                         post.append(f"  if (!f->status && guest_{index}) (void)sr_rt_marshal_wide_out(f, \"{family}\", storage_{index}, sizeof(storage_{index}), guest_{index});")
             elif abi_class.startswith("gfnptr("):
-                kind = _CALLBACK_KIND.get(symbol)
-                if kind is None:
+                if callback_kind is None:
                     # pthread key/once are routed by D3 side-table semantics;
                     # retaining a raw host callback is forbidden.
                     lines.append(f"  void *arg_{index} = 0; if (guest_{index}) f->status = SR_TRAP_IMPORT_UNIMPLEMENTED;")
+                elif callback_data == index + 1:
+                    lines.append(f"  void *arg_{index} = sr_rt_marshal_callback_bind(f, guest_{index}, 0, "
+                                 f"{callback_kind} | SR_CALLBACK_PACKED_DATA);")
                 else:
                     data_index = index + 1 if index + 1 < len(classes) and classes[index + 1].startswith("gptr(") else None
                     data_fetch = "0"
                     if data_index is not None:
                         data_low, _ = _fetch(locations[data_index])
                         data_fetch = data_low
-                    lines.append(f"  void *arg_{index} = sr_rt_marshal_callback_bind(f, guest_{index}, {data_fetch}, {kind});")
+                    lines.append(f"  void *arg_{index} = sr_rt_marshal_callback_bind(f, guest_{index}, {data_fetch}, {callback_kind});")
             else:
                 lines.append(f"  {host_type} arg_{index} = ({host_type})guest_{index};")
         # Materialize aligned two-word arguments after their fetch.
@@ -1427,40 +1321,19 @@ def compile_marshal_kit(output: Path, *, compiler: Path | None = None,
     return report
 
 
-def _link_linux_marshal_fixture(kit: Path, output: Path, compiler: str) -> None:
+def _link_linux_marshal_fixture(kit: Path, output: Path, compiler: str,
+                                product: Mapping[str, Any]) -> None:
     root = Path(__file__).resolve().parents[2]
     marshal = root / "native" / "sr_marshal"
     hle = root / "native" / "sr_hle"
-    hle_sources = [hle / name for name in (
-        "sr_hle_core.c", "sr_hle_format.c", "sr_hle_syscall.c",
-        "sr_hle_thread.c", "sr_hle_width.c", "sr_opensl.c", "sr_opensl.S",
-    )]
-    marshal_sources = [marshal / name for name in _MARSHAL_NATIVE_SOURCES]
-    output.mkdir(parents=True)
     flags = [compiler, "-std=c11", "-D_GNU_SOURCE", "-march=armv8-a", "-O2",
              "-fno-builtin", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra",
              "-Werror", "-pthread", "-I", str(kit / "include"), "-I", str(hle),
              "-I", str(marshal)]
-    fmod = kit / _safe_name("libfmodex.so")
-    mbexp = kit / _safe_name("libMBExpMobile.so")
-    commands = [
-        [*flags, "-shared", str(fmod / "sr_thunks.c"), str(fmod / "sr_thunks.S"),
-         str(fmod / "sr_trampolines.c"), str(fmod / "sr_marshal_calls.c"),
-         *(str(item) for item in hle_sources), *(str(item) for item in marshal_sources),
-         "-ldl", "-Wl,-soname,libfmodex.so", "-Wl,-z,max-page-size=16384",
-         "-o", str(output / "libfmodex.so")],
-        [*flags, "-shared", str(mbexp / "sr_thunks.c"), str(mbexp / "sr_thunks.S"),
-         str(mbexp / "sr_trampolines.c"), str(mbexp / "sr_marshal_calls.c"),
-         "-L", str(output), "-Wl,--no-as-needed", "-Wl,-rpath,$ORIGIN",
-         "-l:libfmodex.so", "-Wl,-soname,libMBExpMobile.so",
-         "-Wl,-z,max-page-size=16384", "-o", str(output / "libMBExpMobile.so")],
-    ]
-    for command in commands:
-        completed = subprocess.run(command, capture_output=True, text=True, check=False)
-        if completed.returncode:
-            detail = next((line.strip() for line in completed.stderr.splitlines()
-                           if line.strip()), "D4 product fixture link failed")
-            raise ToolchainError(f"SR_D4_LINK_FAILED: {detail}")
+    sources = [*(hle / name for name in HLE_SOURCES),
+               *(marshal / name for name in _MARSHAL_NATIVE_SOURCES)]
+    link_linux_thunk_fixture(kit, output, product, flags, sources,
+                             error_code="SR_D4_LINK_FAILED", overlay_sources=("sr_marshal_calls.c",))
 
 
 def audit_sr_marshal_linkage(kit: Path, libraries: Path, report_path: Path, *,
@@ -1549,13 +1422,15 @@ def audit_sr_marshal_linkage(kit: Path, libraries: Path, report_path: Path, *,
     return report
 
 
-def run_sr_marshal_linux_link_gate(kit: Path, output: Path) -> dict[str, Any]:
+def run_sr_marshal_linux_link_gate(kit: Path, output: Path, *,
+                                  product: Mapping[str, Any] | None = None) -> dict[str, Any]:
     compiler = shutil.which("gcc")
     if compiler is None:
         raise ToolchainError("SR_D4_COMPILER_MISSING: gcc")
-    _link_linux_marshal_fixture(kit, output, compiler)
+    profile = load_product_profile() if product is None else product
+    _link_linux_marshal_fixture(kit, output, compiler, profile)
     return audit_sr_marshal_linkage(kit, output, output / "link-audit.json",
-                                    target="linux-aarch64")
+                                    target="linux-aarch64", product=profile)
 
 
 def run_sr_marshal_linux_gate(output_dir: Path, *,

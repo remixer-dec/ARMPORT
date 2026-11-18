@@ -21,7 +21,7 @@ from .sr_contract import SR_CONTRACT_ID
 from .sr_image import SrGuestImageSpec, build_guest_images, load_boundary_ledger
 from .sr_ledger import emitted_bundle_identity, require_identity, validate_census_source
 from .sr_module import (
-    ProductModuleInputs, SR_RUNTIME_ABI_VERSION, _tree_identity, build_product_link_kit,
+    ProductModuleInputs, SR_RUNTIME_ABI_VERSION, tree_identity, build_product_link_kit,
 )
 from .sr_patch import SCHEMA as PLAN_SCHEMA, _Elf, _bytes, _uint
 from .sr_patch_data import LiteralBinding, LiteralImage
@@ -316,7 +316,7 @@ def apply_linked_mod(*, link_kit: Path, symbolizer: Path, linked: Mapping[str, P
         raise InputError("SR_MOD_OUTPUT: use a new mod namespace")
     manifest = read_json(link_kit / "manifest.json")
     if (manifest.get("schema") != "armport_sr_c5_link_kit_v1"
-            or manifest.get("artifact_identity") != _tree_identity(link_kit, exclude=("manifest.json",))):
+            or manifest.get("artifact_identity") != tree_identity(link_kit, exclude=("manifest.json",))):
         raise InputError("SR_MOD_INPUT: C5 kit differs")
     names = set(manifest["libraries"])
     if set(linked) != names or not plans or not set(plans) <= names:
@@ -472,7 +472,7 @@ def build_rebuilt_mod(*, inputs: ProductModuleInputs, reemissions: Mapping[str, 
     sources = {name: sha256_file(image["source"]) for name, image in sorted(inputs.images.items())}
     emissions = {name: emitted_bundle_identity(image["emit_dir"]) for name, image in sorted(inputs.images.items())}
     boundary = sha256_file(inputs.boundary_ledger)
-    thunks = _tree_identity(inputs.thunk_kit)
+    thunks = tree_identity(inputs.thunk_kit)
     recipe = stable_digest({"schema": "armport_sr_rebuilt_mod_recipe_v1", "sr_contract_id": SR_CONTRACT_ID,
                             "product": dict(inputs.product),
                             "reemissions": {name: report["artifact_identity"] for name, report in receipts.items()},
@@ -494,7 +494,7 @@ def build_rebuilt_mod(*, inputs: ProductModuleInputs, reemissions: Mapping[str, 
         raise InputError("SR_MOD_C5: module construction failed; STOP")
     if (sources != {name: sha256_file(image["source"]) for name, image in sorted(inputs.images.items())}
             or emissions != {name: emitted_bundle_identity(image["emit_dir"]) for name, image in sorted(inputs.images.items())}
-            or boundary != sha256_file(inputs.boundary_ledger) or thunks != _tree_identity(inputs.thunk_kit)
+            or boundary != sha256_file(inputs.boundary_ledger) or thunks != tree_identity(inputs.thunk_kit)
             or any(read_json(reemissions[name]) != report for name, report in receipts.items())):
         raise InputError("SR_MOD_INPUT_CHANGED: mod inputs changed during construction; STOP")
     body = {"schema": "armport_sr_rebuilt_mod_v1", "decision": "CONSTRUCTED_AWAITING_LINK", "build_id": new_id,
@@ -524,7 +524,7 @@ def publish_rebuilt_maps(*, mod: Path, emitted: Mapping[str, Path], linked: Mapp
     if (report.get("schema") != "armport_sr_rebuilt_mod_v1" or report.get("decision") != "CONSTRUCTED_AWAITING_LINK"
             or report.get("sr_contract_id") != SR_CONTRACT_ID or report.get("accepted_exact_pcs") != 0
             or manifest.get("build_id") != report["build_id"] or manifest.get("artifact_identity") != report["c5_identity"]
-            or manifest["artifact_identity"] != _tree_identity(kit, exclude=("manifest.json",))
+            or manifest["artifact_identity"] != tree_identity(kit, exclude=("manifest.json",))
             or set(linked) != names or set(emitted) != set(report["emissions"])):
         raise InputError("SR_MOD_MAP: complete matching mod kit and emission set required")
     if any(emitted_bundle_identity(path) != report["emissions"][name] for name, path in emitted.items()):
@@ -560,7 +560,7 @@ def publish_rebuilt_maps(*, mod: Path, emitted: Mapping[str, Path], linked: Mapp
     if (before != {name: sha256_file(path) for name, path in sorted(linked.items())}
             or any(emitted_bundle_identity(path) != report["emissions"][name] for name, path in emitted.items())
             or read_json(mod / "mod-build.json") != report or read_json(kit / "manifest.json") != manifest
-            or manifest["artifact_identity"] != _tree_identity(kit, exclude=("manifest.json",))):
+            or manifest["artifact_identity"] != tree_identity(kit, exclude=("manifest.json",))):
         raise InputError("SR_MOD_INPUT_CHANGED: link or emission changed during map publication; STOP")
     body = {"schema": "armport_sr_mod_maps_v1", "decision": "MAPPED_AWAITING_REPLAY", "build_id": report["build_id"],
             "mod_identity": report["artifact_identity"], "linked": before,

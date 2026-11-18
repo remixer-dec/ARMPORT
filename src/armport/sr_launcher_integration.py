@@ -16,7 +16,8 @@ from elftools.elf.elffile import ELFFile
 
 from .errors import InputError
 from .io import read_json, write_json
-from .sr_module import _tree_identity, SR_DISPATCH_TRAMPOLINE
+from .io import tree_identity
+from .sr_module import SR_DISPATCH_TRAMPOLINE
 from .sr_product import profile_from_manifest, product_link_order, safe_library_name
 
 
@@ -39,7 +40,7 @@ def link_declaration(profile: dict, provider: str) -> dict:
 
 def configure_launcher_integration(kit: Path, output: Path, provider='libmodlauncher.so') -> dict:
     manifest = read_json(kit/'manifest.json')
-    if (manifest.get('artifact_identity') != _tree_identity(kit, exclude=('manifest.json',)) or
+    if (manifest.get('artifact_identity') != tree_identity(kit, exclude=('manifest.json',)) or
             not (kit/'native-integration.json').is_file() or not (kit/'translation-layout.json').is_file()):
         raise InputError('SR_LAUNCHER_PROVIDER: bound native kit with stable translation layout required')
     if output.exists():
@@ -84,7 +85,7 @@ def configure_launcher_integration(kit: Path, output: Path, provider='libmodlaun
     (output/'sr-runtime-provider.h').write_text('#pragma once\n#define SR_RUNTIME_PROVIDER "'+provider+'"\n')
     write_json(output/'launcher-integration.json', declaration)
     manifest['native_runtime_owner'] = provider
-    manifest['artifact_identity'] = _tree_identity(output, exclude=('manifest.json',))
+    manifest['artifact_identity'] = tree_identity(output, exclude=('manifest.json',))
     write_json(output/'manifest.json', manifest)
     return declaration
 
