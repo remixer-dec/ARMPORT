@@ -13,6 +13,7 @@ from .sr_target_exec import SR_OBSERVATION_BYTES, SrObservation
 
 
 SR_ORACLE_ABI_VERSION: Final = 1
+SR_MEMORY_PROFILE_INDEX_AXIS: Final = 7
 SR_ORACLE_INPUT_MAGIC: Final = 0x314F5253
 SR_ORACLE_OUTPUT_MAGIC: Final = 0x31524F53
 SR_ORACLE_FLAG_FULL_OBSERVATIONS: Final = 1
@@ -78,6 +79,18 @@ if (
     raise RuntimeError("SR device oracle ABI layout drift")
 
 
+def valid_index_axis(value: int) -> bool:
+    shift = value & 7
+    amount = (value >> 3) & 63
+    if not 0 <= value <= 0x7ff or shift > 4:
+        return False
+    if shift == 0:
+        return amount == 0
+    if shift in {2, 3}:
+        return 1 <= amount <= 32
+    return amount < 32
+
+
 @dataclass(frozen=True, slots=True)
 class SrOracleInstance:
     instance_id: int
@@ -127,7 +140,7 @@ class SrOracleInstance:
                 or self.memory_minimum_alignment != 1
             ):
                 raise InputError("SR_ORACLE_INSTANCE: inactive memory profile is not empty")
-        elif self.memory_profile_kind in {1, 2, 3}:
+        elif self.memory_profile_kind in {1, 2, 3, SR_MEMORY_PROFILE_INDEX_AXIS}:
             if self.memory_profile_kind == 3:
                 if self.memory_base_register != 0xFF or self.memory_index_register is None:
                     raise InputError("SR_ORACLE_INSTANCE: PC-base memory profile is invalid")
@@ -143,6 +156,12 @@ class SrOracleInstance:
                 self.memory_index_register == self.memory_base_register
             ):
                 raise InputError("SR_ORACLE_INSTANCE: memory alias profile is inconsistent")
+            if self.memory_profile_kind == SR_MEMORY_PROFILE_INDEX_AXIS and (
+                self.memory_index_register is None or self.seed_exclusive_monitor
+                or self.memory_base_register >= 13 or self.memory_index_register >= 13
+                or not valid_index_axis(self.memory_index_value)
+            ):
+                raise InputError("SR_ORACLE_INSTANCE: memory index axis is invalid")
         else:
             raise InputError("SR_ORACLE_INSTANCE: memory profile kind is invalid")
         if self.seed_exclusive_monitor and (

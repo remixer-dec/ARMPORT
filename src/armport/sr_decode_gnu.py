@@ -35,7 +35,9 @@ from .sr_decode import (
     UnsupportedEncoding,
     VReg,
     VRegList,
+    CONDITIONS,
     decode,
+    thumb_it_prefix,
 )
 from .sr_decode_simd import vfp_expand_imm32
 
@@ -63,6 +65,7 @@ class GnuComparison:
     gnu: str
     sr: str | None
     reason: str | None = None
+    it_cond: str | None = None
 
 
 # --------------------------------------------------------------------------
@@ -196,7 +199,7 @@ def _element_list(operand: ElementList) -> str:
 
 def _memory(decoded: Decoded, memory: Mem) -> str:
     base = _r(memory.base)
-    if memory.base == 15 and memory.imm is not None and decoded.mnemonic in {
+    if decoded.isa != "T32" and memory.base == 15 and memory.imm is not None and decoded.mnemonic in {
             "ldr", "ldrb"} and memory.index and not memory.wback:
         base = "pc"
     if decoded.isa == "T16" and memory.imm is not None:
@@ -249,7 +252,7 @@ def render_gnu(decoded: Decoded) -> str:
     mnemonic = decoded.mnemonic
     cond = decoded.cond or ""
     if (decoded.isa, decoded.raw) in {("A32", 0xE1A00000), ("T16", 0x46C0)}:
-        return "nop"
+        return f"nop{cond}"
     if decoded.isa == "A32" and mnemonic == "nop":
         return f"nop{cond} {{0}}"
     if decoded.isa == "A32" and decoded.variant == "imm" and mnemonic in _DP_NAMES:
@@ -268,7 +271,7 @@ def render_gnu(decoded: Decoded) -> str:
     dts = "".join("." + value for value in decoded.datatypes)
     isa = decoded.isa
 
-    if decoded.isa == "A32" and mnemonic in {"vldr", "vstr"}:
+    if mnemonic in {"vldr", "vstr"}:
         dts = ""
     if mnemonic == "vmov" and decoded.variant == "imm":
         operands = [operands[0], Imm(operands[1].value)]  # type: ignore[union-attr]
@@ -276,7 +279,7 @@ def render_gnu(decoded: Decoded) -> str:
         return f"{mnemonic}{cond}{dts} {_operand(decoded, operands[0])}, #0.0"
     if mnemonic in {"vmov", "vorr", "vbic", "vmvn"} and decoded.variant.startswith("cmode"):
         return _render_neon_immediate(decoded, cond)
-    if mnemonic in {"ldrd", "strd"} and len(operands) == 3:
+    if isa == "A32" and mnemonic in {"ldrd", "strd"} and len(operands) == 3:
         operands = [operands[0], operands[2]]
     if mnemonic in {"ldrexd", "strexd"}:
         operands = [value for index, value in enumerate(operands)
@@ -284,13 +287,42 @@ def render_gnu(decoded: Decoded) -> str:
                     and not (mnemonic == "strexd" and index == 2)]
     if isa == "T16":
         return _render_t16(decoded, flag, cond, operands)
-    if mnemonic in {"b", "bl"} and isa == "T32":
-        pass
+    if isa == "T32":
+        if (mnemonic in {"b", "ldr", "str", "ldrb", "strb", "ldrh", "strh", "ldrsb", "ldrsh",
+                         "mul", "sxth", "sxtb", "uxth", "uxtb"}
+                or decoded.variant in {"modified-imm", "shifted-reg", "register-shift"}):
+            dts = ".w"
+        if decoded.variant == "plain-imm":
+            mnemonic += "w"
+        if decoded.variant in {"modified-imm", "shifted-reg"} and mnemonic in {"orn", "rsb", "teq"}:
+            dts = ""
+        if decoded.variant == "shifted-reg" and mnemonic in {"lsl", "lsr", "asr", "ror", "rrx"}:
+            shift = None if mnemonic == "rrx" else operands[2].value
+            operands = [operands[0], Shifted(operands[1].n, mnemonic, shift)]
+            mnemonic = "mov"
+        if mnemonic in {"ldm", "stm"}:
+            mnemonic, dts = mnemonic + "ia", ".w"
+        if mnemonic == "pop":
+            registers = operands[0].regs  # type: ignore[union-attr]
+            if len(registers) == 1:
+                operands = [Reg(registers[0]), Mem(13, imm=4, index=False, wback=True)]
+                mnemonic, dts = "ldr", ".w"
+            else:
+                operands.insert(0, Reg(13))
+                mnemonic, dts = "ldmia", ".w"
+        if mnemonic == "push":
+            registers = operands[0].regs  # type: ignore[union-attr]
+            if len(registers) == 1:
+                operands = [Reg(registers[0]), Mem(13, imm=4, add=False, wback=True)]
+                mnemonic, dts = "str", ".w"
+            else:
+                operands.insert(0, Reg(13))
+                mnemonic, dts = "stmdb", ""
     text = [_operand(decoded, value) for value in operands]
     if mnemonic in {"vldmia", "vstmia", "vldmdb", "vstmdb", "fldmiax", "fstmiax",
                     "fldmdbx", "fstmdbx"} and decoded.writeback:
         text[0] += "!"
-    if mnemonic in {"ldm", "stm", "ldmib", "ldmda", "ldmdb", "stmib", "stmda", "stmdb"}:
+    if mnemonic in {"ldm", "stm", "ldmia", "ldmib", "ldmda", "ldmdb", "stmia", "stmib", "stmda", "stmdb"}:
         if decoded.writeback:
             text[0] += "!"
         if mnemonic == "stm" and decoded.writeback:
@@ -329,11 +361,19 @@ def _render_neon_immediate(decoded: Decoded, cond: str) -> str:
 
 def _render_t16(decoded: Decoded, flag: str, cond: str, operands: list[object]) -> str:
     mnemonic = decoded.mnemonic
+    if mnemonic == "it":
+        first, mask = (operand.value for operand in operands)
+        state = first << 4 | mask
+        suffix = ""
+        while state & 7:
+            state = (state & 0xE0) | ((state << 1) & 0x1F)
+            suffix += "t" if state >> 4 == first else "e"
+        return f"it{suffix} {CONDITIONS[first]}"
     text = [_operand(decoded, value) for value in operands]
     if mnemonic in {"b"}:
         return f"b{cond}.n {text[0]}"
     if mnemonic == "mul":
-        return f"muls{cond} {text[0]}, {text[1]}"
+        return f"mul{flag}{cond} {text[0]}, {text[1]}"
     if mnemonic == "add" and decoded.variant == "sp" and operands[1] == Reg(13) \
             and operands[0] != Reg(13):
         return f"add{cond} {text[0]}, sp, {text[2]}"
@@ -344,8 +384,8 @@ def _render_t16(decoded: Decoded, flag: str, cond: str, operands: list[object]) 
     if mnemonic in {"lsl", "lsr", "asr", "ror"} and len(text) == 3 and isinstance(
             operands[2], Reg):
         return f"{mnemonic}{flag}{cond} {text[0]}, {text[2]}"
-    if mnemonic == "rsb" and decoded.setflags:
-        return f"negs{cond} {text[0]}, {text[1]}"
+    if mnemonic == "rsb" and operands[-1] == Imm(0):
+        return f"neg{flag}{cond} {text[0]}, {text[1]}"
     if mnemonic in {"add", "sub"} and decoded.variant == "imm8":
         return f"{mnemonic}{flag}{cond} {text[0]}, {text[2]}"
     if mnemonic == "add" and decoded.variant == "t16_hi":
@@ -366,13 +406,14 @@ def _render_t16(decoded: Decoded, flag: str, cond: str, operands: list[object]) 
 
 
 def compare_with_gnu(
-    items: Iterable[tuple[str, bytes]],
+    items: Iterable[tuple[str, bytes] | tuple[str, bytes, str | None]],
     *,
     batch: int = 20000,
 ) -> list[GnuComparison]:
-    """Compare SR decode of distinct ``(isa, encoding)`` pairs with objdump."""
+    """Compare each distinct encoding and IT context with objdump."""
 
-    unique = sorted(set(items), key=lambda value: (value[0], value[1]))
+    unique = sorted({(item[0], item[1], item[2] if len(item) == 3 else None)
+                     for item in items}, key=lambda value: (value[0], value[1], value[2] or ""))
     results: list[GnuComparison] = []
     arm = [value for value in unique if value[0] == "A32"]
     thumb16 = [value for value in unique if value[0] == "T16"]
@@ -381,22 +422,46 @@ def compare_with_gnu(
         for start in range(0, len(group), batch):
             chunk = group[start:start + batch]
             slots: list[GnuInstance] = []
+            subjects: list[tuple[GnuInstance, str | None]] = []
             address = 0x1000_0000
-            for isa, encoding in chunk:
-                slots.append(GnuInstance(isa, encoding, address))
+            for isa, encoding, it_cond in chunk:
+                if (len(encoding) != (2 if isa == "T16" else 4)
+                        or (isa != "A32" and (encoding[1] >> 3 >= 0x1D) != (isa == "T32"))):
+                    results.append(GnuComparison(isa, encoding, "sr_unsupported", "<missing>",
+                                                 None, "encoding width differs from ISA", it_cond))
+                    continue
+                if isa != "A32" and it_cond is not None:
+                    try:
+                        prefix = thumb_it_prefix(it_cond)
+                    except UnsupportedEncoding as error:
+                        results.append(GnuComparison(isa, encoding, "sr_unsupported",
+                                                     "<missing>", None, str(error), it_cond))
+                        continue
+                    slots.append(GnuInstance("T16", prefix, address))
+                    address += len(prefix)
+                slot = GnuInstance(isa, encoding, address)
+                slots.append(slot)
+                subjects.append((slot, it_cond))
                 address += len(encoding)
+                if isa == "T16" and encoding[1] == 0xBF and (mask := encoding[0] & 15):
+                    # Consume the full IT block so its state cannot reach the
+                    # next encoding in this batch.
+                    for _ in range(5 - (mask & -mask).bit_length()):
+                        slots.append(GnuInstance("T16", b"\x00\xbf", address))
+                        address += 2
             texts = gnu_disassemble(slots)
-            for slot in slots:
+            for slot, it_cond in subjects:
                 gnu = texts.get(slot.slot_address, "<missing>")
                 try:
-                    decoded = decode(slot.isa, slot.encoding, slot.slot_address)
+                    decoded = decode(slot.isa, slot.encoding, slot.slot_address, it_cond)
                 except UnsupportedEncoding as error:
                     results.append(GnuComparison(slot.isa, slot.encoding, "sr_unsupported",
-                                                 gnu, None, str(error)))
+                                                 gnu, None, str(error), it_cond))
                     continue
                 rendered = render_gnu(decoded)
                 status = "match" if _equivalent(rendered, gnu) else "mismatch"
-                results.append(GnuComparison(slot.isa, slot.encoding, status, gnu, rendered))
+                results.append(GnuComparison(slot.isa, slot.encoding, status, gnu, rendered,
+                                             it_cond=it_cond))
     return results
 
 
@@ -407,6 +472,11 @@ def _equivalent(sr_text: str, gnu_text: str) -> bool:
 def _canonical(text: str) -> str:
     text = text.replace("\t", " ")
     text = re.sub(r"\s+", " ", text).strip()
+    mnemonic, separator, operands = text.partition(" ")
+    # Some GNU versions print the stack addressing alias for single-register
+    # STMDB. Both names specify decrement-before, with the same writeback bit.
+    if mnemonic.startswith("stmfd") and mnemonic[5:] in ("", *CONDITIONS):
+        return "stmdb" + mnemonic[5:] + separator + operands
     return text
 
 

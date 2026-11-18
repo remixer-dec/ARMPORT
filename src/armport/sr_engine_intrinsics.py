@@ -13,9 +13,12 @@ import re
 from pathlib import Path
 from elftools.elf.elffile import ELFFile
 
+from .sr_engine_ir import patchable_region_guard, patchable_region_metadata
 from .errors import InputError
 from .io import read_json, read_jsonl
+from .sr_contract import GUEST_CORE_INDEX, GUEST_INDEX_TO_HOST_W
 from .sr_decode import Imm, Mem, Reg, RegList, Shifted
+from .sr_guest_flags import ALL, flag_effects
 
 OPERATIONS = frozenset({'sdiv32', 'udiv32', 'srem32', 'urem32',
                         'sdivmod32', 'udivmod32',
@@ -262,11 +265,8 @@ def _stack_effects(writes, slow):
             lines.extend((f'movz w14, #{write.source & 0xffff}',
                           f'movk w14, #{write.source >> 16}, lsl #16'))
             source = 'w14'
-        elif write.source in {'sp', 'lr'}:
-            source = 'w27' if write.source == 'sp' else 'w10'
         else:
-            register = int(write.source[1:])
-            source = 'w%d' % (register if register < 4 else register+15 if register < 12 else 9)
+            source = GUEST_INDEX_TO_HOST_W[GUEST_CORE_INDEX[write.source]]
         lines.append(f'str {source}, [x13, #{write.offset-low}]')
     return tuple(lines)
 
@@ -339,41 +339,51 @@ def native_body(contract, *, count=None, slow):
     return (*guards, *_stack_effects(contract.stack_writes, slow), *primitive)
 
 
-def _dead_clobbers(pcs, results, decoded, start, entries, clobbers):
+INTRINSIC_COUNT_KEYS = (
+    'native_intrinsic_calls', 'native_intrinsic_candidates',
+    'native_intrinsic_rejected_by_memory', 'native_intrinsic_rejected_by_read',
+    'native_intrinsic_rejected_by_boundary', 'native_intrinsic_rejected_by_body',
+)
+
+
+def _clobber_rejection(pcs, results, decoded, start, entries, clobbers):
     pending = set(clobbers)
-    previous = pcs[start].rva+pcs[start].size
-    for pc in pcs[start+1:]:
+    previous = pcs[start].rva + pcs[start].size
+    for index in range(start + 1, len(pcs)):
         if not pending:
-            return True
+            return None
+        pc = pcs[index]
         result = results.get(pc.rva)
-        if (pc.rva != previous or pc.rva in entries or result is None
+        instruction = decoded.get(pc.rva)
+        if (pc.rva != previous or pc.rva in entries or result is None or instruction is None
                 or result.control_kind != 'fallthrough' or result.trap_code is not None
-                or result.memory_effects != frozenset({'none'})):
-            return False
-        if pending & result.reads or any(line.startswith(('mrs ', 'msr ', 'brk ', 'bl '))
+                or instruction.control is not None or instruction.unpredictable is not None):
+            return 'boundary'
+        if result.memory_effects != frozenset({'none'}):
+            return 'memory'
+        if pending & result.reads or any(
+                line.startswith(('mrs ', 'msr ', 'brk ', 'bl '))
                 and not re.fullmatch(r'(mrs x\d+, nzcv|msr nzcv, x\d+)', line)
                 for line in result.lines):
-            return False
-        instruction = decoded.get(pc.rva)
-        if instruction is None or instruction.conditional and 'nzcv' in pending:
-            return False
-        # A predicated write is not a kill on the path where it is skipped.
-        # Continue looking for an unconditional kill, while reads above remain
-        # conservative observations on either path. In particular, killing
-        # NZCV first must not make a later conditional GPR write look definite.
-        writes = set() if instruction.conditional else set(result.writes)
-        # Logical flag setters retain V (and sometimes C). Treating their
-        # coarse NZCV metadata as a full kill would discard live helper flags.
-        if (instruction.conditional or not instruction.setflags
-                or instruction.mnemonic not in {'add', 'sub', 'rsb', 'cmp', 'cmn'}):
-            writes.discard('nzcv')
-        pending.difference_update(writes)
-        previous = pc.rva+pc.size
-    return not pending
+            return 'read'
+
+        # The semantic decoder independently accounts for reads through
+        # predicates, carry, and RRX. A partial flag write is never a full kill.
+        if 'nzcv' in pending:
+            flag_reads, flag_writes = flag_effects(instruction)
+            if flag_reads:
+                return 'read'
+            if flag_writes == ALL and 'nzcv' in result.writes:
+                pending.remove('nzcv')
+        if not instruction.conditional:
+            pending.difference_update(result.writes - {'nzcv'})
+        previous = pc.rva + pc.size
+    return 'boundary' if pending else None
 
 
-def lower_calls(pcs, bodies, results, decoded, contracts, entries, *, region_metadata=None):
-    """Return changed bodies and per-PC rules; an empty contract set is inert."""
+def lower_calls(pcs, bodies, results, decoded, contracts, entries, *, region_metadata=None,
+                counts=None):
+    """Return changed bodies and rules for source-bound calls with dead clobbers."""
     output = [tuple(body) for body in bodies]
     rules = {}
     constants = {}
@@ -389,7 +399,10 @@ def lower_calls(pcs, bodies, results, decoded, contracts, entries, *, region_met
             contract = contracts[call[1]]
             if not isinstance(contract, IntrinsicContract) or not contract.source_bound:
                 raise InputError('SR_ENGINE_INTRINSIC: source-bound construction contract required')
-            if _dead_clobbers(pcs, results, decoded, index, entries, contract.omitted_clobbers):
+            if counts is not None:
+                counts['native_intrinsic_candidates'] = counts.get('native_intrinsic_candidates', 0) + 1
+            rejection = _clobber_rejection(pcs, results, decoded, index, entries, contract.omitted_clobbers)
+            if rejection is None:
                 label = f'.Lsr_intrinsic_{pc.rva:08x}'
                 body = native_body(contract, count=constants.get(contract.size_register), slow=label+'_scalar')
                 if body is not None:
@@ -399,16 +412,19 @@ def lower_calls(pcs, bodies, results, decoded, contracts, entries, *, region_met
                     else:
                         # Complete cold body: SDK patches can independently
                         # enter it without relying on caller scratch state.
-                        alias=f'sr_region_cold_{pc.rva:08x}'
+                        metadata = patchable_region_metadata(pc, pc, pc)
                         prefix=tuple(line.replace('.Lsr_fp_observe_', '.Lsr_intrinsic_fp_observe_')
                                      for line in output[index][:-1])
-                        guard=('adrp x11, :got:sr_rt_region_cache_enabled',
-                            'ldr x11, [x11, :got_lo12:sr_rt_region_cache_enabled]',
-                            'ldr w11, [x11]',f'cbz w11, {label}_scalar')
+                        guard=patchable_region_guard(pc.rva)
                         output[index]=(*guard,*prefix,*_entry_guard(contract.symbol,label+'_scalar'),
-                            *body,f'b .Lge_{pc.rva:08x}',alias+':',f'{label}_scalar:',*output[index])
-                        region_metadata[index]=dict(entry_rva=pc.rva,last_rva=pc.rva,cold_symbol=alias)
+                            *body,f'b .Lge_{pc.rva:08x}',metadata['cold_symbol']+':',f'{label}_scalar:',*output[index])
+                        region_metadata[index]=metadata
                     rules[pc.rva] = contract.operation
+                else:
+                    rejection = 'body'
+            if counts is not None and rejection is not None:
+                key = 'native_intrinsic_rejected_by_' + rejection
+                counts[key] = counts.get(key, 0) + 1
         before = dict(constants)
         if result is None or result.control_kind != 'fallthrough':
             constants.clear()

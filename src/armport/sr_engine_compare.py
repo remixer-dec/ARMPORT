@@ -2,8 +2,11 @@
 from collections import Counter
 import re
 
+from .sr_engine_ir import patchable_region_guard, patchable_region_metadata, region_cold_label
 from .sr_decode import SysReg
 from .sr_engine_labels import clone_private_labels
+from .sr_fp_status_asm import fp_status_lines
+from .sr_instruction_optimizer import optimize_instruction
 from .sr_range_optimizer import _NZCV_PRESERVING_OPS, count_instructions
 
 _OBSERVER = ('ldr w11, [x15, #0]', 'msr nzcv, x11')
@@ -68,8 +71,72 @@ def forward_compare_flags(order, fast, pcs, decoded, barriers=frozenset()):
     return fast, fused
 
 
+_STATUS_CAPTURE = ('mrs x11, fpcr', 'movz w12, #0x9f00', 'and w11, w11, w12',
+          'clz w11, w11', 'lsr w11, w11, #5', 'str w11, [x15, #12]')
+
+
+def _compare_pair(compare, observer, compare_lines, observer_lines, *, lazy_status=False):
+    # Range-v2 can simplify the context mask before regional selection.
+    # Comments are emission annotations, not semantic instructions.
+    compare_lines = tuple(s for s in compare_lines if s.strip() and not s.lstrip().startswith('//'))
+    observer_lines = tuple(s for s in observer_lines if s.strip() and not s.lstrip().startswith('//'))
+    compare_lines = optimize_instruction(compare_lines,fold_memory=False)[0]
+    if compare is None or observer is None or observer_lines != (
+            'ldr w11, [x15, #0]', 'msr nzcv, x11'):
+        return None
+    begin = _STATUS_CAPTURE if compare_lines[:len(_STATUS_CAPTURE)] == _STATUS_CAPTURE else ()
+    clear = ('str wzr, [x15, #12]',) if compare_lines[-1:] == ('str wzr, [x15, #12]',) else ()
+    lines = compare_lines[len(begin):len(compare_lines)-len(clear) if clear else None]
+    status = fp_status_lines()
+    marker = ('mrs x11, nzcv', 'ldr w12, [x15, #0]', 'movz w13, #0',
+              'movk w13, #0xf000, lsl #16', 'bic w12, w12, w13',
+              'orr w12, w12, w11', 'str w12, [x15, #0]')
+    if lines[:1] != ('mrs x14, nzcv',) or lines[-1:] != ('msr nzcv, x14',):
+        return None
+    optimized_marker = ('mrs x11, nzcv', 'ldr w12, [x15, #0]',
+        'and w12, w12, #0x0fffffff', 'orr w12, w12, w11', 'str w12, [x15, #0]')
+    inserted_marker = ('mrs x11, nzcv', 'ldr w12, [x15, #0]',
+        'bfxil w11, w12, #0, #28', 'str w11, [x15, #0]')
+    positions = [(at,len(candidate)) for candidate in (marker,optimized_marker,inserted_marker)
+                 for at in range(len(lines)-len(candidate)+1) if lines[at:at+len(candidate)] == candidate]
+    if len(positions) != 1:
+        return None
+    at,width = positions[0]
+    prefix, commit = lines[:at], lines[at+width:-1]
+    if not prefix or not prefix[-1].startswith(('fcmp ', 'fcmpe ')):
+        return None
+    # Forward the compare flags in x17 while preserving old guest APSR until
+    # VMRS. Context NZCV and cumulative status are committed with one store.
+    merged = ('mrs x17, nzcv', 'mrs x11, fpsr', 'movz w13, #0x009f',
+              'movk w13, #0x0800, lsl #16', 'and w11, w11, w13',
+              'orr w11, w11, w17', 'ldr w12, [x15, #0]',
+              'movk w13, #0xf800, lsl #16', 'bic w12, w12, w13',
+              'orr w12, w12, w11', 'str w12, [x15, #0]', 'msr nzcv, x14')
+    if commit != status:
+        if (len(commit) != len(status)+3 or commit[0] != 'ldr w11, [x15, #12]'
+                or commit[2:-1] != status
+                or not re.fullmatch(r'cbnz w11, \.Lsr_lazy_skip_[0-9a-f]{8}', commit[1])
+                or commit[-1] != commit[1].split(', ')[1]+':'):
+            return None
+        # NZCV is observable at VMRS even while cumulative flags remain lazy.
+        # Preserve low context bits and publish only the comparison's NZCV.
+        merged = ('mrs x17, nzcv', 'ldr w12, [x15, #0]',
+            'and w12, w12, #0x0fffffff', 'orr w12, w12, w17', 'str w12, [x15, #0]',
+            *commit, 'msr nzcv, x14')
+    elif lazy_status:
+        # The compare publishes NZCV at its own PC; only VMRS changes integer
+        # flags. Sticky FPSR remains live until an actual observer or boundary.
+        # Put the marker before FCMP so interrupted-state reconstruction still
+        # sees exceptions raised by that operation.
+        begin = (*begin, 'mov w11, #1', 'str w11, [x15, #12]')
+        merged = ('mrs x17, nzcv', 'ldr w12, [x15, #0]',
+            'and w12, w12, #0x0fffffff', 'orr w12, w12, w17',
+            'str w12, [x15, #0]', 'msr nzcv, x14')
+        clear = ()
+    return (*begin, *prefix, *merged, *clear), ('msr nzcv, x17',)
+
+
 def lower_compare_regions(pcs,bodies,results,entries,protected=(),*,lazy_status=False):
-    from .sr_engine_lowering import _compare_pair
     output,rules,regions,counts=list(bodies),{},{},Counter()
     taken=set(protected)
     for i in range(len(pcs)-1):
@@ -85,17 +152,15 @@ def lower_compare_regions(pcs,bodies,results,entries,protected=(),*,lazy_status=
         if first is None or second is None:
             continue
         pair = first, second
-        cold=lambda n:f'.Lsr_compare_cold_{pcs[n].rva:08x}'
+        cold=lambda n:region_cold_label(pcs[n].rva, 'compare')
         fast=f'.Lsr_compare_fast_{pcs[j].rva:08x}'
-        guard=('adrp x11, :got:sr_rt_region_cache_enabled',
-               'ldr x11, [x11, :got_lo12:sr_rt_region_cache_enabled]',
-               'ldr w11, [x11]',f'cbz w11, {cold(i)}')
+        guard=patchable_region_guard(pcs[i].rva)
         for n in (i,j):
             prefix=(*guard,*pair[0],f'b {fast}') if n==i else (fast+':',*pair[1],f'b .Lge_{pcs[j].rva:08x}')
             original=(*bodies[n],*((f'b {cold(j)}',) if n==i else ()))
-            alias=f'sr_region_cold_{pcs[n].rva:08x}'
-            output[n]=(*prefix,alias+':',cold(n)+':',*original)
-            regions[n]=dict(entry_rva=pcs[i].rva,last_rva=pcs[j].rva,cold_symbol=alias)
+            metadata = patchable_region_metadata(pcs[n], pcs[i], pcs[j])
+            output[n]=(*prefix,metadata['cold_symbol']+':',cold(n)+':',*original)
+            regions[n]=metadata
             rules[n]=('compare-context-forwarding',)
             taken.add(n)
         before=sum(count_instructions(bodies[n]) for n in (i,j))

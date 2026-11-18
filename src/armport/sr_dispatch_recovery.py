@@ -9,7 +9,7 @@ from bisect import bisect_right
 
 from .errors import InputError
 from .extract import (_a32_immediate_control_target, _thumb_immediate_control_target,
-    _arm_architecture_contract, _collect_address_relocations, _collect_plt_symbols, _executable_sections,
+    _arm_architecture_contract, _collect_address_relocations, collect_plt_symbols, _executable_sections,
     _extract_function, _hidden_name, _load_dependencies)
 from .extract_decode import (_a32_indirect_load_call_target,
     _a32_pc_to_lr_call_predecessor, _decode_reachable)
@@ -105,7 +105,7 @@ class DispatchRecoveryIndex:
         _, _, mappings, names = _collect_symbols(self.elf, symbol_type)
         relocations = _collect_relocations(self.elf, relocation_type, symbol_type)
         addresses = _collect_address_relocations(self.elf, relocation_type, symbol_type)
-        known_names = {**names, **_collect_plt_symbols(self.elf, relocation_type, symbol_type)}
+        known_names = {**names, **collect_plt_symbols(self.elf, relocation_type, symbol_type)}
         recovered = []
         for address, si in sorted(missing.items()):
             calls = [c for c in self.calls[address] if c['pc'] not in self.incoming]

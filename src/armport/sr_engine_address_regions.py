@@ -1,10 +1,14 @@
 """Patch-deoptimizable address/value reuse, independent of FP arithmetic."""
 from collections import Counter
 
+from .sr_engine_ir import (
+    PATCHABLE_REGION_GUARD_WORDS, patchable_region_guard, patchable_region_metadata,
+    region_cold_label,
+)
 from .sr_engine_addresses import (cache_region_addresses, _address_location,
-                                  _base_aliases, _linear_definitions, expose_guest_addresses)
+                                  _GUEST, _linear_definitions, expose_guest_addresses)
 from .sr_engine_values import hoist_region_constants
-from .sr_engine_lowering import local_instruction_cost
+from .sr_engine_local import local_instruction_cost
 from .sr_engine_labels import clone_private_labels
 from .sr_range_optimizer import count_instructions
 from .sr_instruction_optimizer import optimize_instruction
@@ -20,11 +24,11 @@ def lower_address_regions(pcs,bodies,results,decoded,entries,protected=(),*,rout
         first = indices[0]
         rewritten = {i: optimized[i] for i in indices}
         rewritten,address_setup,address_saved=cache_region_addresses(
-            rewritten,results,pcs,f'.Lsr_address_cold_{pcs[first].rva:08x}')
+            rewritten,results,pcs,region_cold_label(pcs[first].rva, 'address'))
         folded,constant_setup,constant_saved=hoist_region_constants({**rewritten,-1:address_setup})
         folded.pop(-1)
         before=sum(local_cost(pcs[i],bodies[i],results.get(pcs[i].rva)) for i in indices)
-        after=4+len(address_setup)+len(constant_setup)+routing_cost*len(indices)+sum(
+        after=PATCHABLE_REGION_GUARD_WORDS+len(address_setup)+len(constant_setup)+routing_cost*len(indices)+sum(
             count_instructions(body) for body in folded.values())
         if after>=before:
             return None
@@ -37,10 +41,8 @@ def lower_address_regions(pcs,bodies,results,decoded,entries,protected=(),*,rout
     def emit(plan):
         saving, indices, cloned, address_setup, address_saved, constant_setup, constant_saved=plan
         first,last=indices[0],indices[-1]
-        cold=lambda i:f'.Lsr_address_cold_{pcs[i].rva:08x}'
-        guard=('adrp x11, :got:sr_rt_region_cache_enabled',
-            'ldr x11, [x11, :got_lo12:sr_rt_region_cache_enabled]',
-            'ldr w11, [x11]',f'cbz w11, {cold(first)}')
+        cold=lambda i:region_cold_label(pcs[i].rva, 'address')
+        guard=patchable_region_guard(pcs[first].rva)
         for pos,i in enumerate(indices):
             following=indices[pos+1] if i!=last else None
             fast_label=f'.Lsr_address_fast_{pcs[i].rva:08x}'
@@ -48,10 +50,10 @@ def lower_address_regions(pcs,bodies,results,decoded,entries,protected=(),*,rout
                         else f'.Lge_{pcs[i].rva:08x}')
             setup=(*guard,*address_setup,*constant_setup) if i==first else ()
             original=(*bodies[i],*((f'b {cold(following)}',) if following is not None else ()))
-            alias=f'sr_region_cold_{pcs[i].rva:08x}'
-            output[i]=(*setup,fast_label+':',*cloned[i],f'b {next_label}',alias+':',cold(i)+':',*original)
+            metadata = patchable_region_metadata(pcs[i], pcs[first], pcs[last])
+            output[i]=(*setup,fast_label+':',*cloned[i],f'b {next_label}',metadata['cold_symbol']+':',cold(i)+':',*original)
             rules[i]=('cached-guest-values',)
-            regions[i]=dict(entry_rva=pcs[first].rva,last_rva=pcs[last].rva,cold_symbol=alias)
+            regions[i]=metadata
         counts.update(address_value_regions=1,address_value_pcs=len(indices),
             address_value_common_path_saved=saving,
             cached_address_instructions_saved=address_saved,
@@ -78,7 +80,7 @@ def lower_address_regions(pcs,bodies,results,decoded,entries,protected=(),*,rout
             for pos,i in enumerate(run):
                 written=results[pcs[i].rva].writes
                 if (definitions[i] is None or int(base[1:]) in definitions[i]
-                        or _base_aliases(base)&written):
+                        or _GUEST[base] in written):
                     cuts.update((pos,pos+1))
             if len(cuts)==2: continue
             edges=sorted(cuts)

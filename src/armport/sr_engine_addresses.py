@@ -8,9 +8,10 @@ reuse retains the wrapping calculation at its first use and every access.
 from collections import Counter
 import re
 
+from .sr_contract import HOST_W_TO_GUEST as _GUEST
 from .sr_memory_alignment import SR_MEMORY_ALIGNMENT_BRK
 from .sr_range_optimizer import count_instructions
-from .sr_instruction_optimizer import _code, _facts, _ALL
+from .sr_instruction_optimizer import instruction_code, instruction_facts, ALL_HOST_REGISTERS
 
 _ADDRESS = re.compile(r'(add|sub) w8, (w(?:[0-9]|1[09]|2[0-7])), #(0x[0-9a-f]+|[0-9]+)$')
 _DIRECT = re.compile(r'add x12, x28, (w(?:[0-9]|1[09]|2[0-7])), uxtw$')
@@ -56,9 +57,6 @@ def _fold_accesses(tail, cached, offset):
             return None
         found = True
     return tuple(output) if found else None
-_GUEST = {**{f'w{i}': f'r{i}' for i in range(4)},
-          **{f'w{i+15}': f'r{i}' for i in range(4, 12)},
-          'w9': 'r12', 'w27': 'r13', 'w10': 'r14'}
 
 
 def _word_alignment_guard(lines):
@@ -96,12 +94,7 @@ def _address_location(lines):
     return None
 
 
-def _base_aliases(base):
-    return {base, base.replace('w', 'x'), _GUEST[base]} | (
-        {'sp'} if base == 'w27' else {'lr'} if base == 'w10' else set())
-
-
-def _linear_definitions(lines, *, facts=_facts):
+def _linear_definitions(lines, *, facts=instruction_facts):
     """Reject joins/callbacks; only complete private alignment guards branch."""
     definitions, at = set(), 0
     while at < len(lines):
@@ -110,7 +103,7 @@ def _linear_definitions(lines, *, facts=_facts):
             # remains in place and still sees x12 as its exact fault address.
             at += 5
             continue
-        code = _code(lines[at])
+        code = instruction_code(lines[at])
         at += 1
         if not code:
             continue
@@ -120,7 +113,7 @@ def _linear_definitions(lines, *, facts=_facts):
                 or op.startswith('b.')):
             return None
         reads, writes, _ = facts(code)
-        if reads == _ALL:
+        if reads == ALL_HOST_REGISTERS:
             return None
         definitions.update(writes)
     return definitions
@@ -141,7 +134,7 @@ def _reuse_alignment_checks(rewritten, results, pcs):
         location = _address_location(lines)
         writes = results[pcs[index].rva].writes
         changed = {base for base in _GUEST if int(base[1:]) in definitions[index]
-                   or _base_aliases(base) & writes}
+                   or _GUEST[base] in writes}
         if location is not None:
             at, base, offset, consumed = location
             tail = lines[at+consumed:]
@@ -174,7 +167,7 @@ def _reuse_exact_addresses(rewritten, results, pcs, setup):
             return dict(rewritten), 0
         writes = results[pcs[index].rva].writes
         changed = {base for base in _GUEST if int(base[1:]) in definitions
-                   or _base_aliases(base) & writes}
+                   or _GUEST[base] in writes}
         location = _address_location(lines)
         if location is not None:
             at, base, offset, consumed = location
@@ -265,7 +258,7 @@ def address_lifetime_entries(pcs, bodies, results, decoded):
             definition, uses = lifetimes[base]
             lifetimes[base] = definition, uses+1
         for base in _GUEST:
-            if _base_aliases(base) & result.writes:
+            if _GUEST[base] in result.writes:
                 finish(base)
                 lifetimes[base] = index, 0
     for base in tuple(lifetimes): finish(base)
@@ -287,10 +280,7 @@ def cache_region_addresses(rewritten, results, pcs, cold_label):
         re.search(rf'\b[wx]{i}\b', line) for lines in rewritten.values() for line in lines)]
     output, setup, saved = dict(rewritten), [], 0
     for base in sorted(uses, key=lambda key: (-uses[key], key)):
-        # Integer templates name host destinations; other producers may name
-        # architectural registers. Accept either vocabulary conservatively.
-        aliases = _base_aliases(base)
-        if not free or aliases & writes:
+        if not free or _GUEST[base] in writes:
             continue
         members = [(index, at, offset, consumed) for index, (at, reg, offset, consumed)
                    in locations.items() if reg == base]

@@ -435,6 +435,10 @@ def _neon_three_same(
         return _make(word, address, name, operands, isa=isa,
                      variant="move" if name == "vorr" and n == m else "")
     integer_size = str(8 << size)
+    if a in (0b0100, 0b0101):
+        name = (("vshl", "vqshl"), ("vrshl", "vqrshl"))[a - 4][b]
+        return _make(word, address, name, (operands[0], operands[2], operands[1]),
+                     isa=isa, datatypes=(("u" if unsigned else "s") + integer_size,))
     if a == 0b1000 and not b:
         return _make(word, address, "vsub" if unsigned else "vadd", operands, isa=isa,
                      datatypes=("i" + integer_size,))

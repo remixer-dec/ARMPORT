@@ -45,40 +45,6 @@ def _shape(lines):
     return steps
 
 
-def allocate_lanes(pcs, bodies, results, decoded, entries, protected, rules, counts):
-    # Every FP use/definition in an admitted fragment is renamed. Original
-    # scratch numbers are virtual names here, so they need not reserve physical
-    # registers. Unknown shapes clear the cache before retaining their bytes.
-    pool = tuple(range(16, 32))
-    cache, previous = {}, None
-    for index, pc in enumerate(pcs):
-        result, instruction = results.get(pc.rva), decoded.get(pc.rva)
-        eligible = (index not in protected and result is not None and instruction is not None
-            and not instruction.conditional and instruction.control is None
-            and result.control_kind == 'fallthrough' and result.trap_code is None
-            and result.memory_effects <= {'none', 'read', 'write'})
-        steps = _shape(bodies[index]) if eligible else None
-        if pc.rva != previous or pc.rva in entries or steps is None:
-            cache.clear()
-        previous = pc.rva+pc.size
-        if steps is None or not pool:
-            continue
-        outcome = rewrite_scalar_region(bodies[index], cache, pool)
-        if outcome is None:
-            continue
-        rewritten, removed = outcome
-        if removed:
-            counts['lane_moves_removed'] += removed
-            counts['lane_allocated_pcs'] += 1
-            rules[index].append('write-through-fp-registers')
-        # A definition that saves no move can seed subsequent PCs. Its changed
-        # scratch assignment must still be emitted and declared in the map.
-        if tuple(rewritten) != tuple(bodies[index]):
-            if not removed:
-                rules[index].append('write-through-fp-registers')
-            bodies[index] = tuple(rewritten)
-
-
 def rewrite_scalar_instruction(lines):
     """Use native low-lane reads and reuse values inside one guest instruction.
 
@@ -312,7 +278,7 @@ def optimize_scalar_fragments(fragments, fixed_registers, *, labels=None):
     their next consumer. Unknown operations and external edges use the local
     optimizer's conservative CFG facts; no memory access crosses a guest PC.
     """
-    from .sr_instruction_optimizer import _live_after, optimize_instruction
+    from .sr_instruction_optimizer import instruction_liveness, optimize_instruction
 
     pinned = frozenset(32 + register for register in fixed_registers)
     if labels is not None:
@@ -324,7 +290,7 @@ def optimize_scalar_fragments(fragments, fixed_registers, *, labels=None):
         for index, lines in fragments.items():
             flat.extend((labels[index]+':', *lines))
             ends[index] = len(flat)-1
-        after, _facts = _live_after(flat, live_out=pinned)
+        after, instruction_facts = instruction_liveness(flat, live_out=pinned)
         output, counts = {}, Counter()
         for index, lines in fragments.items():
             body, changes = optimize_instruction(lines, fold_memory=False,
@@ -339,7 +305,7 @@ def optimize_scalar_fragments(fragments, fixed_registers, *, labels=None):
         output[index] = body
         counts.update(changes)
         if body:
-            after, facts = _live_after(body, live_out=live_out)
+            after, facts = instruction_liveness(body, live_out=live_out)
             reads, writes, _ = facts[0]
             live = reads | (after[0] - writes)
     return {index: output[index] for index in fragments}, counts

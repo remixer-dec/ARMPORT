@@ -7,6 +7,7 @@ bodies. This pass never moves a transfer across another source instruction.
 """
 from collections import Counter
 
+from .sr_engine_ir import patchable_region_guard, patchable_region_metadata, region_cold_label
 from .sr_decode import Mem, VReg
 from .sr_engine_labels import clone_private_labels
 from .sr_range_optimizer import count_instructions
@@ -65,10 +66,8 @@ def lower_memory_regions(pcs, bodies, results, decoded, entries, protected=()):
                     (extract, f'str {register.kind}16, [x12]'))
             if first[-2:] != tail:
                 continue
-            cold = f'.Lsr_memory_cold_{pcs[at].rva:08x}'
-            guard = ('adrp x11, :got:sr_rt_region_cache_enabled',
-                     'ldr x11, [x11, :got_lo12:sr_rt_region_cache_enabled]',
-                     'ldr w11, [x11]', f'cbz w11, {cold}')
+            cold = region_cold_label(pcs[at].rva, 'memory')
+            guard = patchable_region_guard(pcs[at].rva)
             page = ('and x11, x12, #4095', f'add x11, x11, #{total-1}',
                     f'tbnz x11, #12, {cold}')
             if total == 8:
@@ -94,18 +93,15 @@ def lower_memory_regions(pcs, bodies, results, decoded, entries, protected=()):
         end, fast, saved = chosen
         last = pcs[end-1]
         for i in range(at, end):
-            cold = f'.Lsr_memory_cold_{pcs[i].rva:08x}'
-            metadata = dict(entry_rva=pcs[at].rva, last_rva=last.rva,
-                            cold_symbol=f'sr_region_cold_{pcs[i].rva:08x}')
+            cold = region_cold_label(pcs[i].rva, 'memory')
+            metadata = patchable_region_metadata(pcs[i], pcs[at], last, following=pcs[end])
             prefix = (f'b {cold}',)
             if i == at:
-                observed = f'sr_region_observed_{pcs[at].rva:08x}'
+                observed = metadata['observation_symbol']
                 prefix = (*fast, observed+':', f'b .Lge_{last.rva:08x}')
-                metadata.update(observation_symbol=observed, observation_rva=pcs[end].rva,
-                                observation_isa=pcs[end].isa, observation_size=pcs[end].size)
             original = tuple(bodies[i])
             if i+1 < end:
-                original = (*original, f'b .Lsr_memory_cold_{pcs[i+1].rva:08x}')
+                original = (*original, f'b {region_cold_label(pcs[i+1].rva, "memory")}')
             output[i] = (*prefix, metadata['cold_symbol']+':', cold+':', *original)
             regions[i] = metadata
             rules[i] = ('adjacent-memory',)

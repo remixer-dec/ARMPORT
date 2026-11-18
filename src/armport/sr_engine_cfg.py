@@ -119,8 +119,7 @@ class AllocationCFG:
                     and result is not None and result.trap_code is None
                     and result.control_kind in {'branch', 'fallthrough'}
                     and not result.writes and result.reads <= {'nzcv'}
-                    and result.memory_effects <= {'none'} and not result.fp_status_commit
-                    and not result.clobbers_nzcv):
+                    and result.memory_effects <= {'none'} and not result.fp_status_commit):
                 branches[index] = target
             targets = {int(match[1], 16) for line in bodies[index]
                        for match in _GUEST_LABEL.finditer(line.partition('//')[0])}

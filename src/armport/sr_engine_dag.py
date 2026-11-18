@@ -10,9 +10,13 @@ import heapq
 import re
 from itertools import combinations
 
-from .sr_engine_ir import _ARITH, _scalar_graph, _gather, _overlap
+from .sr_engine_ir import (
+    VECTOR_ARITHMETIC, _gather, _overlap, patchable_region_guard, patchable_region_metadata,
+    region_cold_label, scalar_graph_lookup,
+)
 from .sr_fp_liveness import materialize_status
-from .sr_templates_fp import _fp_status_lines
+from .sr_fp_status_asm import fp_status_lines
+from .sr_instruction_shuffles import coalesce_vector_copies
 from .sr_range_optimizer import count_instructions
 
 
@@ -97,7 +101,7 @@ def _schedule(shapes, *, cache_gathers, lookahead=True):
     versions, inputs, children = {}, [], [set() for _ in shapes]
     degree = []
     for index, shape in enumerate(shapes):
-        if any(_ARITH.fullmatch(op) is None for op in shape.operations):
+        if any(op.opcode not in VECTOR_ARITHMETIC for op in shape.operations):
             return None
         refs = tuple(versions.get(home, home) for home in shape.sources)
         inputs.append(refs)
@@ -198,14 +202,11 @@ def _schedule(shapes, *, cache_gathers, lookahead=True):
                 elif cache_gathers:
                     packed[key] = reg
                     pinned.add(reg)
-            for operation in shape.operations:
-                op = _ARITH.fullmatch(operation)
+            for op in shape.operations:
                 dest = allocate()
-                args = [mapping[int(op[5])]]
-                if op[7] is not None:
-                    args.append(mapping[int(op[7])])
-                lines.append(f'{op[1]} v{dest}.{width}{kind}, '+', '.join(args))
-                mapping[int(op[3])] = f'v{dest}.{width}{kind}'
+                args = [mapping[source] for source in op.sources]
+                lines.append(f'{op.opcode} v{dest}.{width}{kind}, '+', '.join(args))
+                mapping[op.destination] = f'v{dest}.{width}{kind}'
             result = int(mapping[shape.output_register].split('.')[0][1:])
         except OverflowError:
             return None
@@ -254,7 +255,6 @@ def _schedule(shapes, *, cache_gathers, lookahead=True):
             bins.extend([[(i,home,version) for i,(home,version) in enumerate(remaining[start:start+width])]
                          for start in range(0,len(remaining),width)])
             choices.append((retained,bins))
-    from .sr_engine_lowering import _coalesce_vector_copies
     best=None
     for retained,bins in choices:
         banks=list(range(28,32))
@@ -270,7 +270,7 @@ def _schedule(shapes, *, cache_gathers, lookahead=True):
                 slot=b*4+element*(1 if kind=='s' else 2)
                 descriptors[slot]=target*width+part+(64 if kind=='d' else 0)
                 stores.append(f'mov v{target}.{k}[{part}], v{banks[b]}.{k}[{element}]')
-        stores,_=_coalesce_vector_copies(stores)
+        stores,_=coalesce_vector_copies(stores)
         cost=count_instructions((*copies,*stores))
         if best is None or cost<best[0]: best=(cost,copies,stores,banks,descriptors)
     _,copies,stores,banks,descriptors=best
@@ -282,14 +282,17 @@ def _schedule(shapes, *, cache_gathers, lookahead=True):
     return tuple(lines), tuple(stores), lo, hi, packs, literals
 
 
-def lower_dag_regions(pcs,bodies,results,decoded,entries,*,lazy=False,candidate_reports=None):
+def lower_dag_regions(pcs,bodies,results,decoded,entries,*,lazy=False,candidate_reports=None,graph_at=None):
+    if graph_at is None:
+        graph_at = scalar_graph_lookup(results)
     output, rules, regions, counts = list(bodies), {}, {}, Counter()
     run = []
     written = set()
     def finish():
         if len(run)<3 or run[-1]+1>=len(pcs):
             run.clear();written.clear();return
-        built = schedule([_scalar_graph(results[pcs[i].rva]) for i in run])
+        shapes = [graph_at(pcs[i].rva) for i in run]
+        built = schedule(shapes)
         if built is None:
             run.clear();written.clear();return
         arithmetic,scatter,lo,hi,packs,literals = built
@@ -297,10 +300,8 @@ def lower_dag_regions(pcs,bodies,results,decoded,entries,*,lazy=False,candidate_
         literal_prefix=f'.Lsr_dag_{pcs[first].rva:08x}_gather_index_'
         arithmetic=tuple(line.replace('.Lsr_dag_gather_index_',literal_prefix) for line in arithmetic)
         literals=tuple(line.replace('.Lsr_dag_gather_index_',literal_prefix) for line in literals)
-        cold = lambda i:f'.Lsr_dag_cold_{pcs[i].rva:08x}'
-        guard = ('adrp x11, :got:sr_rt_region_cache_enabled',
-            'ldr x11, [x11, :got_lo12:sr_rt_region_cache_enabled]',
-            'ldr w11, [x11]',f'cbz w11, {cold(first)}',
+        cold = lambda i:region_cold_label(pcs[i].rva, 'dag')
+        guard = (*patchable_region_guard(pcs[first].rva),
             'ldr w11, [x15]', 'mov w12, #0x9f00', 'and w11, w11, w12',
             f'cbnz w11, {cold(first)}',
             *materialize_status(f'.Lsr_dag_status_{pcs[first].rva:08x}'))
@@ -309,14 +310,14 @@ def lower_dag_regions(pcs,bodies,results,decoded,entries,*,lazy=False,candidate_
                   'ldr x17, [x16, :lo12:'+descriptor+'+8]',
                   'mov w11, #9','str w11, [x15, #12]')
         commit = (('mov w11, #1','str w11, [x15, #12]') if lazy else
-                  (*_fp_status_lines(),'str wzr, [x15, #12]'))
+                  (*fp_status_lines(),'str wzr, [x15, #12]'))
         fast = (*guard,*arithmetic,*retire,*scatter,*commit,f'b .Lge_{pcs[last].rva:08x}')
         saved = sum(count_instructions(bodies[i]) for i in run)-count_instructions(fast)
         if saved<=0:
             run.clear();written.clear();return
         for i in run:
-            observed = f'sr_region_observed_{pcs[first].rva:08x}'
-            prefix = ((*guard,*arithmetic,*retire,observed+':',*scatter,*commit,
+            metadata = patchable_region_metadata(pcs[i], pcs[first], pcs[last], following=pcs[last+1])
+            prefix = ((*guard,*arithmetic,*retire,metadata['observation_symbol']+':',*scatter,*commit,
                        f'b .Lge_{pcs[last].rva:08x}') if i==first else (f'b {cold(i)}',))
             original = (*bodies[i], *((f'b {cold(i+1)}',) if i!=last else ()))
             # Both paths jump over this pool. Keep it inside the owning PC
@@ -324,20 +325,14 @@ def lower_dag_regions(pcs,bodies,results,decoded,entries,*,lazy=False,candidate_
             # and the assembler's data mapping symbols exclude it from code.
             pool = (('.p2align 4', descriptor+':', f'.quad {lo}, {hi}', *literals)
                     if i == first else ())
-            metadata = dict(entry_rva=pcs[first].rva,last_rva=pcs[last].rva,
-                            cold_symbol=f'sr_region_cold_{pcs[i].rva:08x}')
-            if i==first:
-                following=pcs[last+1]
-                metadata.update(observation_symbol=observed,observation_rva=following.rva,
-                    observation_isa=following.isa,observation_size=following.size)
             output[i] = (*prefix,metadata['cold_symbol']+':',cold(i)+':',*original,*pool)
             rules[i] = ('atomic-simd-dag',)
             regions[i] = metadata
         region_counts=dict(native_simd_regions=1,native_simd_groups=packs,
             native_simd_entry_status_observers=1,
             native_simd_dag_regions=1,native_simd_source_pcs=len(run),
-            native_simd_arithmetic_removed=(sum(len(_scalar_graph(results[pcs[i].rva]).operations)
-                for i in run)-sum(line.startswith(('fadd ','fsub ','fmul ','fdiv ','fabs ','fneg ','fsqrt '))
+            native_simd_arithmetic_removed=(sum(len(shape.operations)
+                for shape in shapes)-sum(line.startswith(('fadd ','fsub ','fmul ','fdiv ','fabs ','fneg ','fsqrt '))
                                    for line in arithmetic)),
             native_simd_common_path_saved=saved)
         counts.update(region_counts)
@@ -347,11 +342,11 @@ def lower_dag_regions(pcs,bodies,results,decoded,entries,*,lazy=False,candidate_
     previous = None
     for i,pc in enumerate(pcs):
         instruction=decoded.get(pc.rva)
-        shape = _scalar_graph(results.get(pc.rva))
+        shape = graph_at(pc.rva)
         if (pc.isa!='A32' or instruction is None or instruction.conditional):
             shape=None
         if (shape is None or pc.rva!=previous or pc.rva in entries or len(run)>=4096
-                or (run and (shape.kind!=_scalar_graph(results[pcs[run[0]].rva]).kind
+                or (run and (shape.kind!=graph_at(pcs[run[0]].rva).kind
                              or len(written|{shape.destination})>(16 if shape.kind=='s' else 8)))):
             finish()
         if shape is not None:

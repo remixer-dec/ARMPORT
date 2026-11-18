@@ -8,7 +8,7 @@ import tempfile
 
 from .errors import InputError
 from .io import read_json, write_json
-from .sr_module import _tree_identity
+from .io import tree_identity
 from .sr_product import safe_library_name
 from .sr_replay import scalar_replay_reason
 from .sr_trace import _LENGTH_KIND, _result_words, load_trace_plan
@@ -149,7 +149,7 @@ def integrate_record_only(link_kit: Path, trace_plan: Path, output: Path):
     write_json(output/'record-only-integration.json', report)
     manifest = read_json(output/'manifest.json')
     manifest.update(build_configuration='diagnostic', diagnostic_record_only=True)
-    manifest['artifact_identity'] = _tree_identity(output, exclude=('manifest.json',))
+    manifest['artifact_identity'] = tree_identity(output, exclude=('manifest.json',))
     write_json(output/'manifest.json', manifest)
     return report
 
@@ -189,7 +189,7 @@ def refresh_record_only(link_kit: Path, output: Path, *, trace_plan: Path | None
     if (manifest.get('schema') != 'armport_sr_c5_link_kit_v1'
             or manifest.get('build_configuration') != 'diagnostic'
             or not manifest.get('diagnostic_context') or not manifest.get('diagnostic_record_only')
-            or manifest.get('artifact_identity') != _tree_identity(link_kit, exclude=('manifest.json',))
+            or manifest.get('artifact_identity') != tree_identity(link_kit, exclude=('manifest.json',))
             or report.get('decision') != 'GENERATED'
             or report.get('replay_imports') != 0 or report.get('reference_rows') != 0
             or baseline_contracts not in (contracts, _render_record_contracts(plan, legacy_void_words=True))):
@@ -206,7 +206,7 @@ def refresh_record_only(link_kit: Path, output: Path, *, trace_plan: Path | None
         try:
             new_plan = _authenticate_format_extension(link_kit/'trace-plan.json', trace_plan, trace_base, work)
             original = read_json(thunk_base/'manifest.json')
-            if (original.get('artifact_identity') != _tree_identity(thunk_base, exclude=('manifest.json',)) or
+            if (original.get('artifact_identity') != tree_identity(thunk_base, exclude=('manifest.json',)) or
                     (thunk_base/'thunk-plan.json').read_bytes() != (link_kit/'thunk-plan.json').read_bytes()):
                 raise InputError('SR_RECORD_REFRESH: original thunk base changed')
             thunks=work/'thunks'; thunks.mkdir()
@@ -270,6 +270,6 @@ def refresh_record_only(link_kit: Path, output: Path, *, trace_plan: Path | None
     write_json(output/'record-only-integration.json', report)
     report['metadata_admission'] = audit_record_metadata(output)
     write_json(output/'record-only-integration.json', report)
-    manifest['artifact_identity'] = _tree_identity(output, exclude=('manifest.json',))
+    manifest['artifact_identity'] = tree_identity(output, exclude=('manifest.json',))
     write_json(output/'manifest.json', manifest)
     return report

@@ -10,13 +10,13 @@ from dataclasses import replace
 from functools import partial
 import re
 
-from .sr_engine_addresses import (_address_location, _base_aliases, _fold_accesses,
+from .sr_engine_addresses import (_address_location, _fold_accesses,
     _GUEST, _linear_definitions, _word_alignment_guard, expose_guest_addresses)
 from .sr_engine_ir import _EXTRACT, _INSERT, _overlap
-from .sr_instruction_optimizer import _ALL, _code, _facts
+from .sr_instruction_optimizer import ALL_HOST_REGISTERS, instruction_code, instruction_facts
 from .sr_range_optimizer import count_instructions
 
-_available_facts = partial(_facts, available=True)
+_available_facts = partial(instruction_facts, available=True)
 
 
 def _edges(indices, pcs, decoded, cfg):
@@ -92,7 +92,7 @@ def reuse_cfg_values(bodies, results, pcs, decoded, cfg, *, reserved=()):
             killed[i] = set(_GUEST)
             continue
         killed[i] = {base for base in _GUEST if int(base[1:]) in definitions
-                     or _base_aliases(base) & result.writes}
+                     or _GUEST[base] in result.writes}
         location = _address_location(lines)
         if location is not None and location[1] not in killed[i]:
             locations[i] = location
@@ -178,7 +178,7 @@ def _reuse_lanes(bodies, indices, successors, barriers):
     extracts = {}
     for i, lines in bodies.items():
         for at, line in enumerate(lines):
-            match = _EXTRACT.fullmatch(_code(line))
+            match = _EXTRACT.fullmatch(instruction_code(line))
             if (match and 16 <= int(match[2]) < 32 and int(match[3]) < 16
                     and int(match[4]) < (4 if match[1] == 's' else 2)):
                 extracts[i, at] = ((int(match[3]), match[1], int(match[4])), int(match[2]))
@@ -190,12 +190,12 @@ def _reuse_lanes(bodies, indices, successors, barriers):
         facts, output, removed = set(before), [], 0
         for at, line in enumerate(bodies[i]):
             fact = extracts.get((i, at))
-            insert = _INSERT.fullmatch(_code(line))
+            insert = _INSERT.fullmatch(instruction_code(line))
             reads, writes, _ = _available_facts(line)
             if fact is not None and fact in facts:
                 removed += 1
                 continue
-            if reads == set(_ALL):
+            if reads == set(ALL_HOST_REGISTERS):
                 facts.clear()
             else:
                 guest_write = ((int(insert[1]), insert[2], int(insert[3])) if insert else None)
