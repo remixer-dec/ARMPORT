@@ -12,7 +12,7 @@ from pathlib import Path
 
 from armport.errors import InputError
 from armport.io import read_json, write_json
-from armport.sr_module import _tree_identity
+from armport.io import tree_identity
 from armport.sr_native_product import RUNTIME_SOURCES, _diagnostic_map, _jni_tables, audit_native_context, integrate_native_product, native_source_inventory
 from armport.sr_product import load_product_profile, render_product_version_script
 
@@ -127,7 +127,7 @@ class SrNativeProductTests(unittest.TestCase):
                            check=True, capture_output=True)
             manifest = {"schema":"armport_sr_c5_link_kit_v1", "diagnostic_context":True, "native_boundary":True,
                         "libraries":["opaque.so"], "tables":{"opaque.so":{"host_map":1}},
-                        "artifact_identity":_tree_identity(kit)}
+                        "artifact_identity":tree_identity(kit)}
             write_json(kit / "manifest.json", manifest)
             result = audit_native_context(kit, libs, root / "pass.json")
             self.assertEqual((result["decision"], result["exact_instruction_rows"]), ("PASS", 1))
@@ -234,7 +234,7 @@ class SrNativeProductTests(unittest.TestCase):
             self.assertIn('fsqrt s0, s0', math_assembly)
             owner = next(r for r in manifest["product"]["libraries"] if r["name"] == manifest["product"]["runtime_owner"])
             self.assertLessEqual({"EGL", "GLESv2", "log"}, set(owner["android_libraries"]))
-            self.assertEqual(manifest["artifact_identity"], _tree_identity(output, exclude=("manifest.json",)))
+            self.assertEqual(manifest["artifact_identity"], tree_identity(output, exclude=("manifest.json",)))
             self.assertEqual(r["provider_admission"], "NOT_RUN")
             self.assertEqual(r["guest_execution"], "NOT_RUN")
             self.assertFalse((output / "trace-integration.json").exists())

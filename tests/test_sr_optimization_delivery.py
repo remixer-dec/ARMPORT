@@ -12,6 +12,7 @@ import unittest
 
 from elftools.elf.elffile import ELFFile
 
+from armport.sr_engine_ir import force_cold_region_guards
 from armport.sr_function import product_registry
 from armport.sr_fp_liveness import lower_lazy_status, materialize_status
 from armport.sr_engine_lowering import lower_regions
@@ -221,8 +222,8 @@ def executable_plan(pcs, lowering, *, enabled=True, cold_entry=None, prefix=(), 
         index=next(i for i,p in enumerate(pcs) if p.rva==cold_entry)
         lines.append('b '+lowering.regions[index]['cold_symbol'])
     for index,(pc, body) in enumerate(zip(pcs,lowering.bodies)):
-        body = tuple('adr x11, .Lpolicy' if s.startswith('adrp x11, :got:sr_rt_region_cache_enabled')
-            else 'nop' if ':got_lo12:sr_rt_region_cache_enabled' in s else s for s in body)
+        if not enabled:
+            body = force_cold_region_guards(body)
         if index==interrupt_after:
             probe=('brk #0x5350',f'.word 0x{0x10000000+pc.rva:08x}')
             tail=1 if body and body[-1]==f'b .Lge_{pc.rva:08x}' else 0
@@ -240,7 +241,7 @@ def executable_plan(pcs, lowering, *, enabled=True, cold_entry=None, prefix=(), 
             at=last if body[last].startswith('b ') else last+1
             body=(*body[:at],'brk #0x5350',f'.word 0x{0x10000000+pcs[i].rva:08x}',*body[at:])
         lines.extend(body)
-    lines.extend(('.Lpolicy:',f'.word {int(enabled)}','.Ldone:'))
+    lines.append('.Ldone:')
     return assemble_template(TemplateResult(lines=tuple(lines)))
 
 
@@ -716,16 +717,28 @@ class OutlineDelivery(unittest.TestCase):
         summary=dict(version='region-v2',contract=lowering_contract('region-v2'),
             changed_pc_copies=sum(bool(r.get('engine_lowering')) for r in emitted.records))
         blob,_=build_rows(emitted.records,engine_lowering=summary,scoped_regions=True)
-        self.assertEqual(struct.unpack_from('<I',blob,4)[0],4)
+        self.assertEqual(struct.unpack_from('<I',blob,4)[0],5)
         # Join the real emitter, packed map, native binder and transactional
         # planner. The previous tests only inspected the map's version and
         # missed both producer/consumer regressions in the shipped product.
-        from tools.sr_mod_patch_binding_audit import native_bind
+        from tools.sr_mod_patch_binding_audit import inspect_binding, native_bind
+        loads = ((0, len(emitted_code), emitted_code),)
+        inspection = inspect_binding(blob, loads)
+        self.assertEqual(inspection['runtime_layout_issues'], {})
+        self.assertGreater(inspection['region_guards'], 0)
+        self.assertEqual(inspection['guard_encodings'],
+                         {'patchable_nop': inspection['region_guards']})
+        guard = next(row['host_start'] for row in emitted.records
+                     if 'guard_offset' in row.get('engine_region', {}))
+        changed = bytearray(emitted_code)
+        struct.pack_into('<I', changed, guard, 0x14000000)  # B to self
+        rejected = inspect_binding(blob, ((0, len(changed), changed),))
+        self.assertEqual(rejected['runtime_layout_issues'], {'guard_encoding_rejected': 1})
         with tempfile.TemporaryDirectory() as directory:
             header=Path(directory)/'binding.h'
             header.write_text('sr_product_guest_base = 0x10000000;\n'
                 'sr_product_entries[] = {{0x10001000, 0x0}};\n')
-            checked=native_bind(blob,((0,len(emitted_code),emitted_code),),header,
+            checked=native_bind(blob,loads,header,
                                 Path('/workspace/android-mod-starter'))
         self.assertEqual(checked['result'],'ACCEPTED')
         self.assertEqual(checked['patch_transactions'],'PASS')

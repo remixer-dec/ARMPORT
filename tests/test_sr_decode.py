@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import json
 import shutil
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
+from armport.io import write_gzip_jsonl
 from armport.sr_decode import (
     ElementList,
     Imm,
@@ -17,13 +22,16 @@ from armport.sr_decode import (
     decode,
 )
 from armport.sr_decode_consensus import consensus_for_instance, template_depends_on_disagreement
+from armport.sr_decode_gate import run_decode_gate
 from armport.sr_decode_gnu import compare_with_gnu
+from armport.sr_decode_records import decode_record, encode_record
 from armport.sr_template_core import (
     TemplateContext,
     TemplateInstance,
     TemplateRegistry,
     TemplateResult,
 )
+from armport.sr_templates_ctl import ControlUnsupported, bind_control, control_template
 
 
 def a32(word: int, address: int = 0x1000_1000):
@@ -40,6 +48,18 @@ def t32(first: int, second: int, address: int = 0x1000_1000):
 
 
 class A32DataProcessingTests(unittest.TestCase):
+    def test_prepared_record_round_trip_preserves_control_and_nested_operands(self):
+        values = (
+            a32(0xE3A004FF), a32(0xE92D40F0), a32(0xE59F0020),
+            a32(0xEB000002), t32(0xF8DF, 0xF004),
+            decode("T16", bytes.fromhex("0120"), 0x1000, "eq"),
+            "unsupported encoding",
+        )
+        wire = json.loads(json.dumps([encode_record(value) for value in values]))
+        self.assertEqual(tuple(map(decode_record, wire)), values)
+        with self.assertRaises(ValueError):
+            decode_record({"Decoded": []})
+
     def test_s_bit_is_exact_for_carry_consumers(self) -> None:
         self.assertFalse(a32(0xE0A00001).setflags)  # adc r0, r0, r1
         self.assertTrue(a32(0xE0B00001).setflags)  # adcs r0, r0, r1
@@ -132,6 +152,101 @@ class ControlTests(unittest.TestCase):
         self.assertEqual((pop.operands, pop.control.pc_write), ((RegList((4, 15)),), "load"))
         self.assertEqual(t16(0x46F7).control.pc_write, "branch")  # mov pc, lr (Thumb)
 
+    def test_wide_branch_targets_and_pc_loads(self) -> None:
+        bne = t32(0xF47F, 0xAFF8, 0x1000_000C)
+        self.assertEqual((bne.cond, bne.control.target), ("ne", Target(0x1000_0000, "thumb")))
+        self.assertEqual(t32(0xF000, 0x9000).mnemonic, "b")
+        self.assertEqual(t32(0xF000, 0xD000).mnemonic, "bl")
+        self.assertEqual(t32(0xF000, 0xC000).mnemonic, "blx")
+        literal = t32(0xF85F, 0xF008)
+        self.assertEqual(literal.operands, (Reg(15), Mem(15, imm=8, add=False)))
+        self.assertEqual(literal.control.pc_write, "load")
+        self.assertEqual(t32(0xE8BD, 0x8010).operands, (RegList((4, 15)),))
+        with self.assertRaises(UnsupportedEncoding):
+            t32(0xE8BD, 0xC010)  # pop with both LR and PC
+
+    def test_compare_branch_keeps_register_condition_and_flags(self) -> None:
+        for half, inverse in ((0xB100, "cbnz"), (0xB900, "cbz")):
+            instance = TemplateInstance("T16", half.to_bytes(2, "little"), None, {})
+            context = TemplateContext.create(1, guest_pc=0x1000)
+            template = control_template(instance, context)
+            result = bind_control(template, ("b destination",), skip_label=".Lskip")
+            self.assertEqual(result.lines, (f"{inverse} w0, .Lskip", "b destination", ".Lskip:"))
+            self.assertEqual(result.reads, frozenset({"r0"}))
+            with self.assertRaises(UnsupportedEncoding):
+                decode("T16", instance.encoding, context.guest_pc, "eq")
+
+    def test_table_branches_decode_and_lower_as_indirect_memory_reads(self) -> None:
+        instruction = t32(0xE8D3, 0xF014)
+        self.assertEqual(instruction.operands, (Mem(3, reg=4, shift_kind="lsl", shift_amount=1),))
+        self.assertEqual(instruction.control.kind, "table_branch")
+        template = control_template(
+            TemplateInstance("T32", bytes.fromhex("d3e814f0"), None, {}),
+            TemplateContext.create(1, guest_pc=0x1000),
+        )
+        self.assertTrue(template.memory_read)
+        self.assertTrue(template.dynamic)
+        self.assertEqual(template.value[-3:], (
+            "ldrh w17, [x12]", "add w16, w16, w17, lsl #1", "orr w16, w16, #1"))
+
+    def test_wide_moves_and_doubleword_transfers(self) -> None:
+        self.assertEqual(t32(0xF248, 0x0301).operands, (Reg(3), Imm(32769)))
+        self.assertEqual(t32(0xF04F, 0x30FF).operands, (Reg(0), Imm(0xFFFFFFFF)))
+        self.assertEqual(t32(0xF44F, 0x71DB).operands, (Reg(1), Imm(438, True)))
+        store = t32(0xE9CD, 0x8901)
+        self.assertEqual((store.mnemonic, store.operands), ("strd", (Reg(8), Reg(9), Mem(13, imm=4))))
+        with self.assertRaises(UnsupportedEncoding):
+            t32(0xE9DD, 0x8801)  # LDRD cannot load both words into the same register.
+
+    @unittest.skipUnless(shutil.which("arm-linux-gnueabihf-objdump"), "requires GNU ARM objdump")
+    def test_wide_arithmetic_and_coprocessor_forms_agree_with_gnu(self) -> None:
+        words = (
+            (0xFB05, 0x7406),  # mla r4, r5, r6, r7
+            (0xFB05, 0xF406),  # mul.w r4, r5, r6
+            (0xFB05, 0x7416),  # mls r4, r5, r6, r7
+            (0xFBA6, 0x4507),  # umull r4, r5, r6, r7
+            (0xFBE6, 0x4567),  # umaal r4, r5, r6, r7
+            (0xFA0F, 0xF192),  # sxth.w r1, r2, ror #8
+            (0xFA15, 0xF488),  # uxtah r4, r5, r8
+            (0xFA3F, 0xF1B2),  # uxtb16 r1, r2, ror #24
+            (0xEE00, 0x5A10),  # vmov s0, r5
+            (0xEEBC, 0x0BC0),  # vcvt.u32.f64 s0, d0
+            (0xFF22, 0x0411),  # vqshl.u32 d0, d1, d2
+            (0xEF02, 0x0401),  # vshl.s8 d0, d1, d2
+            (0xF9CE, 0x383F),  # vst1.32 {d19[0]}, [lr :32]
+            (0xF3BF, 0x8F5B),  # dmb ish
+            (0xF3BF, 0x8F2F),  # clrex
+        )
+        instances = [
+            ("T32", first.to_bytes(2, "little") + second.to_bytes(2, "little"), None)
+            for first, second in words
+        ]
+        instances.append(("T32", bytes.fromhex("21ef0208"), "eq"))  # vaddeq.i32
+        failures = [row for row in compare_with_gnu(instances) if row.status != "match"]
+        self.assertEqual([(row.gnu, row.sr, row.status) for row in failures], [])
+
+    def test_wide_new_tables_preserve_context_and_reject_invalid_registers(self) -> None:
+        shift = decode("T32", bytes.fromhex("22ff1104"), 0x102, "ne")
+        self.assertEqual((shift.isa, shift.address, shift.raw, shift.cond), ("T32", 0x102, 0xFF220411, "ne"))
+        self.assertEqual(shift.operands, (VReg("d", 0), VReg("d", 1), VReg("d", 2)))
+        self.assertEqual(shift.datatypes, ("u32",))
+        for first, second in (
+            (0xFBA6, 0x4407),  # long multiply destinations overlap
+            (0xFB05, 0xF416),  # MLS cannot use PC as the addend
+            (0xFA1F, 0xFD82),  # extend cannot write SP on ARMv7
+        ):
+            with self.subTest(first=first, second=second), self.assertRaises(UnsupportedEncoding):
+                t32(first, second)
+
+    def test_decode_reuse_keeps_address_and_it_context_distinct(self) -> None:
+        encoding = bytes.fromhex("4018")
+        ordinary = decode("T16", encoding, 0x1000)
+        conditional = decode("T16", encoding, 0x1000, "eq")
+        self.assertIs(conditional, decode("T16", bytearray(encoding), 0x1000, "eq"))
+        self.assertTrue(ordinary.setflags)
+        self.assertEqual((conditional.setflags, conditional.cond), (False, "eq"))
+        self.assertEqual(decode("T16", encoding, 0x1002, "eq").address, 0x1002)
+
 
 class SimdTests(unittest.TestCase):
     def test_lane_and_alignment_come_from_bits(self) -> None:
@@ -192,11 +307,71 @@ class ConsensusTests(unittest.TestCase):
 
 @unittest.skipIf(shutil.which("arm-linux-gnueabihf-objdump") is None, "objdump missing")
 class GnuCrossCheckTests(unittest.TestCase):
+    def test_census_gate_distinguishes_template_failure_from_unknown_encoding(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            census = root / "instances.jsonl.gz"
+            write_gzip_jsonl(census, [{
+                "library": "fixture.so", "instance_key": {"isa": "T16", "encoding": "4018"},
+                "form_key": {"base_mnemonic": "add"}, "exemplar_pcs": [0x1000], "pc_count": 1,
+            }])
+            with patch("armport.sr_templates_int._emit_arithmetic",
+                       side_effect=AttributeError("bad template")):
+                summary = run_decode_gate([census], root / "gate")
+        self.assertEqual(summary["decision"], "FAIL")
+        self.assertEqual(summary["status_counts"], {"template_internal_error": 1})
+        self.assertEqual(summary["form_coverage"][0]["unsupported_instances"], 0)
+
+    def test_thumb_census_gate_isolates_it_slots_and_reports_form_coverage(self) -> None:
+        fixture = (
+            ("T16", "08bf", None, "it"), ("T16", "14bf", None, "it"),
+            ("T16", "4018", None, "add"), ("T16", "4018", "eq", "add"),
+            ("T16", "4118", None, "add"), ("T32", "7ff4f8af", None, "b"),
+            ("T32", "dfe802f0", None, "tbb"), ("T32", "d3e814f0", None, "tbh"),
+            ("T32", "5ff808f0", None, "ldr"), ("T32", "bde81080", None, "pop"),
+            ("T32", "48f20103", None, "movw"), ("T32", "4ff4db71", None, "mov"),
+            ("T32", "cde90189", None, "strd"), ("T32", "5fed037b", "ne", "vldr"),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            census = root / "instances.jsonl.gz"
+            write_gzip_jsonl(census, (
+                {"library": "fixture.so", "instance_key": {"isa": isa, "encoding": encoding,
+                 "it_cond": condition}, "form_key": {"base_mnemonic": family},
+                 "exemplar_pcs": [0x1000], "pc_count": 1}
+                for isa, encoding, condition, family in fixture
+            ))
+            summary = run_decode_gate([census], root / "gate")
+        self.assertEqual(summary["decision"], "PASS")
+        self.assertEqual(summary["status_counts"], {"agree": len(fixture)})
+        self.assertEqual(summary["template_routes"], {"control": 5, "family": 9})
+        self.assertEqual(summary["distinct_encodings"], len(fixture))
+        self.assertEqual(sum(form["exact_pcs"] for form in summary["form_coverage"]), len(fixture))
+
+    def test_census_gate_reports_errors_in_control_and_residual_templates(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            census = root / "instances.jsonl.gz"
+            write_gzip_jsonl(census, [
+                {"library": "fixture.so", "instance_key": {"isa": isa, "encoding": encoding},
+                 "form_key": {"base_mnemonic": family}, "exemplar_pcs": [0x1000], "pc_count": 1}
+                for isa, encoding, family in (("T32", "dfe802f0", "tbb"), ("T16", "00bf", "nop"))
+            ])
+            with (
+                patch("armport.sr_decode_gate.emit_control_harness", side_effect=AttributeError),
+                patch("armport.sr_templates_ctl.emit_residual", side_effect=KeyError),
+            ):
+                summary = run_decode_gate([census], root / "gate")
+        self.assertEqual(summary["decision"], "FAIL")
+        self.assertEqual(summary["status_counts"], {"template_internal_error": 2})
+        self.assertEqual(summary["template_routes"], {"control": 1, "family": 1})
+
     def test_representative_words_match_objdump(self) -> None:
         words = [
             0xE0A00001, 0xE0B00001, 0xEB000010, 0xFA000010, 0xE12FFF1E, 0xE8BD8010,
             0xE59FF004, 0xE79FF103, 0xE08FF100, 0xE1A0F00E, 0xED9F0B02, 0xEEF1FA10,
             0xE92D4010, 0xE4903004, 0xE7910102, 0xE1C020D4, 0xF2000D42, 0xEE100B10,
+            0xE92D0080,
             0xF4EE383F, 0xF42462AD, 0xF2F014A0, 0xEEB00A00, 0xE3A004FF,
         ]
         items = [("A32", word.to_bytes(4, "little")) for word in words]

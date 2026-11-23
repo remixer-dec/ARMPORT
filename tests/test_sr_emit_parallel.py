@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import pickle
+import shutil
+import subprocess
 import tempfile
 import unittest
 from collections import Counter, defaultdict
@@ -9,8 +11,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from elftools.elf.elffile import ELFFile
+
 from armport import sr_function
+from armport.sr_emission_object import emission_object_map
 from armport.sr_function import _Emitted, _emit_parallel, _share_record_values
+from armport.sr_verify_struct import _binding_object_facts
+from armport.sr_work_cache import BoundedWorkCache
 
 
 class _StubEmitter:
@@ -35,6 +42,218 @@ def _resolver(count):
 
 
 class ParallelEmissionTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("aarch64-linux-gnu-as") and shutil.which("aarch64-linux-gnu-ld"),
+                         "requires GNU AArch64 tools")
+    def test_assembly_batch_preserves_map_relocations_and_linked_sections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = []
+            standalone = []
+            for entry, callee in (("sr_f_10001000", "sr_f_10002000"),
+                                  ("sr_f_10002000", "sr_f_10001000")):
+                source = root / f"{entry}.s"
+                source.write_text(f'''.arch armv8-a
+.text
+.p2align 2
+.globl {entry}
+.type {entry}, %function
+{entry}:
+sr_region_guard_00001000:
+nop
+adrp x0, .Ldescriptor
+add x0, x0, :lo12:.Ldescriptor
+bl {callee}
+.Lpc:
+b .Lend
+.p2align 3
+.word 7
+.Lend:
+ret
+.size {entry}, .-{entry}
+.section .data.rel.ro.sr_eh,"aw",%progbits
+.p2align 3
+.Ldescriptor:
+.xword .Lpc
+.text
+.section .sr_map,"",%progbits
+.p2align 2
+.word 0x10001000
+.byte 1, 4, 0, 0
+.word .Lpc - {entry}
+.word .Lend - {entry}
+.word 0
+.section .note.GNU-stack,"",%progbits
+''')
+                original = root / f"{entry}-standalone.o"
+                subprocess.run(["aarch64-linux-gnu-as", "-o", original, source],
+                               check=True, capture_output=True)
+                sources.append(source)
+                standalone.append(original)
+            with patch.object(sr_function, "_assemble_one", wraps=sr_function._assemble_one) as assemble:
+                result = sr_function._assemble_all(sources, assembler="aarch64-linux-gnu-as",
+                                                   workers=2, keep_map=False)
+            self.assertEqual(assemble.call_count, 1)
+            self.assertEqual(result["assembled"], 2)
+            self.assertEqual(result["failures"], [])
+            self.assertEqual(result["unstripped"], [])
+            objects = [source.with_suffix(".o") for source in sources]
+            for before, after in zip(standalone, objects, strict=True):
+                self.assertEqual(result["object_maps"][after.stem], emission_object_map(before))
+                self.assertEqual(_binding_object_facts(before), _binding_object_facts(after))
+                with after.open("rb") as stream:
+                    self.assertIsNone(ELFFile(stream).get_section_by_name(".sr_map"))
+            def link(name, inputs):
+                path = root / name
+                subprocess.run(["aarch64-linux-gnu-ld", "-shared", "-o", path, *inputs],
+                               check=True, capture_output=True)
+                with path.open("rb") as stream:
+                    elf = ELFFile(stream)
+                    return {section.name: (section["sh_addr"], section.data())
+                            for section in elf.iter_sections() if section["sh_flags"] & 2}
+            self.assertEqual(link("standalone.so", standalone), link("batch.so", objects))
+
+    @unittest.skipUnless(shutil.which("aarch64-linux-gnu-as"), "requires GNU AArch64 assembler")
+    def test_batch_failure_preserves_source_diagnostic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = [root / f"sr_f_{index}.s" for index in range(2)]
+            for source, instruction in zip(sources, ("ret", "invalid_instruction"), strict=True):
+                source.write_text(f".arch armv8-a\n.text\n.p2align 2\n{source.stem}:\n{instruction}\n"
+                                  '.section .sr_map,"",%progbits\n.word 0\n'
+                                  '.section .note.GNU-stack,"",%progbits\n')
+            result = sr_function._assemble_all(sources, assembler="aarch64-linux-gnu-as", workers=2)
+            self.assertEqual(result["assembled"], 1)
+            self.assertEqual([row["source"] for row in result["failures"]], [sources[1].name])
+            self.assertIn("invalid_instruction", result["failures"][0]["error"])
+            self.assertTrue(sources[0].with_suffix(".o").is_file())
+
+    def test_function_emission_cache_replays_source_and_map_across_worker_counts(self):
+        def load(*args, **kwargs):
+            functions = []
+            for ordinal, start in enumerate((0x1000, 0x2000)):
+                pcs = [sr_function._Pc(start + 4 * offset, "A32", 4, bytes.fromhex(encoding),
+                                       None, "owned_packet")
+                       for offset, encoding in enumerate(("0100a0e3", "1eff2fe1"))]
+                functions.append(sr_function._Function(
+                    ordinal, f"fixture-{ordinal}", "original-symbol", start, "arm", pcs,
+                    [(start, "arm", "primary_function_entry")], returns={start + 4}))
+            return functions, {}, {}
+
+        census = {("A32", encoding, None):
+                  sr_function.TemplateInstance("A32", bytes.fromhex(encoding), None,
+                                               {"base_mnemonic": name})
+                  for encoding, name in (("0100a0e3", "mov"), ("1eff2fe1", "bx"))}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            artifact = directory / "fixture-input"
+            artifact.write_bytes(b"frozen fixture")
+            library = sr_function.EmitLibrary("fixture", artifact, artifact, artifact, 0x10000000)
+            cache = directory / "cache"
+            policy = sr_function.EmissionOptions(
+                engine_lowering_version="region-v2", guest_optimizations=("flag-liveness",),
+                guest_flag_boundary="aapcs", fp_status_liveness="auto")
+            proof = {"schema": "armport_fp_status_liveness_v1", "decision": "EAGER"}
+            with patch.object(sr_function, "load_library_functions", side_effect=load), \
+                    patch.object(sr_function, "_DECODE_CACHE_BATCH_SIZE", 2), \
+                    patch.object(sr_function, "load_census_templates", return_value=census), \
+                    patch.object(sr_function, "attach_landing_pads",
+                                 return_value=SimpleNamespace(summary=lambda: {})), \
+                    patch("armport.sr_guest_flags.flag_helper_entries", return_value={}), \
+                    patch("armport.sr_fp_liveness.library_status_proof",
+                          return_value=proof) as prove_status, \
+                    patch("armport.sr_static_stage_cache.BoundedWorkCache",
+                          side_effect=lambda path, **_: BoundedWorkCache(path, reserve_bytes=0)) as bind:
+                cold = sr_function.emit_library(library, directory / "cold", workers=1,
+                                                emission_workers=2, static_cache_root=cache,
+                                                options=policy)
+                self.assertEqual(cold["decision"], "PASS")
+                with patch.object(sr_function._FunctionEmitter, "emit",
+                                  side_effect=AssertionError("cache hit regenerated source")), \
+                        patch.object(sr_function, "_prepare_emission_flags",
+                                     side_effect=AssertionError("cache hit recomputed flags")), \
+                        patch.object(sr_function, "decode",
+                                     side_effect=AssertionError("cache hit decoded a PC")):
+                    warm = sr_function.emit_library(library, directory / "warm", workers=1,
+                                                    emission_workers=1, static_cache_root=cache,
+                                                    options=policy)
+                self.assertEqual(prove_status.call_count, 1)
+                self.assertEqual(bind.call_count, 2)
+                artifact.write_bytes(b"updated fixture")
+                from armport.sr_emission_cache import FunctionEmissionCache
+
+                invalidated = FunctionEmissionCache(library, policy, cache)
+                functions, _, _ = load()
+                keys = [(pc.rva, pc.isa, pc.encoding, pc.it_cond) for pc in functions[0].pcs]
+                self.assertIsNotNone(invalidated.restore_decodes(
+                    invalidated.decode_binding(keys), 0, keys))
+                rva, isa, _, condition = keys[0]
+                keys[0] = rva, isa, bytes.fromhex("0200a0e3"), condition
+                self.assertIsNone(invalidated.restore_decodes(
+                    invalidated.decode_binding(keys), 0, keys))
+                self.assertIsNone(invalidated.restore_flags(functions))
+                first = functions[0]
+                self.assertIsNone(invalidated.restore(first, sr_function.entry_symbol(
+                    library.image_base + first.start)))
+            self.assertEqual(cold, warm)
+            original = directory / "cold" / library.name
+            replay = directory / "warm" / library.name
+            for artifact in original.rglob("*"):
+                if artifact.is_file():
+                    self.assertEqual(artifact.read_bytes(),
+                                     (replay / artifact.relative_to(original)).read_bytes())
+
+    def test_emission_workers_use_prepared_decodes_without_changing_output(self):
+        from armport.sr_contract import get_sr_contract
+        from armport.sr_template_lint import TemplateLinter
+
+        source = (
+            (0x1000, (0xe3a00001, "mov")), (0x1004, (0xe12fff1e, "bx")),
+            (0x2000, (0xe3001234, "movw")), (0x2004, (0xe12fff1e, "bx")),
+        )
+        pcs = [sr_function._Pc(rva, "A32", 4, word.to_bytes(4, "little"), None, "owned_packet")
+               for rva, (word, _) in source]
+        census = {(pc.isa, pc.encoding.hex(), pc.it_cond):
+                  sr_function.TemplateInstance(pc.isa, pc.encoding, pc.it_cond, {"base_mnemonic": name})
+                  for pc, (_, (_, name)) in zip(pcs, source, strict=True)}
+        functions = [
+            sr_function._Function(i, f"fixture-{i}", f"fixture_{i}", start, "arm", pcs[2*i:2*i+2],
+                                  [(start, "arm", "primary_function_entry")], returns={start + 4})
+            for i, start in enumerate((0x1000, 0x2000))
+        ]
+        unused = Path("/unused")
+        library = sr_function.EmitLibrary("fixture", unused, unused, unused, 0x10000000)
+        resolver = sr_function._Resolver(library, functions, {}, {})
+        resolver.build()
+        contract, registry = get_sr_contract(), sr_function.product_registry()
+        linter = TemplateLinter(contract)
+        baseline = [sr_function._FunctionEmitter(resolver, function, census, registry, contract,
+                                                template_linter=linter).emit()
+                    for function in functions]
+        with patch.object(sr_function, "decode", wraps=sr_function.decode) as measured:
+            counts = sr_function._prepare_decodes(functions, library.image_base)
+        self.assertEqual(counts["decoder_calls"], measured.call_count)
+        self.assertEqual(measured.call_count, len(pcs))
+        with patch("armport.sr_template_core.decode", side_effect=AssertionError("unexpected decode")):
+            sr_function._discover_functions(resolver, census, registry, contract, linter, 2, lambda *_: None)
+            prepared = _emit_parallel(resolver, census, registry, contract,
+                                      options={}, linter=linter, workers=2, progress=lambda *_: None)
+        self.assertEqual([item.text for item in prepared], [item.text for item in baseline])
+        self.assertEqual([item.records for item in prepared], [item.records for item in baseline])
+
+    def test_prepared_decode_reuses_shared_copies_and_rejections(self):
+        def pc(rva, encoding):
+            return sr_function._Pc(rva, "A32", len(encoding), encoding, None, "owned_packet")
+
+        first = pc(0x1000, bytes.fromhex("0000a0e1"))
+        duplicate = pc(0x1000, first.encoding)
+        unsupported = pc(0x1004, b"\x00")
+        functions = [SimpleNamespace(pcs=[first]), SimpleNamespace(pcs=[duplicate, unsupported])]
+        counts = sr_function._prepare_decodes(functions, 0x10000000)
+        self.assertEqual(counts, {"decoder_calls": 2, "pc_copies": 3, "unsupported": 1})
+        self.assertIs(first.decoded, duplicate.decoded)
+        self.assertEqual(first.decoded.address, 0x10001000)
+        self.assertIsInstance(unsupported.decoded, str)
+
     def test_workers_write_sources_and_return_them_cleared(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(sr_function, "_FunctionEmitter", _StubEmitter):
             directory = Path(tmp)

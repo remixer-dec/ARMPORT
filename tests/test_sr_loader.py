@@ -6,6 +6,7 @@ import json
 import struct
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from armport import sr_loader
@@ -40,7 +41,7 @@ def _valid_output() -> bytes:
     imported = sr_loader._RELOCATION_RESULT.pack(
         1, 22, 0x200, 0, 0x1234, 0x1234, 1, 0,
         sr_loader.SR_LOADER_EXPECTED_MATCH | sr_loader.SR_LOADER_DLSYM_FOUND
-        | sr_loader.SR_LOADER_DLSYM_MATCH,
+        | sr_loader._SR_LOADER_LEGACY_DLSYM_MATCH,
         sr_loader.SR_LOADER_EXTERNAL_PROVIDER, 0, 0,
         _text("puts", 160), _text("libc.so", 48),
     )
@@ -69,7 +70,7 @@ class SrLoaderTests(unittest.TestCase):
                 images[name] = path
             request = sr_loader.encode_loader_request(images)
         header = sr_loader._INPUT_HEADER.unpack_from(request)
-        self.assertEqual(header[4], 2)
+        self.assertEqual(header[4], sr_loader.SR_LOADER_SEMANTICS_VERSION)
         self.assertEqual(header[7], sr_loader.SR_LOADER_MAX_OUTPUT_BYTES)
         self.assertLessEqual(
             2 * sr_loader.SR_LOADER_MAX_OUTPUT_BYTES + 16 * 1024,
@@ -121,7 +122,7 @@ class SrLoaderTests(unittest.TestCase):
                 (
                     {"offset": 0x100, "type": "R_ARM_RELATIVE", "symbol": "",
                      "class": "R_ARM_RELATIVE", "result": guest_bases[0] + 0x200},
-                    {"offset": 0x204, "type": "R_ARM_JUMP_SLOT",
+                    {"offset": 0x204, "type": "R_ARM_ABS32",
                      "symbol": "__cxa_finalize", "class": "G2G",
                      "result": 0x1600_0100},
                 ),
@@ -171,9 +172,8 @@ class SrLoaderTests(unittest.TestCase):
                     0, 0x200, 0, "", "libfmodex.so",
                 ),
                 sr_loader.LoaderRelocationResult(
-                    0, 22, 0x204, 0, 0x8000, 0x8000, 1, 0,
-                    sr_loader.SR_LOADER_EXPECTED_MATCH | sr_loader.SR_LOADER_DLSYM_FOUND
-                    | sr_loader.SR_LOADER_DLSYM_MATCH,
+                    0, 2, 0x204, 4, 0x8004, 0x8004, 1, 0,
+                    sr_loader.SR_LOADER_EXPECTED_MATCH | sr_loader.SR_LOADER_DLSYM_FOUND,
                     sr_loader.SR_LOADER_EXTERNAL_PROVIDER, 0, 0,
                     "__cxa_finalize", "libc.so",
                 ),
@@ -196,11 +196,14 @@ class SrLoaderTests(unittest.TestCase):
             self.assertEqual(report["images"][0]["external_g2g_substitutions"], 1)
             self.assertEqual(sr_loader.expected_loader_output_bytes(prelinked), 1088)
 
-            unresolved = sr_loader.LoaderRelocationResult(
-                0, 22, 0x204, 0, 0x8000, 0x8000, 1, 0,
-                sr_loader.SR_LOADER_EXPECTED_MATCH | sr_loader.SR_LOADER_DLSYM_FOUND,
-                sr_loader.SR_LOADER_EXTERNAL_PROVIDER, 0, 0,
-                "__cxa_finalize", "libc.so",
+            audits[0][1]["type"] = "R_ARM_GLOB_DAT"
+            with gzip.open(prelinked / "libfmodex.so.relocations.jsonl.gz", "wt") as output:
+                for audit in audits[0]:
+                    output.write(json.dumps(audit) + "\n")
+            unresolved = replace(
+                relocations[1], relocation_type=21, source_addend=0, loaded_word=0x9000,
+                resolution_flags=sr_loader.SR_LOADER_DLSYM_FOUND |
+                    sr_loader._SR_LOADER_LEGACY_DLSYM_MATCH | sr_loader.SR_LOADER_CONSTRUCTOR_WRITE,
             )
             near_miss = sr_loader.LoaderOracleResult(
                 sr_loader.SR_LOADER_OK, 0, 1000, images,

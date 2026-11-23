@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from armport.sr_contract import get_sr_contract
+from armport.sr_engine_labels import relax_cold_conditional_branches
 from armport.sr_function import (
     CATCH_POP_LINES,
     EmitLibrary,
@@ -17,7 +18,6 @@ from armport.sr_function import (
     _FunctionEmitter,
     _Pc,
     _Resolver,
-    _relax_cold_conditional_branches,
     product_registry,
     run_sr_emit,
     template_identity_hash,
@@ -47,7 +47,7 @@ class ColdBranchRelaxationTests(unittest.TestCase):
             "cbz w14, .Lsr_dag_cold_0000100c",
             "cbnz x13, .Lordinary_local_label",
         )
-        actual, count = _relax_cold_conditional_branches(source, BASE)
+        actual, count = relax_cold_conditional_branches(source, BASE)
         self.assertEqual(count, 4)
         self.assertEqual(actual[:3], [
             "tbz x11, #63, .Lsr_far_cold_skip_10000000_000000",

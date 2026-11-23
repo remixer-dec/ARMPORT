@@ -178,13 +178,13 @@ class SrExplicitProductEmissionTests(unittest.TestCase):
         actual = _emit_library_spec("libothergame.so:a:b:c", bases)
         self.assertEqual(actual.image_base, 0x12000000)
         self.assertEqual(_emit_library_spec("libsr_guest_support.so:a:b:c", bases).image_base, 0x16000000)
-        with self.assertRaisesRegex(InputError, "no contract image base"):
+        with self.assertRaisesRegex(InputError, "no product image base"):
             _emit_library_spec("libothergame.so:a:b:c")
         self.assertEqual(_emit_library_spec("libMBExpMobile.so:a:b:c").image_base, 0x10000000)
         self.assertEqual(serialize_sr_contract(), before)
 
     def test_explicit_profile_does_not_fall_back_to_legacy_images(self):
-        with self.assertRaisesRegex(InputError, "no contract image base"):
+        with self.assertRaisesRegex(InputError, "no product image base"):
             _emit_library_spec("libMBExpMobile.so:a:b:c", product_image_bases(product()))
         invalid = product()
         invalid["images"][0]["guest_base"] = 0x18000000

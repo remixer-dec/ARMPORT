@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 from armport.errors import InputError
@@ -16,6 +17,29 @@ class PerformancePipelineTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict('os.environ',
             {'ARMPORT_PROGRESS_CONTEXT':'','LOG_SERVER':'disabled'}))
+
+    def test_retired_lowering_cannot_emit_but_legacy_options_still_match(self):
+        from armport.sr_emission_options import EmissionOptions
+
+        for version in ("v1", "instruction-v1", "instruction-v2", None, "region-v2"):
+            with self.subTest(version=version):
+                config = {"engine_lowering": version}
+                recorded = EmissionOptions.for_qualification(config, "guest.so")
+                fresh = EmissionOptions.for_qualification(config, "guest.so", new_emission=True)
+                old_summary = {"fp_status_batching": {"version": "v1"},
+                               "emission_options_digest": recorded.contract_digest()}
+                self.assertTrue(recorded.matches_summary(old_summary))
+                if version in (None, "region-v2"):
+                    fresh.validate()
+                    new_summary = {"emission_options_digest": fresh.contract_digest()}
+                    if fresh.fp_status_batching:
+                        new_summary["fp_status_batching"] = {"version": "v1"}
+                    self.assertTrue(recorded.matches_summary(new_summary))
+                else:
+                    with self.assertRaisesRegex(InputError, "new emissions require"):
+                        fresh.validate()
+        with self.assertRaisesRegex(InputError, "batching is retired"):
+            EmissionOptions(fp_status_batching=True).validate()
 
     def test_continuation_scope_can_grow_without_changing_construction_inputs(self):
         with patch.object(sys, 'path', [str(Path('tools').resolve()), *sys.path]):
@@ -88,14 +112,14 @@ class PerformancePipelineTests(unittest.TestCase):
             source.write_text(json.dumps(dict(libraries=[dict(name='guest.so')],
                 emissions=['emission-1','emission-2'])))
             with patch('sys.argv',['pipeline','--config',str(source),'--output',str(output),
-                       '--subset-plan',str(plan)]), patch('tools.sr_performance_pipeline.subprocess.run') as run:
-                run.return_value.returncode=0
+                       '--subset-plan',str(plan), '--prepare-only']):
                 self.assertEqual(main(),0)
-            run.assert_called_once()
-            cmd=run.call_args.args[0]
-            self.assertEqual(Path(cmd[1]).name,'sr_engine_subset_check.py')
-            self.assertIn(str(plan),cmd)
-            self.assertNotIn('sr_fp_status_qualify.py',' '.join(cmd))
+            control = json.loads((output/'supervisor/pipeline.json').read_text())
+            self.assertEqual([row['id'] for row in control['stages']], ['subset'])
+            cmd = control['stages'][0]['command']
+            self.assertEqual(Path(cmd[1]).name, 'sr_engine_subset_check.py')
+            self.assertIn(str(plan), cmd)
+
 
     def test_prepared_execution_keeps_configs_and_stops_at_first_failed_child(self):
         from tools.sr_performance_pipeline import main
@@ -105,13 +129,17 @@ class PerformancePipelineTests(unittest.TestCase):
                 emissions=['emission-1','emission-2'])))
             prepare(source,output,'canary')
             before=(output/'construction-config.json').read_bytes()
+            failing = mock.Mock()
+            failing.pid = 123
+            failing.poll.return_value = 7
             with patch('sys.argv',['pipeline','--run-prepared','--output',str(output)]), \
-                    patch('tools.sr_performance_pipeline.subprocess.run',
-                        side_effect=subprocess.CalledProcessError(7,['construct'])) as run:
+                    patch('armport.sr_pipeline.subprocess.Popen', return_value=failing) as launch:
                 self.assertEqual(main(),7)
-            self.assertEqual(run.call_count,1)
+            self.assertEqual(launch.call_count,1)
             self.assertEqual((output/'construction-config.json').read_bytes(),before)
-            self.assertEqual(json.loads((output/'pipeline-progress.json').read_text())['completed_stages'],0)
+            state = json.loads((output/'supervisor/state.json').read_text())
+            self.assertEqual(state['stages']['construction']['status'], 'failed')
+            self.assertEqual(state['stages']['qualification']['attempts'], [])
             with patch('sys.argv',['pipeline','--run-prepared','--output',str(output),
                                    '--through','campaign']):
                 with self.assertRaisesRegex(InputError,'configuration/scope differs'):main()

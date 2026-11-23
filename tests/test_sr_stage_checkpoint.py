@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 from armport.errors import InputError
+from tests.sr_filesystem import ample_disk, isolate_locks
 from armport.sr_stage_checkpoint import StageCheckpointCache
 
 
@@ -32,9 +33,10 @@ class SrStageCheckpointTests(unittest.TestCase):
             self.assertEqual(self.cache.load(self.binding)['evidence'], self.values[:8])
 
     def setUp(self):
+        isolate_locks(self)
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.cache = StageCheckpointCache(Path(self.temporary.name), reserve_bytes=0)
+        self.cache = StageCheckpointCache(Path(self.temporary.name), reserve_bytes=0, disk_usage=ample_disk)
         self.binding = dict(schema='sr-stage-checkpoint-binding-v1', environment='fixture',
                             capability='fixture', input_contract={'profile': 'fixture'},
                             plan='fixture', cohort_mode='affected', execution_pass='campaign-forward',
@@ -89,16 +91,21 @@ class SrStageCheckpointTests(unittest.TestCase):
             self.cache.load(self.binding)
         self.assertTrue(all(p.read_bytes() == raw for p, raw in originals.items()))
 
-    def test_corrupt_compressed_chunk_is_retained_and_not_overwritten(self):
-        self.cache.store_chunk(self.binding, 0, self.values[:2])
-        path = next(Path(self.temporary.name).glob('*/*/chunks/*.json.gz'))
+    def test_corrupt_compressed_chunk_is_preserved_and_recomputed(self):
+        self.cache.store_chunk(self.binding, 0, self.values[:1])
+        self.cache.store_chunk(self.binding, 1, self.values[1:2])
+        directory = self.cache._directory(self.binding)/'chunks'
+        path = next(directory.glob('00000001-*.json.gz'))
         damaged = path.read_bytes()[:-5]
         path.write_bytes(damaged)
-        with self.assertRaisesRegex(InputError, 'bytes preserved'):
-            self.cache.load(self.binding)
-        self.assertEqual(path.read_bytes(), damaged)
-        self.assertEqual(self.cache.store_chunk(self.binding, 0, self.values[:2]), 'exists')
-        self.assertEqual(path.read_bytes(), damaged)
+        with self.assertWarnsRegex(RuntimeWarning, 'quarantined unreadable checkpoint'):
+            self.assertEqual(self.cache.load(self.binding)['evidence'], self.values[:1])
+        self.assertEqual(self.cache.snapshot()['rejected'], 1)
+        rejected = next(directory.glob('*.rejected-*'))
+        self.assertEqual(rejected.read_bytes(), damaged)
+        self.assertEqual(self.cache.store_chunk(self.binding, 1, self.values[1:2]), 'stored')
+        self.assertEqual(self.cache.load(self.binding)['evidence'], self.values[:2])
+        self.assertEqual(rejected.read_bytes(), damaged)
 
     def test_invalid_and_partial_functions_are_never_saved(self):
         for start, values in ((-1, self.values[:1]), (True, self.values[:1]),
@@ -110,7 +117,7 @@ class SrStageCheckpointTests(unittest.TestCase):
         self.assertEqual(list(Path(self.temporary.name).glob('*/*/chunks/*.json.gz')), [])
 
     def test_chunk_quota_includes_legacy_records_and_never_evicts(self):
-        cache = StageCheckpointCache(Path(self.temporary.name), max_bytes=4096, reserve_bytes=0)
+        cache = StageCheckpointCache(Path(self.temporary.name), max_bytes=4096, reserve_bytes=0, disk_usage=ample_disk)
         self.assertEqual(cache.store(self.binding, self.values[:2], complete=False), 'stored')
         self.assertEqual(cache.store_chunk(self.binding, 2, self.values[2:4]), 'budget')
         self.assertEqual(cache.load(self.binding)['evidence'], self.values[:2])

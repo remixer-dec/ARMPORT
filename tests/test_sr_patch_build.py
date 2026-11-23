@@ -12,7 +12,8 @@ from pathlib import Path
 from armport.errors import InputError
 from armport.io import read_json, sha256_file, stable_digest, write_gzip_jsonl, write_json
 from armport.sr_contract import SR_CONTRACT_ID
-from armport.sr_module import SR_RUNTIME_ABI_VERSION, _tree_identity
+from armport.io import tree_identity
+from armport.sr_module import SR_RUNTIME_ABI_VERSION
 from armport.sr_patch import NOP, _Elf, branch_bytes
 from armport.sr_patch_build import apply_linked_mod, update_mod_map
 from armport.sr_patch_data import LiteralImage
@@ -52,7 +53,7 @@ class SrPatchBuildTests(unittest.TestCase):
                  "byte_count": len(srimg.read_bytes().rstrip(b"\0"))}]}
         table["artifact_identity"] = stable_digest(table)
         manifest = {"schema": "armport_sr_c5_link_kit_v1", "build_id": OLD_ID, "libraries": [NAME], "tables": {NAME: table},
-                    "artifact_identity": _tree_identity(kit)}
+                    "artifact_identity": tree_identity(kit)}
         write_json(kit / "manifest.json", manifest)
         native = root / NAME
         symbols = [("sr_f_first", 0x200, 8, 2), ("sr_library_tables", 0x500, 184, 1),

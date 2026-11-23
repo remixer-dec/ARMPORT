@@ -67,21 +67,18 @@ class RangeOptimizerV2Tests(unittest.TestCase):
             self.assertEqual(a, b)
 
     def test_pc_read_logical_move_retains_attribution_and_legacy_api(self):
-        from armport.sr_peephole import PeepholeTemplateRegistry
-        from armport.sr_range_optimizer import _legacy_optimizer_keywords
+        from armport.sr_range_optimizer import legacy_optimizer_keywords
         from armport.errors import InputError
 
         registry = integer_template_registry()
         instance = TemplateInstance('A32', bytes.fromhex('0f00a0e1'), None,
                                     {'base_mnemonic': 'mov'})
         context = TemplateContext.create(1, guest_pc=0x00FC00F4)
-        old = PeepholeTemplateRegistry(registry, 'v1').emit(instance, context)
-        self.assertEqual(old, RangeOptimizerTemplateRegistry(registry, 'v1').emit(instance, context))
         outcome = RangeOptimizerTemplateRegistry(registry, 'v2').outcome(instance, context)
         self.assertIn('R9_logical_moves', outcome.rules)
         self.assertEqual(outcome.pc_derived_immediates, (0x00FC00FC,))
 
-        @_legacy_optimizer_keywords
+        @legacy_optimizer_keywords
         def entry(*, range_optimizer_version):
             return range_optimizer_version
         self.assertEqual(entry(peephole_version='v1'), 'v1')

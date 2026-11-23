@@ -15,6 +15,7 @@ class SrThunkValidationTests(unittest.TestCase):
         entries = [dict(symbol='strlen', boundary_class='HLE_DIRECT', prototype_header='string.h',
                         parameters=[{'class':'gptr(in,nul_terminated)'}],
                         return_class='int32', errno='preserve'), gl_entry('glTexImage2D')]
+        entries[1]["parameters"][-1] = {"class": "gptr(in,prototype_object)"}
         full = _direct_c('full', entries).replace('sr_hostcall_', 'sr_full_').replace(
             'sr_thunk_importer_name', 'sr_full_importer_name')
         fast = _direct_c('fast', entries, fast_validation=True)
@@ -58,6 +59,12 @@ size_t strlen(const char *s) {
  if(revoke_errno)__atomic_fetch_and(&writable[0],~(UINT64_C(1)<<3),__ATOMIC_RELEASE);
  return n;
 }
+const unsigned char *glGetString(uint32_t name) {
+ return (const unsigned char *)(name==0x1f02 ? "OpenGL ES 2.0 fixture" : "");
+}
+void glGetIntegerv(uint32_t name,int32_t *value) {
+ if(name==0x0cf5)*value=4;
+}
 void glTexImage2D(uint32_t a,int32_t b,int32_t c,int32_t d,int32_t e,int32_t f,uint32_t g,uint32_t h,const void *i) {
  ++calls;seen[0]=a;seen[1]=b;seen[2]=c;seen[3]=d;seen[4]=e;seen[5]=f;seen[6]=g;seen[7]=h;
  seen[8]=i?(uint32_t)((uintptr_t)i-(uintptr_t)window):0;
@@ -100,6 +107,15 @@ int main(void) {
  saved+=compare(sr_full_glTexImage2D,sr_hostcall_glTexImage2D,frame,0,1);
  __atomic_fetch_and(&readable[0],~(UINT64_C(1)<<5),__ATOMIC_RELEASE);
  saved+=compare(sr_full_glTexImage2D,sr_hostcall_glTexImage2D,frame,SR_TRAP_WINDOW_RANGE,0);
+ readable[0]=0xffff;
+ stack[0]=2; stack[2]=0x1907; stack[3]=0x1401; stack[4]=0x1fff9;
+ frame.core[3]=1;
+ memcpy(window+frame.guest_sp,stack,sizeof(stack));
+ saved+=compare(sr_full_glTexImage2D,sr_hostcall_glTexImage2D,frame,0,1);
+ readable[0]&=~(UINT64_C(1)<<2);
+ saved+=compare(sr_full_glTexImage2D,sr_hostcall_glTexImage2D,frame,0,1);
+ ++stack[4]; memcpy(window+frame.guest_sp,stack,sizeof(stack));
+ saved+=compare(sr_full_glTexImage2D,sr_hostcall_glTexImage2D,frame,0,0);
  frame.guest_sp=0xfffffffc;
  saved+=compare(sr_full_glTexImage2D,sr_hostcall_glTexImage2D,frame,SR_TRAP_WINDOW_RANGE,0);
  assert(saved>300);printf("validation=PASS checks_removed=%u\n",saved);

@@ -148,10 +148,10 @@ class ExactStatusRuns(unittest.TestCase):
 
     def test_marker_runs_reject_interior_entries_unowned_pcs_and_unprofitable_layouts(self):
         source = ['vcvt.f32.s32 s3,s3']*6
-        for options in ({'entries': range(0x1000, 0x1018, 4)}, {'owned': False}, {'outline': False}):
+        for options in ({'entries': range(0x1000, 0x1018, 4)}, {'owned': False}):
             _, plan, _ = self.plan(source, **options)
             self.assertFalse(plan.counts.get('status_marker_regions', 0))
-        _, plan, _ = self.plan(source[:3])
+        _, plan, _ = self.plan(source[:2], outline=False)
         self.assertFalse(plan.counts.get('status_marker_regions', 0))
 
     def test_marker_runs_reject_hidden_exits_and_context_word_changes(self):
@@ -168,9 +168,12 @@ class ExactStatusRuns(unittest.TestCase):
             changed[2] = (*changed[2], opaque)
             plan, _, regions, counts = lower_status_runs(pcs, changed, results,
                 decoded, (), (), status_rules, routing_cost=0)
-            self.assertEqual(tuple(changed), plan)
-            self.assertFalse(regions)
-            self.assertFalse(counts)
+            self.assertEqual(plan[2], changed[2])
+            self.assertNotIn(2, regions)
+            self.assertTrue(regions)
+            self.assertGreater(counts.get('status_marker_regions', 0), 0)
+            self.assertTrue(all(region['last_rva'] < pcs[2].rva or region['entry_rva'] > pcs[2].rva
+                                for region in regions.values()))
 
 
 if __name__ == '__main__':

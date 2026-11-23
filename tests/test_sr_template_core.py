@@ -19,7 +19,6 @@ from armport.sr_template_core import (
     form_guest_address_with_immediate,
     fp_lane_extract,
     fp_lane_insert,
-    preserve_nzcv,
     trap_immediate,
     wrap_condition_csel,
     wrap_condition_skip,
@@ -93,14 +92,18 @@ class SrTemplateCoreTests(unittest.TestCase):
         self.assertEqual(selected.lines[-1], "csel w0, w4, w0, cs")
         self.assertEqual(wrap_condition_skip(body, "al", context), body)
 
-    def test_live_nzcv_is_saved_but_dead_nzcv_is_not(self) -> None:
-        body = TemplateResult(lines=("adds w4, w0, w1",), clobbers_nzcv=True)
-        preserved = preserve_nzcv(body, TemplateContext.create(1))
-        self.assertEqual(preserved.lines[0], "mrs x14, nzcv")
-        self.assertEqual(preserved.lines[-1], "msr nzcv, x14")
-        self.assertFalse(preserved.clobbers_nzcv)
-        dead = preserve_nzcv(body, TemplateContext.create(1, guest_flags_live=False))
-        self.assertEqual(dead, body)
+    def test_context_validates_nzcv_liveness_mask(self) -> None:
+        self.assertEqual(TemplateContext.create(1, guest_nzcv_live=0).guest_nzcv_live, 0)
+        with self.assertRaisesRegex(InputError, "four-bit mask"):
+            TemplateContext.create(1, guest_nzcv_live=16)
+
+    def test_template_effects_normalize_aliases_and_exclude_private_registers(self) -> None:
+        result = TemplateResult(lines=("nop",), reads=frozenset({"ip", "w4", "w0", "apsr_nzcv"}),
+                                writes=frozenset({"w9", "x16", "sp"}))
+        self.assertEqual(result.reads, {"r12", "r0", "nzcv"})
+        self.assertEqual(result.writes, {"r12", "r13"})
+        with self.assertRaisesRegex(InputError, "unknown register effect"):
+            TemplateResult(lines=("nop",), reads=frozenset({"w18"}))
 
     def test_lane_and_address_helpers_preserve_contract_roles(self) -> None:
         context = TemplateContext.create(2)

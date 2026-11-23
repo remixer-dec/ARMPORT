@@ -60,7 +60,7 @@ pop {r4,pc}
     def test_funnel_reaches_source_census_with_unknown_import_and_without_native_activity(self):
         output = self.root/'survey'
         before = self.source.read_bytes()
-        result = run_static_funnel(self.source, output, reporter=self.reporter())
+        result = run_static_funnel(self.source, output, reporter=self.reporter(), cache_root=self.root/'cache')
         self.assertEqual(result['decision'], 'SURVEY_COMPLETE')
         self.assertGreater(result['census']['counts']['mapped_pcs'], 0)
         self.assertEqual(result['census']['counts']['unknown_or_undecodable'], 0)
@@ -69,7 +69,14 @@ pop {r4,pc}
         self.assertEqual(result['execution'], 'NOT_RUN')
         self.assertEqual(result['exact_pc_promotion']['status'], 'UNMEASURED')
         self.assertEqual(self.source.read_bytes(), before)
-        self.assertFalse(result['cache']['accessed'])
+        self.assertTrue(result['cache']['accessed'])
+        replay = self.root/'restored'
+        with patch('armport.sr_funnel.scan_elf', side_effect=AssertionError('expected static cache hit')):
+            repeated = run_static_funnel(self.source, replay, reporter=self.reporter(),
+                                         cache_root=self.root/'cache')
+        self.assertEqual(repeated['cache']['hits'], 1)
+        for name in ('functions.jsonl.gz', 'census/instances.jsonl.gz', 'census/census-summary.json'):
+            self.assertEqual((output/name).read_bytes(), (replay/name).read_bytes())
         self.assertTrue(list(read_jsonl(output/'functions.jsonl.gz')))
         self.assertEqual(read_json(output/'progress.json')['completed_stages'], 5)
         human = (output/'README.md').read_text()
@@ -81,13 +88,13 @@ pop {r4,pc}
         output = self.root/'failed'
         with patch('armport.sr_funnel.scan_elf', side_effect=InputError('decode input invalid')):
             with self.assertRaisesRegex(InputError, 'decode input invalid'):
-                run_static_funnel(self.source, output, reporter=self.reporter())
+                run_static_funnel(self.source, output, reporter=self.reporter(), cache_root=self.root/'cache')
         self.assertEqual(read_json(output/'funnel-report.json')['decision'], 'STOP')
         self.assertTrue((output/'functions.incomplete.jsonl.gz').is_file())
         self.assertFalse((output/'functions.jsonl.gz').exists())
         self.assertFalse((output/'census').exists())
         with self.assertRaisesRegex(InputError, 'fresh output'):
-            run_static_funnel(self.source, output, reporter=self.reporter())
+            run_static_funnel(self.source, output, reporter=self.reporter(), cache_root=self.root/'cache')
 
     def test_cli_runtime_reference_recovers_independently_proved_runtime_code(self):
         # Unreachable code is admitted only after exact runtime object replay,
@@ -114,7 +121,7 @@ pop {r4,pc}
         output = self.root/'runtime-survey'
         with patch('armport.sr_funnel.ProgressReporter', side_effect=self.reporter), redirect_stdout(io.StringIO()):
             code = main(['sr', 'funnel', str(source), '--workers', '1',
-                         '--runtime-reference', str(archive), str(matches), '-o', str(output)])
+                         '--runtime-reference', str(archive), str(matches), '--cache-root', str(self.root/'cache'), '-o', str(output)])
         self.assertEqual(code, 0)
         packets = list(read_jsonl(output/'functions.jsonl.gz'))
         self.assertEqual(len(packets), 1)
@@ -130,14 +137,14 @@ pop {r4,pc}
         rejected_output = self.root/'changed-runtime-survey'
         with patch('armport.sr_funnel.ProgressReporter', side_effect=self.reporter), redirect_stdout(io.StringIO()):
             code = main(['sr', 'funnel', str(source), '--workers', '1',
-                         '--runtime-reference', str(archive), str(matches), '-o', str(rejected_output)])
+                         '--runtime-reference', str(archive), str(matches), '--cache-root', str(self.root/'cache'), '-o', str(rejected_output)])
         self.assertEqual(code, 0)  # A completed survey still reports its rejected code.
         self.assertFalse(list(read_jsonl(rejected_output/'functions.jsonl.gz')))
         self.assertTrue(list(read_jsonl(rejected_output/'rejected_decode.jsonl.gz')))
 
     def test_cli_summary_omits_hashes_and_preserves_unknown_counts(self):
         with patch('armport.sr_funnel.ProgressReporter', side_effect=self.reporter), redirect_stdout(io.StringIO()) as captured:
-            code = main(['sr', 'funnel', str(self.source), '-o', str(self.root/'cli')])
+            code = main(['sr', 'funnel', str(self.source), '--cache-root', str(self.root/'cache'), '-o', str(self.root/'cli')])
         self.assertEqual(code, 0)
         self.assertIn('imports=2/2 undeclared=1', captured.getvalue())
         self.assertNotIn('sha256', captured.getvalue())

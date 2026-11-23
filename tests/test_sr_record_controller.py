@@ -11,7 +11,7 @@ from pathlib import Path
 
 from armport.errors import InputError
 from armport.io import read_json, write_json
-from armport.sr_module import _tree_identity
+from armport.io import tree_identity
 from armport.sr_diagnostic_product import (integrate_record_only, refresh_record_only,
     render_record_contracts, _render_record_contracts, audit_record_metadata)
 from armport.sr_replay import read_trace
@@ -60,7 +60,7 @@ class SrRecordIntegrationTests(unittest.TestCase):
                                                               reference_rows=0,instrumented_slots=2))
             manifest = dict(schema='armport_sr_c5_link_kit_v1', build_configuration='diagnostic',
                 diagnostic_context=True, diagnostic_record_only=True,libraries={'libfixture.so':{}})
-            manifest['artifact_identity'] = _tree_identity(kit, exclude=('manifest.json',))
+            manifest['artifact_identity'] = tree_identity(kit, exclude=('manifest.json',))
             write_json(kit/'manifest.json', manifest)
             before = (kit/'manifest.json').read_bytes()
             report = refresh_record_only(kit, root/'out')
@@ -73,9 +73,9 @@ class SrRecordIntegrationTests(unittest.TestCase):
                              render_record_contracts(source_plan))
             self.assertEqual(report['immutable_shared_bytes'], 3*len(b'immutable fixture bytes'))
             self.assertEqual((kit/'manifest.json').read_bytes(), before)
-            self.assertEqual(_tree_identity(kit, exclude=('manifest.json',)), manifest['artifact_identity'])
+            self.assertEqual(tree_identity(kit, exclude=('manifest.json',)), manifest['artifact_identity'])
             self.assertEqual(read_json(root/'out/manifest.json')['artifact_identity'],
-                             _tree_identity(root/'out', exclude=('manifest.json',)))
+                             tree_identity(root/'out', exclude=('manifest.json',)))
             self.assertEqual((library/'translated.o').stat().st_ino,
                              (root/'out/libraries/libfixture_so/translated.o').stat().st_ino)
             self.assertNotEqual((kit/'runtime/sr_export_bridge.c').stat().st_ino,

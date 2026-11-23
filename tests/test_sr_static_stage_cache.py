@@ -12,6 +12,29 @@ from armport.sr_work_cache import BoundedWorkCache
 
 
 class StaticStageCacheTests(unittest.TestCase):
+    def test_emission_status_proof_reuses_only_the_bound_inputs(self):
+        from armport.sr_fp_liveness import bind_library_status_cache, cached_library_status_proof
+        from armport.sr_function import EmitLibrary
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, packets, census = (root / name for name in ("source", "packets", "census"))
+            for path in (source, packets, census):
+                path.write_text(path.name)
+            library = EmitLibrary("fixture", source, packets, census, 0x10000000)
+            proof = {"schema": "armport_fp_status_liveness_v1", "decision": "EAGER"}
+            with patch("armport.sr_fp_liveness.library_status_proof", return_value=proof) as measure, \
+                    patch("armport.sr_static_stage_cache.BoundedWorkCache",
+                          side_effect=lambda path, **_: BoundedWorkCache(path, reserve_bytes=0)):
+                for _ in range(2):
+                    cache = bind_library_status_cache(library, root / "cache")
+                    self.assertEqual(cached_library_status_proof([], library, cache), proof)
+                self.assertEqual(measure.call_count, 1)
+                packets.write_text("changed fixture")
+                cache = bind_library_status_cache(library, root / "cache")
+                self.assertEqual(cached_library_status_proof([], library, cache), proof)
+                self.assertEqual(measure.call_count, 2)
+
     def test_inode_changes_require_matching_complete_bytes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

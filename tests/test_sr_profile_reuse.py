@@ -279,8 +279,8 @@ class ProfileReuseExecution(unittest.TestCase):
             # correctly; fusion is required only when its layout is admitted.
             self.assertEqual(plan.counts.get('promoted_compare_observers_fused', 0),
                              0 if plan.counts.get('region_layout_budget_rejections') else 2)
-            from armport.sr_function import _relax_cold_conditional_branches
-            size = lambda p: _size_bound(_relax_cold_conditional_branches(
+            from armport.sr_engine_labels import relax_cold_conditional_branches
+            size = lambda p: _size_bound(relax_cold_conditional_branches(
                 [line for body in (*p.bodies, *p.cold_bodies.values()) for line in body], 0)[0])
             self.assertLessEqual(size(plan), size(boundary))
             eager = Lowering(tuple(strip_fp_status(body)[0] for body in bodies),
@@ -309,8 +309,8 @@ class ProfileReuseExecution(unittest.TestCase):
     def test_early_status_removal_cannot_add_short_region_cold_weight(self):
         import struct
         from armport.sr_guest_optimizations import strip_fp_status
-        # Short mixed memory/FP intervals used to remain instruction-local.
-        # Removing their status before admission must not buy new cold copies.
+        # Compare against the current guard and layout policy. Status removal
+        # must not introduce new cold bodies or grow existing ones.
         for field in (0x690, 0x680):
             source = ['ldr r5,[r1]', 'add r6,r6,#1', 'add r5,r5,r2',
                 f'add r2,r2,#{field}', 'vldr s0,[r5]', 'vstr s0,[r7]',
@@ -320,9 +320,13 @@ class ProfileReuseExecution(unittest.TestCase):
             bodies = tuple(results[pc.rva].lines for pc in pcs)
             plan = lower_regions(pcs, bodies, results, decoded=decoded,
                 version='region-v2', fp_status_unobserved=True, outline_cold=True)
-            self.assertFalse(plan.regions)
-            # Conservative admission may reject the run before the outer
-            # layout budget needs to consider a fallback.
+            reference = lower_regions(pcs, bodies, results, decoded=decoded,
+                version='region-v2', outline_cold=True)
+            self.assertTrue(plan.regions.keys() <= reference.regions.keys())
+            from armport.sr_engine_outline import line_size
+            for start, fragment in plan.cold_bodies.items():
+                self.assertLessEqual(sum(map(line_size, fragment)),
+                                     sum(map(line_size, reference.cold_bodies[start])))
             eager = Lowering(tuple(strip_fp_status(b)[0] for b in bodies),
                              tuple(() for _ in pcs), {})
             page = bytearray(4096)

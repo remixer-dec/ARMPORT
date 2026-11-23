@@ -100,8 +100,8 @@ class OwnedSourceQualificationTests(TestCase):
 
     def test_source_qualification_and_product_coordinates_are_bound_separately(self):
         from tools.sr_qualification_extend import FAMILIES
-        from armport.sr_contract import get_sr_contract
-        images={i['name']:i['base'] for i in get_sr_contract()['window']['guest_images']}
+        from armport.sr_product import load_product_profile, product_image_bases
+        images = product_image_bases(load_product_profile())
         rva=0x17578
         for family in ['a5','a6','a8']:
             binding=FAMILIES[family][2]['libfmodex.so']

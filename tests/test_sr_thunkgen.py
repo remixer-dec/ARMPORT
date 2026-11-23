@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -27,6 +28,42 @@ from armport.sr_thunkgen import (
 
 
 LEDGER = Path("armport-workspace/configs/sr-boundary-ledger-v1.json")
+
+
+class SrImportOperationTests(unittest.TestCase):
+    def test_import_rows_distinguish_local_live_got_and_gl_routes(self):
+        from armport.sr_import_contracts import IMPORT_CONTRACTS
+        from armport.sr_marshal import _is_d4_entry
+
+        local = IMPORT_CONTRACTS["strdup"]
+        self.assertEqual(local.local_marshal_operation, "SR_MARSHAL_OP_STRDUP")
+        self.assertIsNone(local.marshal_operation)
+        live = IMPORT_CONTRACTS["getenv"]
+        self.assertEqual(live.marshal_operation, "SR_MARSHAL_OP_GETENV")
+        self.assertIsNone(live.local_marshal_operation)
+        entry = {"kind": "import", "symbol": "getenv", "boundary_class": "HLE_DIRECT",
+                 "return_class": "gptr(out,returned_object)",
+                 "parameters": [{"class": "gptr(in,nul_terminated)"}]}
+        self.assertTrue(_is_d4_entry(entry, host_results=True))
+        entry["parameters"][0]["class"] = "int32"
+        with self.assertRaisesRegex(InputError, "native result ABI differs"):
+            _is_d4_entry(entry, host_results=True)
+        buffer = IMPORT_CONTRACTS["glBufferData"]
+        self.assertEqual(buffer.gl_lifetime_operation, "SR_MARSHAL_OP_GL_BUFFER_DATA")
+        self.assertEqual(buffer.gl_shadow_operation, "SR_MARSHAL_OP_GL_BUFFER_DATA_TRACKED")
+        self.assertEqual(IMPORT_CONTRACTS["qsort"].callback_kind, "SR_CALLBACK_QSORT")
+
+    def test_native_dispatch_numbers_match_the_runtime_header(self):
+        from armport.sr_import_contracts import HLE_NATIVE_IDS
+
+        header = Path(__file__).resolve().parents[1] / "native/sr_hle/sr_hle.h"
+        entries = re.findall(r"^\s*SR_HLE_OP_([A-Z0-9_]+)\s*=\s*(\d+),",
+                             header.read_text(), re.MULTILINE)
+        runtime = {symbol: int(number) for symbol, number in entries}
+        self.assertEqual(len(runtime), len(entries))
+        self.assertEqual(len(set(runtime.values())), len(entries))
+        self.assertEqual(runtime, {symbol.lstrip("_").upper(): number
+                                   for symbol, number in HLE_NATIVE_IDS.items()})
 
 
 class SrThunkGeneratorTests(unittest.TestCase):

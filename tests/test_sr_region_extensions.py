@@ -10,6 +10,7 @@ import unittest
 
 from elftools.elf.elffile import ELFFile
 
+from armport.sr_engine_ir import force_cold_region_guards
 from armport.sr_engine_dag import lower_dag_regions
 from armport.sr_engine_lowering import lower_regions
 from armport.sr_engine_intrinsics import IntrinsicContract,native_body
@@ -77,11 +78,9 @@ class RegionExtensions(unittest.TestCase):
         for cold in (False,True):
             lines=[]
             for p,body in zip(pcs,lowered.bodies):
-                body=tuple('adr x11, .Lpolicy' if line.startswith('adrp x11, :got:sr_rt_region_cache_enabled')
-                    else 'nop' if ':got_lo12:sr_rt_region_cache_enabled' in line else line for line in body)
+                body = force_cold_region_guards(body) if cold else body
                 lines.extend((f'.Lg_{p.rva:08x}:',*body,f'.Lge_{p.rva:08x}:'))
-            lines.extend((*materialize_status('.Lstatus'),'b .Ldone','.Lpolicy:',
-                          f'.word {int(not cold)}','.Ldone:'))
+            lines.extend(materialize_status('.Lstatus'))
             seen=self.executor.execute(assemble_template(TemplateResult(lines=tuple(lines))),states,
                 guest_pc=0x10001000,guest_instruction_size=4)
             for s,actual,want in zip(states,seen,expected):
@@ -249,8 +248,7 @@ class RegionExtensions(unittest.TestCase):
                 for cold in (False,True):
                     assembly=[]
                     for p,body in zip(pcs,bodies):
-                        body=tuple('adr x11, .Lpolicy' if line.startswith('adrp x11, :got:sr_rt_region_cache_enabled')
-                            else 'nop' if ':got_lo12:sr_rt_region_cache_enabled' in line else line for line in body)
+                        body = force_cold_region_guards(body) if cold else body
                         assembly.extend((f'.Lg_{p.rva:08x}:',*body,f'.Lge_{p.rva:08x}:'))
                     addressed_loads = [line for line in assembly if line.startswith('adrp x16, .Lsr_dag_')]
                     self.assertTrue(addressed_loads, 'DAG literals must use range-safe page addresses')
@@ -265,8 +263,7 @@ class RegionExtensions(unittest.TestCase):
                         match=re.fullmatch(r'ldr (\w+), \[x16, :lo12:(\.Lsr_dag_[A-Za-z0-9_]+)(\+8)?\]',line)
                         executable.append(f'ldr {match[1]}, {match[2]}{match[3] or ""}' if match else line)
                     assembly=executable
-                    assembly.extend((*materialize_status('.Lend_status'),'b .Lend',
-                                     '.Lpolicy:',f'.word {int(not cold)}','.Lend:'))
+                    assembly.extend(materialize_status('.Lend_status'))
                     built=assemble_template(TemplateResult(lines=tuple(assembly)))
                     observed=self.executor.execute(built,states,guest_pc=0x10001000,guest_instruction_size=4)
                     expected=[reference(s,len(pcs)) for s in states]

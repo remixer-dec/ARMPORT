@@ -297,15 +297,7 @@ class SrFormCensusTests(unittest.TestCase):
         self.assertEqual(summary["status"], "passed")
         self.assertEqual(summary["counts"]["fallback_lookup_qualified_pcs"], 1)
         self.assertEqual(summary["counts"]["accepted_exact_pcs"], 2)
-        self.assertEqual(
-            summary["gate"]["checks"]["accepted_exact_pc_mapping"],
-            {
-                "status": "passed",
-                "numerator": 2,
-                "denominator": 2,
-                "excluded_qualified_fallback_lookup_pcs": 1,
-            },
-        )
+        self.assertNotIn("accepted_exact_pc_mapping", summary["gate"]["checks"])
 
     def test_only_ledger_proved_shared_packet_claims_are_deduplicated(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

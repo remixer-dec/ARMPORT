@@ -13,6 +13,7 @@ from armport.sr_qualify_ctl import (
     ControlQualificationPlan,
     _canonical_control_censuses,
     _instruction_crosses_page,
+    _load_profile,
     _remaining_execution_seconds,
     _self_loop,
     _unconditional,
@@ -22,10 +23,13 @@ from armport.sr_qualify_ctl import (
 )
 from armport.sr_device_oracle import (
     SR_ORACLE_PAGE_EXECUTE,
+    SR_VECTOR_ISA_A32,
     SR_ORACLE_PAGE_READ,
     SR_ORACLE_PAGE_WRITE,
 )
 from armport.sr_template_core import TemplateInstance
+from armport.sr_decode import decode
+from armport.sr_vectors import NativeVectorGenerator, SrVectorInstance, build_native_vector_generator
 
 
 def _case(identifier: int) -> SrQualificationCase:
@@ -43,6 +47,27 @@ class SrControlQualificationTests(unittest.TestCase):
         self.assertEqual(_remaining_execution_seconds(20.0, 20, 100), 80.0)
         self.assertEqual(_remaining_execution_seconds(20.0, 100, 100), 0.0)
         self.assertEqual(_remaining_execution_seconds(20.0, 0, 100), 0.0)
+
+    def test_indexed_pc_load_keeps_effective_addresses_aligned(self):
+        # ldr pc,[r0,-r1,asr #1]
+        encoding = bytes.fromhex("c1f010e7")
+        profile = _load_profile(decode("A32", encoding, 0x10000))
+        self.assertTrue(profile.indexed_axis)
+        with tempfile.TemporaryDirectory() as raw:
+            generator = NativeVectorGenerator(build_native_vector_generator(Path(raw) / "vectors.so"))
+            states = generator.generate(SrVectorInstance(SR_VECTOR_ISA_A32, encoding), 17, 0, 8,
+                                        memory_profile=profile)
+        indexes = {s.core[1] for s in states}
+        self.assertIn(0x80000000, indexes)
+        self.assertIn(0xffffffff, indexes)
+        for index, state in enumerate(states):
+            signed_index = int.from_bytes(state.core[1].to_bytes(4, "little"), "little", signed=True)
+            address = (state.core[0] - (signed_index >> 1)) & 0xffffffff
+            self.assertEqual(address % 4, 0)
+            if index == 7:
+                self.assertNotIn(address & ~0xfff, DATA_PAGES)
+            else:
+                self.assertIn(address & ~0xfff, DATA_PAGES)
 
     def test_control_shards_leave_device_timeout_margin(self) -> None:
         cases = tuple(_case(index + 1) for index in range(1_126))

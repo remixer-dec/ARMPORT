@@ -455,6 +455,27 @@ class SrFunctionVerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, 'unsupported input profile'):
             client.execute(unknown, run_label="unknown-fixture-test")
 
+    def test_source_observation_probes_change_only_the_declared_flags(self):
+        batch = self._batch()
+        contract = fn_module.SrObservationContract(
+            entry_nzcv={batch.function_entry & ~1: 0b1101}, fpscr_mask=0xfffffffe)
+        self.assertEqual(fn_module.observation_perturbations(contract, batch.function_entry),
+                         ((2, 0), (0, 1), (2, 1)))
+        self.assertEqual(fn_module.observation_perturbations(contract, batch.function_entry + 8),
+                         ((0, 1),))
+        original = encode_function_batch(batch)
+        probe = encode_function_batch(fn_module.replace(batch, entry_nzcv_xor=2, entry_fpscr_xor=1))
+        self.assertEqual(original[:120], probe[:120])
+        self.assertEqual(original[128:], probe[128:])
+        self.assertEqual(struct.unpack_from("<II", probe, 120), (2, 1))
+        with self.assertRaisesRegex(InputError, "invalid entry observation perturbation"):
+            fn_module.replace(batch, entry_fpscr_xor=1 << 22)
+        client = self._binary_transport_client()
+        client.cache_read_policy = "fresh"
+        with self.assertRaisesRegex(InputError, "observation canary requires an updated worker"):
+            client.execute(probe, run_label="observation-probe")
+        self.assertEqual(client.calls, [])
+
     def test_bounded_stack_argument_fixture_requires_its_advertised_capability(self):
         from dataclasses import replace
         original = encode_function_batch(replace(self._batch(),input_profile='bounded-object-v1'))
@@ -1085,8 +1106,16 @@ class SrFunctionVerificationTests(unittest.TestCase):
 
     def test_transport_recovery_is_bounded_and_never_retries_protocol_rejections(self) -> None:
         client = object.__new__(SrFunctionHttpClient)
-        for error, count in ((SrFunctionTransportError("offline"), SrFunctionHttpClient.TRANSPORT_ATTEMPTS), (InputError("CAPABILITY_CHANGED"), 1)):
-            with patch.object(client, "_request", side_effect=error) as request, patch.object(client, "_transport_recovery"):
+        clock = [0.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        for error, count in ((SrFunctionTransportError("offline"), 3), (InputError("CAPABILITY_CHANGED"), 1)):
+            with patch.object(client, "_request", side_effect=error) as request, \
+                    patch.dict(fn_module.os.environ, {"ARMPORT_WORKER_LOSS_SECONDS": "3"}), \
+                    patch.object(fn_module.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(fn_module.time, "sleep", side_effect=sleep):
                 with self.assertRaises(type(error)):
                     client._request_recoverable("POST", "/v1/sr-function/jobs", {})
                 self.assertEqual(request.call_count, count)
@@ -1378,23 +1407,25 @@ class SrFunctionVerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, "worker limit"):
             client._submission_label("a" * 65)
 
-    def _frozen_campaign(self):
-        candidates = (SrFunctionCandidate("lib.so", "a", 0x1000, 2, 8, 1,
+    def _frozen_campaign(self, candidates=None):
+        if candidates is None:
+            candidates = (SrFunctionCandidate("lib.so", "a", 0x1000, 2, 8, 1,
                          exact_pc_values=(0x1000, 0x1004)),
-                      SrFunctionCandidate("lib.so", "b", 0x1004, 2, 8, 1,
+                          SrFunctionCandidate("lib.so", "b", 0x1004, 2, 8, 1,
                          exact_pc_values=(0x1004, 0x1008)))
         index = {(c.library, c.function_id): c for c in candidates}
         plan = [{"library": c.library, "function_id": c.function_id, "entry": c.entry,
                  "exact_pcs": len(c.exact_pc_values), "mapped_pc_copies": c.exact_pcs}
                 for c in candidates]
         promotion = pilot_promotion_report(candidates, candidates)
-        summary = {"decision": "READY", "scope": "all_s_tier", "cohort": {"functions": 2},
+        count = len(candidates)
+        summary = {"decision": "READY", "scope": "all_s_tier", "cohort": {"functions": count},
                    "pilot": promotion, "artifact_identity": stable_digest({"pilot": plan, "cohort": promotion})}
         evidence = [function_evidence_record(c, vectors=1, compared_vectors=1,
                     covered_blocks=1, total_blocks=1, differences=()) for c in candidates]
         run = {"decision": "PASS", "scope": "all_s_tier", "predeclared_cohort_completed": True,
-               "stop_reason": "completed", "functions_planned": 2, "functions_completed": 2,
-               "differential_differences": 0, "cache_hits": 0, "vectors": 2,
+               "stop_reason": "completed", "functions_planned": count, "functions_completed": count,
+               "differential_differences": 0, "cache_hits": 0, "vectors": count,
                "artifact_identity": stable_digest({"evidence": evidence})}
         return plan, summary, evidence, run, index
 
@@ -1419,6 +1450,23 @@ class SrFunctionVerificationTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(first["exact_pc"], {"numerator": 3, "denominator": 3, "ratio": 1.0})
         self.assertEqual(first["mapped_pc_copies"], 4)
+
+    def test_campaign_reports_ten_percent_coverage_separately_from_promotion(self) -> None:
+        pcs = tuple(range(0x1000, 0x1028, 4))
+        candidate = SrFunctionCandidate("lib.so", "a", pcs[0], len(pcs), 40, 10,
+                                        exact_pc_values=pcs)
+        plan, summary, _, run, index = self._frozen_campaign((candidate,))
+        evidence = [function_evidence_record(
+            candidate, vectors=1, compared_vectors=1, covered_blocks=1, total_blocks=10,
+            differences=(), uncovered_blocks=pcs[1:], executed_pc_values=pcs[:1],
+        )]
+        run["artifact_identity"] = stable_digest({"evidence": evidence})
+        gate = measure_function_campaign_exact_pc_gate(plan, summary, evidence, run, index,
+                                                       scope="all_s_tier")
+        self.assertEqual(gate["exact_pc"]["executed"], 1)
+        self.assertEqual(gate["exact_pc"]["static_only"], 9)
+        self.assertEqual(gate["exact_pc"]["executed_ratio"], 0.1)
+        self.assertEqual(gate["exact_pc"]["numerator"], 10)
 
     def test_campaign_gate_binds_input_contract_and_fresh_replay_profile(self) -> None:
         plan, summary, evidence, run, index = self._frozen_campaign()

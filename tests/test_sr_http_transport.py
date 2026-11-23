@@ -1,5 +1,6 @@
 from email.message import Message
 import http.client
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -9,7 +10,79 @@ import unittest
 from unittest.mock import patch
 
 from armport.errors import InputError
-from armport.sr_http_transport import WorkerHttpTransport, worker_endpoint
+from armport.sr_http_transport import WORKER_TEMPFAIL, WorkerHttpTransport, WorkerJobClient, worker_endpoint
+
+
+class WorkerJobProtocolTests(unittest.TestCase):
+    def test_v2_routing_preserves_the_bound_body_and_the_v1_fallback(self):
+        client = WorkerJobClient("http://worker", "token")
+        transport = client.transport = WorkerHttpTransport(client.endpoint)
+        transport.direct = True
+        body = {"request_identity": "test", "run_label": "retained"}
+        with patch.object(transport, "request", return_value=(200, {}, b"{}")) as send:
+            client.request("POST", "/v1/sr-oracle/jobs", body)
+            self.assertEqual(send.call_args.args[1], "/v1/sr-oracle/jobs")
+            send.return_value = 200, {"X-Armport-Job-Api": "2"}, b"{}"
+            client.request("GET", "/v1/sr-oracle/capabilities")
+            for kind in ("oracle", "function", "support", "loader"):
+                client.request("POST", f"/v1/sr-{kind}/jobs", body)
+                _, path, wire, _ = send.call_args.args
+                self.assertEqual(path, "/v2/jobs")
+                self.assertEqual(json.loads(wire), dict(body, kind=kind))
+                client.request("POST", f"/v1/sr-{kind}/jobs/{kind}-1-00000001/wait", {})
+                self.assertEqual(send.call_args.args[1], f"/v2/jobs/{kind}-1-00000001/wait")
+            self.assertNotIn("kind", body)
+            envelope = b"function envelope"
+            client.request("POST", "/v1/sr-function/submissions", envelope)
+            self.assertEqual(send.call_args.args[1:3], ("/v2/jobs/function/submissions", envelope))
+
+    def test_four_worker_clients_use_the_same_outage_window(self):
+        from armport.sr_loader import SrLoaderHttpClient
+        from armport.sr_qualify import SrOracleHttpClient, _SrOracleTransportError
+        from armport.sr_support import SrSupportHttpClient, _SupportTransportError
+        from armport.sr_verify_fn import SrFunctionHttpClient, SrFunctionTransportError
+
+        cases = (
+            (SrOracleHttpClient, "_request_idempotent", "_request", _SrOracleTransportError),
+            (SrFunctionHttpClient, "_request_recoverable", "_request", SrFunctionTransportError),
+            (SrSupportHttpClient, "_request_idempotent", "_request", _SupportTransportError),
+            (SrLoaderHttpClient, "_request", "request_json", OSError),
+        )
+        for cls, entry, call, error in cases:
+            for outage in (240, 301):
+                with self.subTest(client=cls.__name__, outage=outage):
+                    client = object.__new__(cls)
+                    client._job_client = WorkerJobClient("http://worker", "token")
+                    now = 0
+
+                    def sleep(seconds):
+                        nonlocal now
+                        now += seconds
+
+                    def wire(*args, **kwargs):
+                        if now < outage:
+                            raise error("offline")
+                        return {"state": "completed"}
+
+                    def health(**options):
+                        if now < outage:
+                            raise OSError("offline")
+
+                    owner = client._job_client if call == "request_json" else client
+                    with patch.object(owner, call, side_effect=wire), \
+                            patch.object(WorkerJobClient, "health", side_effect=health), \
+                            patch("armport.sr_http_transport.time.sleep", side_effect=sleep), \
+                            patch("armport.sr_http_transport.time.monotonic", side_effect=lambda: now), \
+                            patch.dict(os.environ, ARMPORT_WORKER_LOSS_SECONDS="300"):
+                        args = ("GET", "/v1/sr-function/capabilities")
+                        if outage == 240:
+                            self.assertEqual(getattr(client, entry)(*args), {"state": "completed"})
+                            self.assertTrue(240 <= now <= 245)
+                        else:
+                            with self.assertRaises(SystemExit) as failed:
+                                getattr(client, entry)(*args)
+                            self.assertEqual(failed.exception.code, WORKER_TEMPFAIL)
+                            self.assertEqual(now, 300)
 
 
 class WorkerEndpointRouteTests(unittest.TestCase):

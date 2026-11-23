@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import copy
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 
+import armport.sr_contract as contract_module
 from armport.errors import InputError
 from armport.io import stable_digest
 from armport.sr_contract import (
@@ -17,6 +18,7 @@ from armport.sr_contract import (
     validate_sr_contract,
     validate_sr_contract_body,
 )
+from armport.sr_product import load_product_profile, product_image_ranges
 
 
 class SrContractTests(unittest.TestCase):
@@ -34,7 +36,6 @@ class SrContractTests(unittest.TestCase):
                 "non_local_control",
                 "traps",
                 "boundary",
-                "output_layout",
             }.issubset(contract)
         )
         self.assertEqual(contract["initial_fpscr"], 0x6000_0000)
@@ -90,35 +91,44 @@ class SrContractTests(unittest.TestCase):
             if index:
                 self.assertEqual(regions[index - 1]["end"], region["start"])
 
-    def test_measured_guest_image_spans_do_not_overlap(self) -> None:
-        images = get_sr_contract()["window"]["guest_images"]
-        measured = sorted(
-            (item["base"], item["base"] + item["measured_span"], item["name"])
-            for item in images
-            if item["measured_span"] is not None
-        )
-        for left, right in zip(measured, measured[1:]):
-            self.assertLessEqual(left[1], right[0], (left[2], right[2]))
-        self.assertEqual(
-            {item["name"]: item["base"] for item in images},
-            {
-                "libMBExpMobile.so": 0x1000_0000,
-                "libfmodex.so": 0x1400_0000,
-                "sr_guest_support": 0x1600_0000,
-            },
-        )
+    def test_product_placement_does_not_change_the_translator_abi(self) -> None:
+        contract = get_sr_contract()
+        profile = load_product_profile()
+        intervals = product_image_ranges(profile)
+        self.assertEqual(intervals["libMBExpMobile.so"], (0x1000_0000, 0x1400_0000))
+        self.assertEqual(intervals["libfmodex.so"], (0x1400_0000, 0x1600_0000))
+        self.assertEqual(intervals["sr_guest_support"], (0x1600_0000, 0x1800_0000))
+        game = profile["images"][0]
+        game["guest_base"] += SR_WINDOW_GRANULE
+        self.assertNotEqual(product_image_ranges(profile), intervals)
+        self.assertEqual(get_sr_contract(), contract)
+        self.assertNotIn("guest_images", contract["window"])
+        self.assertNotIn("output_layout", contract)
 
-    def test_general_non_overlapping_measured_span_is_supported(self) -> None:
-        body = _body()
-        body["window"]["guest_images"][1]["measured_span"] = 0x0020_0000
-        validate_sr_contract_body(body)
+    def test_product_layout_checks_spans_and_reservation_boundaries(self) -> None:
+        profile = load_product_profile()
+        game = profile["images"][0]
+        game.update(reserved_end=0x1300_0000, measured_span=0x0278_D8CC)
+        self.assertEqual(product_image_ranges(profile)[game["name"]], (0x1000_0000, 0x1300_0000))
+        game["measured_span"] = 0x0300_0001
+        with self.assertRaisesRegex(InputError, "measured image span"):
+            product_image_ranges(profile)
+        game.update(reserved_end=0x1401_0000, measured_span=None)
+        with self.assertRaisesRegex(InputError, "overlapping image reservation"):
+            product_image_ranges(profile)
 
-    def test_overlapping_measured_span_near_miss_is_rejected(self) -> None:
-        body = _body()
-        fmod = body["window"]["guest_images"][1]
-        fmod["base"] = 0x1200_0000
-        with self.assertRaisesRegex(InputError, "measured spans overlap"):
-            validate_sr_contract_body(body)
+    def test_legacy_contract_serializes_and_validates_only_by_explicit_version(self) -> None:
+        legacy = get_sr_contract(version=1)
+        self.assertEqual(validate_sr_contract(legacy, version=1), legacy)
+        snapshot = Path(contract_module.__file__)
+        self.assertEqual(serialize_sr_contract(version=1), snapshot.with_name("sr_contract_v1.json").read_bytes())
+        with self.assertRaises(InputError):
+            validate_sr_contract(legacy)
+        legacy["initial_fpscr"] ^= 1
+        legacy["sr_contract_id"] = stable_digest({key: value for key, value in legacy.items()
+                                                  if key != "sr_contract_id"})
+        with self.assertRaisesRegex(InputError, "differs from frozen v1"):
+            validate_sr_contract(legacy, version=1)
 
     def test_register_alias_near_miss_is_rejected(self) -> None:
         body = _body()
@@ -140,7 +150,7 @@ class SrContractTests(unittest.TestCase):
 
     def test_changed_content_requires_a_new_contract_version(self) -> None:
         changed = get_sr_contract()
-        changed["window"]["guest_images"][1]["measured_span"] = 0x0020_0000
+        changed["initial_fpscr"] ^= 1
         body = {key: value for key, value in changed.items() if key != "sr_contract_id"}
         changed["sr_contract_id"] = stable_digest(body)
         validate_sr_contract(changed, require_frozen=False)

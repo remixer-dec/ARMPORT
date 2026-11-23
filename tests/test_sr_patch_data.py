@@ -154,7 +154,7 @@ class SrPatchLiteralBindingTests(unittest.TestCase):
     def bind(self, image, kwargs):
         # The existing C5 tree-identity implementation has its own suite. All
         # image bytes, table identities and ownership checks below remain real.
-        with patch("armport.sr_module._tree_identity", return_value="kit-boundary"):
+        with patch("armport.sr_module.tree_identity", return_value="kit-boundary"):
             return LiteralBinding(image, **kwargs)
 
     def test_literal_edits_the_actual_embedded_word_with_distinct_file_and_virtual_offsets(self):

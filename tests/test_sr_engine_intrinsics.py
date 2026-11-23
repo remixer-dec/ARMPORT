@@ -5,15 +5,60 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from types import SimpleNamespace
 
-from armport.sr_engine_intrinsics import IntrinsicContract, StackWrite, native_body
+from armport.sr_decode import decode
+from armport.sr_engine_intrinsics import IntrinsicContract, StackWrite, lower_calls, native_body
 from armport.sr_target_exec import (NativeTargetExecutor, SrMappedPage, assemble_template,
     build_native_executor, deterministic_selftest_state)
-from armport.sr_template_core import TemplateResult
+from armport.sr_template_core import TemplateContext, TemplateInstance, TemplateResult
+from armport.sr_templates_int import emit_integer
+from armport.sr_templates_mem import emit_memory
 from tools.sr_engine_helper_audit import audit
 
 
 class EngineIntrinsicTests(unittest.TestCase):
+    def test_call_admission_uses_guest_reads_and_unconditional_kills(self):
+        symbol = 'sr_f_10002000'
+        contract = IntrinsicContract('sdiv32', symbol,
+            frozenset({'r1', 'r2', 'r3', 'r12', 'nzcv'}), source_bound=True)
+        kills = (0xe3a01000, 0xe3a02000, 0xe3a03000, 0xe3a0c000, 0xe3500000)
+        cases = (
+            ('all killed', kills, None),
+            ('ip read', (0xe080000c, *kills), 'read'),  # add r0, r0, ip
+            ('carry read', (0xe1a04060, *kills), 'read'),  # rrx r4, r0
+            ('memory can fault', (0xe5904000, *kills), 'memory'),  # ldr r4, [r0]
+            ('conditional kill', (0xe3500000, *kills[:3], 0x0094c005), 'boundary'),  # addseq ip, r4, r5
+        )
+        for name, words, rejection in cases:
+            with self.subTest(name=name):
+                pcs = [SimpleNamespace(rva=0x1000 + 4*i, size=4) for i in range(len(words) + 1)]
+                decoded, results = {}, {}
+                call = (f'bl {symbol}',)
+                bodies = [call]
+                for pc, word in zip(pcs[1:], words, strict=True):
+                    encoding = word.to_bytes(4, 'little')
+                    insn = decode('A32', encoding, pc.rva)
+                    decoded[pc.rva] = insn
+                    instance = TemplateInstance('A32', encoding, None, {'base_mnemonic': insn.mnemonic})
+                    emit = emit_memory if insn.mnemonic == 'ldr' else emit_integer
+                    result = emit(instance, TemplateContext.create(pc.rva, guest_pc=pc.rva))
+                    self.assertIsNone(result.trap_code)
+                    results[pc.rva] = result
+                    bodies.append(result.lines)
+                counts, regions = {}, {}
+                output, rules = lower_calls(pcs, bodies, results, decoded, {symbol: contract},
+                                            set(), region_metadata=regions, counts=counts)
+                self.assertEqual(counts['native_intrinsic_candidates'], 1)
+                if rejection is None:
+                    self.assertEqual(rules, {pcs[0].rva: 'sdiv32'})
+                    self.assertEqual(regions[0]['cold_symbol'], 'sr_region_cold_00001000')
+                    self.assertEqual(output[0][-1], call[0])
+                else:
+                    self.assertEqual(rules, {})
+                    self.assertEqual(output, tuple(bodies))
+                    self.assertEqual(counts['native_intrinsic_rejected_by_' + rejection], 1)
+
     def test_double_conversions_preserve_source_stack_and_fallback_before_writes(self):
         with tempfile.TemporaryDirectory() as name:
             executor = NativeTargetExecutor(build_native_executor(Path(name)/'exec.so'))

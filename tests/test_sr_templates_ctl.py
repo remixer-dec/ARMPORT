@@ -25,6 +25,7 @@ from armport.sr_qualify_ctl import (
 )
 from armport.sr_target_exec import (
     NativeTargetExecutor,
+    SrMappedPage,
     assemble_template_group,
     build_native_executor,
     assemble_template,
@@ -299,6 +300,37 @@ class NativeHarnessTests(unittest.TestCase):
     def test_table_index_branch(self) -> None:
         profile = SrControlVectorProfile("table_index", 3, isa_policy="arm")
         self.assertEqual(self._check("A32", "03f18f90", "add", control_profile=profile), {1, 4})
+
+    def test_thumb_table_branches_preserve_flags_and_use_exact_table_addresses(self) -> None:
+        pc = 0x00012002
+        state = deterministic_selftest_state(0)
+        for family, encoding, table_base, register, index, width in (
+            ("tbb", "dfe802f0", pc + 4, 2, 5, 1),
+            ("tbh", "d3e814f0", 0x28000001, 4, 3, 2),
+        ):
+            with self.subTest(family=family):
+                instance = TemplateInstance("T32", bytes.fromhex(encoding), "eq",
+                                            {"base_mnemonic": family})
+                context = TemplateContext.create(1, guest_pc=pc)
+                template, pads = harness_binding(control_template(instance, context), 1)
+                assembled = assemble_template_group((template,), landing_pads=(pads,))[0]
+                address = table_base + width * index
+                table = bytearray(4096)
+                offset = address & 4095
+                table[offset:offset + width] = (0x92).to_bytes(width, "little")
+                core = list(state.core)
+                core[3] = table_base
+                core[register] = index
+                states = (replace(state, core=tuple(core), nzcv=5),
+                          replace(state, core=tuple(core), nzcv=1))
+                taken, skipped = self.executor.execute(
+                    assembled, states, guest_pc=pc, guest_instruction_size=4,
+                    pages=(SrMappedPage(address & ~4095, bytes(table)),),
+                )
+                self.assertEqual((taken.outcome, taken.control_target), (4, (pc + 4 + 0x124) | 1))
+                self.assertEqual((skipped.outcome, skipped.control_target), (1, 0))
+                self.assertEqual((taken.core[:15], skipped.core[:15]), (tuple(core), tuple(core)))
+                self.assertEqual((taken.nzcv, skipped.nzcv), (5, 1))
 
     def test_pop_pc_loads_landing_values_and_faults(self) -> None:
         profile = SrMemoryVectorProfile(13, minimum_alignment=4)

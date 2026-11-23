@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from armport.sr_qualification_source import translator_digest
+
 with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]/'tools'), *sys.path]):
     from check_arm64_build_qualification import QUALIFICATION_DRIVERS, required_stages, validate
 
@@ -32,7 +34,8 @@ class SrApkQualificationTests(unittest.TestCase):
         write('native/sr_runtime/runtime.c', 'void runtime(void) {}\n')
         config = dict(libraries=[dict(name='game')], engine_lowering='region-v2', progress_through='campaign')
         write('run/qualification-config.json', json.dumps(config))
-        status = dict(decision='PASS', through='campaign', completed=sorted(required_stages(config)), failed_gate=None)
+        status = dict(decision='PASS', through='campaign', completed=sorted(required_stages(config)), failed_gate=None,
+                      translator_digest=translator_digest(root))
         qualified = write('run/qualification-status.json', json.dumps(status))
         os.utime(qualified, (1500, 1500))
         for phase in ('canary', 'campaign'):
@@ -44,16 +47,17 @@ class SrApkQualificationTests(unittest.TestCase):
 
     def test_mod_only_repair_does_not_invalidate_game_qualification(self):
         with tempfile.TemporaryDirectory() as folder:
-            root, _ = self.fixture(folder)
-            os.utime(root/'src/armport/sr_mod_object.py', (2000, 2000))
+            root, write = self.fixture(folder)
+            write('src/armport/sr_mod_object.py', 'def construct_mod(): return 1\n')
             self.assertEqual(validate(root/'run', root), (17, 17))
 
     def test_nested_lowering_verifier_tool_and_runtime_changes_still_reject(self):
         for name in ('src/armport/lowering.py', 'src/armport/verifier.py',
                      'tools/sr_execution.py', 'native/sr_runtime/runtime.c'):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
-                root, _ = self.fixture(folder)
-                os.utime(root/name, (2000, 2000))
+                root, write = self.fixture(folder)
+                source = (root/name).read_text()
+                write(name, source + '\n')
                 with self.assertRaisesRegex(ValueError, 'source changed after qualification'):
                     validate(root/'run', root)
 
@@ -64,7 +68,11 @@ class SrApkQualificationTests(unittest.TestCase):
             with self.subTest(text=text), tempfile.TemporaryDirectory() as folder:
                 root, write = self.fixture(folder)
                 write('src/armport/compiler.py', text)
-                os.utime(root/'src/armport/sr_mod_object.py', (2000, 2000))
+                path = root/'run/qualification-status.json'
+                status = json.loads(path.read_text())
+                status['translator_digest'] = translator_digest(root)
+                write('run/qualification-status.json', json.dumps(status))
+                write('src/armport/sr_mod_object.py', 'def construct_mod(): return 1\n')
                 with self.assertRaisesRegex(ValueError, 'source changed after qualification'):
                     validate(root/'run', root)
 
@@ -73,7 +81,11 @@ class SrApkQualificationTests(unittest.TestCase):
             root, write = self.fixture(folder)
             write('src/armport/compiler.py', 'import importlib.metadata\n'
                   'def build():\n    return importlib.metadata.version("pyelftools")\n')
-            os.utime(root/'src/armport/sr_mod_object.py', (2000, 2000))
+            path = root/'run/qualification-status.json'
+            status = json.loads(path.read_text())
+            status['translator_digest'] = translator_digest(root)
+            write('run/qualification-status.json', json.dumps(status))
+            write('src/armport/sr_mod_object.py', 'def construct_mod(): return 1\n')
             self.assertEqual(validate(root/'run', root), (17, 17))
 
     def test_dependency_scope_cannot_hide_incomplete_replay_or_stage_gate(self):

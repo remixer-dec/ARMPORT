@@ -11,6 +11,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 from armport.errors import InputError
+from armport.remote_builder import RemoteBuilder
 from armport.sr_product import render_android_product_config
 from tests.test_sr_product import product
 
@@ -98,7 +99,7 @@ class SrModuleAndroidBuildTests(unittest.TestCase):
     def test_incomplete_link_kit_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sr-c5-remote-") as temporary:
             with self.assertRaisesRegex(InputError, "link kit is incomplete"):
-                _MODULE._link_kit_tar(Path(temporary))
+                _MODULE._write_link_kit_tar(Path(temporary), io.BytesIO())
 
     def test_complete_link_kit_is_packaged_with_relative_names(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sr-c5-remote-") as temporary:
@@ -108,8 +109,10 @@ class SrModuleAndroidBuildTests(unittest.TestCase):
             (kit / "build-android.sh").write_text("#!/bin/sh\n", encoding="utf-8")
             (kit / "manifest.json").write_text("{}\n", encoding="utf-8")
             (kit / "libraries" / "translated.o").write_bytes(b"object")
-            payload = _MODULE._link_kit_tar(kit)
-        with tarfile.open(fileobj=io.BytesIO(payload), mode="r") as archive:
+            payload = io.BytesIO()
+            _MODULE._write_link_kit_tar(kit, payload)
+        payload.seek(0)
+        with tarfile.open(fileobj=payload, mode="r") as archive:
             names = set(archive.getnames())
         self.assertIn("build-android.sh", names)
         self.assertIn("manifest.json", names)
@@ -120,13 +123,13 @@ class SrModuleAndroidBuildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="sr-c5-remote-") as temporary:
             key = Path(temporary) / "missing-key"
             with self.assertRaisesRegex(InputError, "SSH key is unavailable"):
-                _MODULE.Remote("worker.invalid", 2222, key)
+                RemoteBuilder("worker.invalid", 2222, key)
 
     def test_remote_link_failure_reports_error_after_ssh_banner(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sr-c5-remote-") as temporary:
             key = Path(temporary) / "key"
             key.touch()
-            remote = _MODULE.Remote("worker.invalid", 2222, key)
+            remote = RemoteBuilder("worker.invalid", 2222, key)
             completed = subprocess.CompletedProcess(
                 [], 1, stdout=b"", stderr=(
                     b" Welcome. This is a temporary dropbear server.\n"
@@ -135,7 +138,7 @@ class SrModuleAndroidBuildTests(unittest.TestCase):
                     b"ld.lld: error: undefined symbol: acos\n"
                 ),
             )
-            with patch.object(_MODULE.subprocess, "run", return_value=completed):
+            with patch("armport.remote_builder.subprocess.run", return_value=completed):
                 with self.assertRaisesRegex(InputError, "ld.lld: error: undefined symbol: acos"):
                     remote.run("link")
 
@@ -143,13 +146,35 @@ class SrModuleAndroidBuildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="sr-c5-remote-") as temporary:
             key = Path(temporary) / "key"
             key.touch()
-            remote = _MODULE.Remote("worker.invalid", 2222, key)
+            remote = RemoteBuilder("worker.invalid", 2222, key)
             completed = subprocess.CompletedProcess(
                 [], 255, stdout=b"", stderr=b"ssh: connection refused\n",
             )
-            with patch.object(_MODULE.subprocess, "run", return_value=completed):
+            with patch("armport.remote_builder.subprocess.run", return_value=completed):
                 with self.assertRaisesRegex(InputError, "ssh: connection refused"):
                     remote.run("link")
+
+    def test_remote_upload_uses_file_stdin_and_a_bounded_ssh_command(self) -> None:
+        builder = RemoteBuilder("worker.invalid", 2222, None)
+        completed = subprocess.CompletedProcess([], 0, stdout=b"ok", stderr=b"")
+        with tempfile.TemporaryFile() as archive, patch(
+                "armport.remote_builder.subprocess.run", return_value=completed) as run:
+            self.assertEqual(builder.run("tar -xf -", stdin=archive, timeout=42), b"ok")
+            command, = run.call_args.args
+            self.assertEqual(command[-2:], ["worker.invalid", "tar -xf -"])
+            self.assertIn("ServerAliveInterval=15", command)
+            self.assertIn("ServerAliveCountMax=4", command)
+            self.assertIn("ConnectTimeout=20", command)
+            self.assertIs(run.call_args.kwargs["stdin"], archive)
+            self.assertNotIn("input", run.call_args.kwargs)
+            self.assertEqual(run.call_args.kwargs["timeout"], 42)
+
+    def test_remote_timeout_reports_the_bound_without_the_command(self) -> None:
+        builder = RemoteBuilder("worker.invalid", 2222, None)
+        with patch("armport.remote_builder.subprocess.run",
+                   side_effect=subprocess.TimeoutExpired("command", 42)):
+            with self.assertRaisesRegex(InputError, r"SSH command timed out after 42s$"):
+                builder.run("command", timeout=42)
 
 
 if __name__ == "__main__":

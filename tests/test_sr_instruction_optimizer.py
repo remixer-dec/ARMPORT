@@ -4,7 +4,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from armport.sr_engine_lowering import lower_regions
+from armport.sr_engine_lowering import lower_composed_instructions, lower_instructions
 from armport.sr_instruction_optimizer import optimize_instruction
 from armport.sr_range_optimizer import optimize_template
 from armport.sr_target_exec import (NativeTargetExecutor, SrMappedPage,
@@ -15,6 +15,23 @@ from armport.sr_templates_int import emit_integer
 
 
 class InstructionOptimizerTests(unittest.TestCase):
+    def test_structured_template_lines_round_trip_memory_labels_and_directives(self):
+        from armport.sr_host_ir import parse_line, print_op
+
+        lines = (
+            "  ld1 {v2.s, v3.s}[1], [x4], #8  // interleaved load",
+            ".Llocal:",
+            "\tcbz w4, .Llocal",
+            '.section .sr_map,"a",%progbits',
+            "  // diagnostic",
+        )
+        operations = TemplateResult(lines=lines).ops
+        self.assertEqual(tuple(print_op(operation) for operation in operations), lines)
+        self.assertEqual(operations[0].operands, ("{v2.s, v3.s}[1]", " [x4]", " #8"))
+        self.assertEqual(operations[1].label, ".Llocal")
+        with self.assertRaisesRegex(ValueError, "unbalanced"):
+            parse_line("ldr w1, [x2")
+
     def test_logical_result_test_preserves_live_results_and_rejects_near_misses(self):
         for width in ('w', 'x'):
             for destination in (0, 4, 19):
@@ -137,15 +154,15 @@ class InstructionOptimizerTests(unittest.TestCase):
             self.assertIsNone(result.trap_code)
             results[pc.rva] = result
         bodies = [results[pc.rva].lines for pc in pcs]
-        composed = lower_regions(pcs, bodies, results, version='instruction-v2')
+        composed = lower_composed_instructions(pcs, bodies, results)
         self.assertEqual(composed.counts['legacy_status_commits_deferred'], 0)
         self.assertEqual(composed.counts['legacy_status_guarded_runs'], 0)
         self.assertFalse(any('retained-status-batch' in row for row in composed.rules))
         self.assertTrue(all('mrs x11, fpsr' in body for body in composed.bodies))
         self.assertFalse(any('fpcr' in line for body in composed.bodies for line in body))
-        stopped = lower_regions(pcs, bodies, results, version='instruction-v2', entries={pcs[1].rva})
+        stopped = lower_composed_instructions(pcs, bodies, results, entries={pcs[1].rva})
         self.assertEqual(stopped.counts['legacy_status_commits_deferred'], 0)
-        legacy = lower_regions(pcs, bodies, results, version='instruction-v1')
+        legacy = lower_instructions(pcs, bodies, results)
         self.assertNotIn('legacy_status_commits_deferred', legacy.counts)
 
 

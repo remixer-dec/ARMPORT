@@ -83,6 +83,36 @@ literal: .word {target} - .Lafter - 4 - {base}
         self.assertEqual([r['escape_kind'] for r in self.prove(body, pcs, 0x1000)],
                          ['stack_call_argument'])
 
+    def test_pic_store_escapes_before_writeback(self):
+        for store, register, target_address in (
+            ('str r6, [r4], #4', 'r6', 0x9000),
+            ('str r6, [r4, #4]!', 'r6', 0x9004),
+            ('str r6, [sp, #-4]!', 'r6', 0x87fc),
+            ('strd r6, r7, [r4], #8', 'r7', 0x9004),
+            ('push {r6, r7}', 'r7', 0x87fc),
+        ):
+            with self.subTest(store=store):
+                body, pcs = self.assemble(f""".syntax unified
+.arm
+ldr {register}, literal
+add {register}, pc, {register}
+{store}
+literal: .word 0x2001 - 0x100c
+""", 0x1000)
+                emulator = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+                emulator.mem_map(0x1000, 0x1000)
+                emulator.mem_map(0x8000, 0x2000)
+                emulator.mem_write(0x1000, body)
+                emulator.reg_write(UC_ARM_REG_SP, 0x8800)
+                emulator.reg_write(UC_ARM_REG_R4, 0x9000)
+                emulator.emu_start(0x1000, 0x100c, count=3)
+                actual = int.from_bytes(emulator.mem_read(target_address, 4), 'little')
+                self.assertEqual(actual, 0x2001)
+                self.assertEqual([r['pointer'] for r in self.prove(body, pcs, 0x1000)], [actual])
+
+                # A numeric word at the same value is still not code provenance.
+                self.assertEqual(pic_pointer_escapes(pcs[1:], lambda _: 0x2001), [])
+
     def test_unknown_conditional_and_shifted_pointer_not_admitted(self):
         for operation in ('mov r7, r2', 'addne r7, pc, r7', 'add r7, pc, r7, lsl #1'):
             body, pcs = self.fixture(operation=operation)

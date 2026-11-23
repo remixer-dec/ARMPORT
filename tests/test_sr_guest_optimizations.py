@@ -21,7 +21,7 @@ from armport.sr_guest_optimizations import (drop_dead_flag_save, drop_stack_alig
 from armport.sr_memory_alignment import memory_alignment_guard
 from armport.sr_template_core import TemplateContext, TemplateInstance, TemplateResult
 from armport.sr_templates_ctl import bind_control, control_template, decode_instance
-from armport.sr_templates_fp import _fp_status_lines
+from armport.sr_fp_status_asm import fp_status_lines
 from armport.sr_target_exec import (NativeTargetExecutor, assemble_template,
                                     build_native_executor, deterministic_selftest_state)
 
@@ -296,12 +296,16 @@ class FpStatusProduct(unittest.TestCase):
 
 class BodyRewrites(unittest.TestCase):
     def test_status_fold_is_removed_only_when_its_scratch_is_dead(self):
-        status = _fp_status_lines()
+        status = fp_status_lines()
         body = ('fadd s16, s16, s17', *status, 'str wzr, [x15, #12]')
         self.assertEqual(strip_fp_status(body), (('fadd s16, s16, s17', 'str wzr, [x15, #12]'), True))
         # Near miss: a later reader of the folded value keeps the fold.
         reader = ('fadd s16, s16, s17', *status, 'cbnz w11, .Lx', 'nop', '.Lx:')
         self.assertFalse(strip_fp_status(reader)[1])
+        for branch in ('cbz w11, .Lexternal', 'tbnz x12, #1, .Lexternal',
+                       'br x12', 'blr x11'):
+            with self.subTest(branch=branch):
+                self.assertFalse(strip_fp_status((*body[:-1], branch))[1])
 
     def test_flag_save_pair_requires_a_private_x14(self):
         self.assertEqual(drop_dead_flag_save(('mrs x14, nzcv', 'cmp w2, #32', 'msr nzcv, x14')),

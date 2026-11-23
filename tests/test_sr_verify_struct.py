@@ -24,6 +24,7 @@ from armport.sr_verify_struct import (
     _audit_product_transfer_relocations,
 )
 from armport.io import write_gzip_jsonl
+from armport.sr_engine_lowering import lowering_contract
 
 
 class SrStructuralVerifierTests(unittest.TestCase):
@@ -366,7 +367,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
                     context = (SimpleNamespace(name='fixture', image_base=0x10000000),
                         root, root, {owner.function_id:owner}, None,
                         _InstructionMapContract('embedded', None), {owner.function_id:entries},
-                        {row['symbol'] for row in entries}, {}, {'version':'region-v2'},
+                        {row['symbol'] for row in entries}, {}, dict(version='region-v2', contract=lowering_contract('region-v2')),
                         False, None, proof, None, False)
                     return _verify_structural_function((emitted.symbol, records), context)
                 checked = audit(emitted.records, {'decision':'PROVED'})
@@ -400,7 +401,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
                 context = (SimpleNamespace(name='fixture', image_base=0x10000000),
                     root, root, {owner.function_id:owner}, None,
                     _InstructionMapContract('embedded', None), {owner.function_id:entries},
-                    {row['symbol'] for row in entries}, {}, {'version':'region-v2'},
+                    {row['symbol'] for row in entries}, {}, dict(version='region-v2', contract=lowering_contract('region-v2')),
                     False, None, proof, None, False)
                 checked = _verify_structural_function((emitted.symbol, emitted.records), context)
                 if proof['decision'] == 'PROVED':
@@ -430,7 +431,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
                 context = (SimpleNamespace(name='fixture',image_base=0x10000000),root,root,
                     {owner.function_id:owner},None,_InstructionMapContract('embedded',None),
                     {owner.function_id:entries},{row['symbol'] for row in entries},{},
-                    {'version':'region-v2'},False,None,{'decision':'PROVED'},None,False)
+                    dict(version='region-v2', contract=lowering_contract('region-v2')),False,None,{'decision':'PROVED'},None,False)
                 checked = _verify_structural_function((emitted.symbol,emitted.records),context)
                 self.assertEqual(checked[0].total,0,checked[0].first)
                 self.assertEqual(checked[-1],set())

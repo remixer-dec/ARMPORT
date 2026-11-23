@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from armport.io import write_jsonl
 from armport.sr_qualify import SrQualificationCase
@@ -16,8 +17,8 @@ from armport.sr_qualify_mem import (
 )
 from armport.sr_qualify_int import select_complete_campaign_shards
 from armport.sr_target_exec import SrMappedPage
-from armport.sr_template_core import TemplateInstance
-from armport.sr_template_core import TemplateContext
+from armport.sr_template_core import TemplateContext, TemplateInstance
+from armport.sr_templates_mem import memory_template_registry
 
 
 def _case(identifier: int, mnemonic: str, form: dict, *, pc: int = 0x10000) -> SrQualificationCase:
@@ -31,6 +32,22 @@ def _case(identifier: int, mnemonic: str, form: dict, *, pc: int = 0x10000) -> S
 
 
 class SrMemoryQualificationTests(unittest.TestCase):
+    def test_thumb_barriers_and_clrex_use_semantic_decode(self) -> None:
+        barrier = TemplateInstance("T32", bytes.fromhex("bff35b8f"), "ne",
+                                   {"base_mnemonic": "dmb"})
+        clear = TemplateInstance("T32", bytes.fromhex("bff32f8f"), None,
+                                 {"base_mnemonic": "clrex"})
+        context = TemplateContext.create(1, guest_pc=0x1002)
+        registry = memory_template_registry()
+        with patch("armport.sr_templates_mem._decode", side_effect=AssertionError):
+            barrier_result = registry.emit(barrier, context)
+            clear_result = registry.emit(clear, context)
+        self.assertIsNone(barrier_result.trap_code)
+        self.assertTrue(barrier_result.lines[0].startswith("b.eq "))
+        self.assertIn("dmb ish", barrier_result.lines)
+        self.assertEqual(clear_result.lines, ("clrex", "str wzr, [x15, #60]"))
+        self.assertEqual(clear_result.memory_effects, {"exclusive"})
+
     def test_cache_canary_preserves_complete_campaign_shards(self) -> None:
         cases = tuple(_case(index, "ldr", {}) for index in range(1, 7))
         shards = ((cases[0], cases[1]), (cases[2], cases[3]), (cases[4], cases[5]))

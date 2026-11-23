@@ -1,21 +1,83 @@
 from __future__ import annotations
 
 import gzip
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from armport.errors import InputError
+from armport.io import read_json, write_json
 from armport.sr_image import (
     SrBoundaryBinding,
     SrGuestImageSpec,
     _resolve_symbol,
     _write_jsonl_gzip,
     build_boundary_objects,
+    build_guest_images,
+    relocation_plan,
+    run_sr_image,
 )
 
 
 class SrImageTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("arm-linux-gnueabihf-as")
+                         and shutil.which("arm-linux-gnueabihf-ld"), "ARM binutils required")
+    def test_prelink_blocks_competing_visible_definitions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            def image(name, base, visibility="", flags=()):
+                source = root / f"{name}.s"
+                source.write_text(
+                    ".data\n.global shared_value\n"
+                    f"{visibility}\n"
+                    ".type shared_value, %object\nshared_value: .word 7\n"
+                    ".size shared_value, .-shared_value\n.word shared_value\n"
+                )
+                obj = source.with_suffix(".o")
+                library = root / name
+                subprocess.run(["arm-linux-gnueabihf-as", "-o", str(obj), str(source)],
+                               check=True, capture_output=True)
+                subprocess.run(["arm-linux-gnueabihf-ld", "-shared", *flags, "-o",
+                                str(library), str(obj)], check=True, capture_output=True)
+                return SrGuestImageSpec(name, library, base)
+
+            root_image = image("root.so", 0x1000_0000, ".protected shared_value")
+            dependency = image("dependency.so", 0x1400_0000)
+            for specs in ((root_image, dependency), (dependency, root_image)):
+                with self.subTest(order=[spec.name for spec in specs]):
+                    plan = relocation_plan(specs)
+                    self.assertEqual(plan["decision"], "BLOCKED_ON_SYMBOL_PREEMPTION")
+                    blocked = [row for row in plan["records"]
+                               if row["classification"] == "BLOCKED_SYMBOL_PREEMPTION"]
+                    self.assertEqual([(row["library"], row["symbol"], row["competing_images"])
+                                      for row in blocked], [("dependency.so", "shared_value", ["root.so"])])
+            output = root / "blocked"
+            with self.assertRaisesRegex(InputError, "SR_IMAGE_SYMBOL_PREEMPTION"):
+                build_guest_images((root_image, dependency), {}, output)
+            self.assertEqual(list(output.glob("*.srimg")), [])
+            ledger = root / "boundary.json"
+            write_json(ledger, {"schema_version": 1, "bindings": []})
+            with self.assertRaisesRegex(InputError, "SR_IMAGE_SYMBOL_PREEMPTION"):
+                run_sr_image((root_image, dependency), root / "plan", boundary_ledger=ledger)
+            summary = read_json(root / "plan" / "relocation-plan-summary.json")
+            self.assertEqual(summary["classification_counts"]["BLOCKED_SYMBOL_PREEMPTION"], 1)
+            self.assertFalse((root / "plan" / "prelinked").exists())
+
+            for name, visibility, flags in (
+                ("protected.so", ".protected shared_value", ()),
+                ("hidden.so", ".hidden shared_value", ()),
+                ("symbolic.so", "", ("-Bsymbolic",)),
+            ):
+                with self.subTest(name=name):
+                    local = image(name, dependency.guest_base, visibility, flags)
+                    self.assertEqual(relocation_plan((root_image, local))["decision"], "READY")
+                    self.assertEqual(build_guest_images(
+                        (root_image, local), {}, root / f"prelinked-{name}",
+                    )["decision"], "PASS")
+
     def test_symbol_resolution_covers_internal_g2g_import_data_and_weak(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "image.so"

@@ -58,9 +58,11 @@ class SrWideGlBoundaryTests(unittest.TestCase):
             check_w0_boundary(kit)
 
     def test_missing_pointer_conversion_fails_closed(self) -> None:
-        kit = self.mutant("  void *arg_8 = sr_guest_pointer_checked(f, guest_8, 0, 0);",
-                          "  void *arg_8 = (void *)(uintptr_t)guest_8;")
-        with self.assertRaisesRegex(InputError, "does not convert its data pointer"):
+        kit = self.mutant(
+            "  if (f->status || !sr_pixel_upload(f, guest_8, (int32_t)arg_3, (int32_t)arg_4, arg_6, arg_7, &arg_8)) return;",
+            "  arg_8 = (void *)(uintptr_t)guest_8;",
+        )
+        with self.assertRaisesRegex(InputError, "does not validate unpack rows"):
             check_w0_boundary(kit)
 
     @unittest.skipUnless(platform.machine() == "aarch64" and shutil.which("gcc"),

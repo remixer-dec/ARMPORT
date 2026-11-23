@@ -15,7 +15,7 @@ from elftools.elf.elffile import ELFFile
 from armport.errors import InputError
 from armport.sr_launcher_integration import (link_declaration, audit_embedded_window,
                                            configure_launcher_integration, rebind_import_header)
-from armport.sr_module import _tree_identity
+from armport.io import tree_identity
 from armport.io import write_json, read_json
 from armport.sr_product import render_product_version_script, safe_library_name
 from armport.sr_product import load_product_profile, product_link_order
@@ -72,11 +72,11 @@ static const sr_mod_import_call sr_product_import_calls[] = {
                     '\n'.join(_special_import_body(s, _SPECIAL_OPERATIONS[s])
                               for s in sorted(symbols & set(_SPECIAL_OPERATIONS))))
             manifest=dict(product=profile,libraries=[r['name'] for r in profile['libraries']],
-                          artifact_identity=_tree_identity(kit,exclude=('manifest.json',)))
+                          artifact_identity=tree_identity(kit,exclude=('manifest.json',)))
             write_json(kit/'manifest.json',manifest)
             identity=manifest['artifact_identity']
             result=configure_launcher_integration(kit,root/'combined','libalternative.so')
-            self.assertEqual(_tree_identity(kit,exclude=('manifest.json',)),identity)
+            self.assertEqual(tree_identity(kit,exclude=('manifest.json',)),identity)
             self.assertEqual(result['runtime_owner'],'libalternative.so')
             self.assertEqual(result['caller_scoped_imports'], 'native-got-v1')
             for row in profile['libraries']:
@@ -85,7 +85,7 @@ static const sr_mod_import_call sr_product_import_calls[] = {
                 self.assertNotIn('sr_rt_*;',(root/'combined'/relative/'exports.map').read_text())
                 self.assertIn('native_fixture;',(root/'combined'/relative/'exports.map').read_text())
             updated=read_json(root/'combined/manifest.json')
-            self.assertEqual(updated['artifact_identity'],_tree_identity(root/'combined',exclude=('manifest.json',)))
+            self.assertEqual(updated['artifact_identity'],tree_identity(root/'combined',exclude=('manifest.json',)))
             (kit/'unexpected').write_text('unbound input')
             with self.assertRaisesRegex(InputError,'bound native kit'):
                 configure_launcher_integration(kit,root/'rejected')

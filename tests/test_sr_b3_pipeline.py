@@ -656,6 +656,21 @@ class SrB3PipelineTests(unittest.TestCase):
         self.assertEqual(summary['decision'],'FAIL')
         self.assertFalse(summary['predeclared_cohort_completed'])
 
+    def test_worker_loss_survives_the_broker_and_preserves_the_failed_summary(self):
+        from armport.sr_http_transport import WORKER_TEMPFAIL
+
+        class OfflineClient(Client):
+            def execute(self, *args, **kwargs):
+                raise SystemExit(WORKER_TEMPFAIL)
+
+        with tempfile.TemporaryDirectory() as raw:
+            code, _, summary, _ = self.run_fake_pipeline(
+                Path(raw) / "run", None, client=OfflineClient())
+        self.assertEqual(code, WORKER_TEMPFAIL)
+        self.assertEqual(summary["decision"], "FAIL")
+        self.assertEqual(summary["stop_reason"], "worker_lost")
+        self.assertFalse(summary["predeclared_cohort_completed"])
+
     def test_final_acknowledgment_failure_prevents_pass_after_all_functions_complete(self):
         class AckFailureClient(Client):
             capabilities = dict(function_transport=dict(result_recovery_lease_version=1))

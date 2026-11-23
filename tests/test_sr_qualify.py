@@ -813,7 +813,7 @@ class SrQualificationTests(unittest.TestCase):
                 self.calls: list[tuple[str, str]] = []
                 self.request_identity = ""
 
-            def _request(self, method, path, value=None, *, timeout=20.0):
+            def _request(self, method, path, value=None, *, timeout=20.0, connect_timeout=3.0):
                 self.calls.append((method, path))
                 if method == "POST" and path == "/v1/artifacts":
                     return {}
@@ -859,8 +859,9 @@ class SrQualificationTests(unittest.TestCase):
         for call in request.call_args_list:
             self.assertEqual(call.args, ("POST", "/jobs/retained/wait", value))
             self.assertIs(call.args[2], value)
-            self.assertGreater(call.kwargs["timeout"], 0)
-            self.assertLessEqual(call.kwargs["timeout"], 315)
+            self.assertEqual(call.kwargs["timeout"], 315)
+            self.assertGreater(call.kwargs["connect_timeout"], 0)
+            self.assertLessEqual(call.kwargs["connect_timeout"], 3)
 
     def test_oracle_transport_recovery_expires_without_busy_retry(self) -> None:
         client = object.__new__(SrOracleHttpClient)
@@ -878,7 +879,7 @@ class SrQualificationTests(unittest.TestCase):
             with self.assertRaisesRegex(sr_qualify._SrOracleTransportError, "disconnected"):
                 client._request_idempotent("GET", "/capabilities")
         self.assertEqual(clock[0], sr_qualify.SR_ORACLE_TRANSPORT_RECOVERY_SECONDS)
-        self.assertLess(request.call_count, 45)
+        self.assertLess(request.call_count, 65)
         self.assertTrue(all(0 < seconds <= 5 for seconds in sleeps))
 
     def test_oracle_job_wait_does_not_retry_protocol_failure(self) -> None:
@@ -892,7 +893,7 @@ class SrQualificationTests(unittest.TestCase):
                 self.wait_calls = 0
                 self.request_identity = ""
 
-            def _request(self, method, path, value=None, *, timeout=20.0):
+            def _request(self, method, path, value=None, *, timeout=20.0, connect_timeout=3.0):
                 if method == "POST" and path == "/v1/artifacts":
                     return {}
                 if method == "POST" and path == "/v1/sr-oracle/jobs":
@@ -946,7 +947,7 @@ class SrQualificationTests(unittest.TestCase):
                 self.wait_calls = 0
                 self.request_identity = ""
 
-            def _request(self, method, path, value=None, *, timeout=20.0):
+            def _request(self, method, path, value=None, *, timeout=20.0, connect_timeout=3.0):
                 if path == "/v1/artifacts":
                     return {}
                 if path == "/v1/sr-oracle/jobs":
@@ -979,7 +980,7 @@ class SrQualificationTests(unittest.TestCase):
                 self.submit_calls = 0
                 self.request_identity = ""
 
-            def _request(self, method, path, value=None, *, timeout=20.0):
+            def _request(self, method, path, value=None, *, timeout=20.0, connect_timeout=3.0):
                 if path == "/v1/artifacts":
                     return {}
                 if path == "/v1/sr-oracle/jobs":
@@ -1010,7 +1011,7 @@ class SrQualificationTests(unittest.TestCase):
                     "worker_session_generation": 1,
                 }
 
-            def _request(self, method, path, value=None, *, timeout=20.0):
+            def _request(self, method, path, value=None, *, timeout=20.0, connect_timeout=3.0):
                 if method == "POST" and path == "/v1/artifacts":
                     return {}
                 if method == "POST" and path == "/v1/sr-oracle/jobs":

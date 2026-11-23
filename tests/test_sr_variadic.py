@@ -6,7 +6,9 @@ import tempfile
 import unittest
 from armport.io import write_json, sha256_file, stable_digest
 from armport.sr_replay import buffer_record, compare_traces, write_trace
-from armport.sr_replay_payloads import write_payloads, materialize_payloads, load_payloads
+from armport.sr_replay_payloads import (RAW_END_MAGIC, RAW_HEADER, RAW_ROW, RAW_ROW_MAGIC,
+                                       write_payloads, materialize_payloads, load_payloads)
+from armport.sr_replay_reference import prepare_native_reference
 from armport.sr_trace import TraceError, write_format_capture_extension, write_replay_capture_kit
 from armport.sr_diagnostic_product import _authenticate_format_extension
 from armport.errors import InputError
@@ -77,6 +79,30 @@ class SrVariadicTests(unittest.TestCase):
         with self.assertRaisesRegex(InputError, 'source base differs'):
             _authenticate_format_extension(self.path, extension/'trace-plan.json',
                                             source/'trace-plan.json', rejected)
+
+    def test_native_reference_accepts_exact_format_extension_payloads(self):
+        symbol = '__android_log_print'
+        capture = self.root/'capture'
+        write_replay_capture_kit(self.path, [symbol], capture)
+        extension = self.root/'extension'
+        extended = write_format_capture_extension(capture/'trace-plan.json', extension, entry_errno_seed=0)
+        trace, raw, payload = (self.root/name for name in ('reference.trace', 'payload.raw', 'payload.json'))
+        fmt = b'%p'
+        write_trace(trace, extended, [self.row(fmt)])
+        raw.write_bytes(
+            RAW_HEADER.pack(b'SRE2PAY1', bytes.fromhex(extended['boundary_ledger_id']), 1, 0)
+            + RAW_ROW.pack(1, 0, 2, 1, 0, len(fmt), RAW_ROW_MAGIC) + fmt
+            + RAW_ROW.pack(0, 0, 0, 0, 0, 0, RAW_END_MAGIC)
+        )
+        materialize_payloads(raw, extended, trace, payload)
+        report = prepare_native_reference(extension/'trace-plan.json', trace, payload, [symbol], self.root/'native')
+        self.assertEqual((report['decision'], report['post_buffers'], report['post_bytes']),
+                         ('PREPARED_NOT_ADMITTED', 0, 0))
+        missing = self.root/'missing.json'
+        write_payloads(missing, extended, trace, {})
+        with self.assertRaisesRegex(TraceError, 'SR_E2_REFERENCE_PAYLOAD'):
+            prepare_native_reference(extension/'trace-plan.json', trace, missing, [symbol], self.root/'rejected')
+        self.assertFalse((self.root/'rejected').exists())
 
     def test_scanf_suppression_scanset_and_all_pointer_widths(self):
         c,b = arm32_format_layout(b'%*d %hhd %hu %lld %lf %3[^]] %2c', 'scanf', 2,

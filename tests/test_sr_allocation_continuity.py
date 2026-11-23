@@ -67,17 +67,17 @@ class AllocationContinuity(unittest.TestCase):
                 self.assertEqual(observations[0].signal_number, number)
 
     def test_lane_indices_are_not_memory_writeback_and_true_writeback_stays_opaque(self):
-        from armport.sr_instruction_optimizer import _facts
+        from armport.sr_instruction_optimizer import instruction_facts
         for line, reads, writes in (
                 ('mov v0.s[0], v24.s[0]', {32, 56}, {32}),
                 ('ld1 {v1.s}[0], [x13]', {33, 13}, {33}),
                 ('str s24, [x13]', {56, 13}, set())):
-            self.assertEqual(_facts(line), (reads, writes, False))
+            self.assertEqual(instruction_facts(line), (reads, writes, False))
         for line in ('ldr s24, [x13], #4', 'ldr s24, [sp], #4',
                      'ld1 {v1.s}[0], [x13], #4', 'ldr s24, [x13, #4]!',
                      'str s24, [x13], #4', 'str s24, [sp, #4]!',
                      'st1 {v1.s}[0], [x13], #4'):
-            self.assertEqual(_facts(line), (set(range(64)), set(), False))
+            self.assertEqual(instruction_facts(line), (set(range(64)), set(), False))
 
     def test_low_reads_use_shared_homes_only_without_stale_or_live_aliases(self):
         for kind in ('s', 'd'):

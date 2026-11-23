@@ -266,9 +266,14 @@ class SrB3PreparationTests(unittest.TestCase):
                 index.for_function(active_function_id='fixture', active_entry=0x1000,
                     packet=dict(source_isa='arm', code_size=extent,
                                 instructions=[dict(mnemonic='svclo',offset=offset,size=size)]))
-        with self.assertRaisesRegex(InputError, 'IT-state qualification'):
-            index.for_function(active_function_id='fixture', active_entry=0x1000,
-                packet=dict(source_isa='thumb',code_size=2,instructions=[dict(mnemonic='svceq',offset=0,size=2)]))
+        for instructions in (
+            [dict(mnemonic='svceq', offset=0, size=2)],
+            [dict(mnemonic='ite', offset=0, size=2), dict(mnemonic='moveq.w', offset=2, size=4),
+             dict(mnemonic='svc', offset=6, size=2)],
+        ):
+            with self.assertRaisesRegex(InputError, 'IT-state qualification'):
+                index.for_function(active_function_id='fixture', active_entry=0x1000,
+                    packet=dict(source_isa='thumb', code_size=8, instructions=instructions))
 
     def test_thumb_unconditional_svc_sites_preserve_narrow_size_and_resume_state(self) -> None:
         index = SrSourceInterceptIndex((), frozenset(), {})

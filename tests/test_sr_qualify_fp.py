@@ -3,12 +3,14 @@ from __future__ import annotations
 import unittest
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 from armport.io import write_gzip_jsonl
 from armport.sr_qualify_fp import _fp_memory_vector_profile, run_fp_qualification
 from armport.sr_qualify_int import select_complete_campaign_shards
 from armport.sr_qualify import SrQualificationCase
 from armport.sr_template_core import TemplateContext, TemplateInstance
+from armport.sr_templates_fp import fp_literal_guest_address, fp_template_registry
 from armport.sr_vectors import SrMemoryVectorProfile
 
 
@@ -75,6 +77,40 @@ class SrFpQualificationTests(unittest.TestCase):
             _instance("000a901d", "vldr"), TemplateContext.create(2)
         )
         self.assertEqual(profile, SrMemoryVectorProfile(0, minimum_alignment=4))
+
+    def test_thumb_scalar_vfp_literal_uses_semantic_decode(self) -> None:
+        # vldrne d23, [pc, #-12] in an IT slot at a halfword-aligned PC.
+        instance = TemplateInstance("T32", bytes.fromhex("5fed037b"), "ne",
+                                    {"base_mnemonic": "vldr"})
+        context = TemplateContext.create(2, guest_pc=0x1002)
+        with patch("armport.sr_templates_fp._decode", side_effect=AssertionError):
+            result = fp_template_registry().emit(instance, context)
+            self.assertIsNone(result.trap_code)
+            self.assertIn("ldr d16, [x12]", result.lines)
+            self.assertIn("d23", result.writes)
+            self.assertEqual(fp_literal_guest_address(instance, context), 0xFF8)
+            # Setting W changes this to a multiple transfer. The scalar
+            # template must reject it even if the census still says vldr.
+            near_miss = TemplateInstance("T32", bytes.fromhex("7fed037b"), "ne",
+                                         {"base_mnemonic": "vldr"})
+            self.assertIsNotNone(fp_template_registry().emit(near_miss, context).trap_code)
+
+    def test_thumb_fpscr_transfers_use_semantic_decode(self) -> None:
+        read = TemplateInstance("T32", bytes.fromhex("f1ee10fa"), "ne",
+                                {"base_mnemonic": "vmrs"})
+        write = TemplateInstance("T32", bytes.fromhex("e1ee105a"), None,
+                                 {"base_mnemonic": "vmsr"})
+        context = TemplateContext.create(2, guest_pc=0x1002)
+        registry = fp_template_registry()
+        with patch("armport.sr_templates_fp._decode", side_effect=AssertionError):
+            read_result = registry.emit(read, context)
+            write_result = registry.emit(write, context)
+        self.assertIsNone(read_result.trap_code)
+        self.assertTrue(read_result.lines[0].startswith("b.eq "))
+        self.assertIn("msr nzcv, x11", read_result.lines)
+        self.assertIsNone(write_result.trap_code)
+        self.assertIn("fpscr", write_result.writes)
+        self.assertIn("r5", write_result.reads)
 
     def test_nonmemory_instruction_has_no_profile(self) -> None:
         profile = _fp_memory_vector_profile(

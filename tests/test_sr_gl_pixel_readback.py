@@ -44,7 +44,7 @@ class SrGlPixelReadbackTests(unittest.TestCase):
             _direct_c("fixture.so", [changed])
         near = Prototype("GLES2/gl2.h", "void", PROTOTYPES["glReadPixels"].parameters[:-1] +
                          (("const void *", "p6"),))
-        with patch.dict(PROTOTYPES, {"glReadPixels": near}):
+        with patch("armport.sr_thunkgen.PROTOTYPES", {**PROTOTYPES, "glReadPixels": near}):
             with self.assertRaisesRegex(InputError, "SR_D2_PIXEL_CONTRACT"):
                 _direct_c("fixture.so", [entry])
         self.assertIsNone(_pixel_readback_contract({"symbol": "unknown_readback_extension"}))

@@ -7,12 +7,15 @@ import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from armport.errors import InputError
 from armport.sr_pipeline import (
     Pipeline, adopt, approve, frozen_run_directories, reserve_run_directory, restart, snapshot, start,
     stop, supervise,
 )
+
+from tests.sr_filesystem import isolate_locks
 
 PY = sys.executable
 # Writes {"decision": DECISION} to OUT, exits CODE.
@@ -33,6 +36,7 @@ def stage(sid, *, after=(), family=None, dir_of=None, out="{dir}/summary.json", 
 
 class SrPipelineTests(unittest.TestCase):
     def setUp(self) -> None:
+        isolate_locks(self)
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
         self.runs = self.root / "runs"
@@ -81,7 +85,7 @@ class SrPipelineTests(unittest.TestCase):
                               stage("a5", after=["b2"])])
         self.assertEqual(supervise(pipeline, progress=False), "failed")
         document = snapshot(pipeline)
-        self.assertEqual([s["status"] for s in document["stages"]], ["passed", "failed", "pending"])
+        self.assertEqual([s["status"] for s in document["stages"]], ["passed", "failed", "blocked"])
         self.assertEqual(document["stages"][1]["gate"]["detail"], "decision=BLOCKED")
         self.assertIn("gate failed: b2", document["stop_reason"])
         first = document["stages"][1]["dir"]
@@ -95,6 +99,7 @@ class SrPipelineTests(unittest.TestCase):
         self.assertEqual(document["stages"][1]["gate"]["detail"], "exit code 3")
         self.assertNotEqual(document["stages"][1]["dir"], first)
         self.assertTrue(Path(first).is_dir())  # Failed evidence is retained.
+
         definition["stages"][1] = stage("b2", after=["emit"], decision="BLOCKED",
                                         accepted=["PASS", "BLOCKED"])
         (pipeline / "pipeline.json").write_text(json.dumps(definition))
@@ -103,6 +108,53 @@ class SrPipelineTests(unittest.TestCase):
         document = snapshot(pipeline)
         self.assertEqual(document["stages"][1]["attempts"], 3)
         self.assertEqual(document["stages"][0]["attempts"], 1)  # Upstream untouched.
+
+    def test_worker_loss_waits_then_retries_without_reusing_partial_outputs(self):
+        from armport.sr_http_transport import WORKER_TEMPFAIL
+
+        item = stage("remote", after=["owner"], dir_of="owner", out="{dir}/remote.json")
+        item["resources"] = ["device:http://worker:8765"]
+        item["command"][2] = (
+            "import pathlib,sys; marker=pathlib.Path('first-attempt'); "
+            f"sys.argv[-1]='0' if marker.exists() else '{WORKER_TEMPFAIL}'; "
+            "marker.touch(); " + WRITE
+        )
+        pipeline = self.make([stage("owner"), item, stage("next", after=["remote"])])
+        with patch("armport.sr_pipeline.worker_ready", side_effect=(False, True)) as ready, \
+                patch("armport.sr_pipeline._WAIT_SECONDS", 0.01):
+            self.assertEqual(supervise(pipeline, progress=False), "complete")
+        self.assertEqual(ready.call_count, 2)
+        records = Pipeline(pipeline).load_state()["stages"]
+        failed, passed = records["remote"]["attempts"]
+        self.assertEqual(failed["gate"]["decision"], "WORKER_LOST")
+        self.assertEqual(passed["gate"]["decision"], "PASS")
+        self.assertNotEqual(failed["dir"], passed["dir"])
+        self.assertTrue((Path(failed["dir"]) / "remote.json").is_file())
+        self.assertEqual(len(records["next"]["attempts"]), 1)
+
+    def test_stage_timeout_keeps_evidence_and_blocks_dependents(self) -> None:
+        slow = stage("emit")
+        slow["timeout_seconds"] = 1
+        slow["command"][2] = WRITE.replace(
+            "sys.exit(int(sys.argv[3]))",
+            "__import__('signal').signal(__import__('signal').SIGTERM, "
+            "lambda *_: sys.exit(0)); __import__('time').sleep(60)",
+        )
+        pipeline = self.make([slow, stage("b2", after=["emit"])])
+        self.assertEqual(supervise(pipeline, progress=False), "failed")
+        emit, b2 = snapshot(pipeline)["stages"]
+        self.assertEqual(emit["gate"]["reason_code"], "SR_PIPELINE_STAGE_TIMEOUT")
+        self.assertEqual(emit["exit_code"], 0)
+        self.assertTrue((Path(emit["dir"]) / "summary.json").is_file())
+        self.assertEqual(b2["status"], "blocked")
+
+    def test_stage_timeout_rejects_nonpositive_or_noninteger_values(self) -> None:
+        for index, timeout in enumerate((0, -1, True, 1.5, "1")):
+            with self.subTest(timeout=timeout):
+                pipeline = self.make([{**stage("emit"), "timeout_seconds": timeout}],
+                                     name=f"timeout-{index}")
+                with self.assertRaisesRegex(InputError, "timeout_seconds"):
+                    Pipeline(pipeline)
 
     def test_instruction_campaigns_only_retains_full_gate_and_downstream_paths(self) -> None:
         directory = self.make([
@@ -117,6 +169,9 @@ class SrPipelineTests(unittest.TestCase):
         path = directory / "pipeline.json"
         definition = json.loads(path.read_text())
         definition["instruction_canaries"] = False
+        for index in (1, 3):
+            canary, campaign = definition["stages"][index:index+2]
+            canary["optional"] = {"setting": "instruction_canaries", "replace_with": campaign["id"]}
         path.write_text(json.dumps(definition))
         pipeline = Pipeline(directory)
         self.assertEqual([s["id"] for s in pipeline.stages],
@@ -126,7 +181,7 @@ class SrPipelineTests(unittest.TestCase):
         self.assertEqual(supervise(directory, progress=False), "failed")
         records = {s["id"]: s for s in snapshot(directory)["stages"]}
         self.assertEqual(records["a5-campaign"]["status"], "failed")
-        self.assertEqual(records["a6-campaign"]["status"], "pending")
+        self.assertEqual(records["a6-campaign"]["status"], "blocked")
         definition["stages"][2]["command"][-2] = "PASS"
         path.write_text(json.dumps(definition))
         restart(directory, "a5-campaign")
@@ -191,6 +246,52 @@ class SrPipelineTests(unittest.TestCase):
         self.assertEqual(supervise(pipeline, through="one", progress=False), "idle")
         self.assertEqual([s["status"] for s in snapshot(pipeline)["stages"]], ["passed", "pending"])
         self.assertEqual(supervise(pipeline, progress=False), "complete")
+
+    def test_through_runs_only_the_named_stage_and_its_dependencies(self) -> None:
+        pipeline = self.make([stage("unrelated"), stage("input"), stage("end", after=["input"])])
+        self.assertEqual(supervise(pipeline, through="end", progress=False), "idle")
+        records = Pipeline(pipeline).load_state()["stages"]
+        self.assertEqual({key: value["status"] for key, value in records.items()},
+                         {"unrelated": "pending", "input": "passed", "end": "passed"})
+
+    def test_disjoint_branches_overlap_and_one_failure_blocks_only_its_dependents(self) -> None:
+        first, second = stage("first"), stage("second")
+        signal_code = (
+            "import pathlib,sys,time; mine,other=map(pathlib.Path,sys.argv[1:]); "
+            "mine.touch(); end=time.monotonic()+4\n"
+            "while not other.exists() and time.monotonic() < end: time.sleep(.02)\n"
+            "sys.exit(int(not other.exists()) or %d)"
+        )
+        for item, other, code in ((first, "second", 7), (second, "first", 0)):
+            item["command"] = ["{python}", "-c", signal_code % code,
+                               "{repo}/" + item["id"], "{repo}/" + other]
+            item["resources"] = ["fixture:" + item["id"]]
+            item.pop("gate")
+        pipeline = self.make_graph(
+            [first, second, stage("blocked", after=["first"]), stage("continues", after=["second"])],
+            cpu_budget=2)
+        self.assertEqual(supervise(pipeline, progress=False), "failed")
+        records = Pipeline(pipeline).load_state()["stages"]
+        self.assertEqual(records["first"]["attempts"][0]["exit_code"], 7)
+        self.assertEqual(records["second"]["status"], "passed")
+        self.assertEqual(records["continues"]["status"], "passed")
+        self.assertEqual(records["blocked"]["attempts"], [])
+
+    def test_render_failure_records_a_failed_attempt_without_reserving_a_run(self) -> None:
+        broken = stage("broken")
+        broken["files"] = {"{dir}/config.json": {"value": {"$int": ""}}}
+        pipeline = self.make([broken])
+        self.assertEqual(supervise(pipeline, progress=False), "failed")
+        row = snapshot(pipeline)["stages"][0]
+        self.assertEqual((row["status"], row["attempts"]), ("failed", 1))
+        self.assertIn("$int requires an integer", row["gate"]["detail"])
+        self.assertEqual(list(self.runs.iterdir()), [])
+
+    def test_plan_rejects_directory_references_to_skipped_stages(self) -> None:
+        pipeline = self.make_graph([stage("unused"), stage("consumer", out="{dir:unused}/summary.json")],
+                                   skip={"unused": "disabled"})
+        with self.assertRaisesRegex(InputError, "references skipped stage unused"):
+            Pipeline(pipeline)
 
     def test_adopt_requires_the_declared_gate_and_dependencies(self) -> None:
         pipeline = self.make([stage("emit"), stage("b2", after=["emit"])])
@@ -269,6 +370,8 @@ class SrPipelineTests(unittest.TestCase):
             time.sleep(0.1)
         self.assertEqual(current["status"], "running")
         self.assertEqual(current["log_tail"], ["working"])
+        with self.assertRaisesRegex(InputError, "supervisor is running"):
+            supervise(pipeline, progress=False)
         with self.assertRaisesRegex(InputError, "running"):
             restart(pipeline, "slow")
         self.assertTrue(stop(pipeline))
@@ -402,6 +505,15 @@ class SrPipelineTests(unittest.TestCase):
                 (pipeline / 'pipeline.json').write_text(json.dumps(definition))
                 with self.assertRaisesRegex(InputError, 'environment must map'):
                     Pipeline(pipeline)
+
+    def test_pipeline_temporary_directory_preflight_records_socket_failure(self) -> None:
+        from unittest.mock import patch
+
+        pipeline = self.make_graph([stage("one")], environment={"TMPDIR": str(self.root)})
+        with patch("armport.sr_pipeline.socket.socket") as socket_class:
+            socket_class.return_value.__enter__.return_value.bind.side_effect = OSError("bind rejected")
+            self.assertEqual(supervise(pipeline, progress=False), "failed")
+        self.assertIn("TMPDIR cannot host Unix sockets", snapshot(pipeline)["stages"][0]["gate"]["detail"])
 
     def test_hold_waits_for_another_pipeline_and_stops_if_it_failed(self) -> None:
         first = self.make([stage("x", decision="STOP")], name="first")

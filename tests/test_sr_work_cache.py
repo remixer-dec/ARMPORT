@@ -7,12 +7,13 @@ import unittest
 from unittest.mock import patch
 
 from armport.errors import InputError
+from tests.sr_filesystem import ample_disk, isolate_locks
 from armport.sr_work_cache import (BoundedWorkCache, work_environment_identities,
                                    work_environment_identity, read_cache_bytes)
 
 
 def publish_parallel(root, ordinal):
-    cache = BoundedWorkCache(Path(root),max_bytes=8192,reserve_bytes=0)
+    cache = BoundedWorkCache(Path(root),max_bytes=8192,reserve_bytes=0, disk_usage=ample_disk)
     cache.publish(Path(root)/'accepted'/'aa'/f'entry-{ordinal}',bytes(3000))
 
 
@@ -30,10 +31,13 @@ def serial_identity(paths):
 
 
 class SrWorkCacheTests(unittest.TestCase):
+    def setUp(self):
+        isolate_locks(self)
+
     def test_default_unlimited_accepts_above_old_quota_and_compresses_losslessly(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
-            cache = BoundedWorkCache(root, reserve_bytes=0)
+            cache = BoundedWorkCache(root, reserve_bytes=0, disk_usage=ample_disk)
             # The old durable accounting is preserved, including reservations.
             cache._write_budget(512*1024**2)
             path = root/'accepted'/'aa'/'result'
@@ -90,7 +94,7 @@ class SrWorkCacheTests(unittest.TestCase):
             path = root/'accepted'/'aa'/'old'
             path.parent.mkdir(parents=True)
             path.write_bytes(b'original')
-            cache = BoundedWorkCache(root,max_bytes=4096,reserve_bytes=0)
+            cache = BoundedWorkCache(root,max_bytes=4096,reserve_bytes=0, disk_usage=ample_disk)
             self.assertEqual(cache.publish(path,b'replacement'),'exists')
             self.assertEqual(cache.publish(root/'accepted'/'bb'/'new',b'new'),'budget')
             self.assertEqual(path.read_bytes(),b'original')
@@ -103,7 +107,7 @@ class SrWorkCacheTests(unittest.TestCase):
             with patch('armport.sr_work_cache.shutil.disk_usage') as usage:
                 usage.return_value.free = 1024**2
                 self.assertEqual(cache.publish(root/'accepted'/'aa'/'entry',b'x'),'budget')
-            cache = BoundedWorkCache(root,max_bytes=0,reserve_bytes=0)
+            cache = BoundedWorkCache(root,max_bytes=0,reserve_bytes=0, disk_usage=ample_disk)
             self.assertEqual(cache.publish(root/'accepted'/'aa'/'entry',b'x'),'budget')
 
     def test_processes_share_one_durable_quota(self):
@@ -111,13 +115,13 @@ class SrWorkCacheTests(unittest.TestCase):
             mp = multiprocessing.get_context('fork')
             with mp.Pool(4) as pool:
                 pool.starmap(publish_parallel,[(raw,i) for i in range(8)])
-            cache = BoundedWorkCache(Path(raw),max_bytes=8192,reserve_bytes=0)
+            cache = BoundedWorkCache(Path(raw),max_bytes=8192,reserve_bytes=0, disk_usage=ample_disk)
             self.assertEqual(len(list((Path(raw)/'accepted').glob('*/*'))),2)
             self.assertEqual(cache.snapshot()['charged_bytes'],8192)
 
     def test_reuse_binds_contract_and_preserves_corrupt_bytes(self):
         with tempfile.TemporaryDirectory() as raw:
-            cache = BoundedWorkCache(Path(raw),reserve_bytes=0)
+            cache = BoundedWorkCache(Path(raw),reserve_bytes=0, disk_usage=ample_disk)
             binding = dict(environment='fixture',ordinal=82,contract=dict(events=32768))
             evidence = dict(decision='PASS',event_differences=0,vectors=1,compared_vectors=1,
                 entry=4096,exact_pcs=2,library='fixture',function_id='f1',input_contract={},
@@ -138,7 +142,7 @@ class SrWorkCacheTests(unittest.TestCase):
 
     def test_incomplete_work_and_path_escape_are_rejected(self):
         with tempfile.TemporaryDirectory() as raw:
-            cache = BoundedWorkCache(Path(raw),reserve_bytes=0)
+            cache = BoundedWorkCache(Path(raw),reserve_bytes=0, disk_usage=ample_disk)
             for evidence in (dict(decision='FAIL',event_differences=0),dict(decision='PASS',event_differences=1)):
                 with self.assertRaises(InputError):
                     cache.store({},evidence,fresh_forward_reverse=True)

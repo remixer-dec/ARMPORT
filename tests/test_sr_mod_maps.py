@@ -9,7 +9,7 @@ from armport.errors import InputError
 from armport.sr_contract import SR_CONTRACT_ID
 from armport.io import read_json, stable_digest, write_gzip_jsonl, write_json, write_jsonl
 from armport.sr_ledger import emitted_bundle_identity
-from armport.sr_module import _tree_identity
+from armport.io import tree_identity
 from armport.sr_patch_build import publish_rebuilt_maps
 from armport.sr_symbolizer import load_symbolizer_artifact, symbolize_pc
 from tests.test_sr_patch_build import BASE, NAME, OLD_ID, SrPatchBuildTests
@@ -27,7 +27,7 @@ class SrModMapsTests(unittest.TestCase):
         (kit / "boundary.txt").write_text("fixture C5 objects; Android audit boundary mocked\n")
         manifest = read_json(args["link_kit"] / "manifest.json")
         manifest["product"] = {"images": [{"name": NAME, "owner": NAME}]}
-        manifest["artifact_identity"] = _tree_identity(kit)
+        manifest["artifact_identity"] = tree_identity(kit)
         write_json(kit / "manifest.json", manifest)
         emit = root / "emitted"
         (emit / "functions").mkdir(parents=True)

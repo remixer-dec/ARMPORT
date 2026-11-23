@@ -7,6 +7,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
+from armport.sr_engine_ir import force_cold_region_guards
 from armport.sr_engine_memory import lower_memory_regions
 from armport.sr_engine_labels import clone_private_labels
 from armport.sr_range_optimizer import optimize_template
@@ -45,10 +46,8 @@ def fixture(kind, count, *, load=True, first=0, host=True):
 def assemble(pcs, bodies, policy):
     lines = []
     for pc, body in zip(pcs, bodies):
-        bound = tuple('adr x11, .Lpolicy' if line.startswith('adrp x11, :got:sr_rt_region_cache_enabled')
-            else 'nop' if ':got_lo12:sr_rt_region_cache_enabled' in line else line for line in body)
+        bound = body if policy else force_cold_region_guards(body)
         lines.extend((f'.Lg_{pc.rva:08x}:', *bound, f'.Lge_{pc.rva:08x}:'))
-    lines.extend(('b .Ldone', '.Lpolicy:', f'.word {policy}', '.Ldone:'))
     return assemble_template(TemplateResult(lines=tuple(lines)))
 
 
@@ -86,7 +85,13 @@ class MemoryPairingContracts(unittest.TestCase):
             self.assertNotIn(0,stopped[2])
         for kind, first in (('d',18), ('s',6)):
             pcs,bodies,results,decoded = fixture(kind,2,first=first,host=False)
-            # The policy/page guard costs exceed the savings for two scalars.
+            # The single-word guard makes a naturally ordered pair profitable.
+            lowered, _, regions, counts = lower_memory_regions(pcs,bodies,results,decoded,set())
+            self.assertEqual(set(regions), {0, 1})
+            self.assertEqual(lowered[0][:2], ('sr_region_guard_00001000:', 'nop'))
+            self.assertGreater(counts['adjacent_memory_common_path_saved'], 0)
+            pcs,bodies,results,decoded = fixture(kind,2,first=first+1,host=False)
+            # These registers cross a packing boundary.
             stopped = lower_memory_regions(pcs,bodies,results,decoded,set())
             self.assertEqual(stopped[0],tuple(bodies))
             self.assertFalse(stopped[2])

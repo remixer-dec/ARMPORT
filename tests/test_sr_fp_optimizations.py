@@ -7,10 +7,10 @@ import signal
 import tempfile
 import unittest
 
+from armport.sr_engine_ir import force_cold_region_guards
 from armport.sr_engine_addresses import cache_region_addresses
 from armport.sr_engine_observation import observation_records
 from armport.sr_engine_lowering import lower_regions, lowering_contract
-from armport.sr_decode import UnsupportedEncoding
 from armport.sr_fp_liveness import lower_lazy_status, materialize_status, prove_no_status_readers
 from armport.sr_template_core import TemplateContext, TemplateInstance, TemplateResult
 from armport.sr_templates_ctl import decode_instance
@@ -180,13 +180,6 @@ class FpOptimizationContracts(unittest.TestCase):
             result = emit_fp(instance, context)
             self.assertIsNone(result.trap_code, (encoding, mnemonic))
             self.assertTrue(any('brk #32800' in line for line in result.lines))
-            if isa=='T32':
-                # The strict decoder does not admit Thumb VFP yet. Emitting a
-                # template alone cannot supply an alignment proof.
-                with self.assertRaises(UnsupportedEncoding):
-                    decode_instance(instance,context.guest_pc)
-                self.assertEqual(relax_vfp_alignment(result,None,context),(result,False))
-                continue
             instruction = decode_instance(instance, context.guest_pc)
             self.assertEqual(relax_vfp_alignment(result, instruction, context), (result, False))
         for isa, encoding, address in (('A32', '000a9fed', 0x10001000),
@@ -195,12 +188,8 @@ class FpOptimizationContracts(unittest.TestCase):
             instance = TemplateInstance(isa, bytes.fromhex(encoding), None,
                                         {'base_mnemonic':'vldr'})
             result = emit_fp(instance, context)
-            if isa=='T32':
-                self.assertIn('brk #32800',result.lines)
-                with self.assertRaises(UnsupportedEncoding):
-                    decode_instance(instance,address)
-                self.assertEqual(relax_vfp_alignment(result,None,context),(result,False))
-                continue
+            # Emission alone cannot prove literal alignment without a decode.
+            self.assertEqual(relax_vfp_alignment(result, None, context), (result, False))
             instruction = decode_instance(instance, address)
             relaxed, changed = relax_vfp_alignment(result, instruction, context)
             self.assertTrue(changed)
@@ -232,7 +221,13 @@ class FpOptimizationContracts(unittest.TestCase):
             self.assertNotIn('and w11, w19, #3', setup)
             self.assertEqual(sum('brk #32800' in body for body in after.values()), len(rows))
             results[rows[3].rva] = TemplateResult(lines=('nop',), writes=frozenset({'r4'}))
-            self.assertEqual(cache_region_addresses(bodies, results, rows, '.Lcold'), (bodies, (), 0))
+            after, setup, saved = cache_region_addresses(bodies, results, rows, '.Lcold')
+            # The write splits the facts. Keep a new exact check on its
+            # successor and permit reuse only within each stable interval.
+            self.assertEqual(setup, ())
+            self.assertEqual([i for i, body in after.items() if 'brk #32800' in body], [0, 3, 4])
+            self.assertEqual(after[3], bodies[3])
+            self.assertGreater(saved, 0)
             results[rows[3].rva] = TemplateResult(lines=('nop',), writes=frozenset())
 
     def test_code_map_retains_v1_and_encodes_checked_cold_entries(self):
@@ -242,7 +237,7 @@ class FpOptimizationContracts(unittest.TestCase):
         self.assertEqual(struct.unpack_from('<I', old, 4)[0], 1)
         row.update(engine_lowering=dict(version='region-v2', rules=['source-ordered-low-lanes']),
                    engine_region=dict(entry_rva=0x1000,last_rva=0x1000,cold_offset=64))
-        summary = dict(version='region-v2', contract=lowering_contract('region-v2'),changed_pc_copies=1)
+        summary = dict(version='region-v2', contract=lowering_contract('region-v2', legacy_region_guard=True),changed_pc_copies=1)
         new, _ = build_rows([row], engine_lowering=summary)
         self.assertEqual(struct.unpack_from('<I', new, 4)[0], 2)
         self.assertEqual(struct.unpack_from('<2I', new, len(new)-8), (0x10001000,0x140))
@@ -260,7 +255,7 @@ class FpOptimizationContracts(unittest.TestCase):
         row = dict(guest_pc=0x10001000, host_start=0x100, host_end=0x180, isa='A32', size=4, function='f',
                    engine_lowering=dict(version='region-v2', rules=['lazy-scalar-status', 'coalesced-status-marker']),
                    engine_region=dict(entry_rva=0x1000, last_rva=0x1000, cold_offset=64))
-        summary = dict(version='region-v2', contract=lowering_contract('region-v2'), changed_pc_copies=1)
+        summary = dict(version='region-v2', contract=lowering_contract('region-v2', legacy_region_guard=True), changed_pc_copies=1)
         blob, _ = build_rows([row], engine_lowering=summary)
         self.assertEqual(struct.unpack_from('<2I', blob, len(blob)-8), (0x10001000, 0x140))
         row.pop('engine_region')
@@ -276,7 +271,7 @@ class FpOptimizationContracts(unittest.TestCase):
             engine_lowering=dict(version='region-v2',rules=['source-ordered-low-lanes']),
             engine_region=dict(entry_rva=0x2000,last_rva=0x2004,cold_offset=64))
         other={**row,'rva':0x2004,'guest_pc':0x12002004,'host_start':0x100,'host_end':0x180}
-        summary=dict(version='region-v2',contract=lowering_contract('region-v2'),changed_pc_copies=2)
+        summary=dict(version='region-v2',contract=lowering_contract('region-v2', legacy_region_guard=True),changed_pc_copies=2)
         blob,_=build_rows([row,other],engine_lowering=summary,scoped_regions=True)
         self.assertEqual(struct.unpack_from('<I',blob,4)[0],3)
         self.assertEqual(struct.unpack_from('<4I',blob,len(blob)-16),(0x12002004,0x140,0x8c,0xc0))
@@ -407,11 +402,9 @@ class FpOptimizationExecution(unittest.TestCase):
             for cold in (False,True):
                 code=[]
                 for p,body in zip(pcs,lowered.bodies):
-                    bound=tuple('adr x11, .Lpolicy' if line.startswith('adrp x11, :got:sr_rt_region_cache_enabled')
-                        else 'nop' if ':got_lo12:sr_rt_region_cache_enabled' in line else line for line in body)
+                    bound = force_cold_region_guards(body) if cold else body
                     code.extend((f'.Lg_{p.rva:08x}:',*bound,f'.Lge_{p.rva:08x}:'))
-                code.extend((*materialize_status('.Lobserved'),'b .Lafter_policy',
-                    '.Lpolicy:',f'.word {0 if cold else 1}', '.Lafter_policy:'))
+                code.extend(materialize_status('.Lobserved'))
                 assembled=assemble_template(TemplateResult(lines=tuple(code)))
                 actual=self.executor.execute(assembled,states,guest_pc=0x10001000,guest_instruction_size=4)
                 for state,observation in zip(states,actual):
@@ -451,11 +444,8 @@ class FpOptimizationExecution(unittest.TestCase):
             self.assertEqual(lowered.counts.get('native_simd_pending_groups',0),int(registers[0]==0))
             lines=[]
             for p,body in zip(pcs,lowered.bodies):
-                bound=tuple('adr x11, .Lpolicy' if line.startswith('adrp x11, :got:sr_rt_region_cache_enabled')
-                    else 'nop' if ':got_lo12:sr_rt_region_cache_enabled' in line else line for line in body)
-                lines.extend((f'.Lg_{p.rva:08x}:',*bound,f'.Lge_{p.rva:08x}:'))
-            lines.extend((*materialize_status('.Lobserved'),'b .Lafter_policy',
-                '.Lpolicy:', '.word 1', '.Lafter_policy:'))
+                lines.extend((f'.Lg_{p.rva:08x}:',*body,f'.Lge_{p.rva:08x}:'))
+            lines.extend(materialize_status('.Lobserved'))
             assembled=assemble_template(TemplateResult(lines=tuple(lines)))
             states=[]
             bits=(0x3f800001,0x7f800001,0x7f800000,0xff800000,1,0x7f7fffff,0x80000000)
@@ -530,10 +520,8 @@ class FpOptimizationExecution(unittest.TestCase):
             self.assertEqual(lowered.counts.get('native_simd_groups'),1)
             code=[]
             for p,body in zip(pcs,lowered.bodies):
-                bound=tuple('adr x11, .Lpolicy' if line.startswith('adrp x11, :got:sr_rt_region_cache_enabled')
-                    else 'nop' if ':got_lo12:sr_rt_region_cache_enabled' in line else line for line in body)
-                code.extend((f'.Lg_{p.rva:08x}:',*bound,f'.Lge_{p.rva:08x}:'))
-            code.extend((*materialize_status('.Lobserved'),'b .Lafter_policy','.Lpolicy:','.word 1','.Lafter_policy:'))
+                code.extend((f'.Lg_{p.rva:08x}:',*body,f'.Lge_{p.rva:08x}:'))
+            code.extend(materialize_status('.Lobserved'))
             assembled=assemble_template(TemplateResult(lines=tuple(code)))
             states=[replace(deterministic_selftest_state(seed),fpscr=mode|0x60000080,
                 vectors=struct.pack('<32d',*(i*0.75-10.25+seed/16 for i in range(32))))
@@ -582,13 +570,9 @@ class FpOptimizationExecution(unittest.TestCase):
                 for p,original in zip(pcs,bodies):
                     body = (lower_lazy_status(p,original,results[p.rva],decoded[p.rva])[0]
                             if kind == 'lazy' else lowered.bodies[pcs.index(p)])
-                    # Bind the external policy word locally; all executable
-                    # arithmetic, fallback and status instructions stay intact.
-                    body = tuple('adr x11, .Lpolicy' if line.startswith('adrp x11, :got:sr_rt_region_cache_enabled')
-                        else 'nop' if ':got_lo12:sr_rt_region_cache_enabled' in line else line for line in body)
+                    body = force_cold_region_guards(body) if kind == "cold" else body
                     code.extend((f'.Lg_{p.rva:08x}:', *body, f'.Lge_{p.rva:08x}:'))
-                code.extend((*materialize_status('.Lobserved'),'b .Lafter_policy',
-                             '.Lpolicy:',f'.word {0 if kind == "cold" else 1}', '.Lafter_policy:'))
+                code.extend(materialize_status('.Lobserved'))
                 observations = self.executor.execute(assemble_template(TemplateResult(lines=tuple(code))),
                     states,guest_pc=0x10001000,guest_instruction_size=4)
                 for state, actual in zip(states,observations):
