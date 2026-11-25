@@ -17,7 +17,7 @@ from elftools.elf.sections import SymbolTableSection
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM, UC_HOOK_CODE, UC_HOOK_MEM_WRITE
 from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC
 
-from armport.extract import _collect_plt_symbols
+from armport.extract_elf import collect_plt_symbols
 
 SYMBOL = '_ZN12rglGrid_node31merge_body_parts_with_exclusionEiPP12rglBody_partRi'
 BIAS, DATA, BODIES, OUTPUT, STACK, STOP = 0x10000000, 0x30000000, 0x31000000, 0x32000000, 0x33020000, 0x34000000
@@ -44,7 +44,7 @@ def source_contract(source):
         if len(calls) != 1 or instructions[2].op_str != 'sp, sp, #0x8000' or sum(i.size for i in instructions) != size:
             raise ValueError('unsupported source scratch/call contract')
         target = int(calls[0].op_str.removeprefix('#'), 0)
-        imports = _collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
+        imports = collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
         if imports.get(target) not in ('memcpy', '__aeabi_memcpy', '__aeabi_memcpy4', '__aeabi_memcpy8'):
             raise ValueError('source call must resolve to a memcpy import')
         saved_bytes = 4 * (int.from_bytes(code[:4], 'little') & 0xffff).bit_count()

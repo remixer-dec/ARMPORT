@@ -30,7 +30,7 @@ from elftools.elf.relocation import RelocationSection
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from armport.io import read_json, read_jsonl  # noqa: E402
 from armport.sr_callback_recovery import CallbackRecoveryIndex  # noqa: E402
-from armport.sr_contract import get_sr_contract  # noqa: E402
+from armport.sr_product import LEGACY_PROFILE, load_product_profile, product_image_bases  # noqa: E402
 from armport.sr_function import EmitLibrary, load_library_functions  # noqa: E402
 
 RELATIVE, ABS32, GLOB_DAT, JUMP_SLOT = 23, 2, 21, 22
@@ -92,13 +92,12 @@ def main():
     parser.add_argument('--scan', type=Path, required=True,
                         help='scan with functions.jsonl, executable-ownership.json, module_inventory.json')
     parser.add_argument('--census', type=Path, required=True, help='instances.jsonl.gz')
+    parser.add_argument('--product-profile', type=Path, default=LEGACY_PROFILE)
     parser.add_argument('--limit', type=int, default=12, help='addresses listed per finding')
     args = parser.parse_args()
 
     name = args.source.name
-    bases = {item['name']: item['base'] for item in get_sr_contract()['window']['guest_images']}
-    if 'sr_guest_support' in bases:
-        bases['libsr_guest_support.so'] = bases['sr_guest_support']
+    bases = product_image_bases(load_product_profile(args.product_profile))
     functions, _, _ = load_library_functions(EmitLibrary(
         name, args.source, args.scan / 'functions.jsonl', args.census, int(bases[name]),
         args.scan / 'executable-ownership.json'))

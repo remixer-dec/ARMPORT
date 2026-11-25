@@ -19,7 +19,7 @@ import unicorn
 from unicorn import arm_const as arm
 
 from armport.errors import InputError
-from armport.extract import _collect_plt_symbols
+from armport.extract_elf import collect_plt_symbols
 from armport.io import read_json, write_json
 from armport.progress_reporting import ProgressReporter
 from armport.sr_engine_intrinsics import load_intrinsic_contracts, native_body
@@ -47,7 +47,7 @@ def source_machine(library):
             source.mem_write(library.image_base + int(segment['p_vaddr']), segment.data())
         symbols = {s.name: int(s['st_value']) for s in elf.get_section_by_name('.dynsym').iter_symbols()
                    if s['st_shndx'] != 'SHN_UNDEF'}
-        plt = _collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
+        plt = collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
     source.mem_map(STACK, 4096)
     def call_local(machine, address, size, data):
         name = plt.get(address-library.image_base)

@@ -33,6 +33,7 @@ def validate_leaf_entry(path, guest_entry):
 
 
 def assemble(path, directory, cold):
+    from armport.sr_engine_ir import force_cold_region_guards
     lines = path.read_text().splitlines()
     start = next(i for i,line in enumerate(lines) if line.startswith('sr_f_') and line.endswith(':'))
     end = next(i for i,line in enumerate(lines[start:],start) if line.startswith('.size '))
@@ -43,6 +44,8 @@ def assemble(path, directory, cold):
         elif ':got_lo12:sr_rt_region_cache_enabled' in line:
             line = 'nop'
         body.append(line)
+    if cold:
+        body = list(force_cold_region_guards(body))
     body += ['.p2align 2', '.Lreplay_policy:', '.word '+str(0 if cold else 1)]
     # The raw form executor snapshots context at normal return. Full functions
     # now return through the runtime's FP observation boundary; execute that

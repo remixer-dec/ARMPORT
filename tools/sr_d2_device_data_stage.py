@@ -12,10 +12,12 @@ import argparse
 import io
 import os
 import shlex
-import subprocess
 import sys
 import tarfile
 from pathlib import Path
+
+from armport.errors import InputError
+from armport.remote_builder import RemoteBuilder
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "tools"))
@@ -27,45 +29,47 @@ REMOTE_ROOT = "/workspace/armport-sr-d2-probe"
 NDK = "/workspace/android-ndk-r23"
 
 
-def build_probe(host: str, port: int, key: Path, name: str, destination: Path) -> None:
-    ssh = ["ssh", "-i", str(key), "-p", str(port), "-o", "BatchMode=yes", host]
+def build_probe(builder: RemoteBuilder, name: str, destination: Path) -> None:
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         for source in SOURCES:
             archive.add(REPO / "native" / source, arcname=source)
     remote = shlex.quote(f"{REMOTE_ROOT}/{name}")
 
-    def run(script: str, data: bytes | None = None) -> bytes:
-        result = subprocess.run([*ssh, script], input=data, capture_output=True, check=False)
-        if result.returncode:
-            lines = [line for line in result.stderr.decode("utf-8", "replace").splitlines() if line.strip()]
-            raise SystemExit(f"SR_D2_PROBE_REMOTE: {(lines[-1] if lines else 'remote command failed')[:240]}")
-        return result.stdout
-    run(f"test ! -e {remote} && mkdir -p {remote}/.tmp && tar -C {remote} -xf -", buffer.getvalue())
-    run(f"cd {remote} && TMPDIR={remote}/.tmp sh sr_thunk/build-device-data-probe.sh "
-        f"$PWD/sr_thunk {shlex.quote(NDK)} $PWD/out")
-    destination.write_bytes(run(f"cat {remote}/out/libsr_d2_data_probe.so"))
+    builder.run(f"test ! -e {remote} && mkdir -p {remote}/.tmp && tar -C {remote} -xf -",
+                stdin=buffer.getvalue())
+    builder.run(f"cd {remote} && TMPDIR={remote}/.tmp sh sr_thunk/build-device-data-probe.sh "
+                f"$PWD/sr_thunk {shlex.quote(NDK)} $PWD/out")
+    destination.write_bytes(builder.run(f"cat {remote}/out/libsr_d2_data_probe.so"))
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", required=True)
     parser.add_argument("--auth-token-env", default="ARMPORT_TOKEN")
-    parser.add_argument("--remote-host", default=os.environ.get("ARMPORT_WORKER_HOST"))
-    parser.add_argument("--remote-port", type=int, default=int(os.environ.get("ARMPORT_WORKER_PORT", "2222")))
-    parser.add_argument("--ssh-key", type=Path, default=Path.home() / ".ssh/id_dropbear")
+    parser.add_argument("--remote-host")
+    parser.add_argument("--remote-port", type=int)
+    parser.add_argument("--ssh-key", type=Path)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("-o", "--output", type=Path, required=True)
-    parser.add_argument("--progress-server", default="http://192.168.64.1:8765")
+    parser.add_argument("--progress-server", default=None)
     args = parser.parse_args()
     token = os.environ.get(args.auth_token_env)
-    if not token or not args.remote_host:
-        parser.error(f"{args.auth_token_env} and --remote-host are required")
+    if not token:
+        parser.error(f"{args.auth_token_env} is required")
+    try:
+        builder = RemoteBuilder.from_env(host=args.remote_host, port=args.remote_port,
+                                         key=args.ssh_key, error_code="SR_D2_PROBE_REMOTE")
+    except InputError as failure:
+        parser.error(str(failure))
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     probe = output / "libsr_d2_data_probe.so"
-    build_probe(args.remote_host, args.remote_port, args.ssh_key,
-                f"{output.parent.name}-{output.name}", probe)
+    try:
+        build_probe(builder, f"{output.parent.name}-{output.name}", probe)
+    except InputError as failure:
+        print(f"sr-d2 probe-build=FAIL reason={failure}", file=sys.stderr)
+        return 2
     print("sr-d2 probe-build=PASS", flush=True)
     tables = output / "tables"
     report = capture(args.endpoint, token, probe.read_bytes(), tables, args.cache,

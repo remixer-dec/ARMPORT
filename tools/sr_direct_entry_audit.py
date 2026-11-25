@@ -9,7 +9,7 @@ from pathlib import Path
 
 from armport.errors import InputError
 from armport.extract import (
-    _arm_architecture_contract, _collect_address_relocations, _collect_plt_symbols,
+    _arm_architecture_contract, _collect_address_relocations, collect_plt_symbols,
     _collect_relocations, _collect_symbols, _decode_reachable, _executable_sections,
     _load_dependencies, _merge_discovered_targets, _a32_immediate_control_target,
 )
@@ -95,7 +95,7 @@ def audit(scan, entry, source=None):
             relocations=_collect_relocations(elf,relocation_type,symbols_type).get(owner.section_index,{}),
             address_relocations=_collect_address_relocations(elf,relocation_type,symbols_type),
             address_names=names,capstone=cs,arm_const=arm,executable_sections=_executable_sections(elf),
-            symbol_by_address={**names,**_collect_plt_symbols(elf,relocation_type,symbols_type)},
+            symbol_by_address={**names,**collect_plt_symbols(elf,relocation_type,symbols_type)},
             architecture=_arm_architecture_contract(elf))
         return dict(scope='read_only_direct_entry_audit',decision='PASS' if decoded.error is None else 'STOP',
             exact_pcs_promoted=0,entry=entry,original_reason=original['reason'],current_error=decoded.error,

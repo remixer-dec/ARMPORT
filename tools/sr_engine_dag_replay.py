@@ -19,6 +19,7 @@ from armport.progress_reporting import ProgressReporter
 from armport.sr_target_exec import (NativeTargetExecutor,assemble_template,
     build_native_executor,deterministic_selftest_state)
 from armport.sr_fp_liveness import materialize_status
+from armport.sr_engine_ir import force_cold_region_guards
 
 
 def main():
@@ -79,6 +80,8 @@ def main():
             for cold in (False,True):
                 bound=tuple('adr x11, .Ldag_policy' if line.startswith('adrp x11, :got:sr_rt_region_cache_enabled')
                     else 'nop' if ':got_lo12:sr_rt_region_cache_enabled' in line else line for line in body)
+                if cold:
+                    bound=force_cold_region_guards(bound)
                 code=assemble_template(TemplateResult(lines=(*bound,*materialize_status('.Ldag_status'),
                     'b .Ldag_done','.p2align 2','.Ldag_policy:',f'.word {int(not cold)}','.Ldag_done:')))
                 observed=executor.execute(code,states,guest_pc=0x10000000+start,guest_instruction_size=4)

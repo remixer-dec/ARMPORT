@@ -16,7 +16,7 @@ import time
 from unittest.mock import patch
 
 from armport.io import read_json, read_jsonl, write_json
-from armport.sr_contract import get_sr_contract
+from armport.sr_product import LEGACY_PROFILE, load_product_profile, product_image_bases
 from armport.sr_f_tier import (
     _EncodingCache, _ExactPcEvidence, _ExactPcWork,
     _initialize_exact_pc_worker, _render_exact_pc_batch,
@@ -36,6 +36,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--publication", type=Path, required=True)
     parser.add_argument("--census", type=Path, action="append", required=True)
+    parser.add_argument("--product-profile", type=Path, default=LEGACY_PROFILE)
     parser.add_argument("--per-shape", type=int, default=32)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
@@ -68,7 +69,7 @@ def main() -> int:
                 instances[key] = instance
     if set(instances) != seen or {r["qualification_family"] for r in frozen} != {"a5", "a6", "a7", "a8"}:
         parser.error("sample must cover every qualification family with bound census facts")
-    bases = {v["name"]: int(v["base"]) for v in get_sr_contract()["window"]["guest_images"]}
+    bases = product_image_bases(load_product_profile(args.product_profile))
     evidence = tuple(_ExactPcEvidence(
         r["qualification_family"], instances[instance_key(r)], r["status"], r["reason"],
         r["qualification_template_hash"], r["vector_count"],

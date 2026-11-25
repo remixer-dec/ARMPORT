@@ -4,17 +4,16 @@
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
 
-from armport.io import read_json, read_jsonl
+from armport.errors import InputError
+from armport.io import read_jsonl, write_json
+from armport.sr_product import LEGACY_PROFILE, load_product_profile, product_image_bases
 from armport.progress_reporting import ProgressReporter
-from armport.sr_contract import get_sr_contract
-from armport.sr_f_tier import publish_f_tier
+from armport.sr_f_tier import build_publication_plans, publish_f_tier
 from armport.sr_function import EmitLibrary
 
 
-DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 
 
 def _binding(value: str) -> tuple[str, Path]:
@@ -45,6 +44,10 @@ def _link_base(value: str) -> tuple[str, int]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--census", type=Path, action="append", required=True)
+    parser.add_argument("--bindings-precheck", action="store_true",
+                        help="validate the planned A5–A8 bindings before any device work")
+    parser.add_argument("--independent-control-baseline", action="store_true",
+                        help="match A8's independent baseline, including when omitted")
     parser.add_argument("--baseline-census", type=Path, action="append", help="preserve the frozen qualification IDs and seeds")
     parser.add_argument("--control-baseline-census", type=Path, action="append",
                         help="A8-specific frozen ordering, matching its campaign")
@@ -61,9 +64,8 @@ def main() -> int:
     parser.add_argument("--range-optimizer", dest="range_optimizer", choices=("v1", "v2"))
     parser.add_argument(
         "--product-profile", type=Path,
-        help="take guest bases from this product profile (default: the SR contract images)",
+        help="take guest bases from this profile (default: the bundled product profile)",
     )
-    parser.add_argument("--peephole", dest='range_optimizer', choices=('v1', 'v2'), help=argparse.SUPPRESS)
     parser.add_argument(
         "--workers", type=int,
         help="exact-PC publication workers (default: up to 4 host CPUs)",
@@ -71,12 +73,38 @@ def main() -> int:
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
     parser.add_argument(
         "--progress-server",
-        default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER),
+        default=None,
     )
     parser.add_argument(
         "--remote-progress", action=argparse.BooleanOptionalAction, default=True,
     )
     args = parser.parse_args()
+    reporter = ProgressReporter(
+        script_name="sr-f-tier-publish", server=args.progress_server,
+    ) if args.remote_progress else None
+    if args.bindings_precheck:
+        if args.output_dir.exists():
+            raise InputError("SR_A9_OUTPUT: fresh precheck namespace required")
+
+        def report(count):
+            if reporter:
+                reporter.report(stage="bindings-precheck", phase=f"{count}/4 plans validated",
+                                progress=25 * count)
+
+        report(0)
+        plans = build_publication_plans(
+            args.census, baseline_censuses=args.baseline_census,
+            control_baseline_censuses=args.control_baseline_census,
+            independent_control_baseline=args.independent_control_baseline,
+            link_address_bias=dict(args.link_base), after_family=report,
+        )
+        args.output_dir.mkdir()
+        write_json(args.output_dir / "bindings-summary.json", {
+            "decision": "PASS",
+            "families": {family: len(plan.cases) for family, plan in zip(("a5", "a6", "a7", "a8"), plans)},
+        })
+        print("bindings-precheck=PASS families=4")
+        return 0
     campaigns = _bindings(parser, args.campaign, "campaign")
     sources = _bindings(parser, args.source, "source")
     packets = _bindings(parser, args.packets, "packets")
@@ -85,20 +113,9 @@ def main() -> int:
     names = set(sources)
     if not names or set(packets) != names or set(ownership) != names:
         parser.error("source, packets, and ownership must bind the same non-empty library set")
-    if args.product_profile is not None:
-        bases = {
-            item["name"]: int(item["guest_base"])
-            for item in read_json(args.product_profile).get("images", [])
-        }
-    else:
-        bases = {
-            item["name"]: int(item["base"])
-            for item in get_sr_contract()["window"]["guest_images"]
-        }
-    if "sr_guest_support" in bases:
-        bases["libsr_guest_support.so"] = bases["sr_guest_support"]
+    bases = product_image_bases(load_product_profile(args.product_profile or LEGACY_PROFILE))
     if not names <= set(bases):
-        parser.error("a requested library has no guest base in the contract or product profile")
+        parser.error("a requested library has no guest base in the product profile")
     census_by_library = {
         str(next(read_jsonl(path))["library"]): path for path in args.census
     }
@@ -115,9 +132,6 @@ def main() -> int:
         )
         for name in sorted(names)
     }
-    reporter = ProgressReporter(
-        script_name="sr-f-tier-publish", server=args.progress_server,
-    ) if args.remote_progress else None
     report = publish_f_tier(
         censuses=args.census,
         campaigns=campaigns,
@@ -130,13 +144,16 @@ def main() -> int:
         workers=args.workers,
         baseline_censuses=args.baseline_census,
         control_baseline_censuses=args.control_baseline_census,
+        independent_control_baseline=args.independent_control_baseline,
         link_address_bias=dict(args.link_base),
     )
     exact = report["exact_pc"]
     print(
         f"sr-a9={report['decision']} instances={report['instances']} "
-        f"exact_pc={exact['published_pcs']}/{exact['published_pcs']} "
+        f"exact_pc={exact['published_pcs']}/{exact['scope_pcs']} "
         f"f_tier={report['f_tier_exact_pcs']} "
+        f"qualified={report['qualified_exact_pcs']} "
+        f"waived={report['waived_exact_pcs']} "
         f"traps={report['trap_gate']['exact_pcs']}"
     )
     return 0 if report["decision"] == "PASS" else 1

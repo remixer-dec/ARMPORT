@@ -12,6 +12,8 @@ import argparse
 import base64
 import hashlib
 from pathlib import Path, PurePosixPath
+
+from armport.remote_builder import RemoteBuilder
 import shlex
 import subprocess
 import time
@@ -197,9 +199,9 @@ def main():
     if not 0 <= args.recovery_budget <= 8:
         parser.error('recovery budget must be between zero and eight')
     source, destination = validate_paths(args.remote_apk, args.device_apk)
-    remote = ['ssh','-i',str(args.ssh_key),'-p',str(args.port),'-o','BatchMode=yes',args.host]
+    builder = RemoteBuilder.from_env(host=args.host, port=args.port, key=args.ssh_key)
     check = f'test -f {shlex.quote(source)} && test ! -L {shlex.quote(source)} && stat -c "%s %y %i" {shlex.quote(source)}'
-    before = subprocess.run([*remote, check], check=True, capture_output=True, timeout=30).stdout
+    before = builder.run(check, timeout=30)
     size = int(before.split()[0])
     if not 0 < size <= 256*1024**2:
         raise ValueError('ADB_MCP_APK_SOURCE_EXCEEDS_BUDGET')
@@ -213,11 +215,11 @@ def main():
         reporter.report(stage='sr-L1-APK-transfer',phase='reconcile-timeout',cpus_active=1,cpus_total=1)
         print(f'adb_mcp_recovery={count} action=reconnect_and_reconcile', flush=True)
     stats = {}
-    with source_stream([*remote, 'cat '+shlex.quote(source)]) as reader:
+    with source_stream([*builder.command, 'cat '+shlex.quote(source)]) as reader:
         transferred, requests = stream(client, reader, destination, size, resume=args.resume, progress=progress,
             client_factory=lambda: AdbMcp(args.config), recovery_budget=args.recovery_budget,
             recovery_event=recovery, stats=stats)
-    after = subprocess.run([*remote, check], check=True, capture_output=True, timeout=30).stdout
+    after = builder.run(check, timeout=30)
     if after != before:
         raise ValueError('ADB_MCP_APK_REMOTE_SOURCE_CHANGED')
     reporter.report(stage='sr-L1-APK-transfer',phase='complete',progress=100,cpus_active=0,cpus_total=1)

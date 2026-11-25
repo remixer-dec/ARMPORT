@@ -126,7 +126,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--max-jobs", type=int, default=128)
-    parser.add_argument("--progress-server", default="http://192.168.64.1:8765")
+    parser.add_argument("--progress-server", default=None)
     args = parser.parse_args()
     try:
         token = os.environ.get(args.auth_token_env, "")

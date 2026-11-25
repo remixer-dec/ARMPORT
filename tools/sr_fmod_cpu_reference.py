@@ -12,14 +12,14 @@ from elftools.elf.relocation import RelocationSection
 from elftools.elf.sections import SymbolTableSection
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM, UC_HOOK_CODE
 from unicorn import arm_const as reg
-from armport.extract import _collect_plt_symbols
+from armport.extract_elf import collect_plt_symbols
 
 
 def source_cpu_features(source, getter, description):
     emulator = Uc(UC_ARCH_ARM, UC_MODE_ARM)
     with source.open('rb') as handle:
         elf = ELFFile(handle)
-        imports = _collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
+        imports = collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
         segments = [s for s in elf.iter_segments() if s['p_type'] == 'PT_LOAD']
         high = max(int(s['p_vaddr'])+int(s['p_memsz']) for s in segments)
         emulator.mem_map(0, (high+4095)&~4095)

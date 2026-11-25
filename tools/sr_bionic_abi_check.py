@@ -17,6 +17,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from armport.remote_builder import RemoteBuilder
+
 ROOT = Path(__file__).resolve().parents[1]
 HLE = ROOT / "native/sr_hle"
 PROBE_FILES = ("sr_guest_abi32.h", "tests/bionic_abi_probe.c",
@@ -47,10 +49,7 @@ def compile_probe(host: str, target: str, root: Path = ROOT) -> str:
     remote = (f"D=$(mktemp -d /workspace/sr-abi-probe.XXXXXX) && tar -C $D -xf - && "
               f"{NDK}/toolchains/llvm/prebuilt/linux-*/bin/clang --target={target} -std=c11 "
               f"-O0 -S -o - $D/tests/bionic_abi_probe.c; s=$?; rm -rf $D; exit $s")
-    result = subprocess.run(
-        ["ssh", "-p", "2222", "-i", str(Path.home() / ".ssh/id_dropbear"),
-         "-o", "StrictHostKeyChecking=no", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=15",
-         host, remote], input=tar, capture_output=True, timeout=300)
+    result = RemoteBuilder.from_env(host=host).execute(remote, input=tar, capture_output=True, timeout=300)
     if result.returncode != 0:
         errors = "\n".join(line for line in result.stderr.decode(errors="replace").splitlines()
                            if "input unused" not in line)

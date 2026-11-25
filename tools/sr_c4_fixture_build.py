@@ -17,10 +17,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import shlex
-import subprocess
 import sys
 import tarfile
 import tempfile
@@ -29,6 +27,7 @@ from pathlib import Path
 from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
 
+from armport.remote_builder import RemoteBuilder
 from armport.errors import InputError
 from armport.io import read_json
 
@@ -52,27 +51,6 @@ EXPECTED_NEEDED = ("libfmodex.so", "libc.so")
 _MEMBER = re.compile(r"(libunwind|libclang_rt[^:( ]*|libc\+\+abi-arm)\.a\(([^)]*)\)")
 
 
-class Remote:
-    def __init__(self, host: str, port: int, key: Path):
-        if not key.is_file():
-            raise InputError(f"SR_C4_FIXTURE_REMOTE: SSH key is unavailable: {key}")
-        self.command = ["ssh", "-i", str(key), "-p", str(port), "-o", "BatchMode=yes", host]
-
-    def run(self, script: str, *, stdin: bytes | None = None) -> bytes:
-        completed = subprocess.run(
-            [*self.command, script], input=stdin, capture_output=True, check=False,
-        )
-        if completed.returncode:
-            detail = next(
-                (line for line in completed.stderr.decode("utf-8", "replace").splitlines()
-                 if line.strip() and "dropbear" not in line and "Welcome" not in line
-                 and "BUILD_" not in line),
-                "remote command failed",
-            )
-            raise InputError(f"SR_C4_FIXTURE_REMOTE: {detail.strip()[:240]}")
-        return completed.stdout
-
-
 def _source_tar(fmodex: Path) -> bytes:
     with tempfile.TemporaryFile() as buffer:
         with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
@@ -83,7 +61,7 @@ def _source_tar(fmodex: Path) -> bytes:
         return buffer.read()
 
 
-def _remote_build(remote: Remote, remote_dir: str, fmodex: Path, destination: Path) -> None:
+def _remote_build(remote: RemoteBuilder, remote_dir: str, fmodex: Path, destination: Path) -> None:
     quoted = shlex.quote(remote_dir)
     remote.run(f"test ! -e {quoted} && mkdir -p {quoted} && tar -C {quoted} -xf -",
                stdin=_source_tar(fmodex))
@@ -232,10 +210,9 @@ def main() -> int:
     parser.add_argument("--libfmodex", type=Path, required=True)
     parser.add_argument("--boundary-ledger", type=Path, required=True)
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
-    parser.add_argument("--remote-host", default=os.environ.get("ARMPORT_WORKER_HOST"))
-    parser.add_argument("--remote-port", type=int, default=int(os.environ.get("ARMPORT_WORKER_PORT", "2222")))
-    parser.add_argument("--ssh-key", type=Path, default=Path(os.environ.get(
-        "ARMPORT_WORKER_SSH_KEY", str(Path.home() / ".ssh" / "id_dropbear"))))
+    parser.add_argument("--remote-host")
+    parser.add_argument("--remote-port", type=int)
+    parser.add_argument("--ssh-key", type=Path)
     parser.add_argument("--remote-root", default="/workspace/port-engine-sr-c4-fixture")
     args = parser.parse_args()
 
@@ -244,7 +221,8 @@ def main() -> int:
         raise SystemExit(f"output namespace is not empty: {output}")
     try:
         ledger = read_json(args.boundary_ledger)
-        remote = Remote(args.remote_host, args.remote_port, args.ssh_key)
+        remote = RemoteBuilder.from_env(host=args.remote_host, port=args.remote_port,
+                                        key=args.ssh_key, error_code="SR_C4_FIXTURE_REMOTE")
         builds = []
         for index in (1, 2):
             destination = output / f"build-{index}"

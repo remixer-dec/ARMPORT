@@ -11,7 +11,6 @@ from armport.progress_reporting import ProgressReporter
 from armport.sr_qualify_ctl import run_control_qualification
 
 
-DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 
 
 def _image(value: str) -> tuple[str, Path]:
@@ -52,7 +51,7 @@ def main() -> int:
         help="concurrent isolated oracle children (default: advertised maximum)",
     )
     parser.add_argument(
-        "--progress-server", default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER),
+        "--progress-server", default=None,
         help="best-effort remote progress base URL",
     )
     args = parser.parse_args()

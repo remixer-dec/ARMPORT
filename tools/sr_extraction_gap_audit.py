@@ -13,7 +13,7 @@ from armport.elf_index import IndexedELFFile
 from armport.extract import (
     _arm_architecture_contract, _collect_symbols, _executable_sections,
     _linked_compact_unwind_words,
-    _collect_address_relocations, _collect_plt_symbols,
+    _collect_address_relocations, collect_plt_symbols,
 )
 from armport.extract_frames import compact_core_frame, a32_stack_frame_matches
 from armport.extract_unwind_frames import (linked_compact_unwind_programs,
@@ -57,7 +57,7 @@ def main():
             workflow.reporter.report(phase='index source evidence and ownership', progress=0)
             _arm_architecture_contract(elf)
             sized, zero_sized, _, names = _collect_symbols(elf, SymbolTableSection)
-            names.update(_collect_plt_symbols(elf, RelocationSection, SymbolTableSection))
+            names.update(collect_plt_symbols(elf, RelocationSection, SymbolTableSection))
             relocations = _collect_address_relocations(elf, RelocationSection, SymbolTableSection)
             known_states = {s.address: s.thumb for s in [*sized, *zero_sized]
                 if s.thumb is not None and not s.state_conflicts}

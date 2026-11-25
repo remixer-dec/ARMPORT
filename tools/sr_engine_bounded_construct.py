@@ -43,7 +43,7 @@ def main():
     parser.add_argument('--symbol', action='append', required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--assembler', default='aarch64-linux-gnu-as')
-    parser.add_argument('--engine-lowering', choices=('instruction-v1', 'instruction-v2', 'region-v2', 'v1'), default='v1')
+    parser.add_argument('--engine-lowering', choices=('region-v2',), default='region-v2')
     parser.add_argument('--fp-status-liveness', choices=('eager', 'auto'), default='eager')
     parser.add_argument('--vfp-alignment', choices=('strict', 'host'), default='strict')
     args = parser.parse_args()
@@ -88,8 +88,6 @@ def main():
             snapshot.update(phase='Constructing '+function.symbol, progress=100*index/len(selected))
             original = _FunctionEmitter(resolver, function, census, registry, contract,
                 range_optimizer_version='v2').emit()
-            legacy = _FunctionEmitter(resolver, function, census, registry, contract,
-                range_optimizer_version='v2', fp_status_batching=True).emit()
             candidate = _FunctionEmitter(resolver, function, census, registry, contract,
                 range_optimizer_version='v2', engine_lowering_version=args.engine_lowering,
                 fp_status_liveness=proof is not None and proof['decision'] == 'PROVED',
@@ -108,18 +106,14 @@ def main():
                 with source.with_suffix('.o').open('rb') as handle:
                     text_bytes.append(ELFFile(handle).get_section_by_name('.text')['sh_size'])
             counts = candidate.engine_counts
-            legacy_deferred = [row['fp_status_batch'] for row in legacy.records if 'fp_status_batch' in row]
-            legacy_saved = 7*len(legacy_deferred)-3*sum(row['first'] for row in legacy_deferred)
             saved = common_path_savings(counts)
             row = dict(symbol=function.symbol, source_pcs=len(function.pcs),
                 original_text_bytes=text_bytes[0], candidate_text_bytes=text_bytes[1],
                 original_static_instructions=count_instructions(tuple(original.text.splitlines())),
-                legacy_common_path_saved=legacy_saved, candidate_common_path_saved=saved,
-                additional_saved_vs_legacy=saved-legacy_saved,
+                candidate_common_path_saved=saved,
                 rules=dict(Counter(rule for pc in candidate.records
                                    for rule in pc.get('engine_lowering', {}).get('rules', []))), counts=counts)
             report['owners'].append(row)
-            strategy = 'source-ordered' if counts.get('promoted_regions') else 'legacy' if counts.get('legacy_status_guarded_runs') else 'dag'
             print('owner=%s source_pcs=%d candidate_saved=%d text_bytes=%d->%d mode=%s' % (
                 function.symbol, len(function.pcs), saved, *text_bytes, args.engine_lowering), flush=True)
         if implementation_identity() != source_identity:

@@ -11,6 +11,7 @@ import copy
 import os
 from pathlib import Path
 
+from armport.sr_range_optimizer import read_range_optimizer_report
 from armport.errors import InputError
 from armport.extract import _a32_immediate_control_target
 from armport.io import (read_json, read_jsonl, sha256_files, stable_digest,
@@ -18,7 +19,7 @@ from armport.io import (read_json, read_jsonl, sha256_files, stable_digest,
 from armport.progress_reporting import ProgressReporter
 from armport.sr_contract import get_sr_contract
 from armport.sr_function import (EmitLibrary, _Resolver, _FunctionEmitter, _assemble_all,
-    _attach_host_ranges, _strip_instruction_map_sections, _write_jsonl_gz,
+    _attach_host_ranges, _strip_map_objects, _write_jsonl_gz,
     _census_instance, load_library_functions, load_census_templates, product_registry)
 from armport.sr_template_core import TemplateContext
 from armport.sr_templates_ctl import control_template
@@ -207,7 +208,7 @@ def main():
     for function in selected:
         _FunctionEmitter(resolver,function,census,product_registry(),get_sr_contract()).discover()
     emitters = [_FunctionEmitter(resolver, f, census, product_registry(), get_sr_contract(),
-                                range_optimizer_version=summary.get('peephole', {}).get('version'),
+                                range_optimizer_version=read_range_optimizer_report(summary, {}).get('version'),
                                 vfp_alignment=summary.get('vfp_alignment', {}).get('policy', 'strict'))
                 for f in selected]
     emitters_by_id = {e.function.function_id: e for e in emitters}
@@ -266,9 +267,10 @@ def main():
         path.write_text(text)
         sources.append(path)
     reporter.report(stage='targeted dispatch construction', phase='assemble changed owners only', progress=45)
-    assembly = _assemble_all(sources, assembler='aarch64-linux-gnu-as', workers=4)
+    assembly = _assemble_all(sources, assembler='aarch64-linux-gnu-as', workers=4, keep_map=False)
     if assembly['failures']:
-        write_json(args.output/'assembly-failures.json', assembly)
+        write_json(args.output/'assembly-failures.json',
+                   {key: assembly[key] for key in ('assembled', 'failures')})
         raise InputError('SR_DISPATCH_EMIT: changed owner assembly failed')
     entries = list(read_jsonl(args.baseline/'entries.jsonl'))+helper_entries
     if len({row['symbol'] for row in entries}) != len(entries):
@@ -277,11 +279,11 @@ def main():
     # Existing region metadata already contains resolved cold offsets. Verify
     # fresh instruction ranges without consuming those resolved records again.
     range_rows = [{k:v for k,v in row.items() if k != 'engine_region'} for row in parent_rows]
-    _attach_host_ranges(function_dir, range_rows+fresh_rows)
+    _attach_host_ranges(function_dir, range_rows+fresh_rows, object_maps=assembly.pop('object_maps'))
     if any((old['host_start'],old['host_end']) != (new['host_start'],new['host_end'])
            for old,new in zip(parent_rows,range_rows)):
         raise InputError('SR_DISPATCH_EMIT: existing native instruction ranges changed')
-    _strip_instruction_map_sections(function_dir)
+    _strip_map_objects(assembly['unstripped'], workers=4)
     # Do not strip or assemble after these immutable links are created.
     for index,path in enumerate((args.baseline/'functions').iterdir()):
         if path.suffix in ('.s', '.o') and not (function_dir/path.name).exists():
@@ -325,15 +327,16 @@ def main():
     result['source_digest'] = source_digest
     if fp_proof is not None:result['fp_status_liveness']=fp_proof
     if 'vfp_alignment' in result:result['vfp_alignment']['changed_pc_copies']=counts['vfp_alignment']
-    if 'peephole' in result:
+    if (optimizer := read_range_optimizer_report(summary)) is not None:
+        result.pop('peephole', None)
         from armport.sr_function import _range_optimizer_summary
         class SummaryRows:
             def __len__(self):return counts['rows']
             def __iter__(self):
                 for row in read_jsonl(args.output/'sr-map.jsonl.gz'):
                     yield {key:row[key] for key in ('rva','function','instruction','peephole')}
-        result['peephole']={**_range_optimizer_summary(SummaryRows(),summary['peephole']['version']),
-            'size_gate_required':summary['peephole'].get('size_gate_required',True)}
+        result['range_optimizer']={**_range_optimizer_summary(SummaryRows(),optimizer['version']),
+            'size_gate_required':optimizer.get('size_gate_required',True)}
     # Preserve non-PC layout counters, such as relaxed cold branches.
     result['transfers'] = {key: value for key, value in summary.get('transfers', {}).items()
                            if key not in transfers and not key.startswith('trap:')}
