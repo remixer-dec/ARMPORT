@@ -90,7 +90,7 @@ def main():
     parser.add_argument('--workers',type=int,default=8)
     parser.add_argument('--noreturn',action='store_true',
                         help='include explicit opaque non-returning call boundaries')
-    parser.add_argument('--progress-server',default='http://192.168.64.1:8765')
+    parser.add_argument('--progress-server',default=None)
     parser.add_argument('-o','--output-dir',type=Path,required=True)
     args = parser.parse_args()
     if args.output_dir.exists():

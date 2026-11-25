@@ -127,7 +127,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run',type=Path,action='append',required=True)
     parser.add_argument('--total',type=int,required=True)
-    parser.add_argument('--server',default='http://192.168.64.1:8765')
+    parser.add_argument('--server',default=None)
     args=parser.parse_args()
     if args.total <= 0: parser.error('total must be positive')
     bridge([path.resolve() for path in args.run],args.total,

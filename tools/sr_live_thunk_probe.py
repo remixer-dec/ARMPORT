@@ -12,7 +12,7 @@ from pathlib import Path
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
 from elftools.elf.sections import SymbolTableSection
-from armport.extract import _collect_plt_symbols
+from armport.extract_elf import collect_plt_symbols
 from armport.sr_decode import decode
 from armport.sr_import_veneers import prove_import_veneer
 from armport.sr_symbolizer import load_symbolizer_artifact
@@ -98,7 +98,7 @@ def prepare(config, libraries, map_path, output):
             raise ValueError('PROBE_THUNK_EXTENT_AMBIGUOUS')
         thunk = int(symbols[0]['st_value'])
     with Path(settings['mb_source']).open('rb') as stream:
-        plts = _collect_plt_symbols(ELFFile(stream), RelocationSection, SymbolTableSection)
+        plts = collect_plt_symbols(ELFFile(stream), RelocationSection, SymbolTableSection)
     image = Path(settings['prelink_dir']) / 'libMBExpMobile.so.srimg'
     facts = json.loads(image.with_name(image.name + '.json').read_text())
     base = facts['guest_base']; data = image.read_bytes()

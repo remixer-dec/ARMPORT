@@ -5,14 +5,14 @@ Original source -> ARM32 compiler contract -> native ARM64 object -> typed
 relocation routing + adapter companion -> compatible ARM64 object. All build
 files live in the existing worker scratch, never another remote build root.
 """
-import os
 import argparse
 import hashlib
 import json
 from pathlib import Path
+
+from armport.remote_builder import RemoteBuilder
 import re
 import shlex
-import subprocess
 import tarfile
 
 from elftools.elf.elffile import ELFFile
@@ -27,7 +27,6 @@ from armport.sr_mod_records import RecordIndex
 REPO = Path(__file__).resolve().parents[1]
 STARTER = Path('/workspace/android-mod-starter')
 REMOTE = '/workspace/armport-android-remote-worker/m1p-variant'
-SSH = ['ssh', '-i', '/root/.ssh/id_dropbear', '-p', '2222', '-o', 'BatchMode=yes', os.environ['ARMPORT_WORKER_HOST']]
 TC = '/workspace/android-ndk-r23/toolchains/llvm/prebuilt/linux-aarch64/bin/'
 # Mod code keeps sp on the thread's own stack: locals whose address may escape
 # go to the launcher's per-thread unsafe stack in the game window
@@ -45,7 +44,7 @@ class RemoteBuildError(RuntimeError):
 
 
 def remote(command, **kwargs):
-    result = subprocess.run([*SSH, command], capture_output=True, **kwargs)
+    result = RemoteBuilder.from_env().execute(command, capture_output=True, **kwargs)
     if result.returncode:
         error = result.stderr.decode(errors='replace') if isinstance(result.stderr, bytes) else result.stderr
         raise RemoteBuildError(error)

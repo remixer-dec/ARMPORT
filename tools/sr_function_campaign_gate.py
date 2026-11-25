@@ -79,6 +79,8 @@ def main() -> int:
             publish_d_tier(evidence, args.publish, exact_pc_gate=gate)
             write_json(args.publish / "campaign-exact-pc-gate.json", gate)
         exact = gate["exact_pc"]
+        coverage = (f"executed_pc={exact['executed']}/{exact['denominator']} static_only_pc={exact['static_only']}"
+                    if "executed" in exact else "executed_pc=unavailable")
         if args.output:
             write_json(args.output, {**gate, 'decision':'PASS',
                 'fresh_replay':'PASS' if args.replay_run else 'NOT_RUN',
@@ -89,7 +91,7 @@ def main() -> int:
                         items_completed=total, items_total=total,
                         total_progress_all_tasks=100)
         print(f"sr-b3-campaign-gate=PASS scope={args.scope} functions={gate['functions']} "
-              f"exact_pc={exact['numerator']}/{exact['denominator']} vectors={gate['vectors']} "
+              f"{coverage} mapped_pc={exact['numerator']} vectors={gate['vectors']} "
               f"fresh_replay={'PASS' if args.replay_run else 'NOT_RUN'} publication={'DONE' if args.publish else 'NONE'}")
         return 0
     except (InputError, OSError, ValueError) as failure:

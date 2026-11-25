@@ -101,7 +101,7 @@ def main():
     parser.add_argument('--cache',type=Path,required=True)
     parser.add_argument('--cache-max-mib',type=int,default=1024)
     parser.add_argument('--workers',type=int,default=4)
-    parser.add_argument('--progress-server',default='http://192.168.64.1:8765')
+    parser.add_argument('--progress-server',default=None)
     parser.add_argument('-o','--output-dir',type=Path,required=True)
     args = parser.parse_args()
     if args.output_dir.exists():

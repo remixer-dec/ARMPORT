@@ -16,7 +16,6 @@ from armport.sr_template_lint import assemble_template_batch, lint_template_text
 from armport.sr_templates_mem import MEMORY_MNEMONICS, emit_memory
 
 
-DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 
 
 _CONTROL_LOADS = frozenset({
@@ -57,7 +56,7 @@ def main() -> int:
     parser.add_argument("--through", choices=("admission", "assembly"), default="assembly")
     parser.add_argument(
         "--progress-server",
-        default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER),
+        default=None,
         help="best-effort remote progress base URL",
     )
     args = parser.parse_args()

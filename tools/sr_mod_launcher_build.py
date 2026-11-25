@@ -128,7 +128,9 @@ def prepare(run, product_proof, baseline, map_path):
     if selected(current_map) != selected(hook_map): raise ValueError('ACCEPTED_PRODUCT_ENTRY_MAP_MISMATCH')
     plan = dict(plan, guest_image_regions=regions)
     imports = product_import_calls(configuration, libs)
-    header = binding_header(plan, hook_map, imports, product_activity_startup(configuration, hook_map))
+    startup = product_activity_startup(Path(configuration['mb_source']),
+        Path(configuration['prelink_dir']) / 'libMBExpMobile.so.srimg', hook_map)
+    header = binding_header(plan, hook_map, imports, startup)
     (run / 'sr-mod-product-binding.h').write_text(header)
     cpp = STARTER / 'src/app/src/main/cpp'
     with tarfile.open(run / 'launcher-memory-sources.tar', 'x') as frozen:
@@ -207,6 +209,8 @@ if __name__ == '__main__':
     parser.add_argument('--run', type=Path, required=True)
     parser.add_argument('--product-proof', type=Path, required=True)
     parser.add_argument('--hook-map', type=Path, required=True)
-    parser.add_argument('--baseline', type=Path, default=REPO / 'armport-workspace/runs/sr-live-o2-20261008-v1')
+    parser.add_argument('--baseline', type=Path)
     args = parser.parse_args()
+    if args.action == 'prepare' and args.baseline is None:
+        parser.error('prepare requires --baseline')
     prepare(args.run, args.product_proof, args.baseline, args.hook_map) if args.action == 'prepare' else build(args.run)

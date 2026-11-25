@@ -28,7 +28,6 @@ from armport.sr_verify_fn import (
 
 
 DEFAULT_ENDPOINT = os.environ.get("ARMPORT_ENDPOINT")
-DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 FUNCTION_PAGE = 0x1400_1000
 TARGET = 0x1400_1800
 SENTINEL = 0x0001_0000
@@ -49,11 +48,12 @@ def parser() -> argparse.ArgumentParser:
     )
     value.add_argument(
         "--progress-server",
-        default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER),
+        default=None,
     )
     value.add_argument(
         "--remote-progress", action=argparse.BooleanOptionalAction, default=True,
     )
+    value.add_argument("--exclusive-writes-only", action="store_true")
     return value
 
 
@@ -80,6 +80,8 @@ def batch(
     code: bytes,
     intercepts: tuple[SrFunctionIntercept, ...],
     call_returns: tuple[int, ...] = (),
+    *,
+    thumb: bool = False,
 ) -> bytes:
     pages = [page(SENTINEL)]
     if any(item.guest_address == IMPORT for item in intercepts):
@@ -91,7 +93,7 @@ def batch(
     ))
     return encode_function_batch(SrFunctionBatch(
         function_id=function_id,
-        function_entry=FUNCTION_PAGE,
+        function_entry=FUNCTION_PAGE | int(thumb),
         function_low=FUNCTION_PAGE,
         function_high=FUNCTION_PAGE + len(code),
         return_sentinel=SENTINEL,
@@ -155,6 +157,38 @@ def canaries() -> tuple[tuple[str, bytes, tuple[str, ...]], ...]:
     )
 
 
+def exclusive_write_canaries():
+    sentinel = SrFunctionIntercept(SENTINEL, 1, SR_FUNCTION_INTERCEPT_SENTINEL, SENTINEL)
+    # A32 writes an untouched stack page between LDREX and STREX to the heap.
+    arm = struct.pack("<6I", 0xe3a0230a, 0xe1923f9f, 0xe2233001, 0xe50d3004, 0xe1820f93, 0xe12fff1e)
+    # Thumb repeats on the same heap word across an intercepted SVC. Each
+    # sequence flips bit zero and leaves the STREX status in r0.
+    thumb_pair = bytes.fromhex("4ff0205252e8003f83f0010342e80030")
+    thumb = bytes.fromhex("00b5") + thumb_pair + bytes.fromhex("00df") + thumb_pair + bytes.fromhex("00bd")
+    svc_pc = FUNCTION_PAGE + 2 + len(thumb_pair)
+    svc = SrFunctionIntercept(svc_pc, 2, SR_FUNCTION_INTERCEPT_SVC, svc_pc)
+    return (
+        ("strex-arm", batch(5, arm, (sentinel,)), ("return",)),
+        ("strex-thumb", batch(6, thumb, (sentinel, svc), thumb=True), ("svc", "return")),
+    )
+
+
+def exclusive_writes_match(result, *, thumb: bool):
+    if result.final.core[0] != 0:
+        return False
+    heap_writes = [
+        tuple((address, byte) for address, byte in event.memory_delta if HEAP <= address < HEAP + 4096)
+        for event in result.events
+    ]
+    final_byte = result.final.core[3] & 0xff
+    expected = [((HEAP, final_byte),)]
+    if thumb:
+        if result.events[0].arguments[0] != 0:
+            return False
+        expected.insert(0, ((HEAP, final_byte ^ 1),))
+    return heap_writes == expected
+
+
 def main() -> int:
     args = parser().parse_args()
     token = os.environ.get(args.auth_token_env)
@@ -174,7 +208,7 @@ def main() -> int:
         raise SystemExit(
             f"--workers must be between 1 and advertised maximum {client.max_concurrency}"
     )
-    values = canaries()
+    values = exclusive_write_canaries() if args.exclusive_writes_only else canaries()
     progress_lock = threading.Lock()
     case_progress = [0.0] * len(values)
 
@@ -198,6 +232,8 @@ def main() -> int:
         )
         sequences = {tuple(event.kind for event in item.events) for item in result.results}
         decision = result.status == 0 and result.vector_runs == 8 and sequences == {expected}
+        if decision and args.exclusive_writes_only:
+            decision = all(exclusive_writes_match(item, thumb=label == "strex-thumb") for item in result.results)
         return {
             "label": label,
             "decision": "PASS" if decision else "FAIL",
@@ -226,9 +262,10 @@ def main() -> int:
         "vectors": sum(item["vectors"] for item in summaries),
         "cache_hits": sum(bool(item["cache_hit"]) for item in summaries),
         "workers": args.workers,
+        "exact_pc_promotion": {"numerator": 0, "denominator": 0},
     })
     print(
-        f"sr-b3-worker-canary={decision} cases={sum(item['decision'] == 'PASS' for item in summaries)}/4 "
+        f"sr-b3-worker-canary={decision} cases={sum(item['decision'] == 'PASS' for item in summaries)}/{len(values)} "
         f"vectors={sum(item['vectors'] for item in summaries)} cache_hits="
         f"{sum(bool(item['cache_hit']) for item in summaries)} workers={args.workers}"
     )

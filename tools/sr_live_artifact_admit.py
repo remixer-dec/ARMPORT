@@ -5,9 +5,10 @@ import argparse
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+
+from armport.remote_builder import RemoteBuilder
 import re
 import shlex
-import subprocess
 
 if __package__:
     from .sr_adb_mcp_pull import AdbMcp
@@ -33,7 +34,7 @@ def candidate(remote_apk, libraries, build_id, remote):
     # Remote native libraries are checked separately by the caller's build/
     # packaging gates. The Java package audit bound the APK entries to them.
     script = f'set -eu; test -f {q(str(path))}; test ! -L {q(str(path))}; stat -c %s {q(str(path))}; sha256sum {q(str(path))}'
-    result = subprocess.run([*remote, script], check=True, capture_output=True).stdout.decode().splitlines()
+    result = remote.run(script).decode().splitlines()
     if (len(result) != 2 or not result[0].isdigit() or int(result[0]) <= 0
             or not re.fullmatch('[0-9a-f]{64}', result[1].split()[0])):
         raise ValueError('REMOTE_ARTIFACT_BOUNDARY_MALFORMED')
@@ -83,7 +84,7 @@ def main():
         p.error('fresh artifact boundary output required')
     if a.phase == 'candidate':
         result = candidate(a.remote_apk, a.libraries, a.build_id,
-                           ['ssh', '-i', str(a.ssh_key), '-p', str(a.port), '-o', 'BatchMode=yes', a.host])
+                           RemoteBuilder.from_env(host=a.host, port=a.port, key=a.ssh_key))
     else:
         result = verify_installed(AdbMcp(a.config), json.loads(a.admission.read_text()))
     a.output.write_text(json.dumps(result, indent=2)+'\n')

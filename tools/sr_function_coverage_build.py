@@ -34,7 +34,6 @@ from armport.sr_target_fn import (
 )
 
 
-DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 
 
 def parser() -> argparse.ArgumentParser:
@@ -44,7 +43,7 @@ def parser() -> argparse.ArgumentParser:
     value.add_argument("--workers", type=int)
     value.add_argument(
         "--progress-server",
-        default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER),
+        default=None,
     )
     value.add_argument(
         "--remote-progress", action=argparse.BooleanOptionalAction, default=True,

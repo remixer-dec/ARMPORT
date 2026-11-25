@@ -8,10 +8,10 @@ import os
 from pathlib import Path
 
 from armport.progress_reporting import ProgressReporter
+from armport.sr_range_optimizer import read_range_optimizer_report
 from armport.sr_qualify_mem import run_memory_qualification
 
 
-DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 
 
 def _image(value: str) -> tuple[str, Path]:
@@ -47,13 +47,12 @@ def main() -> int:
         "--cache-read-policy", choices=("reuse", "fresh", "cache-only"), default="reuse",
     )
     parser.add_argument("--range-optimizer", dest="range_optimizer", choices=("v1", "v2"))
-    parser.add_argument("--peephole", dest='range_optimizer', choices=('v1', 'v2'), help=argparse.SUPPRESS)
     parser.add_argument(
         "--workers", type=int,
         help="concurrent isolated oracle children (default: advertised maximum)",
     )
     parser.add_argument(
-        "--progress-server", default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER),
+        "--progress-server", default=None,
         help="best-effort remote progress base URL",
     )
     args = parser.parse_args()
@@ -74,7 +73,7 @@ def main() -> int:
         baseline_censuses=args.baseline_census,
     )
     exact = report["exact_pc"]
-    range_optimizer = report.get("peephole")
+    range_optimizer = read_range_optimizer_report(report)
     b4 = (
         f" b4_exact={range_optimizer['rewritten']['exact_pcs']}/"
         f"{range_optimizer['exact_pc_denominator']}"

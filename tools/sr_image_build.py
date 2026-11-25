@@ -15,7 +15,6 @@ from armport.sr_image import (
 )
 
 
-DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 
 
 def _image(value: str) -> SrGuestImageSpec:
@@ -35,7 +34,7 @@ def main() -> int:
     parser.add_argument("--boundary-ledger", type=Path)
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
     parser.add_argument(
-        "--progress-server", default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER),
+        "--progress-server", default=None,
     )
     parser.add_argument(
         "--remote-progress", action=argparse.BooleanOptionalAction, default=True,

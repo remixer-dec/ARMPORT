@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import os
 import re
 import shutil
 import subprocess
@@ -23,7 +22,6 @@ from armport.sr_target_fn import (
 )
 
 
-DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 _SYMBOL = re.compile(r"^sr_[A-Za-z0-9_.$]+$")
 
 
@@ -31,9 +29,7 @@ def parser() -> argparse.ArgumentParser:
     value = argparse.ArgumentParser(description=__doc__)
     value.add_argument("emit_library", type=Path)
     value.add_argument("-o", "--output-dir", type=Path, required=True)
-    value.add_argument("--progress-server", default=os.environ.get(
-        "LOG_SERVER", DEFAULT_PROGRESS_SERVER,
-    ))
+    value.add_argument("--progress-server", default=None)
     value.add_argument(
         "--remote-progress", action=argparse.BooleanOptionalAction, default=True,
     )

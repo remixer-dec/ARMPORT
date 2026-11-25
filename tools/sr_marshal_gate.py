@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from armport.errors import ArmportError
+from armport.sr_product import load_product_profile
 from armport.sr_marshal import (
     compile_marshal_kit,
     generate_marshal_kit,
@@ -36,6 +37,7 @@ def main() -> int:
     link = commands.add_parser("link-gate")
     link.add_argument("--kit", type=Path, required=True)
     link.add_argument("--output", type=Path, required=True)
+    link.add_argument("--product-profile", type=Path)
     gate = commands.add_parser("linux-gate")
     gate.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -58,7 +60,8 @@ def main() -> int:
             result = compile_marshal_kit(args.kit)
             print(f"decision={result['decision']} sources={result['sources']}")
         elif args.command == "link-gate":
-            result = run_sr_marshal_linux_link_gate(args.kit, args.output)
+            product = load_product_profile(args.product_profile) if args.product_profile else None
+            result = run_sr_marshal_linux_link_gate(args.kit, args.output, product=product)
             print(f"decision={result['decision']} slots={result['marshal_slots']} "
                   f"host_plt={result['observed_host_plt']}")
         else:

@@ -29,7 +29,7 @@ def main():
     if args.output.exists():
         raise InputError('A5_FAILURE_RETAIN: output namespace exists')
     frozen = read_json(args.run/'qualification-plan.json')
-    if frozen.get('phase') != 'campaign' or frozen.get('peephole') is not None:
+    if frozen.get('phase') != 'campaign' or frozen.get('range_optimizer', frozen.get('peephole')) is not None:
         raise InputError('A5_FAILURE_RETAIN: expected a base campaign plan')
     plan = build_integer_qualification_plan(args.census)
     shards = shard_integer_cases(plan.cases)

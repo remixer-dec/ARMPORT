@@ -13,7 +13,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--progress-server', default='http://192.168.64.1:8765')
+    parser.add_argument('--progress-server', default=None)
     args = parser.parse_args()
     if args.output.exists():
         raise InputError('SR_LINK_INPUTS: fresh output required')

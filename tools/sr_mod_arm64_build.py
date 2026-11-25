@@ -4,11 +4,12 @@
 This proves compilation/object admission only. It never activates a mod, builds
 an APK, or promotes game compatibility. Existing remote scratch is reused.
 """
-import os
 import argparse
 import io
 import json
 from pathlib import Path
+
+from armport.remote_builder import RemoteBuilder
 import shlex
 import subprocess
 import tarfile
@@ -20,7 +21,6 @@ from armport.workflow_progress import WorkflowProgress
 REPO = Path(__file__).resolve().parents[1]
 STARTER = Path('/workspace/android-mod-starter')
 REMOTE = '/workspace/armport-android-remote-worker/m1p-variant'
-SSH = ['ssh', '-i', '/root/.ssh/id_dropbear', '-p', '2222', '-o', 'BatchMode=yes', os.environ['ARMPORT_WORKER_HOST']]
 PACKAGES = ('mods/debug-overlay', 'mods/dynamic-clouds', 'mods/postfx-restore',
             'mods/screen-hdr', 'mods/taa', 'mods/wind', 'diagnostics/memory-diagnostics')
 STAGES = ('ARM64 SDK canary build', 'ARM64 loader canary admission',
@@ -28,7 +28,7 @@ STAGES = ('ARM64 SDK canary build', 'ARM64 loader canary admission',
 
 
 def remote(command, **kwargs):
-    return subprocess.run([*SSH, command], check=True, capture_output=True, **kwargs)
+    return RemoteBuilder.from_env().execute(command, check=True, capture_output=True, **kwargs)
 
 
 def build_one(package, run):
@@ -37,7 +37,7 @@ def build_one(package, run):
     command = ('cd '+q(REMOTE)+' && ANDROID_ABI=arm64-v8a CXX='+q(tc+'/aarch64-linux-android24-clang++')+
                ' OBJCOPY='+q(tc+'/llvm-objcopy')+' READELF='+q(tc+'/llvm-readelf')+
                ' CXXFLAGS="-I. -Werror" bash modsdk/build-mod.sh '+q(package)+' '+q('mod-objects/'+Path(package).name))
-    result = subprocess.run([*SSH, command], capture_output=True, text=True)
+    result = RemoteBuilder.from_env().execute(command, capture_output=True, text=True)
     (run/(Path(package).name+'-build.log')).write_text(result.stdout+result.stderr)
     if result.returncode:
         detail = next((line for line in result.stderr.splitlines() if 'error:' in line or line.startswith('build-mod:')),
@@ -95,7 +95,7 @@ def main():
         item = tarfile.TarInfo('modframework/mod_api.h'); item.size = len(forward)
         archive.addfile(item, io.BytesIO(forward))
     with source.open('rb') as stream:
-        result = subprocess.run([*SSH, 'cd '+shlex.quote(REMOTE)+' && tar -xf -'], stdin=stream, capture_output=True)
+        result = RemoteBuilder.from_env().execute('cd '+shlex.quote(REMOTE)+' && tar -xf -', stdin=stream, capture_output=True)
     if result.returncode: raise RuntimeError('ARM64_SOURCE_TRANSFER_FAILED')
     reporter = ProgressReporter(script_name='M1P / SR-M1 ARM64 mod objects')
     workflow = WorkflowProgress(run/'progress-context.json', campaign='M1P / SR-M1 ARM64 mod objects', stages=STAGES,

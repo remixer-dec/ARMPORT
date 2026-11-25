@@ -42,7 +42,6 @@ from armport.sr_b3 import (
 )
 
 
-DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 # Emergency watchdog only. Selection uses deterministic block visits; hitting
 # this deadline stops qualification instead of silently changing its inputs.
 COVERAGE_CPU_BUDGET_US = 10_000_000
@@ -50,6 +49,7 @@ COVERAGE_CPU_BUDGET_US = 10_000_000
 SELF_ENTRY_POLICY = 'tested-owner-entries-native-v1'
 COVERAGE_MAX_REJECTED_BATCHES = 64
 COVERAGE_MAX_POST_SELECTION_REJECTED_BATCHES = 8
+COVERAGE_COMPARISON_BATCH_FLOOR = 4
 from armport.sr_coverage_fn import (
     SR_COVERAGE_BLOCK_BUDGET,
     SrCoverageBlock,
@@ -58,11 +58,12 @@ from armport.sr_coverage_fn import (
     SrCoverageUnavailable,
     retain_rejected_coverage_input,
     coverage_guided_inputs,
+    pcs_in_covered_blocks,
 )
 from armport.sr_target_fn import NativeFunctionTargetRunner, SrProductFunctionImage, SrTargetIntercept, SrTargetNativeEntry
 from armport.sr_vectors import SR_FUNCTION_VECTOR_GENERATOR_VERSION, function_scalar_edge_indices
 from armport.sr_work_cache import work_environment_identity, BoundedWorkCache
-from armport.sr_preparation_cache import map_index as cached_map_index
+from armport.sr_static_stage_cache import implementation_inputs
 from armport.sr_initialization_cache import (
     InitializationCache, initialization_inputs, candidates_record, restore_candidates,
     selected_record, restore_selected, helpers_record, restore_helpers,
@@ -70,6 +71,7 @@ from armport.sr_initialization_cache import (
     map_record, restore_map, validate_static_plan,
 )
 from armport.sr_function_worker_pool import create_function_client
+from armport.sr_http_transport import WORKER_TEMPFAIL, is_worker_loss
 from armport.sr_ledger import (
     capture_function_build_binding, read_ledger_libraries, verify_function_build_binding,
 )
@@ -92,6 +94,7 @@ from armport.sr_verify_fn import (
     load_observation_contracts,
     compose_observation_contracts,
     observation_contract_label,
+    observation_perturbations,
     encode_function_batch,
     function_evidence_record,
     load_function_candidates,
@@ -172,9 +175,11 @@ def parser() -> argparse.ArgumentParser:
     value.add_argument("--function-workers", type=int, default=1,
                        help="pipeline independent functions in up to this many isolated local processes")
     value.add_argument(
-        "--progress-server", default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER),
+        "--progress-server", default=None,
         help="best-effort remote progress base URL",
     )
+    value.add_argument("--check-observation-masks", action="store_true",
+                       help="Run source-only entry flag perturbations for masked differences")
     value.add_argument("--no-remote-progress", action="store_true")
     value.add_argument(
         "--max-events-per-vector", type=int,
@@ -923,8 +928,10 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
                          [item[1] for item in specs], by_path=packets_by_path)
     stack_plan = timed_call(setup_timings,'stack_plan_seconds',plan_function_stack,tuple(packets.values()))
     from armport.sr_function_fault_contract import STORE_ABORT_MEMORY_POLICY, store_abort_source_isas
+    check_observation_masks = getattr(args, "check_observation_masks", False)
     input_contract = {
         "schema_version": 1,
+        **({"observation_canary": "source-entry-bit-flips-v1"} if check_observation_masks else {}),
         "vector_generator_version": SR_FUNCTION_VECTOR_GENERATOR_VERSION,
         "heap_stack_profile": "seeded",
         "callee_results": "scalar-edges-and-random-v2",
@@ -934,6 +941,8 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
         "max_events_per_vector": args.max_events_per_vector,
         "coverage_budget_seconds": args.coverage_budget_seconds,
         "coverage_max_batches": args.coverage_max_batches,
+        "coverage_evidence": "mapped-block-pcs-v1",
+        "coverage_comparison_batch_floor": min(COVERAGE_COMPARISON_BATCH_FLOOR, args.coverage_max_batches),
         "coverage_scheduler": {"policy": "canonical-waves-v1", "window": args.preparation_workers},
         "coverage_input_admission": "original-arm-resource-scalar-edge-guide-budgets-v9",
         "coverage_source_confirmation": "fresh-exact-input-missing-job-retry-3-v1",
@@ -1001,6 +1010,8 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
     )
     mark('device capabilities')
     client = create_function_client(args, token)
+    if check_observation_masks and client.capabilities.get("function_entry_perturbation_version") != 1:
+        raise InputError("SR_FUNCTION_PILOT: observation canary requires an updated worker")
     guard_version = client.capabilities.get('function_memory_guards', {}).get('kernel_range_version')
     if type(guard_version) is not int or guard_version != 1:
         raise InputError('SR_FUNCTION_PILOT: update ARM32 worker for verified kernel-range guards')
@@ -1057,16 +1068,8 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
         if label:
             input_contract.setdefault('observation_contract', {})[name] = label
             write_json(args.output_dir / 'input-contract.json', input_contract)
-        def library_map():
-            # Retain reads of legacy map identities. Only the compact new
-            # representation is published; avoid a second enormous JSON copy.
-            legacy_reader = SimpleNamespace(load_prepared=work_cache.load_prepared,
-                                             store_prepared=lambda *_: 'disabled')
-            index, _ = cached_map_index(emit, legacy_reader,
-                'reuse' if init_cache.policy == 'reuse' else 'fresh', load_target_map_index)
-            return index
         target_maps[name] = timed_call(setup_timings, 'target_map_index_seconds', init_cache.get,
-            name+'/target map', library_map, encode=map_record, decode=restore_map)
+            name+'/target map', lambda: load_target_map_index(emit), encode=map_record, decode=restore_map)
         preparation_cache_hits += int(init_cache.records[-1]['hit'])
         def library_candidates():
             return tuple(load_function_candidates(
@@ -1246,38 +1249,18 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
     mark('environment binding')
     paths = {f"prelinked/{p.name}": p for p in args.prelinked_dir.iterdir() if p.is_file()}
     paths.update(source_function_inputs)
-    if source_function_inputs:
-        paths['implementation/source-function-boundaries'] = (
-            Path(__file__).resolve().parents[1]/'src/armport/sr_source_function_boundaries.py')
     paths['runner'] = args.target_runner or specs[0][3]/'function-target-runner.so'
     paths['support-entries'] = args.support_emit/'entries.jsonl'
     root = Path(__file__).resolve().parents[1]
-    for name in ('sr_b3', 'sr_verify_fn', 'sr_target_fn', 'sr_coverage_fn', 'sr_work_cache',
-                 'sr_b3_pipeline', 'sr_function_fault_contract', 'sr_decode', 'sr_vectors', 'sr_qualify', 'sr_target_exec', 'sr_preparation_cache', 'sr_http_transport', 'sr_function_transport', 'sr_memory_delta'):
-        paths[f'implementation/{name}'] = root/'src/armport'/f'{name}.py'
-    paths['implementation/sr-function-prepare'] = root/'src/armport/sr_function_prepare.py'
-    paths['implementation/sr-initialization-cache'] = root/'src/armport/sr_initialization_cache.py'
-    paths['implementation/sr-function-worker-pool'] = root/'src/armport/sr_function_worker_pool.py'
+    driver = Path(__file__).resolve()
+    implementation, _ = implementation_inputs(driver, root/'src/armport')
+    implementation.setdefault('driver', driver)
+    paths.update(implementation)
     if prepared_index is not None:
         paths['implementation/sr-function-prepare-native'] = root/'native/sr_prepare/intercepts.cpp'
         paths['implementation/sr-function-prepare-library'] = prepared_index.library_path
-    if args.stage_checkpoint_cache is not None:
-        if not args.execution_pass:
-            raise InputError('SR_STAGE_CHECKPOINT: execution pass is required')
-        paths['implementation/sr-stage-checkpoint'] = root/'src/armport/sr_stage_checkpoint.py'
-    paths['implementation/pilot'] = Path(__file__)
-    if plan_summary.get('scope') == 'affected_functions':
-        paths['implementation/affected-functions'] = root/'src/armport/sr_affected_functions.py'
-    if shipped_products:
-        paths['implementation/shipped-elf'] = root/'src/armport/sr_shipped_elf.py'
-    if native_helpers is not None:
-        paths['implementation/native-helpers'] = root/'src/armport/sr_native_helpers.py'
-        for name in ('sr_image_constants', 'sr_guest_flags'):
-            paths['implementation/'+name] = root/'src/armport'/f'{name}.py'
-    if import_veneers is not None:
-        paths['implementation/import-veneers'] = root/'src/armport/sr_import_veneers.py'
-    if plan_summary['pilot'].get('cohort_policy') is not None:
-        paths['implementation/deferral-policy'] = root/'src/armport/sr_curl_deferral.py'
+    if args.stage_checkpoint_cache is not None and not args.execution_pass:
+        raise InputError('SR_STAGE_CHECKPOINT: execution pass is required')
     for name, packet_path, emit, target_link, coverage in specs:
         for label,path in (('packets',packet_path),('entries',emit/'entries.jsonl'),
                            ('map',emit/'sr-map.jsonl.gz'),('product',shipped_products.get(name,target_link/'product-intercept.so')),
@@ -1295,7 +1278,6 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
             native_helpers=native_helpers,
             roots=((r['library'], r['function_id']) for r in pilot_records))
         math_generator = NativeVectorGenerator(paths['runner'])
-        paths['implementation/math-input-contracts'] = root/'src/armport/sr_math_input_contracts.py'
         write_json(args.output_dir/'math-input-contracts.json', dict(policy=MATH_INPUT_POLICY,
             owners=sum(bool(value) for value in math_constraints.values()),
             constraints=sum(map(len, math_constraints.values())),
@@ -1698,6 +1680,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             batch_vectors=1,
             budget_seconds=args.coverage_budget_seconds,
             max_batches=args.coverage_max_batches,
+            min_selected_batches=input_contract["coverage_comparison_batch_floor"],
             stop_policy=getattr(args, 'coverage_stop_policy', 'wall-time-v1'),
             execute_many=execute_coverage_wave if preparation_pool is not None else None,
             execution_window=args.preparation_workers,
@@ -1731,6 +1714,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
         forward: list[tuple[Any, Any]] = []
         differences = 0
         contract_usage = {}
+        observation_canary_vectors = 0
         vectors = 0
         failure: dict[str, Any] | None = None
         for batch in selected:
@@ -1832,6 +1816,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                     args.output_dir.mkdir(parents=True, exist_ok=True)
                     (args.output_dir / "failure-input.bin").write_bytes(encoded())
                     break
+                masked_before = contract_usage.get("masked_only_differences", 0)
                 batch_differences = compare_batches(source, target, batch=encoded,
                     source_isas=client.fault_source_isas, contract_usage=contract_usage,
                     observation=observation)
@@ -1851,6 +1836,43 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                     args.output_dir.mkdir(parents=True, exist_ok=True)
                     (args.output_dir / "failure-input.bin").write_bytes(encoded())
                     break
+                if ("observation_canary" in input_contract and observation is not None
+                        and contract_usage.get("masked_only_differences", 0) > masked_before):
+                    probes = tuple(replace(portable, entry_nzcv_xor=nzcv, entry_fpscr_xor=fpscr)
+                                   for nzcv, fpscr in observation_perturbations(
+                                       observation, portable.function_entry))
+                    probe_results = execute_remote_batches(
+                        executor, client, tuple(
+                            (lambda probe=probe: encode_function_batch(probe),
+                             f"sr-b3-observe-f{ordinal:03d}-b{index}-p{n}")
+                            for n, probe in enumerate(probes)
+                        ),
+                        max_pending=remote_workers,
+                        progress_callback=lambda done, total: report(
+                            "source-observation", done, total, overall_completed=len(evidence),
+                            overall_total=len(selected_records),
+                        ),
+                    )
+                    for probe, (result, hit, _) in zip(probes, probe_results, strict=True):
+                        cache_hits += int(hit)
+                        source_hits += int(hit)
+                        probe_input = lambda: encode_function_batch(probe)
+                        if (result.status != 0 or result.vector_runs != source.vector_runs or
+                                compare_batches(source, result, observation=observation)):
+                            failure = {
+                                "stage": "source_observation", "status": result.status,
+                                "reason": "source_changed_on_entry_perturbation",
+                                "entry_nzcv_xor": probe.entry_nzcv_xor,
+                                "entry_fpscr_xor": probe.entry_fpscr_xor,
+                                "first_difference": first_comparison_difference(
+                                    source, result, observation=observation),
+                            }
+                            args.output_dir.mkdir(parents=True, exist_ok=True)
+                            (args.output_dir / "failure-input.bin").write_bytes(probe_input())
+                            break
+                        observation_canary_vectors += result.vector_runs
+                    if failure is not None:
+                        break
                 vectors += source.vector_runs
                 forward.append((portable, source))
                 prepared[index] = (batch, portable, None, guard_pages)
@@ -1858,6 +1880,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             # replay. Target observations and forward transport copies do not.
             del prepared, outcomes, target, encoded, source
 
+        masked_only_differences = contract_usage.get("masked_only_differences", 0)
         if failure is None:
             phase_timings['source_forward_wait_compare_seconds'] += time.monotonic()-phase_started
             phase_started = time.monotonic()
@@ -1941,9 +1964,14 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             total_blocks=len(blocks),
             differences=(),
             uncovered_blocks=uncovered,
+            executed_pc_values=pcs_in_covered_blocks(candidate.exact_pc_values, blocks,
+                                                     guidance.covered_blocks),
         )
         item["event_differences"] = differences
         item["unknown_store_memory_comparisons"] = contract_usage.get("store_abort_memory_vectors",0)
+        item["masked_only_differences"] = masked_only_differences
+        if "observation_canary" in input_contract:
+            item["observation_canary_vectors"] = observation_canary_vectors
         item["coverage_rejected_inputs"] = guidance.rejected_batches
         item["input_contract"] = input_contract
         if differences:
@@ -2002,9 +2030,10 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             sum(int(item["event_differences"]) for item in evidence)
             + int((failure_details or {}).get("differences", 0))
         ),
-        "coverage_below_90_with_explicit_list": sum(
-            item["coverage"]["ratio"] < 0.9 for item in evidence
-        ),
+        "functions_with_uncovered_blocks": sum(bool(item["coverage"]["uncovered_blocks"]) for item in evidence),
+        "masked_only_differences": sum(item["masked_only_differences"] for item in evidence),
+        **({"observation_canary_vectors": sum(item["observation_canary_vectors"] for item in evidence)}
+           if "observation_canary" in input_contract else {}),
         "stop_reason": stop_reason,
         "stopped_at": stopped_at,
         "failure": failure_details,
@@ -2045,24 +2074,6 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
 
 def main() -> int:
     args = parser().parse_args()
-    # Qualification drivers that were already running before this option was
-    # added still publish an exact stage label through their progress context.
-    # Activate only for this qualification campaign; all other callers retain
-    # the ordinary per-function cache policy and default behavior.
-    if args.stage_checkpoint_cache is None:
-        context_path = os.environ.get('ARMPORT_PROGRESS_CONTEXT')
-        try:
-            progress_context = read_json(Path(context_path)) if context_path else {}
-        except (OSError, ValueError, TypeError):
-            progress_context = {}
-        task = progress_context.get('task', '')
-        execution_pass = task.split(';', 1)[0] if isinstance(task, str) else ''
-        if (progress_context.get('campaign') == 'sr-fp-status-qualification'
-                and execution_pass in {'canary-forward', 'canary-replay',
-                                       'campaign-forward', 'campaign-replay'}):
-            args.stage_checkpoint_cache = Path(
-                'armport-workspace/cache/sr-function-stage-checkpoints')
-            args.execution_pass = execution_pass
     state: dict[str, Any] = {"evidence": [], "phase": "setup"}
     started = time.monotonic()
     try:
@@ -2070,6 +2081,7 @@ def main() -> int:
     except (Exception, SystemExit) as failure:
         if isinstance(failure, SystemExit) and not state.get("owns_output"):
             raise
+        worker_lost = is_worker_loss(failure)
         # Preserve completed records on transport/setup failures too. Never
         # turn a missing remote result into reusable successful evidence.
         evidence = state["evidence"]
@@ -2091,8 +2103,10 @@ def main() -> int:
             "exact_pcs": sum(int(item["exact_pcs"]) for item in evidence),
             "vectors": sum(int(item["vectors"]) for item in evidence),
             "differential_differences": sum(int(item["event_differences"]) for item in evidence),
-            "coverage_below_90_with_explicit_list": sum(item["coverage"]["ratio"] < 0.9 for item in evidence),
-            "stop_reason": "runner_exception", "stopped_at": state.get("function_id"),
+            "functions_with_uncovered_blocks": sum(bool(item["coverage"]["uncovered_blocks"]) for item in evidence),
+            "masked_only_differences": sum(item["masked_only_differences"] for item in evidence),
+            "stop_reason": "worker_lost" if worker_lost else "runner_exception",
+            "stopped_at": state.get("function_id"),
             "failure": {"stage": state["phase"], "error_type": type(failure).__name__, "message": str(failure), "cause_types": causes},
             "remote_workers": state.get("remote_workers", args.workers),
             "preparation_workers": state.get("preparation_workers"),
@@ -2114,7 +2128,7 @@ def main() -> int:
                 items_completed=len(evidence), items_total=planned,
             )
         print(f"sr-b3-pilot=FAIL functions={len(evidence)}/{planned} phase={state['phase']} reason={type(failure).__name__}")
-        return 2
+        return WORKER_TEMPFAIL if worker_lost else 2
     finally:
         for name in ("preparation_pool", "remote_executor"):
             executor = state.get(name)

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Build a separate M1P APK remotely with the existing ModFramework."""
-import os
 import argparse
 import hashlib
 import json
@@ -8,7 +7,10 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+from armport.remote_builder import RemoteBuilder
 
 from elftools.elf.elffile import ELFFile
 
@@ -105,16 +107,17 @@ def prepare(run, baseline, framework, binaries):
 
 def build(run, baseline):
     if shutil.disk_usage(run).free < 2 * 1024**3: raise ValueError('M1P_WORKSPACE_RESERVE_REQUIRED')
-    ssh = ['ssh','-i','/root/.ssh/id_dropbear','-p','2222','-o','BatchMode=yes',os.environ['ARMPORT_WORKER_HOST']]
+    builder = RemoteBuilder.from_env()
     q = shlex.quote
     reporter = ProgressReporter(script_name='M1P / SR-M1')
     def remote(command):
-        return subprocess.run([*ssh, command], check=True, capture_output=True, text=True).stdout
+        return builder.run(command).decode()
     remote('mkdir -p '+q(REMOTE))
-    tar = subprocess.Popen(['tar','-C',str(run/'variant-input'),'-cf','-','.'], stdout=subprocess.PIPE)
-    uploaded = subprocess.run([*ssh,'cd '+q(REMOTE)+' && tar -xf -'],stdin=tar.stdout,capture_output=True)
-    tar.stdout.close()
-    if tar.wait() or uploaded.returncode: raise ValueError('M1P_SOURCE_TRANSFER_FAILED')
+    with tempfile.TemporaryFile() as archive:
+        subprocess.run(['tar', '-C', str(run/'variant-input'), '-cf', '-', '.'],
+                       stdout=archive, check=True)
+        archive.seek(0)
+        builder.run('cd '+q(REMOTE)+' && tar -xf -', stdin=archive)
     source_apk = CANONICAL + '/mbwarband-x18-o2-product.apk'
     output_apk = CANONICAL + '/mbwarband-x18-o2-m1p-hooks-' + run.name + '.apk'
     script = f'''set -eu
@@ -160,11 +163,10 @@ echo M1P_REMOTE_BUILD_PASS
     reporter.report(phase='compile existing framework and ABI adapter',progress=0)
     with (run/'remote-build.log').open('w') as log:
         compile_script, package_script = script.split('# M1P_LOCAL_DEX_AUDIT_BOUNDARY\n')
-        subprocess.run([*ssh,compile_script],stdout=log,stderr=subprocess.STDOUT,check=True)
+        builder.execute(compile_script,stdout=log,stderr=subprocess.STDOUT,check=True)
         # Read only the bounded DEX output here; the remote build image has no
         # Python, and its native SDK dexdump cannot run in this AArch64 container.
-        dex = subprocess.run([*ssh,'cat '+q(REMOTE+'/dex/classes.dex')],
-                             capture_output=True,check=True).stdout
+        dex = builder.run('cat '+q(REMOTE+'/dex/classes.dex'))
         required = {'com/taleworlds/mbwarband/m1p/MBNativeActivity',
                     'com/bytedance/shadowhook/ShadowHook',
                     'com/bytedance/android/bytehook/ByteHook'}
@@ -172,7 +174,7 @@ echo M1P_REMOTE_BUILD_PASS
             raise ValueError('M1P_OFFICIAL_JAVA_APIS_MISSING')
         log.write('JNI DEX audit=PASS required_classes=3\n'); log.flush()
         package_script = 'set -eu\ncd '+q(REMOTE)+'\nandroid=/opt/android-sdk/platforms/android-35/android.jar\n'+package_script
-        subprocess.run([*ssh,package_script],stdout=log,stderr=subprocess.STDOUT,check=True)
+        builder.execute(package_script,stdout=log,stderr=subprocess.STDOUT,check=True)
     plan = json.loads((run/'plan.json').read_text())
     boundaries = {}
     for name in ['libMBExpMobile.so','libfmodex.so','libshadowhook.so','libshadowhook_nothing.so','libbytehook.so','libsr_m1p.so']:
@@ -195,7 +197,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action',choices=['prepare','build'])
     parser.add_argument('--run',type=Path,required=True)
-    parser.add_argument('--baseline',type=Path,default=REPO/'armport-workspace/runs/sr-live-o2-20261008-v1')
+    parser.add_argument('--baseline',type=Path,required=True)
     parser.add_argument('--framework',type=Path,default=Path('/workspace/android-mod-starter'))
     parser.add_argument('--binaries',type=Path,default=REPO/'armport-workspace/tmp/live-m1p')
     args=parser.parse_args()

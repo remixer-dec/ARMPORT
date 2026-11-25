@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import io
-import os
 import shlex
 import tarfile
 from pathlib import Path
@@ -13,9 +12,9 @@ from elftools.elf.elffile import ELFFile
 
 from armport.errors import InputError
 from armport.io import write_json
+from armport.remote_builder import RemoteBuilder
 from armport.sr_image import SrGuestImageSpec, _relocations
 from armport.workflow_progress import WorkflowProgress
-from sr_support_build import Remote
 
 SOURCE = Path(__file__).resolve().parents[1] / "native/sr_guest_stdcpp"
 FILES = ("__cxa_guard.cpp", "__cxa_pure_virtual.cpp", "private/bionic_futex.h",
@@ -58,15 +57,16 @@ def audit(path: Path) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('-o', '--output-dir', type=Path, required=True)
-    parser.add_argument('--remote-host', default=os.environ.get("ARMPORT_WORKER_HOST"))
-    parser.add_argument('--remote-port', type=int, default=int(os.environ.get('ARMPORT_WORKER_PORT', '2222')))
-    parser.add_argument('--ssh-key', type=Path, default=Path.home() / '.ssh/id_dropbear')
+    parser.add_argument('--remote-host')
+    parser.add_argument('--remote-port', type=int)
+    parser.add_argument('--ssh-key', type=Path)
     args = parser.parse_args()
     output = args.output_dir.resolve()
     if output.exists() and any(output.iterdir()):
         parser.error('output namespace must be empty')
     output.mkdir(parents=True, exist_ok=True)
-    remote = Remote(args.remote_host, args.remote_port, args.ssh_key)
+    remote = RemoteBuilder.from_env(host=args.remote_host, port=args.remote_port,
+                                    key=args.ssh_key, error_code="SR_GUEST_STDCPP_REMOTE")
     workflow = WorkflowProgress(output / 'progress.json', campaign='sr-guest-stdcpp-build',
                                 stages=('remote-build', 'audit'))
     with workflow.stage('remote-build'):
