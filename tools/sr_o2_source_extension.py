@@ -20,7 +20,7 @@ import time
 from armport.errors import InputError
 from armport.io import read_json, read_jsonl, stable_digest, write_json, write_jsonl
 from armport.progress_reporting import ProgressReporter
-from armport.sr_contract import get_sr_contract
+from armport.sr_product import LEGACY_PROFILE, load_product_profile, product_image_ranges
 from armport.sr_qualify import (SrOracleHttpClient, SrQualificationCase,
     SrQualificationRun, build_form_ledger, publish_qualification_run,
     qualify_with_oracle_client)
@@ -53,19 +53,22 @@ def restore(row):
     return SrQualificationCase(template_instance=TemplateInstance(**instance), **row)
 
 
-def source_link_pc(library, guest_pc):
+def source_link_pc(library, guest_pc, *, image_ranges=None):
     """Worklists use relocated guest PCs; original ELFs use link addresses."""
-    images = get_sr_contract()['window']['guest_images']
-    image = next((i for i in images if i['name'] == library), None)
-    if image is None or not image['base'] <= guest_pc < image['reserved_end']:
+    if image_ranges is None:
+        image_ranges = product_image_ranges(load_product_profile())
+    bounds = image_ranges.get(library)
+    if bounds is None or not bounds[0] <= guest_pc < bounds[1]:
         raise InputError('SR_O2_EXTENSION: guest PC outside declared source window')
-    return guest_pc - image['base']
+    return guest_pc - bounds[0]
 
 
 def freeze(config_path, worklist_path, census_path, output):
     if output.exists():
         raise InputError('SR_O2_EXTENSION: fresh plan namespace required')
     config = read_json(config_path)
+    image_ranges = product_image_ranges(
+        load_product_profile(Path(config.get('product_profile') or LEGACY_PROFILE)))
     before = build_integer_qualification_plan([Path(p) for p in config['censuses']],
         baseline_censuses=[Path(p) for p in config['baseline_censuses']])
     existing = {(c.template_instance.library, c.template_instance.isa,
@@ -100,10 +103,11 @@ def freeze(config_path, worklist_path, census_path, output):
             # encoding. Qualify the declared library's independent exemplar.
             # pc_context=0 above excludes PC-dependent instance contracts.
             link_pc = source[1]['exemplar_pcs'][0]
-            window = next(i for i in get_sr_contract()['window']['guest_images']
-                          if i['name'] == library)
-            pc = window['base'] + link_pc
-            link_pc = source_link_pc(library, pc)
+            bounds = image_ranges.get(library)
+            if bounds is None:
+                raise InputError('SR_O2_EXTENSION: library absent from product image ranges')
+            pc = bounds[0] + link_pc
+            link_pc = source_link_pc(library, pc, image_ranges=image_ranges)
             if images[library].page(link_pc & ~4095)[link_pc & 4095:(link_pc & 4095)+4] != inst.encoding:
                 raise InputError('SR_O2_EXTENSION: independent ELF bytes disagree')
             case = SrQualificationCase(ordinal, pc,

@@ -10,6 +10,7 @@ import heapq
 import os
 from pathlib import Path
 
+from armport.sr_range_optimizer import read_range_optimizer_report
 from armport.errors import InputError
 from armport.io import read_json, read_jsonl, sha256_file, stable_digest, write_gzip_jsonl, write_json
 from armport.progress_reporting import ProgressReporter
@@ -59,7 +60,7 @@ def validate_emitted_template(row, qualified, instance, summary, version):
     if (row.get('vfp_alignment')!='host' or alignment.get('policy')!='host'
             or alignment.get('contract')!=VFP_ALIGNMENT_CONTRACT
             or alignment.get('qualification')!='REQUIRED'
-            or summary.get('peephole',{}).get('version')!=version):
+            or read_range_optimizer_report(summary, {}).get('version')!=version):
         raise InputError('SR_SOURCE_F_CLOSURE: current product encoding differs from qualification')
     context=TemplateContext.create(row['guest_pc'],guest_pc=row['guest_pc'])
     decoded=decode_instance(instance,row['guest_pc'])
@@ -77,7 +78,7 @@ def source_product_policy(summaries):
     predates optimizer metadata. Its accepted bytes remain evidence, but cannot
     choose the template policy for newly recovered source instructions.
     """
-    versions={row.get('peephole',{}).get('version') for row in summaries.values()}
+    versions={read_range_optimizer_report(row, {}).get('version') for row in summaries.values()}
     if (not summaries or any(row.get('decision')!='PASS' for row in summaries.values())
             or len(versions)!=1 or not versions <= {None,'v1','v2'}):
         raise InputError('SR_SOURCE_F_CLOSURE: consistent accepted product policy required')
@@ -162,7 +163,7 @@ def publish(config, supplement, emission, baseline, output, source_evidence=()):
         exact_pc=dict(numerator=len(added),denominator=len(added)),
         artifacts=dict(exact_pc_sha256=sha256_file(target),form_ledger_id=base['artifacts']['form_ledger_id']),
         f_tier_exact_pcs=base['f_tier_exact_pcs']+len(added),
-        peephole_version=version,
+        range_optimizer_version=version,
         source_evidence=[*base.get('source_evidence',()),*source_evidence],
         proved_literal_alignment_pcs=alignment_pcs,
         source_contracts=len(evidence),function_exact_pc_promotion=0)

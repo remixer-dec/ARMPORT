@@ -11,12 +11,13 @@ from collections import Counter
 import copy
 from pathlib import Path
 
+from armport.sr_range_optimizer import read_range_optimizer_report
 from armport.errors import InputError
 from armport.extract import _a32_immediate_control_target, _thumb_immediate_control_target
 from armport.io import read_json, read_jsonl, write_json, write_jsonl
 from armport.sr_contract import get_sr_contract
 from armport.sr_function import (EmitLibrary, _Resolver, _FunctionEmitter,
-    _assemble_all, _attach_host_ranges, _strip_instruction_map_sections,
+    _assemble_all, _attach_host_ranges, _strip_map_objects,
     _write_jsonl_gz, _coverage_gate, _range_optimizer_summary,
     attach_landing_pads, entry_symbol, continuation_symbol,
     load_library_functions, load_census_instances, build_function_table, pad_records, product_registry,
@@ -157,7 +158,7 @@ def main():
     snapshot=({k:set(v) for k,v in resolver.extra_entries.items()},{k:set(v) for k,v in resolver.continuations.items()})
     for ordinal in sorted(selected):
         item=_FunctionEmitter(resolver,functions[ordinal],census,registry,contract,
-            range_optimizer_version=baseline_summary.get('peephole', {}).get('version', 'v1'),
+            range_optimizer_version=read_range_optimizer_report(baseline_summary, {}).get('version', 'v1'),
             engine_lowering_version=baseline_summary.get('engine_lowering', {}).get('version'),
             fp_status_liveness=bool(baseline_summary.get('fp_status_liveness')),
             fp_status_unobserved=baseline_summary.get('fp_status_liveness', {}).get('contract') == 'fpscr-cumulative-status-unobserved-v1',
@@ -167,10 +168,11 @@ def main():
     if snapshot!=({k:set(v) for k,v in resolver.extra_entries.items()},{k:set(v) for k,v in resolver.continuations.items()}):
         raise InputError('SR_ENTRY_DELTA: entry fixpoint changed during emission')
     phase(f'assemble {len(sources)} owners', 60)
-    assembly=_assemble_all(sources,assembler='aarch64-linux-gnu-as',workers=args.workers)
+    assembly=_assemble_all(sources,assembler='aarch64-linux-gnu-as',workers=args.workers,keep_map=False)
     if assembly['failures']:
         raise InputError('SR_ENTRY_DELTA: assembly failed')
-    _attach_host_ranges(directory,fresh);_strip_instruction_map_sections(directory)
+    _attach_host_ranges(directory, fresh, object_maps=assembly.pop('object_maps'))
+    _strip_map_objects(assembly['unstripped'], workers=args.workers)
     selected_ids={functions[i].function_id for i in selected}
     retained=[r for r in old_map if r['function'] not in selected_ids]
     rows=retained+fresh
@@ -215,12 +217,12 @@ def main():
         changed_owner_exact_pcs=len({r['guest_pc'] for r in fresh}),accepted_exact_pcs=0,
         transfers=dict(Counter(r.get('transfer','') for r in rows)))
     rebind_row_summary(summary,rows)
-    version=baseline_summary.get('peephole',{}).get('version','v1')
-    summary['peephole']=_range_optimizer_summary(rows,version)
+    version=read_range_optimizer_report(baseline_summary, {}).get('version','v1')
+    summary['range_optimizer']=_range_optimizer_summary(rows,version)
     summary['patchability'] = dict(policy='complete-source-owner-without-image-folding-v1',
                                   spans=[list(row) for row in library.patchable_spans],
                                   owner_count=len(selected))
-    if summary['peephole']['top_five_gate']['decision']!='PASS':
+    if summary['range_optimizer']['top_five_gate']['decision']!='PASS':
         summary['decision']='FAIL'
         write_json(args.output/'emit-summary.json',summary)
         raise InputError('SR_ENTRY_DELTA: peephole gate failed')

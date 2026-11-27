@@ -9,14 +9,12 @@ import sys
 from pathlib import Path
 
 from armport.progress_reporting import ProgressReporter
-from armport.sr_contract import get_sr_contract
 from armport.sr_function import EmitLibrary
 from armport.sr_verify_struct import STRUCTURAL_CACHE_SPAN, verify_structural_library
-from armport.sr_product import load_product_profile, product_image_bases
+from armport.sr_product import LEGACY_PROFILE, load_product_profile, product_image_bases
 from armport.sr_static_stage_cache import StaticStageCache, STRUCTURAL_FILES, structural_inputs
 
 
-DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 
 
 def main() -> int:
@@ -29,12 +27,12 @@ def main() -> int:
     parser.add_argument("--emit-library", type=Path, required=True)
     parser.add_argument("--f-tier", type=Path)
     parser.add_argument("--product-profile", type=Path,
-                        help="explicit image bases; omitted uses the Warband contract")
+                        help="explicit image bases; omitted uses the bundled product profile")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
     parser.add_argument(
         "--progress-server",
-        default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER),
+        default=None,
     )
     parser.add_argument(
         "--remote-progress", action=argparse.BooleanOptionalAction, default=True,
@@ -42,23 +40,16 @@ def main() -> int:
     args = parser.parse_args()
     if args.workers < 1:
         parser.error('--workers must be positive')
-    if args.product_profile is not None:
-        bases = product_image_bases(load_product_profile(args.product_profile))
-    else:
-        bases = {
-            item["name"]: int(item["base"])
-            for item in get_sr_contract()["window"]["guest_images"]
-        }
-    if "sr_guest_support" in bases:
-        bases["libsr_guest_support.so"] = bases["sr_guest_support"]
+    bases = product_image_bases(load_product_profile(args.product_profile or LEGACY_PROFILE))
     if args.library not in bases:
-        parser.error("library has no contract guest base")
+        parser.error("library has no product guest base")
     reporter = ProgressReporter(
         script_name="sr-structural-verify", server=args.progress_server,
     ) if args.remote_progress else None
     if reporter is not None:
         reporter.report(stage='sr-b2-structural', phase='bind persistent cache inputs', progress=0)
-    cache = StaticStageCache(stage='sr-b2-structural', parameters=dict(library=args.library),
+    cache = StaticStageCache(stage='sr-b2-structural',
+        parameters=dict(library=args.library, image_base=bases[args.library]),
         inputs=structural_inputs(args), script=Path(__file__), files=STRUCTURAL_FILES,
         summary='sr-b2-summary.json', decision='PASS')
     if reporter is not None:

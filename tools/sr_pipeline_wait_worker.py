@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Wait locally for a worker reconnect, then run the normal fail-fast pipeline."""
 import argparse
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,6 +10,7 @@ import urllib.error
 import urllib.request
 
 from armport.io import write_json
+from armport.locks import acquire_lock
 from armport.progress_reporting import ProgressReporter
 from armport.sr_pipeline import Pipeline
 
@@ -23,8 +23,10 @@ def main():
     if args.interval_seconds < 540:
         parser.error('worker checks must be at least nine minutes apart')
     pipeline=Pipeline(args.pipeline)
-    lock=(pipeline.directory/'worker-reconnect.lock').open('a')
-    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    try:
+        lock = acquire_lock(pipeline.directory / 'worker-reconnect.lock', blocking=False)
+    except BlockingIOError:
+        raise SystemExit('another wait-worker is running') from None
     if pipeline.supervisor_running():
         raise RuntimeError('pipeline supervisor is already running')
     endpoint=pipeline.definition['vars']['ENDPOINT'].rstrip('/')

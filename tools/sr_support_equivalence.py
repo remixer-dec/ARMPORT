@@ -36,7 +36,6 @@ from armport.sr_support import (
 
 
 DEFAULT_SEED = 0x5352_4331_0000_0001  # "SRC1"
-DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 
 
 def _image(value: str) -> tuple[str, Path]:
@@ -67,7 +66,7 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=1,
                         help="concurrent device jobs, bounded by the advertised limit")
     parser.add_argument("--progress-server",
-                        default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER))
+                        default=None)
     parser.add_argument("--remote-progress", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
 

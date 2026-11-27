@@ -69,7 +69,7 @@ def prepare(config, family):
         'decision': 'READY',
     }
     if version:
-        summary['peephole'] = {'version': version, 'evidence_policy': 'cache-only'}
+        summary['range_optimizer'] = {'version': version, 'evidence_policy': 'cache-only'}
     return plan, base, registry, bindings, extension, summary
 
 
@@ -163,7 +163,7 @@ def execute_delta(config, family, plan, base, registry, bindings, extension, out
                   fresh_instances=len(extension.fresh_cases),
                   carried_native_facts_are_cache_hits=False)
     if family != 'a8':
-        report['peephole'] = {'version': 'v1', 'evidence_policy': 'cache-only'}
+        report['range_optimizer'] = {'version': 'v1', 'evidence_policy': 'cache-only'}
     write_json(output/'qualification-summary.json', report)
     _validate_campaign(family, output, plan.cases, registry,
                        range_optimizer_version=None if family == 'a8' else 'v1')

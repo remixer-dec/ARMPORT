@@ -10,6 +10,8 @@ from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path
+
+from armport.remote_builder import RemoteBuilder
 import platform
 import re
 import shlex
@@ -46,8 +48,8 @@ def main():
     for name in ("sr_tls_probe.c", "sr_tls_cache_probe.c", "sr_tls_array_probe.c", "sr_tls29.c", "sr_tls_host_bench.c"):
         shutil.copyfile(SOURCE / name, source / name)
     shutil.copyfile(ROOT / "native/sr_runtime/sr_tls29.h", source / "sr_tls29.h")
-    ssh = ["ssh", "-i", args.ssh_key, "-p", args.remote_port, "-o", "BatchMode=yes", args.remote_host]
-    reporter = ProgressReporter(script_name="TLS host benchmark", server="http://192.168.64.1:8765")
+    builder = RemoteBuilder.from_env(host=args.remote_host, port=int(args.remote_port), key=Path(args.ssh_key))
+    reporter = ProgressReporter(script_name="TLS host benchmark", server=None)
     state = {"stage": "TLS benchmark", "phase": "probe construction"}
     stopped = threading.Event()
 
@@ -67,18 +69,23 @@ def main():
             raise RuntimeError(result.stderr.decode(errors="replace")[-2000:])
         return result.stdout
 
+    def remote(command, *, data=None):
+        script = shlex.join(command)
+        commands.append(shlex.join([*builder.command, script]))
+        return builder.run(script, stdin=data)
+
     try:
         # The non-Android builtins object calls glibc; Android's mutex/key ABI
         # must never be linked into the host harness.
         archive = TC + "/lib64/clang/14.0.0/lib/linux/libclang_rt.builtins-aarch64.a"
-        runtime = run([*ssh, shlex.join([TC + "/bin/llvm-ar", "p", archive, "emutls.c.o"])])
+        runtime = remote([TC + "/bin/llvm-ar", "p", archive, "emutls.c.o"])
         (output / "emutls-host.o").write_bytes(runtime)
-        compiler = run([*ssh, shlex.join([TC + "/bin/clang", "--version"])]).decode()
+        compiler = remote([TC + "/bin/clang", "--version"]).decode()
         for name, flag in (("emulated", "-femulated-tls"), ("native", "-fno-emulated-tls")):
             command = [TC + "/bin/clang", "--target=aarch64-linux-gnu", "-std=c11", "-O2",
                        "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror",
                        flag, "-x", "c", "-c", "-", "-o", "-"]
-            (output / (name + ".o")).write_bytes(run([*ssh, shlex.join(command)], data=(source / "sr_tls_probe.c").read_bytes()))
+            (output / (name + ".o")).write_bytes(remote(command, data=(source / "sr_tls_probe.c").read_bytes()))
         common = ["gcc", "-std=c11", "-O2", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror"]
         run([*common, "-c", str(source / "sr_tls_cache_probe.c"), "-o", str(output / "cache.o")])
         run([*common, "-c", str(source / "sr_tls_array_probe.c"), "-o", str(output / "array.o")])

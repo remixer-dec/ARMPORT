@@ -11,14 +11,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shlex
-import subprocess
 import sys
 import tarfile
 import tempfile
 from pathlib import Path
 
+from armport.remote_builder import RemoteBuilder
 from armport.errors import InputError
 from armport.io import read_json
 from armport.progress_reporting import ProgressReporter
@@ -35,7 +34,6 @@ SOURCES = ROOT / "native" / "sr_guest_support"
 SOURCE_FILES = (
     "shims.c", "aeabi_mem.S", "link_stubs.S", "sr_guest_support_abi.h", "build.sh",
 )
-DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 
 
 def _image(value: str) -> tuple[str, Path]:
@@ -43,27 +41,6 @@ def _image(value: str) -> tuple[str, Path]:
     if not separator or not name or not path:
         raise argparse.ArgumentTypeError("expected NAME:PATH")
     return name, Path(path)
-
-
-class Remote:
-    def __init__(self, host: str, port: int, key: Path):
-        if not key.is_file():
-            raise InputError(f"SR_SUPPORT_REMOTE: SSH key is unavailable: {key}")
-        self.command = ["ssh", "-i", str(key), "-p", str(port), "-o", "BatchMode=yes", host]
-
-    def run(self, script: str, *, stdin: bytes | None = None) -> bytes:
-        completed = subprocess.run(
-            [*self.command, script], input=stdin, capture_output=True, check=False,
-        )
-        if completed.returncode:
-            detail = next(
-                (line for line in completed.stderr.decode("utf-8", "replace").splitlines()
-                 if line.strip() and "dropbear" not in line and "Welcome" not in line
-                 and "BUILD_" not in line),
-                "remote command failed",
-            )
-            raise InputError(f"SR_SUPPORT_REMOTE: {detail.strip()[:240]}")
-        return completed.stdout
 
 
 def _source_tar(plan_dir: Path) -> bytes:
@@ -76,7 +53,7 @@ def _source_tar(plan_dir: Path) -> bytes:
         return buffer.read()
 
 
-def _remote_build(remote: Remote, remote_dir: str, plan_dir: Path, destination: Path) -> None:
+def _remote_build(remote: RemoteBuilder, remote_dir: str, plan_dir: Path, destination: Path) -> None:
     quoted = shlex.quote(remote_dir)
     remote.run(f"test ! -e {quoted} && mkdir -p {quoted} && tar -C {quoted} -xf -",
                stdin=_source_tar(plan_dir))
@@ -101,15 +78,14 @@ def main() -> int:
     parser.add_argument("--image", action="append", type=_image, required=True,
                         metavar="NAME:PATH", help="product guest image named as in the ledger")
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
-    parser.add_argument("--remote-host", default=os.environ.get("ARMPORT_WORKER_HOST"))
-    parser.add_argument("--remote-port", type=int, default=int(os.environ.get("ARMPORT_WORKER_PORT", "2222")))
-    parser.add_argument("--ssh-key", type=Path, default=Path(os.environ.get(
-        "ARMPORT_WORKER_SSH_KEY", str(Path.home() / ".ssh" / "id_dropbear"))))
+    parser.add_argument("--remote-host")
+    parser.add_argument("--remote-port", type=int)
+    parser.add_argument("--ssh-key", type=Path)
     parser.add_argument("--remote-root", default="/workspace/armport-sr-guest-support")
     parser.add_argument("--builds", type=int, default=2, choices=(1, 2),
                         help="independent remote builds; two prove byte identity")
     parser.add_argument("--progress-server",
-                        default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER))
+                        default=None)
     parser.add_argument("--remote-progress", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args()
 
@@ -135,7 +111,8 @@ def main() -> int:
         output.mkdir(parents=True, exist_ok=True)
         write_support_plan(requirements, output / "plan")
         progress("plan", 10.0)
-        remote = Remote(args.remote_host, args.remote_port, args.ssh_key)
+        remote = RemoteBuilder.from_env(host=args.remote_host, port=args.remote_port,
+                                        key=args.ssh_key, error_code="SR_SUPPORT_REMOTE")
         builds = []
         for index in range(1, args.builds + 1):
             destination = output / f"build-{index}"

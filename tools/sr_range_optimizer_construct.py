@@ -10,6 +10,7 @@ from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 
+from armport.sr_range_optimizer import read_range_optimizer_report
 from armport.errors import InputError
 from armport.io import read_json, read_jsonl, write_json
 from armport.progress_reporting import ProgressReporter
@@ -76,7 +77,7 @@ def main():
             range_optimizer_size_gate_required=library.name in config.get('size_gate_libraries',
                 [v['name'] for v in config['libraries']]))
         print('v2-emission='+summary['decision']+' library='+library.name+
-              ' exact_pcs='+str(summary['peephole']['promotion']['exact_pc_denominator']),flush=True)
+              ' exact_pcs='+str(read_range_optimizer_report(summary)['promotion']['exact_pc_denominator']),flush=True)
         return 0 if summary['decision']=='PASS' else 1
     status_path = root/config.get('status_output','construction-status-v1.json')
     if status_path.exists() or any((root/n).exists() for n in config['emissions']):
@@ -102,7 +103,7 @@ def main():
                             or prior_config['range_optimizer_version']!=config['range_optimizer_version']
                             or summary.get('decision')!='PASS' or summary['assembly'].get('failures')
                             or summary['assembly'].get('assembled')!=summary['functions']
-                            or summary.get('peephole',{}).get('version')!=config['range_optimizer_version']):
+                            or read_range_optimizer_report(summary, {}).get('version')!=config['range_optimizer_version']):
                         raise InputError('SR_O2_CONSTRUCT: reused complete emission/input binding differs')
                     shutil.copytree(prior,root/emission/library['name'],copy_function=os.link)
                     status.setdefault('reused_stages',[]).append(label)

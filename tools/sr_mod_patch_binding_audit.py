@@ -53,7 +53,7 @@ def embedded_map(path):
 
 def decode_map(blob):
     magic, version, run_count, length_count, long_count, owners = struct.unpack_from('<6I', blob)
-    if magic != 0x4d435253 or version not in (1, 2, 3, 4):
+    if magic != 0x4d435253 or version not in (1, 2, 3, 4, 5):
         raise ValueError('SUPPORTED_SRCM_REQUIRED')
     header = 32 if version >= 2 else 24
     thumb_count, cold_count = struct.unpack_from('<2I', blob, 24) if version >= 2 else (0, 0)
@@ -117,7 +117,7 @@ def inspect_binding(blob, loads, functions=()):
                 return data[at:at + size]
         raise ValueError('GUARD_NOT_FILE_BACKED')
 
-    issues, first_bad, guards, encodings = Counter(), None, set(), Counter()
+    issues, first_bad, guards, encodings = Counter(), None, {}, Counter()
     for entry in cold:
         guest, host = entry[:2]
         low, high, owner = locate(guest)
@@ -137,8 +137,20 @@ def inspect_binding(blob, loads, functions=()):
             continue
         guard, target = entry[-2:]
         if guard in guards:
+            if guards[guard] != (owner, target):
+                issues['guard_owner_or_target_mismatch'] += 1
             continue
-        guards.add(guard)
+        guards[guard] = owner, target
+        if version >= 5:
+            if guard != low or target != host:
+                issues['guard_entry_mismatch'] += 1
+            elif not 0 < target - guard < 1 << 27 or (target | guard) % 4:
+                issues['guard_range_rejected'] += 1
+            elif code_at(guard, 4) == b'\x1f\x20\x03\xd5':
+                encodings['patchable_nop'] += 1
+            else:
+                issues['guard_encoding_rejected'] += 1
+            continue
         if not 0 < target - guard < (1 << (27 if version >= 4 else 20)):
             issues['guard_range_rejected'] += 1
             continue

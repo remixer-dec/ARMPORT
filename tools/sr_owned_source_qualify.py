@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import traceback
 from armport.errors import InputError
 from armport.io import read_json, read_jsonl, write_json, write_jsonl, write_gzip_jsonl, stable_digest, sha256_file
 from armport.progress_reporting import ProgressReporter
@@ -61,6 +62,9 @@ def validate_request(request):
 def freeze(request_path,config_path,output):
     if output.exists():raise InputError('OWNED_SOURCE: fresh namespace required')
     request=read_json(request_path);wanted=validate_request(request);config=read_json(config_path)
+    if not isinstance(config.get('integer_extension_cases'), str) or not isinstance(config.get('sources'), dict):
+        raise InputError('OWNED_SOURCE: integer_extension_cases and sources are required')
+    prior = Path(config['integer_extension_cases'])
     # Freeze source additions after all original accepted cases. Never change historical admission.
     historical=list(qualification_census_records([Path(x) for x in config['censuses']],INTEGER_BINDINGS,
         reason_prefix='OWNED_SOURCE',baseline_censuses=[Path(x) for x in config['baseline_censuses']]))
@@ -117,7 +121,6 @@ def freeze(request_path,config_path,output):
         expected={k for k,r in wanted.items() if r['qualification_family']==family}
         if {key(c.template_instance) for c in new}!=expected:raise InputError('OWNED_SOURCE: canonical routing incomplete')
         if family=='a5':
-            prior=Path('armport-workspace/runs/sr-verify-o2-source-20261008-v3/plan/extension-cases.jsonl')
             last=max([c.instance_id for c in before.cases]+[x['instance_id'] for x in read_jsonl(prior)])
             new=[replace(c,instance_id=last+i,vector_seed=(0xA500000000000000+(last+i)*0x10001)&0xffffffffffffffff) for i,c in enumerate(new,1)]
         # Retain full established form representatives. New representatives keep 4096 vectors.
@@ -144,15 +147,14 @@ def freeze(request_path,config_path,output):
         body['contract_identity']=stable_digest(body);write_json(output/f'{family}-replay.json',body)
         write_gzip_jsonl(output/f'{family}-preserved-cases.jsonl.gz',[record(c) for c in before.cases])
         manifest['families'][family]=dict(requested_instances=len(new),exact_pcs=body['requested_exact_pcs'],instances=len(cases),vectors=body['vectors'],batches=len(shards),replay=str(output/f'{family}-replay.json'))
-    manifest['decision']='READY';write_json(output/'replay-plan.json',manifest);freeze_pages(output)
+    manifest['decision']='READY';write_json(output/'replay-plan.json',manifest);freeze_pages(output,config['sources'])
     print('freeze=READY encodings=%s exact_pc=%s families=%s'%(len(wanted),request['owned_exact_pcs'],{k:(v['instances'],v['vectors'],v['batches']) for k,v in manifest['families'].items()}))
 
 
 
-def freeze_pages(plan_dir):
+def freeze_pages(plan_dir, sources):
     """Complete the immutable replay boundary before any worker submission."""
     manifest=read_json(plan_dir/'replay-plan.json')
-    config=read_json(Path('armport-workspace/runs/sr-r2-x0-v3-20261006/qualification-extension-config.json'))
     from types import SimpleNamespace
     for family,entry in manifest['families'].items():
         path=Path(entry['replay']);body=read_json(path);identity=body.pop('contract_identity')
@@ -165,7 +167,9 @@ def freeze_pages(plan_dir):
             if family=='a5':pages=_integer_pages(shard)
             else:
                 bindings=FAMILIES[family][2]
-                image=_GuestImage(Path(config['sources'][library]),link_address_bias=bindings[library].link_address_bias)
+                if not isinstance(sources.get(library), str):
+                    raise InputError(f'OWNED_SOURCE: missing replay source for {library}')
+                image=_GuestImage(Path(sources[library]),link_address_bias=bindings[library].link_address_bias)
                 try:pages=_memory_pages(shard,image) if family=='a6' else control_pages(shard,control_plan,image)
                 finally:image.close()
             # Contents, addresses and permissions are part of the single batch contract.
@@ -174,38 +178,6 @@ def freeze_pages(plan_dir):
             batches.append(dict(path=str(page_path),pages=len(pages),contents_identity=stable_digest(read_json(page_path))))
         body['page_batches']=batches;body['contract_identity']=stable_digest(body);write_json(path,body)
     manifest['pages_frozen']=True;write_json(plan_dir/'replay-plan.json',manifest)
-
-
-def recover_serialized_freeze(rejected_dir,output):
-    """Rebind only a proved numeric-key serialization rejection before execution."""
-    if output.exists():raise InputError('OWNED_SOURCE: fresh recovery namespace required')
-    failure=read_json(rejected_dir/'failure.json')
-    if failure.get('failure')!='OWNED_SOURCE: preexecution contract differs':
-        raise InputError('OWNED_SOURCE: recovery is outside declared serialization defect')
-    manifest=read_json(rejected_dir/'replay-plan.json')
-    request=read_json(Path(manifest['request']));validate_request(request)
-    if manifest['request_identity']!=request['request_identity'] or manifest.get('pages_frozen'):
-        raise InputError('OWNED_SOURCE: recovery request or execution boundary differs')
-    repaired={};changed=[]
-    for family,entry in manifest['families'].items():
-        body=read_json(Path(entry['replay']));identity=body.pop('contract_identity')
-        if stable_digest(body)!=identity:
-            numeric=dict(body)
-            numeric['shapes']={int(k):v for k,v in body['shapes'].items()}
-            numeric['extra_pages']={int(k):v for k,v in body['extra_pages'].items()}
-            if stable_digest(numeric)!=identity:
-                raise InputError('OWNED_SOURCE: rejected contract has changes beyond key serialization')
-            changed.append(family)
-        body.pop('page_batches',None);repaired[family]=body
-    if changed!=['a8']:raise InputError('OWNED_SOURCE: unexpected serialization rejection set')
-    output.mkdir(parents=True)
-    for path in rejected_dir.glob('*.jsonl.gz'):os.link(path,output/path.name)
-    for family,body in repaired.items():
-        path=output/f'{family}-replay.json';body['contract_identity']=stable_digest(body);write_json(path,body)
-        manifest['families'][family]['replay']=str(path)
-    manifest['serialization_recovery']=dict(rejected_plan=str(rejected_dir),scope='numeric map-key serialization only; case and batch records unchanged')
-    write_json(output/'replay-plan.json',manifest);freeze_pages(output)
-    print(f"freeze=READY encodings={manifest['requested_encodings']} exact_pc={manifest['requested_exact_pcs']} recovered=a8-key-serialization")
 
 
 def execute(plan_dir,endpoint,output,state):
@@ -357,6 +329,7 @@ def main():
         if args.command=='plan':freeze(args.request,args.config,args.output);status=0
         else:status=execute(args.plan,args.endpoint,args.output,state)
     except Exception as error:
+        traceback.print_exc()
         args.output.mkdir(parents=True,exist_ok=True);write_json(args.output/'failure.json',dict(decision='STOP',gate=args.command,failure=str(error),promotion_exact_pc=0));print('STOP '+str(error));status=1
     finally:stop.set();thread.join();state['phase']='PASS' if locals().get('status')==0 else 'STOP';reporter.report(state)
     return status

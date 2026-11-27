@@ -9,9 +9,10 @@ import argparse
 from collections import Counter
 import json
 from pathlib import Path
+
+from armport.remote_builder import RemoteBuilder
 import shlex
 import struct
-import subprocess
 
 from elftools.elf.elffile import ELFFile
 
@@ -69,8 +70,9 @@ def remote(args):
         "case \"$path\" in *.so) " + q(READELF) + " -x .note.android.ident \"$path\" 2>/dev/null | awk '$1 ~ /^0x/ {print \"NOTE\",$2,$3,$4,$5}' ;; esac",
         "done",
     ])
-    result = subprocess.run(["ssh", "-i", args.ssh_key, "-p", args.remote_port, "-o", "BatchMode=yes",
-                             args.remote_host, script], capture_output=True, text=True, check=True)
+    result = RemoteBuilder.from_env(host=args.remote_host, port=int(args.remote_port),
+                                    key=Path(args.ssh_key)).execute(
+        script, capture_output=True, text=True, check=True)
     rows = []
     label, symbols, native, note, symbol_table, needs_helper = None, set(), False, bytearray(), False, False
 

@@ -13,8 +13,9 @@ import json
 import re
 import shlex
 import shutil
-import subprocess
 from pathlib import Path
+
+from armport.remote_builder import RemoteBuilder
 
 from armport.progress_reporting import ProgressReporter
 from sr_adb_mcp_pull import AdbMcp
@@ -31,18 +32,18 @@ def package(args):
         raise ValueError('SAFE_BUILD_ID_REQUIRED')
     if shutil.disk_usage(repo).free < 2*1024**3:
         raise ValueError('WORKSPACE_RESERVE_REQUIRED')
-    ssh = ['ssh','-i',str(args.ssh_key),'-p',str(args.port),'-o','BatchMode=yes',args.host]
+    builder = RemoteBuilder.from_env(host=args.host, port=args.port, key=args.ssh_key)
     remote_root = '/workspace/armport-sr-c5/o1-'+args.build_id.lower()+'-pair-package'
     handoff = '/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug'
     source = repo/'armport-workspace/tmp/live-o1'/('frontend-'+args.build_id+'.apk')
     source.parent.mkdir(parents=True,exist_ok=True)
     if source.exists() or (run/'pair-package-status.json').exists():
         raise ValueError('FRESH_PACKAGE_NAMESPACE_REQUIRED')
-    reporter = ProgressReporter(script_name='LIVE-O1-pair-package',server='http://192.168.64.1:8765')
+    reporter = ProgressReporter(script_name='LIVE-O1-pair-package',server=None)
     remote_created = False
 
     def remote(command, *, data=None):
-        result = subprocess.run([*ssh,command],input=data,capture_output=True)
+        result = builder.execute(command, input=data, capture_output=True)
         if result.returncode:
             lines = result.stderr.decode('utf-8','replace').splitlines()
             detail = next((s for s in reversed(lines) if 'digest' not in s.lower()),'remote packaging failed')
@@ -52,8 +53,7 @@ def package(args):
     def cleanup():
         source.unlink(missing_ok=True)
         if remote_created:
-            subprocess.run([*ssh,'rm -rf -- '+shlex.quote(remote_root)],
-                           capture_output=True,timeout=20)
+            builder.execute('rm -rf -- '+shlex.quote(remote_root), capture_output=True, timeout=20)
 
     atexit.register(cleanup)
     client = AdbMcp(args.config)
@@ -76,7 +76,7 @@ def package(args):
 
     def send(local,destination):
         with local.open('rb') as stream:
-            result = subprocess.run([*ssh,'cat > '+shlex.quote(destination)],stdin=stream,capture_output=True)
+            result = builder.execute('cat > '+shlex.quote(destination), stdin=stream, capture_output=True)
         if result.returncode:
             raise RuntimeError('binary packaging input transfer failed')
 
@@ -105,7 +105,7 @@ def package(args):
         if 'sr-e3-package=PASS' not in log or 'sr-apk-payload=PASS' not in log:
             raise ValueError('SIGNED_APK_PAYLOAD_ADMISSION_FAILED')
         (run/(mode+'-package-build.txt')).write_text(log+'\n')
-        boundary = candidate(apk,libs,args.build_id,ssh)
+        boundary = candidate(apk,libs,args.build_id,builder)
         boundary['configuration'] = mode
         (run/(mode+'-candidate-boundary.json')).write_text(json.dumps(boundary,indent=2)+'\n')
         rows.append(dict(configuration=mode,apk_remote_path=apk,apk_bytes=boundary['apk_bytes'],

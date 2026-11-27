@@ -17,9 +17,10 @@ from armport.errors import InputError
 from armport.io import read_jsonl, write_json
 from armport.sr_activity_startup import product_activity_startup
 from armport.sr_guest_optimizations import fp_status_product
-from armport.sr_hook import build_hook_map
-from armport.sr_mod_imports import product_import_calls
-from armport.sr_module import _tree_identity, _validate_emit_dir, _partial_link, load_product_module_inputs
+from armport.sr_hook import build_hook_map, hook_entries
+from armport.sr_mod_imports import product_import_calls, product_import_inputs, source_imports
+from armport.io import tree_identity
+from armport.sr_module import _validate_emit_dir, _partial_link, load_product_module_inputs
 from armport.sr_product import safe_library_name
 from armport.sr_symbolizer import _rebase_records_to_linked_image
 from armport.sr_verify_fn import load_function_candidates
@@ -30,6 +31,41 @@ from sr_mod_launcher_build import binding_header
 
 SCHEMA = 'armport_sr_qualified_translation_release_v1'
 BINDINGS = ('sr-mod-product-binding.h', 'sr_mod_code_map.S', 'sr-product-code-map.bin')
+GAME_LIBRARY = 'libMBExpMobile.so'
+
+
+def release_configuration(path):
+    inputs = load_product_module_inputs(path)
+    game = inputs.images.get(GAME_LIBRARY)
+    if game is None:
+        raise InputError(f"QUALIFIED_TRANSLATION: product does not bind {GAME_LIBRARY}")
+    # The lifecycle and import readers use the flat compatibility view.
+    return dict(mb_source=str(game['source']), prelink_dir=str(inputs.prelink_dir),
+                boundary_ledger=str(inputs.boundary_ledger), thunk_kit=str(inputs.thunk_kit)), inputs
+
+
+def guest_regions(config, entries):
+    image = json.loads((Path(config['prelink_dir']) / f'{GAME_LIBRARY}.srimg.json').read_text())
+    regions = [dict(offset=r['rva'], size=r['memsz'], writable=bool(r['flags'] & 2))
+               for r in image['segments'] if r['flags'] & 4]
+    if (not regions or image['rva_low'] != 0
+            or image['rva_high'] != max(r['offset'] + r['size'] for r in regions)
+            or {(r['guest'] & ~1) - r['arm32_offset'] for r in entries} != {image['guest_base']}):
+        raise InputError('QUALIFIED_TRANSLATION_GUEST_REGION_BINDING_DIFFERS')
+    return image, regions
+
+
+def precheck(module_config, output):
+    config, inputs = release_configuration(module_config)
+    emit = inputs.images[GAME_LIBRARY]['emit_dir']
+    entries = hook_entries(emit)
+    guest_regions(config, entries)
+    plts, binding = product_import_inputs(config)
+    imports = sum(1 for _ in source_imports(plts, **binding))
+    output.mkdir()
+    write_json(output / 'bindings-summary.json', dict(
+        decision='PASS', hook_entries=len(entries), source_imports=imports))
+    print(f'translation_release_precheck=PASS entries={len(entries)} imports={imports}')
 
 
 def validate_fresh_execution(summary):
@@ -44,15 +80,7 @@ def validate_fresh_execution(summary):
 
 def validate_qualification(record):
     """Recompute the canonical exact-PC gate, including independent replay."""
-    config_path = Path(record['module_config'])
-    config = json.loads(config_path.read_text())
-    inputs = load_product_module_inputs(config_path)
-    # Lifecycle/import proofs use the legacy flat view. Resolve both config
-    # versions through the canonical image loader before supplying that view.
-    config.update(mb_source=str(inputs.images['libMBExpMobile.so']['source']),
-                  prelink_dir=str(inputs.prelink_dir),
-                  boundary_ledger=str(inputs.boundary_ledger),
-                  thunk_kit=str(inputs.thunk_kit))
+    config, inputs = release_configuration(Path(record['module_config']))
     gate = json.loads(Path(record['qualification_gate']).read_text())
     if (gate.get('decision') != 'PASS' or gate.get('scope') != 'affected_functions'
             or gate.get('fresh_replay') != 'PASS'
@@ -121,7 +149,7 @@ def validate_qualification(record):
     kit = Path(record['launcher_kit'])
     manifest = json.loads((kit/'manifest.json').read_text())
     if (manifest.get('artifact_identity') != record['launcher_kit_identity']
-            or manifest['artifact_identity'] != _tree_identity(kit, exclude=('manifest.json',))
+            or manifest['artifact_identity'] != tree_identity(kit, exclude=('manifest.json',))
             or manifest['build_id'] != inputs.build_id
             or inputs.build_id != record['build_id']):
         raise ValueError('QUALIFIED_TRANSLATION_KIT_BINDING_DIFFERS')
@@ -157,15 +185,12 @@ def prepare(module_config, qualification_gate, libraries, kit, linked, output):
         raise ValueError('QUALIFIED_TRANSLATION_NATIVE_OWNER_SET_DIFFERS')
     hook_map = build_hook_map(inputs.images['libMBExpMobile.so']['emit_dir'],
         linked/'libMBExpMobile.so', build_id=inputs.build_id)
-    image = json.loads((Path(config['prelink_dir'])/'libMBExpMobile.so.srimg.json').read_text())
-    regions = [dict(offset=r['rva'], size=r['memsz'], writable=bool(r['flags'] & 2))
-               for r in image['segments'] if r['flags'] & 4]
-    if (image['rva_low'] != 0 or image['rva_high'] != max(r['offset']+r['size'] for r in regions)
-            or {(r['guest'] & ~1)-r['arm32_offset'] for r in hook_map['map']} != {image['guest_base']}):
-        raise ValueError('QUALIFIED_TRANSLATION_GUEST_REGION_BINDING_DIFFERS')
+    image, regions = guest_regions(config, hook_map['map'])
     imports = product_import_calls(config, linked)
+    startup = product_activity_startup(Path(config['mb_source']),
+        Path(config['prelink_dir']) / 'libMBExpMobile.so.srimg', hook_map)
     header = binding_header(dict(hook_map_entries=len(hook_map['map']), guest_image_regions=regions),
-        hook_map, imports, product_activity_startup(config, hook_map)).encode()
+        hook_map, imports, startup).encode()
     # Derive instruction coordinates from the same qualified emission and
     # linked image as the entry/import maps, never a separately supplied map.
     fields = ('symbol', 'function', 'rva', 'guest_pc', 'isa', 'size', 'host_start', 'host_end',
@@ -223,14 +248,29 @@ def load_release(path):
     return record, files
 
 
-if __name__ == '__main__':
+def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    for name in ('module-config','qualification-gate','kit','linked','output'):
-        parser.add_argument('--'+name, type=Path, required=True)
-    parser.add_argument('--library', action='append', required=True, metavar='NAME:PACKETS:EMIT')
+    parser.add_argument('--dry-run', action='store_true')
+    for name in ('module-config', 'output', 'qualification-gate', 'kit', 'linked'):
+        parser.add_argument('--'+name, type=Path, required=name in {'module-config', 'output'})
+    parser.add_argument('--library', action='append', default=[], metavar='NAME:PACKETS:EMIT')
     args=parser.parse_args()
-    libraries=[]
-    for raw in args.library:
-        name, packets, emit=raw.split(':',2)
-        libraries.append(dict(name=name, packets=str(Path(packets).resolve()), emit=str(Path(emit).resolve())))
-    prepare(args.module_config,args.qualification_gate,libraries,args.kit,args.linked,args.output)
+    try:
+        if args.dry_run:
+            precheck(args.module_config, args.output)
+            return
+        if not (args.qualification_gate and args.kit and args.linked and args.library):
+            parser.error('release requires --qualification-gate, --kit, --linked and --library')
+        libraries = []
+        for raw in args.library:
+            name, packets, emit = raw.split(':', 2)
+            libraries.append(dict(name=name, packets=str(Path(packets).resolve()), emit=str(Path(emit).resolve())))
+        prepare(args.module_config, args.qualification_gate, libraries, args.kit, args.linked, args.output)
+    except KeyError as error:
+        raise InputError(f'QUALIFIED_TRANSLATION: missing required binding {error.args[0]!r}') from error
+    except (OSError, ValueError) as error:
+        raise InputError(f'QUALIFIED_TRANSLATION: {error}') from error
+
+
+if __name__ == '__main__':
+    main()

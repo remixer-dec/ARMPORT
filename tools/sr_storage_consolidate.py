@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import closing
 import hashlib
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 import time
 import uuid
@@ -173,7 +175,45 @@ def merge_function_cache(source: Path, destination: Path, *, apply: bool) -> Cou
     return result
 
 
-def deduplicate(roots: list[Path], *, apply: bool, minimum_bytes: int = 4096) -> Counter:
+def _inode_key(metadata):
+    # Text preserves full unsigned filesystem identifiers on host mounts.
+    return ":".join(map(str, metadata))
+
+
+def _artifact_key(path, metadata, index, result):
+    if index is not None:
+        row = index.execute("SELECT digest FROM inode WHERE stamp=?", (_inode_key(metadata),)).fetchone()
+        if row is not None:
+            result['index_hits'] += 1
+            return row[0]
+    digest = hashlib.sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024*1024), b''):
+            digest.update(chunk)
+    if stamp(path) != metadata:
+        result['changed_files'] += 1
+        return None
+    key = digest.digest()
+    if index is not None:
+        index.execute("INSERT OR REPLACE INTO inode VALUES (?, ?)", (_inode_key(metadata), key))
+    result['hashed_files'] += 1
+    return key
+
+
+def deduplicate(roots: list[Path], *, apply: bool, minimum_bytes: int = 4096,
+                index_path: Path | None = None) -> Counter:
+    if index_path is None:
+        return _deduplicate(roots, apply=apply, minimum_bytes=minimum_bytes, index=None)
+    from armport.locks import acquire_lock
+
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    with acquire_lock(index_path.with_suffix(".lock")), closing(sqlite3.connect(index_path)) as index:
+        with index:
+            index.execute("CREATE TABLE IF NOT EXISTS inode (stamp TEXT PRIMARY KEY, digest BLOB NOT NULL)")
+            return _deduplicate(roots, apply=apply, minimum_bytes=minimum_bytes, index=index)
+
+
+def _deduplicate(roots, *, apply, minimum_bytes, index):
     roots = [root.resolve(strict=True) for root in roots]
     if any(a == b or a in b.parents or b in a.parents
            for i, a in enumerate(roots) for b in roots[i+1:]):
@@ -203,15 +243,9 @@ def deduplicate(roots: list[Path], *, apply: bool, minimum_bytes: int = 4096) ->
                 result['already_shared_files'] += 1
                 continue
             hashed_inodes.add(before[:2])
-            digest = hashlib.sha256()
-            with path.open('rb') as stream:
-                for chunk in iter(lambda: stream.read(1024*1024), b''):
-                    digest.update(chunk)
-            if stamp(path) != before:
-                # A frozen root should not change; leave the file unshared.
-                result['changed_files'] += 1
+            key = _artifact_key(path, before, index, result)
+            if key is None:
                 continue
-            key = digest.digest()
             source = contents.get(key)
             if source is None:
                 contents[key] = path
@@ -230,6 +264,9 @@ def deduplicate(roots: list[Path], *, apply: bool, minimum_bytes: int = 4096) ->
                 try:
                     result['released_bytes'] += share_bytes(source, path)
                     result['shared_files'] += 1
+                    if index is not None:
+                        index.execute("INSERT OR REPLACE INTO inode VALUES (?, ?)",
+                                      (_inode_key(stamp(source)), key))
                 except ValueError as error:
                     if str(error) == 'STORAGE_LINK_UNAVAILABLE':
                         result['hardlink_unavailable_files'] += 1
@@ -252,6 +289,7 @@ def main() -> int:
     # Per-function objects are mostly below one 4 KiB block yet each still
     # allocates one; frozen emission trees can share them too.
     parser.add_argument('--minimum-bytes', type=int, default=4096)
+    parser.add_argument('--index', type=Path)
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args()
     if bool(args.merge_function_cache) != bool(args.function_cache):
@@ -262,7 +300,8 @@ def main() -> int:
     if args.frozen_root:
         if args.minimum_bytes < 1:
             parser.error('--minimum-bytes must be positive')
-        result = deduplicate(args.frozen_root, apply=args.apply, minimum_bytes=args.minimum_bytes)
+        result = deduplicate(args.frozen_root, apply=args.apply, minimum_bytes=args.minimum_bytes,
+                             index_path=args.index)
         print('artifact-deduplication', ' '.join(f'{k}={v}' for k,v in sorted(result.items())))
     return 0
 

@@ -72,7 +72,7 @@ def benchmark(output, probes, rounds, passes):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--probes', type=Path, default=ROOT/'armport-workspace/runs/sr-tls-host-20261023-v4')
+    parser.add_argument('--probes', type=Path, required=True)
     parser.add_argument('--rounds', type=int, default=1000000)
     parser.add_argument('--passes', type=int, default=9)
     args = parser.parse_args()

@@ -6,16 +6,16 @@ first failed gate. Ordinary emitter defaults and prior run artifacts are
 unchanged. Use --prepare-only to inspect the exact configurations first.
 """
 import argparse
-import fcntl
 import os
 from pathlib import Path
-import subprocess
 import sys
 
 from armport.errors import InputError
 from armport.io import read_json, write_json
+from armport.locks import acquire_lock
 from armport.sr_guest_optimizations import OPTIMIZATIONS
-from armport.workflow_progress import WorkflowProgress
+from armport.sr_pipeline import Pipeline, supervise
+from armport.sr_qualification_source import require_translator_digest
 
 
 OPTIONS = dict(engine_lowering='region-v2', fp_status_liveness='auto', vfp_alignment='host')
@@ -41,18 +41,16 @@ def prepare(source, output, through, engine_intrinsics=None):
             raise InputError('SR_PERFORMANCE_PIPELINE: source-bound intrinsic input is missing')
         config['engine_intrinsics']=str(engine_intrinsics.resolve())
     output.mkdir(parents=True)
-    for name in ('construction-config.json', 'qualification-config.json'):
-        write_json(output/name, config)
+    write_json(output/'qualification-config.json', config)
+    (output/'construction-config.json').symlink_to('qualification-config.json')
     return config
 
 
 def acquire_run_lock(output):
     """Prevent two launchers from writing the same candidate at once."""
-    lock = (output/'.performance-pipeline.lock').open('a+')
     try:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock = acquire_lock(output / '.performance-pipeline.lock', blocking=False)
     except BlockingIOError as error:
-        lock.close()
         raise InputError('SR_PERFORMANCE_PIPELINE: this candidate already has an active runner') from error
     lock.seek(0)
     lock.truncate()
@@ -69,6 +67,7 @@ def completed_construction(output, config):
     state = read_json(status_path)
     if state.get('decision') != 'PASS':
         raise InputError('SR_PERFORMANCE_PIPELINE: construction is not PASS; preserve this evidence and use a fresh namespace')
+    require_translator_digest(state.get('translator_digest'))
     expected = {emission+'-'+row['name'] for emission in config['emissions']
                 for row in config['libraries']}
     expected.add('determinism-size')
@@ -80,6 +79,42 @@ def completed_construction(output, config):
             if not summary_path.is_file() or read_json(summary_path).get('decision') != 'PASS':
                 raise InputError('SR_PERFORMANCE_PIPELINE: a recorded construction output is missing or failed')
     return True
+
+
+def write_pipeline(output, through, subset_plan=None, *, construction_done=False):
+    control = output / 'supervisor'
+    tools = Path(__file__).resolve().parent
+
+    def stage(sid, script, config, gate, *args, after=()):
+        return dict(id=sid, family=sid, after=list(after),
+                    command=['{python}', str(tools/script), '--config', str(output/config), *args],
+                    gate={'json': [{'file': str(output/gate), 'field': 'decision', 'in': ['PASS']}]})
+
+    if subset_plan is None:
+        stages = [
+            stage('construction', 'sr_fp_status_batching_construct.py', 'construction-config.json',
+                  'construction-status.json'),
+            stage('qualification', 'sr_fp_status_qualify.py', 'qualification-config.json',
+                  'qualification-status.json', '--through', through, after=('construction',)),
+        ]
+    else:
+        stages = [stage('subset', 'sr_engine_subset_check.py', 'construction-config.json',
+                        'subset/subset-status.json', '--plan', str(subset_plan.resolve()),
+                        '--output', str(output/'subset'))]
+    definition = dict(schema='sr_pipeline_v1', id=control.name, repo=str(Path.cwd()),
+                      runs_root=str(control/'runs'), stages=stages, consolidate_storage=False)
+    config_path = control/'pipeline.json'
+    if config_path.exists():
+        existing = read_json(config_path)
+        current = existing.pop('imports', {})
+        if existing != definition:
+            raise InputError('SR_PERFORMANCE_PIPELINE: prepared pipeline scope differs')
+        if current:
+            definition['imports'] = current
+    elif construction_done and subset_plan is None:
+        definition['imports'] = {'construction': str(output)}
+    write_json(config_path, definition)
+    return control
 
 
 def main():
@@ -95,6 +130,7 @@ def main():
     parser.add_argument('--engine-intrinsics',type=Path,
                         help='predeclared source-bound helper/memory contracts')
     args = parser.parse_args()
+    args.output = args.output.resolve()
     if args.run_prepared:
         if args.prepare_only or args.config or args.engine_intrinsics:
             parser.error('--run-prepared uses only the existing configurations')
@@ -112,33 +148,19 @@ def main():
     scope='subset' if args.subset_plan is not None else args.through
     print('performance_pipeline=OPTED_IN engine=region-v2 fp_status=auto vfp_alignment=host scope='+scope,
           flush=True)
-    if args.prepare_only:
-        return 0
-    run_lock = acquire_run_lock(args.output)
-    drivers = (
-            ('sr_fp_status_batching_construct.py', 'construction-config.json', ()),
-            ('sr_fp_status_qualify.py', 'qualification-config.json', ('--through', args.through)))
-    if args.subset_plan is not None:
-        drivers = (('sr_engine_subset_check.py','construction-config.json',
-            ('--plan',str(args.subset_plan),'--output',str(args.output/'subset'))),)
-    workflow = WorkflowProgress(args.output/'pipeline-progress.json',
-        campaign='SR performance candidate', stages=tuple(row[0] for row in drivers),
-        completed=1 if construction_done and args.subset_plan is None else 0,
-        aggregate_progress=True)
-    try:
-        for driver, name, extra in drivers:
-            if driver == 'sr_fp_status_batching_construct.py' and construction_done:
-                print('performance_pipeline=RESUME completed=construction', flush=True)
-                continue
-            with workflow.stage(driver):
-                subprocess.run([sys.executable, str(Path(__file__).with_name(driver)),
-                    '--config', str(args.output/name), *extra], check=True)
-    except subprocess.CalledProcessError as error:
-        print('performance_pipeline=STOP gate='+driver, flush=True)
-        return error.returncode
-    finally:
-        run_lock.close()
-    return 0
+    with acquire_run_lock(args.output):
+        control = write_pipeline(args.output, args.through, args.subset_plan,
+                                 construction_done=construction_done)
+        if args.prepare_only:
+            return 0
+        status = supervise(control)
+        if status == 'complete':
+            return 0
+        for sid, row in Pipeline(control).load_state()['stages'].items():
+            if row['status'] == 'failed':
+                print(f'performance_pipeline=STOP gate={sid}', flush=True)
+                return row['attempts'][-1].get('exit_code') or 1
+        return 1
 
 
 if __name__ == '__main__':

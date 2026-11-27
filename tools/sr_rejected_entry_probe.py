@@ -9,7 +9,7 @@ from pathlib import Path
 
 from armport.errors import InputError
 from armport.extract import (
-    _arm_architecture_contract, _collect_address_relocations, _collect_plt_symbols,
+    _arm_architecture_contract, _collect_address_relocations, collect_plt_symbols,
     _collect_relocations, _collect_symbols, _decode_reachable, _executable_sections,
     _load_dependencies,
 )
@@ -76,7 +76,7 @@ def main():
                 entry['name'], entry['exported'], tuple(entry['seed_sources']), entry['kind']))
         symbol.alternate_entries = tuple(entries)
         _, _, mappings, names = _collect_symbols(elf, symbols_type)
-        known_names = {**names, **_collect_plt_symbols(elf, relocation_type, symbols_type)}
+        known_names = {**names, **collect_plt_symbols(elf, relocation_type, symbols_type)}
         reporter.report(phase='decode original exact extent and ISA', progress=50)
         decoded = _decode_reachable(elf=elf, symbol=symbol,
             mappings=mappings.get(symbol.section_index, []),

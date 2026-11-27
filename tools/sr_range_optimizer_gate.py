@@ -11,7 +11,6 @@ from armport.progress_reporting import ProgressReporter
 from armport.sr_range_optimizer_gate import run_range_optimizer_emission_gate
 
 
-DEFAULT_PROGRESS_SERVER = "http://192.168.64.1:8765"
 
 
 def main() -> int:
@@ -22,7 +21,7 @@ def main() -> int:
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
     parser.add_argument(
         "--progress-server",
-        default=os.environ.get("LOG_SERVER", DEFAULT_PROGRESS_SERVER),
+        default=None,
     )
     parser.add_argument(
         "--remote-progress", action=argparse.BooleanOptionalAction, default=True,

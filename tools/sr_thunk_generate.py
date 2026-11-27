@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from armport.errors import ArmportError
+from armport.io import write_json
 from armport.sr_product import load_product_profile
 from armport.sr_thunkgen import (
     audit_linux_linkage,
@@ -75,6 +76,7 @@ def main(argv: list[str] | None = None) -> int:
                 },
             )
             summary = plan["summary"]
+            write_json(args.output / "gate.json", {"decision": "PASS"})
             print(
                 f"sr-d2 generate=PASS mode={'stub' if args.stub_mode else 'full'} "
                 f"libraries={summary['libraries']} slots={summary['per_importer_trampolines']} "

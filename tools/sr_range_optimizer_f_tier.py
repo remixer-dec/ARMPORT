@@ -13,6 +13,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from armport.sr_range_optimizer import read_range_optimizer_report
 from armport.errors import InputError
 from armport.io import read_json, read_jsonl, sha256_file, stable_digest, write_gzip_jsonl, write_json
 from armport.progress_reporting import ProgressReporter
@@ -45,7 +46,7 @@ def map_index(emission, libraries, *, baseline_keys=None, closure=None):
     index = {};changed = {}
     for library in libraries:
         summary = read_json(emission/library/'emit-summary.json')
-        if summary.get('decision')!='PASS' or summary.get('peephole',{}).get('version')!='v2':
+        if summary.get('decision')!='PASS' or read_range_optimizer_report(summary, {}).get('version')!='v2':
             raise InputError('SR_O2_F_DELTA: complete v2 emission required')
         for row in read_jsonl(emission/library/'sr-map.jsonl.gz'):
             key = (library,row['rva'],row['isa'],row['size'])
@@ -181,12 +182,14 @@ def validate_closure_witness(row, form, qualified, registry, cache, *, image_bas
         raise InputError('SR_O2_F_CLOSURE: preserved encoding qualification differs')
     instance=TemplateInstance(row['isa'],bytes.fromhex(row['instance']['encoding']),
                               row['instance'].get('it_cond'),form,row['library'])
-    # Baseline exact-PC records use the contract image base, not a stored PC.
-    from armport.sr_contract import get_sr_contract
-    bases=(dict(image_bases) if image_bases is not None else
-           {image['name']:int(image['base']) for image in get_sr_contract()['window']['guest_images']})
-    if 'sr_guest_support' in bases:bases['libsr_guest_support.so']=bases['sr_guest_support']
-    guest=(bases[row['library']]+int(row['rva']))&0xffffffff
+    # Baseline exact-PC records use the product image base.
+    if image_bases is None:
+        from armport.sr_product import load_product_profile, product_image_bases
+        image_bases = product_image_bases(load_product_profile())
+    library = row['library']
+    if library == 'libsr_guest_support.so' and 'sr_guest_support' in image_bases:
+        library = 'sr_guest_support'
+    guest=(image_bases[library]+int(row['rva']))&0xffffffff
     result,_=_product_emission(instance,guest,registry)
     if row.get('template_hash')!=template_identity_hash(result,guest):
         raise InputError('SR_O2_F_CLOSURE: preserved template changed; replay required')

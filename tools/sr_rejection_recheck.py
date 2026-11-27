@@ -6,7 +6,7 @@ from pathlib import Path
 import time
 
 from armport.extract import (
-    _arm_architecture_contract, _collect_address_relocations, _collect_plt_symbols,
+    _arm_architecture_contract, _collect_address_relocations, collect_plt_symbols,
     _collect_relocations, _collect_symbols, _decode_reachable, _executable_sections,
     _linked_compact_unwind_words, _load_dependencies, _recover_ehabi_a32_stack_frame_states,
     _apply_external_isa_state_evidence, _apply_runtime_layout_evidence, _attach_landing_pads,
@@ -35,7 +35,7 @@ def main():
     with source.open('rb') as stream:
         elf = elf_type(stream)
         sized, zero, mappings, names = _collect_symbols(elf, symbols_type)
-        known_names = {**names, **_collect_plt_symbols(elf, relocation_type, symbols_type)}
+        known_names = {**names, **collect_plt_symbols(elf, relocation_type, symbols_type)}
         sections = _executable_sections(elf)
         words = _linked_compact_unwind_words(elf, sections)
         programs = linked_compact_unwind_programs(elf, sections)
