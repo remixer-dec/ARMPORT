@@ -1,3 +1,174 @@
+# SR optimization production proposal — 2026-11-27
+
+- Wrote `docs/SR_OPTIMIZATION_PRODUCTION_PROPOSAL.md` from `docs/OPT-RECS.md` and a static census of the sampled fullopt-v3 MBExp library: 2,131,340 instructions, 17% in outlined cold bodies. No translator, runtime, cache, oracle or APK changed.
+- Twelve configured optimizations do not fire in the output, with causes. Examples: native intrinsics selected zero sites for the third build in a row; compare forwarding covers 162 of 4,593 VCMPE; Q widening 225 of 6,386 VLD1/VST1 PCs; constant hoisting saved 182 instructions against about 82.5k image and GOT constants because regions form only around FP work.
+- Proposed lanes, gates, mod/patch guarantees (anchors, published assumptions, deoptimization instead of rejection, patch-equivalence gate), ARMv8.0 lints (A53 835769/843419 exposure measured at zero) and a feature-variant design reusing region guards. Seven owner decisions are open. Census prototype: `/workspace/work/scratch/opt-recs/census.py`.
+
+# SR audit R6 device and worker checkpoint — 2026-11-27
+
+- The reinstalled worker passed both STREX canaries (16 fresh vectors), the four function smoke canaries (32 fresh vectors), Warband loader equivalence (8,512 relocations), the EH reference probe, and the guest address range probe (7,423 regions).
+- Removed the Android fixture job API and kept its native startup capture, crash, timeout and isolation checks. Shared native oracle I/O, timing, reservations and protocol output helpers. Legacy fixture ledgers stay intact, and SR jobs keep a durable generation counter.
+- The updated APK and JVM contract checks passed on the remote builder. The new APK is at `/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug/app-debug.apk` and awaits manual installation. Device capture validation requires the reference accessibility service, which reported disabled.
+- CPU class consistency remains open. Multi-title support is deferred because it requires changes to the loader protocol, APK packaging and reference app trust configuration.
+
+# SR audit R6 STREX checkpoint — 2026-11-27
+
+- Function oracle write tracking now uses byte deltas at observation boundaries. Normal guest writes no longer trigger protection faults that clear an exclusive reservation. Batches that may execute an exclusive store require the updated worker and a separate cache key. Existing cache bytes are preserved.
+- The remote debug APK and JVM contracts passed. The 68 focused host tests passed, including emulation of the A32 and Thumb canary instructions. The device canary is pending manual installation. Per observation memory scanning cost has not been measured.
+
+# SR audit R6 and R7 crash and recovery checkpoint — 2026-11-27
+
+- Fixed exact loader relocation matching, local image load scope, resumable reference retention and worker shutdown that could block the UI or strand its listener. The function oracle now rearms its alternate signal stack and rejects synthetic Thumb resumes that would lose live ITSTATE.
+- Native replay accepts exact format extension sidecars. Callback recovery covers additional stores with writeback. The production input loader bound all 14 MBExp NativeActivity callbacks from archived packets, including the one generic address-taken entry.
+- Local component checks and the remote debug APK build passed, including the JVM retention retry. The APK is at `/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug/app-debug.apk` on the builder. Device installation and requalification are pending.
+- STREX write tracking and cross-oracle CPU class consistency remain open. Lower priority cleanup is deferred.
+
+# SR audit R4 and R5 runtime boundary checkpoint — 2026-11-27
+
+- Guest mutex, condition and once words now carry native object generations. Reset or explicit mutex init replaces an abandoned locked generation when no native operations are active.
+- Direct texture uploads use current GLES unpack state and check touched rows. An unreadable client span skips the upload so the existing texture survives. Indexed PC loads now exercise signed and high-bit inputs while retaining aligned effective load addresses.
+- OpenSL retires replaced callback IDs and reclaims host interface metadata on destroy. Late callbacks and recoverable guest entry failures are ignored. FILE I/O refreshes the resolved view without a second registry lookup.
+- Added optional B3 source perturbation for masked differences. The worker flips claimed-dead entry flags while keeping the seed and input pages fixed. Device use awaits the updated worker and the requalification phase after R7.
+- Local validation passed 26 focused tests with one skip, including 10,000 OpenSL player lifecycles, 5,000 callback replacements and the GLES readback fixture.
+
+# SR audit R4 and R5 boundary refactoring checkpoint — 2026-11-27
+
+- Replaced the fixed pthread object table with a growable sharded registry. The native fixture handled 10,000 live mutexes and idle reinitialization. Guest-owned state and abandoned locked-object reuse are open.
+- Added direct thunk span checks for common buffers and an additive indexed-memory vector profile covering negative and high-bit indexes. The updated oracle worker must be deployed before using the profile on device.
+- Shared the native product printf and scanf paths, moved FILE resolve and sync to address shard locks, preserved errno on common successful calls, and removed the callback slot cap in new Android adapters. OpenSL lifetime and remaining boundary cases are open.
+- Four native component fixtures, the legacy memory vector regression, the indexed vector smoke check and compile checks passed. Requalification remains deferred through R7.
+
+# SR audit R4 and R5 first implementation checkpoint — 2026-11-27
+
+- Restored native intrinsic lowering in both Warband defaults and made both inherit all five shared guest optimizations. The local pipeline configuration loader accepted both.
+- B3 reports covered-block PCs separately from static-only PCs, asks for more useful comparison inputs and counts forward differences hidden by observation masks. The existing Thumb IT gate fixture passes. The pthread object redesign and source perturbation remain open.
+- Split guest FPSCR writes, fixed bounded HLE string formatting and raw SVC ABI handling, and indexed FILE views. Added the runtime fixes for diagnostic logging, JNI rejects, initializer locking, alternate signal stacks and lstat timestamps. Formatter consolidation and remaining FILE locking are open.
+- Six focused local checks, AArch64 C and assembly checks, and Python and shell syntax checks passed. Requalification is deferred until implementation through R7.
+
+# SR audit R3 implementation checkpoint — 2026-11-27
+
+- Closed R3-P1-2 by removing unqualified intrinsic lowering from the two Warband defaults. Explicit qualification remains available, and the lowering keeps its source fallback.
+- Finished the R3-P1-6 product link changes. HLE and marshal link checks share a profile-driven fixture linker. The legacy D5 proof retains its original scope. Production requalification for translator contract v2 is still open.
+- Closed R3-P2-3 at the graph reuse milestone and removed the R3-P2-8 dependencies on the emitter and lowering orchestrator. The layout fixture now checks that FP status removal preserves cold-body size under the current guard and still compares execution.
+- 98 focused tests passed and one skipped across two runs. The two Warband config checks passed. No product pipeline was launched.
+
+# SR audit R3 release and prelink checkpoint — 2026-11-27
+
+- Closed R3-P1-5. The release gate compares exact emission object identities per guest image and linked function bytes per native owner. The fixture covers two images sharing an owner, a misplaced object, and a same-size instruction change.
+- Closed R3-P2-7. The prelinker reports and blocks competing guest definitions for preemptible references. Protected, hidden and symbolic local definitions still link. The local MBExp and fmodex ARMv7 sample had zero collisions across 8,512 relocations.
+- Nine focused host tests passed. Production qualification is pending for R3-P1-2 and R3-P1-6.
+
+# SR audit worker protocol checkpoint — 2026-11-27
+
+- Closed R2-P1-10 for oracle, function, support and loader. The host negotiates v2 with a transport header and keeps v1 compatibility. Request identities, replay bindings, and cache keys stay stable. Android shares job admission and lifecycle, and native children share launch, poll and reap code.
+- All four clients recover from a simulated four minute outage and return 75 at the default five minute threshold. B3 and its qualification driver preserve that exit code and retain the interrupted attempt. The supervisor waits for worker health and retries with the stage's existing checkpoint policy.
+- The official remote debug APK build and worker contract checks passed. The APK is available for manual installation. No product pipeline or device campaign was run.
+
+# SR audit translator ABI split checkpoint — 2026-11-27
+
+- Advanced R3-P1-6. Translator contract v2 retains the register, frame, trap and window ABI. Product image bases and reservations come from the profile. Removed legacy packaging and per-title initializer data from the ABI. Emission, preflight, support checks and qualification tools now use product data for placement or cohort defaults.
+- Archived v1 byte for byte. Existing boundary ledgers retain their identities and remain readable when their archived translator ABI matches v2. Current qualification and publication still require current evidence. The structural cache binds the effective image base.
+- 157 focused host tests passed and two skipped. A separate qualification and loader run passed 51 tests. Production requalification and the remaining legacy title-specific tooling are open.
+
+# SR audit single-instruction region guard checkpoint — 2026-11-27
+
+- Closed R3-P1-7 at the host checkpoint. Eight lowering paths share an entry NOP, cold labels and region metadata. SRCM v5 binds the NOP to the entry's cold body. The native planner patches only the touched region and supports repeated patches. The v2–v4 readers remain available.
+- 133 focused tests passed and two skipped. The emitted-map fixture verifies each guard word and rejects a corrupted guard. Native tests cover interleaved and outlined cold bodies, untouched regions, and legacy maps. The region alignment fixture now asserts that a guest base write invalidates the earlier fact and preserves the next exact alignment check.
+- Full Thumb-2 coverage is out of scope. R3-P1-6 still needs the product data moved out of the frozen translator ABI.
+
+# SR audit Thumb-2 decoder checkpoint — 2026-11-27
+
+- Extended R3-P1-3 with Thumb-2 multiply, extend, barriers, VFP and selected Advanced SIMD forms. GNU comparisons cover register order, IT conditions, and operand types. Raw wide-instruction scans decoded 1,253 of 1,371 bytehook instructions and 1,882 of 2,068 shadowhook instructions, with zero GNU disagreements on supported forms. Full reference census coverage and A8 table branch vectors remain open.
+- Advanced R2-P1-7 by routing barriers, CLREX, VMRS and VMSR through the semantic decoder. Focused tests disable the legacy template decoder to verify Thumb IT conditions, FPSCR updates and the exclusive latch clear.
+- 126 of 127 focused host tests passed. The existing region alignment test still fails. Raw library scan output is in `/workspace/work/scratch/sr-pipeline-audit/r3-thumb-btvl2W/coverage.log`.
+
+# SR audit R2 and R3 surface checkpoint — 2026-11-27
+
+- Closed R3-P1-8. The decode gate runs control and residual templates as well as the legacy families. Warband and DMTest passed 469,143 exemplars with no template internal errors or unsupported accepted PCs. The DMTest retry corrected the GNU STMDB stack alias comparison after the first sweep flagged 89 PCs. Retained the original sweep.
+- R3-P1-3 lowers TBB and TBH and expands Thumb-2 data processing, VFP and memory tables. Host checks cover condition skips, exact table addresses and unchanged flags. The small NDK sample decoded 11/11 Thumb-2 instructions. The larger sample decoded 1,289/1,327 with no GNU mismatches among supported forms. The 38 larger-sample gaps and A8 table branch vector planning remain open.
+- R3-P1-6 and P1-7 now use product profiles for default image bases in the emission CLI and guest symbol tool. Eight region builders share the guard renderer. The frozen ABI and the single-instruction patch guard still require coordinated revisions.
+- R2 now shares structured scalar FP operations between the planner and its consumers, avoids a redundant layout retry, reuses prepared decode batches across template changes, moves more templates off Capstone, and shares inline worker job handling. The audit records the remaining layout, caching, assembly and protocol work.
+- Focused host suites passed 292 of 293 tests. The existing region alignment test still fails as previously recorded. A separate decode suite passed 28 tests, including the new control and residual exemplar error checks. Evidence is in `/workspace/work/scratch/sr-pipeline-audit/r3-exemplars-GujO1d`.
+
+# SR audit R2 prepared decode cache — 2026-11-27
+
+- Completed persistent decode reuse under R2-P1-4. Emission restores decoded operands, control metadata and unsupported outcomes in bounded batches, keyed to the existing library inputs and translator implementation. The stable emission summary is unchanged. Progress reports actual decoder calls, reused instructions and publication budget skips.
+- 79 focused tests passed. A warm two batch emission made zero decoder calls and reproduced every output file byte for byte across worker counts. Codec checks covered A32 and Thumb operands, control targets and unsupported results. Source changes forced cache misses.
+- P1-4 still needs selective invalidation after template changes and production warm-run timing. The independent determinism emission stays fresh.
+
+# SR audit R2 emission cache checkpoint — 2026-11-27
+
+- R2-P1-4 now reuses complete guest NZCV liveness masks, entry and return summaries, and the boundary review. A hit skips graph preparation, the liveness solver, and boundary review. FP status and emission reuse share one source and implementation binding when both are enabled. Cache diagnostics report hits, misses, and phase time.
+- The focused suites passed 97 tests. A two function fixture reused the FP proof, NZCV analysis, and both emitted bodies across worker counts and reproduced every output file byte for byte. Changing the bound source invalidated the function and NZCV records. The fixture uses a local cache without the production disk reserve so it runs on small temporary filesystems.
+- P1-4 remains open for persistent decode preparation, selective template invalidation, and a production warm-run timing measurement. Determinism continues to use its separate fresh emission path.
+
+# SR audit R2 final session checkpoint
+
+- P1-1 and P1-7 advanced. Template results retain structured host operations and render them back to assembly. Guest scratch analysis reads those operations. Single memory transfers and scalar FP arithmetic now use semantic decodes where supported. Other passes and template families still use text matching or Capstone.
+- P1-2, P1-4 and P1-5 advanced. Layout cost accounts for relaxed branches without rendering temporary assembly, and the layouts share SIMD candidate preparation. The optional function cache replays assembly and map rows. Two fixture owners reproduced every output file byte for byte across worker counts. ELF map reading now uses the raw section and symbol tables. Full reference elimination, remaining prepass reuse, incremental invalidation and assembler batching remain open.
+- P1-10 uses a shared worker loss timeout across the Python clients. Android v1 job routes and the new v2 routes share a dispatcher, and native child reaping is shared. Supervisor exit 75 handling, host migration to v2, native fork and poll consolidation, and the Android build remain open.
+- Surface verification passed in the focused host suites. Full product emission and device qualification were deferred.
+
+# SR audit R2 targeted closeout — 2026-11-26
+
+- Closed R2-P1-3 at the surface checkpoint. The two-worker emission fixture recorded exactly four semantic decoder calls for four distinct PCs, rejected any fallback decode in the workers, and matched the unprepared assembly and map records. Capstone templates remain under R2-P1-7.
+- Closed R2-P1-8. Removed the retired version branches, standalone FP batching, and unreachable bulk, NEON and status lowerers. New emissions use region-v2 or the ordinary baseline. Historical summaries retain their original option identities and their map readers. Tests cover old summary compatibility and rejection of retired modes for new emission.
+- Closed R2-P1-13. Import rows now supply native HLE IDs, local and caller GOT marshalling routes, GL variants, returned pointer policies, callback kinds and handle releases. The boundary and marshaller use the same rows. Native HLE IDs still match the C header, and the frozen marshalling plan and slot checks pass.
+- Surface checks: 126 lowering, emission and structural tests and 21 boundary, thunk and marshalling tests passed. Six items remain in the requested R2 list: P1-1, P1-2, P1-4, P1-5, P1-7 and P1-10. This checkpoint leaves full product and device qualification deferred.
+
+# SR audit R2 surface milestone — 2026-11-26
+
+- R2-P1-6 lints the final lowered hot and outlined cold bodies. The instruction identity stays at the PC-local boundary. Bound control transfers can retain their original frame operations.
+- R2-P1-14 moves the remaining Python SSH callers to the bounded builder and adds optional supervisor stage deadlines. A timed-out command fails even if it handles TERM with exit zero. The failed attempt and its evidence remain available, and dependent stages stay blocked.
+- R2-P1-1 adds a structured assembly view with an exact round trip and uses it for instruction optimizer register effects. The template generators and other passes still need migration. R2-P1-2 skips the second layout build when the two cost functions agree on every queried input and compare membership cannot change the layout. Other owners still build and size the full reference, including cold code, routing and literal words.
+- R2-P1-3 prepares one semantic decode per distinct source PC and shares the record with discovery and emission processes and the flag and FP prepasses. The emitter reports preparation calls and PC copies. R2-P1-7 moves A32 MOVW/MOVT, barriers and FP status transfers onto those records. Remaining integer, memory and FP forms still use Capstone, and library-wide counts remain unmeasured.
+- R2-P1-4 caches the input-bound FP status reader proof for first emissions. Per-function emission and the other prepass caches remain open. R2-P1-5 batches map removal and unpacks flat map records in bulk. The assembler still emits one object per function.
+- R2-P1-8 retires v1 region lowering and restricts fresh library emission to region-v2 and the baseline. Historical artifacts remain readable, and some legacy comparison helpers are still present.
+- R2-P1-10 shares authenticated, bounded requests across the four Python job clients and common status, wait and cancel code across the Android SR routes. A shared recovery policy, v2 job routes and native child runner remain open. The Kotlin changes still require a worker build. R2-P1-13 centralizes prototypes, boundary overrides, errno policy and operation lookups, and checks all native HLE IDs against the C header. Specialized marshalling tables remain in their owning modules.
+- Surface evidence: 254 host tests and 110 worker transport and contract tests passed. Four objects stripped in a batch were byte-identical to individually stripped objects. Three native patch fixtures that failed in the initial combined run passed on rerun and produced byte-identical assembly with the previous layout selector. Full product emission, Android and device qualification, and R3 remain deferred.
+
+# SR audit R2/R3 decode and release milestone — 2026-11-26
+
+- R3-P1-5 now compares every translated function's bytes in the relocatable link kit with its qualified emission object. The partial link retains its relocations, so the comparison uses exact bytes. A fixture with a branch relocation passed and a same-size immediate change failed even after the kit manifest was updated.
+- R2-P1-7 now runs cached decoder consensus between each library's census and emission in the shared product graph. GNU objdump batches isolate Thumb IT state. The gate reports decoder coverage by form and fails on a real legacy template's internal error. Moving integer, memory, and FP templates off Capstone and sweeping production exemplars remain open under R2-P1-7 and R3-P1-8.
+- R2-P1-3 shares a bounded decoder cache across callers, keyed by ISA, instruction bytes, address and IT condition. Sharing prepared decode records across emission processes and measuring one decode per PC remain open. R3-P1-3 adds wide conditional branch, table branch and word-transfer decoding. CBZ and CBNZ now lower with a register test that preserves NZCV. TBB and TBH still trap in emission. The remaining wide instruction tables and reference-library qualification are open.
+- R2-P1-14 now uses one bounded SSH runner for Android linking, support and fixture builds, the guest C++ and D2 probes, product packaging, and environment inventory. Link-kit and APK packaging uploads stream the archive from disk. Auxiliary SSH callers and supervisor stage timeouts remain open. R2-P2-10 now has tests for cross-process contention and rejection of a lock directory with ineffective flock.
+- Surface evidence: 93 focused tests passed. All three product graphs resolved a decode gate per library before emission. A 128-instance MBExp census sample agreed throughout. A synthetic gate miss and hit produced byte-identical reports. Full product pipelines, Android builds, and device checks remain deferred.
+
+# SR audit R2/R3 second milestone — 2026-11-26
+
+- R3-P1-1 uses guest register names for template reads and writes. It normalizes A32 aliases and mapped host registers, discards private scratch names, and rejects unknown effects. Address reuse consumes these guest names directly. The three full census exemplar sweeps are deferred.
+- R3-P1-2 can now lower a source-bound helper call when every omitted clobber is overwritten before it can be observed. The independent decoder checks carry, RRX, predicates and complete NZCV writes. A memory operation or unknown control boundary still blocks admission. The emission summary reports matched calls, applied calls and rejection reasons, including zero counts. A code fixture verified both the native path and the retained cold call.
+- R3-P2-2 removes unused template NZCV preservation metadata and makes the four-bit liveness mask a validated context input. The frozen contract text can change with the planned contract version bump.
+- Surface checks passed across 91 focused template, intrinsic, region wiring and address reuse tests. Full production candidate measurement, determinism, B2 and B3 qualification remain open. The next implementation work is decoder reuse and consensus, then emission cost and worker protocol changes.
+
+# SR audit R2/R3 first implementation milestone — 2026-11-26
+
+- R2-P0-1 and R2-P0-2 bind function evidence to the derived implementation inputs and parse target maps directly on initialization cache misses. Legacy map cache bytes remain on disk. R2-P1-11 uses the qualification driver's explicit checkpoint arguments. R2-P1-12 preserves damaged checkpoints under rejected names, resumes from valid contiguous evidence, and still stops on conflicts in reusable evidence.
+- R2-P1-9 derives the audited guest register mappings from the frozen contract. R2-P2-1 preserves FP status folds when branch operands read scratch registers. R2-P2-3 already uses heap balancing. R2-P2-4 reports published exact PCs over the scope. R2-P2-10 documents the shared lock environment and handles wait-worker contention with a concise message.
+- R3-P1-4 rejects packed relocations in both image construction and constant folding. R3-P2-1 fixes NEON vector fused assembly. R3-P2-5 retains accepted and fallback PC counts as metrics and drops the unconditional census check. R3-P2-6 requires embedded guest code in product profiles until a proof supports omission. R3-P2-9 stages the native kit before publication and writes each prelinked image atomically.
+- Partial work: R2-P1-2 memoizes region cost estimates and counts constructions. Reference layout construction remains in place because it supplies the complete size budget. R2-P1-6 hashes and lints the PC-local instruction body after local rewrites. Validation of final lowered and cold bodies remains open. R3-P1-5 binds new kits to the exact per-image input object bytes and verifies the kit tree and function sizes. Direct comparison against normalized linked text remains open. R3-P1-8 identifies template exceptions in lint and in emission summaries by form and exception type. The broader exemplar gate still needs real template coverage.
+- Next major work: R2-P1-1, P1-3 through P1-5, P1-7, P1-8 and P1-10, P1-13 through P1-15. R3-P1-1 and P1-2 should land together. R3-P1-3 needs the decoder work. R3-P1-6 and P1-7 need coordinated ABI or runtime changes. The other open R3 work includes optimizer layering and performance, symbol preemption, and helper preparation. Packed relocation decoding is a second-title follow-up if that title requires it.
+- Surface checks: seven focused tests passed. A local RELR-linked fixture was rejected and its non-packed counterpart accepted. The reported NEON q-form assembled. Full pipeline checks remain deferred.
+
+# SR audit R1 follow-up paused at surface verification — 2026-11-26
+
+- Fresh Warband A9 passed for 934,533/934,533 scoped exact PCs. The publication counts 934,527 qualified, 2 waived and 4 traps. All 68 follow-up cache, checkpoint, supervisor and F-tier tests passed.
+- MBExp's current static funnel completed with 5,563 packets and 12 rejections. The first run missed the shared cache and spent 257.0 seconds in extraction. A fresh namespace restored the cache entry in 1.1 seconds with one actual hit. Packets, rejections, census instances, census forms and ownership matched byte for byte across the miss and hit. The older 5,556-packet survey represents a different source scope. The controlled pre-refactor extraction comparison remains pending.
+- B2 on frozen fmodex and support emissions passed with no violations and all four evidence files byte-identical to the corresponding frozen B2 artifacts. S-tier exact PCs were 3,500/187,880 for fmodex and 6/278 for support. B2 library gates now keep separate progress snapshots and can run concurrently under library locks. Removed three obsolete source recovery scripts and the unused L4 thread module. Documented diagnostics remain available.
+- The product construction stopped because the saved Warband baseline path lacks the MBExp emission summary. Determinism, product B2, and static finalization did not run. The independent DMTest survey was killed under container memory pressure. The first controlled extraction reference also stopped at worker startup. Partial artifacts and logs were retained.
+- At the user's request, pause R1 here and use surface checks for the remaining seven audit files. Defer full product execution, baseline recovery, and the controlled extraction comparisons until the broader review is complete.
+
+Evidence directory: `/workspace/work/scratch/sr-pipeline-audit/resume-yHI7pV`.
+
+# SR pipeline audit refactor paused after host verification — 2026-11-26
+
+- Implemented P1-3, P1-6 and P1-8. The first emission now feeds B2 while a separate determinism stage runs. Target linking waits for both. Warband address and DMTest use the shared graph, and the supervisor owns per-stage state. The old Warband address controller configuration and state remain available locally.
+- Covered P2-1, P2-2, P2-4 through P2-8, and P2-10 through P2-12 in the audited paths. Qualification reports expose failure context, require explicit inputs, use shared graph templates and emission policy, and report waived PCs separately. Legacy optimizer reports remain readable. Removed obsolete recovery commands for P2-9. The wider dead tool inventory remains open.
+- P1-4/N-1 removed repeated full-function sorting before the A32 unwind proof. The full fmodex comparison produced byte-identical packets and census, with identical rejection records. The 45-second MBExp profile advanced from about 337 to 1,242 candidates. Full MBExp and DMTest artifact equivalence and a representative funnel cache hit remain to be measured.
+- N-2 parallelizes emission discovery. N-3 indexes B2 source ranges and relocations and caches address independent decode classifications. Compare complete product emissions and B2 evidence before deciding whether native work is needed. N-4 has an opt-in mapped index. An MBExp scan matched all 5,556 rows and safely fell back on corruption. Its full-read time was about the same as gzip, so default use remains open.
+- Host checks passed across 263 focused tests and an 18-test follow-up, all three pipeline plans, and three upstream import gate rechecks. Resume with fresh source-bound A9 evidence, then verify an actual determinism miss and hit and measure product B2 and emission. Device qualification and APK work remain unrun.
+
 # Game thread argument is an opaque word — 2026-11-26
 
 Device/emulator report: on ARM64 the LAN and "Internet (Android Only)" server searches never ran (browser stuck on Cancel, one leaked UDP socket per refresh). strace on the root emulator: `start_server_search` created its MBNet host, then no `clone`. It calls `rgl_begin_thread(communicate_as_server_search, 0x40000, kind)` with the search kind (0..2) as the argument; `modding::create_game_thread` required `encode_pointer(argument)`, which rejects 1 and 2 (unreadable null guard), so creation returned 0 silently; kind 0 (null) passed. `create_game_thread` now takes the argument as the game's uint32_t word and hands it to `sr_rt_hle_thread_create` unchanged (launcher header `modding/game_threads.h` and Flaw Audit Fixes' ARM64 `rgl_begin_thread` replacement changed with it). Needs the Flaw Audit unit rebuilt and the launcher relinked; unbuilt.
@@ -6258,7 +6429,7 @@ Cache consolidation preserves all identities and bytes: legacy SR function
 cache's five complete results now represented in sr-function-results (one
 missing accepted entry added; four distinct originals archived under existing
 keys; original paths retained). Imported 2,076 identity-validated complete
-Mproj unit-cache records into the existing mproj-unit-results namespace via
+Mango unit-cache records into the existing mango-unit-results namespace via
 hard links. Native/exact-PC/replay admission remains unchanged. Rejected
 records remain preserved and cannot become successes. Storage safeguards:
 four tests PASS; requalification safeguards: two tests PASS. Deduplicating
@@ -13767,7 +13938,7 @@ generating decoder evidence.
 ## 2026-09-27: FASTPATH SR-0.3 canonical ownership gate stops
 
 The runtime-reference binding blocker is resolved without weakening its
-validation. An fmodex-bound pre-reference scan proved that the retained Mproj
+validation. An fmodex-bound pre-reference scan proved that the retained Mango
 sidecar already closes ISA state for this source, so no runtime correspondence
 index is needed. The canonical fresh scan is retained at
 `armport-workspace/runs/static-discovery-fmodex-scan-v1-20260927/`; it is
@@ -13799,7 +13970,7 @@ outside the current card and the residual exceeds its escalation threshold.
 
 SR-0.3 started with the required fresh `libfmodex.so` static-discovery
 invocation. All inputs were existing offline artifacts: the canonical source
-library, its retained Mproj ISA-state sidecar, and the local GCC 4.8 runtime
+library, its retained Mango ISA-state sidecar, and the local GCC 4.8 runtime
 archive. The scanner stopped before extraction with
 `runtime reference state/range mismatch` because the selected correspondence
 index was generated against MBExp section coordinates, not fmodex. The
@@ -13945,7 +14116,7 @@ PCs, and 6,215 statically executable PCs, with zero units left in an unknown
 plan or dependency state. The predeclared minimum was 10,000 marginal exact
 PCs, so the terminal decision is `NO_GO_LOW_MARGINAL` at 6,215/10,000. No
 cohort, canary, full campaign, or acceptance was run, and canonical accepted
-Mproj coverage remains 184,660/840,289.
+Mango coverage remains 184,660/840,289.
 
 The dominant residuals are construction not yet diagnosed (218,017 PCs),
 pre-helper pairing-method rejection (16,527), directed-recipe admission
@@ -13982,7 +14153,7 @@ overlapping-owner effect-sharing regression.
 
 P2 is no longer blocked by ownership memory. The shard then stopped at the
 next independent fail-closed gate,
-`MPROJ_BOUNDARY_EXIT: external typed exit is not a contracted code entry`;
+`MANGO_BOUNDARY_EXIT: external typed exit is not a contracted code entry`;
 no units, funnel decision, campaign, or acceptance were published. That
 boundary contract is the current P2 checkpoint and was not weakened as part of
 this memory optimization.
@@ -14046,7 +14217,7 @@ and the per-function census at
 `armport-workspace/runs/coverage-union-v43-20260927/function-completeness-v3/`.
 The MBExp union is 195,423/840,289 exact PCs; with FMOD it is
 209,591/884,480 (23.696522%). No backend key falls outside its structural set.
-The Mproj/Dynarmic function view has zero fully covered functions; four are at
+The Mango/Dynarmic function view has zero fully covered functions; four are at
 least 90% complete with 112 PCs uncovered. All acceptance fixtures, input
 identity checks, duplicate/conflict gates, and focused tests pass. Independent
 reruns are byte-identical and each tool completes in under one minute. Backend
@@ -14063,13 +14234,13 @@ reported existing invalid-escape `SyntaxWarning`s from the bundled Dynarmic
 ## 2026-09-26: v43 campaign accepted and exact coverage regenerated
 
 The passed v43 full campaign was accepted through
-`tools/mproj_unit_campaign_accept.py` into the new namespace
+`tools/mango_unit_campaign_accept.py` into the new namespace
 `armport-workspace/runs/mbexp-static-v43-qualification-accepted-20260926/`.
 The prior v17 accepted ledger remains unchanged. The protected acceptance
 validated 2,871/2,871 units and 7,064/7,064 promoted exact PCs; those PCs were
 already present in the prior ledger, so the marginal gain is 0 and accepted
-Mproj coverage remains 184,660/840,289 (21.975773%) under the corrected v43
-denominator. The regenerated Mproj-backend-only combined view is
+Mango coverage remains 184,660/840,289 (21.975773%) under the corrected v43
+denominator. The regenerated Mango-backend-only combined view is
 198,828/884,480 (22.479649%),
 with 99,004 accepted unit and evidence records. No product-frontier
 translation or linking was started.
@@ -14241,9 +14412,9 @@ rejected), with conflict codes
 decoder stop; no accepted ledger was rewritten.
 
 The backend remap in `coverage-remap-v43.json` uses `(RVA, ISA state, size)`:
-Mproj 184,660, Dynarmic 10,679, verified rules 84, and union 195,423 / 840,289
+Mango 184,660, Dynarmic 10,679, verified rules 84, and union 195,423 / 840,289
 (23.258%). All retained backend PCs are inside the corrected set; outside-set
-records are zero. The historical Mproj denominator and accepted artifacts
+records are zero. The historical Mango denominator and accepted artifacts
 remain immutable.
 
 The existing official v15 integration configuration was not reused: it is
@@ -14282,7 +14453,7 @@ The common cause was not 83 independent decoder defects. Stripped discovery
 had assigned multiple cold fragments to coarse `next_entry_point` extents, so
 one entry-less unreachable range rejected an otherwise exact reachable packet.
 The final rule admits only the recursively reachable portion of a hidden
-discovery extent or an entry independently observed by the retained Mproj
+discovery extent or an entry independently observed by the retained Mango
 guest-PC evidence. It refuses a gap containing an ARM/Thumb mapping symbol or
 an independently proved alternate entry. Ordinary sized ELF symbols, literal
 near misses, unresolved control flow, and reachable code/data conflicts retain
@@ -14297,9 +14468,9 @@ The scan summary now reports deferred and rejected executable byte totals
 directly.
 
 Only two rejected owners remain, both Curl: `Curl_ssl_config_matches` has 92
-unexplained bytes and no retained Mproj guest-PC evidence;
+unexplained bytes and no retained Mango guest-PC evidence;
 `Curl_http_readwrite_headers` has a 3,272-byte reachable-code/embedded-data
-conflict and does have retained Mproj entry evidence. Together they account for
+conflict and does have retained Mango entry evidence. Together they account for
 3,364 rejected executable bytes. The latter is an explicit unsupported direct
 path, not silently skipped. Per the current priority, stop case-by-case static
 work here and use the statically admitted function set as the predeclared
@@ -14444,7 +14615,7 @@ evidence regeneration or static reconciliation.
 
 The approved regeneration completed successfully at
 `armport-workspace/runs/static-discovery-mbexp-scan-v13-20260924/` using the
-documented ELF, Mproj evidence, GCC 4.8 runtime archive, and correspondence
+documented ELF, Mango evidence, GCC 4.8 runtime archive, and correspondence
 index. The unknown-state gate is now published and closed:
 
 - 4,807 accepted functions, up from 4,746.
@@ -14564,7 +14735,7 @@ Create a new namespace; do not overwrite v12:
 ```bash
 PYTHONPATH=src python3 -m armport.cli scan \
   armport-workspace/runs/mnb_noobb_3-1-5ec62d1760c8-20260801-073731/source-libraries/armeabi-v7a/libMBExpMobile.so \
-  --isa-state-evidence armport-workspace/runs/product-frontier-mbexp-v1-20260923/mproj-isa-state.json \
+  --isa-state-evidence armport-workspace/runs/product-frontier-mbexp-v1-20260923/mango-isa-state.json \
   --runtime-reference \
     armport-workspace/reference-libraries/ndk-runtime/gnustl-4.8-armv7.a.base64 \
     armport-workspace/runs/static-discovery-runtime-research-v1-20260924/gnustl-4.8-all-contained-min4-matches.jsonl \
@@ -14637,7 +14808,7 @@ evidence regeneration and static reconciliation remain later steps.
 
 The fresh scan completed in
 `armport-workspace/runs/static-discovery-mbexp-scan-v28-20260924/` using the
-documented Mproj ISA evidence and GCC 4.8 runtime correspondence inputs. The
+documented Mango ISA evidence and GCC 4.8 runtime correspondence inputs. The
 scan ran with `LOG_SERVER=http://<reporter-host>:8765`; the endpoint passed the
 health probe and accepted scan progress through completion.
 
@@ -14805,7 +14976,7 @@ qualification now matches the documented discovery expectations, but 100%
 discovery has not been reached: ISA-state recovery and executable-byte
 ownership are still incomplete. No semantic campaign, accepted-ledger write,
 coverage publication, or exact-PC denominator regeneration ran. Existing
-Mproj cache bytes, cache identities, and historical run namespaces remain
+Mango cache bytes, cache identities, and historical run namespaces remain
 unchanged.
 
 The authoritative fresh scan is
@@ -14817,7 +14988,7 @@ namespace. The command was:
 ```sh
 PYTHONPATH=src python3 -m armport.cli scan \
   armport-workspace/runs/mnb_noobb_3-1-5ec62d1760c8-20260801-073731/source-libraries/armeabi-v7a/libMBExpMobile.so \
-  --isa-state-evidence armport-workspace/runs/product-frontier-mbexp-v1-20260923/mproj-isa-state.json \
+  --isa-state-evidence armport-workspace/runs/product-frontier-mbexp-v1-20260923/mango-isa-state.json \
   -o armport-workspace/runs/static-discovery-mbexp-scan-v4-20260923
 ```
 
@@ -14866,7 +15037,7 @@ bytes, and 698,072 unexplained bytes. The dominant explicit failures remain
 132 unresolved indirect-control-flow functions and 16 boundary-fallthrough
 functions, followed by embedded-data conflicts and incomplete large ranges.
 
-The validated Mproj state artifact contains no observation inside 786 of the
+The validated Mango state artifact contains no observation inside 786 of the
 788 unknown ranges. Two ranges each contain one ARM observation 112 bytes from
 the candidate entry. Those interior observations do not by themselves prove
 entry state and must not be promoted without an exact control-flow constraint
@@ -14880,9 +15051,9 @@ remain prohibited as state evidence.
    categories rather than collapsing rejected ranges into generic gaps.
 2. Implement a deterministic ISA-state constraint worklist over the frozen
    5,475 starts. Seed it only from symbol/mapping state, relocation-backed and
-   PC-relative pointers, direct interworking edges, the validated exact Mproj
+   PC-relative pointers, direct interworking edges, the validated exact Mango
    entries, or qualified runtime/source-build evidence. Propagate only exact
-   constraints and fail on disagreement. The two interior Mproj observations
+   constraints and fail on disagreement. The two interior Mango observations
    need a proved entry-to-observation path before use. Any component with no
    independent anchor requires new runtime or source-build evidence; do not
    default it to ARM.
@@ -15001,7 +15172,7 @@ checks pass.
    emitted, the affected neighboring functions decode correctly, no previous
    function regresses, and the 302-byte gap report shrinks exactly as expected.
    Do not overwrite the completed product-frontier run or rotate the shared
-   Mproj cache.
+   Mango cache.
 
 2. Make executable-byte ownership a first-class gate. Every `.text` byte must
    be classified as reachable instruction, proved embedded data/literal or
@@ -15012,7 +15183,7 @@ checks pass.
 
 3. Recover the 788 unknown ARM/Thumb entries using only independent state
    evidence: direct interworking edges, relocation-backed pointers, exact
-   PC-relative code pointers, mapping symbols, hash-bound Mproj guest PCs, or
+   PC-relative code pointers, mapping symbols, hash-bound Mango guest PCs, or
    qualified runtime traces. Propagate these facts through a deterministic
    state-constraint worklist. Do not use decoder success or THE_GAME_RE's
    `.ARM.exidx` low-bit assumption as evidence. Any irreducible residue needs
@@ -15033,7 +15204,7 @@ checks pass.
    accounting plus closure over all static and runtime-observed entry evidence;
    a stripped binary cannot justify a stronger claim by decoder preference.
 
-6. Map the existing Mproj, Dynarmic, and direct-rule accepted PCs onto the new
+6. Map the existing Mango, Dynarmic, and direct-rule accepted PCs onto the new
    structural PC set. Preserve evidence for unchanged `(section, offset, mode,
    size)` instructions, quarantine changed boundaries, and publish the revised
    numerator and denominator. The old 184,660/521,461 and projected
@@ -15306,7 +15477,7 @@ the baseline run.
 The fresh v3 rerun reproduced the v2 forward stop: canonically merged,
 identity-validated evidence promotes 8,125/8,550 exact PCs (95.029240%),
 with 425 missing PCs across 189 unpromoted units. That measurement was checked
-again with `measure_mproj_verification_unit_exact_pc_gate`. No canary,
+again with `measure_mango_verification_unit_exact_pc_gate`. No canary,
 acceptance, or coverage update followed. The earlier accumulator-entry fix
 therefore did not establish recovery of those PCs.
 
@@ -15616,7 +15787,7 @@ altering the existing shared content-addressed cache.
 Semantic preflight then stopped at its forward exact-PC gate. It promoted
 2,869/2,871 units and 7,030/7,064 exact PCs (99.518686%). Owner 5042 accounts
 for 8 residual PCs and owner 10567 for 26; both failed with
-`MPROJ_CFG_EDGE_NOT_REACHED_BY_DIRECTED_RECIPE`. There were exactly two
+`MANGO_CFG_EDGE_NOT_REACHED_BY_DIRECTED_RECIPE`. There were exactly two
 execution errors. No canary, full campaign, reverse replay, acceptance, or
 coverage regeneration ran. Diagnose and repair these two general directed-CFG
 execution shapes before declaring another statically frozen campaign.
@@ -15785,7 +15956,7 @@ Implemented in the repair:
   source artifact, effect, guest PC/state, destination, width, literal bytes,
   zero addend, and literal-value materialization. Missing, stale, predicated,
   wrong-width, or otherwise noncanonical folds stay rejected.
-- Made `MprojImmutableLiteralContract.from_record` validate both current v6 and
+- Made `MangoImmutableLiteralContract.from_record` validate both current v6 and
   frozen legacy v3 literal records without normalizing their version or changing
   their existing identity. All 173 frozen records validate: 168 legacy v3 and
   five current v6.
@@ -16093,8 +16264,8 @@ Validation and measurements:
   planning passed 2,918/2,918 units with 7,450/7,450 prospective exact PCs.
   Before the in-run state-delta stage launched, adapter construction failed as
   `INVALID_ARTIFACT`: configuration validation requires the audited
-  `mproj-state-delta-v2-before-execution` and
-  `mproj-semantic-preflight-v3-audited` identifiers, but the runtime adapter
+  `mango-state-delta-v2-before-execution` and
+  `mango-semantic-preflight-v3-audited` identifiers, but the runtime adapter
   factory does not register either identifier. The last valid namespace receipt
   is static-plan; no canary execution, campaign, or acceptance ran.
 - Failed namespace:
@@ -16110,14 +16281,14 @@ Validation and measurements:
   Fresh canonical forward gates passed: owner 498 = 6/6 exact PCs (100%);
   owner 2170 = 16/16 exact PCs (100%).
 - Original owner-26131 replay failed at 0/30 exact PCs: 12 passing witnesses,
-  14 differential failures and two MPROJ_FAULT_SCENARIO_ADDRESS errors.
+  14 differential failures and two MANGO_FAULT_SCENARIO_ADDRESS errors.
 - Diagnosed stale PUSH pairing: cache stores execute out of source register
   order. Current construction already supports relative-address pairing.
-  Rebuilt owner 26131 through build_mproj_verification_units with validated
+  Rebuilt owner 26131 through build_mango_verification_units with validated
   graph/closure and raw ELF ownership fallback. One unit, zero rejections,
   same 30-PC scope; fp-semantics admission selects 1/1. No saved unit records
   or historical cache identities were edited.
-- Implemented generic execution-aware vector projection in mproj_emulator.py:
+- Implemented generic execution-aware vector projection in mango_emulator.py:
   capture guest definitions after validated cache completion points; preserve
   skipped definitions and earlier values when later redefinitions are skipped.
   LD1 fault-prefix projection reads completed lanes from independent cache
@@ -16162,8 +16333,8 @@ Validation and measurements:
   witnesses and no failures or execution errors.
 - STOP: fresh owner-26131 replay fails the forward gate at 0/30 exact PCs,
   with 12 passing witnesses, 14 failed witnesses, and two
-  MPROJ_FAULT_SCENARIO_ADDRESS execution errors. Promotion reason is
-  MPROJ_UNIT_OBLIGATION_INCOMPLETE. No state-delta audit, integration preview,
+  MANGO_FAULT_SCENARIO_ADDRESS execution errors. Promotion reason is
+  MANGO_UNIT_OBLIGATION_INCOMPLETE. No state-delta audit, integration preview,
   replacement canary, full campaign, or acceptance was run in this attempt.
 - Canonical replay artifacts are under
   /tmp/armport-owner-replay-20260908/owner-{498,2170,26131}-threshold-prefix.
@@ -16190,7 +16361,7 @@ Validation and measurements:
   immutable-VLDR interpretation were added. Seven focused mapping/FP tests
   pass, as do compile and diff checks.
 - Final outcome: owner 498 completes 15 paired executions without a native
-  abort, but still stops at `MPROJ_UNIT_OBLIGATION_INCOMPLETE` with no
+  abort, but still stops at `MANGO_UNIT_OBLIGATION_INCOMPLETE` with no
   promotion. Before continuing, determine why the new 55.0 recipe is absent
   from this replay, repair or freshly reconstruct the predeclared owner-498
   cohort, and rerun owner 498. Only after it passes should owners 2,170 and
@@ -16598,7 +16769,7 @@ below remain authoritative for earlier campaigns and accepted ledgers.
   full-unit rerun, but none can be promoted from the stale records as-is. The
   current representative failure at `0x1ad08` has matching fault access,
   address, and size, but a source/cache fault-value mismatch. Therefore the old
-  `MPROJ_FAULT_SCENARIO_ADDRESS` label is not a reliable current diagnosis; the
+  `MANGO_FAULT_SCENARIO_ADDRESS` label is not a reliable current diagnosis; the
   next repair must classify fault-value projection separately before touching
   the CFG class.
 - The apparent fault-value class was traced to stale v16 ordered-memory unit
@@ -16717,8 +16888,8 @@ Resume this family by recomputing the corrected-source static cohort and its
 exact marginal union, then close residuals until at least 6,235 / 6,427 PCs are
 predeclared. Derive the narrower PC/literal rule before including any PC-data
 unit. Only after the static gate passes, run the required state-delta audit,
-representative canaries, `mproj_unit_campaign_run.py`, byte-identical reverse
-replay, deterministic merge, and `mproj_unit_campaign_accept.py`. Stop at the
+representative canaries, `mango_unit_campaign_run.py`, byte-identical reverse
+replay, deterministic merge, and `mango_unit_campaign_accept.py`. Stop at the
 first failed gate. After this FMOD family is accepted, return to the E3.F order
 recorded in `CONTEXT.md` and `/tmp/NS4.md`; do not mix another campaign family
 into the same execution session.
@@ -16957,7 +17128,7 @@ validating the 611 actually promoted units. The resulting ledger was moved to
 `accepted-ledger` path.
 
 Exact-PC measurement now uses
-`measure_mproj_verification_unit_exact_pc_gate`. It validates unit and
+`measure_mango_verification_unit_exact_pc_gate`. It validates unit and
 evidence identities, complete obligations, negative mutations, dependency
 closure, and `claimed_promoted` before forming the exact instruction union.
 The campaign runner now canonically merges forward shards before measuring
@@ -16972,11 +17143,11 @@ register address equations use ARM32 modular arithmetic. Discarded Unicorn
 engines are collected once per completed unit, which allowed all forward and
 reverse shards to publish without per-obligation collection cost.
 
-Campaign automation now lives in `tools/mproj_unit_campaign_run.py`. It
+Campaign automation now lives in `tools/mango_unit_campaign_run.py`. It
 materializes shard-local inputs, resumes complete shards, builds the canonical
 forward merge, enforces the exact-PC gate, runs reverse only after a passing
 gate, compares shard and merged artifacts, and optionally invokes
-`tools/mproj_unit_campaign_accept.py`. The acceptance tool appends promoted
+`tools/mango_unit_campaign_accept.py`. The acceptance tool appends promoted
 units and evidence to a canonical ledger, calculates actual marginal PCs, and
 regenerates library and combined exact coverage. The shard planner reads the
 effective cgroup memory limit, uses a 6.5 GiB default runner estimate, and
@@ -17177,7 +17348,7 @@ return. True entry-to-return subfragments:
 
 For representative owner 484 this was enough to construct its 12-node ARM
 source CFG and 21-node reachable cache CFG. That exposed the next precise
-shape mismatch: one architectural ARM return versus two Mproj-private RAS
+shape mismatch: one architectural ARM return versus two Mango-private RAS
 hit/miss endpoints.
 
 That mismatch is now handled by a separately named, fail-closed proof rather
@@ -17321,7 +17492,7 @@ so it was deliberately not admitted or campaigned.
 The existing RAS+runtime-prefix scope was then built across 2,126 owners. It
 produced 3,260 metadata units but only **5,283 exact PCs / 575 marginal PCs**;
 none contains the actual x29/RAS sequence or runtime-prefix exit. This exposed
-the real blocker: closure describes one architectural ARM return as two Mproj
+the real blocker: closure describes one architectural ARM return as two Mango
 private paths (RAS hit and resolver miss), while construction retains only
 metadata slices and cannot pair that one source endpoint with both cache
 endpoints.
@@ -17559,7 +17730,7 @@ source PCs**, plan ID
 The first full V12 forward diagnostic executed 2,168 cases. It produced 2,147
 passing and 21 failing witnesses, but promoted 0 / 271 because every unit hit
 the same focused-fault construction error:
-`MPROJ_FAULT_SCENARIO_ADDRESS: cache effective address differs from paired
+`MANGO_FAULT_SCENARIO_ADDRESS: cache effective address differs from paired
 semantic access`. Campaign ID is
 ;
 artifacts are under `campaign/libMBExpMobile.so/gpr-load-v5-forward/`. This is
@@ -17809,7 +17980,7 @@ credited.
 ## 2026-08-22 — NS4 V10 identity-bound baseline and FP-CFG checkpoint
 
 The accepted single-FP-transfer cohort is now a reproducible plan artifact,
-not an inline unit-ID filter. `tools/mproj_unit_admit.py` streams the full unit
+not an inline unit-ID filter. `tools/mango_unit_admit.py` streams the full unit
 manifest, validates the upstream priority-plan identity, binds the exact
 selection policy and 97% floor, and emits a self-hashed plan. The campaign
 runner now rejects mutated or internally inconsistent priority/admission plans
@@ -17980,8 +18151,8 @@ at least 97% of that complete cohort to promote under one identity.
 1. Repair directed-CFG recipe construction and observation first. Among the
    2,396 selected general paired-CFG units, only 1,169 promoted even though
    10,540 / 12,101 completed differential executions passed (87.10%). The main
-   completeness blockers are `MPROJ_CFG_EXPRESSION_UNSUPPORTED` (1,923 errors
-   across 950 units), `MPROJ_CFG_EDGE_PAIR_REMAINS_UNOBSERVED` (1,888 across
+   completeness blockers are `MANGO_CFG_EXPRESSION_UNSUPPORTED` (1,923 errors
+   across 950 units), `MANGO_CFG_EDGE_PAIR_REMAINS_UNOBSERVED` (1,888 across
    918 units), and directed recipes not reaching their target (341 across 131
    general-CFG units). Extend `_solve_branch_input` and prefix-constraint
    composition using exact decoded expressions; never substitute random path
@@ -18107,7 +18278,7 @@ relabelled.
 
 Published the builder-only V9 slice without changing the execution backend
 identity ().
-CFG construction, Mproj source ownership, exact frontier accounting, and typed
+CFG construction, Mango source ownership, exact frontier accounting, and typed
 runtime endpoint contracts now live in dedicated modules.  The source
 ownership join has indexed guest-key, span, graph-edge, binding, and endpoint
 lookups; interval resolution applies deterministic candidate elimination and
@@ -18427,7 +18598,7 @@ admission rule or adding library/fragment-specific behavior:
   assembled and validated on every run.
 - Added lazy-greedy unit scheduling by exact marginal uncovered source PCs per
   estimated minute. An inverted PC index updates only overlapping candidates,
-  avoiding repeated all-unit rescans. `mproj_unit_execute.py --priority-plan`
+  avoiding repeated all-unit rescans. `mango_unit_execute.py --priority-plan`
   consumes the deterministic plan directly.
 - Added contextual source-owner proof. Ambiguous instruction candidates are
   admitted only when the intersection over the complete metadata interval,
@@ -18604,10 +18775,10 @@ than spending another session polishing already proven projection semantics.
 
 ## 2026-08-09 — Milestone Q graph coverage and Milestone R runtime foundation
 
-Implemented the first generic Mproj-backed compatibility path after Milestone
+Implemented the first generic Mango-backed compatibility path after Milestone
 T:
 
-- Added `MprojFragmentIR` schema 1 and normalized every active real fragment
+- Added `MangoFragmentIR` schema 1 and normalized every active real fragment
   and Future. The generic Capstone AArch64 structural backend records register,
   flag, memory, control-flow, trap, runtime, binding, source-span, metadata,
   fault, stack/RAS, and Future evidence without an ARM-idiom whitelist.
@@ -18705,7 +18876,7 @@ Final T gates:
   decode working set remains large but bounded on this host; warm iteration
   meets the milestone limit.
 
-Final rules-only coverage with and without Mproj cache import:
+Final rules-only coverage with and without Mango cache import:
 
 | Library | Cache | Accepted | Physical / unique instructions | Rejected | Exact / total bytes | Rejected / unowned bytes | Verified objects / instructions | Native instruction coverage | Blockers |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -18714,12 +18885,12 @@ Final rules-only coverage with and without Mproj cache import:
 | `libMBExpMobile.so` | without | 4,149 | 520,977 / 520,977 | 1,322 | 2,156,646 / 3,476,756 | 1,319,808 / 302 | 45 / 84 | 0.016124% | 5,739 |
 | `libMBExpMobile.so` | with | 4,164 | 521,461 / 521,461 | 1,308 | 2,158,094 / 3,476,756 | 1,318,360 / 302 | 45 / 84 | 0.016109% | 5,735 |
 
-Mproj accounts for all 16,782 FMOD and 48,358 MBExp active fragment records;
+Mango accounts for all 16,782 FMOD and 48,358 MBExp active fragment records;
 107 and 1,095 Futures remain excluded, and MBExp's two-record ARM/Thumb conflict
 remains explicit. That is essentially complete parsing/accounting of these
 caches, not full native import: this standalone route consumes only hash-bound
 guest-PC ISA-state evidence. It does not execute cached AArch64 bodies or
-Futures. Mproj therefore recovers front-end boundaries but adds zero verified
+Futures. Mango therefore recovers front-end boundaries but adds zero verified
 native instructions; across the cached pair, verified native coverage is only
 263 / 565,652 unique planned instructions (0.046495%).
 
@@ -18727,24 +18898,24 @@ Validation: 216/216 Python tests, dashboard browser-state tests, `compileall`,
 and `git diff --check` pass. The final partial artifact trees contain no `.so`.
 Retained artifacts and reports:
 
-- `armport-workspace/runs/milestone-t-final-mproj-j4-20260809/`
+- `armport-workspace/runs/milestone-t-final-mango-j4-20260809/`
 - `reports/milestone-t-real-j1-j4-determinism-final-20260809.json`
 - `reports/milestone-t-doubled-corpus-20260809.json`
 - `reports/milestone-t-warm-two-library-final-20260809.json`
 
-Roadmap decision after T: Mproj is the required near-term compatibility
+Roadmap decision after T: Mango is the required near-term compatibility
 producer, with at least 95% actual executable source-instruction coverage as
-the target. Q-S now define a generic `MprojFragmentIR`, E0-E4 certainty tiers,
+the target. Q-S now define a generic `MangoFragmentIR`, E0-E4 certainty tiers,
 independent static/dynamic frequency measurements, a cache-backed dispatcher,
 dynamic Future resolution, and reproducible ARM-versus-AArch64 boundary-state
 differential emulation. This replaces per-instruction/subcase parser growth as
-the main strategy. A future Mproj-free ARM lifter will emit the same
+the main strategy. A future Mango-free ARM lifter will emit the same
 producer-neutral fragment contract and reuse the dispatcher, validator,
 reports, and release gates.
 
-## 2026-08-09 — Milestone T real Mproj coverage and shard handoff
+## 2026-08-09 — Milestone T real Mango coverage and shard handoff
 
-Completed Mproj cache coverage:
+Completed Mango cache coverage:
 
 - The native v2.1.0 pretranslator produced hash-bound caches for the real APK
   pair. FMOD reconciles all 16,782 active fragments into 16,779 state entries;
@@ -18760,10 +18931,10 @@ Completed Mproj cache coverage:
   closed admitted/rejected/Future accounting invariant.
 - Building state evidence no longer re-hashes the source once per cache entry;
   the paired evidence build fell to about 1.6 seconds. A rules-only route no
-  longer constructs or injects the heavy Mproj native engine; it consumes only
-  the pre-scan state contract unless `mproj` is actually in the route.
+  longer constructs or injects the heavy Mango native engine; it consumes only
+  the pre-scan state contract unless `mango` is actually in the route.
 
-Rules-only coverage with and without Mproj cache import:
+Rules-only coverage with and without Mango cache import:
 
 | Library | Cache | Accepted | Physical / unique instructions | Rejected | Exact / total bytes | Rejected / unowned bytes | Verified objects / instructions | Blockers |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -18797,17 +18968,17 @@ Shard work implemented but not yet checked off:
   rerun the real one/four comparison, then run doubled-corpus/warm checks.
 
 Artifacts: the completed four-worker pair is under
-`armport-workspace/runs/milestone-t-final-mproj-j4-20260809/`; the interrupted
-one-worker pair is under `milestone-t-final-mproj-j1-20260809/`. The two caches
-remain under `milestone-t-mproj-state-20260809/*/mproj-cache/`. Redundant
+`armport-workspace/runs/milestone-t-final-mango-j4-20260809/`; the interrupted
+one-worker pair is under `milestone-t-final-mango-j1-20260809/`. The two caches
+remain under `milestone-t-mango-state-20260809/*/mango-cache/`. Redundant
 intermediate pipeline artifacts in that cache directory were removed to free
 space; only the caches were retained.
 
-## 2026-08-09 — Milestone T optional Mproj guest-PC ISA-state bridge
+## 2026-08-09 — Milestone T optional Mango guest-PC ISA-state bridge
 
 Implemented:
 
-- Added a separate `mproj-isa-state.json` contract before extraction. It first
+- Added a separate `mango-isa-state.json` contract before extraction. It first
   validates the MX64/v15 cache against the source library's strongest recorded
   identity, then maps only currently indexed fragment guest IDs to exact
   executable ELF section/offset identities. Futures and cached AArch64 code are
@@ -18824,7 +18995,7 @@ Implemented:
 - Scan schema 18, decoder contract 2, independent ISA-state proof v3, and entry
   evidence schema 6 prevent older cached interpretations from masking the new
   contract. Pretranslator execution now happens before scan when requested and
-  is reused by the later Mproj translation adapter instead of being run twice.
+  is reused by the later Mango translation adapter instead of being run twice.
 
 Validation before the requested session break: 95 focused Python tests
 (`test_milestone_k`, `test_extract`, `test_analyze_layout`, and `test_pipeline`),
@@ -18964,7 +19135,7 @@ Implemented:
   AEABI CPU/profile/ISA attributes, entry-state sources, code/boundary sources,
   recursive reachability, and disabled skip-data behavior are published in an
   explicit decoder contract. Analysis rejects changed or inconsistent contracts.
-- Mproj cache extents and generated AArch64 function/entry symbols now require
+- Mango cache extents and generated AArch64 function/entry symbols now require
   four-byte boundaries before A64 decoding. Both A64 inspectors require
   contiguous four-byte instructions and publish their decode assumptions.
   Scan schema 13 and entry-evidence schema 5 prevent reuse of older inference.
@@ -18987,7 +19158,7 @@ edge proves those states, so they cannot remain native evidence.
 Validation: 198 Python tests, dashboard browser-state tests, and `git diff
 --check` pass. Adversarial tests cover unknown state, misaligned ARM starts,
 misaligned mapping symbols, non-executable symbols, misaligned A64 symbols,
-Mproj code extents, and decoder-contract tampering. Both real runs remain honest
+Mango code extents, and decoder-contract tampering. Both real runs remain honest
 `partial_translation` results and emitted no `.so`. Artifacts are under
 `armport-workspace/runs/milestone-t-decode-contract-20260809/`.
 
