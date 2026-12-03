@@ -1006,7 +1006,7 @@ class OutlineDelivery(unittest.TestCase):
                     emitted.text, [dict(row, function='fixture') for row in emitted.records])
                 self.assertEqual([block.rva for block in blocks], [0x1000, 0x1004, pcs[-1].rva])
                 for path in ('fast', 'cold'):
-                    self.assertIn(f'.Lsr_address_{path}_00001004:\nstr x17, [sp, #-16]!',
+                    self.assertIn(f'.Lsr_address_{path}_00001004:\nstp x11, x13, [sp, #-32]!',
                                   instrumented)
                 (root/'coverage.s').write_text(instrumented)
                 subprocess.run(['aarch64-linux-gnu-as','-o',str(root/'coverage.o'),

@@ -679,7 +679,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
                 {owner.function_id: owner}, None, _InstructionMapContract('embedded', None),
                 {owner.function_id: entries}, entry_symbols, {},
                 dict(version='region-v2', contract=lowering_contract('region-v2')),
-                False, None, {'decision': 'PROVED'}, None, False)
+                False, None, {'decision': 'PROVED'}, None, False, False)
             checked = _verify_structural_function((emitted.symbol, emitted.records), context)
             self.assertEqual(checked[0].total, 0, checked[0].first)
             self.assertEqual(checked[-1], set())
