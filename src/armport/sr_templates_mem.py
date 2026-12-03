@@ -12,7 +12,7 @@ from typing import Any
 
 from capstone import arm_const
 
-from .sr_decode import Mem, Reg, SysReg, UnsupportedEncoding
+from .sr_decode import Mem, Reg, RegList, SysReg, UnsupportedEncoding
 from .sr_template_core import (
     TemplateContext,
     TemplateInstance,
@@ -36,6 +36,7 @@ _DOUBLE_LOADS = frozenset({"ldrd"})
 _DOUBLE_STORES = frozenset({"strd"})
 _MULTI_LOADS = frozenset({"ldm", "ldmda", "ldmdb", "ldmib", "pop"})
 _MULTI_STORES = frozenset({"stm", "stmda", "stmdb", "stmib", "push"})
+PAIRED_STACK_RULE = "paired-stack-transfers"
 _EXCLUSIVE_LOADS = frozenset({"ldrex", "ldrexb", "ldrexh", "ldrexd"})
 _EXCLUSIVE_STORES = frozenset({"strex", "strexb", "strexh", "strexd"})
 _BARRIERS = frozenset({"dmb", "dsb", "isb"})
@@ -86,6 +87,24 @@ def literal_guest_address(
     if instance.isa != "A32":
         pc &= ~3
     return (pc + int(memory.mem.disp)) & 0xFFFF_FFFF
+
+
+def immediate_literal_load_address(decoded) -> int | None:
+    """Return the wrapped address of an immediate integer literal load."""
+    if (decoded is None or decoded.mnemonic not in _SINGLE_LOADS
+            or decoded.control is not None or decoded.unpredictable is not None
+            or decoded.writeback or len(decoded.operands) != 2):
+        return None
+    target, memory = decoded.operands
+    if (not isinstance(target, Reg) or not 0 <= target.n < 15
+            or not isinstance(memory, Mem) or memory.base != 15
+            or memory.reg is not None or not memory.index or memory.wback):
+        return None
+    pc = decoded.address + (8 if decoded.isa == "A32" else 4)
+    if decoded.isa != "A32":
+        pc &= ~3
+    offset = (memory.imm or 0) * (1 if memory.add else -1)
+    return (pc + offset) & 0xFFFF_FFFF
 
 
 def emit_memory(instance: TemplateInstance, context: TemplateContext) -> TemplateResult:
@@ -339,6 +358,68 @@ def _emit_multiple(decoded: Any, instance: TemplateInstance, context: TemplateCo
         lines=tuple(lines), reads=frozenset(reads), writes=frozenset(writes),
         memory_effects=frozenset({"read" if loading else "write"}),
     )
+
+
+def pair_stack_transfers(result: TemplateResult, decoded, context: TemplateContext) -> tuple[str, ...]:
+    """Pair a proved same-page PUSH or POP while retaining the scalar path."""
+    lines = result.lines
+    if (decoded is None or decoded.conditional or decoded.control is not None
+            or decoded.unpredictable is not None or not decoded.writeback
+            or result.control_kind != "fallthrough"):
+        return lines
+    mnemonic = decoded.mnemonic
+    if mnemonic in {"push", "pop"} and len(decoded.operands) == 1:
+        registers, = decoded.operands
+    elif (mnemonic in {"stmdb", "ldm", "ldmia"} and len(decoded.operands) == 2
+          and decoded.operands[0] == Reg(13)):
+        registers = decoded.operands[1]
+    else:
+        return lines
+    if not isinstance(registers, RegList) or any(reg in (13, 15) for reg in registers.regs):
+        return lines
+    push = mnemonic in {"push", "stmdb"}
+    count = len(registers.regs)
+    if count // 2 <= (2 if push else 3):
+        return lines
+
+    sp = _guest_destination_name("sp", context)
+    homes = tuple(_guest_destination_name(f"r{reg}", context) for reg in registers.regs)
+    if sp is None or None in homes or len(set(homes)) != count:
+        return lines
+    delta = count * 4
+    prefix = (*_add_signed("w8", sp, -delta if push else 0), "add x12, x28, w8, uxtw")
+    alignment = memory_alignment_guard(4, context)
+    if lines[len(prefix):len(prefix) + len(alignment)] == alignment:
+        prefix += alignment
+    else:
+        alignment = ()
+    addresses = ("[x12]", *(f"[x12, #{offset}]" for offset in range(4, delta, 4)))
+    scalar_op, pair_op = ("str", "stp") if push else ("ldr", "ldp")
+    scalar = tuple(f"{scalar_op} {home}, {address}" for home, address in zip(homes, addresses))
+    writeback = (*_add_signed("w8", sp, -delta if push else delta), f"mov {sp}, w8")
+    if lines != (*prefix, *scalar, *writeback):
+        return lines
+
+    if push:
+        address = (f"sub w8, {sp}, #{delta}", "add x12, x28, w8, uxtw")
+    else:
+        address = (f"add x12, x28, {sp}, uxtw",)
+    fast = f".Lsr_stack_pair_{context.instance_id:08x}_{context.guest_pc:08x}"
+    done = f"{fast}_done"
+    # The endpoints differ by less than 4 KiB, so bit 12 flips exactly when
+    # they cross a page boundary, including across 32-bit wrap. For PUSH,
+    # using the old SP as the upper endpoint is conservative at a boundary.
+    # POP includes the final byte, even with no separate alignment guard.
+    page_check = ((f"eor w11, {sp}, w8",) if push else
+                  (f"add w11, {sp}, #{delta - 1}", f"eor w11, {sp}, w11"))
+    pairs = tuple(f"{pair_op} {homes[i]}, {homes[i + 1]}, {addresses[i]}"
+                  for i in range(0, count - 1, 2))
+    # On a fault, neither path has committed SP. The PUSH already has the
+    # exact updated value in w8, which both transfer paths preserve.
+    if push:
+        writeback = (writeback[-1],)
+    return (*address, *alignment, *page_check, f"tbz w11, #12, {fast}", *scalar, f"b {done}",
+            f"{fast}:", *pairs, *scalar[count - count % 2:], f"{done}:", *writeback)
 
 
 def _emit_ldrex(decoded: Any, instance: TemplateInstance, context: TemplateContext) -> TemplateResult | None:

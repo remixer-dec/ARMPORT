@@ -5,6 +5,7 @@ import signal
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 from armport.sr_target_exec import (
@@ -16,10 +17,12 @@ from armport.sr_target_exec import (
     build_native_executor,
     deterministic_selftest_state,
 )
+from armport.sr_instruction_optimizer import optimize_instruction
+from armport.sr_range_optimizer import count_instructions
 from armport.sr_template_core import TemplateContext, TemplateInstance
 from armport.sr_template_lint import lint_template_text
 from armport.sr_template_lint import assemble_template_batch
-from armport.sr_templates_mem import emit_memory, memory_template_registry
+from armport.sr_templates_mem import emit_memory, memory_template_registry, pair_stack_transfers
 from armport.sr_templates_fp import emit_fp
 from armport.sr_memory_alignment import memory_alignment_guard, structure_memory_alignment
 
@@ -194,6 +197,74 @@ class SrMemoryTemplateTests(unittest.TestCase):
         self.assertTrue(all(result.trap_code is None for result in results))
         self.assertTrue(all(not lint_template_text(result) for result in results))
         self.assertEqual(len(assemble_template_group(results)), len(results))
+
+    def test_short_stack_pairing_preserves_scalar_fault_order_and_arm_state(self) -> None:
+        import unicorn
+        from unicorn import arm_const as arm
+
+        guest_pc, page_address = 0x10001000, 0x20000
+        pages = [SrMappedPage(page_address + i * 4096, bytes(range(256)) * 16)
+                 for i in range(2)]
+        context = TemplateContext.create(guest_pc, guest_pc=guest_pc)
+        arm_regs = [getattr(arm, f"UC_ARM_REG_R{i}") for i in range(13)]
+        arm_regs += [arm.UC_ARM_REG_SP, arm.UC_ARM_REG_LR]
+        # The two PUSH encodings are the mesh and ground-height canaries.
+        for encoding, mnemonic, count in (("f0482de9", "push", 6), ("f04f2de9", "push", 9),
+                                          ("f04fbde8", "pop", 9)):
+            with self.subTest(encoding=encoding):
+                instance = _instance(encoding, mnemonic)
+                decoded = context.decode(instance)
+                scalar = emit_memory(instance, context)
+                paired = replace(scalar, lines=pair_stack_transfers(scalar, decoded, context))
+                op = "stp " if mnemonic == "push" else "ldp "
+                self.assertEqual(sum(line.startswith(op) for line in paired.lines), count // 2)
+                self.assertFalse(lint_template_text(paired))
+                before, after = (optimize_instruction(result.lines)[0] for result in (scalar, paired))
+                branch = next(i for i, line in enumerate(after) if line.startswith("tbz w11, #12,"))
+                fast = after.index(after[branch].split()[-1] + ":")
+                self.assertLess(count_instructions((*after[:branch + 1], *after[fast + 1:])),
+                                count_instructions(before))
+                old = assemble_template(replace(scalar, lines=before))
+                new = assemble_template(replace(paired, lines=after))
+                for start, mapped in ((page_address + 4, pages), (page_address + 0xffc, pages),
+                                      (page_address + 0xffc, pages[:1]), (page_address + 1, pages),
+                                      (page_address + 4, [])):
+                    state = deterministic_selftest_state(3)
+                    regs = list(state.core)
+                    regs[13] = start + (4 * count if mnemonic == "push" else 0)
+                    state = replace(state, core=tuple(regs))
+                    expected, actual = (self.executor.execute(code, [state], guest_pc=guest_pc,
+                        guest_instruction_size=4, pages=mapped)[0] for code in (old, new))
+                    self.assertEqual(actual, expected)
+                    if start & 3 or len(mapped) < 2:
+                        self.assertEqual(actual.core[13], regs[13])  # SP writeback is still pending.
+                        self.assertEqual(actual.signal_number, signal.SIGBUS if start & 3 else signal.SIGSEGV)
+                        continue
+
+                    reference = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_ARM)
+                    reference.mem_map(guest_pc, 4096)
+                    reference.mem_write(guest_pc, instance.encoding)
+                    reference.reg_write(arm.UC_ARM_REG_CPSR, 0x10 | state.nzcv << 28)
+                    for register, value in zip(arm_regs, regs):
+                        reference.reg_write(register, value)
+                    for page in mapped:
+                        reference.mem_map(page.guest_address, 4096)
+                        reference.mem_write(page.guest_address, page.contents)
+                    reference.emu_start(guest_pc, guest_pc + 4, count=1)
+                    self.assertEqual(actual.core[:15], tuple(reference.reg_read(r) for r in arm_regs))
+                    self.assertEqual(actual.nzcv, reference.reg_read(arm.UC_ARM_REG_CPSR) >> 28)
+                    expected_delta = tuple((page.guest_address + offset, value) for page in mapped
+                        for offset, value in enumerate(reference.mem_read(page.guest_address, 4096))
+                        if value != page.contents[offset])
+                    self.assertEqual(actual.memory_delta, expected_delta)
+
+    def test_short_stack_pairing_leaves_return_and_non_stack_transfers_alone(self) -> None:
+        context = TemplateContext.create(7, guest_pc=0x10001000)
+        for encoding, mnemonic in (("f08fbde8", "pop"), ("ff03a2e8", "stm"),
+                                   ("f0402de9", "push"), ("f0482d09", "push")):
+            instance = _instance(encoding, mnemonic)
+            scalar = emit_memory(instance, context)
+            self.assertEqual(pair_stack_transfers(scalar, context.decode(instance), context), scalar.lines)
 
     def test_exclusive_success_and_compare_failure(self) -> None:
         address = 0x0002_0000

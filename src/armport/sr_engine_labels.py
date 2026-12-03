@@ -1,9 +1,11 @@
-"""Clone private assembly labels without rebinding external branch targets."""
+"""Clone private labels and resolve local conditional branch reach."""
 from collections.abc import Sequence
 import re
 
 _TOKEN = re.compile(r'(?<![A-Za-z0-9_.$])\.L[A-Za-z0-9_.$]+')
 _DEFINITION = re.compile(r'(\.L[A-Za-z0-9_.$]+):')
+_NAMED_LABEL = re.compile(r'([A-Za-z_.$][A-Za-z0-9_.$]*):')
+_DATA_WIDTHS = {'.word': 4, '.quad': 8, '.xword': 8, '.hword': 2, '.byte': 1}
 
 
 def clone_private_labels(lines, suffix):
@@ -62,24 +64,109 @@ def cold_branch(line):
     return inverse, target
 
 
-def relax_cold_conditional_branches(lines: Sequence[str], guest_pc: int) -> tuple[list[str], int]:
-    """Give conditional branches to outlined cold bodies an in-range landing.
+def line_size(line):
+    """Conservative byte width of a generated instruction or data directive."""
+    code = line.partition('//')[0].strip()
+    if not code or code.endswith(':'):
+        return 0
+    if not code.startswith('.'):
+        return 4
+    directive, _, value = code.partition(' ')
+    if directive in _DATA_WIDTHS and value:
+        return _DATA_WIDTHS[directive] * (value.count(',') + 1)
+    if directive == '.p2align' and value.isdigit() and int(value) <= 4:
+        return (1 << int(value)) - 1
+    if directive == '.zero' and value.isdigit():
+        return int(value)
+    return None
 
-    AArch64 test branches have a short fixed range (TBZ/TBNZ: +/-32 KiB;
-    CBZ/CBNZ and B.cond: +/-1 MiB). Region guards can be far from the cold
-    copies appended after a large function. Invert the test to a local skip,
-    then use the wider-range unconditional B for the cold transfer.
+
+def _cold_branch_positions(lines, branches):
+    """Index upper-bound distances in contiguous, understood text layouts."""
+    labels, positions, global_symbols = {}, {}, set()
+    section = 0
+    offset, residue = 0, 0
+    text = True
+    for i, line in enumerate(lines):
+        code = line.partition('//')[0].strip()
+        if match := _NAMED_LABEL.fullmatch(code):
+            name = match[1]
+            labels[name] = ((section, offset, residue) if text and name not in labels
+                            else None)
+            continue
+        directive, _, arguments = code.partition(' ') if code.startswith('.') else ('', '', '')
+        if directive in {'.globl', '.global', '.weak'}:
+            global_symbols.update(arguments.replace(',', ' ').split())
+            continue
+        if directive in {'.arch', '.type', '.size'}:
+            continue
+        if directive in {'.text', '.section', '.data', '.bss', '.pushsection',
+                         '.popsection', '.previous', '.subsection'}:
+            text = code == '.text'
+            section += 1
+            offset, residue = 0, 0
+            continue
+        if not text:
+            continue
+        if i in branches:
+            positions[i] = section, offset, residue
+            offset += 8
+            continue
+        width = line_size(code)
+        if width is None:
+            # Unknown directives can change the layout or section. A later
+            # explicit .text starts a new span, with its own offset proof.
+            text = False
+            continue
+        if directive == '.p2align':
+            alignment = width + 1
+            if alignment > 4:
+                # All relaxations differ by a multiple of four bytes.
+                width = (-residue % 4) + alignment - 4
+            else:
+                width = -residue % alignment
+        offset += width
+        residue = (residue + width) % 4
+    for symbol in global_symbols & labels.keys():
+        labels[symbol] = None
+    return labels, positions
+
+
+def relax_cold_conditional_branches(lines: Sequence[str], guest_pc: int) -> tuple[list[str], int]:
+    """Keep local cold branches short when their final reach can be proved.
+
+    The distance bound includes every other possible expansion in this text.
+    Layouts with inserted code must run this again after their final insertion.
     """
+    branches = {i: branch for i, line in enumerate(lines) if (branch := cold_branch(line))}
+    if not branches:
+        return list(lines), 0
+    labels, positions = _cold_branch_positions(lines, branches)
     output: list[str] = []
     relaxed = 0
     for line_number, line in enumerate(lines):
-        branch = cold_branch(line)
+        branch = branches.get(line_number)
         if branch is None:
             output.append(line)
             continue
         inverse, target = branch
+        origin = positions.get(line_number)
+        destination = labels.get(target)
+        if origin is not None and destination is not None:
+            section, offset, residue = origin
+            target_section, target_offset, target_residue = destination
+            if section == target_section and residue == target_residue == 0:
+                displacement = target_offset - offset
+                if displacement > 0:
+                    displacement -= 4  # This branch itself stays short.
+                reach = 1 << (15 if inverse.startswith(('tbz ', 'tbnz ')) else 20)
+                if -reach <= displacement < reach:
+                    output.append(line)
+                    continue
         indent = line[:len(line) - len(line.lstrip())]
         skip = f".Lsr_far_cold_skip_{guest_pc:08x}_{line_number:06x}"
+        while skip in labels:
+            skip += '_'
         output.extend((f"{indent}{inverse} {skip}", f"{indent}b {target}", f"{skip}:"))
         relaxed += 1
     return output, relaxed

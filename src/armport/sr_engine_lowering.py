@@ -14,7 +14,7 @@ from itertools import chain
 
 from .sr_emission_options import EmissionOptions
 from .sr_engine_ir import Lowering, common_path_savings, scalar_graph_lookup, simd_schedule_score
-from .sr_engine_labels import cold_branch
+from .sr_engine_labels import cold_branch, line_size
 from .sr_engine_local import local_instruction_cost, lower_instructions
 from .sr_range_optimizer import count_instructions
 
@@ -70,40 +70,69 @@ def _unallocated_instruction_cost(pc, body, result):
     return count_instructions(optimize_instruction(body)[0])
 
 
+def _region_layout_cost(value, *, fixed_width=False):
+    """Bound emitted bytes, including literal data and both paths."""
+    def size(bodies):
+        total = 0
+        for line in chain.from_iterable(bodies):
+            width = line_size(line)
+            if width is None or (fixed_width and line.lstrip().startswith('.p2align ')):
+                return None
+            # Budget the long form before the final text layout is known.
+            total += width + (4 if width == 4 and cold_branch(line) else 0)
+        return total
+
+    hot = size(value.bodies)
+    cold = size(value.cold_bodies.values())
+    return None if hot is None or cold is None else (hot+cold, hot)
+
+
 def _select_region_layout(plan, reference, strict):
     """Budget a new layout against a current-source prior-selection plan.
 
-    All costs include literal words and cold fragments. Unknown directives
-    retain the reference; hot instruction savings cannot pay for cold growth.
-    Factories are lazy so historical diagnostic snapshots can bypass selection.
+    Unknown directives retain the reference. Factories are lazy so historical
+    diagnostic snapshots can bypass selection.
     """
-    from .sr_engine_outline import line_size
-    def costs(value):
-        # The final emitter expands conditional cold transfers to an inverse
-        # test plus B, even for a small owner. Charge those emitted words on
-        # both sides; different region counts otherwise hide guard growth.
-        def size(bodies):
-            size = 0
-            for line in chain.from_iterable(bodies):
-                width = line_size(line)
-                if width is None:
-                    return None
-                size += width + (4 if width == 4 and cold_branch(line) else 0)
-            return size
-
-        hot = size(value.bodies)
-        cold = size(value.cold_bodies.values())
-        return None if hot is None or cold is None else (hot+cold, hot)
     fallback=reference()
-    budget = costs(fallback)
-    size = budget if fallback is plan else costs(plan)
-    if budget is not None and size is not None and all(a<=b for a,b in zip(size,budget)):
-        return plan
-    alternative=strict()
-    size=costs(alternative)
-    if budget is not None and size is not None and all(a<=b for a,b in zip(size,budget)):
-        fallback=alternative
+    compact_fallback = _compact_region_descriptors(fallback)
+    budget = _region_layout_cost(fallback)
+    compact_budget = budget if compact_fallback is fallback else _region_layout_cost(compact_fallback)
+
+    def admit(candidate):
+        size = budget if candidate is fallback else _region_layout_cost(candidate)
+        if budget is None or size is None or any(a > b for a, b in zip(size, budget)):
+            return None
+        if candidate is fallback:
+            return compact_fallback
+        compact = _compact_region_descriptors(candidate)
+        if compact is not candidate:
+            size = _region_layout_cost(compact)
+        if compact_budget is not None and size is not None and all(a <= b for a, b in zip(size, compact_budget)):
+            return compact
+        return None
+
+    if selected := admit(plan):
+        return selected
+    fallback = admit(strict()) or compact_fallback
     return replace(fallback, counts={**fallback.counts,'region_layout_budget_rejections':1})
+
+
+def _compact_region_descriptors(plan):
+    """Keep region construction costs stable and shorten selected prologues."""
+    if not plan.regions:
+        return plan
+    from .sr_engine_registers import compact_lane_layout
+    output = list(plan.bodies)
+    total_saved = 0
+    for index, region in plan.regions.items():
+        if 'guard_symbol' not in region:
+            continue
+        output[index], saved = compact_lane_layout(output[index])
+        total_saved += saved
+    if not total_saved:
+        return plan
+    return replace(plan, bodies=tuple(output), counts={**plan.counts,
+                   'lane_descriptor_instructions_saved': total_saved})
 
 
 def lower_regions(pcs, bodies, results, *, version=PATCHABLE_REGION_VERSION, outline_cold=False,
@@ -152,6 +181,7 @@ def lower_regions(pcs, bodies, results, *, version=PATCHABLE_REGION_VERSION, out
         return value
 
     vector_candidates = None
+    compacted_cold = {}
 
     def construct(options):
         def lower(routing_cost):
@@ -161,8 +191,10 @@ def lower_regions(pcs, bodies, results, *, version=PATCHABLE_REGION_VERSION, out
                     pcs, bodies, results, options.get('decoded') or {},
                     options.get('entries', frozenset()), options.get('fp_status_liveness', False))
             constructions += 1
-            return _lower_regions(pcs, bodies, results, vector_candidates=vector_candidates,
-                                  **{**options, 'routing_cost': routing_cost})
+            value = _lower_regions(pcs, bodies, results, vector_candidates=vector_candidates,
+                                   **{**options, 'routing_cost': routing_cost})
+            from .sr_engine_outline import compact_cold_bodies
+            return compact_cold_bodies(pcs, value, bodies, results, compacted_cold)
         if not outline_cold:
             return lower(options.get('routing_cost',1))
         from .sr_engine_outline import outline_cold_fragments
@@ -176,26 +208,33 @@ def lower_regions(pcs, bodies, results, *, version=PATCHABLE_REGION_VERSION, out
             value=outline_cold_fragments(pcs,lower(options.get('routing_cost',1)))
         return value
 
-    plan=construct({**kwargs, 'local_cost': observe_cost})
-    # With no compare producers, turning off compare membership cannot
-    # change a promotion or its worklist. If every cost observed during
-    # construction also agrees, the reference follows the same worklist,
-    # including the same routing and outline distance decisions.
-    compare_members = kwargs.get('compare_members', True) and any(
-        instruction.mnemonic in {'vcmp', 'vcmpe'}
-        for instruction in (kwargs.get('decoded') or {}).values()
-    )
-    if not compare_members and all(
-        value == reference_cost(pc, body, result)
-        for pc, body, result, value in cost_queries.values()
-    ):
-        plan = _select_region_layout(plan, lambda: plan, lambda: plan)
-    else:
-        plan=_select_region_layout(plan,
-            lambda:construct({**kwargs,'compare_members':False,
-                              'local_cost':reference_cost}),
-            lambda: (construct({**kwargs, 'compare_members': False, 'local_cost': local_cost})
+    def choose(options):
+        cost_queries.clear()
+        plan = construct({**options, 'local_cost': observe_cost})
+        # Without compare producers, equivalent local costs give the same
+        # selection and outline decisions.
+        compare_members = options.get('compare_members', True) and any(
+            instruction.mnemonic in {'vcmp', 'vcmpe'}
+            for instruction in (options.get('decoded') or {}).values()
+        )
+        if not compare_members and all(value == reference_cost(pc, body, result)
+                                       for pc, body, result, value in cost_queries.values()):
+            return _select_region_layout(plan, lambda: plan, lambda: plan)
+        return _select_region_layout(plan,
+            lambda: construct({**options, 'compare_members': False, 'local_cost': reference_cost}),
+            lambda: (construct({**options, 'compare_members': False, 'local_cost': local_cost})
                      if compare_members else plan))
+
+    plan = choose(kwargs)
+    if plan.counts.get('address_loop_regions'):
+        # Without a runtime profile, moving work off the backedge must fit
+        # within the selected layout without loop reuse, including patch copies.
+        reference = choose({**kwargs, 'loop_addresses': False})
+        cost = _region_layout_cost(plan, fixed_width=True)
+        budget = _region_layout_cost(reference, fixed_width=True)
+        if cost is None or budget is None or cost[0] > budget[0]:
+            plan = replace(reference, counts={**reference.counts,
+                           'address_loop_size_rejections': plan.counts['address_loop_regions']})
     if stripped:
         from .sr_guest_optimizations import FP_UNOBSERVED_RULE
         plan=replace(plan,rules=tuple((*rules,FP_UNOBSERVED_RULE) if i in stripped else rules
@@ -228,6 +267,7 @@ def _lower_regions(pcs, bodies, results, *, entries=frozenset(),
                   decoded=None, intrinsic_contracts=None, fp_status_liveness=False,
                   fp_status_call_boundaries=False,
                   status_bindings=None, routing_cost=1, allocation_entries=None,
+                  patchable_pcs=frozenset(), loop_addresses=True,
                   compare_members=True, local_cost=local_instruction_cost, vector_candidates):
     from .sr_engine_promote import lower_promoted
     vectorized, simd_rules, regions, simd_counts, dag_candidates = vector_candidates
@@ -302,7 +342,8 @@ def _lower_regions(pcs, bodies, results, *, entries=frozenset(),
     from .sr_engine_address_regions import lower_address_regions
     changed, address_rules, address_regions, address_counts = lower_address_regions(
         pcs,changed,results,decoded or {},entries,protected=regions,routing_cost=routing_cost,
-        local_cost=local_cost)
+        local_cost=local_cost, allocation_entries=allocation_entries, patchable_pcs=patchable_pcs,
+        loop_addresses=loop_addresses)
     region_rules.update(address_rules)
     regions.update(address_regions)
     for name,value in address_counts.items():

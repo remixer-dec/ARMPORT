@@ -56,6 +56,13 @@ def source_sequence(lines):
     return pcs, results, decoded, bindings
 
 
+def address_loop_source(offset=4):
+    address = f'[r0,#{offset}]'
+    accesses = [f'ldr r1,{address}', f'str r4,{address}', f'ldr r2,{address}'] * 2
+    return ['str r7,[r5]', '1: '+accesses[0], *accesses[1:], f'streq r3,{address}',
+            *accesses, 'subs r6,r6,#1', 'bgt 1b', 'nop']
+
+
 class ObserverDelivery(unittest.TestCase):
     def test_nzcv_reader_and_eager_commit_coalescing_preserve_full_state_against_arm(self):
         # No register regions: exercise the independent-PC status contract.
@@ -255,13 +262,13 @@ class AllocationDelivery(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def plan(self,source):
+    def plan(self,source,**kwargs):
         pcs,results,decoded,_=source_sequence(source)
         plan=lower_regions(pcs,[results[p.rva].lines for p in pcs],results,
-            decoded=decoded,version='region-v2',fp_status_liveness=True,outline_cold=True)
+            decoded=decoded,version='region-v2',fp_status_liveness=True,outline_cold=True,**kwargs)
         return pcs,plan
 
-    def check_arm(self,pcs,plan,states,pages=(),prefix=(),max_steps=None):
+    def check_arm(self,pcs,plan,states,pages=(),prefix=(),max_steps=None, cold_entry=None):
         import unicorn
         from unicorn import arm_const as arm
         reference=unicorn.Uc(unicorn.UC_ARCH_ARM,unicorn.UC_MODE_ARM)
@@ -272,7 +279,8 @@ class AllocationDelivery(unittest.TestCase):
         for page in pages:
             reference.mem_map(page.guest_address,len(page.contents))
         for enabled in (False,True):
-            observations=self.executor.execute(executable_plan(pcs,plan,enabled=enabled,prefix=prefix),
+            observations=self.executor.execute(executable_plan(
+                pcs, plan, enabled=enabled, prefix=prefix, cold_entry=cold_entry),
                 states,guest_pc=0x10001000,guest_instruction_size=4,pages=pages)
             for state,actual in zip(states,observations):
                 for page in pages: reference.mem_write(page.guest_address,page.contents)
@@ -283,7 +291,8 @@ class AllocationDelivery(unittest.TestCase):
                 for q in range(16):
                     reference.reg_write(getattr(arm,f'UC_ARM_REG_Q{q}'),
                         int.from_bytes(state.vectors[q*16:q*16+16],'little'))
-                reference.emu_start(0x10001000,0x10001000+len(code),count=max_steps or len(pcs))
+                reference.emu_start(0x10000000+(cold_entry if cold_entry is not None else pcs[0].rva),
+                                    0x10001000+len(code), count=max_steps or len(pcs))
                 self.assertEqual(reference.reg_read(arm.UC_ARM_REG_PC),0x10001000+len(code))
                 self.assertEqual(actual.outcome,1)
                 self.assertEqual(actual.core[:15],tuple(reference.reg_read(reg) for reg in registers))
@@ -361,6 +370,196 @@ class AllocationDelivery(unittest.TestCase):
         near=lower_regions(pcs,[results[p.rva].lines for p in pcs],results,
             decoded=decoded,entries={pcs[1].rva},version='region-v2',fp_status_liveness=True)
         self.assertFalse(near.regions)
+
+    def test_literal_address_reuse_reads_live_bytes_and_keeps_independent_entry(self):
+        source = ['ldr r4,[pc,#-64]', 'ldrsh r5,[pc,#-64]']
+        pcs, plan = self.plan(source)
+        self.assertEqual(set(plan.regions), {0, 1})
+        self.assertGreater(plan.counts['cached_address_instructions_saved'], 0)
+        self.assertEqual(sum('x28' in line for body in plan.bodies for line in body), 1)
+        state = deterministic_selftest_state(3)
+        for word, halfword in ((0x12345678, -32768), (0x87654321, -1)):
+            data = bytearray(4096)
+            struct.pack_into('<Ih', data, 0xFC8, word, halfword)
+            page = SrMappedPage(0x10000000, bytes(data))
+            self.check_arm(pcs, plan, [state], [page])
+            entered, = self.executor.execute(executable_plan(pcs, plan, cold_entry=pcs[1].rva),
+                [state], guest_pc=0x10001004, guest_instruction_size=4, pages=[page])
+            self.assertEqual(entered.core[4:6], (state.core[4], halfword & 0xFFFF_FFFF))
+
+        pcs, results, decoded, _ = source_sequence(source)
+        split = lower_regions(pcs, [results[pc.rva].lines for pc in pcs], results,
+            decoded=decoded, entries={pcs[1].rva}, version='region-v2', outline_cold=True)
+        self.assertFalse(split.regions)
+
+    def test_literal_address_reuse_keeps_a_cross_page_fault_after_the_first_load(self):
+        pcs, plan = self.plan(['ldr r4,[pc,#-28]', 'ldr r5,[pc,#-13]'])
+        self.assertEqual(set(plan.regions), {0, 1})
+        data = bytearray(4096)
+        struct.pack_into('<I', data, 0xFEC, 0x12345678)
+        page = SrMappedPage(0x10000000, bytes(data))
+        state = deterministic_selftest_state(5)
+        cold, hot = [self.executor.execute(executable_plan(pcs, plan, enabled=enabled),
+            [state], guest_pc=0x10001000, guest_instruction_size=4, pages=[page])[0]
+            for enabled in (False, True)]
+        self.assertEqual(hot, cold)
+        self.assertEqual(hot.signal_number, signal.SIGSEGV)
+        self.assertEqual(hot.fault_guest_address, 0x10001000)
+        self.assertEqual(hot.core[4:6], (0x12345678, state.core[5]))
+
+    def test_loop_addresses_preserve_wrap_predicates_and_independent_cold_entries(self):
+        state = deterministic_selftest_state(3)
+        store_page = SrMappedPage(0x28001000, bytes(4096))
+        for offset, wrap_base, wrapped in ((4, 0xfffffffc, 0), (-4, 0, 0xfffffffc)):
+            with self.subTest(offset=offset):
+                source = address_loop_source(offset)
+                pcs, plan = self.plan(source, entries={0x1000, 0x1004}, allocation_entries={0x1000})
+                self.assertEqual(set(plan.regions), set(range(1, len(pcs)-1)))
+                self.assertEqual(plan.counts['address_loop_pcs'], len(pcs)-2)
+                self.assertGreater(plan.counts['address_loop_cycle_instructions_saved'], 0)
+                self.assertEqual(plan.bodies[-2], (f'.Lsr_address_fast_{pcs[-2].rva:08x}:',
+                                                  'b.gt .Lsr_address_fast_00001004'))
+                self.assertIn('b.gt .Lsr_address_cold_00001004', plan.cold_bodies[len(pcs)-2])
+                core = list(state.core)
+                core[0], core[5], core[6], core[7] = wrap_base, store_page.guest_address, 3, 0x12345678
+                wrapped_page = SrMappedPage(wrapped & ~4095, bytes(range(256))*16)
+                states = [replace(state, core=tuple(core), nzcv=flags) for flags in (0, 6)]
+                pages = sorted((wrapped_page, store_page), key=lambda page: page.guest_address)
+                self.check_arm(pcs, plan, states, pages, max_steps=64)
+                for index in plan.regions:
+                    self.check_arm(pcs, plan, states, pages,
+                                   max_steps=64, cold_entry=pcs[index].rva)
+                # With the wrapped address unmapped, the preceding store
+                # commits and the first load still faults at the wrapped address.
+                hot, cold = [self.executor.execute(executable_plan(pcs, plan, enabled=enabled),
+                    states[:1], guest_pc=0x10001000, guest_instruction_size=4,
+                    pages=[store_page])[0] for enabled in (True, False)]
+                self.assertEqual(hot, cold)
+                self.assertEqual((hot.signal_number, hot.fault_guest_address), (signal.SIGSEGV, wrapped))
+                self.assertEqual(hot.core[1], core[1])
+                self.assertEqual(hot.memory_delta, tuple(
+                    (store_page.guest_address+i, value)
+                    for i, value in enumerate(struct.pack('<I', core[7]))))
+
+    def test_loop_address_reuse_rejects_conditional_writes_and_interior_entries(self):
+        source = address_loop_source()
+        pcs, results, decoded, _ = source_sequence(source)
+        bodies = [results[p.rva].lines for p in pcs]
+        for constraint in ({'allocation_entries': {pcs[2].rva}}, {'patchable_pcs': {2}}):
+            options = dict(entries={0x1000, 0x1004}, allocation_entries={0x1000})
+            plan = lower_regions(pcs, bodies, results, decoded=decoded, outline_cold=True,
+                                 **(options | constraint))
+            self.assertFalse(plan.counts.get('address_loop_regions'))
+        source.insert(-3, 'addeq r0,r0,#4')
+        _, plan = self.plan(source, entries={0x1000, 0x1004}, allocation_entries={0x1000})
+        self.assertFalse(plan.counts.get('address_loop_regions'))
+
+    def test_loop_addresses_keep_alignment_fault_at_the_vfp_member(self):
+        store = 'strb r7,[r0,#4]'
+        pcs, plan = self.plan(['1: '+store, *([store]*5), 'vldreq s1,[r0,#4]', *([store]*6),
+                              'subs r6,r6,#1', 'bgt 1b', 'nop'])
+        self.assertEqual(plan.counts['address_loop_pcs'], len(pcs)-1)
+        page = SrMappedPage(0x28001000, bytes(4096))
+        state = deterministic_selftest_state(3)
+        core = list(state.core)
+        core[0], core[6], core[7] = page.guest_address+1, 3, 0x7f
+        state = replace(state, core=tuple(core), nzcv=6)
+        cold, hot = [self.executor.execute(executable_plan(pcs, plan, enabled=enabled),
+            [state], guest_pc=0x10001000, guest_instruction_size=4, pages=[page])[0]
+            for enabled in (False, True)]
+        self.assertEqual(hot, cold)
+        self.assertEqual((hot.signal_number, hot.guest_pc, hot.fault_guest_address),
+                         (signal.SIGBUS, 0x10000000+pcs[6].rva, core[0]+4))
+        self.assertEqual(hot.memory_delta, ((core[0]+4, core[7]),))
+
+    def test_loop_address_budget_counts_the_retained_scalar_path(self):
+        source = ['1: ldr r1,[r0,#4]', 'str r4,[r0,#4]', 'ldr r2,[r0,#4]',
+                  'streq r3,[r0,#4]', 'subs r6,r6,#1', 'bgt 1b', 'nop']
+        pcs, results, decoded, _ = source_sequence(source)
+        bodies = [results[p.rva].lines for p in pcs]
+        options = dict(decoded=decoded, outline_cold=True)
+        plan = lower_regions(pcs, bodies, results, **options)
+        baseline = lower_regions(pcs, bodies, results, loop_addresses=False, **options)
+        self.assertEqual(plan.counts['address_loop_size_rejections'], 1)
+        self.assertEqual((plan.bodies, plan.cold_bodies, plan.regions),
+                         (baseline.bodies, baseline.cold_bodies, baseline.regions))
+        pcs, plan = self.plan(address_loop_source(), entries={0x1000, 0x1004}, allocation_entries={0x1000})
+        self.assertEqual(plan.counts['address_loop_pcs'], len(pcs)-2)
+
+    def test_cold_address_and_lane_cleanup_keeps_independent_entries(self):
+        state = deterministic_selftest_state(5)
+        page = SrMappedPage(0x28000000, bytes(range(256))*16)
+        core = list(state.core)
+        core[4], core[5] = page.guest_address+64, page.guest_address+128
+        state = replace(state, core=tuple(core))
+        fixtures = (
+            (['ldr r0,[r4]', 'ldr r1,[r4]', 'str r1,[r4]', 'nop'],
+             0, 'ldr w4, [x28, w8, uxtw]'),
+            (['vldr s1,[r4]', 'vmov s2,s1', 'vmov s3,s2', 'vstr s3,[r5]', 'nop'],
+             1, 'mov v0.s[2], v0.s[1]'),
+        )
+        for source, index, line in fixtures:
+            with self.subTest(line=line):
+                pcs, plan = self.plan(source)
+                self.assertGreater(plan.counts['cold_local_instructions_saved'], 0)
+                self.assertIn(line, plan.cold_bodies[index])
+                self.check_arm(pcs, plan, [state], [page], cold_entry=pcs[index].rva)
+        # A local alignment trap must still receive the effective x12 address.
+        pcs, plan = self.plan(fixtures[1][0])
+        core[4] += 1
+        fault = self.executor.execute(executable_plan(pcs, plan, cold_entry=pcs[0].rva),
+            [replace(state, core=tuple(core))], guest_pc=0x10001000, guest_instruction_size=4,
+            pages=[page])[0]
+        self.assertEqual((fault.signal_number, fault.guest_pc, fault.fault_guest_address),
+                         (signal.SIGBUS, 0x10001000, core[4]))
+
+    def test_aligned_neon_copy_and_fill_loops_preserve_overlap_and_state(self):
+        from armport.sr_engine_outline import _size_bound
+        from armport.sr_instruction_optimizer import optimize_instruction
+
+        page = SrMappedPage(0x28000000, bytes(range(251))*16 + bytes(80))
+        state = deterministic_selftest_state(3)
+        for copy in (False, True):
+            transfers = ['vld1.8 {d1-d4},[r0:128]!'] if copy else []
+            transfers.append('vst1.8 {d1-d4},[r1:128]!')
+            source = ['1: '+transfers[0], *transfers[1:], 'subs r2,r2,#1', 'bne 1b', 'nop']
+            pcs, plan = self.plan(source)
+            self.assertTrue(any(line.startswith('stp d') for body in plan.bodies for line in body))
+            self.assertEqual(any(line.startswith('ldp d') for body in plan.bodies for line in body), copy)
+            _, results, _, _ = source_sequence(source)
+            for i, pc in enumerate(pcs[:len(transfers)]):
+                scalar = optimize_instruction(results[pc.rva].lines)[0]
+                self.assertLess(_size_bound(plan.bodies[i]), _size_bound(scalar))
+                self.assertNotIn(i, plan.regions)
+            states = [replace(state, core=(page.guest_address+64, page.guest_address+64+delta,
+                                           3, *state.core[3:])) for delta in (-16, 0, 16, 512)]
+            self.check_arm(pcs, plan, states, [page], max_steps=64)
+            _, near = self.plan([line.replace(':128', ':64') for line in source])
+            self.assertFalse(any(line.startswith(('ldp d', 'stp d'))
+                                 for body in near.bodies for line in body))
+
+    def test_aligned_neon_pair_keeps_first_and_second_page_faults(self):
+        page = SrMappedPage(0x28000000, bytes(range(256))*16)
+        initial = deterministic_selftest_state(5)
+        for mnemonic in ('vld1', 'vst1'):
+            source = [f'{mnemonic}.32 {{d7-d10}},[r0:128]!']
+            pcs, plan = self.plan(source)
+            _, results, _, _ = source_sequence(source)
+            bodies = (results[pcs[0].rva].lines, plan.bodies[0])
+            self.assertTrue(any(line.startswith(('ldp d', 'stp d')) for line in bodies[1]))
+            for offset, expected_signal, fault_address in (
+                    (4097, signal.SIGBUS, page.guest_address+4097),
+                    (4096, signal.SIGSEGV, page.guest_address+4096),
+                    (4080, signal.SIGSEGV, page.guest_address+4096)):
+                with self.subTest(mnemonic=mnemonic, offset=offset):
+                    state = replace(initial, core=(page.guest_address+offset, *initial.core[1:]))
+                    original, widened = [
+                        self.executor.execute(assemble_template(TemplateResult(lines=body)),
+                            [state], guest_pc=0x10001000, guest_instruction_size=4, pages=[page])[0]
+                        for body in bodies]
+                    self.assertEqual(original, widened)
+                    self.assertEqual((widened.signal_number, widened.guest_pc, widened.fault_guest_address),
+                                     (expected_signal, 0x10001000, fault_address))
 
     def test_mixed_sd_and_multi_transfer_continuity_keeps_siblings_signals_and_faults(self):
         from armport.sr_engine_ir import Lowering
@@ -514,8 +713,11 @@ class AllocationDelivery(unittest.TestCase):
         for source in sources:
             pcs,plan=self.plan(source)
             self.check_arm(pcs,plan,[replace(state,core=tuple(core))],pages)
-        for base,offset in ((0xfffffffc,4),(2,-4)):
+        for base,offset in ((0xfffffffb,4),(0xfffffffc,4),(2,-4)):
             pcs,plan=self.plan([f'ldrb r0,[r4,#{offset}]','strb r0,[r5,#7]']*12)
+            if offset > 0:
+                self.assertTrue(any(line.startswith('tbnz x11, #32,')
+                                    for body in plan.bodies for line in body))
             core[4]=base
             address=(base+offset)&0xffffffff
             wrapped=[SrMappedPage(address&~4095,bytes(range(256))*16),pages[1]]
@@ -549,7 +751,7 @@ class AllocationDelivery(unittest.TestCase):
 
 
 class OutlineDelivery(unittest.TestCase):
-    def emitted_fixture(self,source,root):
+    def emitted_fixture(self,source,root,**options):
         from armport.sr_function import (EmitLibrary,_Function,_FunctionEmitter,_Pc,
                                          _Resolver,_attach_host_ranges)
         from armport.sr_contract import get_sr_contract
@@ -563,13 +765,30 @@ class OutlineDelivery(unittest.TestCase):
             encoding=p.encoding.hex(),it_cond=None),form_key=dict(base_mnemonic=decoded[p.rva].mnemonic))
             for p in pcs}
         emitted=_FunctionEmitter(resolver,function,census,product_registry(),get_sr_contract(),
-            engine_lowering_version='region-v2',fp_status_liveness=True).emit()
+            engine_lowering_version='region-v2',fp_status_liveness=True,**options).emit()
         (root/'source.s').write_text(emitted.text)
         subprocess.run(['aarch64-linux-gnu-as','-o',str(root/(emitted.symbol+'.o')),str(root/'source.s')],
                        check=True,capture_output=True)
         for row in emitted.records:row['symbol']=emitted.symbol
         _attach_host_ranges(root,emitted.records)
         return emitted
+
+    def test_emitted_fold_shortens_without_changing_identity_or_live_literal(self):
+        from armport.sr_function import template_identity_hash
+        from armport.sr_image_constants import Fold, fold_lines
+
+        value = 0x00ff00ff
+        with tempfile.TemporaryDirectory() as directory:
+            emitted = self.emitted_fixture(['vldr s3,[pc,#128]', 'ldr r4,[pc,#128]', 'nop'],
+                Path(directory), guest_facts={'image_words': SimpleNamespace(read=lambda *_: value)})
+        fp, integer = emitted.records[:2]
+        self.assertIn('orr w11, wzr, #16711935', emitted.text)
+        self.assertEqual(fp['folded_words'], [0x10001088])
+        self.assertNotIn('folded_words', integer)
+        self.assertIn('ldr', emitted.text.split('.Lg_00001004:\n')[1].split('.Lge_00001004:')[0])
+        fold = Fold('s', 3, value, (0x10001088,), 0)
+        canonical = TemplateResult(lines=fold_lines(fold), writes=frozenset({'s3'}))
+        self.assertTrue(fp['template_hash'] == template_identity_hash(canonical, fp['guest_pc']))
 
     def test_atomic_and_erased_move_maps_survive_coverage_and_symbolization(self):
         from armport.sr_b3 import load_target_map_index
@@ -649,8 +868,32 @@ class OutlineDelivery(unittest.TestCase):
                 self.assertEqual([(o.outcome,o.fpscr,o.vectors) for o in actual],
                                  [(o.outcome,o.fpscr,o.vectors) for o in expected])
 
+    def test_cold_fallthrough_requires_adjacent_member_and_a_patch_word(self):
+        from armport.sr_engine_ir import Lowering
+        pcs = [SimpleNamespace(rva=rva, size=4) for rva in (0x1000, 0x1004)]
+        target = '.Lsr_address_cold_00001004'
+        first = ('nop', 'b .Lge_00001000', 'sr_region_cold_00001000:',
+                 '.Lsr_address_cold_00001000:')
+        following = ('nop', 'b .Lge_00001004', 'sr_region_cold_00001004:', target+':', 'nop')
+        regions = {i: dict(entry_rva=0x1000, last_rva=0x1004, cold_symbol=f'sr_region_cold_{pc.rva:08x}')
+                   for i, pc in enumerate(pcs)}
+        for reason in ('adjacent', 'no patch word', 'padding', 'other region', 'guest gap'):
+            with self.subTest(reason=reason):
+                current = first if reason == 'no patch word' else (*first, 'nop')
+                next_body = (*following[:3], '.p2align 2', *following[3:]) if reason == 'padding' else following
+                metadata = dict(regions)
+                if reason == 'other region':
+                    metadata[0] = dict(regions[0], last_rva=0x1000)
+                    metadata[1] = dict(regions[1], entry_rva=0x1004)
+                source_pcs = [pcs[0], SimpleNamespace(rva=0x1008, size=4)] if reason == 'guest gap' else pcs
+                plan = Lowering(((*current, f'b {target}'), next_body), ((), ()), {}, metadata)
+                outlined = outline_cold_fragments(source_pcs, plan)
+                self.assertEqual(outlined.counts['cold_routing_branches_removed'], int(reason == 'adjacent'))
+                self.assertEqual(f'b {target}' in outlined.cold_bodies[0], reason != 'adjacent')
+
     def test_production_emitter_binds_nonlocal_cold_signal_and_mod_maps(self):
-        self.check_production_maps(['vadd.f32 s3,s3,s3']*12+['nop'])
+        emitted = self.check_production_maps(['vadd.f32 s3,s3,s3']*12+['nop'])
+        self.assertGreater(emitted.engine_counts['lane_descriptor_instructions_saved'], 0)
 
     def test_write_through_production_maps_keep_native_patch_transactions(self):
         source = []
@@ -667,7 +910,16 @@ class OutlineDelivery(unittest.TestCase):
         source+=['mov r1,r5']+[f'ldr r0,[r1,#{off}]' for off in range(0,128,4)]
         self.check_production_maps(source,address_lifetimes=True)
 
-    def check_production_maps(self, source, *, write_through=False, unobserved=False, address_lifetimes=False):
+    def test_literal_address_regions_keep_production_patch_transactions(self):
+        self.check_production_maps(
+            ['ldr r0,[pc,#48]', 'ldr r1,[pc,#48]', 'ldrsh r2,[pc,#48]'],
+            image_words=SimpleNamespace(read=lambda *_: 0x1234))
+
+    def test_loop_addresses_keep_production_patch_transactions_and_coverage(self):
+        self.check_production_maps(address_loop_source(), loop_addresses=True)
+
+    def check_production_maps(self, source, *, write_through=False, unobserved=False,
+                              address_lifetimes=False, image_words=None, loop_addresses=False):
         from armport.sr_function import (EmitLibrary,_Function,_FunctionEmitter,_Pc,
                                          _Resolver,_attach_host_ranges)
         from armport.sr_contract import get_sr_contract
@@ -685,7 +937,11 @@ class OutlineDelivery(unittest.TestCase):
             for p in pcs}
         emitted=_FunctionEmitter(resolver,function,census,product_registry(),get_sr_contract(),
             engine_lowering_version='region-v2',fp_status_liveness=True,
-            fp_status_unobserved=unobserved).emit()
+            fp_status_unobserved=unobserved,
+            guest_facts={'image_words': image_words} if image_words is not None else None).emit()
+        if image_words is not None:
+            self.assertFalse(any('folded_words' in row for row in emitted.records))
+            self.assertGreater(emitted.engine_counts['cached_address_instructions_saved'], 0)
         if unobserved:
             self.assertNotIn('mrs x11, fpsr', emitted.text)
             self.assertTrue(all(r.get('fp_status_liveness') == 'unobserved-status'
@@ -693,10 +949,16 @@ class OutlineDelivery(unittest.TestCase):
         if address_lifetimes:
             self.assertGreater(emitted.engine_counts.get('address_lifetime_partitions',0),0)
             self.assertGreater(emitted.engine_counts['hot_routing_branches_removed'],len(pcs)//2)
+        elif loop_addresses:
+            self.assertEqual(emitted.engine_counts['address_loop_pcs'], len(pcs)-2)
+            self.assertEqual(emitted.engine_counts['hot_routing_branches_removed'], len(pcs)-2)
+            self.assertEqual(emitted.engine_counts['cold_routing_branches_removed'], len(pcs)-3)
         else:
             self.assertEqual(emitted.engine_counts['hot_routing_branches_removed'], len(pcs))
         if write_through:
             self.assertGreater(emitted.engine_counts.get('write_through_regions', 0), 0)
+            if not unobserved:
+                self.assertGreater(emitted.engine_counts.get('cold_local_instructions_saved', 0), 0)
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             (root/'source.s').write_text(emitted.text)
@@ -707,6 +969,17 @@ class OutlineDelivery(unittest.TestCase):
             _attach_host_ranges(root,emitted.records)
             with obj.open('rb') as stream:
                 emitted_code=ELFFile(stream).get_section_by_name('.text').data()
+            if loop_addresses:
+                from armport.sr_coverage_fn import instrument_coverage_source
+                instrumented, blocks = instrument_coverage_source(
+                    emitted.text, [dict(row, function='fixture') for row in emitted.records])
+                self.assertEqual([block.rva for block in blocks], [0x1000, 0x1004, pcs[-1].rva])
+                for path in ('fast', 'cold'):
+                    self.assertIn(f'.Lsr_address_{path}_00001004:\nstr x17, [sp, #-16]!',
+                                  instrumented)
+                (root/'coverage.s').write_text(instrumented)
+                subprocess.run(['aarch64-linux-gnu-as','-o',str(root/'coverage.o'),
+                                str(root/'coverage.s')], check=True, capture_output=True)
         spans=[]
         for row in emitted.records:
             spans.extend(observation_records(row))
@@ -714,6 +987,11 @@ class OutlineDelivery(unittest.TestCase):
                 self.assertGreaterEqual(row['engine_region']['cold_offset'],row['host_end']-row['host_start'])
         spans.sort(key=lambda r:r['host_start'])
         self.assertFalse(any(a['host_end']>b['host_start'] for a,b in zip(spans,spans[1:])))
+        if loop_addresses:
+            from armport.sr_engine_observation import cold_extent
+            cold_ranges = [cold_extent(row) for row in emitted.records if 'engine_region' in row]
+            self.assertTrue(all(start < end for start, end in cold_ranges))
+            self.assertTrue(all(left[1] == right[0] for left, right in zip(cold_ranges, cold_ranges[1:])))
         summary=dict(version='region-v2',contract=lowering_contract('region-v2'),
             changed_pc_copies=sum(bool(r.get('engine_lowering')) for r in emitted.records))
         blob,_=build_rows(emitted.records,engine_lowering=summary,scoped_regions=True)
@@ -743,3 +1021,4 @@ class OutlineDelivery(unittest.TestCase):
         self.assertEqual(checked['result'],'ACCEPTED')
         self.assertEqual(checked['patch_transactions'],'PASS')
         self.assertGreater(checked['patch_sites'],1)
+        return emitted

@@ -919,8 +919,10 @@ class _FunctionEmitter:
         facts = (guest_facts or {}).get('functions', {}).get(function.ordinal)
         self.flag_live = facts['flags'] if facts is not None else None
         self.image_words = (guest_facts or {}).get('image_words')
-        if any(start <= pc.rva < start+size for start, size in resolver.library.patchable_spans
-               for pc in function.pcs):
+        spans = resolver.library.patchable_spans
+        self.patchable_pcs = frozenset(i for i, pc in enumerate(function.pcs)
+            if any(start < pc.rva+pc.size and pc.rva < start+size for start, size in spans)) if spans else frozenset()
+        if self.patchable_pcs:
             self.image_words = None
         # T7: AAPCS word-aligned SP (opt-in, qualified at function level).
         self.stack_alignment = bool((guest_facts or {}).get('stack_alignment'))
@@ -1005,7 +1007,8 @@ class _FunctionEmitter:
             roots.update(function.catch_pads)
             roots.update(self.local_subroutines)
             self.folds, relied_in, relied_out = fold_function(
-                function, resolver, self.image_words, entries=roots)
+                function, resolver, self.image_words, entries=roots,
+                live_integer_literals=self.engine_lowering_version == 'region-v2')
             self.relied = (relied_in, relied_out)
         for completed, pc in enumerate(pcs, 1):
             pc_bodies.append(self.emit_pc(pc, resolver.guest(pc.rva), index=completed - 1))
@@ -1030,6 +1033,7 @@ class _FunctionEmitter:
             lowering = lower_regions(pcs, [body for body, _record in pc_bodies],
                 self.engine_results, entries=frozenset(batch_entries),
                 allocation_entries=allocation_entries,
+                patchable_pcs=self.patchable_pcs,
                 version=self.engine_lowering_version, decoded=self.engine_decoded,
                 intrinsic_contracts=self.engine_intrinsic_contracts,
                 fp_status_liveness=self.fp_status_liveness and not self.fp_status_unobserved,
@@ -1267,6 +1271,12 @@ class _FunctionEmitter:
                                                    live_in, live_out, guest_rules, record,
                                                    index=index,
                                                    owned=pc.ownership == 'owned_packet')
+        if self.engine_lowering_version == 'region-v2' and pc.ownership == 'owned_packet':
+            from .sr_templates_mem import PAIRED_STACK_RULE, pair_stack_transfers
+            lines = pair_stack_transfers(result, decoded, context)
+            if lines != result.lines:
+                result = replace(result, lines=lines)
+                guest_rules.append(PAIRED_STACK_RULE)
         if self.flag_live is not None:
             record['nzcv_live'] = (live_in << 4) | live_out
         if identity.internal_error is not None:
@@ -1326,7 +1336,8 @@ class _FunctionEmitter:
             rules.append(CONSTANT_RULE)
             if fold.words:
                 record['folded_words'] = list(fold.words)
-            return folded, folded
+            # Keep the canonical template identity used by existing maps.
+            return replace(folded, lines=fold_lines(fold, shorten=True)), folded
         lines = result.lines
         if (self.flag_live is not None and decoded is not None and not decoded.conditional
                 and live_in == 0 and live_out == 0 and flag_effects(decoded) == (0, 0)):

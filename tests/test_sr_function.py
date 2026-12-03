@@ -62,6 +62,33 @@ class ColdBranchRelaxationTests(unittest.TestCase):
         self.assertIn("b .Lsr_dag_cold_0000100c", actual)
         self.assertEqual(actual[-1], source[-1])
 
+    def test_signed_branch_limits_cover_both_directions(self):
+        target = ".Lsr_address_cold_00001000"
+        for opcode, reach in (("tbnz x11, #63,", 1 << 15), ("cbz w12,", 1 << 20),
+                              ("b.eq", 1 << 20)):
+            branch = f"{opcode} {target}"
+            for displacement in (-reach - 4, -reach, reach - 4, reach):
+                with self.subTest(opcode=opcode, displacement=displacement):
+                    if displacement < 0:
+                        source = [f"{target}:", f".zero {-displacement}", branch]
+                    else:
+                        source = [branch, f".zero {displacement - 4}", f"{target}:"]
+                    actual, count = relax_cold_conditional_branches(source, BASE)
+                    if -reach <= displacement < reach:
+                        self.assertEqual((actual, count), (source, 0))
+                    else:
+                        self.assertEqual(count, 1)
+                        self.assertIn(f"b {target}", actual)
+
+    def test_cold_branch_proof_rejects_unbound_or_uncertain_targets(self):
+        target = ".Lsr_address_cold_00001000"
+        branch = f"tbz x11, #10, {target}"
+        for middle in ([".section .elsewhere"], [".inst 0xd503201f"], [".byte 0"],
+                       [target+":"], [f".globl {target}"]):
+            with self.subTest(middle=middle):
+                source = [branch, *middle, target+":"]
+                self.assertEqual(relax_cold_conditional_branches(source, BASE)[1], 1)
+
 
 def _word(value: int) -> bytes:
     return value.to_bytes(4, "little")
@@ -93,6 +120,24 @@ def _inline_switch(start, index_register=0, maximum=1):
 
 
 class TransferRuleTests(unittest.TestCase):
+    def test_short_stack_pairing_uses_the_existing_pc_anchor(self):
+        function = _function(0, 0x1000, [0xE92D48F0, 0xE92D4FF0])
+        resolver = _Resolver(self.library, [function], {}, {})
+        resolver.build()
+        census = {("A32", pc.encoding.hex(), None): {
+            "instance_key": {"isa": "A32", "encoding": pc.encoding.hex(), "it_cond": None},
+            "form_key": {"base_mnemonic": "push"},
+        } for pc in function.pcs}
+        baseline = _FunctionEmitter(resolver, function, census, product_registry(), self.contract).emit()
+        candidate = _FunctionEmitter(resolver, function, census, product_registry(), self.contract,
+            engine_lowering_version="region-v2", guest_facts={"stack_alignment": True}).emit()
+        for before, after in zip(baseline.records, candidate.records, strict=True):
+            self.assertEqual(before["guest_pc"], after["guest_pc"])
+            self.assertIn("paired-stack-transfers", after["engine_lowering"]["rules"])
+            self.assertNotIn("engine_region", after)
+        self.assertIn("stp w19, w20, [x12]", candidate.text)
+        self.assertIn("tbz w11, #12, .Lsr_stack_pair_", candidate.text)
+
     def test_construction_reuse_requires_current_frame_policy(self):
         from armport.sr_function import PRIVATE_CALL_FRAME_POLICY, require_current_frame_policy
         require_current_frame_policy(dict(private_call_frame_policy=PRIVATE_CALL_FRAME_POLICY))

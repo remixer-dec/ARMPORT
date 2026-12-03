@@ -227,6 +227,33 @@ ret
         self.assertFalse(result.covered_blocks)
 
     @unittest.skipUnless(platform.machine() == 'aarch64', 'native AArch64 host required')
+    def test_cold_condition_uses_final_reach_after_counters(self):
+        from armport.sr_engine_labels import relax_cold_conditional_branches
+
+        symbol = 'sr_f_10000100'
+        target = '.Lsr_address_cold_00000100'
+        records = [dict(function='fixture', symbol=symbol, guest_pc=0x10000000 + rva,
+                        rva=rva, size=4, transfer='local') for rva in (0x100, 0x104)]
+        for padding in (32000, 32752):
+            with self.subTest(padding=padding), tempfile.TemporaryDirectory() as raw:
+                body = ['.text', f'{symbol}:', '.Lg_00000100:', 'sr_region_guard_00000100:',
+                        'nop', f'tbz x11, #0, {target}', f'.zero {padding}', '.Lg_00000104:',
+                        'ret', f'{target}:', 'ret', '.section .sr_map,"a",%progbits']
+                plain, count = relax_cold_conditional_branches(body, 0x10000100)
+                self.assertEqual(count, 0)
+                instrumented, _ = instrument_coverage_source('\n'.join(plain)+'\n', records)
+                self.assertIn('sr_region_guard_00000100:\nnop\n', instrumented)
+                if padding == 32000:
+                    self.assertIn(f'tbz x11, #0, {target}\n', instrumented)
+                else:
+                    self.assertIn(f'b {target}\n', instrumented)
+                    self.assertIn('tbnz x11, #0, .Lsr_far_cold_skip_', instrumented)
+                path = Path(raw)/'source.s'
+                path.write_text(instrumented)
+                subprocess.run(['aarch64-linux-gnu-as', '-o', str(path.with_suffix('.o')), str(path)],
+                               check=True, capture_output=True)
+
+    @unittest.skipUnless(platform.machine() == 'aarch64', 'native AArch64 host required')
     def test_native_block_budget_is_shared_exact_repeatable_and_reset_after_exhaustion(self):
         from armport.sr_target_fn import NativeFunctionTargetRunner, build_native_function_target
         from tools.sr_function_worker_canary import canaries

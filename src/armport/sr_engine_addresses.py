@@ -8,10 +8,15 @@ reuse retains the wrapping calculation at its first use and every access.
 from collections import Counter
 import re
 
-from .sr_contract import HOST_W_TO_GUEST as _GUEST
+from .sr_contract import GUEST_INDEX_TO_HOST_W, HOST_W_TO_GUEST as _GUEST
+from .sr_engine_values import materialize_constant
+from .sr_host_ir import numbered_registers
 from .sr_memory_alignment import SR_MEMORY_ALIGNMENT_BRK
 from .sr_range_optimizer import count_instructions
-from .sr_instruction_optimizer import instruction_code, instruction_facts, ALL_HOST_REGISTERS
+from .sr_instruction_optimizer import (
+    ALL_HOST_REGISTERS, instruction_code, instruction_facts, optimize_instruction,
+)
+from .sr_templates_mem import _load_u32, immediate_literal_load_address
 
 _ADDRESS = re.compile(r'(add|sub) w8, (w(?:[0-9]|1[09]|2[0-7])), #(0x[0-9a-f]+|[0-9]+)$')
 _DIRECT = re.compile(r'add x12, x28, (w(?:[0-9]|1[09]|2[0-7])), uxtw$')
@@ -57,6 +62,73 @@ def _fold_accesses(tail, cached, offset):
             return None
         found = True
     return tuple(output) if found else None
+
+
+def literal_load_address(lines, instruction):
+    """Recognize a complete, live integer literal-load body."""
+    address = immediate_literal_load_address(instruction)
+    if address is None or instruction.conditional:
+        return None
+    target, memory = instruction.operands
+    displacement = memory.imm or 0
+    destination = GUEST_INDEX_TO_HOST_W[target.n]
+    load = f'{instruction.mnemonic} {destination}, [x12]'
+    compact = (*materialize_constant(32, address, 'w8'), 'add x12, x28, w8, uxtw', load)
+    if expose_guest_addresses(lines) != compact:
+        op = 'sub' if displacement and not memory.add else 'add'
+        pc = address + (displacement if not memory.add else -displacement)
+        template = (*_load_u32('w6', pc), *_load_u32('w7', displacement),
+                    f'{op} w8, w6, w7', 'add x12, x28, w8, uxtw',
+                    f'{instruction.mnemonic} w4, [x12]', f'mov {destination}, w4')
+        if lines != optimize_instruction(template, fold_memory=False)[0]:
+            return None
+    return address, load
+
+
+def cache_literal_addresses(bodies, literals):
+    """Share host address setup within a 4 KiB guest address range.
+
+    Guest address arithmetic wraps before grouping. Every load remains a
+    separate access at its own PC, including loads that cross a page.
+    """
+    groups = {}
+    for index in bodies:
+        if index in literals:
+            address, load = literals[index]
+            groups.setdefault(address & ~0xFFF, []).append((index, address, load))
+    if not any(len(group) > 1 for group in groups.values()):
+        return bodies, (), 0
+    definitions = [_linear_definitions(lines) for lines in bodies.values()]
+    if any(writes is None or 28 in writes for writes in definitions):
+        return bodies, (), 0
+    used = {reg for lines in bodies.values() for line in lines
+            for kind, reg in numbered_registers(line) if kind in 'wx'}
+    registers = [reg for reg in range(4, 8) if reg not in used]
+    candidates = []
+    for page, group in groups.items():
+        if len(group) < 2:
+            continue
+        best = None
+        for base in dict.fromkeys((page, min(address for _, address, _ in group))):
+            replacements = {index: _fold_accesses((load,), 'x12', address - base)
+                            for index, address, load in group}
+            if any(lines is None for lines in replacements.values()):
+                continue
+            seed_size = len(materialize_constant(32, base, 'w12')) + 1
+            saved = sum(count_instructions(bodies[i]) - 1 for i in replacements) - seed_size
+            if saved > 0 and (best is None or saved > best[0]):
+                best = saved, base, replacements
+        if best is not None:
+            candidates.append(best)
+    output, setup, saved = dict(bodies), [], 0
+    for reg, (delta, base, replacements) in zip(
+            registers, sorted(candidates, key=lambda row: (-row[0], row[1]))):
+        setup.extend(materialize_constant(32, base, f'w{reg}'))
+        setup.append(f'add x{reg}, x28, w{reg}, uxtw')
+        output.update((index, (lines[0].replace('[x12,', f'[x{reg},'),))
+                      for index, lines in replacements.items())
+        saved += delta
+    return output, tuple(setup), saved
 
 
 def _word_alignment_guard(lines):
@@ -117,6 +189,63 @@ def _linear_definitions(lines, *, facts=instruction_facts):
             return None
         definitions.update(writes)
     return definitions
+
+
+def cache_loop_addresses(bodies, results, pcs, *, branches, predicates):
+    """Cache exact host addresses for invariant (guest base, offset) pairs."""
+    used = {reg for body in bodies.values() for line in body
+            for kind, reg in numbered_registers(line) if kind in 'wx'}
+    free = [reg for reg in range(4, 8) if reg not in used]
+    if not free:
+        return bodies, (), 0
+
+    groups, writes = {}, set()
+    for index, original in bodies.items():
+        if index in branches:
+            continue  # The CFG checked the complete, effect-free branch.
+        predicated = index in predicates
+        lines = expose_guest_addresses(original[1:-1] if predicated else original)
+        definitions = _linear_definitions(lines)
+        if definitions is None or 28 in definitions:
+            return bodies, (), 0
+        result = results[pcs[index].rva]
+        writes.update(base for base, guest in _GUEST.items()
+                      if int(base[1:]) in definitions or guest in result.writes)
+        if result.memory_effects & {'read', 'write'} and (location := _address_location(lines)):
+            at, base, offset, consumed = location
+            prefix, tail = lines[:at], lines[at+consumed:]
+            if predicated:
+                prefix = (original[0], *prefix)
+            groups.setdefault((base, offset), []).append(
+                (index, prefix, tail, original[-1:] if predicated else ()))
+
+    def replace_address(tail, cached):
+        # An alignment trap can observe x12. Restore its exact value there,
+        # while plain transfers can address memory directly through the cache.
+        return _fold_accesses(tail, cached, 0) or (f'mov x12, {cached}', *tail)
+
+    plans = []
+    for (base, offset), members in groups.items():
+        if base in writes:
+            continue
+        gain = sum(count_instructions(bodies[i]) - count_instructions(prefix)
+                   - count_instructions(replace_address(tail, 'x4'))
+                   for i, prefix, tail, _ in members) - 1 - bool(offset)
+        if gain > 0:
+            plans.append((gain, base, offset, members))
+
+    output, setup, saved = dict(bodies), [], 0
+    for reg, (gain, base, offset, members) in zip(free, sorted(plans, key=lambda p: (-p[0], p[1], p[2]))):
+        # Wrap in a W register before adding the host memory window.
+        if offset:
+            op = 'add' if offset > 0 else 'sub'
+            setup.append(f'{op} w{reg}, {base}, #{abs(offset)}')
+        wrapped = f'w{reg}' if offset else base
+        setup.append(f'add x{reg}, x28, {wrapped}, uxtw')
+        for i, prefix, tail, suffix in members:
+            output[i] = (*prefix, *replace_address(tail, f'x{reg}'), *suffix)
+        saved += gain
+    return output, tuple(setup), saved
 
 
 def _reuse_alignment_checks(rewritten, results, pcs):
@@ -239,7 +368,6 @@ def address_lifetime_entries(pcs, bodies, results, decoded):
     This only proposes a competing allocation plan. The caller still compares
     its full guard/setup/retirement cost with the unpartitioned plan.
     """
-    from .sr_instruction_optimizer import optimize_instruction
     lifetimes, entries = {}, set()
     def finish(base):
         definition, uses = lifetimes.pop(base, (None, 0))
@@ -304,8 +432,9 @@ def cache_region_addresses(rewritten, results, pcs, cold_label):
             guard += [f'uxtw x11, {base}', f'sub x11, x11, #{-low}',
                       f'tbnz x11, #63, {cold_label}']
         if high > 0:
+            # A zero-extended base plus at most 4095 cannot reach bit 33.
             guard += [f'uxtw x11, {base}', f'add x11, x11, #{high}',
-                      'lsr x11, x11, #32', f'cbnz x11, {cold_label}']
+                      f'tbnz x11, #32, {cold_label}']
         # A zero-extended guest host register is part of the SR ABI. No guard
         # modifies NZCV. The cached base is never an architectural guest home.
         cached = free[0]
@@ -337,7 +466,6 @@ def cache_region_addresses(rewritten, results, pcs, cold_label):
     output, exact_saved = _reuse_exact_addresses(output, results, pcs, tuple(setup))
     # Keep every regional GPR/vector home live while re-folding local memory
     # expressions; ordinary per-PC liveness cannot see the next consumer.
-    from .sr_instruction_optimizer import optimize_instruction
     live = frozenset({4, 5, 6, 7, 14, 17, *range(48, 64)})
     output = {i: optimize_instruction(lines, live_out=live)[0] if lines != original[i] else lines
               for i, lines in output.items()}
