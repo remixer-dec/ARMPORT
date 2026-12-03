@@ -21,6 +21,22 @@ from tests import test_sr_optimization_delivery as delivery
 
 
 class AvailableContracts(unittest.TestCase):
+    def test_lane_descriptor_compaction_requires_complete_publication(self):
+        from armport.sr_engine_registers import compact_lane_layout, lane_layout
+
+        for preserve_status in (False, True):
+            _, body, _ = lane_layout([(0, 's', 1), (2, 'd', 1)], preserve_status=preserve_status)
+            compact, saved = compact_lane_layout(body)
+            self.assertGreater(saved, 0)
+            self.assertEqual(len(body) - len(compact), saved)
+            self.assertEqual(compact[-(3 if preserve_status else 2):],
+                             body[-(3 if preserve_status else 2):])
+            index = next(i for i, line in enumerate(body) if line.startswith('movz x17,'))
+            with_entry = (*body[:index], '.Lsecond_descriptor_entry:', *body[index:])
+            self.assertEqual(compact_lane_layout(with_entry), (with_entry, 0))
+            different_marker = (*body[:-1], 'str w11, [x15, #8]')
+            self.assertEqual(compact_lane_layout(different_marker), (different_marker, 0))
+
     def test_richer_memory_facts_do_not_broaden_region_admission(self):
         from armport.sr_engine_addresses import _linear_definitions
         from armport.sr_engine_available import _available_facts

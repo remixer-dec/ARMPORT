@@ -611,17 +611,28 @@ class SrStructuralVerifierTests(unittest.TestCase):
                 condition = instruction.cond
                 wrong_condition = 'eq' if condition!='eq' else 'ne'
                 hot = f'b.{condition} .Lsr_promoted_{target:08x}'
-                # Small owners keep the cold conditional edge direct.
                 cold = f'b.{condition} .Lsr_promoted_cold_{target:08x}'
                 self.assertIn(hot,emitted.text)
                 self.assertIn(cold,emitted.text)
+                legacy_skip = f'.Lsr_far_cold_skip_{branch["guest_pc"]:08x}_000000'
+                legacy = emitted.text.replace(cold, f'b.{wrong_condition} {legacy_skip}\n'
+                    f'b .Lsr_promoted_cold_{target:08x}\n{legacy_skip}:')
+                violations = _Violations()
+                verified = _audit_transfer_rules(owner, emitted.records, legacy, violations,
+                    product_entries={row['symbol'] for row in entries}, require_product_bindings=True)
+                self.assertEqual(violations.total, 0)
+                self.assertIn(branch['rva'], verified)
                 broken = (
                     emitted.text.replace(hot,f'b.{wrong_condition} .Lsr_promoted_{target:08x}'),
                     emitted.text.replace(hot,f'b.{condition} .Lsr_promoted_{branch["rva"]:08x}'),
                     emitted.text.replace(cold,f'b.{condition} .Lsr_promoted_cold_{branch["rva"]:08x}'),
+                    emitted.text.replace(cold,f'b.{wrong_condition} .Lsr_promoted_cold_{target:08x}'),
                     emitted.text.replace(hot,hot+'\nmov w0, #123'),
                     emitted.text+f'\nsr_region_cold_{branch["rva"]:08x}:\n',
                 )
+                if branch['rva'] != branch['engine_region']['last_rva']:
+                    end = f'sr_region_cold_end_{branch["rva"]:08x}:\n'
+                    broken += (emitted.text.replace(end, end+'nop\n'),)
                 if not emitted.engine_counts.get('promoted_signal_lane_descriptors'):
                     entry = branch['engine_region']['entry_rva']
                     label = f'.Lsr_promoted_{entry:08x}:'
@@ -649,6 +660,39 @@ class SrStructuralVerifierTests(unittest.TestCase):
                         | {f'sr_f_{branch["guest_pc"]:08x}'},require_product_bindings=True)
                 self.assertGreater(violations.counts['product_transfer_binding'],0)
                 self.assertNotIn(branch['rva'],verified)
+
+    def test_loop_address_region_binds_exact_hot_and_cold_backedges(self):
+        from tests.test_sr_optimization_delivery import address_loop_source, source_sequence
+        from armport.sr_verify_struct import _InstructionMapContract, _verify_structural_function
+        pcs, _, _, _ = source_sequence(address_loop_source()[:-1])
+        words = [int.from_bytes(pc.encoding, 'little') for pc in pcs] + [0xe12fff1e]
+        backedge, header = pcs[-1].rva, pcs[1].rva
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            functions = root/'functions'
+            functions.mkdir()
+            owner, emitted, _, _, entries, _ = self._product_fixture(
+                functions, 0x1000, words, {backedge+4}, engine_lowering_version='region-v2')
+            self.assertEqual(emitted.engine_counts['address_loop_pcs'], len(pcs)-1)
+            entry_symbols = {row['symbol'] for row in entries}
+            context = (SimpleNamespace(name='fixture', image_base=0x10000000), root, root,
+                {owner.function_id: owner}, None, _InstructionMapContract('embedded', None),
+                {owner.function_id: entries}, entry_symbols, {},
+                dict(version='region-v2', contract=lowering_contract('region-v2')),
+                False, None, {'decision': 'PROVED'}, None, False)
+            checked = _verify_structural_function((emitted.symbol, emitted.records), context)
+            self.assertEqual(checked[0].total, 0, checked[0].first)
+            self.assertEqual(checked[-1], set())
+            for edge, wrong in (
+                    (f'b.gt .Lsr_address_fast_{header:08x}', f'b.gt .Lg_{header:08x}'),
+                    (f'b.gt .Lsr_address_fast_{header:08x}', f'b.ge .Lsr_address_fast_{header:08x}'),
+                    (f'b.gt .Lsr_address_cold_{header:08x}', f'b.gt .Lsr_address_cold_{header+4:08x}')):
+                self.assertIn(edge, emitted.text)
+                violations = _Violations()
+                verified = _audit_transfer_rules(owner, emitted.records, emitted.text.replace(edge, wrong),
+                    violations, product_entries=entry_symbols, require_product_bindings=True)
+                self.assertEqual(violations.counts['product_transfer_binding'], 1)
+                self.assertNotIn(backedge, verified)
 
     def test_unobserved_status_region_exit_keeps_only_marker_clear_with_row_fact(self):
         from tests.test_sr_optimization_delivery import source_sequence

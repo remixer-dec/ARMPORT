@@ -3,9 +3,12 @@
 from collections import Counter
 import re
 
+from .sr_contract import GUEST_INDEX_TO_HOST_W
+from .sr_decode import ElementList, Mem, UnsupportedEncoding, decode
 from .sr_engine_ir import Lowering, _EXTRACT, _INSERT
-from .sr_instruction_optimizer import optimize_instruction
+from .sr_instruction_optimizer import instruction_code, instruction_liveness, optimize_instruction
 from .sr_instruction_shuffles import coalesce_vector_copies
+from .sr_memory_alignment import SR_MEMORY_ALIGNMENT_BRK
 from .sr_range_optimizer import count_instructions
 
 
@@ -36,7 +39,7 @@ def _local_instruction(pc, original, result, counts):
                 counts['wide_instructions_saved'] += count_instructions(body)-count_instructions(copies)
                 body = copies
                 row.append('whole-register-copy')
-            widened = _widen_memory(result, f'.Lsr_wide_{pc.rva:08x}', body=body)
+            widened = _widen_memory(pc, result, f'.Lsr_wide_{pc.rva:08x}', body=body)
             if widened is not None:
                 body, saved = widened
                 counts['wide_memory_pcs'] += 1
@@ -81,7 +84,73 @@ def _pair_transfers(lines, *, aligned32=False):
     return tuple(output)
 
 
-def _widen_memory(result, label, *, body=None):
+def _pair_aligned_d(pc, lines, chunks, load):
+    """Pair odd-start VLD1/VST1 D lists without changing the source access PC."""
+    if (getattr(pc, 'isa', None) != 'A32' or len(chunks) not in {2, 4}
+            or chunks[0][2:4] != ('d', 1)):
+        return None
+    try:
+        instruction = decode(pc.isa, pc.encoding)
+    except UnsupportedEncoding:
+        return None
+    if (instruction.mnemonic != ('vld1' if load else 'vst1')
+            or instruction.conditional or instruction.unpredictable is not None
+            or len(instruction.operands) != 2):
+        return None
+    elements, memory = instruction.operands
+    if (not isinstance(elements, ElementList) or elements.lane is not None
+            or not isinstance(memory, Mem) or memory.base == 15 or memory.align not in {16, 32}
+            or len(elements.regs) != len(chunks)):
+        return None
+    start = chunks[0][0]
+    prefix = tuple(code for line in lines[:start] if (code := instruction_code(line)))
+    if len(prefix) != 6:
+        return None
+    rebase, mask, check, trap, fault_pc, landing = prefix
+    base = GUEST_INDEX_TO_HOST_W[memory.base]
+    guard = re.fullmatch(r'cbz x17, (\.Lsr_alignment_ok_[0-9a-f]{8}_([0-9a-f]{8}))', check)
+    if (guard is None or rebase != f'add x12, x28, {base}, uxtw'
+            or mask != f'and x17, x12, #{memory.align - 1}'
+            or (trap, fault_pc, landing) != (f'brk #{SR_MEMORY_ALIGNMENT_BRK}',
+                                             f'.word 0x{guard[2]}', guard[1]+':')):
+        return None
+    first = elements.regs[0]
+    if first % 2 != 1 or elements.regs != tuple(range(first, first+len(chunks))):
+        return None
+    scalar = []
+    for i, d in enumerate(elements.regs):
+        vector, lane = divmod(d, 2)
+        address = f'[x12, #{8*i}]'
+        if load:
+            scalar.extend((f'ldr d16, {address}', f'mov v{vector}.d[{lane}], v16.d[0]'))
+        else:
+            scalar.extend((f'mov d16, v{vector}.d[{lane}]', f'str d16, {address}'))
+    end = start + len(scalar)
+    if lines[start:end] != tuple(scalar):
+        return None
+    live, _ = instruction_liveness(lines)
+    if live[end-1] & {48, 49}:  # v16/v17 are private to the rewritten transfer.
+        return None
+
+    transfers = []
+    for i in range(0, len(chunks), 2):
+        vector = elements.regs[i] // 2
+        address = f'[x12, #{8*i}]'
+        # A 16-byte aligned D pair stays on one page. Process the pairs in
+        # source order, committing the first pair before a possible fault on
+        # the second page. The architectural alignment trap stays in place.
+        if load:
+            transfers.extend((f'ldp d16, d17, {address}', f'mov v{vector}.d[1], v16.d[0]',
+                              f'mov v{vector+1}.d[0], v17.d[0]'))
+        else:
+            transfers.extend((f'mov d16, v{vector}.d[1]', f'stp d16, d{vector+1}, {address}'))
+    paired = (*lines[:start], *transfers, *lines[end:])
+    before = count_instructions(optimize_instruction(lines)[0])
+    after = count_instructions(optimize_instruction(paired)[0])
+    return (paired, before-after) if after < before else None
+
+
+def _widen_memory(pc, result, label, *, body=None):
     if result is None or result.memory_effects not in (frozenset({'read'}), frozenset({'write'})):
         return None
     lines = result.lines if body is None else tuple(body)
@@ -107,6 +176,9 @@ def _widen_memory(result, label, *, body=None):
             continue
         chunks.append((index, vector, kind, element, int(match[2])))
         index += 2
+    paired = _pair_aligned_d(pc, lines, chunks, load)
+    if paired is not None:
+        return paired
     replacements = {}
     for at, item in enumerate(chunks):
         start, vector, kind, element, offset = item

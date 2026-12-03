@@ -31,12 +31,12 @@ _READONLY_SETUP_OPS = frozenset(
     'nop mov movz movn movk add sub uxtw lsr and orr eor cbnz tbnz'.split())
 
 
-def _unrelax(lines, uses):
+def _unrelax(lines, uses, cold_prefix):
     output, at = [], 0
     while at < len(lines):
         match = re.fullmatch(r'b\.([a-z]+) (\.Lsr_far_cold_skip_[0-9a-f_]+)',lines[at])
         if (match is not None and match[1] in _INVERSE and at+2 < len(lines)
-                and lines[at+1].startswith('b .Lsr_promoted_cold_')
+                and lines[at+1].startswith('b '+cold_prefix)
                 and lines[at+2] == match[2]+':' and uses[match[2]] == 2):
             output.append(f'b.{_INVERSE[match[1]]} {lines[at+1][2:]}')
             at += 3
@@ -101,8 +101,13 @@ def regional_branch_bindings(function, records, source, expected, product_entrie
             continue
         if any(pcs[a].rva+pcs[a].size != b for a,b in zip(members,members[1:])):
             continue
-        if any('source-ordered-low-lanes' not in rows[rva].get('engine_lowering',{}).get('rules',())
-               for rva in members):
+        member_rules = [rows[rva].get('engine_lowering', {}).get('rules', ()) for rva in members]
+        loop = all('cached-loop-addresses' in rules for rules in member_rules)
+        if loop:
+            hot_prefix, cold_prefix, suffix = '.Lsr_address_fast_', '.Lsr_address_cold_', '_address_fast'
+        elif all('source-ordered-low-lanes' in rules for rules in member_rules):
+            hot_prefix, cold_prefix, suffix = '.Lsr_promoted_', '.Lsr_promoted_cold_', '_promoted'
+        else:
             continue
         destinations, sound = {}, True
         for rva in members:
@@ -139,26 +144,44 @@ def regional_branch_bindings(function, records, source, expected, product_entrie
             else:
                 end = f'.Lge_{rva:08x}'
             cold_body = between(cold,end)
-            hot = between(f'.Lsr_promoted_{rva:08x}', f'.Lge_{rva:08x}')
-            if cold_body is None or hot is None or cold_body[:1] != (f'.Lsr_promoted_cold_{rva:08x}:',):
+            hot = between(f'{hot_prefix}{rva:08x}', f'.Lge_{rva:08x}')
+            if cold_body is None or hot is None or cold_body[:1] != (f'{cold_prefix}{rva:08x}:',):
                 sound = False; break
             if not outlined:
                 hot = hot[:hot.index(cold+':')] if cold+':' in hot else ()
             following = rva+pcs[rva].size
-            route = (f'b .Lsr_promoted_cold_{following:08x}',) if rva!=last else (
+            route = (f'b {cold_prefix}{following:08x}',) if rva!=last else (
                 (f'b .Lge_{rva:08x}',) if outlined else ())
             target_label = f'.Lg_{target:08x}'
-            expected_cold = tuple(line.replace(target_label,f'.Lsr_promoted_cold_{target:08x}') for line in bound)
-            if _unrelax(cold_body[1:],uses) != (*expected_cold,*route):
-                sound = False; break
-            private = {line[:-1]:line[:-1]+'_promoted' for line in bound if line.endswith(':')}
-            private[target_label] = f'.Lsr_promoted_{target:08x}'
+            expected_cold = tuple(line.replace(target_label,f'{cold_prefix}{target:08x}') for line in bound)
+            actual_cold = _unrelax(cold_body[1:], uses, cold_prefix)
+            if actual_cold != (*expected_cold, *route):
+                # Outlined fallthrough is equivalent only at the exact next
+                # cold entry, with no intervening bytes or ambiguous labels.
+                next_cold = f'sr_region_cold_{following:08x}'
+                next_alias = f'{cold_prefix}{following:08x}'
+                if (not outlined or rva == last or actual_cold != expected_cold
+                        or rows[following]['engine_region'].get('outlined') is not True
+                        or len(labels[next_cold]) != 1 or len(labels[next_alias]) != 1
+                        or lines[labels[end][0]+1:labels[end][0]+3] != (next_cold+':', next_alias+':')):
+                    sound = False; break
+            private = {line[:-1]:line[:-1]+suffix for line in bound if line.endswith(':')}
+            private[target_label] = f'{hot_prefix}{target:08x}'
             expected_hot = tuple(_TOKEN.sub(lambda m:private.get(m[0],m[0]),line) for line in bound)
+            if loop and outlined and len(expected_hot) == 3:
+                # Outlining can shorten the exact inverse-skip form once
+                # the retained local destination is within B.cond reach.
+                guard = re.fullmatch(r'b\.([a-z]+) (\.L\S+)', expected_hot[0])
+                if (guard and guard[1] in _INVERSE and expected_hot[2] == guard[2]+':'
+                        and expected_hot[1] == f'b {hot_prefix}{target:08x}'):
+                    short = f'b.{_INVERSE[guard[1]]} {hot_prefix}{target:08x}'
+                    if hot[:1] == (short,):
+                        expected_hot = (short,)
             if hot[:len(expected_hot)] != expected_hot:
                 sound = False; break
             tail = hot[len(expected_hot):]
             if rva != last:
-                routing = () if outlined else (f'b .Lsr_promoted_{following:08x}',)
+                routing = () if outlined else (f'b {hot_prefix}{following:08x}',)
                 if tail != routing:
                     sound = False; break
             else:
@@ -166,6 +189,10 @@ def regional_branch_bindings(function, records, source, expected, product_entrie
                     if tail[-1:] != (f'b .Lge_{rva:08x}',):
                         sound = False; break
                     tail = tail[:-1]
+                if loop:
+                    if tail:
+                        sound = False; break
+                    continue
                 at = 0
                 while at<len(tail) and _STORE.fullmatch(tail[at]):
                     at += 1

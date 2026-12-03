@@ -4,8 +4,15 @@ The layout is published in x14/x17 while context bit 1 is set. Signal and
 qualification snapshots can reconstruct guest lanes from v16-v31. Regions
 with mixed-width aliases or excessive register pressure use ordinary lowering.
 """
+import re
+
 from .sr_engine_ir import _overlap
 from .sr_engine_values import materialize_constant
+
+_PUBLISH_LAYOUT = ('mov w11, #3', 'str w11, [x15, #12]')
+_PUBLISH_LAYOUT_KEEP_STATUS = ('ldr w11, [x15, #12]', 'orr w11, w11, #2',
+                               'str w11, [x15, #12]')
+_DESCRIPTOR = re.compile(r'(movz|movk) (x14|x17), #(\d+)(?:, lsl #(16|32|48))?')
 
 
 def _constant(register, value):
@@ -15,6 +22,48 @@ def _constant(register, value):
         if part:
             lines.append(f'movk {register}, #{part}, lsl #{shift}')
     return tuple(lines)
+
+
+def _read_descriptor(body, start, register):
+    if start == len(body):
+        return None
+    head = _DESCRIPTOR.fullmatch(body[start])
+    if head is None or head[1] != 'movz' or head[2] != register or head[4] is not None:
+        return None
+    at, value = start + 1, int(head[3])
+    while at < len(body):
+        keep = _DESCRIPTOR.fullmatch(body[at])
+        if keep is None or keep[1] != 'movk' or keep[2] != register or keep[4] is None:
+            break
+        value |= int(keep[3]) << int(keep[4])
+        at += 1
+    # Compare against the complete allocator encoding. This excludes repeated
+    # shifts, extra bits, and any instruction or label inside the construction.
+    if value >> 56 or body[start:at] != _constant(register, value):
+        return None
+    return at, value
+
+
+def compact_lane_layout(body):
+    """Shorten the selected region's descriptors before layout is published."""
+    body = tuple(body)
+    for start, line in enumerate(body):
+        if not line.startswith('movz x14, #'):
+            continue
+        low = _read_descriptor(body, start, 'x14')
+        high = _read_descriptor(body, low[0], 'x17') if low else None
+        if high is None:
+            continue
+        end = high[0]
+        if (body[end:end+len(_PUBLISH_LAYOUT)] != _PUBLISH_LAYOUT and
+                body[end:end+len(_PUBLISH_LAYOUT_KEEP_STATUS)] != _PUBLISH_LAYOUT_KEEP_STATUS):
+            continue
+        shorter = (*materialize_constant(64, low[1], 'x14'),
+                   *materialize_constant(64, high[1], 'x17'))
+        saved = end - start - len(shorter)
+        if saved > 0:
+            return (*body[:start], *shorter, *body[end:]), saved
+    return body, 0
 
 
 def lane_layout(homes, *, written_homes=None, preserve_status=False):
@@ -39,10 +88,8 @@ def lane_layout(homes, *, written_homes=None, preserve_status=False):
         return assignment, tuple(prologue), ()
     lo = sum(code << (7*i) for i, code in enumerate(descriptors[:8]))
     hi = sum(code << (7*i) for i, code in enumerate(descriptors[8:]))
-    marker = (('ldr w11, [x15, #12]', 'orr w11, w11, #2') if preserve_status
-              else ('mov w11, #3',))
-    prologue.extend((*materialize_constant(64, lo, 'x14'), *materialize_constant(64, hi, 'x17'),
-                     *marker, 'str w11, [x15, #12]'))
+    marker = _PUBLISH_LAYOUT_KEEP_STATUS if preserve_status else _PUBLISH_LAYOUT
+    prologue.extend((*_constant('x14', lo), *_constant('x17', hi), *marker))
     return assignment, tuple(prologue), tuple(epilogue)
 
 

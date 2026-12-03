@@ -15,6 +15,19 @@ from armport.sr_templates_int import emit_integer
 
 
 class InstructionOptimizerTests(unittest.TestCase):
+    def test_direct_fp_lane_moves_keep_live_scratch_and_independent_labels(self):
+        copies = (
+            ('mov s16, v1.s[1]', 'mov v2.s[2], v16.s[0]'),
+            ('fmov d16, x5', 'mov v2.d[1], v16.d[0]'),
+            ('mov d16, v1.d[1]', 'fmov x5, d16'),
+        )
+        self.assertEqual(optimize_instruction(copies[1])[0], ('mov v2.d[1], x5',))
+        self.assertEqual(optimize_instruction(copies[2], live_out={5})[0], ('mov x5, v1.d[1]',))
+        for first, second in copies:
+            self.assertEqual(optimize_instruction((first, second), live_out={5, 48})[0], (first, second))
+            separated = (first, '.Lindependent:', second)
+            self.assertEqual(optimize_instruction(separated, live_out={5})[0], separated)
+
     def test_structured_template_lines_round_trip_memory_labels_and_directives(self):
         from armport.sr_host_ir import parse_line, print_op
 
@@ -192,6 +205,47 @@ class InstructionExecutionTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.temporary.cleanup()
+
+    def test_direct_fp_lane_moves_preserve_all_arm_registers(self):
+        import unicorn
+        from unicorn import arm_const as arm
+
+        guest_pc = 0x10001000
+        core_regs = [getattr(arm, f'UC_ARM_REG_R{i}') for i in range(13)]
+        core_regs += [arm.UC_ARM_REG_SP, arm.UC_ARM_REG_LR]
+        vector_regs = [getattr(arm, f'UC_ARM_REG_Q{i}') for i in range(16)]
+        for encoding, expected in (
+            ('625ab0ee', ('mov v2.s[2], v1.s[1]',)),
+            ('102a05ee', ('mov v2.s[2], w2',)),
+            ('902a12ee', ('mov w2, v1.s[1]',)),
+            ('451bb0ee', ('mov v0.d[1], v2.d[1]',)),
+        ):
+            instance = TemplateInstance('A32', bytes.fromhex(encoding), None, {'base_mnemonic': 'vmov'})
+            original = emit_fp(instance, TemplateContext.create(guest_pc, guest_pc=guest_pc))
+            code, rules = optimize_instruction(original.lines)
+            self.assertEqual(code, expected)
+            self.assertEqual(rules['direct-lane-move'], 1)
+            candidate = assemble_template(replace(original, lines=code))
+            states = [deterministic_selftest_state(i) for i in range(4)]
+            observations = self.executor.execute(candidate, states, guest_pc=guest_pc,
+                                                 guest_instruction_size=4)
+            reference = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_ARM)
+            reference.mem_map(guest_pc, 4096)
+            reference.mem_write(guest_pc, instance.encoding)
+            for state, actual in zip(states, observations, strict=True):
+                reference.reg_write(arm.UC_ARM_REG_CPSR, 0x10 | state.nzcv << 28)
+                reference.reg_write(arm.UC_ARM_REG_FPEXC, 1 << 30)
+                reference.reg_write(arm.UC_ARM_REG_FPSCR, state.fpscr)
+                for reg, value in zip(core_regs, state.core):
+                    reference.reg_write(reg, value)
+                for i, reg in enumerate(vector_regs):
+                    reference.reg_write(reg, int.from_bytes(state.vectors[16*i:16*(i+1)], 'little'))
+                reference.emu_start(guest_pc, guest_pc + 4, count=1)
+                self.assertEqual(actual.core[:15], tuple(reference.reg_read(r) for r in core_regs))
+                self.assertEqual(actual.vectors, b''.join(reference.reg_read(r).to_bytes(16, 'little')
+                                                          for r in vector_regs))
+                self.assertEqual(actual.fpscr, reference.reg_read(arm.UC_ARM_REG_FPSCR))
+                self.assertEqual(actual.nzcv, reference.reg_read(arm.UC_ARM_REG_CPSR) >> 28)
 
     def test_logical_test_fusion_matches_results_full_flags_and_branch_outcomes(self):
         states = [replace(deterministic_selftest_state(flags), nzcv=flags,

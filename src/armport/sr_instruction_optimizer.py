@@ -11,6 +11,7 @@ import re
 
 from .sr_range_optimizer import (_NZCV_PRESERVING_OPS, _addsub_immediate,
                                  _logical_immediate, _shortest_move)
+from .sr_engine_ir import _EXTRACT, _INSERT
 from .sr_instruction_shuffles import combine_lane_copies
 from .sr_host_ir import numbered_registers, parse_line
 
@@ -350,13 +351,69 @@ def _combine_logical_test(first, second, live):
     return (op+'s'+first[len(op):],), 'logical-result-test'
 
 
+def _canonical_lane(vector, kind, lane):
+    if 0 <= int(vector) < 16 and 0 <= int(lane) < (4 if kind == 's' else 2):
+        return f'v{vector}.{kind}[{lane}]'
+    return None
+
+
+def _combine_lane_moves(first, second, live):
+    """Route bit copies directly while retaining every sibling lane."""
+    extract = _EXTRACT.fullmatch(first)
+    insert = _INSERT.fullmatch(second)
+    if extract and 16 <= int(extract[2]) < 32 and int(extract[2]) + 32 not in live:
+        kind, temporary, vector, lane = extract.groups()
+        source = _canonical_lane(vector, kind, lane)
+        if source is not None:
+            if insert and insert[2] == kind and insert[4] == temporary:
+                target = _canonical_lane(insert[1], kind, insert[3])
+                if target is not None:
+                    return (f'mov {target}, {source}',), 'direct-lane-move'
+            to_core = re.fullmatch(r'fmov ('+_GPR+r'), '+kind+temporary, second)
+            if to_core and to_core[1][0] == ('w' if kind == 's' else 'x'):
+                return (f'mov {to_core[1]}, {source}',), 'direct-lane-move'
+    if insert and 16 <= int(insert[4]) < 32 and int(insert[4]) + 32 not in live:
+        vector, kind, lane, temporary = insert.groups()
+        target = _canonical_lane(vector, kind, lane)
+        from_core = re.fullmatch(r'fmov '+kind+temporary+r', ('+_GPR+r')', first)
+        if target is not None and from_core and from_core[1][0] == ('w' if kind == 's' else 'x'):
+            return (f'mov {target}, {from_core[1]}',), 'direct-lane-move'
+    return None
+
+
+def compact_cold_instruction(lines):
+    """Fold address setup and register-only lane moves within a patch entry."""
+    output = tuple(lines)
+    while True:
+        live, facts = instruction_liveness(output)
+        rewritten = []
+        at = 0
+        while at < len(output):
+            replacement = None
+            if at + 1 < len(output):
+                first, second = map(instruction_code, output[at:at + 2])
+                # The consumer can replace the temporary with its result.
+                after = live[at + 1] - facts[at + 1][1]
+                replacement = (_combine_address(first, second, after)
+                               or _combine_lane_moves(first, second, after))
+            if replacement is None:
+                rewritten.append(output[at])
+                at += 1
+            else:
+                rewritten.extend(replacement[0])
+                at += 2
+        if len(rewritten) == len(output):
+            return output
+        output = tuple(rewritten)
+
+
 def _combine(first, second, live):
     """Return (replacement, rule) only for complete, shrinking local shapes."""
     # A consumer may overwrite its temporary with the final result. Liveness
     # of that new value does not keep the producer's old scratch value alive.
     live = live - instruction_facts(second)[1]
     for combine in (_combine_select, _combine_address, _combine_shifted, _combine_multiply,
-                    _combine_logical_test):
+                    _combine_logical_test, _combine_lane_moves):
         combined = combine(first, second, live)
         if combined is not None:
             return combined

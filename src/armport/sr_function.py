@@ -954,8 +954,10 @@ class _FunctionEmitter:
         self.dead_writes = bool((guest_facts or {}).get('dead_writes'))
         self.reentrant_regions = bool((guest_facts or {}).get('reentrant_regions'))
         self.pair_block_transfers = bool((guest_facts or {}).get('pair_block_transfers'))
-        if any(start <= pc.rva < start+size for start, size in resolver.library.patchable_spans
-               for pc in function.pcs):
+        spans = resolver.library.patchable_spans
+        self.patchable_pcs = frozenset(i for i, pc in enumerate(function.pcs)
+            if any(start < pc.rva+pc.size and pc.rva < start+size for start, size in spans)) if spans else frozenset()
+        if self.patchable_pcs:
             self.image_words = None
             self.dead_writes = False
             self.reentrant_regions = False
@@ -1062,7 +1064,8 @@ class _FunctionEmitter:
             roots.update(function.catch_pads)
             roots.update(self.local_subroutines)
             self.folds, relied_in, relied_out = fold_function(
-                function, resolver, self.image_words, entries=roots)
+                function, resolver, self.image_words, entries=roots,
+                live_integer_literals=self.engine_lowering_version == 'region-v2')
             self.relied = (relied_in, relied_out)
         self.compare_pairs, self.forwarded = self._compare_pairs(continuation), set()
         # A dropped FPSCR.NZCV store leaves the context image stale where
@@ -1092,6 +1095,7 @@ class _FunctionEmitter:
             lowering = lower_regions(pcs, [body for body, _record in pc_bodies],
                 self.engine_results, entries=frozenset(batch_entries),
                 allocation_entries=allocation_entries,
+                patchable_pcs=self.patchable_pcs,
                 version=self.engine_lowering_version, decoded=self.engine_decoded,
                 intrinsic_contracts=self.engine_intrinsic_contracts,
                 call_dead=self._call_dead(),
@@ -1149,8 +1153,7 @@ class _FunctionEmitter:
                 self._lint_lowered(pcs[index], cold, record, original, "cold")
                 lines += cold
         text_bytes = size_bound(lines)
-        lines, relaxed = relax_cold_conditional_branches(lines, resolver.guest(primary_rva),
-                                                         text_bytes=text_bytes)
+        lines, relaxed = relax_cold_conditional_branches(lines, resolver.guest(primary_rva))
         self.counters['cold_conditional_branches_relaxed'] += relaxed
         if (not self.long_branches and text_bytes is not None
                 and sum(pc.size for pc in function.pcs) >= LONG_BRANCH_GUEST_BYTES
@@ -1401,6 +1404,12 @@ class _FunctionEmitter:
                                                    live_in, live_out, guest_rules, record,
                                                    index=index, context=context,
                                                    owned=pc.ownership == 'owned_packet')
+        if self.engine_lowering_version == 'region-v2' and pc.ownership == 'owned_packet':
+            from .sr_templates_mem import PAIRED_STACK_RULE, pair_stack_transfers
+            lines = pair_stack_transfers(result, decoded, context)
+            if lines != result.lines:
+                result = replace(result, lines=lines)
+                guest_rules.append(PAIRED_STACK_RULE)
         if self.flag_live is not None:
             record['nzcv_live'] = (live_in << 4) | live_out
         if self.register_live is not None and index is not None:
@@ -1474,7 +1483,8 @@ class _FunctionEmitter:
             rules.append(CONSTANT_RULE)
             if fold.words:
                 record['folded_words'] = list(fold.words)
-            return folded, folded
+            # Keep the canonical template identity used by existing maps.
+            return replace(folded, lines=fold_lines(fold, shorten=True)), folded
         if self.patch_safe_image_constants and owned and index is not None and result.trap_code is None:
             from .sr_image_constants import lower_patch_safe_constant
             lowered = lower_patch_safe_constant(result, self.function.pcs[index], decoded, context)

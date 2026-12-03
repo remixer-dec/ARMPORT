@@ -74,7 +74,7 @@ def build_rows(instructions, *, engine_lowering=None, scoped_regions=False):
         # marker runs (sr_engine_status.lower_status_runs).
         region_rules = {'source-ordered-low-lanes', 'native-simd-expression', 'atomic-simd-dag',
                         'adjacent-memory', 'compare-context-forwarding', 'cached-guest-values',
-                        'coalesced-status-marker', 'dead-write-window'}
+                        'cached-loop-addresses', 'coalesced-status-marker', 'dead-write-window'}
         rules=row.get('engine_lowering', {}).get('rules', ())
         needs_cold = bool(region_rules.intersection(rules)) or any(
             rule.startswith('native-intrinsic:') for rule in rules)

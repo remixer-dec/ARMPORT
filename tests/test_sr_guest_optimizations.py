@@ -1197,7 +1197,7 @@ class ImageConstantExecution(unittest.TestCase):
             instance = TemplateInstance('A32', pc.encoding, None, {'base_mnemonic': instruction.mnemonic})
             context = TemplateContext.create(pc.rva, guest_pc=BASE+pc.rva)
             if index in folds:
-                lines = fold_lines(folds[index])
+                lines = fold_lines(folds[index], shorten=True)
             elif instruction.control is not None:
                 template = control_template(instance, context)
                 target = (template.static_target & ~1) - BASE
@@ -1208,6 +1208,23 @@ class ImageConstantExecution(unittest.TestCase):
             body += [f'.Lg_{pc.rva:08x}:', *lines]
         body.append(f'.Lg_{START+4*count:08x}:')
         return folds, relied_in, assemble_template(TemplateResult(lines=tuple(body)))
+
+    def test_shortest_folded_encodings_preserve_guest_registers_and_flags(self):
+        from armport.sr_image_constants import Fold, fold_lines
+
+        states = [deterministic_selftest_state(5)]
+        for kind, register, value in (('core', 4, 0x00ff00ff), ('s', 3, 0xffff8001),
+                                      ('d', 7, 0x00ff00ff00ff00ff)):
+            with self.subTest(kind=kind):
+                fold = Fold(kind, register, value, (), 0)
+                canonical = fold_lines(fold)
+                compact = fold_lines(fold, shorten=True)
+                self.assertLess(len(compact), len(canonical))
+                original, shortened = [
+                    self.executor.execute(assemble_template(TemplateResult(lines=lines)), states,
+                        guest_pc=BASE+START, guest_instruction_size=4)
+                    for lines in (canonical, compact)]
+                self.assertEqual(original, shortened)
 
     def test_pic_chain_folds_to_the_loaded_values_and_matches_arm(self):
         import unicorn

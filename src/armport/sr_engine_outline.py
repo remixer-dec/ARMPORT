@@ -4,7 +4,11 @@ from collections import Counter
 import re
 
 from .errors import InputError
+from .sr_engine_labels import line_size
+from .sr_instruction_optimizer import compact_cold_instruction, instruction_code
 from .sr_templates_ctl import _INVERSE
+
+_COLD_ROUTE = re.compile(r'b (\.Lsr_[A-Za-z0-9_]*cold_[0-9a-f]{8})')
 
 
 def _relax_guarded_branches(hot, targets, references=None):
@@ -33,23 +37,6 @@ def _relax_guarded_branches(hot, targets, references=None):
     return tuple(output), removed
 
 
-def line_size(line):
-    code = line.partition('//')[0].strip()
-    if not code or code.endswith(':'):
-        return 0
-    if not code.startswith('.'):
-        return 4
-    directive, _, value = code.partition(' ')
-    if directive in {'.arch', '.text', '.globl', '.type', '.size'}:
-        return 0
-    widths = {'.word': 4, '.quad': 8, '.xword': 8, '.hword': 2, '.byte': 1}
-    if directive in widths:
-        return widths[directive] * (value.count(',') + 1)
-    if directive == '.p2align' and value.isdigit() and int(value) <= 4:
-        return (1 << int(value)) - 1
-    return None
-
-
 def size_bound(lines):
     """Upper bound on emitted bytes, or None for an unmeasurable line."""
     size = 0
@@ -59,6 +46,62 @@ def size_bound(lines):
             return None
         size += width
     return size
+
+
+def compact_cold_bodies(pcs, lowering, originals, results, compacted):
+    """Rewrite only a complete retained source template at its cold entry."""
+    bodies = list(lowering.bodies)
+    compacted_pcs, total_saved = 0, 0
+    for i, metadata in lowering.regions.items():
+        result = results.get(pcs[i].rva)
+        if result is None or result.control_kind != 'fallthrough' or result.trap_code is not None:
+            continue
+        original = tuple(originals[i])
+        if len(original) < 2:
+            continue
+        body = bodies[i]
+        entry = metadata['cold_symbol'] + ':'
+        if body.count(entry) != 1:
+            continue
+        start = body.index(entry) + 1
+        while start < len(body) and body[start].endswith(':'):
+            start += 1
+        end = start + len(original)
+        if body[start:end] != original:
+            continue
+        if original not in compacted:
+            compacted[original] = compact_cold_instruction(original)
+        rewritten = compacted[original]
+        if len(rewritten) < len(original):
+            bodies[i] = (*body[:start], *rewritten, *body[end:])
+            compacted_pcs += 1
+            total_saved += len(original) - len(rewritten)
+    return replace(lowering, bodies=tuple(bodies), counts={**lowering.counts,
+                   'compacted_cold_pcs': compacted_pcs,
+                   'cold_local_instructions_saved': total_saved})
+
+
+def _remove_cold_routes(pcs, regions, bodies):
+    """Keep distinct entry and end labels while letting adjacent bodies fall through."""
+    removed = 0
+    for i, body in sorted(bodies.items()):
+        following = bodies.get(i+1)
+        if not following or len(body) < 4 or pcs[i].rva+pcs[i].size != pcs[i+1].rva:
+            continue
+        current, next_region = regions[i], regions[i+1]
+        if (current['entry_rva'], current['last_rva']) != (next_region['entry_rva'], next_region['last_rva']):
+            continue
+        route = _COLD_ROUTE.fullmatch(body[-2])
+        if route is None or following[:2] != (next_region['cold_symbol']+':', route[1]+':'):
+            continue
+        # A patch replaces the first word of the cold body. There must still
+        # be an instruction to replace, and the next entry must be distinct.
+        if not any(code and not code.startswith('.') and not code.endswith(':')
+                   for line in body[1:-2] if (code := instruction_code(line))):
+            continue
+        bodies[i] = (*body[:-2], body[-1])
+        removed += 1
+    return removed
 
 
 def outline_cold_fragments(pcs, lowering):
@@ -116,7 +159,9 @@ def outline_cold_fragments(pcs, lowering):
         region.update(outlined=True,cold_end_symbol=end)
         bodies[i]=tuple(hot)
         regions[i]=region
+    cold_removed = _remove_cold_routes(pcs, regions, cold_bodies)
     return replace(lowering,bodies=tuple(bodies),cold_bodies=cold_bodies,regions=regions,
         counts={**lowering.counts,'outlined_cold_pcs':len(cold_bodies),
+                'cold_routing_branches_removed':cold_removed,
                 'hot_routing_branches_removed':removed,'hot_placeholder_nops':placeholders,
                 'hot_long_branches_relaxed':relaxed})

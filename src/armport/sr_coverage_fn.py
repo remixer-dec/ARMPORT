@@ -30,6 +30,7 @@ from .sr_engine_outline import line_size
 from .errors import InputError, ToolchainError
 from .io import stable_digest
 from .sr_templates_ctl import _INVERSE
+from .sr_engine_labels import cold_branch, relax_cold_conditional_branches
 
 
 SR_COVERAGE_SCHEMA_VERSION: Final = 1
@@ -52,6 +53,7 @@ _CONDITIONAL_TRANSFER = re.compile(
 _INVERT_TRANSFER = {"cbz": "cbnz", "cbnz": "cbz", "tbz": "tbnz", "tbnz": "tbz",
                     "b.hs": "b.lo", "b.lo": "b.hs",
                     **{f"b.{condition}": f"b.{inverse}" for condition, inverse in _INVERSE.items()}}
+_LOOP_TARGET = re.compile(r"\s*b(?:\.[a-z]+)?\s+\.Lsr_address_fast_([0-9a-f]{8})\s*")
 _CONTINUATION_DIRECTIVE = re.compile(r"^(?:\.globl\s+sr_fc_[0-9a-f]{8}|sr_fc_[0-9a-f]{8}:)$")
 _SYMBOL = re.compile(r"^sr_[A-Za-z0-9_.$]+$")
 
@@ -234,7 +236,7 @@ def _relax_coverage_branches(lines: list[str]) -> list[str]:
 
     output = []
     for index, line in enumerate(lines):
-        if index in transfers:
+        if index in transfers and cold_branch(line) is None:
             opcode, operands, target = transfers[index]
             reach = TEST_BRANCH_REACH if opcode.startswith("tb") else CONDITIONAL_BRANCH_REACH
             if target in labels and (not measurable or abs(labels[target]-offsets[index]) > reach):
@@ -285,14 +287,28 @@ def instrument_coverage_source(
             leaders.add(following)
         if str(record.get("transfer", "")) not in {"template", "elided"}:
             leaders.add(following)
+    by_rva = {int(record["rva"]): record for record in ordered}
+    loop_pcs = {rva for rva, record in by_rva.items()
+                if 'cached-loop-addresses' in record.get('engine_lowering', {}).get('rules', ())}
+    current = None
     for line in source.split('.section .sr_map,', 1)[0].splitlines():
+        label = _GUEST_LABEL.fullmatch(line)
+        if label is not None:
+            current = int(label[1], 16)
+        elif line.startswith('.Lge_'):
+            current = None
         match = _GUEST_TARGET.fullmatch(line)
         if match is not None:
             target = int(match.group(1), 16)
             if target in known:
                 leaders.add(target)
+        elif current in loop_pcs and by_rva[current].get('transfer') == 'local':
+            match = _LOOP_TARGET.fullmatch(line)
+            if match is not None:
+                target = int(match[1], 16)
+                if target in loop_pcs and target != current + by_rva[current]['size']:
+                    leaders.add(target)
 
-    by_rva = {int(record["rva"]): record for record in ordered}
     sorted_leaders = tuple(rva for rva in rvas if rva in leaders)
     blocks = tuple(
         SrCoverageBlock(
@@ -306,6 +322,11 @@ def instrument_coverage_source(
         for index, rva in enumerate(sorted_leaders)
     )
     index_by_rva = {block.rva: block.counter_index for block in blocks}
+    # Retargeted backedges pass the guard and enter the hot label directly.
+    # Patched execution uses the cold labels. Count both at the same guest PC.
+    loop_labels = {f'.Lsr_address_{path}_{rva:08x}:': (rva, path == 'cold')
+                   for rva in leaders & loop_pcs for path in ('fast', 'cold')}
+    seen_loop_labels = set()
 
     lines = source.splitlines()
     rewritten: list[str] = []
@@ -322,7 +343,8 @@ def instrument_coverage_source(
             rewritten.append(line)
             if rva in index_by_rva:
                 seen.add(rva)
-                pending = _counter_increment(counter_symbol, index_by_rva[rva])
+                if rva not in loop_pcs:
+                    pending = _counter_increment(counter_symbol, index_by_rva[rva])
             continue
         if pending is not None and _CONTINUATION_DIRECTIVE.fullmatch(line):
             rewritten.append(line)
@@ -330,6 +352,13 @@ def instrument_coverage_source(
         if pending is not None:
             rewritten.extend(pending)
             pending = None
+        if line in loop_labels:
+            if line in seen_loop_labels:
+                raise InputError("SR_COVERAGE_BUILD: duplicate loop label")
+            seen_loop_labels.add(line)
+            rva, cold = loop_labels[line]
+            rewritten.extend((line, *_counter_increment(counter_symbol, index_by_rva[rva], cold=cold)))
+            continue
         if not inserted_storage and line.startswith('.section .sr_map,'):
             rewritten = _relax_coverage_branches(rewritten)
             rewritten.extend((
@@ -349,13 +378,16 @@ def instrument_coverage_source(
             rewritten.append(line)
     if pending is not None:
         rewritten.extend(pending)
-    if seen != set(sorted_leaders) or not inserted_storage:
+    if seen != set(sorted_leaders) or seen_loop_labels != loop_labels.keys() or not inserted_storage:
         raise InputError("SR_COVERAGE_BUILD: source labels or map section differ")
+    rewritten, _ = relax_cold_conditional_branches(
+        rewritten, int(function_symbol.removeprefix('sr_f_'), 16))
     return "\n".join(rewritten) + "\n", blocks
 
 
-def _counter_increment(symbol: str, index: int) -> list[str]:
+def _counter_increment(symbol: str, index: int, *, cold=False) -> list[str]:
     offset = index * SR_COVERAGE_COUNTER_BYTES
+    budget = f".L{symbol}_budget_{index}{'_cold' if cold else ''}"
     lines = [
         # Re-entry recipes and region state can keep scratch live at a block
         # boundary. Restore every scratch register used by the counters.
@@ -365,9 +397,9 @@ def _counter_increment(symbol: str, index: int) -> list[str]:
         f"adrp x17, {SR_COVERAGE_BLOCK_BUDGET_SYMBOL}",
         f"add x17, x17, :lo12:{SR_COVERAGE_BLOCK_BUDGET_SYMBOL}",
         "ldr w13, [x17]",
-        f"cbnz w13, .L{symbol}_budget_{index}",
+        f"cbnz w13, {budget}",
         f"brk #{SR_COVERAGE_BLOCK_BUDGET_BRK}",
-        f".L{symbol}_budget_{index}:",
+        f"{budget}:",
         "sub w13, w13, #1",
         "str w13, [x17]",
         f"adrp x17, {symbol}",
