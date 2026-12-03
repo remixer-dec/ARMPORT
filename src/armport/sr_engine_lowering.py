@@ -166,14 +166,15 @@ def lower_regions(pcs, bodies, results, *, version=PATCHABLE_REGION_VERSION, out
         if not outline_cold:
             return lower(options.get('routing_cost',1))
         from .sr_engine_outline import outline_cold_fragments
-        from .sr_engine_available import shrink_guarded_values
+        from .sr_engine_available import shrink_guarded_values, shrink_reentrant_constants
         value=lower(0)
         value=shrink_guarded_values(pcs,value,bodies,results,options.get('decoded') or {},
             options.get('allocation_entries') if options.get('allocation_entries') is not None
             else options.get('entries',()))
-        value=outline_cold_fragments(pcs,value)
+        value=outline_cold_fragments(pcs,shrink_reentrant_constants(pcs,value))
         if value.counts.get('outline_distance_rejections'):
-            value=outline_cold_fragments(pcs,lower(options.get('routing_cost',1)))
+            value=outline_cold_fragments(pcs,shrink_reentrant_constants(
+                pcs, lower(options.get('routing_cost',1))))
         return value
 
     plan=construct({**kwargs, 'local_cost': observe_cost})
@@ -225,10 +226,11 @@ def _prepare_vector_candidates(pcs, bodies, results, decoded, entries, fp_status
 
 
 def _lower_regions(pcs, bodies, results, *, entries=frozenset(),
-                  decoded=None, intrinsic_contracts=None, fp_status_liveness=False,
-                  fp_status_call_boundaries=False,
+                  decoded=None, intrinsic_contracts=None, call_dead=None,
+                  fp_status_liveness=False, fp_status_call_boundaries=False,
                   status_bindings=None, routing_cost=1, allocation_entries=None,
-                  compare_members=True, local_cost=local_instruction_cost, vector_candidates):
+                  compare_members=True, local_cost=local_instruction_cost, vector_candidates,
+                  reentrant=False, dead_writes=False):
     from .sr_engine_promote import lower_promoted
     vectorized, simd_rules, regions, simd_counts, dag_candidates = vector_candidates
     # Promotion writes scalar region metadata into its selected layout.
@@ -240,7 +242,7 @@ def _lower_regions(pcs, bodies, results, *, entries=frozenset(),
         decoded or {}, entries, protected=frozenset(regions),
         patch_safe=True, region_metadata=regions,lazy_status=fp_status_liveness,
         routing_cost=routing_cost,allocation_entries=allocation_entries,compare_members=compare_members,
-        local_cost=local_cost)
+        local_cost=local_cost,reentrant=reentrant)
     region_rules.update(simd_rules)
     counts.update(simd_counts)
     if simd_rules:
@@ -251,7 +253,7 @@ def _lower_regions(pcs, bodies, results, *, entries=frozenset(),
             pcs, bodies, results, decoded or {}, entries,
             patch_safe=True, region_metadata=scalar_regions,
             lazy_status=fp_status_liveness,routing_cost=routing_cost,
-            allocation_entries=allocation_entries,compare_members=compare_members,local_cost=local_cost)
+            allocation_entries=allocation_entries,compare_members=compare_members,local_cost=local_cost,reentrant=reentrant)
         # Compare complete Android-target plans, including arithmetic
         # packing and the additional FPSR observation dependencies.
         vector_score = simd_schedule_score(counts)
@@ -279,7 +281,7 @@ def _lower_regions(pcs, bodies, results, *, entries=frozenset(),
                     pcs,trial_bodies,results,decoded or {},entries,protected=members,
                     patch_safe=True,region_metadata=trial_regions,lazy_status=fp_status_liveness,
                     routing_cost=routing_cost,allocation_entries=allocation_entries,compare_members=compare_members,
-                    local_cost=local_cost)
+                    local_cost=local_cost,reentrant=reentrant)
                 candidate_rules.update(trial_rules)
                 total=Counter(candidate_counts)
                 for start in trial:total.update(dag_candidates[start][1])
@@ -287,31 +289,34 @@ def _lower_regions(pcs, bodies, results, *, entries=frozenset(),
                 if score>best_score:
                     best_score=score;selected=trial
                     changed,region_rules,counts,regions=candidate,candidate_rules,dict(total),trial_regions
+    # Re-entrant promotions carry recipes instead of cold copies.
+    reentry = {i: regions.pop(i)['reentry'] for i in [i for i, m in regions.items() if 'reentry' in m]}
     from .sr_engine_memory import lower_memory_regions
     changed, memory_rules, memory_regions, memory_counts = lower_memory_regions(
-        pcs, changed, results, decoded or {}, entries, protected=frozenset(regions))
+        pcs, changed, results, decoded or {}, entries, protected=frozenset((*regions, *reentry)))
     region_rules.update(memory_rules)
     regions.update(memory_regions)
     counts.update(memory_counts)
     from .sr_engine_compare import lower_compare_regions
     changed, compare_rules, compare_regions, compare_counts = lower_compare_regions(
-        pcs, changed, results, entries, protected=regions,lazy_status=fp_status_liveness)
+        pcs, changed, results, entries, protected={**regions, **reentry},lazy_status=fp_status_liveness)
     region_rules.update(compare_rules)
     regions.update(compare_regions)
     counts.update(compare_counts)
     from .sr_engine_address_regions import lower_address_regions
-    changed, address_rules, address_regions, address_counts = lower_address_regions(
-        pcs,changed,results,decoded or {},entries,protected=regions,routing_cost=routing_cost,
-        local_cost=local_cost)
+    changed, address_rules, address_regions, address_reentry, address_counts = lower_address_regions(
+        pcs,changed,results,decoded or {},entries,protected={**regions, **reentry},routing_cost=routing_cost,
+        local_cost=local_cost,reentrant=reentrant,allocation_entries=allocation_entries)
     region_rules.update(address_rules)
     regions.update(address_regions)
+    reentry.update(address_reentry)
     for name,value in address_counts.items():
         counts[name]=counts.get(name,0)+value
     if fp_status_liveness:
         from .sr_fp_liveness import lower_lazy_status
         changed = list(changed)
         for i, pc in enumerate(pcs):
-            if i not in regions:
+            if i not in regions and i not in reentry:
                 result, instruction, transfer = (status_bindings or {}).get(pc.rva,
                     (results.get(pc.rva), (decoded or {}).get(pc.rva), None))
                 changed[i], rule = lower_lazy_status(pc, changed[i],
@@ -323,7 +328,7 @@ def _lower_regions(pcs, bodies, results, *, entries=frozenset(),
                         counts['lazy_guest_transfers'] = counts.get('lazy_guest_transfers', 0)+1
         from .sr_engine_status import lower_status_runs
         changed, marker_rules, marker_regions, marker_counts = lower_status_runs(
-            pcs, changed, results, decoded or {}, entries, regions, region_rules,
+            pcs, changed, results, decoded or {}, entries, {**regions, **reentry}, region_rules,
             routing_cost=routing_cost)
         for i, row in marker_rules.items():
             region_rules[i] = (*region_rules.get(i, ()), *row)
@@ -332,16 +337,22 @@ def _lower_regions(pcs, bodies, results, *, entries=frozenset(),
     if intrinsic_contracts:
         from .sr_engine_intrinsics import lower_calls
         changed,calls=lower_calls(pcs,changed,results,decoded or {},intrinsic_contracts,
-                                  entries,region_metadata=regions,counts=counts)
+                                  entries,region_metadata=regions,counts=counts,
+                                  call_dead=call_dead)
         for i,pc in enumerate(pcs):
             if pc.rva in calls:
                 region_rules[i]=(*region_rules.get(i,()),'native-intrinsic:'+calls[pc.rva])
                 counts['native_intrinsic_calls']=counts.get('native_intrinsic_calls',0)+1
-    region_pcs = {pcs[i].rva for i in regions}
+    region_pcs = {pcs[i].rva for i in (*regions, *reentry)}
     local = lower_composed_instructions(pcs, changed,
         {rva: value for rva, value in results.items()
          if rva not in region_pcs}, entries=entries)
     rows = tuple((*local.rules[i], *region_rules.get(i, ())) for i in range(len(pcs)))
     totals = Counter(local.counts)
     totals.update(counts)
-    return Lowering(local.bodies, rows, dict(totals), regions)
+    lowering = Lowering(local.bodies, rows, dict(totals), regions, reentry=reentry)
+    if dead_writes:
+        from .sr_guest_optimizations import lower_dead_write_windows
+        lowering = lower_dead_write_windows(
+            pcs, lowering, results, decoded or {}, entries, routing_cost=routing_cost)
+    return lowering

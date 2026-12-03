@@ -168,6 +168,34 @@ static void grouped_facts(uint32_t* host) {
     assert(sr_mod_patch_resolve("game",0x1004,&cmp,&nop,4,&plan)!=MF_OK);
 }
 
+// A forwarded VFP compare (fpscr-compare-forwarding) leaves its flags only in
+// host NZCV for the following VMRS APSR_nzcv. Neither PC may be re-lowered,
+// and no new edge may enter the observer.
+static void forwarded_compare_facts(uint32_t* host) {
+    struct Map {
+        sr_mod_code_map_header header;
+        sr_mod_code_run run;
+        uint8_t lengths[16];
+    } map{{0x4d435253,1,1,16,0,1},{0x1000,16,20,0,0},{}};
+    for (auto& length:map.lengths) length=4;
+    struct Facts { uint32_t header[6]; uint8_t flags[16]; uint32_t pairs[4]; }
+        facts{{0x46435253,1,16,2,0,0},{},{0x1008,0x8000u,0x100c,0x80008000u}};
+    const uint32_t guest=0x1000; const uintptr_t entry=0;
+    const uint32_t nop=0xe320f000, mov=0xe3a02001;
+    for (unsigned i=0;i<16;++i) std::memcpy(window+0x1000+4*i,&nop,4);
+    for (unsigned i=0;i<1024;++i) host[i]=0xd503201f;
+    assert(sr_mod_patch_bind(&map,sizeof(map),reinterpret_cast<uintptr_t>(host),0,&guest,&entry,1));
+    assert(sr_mod_patch_bind_facts(&facts,sizeof(facts)));
+    modframework::GamePatchPlan plan{};
+    assert(sr_mod_patch_resolve("game",0x1008,&nop,&mov,4,&plan)!=MF_OK);   // compare
+    assert(sr_mod_patch_resolve("game",0x100c,&nop,&mov,4,&plan)!=MF_OK);   // observer
+    const uint32_t enter=0xea000001, past=0xea000002; // 0x1000 -> 0x100c, 0x1010
+    assert(sr_mod_patch_resolve("game",0x1000,&nop,&enter,4,&plan)!=MF_OK);
+    // Near misses: a branch past the observer and a patch outside the pair.
+    assert(sr_mod_patch_resolve("game",0x1000,&nop,&past,4,&plan)==MF_OK);
+    assert(sr_mod_patch_resolve("game",0x1004,&nop,&mov,4,&plan)==MF_OK);
+}
+
 int main() {
     auto* host=static_cast<uint32_t*>(mmap(nullptr,4096,PROT_READ|PROT_WRITE|PROT_EXEC,
                                          MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
@@ -224,5 +252,6 @@ int main() {
     assert(sr_mod_patch_resolve("game",0x1000,&code[0],&nop,4,&plan)==MF_OK);
     assert(!sr_mod_patch_folded(0x2000,4));
     grouped_facts(host);
+    forwarded_compare_facts(host);
     return 0;
 }

@@ -233,6 +233,69 @@ def expose_guest_addresses(lines):
             f'{match[1]} {match[2]}, [x12]',*lines[at+1:])
 
 
+def cache_loop_addresses(bodies, results, pcs, *, branches, predicates):
+    """Hoist exact wrapped addresses whose inputs are invariant on every edge.
+
+    Only address arithmetic moves. Keep predicates, memory accesses, their
+    order, and the exact x12 value at any alignment trap in the original PC.
+    """
+    free = [f'x{i}' for i in (4, 5, 6, 7, 13, 14) if not any(
+        re.search(rf'\b[wx]{i}\b', line) for body in bodies.values() for line in body)]
+    if not free:
+        return bodies, (), 0
+    groups, writes = {}, set()
+    for index, original in bodies.items():
+        if index in branches:
+            continue  # AllocationCFG already checked the whole binding.
+        predicated = index in predicates
+        lines = expose_guest_addresses(original[1:-1] if predicated else original)
+        defined = _linear_definitions(lines)
+        if defined is None or 28 in defined:
+            return bodies, (), 0
+        result = results[pcs[index].rva]
+        writes.update(base for base, guest in _GUEST.items()
+                      if int(base[1:]) in defined or guest in result.writes)
+        if result.memory_effects & {'read', 'write'} and (location := _address_location(lines)):
+            at, base, offset, consumed = location
+            prefix, tail = lines[:at], lines[at+consumed:]
+            if predicated:
+                prefix = (original[0], *prefix)
+            groups.setdefault((base, offset), []).append(
+                (index, prefix, tail, original[-1:] if predicated else ()))
+
+    plans = []
+    for (base, offset), members in groups.items():
+        if base in writes:
+            continue
+        # Use x12 as a placeholder in the costs, replacing only the new base.
+        # If the tail needs x12 for more than addressing (e.g. a trap), keep
+        # the original tail and restore that exact value immediately before it.
+        direct = {index: _fold_accesses(tail, 'x12', 0)
+                  for index, _, tail, _ in members}
+        cost = 1 + bool(offset)
+        saved = sum(count_instructions(bodies[index]) - count_instructions(prefix)
+                    - count_instructions(direct[index] or tail) - (direct[index] is None)
+                    for index, prefix, tail, _ in members) - cost
+        if saved > 0:
+            plans.append((saved, base, offset, members))
+
+    output, setup, saved = dict(bodies), [], 0
+    for cached, (gain, base, offset, members) in zip(
+            free, sorted(plans, key=lambda plan: (-plan[0], plan[1], plan[2]))):
+        word = f'w{cached[1:]}'
+        if offset:
+            op = 'add' if offset > 0 else 'sub'
+            setup.append(f'{op} {word}, {base}, #{abs(offset)}')
+        setup.append(f'add {cached}, x28, {word if offset else base}, uxtw')
+        for index, prefix, tail, suffix in members:
+            access = _fold_accesses(tail, cached, 0)
+            if access is None:
+                access = (f'mov x12, {cached}', *tail)
+            output[index] = (*prefix, *access, *suffix)
+        saved += gain
+    return output, tuple(setup), saved
+
+
 def address_lifetime_entries(pcs, bodies, results, decoded):
     """Candidate region boundaries around definitions with repeated field uses.
 
@@ -265,8 +328,15 @@ def address_lifetime_entries(pcs, bodies, results, decoded):
     return frozenset(entries)
 
 
-def cache_region_addresses(rewritten, results, pcs, cold_label):
+def cache_region_addresses(rewritten, results, pcs, cold_label, *, labels=None):
+    """Cache unchanged guest bases for a region's members.
+
+    Without a cold label, patches can enter any member. Keep alignment
+    checks local to their original PCs and keep checked addresses exact.
+    Unchecked positive folds follow the existing high-guard contract.
+    """
     original = rewritten
+    reentrant = cold_label is None
     rewritten = {i: expose_guest_addresses(lines) for i, lines in rewritten.items()}
     uses, locations = Counter(), {}
     for index, lines in rewritten.items():
@@ -276,14 +346,18 @@ def cache_region_addresses(rewritten, results, pcs, cold_label):
             locations[index] = at, base, offset, consumed
             uses[base] += 1
     writes = set().union(*(results[pcs[index].rva].writes for index in rewritten))
-    free = [f'x{i}' for i in range(4, 8) if not any(
+    cache_registers = (4, 5, 6, 7, 13, 14) if reentrant else (4, 5, 6, 7)
+    free = [f'x{i}' for i in cache_registers if not any(
         re.search(rf'\b[wx]{i}\b', line) for lines in rewritten.values() for line in lines)]
     output, setup, saved = dict(rewritten), [], 0
     for base in sorted(uses, key=lambda key: (-uses[key], key)):
         if not free or _GUEST[base] in writes:
             continue
         members = [(index, at, offset, consumed) for index, (at, reg, offset, consumed)
-                   in locations.items() if reg == base]
+                   in locations.items() if reg == base and not (reentrant and (offset < 0 or
+                       _word_alignment_guard(output[index][at+consumed:])))]
+        if not members:
+            continue
         checked = [(index, offset) for index, at, offset, consumed in members
                    if _word_alignment_guard(output[index][at+consumed:])]
         residues = {(-offset) & 3 for _, offset in checked}
@@ -300,6 +374,8 @@ def cache_region_addresses(rewritten, results, pcs, cold_label):
                                and 3*len(checked) > len(alignment_guard))
         low, high = min(off for _, _, off, _ in members), max(off for _, _, off, _ in members)
         guard = []
+        if reentrant:
+            low = high = 0
         if low < 0:
             guard += [f'uxtw x11, {base}', f'sub x11, x11, #{-low}',
                       f'tbnz x11, #63, {cold_label}']
@@ -333,14 +409,23 @@ def cache_region_addresses(rewritten, results, pcs, cold_label):
             setup.extend(candidate_setup)
             output.update(replacements)
             saved += delta
-    output, alignment_saved = _reuse_alignment_checks(output, results, pcs)
+    alignment_saved = 0
+    if not reentrant:
+        output, alignment_saved = _reuse_alignment_checks(output, results, pcs)
     output, exact_saved = _reuse_exact_addresses(output, results, pcs, tuple(setup))
     # Keep every regional GPR/vector home live while re-folding local memory
     # expressions; ordinary per-PC liveness cannot see the next consumer.
-    from .sr_instruction_optimizer import optimize_instruction
-    live = frozenset({4, 5, 6, 7, 14, 17, *range(48, 64)})
-    output = {i: optimize_instruction(lines, live_out=live)[0] if lines != original[i] else lines
-              for i, lines in output.items()}
+    if reentrant:
+        # The cross-PC scratch live set lets a load fold into its guest home
+        # once its temporary dies, including at a local control-flow join.
+        from .sr_engine_lanes import optimize_scalar_fragments
+        output = {i: tuple(lines) for i, lines in output.items()}
+        output, _ = optimize_scalar_fragments(output, (), labels=labels)
+    else:
+        from .sr_instruction_optimizer import optimize_instruction
+        live = frozenset({4, 5, 6, 7, 14, 17, *range(48, 64)})
+        output = {i: optimize_instruction(lines, live_out=live)[0] if lines != original[i] else lines
+                  for i, lines in output.items()}
     delta = (sum(count_instructions(lines) for lines in original.values())
              - sum(count_instructions(lines) for lines in output.values()) - len(setup))
     return output, tuple(setup), delta

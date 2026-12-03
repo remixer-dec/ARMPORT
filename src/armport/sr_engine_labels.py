@@ -62,22 +62,44 @@ def cold_branch(line):
     return inverse, target
 
 
-def relax_cold_conditional_branches(lines: Sequence[str], guest_pc: int) -> tuple[list[str], int]:
+# Reach of direct conditional branches, minus one word for the far end.
+TEST_BRANCH_REACH = (1 << 15) - 4
+CONDITIONAL_BRANCH_REACH = (1 << 20) - 4
+
+
+def relax_cold_conditional_branches(lines: Sequence[str], guest_pc: int, *,
+                                    text_bytes: int | None = None) -> tuple[list[str], int]:
     """Give conditional branches to outlined cold bodies an in-range landing.
 
     AArch64 test branches have a short fixed range (TBZ/TBNZ: +/-32 KiB;
     CBZ/CBNZ and B.cond: +/-1 MiB). Region guards can be far from the cold
     copies appended after a large function. Invert the test to a local skip,
     then use the wider-range unconditional B for the cold transfer.
+
+    `text_bytes` is an upper bound on the function's code bytes (None when
+    unmeasurable). Branches whose range covers the whole bound stay direct;
+    relaxed TBZ/TBNZ growth is added before CBZ/B.cond are decided.
     """
+    def relax(line):
+        branch = cold_branch(line)
+        if branch is None:
+            return False
+        if text_bytes is None:
+            return True
+        test = line.lstrip().startswith('tb')
+        return text_bytes + (8 * tests if not test else 0) > (
+            TEST_BRANCH_REACH if test else CONDITIONAL_BRANCH_REACH)
+
+    tests = 0 if text_bytes is None else sum(
+        1 for line in lines if line.lstrip().startswith('tb') and cold_branch(line)
+        and text_bytes > TEST_BRANCH_REACH)
     output: list[str] = []
     relaxed = 0
     for line_number, line in enumerate(lines):
-        branch = cold_branch(line)
-        if branch is None:
+        if not relax(line):
             output.append(line)
             continue
-        inverse, target = branch
+        inverse, target = cold_branch(line)
         indent = line[:len(line) - len(line.lstrip())]
         skip = f".Lsr_far_cold_skip_{guest_pc:08x}_{line_number:06x}"
         output.extend((f"{indent}{inverse} {skip}", f"{indent}b {target}", f"{skip}:"))

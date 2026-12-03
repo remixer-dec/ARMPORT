@@ -181,6 +181,26 @@ class SrIntegerTemplateTests(unittest.TestCase):
         separate = tuple(assemble_template(result) for result in results)
         self.assertEqual(grouped, separate)
 
+    def test_unconditional_movt_writes_its_guest_home(self) -> None:
+        context = TemplateContext.create(0)
+        for guest, host in ((0, 'w0'), (8, 'w23'), (12, 'w9'), (13, 'w27'), (14, 'w10')):
+            word = 0xe3410234 | guest << 12
+            instance = _instance(word.to_bytes(4, 'little').hex(), 'movt')
+            result = emit_integer(instance, context)
+            self.assertEqual(result.lines, (f'movk {host}, #4660, lsl #16',))
+            self.assertTrue(result.reads & result.writes)
+            core = [0] * 15
+            core[guest] = 0xabcd5678
+            self.assertEqual(self._execute(instance, tuple(core), 0xD).core[guest], 0x12345678)
+
+        conditional = _instance('34224103', 'movt')
+        result = emit_integer(conditional, context)
+        self.assertEqual(result.lines, ('mov w4, w2', 'movk w4, #4660, lsl #16',
+                                       'csel w2, w4, w2, eq'))
+        core = (0, 0, 0xabcd5678, *([0] * 12))
+        self.assertEqual(self._execute(conditional, core, 0).core[2], 0xabcd5678)
+        self.assertEqual(self._execute(conditional, core, 4).core[2], 0x12345678)
+
     def test_bitfield_and_multiply_aliases_execute_before_commit(self) -> None:
         core = [0] * 15
         core[0], core[1] = 0xABCDEF12, 0x55000000
@@ -205,6 +225,39 @@ class SrIntegerTemplateTests(unittest.TestCase):
         self.assertEqual(overflow.core[0], 0xBFFF0000)
         self.assertEqual((overflow.nzcv, overflow.q_flag), (0xA, 1))
         self.assertEqual(sticky.q_flag, 1)
+
+    def test_signed_halfword_accumulate_matches_arm_q_and_flags(self) -> None:
+        import unicorn
+        from unicorn import arm_const as arm
+        values = (0, 1, 0x7FFF, 0x8000, 0xFFFF, 0x7FFF8000, 0x80007FFF, 0x7FFFFFFF,
+                  0x80000000, 0xFFFFFFFF, 0x40000000, 0xBFFF0001)
+        source = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_ARM)
+        source.mem_map(0x10000000, 4096)
+        registers = [getattr(arm, f"UC_ARM_REG_R{i}") for i in range(13)]
+        for name, bits in (("smlabb", 0), ("smlatb", 0x20), ("smlabt", 0x40), ("smlatt", 0x60)):
+            # smla<x><y>ne/al r0, r1, r2, r3 (the conditional form skips on Z).
+            for condition in (0xE, 0x1):
+                word = (condition << 28) | 0x01000080 | bits | (2 << 8) | (3 << 12) | 1
+                instance = _instance(word.to_bytes(4, "little").hex(), name)
+                for index, (a, b, c) in enumerate(
+                        (values[i % 12], values[(i * 5 + 1) % 12], values[(i * 7 + 3) % 12])
+                        for i in range(36)):
+                    nzcv, q = index % 16, index % 2
+                    core = [0] * 15
+                    core[1], core[2], core[3] = a, b, c
+                    result = self._execute(instance, tuple(core), nzcv, q_flag=q)
+                    source.mem_write(0x10000000, word.to_bytes(4, "little"))
+                    source.ctl_remove_cache(0x10000000, 0x10000004)
+                    source.reg_write(arm.UC_ARM_REG_CPSR, 0x10 | nzcv << 28 | q << 27)
+                    for register, value in zip(registers, core):
+                        source.reg_write(register, value)
+                    source.emu_start(0x10000000, 0x10000004, count=1)
+                    cpsr = source.reg_read(arm.UC_ARM_REG_CPSR)
+                    self.assertEqual(result.core[0], source.reg_read(arm.UC_ARM_REG_R0),
+                                     (name, hex(word), a, b, c))
+                    self.assertEqual((result.nzcv, result.q_flag), (cpsr >> 28, cpsr >> 27 & 1))
+        lines = emit_integer(_instance("801200e1", "smlabb"), TemplateContext.create(9)).lines
+        self.assertFalse(any(line.startswith(("mrs", "msr", "cmp", "cset")) for line in lines))
 
     def test_pc_destination_and_mismatched_family_fail_closed(self) -> None:
         pc_destination = emit_integer(

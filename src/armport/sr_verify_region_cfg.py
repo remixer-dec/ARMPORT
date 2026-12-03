@@ -24,6 +24,11 @@ _COMMITS = (
 # Under the proved unobserved-status contract the cumulative fold is dead and
 # only the marker clear remains. B2 admits that row flag only with the contract.
 _UNOBSERVED_COMMITS = (('str wzr, [x15, #12]',),)
+# A status-free read-only layout may load lanes and prepare addresses without
+# publishing a private mode. Only setup operations with no memory effects are
+# allowed before its first hot body.
+_READONLY_SETUP_OPS = frozenset(
+    'nop mov movz movn movk add sub uxtw lsr and orr eor cbnz tbnz'.split())
 
 
 def _unrelax(lines, uses):
@@ -167,7 +172,12 @@ def regional_branch_bindings(function, records, source, expected, product_entrie
                 commits = _COMMITS + (_UNOBSERVED_COMMITS
                     if rows[rva].get('fp_status_liveness') == 'unobserved-status' else ())
                 if tail[at:] not in commits:
-                    sound = False; break
+                    setup = between(f'.Lg_{first:08x}', f'.Lsr_promoted_{first:08x}')
+                    if tail or not setup or any(
+                            not line.endswith(':') and not line.startswith('.globl sr_fc_')
+                            and line.partition(' ')[0] not in _READONLY_SETUP_OPS
+                            for line in setup):
+                        sound = False; break
         if sound:
             valid.update(membership & expected.keys())
     return frozenset(valid)

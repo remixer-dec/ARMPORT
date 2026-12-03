@@ -95,6 +95,43 @@ class SrFunctionCoverageTests(unittest.TestCase):
                 coverage_guided_inputs(1, lambda _: (0,), vector_seed=17,
                                       initial_vector_indices=indices)
 
+    def test_resource_stop_counts_confirmations_across_duplicate_successes(self):
+        elapsed = 0
+
+        def execute(candidate):
+            nonlocal elapsed
+            if candidate.first_vector_index >= 4 and candidate.first_vector_index % 2 == 0:
+                elapsed += 7
+                return SrCoverageUnavailable(6)
+            return (0,)
+
+        settings = dict(vector_seed=17, batch_vectors=1, max_batches=20,
+                        initial_vector_indices=tuple(range(1, 16)),
+                        min_selected_batches=4, max_post_selection_rejected_batches=2,
+                        budget_seconds=20, clock=lambda: elapsed)
+        with self.assertRaisesRegex(InputError, 'deterministic search deadline exceeded'):
+            coverage_guided_inputs(2, execute, stop_policy='deterministic-batches-v1', **settings)
+        elapsed = 0
+        result = coverage_guided_inputs(2, execute, stop_policy='deterministic-resource-batches-v2', **settings)
+        self.assertEqual(elapsed, 14)
+        self.assertEqual(result.attempted_batches, 7)
+        self.assertEqual(result.rejected_batches, 2)
+        self.assertEqual([b.first_vector_index for b in result.selected], [0, 1, 2, 3])
+        self.assertEqual(result.uncovered_blocks, (1,))
+
+    def test_resource_stop_requires_the_comparison_batch_floor(self):
+        def execute(candidate):
+            return (0,) if candidate.first_vector_index in (0, 3) else SrCoverageUnavailable(6)
+
+        settings = dict(vector_seed=17, batch_vectors=1, initial_vector_indices=(1, 2, 3),
+                        min_selected_batches=2, max_post_selection_rejected_batches=2,
+                        stop_policy='deterministic-resource-batches-v2')
+        with self.assertRaisesRegex(InputError, 'found 1/2 required comparison batches'):
+            coverage_guided_inputs(2, execute, max_batches=3, **settings)
+        result = coverage_guided_inputs(2, execute, max_batches=4, **settings)
+        self.assertEqual([b.first_vector_index for b in result.selected], [0, 3])
+        self.assertEqual(result.rejected_batches, 2)
+
     def test_rejected_inputs_retain_exact_bytes_with_one_copy_of_shared_pages(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw);templates = {}
@@ -199,8 +236,10 @@ ret
         self.assertEqual([item.rva for item in blocks], [0x100, 0x108, 0x10C])
         self.assertEqual(source.count("mrs x16, nzcv"), 3)
         self.assertEqual(source.count("msr nzcv, x16"), 3)
-        self.assertEqual(source.count("str x17, [sp, #-16]!"), 3)
-        self.assertEqual(source.count("ldr x17, [sp], #16"), 3)
+        self.assertEqual(source.count("stp x11, x13, [sp, #-32]!"), 3)
+        self.assertEqual(source.count("stp x16, x17, [sp, #16]"), 3)
+        self.assertEqual(source.count("ldp x16, x17, [sp, #16]"), 3)
+        self.assertEqual(source.count("ldp x11, x13, [sp], #32"), 3)
         self.assertNotIn(".hidden sr_cov_10000100", source)
         continuation = source.index("sr_fc_10000108:")
         counter = source.index("mrs x16, nzcv", continuation)
@@ -208,6 +247,27 @@ ret
         self.assertLess(continuation, counter)
         self.assertLess(counter, body)
         self.assertIn(".zero 12", source)
+
+    @unittest.skipUnless(shutil.which("aarch64-linux-gnu-as"), "requires AArch64 assembler")
+    def test_coverage_relaxes_branches_after_counter_insertions(self):
+        for transfer, inverse, byte_reach in (("b.eq", "b.ne", 1 << 20),
+                                              ("tbz w1, #2,", "tbnz w1, #2,", 1 << 15)):
+            with self.subTest(transfer=transfer), tempfile.TemporaryDirectory() as tmp:
+                # The uninstrumented branch fits. The counter at 0x108
+                # places the 0x10c target out of range.
+                padding = ".quad " + ", ".join(["0"] * ((byte_reach-16)//8))
+                original = self._source().replace(
+                    "b .Lg_00000108", f"{transfer} .Lg_0000010c"
+                ).replace("sr_fc_10000108:\n", f"sr_fc_10000108:\n{padding}\n")
+                result, blocks = instrument_coverage_source(original, self._records(), entry_rvas=(0x108,))
+                self.assertEqual([block.rva for block in blocks], [0x100, 0x108, 0x10c])
+                self.assertIn(f"{inverse} .Lsr_cov_far_skip_", result)
+                self.assertIn("cbnz w13, .Lsr_cov_", result)
+                for name, assembly in (("original", original), ("coverage", result)):
+                    path = Path(tmp) / (name + ".s")
+                    path.write_text(assembly)
+                    subprocess.run(["aarch64-linux-gnu-as", "-o", str(path.with_suffix(".o")),
+                                    str(path)], check=True, capture_output=True)
 
     def test_missing_mapped_label_fails_closed(self) -> None:
         with self.assertRaisesRegex(InputError, "source labels"):

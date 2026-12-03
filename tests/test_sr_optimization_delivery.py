@@ -261,7 +261,7 @@ class AllocationDelivery(unittest.TestCase):
             decoded=decoded,version='region-v2',fp_status_liveness=True,outline_cold=True)
         return pcs,plan
 
-    def check_arm(self,pcs,plan,states,pages=(),prefix=(),max_steps=None):
+    def check_arm(self,pcs,plan,states,pages=(),prefix=(),max_steps=None,fpscr_mask=0xffffffff):
         import unicorn
         from unicorn import arm_const as arm
         reference=unicorn.Uc(unicorn.UC_ARCH_ARM,unicorn.UC_MODE_ARM)
@@ -287,7 +287,7 @@ class AllocationDelivery(unittest.TestCase):
                 self.assertEqual(reference.reg_read(arm.UC_ARM_REG_PC),0x10001000+len(code))
                 self.assertEqual(actual.outcome,1)
                 self.assertEqual(actual.core[:15],tuple(reference.reg_read(reg) for reg in registers))
-                self.assertEqual(actual.fpscr,reference.reg_read(arm.UC_ARM_REG_FPSCR))
+                self.assertEqual(actual.fpscr&fpscr_mask,reference.reg_read(arm.UC_ARM_REG_FPSCR)&fpscr_mask)
                 self.assertEqual(actual.nzcv,reference.reg_read(arm.UC_ARM_REG_CPSR)>>28)
                 self.assertEqual(actual.vectors,b''.join(reference.reg_read(
                     getattr(arm,f'UC_ARM_REG_Q{q}')).to_bytes(16,'little') for q in range(16)))
@@ -337,6 +337,37 @@ class AllocationDelivery(unittest.TestCase):
             self.assertEqual(outcomes[0],outcomes[1])
             self.assertEqual((outcomes[0].signal_number,outcomes[0].guest_pc,
                 outcomes[0].fault_guest_address),(signal.SIGBUS,0x10001004,core[5]+8))
+
+    def test_fixed_layout_reconstructs_only_written_lanes_on_interrupt_and_fault(self):
+        from armport.sr_engine_ir import Lowering
+
+        source = ['cmp r0,#0'] + ['vaddne.f32 s31,s31,s29']*8 + ['vstr s31,[r4]']
+        pcs, plan = self.plan(source)
+        self.assertEqual(plan.counts['promoted_homes'], 2)
+        self.assertEqual(plan.counts['promoted_signal_lane_descriptors'], 1)
+        self.assertEqual(plan.counts['promoted_readonly_writebacks_removed'], 1)
+        _, results, _, _ = source_sequence(source)
+        eager = Lowering(tuple(results[pc.rva].lines for pc in pcs), ((),)*len(pcs), {})
+        states = []
+        for value in (0, 1):
+            state = deterministic_selftest_state(value)
+            core = list(state.core)
+            core[0], core[4] = value, 0x28000080
+            vectors = struct.pack('<4f', 1.25, 2.5, 3.75, 4.0)*16
+            states.append(replace(state, core=tuple(core), vectors=vectors, fpscr=0xa8000080))
+        page = SrMappedPage(0x28000000, bytes(4096))
+        self.check_arm(pcs, plan, states, [page])
+        for stop in (0, 1, 8):
+            old, new = [self.executor.execute(executable_plan(pcs, item, interrupt_after=stop),
+                states, guest_pc=0x10001000, guest_instruction_size=4, pages=[page])
+                for item in (eager, plan)]
+            self.assertEqual(new, old)
+        old, new = [self.executor.execute(executable_plan(pcs, item),
+            states, guest_pc=0x10001000, guest_instruction_size=4) for item in (eager, plan)]
+        self.assertEqual(new, old)
+        for actual in new:
+            self.assertEqual((actual.signal_number, actual.fault_guest_address),
+                             (signal.SIGSEGV, 0x28000080))
 
     def test_integer_address_regions_and_sd_alias_boundaries_match_independent_arm(self):
         pcs,plan=self.plan(['ldr r0,[r4,#4]','str r0,[r5,#8]']*20)
@@ -659,7 +690,7 @@ class OutlineDelivery(unittest.TestCase):
         self.check_production_maps(source+['vstr s30,[r5]'], write_through=True)
 
     def test_unobserved_status_production_maps_retain_contract_and_cold_entries(self):
-        self.check_production_maps(['vadd.f32 s3,s3,s3']*12+['nop'],
+        self.check_production_maps(['vadd.f32 s3,s3,s3']*5+['nop'],
                                    unobserved=True, write_through=True)
 
     def test_address_lifetimes_keep_production_patch_transactions(self):

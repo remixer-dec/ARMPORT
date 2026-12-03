@@ -731,6 +731,18 @@ class SrObservationContract:
     public_nzcv: int = 0
     dispatch_call_nzcv: Mapping[int, int] | None = None
     tail_nzcv: int | None = None
+    # FPSCR.NZCV (aapcs-fpscr-flag-liveness-v1) follows the same rules in the
+    # final state only: no event carries FPSCR. Absent maps stay exact. The
+    # source oracle's entry perturbation does not cover these bits yet.
+    pc_fpscr_nzcv: Mapping[int, int] | None = None
+    return_fpscr_nzcv: int = 0xF
+    # Caller-saved r0-r3 and r12 (aapcs-core-register-liveness-v1), as masks
+    # r0=1 ... r3=8, r12=16. A direct call compares its callee's entry needs
+    # among the arguments; imports, register and tail calls stay exact. The
+    # source oracle's entry perturbation does not cover registers yet.
+    pc_core: Mapping[int, int] | None = None
+    entry_core: Mapping[int, int] | None = None
+    return_core: int = 0x1F
 
     def event_nzcv(self, event: "SrFunctionEvent") -> int:
         if self.pc_nzcv is None:
@@ -761,6 +773,31 @@ class SrObservationContract:
         if result.events and result.events[-1].kind == 'return':
             return self.return_nzcv
         return self.pc_nzcv.get(result.final.guest_pc & ~1, 0xF)
+
+    def event_core(self, event: "SrFunctionEvent") -> int:
+        if self.pc_core is None or event.kind != 'call' or not isinstance(event.target, int):
+            return 0xF
+        if (self.dispatch_call_nzcv is not None
+                and (event.resume_address & ~1) in self.dispatch_call_nzcv):
+            return 0xF
+        return (self.entry_core or {}).get(event.target & ~1, 0xF) & 0xF
+
+    def final_core(self, result: "SrFunctionVectorResult") -> int:
+        if self.pc_core is None:
+            return 0x1F
+        if result.events and result.events[-1].kind == 'return':
+            return self.return_core
+        return self.pc_core.get(result.final.guest_pc & ~1, 0x1F)
+
+    def final_fpscr(self, result: "SrFunctionVectorResult") -> int:
+        """FPSCR bits compared in the final state: dead NZCV bits are cleared."""
+        if self.pc_fpscr_nzcv is None:
+            return self.fpscr_mask
+        if result.events and result.events[-1].kind == 'return':
+            live = self.return_fpscr_nzcv
+        else:
+            live = self.pc_fpscr_nzcv.get(result.final.guest_pc & ~1, 0xF)
+        return self.fpscr_mask & ~((0xF & ~live) << 28)
 
 
 def observation_perturbations(
@@ -795,8 +832,6 @@ def compose_observation_contracts(root, helpers):
     fpscr = 0
     for contract in contracts:
         fpscr |= contract.fpscr_mask
-    if any(contract.pc_nzcv is None for contract in contracts):
-        return replace(root, fpscr_mask=fpscr, pc_nzcv=None)
 
     def merge(field):
         original = getattr(root, field)
@@ -810,7 +845,15 @@ def compose_observation_contracts(root, helpers):
                 result[pc] = result.get(pc, 0) | mask
         return result
 
-    return replace(root, fpscr_mask=fpscr, entry_nzcv=merge('entry_nzcv'),
+    fpscr_maps = dict(pc_fpscr_nzcv=None if any(
+        contract.pc_fpscr_nzcv is None for contract in contracts) else merge('pc_fpscr_nzcv'))
+    if any(contract.pc_core is None for contract in contracts):
+        fpscr_maps.update(pc_core=None, entry_core=None)
+    else:
+        fpscr_maps.update(pc_core=merge('pc_core'), entry_core=merge('entry_core'))
+    if any(contract.pc_nzcv is None for contract in contracts):
+        return replace(root, fpscr_mask=fpscr, pc_nzcv=None, **fpscr_maps)
+    return replace(root, fpscr_mask=fpscr, **fpscr_maps, entry_nzcv=merge('entry_nzcv'),
                    pc_nzcv=merge('pc_nzcv'),
                    dispatch_call_nzcv=merge('dispatch_call_nzcv'),
                    tail_nzcv=(None if any(c.tail_nzcv is None for c in contracts)
@@ -837,8 +880,16 @@ def load_observation_contracts(emit_library_dir: Path):
             and summary['fp_status_liveness'].get('contract') == 'cumulative-status-unobserved-v1'):
         fp_mask &= ~FP_CUMULATIVE_STATUS_BITS
     flags = summary.get('guest_optimizations', {}).get('flags')
-    if fp_mask == 0xFFFF_FFFF and flags is None:
+    fpscr_flags = summary.get('guest_optimizations', {}).get('fpscr_flags')
+    registers = summary.get('guest_optimizations', {}).get('registers')
+    if fp_mask == 0xFFFF_FFFF and flags is None and fpscr_flags is None and registers is None:
         return lambda function_id: None
+    if fpscr_flags is not None and (flags is None
+                                    or fpscr_flags['contract'] != 'aapcs-fpscr-flag-liveness-v1'):
+        raise InputError('SR_OBSERVATION_CONTRACT: FPSCR flag liveness needs AAPCS flag facts')
+    if registers is not None and (flags is None
+                                  or registers['contract'] != 'aapcs-core-register-liveness-v1'):
+        raise InputError('SR_OBSERVATION_CONTRACT: register liveness needs AAPCS flag facts')
     entry_nzcv = pcs = returns = dispatch_calls = tails = None
     public = 0
     if flags is not None:
@@ -851,6 +902,8 @@ def load_observation_contracts(emit_library_dir: Path):
         pcs = defaultdict(dict)
         dispatch_calls = defaultdict(dict)
         tails = defaultdict(int)
+        fpscr_pcs = defaultdict(dict)
+        core_pcs = defaultdict(dict)
         for record in read_jsonl(Path(emit_library_dir) / 'sr-map.jsonl.gz'):
             owner = record['function']
             pc = record['guest_pc']
@@ -858,6 +911,12 @@ def load_observation_contracts(emit_library_dir: Path):
             # dead-bit proof cannot substitute for this owner's missing proof.
             mask = record['nzcv_live'] >> 4 if 'nzcv_live' in record else 0xF
             pcs[owner][pc] = pcs[owner].get(pc, 0) | mask
+            if fpscr_flags is not None:
+                live = record['fpscr_nzcv_live'] >> 4 if 'fpscr_nzcv_live' in record else 0xF
+                fpscr_pcs[owner][pc] = fpscr_pcs[owner].get(pc, 0) | live
+            if registers is not None:
+                live = record['core_live'] >> 8 if 'core_live' in record else 0x1F
+                core_pcs[owner][pc] = core_pcs[owner].get(pc, 0) | live
             transfer = record.get('transfer')
             if transfer in {'dispatch_call', 'call_import'}:
                 resume = (pc + record['size']) & ~1
@@ -870,10 +929,24 @@ def load_observation_contracts(emit_library_dir: Path):
                     'tail', 'tail_import', 'dispatch_jump_or_return', 'resume',
                     'continuation', 'jump_table', 'local_subroutine_return'} else 0xF)
 
+    fpscr_returns = fpscr_flags['live_returns'] if fpscr_flags is not None else None
+    core_entries = core_returns = None
+    if registers is not None:
+        core_entries = {int(key, 16): mask for key, mask in registers['live_entries'].items()}
+        core_returns = registers['live_returns']
+
     def contract(function_id):
         if flags is None:
             return SrObservationContract(fpscr_mask=fp_mask)
-        return SrObservationContract(fpscr_mask=fp_mask, entry_nzcv=entry_nzcv,
+        fpscr = {}
+        if fpscr_flags is not None and function_id in fpscr_pcs:
+            fpscr = dict(pc_fpscr_nzcv=fpscr_pcs[function_id],
+                         return_fpscr_nzcv=fpscr_returns.get(function_id, 0))
+        if registers is not None and function_id in core_pcs:
+            # Returns read r0-r3 (results); r12 only when a caller needs it.
+            fpscr |= dict(pc_core=core_pcs[function_id], entry_core=core_entries,
+                          return_core=0xF | core_returns.get(function_id, 0))
+        return SrObservationContract(fpscr_mask=fp_mask, **fpscr, entry_nzcv=entry_nzcv,
                                      pc_nzcv=pcs.get(function_id, {}),
                                      return_nzcv=returns.get(function_id, public),
                                      public_nzcv=public,
@@ -893,20 +966,36 @@ def observation_contract_label(emit_library_dir: Path) -> str | None:
     if flags is not None:
         parts.append(flags['contract'])
         parts.append('callsite-flag-observation-v2')
+    for key in ('fpscr_flags', 'registers'):
+        facts = summary.get('guest_optimizations', {}).get(key)
+        if facts is not None:
+            parts.append(facts['contract'])
     return '+'.join(parts) or None
+
+
+_CORE_BITS = ((0, 1), (1, 2), (2, 4), (3, 8), (12, 16))
 
 
 def _apply_observation_contract(reference, target, contract):
     """Clear unobservable bits identically on both sides before comparing."""
+    def arguments(values, live):
+        return tuple(value if live & (1 << n) else 0 for n, value in enumerate(values))
     def events(result):
-        return tuple(replace(event, nzcv=event.nzcv & contract.event_nzcv(event))
+        return tuple(replace(event, nzcv=event.nzcv & contract.event_nzcv(event),
+                             arguments=arguments(event.arguments, contract.event_core(event)))
                      for event in result.events)
-    def final(result, mask):
+    def final(result, mask, fpscr, core):
+        registers = list(result.final.core)
+        for number, bit in _CORE_BITS:
+            if not core & bit:
+                registers[number] = 0
         return replace(result.final, nzcv=result.final.nzcv & mask,
-                       fpscr=result.final.fpscr & contract.fpscr_mask)
-    mask = contract.final_nzcv(reference)
-    return (replace(reference, events=events(reference), final=final(reference, mask)),
-            replace(target, events=events(target), final=final(target, mask)))
+                       fpscr=result.final.fpscr & fpscr, core=tuple(registers))
+    mask, fpscr = contract.final_nzcv(reference), contract.final_fpscr(reference)
+    core = contract.final_core(reference)
+    return (replace(reference, events=events(reference),
+                    final=final(reference, mask, fpscr, core)),
+            replace(target, events=events(target), final=final(target, mask, fpscr, core)))
 
 
 def compare_function_results(

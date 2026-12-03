@@ -179,7 +179,10 @@ def build_memory_qualification_plan(censuses: Sequence[Path], *, baseline_census
         context = TemplateContext.create(ordinal, guest_pc=guest_pc)
         emitted = registry.emit(instance, context)
         if emitted.trap_code is not None:
-            raise InputError("SR_A6_PLAN: accepted memory instance emits a trap")
+            raise InputError(
+                f"SR_A6_PLAN: accepted {library} {instance.isa} {mnemonic} instance "
+                f"at guest PC {guest_pc:#010x} emits trap {emitted.trap_code}"
+            )
         issues = lint_template_text(emitted)
         if issues:
             raise InputError(f"SR_A6_PLAN: {issues[0].reason_code}")

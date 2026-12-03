@@ -9,12 +9,14 @@ import tempfile
 
 from armport.errors import InputError
 from armport.io import read_json, write_json
+from armport.progress_reporting import ProgressReporter
 from armport.sr_device_oracle import SR_ORACLE_PAGE_READ, SR_ORACLE_PAGE_WRITE
 from armport.sr_f_tier import _flatten_records, _validate_campaign
 from armport.sr_range_optimizer import RangeOptimizerTemplateRegistry
 from armport.sr_qualification_rebase import extend_qualified_records
 from armport.sr_qualify import (SrOracleHttpClient, SrQualificationRun, build_form_ledger,
-                              publish_qualification_run, qualify_with_oracle_client)
+                              census_bindings_for, publish_qualification_run,
+                              qualify_with_oracle_client)
 from armport.sr_qualify_int import (INTEGER_BINDINGS, _assemble_cases, _integer_pages,
                                   build_integer_qualification_plan, shard_integer_cases)
 from armport.sr_qualify_mem import (MEMORY_BINDINGS, _GuestImage, _memory_pages, _patched_host_pages,
@@ -39,25 +41,46 @@ FAMILIES = {
 }
 
 
+def retained_cases(before, current):
+    """Keep a source case only when its assigned replay contract is unchanged."""
+    def key(case):
+        instance = case.template_instance
+        return instance.library, instance.isa, instance.encoding, instance.it_cond
+
+    by_id = {case.instance_id: case for case in current}
+    if not {key(case) for case in before} <= {key(case) for case in current}:
+        raise InputError('SR_QUALIFICATION_EXTENSION: baseline source cases were removed')
+    return tuple(case for case in before if (after := by_id.get(case.instance_id)) is not None
+                 and case.oracle_instance() == after.oracle_instance()
+                 and case.host_landings == after.host_landings
+                 and dict(case.form_key) == dict(after.form_key)
+                 and key(case) == key(after))
+
+
 def prepare(config, family):
     builder, registry_builder, bindings, label = FAMILIES[family]
     baseline = [Path(p) for p in config['baseline_censuses']]
     current = [Path(p) for p in config['censuses']]
-    before = builder(baseline)
-    plan = builder(current, baseline_censuses=baseline)
+    prior = config.get('previous_baseline_censuses', {}).get(family)
+    prior = [Path(p) for p in prior] if prior is not None else None
+    before = builder(baseline, baseline_censuses=prior)
+    plan = builder(current, baseline_censuses=prior if prior is not None else baseline)
     base = registry_builder()
-    version = None if family == 'a8' else 'v1'
+    version = None if family == 'a8' else config.get('range_optimizer_version', 'v1')
     registry = base if version is None else RangeOptimizerTemplateRegistry(base, version)
     campaign = _validate_campaign(family, Path(config['campaigns'][family]), before.cases,
                                   registry, range_optimizer_version=version)
     records = {key: record for key, (_, record) in _flatten_records(campaign.ledger).items()}
-    extension = extend_qualified_records(before.cases, plan.cases, records)
+    retained = retained_cases(before.cases, plan.cases) if prior is not None else before.cases
+    extension = extend_qualified_records(retained, plan.cases,
+        {case.instance_id: records[case.instance_id] for case in retained})
     summary = {
         'schema': 'sr_qualification_extension_plan_v1', 'family': family,
         'phase': 'campaign', 'instances': len(plan.cases),
         'exact_pc_denominator': sum(case.accepted_pc_count for case in plan.cases),
         'carried_instances': len(extension.carried_records),
         'changed_weight_instances': extension.changed_weight_instances,
+        'changed_replay_instances': len(before.cases) - len(retained),
         'fresh_instances': len(extension.fresh_cases),
         'fresh_instance_ids': [case.instance_id for case in extension.fresh_cases],
         'fresh_exact_pcs': sum(case.accepted_pc_count for case in extension.fresh_cases),
@@ -70,10 +93,10 @@ def prepare(config, family):
     }
     if version:
         summary['range_optimizer'] = {'version': version, 'evidence_policy': 'cache-only'}
-    return plan, base, registry, bindings, extension, summary
+    return plan, base, registry, census_bindings_for(current, bindings), extension, summary
 
 
-def execute_delta(config, family, plan, base, registry, bindings, extension, output):
+def execute_delta(config, family, plan, base, registry, bindings, extension, output, reporter):
     gate = read_json(Path(config['construction_gate']))
     if (gate.get('decision') != 'PASS' or gate.get('gate') != 'sr-b4-emission-determinism-size'
             or set(gate.get('declared_libraries', [])) != set(config['sources'])):
@@ -97,6 +120,10 @@ def execute_delta(config, family, plan, base, registry, bindings, extension, out
         try:
             for ordinal, shard in enumerate(shards, 1):
                 library = shard[0].template_instance.library
+                reporter.report(stage=f'{family.upper()} qualification extension',
+                                phase=f'Execute fresh {library} cases',
+                                items_completed=ordinal-1, items_total=len(shards),
+                                progress=10+80*(ordinal-1)/len(shards))
                 if family != 'a5' and library not in images:
                     images[library] = _GuestImage(Path(config['sources'][library]),
                                                   link_address_bias=bindings[library].link_address_bias)
@@ -162,11 +189,11 @@ def execute_delta(config, family, plan, base, registry, bindings, extension, out
                   carried_instances=len(extension.carried_records),
                   fresh_instances=len(extension.fresh_cases),
                   carried_native_facts_are_cache_hits=False)
-    if family != 'a8':
-        report['range_optimizer'] = {'version': 'v1', 'evidence_policy': 'cache-only'}
+    version = None if family == 'a8' else config.get('range_optimizer_version', 'v1')
+    if version is not None:
+        report['range_optimizer'] = {'version': version, 'evidence_policy': 'cache-only'}
     write_json(output/'qualification-summary.json', report)
-    _validate_campaign(family, output, plan.cases, registry,
-                       range_optimizer_version=None if family == 'a8' else 'v1')
+    _validate_campaign(family, output, plan.cases, registry, range_optimizer_version=version)
     return report
 
 
@@ -180,6 +207,8 @@ def main():
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     config = read_json(args.config)
+    reporter = ProgressReporter(script_name=f'SR {args.family.upper()} qualification extension')
+    reporter.report(stage='Instruction qualification extension', phase='Validate baseline and delta', progress=0)
     prepared = prepare(config, args.family)
     summary = prepared[-1]
     if not args.run:
@@ -192,7 +221,8 @@ def main():
         config['token'] = os.environ['ARMPORT_TOKEN']
         args.output.mkdir()
         write_json(args.output/'qualification-plan.json', summary)
-        execute_delta(config, args.family, *prepared[:-1], args.output)
+        execute_delta(config, args.family, *prepared[:-1], args.output, reporter)
+    reporter.report(stage='Instruction qualification extension', phase='Complete', progress=100)
     print(f"qualification-extension={summary['decision']} family={args.family} "
           f"carried={summary['carried_instances']} fresh={summary['fresh_instances']} "
           f"fresh_pc={summary['fresh_exact_pcs']} weights_changed={summary['changed_weight_instances']}")

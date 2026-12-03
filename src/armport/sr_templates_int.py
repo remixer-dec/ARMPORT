@@ -496,6 +496,11 @@ def _mov_half(mnemonic, condition, destination, immediate):
     if mnemonic == "movw":
         lines = (f"movz w4, #{immediate}",)
     else:
+        if condition in (None, "al"):
+            return TemplateResult(
+                lines=(f"movk {destination}, #{immediate}, lsl #16",),
+                reads=frozenset({destination}), writes=frozenset({destination}),
+            )
         lines = (f"mov w4, {destination}", f"movk w4, #{immediate}, lsl #16")
     result = TemplateResult(
         lines=lines,
@@ -739,20 +744,22 @@ def _emit_multiply(
             return None
         source_lines, registers = sources
         first, second = mnemonic[-2:]
-        lines = ["mrs x14, nzcv", *source_lines]
+        # The exact 64-bit sum differs from its sign-extended low word only
+        # on 32-bit signed overflow, which sets sticky Q. No flag is written.
+        done = f".Lsr_q_ok_{context.instance_id:08x}_{context.guest_pc:08x}"
+        lines = [*source_lines]
         lines.extend(_signed_halfword_lines(registers[0], "w5", first))
         lines.extend(_signed_halfword_lines(registers[1], "w6", second))
         lines.extend((
             "smull x4, w5, w6",
             f"sxtw x5, {registers[2]}",
             "add x4, x4, x5",
-            "sxtw x5, w4",
-            "cmp x5, x4",
-            "cset w5, ne",
+            "sub x5, x4, w4, sxtw",
+            f"cbz x5, {done}",
             "ldr w6, [x15, #4]",
-            "orr w5, w5, w6",
-            "str w5, [x15, #4]",
-            "msr nzcv, x14",
+            "orr w6, w6, #1",
+            "str w6, [x15, #4]",
+            f"{done}:",
             f"mov {destination}, w4",
         ))
         result = TemplateResult(
@@ -846,12 +853,12 @@ def _multiply_flag_lines(lines: list[str], value: str,
 
 
 def _rebuild_multiply_flags(value: str) -> tuple[str, ...]:
+    # x14 holds the entry NZCV; its bits 27:0 read as zero. BFXIL keeps the
+    # new N and Z (bits 31:30) and restores C and V (bits 29:28).
     return (
-        f"cmp {value}, #0",
+        f"tst {value}, {value}",
         "mrs x13, nzcv",
-        "and x13, x13, #0xc0000000",
-        "and x14, x14, #0x30000000",
-        "orr x13, x13, x14",
+        "bfxil x13, x14, #0, #30",
         "msr nzcv, x13",
     )
 
@@ -1045,20 +1052,22 @@ def _shift_register(
 
 
 def _rebuild_logical_flags(carry: str, *, value: str = "w4") -> tuple[str, ...]:
-    carry_lines = (
-        ("ubfx x12, x14, #29, #1",)
-        if carry == "old"
-        else (() if carry == "w12" else (f"mov w12, {carry}",))
-    )
+    # N and Z come from the result (TST clears C and V); x14 holds the entry
+    # NZCV with bits 27:0 zero. An unchanged carry keeps C and V from x14;
+    # a shifter carry keeps only V and inserts the 0/1 carry at bit 29.
+    if carry == "old":
+        return (
+            f"tst {value}, {value}",
+            "mrs x13, nzcv",
+            "bfxil x13, x14, #0, #30",
+            "msr nzcv, x13",
+        )
     return (
-        *carry_lines,
-        f"cmp {value}, #0",
+        *(() if carry == "w12" else (f"mov w12, {carry}",)),
+        f"tst {value}, {value}",
         "mrs x13, nzcv",
-        "and x13, x13, #0xc0000000",
-        "and x14, x14, #0x10000000",
-        "orr x13, x13, x14",
-        "ubfiz x12, x12, #29, #1",
-        "orr x13, x13, x12",
+        "bfxil x13, x14, #0, #29",
+        "orr x13, x13, x12, lsl #29",
         "msr nzcv, x13",
     )
 

@@ -7,6 +7,8 @@ per-instruction host lengths in words (u8, 0 = long table), long lengths and
 Thumb extents (code that byte patches must not treat as data). Region maps
 retain v2–v4 compatibility. V5 bounds cold PC bodies and records the
 single-instruction guard shared by each region.
+V6 appends patch re-entry recipes for hot-only regions.
+V7 shares identical recipe slices and omits entries with no recipes.
 """
 import argparse
 import gzip
@@ -16,6 +18,7 @@ from pathlib import Path
 from armport.errors import InputError
 from armport.sr_engine_lowering import lowering_contract, valid_lowering_contract
 from armport.sr_engine_observation import cold_extent
+from armport.sr_engine_remat import encode_recipes, reentry_groups
 
 
 def build(map_path, library):
@@ -71,7 +74,7 @@ def build_rows(instructions, *, engine_lowering=None, scoped_regions=False):
         # marker runs (sr_engine_status.lower_status_runs).
         region_rules = {'source-ordered-low-lanes', 'native-simd-expression', 'atomic-simd-dag',
                         'adjacent-memory', 'compare-context-forwarding', 'cached-guest-values',
-                        'coalesced-status-marker'}
+                        'coalesced-status-marker', 'dead-write-window'}
         rules=row.get('engine_lowering', {}).get('rules', ())
         needs_cold = bool(region_rules.intersection(rules)) or any(
             rule.startswith('native-intrinsic:') for rule in rules)
@@ -109,6 +112,24 @@ def build_rows(instructions, *, engine_lowering=None, scoped_regions=False):
                     raise ValueError('SR_MOD_CODE_MAP_REGION_GUARD_RANGE')
                 item += (guard, target)
             cold.append(item)
+    members = sorted((row for group in reentry_groups(rows) for row in group),
+                     key=lambda row: row['guest_pc'])
+    if members and not single_guard:
+        raise ValueError('SR_MOD_CODE_MAP_REENTRY_REQUIRES_CURRENT_REGION_CONTRACT')
+    directory, recipes, recipe_offsets = [], [], {}
+    previous_guest = -1
+    for member in members:
+        guest = member['guest_pc']
+        if guest % 4 or guest <= previous_guest:
+            raise ValueError('SR_MOD_CODE_MAP_INVALID_REENTRY_GUEST')
+        previous_guest = guest
+        encoded = tuple(encode_recipes(member['engine_reentry']['recipes']))
+        if not encoded:
+            continue
+        if encoded not in recipe_offsets:
+            recipe_offsets[encoded] = len(recipes)
+            recipes.extend(encoded)
+        directory.append((guest, recipe_offsets[encoded], len(encoded)))
     previous = None
     for row in rows:
         if row['isa'] != 'A32':
@@ -135,17 +156,23 @@ def build_rows(instructions, *, engine_lowering=None, scoped_regions=False):
             lengths.append(words)
         previous = row
     lengths += b'\0' * (-len(lengths) % 4)
-    map_version = 5 if single_guard else 4 if outlined else 3 if region_mode and scoped_regions else 2 if region_mode else 1
+    map_version = 7 if directory else 5 if single_guard else 4 if outlined else 3 if region_mode and scoped_regions else 2 if region_mode else 1
     blob = struct.pack('<6I', 0x4d435253, map_version, len(runs), len(lengths), len(longs), len(functions))
     if region_mode:
         blob += struct.pack('<2I', len(thumb), len(cold))
+    if directory:
+        blob += struct.pack('<2I', len(directory), 3 * len(recipes))
     blob += b''.join(struct.pack('<5I', *run) for run in runs)
     blob += bytes(lengths)
     blob += b''.join(struct.pack('<2I', *item) for item in longs)
     blob += b''.join(struct.pack('<2I', *item) for item in thumb)
     blob += b''.join(struct.pack('<5I' if bounded_cold else '<4I' if scoped_regions else '<2I', *item) for item in cold)
+    if directory:
+        blob += b''.join(struct.pack('<3I', *item) for item in (*directory, *recipes))
     return blob, dict(runs=len(runs), instructions=sum(run[1] for run in runs), thumb_ranges=len(thumb),
-                      long_lengths=len(longs), bytes=len(blob))
+                      long_lengths=len(longs), bytes=len(blob),
+                      **(dict(reentry_pcs=len(members), reentry_recipe_pcs=len(directory),
+                              reentry_recipes=len(recipes)) if members else {}))
 
 
 

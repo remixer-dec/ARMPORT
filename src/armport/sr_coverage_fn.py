@@ -25,8 +25,11 @@ from pathlib import Path
 from typing import Any, Final
 
 from .sr_compact_index import indexed_raw_records, published_index_binding
+from .sr_engine_labels import CONDITIONAL_BRANCH_REACH, TEST_BRANCH_REACH
+from .sr_engine_outline import line_size
 from .errors import InputError, ToolchainError
 from .io import stable_digest
+from .sr_templates_ctl import _INVERSE
 
 
 SR_COVERAGE_SCHEMA_VERSION: Final = 1
@@ -40,8 +43,15 @@ SR_COVERAGE_DEFAULT_MAX_BATCHES: Final = 4096
 
 _GUEST_LABEL = re.compile(r"^\.Lg_([0-9a-f]{8}):$")
 _GUEST_TARGET = re.compile(
-    r"^\s*(?:b(?:\.[a-z]+)?|cbz|cbnz)\s+(?:[wx][0-9]+,\s*)?\.Lg_([0-9a-f]{8})\s*$"
+    r"^\s*(?:b(?:\.[a-z]+)?|cbn?z|tbn?z)\s+"
+    r"(?:[wx](?:[0-9]+|zr),\s*(?:#[^,]+,\s*)?)?\.Lg_([0-9a-f]{8})\s*$"
 )
+_CONDITIONAL_TRANSFER = re.compile(
+    r"(b\.[a-z]+|cbz|cbnz|tbz|tbnz)\s+(.+)"
+)
+_INVERT_TRANSFER = {"cbz": "cbnz", "cbnz": "cbz", "tbz": "tbnz", "tbnz": "tbz",
+                    "b.hs": "b.lo", "b.lo": "b.hs",
+                    **{f"b.{condition}": f"b.{inverse}" for condition, inverse in _INVERSE.items()}}
 _CONTINUATION_DIRECTIVE = re.compile(r"^(?:\.globl\s+sr_fc_[0-9a-f]{8}|sr_fc_[0-9a-f]{8}:)$")
 _SYMBOL = re.compile(r"^sr_[A-Za-z0-9_.$]+$")
 
@@ -200,6 +210,42 @@ def load_retained_coverage_input(path: Path) -> bytes:
     return header+base[128:]
 
 
+def _relax_coverage_branches(lines: list[str]) -> list[str]:
+    """Bound displacement after counters and any other branch expansions."""
+    labels, transfers = {}, {}
+    offsets = []
+    offset = 0
+    measurable = True
+    for index, line in enumerate(lines):
+        code = line.partition("//")[0].strip()
+        offsets.append(offset)
+        if code.endswith(":"):
+            labels[code[:-1]] = offset
+        elif (match := _CONDITIONAL_TRANSFER.fullmatch(code)) and match[1] in _INVERT_TRANSFER:
+            prefix, separator, target = match[2].rpartition(",")
+            operands = f"{prefix.strip()}, " if separator else ""
+            transfers[index] = (match[1], operands, target.strip())
+            offset += 4  # Upper bound: reserve room for the added unconditional B.
+        width = line_size(line)
+        if width is None:
+            measurable = False
+        else:
+            offset += width
+
+    output = []
+    for index, line in enumerate(lines):
+        if index in transfers:
+            opcode, operands, target = transfers[index]
+            reach = TEST_BRANCH_REACH if opcode.startswith("tb") else CONDITIONAL_BRANCH_REACH
+            if target in labels and (not measurable or abs(labels[target]-offsets[index]) > reach):
+                skip = f".Lsr_cov_far_skip_{index}"
+                output.extend((f"{_INVERT_TRANSFER[opcode]} {operands}{skip}",
+                               f"b {target}", skip + ":"))
+                continue
+        output.append(line)
+    return output
+
+
 def instrument_coverage_source(
     source: str,
     records: Sequence[Mapping[str, Any]],
@@ -285,6 +331,7 @@ def instrument_coverage_source(
             rewritten.extend(pending)
             pending = None
         if not inserted_storage and line.startswith('.section .sr_map,'):
+            rewritten = _relax_coverage_branches(rewritten)
             rewritten.extend((
                 '.section .bss.sr_coverage,"aw",%nobits',
                 ".p2align 2",
@@ -310,11 +357,10 @@ def instrument_coverage_source(
 def _counter_increment(symbol: str, index: int) -> list[str]:
     offset = index * SR_COVERAGE_COUNTER_BYTES
     lines = [
-        # x17 carries translator-owned VFP lane metadata across guest PCs.
-        # Coverage uses it for the counter address, so preserve it on the
-        # native stack before touching it. The 16-byte allocation keeps the
-        # host stack ABI-aligned; x17 is restored before guest code resumes.
-        "str x17, [sp, #-16]!",
+        # Re-entry recipes and region state can keep scratch live at a block
+        # boundary. Restore every scratch register used by the counters.
+        "stp x11, x13, [sp, #-32]!",
+        "stp x16, x17, [sp, #16]",
         "mrs x16, nzcv",
         f"adrp x17, {SR_COVERAGE_BLOCK_BUDGET_SYMBOL}",
         f"add x17, x17, :lo12:{SR_COVERAGE_BLOCK_BUDGET_SYMBOL}",
@@ -336,7 +382,8 @@ def _counter_increment(symbol: str, index: int) -> list[str]:
         "add w13, w13, #1",
         "str w13, [x17]",
         "msr nzcv, x16",
-        "ldr x17, [sp], #16",
+        "ldp x16, x17, [sp, #16]",
+        "ldp x11, x13, [sp], #32",
     ))
     return lines
 
@@ -366,8 +413,12 @@ def coverage_guided_inputs(
         raise InputError("SR_COVERAGE_GUIDANCE: seed is invalid")
     if not math.isfinite(budget_seconds) or budget_seconds <= 0 or batch_vectors <= 0 or max_batches <= 0:
         raise InputError("SR_COVERAGE_GUIDANCE: budget is invalid")
-    if stop_policy not in ('wall-time-v1', 'deterministic-batches-v1'):
+    if stop_policy not in ('wall-time-v1', 'deterministic-batches-v1', 'deterministic-resource-batches-v2'):
         raise InputError('SR_COVERAGE_GUIDANCE: unknown stopping policy')
+    deterministic = stop_policy != 'wall-time-v1'
+    bound_confirmations = stop_policy == 'deterministic-resource-batches-v2'
+    if bound_confirmations and max_post_selection_rejected_batches is None:
+        raise InputError('SR_COVERAGE_GUIDANCE: resource stopping policy requires a rejection bound')
     if type(min_selected_batches) is not int or not 1 <= min_selected_batches <= max_batches:
         raise InputError('SR_COVERAGE_GUIDANCE: invalid comparison batch floor')
     if max_rejected_batches is not None and (
@@ -403,9 +454,10 @@ def coverage_guided_inputs(
     writable_rejected = 0
     writable_axis_started = False
     consecutive_rejected = 0
+    source_confirmed_rejections = 0
     while queue and attempted < max_batches:
         if clock() - started >= budget_seconds:
-            if stop_policy == 'deterministic-batches-v1':
+            if deterministic:
                 # Elapsed time may abort a deterministic search, but must never
                 # turn a machine-dependent prefix into accepted evidence.
                 raise InputError('SR_COVERAGE_GUIDANCE: deterministic search deadline exceeded')
@@ -436,6 +488,11 @@ def coverage_guided_inputs(
         first_attempt = attempted
         attempted += len(wave)
         rejected += sum(isinstance(values, SrCoverageUnavailable) for values in observed_sets)
+        if bound_confirmations:
+            source_confirmed_rejections += sum(
+                isinstance(values, SrCoverageUnavailable) and values.status in (5, 6)
+                for values in observed_sets
+            )
         writable_axis_started = writable_axis_started or any(
             isinstance(values, SrCoverageUnavailable) and values.status in (5, 6)
             for values in observed_sets
@@ -563,12 +620,18 @@ def coverage_guided_inputs(
             )
             if scalar_exhausted and writable_exhausted:
                 break
-        if (selected and max_post_selection_rejected_batches is not None
-                and consecutive_rejected >= max_post_selection_rejected_batches):
+        enough_selected = len(selected) >= min_selected_batches if bound_confirmations else bool(selected)
+        # A duplicate success can reset the streak without advancing coverage.
+        # Charge completed ARMv7 resource confirmations across the search.
+        if (enough_selected and max_post_selection_rejected_batches is not None
+                and max(consecutive_rejected, source_confirmed_rejections)
+                >= max_post_selection_rejected_batches):
             break
     elapsed = max(0.0, clock() - started)
-    if stop_policy == 'deterministic-batches-v1' and elapsed >= budget_seconds:
+    if deterministic and elapsed >= budget_seconds:
         raise InputError('SR_COVERAGE_GUIDANCE: deterministic search deadline exceeded')
+    if bound_confirmations and len(selected) < min_selected_batches:
+        raise InputError(f'SR_COVERAGE_GUIDANCE: found {len(selected)}/{min_selected_batches} required comparison batches')
     return SrCoverageGuidance(
         selected=tuple(selected),
         covered_blocks=tuple(sorted(covered)),
@@ -684,7 +747,8 @@ def assemble_sources(
             check=False, capture_output=True, text=True,
         )
         detail = None if completed.returncode == 0 else next(
-            (line.strip() for line in completed.stderr.splitlines() if line.strip()),
+            (line.strip() for line in completed.stderr.splitlines()
+             if line.strip() and not line.rstrip().endswith("Assembler messages:")),
             "coverage assembly failed",
         )
         return output, detail
@@ -700,7 +764,7 @@ def assemble_sources(
             if progress_callback is not None:
                 progress_callback(completed_count, len(sources))
     if failures:
-        raise ToolchainError(f"SR_COVERAGE_ASSEMBLY_FAILED: {failures[0]}")
+        raise ToolchainError(f"SR_COVERAGE_ASSEMBLY_FAILED: {min(failures)}")
     return outputs
 
 

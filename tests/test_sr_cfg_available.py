@@ -107,6 +107,32 @@ class AvailableContracts(unittest.TestCase):
         one_off = {0: ('movz w8, #256', 'movk w8, #4660, lsl #16', 'str w8, [x12]')}
         self.assertEqual(reuse_region_constants(one_off), (one_off, (), 0))
 
+    def test_reentrant_constant_shrink_rebuilds_recipes_and_preserves_live_homes(self):
+        from types import SimpleNamespace
+        from armport.sr_engine_available import shrink_reentrant_constants
+        from armport.sr_engine_remat import reentry_recipes
+
+        pcs = tuple(SimpleNamespace(rva=4*i) for i in range(3))
+        bodies = tuple(('add x12, x28, w0, uxtw', f'movz w8, #{offset}',
+                        'movk w8, #4660, lsl #16', 'str w8, [x12]')
+                       for offset in (256, 512, 768))
+
+        def plan(code):
+            recipes = reentry_recipes(code, '.Lge_00000008')
+            return Lowering(code, ((),)*3, {}, reentry={
+                i: dict(entry_rva=0, last_rva=8, recipes=row)
+                for i, row in enumerate(recipes)})
+
+        improved = shrink_reentrant_constants(pcs, plan(bodies))
+        self.assertGreater(improved.counts['reentrant_constant_instructions_saved'], 0)
+        self.assertEqual(improved.reentry[1]['recipes'], ((4, ('const', 0x12340000, 32)),))
+
+        # w8 from PC 0 is used before it is overwritten in PC 1.
+        live = (bodies[0], ('mov w1, w8', *bodies[1]), bodies[2])
+        original = plan(live)
+        self.assertEqual(original.reentry[1]['recipes'], ((8, ('const', 0x12340100, 32)),))
+        self.assertEqual(shrink_reentrant_constants(pcs, original), original)
+
     def test_reuse_cannot_change_region_selection_or_grow_hot_plus_cold(self):
         source = ['vadd.f32 s3,s3,s3']*16+[
             'cmp r0,#0', 'beq 1f', 'vldr s4,[r4,#4]', 'b 2f',

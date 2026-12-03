@@ -343,6 +343,7 @@ INTRINSIC_COUNT_KEYS = (
     'native_intrinsic_calls', 'native_intrinsic_candidates',
     'native_intrinsic_rejected_by_memory', 'native_intrinsic_rejected_by_read',
     'native_intrinsic_rejected_by_boundary', 'native_intrinsic_rejected_by_body',
+    'native_intrinsic_dead_by_liveness',
 )
 
 
@@ -382,8 +383,14 @@ def _clobber_rejection(pcs, results, decoded, start, entries, clobbers):
 
 
 def lower_calls(pcs, bodies, results, decoded, contracts, entries, *, region_metadata=None,
-                counts=None):
-    """Return changed bodies and rules for source-bound calls with dead clobbers."""
+                counts=None, call_dead=None):
+    """Return changed bodies and rules for source-bound calls with dead clobbers.
+
+    ``call_dead`` maps a call rva to the clobbers source liveness proves dead
+    after it (aapcs-core-register-liveness-v1 and the APSR flag contract).
+    Without that proof each clobber must be overwritten in straight-line code
+    before anything could observe it.
+    """
     output = [tuple(body) for body in bodies]
     rules = {}
     constants = {}
@@ -401,7 +408,15 @@ def lower_calls(pcs, bodies, results, decoded, contracts, entries, *, region_met
                 raise InputError('SR_ENGINE_INTRINSIC: source-bound construction contract required')
             if counts is not None:
                 counts['native_intrinsic_candidates'] = counts.get('native_intrinsic_candidates', 0) + 1
-            rejection = _clobber_rejection(pcs, results, decoded, index, entries, contract.omitted_clobbers)
+            dead = (call_dead or {}).get(pc.rva, frozenset())
+            if contract.omitted_clobbers <= dead:
+                rejection = None
+                if counts is not None:
+                    counts['native_intrinsic_dead_by_liveness'] = (
+                        counts.get('native_intrinsic_dead_by_liveness', 0) + 1)
+            else:
+                rejection = _clobber_rejection(pcs, results, decoded, index, entries,
+                                               contract.omitted_clobbers)
             if rejection is None:
                 label = f'.Lsr_intrinsic_{pc.rva:08x}'
                 body = native_body(contract, count=constants.get(contract.size_register), slow=label+'_scalar')

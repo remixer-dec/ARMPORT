@@ -360,6 +360,64 @@ def _insert_vector(name: str, scratch: int) -> tuple[str, ...] | None:
     return (f"mov v{vector}.d[{lane}], v{scratch}.d[0]",)
 
 
+def _movi_lines(pattern: int, register: str) -> tuple[str, ...] | None:
+    """MOVI/MVNI writing a whole Q register with a replicated 64-bit pattern.
+
+    Only the architecturally encodable byte-mask, byte, shifted-halfword and
+    shifted-word forms are used; other values return None.
+    """
+    pattern &= (1 << 64) - 1
+    data = pattern.to_bytes(8, "little")
+    if all(byte in (0, 0xFF) for byte in data):
+        return (f"movi {register}.2d, #0x{pattern:x}" if pattern else f"movi {register}.2d, #0",)
+    if len(set(data)) == 1:
+        return (f"movi {register}.16b, #{data[0]}",)
+    for bits, arrangement, shifts in ((32, "4s", (0, 8, 16, 24)), (16, "8h", (0, 8))):
+        mask = (1 << bits) - 1
+        element = pattern & mask
+        if any((pattern >> offset) & mask != element for offset in range(0, 64, bits)):
+            continue
+        for opcode, value in (("movi", element), ("mvni", ~element & mask)):
+            for shift in shifts:
+                if value & ~(0xFF << shift) == 0:
+                    suffix = f", lsl #{shift}" if shift else ""
+                    return (f"{opcode} {register}.{arrangement}, #{value >> shift}{suffix}",)
+        literal = _fmov_literal(element, 32) if bits == 32 else None
+        if literal is not None:
+            return (f"fmov {register}.4s, #{literal}",)
+    return None
+
+
+def _fmov_literal(value: int, bits: int) -> str | None:
+    """Exact decimal for an FMOV 8-bit float immediate (VFP VMOV's form).
+
+    The encoding keeps the sign, a 3-bit exponent whose top bit is inverted
+    and replicated, and four fraction bits; all other bits must be zero.
+    """
+    fraction, exponent_bits = (19, 5) if bits == 32 else (48, 8)
+    exponent = (value >> (bits - 2 - exponent_bits)) & ((1 << exponent_bits) - 1)
+    if (value & ((1 << fraction) - 1) or exponent not in (0, (1 << exponent_bits) - 1)
+            or (value >> (bits - 2)) & 1 == exponent & 1 or value >> bits):
+        return None
+    number = struct.unpack("<f" if bits == 32 else "<d", value.to_bytes(bits // 8, "little"))[0]
+    return repr(number)
+
+
+def _vector_immediate(destination: str, bits: int, value: int) -> tuple[str, ...] | None:
+    """Write a replicated element immediate to a D or Q guest register."""
+    shape = _vector_shape(destination)
+    if shape is None or bits not in {8, 16, 32}:
+        return None
+    element = value & ((1 << bits) - 1)
+    pattern = 0
+    for offset in range(0, 64, bits):
+        pattern |= element << offset
+    if shape[0] == "q":
+        return _movi_lines(pattern, f"v{shape[1]}")
+    lines = _movi_lines(pattern, "v16")
+    return None if lines is None else (*lines, *(_insert_vector(destination, 16) or ()))
+
+
 def _arrangement(name: str, bits: int) -> str | None:
     shape = _vector_shape(name)
     if shape is None or bits not in {8, 16, 32, 64}:
@@ -676,7 +734,11 @@ def _emit_move(decoded: Any, instance: TemplateInstance, context: TemplateContex
     if len(operands) == 2 and names[0] and _scalar_shape(names[0]) is not None and _is_fp(operands[1]):
         bits = 32 if names[0].startswith("s") else 64
         value = struct.unpack("<I" if bits == 32 else "<Q", struct.pack("<f" if bits == 32 else "<d", float(operands[1].fp)))[0]
-        lines = [*_load_integer("w11" if bits == 32 else "x11", value), f"fmov {'s16' if bits == 32 else 'd16'}, {'w11' if bits == 32 else 'x11'}"]
+        scratch = 's16' if bits == 32 else 'd16'
+        literal = _fmov_literal(value, bits)
+        lines = ([f"fmov {scratch}, #{literal}"] if literal is not None else
+                 [*_load_integer("w11" if bits == 32 else "x11", value),
+                  f"fmov {scratch}, {'w11' if bits == 32 else 'x11'}"])
         lines.extend(_insert_scalar(names[0], 16))
         return _result(lines, writes={names[0]})
 
@@ -720,6 +782,9 @@ def _emit_move(decoded: Any, instance: TemplateInstance, context: TemplateContex
         arrangement = _arrangement(names[0], bits)
         if arrangement is None:
             return None
+        direct = _vector_immediate(names[0], bits, value)
+        if direct is not None:
+            return _result(list(direct), writes={names[0]})
         lines = [*_load_u32("w11", value), f"dup v16.{arrangement}, w11"]
         lines.extend(_insert_vector(names[0], 16) or ())
         return _result(lines, writes={names[0]})
@@ -986,6 +1051,9 @@ def _emit_neon(decoded: Any, instance: TemplateInstance, context: TemplateContex
             arrangement = _arrangement(str(names[0]), bits)
             if arrangement is None:
                 return None
+            direct = _vector_immediate(str(names[0]), bits, ~int(operands[1].imm))
+            if direct is not None:
+                return _result(list(direct), writes={str(names[0])})
             lines = [*_load_u32("w11", int(operands[1].imm)), f"dup v16.{arrangement}, w11", "not v16.16b, v16.16b"]
             lines.extend(_insert_vector(str(names[0]), 16) or ())
             return _result(lines, writes={str(names[0])})

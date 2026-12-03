@@ -236,6 +236,8 @@ def main() -> int:
                         help='refresh source-proved A32 synthesized links after exact retained validation')
     parser.add_argument('--refresh-owned-continuations', action='store_true',
                         help='diagnostic only: remove continuation-only roles decoded by the active owner')
+    parser.add_argument('--import-veneers', action='store_true',
+                        help='replay source-proved import veneer register effects on the target')
     parser.add_argument('--max-output-bytes',type=int,
                         help='explicit diagnostic resource-budget refresh after exact retained-byte validation')
     parser.add_argument("--endpoint", default=os.environ.get("ARMPORT_ENDPOINT"))
@@ -442,6 +444,14 @@ def main() -> int:
     owner = diagnostic_owner(args.owner_assembly, args.output_dir, candidate.entry,
                              args.owner_dependency_assembly) if args.owner_assembly else None
     boundaries = load_target_boundaries(args.prelinked_dir, target_link)
+    veneers = None
+    if args.import_veneers:
+        from armport.sr_import_veneers import ImportVeneerIndex, IMPORT_VENEER_POLICY
+        if runner.import_veneer_version != 1:
+            raise InputError('SR_IMPORT_VENEER: updated target runner required')
+        page_contents = {page.guest_address: page.contents for page in batch.pages
+                         if page.contents is not None}
+        veneers = ImportVeneerIndex(page_contents, {name: boundaries})
     maps = load_target_map_index(emit)
     observation = load_observation_contracts(emit)(candidate.function_id)
     blocks = load_blocks(coverage / "coverage-map.jsonl.gz")[candidate.function_id]
@@ -456,6 +466,8 @@ def main() -> int:
         summary['synthetic_call_link_policy'] = SYNTHETIC_CALL_LINK_POLICY
     if args.native_owner:
         summary['native_owners'] = list(native_owners)
+    if veneers is not None:
+        summary['import_veneer_policy'] = IMPORT_VENEER_POLICY
     for label, path in (("coverage", coverage / "coverage-intercept.so"),
                         ("product", target_link / "product-intercept.so")):
         reporter.report(phase='execute retained '+label, progress=50 if label == 'coverage' else 75)
@@ -465,7 +477,7 @@ def main() -> int:
             context = dict(candidates={(name,o):candidate_by_owner[o] for o in native_owners},
                 packets=owner_packets,target_boundaries={name:boundaries},
                 target_maps={name:maps},native_helpers=True if args.native_owner else None,
-                input_contract={})
+                import_veneers=veneers,input_contract={})
             entry, bindings, native_entries = composed_target_bindings(context,image,name,
                 candidate.function_id,native_owners,source,args.prelinked_dir,emit)
             pc_map = () if label == 'coverage' else tuple(sorted((item

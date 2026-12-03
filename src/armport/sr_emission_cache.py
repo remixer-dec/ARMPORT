@@ -90,8 +90,8 @@ class FunctionEmissionCache:
         self.require_unchanged("prepared decode cache publication")
         return self._publish(binding, [encode_record(record) for record in records])
 
-    def restore_flags(self, functions):
-        binding = {**self.binding, "analysis": "guest-nzcv-v1"}
+    def restore_flags(self, functions, analysis="guest-nzcv-v1", *, limit=15):
+        binding = {**self.binding, "analysis": analysis}
         record = self.stage.cache.load_prepared(binding)
         if record is None:
             return None
@@ -108,7 +108,7 @@ class FunctionEmissionCache:
                 pair = bytes.fromhex(live_in), bytes.fromhex(live_out)
                 if (ordinal != function.ordinal
                         or any(len(values) != len(function.pcs)
-                               or max(values, default=0) > 15 for values in pair)):
+                               or max(values, default=0) > limit for values in pair)):
                     raise ValueError("flag PC coverage or mask differs")
                 masks[ordinal] = pair
         except (KeyError, TypeError, ValueError) as failure:
@@ -116,9 +116,9 @@ class FunctionEmissionCache:
         self.require_unchanged("flag analysis cache lookup")
         return masks, summary, findings
 
-    def publish_flags(self, functions, masks, summary, findings):
+    def publish_flags(self, functions, masks, summary, findings, analysis="guest-nzcv-v1"):
         self.require_unchanged("flag analysis cache publication")
-        return self._publish({**self.binding, "analysis": "guest-nzcv-v1"}, {
+        return self._publish({**self.binding, "analysis": analysis}, {
             "masks": [[function.ordinal, *(bytes(values).hex() for values in masks[function.ordinal])]
                       for function in functions],
             "summary": summary,

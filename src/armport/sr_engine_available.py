@@ -269,3 +269,37 @@ def shrink_guarded_values(pcs, lowering, source_bodies, results, decoded, entrie
                 counts['guarded_constant_instructions_saved'] += saved
                 counts['guarded_values_instructions_saved'] += before-after
     return replace(lowering, bodies=tuple(bodies), counts=dict(Counter(lowering.counts)+counts))
+
+
+def shrink_reentrant_constants(pcs, lowering):
+    """Keep scratch definitions that cross a PC and rederive all exit recipes."""
+    if not lowering.reentry:
+        return lowering
+    from .sr_engine_remat import reentry_recipes
+    from .sr_engine_values import reuse_region_constants
+
+    groups = {}
+    for index, row in lowering.reentry.items():
+        groups.setdefault((row['entry_rva'], row['last_rva']), []).append(index)
+    bodies, rows, counts = list(lowering.bodies), dict(lowering.reentry), Counter(lowering.counts)
+    for indices in groups.values():
+        indices.sort()
+        original = {index: bodies[index] for index in indices}
+        live = {register for index in indices for register, _ in rows[index]['recipes']}
+        candidate, setup, saved = reuse_region_constants(original, live_across_pcs=live)
+        if not saved:
+            continue
+        first, last = indices[0], indices[-1]
+        candidate[first] = (*setup, *candidate[first])
+        before = sum(map(count_instructions, original.values()))
+        after = sum(map(count_instructions, candidate.values()))
+        if after >= before:
+            continue
+        recipes = reentry_recipes(list(candidate.values()), f'.Lge_{pcs[last].rva:08x}')
+        if recipes is None:
+            continue
+        for index, recipe in zip(indices, recipes, strict=True):
+            bodies[index] = candidate[index]
+            rows[index] = {**rows[index], 'recipes': recipe}
+        counts['reentrant_constant_instructions_saved'] += before - after
+    return replace(lowering, bodies=tuple(bodies), reentry=rows, counts=dict(counts))

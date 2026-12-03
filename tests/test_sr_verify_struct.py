@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+
+from elftools.elf.elffile import ELFFile
 
 from armport.sr_verify_struct import (
     _Violations,
@@ -22,12 +25,65 @@ from armport.sr_verify_struct import (
     _product_body_lines,
     _local_literal_relocation,
     _audit_product_transfer_relocations,
+    _intrinsic_permission_relocations,
 )
 from armport.io import write_gzip_jsonl
 from armport.sr_engine_lowering import lowering_contract
 
 
 class SrStructuralVerifierTests(unittest.TestCase):
+    def test_intrinsic_permission_relocations_require_guarded_got_load(self):
+        cold = 56
+        symbol = 'sr_rt_window_permissions'
+        record = dict(rva=0x100, host_start=0, host_end=44,
+                      engine_region=dict(entry_rva=0x100, last_rva=0x100,
+                                         guard_offset=0, outlined=True, cold_offset=cold),
+                      engine_lowering=dict(rules=['native-intrinsic:sdivmod32']))
+        words = [
+            0xD503201F, 0x3760000B | ((cold - 4) // 4 << 5),
+            0x9000000B, 0xF940016B, 0xF940056B, 0x53167DAC, 0x8B2C4D6B,
+            0xC8DFFD6B, 0x53107DAC, 0x9ACC256B, 0x3600000B | ((cold - 40) // 4 << 5),
+        ]
+        relocations = [(8, 311, symbol, -1, 'STT_NOTYPE', 0),
+                       (12, 312, symbol, -1, 'STT_NOTYPE', 0)]
+
+        def check(body=words, rows=(record,), relocs=relocations):
+            return _intrinsic_permission_relocations(
+                struct.pack('<11I', *body) + bytes(cold - 40), rows, relocs)
+
+        self.assertEqual(check(), {(8, 311), (12, 312)})
+        for index in range(1, len(words)):
+            changed = list(words)
+            changed[index] ^= 1
+            self.assertFalse(check(body=changed), index)
+        self.assertFalse(check(relocs=relocations[:1]))
+        self.assertFalse(check(relocs=[*relocations, (16, 282, 'target', -1, 'STT_FUNC', 0)]))
+        self.assertFalse(check(rows=({**record, 'engine_lowering': {}},)))
+        self.assertFalse(check(rows=({**record, 'host_end': 40},)))
+        interleaved = {**record, 'host_end': 60,
+                       'engine_region': {**record['engine_region'], 'outlined': False}}
+        self.assertEqual(check(rows=(interleaved,)), {(8, 311), (12, 312)})
+
+    def test_paired_and_dead_write_bodies_keep_structural_anchors(self):
+        from tests.test_sr_guest_optimizations import assemble_arm
+
+        for lines, option, rule in (
+                (['stmia r12!, {r0-r10}', 'bx lr'], 'pair_block_transfers',
+                 'paired-block-transfers'),
+                (['smmla r4, r0, r2, r3', 'mov r4, #1', 'bx lr'], 'dead_writes',
+                 'dead-write-window')):
+            with self.subTest(option=option), tempfile.TemporaryDirectory() as temporary:
+                code = assemble_arm(lines)
+                words = [item[0] for item in struct.iter_unpack('<I', code)]
+                owner, emitted, _, obj, entries, _ = self._product_fixture(
+                    Path(temporary), 0x1000, words, {0x1000 + 4 * (len(words) - 1)},
+                    engine_lowering_version='region-v2', guest_facts={option: True})
+                self.assertIn(rule, emitted.records[0]['engine_lowering']['rules'])
+                violations = _Violations()
+                _audit_object(obj, emitted.records, entries, violations, owner.function_id,
+                              owner, 0x10000000)
+                self.assertEqual(violations.total, 0, violations.counts)
+
     def test_local_branch_region_entry_binds_enable_guard_relocations(self):
         import struct
         for start in (0, 16):
@@ -339,6 +395,115 @@ class SrStructuralVerifierTests(unittest.TestCase):
                    for rva in (start,*sorted(resolver.extra_entries[0]))]
         return owner, emitted, source, obj, entries, frozenset(local_subroutine_targets(resolver,owner))
 
+    def test_reentry_recipes_are_rederived_from_bound_bodies(self):
+        from copy import deepcopy
+        from armport.sr_verify_struct import _InstructionMapContract, _verify_structural_function
+        from tests.test_sr_guest_optimizations import assemble_arm
+
+        raw = assemble_arm(['ldr r1, [r0, #4]', 'ldr r2, [r0, #8]',
+                            'ldr r3, [r0, #12]', 'str r1, [r0, #16]', 'bx lr'])
+        words = [int.from_bytes(raw[i:i+4], 'little') for i in range(0, len(raw), 4)]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            functions = root/'functions'
+            functions.mkdir()
+            owner, emitted, _, obj, entries, _ = self._product_fixture(
+                functions, 0x1000, words, {0x1010}, engine_lowering_version='region-v2',
+                range_optimizer_version='v2', guest_facts={'reentrant_regions': True})
+            context = (SimpleNamespace(name='fixture', image_base=0x10000000), root, root,
+                       {owner.function_id: owner}, None, _InstructionMapContract('embedded', None),
+                       {owner.function_id: entries}, {row['symbol'] for row in entries}, {},
+                       dict(version='region-v2', contract=lowering_contract('region-v2')),
+                       False, None, None, None, False, True)
+            def audit(records):
+                return _verify_structural_function((emitted.symbol, records), context)[0]
+            accepted = audit(emitted.records)
+            self.assertEqual(accepted.total, 0, accepted.first)
+            at = next(i for i, row in enumerate(emitted.records) if row.get('engine_reentry', {}).get('recipes'))
+            wrong = deepcopy(emitted.records)
+            wrong[at]['engine_reentry']['recipes'] = ()
+            self.assertEqual(audit(wrong).counts['engine_reentry'], 1)
+            del wrong[at]['engine_reentry']
+            self.assertEqual(audit(wrong).counts['engine_reentry'], 1)
+
+            from dataclasses import replace
+            from armport.sr_engine_remat import reentry_groups
+            from armport.sr_target_exec import (NativeTargetExecutor, SrMappedPage,
+                build_native_executor, deterministic_selftest_state)
+            from armport.sr_verify_reentry import check_region
+            members, = reentry_groups(emitted.records)
+            with obj.open('rb') as stream:
+                text = ELFFile(stream).get_section_by_name('.text').data()
+            state = deterministic_selftest_state(35)
+            states = [replace(state, core=(base, *state.core[1:]))
+                      for base in (0x28000000, 0x28000080)]
+            executor = NativeTargetExecutor(build_native_executor(root/'exec.so'))
+            pages = (SrMappedPage(0x28000000, bytes(range(256))*16),)
+            expected = dict(decision='PASS', numerator=4, denominator=4, reasons={})
+            self.assertEqual(check_region(executor, members, text, raw[:-4], states, pages), expected)
+
+            fp_source = assemble_arm(['vldr s0, [r0]', 'vldr s1, [r0, #4]',
+                'vadd.f32 s2, s0, s1', 'vstr s2, [r0, #8]',
+                'vmul.f32 s3, s2, s0', 'vstr s3, [r0, #12]', 'bx lr'])
+            fp_words = [int.from_bytes(fp_source[i:i+4], 'little') for i in range(0, len(fp_source), 4)]
+            _, fp_emitted, _, fp_obj, _, _ = self._product_fixture(
+                functions, 0x2000, fp_words, {0x2018}, engine_lowering_version='region-v2',
+                range_optimizer_version='v2', guest_facts={'reentrant_regions': True})
+            fp_members, = reentry_groups(fp_emitted.records)
+            with fp_obj.open('rb') as stream:
+                fp_text = ELFFile(stream).get_section_by_name('.text').data()
+            fp_states = [replace(st, vectors=struct.pack('<f', 1.5) * 64) for st in states]
+            result = check_region(executor, fp_members, fp_text, fp_source[:-4], fp_states, pages)
+            self.assertEqual(result, dict(decision='PASS', numerator=6, denominator=6, reasons={}))
+
+    def test_fp_loop_reentry_preserves_readonly_high_lane_and_backedge(self):
+        from dataclasses import replace
+        from armport.sr_engine_remat import reentry_groups, reentry_recipes
+        from armport.sr_target_exec import (NativeTargetExecutor, SrMappedPage,
+            build_native_executor, deterministic_selftest_state)
+        from armport.sr_verify_reentry import check_region
+        from armport.sr_verify_struct import (_InstructionMapContract, _product_body_lines,
+            _source_body_lookup, _verify_structural_function)
+        from tests.test_sr_guest_optimizations import assemble_arm
+
+        raw = assemble_arm(['vmov r1,s31', '1: vmov r2,s31', 'vstr s31,[r4]',
+            'vmov r3,s31', 'subs r6,r6,#1', 'bgt 1b', 'vmov r5,s31', 'bx lr'])
+        words = [int.from_bytes(raw[i:i+4], 'little') for i in range(0, len(raw), 4)]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            functions = root/'functions'
+            functions.mkdir()
+            owner, emitted, _, obj, entries, _ = self._product_fixture(
+                functions, 0x1000, words, {0x101c}, engine_lowering_version='region-v2',
+                range_optimizer_version='v2', guest_facts={'reentrant_regions': True})
+            self.assertEqual(emitted.engine_counts['promoted_loop_reentrant_pcs'], 7)
+            self.assertEqual(emitted.engine_counts['promoted_reentrant_readonly_homes'], 1)
+            members, = reentry_groups(emitted.records)
+            context = (SimpleNamespace(name='fixture', image_base=0x10000000), root, root,
+                       {owner.function_id: owner}, None, _InstructionMapContract('embedded', None),
+                       {owner.function_id: entries}, {row['symbol'] for row in entries}, {},
+                       dict(version='region-v2', contract=lowering_contract('region-v2')),
+                       False, None, {'decision': 'PROVED'}, None, False, True)
+            audit, *_ = _verify_structural_function((emitted.symbol, emitted.records), context)
+            self.assertEqual(audit.total, 0, audit.first)
+            with obj.open('rb') as stream:
+                text = ELFFile(stream).get_section_by_name('.text').data()
+            states = []
+            for seed, (count, nzcv) in enumerate(((3, 0), (1, 6))):
+                state = deterministic_selftest_state(seed)
+                core = list(state.core)
+                core[4], core[6] = 0x28000080, count
+                states.append(replace(state, core=tuple(core), nzcv=nzcv))
+            executor = NativeTargetExecutor(build_native_executor(root/'exec.so'))
+            pages = (SrMappedPage(0x28000000, bytes(4096)),)
+            self.assertEqual(check_region(executor, members, text, raw[:-4], states, pages),
+                             dict(decision='PASS', numerator=7, denominator=7, reasons={}))
+            # A stale cached lane on the taken backedge invalidates this plan.
+            body_at = _source_body_lookup(emitted.text)
+            bodies = [_product_body_lines(body_at(row['rva']), row) for row in members]
+            bodies[5] = ('fmov s31, w0', 'mov v7.s[3], v31.s[0]', *bodies[5])
+            self.assertIsNone(reentry_recipes(bodies, '.Lge_00001018'))
+
     def test_emitted_compare_and_eager_status_rules_require_library_proof_not_old_bytes(self):
         from elftools.elf.elffile import ELFFile
         from armport.sr_verify_struct import _InstructionMapContract, _verify_structural_function
@@ -368,7 +533,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
                         root, root, {owner.function_id:owner}, None,
                         _InstructionMapContract('embedded', None), {owner.function_id:entries},
                         {row['symbol'] for row in entries}, {}, dict(version='region-v2', contract=lowering_contract('region-v2')),
-                        False, None, proof, None, False)
+                        False, None, proof, None, False, False)
                     return _verify_structural_function((emitted.symbol, records), context)
                 checked = audit(emitted.records, {'decision':'PROVED'})
                 self.assertEqual(checked[0].total, 0, checked[0].first)
@@ -402,7 +567,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
                     root, root, {owner.function_id:owner}, None,
                     _InstructionMapContract('embedded', None), {owner.function_id:entries},
                     {row['symbol'] for row in entries}, {}, dict(version='region-v2', contract=lowering_contract('region-v2')),
-                    False, None, proof, None, False)
+                    False, None, proof, None, False, False)
                 checked = _verify_structural_function((emitted.symbol, emitted.records), context)
                 if proof['decision'] == 'PROVED':
                     self.assertEqual(checked[0].total, 0, checked[0].first)
@@ -414,11 +579,13 @@ class SrStructuralVerifierTests(unittest.TestCase):
         from tests.test_sr_optimization_delivery import source_sequence
         from armport.sr_verify_struct import _InstructionMapContract, _verify_structural_function
         shapes = (
-            ['vadd.f32 s3,s3,s3']*12 + ['cmp r0,#0','beq 1f']
-            + ['vadd.f32 s2,s2,s3']*12 + ['1: vadd.f64 d1,d1,d1']
-            + ['vadd.f64 d1,d1,d1']*11,
+            ['vadd.f32 s3,s3,s3']*8 + ['cmp r0,#0','beq 1f']
+            + ['vadd.f32 s2,s2,s3']*8 + ['1: vadd.f64 d1,d1,d1']
+            + ['vadd.f64 d1,d1,d1']*7,
             ['vadd.f32 s3,s3,s3']*12 + ['1: vadd.f32 s2,s2,s3']
             + ['vadd.f32 s2,s2,s3']*11 + ['subs r0,r0,#1','bne 1b'],
+            ['cmp r0,#0', '1: vmovne r1,s31'] + ['vmovne r1,s31']*5
+            + ['subs r6,r6,#1', 'bgt 1b'],
         )
         for instructions in shapes:
             pcs,_,_,_ = source_sequence(instructions)
@@ -431,7 +598,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
                 context = (SimpleNamespace(name='fixture',image_base=0x10000000),root,root,
                     {owner.function_id:owner},None,_InstructionMapContract('embedded',None),
                     {owner.function_id:entries},{row['symbol'] for row in entries},{},
-                    dict(version='region-v2', contract=lowering_contract('region-v2')),False,None,{'decision':'PROVED'},None,False)
+                    dict(version='region-v2', contract=lowering_contract('region-v2')),False,None,{'decision':'PROVED'},None,False,False)
                 checked = _verify_structural_function((emitted.symbol,emitted.records),context)
                 self.assertEqual(checked[0].total,0,checked[0].first)
                 self.assertEqual(checked[-1],set())
@@ -444,16 +611,21 @@ class SrStructuralVerifierTests(unittest.TestCase):
                 condition = instruction.cond
                 wrong_condition = 'eq' if condition!='eq' else 'ne'
                 hot = f'b.{condition} .Lsr_promoted_{target:08x}'
-                cold = f'b .Lsr_promoted_cold_{target:08x}'
+                # Small owners keep the cold conditional edge direct.
+                cold = f'b.{condition} .Lsr_promoted_cold_{target:08x}'
                 self.assertIn(hot,emitted.text)
                 self.assertIn(cold,emitted.text)
                 broken = (
                     emitted.text.replace(hot,f'b.{wrong_condition} .Lsr_promoted_{target:08x}'),
                     emitted.text.replace(hot,f'b.{condition} .Lsr_promoted_{branch["rva"]:08x}'),
-                    emitted.text.replace(cold,f'b .Lsr_promoted_cold_{branch["rva"]:08x}'),
+                    emitted.text.replace(cold,f'b.{condition} .Lsr_promoted_cold_{branch["rva"]:08x}'),
                     emitted.text.replace(hot,hot+'\nmov w0, #123'),
                     emitted.text+f'\nsr_region_cold_{branch["rva"]:08x}:\n',
                 )
+                if not emitted.engine_counts.get('promoted_signal_lane_descriptors'):
+                    entry = branch['engine_region']['entry_rva']
+                    label = f'.Lsr_promoted_{entry:08x}:'
+                    broken += (emitted.text.replace(label, 'str w11, [x15, #12]\n'+label),)
                 for source in broken:
                     violations = _Violations()
                     verified = _audit_transfer_rules(owner,emitted.records,source,violations,
@@ -647,7 +819,8 @@ class SrStructuralVerifierTests(unittest.TestCase):
                                   require_product_bindings=True)
             self.assertIn('product_transfer_binding',wrong.counts)
 
-    def _assemble(self, root: Path, *, patch: str = "nop", external: str = "") -> Path:
+    def _assemble(self, root: Path, *, patch: str = "nop", external: str = "",
+                  branch: str = "b .Lg_00000100") -> Path:
         assembler = shutil.which("aarch64-linux-gnu-as")
         if assembler is None:
             self.skipTest("AArch64 assembler is unavailable")
@@ -662,7 +835,7 @@ sr_f_10000100:
 stp x29, x30, [sp, #-32]!
 mov x29, sp
 str w10, [x29, #16]
-b .Lg_00000100
+{branch}
 .Lg_00000100:
 mov w0, w0
 {external}
@@ -802,6 +975,41 @@ brk #5
         with tempfile.TemporaryDirectory() as temporary:
             legacy = _instruction_map_contract(Path(temporary), "lib.so", 1)
         self.assertEqual(legacy.product, "embedded")
+
+    def test_entry_stub_may_fall_through_only_into_its_own_entry_pc(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            obj = self._assemble(Path(temporary), branch="")
+            record = dict(self._record(end=20), host_start=16)
+            violations = _Violations()
+            _audit_object(obj, (record,), (self._entry(),), violations, "fixture:function")
+            self.assertEqual(violations.total, 0)
+            # Near miss: the frame is followed by a different PC's code.
+            violations = _Violations()
+            _audit_object(obj, (record,), (dict(self._entry(), rva=0x104),), violations,
+                          "fixture:function")
+            self.assertIn("entry_frame", violations.counts)
+
+    def test_a53_835769_lint_flags_memory_access_before_64_bit_mac(self) -> None:
+        from armport.sr_verify_struct import _a53_835769_pair
+        assembler = shutil.which("aarch64-linux-gnu-as")
+        if assembler is None:
+            self.skipTest("AArch64 assembler is unavailable")
+        lines = ("ldr w1, [x0]", "str x1, [x2, #8]", "prfm pldl1keep, [x3]", "add x1, x2, x3",
+                 "madd x2, x3, x4, x5", "smaddl x2, w3, w4, x5", "umsubl x2, w3, w4, x6",
+                 "madd x2, x3, x4, xzr", "madd w2, w3, w4, w5", "smull x2, w3, w4", "smulh x2, x3, x4")
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "a.s"
+            source.write_text(".text\n" + "\n".join(lines) + "\n")
+            subprocess.run([assembler, "-o", str(source.with_suffix(".o")), str(source)], check=True)
+            with source.with_suffix(".o").open("rb") as handle:
+                data = ELFFile(handle).get_section_by_name(".text").data()
+        words = dict(zip(lines, struct.unpack(f"<{len(lines)}I", data)))
+        for memory in lines[:3]:
+            for mac in lines[4:7]:
+                self.assertTrue(_a53_835769_pair(words[memory], words[mac]), (memory, mac))
+            for safe in lines[7:]:
+                self.assertFalse(_a53_835769_pair(words[memory], words[safe]), (memory, safe))
+        self.assertFalse(_a53_835769_pair(words["add x1, x2, x3"], words["madd x2, x3, x4, x5"]))
 
     def test_changed_entry_patch_and_unknown_external_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

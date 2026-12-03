@@ -29,6 +29,7 @@ static uint8_t* audit_window;
 static std::vector<std::pair<uint32_t,uint64_t>> ranges;
 static std::vector<std::pair<uint32_t,uintptr_t>> entries;
 static char error_text[512];
+static unsigned edit_kind;
 extern "C" {
 uint32_t sr_rt_region_cache_enabled=1;
 void sr_hook_entry_common() {}
@@ -49,6 +50,7 @@ int __android_log_print(int,const char*,const char* format,...) {
     vsnprintf(error_text,sizeof(error_text),format,args); va_end(args); return 0;
 }
 const char* audit_error() { return error_text; }
+unsigned audit_edit_kind() { return edit_kind; }
 void* audit_start() {
     audit_window=static_cast<uint8_t*>(mmap(nullptr,size_t{1}<<32,
         PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0));
@@ -72,15 +74,18 @@ uint64_t diagnostic_adapter(uint32_t,uint32_t,uint32_t,uint32_t) { return 0; }
 uint32_t audit_token() { return sr_mod_patch_callout(diagnostic_adapter); }
 int audit_patch(uint32_t offset,const void* before,const void* after,size_t size) {
     error_text[0]=0;
+    edit_kind=0;
     if (!sr_rt_window_readable(bound_guest+offset,size) ||
         std::memcmp(audit_window+bound_guest+offset,before,size)) return -2;
     modframework::GamePatchPlan plan{};
     auto result=sr_mod_patch_resolve("game",offset,before,after,size,&plan);
     if (result!=MF_OK) return result ? result : -3;
     if (!plan.count) return -4;
-    for (size_t i=0;i<plan.count;++i)
+    for (size_t i=0;i<plan.count;++i) {
         if (std::memcmp(plan.edits[i].address,plan.edits[i].expected_bytes,
                         plan.edits[i].byte_count)) return -5;
+        edit_kind |= plan.edits[i].address == audit_window+bound_guest+offset ? 1U : 2U;
+    }
     for (size_t i=0;i<plan.count;++i)
         std::memcpy(plan.edits[i].address,plan.edits[i].replacement_bytes,
                     plan.edits[i].byte_count);
@@ -128,6 +133,9 @@ def split_map(blob):
     thumbs, cold = struct.unpack_from('<2I', blob, 24) if version >= 2 else (0, 0)
     size = (32 if version >= 2 else 24) + 20*runs + ((lengths+3)&~3) + 8*(longs+thumbs)
     size += cold*(20 if version >= 4 else 16 if version == 3 else 8)
+    if version >= 6:
+        entries, recipe_words = struct.unpack_from('<2I', blob, 32)
+        size += 8 + 12 * entries + 4 * recipe_words
     decode_map(blob[:size])
     if len(blob) <= size:
         raise ValueError('QUALIFIED_PATCH_FACTS_REQUIRED')
@@ -221,6 +229,7 @@ def audit(game, source, code_map, header, reports, starter, *, literals=(), laun
         if not token:
             raise ValueError('DIAGNOSTIC_CALLBACK_REGISTRATION_FAILED')
         native.audit_error.restype = ctypes.c_char_p
+        native.audit_edit_kind.restype = ctypes.c_uint
         native.audit_patch.argtypes = native.audit_literal.argtypes = [
             ctypes.c_uint32,ctypes.c_void_p,ctypes.c_void_p,ctypes.c_size_t]
         rows = []
@@ -238,7 +247,9 @@ def audit(game, source, code_map, header, reports, starter, *, literals=(), laun
                 status = apply(rva,before,after,len(before))
                 reason = {-2: 'stock-bytes-mismatch', -6: 'literal-is-translated-code'}.get(
                     status, native.audit_error().decode(errors='replace') if status else '')
-            rows.append(dict(source=patch['source'],rva=patch['rva'],bytes=len(before),
+            kind = None if status else {1: 'guest-data', 2: 'host-code', 3: 'host-code-and-data'}[
+                native.audit_edit_kind()]
+            rows.append(dict(source=patch['source'],rva=rva,bytes=len(before),edit_kind=kind,
                 callback_words=callbacks,decision='PASS' if not status else 'STOP',
                 reason=reason or (str(status) if status else '')))
     return dict(decision='PASS' if all(row['decision']=='PASS' for row in rows) else 'STOP',

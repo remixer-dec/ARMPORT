@@ -8,11 +8,12 @@ fall through to the universal trap.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any
 
 from capstone import arm_const
 
-from .sr_decode import Mem, Reg, SysReg, UnsupportedEncoding
+from .sr_decode import Mem, Reg, RegList, SysReg, UnsupportedEncoding
 from .sr_template_core import (
     TemplateContext,
     TemplateInstance,
@@ -36,6 +37,9 @@ _DOUBLE_LOADS = frozenset({"ldrd"})
 _DOUBLE_STORES = frozenset({"strd"})
 _MULTI_LOADS = frozenset({"ldm", "ldmda", "ldmdb", "ldmib", "pop"})
 _MULTI_STORES = frozenset({"stm", "stmda", "stmdb", "stmib", "push"})
+_CORE_TRANSFER = re.compile(r'(ldr|str) (w\d+), \[x12(?:, #(\d+))?\]')
+_VFP_TRANSFER = re.compile(r'(ldr|str) d16, \[x12, #(\d+)\]')
+PAIRED_TRANSFER_RULE = 'paired-block-transfers'
 _EXCLUSIVE_LOADS = frozenset({"ldrex", "ldrexb", "ldrexh", "ldrexd"})
 _EXCLUSIVE_STORES = frozenset({"strex", "strexb", "strexh", "strexd"})
 _BARRIERS = frozenset({"dmb", "dsb", "isb"})
@@ -98,10 +102,23 @@ def emit_memory(instance: TemplateInstance, context: TemplateContext) -> Templat
             if instance.isa != "T32":
                 return emit_unsupported_trap(instance, context)
         else:
-            if (semantic.mnemonic != family or semantic.unpredictable is not None
-                    or len(semantic.operands) != 2):
+            if semantic.unpredictable is not None:
                 return emit_unsupported_trap(instance, context)
-            value, memory = semantic.operands
+            if semantic.mnemonic == family and len(semantic.operands) == 2:
+                value, memory = semantic.operands
+            elif ((family, semantic.mnemonic) in {("str", "push"), ("ldr", "pop")}
+                  and (instance.isa, semantic.variant) in {("A32", "imm"), ("T32", "")}
+                  and semantic.writeback and semantic.control is None
+                  and len(semantic.operands) == 1
+                  and isinstance(registers := semantic.operands[0], RegList)
+                  and len(registers.regs) == 1 and registers.regs[0] not in (13, 15)):
+                # Frozen censuses spell these single-register encodings as
+                # LDR/STR. Keep the scalar addressing and fault semantics.
+                value = Reg(registers.regs[0])
+                load = family == "ldr"
+                memory = Mem(13, imm=4, add=load, index=not load, wback=True)
+            else:
+                return emit_unsupported_trap(instance, context)
             if not isinstance(value, Reg) or not isinstance(memory, Mem):
                 return emit_unsupported_trap(instance, context)
             result = _emit_single_transfer(family, f"r{value.n}", instance, context,
@@ -339,6 +356,94 @@ def _emit_multiple(decoded: Any, instance: TemplateInstance, context: TemplateCo
         lines=tuple(lines), reads=frozenset(reads), writes=frozenset(writes),
         memory_effects=frozenset({"read" if loading else "write"}),
     )
+
+
+def pair_block_transfers(result, decoded, context):
+    """Keep the scalar order on page crossings and before the alignment trap."""
+    from .sr_decode import RegList, VRegList
+
+    lines = result.lines
+    if (decoded is None or not decoded.operands or decoded.control is not None
+            or result.trap_code is not None):
+        return lines
+    registers = decoded.operands[-1]
+    if isinstance(registers, RegList) and decoded.mnemonic in _MULTI_LOADS | _MULTI_STORES:
+        load = decoded.mnemonic in _MULTI_LOADS
+        count, width = len(registers.regs), 4
+        plan = _pair_core_transfers(lines, count, load) if count >= 10 and 15 not in registers.regs else None
+    elif (isinstance(registers, VRegList) and registers.kind == 'd'
+          and decoded.mnemonic in {'vldmia', 'vldmdb', 'vstmia', 'vstmdb', 'vpush', 'vpop'}):
+        load = decoded.mnemonic in {'vldmia', 'vldmdb', 'vpop'}
+        count, width = registers.count, 8
+        plan = _pair_vfp_transfers(lines, registers, load) if count >= 10 else None
+    else:
+        return lines
+    if plan is None:
+        # Four instructions for the page check and skip. Only longer lists
+        # can repay that cost on the common path.
+        return result.lines
+    first, end, paired = plan
+    if any(re.search(r'\b[wx]11\b', line) for line in lines[end:]):
+        return lines
+    slow = f'.Lsr_pair_scalar_{context.guest_pc:08x}'
+    done = f'.Lsr_pair_done_{context.guest_pc:08x}'
+    return (*lines[:first], 'and x11, x12, #4095', f'add x11, x11, #{count * width - 1}',
+            f'tbnz x11, #12, {slow}', *paired, f'b {done}', f'{slow}:',
+            *lines[first:end], f'{done}:', *lines[end:])
+
+
+def _pair_core_transfers(lines, count, load):
+    transfers = [(i, match) for i, line in enumerate(lines)
+                 if (match := _CORE_TRANSFER.fullmatch(line))]
+    if len(transfers) != count:
+        return None
+    first = transfers[0][0]
+    operation = 'ldr' if load else 'str'
+    if any(i != first + offset or match[1] != operation or int(match[3] or 0) != 4 * offset
+           for offset, (i, match) in enumerate(transfers)):
+        return None
+    homes = [match[2] for _, match in transfers]
+    if len(set(homes)) != count or 'w11' in homes:
+        return None
+
+    paired = []
+    for at in range(0, count - 1, 2):
+        address = f'[x12, #{at * 4}]' if at else '[x12]'
+        paired.append(f'{"ldp" if load else "stp"} {homes[at]}, {homes[at+1]}, {address}')
+    if count % 2:
+        paired.append(lines[first + count - 1])
+    return first, first + count, paired
+
+
+def _pair_vfp_transfers(lines, registers, load):
+    transfers = [(i, match) for i, line in enumerate(lines)
+                 if (match := _VFP_TRANSFER.fullmatch(line))]
+    if len(transfers) != registers.count:
+        return None
+    first = transfers[0][0] - int(not load)
+    end = first + 2 * registers.count
+    operation = 'ldr' if load else 'str'
+
+    def lane_move(index, scratch):
+        number = registers.first + index
+        lane = f'v{number // 2}.d[{number % 2}]'
+        return f'mov {lane}, v{scratch}.d[0]' if load else f'mov d{scratch}, {lane}'
+
+    if not 0 <= first < end <= len(lines):
+        return None
+    for offset, (i, match) in enumerate(transfers):
+        if (i != first + 2 * offset + int(not load)
+                or match[1] != operation or int(match[2]) != 8 * offset
+                or lines[i + (1 if load else -1)] != lane_move(offset, 16)):
+            return None
+    paired = []
+    for at in range(0, registers.count - 1, 2):
+        access = f'{"ldp" if load else "stp"} d16, d17, [x12, #{at * 8}]'
+        moves = (lane_move(at, 16), lane_move(at + 1, 17))
+        paired.extend((access, *moves) if load else (*moves, access))
+    if registers.count % 2:
+        paired.extend(lines[end - 2:end])
+    return first, end, paired
 
 
 def _emit_ldrex(decoded: Any, instance: TemplateInstance, context: TemplateContext) -> TemplateResult | None:

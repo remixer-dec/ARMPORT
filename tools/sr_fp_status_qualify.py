@@ -54,6 +54,11 @@ def build_function_run_settings(config):
         settings['init_cache_read_policy'] = config['init_cache_read_policy']
     if config.get('coverage_stop_policy'):
         settings['coverage_stop_policy'] = config['coverage_stop_policy']
+    if 'coverage_snapshot_budget_mib' in config:
+        budget = config['coverage_snapshot_budget_mib']
+        if type(budget) is not int or budget <= 0:
+            raise InputError('SR_FP_QUALIFICATION: coverage snapshot budget must be positive MiB')
+        settings['coverage_snapshot_budget_mib'] = budget
     if config.get('math_input_contracts'):
         settings['math_input_contracts'] = True
     return settings

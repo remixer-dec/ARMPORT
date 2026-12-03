@@ -88,6 +88,10 @@ class PerformancePipelineTests(unittest.TestCase):
         self.assertEqual(settings['function_workers'], 8)
         self.assertIsNone(settings['cache_max_mib'])
         self.assertEqual(build_function_run_settings(dict(workers=4))['workers'], 8)
+        with_budget = build_function_run_settings(dict(coverage_snapshot_budget_mib=65536))
+        self.assertEqual(with_budget['coverage_snapshot_budget_mib'], 65536)
+        self.assertEqual(with_budget['max_events_per_vector'], 32768)
+        self.assertNotIn('coverage_snapshot_budget_mib', settings)
         for value in (0, -1, True, 1.5):
             with self.subTest(value=value), self.assertRaisesRegex(InputError, 'positive integer'):
                 build_function_run_settings(dict(remote_workers=value))
@@ -241,7 +245,8 @@ class PerformancePipelineTests(unittest.TestCase):
             self.assertEqual(construction['fp_status_liveness'], 'auto')
             self.assertEqual(construction['vfp_alignment'], 'host')
             from armport.sr_guest_optimizations import OPTIMIZATIONS
-            self.assertEqual(set(construction['guest_optimizations']), OPTIMIZATIONS)
+            self.assertEqual(set(construction['guest_optimizations']),
+                             OPTIMIZATIONS - {'dead-guest-writes'})
             self.assertEqual(construction['guest_flag_boundary'], 'aapcs')
             self.assertEqual(construction['progress_through'], 'canary')
             self.assertEqual(construction['baseline_emission'], 'qualified')
@@ -270,12 +275,18 @@ class PerformancePipelineTests(unittest.TestCase):
         config = dict(guest_optimizations=defaults['GUEST_OPTIMIZATIONS'],
                       guest_flag_boundary=defaults['GUEST_FLAG_BOUNDARY'],
                       guest_optimization_libraries=defaults['GUEST_OPTIMIZATION_LIBRARIES'])
+        requested = set(defaults['GUEST_OPTIMIZATIONS'])
+        self.assertTrue(requested <= OPTIMIZATIONS)
+        self.assertNotIn('dead-guest-writes', requested)
+        self.assertIn('image-constants', requested)
+        self.assertIn('reentrant-regions', requested)
+        self.assertIn('pair-block-transfers', requested)
         for library in ('game.so', 'audio.so'):
             self.assertEqual(set(guest_optimization_settings(config, library)['guest_optimizations']),
-                             OPTIMIZATIONS)
+                             requested)
         config['guest_optimization_libraries'] = ['game.so']
         self.assertEqual(guest_optimization_settings(config, 'audio.so'), {})
-        self.assertTrue(guest_optimization_settings(config, 'game.so'))
+        self.assertIn('reentrant-regions', guest_optimization_settings(config, 'game.so')['guest_optimizations'])
         config['guest_optimization_libraries'] = []
         self.assertEqual(guest_optimization_settings(config, 'game.so'), {})
 

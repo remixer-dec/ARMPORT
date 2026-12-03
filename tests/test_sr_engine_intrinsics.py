@@ -59,6 +59,33 @@ class EngineIntrinsicTests(unittest.TestCase):
                     self.assertEqual(output, tuple(bodies))
                     self.assertEqual(counts['native_intrinsic_rejected_by_' + rejection], 1)
 
+    def test_liveness_proof_admits_calls_whose_clobbers_are_dead(self):
+        symbol = 'sr_f_10002000'
+        contract = IntrinsicContract('sdiv32', symbol,
+            frozenset({'r1', 'r2', 'r3', 'r12', 'nzcv'}), source_bound=True)
+        pcs = [SimpleNamespace(rva=0x1000, size=4), SimpleNamespace(rva=0x1004, size=4)]
+        encoding = (0xe5904000).to_bytes(4, 'little')  # ldr r4, [r0]: can fault
+        insn = decode('A32', encoding, 0x1004)
+        result = emit_memory(TemplateInstance('A32', encoding, None, {'base_mnemonic': 'ldr'}),
+                             TemplateContext.create(0x1004, guest_pc=0x1004))
+        bodies = [(f'bl {symbol}',), result.lines]
+        dead = frozenset({'r1', 'r2', 'r3', 'r12', 'nzcv'})
+        for name, call_dead, admitted in (
+                ('all dead', {0x1000: dead}, True),
+                # Near misses: one live clobber, or a proof for another PC.
+                ('r12 live', {0x1000: dead - {'r12'}}, False),
+                ('flags live', {0x1000: dead - {'nzcv'}}, False),
+                ('other pc', {0x1004: dead}, False)):
+            with self.subTest(name=name):
+                counts = {}
+                _, rules = lower_calls(pcs, bodies, {0x1004: result}, {0x1004: insn},
+                                       {symbol: contract}, set(), region_metadata={},
+                                       counts=counts, call_dead=call_dead)
+                self.assertEqual(bool(rules), admitted)
+                self.assertEqual(counts.get('native_intrinsic_dead_by_liveness', 0), int(admitted))
+                if not admitted:
+                    self.assertEqual(counts['native_intrinsic_rejected_by_memory'], 1)
+
     def test_double_conversions_preserve_source_stack_and_fallback_before_writes(self):
         with tempfile.TemporaryDirectory() as name:
             executor = NativeTargetExecutor(build_native_executor(Path(name)/'exec.so'))

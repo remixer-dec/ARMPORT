@@ -260,7 +260,7 @@ class ProfileReuseExecution(unittest.TestCase):
 
     def test_compare_layout_can_share_fixed_homes_without_growing_cold_code(self):
         from armport.sr_guest_optimizations import strip_fp_status
-        from armport.sr_engine_outline import _size_bound
+        from armport.sr_engine_outline import size_bound
         # Two fixed-home intervals can repay the extra compare cold copies.
         # This differs from the address-only near miss above in data flow,
         # rather than any special source PC or fixture length.
@@ -280,7 +280,7 @@ class ProfileReuseExecution(unittest.TestCase):
             self.assertEqual(plan.counts.get('promoted_compare_observers_fused', 0),
                              0 if plan.counts.get('region_layout_budget_rejections') else 2)
             from armport.sr_engine_labels import relax_cold_conditional_branches
-            size = lambda p: _size_bound(relax_cold_conditional_branches(
+            size = lambda p: size_bound(relax_cold_conditional_branches(
                 [line for body in (*p.bodies, *p.cold_bodies.values()) for line in body], 0)[0])
             self.assertLessEqual(size(plan), size(boundary))
             eager = Lowering(tuple(strip_fp_status(body)[0] for body in bodies),

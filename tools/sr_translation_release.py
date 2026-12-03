@@ -55,8 +55,9 @@ def guest_regions(config, entries):
     return image, regions
 
 
-def precheck(module_config, output):
+def precheck(module_config, libraries, output):
     config, inputs = release_configuration(module_config)
+    audit_source_closure(inputs, libraries)
     emit = inputs.images[GAME_LIBRARY]['emit_dir']
     entries = hook_entries(emit)
     guest_regions(config, entries)
@@ -66,6 +67,45 @@ def precheck(module_config, output):
     write_json(output / 'bindings-summary.json', dict(
         decision='PASS', hook_entries=len(entries), source_imports=imports))
     print(f'translation_release_precheck=PASS entries={len(entries)} imports={imports}')
+
+
+def release_images_by_emission(inputs, libraries):
+    images = {image['emit_dir'].resolve(): image for image in inputs.images.values()}
+    if ({Path(row['emit']).resolve() for row in libraries} != images.keys()
+            or len(libraries) != len(inputs.images)
+            or len({row['name'] for row in libraries}) != len(libraries)):
+        raise ValueError('QUALIFIED_TRANSLATION_COMPLETE_IMAGE_COMPOSITION_REQUIRED')
+    return images
+
+
+def audit_source_closure(inputs, libraries, *, packets=None):
+    """Use the same source closure check before execution and at publication."""
+    from armport.extract_recovery import audit_recoverable_unowned_calls
+    from elftools.elf.elffile import ELFFile
+
+    images = release_images_by_emission(inputs, libraries)
+    failures = []
+    for row in libraries:
+        emit = Path(row['emit']).resolve()
+        unowned = [r for r in read_jsonl(emit/'sr-map.jsonl.gz')
+                   if r.get('transfer') == 'trap:SR_UNOWNED']
+        if not unowned:
+            continue
+        packet_path = Path(row['packets'])
+        scan = packet_path.parent
+        rejection = next((scan/name for name in ('rejected_decode.jsonl.gz', 'rejected_decode.jsonl')
+                          if (scan/name).is_file()), None)
+        if rejection is None:
+            raise ValueError('QUALIFIED_TRANSLATION_UNOWNED_SOURCE_AUDIT_REQUIRED')
+        packet_rows = packets[row['name']] if packets is not None else list(read_jsonl(packet_path))
+        with images[emit]['source'].open('rb') as stream:
+            closure = audit_recoverable_unowned_calls(ELFFile(stream), packet_rows,
+                        list(read_jsonl(rejection)), unowned)
+        if closure['decision'] != 'PASS':
+            failures.append('library=%s entries=%d calls=%d' %
+                            (row['name'], closure['recoverable_entries'], closure['recoverable_calls']))
+    if failures:
+        raise ValueError('QUALIFIED_TRANSLATION_RECOVERABLE_UNOWNED_CALLS ' + ', '.join(failures))
 
 
 def validate_fresh_execution(summary):
@@ -87,10 +127,7 @@ def validate_qualification(record):
             or Path(gate['forward_run']).resolve() == Path(gate['replay_run']).resolve()):
         raise ValueError('QUALIFIED_TRANSLATION_FRESH_AFFECTED_REPLAY_REQUIRED')
     libraries = record['qualification_libraries']
-    expected_emissions = {v['emit_dir'].resolve() for v in inputs.images.values()}
-    if ({Path(r['emit']).resolve() for r in libraries} != expected_emissions
-            or len(libraries) != len(inputs.images) or len({r['name'] for r in libraries}) != len(libraries)):
-        raise ValueError('QUALIFIED_TRANSLATION_COMPLETE_IMAGE_COMPOSITION_REQUIRED')
+    release_images_by_emission(inputs, libraries)
     # Per-library proofs become one product claim here (T2).
     try:
         fp_status_product({name: json.loads((v['emit_dir']/'emit-summary.json').read_text())
@@ -125,27 +162,7 @@ def validate_qualification(record):
     # Old frozen scans may predate recovery rules now used by extraction.
     # A replayed caller need not exercise every call: do not publish an
     # avoidable unowned trap merely because its owner passed sampled replay.
-    from armport.extract_recovery import audit_recoverable_unowned_calls
-    from elftools.elf.elffile import ELFFile
-    for row in libraries:
-        unowned = [r for r in read_jsonl(Path(row['emit'])/'sr-map.jsonl.gz')
-                   if r.get('transfer') == 'trap:SR_UNOWNED']
-        if not unowned:
-            continue
-        scan = Path(row['packets']).parent
-        rejection = next((scan/name for name in ('rejected_decode.jsonl.gz', 'rejected_decode.jsonl')
-                          if (scan/name).is_file()), None)
-        if rejection is None:
-            raise ValueError('QUALIFIED_TRANSLATION_UNOWNED_SOURCE_AUDIT_REQUIRED')
-        image = next(v for v in inputs.images.values()
-                     if v['emit_dir'].resolve() == Path(row['emit']).resolve())
-        with image['source'].open('rb') as stream:
-            closure = audit_recoverable_unowned_calls(ELFFile(stream), packets[row['name']],
-                        list(read_jsonl(rejection)), unowned)
-        if closure['decision'] != 'PASS':
-            raise ValueError('QUALIFIED_TRANSLATION_RECOVERABLE_UNOWNED_CALLS '
-                             'library=%s entries=%d calls=%d' %
-                             (row['name'], closure['recoverable_entries'], closure['recoverable_calls']))
+    audit_source_closure(inputs, libraries, packets=packets)
     kit = Path(record['launcher_kit'])
     manifest = json.loads((kit/'manifest.json').read_text())
     if (manifest.get('artifact_identity') != record['launcher_kit_identity']
@@ -194,7 +211,7 @@ def prepare(module_config, qualification_gate, libraries, kit, linked, output):
     # Derive instruction coordinates from the same qualified emission and
     # linked image as the entry/import maps, never a separately supplied map.
     fields = ('symbol', 'function', 'rva', 'guest_pc', 'isa', 'size', 'host_start', 'host_end',
-              'engine_lowering', 'engine_region', 'fp_status_batch',
+              'engine_lowering', 'engine_region', 'engine_reentry', 'fp_status_batch',
               'nzcv_live', 'fact_regs', 'folded_words')
     emit_dir = inputs.images['libMBExpMobile.so']['emit_dir']
     rows = [{k:r[k] for k in fields if k in r} for r in read_jsonl(
@@ -256,16 +273,18 @@ def main():
     parser.add_argument('--library', action='append', default=[], metavar='NAME:PACKETS:EMIT')
     args=parser.parse_args()
     try:
-        if args.dry_run:
-            precheck(args.module_config, args.output)
-            return
-        if not (args.qualification_gate and args.kit and args.linked and args.library):
+        if not args.library:
+            parser.error('release checks require --library for every image')
+        if not args.dry_run and not (args.qualification_gate and args.kit and args.linked):
             parser.error('release requires --qualification-gate, --kit, --linked and --library')
         libraries = []
         for raw in args.library:
             name, packets, emit = raw.split(':', 2)
             libraries.append(dict(name=name, packets=str(Path(packets).resolve()), emit=str(Path(emit).resolve())))
-        prepare(args.module_config, args.qualification_gate, libraries, args.kit, args.linked, args.output)
+        if args.dry_run:
+            precheck(args.module_config, libraries, args.output)
+        else:
+            prepare(args.module_config, args.qualification_gate, libraries, args.kit, args.linked, args.output)
     except KeyError as error:
         raise InputError(f'QUALIFIED_TRANSLATION: missing required binding {error.args[0]!r}') from error
     except (OSError, ValueError) as error:

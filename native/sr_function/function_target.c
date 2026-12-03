@@ -711,8 +711,15 @@ static void finish_with_signal(int signal_number, siginfo_t* info,
     output->signal_number = (uint32_t)signal_number;
     if (info != NULL) {
         const uintptr_t fault = (uintptr_t)info->si_addr;
-        if (fault >= run->window && fault - run->window <= UINT32_MAX) {
-            output->fault_guest_address = (uint32_t)(fault - run->window);
+        const uintptr_t offset = fault - run->window;
+        /* A positive folded displacement can enter the reserved high guard.
+         * Its low 32 bits are the guest address in the inaccessible null
+         * guard. Only a mapped guest memory fault can use this conversion. */
+        const bool guest_memory_fault = guest_pc != SR_EXEC_INVALID_GUEST_ADDRESS &&
+            (signal_number == SIGSEGV || signal_number == SIGBUS);
+        if (fault >= run->window &&
+            (offset <= UINT32_MAX || (guest_memory_fault && offset < SR_EXEC_WINDOW_BYTES))) {
+            output->fault_guest_address = (uint32_t)offset;
             if (signal_number == SIGSEGV && fault_alignment > 1U &&
                 (output->fault_guest_address & (fault_alignment - 1U)) != 0U) {
                 output->signal_number = SIGBUS;

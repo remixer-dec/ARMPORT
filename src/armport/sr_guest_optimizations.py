@@ -4,12 +4,15 @@ Every rewrite keeps one complete body per guest PC and the exact guest values
 that PC writes. Facts come from the source library: the FP-status reader proof
 (T2), AAPCS NZCV liveness (T3) and immutable image words (T6). Records carry
 the facts the mod patch layer needs to reject byte patches that would break
-them (``nzcv_live``, ``folded_words``).
+them (``nzcv_live``, ``fact_regs``, ``folded_words``). Unconditional VFP
+compares forward their flags to an adjacent VMRS APSR_nzcv in host NZCV, and
+drop the FPSCR.NZCV store when AAPCS FPSCR liveness proves it dead.
 """
 from __future__ import annotations
 
 from .errors import InputError
 from .sr_fp_status_asm import fp_status_lines
+from .sr_contract import GUEST_TO_HOST_W, get_sr_contract
 from .sr_host_ir import numbered_registers, parse_line
 
 VERSION = 'guest-opt-v1'
@@ -19,10 +22,34 @@ FLAG_RULE = 'guest-flag-liveness'
 CONSTANT_RULE = 'image-constant'
 BASE_RULE = 'cached-guest-base'
 STACK_RULE = 'aapcs-stack-alignment'
-RULES = frozenset({FLAG_RULE, CONSTANT_RULE, BASE_RULE, STACK_RULE})
+COMPARE_FORWARD_RULE = 'fpscr-compare-forwarding'
+FPSCR_FLAG_RULE = 'fpscr-flag-liveness'
+DEAD_WRITE_RULE = 'dead-guest-write'
+DEAD_WRITE_WINDOW = 'dead-write-window'
+RULES = frozenset({FLAG_RULE, CONSTANT_RULE, BASE_RULE, STACK_RULE, COMPARE_FORWARD_RULE,
+                   FPSCR_FLAG_RULE, DEAD_WRITE_RULE, DEAD_WRITE_WINDOW})
 FP_STATUS_CONTRACT = 'cumulative-status-unobserved-v1'
 OPTIMIZATIONS = frozenset({'fp-status-unobserved', 'flag-liveness', 'image-constants',
-                           'guest-base-registers', 'stack-alignment'})
+                           'guest-base-registers', 'stack-alignment', 'fpscr-flag-liveness',
+                           'register-liveness', 'dead-guest-writes', 'reentrant-regions',
+                           'pair-block-transfers'})
+DEFAULT_OPTIMIZATIONS = OPTIMIZATIONS - {'dead-guest-writes'}
+# SRCF relied bits (sr_mod_patch.cpp): the patch planner neither rewrites a
+# PC whose body defines a host-state cache nor enters one that relies on it.
+HOST_STATE_DEFINER = 0x8000
+HOST_STATE_RELIED_IN = 0x8000 << 16
+# VMRS APSR_nzcv, FPSCR body, and the compare publications of FPSCR.NZCV it
+# reloads: the template form and the range-optimized form.
+FPSCR_OBSERVER = ('ldr w11, [x15, #0]', 'msr nzcv, x11')
+_FPSCR_PUBLICATIONS = (
+    ('mrs x11, nzcv', 'ldr w12, [x15, #0]', 'movz w13, #0', 'movk w13, #0xf000, lsl #16',
+     'bic w12, w12, w13', 'orr w12, w12, w11', 'str w12, [x15, #0]'),
+    ('mrs x11, nzcv', 'ldr w12, [x15, #0]', 'movz w13, #61440, lsl #16',
+     'bic w12, w12, w13', 'orr w12, w12, w11', 'str w12, [x15, #0]'),
+    ('mrs x11, nzcv', 'ldr w12, [x15, #0]', 'and w12, w12, #0x0fffffff',
+     'orr w12, w12, w11', 'str w12, [x15, #0]'),
+    ('mrs x11, nzcv', 'ldr w12, [x15, #0]', 'bfxil w11, w12, #0, #28', 'str w11, [x15, #0]'),
+)
 # AAPCS: SP is word-aligned at all times, not only at public interfaces.
 STACK_ALIGNMENT_CONTRACT = 'aapcs-sp-word-aligned-v1'
 
@@ -135,6 +162,42 @@ def drop_dead_flag_save(lines):
     return tuple(line for i, line in enumerate(lines) if i not in (saves[0], restores[0])), True
 
 
+def forward_compare(instruction, lines, publication_dead):
+    """Compare body whose flags the next VMRS APSR_nzcv takes from host NZCV.
+
+    The caller proves APSR dead across the compare, so its save is dropped.
+    The single FCMP must be followed only by its FPSCR.NZCV store and the
+    cumulative-status fold; neither writes NZCV, and the fold redefines its
+    scratch registers first. The store is dropped when FPSCR.NZCV is dead
+    after the VMRS. Returns (lines, flag_save_dropped, store_dropped), or
+    None for any other body.
+    """
+    if (instruction is None or instruction.mnemonic not in {'vcmp', 'vcmpe'}
+            or instruction.conditional):
+        return None
+    lines, saved = drop_dead_flag_save(lines)
+    code = [(i, line.partition('//')[0].strip()) for i, line in enumerate(lines)]
+    code = [(i, line) for i, line in code if line]
+    compares = [n for n, (_i, line) in enumerate(code) if line.startswith(('fcmp ', 'fcmpe '))]
+    if len(compares) != 1 or any('nzcv' in line for _i, line in code[:compares[0]]):
+        return None
+    tail = tuple(line for _i, line in code[compares[0]+1:])
+    for publication in _FPSCR_PUBLICATIONS:
+        if tail[:len(publication)] == publication and tail[len(publication):] in {(), _STATUS}:
+            if not publication_dead:
+                return tuple(lines), saved, False
+            removed = {i for i, _line in code[compares[0]+1:compares[0]+1+len(publication)]}
+            return tuple(line for i, line in enumerate(lines) if i not in removed), saved, True
+    return None
+
+
+def forwarded_observer(lines):
+    """The fused VMRS body, or None when it is not the plain context reload."""
+    code = (line.partition('//')[0].strip() for line in lines)
+    # Source-PC maps need a nonempty host interval at the observer.
+    return ('nop',) if tuple(line for line in code if line) == FPSCR_OBSERVER else None
+
+
 def flag_rewrite_candidate(instruction):
     """Instructions whose templates merge preserved C/V into host flags."""
     from .sr_guest_flags import _LOGICAL, _MULTIPLY, _SHIFTS
@@ -185,3 +248,181 @@ def drop_stack_alignment(lines, guard):
             output.append(lines[at])
             at += 1
     return output, changed
+
+
+# A dropped write keeps one hot word: the G2 patch anchor of its PC.
+DEAD_WRITE_BODY = ('nop',)
+# Operand 0 is the only register written, completely; others are read.
+_FULL_WRITE_OPS = frozenset({
+    'mov', 'movz', 'movn', 'orr', 'orn', 'and', 'eor', 'eon', 'bic', 'add', 'sub', 'adds',
+    'subs', 'ands', 'neg', 'mvn', 'lsl', 'lsr', 'asr', 'ror', 'lslv', 'lsrv', 'asrv', 'rorv',
+    'mul', 'madd', 'msub', 'smaddl', 'umaddl', 'smsubl', 'umsubl', 'umulh', 'smulh',
+    'sdiv', 'udiv', 'ubfx', 'sbfx', 'ubfiz', 'sbfiz',
+    'sxtb', 'sxth', 'sxtw', 'uxtb', 'uxth', 'clz', 'rbit', 'rev', 'rev16', 'extr', 'csel',
+    'csinc', 'csinv', 'csneg', 'cset', 'csetm', 'fmov', 'umov', 'fcvtzs', 'fcvtzu', 'mrs',
+    'ldr', 'ldrb', 'ldrh', 'ldrsb', 'ldrsh', 'ldur'})
+# A dropped body may compute in private scratch: templates never carry it
+# across PCs before region lowering, which runs after this pass.
+_PURE_WRITE_OPS = (_FULL_WRITE_OPS - {'adds', 'subs', 'ands'}) | {'movk', 'bfi', 'bfxil'}
+_SCRATCH = frozenset(int(name[1:]) for name in get_sr_contract()['register_map']['integer_scratch'])
+_CONTROL_OPS = frozenset({'b', 'bl', 'blr', 'br', 'ret', 'cbz', 'cbnz', 'tbz', 'tbnz', 'brk',
+                          'svc', 'hvc', 'udf'})
+_DEAD_WRITE_REGISTERS = frozenset(f'r{index}' for index in (*range(13), 14))
+
+
+def _code(lines):
+    """Instruction ops of a body, or None if it has labels or control."""
+    ops = []
+    for line in lines:
+        op = parse_line(line)
+        if op.kind == 'empty':
+            continue
+        if op.kind == 'label' or op.op in _CONTROL_OPS or op.op.startswith('b.'):
+            return None
+        ops.append(op)
+    return ops
+
+
+def _mentions(text, number):
+    return any(kind in 'wx' and value == number for kind, value in numbered_registers(text))
+
+
+def _plain(result, decoded):
+    """No fault, trap, call or transfer can observe registers at this PC."""
+    return (result is not None and decoded is not None and decoded.control is None
+            and result.control_kind == 'fallthrough' and result.trap_code is None
+            and result.memory_effects == frozenset({'none'}))
+
+
+def _pure_write(result, decoded, lines):
+    """The one guest core register an unconditional PC writes and nothing else."""
+    if (not _plain(result, decoded) or decoded.conditional or len(result.writes) != 1
+            or not result.writes <= _DEAD_WRITE_REGISTERS):
+        return None
+    register = next(iter(result.writes))
+    number = int(GUEST_TO_HOST_W[register][1:])
+    ops = _code(lines)
+    if not ops:
+        return None
+    for op in ops:
+        destination = numbered_registers(op.operands[0]) if op.operands else ()
+        if (op.op not in _PURE_WRITE_OPS or len(destination) != 1
+                or destination[0][0] not in 'wx'
+                or destination[0][1] != number and destination[0][1] not in _SCRATCH):
+            return None
+    return register
+
+
+def _host_effect(ops, number):
+    """'kill' when the body fully writes host register `number` before any
+    mention of it; 'read' on any other mention; None when untouched."""
+    for op in ops:
+        if not op.operands:
+            continue
+        sources = ', '.join(op.operands[1:])
+        if (op.op in _FULL_WRITE_OPS and numbered_registers(op.operands[0]) in
+                ((('w', number),), (('x', number),)) and not _mentions(sources, number)):
+            return 'kill'
+        if _mentions(', '.join(op.operands), number):
+            return 'read'
+    return None
+
+
+def dead_guest_writes(rows, *, window=16, entries=()):
+    """Index -> last window index for PCs whose only effect is dead in host code.
+
+    rows[i] is (rva, size, result, decoded, lines) of an owned PC, else None.
+    A PC that only writes one guest core register is dead when the following
+    straight-line PCs fully overwrite that register before any host body
+    mentions it. Folded image constants read no register, so earlier steps
+    of a folded chain die. Nothing in the window can fault, call or transfer,
+    so no fault, event or return observes the stale register, and a path
+    entering mid-window reaches the overwrite unread as well. Async guest
+    handlers receive no ucontext. Each window has a single entry so patching
+    can redirect it to complete cold bodies. Later windows are decided first;
+    their dropped bodies are transparent.
+    """
+    rows = list(rows)
+    drops = {}
+    for start in range(len(rows) - 1, -1, -1):
+        row = rows[start]
+        register = row and _pure_write(row[2], row[3], row[4])
+        if register is None:
+            continue
+        number = int(GUEST_TO_HOST_W[register][1:])
+        end = row[0] + row[1]
+        for at in range(start + 1, min(len(rows), start + 1 + window)):
+            item = rows[at]
+            if item is None or item[0] in entries or item[0] != end or not _plain(item[2], item[3]):
+                break
+            ops = _code(item[4])
+            effect = 'read' if ops is None else _host_effect(ops, number)
+            if effect == 'kill' and not item[3].conditional:
+                drops[start] = at
+                rows[start] = (*row[:4], DEAD_WRITE_BODY)
+                break
+            if effect is not None:
+                break
+            end = item[0] + item[1]
+    return drops
+
+
+def lower_dead_write_windows(pcs, lowering, results, decoded, entries, *, routing_cost):
+    """Retire elided guest definitions through the existing patch guard.
+
+    Cold code keeps the original execution order. A thread already in a hot
+    window can finish it when the guard changes, and new arrivals execute the
+    cold code. Each cold PC can be patched without rewriting a definer's word
+    or taking ownership of another mod's patched instruction.
+    """
+    from collections import Counter
+    from dataclasses import replace
+    from .sr_engine_ir import patchable_region_guard, patchable_region_metadata
+    from .sr_range_optimizer import count_instructions
+
+    body = list(lowering.bodies)
+    rules = list(lowering.rules)
+    regions = dict(lowering.regions)
+    counts = Counter(lowering.counts)
+    rows = []
+    for i, pc in enumerate(pcs):
+        instruction = decoded.get(pc.rva)
+        # FP can trap even when its template reports no explicit memory
+        # access. A folded image load is already an immediate in this layout.
+        eligible = (pc.isa == 'A32' and i not in regions and i not in lowering.reentry
+                    and instruction is not None and not instruction.mnemonic.startswith('v')
+                    and _code(body[i]) is not None)
+        rows.append((pc.rva, pc.size, results.get(pc.rva), instruction, body[i]) if eligible else None)
+    drops = dead_guest_writes(rows, entries=entries)
+    windows = []
+    for first, last in sorted(drops.items()):
+        if windows and first <= windows[-1][1]:
+            windows[-1] = windows[-1][0], max(last, windows[-1][1])
+        else:
+            windows.append((first, last))
+    for first, last in windows:
+        members = range(first, last + 1)
+        removed = sum(count_instructions(body[i]) - 1 for i in members if i in drops)
+        saved = removed - 1 - routing_cost * len(members)
+        if saved <= 0:
+            continue
+        for i in members:
+            pc = pcs[i]
+            region = patchable_region_metadata(pc, pcs[first], pcs[last])
+            guard = patchable_region_guard(pc.rva) if i == first else ()
+            hot = DEAD_WRITE_BODY if i in drops else body[i]
+            if i == last:
+                onward = f'b .Lge_{pc.rva:08x}'
+                continuation = ()
+            else:
+                next_rva = pcs[i+1].rva
+                onward = f'b .Lsr_dead_write_fast_{next_rva:08x}'
+                continuation = (f'b sr_region_cold_{next_rva:08x}',)
+            body[i] = (*guard, f'.Lsr_dead_write_fast_{pc.rva:08x}:', *hot, onward,
+                       region['cold_symbol'] + ':', *body[i], *continuation)
+            regions[i] = region
+            rules[i] = (*rules[i], DEAD_WRITE_WINDOW, *((DEAD_WRITE_RULE,) if i in drops else ()))
+        counts['dead_guest_writes'] += sum(i in drops for i in members)
+        counts['dead_write_common_path_saved'] += saved
+        counts['dead_write_windows'] += 1
+    return replace(lowering, bodies=tuple(body), rules=tuple(rules), regions=regions, counts=dict(counts))

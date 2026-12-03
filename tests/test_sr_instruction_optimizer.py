@@ -52,6 +52,23 @@ class InstructionOptimizerTests(unittest.TestCase):
             before = ('and w0, w1, w2', middle, 'tst w0, w0', 'str x14, [x15]')
             self.assertNotIn('logical-result-test', optimize_instruction(before)[1])
 
+    def test_tested_commit_produces_into_destination_and_rejects_near_misses(self):
+        for producer in ('movz w4, #147', 'orr w4, w20, w19', 'lsl w4, w3, #3', 'add w4, w4, w3'):
+            for destination in ('w3', 'w20'):
+                before = (producer, 'tst w4, w4', f'mov {destination}, w4')
+                after, counts = optimize_instruction(before)
+                op, _, operands = producer.partition(' ')
+                self.assertEqual(after, (f'{op} {destination}, {operands.split(", ", 1)[1]}',
+                                         f'tst {destination}, {destination}'))
+                self.assertEqual(counts.get('tested-destination'), 1)
+        for before in (
+                ('movk w4, #1, lsl #16', 'tst w4, w4', 'mov w3, w4'),   # reads its destination
+                ('orr w4, w1, w2', 'tst w4, w4', 'mov w3, w4', 'str w4, [x15]'),  # still live
+                ('orr w19, w1, w2', 'tst w19, w19', 'mov w3, w19'),     # not a scratch
+                ('orr w4, w1, w2', 'tst w4, w1', 'mov w3, w4'),         # different test
+                ('orr w4, w1, w2', '.Ljoin:', 'tst w4, w4', 'mov w3, w4')):
+            self.assertNotIn('tested-destination', optimize_instruction(before)[1])
+
     def test_nzcv_forwarding_uses_value_identity_and_rejects_unknown_aliases_and_joins(self):
         for register in (4,12,14):
             original=(f'mrs x{register}, nzcv','add w0, w0, #1',f'msr nzcv, x{register}',
@@ -249,6 +266,39 @@ class InstructionExecutionTests(unittest.TestCase):
                 guest_pc=0x10000000,guest_instruction_size=4,pages=[page])[0]
                 for body in (original,lines)]
             self.assertEqual(values[0],values[1])
+
+    def test_tested_commit_matches_arm_with_carry_and_overflow_dead(self):
+        import unicorn
+        from unicorn import arm_const
+        # movs r3, #147 ; orrs r1, r1, r0 ; lsls r3, r2, #3 ; eors r2, r2, r1
+        words = (0xE3B03093, 0xE1911000, 0xE1B03182, 0xE0322001)
+        registers = [getattr(arm_const, f'UC_ARM_REG_R{i}') for i in range(13)]
+        registers += [arm_const.UC_ARM_REG_SP, arm_const.UC_ARM_REG_LR]
+        states = tuple(replace(deterministic_selftest_state(i), core=(value,)*15, nzcv=i)
+                       for i in range(16) for value in (0, 1, 0x80000000, 0xffffffff))
+        source = unicorn.Uc(unicorn.UC_ARCH_ARM, unicorn.UC_MODE_ARM)
+        source.mem_map(0x10000000, 4096)
+        fired = 0
+        for index, word in enumerate(words):
+            instance = TemplateInstance('A32', word.to_bytes(4, 'little'), None,
+                                        {'base_mnemonic': ('mov', 'orr', 'lsl', 'eor')[index]})
+            context = TemplateContext.create(index+1, guest_pc=0x10000000, guest_nzcv_live=0b1100)
+            baseline = emit_integer(instance, context)
+            lines, counts = optimize_instruction(baseline.lines)
+            fired += 'tested-destination' in counts
+            candidate = assemble_template(replace(baseline, lines=lines))
+            observed = self.executor.execute(candidate, states, guest_pc=0x10000000,
+                                             guest_instruction_size=4)
+            source.mem_write(0x10000000, word.to_bytes(4, 'little'))
+            source.ctl_remove_cache(0x10000000, 0x10000004)
+            for state, result in zip(states, observed):
+                source.reg_write(arm_const.UC_ARM_REG_CPSR, 0x10 | state.nzcv << 28)
+                for register, value in zip(registers, state.core):
+                    source.reg_write(register, value)
+                source.emu_start(0x10000000, 0x10000004, count=1)
+                self.assertEqual(result.core[:15], tuple(source.reg_read(r) for r in registers))
+                self.assertEqual(result.nzcv >> 2, source.reg_read(arm_const.UC_ARM_REG_CPSR) >> 30)
+        self.assertGreaterEqual(fired, 3)
 
     def test_integer_combinations_match_independent_arm_source(self):
         import unicorn

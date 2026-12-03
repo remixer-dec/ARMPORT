@@ -207,5 +207,53 @@ int main() {
     commit(0x1004,2);
     commit(0x1010,3);
     assert(host[404/4]==jump(404,468) && host[408/4]==nop && host[596/4]!=nop);
+#ifdef __aarch64__
+    // An elided definer in the hot path is present in the cold path. Patch
+    // first the kill or first the definer, as two unrelated mods might.
+    for (bool kill_first : {true, false}) {
+        for (unsigned i=0;i<1024;++i) host[i]=nop;
+        const uint32_t definer = 0xe3a01025;  // mov r1, #37
+        const uint32_t kill = 0xe3a0100d;     // mov r1, #13
+        const uint32_t read = 0xe1a00001;     // mov r0, r1
+        const uint32_t redefine = 0xe3a0104b; // mov r1, #75
+        std::memcpy(window+0x1004,&definer,4);
+        std::memcpy(window+0x1008,&kill,4);
+        host[276/4]=0x528001a1;  // mov w1, #13
+        host[280/4]=jump(280,404);
+        host[408/4]=host[468/4]=0xd65f03c0;  // ret
+        host[1536/4]=0x528004a1; // mov w1, #37
+        host[1540/4]=jump(1540,1568);
+        host[1568/4]=0x528001a1; // mov w1, #13
+        host[1572/4]=jump(1572,404);
+        const auto flush = [&] {
+            __builtin___clear_cache(reinterpret_cast<char*>(host), reinterpret_cast<char*>(host+1024));
+        };
+        flush();
+        assert(outlined_bind());
+        const auto window_entry = reinterpret_cast<uint32_t (*)(uint32_t)>(host+148/4);
+        assert(window_entry(9)==9);
+        const auto patch_word = [&](uint32_t pc, uint32_t before, uint32_t after, size_t count) {
+            assert(sr_mod_patch_resolve("game",pc,&before,&after,4,&plan)==MF_OK);
+            assert(plan.count==count);
+            for (size_t i=0;i<plan.count;++i) {
+                const auto& edit = plan.edits[i];
+                assert(!std::memcmp(edit.address,edit.expected_bytes,edit.byte_count));
+                std::memcpy(edit.address,edit.replacement_bytes,edit.byte_count);
+            }
+            flush();
+        };
+        if (kill_first) {
+            patch_word(0x1008,kill,read,3);
+            assert(window_entry(9)==37);
+            patch_word(0x1004,definer,redefine,2);
+        } else {
+            patch_word(0x1004,definer,redefine,3);
+            assert(window_entry(9)==9);
+            patch_word(0x1008,kill,read,2);
+        }
+        assert(window_entry(9)==75);
+        assert(host[148/4]==jump(148,1536) && host[276/4]==0x528001a1);
+    }
+#endif
     assert(!munmap(host,4096));
 }

@@ -11,12 +11,14 @@
 #include <link.h>
 #ifdef SR_MOD_EMBEDDED_RUNTIME
 #include "sr-runtime-provider.h"
+#include "sr_stock_audio_diagnostics.h"
 #endif
 
 namespace {
 sr_mod_library library{};
 char failure[256]{};
 bool attempted = false, ready = false, game_bound = false;
+bool audio_diagnostics = false;
 using BindMemory = int (*)(const sr_mod_memory_backend*, sr_mod_context_provider, sr_mod_guest_caller);
 using BindGame = int (*)(uintptr_t, sr_mod_entry_lookup);
 using BindHandles = int (*)(const sr_mod_handle_backend*);
@@ -126,9 +128,21 @@ Java_com_taleworlds_mbwarband_game_NativeCompatibility_bindGame(JNIEnv*, jobject
     if (!lookup || !bind || image.count != 1 || !image.base) return fail("game image contract", ENODEV);
     int error = bind(image.base, lookup);
     if (error) return fail("game address binding", error);
+#ifdef SR_MOD_EMBEDDED_RUNTIME
+    if (audio_diagnostics) sr_stock_audio_diagnostics::install();
+#endif
     game_bound = true;
     __android_log_print(ANDROID_LOG_INFO, "SR-ModHost", "game_binding=READY");
     return JNI_TRUE;
+}
+extern "C" JNIEXPORT void JNICALL
+Java_com_taleworlds_mbwarband_game_NativeCompatibility_enableAudioDiagnostics(JNIEnv*, jobject) {
+    if (!ready || game_bound) return;
+    audio_diagnostics = true;
+#ifdef SR_MOD_EMBEDDED_RUNTIME
+    sr_log_set_level(SR_LOG_INFO);
+    __android_log_print(ANDROID_LOG_INFO, "StockAudio", "OpenSL setup logging enabled; FMOD probes pending game binding");
+#endif
 }
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_taleworlds_mbwarband_game_NativeCompatibility_lastError(JNIEnv* environment, jobject) {

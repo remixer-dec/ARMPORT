@@ -47,6 +47,11 @@ class EmissionOptions:
             raise InputError(
                 "SR_GUEST_OPT: flag-liveness and a declared flag boundary go together"
             )
+        for name in ("fpscr-flag-liveness", "register-liveness"):
+            # Both combine with the APSR facts (dead flags across a compare,
+            # dead NZCV after a call) and use the same AAPCS boundary.
+            if name in rewrites and self.guest_flag_boundary != "aapcs":
+                raise InputError(f"SR_GUEST_OPT: {name} needs AAPCS flag-liveness")
         if (
             self.guest_flag_boundary is not None
             and self.guest_flag_boundary not in BOUNDARIES

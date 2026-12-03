@@ -51,11 +51,9 @@ def main() -> int:
     parser.add_argument("--baseline-census", type=Path, action="append", help="preserve the frozen qualification IDs and seeds")
     parser.add_argument("--control-baseline-census", type=Path, action="append",
                         help="A8-specific frozen ordering, matching its campaign")
-    parser.add_argument("--campaign", type=_binding, action="append", required=True)
-    parser.add_argument("--source", type=_binding, action="append", required=True)
-    parser.add_argument("--packets", type=_binding, action="append", required=True)
-    parser.add_argument("--ownership", type=_binding, action="append", required=True)
-    parser.add_argument("--exact-pcs", type=_binding, action="append", required=True)
+    publication_bindings = ("campaign", "source", "packets", "ownership", "exact-pcs")
+    for name in publication_bindings:
+        parser.add_argument(f"--{name}", type=_binding, action="append")
     parser.add_argument("--p3-ir", type=Path, action="append", default=[])
     parser.add_argument(
         "--link-base", type=_link_base, action="append", default=[], metavar="LIB=ADDR",
@@ -79,6 +77,11 @@ def main() -> int:
         "--remote-progress", action=argparse.BooleanOptionalAction, default=True,
     )
     args = parser.parse_args()
+    if not args.bindings_precheck:
+        missing = [f"--{name}" for name in publication_bindings
+                   if not getattr(args, name.replace("-", "_"))]
+        if missing:
+            parser.error("the following arguments are required: " + ", ".join(missing))
     reporter = ProgressReporter(
         script_name="sr-f-tier-publish", server=args.progress_server,
     ) if args.remote_progress else None

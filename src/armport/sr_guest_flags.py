@@ -16,6 +16,9 @@ return flags through direct calls keep them under either contract.
 Register calls also keep incoming flags exact: an invalid destination can
 fault before reaching a public interface. Their return edge still follows
 the declared public-interface contract.
+Opaque noreturn boundaries capture the incoming state as the terminal
+observation, so all tracked bits are live at those transfers and at a
+terminal primary entry reached through overlapping code.
 
 A flag is live at a PC when some path from there reads it before an
 unconditional writer. Unknown instructions read every flag and write none.
@@ -32,6 +35,7 @@ from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 
 from .sr_decode import Imm, Reg, Shifted, SysReg, UnsupportedEncoding
+from .extract_decode import known_noreturn_call
 from .sr_template_core import TemplateInstance
 from .sr_templates_ctl import ControlUnsupported, decode_instance
 
@@ -134,6 +138,51 @@ def flag_effects(instruction):
     if mnemonic in _MULTIPLY:
         return reads, N | Z
     return reads, 0
+
+
+# FPSCR.NZCV (VFP condition flags). AAPCS (5.1.2.3) leaves them undefined
+# across public interfaces, as it does APSR.NZCV, so the same solver and
+# summaries apply with these effects. VMRS is the only reader: APSR_nzcv,
+# a full FPSCR copy, or any other VMRS. An unconditional VCMP/VCMPE or VMSR
+# FPSCR overwrites all four bits. Every other modelled instruction leaves
+# them alone; unknown instructions and SVC read them.
+FPSCR_CONTRACT = 'aapcs-fpscr-flag-liveness-v1'
+
+
+def fpscr_flag_effects(instruction):
+    """Return (reads, writes) of FPSCR.NZCV for one instruction."""
+    if instruction is None or instruction.unpredictable is not None:
+        return ALL, 0
+    mnemonic = instruction.mnemonic
+    if mnemonic == 'vmrs':
+        return ALL, 0
+    if mnemonic in {'vcmp', 'vcmpe'}:
+        return 0, (0 if instruction.conditional else ALL)
+    if mnemonic == 'vmsr':
+        writes = instruction.operands[:1] == (SysReg('fpscr'),) and not instruction.conditional
+        return 0, (ALL if writes else 0)
+    if mnemonic == 'mrs' or mnemonic in _FLAG_FREE and mnemonic != 'svc':
+        return 0, 0
+    return ALL, 0
+
+
+@dataclass(frozen=True)
+class LivenessDomain:
+    """One backward liveness problem over the shared control-flow graph.
+
+    ``effects`` gives (reads, writes) per instruction, ``all`` every tracked
+    bit. Under the AAPCS boundary a public callee reads ``public_reads`` on
+    entry and an unknown caller reads ``return_reads`` after a return or a
+    public tail call. Calls overwrite every tracked bit.
+    """
+    effects: object
+    all: int = ALL
+    public_reads: int = 0
+    return_reads: int = 0
+
+
+APSR_DOMAIN = LivenessDomain(flag_effects)
+FPSCR_DOMAIN = LivenessDomain(fpscr_flag_effects)
 
 
 @dataclass
@@ -344,6 +393,7 @@ class _PreparedGraph:
     flag_result_calls: frozenset
     entry_reads: tuple       # (pc index, callee/tail entry rva)
     own_return_reads: frozenset
+    domain: LivenessDomain = APSR_DOMAIN
 
 
 @dataclass(frozen=True)
@@ -353,9 +403,15 @@ class PreparedFlagLibrary:
     graphs: dict
 
 
-def _prepare_graph(function, resolver, decoded, local_subroutines):
+def _observed_terminal_transfer(resolver, target):
+    return (target in getattr(resolver, 'noreturn_entries', ())
+            or known_noreturn_call(resolver.plt.get(target)))
+
+
+def _prepare_graph(function, resolver, decoded, local_subroutines, domain=APSR_DOMAIN):
     """Build control-flow and static flag effects once per function."""
     image_base = resolver.library.image_base
+    every = domain.all
     pcs = function.pcs
     index = {pc.rva: i for i, pc in enumerate(pcs)}
     base_gen = []
@@ -368,9 +424,14 @@ def _prepare_graph(function, resolver, decoded, local_subroutines):
     flag_result_calls = set()
     entry_reads = []
     own_return_reads = set()
+    terminal_entries = getattr(resolver, 'noreturn_entries', ())
 
     for i, (pc, instruction) in enumerate(zip(pcs, decoded)):
-        reads, writes = flag_effects(instruction)
+        reads, writes = domain.effects(instruction)
+        if pc.rva in terminal_entries and pc.rva != function.entries[0][0]:
+            # The runner can intercept a separate primary inside this body
+            # even when the predecessor is a local branch or fallthrough.
+            reads |= every
         following = index.get(pc.rva + pc.size)
         nexts = [following] if following is not None else []
         control = instruction.control if instruction is not None else None
@@ -392,32 +453,34 @@ def _prepare_graph(function, resolver, decoded, local_subroutines):
                     # A computed destination may fault on instruction fetch
                     # before any public callee is entered. The unknown fault
                     # PC has no dead-flag proof, so preserve every input flag.
-                    reads |= ALL
+                    reads |= every
                 if resolver.plt.get(target) in RTABI_FLAG_HELPERS:
                     flag_result_calls.add(i)
             elif target in local_subroutines:
-                reads |= ALL
+                reads |= every
             else:
                 entry_reads.append((i, target))
                 direct_calls[i] = target
+            if _observed_terminal_transfer(resolver, target):
+                reads |= every
             base_gen.append(reads)
-            kill.append(0 if conditional else ALL)
+            kill.append(0 if conditional else every)
             successors.append(tuple(nexts))
             continue
 
         local = []
-        static_exit_reads = ALL
+        static_exit_reads = every
         if target is not None:
             if target in index:
                 local = [index[target]]
                 static_exit_reads = 0
             elif target in resolver.plt:
-                static_exit_reads = 0
+                static_exit_reads = every if _observed_terminal_transfer(resolver, target) else 0
                 own_return_reads.add(i)
                 exits.add(i)
             elif (function.tail_edges.get(pc.rva) == 'function_entry'
                     and target in resolver.entries):
-                static_exit_reads = 0
+                static_exit_reads = every if _observed_terminal_transfer(resolver, target) else 0
                 entry_reads.append((i, target))
                 own_return_reads.add(i)
                 tail_returns.add(target)
@@ -425,29 +488,26 @@ def _prepare_graph(function, resolver, decoded, local_subroutines):
         elif pc.rva in function.jump_tables:
             local = [index[t] for t in function.jump_tables[pc.rva] if t in index]
             static_exit_reads = (
-                0 if len(local) == len(set(function.jump_tables[pc.rva])) else ALL)
+                0 if len(local) == len(set(function.jump_tables[pc.rva])) else every)
         elif pc.rva in function.returns and not local_subroutines:
             static_exit_reads = 0
             own_return_reads.add(i)
             exits.add(i)
 
         base_gen.append(reads | static_exit_reads)
-        if conditional:
-            kill.append(0)
-            successors.append(tuple([*local, *nexts]))
-        else:
-            kill.append(ALL)
-            successors.append(tuple(local))
+        # A transfer writes no flags: its local targets receive them intact.
+        kill.append(0)
+        successors.append(tuple([*local, *nexts]) if conditional else tuple(local))
 
     return _PreparedGraph(
         tuple(base_gen), tuple(kill), tuple(successors), direct_calls,
         frozenset(public_calls), frozenset(exits), frozenset(tail_returns),
         frozenset(flag_result_calls), tuple(entry_reads),
-        frozenset(own_return_reads))
+        frozenset(own_return_reads), domain)
 
 
 def prepare_library_flag_analysis(functions, resolver, decoded, *,
-                                  local_subroutines_of=lambda f: ()):
+                                  local_subroutines_of=lambda f: (), domain=APSR_DOMAIN):
     """Build summary-independent NZCV facts once for the whole pipeline."""
     by_ordinal = {function.ordinal: function for function in functions}
     if len(by_ordinal) != len(functions):
@@ -461,7 +521,8 @@ def prepare_library_flag_analysis(functions, resolver, decoded, *,
     }
     graphs = {
         ordinal: _prepare_graph(
-            by_ordinal[ordinal], resolver, decoded[ordinal], local_subroutines[ordinal])
+            by_ordinal[ordinal], resolver, decoded[ordinal], local_subroutines[ordinal],
+            domain)
         for ordinal in ordinals
     }
     return PreparedFlagLibrary(local_subroutines, graphs)
@@ -472,12 +533,13 @@ def _materialize_graph(function, summaries, prepared, boundary):
     if boundary not in BOUNDARIES:
         raise ValueError(f'unknown guest flag boundary {boundary!r}')
     gen = list(prepared.base_gen)
+    domain = prepared.domain
     if boundary == 'conservative':
-        public = ALL
-        own_return = ALL
+        public = domain.all
+        own_return = domain.all
     else:
-        public = 0
-        own_return = summaries.return_live.get(function.ordinal, 0)
+        public = domain.public_reads
+        own_return = summaries.return_live.get(function.ordinal, 0) | domain.return_reads
     if public:
         for i in prepared.public_calls:
             gen[i] |= public
@@ -511,8 +573,11 @@ def _graph_reference(function, resolver, summaries, decoded, local_subroutines, 
         public, own_return = 0, summaries.return_live.get(function.ordinal, 0)
     graph = _Graph([], [], [], {}, set(), set(), set(), set())
     gen, kill, successors = graph.gen, graph.kill, graph.successors
+    terminal_entries = getattr(resolver, 'noreturn_entries', ())
     for i, (pc, instruction) in enumerate(zip(pcs, decoded)):
         reads, writes = flag_effects(instruction)
+        if pc.rva in terminal_entries and pc.rva != function.entries[0][0]:
+            reads |= ALL
         following = index.get(pc.rva + pc.size)
         nexts = [following] if following is not None else []
         control = instruction.control if instruction is not None else None
@@ -535,6 +600,8 @@ def _graph_reference(function, resolver, summaries, decoded, local_subroutines, 
             else:
                 exit_reads = summaries.entry_live.get(target, 0)
                 graph.direct_calls[i] = target
+            if _observed_terminal_transfer(resolver, target):
+                exit_reads |= ALL
             gen.append(reads | exit_reads)
             kill.append(0 if conditional else ALL)
             successors.append(nexts)
@@ -547,10 +614,14 @@ def _graph_reference(function, resolver, summaries, decoded, local_subroutines, 
                 exit_reads = 0
             elif target in resolver.plt:
                 exit_reads = own_return
+                if _observed_terminal_transfer(resolver, target):
+                    exit_reads |= ALL
                 graph.exits.add(i)
             elif (function.tail_edges.get(pc.rva) == 'function_entry'
                     and target in resolver.entries):
                 exit_reads = summaries.entry_live.get(target, 0) | own_return
+                if _observed_terminal_transfer(resolver, target):
+                    exit_reads |= ALL
                 graph.tail_returns.add(target)
                 graph.exits.add(i)
         elif pc.rva in function.jump_tables:
@@ -560,12 +631,8 @@ def _graph_reference(function, resolver, summaries, decoded, local_subroutines, 
             exit_reads = own_return
             graph.exits.add(i)
         gen.append(reads | exit_reads)
-        if conditional:
-            kill.append(0)
-            successors.append([*local, *nexts])
-        else:
-            kill.append(ALL)
-            successors.append(local)
+        kill.append(0)
+        successors.append([*local, *nexts] if conditional else local)
     return graph
 
 
@@ -596,12 +663,12 @@ def _backward(gen, kill, successors):
 
 
 def analyze_function(function, resolver, summaries, *, decoded=None, local_subroutines=(),
-                     boundary='aapcs', prepared=None):
+                     boundary='aapcs', prepared=None, domain=APSR_DOMAIN):
     """Backward NZCV liveness over one function's decoded edges."""
     if prepared is None:
         if decoded is None:
             decoded = [_decode(pc, resolver.library.image_base) for pc in function.pcs]
-        prepared = _prepare_graph(function, resolver, decoded, local_subroutines)
+        prepared = _prepare_graph(function, resolver, decoded, local_subroutines, domain)
     graph = _materialize_graph(function, summaries, prepared, boundary)
     live_in, live_out = _backward(graph.gen, graph.kill, graph.successors)
     # A call's continuation needs are the callee's return obligation. The

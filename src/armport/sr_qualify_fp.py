@@ -568,6 +568,8 @@ def _fp_memory_vector_profile(
         if operands is None:
             return None
         _, memory, _ = operands
+        if memory.base == 15:
+            return None  # _case_pages maps the literal at its source address.
         return SrMemoryVectorProfile(memory.base, minimum_alignment=4)
     decoded = _decode(instance, context)
     if decoded is None or decoded.mnemonic not in FP_MEMORY_MNEMONICS:

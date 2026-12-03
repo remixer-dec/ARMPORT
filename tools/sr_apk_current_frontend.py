@@ -24,6 +24,7 @@ from sr_mod_object_build import STARTER, remote
 
 PROJECT = '/workspace/android-mod-starter-arm64'
 APK = '/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug/mbwarband-arm64-debug.apk'
+OPENXR_LOADER = 'src/app/src/main/cpp/third_party/openxr/lib/arm64-v8a/libopenxr_loader.so'
 # Complete frontend roots, including absent roots: a removed source directory
 # must not silently survive in the persistent builder checkout.
 ROOTS = (
@@ -35,7 +36,7 @@ ROOTS = (
     'webview/build-single.sh', 'webview/vue-project',
     'tools/check-arm64-runtime.sh',
     'src/app/src/main/assets/module-edits',
-    'src/app/src/main/assets/ai',
+    'src/app/src/main/assets/ai', OPENXR_LOADER,
 )
 # Vite rebuilds these outputs from the declared Vue/TypeScript inputs. The
 # generated packaged page is checked separately against the APK's exact bytes.

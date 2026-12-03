@@ -5,6 +5,7 @@ qualification snapshots can reconstruct guest lanes from v16-v31. Regions
 with mixed-width aliases or excessive register pressure use ordinary lowering.
 """
 from .sr_engine_ir import _overlap
+from .sr_engine_values import materialize_constant
 
 
 def _constant(register, value):
@@ -17,24 +18,30 @@ def _constant(register, value):
 
 
 def lane_layout(homes, *, written_homes=None, preserve_status=False):
-    """Publish a fixed, nonoverlapping subset of architectural low lanes."""
+    """Allocate fixed low lanes and publish the ones stale in guest homes."""
     if len(homes) > 16 or any(_overlap(home, other)
             for i, home in enumerate(homes) for other in homes[i+1:]):
         return None
-    assignment = {home: 16+index for index, home in enumerate(homes)}
+    written = set(homes) if written_homes is None else written_homes
+    ordered = sorted(homes, key=lambda home: home not in written)
+    assignment = {home: 16+index for index, home in enumerate(ordered)}
     descriptors = [127]*16
     prologue, epilogue = [], []
     for home, register in assignment.items():
         vector, kind, lane = home
-        descriptors[register-16] = vector*(4 if kind == 's' else 2)+lane+(0 if kind == 's' else 64)
         prologue.append(f'mov {kind}{register}, v{vector}.{kind}[{lane}]')
-        if written_homes is None or home in written_homes:
+        if home in written:
+            descriptors[register-16] = vector*(4 if kind == 's' else 2)+lane+(0 if kind == 's' else 64)
             epilogue.append(f'mov v{vector}.{kind}[{lane}], v{register}.{kind}[0]')
+    if not epilogue:
+        if not preserve_status:
+            prologue.extend(('mov w11, #1', 'str w11, [x15, #12]'))
+        return assignment, tuple(prologue), ()
     lo = sum(code << (7*i) for i, code in enumerate(descriptors[:8]))
     hi = sum(code << (7*i) for i, code in enumerate(descriptors[8:]))
     marker = (('ldr w11, [x15, #12]', 'orr w11, w11, #2') if preserve_status
               else ('mov w11, #3',))
-    prologue.extend((*_constant('x14', lo), *_constant('x17', hi),
+    prologue.extend((*materialize_constant(64, lo, 'x14'), *materialize_constant(64, hi, 'x17'),
                      *marker, 'str w11, [x15, #12]'))
     return assignment, tuple(prologue), tuple(epilogue)
 

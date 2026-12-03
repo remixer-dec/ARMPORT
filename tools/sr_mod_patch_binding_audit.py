@@ -21,6 +21,7 @@ import tempfile
 from elftools.elf.elffile import ELFFile
 
 from armport.progress_reporting import ProgressReporter
+from armport.sr_engine_remat import recipe_destination
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,25 +52,67 @@ def embedded_map(path):
     return embedded_block(path, 'sr_product_code_map')
 
 
-def decode_map(blob):
+def decode_map(blob, *, include_reentry=False):
+    if len(blob) < 24:
+        raise ValueError('TRUNCATED_SRCM')
     magic, version, run_count, length_count, long_count, owners = struct.unpack_from('<6I', blob)
-    if magic != 0x4d435253 or version not in (1, 2, 3, 4, 5):
+    if magic != 0x4d435253 or not 1 <= version <= 7:
         raise ValueError('SUPPORTED_SRCM_REQUIRED')
-    header = 32 if version >= 2 else 24
+    header = 40 if version >= 6 else 32 if version >= 2 else 24
+    if len(blob) < header:
+        raise ValueError('TRUNCATED_SRCM')
     thumb_count, cold_count = struct.unpack_from('<2I', blob, 24) if version >= 2 else (0, 0)
+    entry_count, recipe_words = struct.unpack_from('<2I', blob, 32) if version >= 6 else (0, 0)
     lengths_start = header + 20 * run_count
     lengths_end = lengths_start + ((length_count + 3) & ~3)
     longs_end = lengths_end + 8 * long_count
     cold_start = longs_end + 8 * thumb_count
     cold_width = 20 if version >= 4 else 16 if version == 3 else 8
-    if cold_start + cold_width * cold_count != len(blob):
+    cold_end = cold_start + cold_width * cold_count
+    recipes_start = cold_end + 12 * entry_count
+    if (recipes_start + 4 * recipe_words != len(blob) or recipe_words % 3
+            or (version >= 6 and not entry_count)):
         raise ValueError('TRUNCATED_SRCM')
     runs = tuple(struct.iter_unpack('<5I', blob[header:lengths_start]))
     lengths = blob[lengths_start:lengths_start + length_count]
     longs = dict(struct.iter_unpack('<2I', blob[lengths_end:longs_end]))
     cold = tuple(struct.iter_unpack('<5I' if version >= 4 else '<4I' if version == 3 else '<2I',
-                                   blob[cold_start:cold_start + cold_width * cold_count]))
-    return version, runs, lengths, longs, cold
+                                   blob[cold_start:cold_end]))
+    reentry = (_validate_reentry(blob, cold_end, recipes_start, runs, cold, shared=version >= 7)
+               if version >= 6 else ())
+    decoded = version, runs, lengths, longs, cold
+    return (*decoded, reentry) if include_reentry else decoded
+
+
+def _validate_reentry(blob, entries_start, recipes_start, runs, cold, *, shared):
+    starts = [run[0] for run in runs]
+    cold_guests = {item[0] for item in cold}
+    entries = tuple(struct.iter_unpack('<3I', blob[entries_start:recipes_start]))
+    recipe_count = (len(blob) - recipes_start) // 12
+    previous, cursor, slices = -1, 0, {}
+    for guest, first, count in entries:
+        at = bisect_right(starts, guest) - 1
+        if (guest <= previous or guest % 4 or guest in cold_guests or at < 0
+                or (guest - starts[at]) % 4 or (guest - starts[at]) // 4 >= runs[at][1]
+                or first + count > recipe_count or (shared and not count)):
+            raise ValueError('INVALID_SRCM_REENTRY')
+        previous = guest
+        if shared and first < cursor and slices.get(first) == count:
+            continue
+        if first != cursor:
+            raise ValueError('INVALID_SRCM_REENTRY')
+        destination = -1
+        for at in range(first, first + count):
+            next_destination = recipe_destination(*struct.unpack_from('<3I', blob, recipes_start + 12 * at))
+            if next_destination <= destination:
+                raise ValueError('INVALID_SRCM_REENTRY_ORDER')
+            destination = next_destination
+        if shared:
+            slices[first] = count
+        cursor = first + count
+    if cursor != recipe_count:
+        raise ValueError('UNCLAIMED_SRCM_RECIPES')
+    return entries
 
 
 def linked_loads(path):
@@ -257,19 +300,23 @@ uintptr_t sr_mod_compat_import_host(uint32_t) { return 0; }
         native.audit_bind.restype = ctypes.c_int
         accepted = native.audit_bind(blob, len(blob), ctypes.addressof(image), int(base[1], 16),
                                      guests, hosts, len(entries))
-        # Preselect a small deterministic spread of nonterminal cold PCs.
+        # Preselect a small deterministic spread of nonterminal cold PCs and
+        # patch sites whose islands resume at a member with live scratch.
         # These are structural patch transactions, not source mod execution.
-        version, runs, _, _, cold = decode_map(blob)
-        candidates = []
+        version, runs, _, _, cold, reentry = decode_map(blob, include_reentry=True)
         starts = [r[0] for r in runs]
-        for item in cold:
-            guest = item[0]
-            at = bisect_right(starts, guest)-1
-            nxt = bisect_right(starts, guest+4)-1
-            if (at >= 0 and nxt >= 0 and runs[at][4] == runs[nxt][4]
-                    and guest+4 < runs[nxt][0]+4*runs[nxt][1]):
-                candidates.append(guest)
-        selected = sorted(set(candidates[i*(len(candidates)-1)//7] for i in range(8))) if candidates else []
+        def spread(candidates):
+            valid = []
+            for guest in candidates:
+                at = bisect_right(starts, guest) - 1
+                nxt = bisect_right(starts, guest+4) - 1
+                if (at >= 0 and nxt >= 0 and runs[at][4] == runs[nxt][4]
+                        and guest < runs[at][0] + 4*runs[at][1]
+                        and guest+4 < runs[nxt][0] + 4*runs[nxt][1]):
+                    valid.append(guest)
+            return {valid[i*(len(valid)-1)//7] for i in range(8)} if valid else set()
+        selected = sorted(spread(guest for guest, *_ in cold)
+                          | spread(guest-4 for guest, _, count in reentry if count and guest >= 4))
         patches = 'NOT_APPLICABLE'
         if accepted and selected and version >= 3:
             native.audit_patches.argtypes = [ctypes.c_void_p, ctypes.c_size_t]

@@ -66,7 +66,8 @@ from elftools.elf.sections import SymbolTableSection
 
 from .errors import InputError, ToolchainError
 from .sr_emission_options import EmissionOptions
-from .sr_engine_labels import relax_cold_conditional_branches
+from .sr_engine_labels import CONDITIONAL_BRANCH_REACH, relax_cold_conditional_branches
+from .sr_engine_outline import size_bound
 from .sr_emission_batch import BatchObject, batch_source
 from .sr_emission_object import emission_object_map
 from .sr_compact_index import (
@@ -81,10 +82,13 @@ from .sr_contract import GUEST_INDEX_TO_HOST_W, get_sr_contract, validate_sr_con
 from .sr_decode import Decoded, UnsupportedEncoding, decode
 from .sr_fp_liveness import FP_STATUS_LIVENESS_RULES
 from .sr_guest_flags import flag_effects
-from .sr_guest_optimizations import (CONSTANT_RULE, FLAG_RULE, FP_UNOBSERVED_RULE, STACK_RULE,
-                                     drop_dead_flag_save, drop_stack_alignment,
-                                     flag_rewrite_candidate, stack_word_aligned,
-                                     strip_fp_status)
+from .sr_guest_optimizations import (COMPARE_FORWARD_RULE, CONSTANT_RULE, DEAD_WRITE_RULE,
+                                     FLAG_RULE,
+                                     FP_UNOBSERVED_RULE, FPSCR_FLAG_RULE, HOST_STATE_DEFINER,
+                                     HOST_STATE_RELIED_IN, STACK_RULE, drop_dead_flag_save,
+                                     drop_stack_alignment, flag_rewrite_candidate,
+                                     forward_compare, forwarded_observer,
+                                     stack_word_aligned, strip_fp_status)
 
 from .sr_eh import analyze_exception_tables, bind_landing_pads, pad_records
 from .sr_forms import _CONDITION_NAMES, _next_it_state
@@ -306,6 +310,7 @@ class _Function:
     terminal_indirect: dict[int, str] = field(default_factory=dict)
     # SR-C4 landing pads: rva -> "lsda" | "setjmp".
     catch_pads: dict[int, str] = field(default_factory=dict)
+    terminal_boundary: bool = False
 
     @property
     def catch_owner(self) -> bool:
@@ -333,6 +338,8 @@ def _init_load_packet_worker(sections, packet_path):
 
 def _decode_packet_rows(rows, context):
     """Decode independent packet rows against one immutable ELF snapshot."""
+    from .extract_decode import proved_noreturn_function
+
     if context is None:
         raise InputError('SR_LOAD_WORKERS: packet worker context is unavailable')
     sections, packet_path = context
@@ -399,6 +406,7 @@ def _decode_packet_rows(rows, context):
             entries=entries,
         )
         exits = evidence["control_exit_summary"]
+        function.terminal_boundary = proved_noreturn_function(exits)
         function.returns = {start + int(value) for value in exits["return_instruction_offsets"]}
         function.returns |= {
             start + int(item["instruction_offset"]) for item in evidence.get("stack_returns", ())
@@ -472,6 +480,7 @@ def load_library_functions(
 
     ``progress`` receives the number of packets read, every 256 packets.
     """
+    from .extract_decode import known_noreturn_call
 
     with library.source.open("rb") as handle:
         elf = ELFFile(handle)
@@ -482,6 +491,17 @@ def load_library_functions(
         executable_sections = {index for index, section in enumerate(elf.iter_sections())
                                if int(section['sh_flags']) & 4}
         plt = collect_plt_symbols(elf, RelocationSection, SymbolTableSection)
+        terminal_abi_entries = set()
+        for name in ('.dynsym', '.symtab'):
+            table = elf.get_section_by_name(name)
+            if table is None:
+                continue
+            for symbol in table.iter_symbols():
+                if (symbol['st_shndx'] in executable_sections
+                        and symbol['st_info']['type'] == 'STT_FUNC'
+                        and known_noreturn_call(symbol.name)):
+                    value = symbol['st_value']
+                    terminal_abi_entries.add((value & ~1, 'thumb' if value & 1 else 'arm'))
     if type(workers) is not int or not 1 <= workers <= 64:
         raise InputError('SR_LOAD_WORKERS: worker count must be 1..64')
     functions: list[_Function | None] = []
@@ -567,6 +587,11 @@ def load_library_functions(
     functions = list(functions)
     if any(function is None for function in functions):
         raise InputError('SR_LOAD_WORKERS: incomplete packet result set')
+    # A prelink relocation can bind a terminal ABI symbol directly to code.
+    # Match the ELF address and ISA, since the packet may use another alias.
+    for function in functions:
+        if function.entries[0][:2] in terminal_abi_entries:
+            function.terminal_boundary = True
     noncode_ranges = [value for rows in noncode_by_ordinal for value in rows]
     shared = _shared_tail_ranges(library, sections)
     from .sr_call_idioms import bind_source_indirect_calls, reject_source_call_entry_joins
@@ -675,9 +700,12 @@ class _Resolver:
     continuations: dict[int, set[int]] = field(default_factory=lambda: defaultdict(set))
     functions_by_ordinal: dict[int, _Function] = field(default_factory=dict)
     private_frame_owners: set[int] = field(default_factory=set)
+    noreturn_entries: frozenset[int] = frozenset()
 
     def build(self) -> None:
         self.functions_by_ordinal = {function.ordinal: function for function in self.functions}
+        self.noreturn_entries = frozenset(
+            function.entries[0][0] for function in self.functions if function.terminal_boundary)
         for function in self.functions:
             for pc in function.pcs:
                 self.owners.setdefault(pc.rva, []).append(function.ordinal)
@@ -918,10 +946,19 @@ class _FunctionEmitter:
         # Per-function source facts from the library pre-pass (sr_guest_flags).
         facts = (guest_facts or {}).get('functions', {}).get(function.ordinal)
         self.flag_live = facts['flags'] if facts is not None else None
+        self.fpscr_live = facts.get('fpscr_flags') if facts is not None else None
+        self.register_live = facts.get('registers') if facts is not None else None
+        self.compare_pairs, self.forwarded, self.fpscr_relied = {}, set(), frozenset()
         self.image_words = (guest_facts or {}).get('image_words')
+        self.patch_safe_image_constants = bool((guest_facts or {}).get('patch_safe_image_constants'))
+        self.dead_writes = bool((guest_facts or {}).get('dead_writes'))
+        self.reentrant_regions = bool((guest_facts or {}).get('reentrant_regions'))
+        self.pair_block_transfers = bool((guest_facts or {}).get('pair_block_transfers'))
         if any(start <= pc.rva < start+size for start, size in resolver.library.patchable_spans
                for pc in function.pcs):
             self.image_words = None
+            self.dead_writes = False
+            self.reentrant_regions = False
         # T7: AAPCS word-aligned SP (opt-in, qualified at function level).
         self.stack_alignment = bool((guest_facts or {}).get('stack_alignment'))
         self.folds, self.relied = {}, None
@@ -969,6 +1006,23 @@ class _FunctionEmitter:
         self,
         progress_callback: Callable[[int, int], object] | None = None,
     ) -> _Emitted:
+        if not self.long_branches:
+            return self._emit_once(progress_callback)
+        # Large owners first use direct local branches. They are kept only
+        # when the function's code bound fits the conditional-branch range;
+        # otherwise the whole owner is re-emitted in the long form.
+        self.long_branches = False
+        emitted = self._emit_once(progress_callback)
+        if emitted.records and all(record.get('branch_form') == 'short' for record in emitted.records):
+            return emitted
+        self.long_branches = True
+        self.trailer, self.counters = [], Counter()
+        return self._emit_once(progress_callback)
+
+    def _emit_once(
+        self,
+        progress_callback: Callable[[int, int], object] | None = None,
+    ) -> _Emitted:
         resolver = self.resolver
         function = self.function
         require_compatible_private_continuations(resolver,function)
@@ -987,9 +1041,12 @@ class _FunctionEmitter:
             if rva not in self.labels:
                 raise InputError(f"SR_EMIT_ENTRY: entry 0x{rva:x} is not an instruction PC")
             name = entry_symbol(resolver.guest(rva))
+            # The final stub falls through when its target is the first body
+            # PC. The hook-owned entry NOP and frame words stay unchanged.
+            falls_through = index == len(stub_entries) - 1 and rva == function.pcs[0].rva
             lines += [f".globl {name}", f".type {name}, %function", f"{name}:", *FRAME_LINES,
                       *(("str w27, [x29, #20]",) if uses_private_call_frame(resolver, function) else ()),
-                      *catch_lines, f"b .Lg_{rva:08x}"]
+                      *catch_lines, *(() if falls_through else (f"b .Lg_{rva:08x}",))]
             if index:
                 lines.append(f".size {name}, .-{name}")
         records: list[dict[str, Any]] = []
@@ -1007,6 +1064,11 @@ class _FunctionEmitter:
             self.folds, relied_in, relied_out = fold_function(
                 function, resolver, self.image_words, entries=roots)
             self.relied = (relied_in, relied_out)
+        self.compare_pairs, self.forwarded = self._compare_pairs(continuation), set()
+        # A dropped FPSCR.NZCV store leaves the context image stale where
+        # liveness proves it unread. New patch edges must not reach a reader.
+        self.fpscr_relied = (frozenset(i for i, mask in enumerate(self.fpscr_live[0]) if mask)
+                             if any(self.compare_pairs.values()) else frozenset())
         for completed, pc in enumerate(pcs, 1):
             pc_bodies.append(self.emit_pc(pc, resolver.guest(pc.rva), index=completed - 1))
             if progress_callback is not None and _progress_due(completed, len(pcs)):
@@ -1032,13 +1094,17 @@ class _FunctionEmitter:
                 allocation_entries=allocation_entries,
                 version=self.engine_lowering_version, decoded=self.engine_decoded,
                 intrinsic_contracts=self.engine_intrinsic_contracts,
+                call_dead=self._call_dead(),
                 fp_status_liveness=self.fp_status_liveness and not self.fp_status_unobserved,
                 fp_status_unobserved=self.fp_status_unobserved,
                 fp_status_call_boundaries=self.fp_status_liveness
                     and not self.fp_status_unobserved
                     and self.engine_lowering_version == 'region-v2',
                 status_bindings=self.fp_status_bindings,
-                outline_cold=self.engine_lowering_version == 'region-v2')
+                outline_cold=self.engine_lowering_version == 'region-v2',
+                reentrant=self.reentrant_regions, dead_writes=self.dead_writes)
+            if 'dead_guest_writes' in lowering.counts:
+                self.counters['dead_guest_writes'] += lowering.counts['dead_guest_writes']
         for index, (pc, (body, record)) in enumerate(zip(pcs, pc_bodies, strict=True)):
             guest = resolver.guest(pc.rva)
             lines.append(f".Lg_{pc.rva:08x}:")
@@ -1054,6 +1120,8 @@ class _FunctionEmitter:
                 }
             if lowering is not None and index in lowering.regions:
                 record['engine_region'] = lowering.regions[index]
+            if lowering is not None and index in lowering.reentry:
+                record['engine_reentry'] = lowering.reentry[index]
             if lowering is not None:
                 for rule in lowering.rules[index]:
                     if rule in FP_STATUS_LIVENESS_RULES:
@@ -1080,8 +1148,16 @@ class _FunctionEmitter:
                 original, record = pc_bodies[index]
                 self._lint_lowered(pcs[index], cold, record, original, "cold")
                 lines += cold
-        lines, relaxed = relax_cold_conditional_branches(lines, resolver.guest(primary_rva))
+        text_bytes = size_bound(lines)
+        lines, relaxed = relax_cold_conditional_branches(lines, resolver.guest(primary_rva),
+                                                         text_bytes=text_bytes)
         self.counters['cold_conditional_branches_relaxed'] += relaxed
+        if (not self.long_branches and text_bytes is not None
+                and sum(pc.size for pc in function.pcs) >= LONG_BRANCH_GUEST_BYTES
+                and text_bytes + 8 * relaxed <= CONDITIONAL_BRANCH_REACH):
+            # B2 regenerates control lines from this recorded, bounded form.
+            for record in records:
+                record['branch_form'] = 'short'
         lines.append(f".size {symbol}, .-{symbol}")
         if function.catch_owner:
             lines += self.pad_table(descriptor)
@@ -1137,6 +1213,58 @@ class _FunctionEmitter:
             )),
             ".text",
         ]
+
+    def _call_dead(self):
+        """Clobbers dead after each PC under the AAPCS register and flag facts."""
+        if self.register_live is None or self.flag_live is None:
+            return None
+        from .sr_guest_registers import NAMES
+        dead = {}
+        for index, pc in enumerate(self.function.pcs):
+            live = self.register_live[1][index]
+            names = {name for name, bit in NAMES.items() if not live & bit}
+            if not self.flag_live[1][index]:
+                names.add('nzcv')
+            dead[pc.rva] = frozenset(names)
+        return dead
+
+    def _compare_pairs(self, continuation):
+        """VCMP index -> whether its FPSCR.NZCV store is dead, for forwarding.
+
+        An unconditional VFP compare forwards its flags in host NZCV to the
+        directly following unconditional VMRS APSR_nzcv when APSR is dead
+        across the compare and nothing else reaches the VMRS: it is no entry,
+        continuation, pad, local subroutine or transfer target.
+        """
+        if self.flag_live is None or self.fpscr_live is None:
+            return {}
+        from .sr_engine_compare import apsr_observer
+        from .sr_guest_flags import _decode
+        resolver, function = self.resolver, self.function
+        image_base = resolver.library.image_base
+        reached = set(resolver.entries) | set(continuation) | set(function.catch_pads)
+        reached |= set(resolver.extra_entries.get(function.ordinal, ())) | self.local_subroutines
+        reached.update(target for targets in function.jump_tables.values() for target in targets)
+        # The same decode as the flag analysis: prepared, or decoded here.
+        decoded = [_decode(pc, image_base) for pc in function.pcs]
+        for instruction in decoded:
+            if instruction is not None and instruction.control is not None:
+                if instruction.control.target is not None:
+                    reached.add((instruction.control.target.address - image_base) & 0xFFFF_FFFF)
+        spans = resolver.library.patchable_spans
+        pairs = {}
+        for i, (pc, following) in enumerate(zip(function.pcs, function.pcs[1:])):
+            compare, observer = decoded[i], decoded[i + 1]
+            if (compare is None or compare.mnemonic not in {'vcmp', 'vcmpe'}
+                    or compare.conditional or not apsr_observer(observer)
+                    or following.rva != pc.rva + pc.size or following.rva in reached
+                    or pc.ownership != 'owned_packet' or following.ownership != 'owned_packet'
+                    or self.flag_live[0][i] or self.flag_live[1][i]
+                    or any(start <= rva < start + size for start, size in spans
+                           for rva in (pc.rva, following.rva))):
+                continue
+            pairs[i] = not self.fpscr_live[1][i + 1]
+        return pairs
 
     def emit_pc(self, pc: _Pc, guest: int, index: int | None = None) -> tuple[list[str], dict[str, Any]]:
         instance = _census_instance(self.census, pc)
@@ -1233,6 +1361,12 @@ class _FunctionEmitter:
             if dropped:
                 result = replace(result, lines=tuple(lines))
                 guest_rules.append(STACK_RULE)
+        if self.pair_block_transfers and pc.ownership == 'owned_packet':
+            from .sr_templates_mem import PAIRED_TRANSFER_RULE, pair_block_transfers
+            paired = pair_block_transfers(result, decoded, context)
+            if paired != result.lines:
+                result = replace(result, lines=paired)
+                guest_rules.append(PAIRED_TRANSFER_RULE)
         if self.range_optimizer_version is not None and (
             decoded is None or decoded.control is None
         ):
@@ -1265,10 +1399,21 @@ class _FunctionEmitter:
             identity = result
             result, identity = self._guest_rewrites(result, identity, decoded,
                                                    live_in, live_out, guest_rules, record,
-                                                   index=index,
+                                                   index=index, context=context,
                                                    owned=pc.ownership == 'owned_packet')
         if self.flag_live is not None:
             record['nzcv_live'] = (live_in << 4) | live_out
+        if self.register_live is not None and index is not None:
+            record['core_live'] = (self.register_live[0][index] << 8) | self.register_live[1][index]
+        if self.fpscr_live is not None and index is not None:
+            record['fpscr_nzcv_live'] = (self.fpscr_live[0][index] << 4) | self.fpscr_live[1][index]
+            # A forwarded observer takes its input from host NZCV: no patch
+            # may enter it or rewrite either PC of the pair.
+            forwarded = index in self.forwarded
+            relied = ((HOST_STATE_RELIED_IN if forwarded or index in self.fpscr_relied else 0)
+                      | (HOST_STATE_DEFINER if forwarded or index in self.compare_pairs else 0))
+            if relied:
+                record['fact_regs'] = record.get('fact_regs', 0) | relied
         if identity.internal_error is not None:
             record["template_internal_error"] = {
                 "form": instance.form_key,
@@ -1311,12 +1456,15 @@ class _FunctionEmitter:
         return list(result.lines), record
 
     def _guest_rewrites(self, result, identity, decoded, live_in, live_out, rules, record,
-                        index=None, owned=True):
+                        index=None, context=None, owned=True):
         """T3/T6 body rewrites that need only this PC and library facts."""
         if self.relied is not None and index is not None:
             relied = (self.relied[0][index] << 16) | self.relied[1][index]
             if relied:
                 record['fact_regs'] = relied
+        forwarded = self._forward_compare(result, decoded, index, rules)
+        if forwarded is not None:
+            return forwarded, forwarded
         fold = self.folds.get(index) if owned else None
         if fold is not None and result.trap_code is None:
             from .sr_image_constants import fold_lines
@@ -1327,6 +1475,12 @@ class _FunctionEmitter:
             if fold.words:
                 record['folded_words'] = list(fold.words)
             return folded, folded
+        if self.patch_safe_image_constants and owned and index is not None and result.trap_code is None:
+            from .sr_image_constants import lower_patch_safe_constant
+            lowered = lower_patch_safe_constant(result, self.function.pcs[index], decoded, context)
+            if lowered is not None and lowered.lines != result.lines:
+                rules.append(CONSTANT_RULE)
+                return lowered, lowered
         lines = result.lines
         if (self.flag_live is not None and decoded is not None and not decoded.conditional
                 and live_in == 0 and live_out == 0 and flag_effects(decoded) == (0, 0)):
@@ -1337,6 +1491,30 @@ class _FunctionEmitter:
             return result, identity
         rewritten = replace(result, lines=tuple(lines))
         return rewritten, (rewritten if identity is result else identity)
+
+    def _forward_compare(self, result, decoded, index, rules):
+        """Fused VCMP/VMRS APSR_nzcv bodies, or None for other PCs."""
+        if index in self.forwarded:
+            lines = forwarded_observer(result.lines)
+            if lines is None:
+                # The compare already left its flags only in host NZCV.
+                raise InputError(f'SR_COMPARE_FORWARD: 0x{self.function.pcs[index].rva:x}: '
+                                 'observer body differs')
+            rules.append(COMPARE_FORWARD_RULE)
+            return replace(result, lines=lines)
+        if index not in self.compare_pairs or result.trap_code is not None:
+            return None
+        forwarded = forward_compare(decoded, result.lines, self.compare_pairs[index])
+        if forwarded is None:
+            return None
+        lines, saved, dropped = forwarded
+        if saved and FLAG_RULE not in rules:
+            rules.append(FLAG_RULE)
+        rules.append(COMPARE_FORWARD_RULE)
+        if dropped:
+            rules.append(FPSCR_FLAG_RULE)
+        self.forwarded.add(index + 1)
+        return replace(result, lines=lines)
 
     # -- transfers ---------------------------------------------------------
 
@@ -1896,13 +2074,23 @@ def _emit_parallel(resolver, census, registry, contract, *, options, linter, wor
 
 
 def _prepare_emission_flags(resolver, guest_flag_boundary, load_workers, progress_callback,
-                            started, stage):
+                            started, stage, *, liveness='apsr'):
+    """APSR.NZCV liveness under the declared boundary; FPSCR.NZCV or the
+    caller-saved core registers under AAPCS."""
     library, functions = resolver.library, resolver.functions
     total_functions = len(functions)
-    from .sr_guest_flags import (BOUNDARIES, boundary_review, flag_helper_entries,
-                                 library_flag_liveness, prepare_library_flag_analysis)
+    from .sr_guest_flags import (APSR_DOMAIN, BOUNDARIES, FPSCR_CONTRACT, FPSCR_DOMAIN,
+                                 boundary_review, flag_helper_entries, library_flag_liveness,
+                                 prepare_library_flag_analysis)
+    from .sr_guest_registers import CONTRACT as REGISTER_CONTRACT, REGISTER_DOMAIN
+    domain, contract, name = {
+        'apsr': (APSR_DOMAIN, BOUNDARIES.get(guest_flag_boundary), 'guest NZCV'),
+        'fpscr': (FPSCR_DOMAIN, FPSCR_CONTRACT, 'FPSCR NZCV'),
+        'registers': (REGISTER_DOMAIN, REGISTER_CONTRACT, 'core register'),
+    }[liveness]
+    apsr = liveness == 'apsr'
     _progress(progress_callback, started=started, stage=stage,
-              phase='guest NZCV decode', progress=19.0, total=total_functions,
+              phase=f'{name} decode', progress=19.0, total=total_functions,
               cpus_active=load_workers, cpus_total=load_workers)
     local_of = lambda function: local_subroutine_targets(resolver, function)
     flag_decoded = {
@@ -1911,32 +2099,37 @@ def _prepare_emission_flags(resolver, guest_flag_boundary, load_workers, progres
         for function in functions
     }
     flag_analysis = prepare_library_flag_analysis(
-        functions, resolver, flag_decoded, local_subroutines_of=local_of)
+        functions, resolver, flag_decoded, local_subroutines_of=local_of,
+        domain=domain)
     _progress(progress_callback, started=started, stage=stage,
-              phase='guest NZCV liveness', progress=19.1, total=total_functions,
+              phase=f'{name} liveness', progress=19.1, total=total_functions,
               cpus_active=load_workers, cpus_total=load_workers)
     flag_summaries, flag_results, flag_rounds = library_flag_liveness(
         functions, resolver, local_subroutines_of=local_of,
-        flag_helpers=flag_helper_entries(library.source, library.image_base),
-        boundary=guest_flag_boundary, decoded=flag_decoded, workers=load_workers,
-        prepared_analysis=flag_analysis,
+        # RTABI compare helpers return APSR flags; none returns FPSCR flags.
+        flag_helpers=(flag_helper_entries(library.source, library.image_base)
+                      if apsr else frozenset()),
+        boundary=guest_flag_boundary if apsr else 'aapcs', decoded=flag_decoded,
+        workers=load_workers, prepared_analysis=flag_analysis,
         progress=lambda completed, total: _progress(
             progress_callback, started=started, stage=stage,
-            phase='guest NZCV liveness', progress=19.1, completed=completed,
+            phase=f'{name} liveness', progress=19.1, completed=completed,
             total=total, cpus_active=load_workers, cpus_total=load_workers))
-    _progress(progress_callback, started=started, stage=stage,
-              phase='guest NZCV boundary review', progress=19.2,
-              total=total_functions, cpus_active=load_workers,
-              cpus_total=load_workers)
-    findings = boundary_review(
-        functions, resolver, flag_summaries, decoded=flag_decoded,
-        local_subroutines_of=local_of, boundary=guest_flag_boundary,
-        workers=load_workers, prepared_analysis=flag_analysis,
-        progress=lambda completed, total, active, capacity: _progress(
-            progress_callback, started=started, stage=stage,
-            phase='guest NZCV boundary review', progress=19.2,
-            completed=completed, total=total, cpus_active=active,
-            cpus_total=capacity))
+    findings = []
+    if apsr:
+        _progress(progress_callback, started=started, stage=stage,
+                  phase='guest NZCV boundary review', progress=19.2,
+                  total=total_functions, cpus_active=load_workers,
+                  cpus_total=load_workers)
+        findings = boundary_review(
+            functions, resolver, flag_summaries, decoded=flag_decoded,
+            local_subroutines_of=local_of, boundary=guest_flag_boundary,
+            workers=load_workers, prepared_analysis=flag_analysis,
+            progress=lambda completed, total, active, capacity: _progress(
+                progress_callback, started=started, stage=stage,
+                phase='guest NZCV boundary review', progress=19.2,
+                completed=completed, total=total, cpus_active=active,
+                cpus_total=capacity))
     del flag_decoded, flag_analysis
     flags = {ordinal: (result.live_in, result.live_out)
              for ordinal, result in flag_results.items()}
@@ -1946,11 +2139,15 @@ def _prepare_emission_flags(resolver, guest_flag_boundary, load_workers, progres
     # Every entry's needs, zero included: the oracle compares unknown
     # targets as public interfaces.
     guest_flag_summary = {
-        'contract': BOUNDARIES[guest_flag_boundary], 'rounds': flag_rounds,
+        'contract': contract, 'rounds': flag_rounds,
         'live_entries': {f'0x{resolver.guest(rva):08x}': flag_summaries.entry_live.get(rva, 0)
                          for rva in sorted(entry_rvas)},
         'live_returns': {by_ordinal[ordinal].function_id: mask
                          for ordinal, mask in sorted(flag_summaries.return_live.items()) if mask},
+    }
+    if not apsr:
+        return flags, guest_flag_summary, findings
+    guest_flag_summary |= {
         'boundary_review': {
             'report': 'guest-flag-boundaries.json',
             'functions': len({row['function'] for row in findings}),
@@ -2126,17 +2323,43 @@ def emit_library(
         write_json(library_dir / 'guest-flag-boundaries.json', {
             'schema': 'armport_sr_guest_flag_boundaries_v1', 'library': library.name,
             'contract': guest_flag_summary['contract'], 'findings': findings})
+    # AAPCS liveness of FPSCR.NZCV and of the caller-saved core registers.
+    aapcs_summaries = {}
+    for option, liveness, key, analysis, limit in (
+            ('fpscr-flag-liveness', 'fpscr', 'fpscr_flags', 'guest-fpscr-nzcv-v1', 15),
+            ('register-liveness', 'registers', 'registers', 'guest-core-registers-v1', 0x1F)):
+        if option not in guest_optimizations:
+            continue
+        flag_started = time.monotonic()
+        flags = (emission_cache.restore_flags(functions, analysis, limit=limit)
+                 if emission_cache is not None else None)
+        flag_cache_result = "hit"
+        if flags is None:
+            flags = _prepare_emission_flags(resolver, None, load_workers, progress_callback,
+                                            started, stage, liveness=liveness)
+            flag_cache_result = "disabled"
+            if emission_cache is not None:
+                publication = emission_cache.publish_flags(functions, *flags, analysis)
+                flag_cache_result = f"miss, {publication}"
+        if emission_cache is not None:
+            _progress(progress_callback, started=started, stage=stage,
+                      phase=f"{liveness} liveness cache: {flag_cache_result} "
+                            f"({time.monotonic() - flag_started:.2f}s)", progress=19.3,
+                      completed=total_functions, total=total_functions)
+        masks, aapcs_summaries[key], _findings = flags
+        for ordinal, pair in masks.items():
+            guest_facts['functions'][ordinal][key] = pair
 
     if 'image-constants' in guest_optimizations:
-        from .sr_image_constants import ImageWords
-        image_words = ImageWords(library.source, library.image_base)
-        if image_words.protection_imports:
-            raise InputError(f'SR_GUEST_OPT_IMAGE_WORDS: {library.name} imports '
-                             f'{", ".join(image_words.protection_imports)}; folded image '
-                             'words could become writable')
-        guest_facts = {**(guest_facts or {}), 'image_words': image_words}
+        guest_facts = {**(guest_facts or {}), 'patch_safe_image_constants': True}
     if 'stack-alignment' in guest_optimizations:
         guest_facts = {**(guest_facts or {}), 'stack_alignment': True}
+    if 'dead-guest-writes' in guest_optimizations:
+        guest_facts = {**(guest_facts or {}), 'dead_writes': True}
+    if 'reentrant-regions' in guest_optimizations:
+        guest_facts = {**(guest_facts or {}), 'reentrant_regions': True}
+    if 'pair-block-transfers' in guest_optimizations:
+        guest_facts = {**(guest_facts or {}), 'pair_block_transfers': True}
 
     restored = {}
     pending = []
@@ -2422,13 +2645,15 @@ def emit_library(
         rule_counts = Counter(rule for record in map_records
                               for rule in record.get('engine_lowering', {}).get('rules', ())
                               if rule in {'guest-flag-liveness', 'image-constant', 'cached-guest-base',
-                                          STACK_RULE})
+                                          STACK_RULE, COMPARE_FORWARD_RULE, FPSCR_FLAG_RULE,
+                                          DEAD_WRITE_RULE})
         summary['guest_optimizations'] = {
             'version': _GUEST_VERSION, 'enabled': sorted(guest_optimizations),
             'changed_pcs': dict(sorted(rule_counts.items())),
             'unobserved_status_pcs': sum(record.get('fp_status_liveness') == 'unobserved-status'
                                          for record in map_records),
             **({'flags': guest_flag_summary} if 'flag-liveness' in guest_optimizations else {}),
+            **aapcs_summaries,
         }
         if 'stack-alignment' in guest_optimizations:
             from .sr_guest_optimizations import STACK_ALIGNMENT_CONTRACT

@@ -387,9 +387,11 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         for path in sorted((cpp/'session').rglob('*')):
             if path.is_file() and path.suffix in ('.h','.hpp','.cpp','.c','.S'):
                 tar.add(path, arcname=str(path.relative_to(cpp)), recursive=False)
-        for sub in ('modframework', 'modding', 'textures'):
+        for sub in ('modframework', 'modding', 'textures', 'audio'):
             for path in sorted((cpp/sub).glob('*.cpp')):
                 tar.add(path, arcname=str(path.relative_to(cpp)), recursive=False)
+        # Alternative Audio: audio/miniaudio_impl.cpp includes the stb_vorbis implementation.
+        tar.add(cpp/'third_party/stb_vorbis/stb_vorbis.c', arcname='third_party/stb_vorbis/stb_vorbis.c', recursive=False)
         tar.add(cpp/'textures/texture_native.exports', arcname='textures/texture_native.exports', recursive=False)
         tar.add(cpp/'native_mods.cpp',arcname='native_mods.cpp',recursive=False)
         tar.add(STARTER/'public/mod_api.h',arcname='modsdk/mod_api.h',recursive=False)
@@ -522,6 +524,7 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         'sr_mod_android_bootstrap.cpp']
     host += ['modframework/'+n+'.cpp' for n in ('runtime','elf_loader','game_folder','policy','text_template','thread_state','jni_bridge','device_services')]
     host += ['modding/hooks.cpp','modding/callbacks.cpp']
+    host += ['audio/sound_engine.cpp','audio/miniaudio_impl.cpp']
     # The session's own translation units, staged by packaging at
     # cpp/session/{,generated,vendor}. Absent means this target's sources carry
     # no session and the link is exactly what it was before.

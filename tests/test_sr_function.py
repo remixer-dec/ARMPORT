@@ -12,6 +12,7 @@ from armport.sr_contract import get_sr_contract
 from armport.sr_engine_labels import relax_cold_conditional_branches
 from armport.sr_function import (
     CATCH_POP_LINES,
+    FRAME_LINES,
     EmitLibrary,
     LONG_BRANCH_GUEST_BYTES,
     _Function,
@@ -61,6 +62,21 @@ class ColdBranchRelaxationTests(unittest.TestCase):
         ])
         self.assertIn("b .Lsr_dag_cold_0000100c", actual)
         self.assertEqual(actual[-1], source[-1])
+
+    def test_cold_branches_stay_direct_within_the_function_code_bound(self):
+        source = (
+            "tbnz x11, #63, .Lsr_promoted_cold_00001000",
+            "cbz w12, sr_region_cold_00001004",
+        )
+        actual, count = relax_cold_conditional_branches(source, BASE, text_bytes=32 * 1024 - 4)
+        self.assertEqual((actual, count), (list(source), 0))
+        # TBZ reach is exceeded first; its growth then counts against CBZ.
+        actual, count = relax_cold_conditional_branches(source, BASE, text_bytes=32 * 1024)
+        self.assertEqual((count, actual[3]), (1, source[1]))
+        actual, count = relax_cold_conditional_branches(source, BASE, text_bytes=(1 << 20) - 8)
+        self.assertEqual(count, 2)
+        _, count = relax_cold_conditional_branches(source, BASE, text_bytes=None)
+        self.assertEqual(count, 2)
 
 
 def _word(value: int) -> bytes:
@@ -122,6 +138,53 @@ class TransferRuleTests(unittest.TestCase):
         template = control_template(instance, TemplateContext(guest, self.contract, guest_pc=guest))
         emitter = _FunctionEmitter(self.resolver, function, {}, product_registry(), self.contract)
         return emitter.transfer(function.pcs[(rva - function.start) // 4], guest, template), emitter
+
+    def _emit_text(self, function, resolver=None) -> str:
+        return self._emit(function, resolver).text
+
+    def _emit(self, function, resolver=None):
+        census = {(pc.isa, pc.encoding.hex(), None): {
+            "instance_key": {"isa": pc.isa, "encoding": pc.encoding.hex(), "it_cond": None},
+            "form_key": {"base_mnemonic": "x"}} for pc in function.pcs}
+        with patch("armport.sr_function.TemplateInstance.from_census_record",
+                   side_effect=lambda record: TemplateInstance(
+                       record["instance_key"]["isa"],
+                       bytes.fromhex(record["instance_key"]["encoding"]), None,
+                       {"base_mnemonic": "b"})):
+            emitter = _FunctionEmitter(resolver or self.resolver, function, census,
+                                       product_registry(), self.contract)
+            emitter.discover()
+            return emitter.emit()
+
+    def test_large_owner_keeps_direct_local_branches_only_within_its_code_bound(self) -> None:
+        # beq to the last PC across LONG_BRANCH_GUEST_BYTES of guest code.
+        count = LONG_BRANCH_GUEST_BYTES // 4 + 2
+        words = [0x0A000000 | (count - 3)] + [0xE1A00000] * (count - 2) + [0xE12FFF1E]
+        large = _function(3, 0x8000, words, returns={0x8000 + 4 * (count - 1)})
+        resolver = _Resolver(self.library, [large], {}, {})
+        resolver.build()
+        emitted = self._emit(large, resolver)
+        self.assertTrue(all(record.get("branch_form") == "short" for record in emitted.records))
+        self.assertIn(f"b.eq .Lg_{0x8000 + 4 * (count - 1):08x}", emitted.text)
+        self.assertNotIn(".Lsr_cond_skip_", emitted.text)
+        # Near miss: the same owner beyond the bounded reach is re-emitted long.
+        with patch("armport.sr_function.CONDITIONAL_BRANCH_REACH", 4096):
+            emitted = self._emit(large, resolver)
+        self.assertFalse(any("branch_form" in record for record in emitted.records))
+        self.assertIn(".Lsr_cond_skip_10008000:", emitted.text)
+
+    def test_entry_stub_falls_through_only_into_its_first_body_pc(self) -> None:
+        lines = self._emit_text(self.fn1).splitlines()
+        stub = lines.index("sr_f_10002000:")
+        self.assertEqual(tuple(lines[stub + 1:stub + 5]), FRAME_LINES)
+        self.assertEqual(lines[stub + 5], ".Lg_00002000:")
+        # Near miss: an extra entry stub emitted last targets a later PC, so
+        # both stubs keep their branch and nothing falls into another stub.
+        self.resolver.extra_entries[2] = {0x3004}
+        lines = self._emit_text(self.fn2).splitlines()
+        for name, target in (("sr_f_10003000", 0x3000), ("sr_f_10003004", 0x3004)):
+            stub = lines.index(name + ":")
+            self.assertEqual(lines[stub + 5], f"b .Lg_{target:08x}")
 
     def test_local_branch(self) -> None:
         (lines, kind), _ = self._transfer(self.fn0, 0x1000, 0xEA000000)
@@ -447,7 +510,8 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
                              'trap:SR_ISA_MISMATCH' if wrong_isa else 'trap:SR_UNOWNED')
             self.assertIn('b .Lsr_trap_',emitted.text)
 
-    def assemble(self, functions, resolver, *, handler_rvas=(), emitter_options=None):
+    def assemble(self, functions, resolver, *, handler_rvas=(), emitter_options=None, stubs=None):
+        """``stubs`` maps a global name to (rva, lines): the lines, then B to that PC's body."""
         emitter_options = emitter_options or {}
         census = {}
         for f in functions:
@@ -470,6 +534,11 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
                 for rva in handler_rvas:
                     assembly = assembly.replace(f'.Lg_{rva:08x}:',
                         f'.globl handler_{rva:x}\nhandler_{rva:x}:\n.Lg_{rva:08x}:')
+                for name, (rva, stub) in (stubs or {}).items():
+                    at = assembly.index('.size sr_f_')
+                    assembly = (assembly[:at] + f'.globl {name}\n{name}:\n'
+                                + ''.join(line+'\n' for line in stub) + f'b .Lg_{rva:08x}\n'
+                                + assembly[at:])
                 source.write_text(assembly)
                 built = subprocess.run(['aarch64-linux-gnu-as','-o',str(obj),str(source)],
                                        capture_output=True, text=True)
@@ -602,6 +671,471 @@ class CoalescedReturnExecutionTests(unittest.TestCase):
                     pcs = self.compare_arm(functions, 0x1400, text, symbols, inputs,
                                            memory=[(0x8c04, _word(BASE+0x2800))])
                     self.assertEqual(pcs.count(BASE+0x2800), limit-1)
+
+    def emit_with_flag_facts(self, lines):
+        """Emit one A32 owner with the AAPCS APSR and FPSCR flag facts."""
+        from tests.test_sr_guest_optimizations import assemble_arm
+        from armport.sr_guest_flags import (FPSCR_DOMAIN, library_flag_liveness,
+                                            prepare_library_flag_analysis, decode_library)
+        code = assemble_arm(lines)
+        words = list(struct.unpack('<' + 'I' * (len(code) // 4), code))
+        function = _function(0, 0x1400, words, returns={0x1400 + len(code) - 4})
+        resolver = _Resolver(self.library_for_calls(), [function], {}, {})
+        resolver.build()
+        _, apsr, _ = library_flag_liveness([function], resolver)
+        decoded = decode_library([function], resolver)
+        prepared = prepare_library_flag_analysis([function], resolver, decoded,
+                                                 domain=FPSCR_DOMAIN)
+        _, fpscr, _ = library_flag_liveness([function], resolver, decoded=decoded,
+                                            prepared_analysis=prepared)
+        facts = dict(functions={0: dict(flags=(apsr[0].live_in, apsr[0].live_out),
+                                        fpscr_flags=(fpscr[0].live_in, fpscr[0].live_out))})
+        census = {(pc.isa, pc.encoding.hex(), None): dict(
+            instance_key=dict(isa=pc.isa, encoding=pc.encoding.hex(), it_cond=None),
+            form_key=dict(base_mnemonic=decode(pc.isa, pc.encoding, BASE+pc.rva).mnemonic))
+            for pc in function.pcs}
+        emitter = _FunctionEmitter(resolver, function, census, product_registry(),
+                                   get_sr_contract(), engine_lowering_version='region-v2',
+                                   guest_facts=facts)
+        emitter.discover()
+        return emitter.emit()
+
+    def test_compare_forwarding_records_rules_and_patch_facts(self):
+        emitted = self.emit_with_flag_facts([
+            'vcmpe.f32 s0, s1', 'vmrs APSR_nzcv, fpscr', 'movgt r0, #1', 'bx lr'])
+        compare, observer, reader, _ = emitted.records
+        rules = lambda record: record.get('engine_lowering', {}).get('rules', ())
+        self.assertIn('fpscr-compare-forwarding', rules(compare))
+        self.assertIn('fpscr-flag-liveness', rules(compare))
+        self.assertIn('fpscr-compare-forwarding', rules(observer))
+        self.assertEqual(compare['fact_regs'], 0x8000)
+        self.assertEqual(observer['fact_regs'], 0x80008000)
+        self.assertNotIn('fact_regs', reader)
+        self.assertEqual((compare['fpscr_nzcv_live'], observer['fpscr_nzcv_live']), (0x0f, 0xf0))
+        self.assertNotIn('mrs x11, nzcv', emitted.text)
+        self.assertNotIn('ldr w11, [x15, #0]', emitted.text)
+        # Near miss: a later FPSCR reader keeps the store; the observer still
+        # forwards and stays unpatchable.
+        emitted = self.emit_with_flag_facts([
+            'vcmpe.f32 s0, s1', 'vmrs APSR_nzcv, fpscr', 'vmrs r1, fpscr', 'bx lr'])
+        compare, observer = emitted.records[:2]
+        self.assertIn('fpscr-compare-forwarding', rules(compare))
+        self.assertNotIn('fpscr-flag-liveness', rules(compare))
+        self.assertEqual(observer['fact_regs'], 0x80008000)
+        self.assertIn('mrs x11, nzcv', emitted.text)
+        # Near miss: a branch target observer has another predecessor.
+        emitted = self.emit_with_flag_facts([
+            'tst r0, #1', 'bne 1f', 'vcmpe.f32 s0, s1', '1: vmrs APSR_nzcv, fpscr',
+            'movgt r0, #1', 'bx lr'])
+        self.assertFalse(any('fpscr-compare-forwarding' in rules(record)
+                             for record in emitted.records))
+        self.assertIn('ldr w11, [x15, #0]', emitted.text)
+
+    def emit_dead_writes(self, lines, words=None, *, enabled=True, reentry=False,
+                         patchable_spans=(), patch_safe_constants=False, **emitter):
+        """Emit one A32 owner with image-constant folds and dead-write erasure."""
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from tests.test_sr_guest_optimizations import assemble_arm
+        from armport.sr_guest_flags import library_flag_liveness
+        code = assemble_arm(lines)
+        function = _function(0, 0x1400, list(struct.unpack('<'+'I'*(len(code)//4), code)),
+                             returns={0x1400+len(code)-4})
+        resolver = _Resolver(replace(self.library_for_calls(), patchable_spans=patchable_spans),
+                             [function], {}, {})
+        resolver.build()
+        _, flags, _ = library_flag_liveness([function], resolver)
+        words = words or {}
+        facts = dict(image_words=SimpleNamespace(
+                         read=lambda guest, size, signed=False: words.get(guest) if size == 4 else None),
+                     functions={0: dict(flags=(flags[0].live_in, flags[0].live_out))},
+                     dead_writes=enabled, reentrant_regions=reentry)
+        if patch_safe_constants:
+            del facts['image_words']
+            facts['patch_safe_image_constants'] = True
+        options = dict(engine_lowering_version='region-v2', guest_facts=facts, **emitter)
+        census = {(pc.isa, pc.encoding.hex(), None): dict(
+            instance_key=dict(isa=pc.isa, encoding=pc.encoding.hex(), it_cond=None),
+            form_key=dict(base_mnemonic=decode(pc.isa, pc.encoding, BASE+pc.rva).mnemonic))
+            for pc in function.pcs}
+        emitter = _FunctionEmitter(resolver, function, census, product_registry(),
+                                   get_sr_contract(), **options)
+        emitter.discover()
+        emitted = emitter.emit()
+        stubs = {}
+        if reentry:
+            from armport.sr_engine_remat import reentry_assembly
+            stubs = {f'reenter_{record["rva"]:x}': (record['rva'], reentry_assembly(
+                         record['engine_reentry']['recipes']))
+                     for record in emitted.records if 'engine_reentry' in record}
+        text, symbols = self.assemble([function], resolver, emitter_options=options, stubs=stubs,
+                                      handler_rvas=[rva for rva, _ in stubs.values()])
+        return function, emitted, text, symbols
+
+    def test_patch_safe_constants_respect_changed_data_and_register_inputs(self):
+        lines = ['add r3, pc, #8', 'movw r0, #0x8800', 'ldr r1, [r0]',
+                 'add r4, pc, r1', 'ldr r2, [r0, #4]', 'str r1, [r0, #8]', 'bx lr']
+        image = {0x8800: 5, 0x8804: 6}
+        _, legacy, _, _ = self.emit_dead_writes(lines, image, enabled=False)
+        self.assertTrue(legacy.records[2]['folded_words'])
+        self.assertTrue(legacy.records[3]['fact_regs'])
+        function, safe, text, symbols = self.emit_dead_writes(
+            lines, image, enabled=False, reentry=True, patch_safe_constants=True,
+            range_optimizer_version='v2')
+        self.assertFalse(any(row.get('fact_regs') or row.get('folded_words') for row in safe.records))
+        self.assertEqual([row['rva'] for row in safe.records
+                          if 'image-constant' in row.get('engine_lowering', {}).get('rules', ())],
+                         [0x1400])
+        inputs = [0x8800, 21, *range(2, 13)]
+        for value in (5, 17):
+            memory = [(0x8800, struct.pack('<3I', value, 6, 0))]
+            self.compare_arm([function], 0x1400, text, symbols, inputs, memory=memory)
+            self.compare_reentry(function, text, symbols, 0x140c, inputs, memory=memory)
+
+    def test_patch_safe_literal_address_fold_reads_current_guest_bytes(self):
+        lines = ['cmp r0, #0', 'ldreq r2, [pc, #64]', 'ldrsh r3, [pc, #4]', 'bx lr']
+        function, emitted, text, symbols = self.emit_dead_writes(
+            lines, enabled=False, patch_safe_constants=True, range_optimizer_version='v2')
+        folded = [row['rva'] for row in emitted.records
+                  if 'image-constant' in row.get('engine_lowering', {}).get('rules', ())]
+        self.assertEqual(folded, [0x1404, 0x1408])
+        self.assertIn('ldr w2, [x28, w8, uxtw]', emitted.text)
+        self.assertIn('ldrsh w3, [x28, w8, uxtw]', emitted.text)
+        self.assertFalse(any(row.get('folded_words') for row in emitted.records))
+        for data in (0x1234, 0x8001):
+            memory = [(BASE + 0x144c, struct.pack('<I', data)),
+                      (BASE + 0x1414, struct.pack('<H', data))]
+            for predicate in (0, 1):
+                self.compare_arm([function], 0x1400, text, symbols, [predicate], memory=memory)
+
+    def compare_reentry(self, function, text, symbols, rva, inputs, *, memory=(), vectors=None,
+                        nzcv=6, intercept_rva=None):
+        """Enter member ``rva`` from an arbitrary guest state, as a patch island does.
+
+        The host first runs from the function entry so its frame exists. At
+        the member's body every guest register is replaced, scratch is
+        scrambled and memory restored; the re-entry stub then rebuilds the
+        recipes. A32 starts at the same PC with the same state.
+        """
+        target = self.target(text)
+        target.mem_map(0xa0000, 0x1000)  # thread context (FPSCR image)
+        target.reg_write(arm64_const.UC_ARM64_REG_X15, 0xa0000)
+        source = Uc(UC_ARCH_ARM, UC_MODE_ARM); source.mem_map(BASE, 0x100000)
+        source.mem_map(0x8000, 0x1000)
+        for pc in function.pcs:
+            source.mem_write(BASE+pc.rva, pc.encoding)
+        for address, data in memory:
+            source.mem_write(address, data); target.mem_write(address, data)
+        snapshot = bytes(target.mem_read(0x8000, 0x1000))
+        source.reg_write(arm_const.UC_ARM_REG_CPSR, nzcv << 28 | 0x10)
+        source.reg_write(arm_const.UC_ARM_REG_SP, 0x8f00)
+        source.reg_write(arm_const.UC_ARM_REG_LR, BASE+0x800)
+        core = get_sr_contract()['register_map']['guest_core']
+        host = lambda i: getattr(arm64_const, 'UC_ARM64_REG_'+core[f'r{i}'].replace('w', 'X'))
+        target.reg_write(arm64_const.UC_ARM64_REG_X10, BASE+0x800)
+        target.reg_write(arm64_const.UC_ARM64_REG_X30, symbols['finish'])
+        for i in range(13):
+            source.reg_write(getattr(arm_const, f'UC_ARM_REG_R{i}'), inputs[i])
+            target.reg_write(host(i), inputs[i])
+        vectors = vectors or [0x3f800000 * (1 + n) for n in range(16)]
+        mask = (1 << 64) - 1
+        source.reg_write(arm_const.UC_ARM_REG_C1_C0_2, source.reg_read(arm_const.UC_ARM_REG_C1_C0_2) | (0xf << 20))
+        source.reg_write(arm_const.UC_ARM_REG_FPEXC, 0x40000000)
+        for n, value in enumerate(vectors):
+            source.reg_write(getattr(arm_const, f'UC_ARM_REG_D{2*n}'), value & mask)
+            source.reg_write(getattr(arm_const, f'UC_ARM_REG_D{2*n+1}'), value >> 64)
+            target.reg_write(getattr(arm64_const, f'UC_ARM64_REG_Q{n}'), value)
+        entered = []
+        def enter(uc, pc, size, user):
+            if pc != symbols[f'handler_{rva if intercept_rva is None else intercept_rva:x}'] or entered:
+                return
+            entered.append(pc)
+            for i in range(13):
+                uc.reg_write(host(i), inputs[i])
+            for n, value in enumerate(vectors):
+                uc.reg_write(getattr(arm64_const, f'UC_ARM64_REG_Q{n}'), value)
+            for number in (4, 5, 6, 7, 8, 11, 12, 13, 14, 16, 17):
+                uc.reg_write(getattr(arm64_const, f'UC_ARM64_REG_X{number}'), 0xdead0000beef0000+number)
+            for number in range(16, 32):
+                uc.reg_write(getattr(arm64_const, f'UC_ARM64_REG_Q{number}'), (0xbad << 100) | number)
+            uc.reg_write(arm64_const.UC_ARM64_REG_NZCV, nzcv << 28)
+            uc.mem_write(0x8000, snapshot)
+            uc.reg_write(arm64_const.UC_ARM64_REG_PC, symbols[f'reenter_{rva:x}'])
+        target.hook_add(UC_HOOK_CODE, enter)
+        source.emu_start(BASE+rva, BASE+0x800, count=5000)
+        target.emu_start(symbols[f'sr_f_{BASE+0x1400:08x}'], symbols['finish'], count=30000)
+        self.assertTrue(entered)
+        self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_PC), symbols['finish'])
+        for i in range(13):
+            self.assertEqual(target.reg_read(host(i)), source.reg_read(getattr(arm_const, f'UC_ARM_REG_R{i}')), f'r{i}')
+        for n in range(16):
+            self.assertEqual(target.reg_read(getattr(arm64_const, f'UC_ARM64_REG_Q{n}')),
+                             source.reg_read(getattr(arm_const, f'UC_ARM_REG_D{2*n}'))
+                             | source.reg_read(getattr(arm_const, f'UC_ARM_REG_D{2*n+1}')) << 64, f'q{n}')
+        self.assertEqual(bytes(target.mem_read(0x8000, 0x1000)), bytes(source.mem_read(0x8000, 0x1000)))
+
+    def test_reentrant_address_regions_drop_cold_copies_and_reenter_every_member(self):
+        lines = ['ldr r1, [r0, #4]', 'ldr r2, [r0, #8]', 'ldr r3, [r0, #12]',
+                 'str r1, [r0, #16]', 'add r1, r1, r2', 'ldr r12, [r0, #-4]', 'bx lr']
+        memory = [(0x8800-4, struct.pack('<6I', 0x11, 0x22, 0x33, 0x44, 0x55, 0x66))]
+        function, emitted, text, symbols = self.emit_dead_writes(
+            lines, enabled=False, reentry=True, range_optimizer_version='v2')
+        rules = [record.get('engine_lowering', {}).get('rules', ()) for record in emitted.records]
+        self.assertEqual(sum('reentrant-guest-values' in row for row in rules), 6)
+        self.assertFalse(any('engine_region' in record for record in emitted.records))
+        self.assertNotIn('sr_region_cold_', emitted.text)
+        self.assertNotIn('sr_region_guard_', emitted.text)
+        recipes = {record['rva']: record['engine_reentry']['recipes'] for record in emitted.records
+                   if 'engine_reentry' in record}
+        self.assertEqual(recipes[0x1404], ((4, ('address', 0, 0)),))
+        # A negative offset keeps its exact wrapping address.
+        self.assertIn('sub w8, w0, #4', emitted.text)
+        inputs = [0x8800, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        self.compare_arm([function], 0x1400, text, symbols, inputs, memory=memory)
+        for rva in recipes:
+            for base in (0x8800, 0x8900):
+                with self.subTest(rva=hex(rva), base=hex(base)):
+                    self.compare_reentry(function, text, symbols, rva, [base, *inputs[1:]],
+                                         memory=memory)
+
+    def test_reentry_recipes_reject_scratch_without_a_guest_derivation(self):
+        from armport.sr_engine_remat import region_recipes
+        exit_label = '.Lge_00001008'
+        cached = [('add x4, x28, w0, uxtw', 'ldr w1, [x4, #4]'), ('ldr w2, [x4, #8]',)]
+        self.assertEqual(region_recipes(cached, exit_label), ((), ((4, ('address', 0, 0)),)))
+        # A loaded value, a stale base and a wide read of a lane copy have
+        # no recipe: such regions keep their cold copies.
+        loaded = [('ldr w4, [x28, w0, uxtw]',), ('add w1, w4, #1',)]
+        stale = [('add x4, x28, w0, uxtw', 'movz w0, #3'), ('ldr w2, [x4, #8]',)]
+        wide = [('ldr s16, [x28, w0, uxtw]', 'mov v0.s[0], v16.s[0]'), ('fadd d1, d16, d16',)]
+        for body in (loaded, stale, wide):
+            with self.subTest(body=body):
+                self.assertIsNone(region_recipes(body, exit_label))
+
+    def test_reentry_address_cache_through_forward_diamond(self):
+        lines = ['ldr r1, [r0, #4]', 'cmp r6, #0', 'bne 1f', 'ldr r2, [r0, #8]',
+                 'b 2f', '1: ldr r3, [r0, #12]', '2: streq r1, [r0, #16]', 'bx lr']
+        function, emitted, code, symbols = self.emit_dead_writes(
+            lines, enabled=False, reentry=True, range_optimizer_version='v2')
+        rows = [row for row in emitted.records if 'engine_reentry' in row]
+        self.assertEqual([row['rva'] for row in rows], list(range(0x1400, 0x141c, 4)))
+        self.assertEqual(rows[-1]['engine_reentry']['recipes'], ((4, ('address', 0, 0)),))
+        memory = [(0x8800, struct.pack('<5I', 0, 11, 22, 33, 44))]
+        for value in (0, 1):
+            inputs = [0x8800, 1, 2, 3, 4, 5, value, 7, 8, 9, 10, 11, 12]
+            self.compare_arm([function], 0x1400, code, symbols, inputs, memory=memory)
+            for row in rows:
+                self.compare_reentry(function, code, symbols, row['rva'], inputs,
+                                     memory=memory, nzcv=6 if value == 0 else 2, intercept_rva=0x1400)
+
+    def test_reentry_join_requires_identical_scratch_history(self):
+        from armport.sr_engine_remat import region_recipes
+        bodies = [('add x4, x28, w0, uxtw',), ('b.ne .Lg_0000100c',),
+                  ('add x4, x28, w1, uxtw',), ('ldr w2, [x4, #8]',)]
+        self.assertIsNone(region_recipes(bodies, '.Lge_0000100c'))
+        bodies[2] = ('add x4, x28, w0, uxtw',)
+        self.assertEqual(region_recipes(bodies, '.Lge_0000100c')[-1],
+                         ((4, ('address', 0, 0)),))
+
+    def test_address_loop_reentry_preserves_wrap_predicates_and_fault_order(self):
+        import unicorn
+
+        for displacement, wrapped_base in ((4, 0xfffffffc), (-4, 0)):
+            with self.subTest(displacement=displacement):
+                address = f'[r0, #{displacement}]'
+                lines = ['str r7, [r5]', f'1: ldr r1, {address}', f'str r4, {address}',
+                         f'ldr r2, {address}', f'streq r3, {address}', 'subs r6, r6, #1',
+                         'bgt 1b', 'bx lr']
+                options = dict(enabled=False, reentry=True, range_optimizer_version='v2')
+                function, emitted, text, symbols = self.emit_dead_writes(lines, **options)
+                members = emitted.records[:7]
+                self.assertEqual(emitted.engine_counts['address_loop_reentrant_pcs'], len(members))
+                self.assertEqual(members[1]['engine_reentry']['recipes'],
+                                 ((4, ('address32', 0, displacement & 0xffffffff)),))
+                self.assertTrue(all('engine_region' not in row for row in members))
+                memory = [(0x8800, _word(0x11223344))]
+                inputs = [0x8800-displacement, 1, 2, 3, 4, 0x8900, 3, 7, 8, 9, 10, 11, 12]
+                self.compare_arm([function], 0x1400, text, symbols, inputs, memory=memory)
+                for rva in (row['rva'] for row in members):
+                    for nzcv, count in ((0, 3), (6, 1)):
+                        inputs[6] = count
+                        self.compare_reentry(function, text, symbols, rva, inputs, nzcv=nzcv,
+                                             memory=memory, intercept_rva=0x1400)
+
+                source = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+                source.mem_map(BASE, 0x100000)
+                source.mem_map(0x8000, 0x1000)
+                for pc in function.pcs:
+                    source.mem_write(BASE+pc.rva, pc.encoding)
+                target = self.target(text)
+                start = symbols[f'sr_f_{BASE+0x1400:08x}']
+                for cpu, regs, begin, end, fault_pc in (
+                        (source, (arm_const.UC_ARM_REG_R0, arm_const.UC_ARM_REG_R5,
+                                  arm_const.UC_ARM_REG_R7, arm_const.UC_ARM_REG_PC),
+                         BASE+0x1400, BASE+0x800, BASE+0x1404),
+                        (target, (arm64_const.UC_ARM64_REG_X0, arm64_const.UC_ARM64_REG_X20,
+                                  arm64_const.UC_ARM64_REG_X22, arm64_const.UC_ARM64_REG_PC),
+                         start, symbols['finish'], symbols['handler_1404'])):
+                    for reg, value in zip(regs, (wrapped_base, 0x8900, 0x12345678)):
+                        cpu.reg_write(reg, value)
+                    faults = []
+                    def fault(_uc, _access, address, _size, _value, _data):
+                        faults.append(address)
+                        return False
+                    cpu.hook_add(unicorn.UC_HOOK_MEM_READ_UNMAPPED, fault)
+                    with self.assertRaises(UcError) as error:
+                        cpu.emu_start(begin, end, count=64)
+                    self.assertEqual(error.exception.errno, unicorn.UC_ERR_READ_UNMAPPED)
+                    self.assertEqual(faults, [(wrapped_base+displacement) & 0xffffffff])
+                    self.assertEqual(cpu.reg_read(regs[-1]), fault_pc)
+                    self.assertEqual(bytes(cpu.mem_read(0x8900, 4)), _word(0x12345678))
+
+                lines[4] = 'addeq r0, r0, #4'
+                _, changed, _, _ = self.emit_dead_writes(lines, **options)
+                self.assertFalse(changed.engine_counts.get('address_loop_reentrant_pcs'))
+                lines[4] = f'streq r3, {address}'
+                _, patched, _, _ = self.emit_dead_writes(lines, patchable_spans=((0x1408, 4),),
+                                                         **options)
+                self.assertFalse(patched.engine_counts.get('address_loop_reentrant_pcs'))
+
+    def test_reentrant_address_regions_use_additional_free_cache_homes(self):
+        inputs = [0x8800, 0x8900, 0x8a00, 0x8b00, 0x8c00, 0x8d00, 6, 7, 8, 9, 10, 11, 12]
+        lines = [f'str r6, [r{base}, #{offset}]' for offset in (4, 8, 12) for base in range(6)]
+        function, emitted, code, symbols = self.emit_dead_writes(
+            [*lines, 'bx lr'], enabled=False, reentry=True, range_optimizer_version='v2')
+        rows = [row for row in emitted.records if 'engine_reentry' in row]
+        self.assertEqual(len(rows), len(lines))
+        cached = {register for row in rows for register, _ in row['engine_reentry']['recipes']}
+        self.assertTrue({13, 14} <= cached)
+        for row in rows:
+            self.compare_reentry(function, code, symbols, row['rva'], inputs)
+
+    def test_reentrant_wrap_fault_reaches_high_guard_after_prior_guest_store(self):
+        import unicorn
+        lines = ['str r1, [r2]', 'ldr r3, [r0, #4]', 'ldr r4, [r0, #8]',
+                 'ldr r5, [r0, #12]', 'ldr r6, [r0, #16]', 'bx lr']
+        function, emitted, text, symbols = self.emit_dead_writes(
+            lines, enabled=False, reentry=True, range_optimizer_version='v2')
+        self.assertIn('engine_reentry', emitted.records[1])
+        source = Uc(UC_ARCH_ARM, UC_MODE_ARM)
+        source.mem_map(BASE, 0x100000)
+        source.mem_map(0x10000, 0x1000)
+        for pc in function.pcs:
+            source.mem_write(BASE + pc.rva, pc.encoding)
+        source.reg_write(arm_const.UC_ARM_REG_R0, 0xfffffffc)
+        source.reg_write(arm_const.UC_ARM_REG_R1, 0x12345678)
+        source.reg_write(arm_const.UC_ARM_REG_R2, 0x10000)
+        source.reg_write(arm_const.UC_ARM_REG_R3, 0xaabbccdd)
+        target = self.target(text)
+        target.mem_map(0x10000, 0x1000)
+        for number, value in enumerate((0xfffffffc, 0x12345678, 0x10000, 0xaabbccdd)):
+            target.reg_write(getattr(arm64_const, f'UC_ARM64_REG_X{number}'), value)
+        start = symbols[f'sr_f_{BASE + 0x1400:08x}']
+        for engine, begin, end, expected in (
+                (source, BASE + 0x1400, BASE + 0x800, 0),
+                (target, start, symbols['finish'], 1 << 32)):
+            addresses = []
+            def fault(_uc, _access, address, _size, _value, _data):
+                addresses.append(address)
+                return False
+            engine.hook_add(unicorn.UC_HOOK_MEM_READ_UNMAPPED, fault)
+            with self.assertRaises(UcError) as error:
+                engine.emu_start(begin, end, count=100)
+            self.assertEqual(error.exception.errno, unicorn.UC_ERR_READ_UNMAPPED)
+            self.assertEqual(addresses, [expected])
+            self.assertEqual(engine.mem_read(0x10000, 4), _word(0x12345678))
+        self.assertEqual(source.reg_read(arm_const.UC_ARM_REG_R3), 0xaabbccdd)
+        self.assertEqual(target.reg_read(arm64_const.UC_ARM64_REG_X3), 0xaabbccdd)
+
+    def test_patchable_span_owner_excludes_reentry_and_dead_write_elision(self):
+        lines = ['mov r1, #7', 'mov r1, #9', 'ldr r2, [r0, #4]', 'ldr r3, [r0, #8]',
+                 'ldr r4, [r0, #12]', 'ldr r5, [r0, #16]', 'bx lr']
+        _, emitted, _, _ = self.emit_dead_writes(
+            lines, reentry=True, range_optimizer_version='v2', patchable_spans=((0x1408, 4),))
+        self.assertFalse(any('engine_reentry' in row for row in emitted.records))
+        self.assertFalse(any('dead-guest-write' in row.get('engine_lowering', {}).get('rules', ())
+                             for row in emitted.records))
+
+    def test_reentrant_write_through_lanes_reenter_every_member(self):
+        lines = ['vldr s0, [r0]', 'vldr s1, [r0, #4]', 'vadd.f32 s2, s0, s1', 'vstr s2, [r0, #8]',
+                 'vmul.f32 s3, s2, s0', 'vstr s3, [r0, #12]', 'bx lr']
+        memory = [(0x8800, struct.pack('<4f', 1.5, 2.25, 0, 0))]
+        function, emitted, text, symbols = self.emit_dead_writes(
+            lines, enabled=False, reentry=True, range_optimizer_version='v2')
+        recipes = {record['rva']: record['engine_reentry']['recipes'] for record in emitted.records
+                   if 'engine_reentry' in record}
+        self.assertEqual(len(recipes), 6)
+        self.assertNotIn('sr_region_cold_', emitted.text)
+        # Every transfer owns its trap, even when an island skips over it.
+        self.assertEqual(emitted.text.count('brk #32800'), 4)
+        self.assertTrue(all(register is not None for row in recipes.values()
+                            for register, _ in row))
+        for rva in recipes:
+            with self.subTest(rva=hex(rva)):
+                self.compare_reentry(function, text, symbols, rva, [0x8800, *range(1, 13)],
+                                     memory=memory)
+
+    def test_forward_fp_write_through_reenters_with_canonical_sibling_lanes(self):
+        lines = ['vldr s1, [r0]', 'cmp r6, #0', 'bne 1f', 'vadd.f32 s2, s1, s1',
+                 'b 2f', '1: vsub.f32 s2, s1, s0', '2: vmul.f32 s3, s2, s1',
+                 'vstr s3, [r0, #4]', 'bx lr']
+        memory = [(0x8800, struct.pack('<2f', 1.5, 0))]
+        function, emitted, text, symbols = self.emit_dead_writes(
+            lines, enabled=False, reentry=True, range_optimizer_version='v2')
+        self.assertEqual(emitted.engine_counts['promoted_cfg_reentrant_pcs'], 8)
+        rows = [row for row in emitted.records if 'engine_reentry' in row]
+        self.assertEqual([row['rva'] for row in rows], list(range(0x1400, 0x1420, 4)))
+        self.assertNotIn('sr_region_cold_', emitted.text)
+        self.assertEqual(emitted.text.count('brk #32800'), 2)
+        vectors = [int.from_bytes(struct.pack('<4f', 1.0, 2.0, 3.0, 4.0), 'little')]
+        vectors += [(0xabcdef << 92) + n for n in range(1, 16)]
+        for branch in (0, 1):
+            inputs = [0x8800, 1, 2, 3, 4, 5, branch, 7, 8, 9, 10, 11, 12]
+            for row in rows:
+                with self.subTest(branch=branch, rva=hex(row['rva'])):
+                    self.compare_reentry(function, text, symbols, row['rva'], inputs,
+                                         memory=memory, vectors=vectors,
+                                         nzcv=6 if branch == 0 else 2, intercept_rva=0x1400)
+
+    def test_dead_guest_writes_keep_complete_cold_definers_and_match_arm(self):
+        lines = ['ldr r1, [pc, #0x3f8]', 'ldr r2, [pc, #0x3f8]',
+                 'mov r1, r0', 'mov r2, #3', 'bx lr']
+        words = {BASE+0x1800: 0x12345678, BASE+0x1804: 0x76543210}
+        memory = [(BASE+0x1800, struct.pack('<II', *words.values()))]
+        rules = lambda record: record.get('engine_lowering', {}).get('rules', ())
+        function, emitted, text, symbols = self.emit_dead_writes(lines, words)
+        dead = [index for index, record in enumerate(emitted.records)
+                if 'dead-guest-write' in rules(record)]
+        self.assertEqual(dead, [0, 1])
+        self.assertFalse(any(record.get('fact_regs', 0) & 0x8000 for record in emitted.records))
+        self.assertEqual(len([record for record in emitted.records if 'engine_region' in record]), 4)
+        self.assertIn('sr_region_cold_00001400:\nmovz w1, #22136', emitted.text)
+        for value in (0, 7, 0xfffffffe):
+            self.compare_arm([function], 0x1400, text, symbols, [value], memory=memory)
+        _, baseline, _, _ = self.emit_dead_writes(lines, words, enabled=False)
+        self.assertFalse(any('dead-guest-write' in rules(record) for record in baseline.records))
+        # Near misses: an unfolded read, a possible fault, a conditional or
+        # partial overwrite, a flag-setting writer and a call keep the write.
+        for near in (['mov r1, #3', 'add r3, r1, r0', 'mov r1, #0', 'bx lr'],
+                     ['mov r1, #3', 'ldr r3, [r0]', 'mov r1, #0', 'bx lr'],
+                     ['mov r1, #3', 'cmp r0, #1', 'movne r1, #0', 'bx lr'],
+                     ['mov r1, #3', 'movt r1, #2', 'bx lr'],
+                     ['movs r1, #0', 'mov r1, #2', 'bx lr'],
+                     ['mov r1, #3', 'bl 0x1400', 'mov r1, #0', 'bx lr']):
+            with self.subTest(near=near):
+                function, emitted, text, symbols = self.emit_dead_writes(near)
+                self.assertNotIn('dead-guest-write', rules(emitted.records[0]))
+        # An expensive non-memory definer pays for the guard on its own.
+        function, emitted, text, symbols = self.emit_dead_writes(
+            ['smmla r4, r0, r2, r3', 'mov r4, #1', 'bx lr'])
+        self.assertEqual([index for index, record in enumerate(emitted.records)
+                          if 'dead-guest-write' in rules(record)], [0])
+        for value in (0, 0x80000000):
+            self.compare_arm([function], 0x1400, text, symbols, [value])
+        # A direct entry into the kill would bypass the guard.
+        _, emitted, _, _ = self.emit_dead_writes(
+            ['bne 1f', 'smmla r4, r0, r2, r3', '1: mov r4, #1', 'bx lr'])
+        self.assertFalse(any('dead-guest-write' in rules(record) for record in emitted.records))
 
     def test_source_call_proof_rejects_conditional_lsr_writeback_join_and_gap(self):
         for load in (0x1593f000,0xe5b3f004,0xe59ff000,0xe793f0a1):

@@ -50,6 +50,22 @@ SELF_ENTRY_POLICY = 'tested-owner-entries-native-v1'
 COVERAGE_MAX_REJECTED_BATCHES = 64
 COVERAGE_MAX_POST_SELECTION_REJECTED_BATCHES = 8
 COVERAGE_COMPARISON_BATCH_FLOOR = 4
+FP_MIXED_INPUT_POLICY = 'fp-bounded-mixed-arguments-v1'
+RANGE_MIXED_INPUT_POLICY = 'fp-copy-range-bounded-mixed-arguments-v1'
+LOOP_MIXED_INPUT_POLICY = 'fp-memory-loop-bounded-mixed-arguments-v1'
+OBJECT_MIXED_INPUT_POLICIES = (FP_MIXED_INPUT_POLICY, RANGE_MIXED_INPUT_POLICY, LOOP_MIXED_INPUT_POLICY)
+OBJECT_INPUT_SELECTION = {
+    FP_MIXED_INPUT_POLICY: 'decoded-fp-or-dynamic-add-sub-sp-bounded-else-seed-mixed-v2',
+    RANGE_MIXED_INPUT_POLICY: 'decoded-fp-dynamic-sp-or-copy-range-bounded-else-seed-mixed-v1',
+    LOOP_MIXED_INPUT_POLICY: 'decoded-fp-dynamic-sp-copy-range-or-loaded-call-loop-bounded-else-seed-mixed-v1',
+}
+COPY_BOUNDARIES = frozenset({'memcpy', 'memmove', '__aeabi_memcpy', '__aeabi_memcpy4',
+                             '__aeabi_memcpy8', '__aeabi_memmove', '__aeabi_memmove4',
+                             '__aeabi_memmove8'})
+CALLEE_SAVED_CORE = frozenset(f'r{n}' for n in range(4, 12))
+CORE_ALIASES = {'sb': 'r9', 'sl': 'r10', 'fp': 'r11'}
+LOOP_CONDITIONS = frozenset({'bne', 'beq', 'bcs', 'bhs', 'bcc', 'blo', 'bhi',
+                             'bls', 'bge', 'blt', 'bgt', 'ble'})
 from armport.sr_coverage_fn import (
     SR_COVERAGE_BLOCK_BUDGET,
     SrCoverageBlock,
@@ -147,14 +163,17 @@ def parser() -> argparse.ArgumentParser:
     value.add_argument("-o", "--output-dir", type=Path, required=True)
     value.add_argument("--coverage-budget-seconds", type=float, default=60.0)
     value.add_argument("--coverage-max-batches", type=int, default=4096)
-    value.add_argument('--coverage-stop-policy', choices=('wall-time-v1', 'deterministic-batches-v1'),
+    value.add_argument('--coverage-snapshot-budget-mib', type=int,
+                       help='bound ARMv7 snapshot scan work per coverage probe; product comparisons keep their event limit')
+    value.add_argument('--coverage-stop-policy', choices=(
+                           'wall-time-v1', 'deterministic-batches-v1', 'deterministic-resource-batches-v2'),
                        default='wall-time-v1',
                        help='deterministic mode treats elapsed-time exhaustion as failure, never a successful prefix')
     value.add_argument('--coverage-call-timeout-seconds',type=float,default=300.0,
                        help='parent-owned deadline for isolated native coverage calls; retains exact failed input')
     value.add_argument('--max-output-bytes', type=int, default=SR_FUNCTION_HTTP_OUTPUT_BYTES,
                        help='predeclare the bounded native result budget; large results require negotiated binary wait')
-    value.add_argument("--input-profile", choices=("seeded", "bounded-object-v1", "bounded-arguments-v1", "mixed-arguments-v1", "fp-bounded-mixed-arguments-v1"), default="seeded",
+    value.add_argument("--input-profile", choices=("seeded", "bounded-object-v1", "bounded-arguments-v1", "mixed-arguments-v1", *OBJECT_MIXED_INPUT_POLICIES), default="seeded",
                        help="predeclare input fixtures for the entire cohort; legacy seeded bytes remain unchanged")
     value.add_argument('--noreturn-boundaries', action='store_true',
                        help='stop at extraction-proved opaque noreturn callees, without fabricating returns')
@@ -412,6 +431,96 @@ def has_dynamic_stack_adjustment(packet):
     return False
 
 
+def has_copy_range_loop(packet):
+    """Find copy loops that step a pointer until it equals a separate end."""
+    instructions = packet.get('instructions', ())
+    offsets = [item['offset'] for item in instructions]
+    copies = []
+    for index, item in enumerate(instructions):
+        operands = item.get('operands', ())
+        if (item['mnemonic'].lower().removesuffix('.w') in ('bl', 'blx') and operands
+                and operands[0].get('label') in COPY_BOUNDARIES):
+            copies.append(index)
+    if not copies:
+        return False
+
+    def register(operand):
+        name = operand.get('name')
+        return CORE_ALIASES.get(name, name) if operand.get('type') == 'register' else None
+
+    compare = None
+    for index, item in enumerate(instructions):
+        operands = item.get('operands', ())
+        mnemonic = item['mnemonic'].lower().removesuffix('.w').removesuffix('.n')
+        if mnemonic == 'bne' and compare is not None and operands:
+            target = re.fullmatch(r'\.Lsrc_([0-9a-fA-F]+)', operands[0].get('label', ''))
+            if target:
+                offset = int(target[1], 16)
+                start = bisect_left(offsets, offset, hi=compare)
+                copy = bisect_left(copies, start)
+                if (start < compare and offsets[start] == offset
+                        and copy < len(copies) and copies[copy] < compare):
+                    left, right = map(register, instructions[compare]['operands'])
+                    if left != right and {left, right} <= CALLEE_SAVED_CORE:
+                        writes = defaultdict(list)
+                        for member in instructions[start:index]:
+                            for name in member.get('registers_written', ()):
+                                writes[CORE_ALIASES.get(name, name)].append(member)
+                        for cursor, end in ((left, right), (right, left)):
+                            if writes[end] or len(writes[cursor]) != 1:
+                                continue
+                            step = writes[cursor][0]
+                            args = step.get('operands', ())
+                            if (step['mnemonic'].lower().removesuffix('.w') in ('add', 'sub')
+                                    and len(args) in (2, 3) and register(args[0]) == cursor
+                                    and (len(args) == 2 or register(args[1]) == cursor)
+                                    and (register(args[-1]) not in (None, cursor, end)
+                                         or (args[-1].get('type') == 'immediate'
+                                             and args[-1].get('value', 0) != 0))):
+                                return True
+        if mnemonic == 'cmp' and len(operands) == 2:
+            compare = index
+        elif (mnemonic.startswith(('b', 'cb'))
+              or {'cpsr', 'apsr', 'apsr_nzcv'} & set(item.get('registers_written', ()))):
+            compare = None
+    return False
+
+
+def has_loaded_bound_call_loop(packet):
+    """Find backedges tested against a memory load after a call in the loop."""
+    offsets = set()
+    last_call = None
+    loaded_registers = set()
+    compares_loaded_value = False
+    for item in packet.get('instructions', ()):
+        offset = item['offset']
+        mnemonic = item['mnemonic'].lower().split('.')[0]
+        operands = item.get('operands', ())
+        writes = {CORE_ALIASES.get(name, name) for name in item.get('registers_written', ())}
+        if mnemonic in LOOP_CONDITIONS and operands and last_call is not None and compares_loaded_value:
+            label = operands[-1].get('label', '')
+            target = re.fullmatch(r'\.Lsrc_([0-9a-fA-F]+)', label)
+            if target and (start := int(target[1], 16)) in offsets and start <= last_call:
+                return True
+        if mnemonic in ('bl', 'blx'):
+            last_call = offset
+            loaded_registers.clear()
+        else:
+            loaded_registers.difference_update(writes)
+            if mnemonic in ('ldr', 'ldrh', 'ldrb', 'ldrsh', 'ldrsb') and len(operands) == 2:
+                destination = operands[0].get('name')
+                if (operands[0].get('type') == 'register' and operands[1].get('type') == 'memory'
+                        and operands[1].get('base') not in (None, 'pc')):
+                    loaded_registers.add(CORE_ALIASES.get(destination, destination))
+        if mnemonic == 'cmp':
+            compares_loaded_value = any(CORE_ALIASES.get(name, name) in loaded_registers
+                                        for name in (operand.get('name') for operand in operands))
+        elif mnemonic.startswith(('b', 'cb')) or {'cpsr', 'apsr', 'apsr_nzcv'} & writes:
+            compares_loaded_value = False
+        offsets.add(offset)
+    return False
+
+
 def function_input_policy(policy, packet):
     """Predeclared fixture selection, independent of execution outcomes.
 
@@ -420,16 +529,22 @@ def function_input_policy(policy, packet):
     advancing. It also bounds every function whose decoded body derives an SP
     adjustment from a register. Broad scalar edges can otherwise turn an input
     count into an out-of-fixture dynamic allocation before equivalence is
-    observed. Other integer bodies retain mixed broad/bounded exploration,
+    observed. Copy loops that stop at pointer equality need compatible range
+    endpoints, which independently seeded object bytes cannot provide. Loops
+    with calls and a reloaded memory bound likewise need a bounded fixture:
+    seed data would otherwise turn destructors and similar loops into billions
+    of boundary events. Other integer bodies retain mixed broad/bounded exploration,
     including signed count exits. Classification precedes execution; no
     owner/PC list or observed success chooses a profile. Existing profiles/ABI
     remain unchanged.
     """
-    if policy == 'fp-bounded-mixed-arguments-v1':
+    if policy in OBJECT_MIXED_INPUT_POLICIES:
         floating = any(re.search(r'(?:^|\.)f(?:16|32|64)(?:\.|$)',
                                  str(item.get('mnemonic', '')).lower())
                        for item in packet.get('instructions', ()))
-        if floating or has_dynamic_stack_adjustment(packet):
+        if (floating or has_dynamic_stack_adjustment(packet)
+                or (policy != FP_MIXED_INPUT_POLICY and has_copy_range_loop(packet))
+                or (policy == LOOP_MIXED_INPUT_POLICY and has_loaded_bound_call_loop(packet))):
             return 'bounded-arguments-v1'
         return 'mixed-arguments-v1'
     return policy
@@ -437,21 +552,43 @@ def function_input_policy(policy, packet):
 
 def batch_input_profile(policy, vector_seed):
     """Resolve only the seed coordinate after the per-owner static decision."""
-    if policy == 'fp-bounded-mixed-arguments-v1':
-        raise InputError('SR_FUNCTION_INPUT: unresolved static FP fixture policy')
+    if policy in OBJECT_MIXED_INPUT_POLICIES:
+        raise InputError('SR_FUNCTION_INPUT: unresolved static fixture policy')
     if policy == 'mixed-arguments-v1':
         return 'bounded-arguments-v1' if vector_seed & (1 << 63) else 'seeded'
     return policy
 
 
-def coverage_variant_pages(pages, function_entry, variant):
+def prelinked_relocation_slices(prelinked_dir):
+    """Index loader-owned bytes by source fixture page."""
+    slices = defaultdict(set)
+    for image in read_json(prelinked_dir / 'sr-c2-summary.json')['images']:
+        library, base = image['library'], image['guest_base']
+        with gzip.open(prelinked_dir / f'{library}.relocations.jsonl.gz', 'rt') as audit:
+            for line in audit:
+                record = json.loads(line)
+                offset = record.get('offset')
+                if (record.get('library') != library or type(offset) is not int
+                        or not 0 <= base + offset <= 0xffff_fffc):
+                    raise InputError('SR_COVERAGE_RELOCATIONS: invalid loader offset')
+                start = base + offset
+                end = start + 4
+                while start < end:
+                    page = start & ~4095
+                    stop = min(end, page + 4096)
+                    slices[page].add((start - page, stop - page))
+                    start = stop
+    return {page: tuple(sorted(ranges)) for page, ranges in slices.items()}
+
+
+def coverage_variant_pages(pages, function_entry, variant, relocation_slices=None):
     """Apply one deterministic writable-data variant to a complete input.
 
     Worker-style functions can depend on mutable process state that arguments
     and abstract call returns cannot reach. Variant zero preserves the source
-    image. Later variants zero exactly one writable, non-executable page,
-    ordered by distance from the function and then address. Any selected
-    variant still has to complete and pass both source comparison directions.
+    image. Later variants zero mutable bytes in one writable, non-executable
+    page, ordered by distance from the function and then address. Loader-owned
+    relocations retain the bindings used by the target thunks.
     """
     if variant == 0:
         return pages
@@ -465,13 +602,16 @@ def coverage_variant_pages(pages, function_entry, variant):
     if variant > len(candidates):
         return pages
     selected = candidates[variant - 1]
+    contents = bytearray(selected.byte_count)
+    for start, stop in (relocation_slices or {}).get(selected.guest_address, ()):
+        contents[start:stop] = selected.contents[start:stop]
     return tuple(
-        replace(page, contents=bytes(page.byte_count)) if page is selected else page
+        replace(page, contents=bytes(contents)) if page is selected else page
         for page in pages
     )
 
 
-def coverage_attempt_bytes(template, reusable, batch, input_profile):
+def coverage_attempt_bytes(template, reusable, batch, input_profile, relocation_slices=None):
     if batch.writable_page_variant == 0:
         update_function_batch_coordinates(
             reusable,
@@ -488,9 +628,101 @@ def coverage_attempt_bytes(template, reusable, batch, input_profile):
         vector_count=batch.vector_count,
         input_profile=batch_input_profile(input_profile, batch.vector_seed),
         pages=coverage_variant_pages(
-            template.pages, template.function_entry, batch.writable_page_variant),
+            template.pages, template.function_entry, batch.writable_page_variant,
+            relocation_slices),
     )
     return bytearray(encode_function_batch(varied))
+
+
+def coverage_snapshot_event_limit(pages, comparison_limit, budget_mib):
+    """Bound bytes examined by the source oracle per guide vector."""
+    if type(budget_mib) is not int or budget_mib <= 0:
+        raise InputError('SR_FUNCTION_PILOT: coverage snapshot budget must be positive MiB')
+    writable_bytes = sum(page.byte_count for page in pages
+                         if not page.guard and page.permissions & SR_FUNCTION_PAGE_WRITE)
+    budget_bytes = budget_mib * 1024**2
+    # A completed vector can take a final fault snapshot after its last event.
+    scan_limit = budget_bytes // writable_bytes - 1 if writable_bytes else comparison_limit
+    if scan_limit < 1:
+        raise InputError('SR_FUNCTION_PILOT: coverage budget cannot scan the writable fixture twice')
+    return min(comparison_limit, scan_limit), writable_bytes
+
+
+def fixed_call_loop_events(packet):
+    """Bound guide events for a single call loop with a literal trip count.
+
+    Match a callee-saved counter initialized before the loop and incremented
+    once before an equality test. A single forward entry branch may skip
+    early loop instructions, but it must still execute the increment and test.
+    """
+    instructions = packet.get('instructions', ())
+    if not instructions:
+        return 0
+    names = [item['mnemonic'].lower().split('.')[0] for item in instructions]
+    writes = [{CORE_ALIASES.get(name, name) for name in item.get('registers_written', ())}
+              for item in instructions]
+    transfers = [index for index, registers in enumerate(writes) if 'pc' in registers]
+    returns = packet.get('extraction_evidence', {}).get('control_exit_summary', {}).get(
+        'return_instruction_offsets', ())
+    latches = [i for i in transfers if names[i] == 'bne']
+    calls = [i for i in transfers if names[i] in ('bl', 'blx')]
+    entries = [i for i in transfers if names[i] == 'b']
+    if (any(re.fullmatch(r'it[te]{0,3}', name) for name in names)
+            or len(latches) != 1 or not calls or len(entries) > 1
+            or returns != [instructions[-1]['offset']]
+            or set(transfers) != {*latches, *calls, *entries, len(instructions) - 1}):
+        return 0
+    by_offset = {item['offset']: i for i, item in enumerate(instructions)}
+
+    def local_target(i):
+        operands = instructions[i].get('operands', ())
+        label = operands[0].get('label', '') if len(operands) == 1 else ''
+        match = re.fullmatch(r'\.Lsrc_([0-9a-fA-F]+)', label)
+        return by_offset.get(int(match[1], 16), -1) if match else -1
+
+    latch = latches[0]
+    head = local_target(latch)
+    if not 0 < head <= calls[0] <= calls[-1] < latch:
+        return 0
+    if any(len(instructions[i].get('operands', ())) != 1
+           or not instructions[i]['operands'][0].get('label')
+           or local_target(i) >= 0 for i in calls):
+        return 0
+    compare = next((i for i in range(latch - 1, head - 1, -1)
+                    if writes[i] & {'cpsr', 'apsr', 'apsr_nzcv'}), -1)
+    if compare < head or names[compare] != 'cmp':
+        return 0
+
+    def register(operand):
+        name = operand.get('name')
+        return CORE_ALIASES.get(name, name) if operand.get('type') == 'register' else None
+
+    def immediate(operand):
+        value = operand.get('value')
+        return value if operand.get('type') == 'immediate' and type(value) is int else -1
+
+    args = instructions[compare].get('operands', ())
+    if len(args) != 2 or (counter := register(args[0])) not in CALLEE_SAVED_CORE:
+        return 0
+    end = immediate(args[1])
+    init = [i for i in range(head) if counter in writes[i]]
+    step = [i for i in range(head, latch) if counter in writes[i]]
+    if len(init) != 1 or len(step) != 1:
+        return 0
+    init, step = init[0], step[0]
+    if names[init] != 'mov' or names[step] != 'add' or step >= compare:
+        return 0
+    args = instructions[init]['operands']
+    if len(args) != 2 or register(args[0]) != counter:
+        return 0
+    start = immediate(args[1])
+    args = instructions[step]['operands']
+    if (len(args) != 3 or any(register(op) != counter for op in args[:2])
+            or immediate(args[2]) != 1 or not 0 <= start < end <= 0xffff_ffff):
+        return 0
+    if entries and not init < entries[0] < head <= local_target(entries[0]) <= step:
+        return 0
+    return (end - start) * len(calls) + 1
 
 
 def screen_math_input(context, key, batch, encoded, output, state, attempt):
@@ -714,7 +946,8 @@ def execute_coverage_worker(key: tuple[str, str], batch: SrCoverageInputBatch):
         template = build_real_batch(
             candidate, packet, pages=ctx["pages"], intercepts=intercepts,
             vector_seed=batch.vector_seed, first_vector_index=batch.first_vector_index,
-            vector_count=batch.vector_count, max_events_per_vector=ctx["max_events"],
+            vector_count=batch.vector_count,
+            max_events_per_vector=ctx['fixed_loop_event_limits'].get(function_id, ctx['max_events']),
             stack_bytes=ctx["stack_bytes"],
             input_profile=batch_input_profile(ctx["function_input_profiles"][function_id], batch.vector_seed),
         )
@@ -728,7 +961,7 @@ def execute_coverage_worker(key: tuple[str, str], batch: SrCoverageInputBatch):
     _, template, reusable, entry, bindings, counters, native_entries = _coverage_worker_active
     counters.reset()
     encoded = coverage_attempt_bytes(
-        template, reusable, batch, ctx['function_input_profiles'][key[1]])
+        template, reusable, batch, ctx['function_input_profiles'][key[1]], ctx['relocation_slices'])
     result = ctx["runner"].execute(encoded, function_entry=entry, intercepts=bindings,
         native_entries=native_entries, coverage_cpu_budget_us=COVERAGE_CPU_BUDGET_US)
     return (result.status, result.vector_runs, result.failure_vector_index, counters.covered(),
@@ -957,7 +1190,7 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
         "source_memory_image": "arm32-intercept-traps-v1",
         "abort_memory_contract": STORE_ABORT_MEMORY_POLICY,
         "writable_data_variants":
-            "one-nearest-writable-nonexec-page-zero-fair-bursts-v2",
+            "one-nearest-writable-nonexec-page-preserve-loader-slots-v3",
     }
     input_profile = getattr(args, "input_profile", "seeded")
     function_input_profiles = {function: function_input_policy(input_profile, packet)
@@ -976,12 +1209,11 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
     if input_profile == 'mixed-arguments-v1':
         input_contract.update(heap_stack_profile='seed-high-bit-bounded-arguments-else-seeded-v1',
             stack_argument_policy='bounded-fixture-aapcs-entry-sp-64-byte-scalar-edges-v1')
-    if input_profile == 'fp-bounded-mixed-arguments-v1':
+    if input_profile in OBJECT_MIXED_INPUT_POLICIES:
         input_contract.update(
             heap_stack_profile='decoded-f16-f32-f64-bounded-arguments-else-mixed-v1',
             stack_argument_policy='bounded-fixture-aapcs-entry-sp-64-byte-scalar-edges-v1',
-            function_input_selection=
-                'decoded-fp-or-dynamic-add-sub-sp-bounded-else-seed-mixed-v2')
+            function_input_selection=OBJECT_INPUT_SELECTION[input_profile])
     if getattr(args, 'noreturn_boundaries', False):
         input_contract['noreturn_boundary_policy'] = (
             'extraction-and-abi-proved-resolved-call-terminal-v2'
@@ -992,11 +1224,23 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
     if getattr(args, 'math_input_contracts', False):
         from armport.sr_math_input_contracts import MATH_INPUT_POLICY
         input_contract['abstract_math_input_policy'] = MATH_INPUT_POLICY
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    write_json(args.output_dir / "input-contract.json", input_contract)
     mark('prelinked pages')
     pages = timed_call(setup_timings,'prelinked_pages_seconds',load_prelinked_pages,
                       args.prelinked_dir, stack_bytes=stack_plan["stack_bytes"])
+    relocation_slices = prelinked_relocation_slices(args.prelinked_dir)
+    fixed_loop_event_limits = {}
+    snapshot_budget = getattr(args, 'coverage_snapshot_budget_mib', None)
+    if snapshot_budget is not None:
+        event_limit, writable_bytes = coverage_snapshot_event_limit(pages, args.max_events_per_vector, snapshot_budget)
+        fixed_loop_event_limits = {
+            function_id: limit for function_id, packet in packets.items()
+            if event_limit < (limit := fixed_call_loop_events(packet)) <= args.max_events_per_vector
+        }
+        input_contract['coverage_snapshot_budget'] = dict(policy='writable-snapshot-bytes-v1',
+            budget_mib=snapshot_budget, writable_bytes=writable_bytes, max_events_per_vector=event_limit,
+            fixed_loop_policy='literal-callee-saved-counter-v1',
+            fixed_loop_owners=len(fixed_loop_event_limits))
+    write_json(args.output_dir / 'input-contract.json', input_contract)
     page_contents = {
         page.guest_address: page.contents
         for page in pages if page.contents is not None
@@ -1040,7 +1284,7 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
         or runner.input_profile_version != 1
     ):
         raise InputError("SR_FUNCTION_PILOT: bounded-object fixture requires updated source and target runners")
-    if input_profile in ('bounded-arguments-v1', 'mixed-arguments-v1', 'fp-bounded-mixed-arguments-v1') and (
+    if input_profile in ('bounded-arguments-v1', 'mixed-arguments-v1', *OBJECT_MIXED_INPUT_POLICIES) and (
         client.capabilities.get('function_input_profiles',{}).get('bounded_stack_arguments_version') != 1
         or runner.stack_argument_profile_version != 1
     ):
@@ -1302,6 +1546,8 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
         "input_contract": input_contract,
         "input_profile": input_profile,
         "function_input_profiles": function_input_profiles,
+        "relocation_slices": relocation_slices,
+        "fixed_loop_event_limits": fixed_loop_event_limits,
         "pages": pages,
         "page_contents": page_contents,
         "page_addresses": page_addresses,
@@ -1462,6 +1708,10 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
     packets = context["packets"]
     stack_plan = context["stack_plan"]
     input_contract = context["input_contract"]
+    coverage_event_limit = input_contract.get('coverage_snapshot_budget', {}).get(
+        'max_events_per_vector', args.max_events_per_vector)
+    relocation_slices = context.get('relocation_slices', {})
+    fixed_loop_event_limits = context.get('fixed_loop_event_limits', {})
     pages = context["pages"]
     page_contents = context["page_contents"]
     page_addresses = context["page_addresses"]
@@ -1512,10 +1762,13 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                        "native_helpers": context.get('native_helpers'),
                        "import_veneers": context.get('import_veneers'),
                        "specs": spec_by_library, "pages": pages, "blocks": coverage_blocks,
-                       "runner": runner, "max_events": args.max_events_per_vector,
+                       "runner": runner, "max_events": coverage_event_limit,
+                       "relocation_slices": relocation_slices,
+                       "fixed_loop_event_limits": fixed_loop_event_limits,
                        "max_output_bytes": args.max_output_bytes,
                        "stack_bytes": stack_plan["stack_bytes"],
-                       "input_profile": getattr(args, "input_profile", "seeded")},),
+                       "input_contract": input_contract,
+                       "function_input_profiles": context['function_input_profiles']},),
         )
     state["preparation_pool"] = preparation_pool
     state["preparation_workers"] = args.preparation_workers
@@ -1593,7 +1846,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
         initial = SrCoverageInputBatch(
             0xB3_00_0000_0000_0000 + ordinal, 0, 1,
         )
-        coverage_batch = build_real_batch(
+        comparison_batch = build_real_batch(
             candidate, packet, pages=pages, intercepts=intercepts,
             vector_seed=initial.vector_seed,
             first_vector_index=initial.first_vector_index,
@@ -1602,8 +1855,11 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             stack_bytes=stack_plan["stack_bytes"],
             input_profile=batch_input_profile(input_profile, initial.vector_seed),
         )
-        coverage_batch = replace(coverage_batch, call_returns=composed_call_returns(context, library, owners),
+        comparison_batch = replace(comparison_batch, call_returns=composed_call_returns(context, library, owners),
                                  max_output_bytes=args.max_output_bytes)
+        owner_event_limit = fixed_loop_event_limits.get(function_id, coverage_event_limit)
+        coverage_batch = (comparison_batch if owner_event_limit == comparison_batch.max_events_per_vector
+                          else replace(comparison_batch, max_events_per_vector=owner_event_limit))
         coverage_encoded = bytearray(encode_function_batch(coverage_batch))
         phase_timings['construction_seconds'] += time.monotonic()-function_started
 
@@ -1612,7 +1868,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             state["phase"] = "coverage"
             counters.reset()
             attempt_encoded = coverage_attempt_bytes(
-                coverage_batch, coverage_encoded, batch, input_profile)
+                coverage_batch, coverage_encoded, batch, input_profile, relocation_slices)
             unavailable = screen_math_input(context, (library, function_id), batch,
                 attempt_encoded, args.output_dir, state, coverage_attempts)
             if unavailable is not None:
@@ -1651,7 +1907,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             futures = []
             for position, batch in enumerate(wave):
                 attempt_encoded = coverage_attempt_bytes(
-                    coverage_batch, coverage_encoded, batch, input_profile)
+                    coverage_batch, coverage_encoded, batch, input_profile, relocation_slices)
                 unavailable = screen_math_input(context, (library, function_id), batch,
                     attempt_encoded, args.output_dir, state, coverage_attempts + position)
                 futures.append(unavailable if unavailable is not None else
@@ -1664,7 +1920,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                     continue
                 status, runs, failure_index, observed, failure_context = future.result()
                 attempt_encoded = coverage_attempt_bytes(
-                    coverage_batch, coverage_encoded, batch, input_profile)
+                    coverage_batch, coverage_encoded, batch, input_profile, relocation_slices)
                 unavailable = screen_coverage_resource_input(SimpleNamespace(status=status,vector_runs=runs,
                     failure_vector_index=failure_index),batch,attempt_encoded,args.output_dir,state,client,
                     attempt=coverage_attempts,failure_context=failure_context)
@@ -1719,15 +1975,16 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
         failure: dict[str, Any] | None = None
         for batch in selected:
             portable = replace(
-                coverage_batch,
+                comparison_batch,
                 vector_seed=batch.vector_seed,
                 first_vector_index=batch.first_vector_index,
                 vector_count=batch.vector_count,
                 input_profile=batch_input_profile(input_profile, batch.vector_seed),
                 pages=coverage_variant_pages(
-                    coverage_batch.pages,
-                    coverage_batch.function_entry,
+                    comparison_batch.pages,
+                    comparison_batch.function_entry,
                     batch.writable_page_variant,
+                    relocation_slices,
                 ),
             )
             discovery_encoded = encode_function_batch(portable)

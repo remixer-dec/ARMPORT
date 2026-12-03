@@ -40,6 +40,9 @@ struct ThumbRange { uint32_t begin, end; };
 struct ColdEntry { uint32_t guest, host_offset; };
 struct ScopedColdEntry { uint32_t guest, host_offset, guard_offset, guard_cold_offset; };
 struct OutlinedColdEntry { uint32_t guest, host_offset, host_end, guard_offset, guard_cold_offset; };
+struct ReentryEntry { uint32_t guest, first, count; };
+struct ReentryRecipe { uint32_t head, value, extra; };
+enum ReentryKind : uint8_t { kAddress = 1, kAddress32, kWord, kConstant, kLane, kGpr };
 const sr_mod_code_map_header* map_header;
 const sr_mod_code_run* map_runs;
 const uint8_t* map_lengths;
@@ -67,6 +70,9 @@ ScopedColdEntry scoped_entry(uint32_t index) {
     return entry;
 }
 uint32_t map_cold_count;
+const ReentryEntry* map_reentry;
+const ReentryRecipe* map_recipes;
+uint32_t map_reentry_count;
 uintptr_t bound_host;
 uint32_t bound_guest;
 std::mutex patch_mutex;
@@ -140,40 +146,45 @@ bool decode_guard(const ScopedColdEntry& item, const Location& first, BoundGuard
     return true;
 }
 
-// Host code of the A32 instruction at guest image address `guest`.
-bool locate(uint32_t guest, Location* out, bool cold = true) {
-    if (!map_header) return false;
+const sr_mod_code_run* run_at(uint32_t guest) {
+    if (!map_header) return nullptr;
     size_t low = 0, high = map_header->run_count;
     while (low < high) {
         const size_t middle = low + (high - low) / 2;
         if (map_runs[middle].guest <= guest) low = middle + 1;
         else high = middle;
     }
-    if (!low) return false;
+    if (!low) return nullptr;
     const sr_mod_code_run& run = map_runs[low - 1];
     const uint32_t delta = guest - run.guest;
-    if (delta & 3 || delta / 4 >= run.count) return false;
+    return !(delta & 3) && delta / 4 < run.count ? &run : nullptr;
+}
+
+uint32_t cold_at(uint32_t guest) {
+    uint32_t first = 0, last = map_cold_count;
+    while (first < last) {
+        const uint32_t middle = first + (last - first) / 2;
+        if (cold_entry(middle).guest < guest) first = middle + 1;
+        else last = middle;
+    }
+    return first < map_cold_count && cold_entry(first).guest == guest ? first : map_cold_count;
+}
+
+// Host code of the A32 instruction at guest image address `guest`.
+bool locate(uint32_t guest, Location* out, bool cold = true) {
+    const auto* found = run_at(guest);
+    if (!found) return false;
+    const auto& run = *found;
+    const uint32_t delta = guest - run.guest;
     uintptr_t host = bound_host + run.host_offset;
     for (uint32_t index = 0; index < delta / 4; ++index) host += 4u * host_words(run.first_length + index);
-    if (cold) {
-        size_t first = 0, last = map_cold_count;
-        while (first < last) {
-            const size_t middle = first + (last-first)/2;
-            if (cold_entry(middle).guest < guest) first = middle+1;
-            else last = middle;
-        }
-        if (first < map_cold_count && cold_entry(first).guest == guest)
-            host = bound_host + cold_entry(first).host_offset;
-    }
     uint32_t bytes = 4u * host_words(run.first_length + delta/4);
-    if (cold && map_header->version >= 4) {
-        // The hot body's length says nothing about its outlined cold extent.
-        size_t first=0,last=map_cold_count;
-        while (first<last) { const size_t mid=first+(last-first)/2;
-            if (cold_entry(mid).guest<guest) first=mid+1; else last=mid; }
-        if (first<map_cold_count && cold_entry(first).guest==guest) {
+    const uint32_t index = cold ? cold_at(guest) : map_cold_count;
+    if (index < map_cold_count) {
+        host = bound_host + cold_entry(index).host_offset;
+        if (map_header->version >= 4) {
             OutlinedColdEntry entry;
-            std::memcpy(&entry,map_cold+first*sizeof(entry),sizeof(entry));
+            std::memcpy(&entry, map_cold + index * sizeof(entry), sizeof(entry));
             bytes=entry.host_end-entry.host_offset;
         }
     }
@@ -431,6 +442,111 @@ struct Code {
     void jump(uint64_t target) { mov64(16, target); put(0xd61f0200u); }      // br x16
     void call(uint64_t target) { mov64(16, target); put(0xd63f0200u); }      // blr x16
 };
+
+struct RecipeFields {
+    unsigned kind, dest, source, width;
+    explicit RecipeFields(uint32_t head)
+        : kind(head & 255), dest((head >> 8) & 255), source((head >> 16) & 255),
+          width(head >> 24) {}
+};
+
+int recipe_destination(const ReentryRecipe& recipe) {
+    const auto [kind, dest, source, width] = RecipeFields(recipe.head);
+    const bool integer = (dest >= 4 && dest <= 8) || dest == 11 || dest == 13 || dest == 14;
+    const bool guest = source <= 3 || source == 9 || source == 10 || (source >= 19 && source <= 27);
+    const bool fp = dest >= 16 && dest <= 31 && (width == 32 || width == 64);
+    switch (kind) {
+    case kAddress: case kAddress32: case kWord:
+        if (integer && guest && !width && !recipe.extra &&
+            (recipe.value <= 4095 || recipe.value >= UINT32_MAX - 4094)) return dest;
+        break;
+    case kConstant:
+        if (integer && !source && (width == 64 || (width == 32 && !recipe.extra))) return dest;
+        break;
+    case kLane:
+        if (fp && source < 16 && recipe.value < 128 / width && !recipe.extra) return dest + 32;
+        break;
+    case kGpr:
+        if (fp && guest && !recipe.value && !recipe.extra) return dest + 32;
+        break;
+    }
+    return -1;
+}
+
+bool validate_reentry(uint32_t recipe_count) {
+    const bool shared = map_header->version >= 7;
+    std::vector<uint32_t> slices(shared ? recipe_count : 0);
+    uint32_t cursor = 0;
+    for (uint32_t index = 0; index < map_reentry_count; ++index) {
+        const auto& entry = map_reentry[index];
+        if ((index && entry.guest <= map_reentry[index - 1].guest) ||
+            !run_at(entry.guest) || cold_at(entry.guest) != map_cold_count ||
+            entry.first > recipe_count || entry.count > recipe_count - entry.first ||
+            (shared && !entry.count)) return false;
+        if (shared && entry.first < cursor && slices[entry.first] == entry.count) continue;
+        if (entry.first != cursor) return false;
+        if (shared) slices[cursor] = entry.count;
+        int previous = -1;
+        for (uint32_t end = cursor + entry.count; cursor < end; ++cursor) {
+            const int destination = recipe_destination(map_recipes[cursor]);
+            if (destination <= previous) return false;
+            previous = destination;
+        }
+    }
+    return cursor == recipe_count;
+}
+
+void reenter(uint32_t guest, Code& code) {
+    uint32_t first = 0, last = map_reentry_count;
+    while (first < last) {
+        const uint32_t mid = first + (last - first) / 2;
+        if (map_reentry[mid].guest < guest) first = mid + 1;
+        else last = mid;
+    }
+    if (first == map_reentry_count || map_reentry[first].guest != guest) return;
+    const auto& entry = map_reentry[first];
+    for (uint32_t i = entry.first; i < entry.first + entry.count; ++i) {
+        const auto& recipe = map_recipes[i];
+        const RecipeFields f(recipe.head);
+        const bool subtract = recipe.value > INT32_MAX;
+        const uint32_t amount = subtract ? 0u - recipe.value : recipe.value;
+        const uint32_t add = subtract ? 0x51000000u : 0x11000000u;
+        const uint32_t window = 0x8b204000u | 28u << 5 | f.dest;
+        switch (f.kind) {
+        case kAddress:
+            code.put(window | f.source << 16);
+            if (amount) code.put(add | 0x80000000u | amount << 10 | f.dest << 5 | f.dest);
+            break;
+        case kAddress32:
+        case kWord:
+            if (amount) code.put(add | amount << 10 | f.source << 5 | f.dest);
+            else if (f.kind == kWord) code.mov(f.dest, f.source);
+            if (f.kind == kAddress32) code.put(window | (amount ? f.dest : f.source) << 16);
+            break;
+        case kConstant: {
+            const uint64_t value = uint64_t{recipe.extra} << 32 | recipe.value;
+            bool emitted = false;
+            for (unsigned part = 0; part < f.width / 16; ++part) {
+                const auto bits = static_cast<uint32_t>(value >> (16 * part)) & 0xffff;
+                if (!bits && (value || emitted)) continue;
+                const uint32_t op = emitted ? 0x72800000u : 0x52800000u;
+                code.put(op | (f.width == 64 ? 0x80000000u : 0u) | part << 21 | bits << 5 | f.dest);
+                emitted = true;
+            }
+            break;
+        }
+        case kLane: {
+            const unsigned size = f.width / 8;
+            code.put(0x5e000400u | (2 * recipe.value + 1) * size << 16 | f.source << 5 | f.dest);
+            break;
+        }
+        case kGpr:
+            code.put((f.width == 32 ? 0x1e270000u : 0x9e670000u) | f.source << 5 | f.dest);
+            break;
+        }
+    }
+}
+
 enum : uint32_t {
     kAnd = 0x0a000000, kAnds = 0x6a000000, kBic = 0x0a200000, kOrr = 0x2a000000, kOrn = 0x2a200000,
     kEor = 0x4a000000, kAdd = 0x0b000000, kAdds = 0x2b000000, kSub = 0x4b000000, kSubs = 0x6b000000,
@@ -728,6 +844,7 @@ struct Translator {
         Location location;
         if (!locate(target, &location) || location.function != span.function)
             return reject("branch-target");
+        reenter(target, code);
         code.jump(location.host);
         return (word >> 28) == 14 ? Step::kEnd : Step::kNext;
     }
@@ -778,6 +895,7 @@ struct Translator {
             if (step == Step::kEnd) return true;
             if (step == Step::kContinue) {
                 if (resume > pc && resume < span.site + 4 * span.count) {
+                    // Continuations inside the island use independent templates.
                     index = (resume - span.site) / 4;
                     if ((resume - span.site) & 3) { reason = "unaligned-return"; return false; }
                     continue;
@@ -792,6 +910,7 @@ struct Translator {
             reason = "resume-target";
             return false;
         }
+        reenter(next, code);
         code.jump(location.host);
         return true;
     }
@@ -956,10 +1075,13 @@ bool sr_mod_patch_bind(const void* blob, size_t bytes, uintptr_t host_base, uint
     source_controls.clear(); control_words.clear();
     map_cold = nullptr;
     map_cold_count = 0;
+    map_reentry = nullptr; map_recipes = nullptr;
+    map_reentry_count = 0;
     bound_guards.clear();
     if (!blob || bytes < sizeof(*header) || header->magic != kMapMagic ||
-        header->version < 1 || header->version > 5) return false;
-    const size_t header_bytes = sizeof(*header) + (header->version >= 2 ? 8 : 0);
+        header->version < 1 || header->version > 7) return false;
+    const size_t counts_bytes = header->version >= 6 ? 16 : header->version >= 2 ? 8 : 0;
+    const size_t header_bytes = sizeof(*header) + counts_bytes;
     if (bytes < header_bytes) return false;
     const size_t runs = header->run_count * sizeof(sr_mod_code_run);
     const size_t lengths = (size_t{header->length_count} + 3) & ~size_t{3};
@@ -967,16 +1089,22 @@ bool sr_mod_patch_bind(const void* blob, size_t bytes, uintptr_t host_base, uint
     const auto* base = static_cast<const uint8_t*>(blob) + header_bytes;
     if (header_bytes + runs + lengths + longs > bytes) return false;
     size_t thumb_bytes = bytes - header_bytes - runs - lengths - longs;
-    uint32_t cold_count = 0;
+    uint32_t cold_count = 0, recipe_count = 0;
+    size_t cold_bytes = 0;
     if (header->version >= 2) {
-        uint32_t counts[2];
-        std::memcpy(counts, static_cast<const uint8_t*>(blob) + sizeof(*header), 8);
-        const size_t cold_bytes = header->version >= 4 ? sizeof(OutlinedColdEntry) :
+        uint32_t counts[4]{};
+        std::memcpy(counts, static_cast<const uint8_t*>(blob) + sizeof(*header), counts_bytes);
+        const size_t cold_width = header->version >= 4 ? sizeof(OutlinedColdEntry) :
             header->version == 3 ? sizeof(ScopedColdEntry) : sizeof(ColdEntry);
-        if (size_t{counts[0]} * sizeof(ThumbRange) + size_t{counts[1]} * cold_bytes != thumb_bytes)
+        cold_bytes = size_t{counts[1]} * cold_width;
+        if ((header->version >= 6 && (!counts[2] || counts[3] % 3)) ||
+            size_t{counts[0]} * sizeof(ThumbRange) + cold_bytes +
+                size_t{counts[2]} * sizeof(ReentryEntry) + size_t{counts[3]} * 4 != thumb_bytes)
             return false;
         thumb_bytes = size_t{counts[0]} * sizeof(ThumbRange);
         cold_count = counts[1];
+        map_reentry_count = counts[2];
+        recipe_count = counts[3] / 3;
     }
     if (thumb_bytes % sizeof(ThumbRange)) return false;
     map_header = header;
@@ -987,6 +1115,9 @@ bool sr_mod_patch_bind(const void* blob, size_t bytes, uintptr_t host_base, uint
     map_thumb_count = static_cast<uint32_t>(thumb_bytes / sizeof(ThumbRange));
     map_cold = base + runs + lengths + longs + thumb_bytes;
     map_cold_count = cold_count;
+    map_reentry = reinterpret_cast<const ReentryEntry*>(map_cold + cold_bytes);
+    map_recipes = reinterpret_cast<const ReentryRecipe*>(
+        map_cold + cold_bytes + size_t{map_reentry_count} * sizeof(ReentryEntry));
     bound_host = host_base;
     bound_guest = guest_base;
     // Validate the indexes before any binary search or length-table read.
@@ -1092,8 +1223,10 @@ bool sr_mod_patch_bind(const void* blob, size_t bytes, uintptr_t host_base, uint
             map_header=nullptr; return false;
         }
     }
+    if (!validate_reentry(recipe_count)) { map_header = nullptr; return false; }
     // The map must describe this product: an entry instruction's code
-    // follows its translated entry's frame setup (20 or 68 bytes for most).
+    // follows its translated entry's frame setup (16 or 64 bytes when the
+    // stub falls through, 20 or 68 with its branch, for most entries).
     size_t covered = 0, framed = 0;
     for (size_t index = 0; index < entry_count; ++index) {
         Location location;
@@ -1101,7 +1234,8 @@ bool sr_mod_patch_bind(const void* blob, size_t bytes, uintptr_t host_base, uint
         const uintptr_t entry = host_base + entry_hosts[index];
         if (location.host < entry || location.host - entry > (1u << 20)) { map_header = nullptr; return false; }
         ++covered;
-        if (location.host - entry == 20 || location.host - entry == 68) ++framed;
+        const uintptr_t frame = location.host - entry;
+        if (frame == 16 || frame == 20 || frame == 64 || frame == 68) ++framed;
     }
     if (!covered || framed * 10 < covered * 9) map_header = nullptr;
     if (map_header) index_source_edges(entry_guests, entry_count);

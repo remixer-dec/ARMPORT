@@ -40,6 +40,8 @@ def line_size(line):
     if not code.startswith('.'):
         return 4
     directive, _, value = code.partition(' ')
+    if directive in {'.arch', '.text', '.globl', '.type', '.size'}:
+        return 0
     widths = {'.word': 4, '.quad': 8, '.xword': 8, '.hword': 2, '.byte': 1}
     if directive in widths:
         return widths[directive] * (value.count(',') + 1)
@@ -48,7 +50,8 @@ def line_size(line):
     return None
 
 
-def _size_bound(lines):
+def size_bound(lines):
+    """Upper bound on emitted bytes, or None for an unmeasurable line."""
     size = 0
     for line in lines:
         width = line_size(line)
@@ -66,7 +69,7 @@ def outline_cold_fragments(pcs, lowering):
     """
     if not lowering.regions:
         return lowering
-    bound = _size_bound(line for body in lowering.bodies for line in body)
+    bound = size_bound(line for body in lowering.bodies for line in body)
     if bound is None or bound+8*len(lowering.regions)>=(1<<20)-4096:
         return replace(lowering,counts={**lowering.counts,'outline_distance_rejections':1})
     bodies, cold_bodies, regions = list(lowering.bodies), {}, {}

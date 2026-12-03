@@ -23,6 +23,7 @@ from .sr_instruction_optimizer import optimize_instruction
 from .sr_engine_cfg import AllocationCFG
 from .sr_engine_compare import apsr_observer, forward_compare_flags
 from .sr_engine_local import local_instruction_cost
+from .sr_engine_remat import reentry_recipes
 
 _GPR = re.compile(r'\b([wx])(14|16|17)\b')
 _LOCAL = re.compile(r'\.L[A-Za-z0-9_]+')
@@ -42,10 +43,11 @@ def _reserve_maps(lines):
 
 def lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
                    patch_safe=False, region_metadata=None, lazy_status=False, routing_cost=1,
-                   allocation_entries=None, compare_members=True, local_cost=local_instruction_cost):
+                   allocation_entries=None, compare_members=True, local_cost=local_instruction_cost,
+                   reentrant=False):
     """Compare straight-line and closed-CFG layouts at their complete cost."""
     options = dict(patch_safe=patch_safe, lazy_status=lazy_status, routing_cost=routing_cost,
-                   compare_members=compare_members, local_cost=local_cost)
+                   compare_members=compare_members, local_cost=local_cost, reentrant=reentrant)
     straight_regions = {}
     straight = _lower_promoted(pcs,bodies,results,decoded,entries,protected,
                               region_metadata=straight_regions,**options)
@@ -56,7 +58,11 @@ def lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
         cfg_regions = {}
         cfg_plan = _lower_promoted(pcs,bodies,results,decoded,
             cfg.entries,protected,region_metadata=cfg_regions,cfg=cfg,**options)
-        if cfg_plan[2].get('promoted_common_path_saved',0)>straight[2].get('promoted_common_path_saved',0):
+        def score(plan):
+            counts = plan[2]
+            return (counts.get('promoted_common_path_saved', 0),
+                    counts.get('promoted_reentrant_pcs', 0))
+        if score(cfg_plan) > score(straight):
             chosen, metadata = cfg_plan, cfg_regions
     if patch_safe:
         from .sr_engine_addresses import address_lifetime_entries
@@ -76,7 +82,8 @@ def lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
 
 def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
                     patch_safe=False, region_metadata=None, lazy_status=False, routing_cost=1,
-                    cfg=None, compare_members=True, local_cost=local_instruction_cost):
+                    cfg=None, compare_members=True, local_cost=local_instruction_cost,
+                    reentrant=False):
     output, rules, taken = list(bodies), {}, set(protected)
     counts = Counter()
     run = []
@@ -165,18 +172,19 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
         writes = {home for _, _, steps in run
                   for kind, _, _, home in steps if kind == 'insert'}
         first, last = run[0][0], run[-1][0]
-        best = None
+        best = reentry_plan = None
+        cfg_reentry = cfg is not None and first not in branches
+        loop = cfg_reentry and any(branches[i] <= pcs[i].rva for i, _, _ in run if i in branches)
+        labels = {i: f'.Lg_{pcs[i].rva:08x}' for i, _, _ in run} if cfg is not None else None
         # Register pressure is a property of the complete data flow. Evaluate
         # every bounded prefix, including all sixteen homes when no local
         # temporaries are needed; never reserve half the file unconditionally.
         layouts = sorted({tuple(sorted(order[:size])) for order in rankings
                           for size in range(1,min(16,len(order))+1)},key=lambda homes:(len(homes),homes))
-        if patch_safe and cfg is None:
+        if patch_safe and (cfg is None or reentrant and cfg_reentry):
             # A disposable write-through cache needs no signal descriptors or
             # entry/exit lane copies. Consider it even when no individual home
             # has enough traffic to justify a fixed register assignment.
-            # Limit this alternative to straight lines: fixed layouts retain
-            # the established CFG retirement/binding contract.
             layouts.insert(0, ())
         for selected in layouts:
             size = len(selected)
@@ -208,8 +216,8 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
                 if index in predicates:cache.clear()
             else:
                 if patch_safe:
-                    rewritten, combinations = optimize_scalar_fragments(rewritten, assignment.values(),
-                        labels={i:f'.Lg_{pcs[i].rva:08x}' for i in rewritten} if cfg is not None else None)
+                    rewritten, combinations = optimize_scalar_fragments(
+                        rewritten, assignment.values(), labels=labels)
                     diagnostics['promoted_dead_lane_loads_folded'] += combinations.get('lane-load', 0)
                     diagnostics['promoted_dead_lane_stores_folded'] += combinations.get('lane-store', 0)
                     rewritten, fused = forward_compare_flags([i for i, _, _ in run], rewritten,
@@ -220,6 +228,32 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
                 if patch_safe:
                     from .sr_engine_addresses import cache_region_addresses
                     from .sr_engine_values import hoist_region_constants
+                    if (reentrant and not written and (not selected or not status_count)
+                            and (cfg is None or cfg_reentry)
+                            and region_metadata is not None
+                            and all(pcs[index].isa == 'A32' for index, _, _ in run)
+                            and not diagnostics['promoted_compare_observers_fused']):
+                        # Read-only fixed lanes and write-through both keep
+                        # guest homes exact. Neither may carry fused NZCV.
+                        cached, cached_setup, cached_saved = cache_region_addresses(
+                            dict(rewritten), results, pcs, None, labels=labels)
+                        folded, folded_setup, folded_saved = hoist_region_constants(
+                            {**cached, -1: cached_setup})
+                        folded.pop(-1)
+                        indices = [index for index, _, _ in run]
+                        hot = [(*setup, *cached_setup, *folded_setup, *folded[indices[0]]),
+                               *(folded[index] for index in indices[1:])]
+                        recipes = reentry_recipes(hot,
+                                                  f'.Lge_{pcs[indices[-1]].rva:08x}')
+                        if recipes is None:
+                            counts['promotion_reentry_rejections'] += 1
+                        else:
+                            cost = sum(count_instructions(body) for body in hot)
+                            if reentry_plan is None or cost < reentry_plan[0]:
+                                reentry_plan = (cost, hot, recipes, removed, Counter(diagnostics),
+                                             cached_saved, folded_saved, len(selected))
+                    if cfg is not None and not selected:
+                        continue  # The guarded CFG path keeps its existing layout contract.
                     # Address reuse depends on this layout's live temporaries.
                     # Price it before choosing: a cheaper lane-only candidate
                     # can otherwise hide a more profitable complete region.
@@ -230,11 +264,39 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
                     rewritten.pop(-1)
                 counts['promotion_layouts_constructed'] += 1
                 candidate_cost = (len(setup)+len(stores)+len(address_setup)+len(constant_setup)
-                                  +(count_instructions(commit) if selected else 0)
+                                  +(count_instructions(commit) if selected and (written or status_count) else 0)
                                   +sum(count_instructions(body) for body in rewritten.values()))
                 if best is None or candidate_cost < best[0]:
                     best = (candidate_cost, selected, setup, stores, rewritten, removed, diagnostics,
                             address_setup, address_saved, constant_setup, constant_saved)
+        if reentry_plan is not None:
+            before = sum(local_cost(pcs[index], bodies[index], results.get(pcs[index].rva))
+                         for index, _, _ in run)
+            cost, hot, recipes, removed, diagnostics, address_saved, constant_saved, readonly = reentry_plan
+            if cost < before:
+                for (index, _lines, _steps), body, row in zip(run, hot, recipes):
+                    output[index] = tuple(body)
+                    rules[index] = ('reentrant-low-lanes',)
+                    # Not a cold-copy region: the caller moves this to
+                    # Lowering.reentry once a complete plan is selected.
+                    region_metadata[index] = {'reentry': dict(
+                        entry_rva=pcs[first].rva, last_rva=pcs[last].rva, recipes=row)}
+                    taken.add(index)
+                counts.update(promoted_reentrant_regions=1, promoted_pcs=len(run),
+                    promoted_reentrant_pcs=len(run),
+                    promoted_lane_moves_removed=removed, promoted_common_path_saved=before-cost,
+                    cached_address_instructions_saved=address_saved,
+                    hoisted_constant_instructions_saved=constant_saved)
+                if cfg_reentry and any(i in branches or i in predicates for i, _, _ in run):
+                    counts.update(promoted_cfg_reentrant_regions=1, promoted_cfg_reentrant_pcs=len(run))
+                if loop:
+                    counts.update(promoted_loop_reentrant_regions=1, promoted_loop_reentrant_pcs=len(run))
+                if readonly:
+                    counts.update(promoted_reentrant_readonly_homes=readonly,
+                                  promoted_reentrant_readonly_pcs=len(run))
+                counts.update(diagnostics)
+                run.clear(); run_homes.clear()
+                return
         if best is None:
             counts['promotion_candidate_no_register_layout'] += 1
             run.clear(); run_homes.clear()
@@ -244,9 +306,9 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
         written = {home for home in homes if any(_overlap(home, write) for write in writes)}
         before = sum(local_cost(pcs[index], bodies[index], results.get(pcs[index].rva))
                      if patch_safe else count_instructions(bodies[index]) for index, _, _ in run)
-        if not homes:
-            # Write-through preserves each original FP status commit as well
-            # as every lane write; there is no private state to retire.
+        if not homes or not (written or status_count):
+            # Write-through and status-free read-only caches leave the
+            # context unchanged, so there is no private state to retire.
             commit = ()
         guard_cost = PATCHABLE_REGION_GUARD_WORDS if patch_safe else 4
         after = (guard_cost+len(address_setup)+len(constant_setup)+len(prologue)+len(epilogue)+count_instructions(commit)+routing_cost*len(run)
@@ -296,6 +358,7 @@ def _lower_promoted(pcs, bodies, results, decoded, entries, protected=(), *,
             taken.add(index)
         counts.update(promoted_regions=1, promoted_pcs=len(run), promoted_homes=len(homes),
             promoted_readonly_writebacks_removed=sum(home not in written for home in homes),
+            promoted_signal_lane_descriptors=len(written),
             promoted_lane_moves_removed=removed,
             promoted_status_commits_removed=max(0,status_count-(0 if lazy_status else 1)) if homes else 0,
             promoted_common_path_saved=before-after)

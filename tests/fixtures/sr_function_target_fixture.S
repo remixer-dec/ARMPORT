@@ -155,6 +155,19 @@ sr_target_fixture_structure_fault_store_access:
     .word 0x14001004
 .size sr_target_fixture_structure_fault_store, .-sr_target_fixture_structure_fault_store
 
+.global sr_target_fixture_wrap_fault
+.type sr_target_fixture_wrap_fault, %function
+sr_target_fixture_wrap_fault:
+    sr_frame
+    mov w4, #-1
+    add x4, x28, w4, uxtw
+.global sr_target_fixture_wrap_fault_access
+sr_target_fixture_wrap_fault_access:
+    str w1, [x4, #420]
+    brk #5
+    .word 0x14001004
+.size sr_target_fixture_wrap_fault, .-sr_target_fixture_wrap_fault
+
 .macro sr_return guest
     ldr w16, [x29, #16]
     ldr w17, [x29, #16]

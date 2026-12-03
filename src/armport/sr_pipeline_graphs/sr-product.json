@@ -18,7 +18,9 @@
       "fp-status-unobserved",
       "guest-base-registers",
       "image-constants",
-      "stack-alignment"
+      "stack-alignment",
+      "reentrant-regions",
+      "pair-block-transfers"
     ],
     "GUEST_FLAG_BOUNDARY": "aapcs",
     "GUEST_OPTIMIZATION_LIBRARIES": null,
@@ -1377,7 +1379,8 @@
       "family": "sr-opt-release-precheck",
       "optional_group": "mod-release",
       "after": [
-        "opt-link-inputs"
+        "opt-link-inputs",
+        "funnel"
       ],
       "command": [
         "{python}",
@@ -1385,6 +1388,13 @@
         "--dry-run",
         "--module-config",
         "{dir:opt-link-inputs}/build-config.json",
+        {
+          "args": [
+            "--library",
+            "{each.name}:{dir:funnel.{each.key}}/survey/functions.jsonl.gz:{dir:opt-construct}/emission-1/{each.name}"
+          ],
+          "each": "LIBRARIES"
+        },
         "--output",
         "{dir}/release-precheck"
       ],

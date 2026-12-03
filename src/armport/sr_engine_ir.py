@@ -127,6 +127,8 @@ class Lowering:
     counts: dict[str, int]
     regions: dict = field(default_factory=dict)
     cold_bodies: dict = field(default_factory=dict)
+    # Members of re-entrant regions (sr_engine_remat): no cold copy.
+    reentry: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

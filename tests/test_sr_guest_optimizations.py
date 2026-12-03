@@ -105,6 +105,128 @@ class FlagFacts(unittest.TestCase):
         self.assertEqual(result.live_out[3], C | Z)
         self.assertTrue(result.live_out[6] & C)
 
+    def test_unconditional_local_transfers_carry_flags_to_their_targets(self):
+        code = assemble_arm(['cmp r0, #1',      # 0: Z live across the branch
+                             'b 1f',            # 1
+                             'nop',             # 2
+                             '1: moveq r1, #2', # 3
+                             'bx lr'])          # 4
+        function, resolver = function_of(code, returns={START+16})
+        facts = analyze_function(function, resolver, FlagSummaries())
+        self.assertEqual((facts.live_out[0], facts.live_in[1]), (Z, Z))
+        code = assemble_arm(['adds r0, r0, r1',          # 0: C live into both cases
+                             'ldr pc, [pc, r2, lsl #2]', # 1: jump table
+                             'nop', '.word 0', '.word 0',
+                             'adc r1, r1, #0',           # 5
+                             'bx lr',                    # 6
+                             'cmp r1, #0',               # 7: near miss: kills before reading
+                             'moveq r1, #1',             # 8
+                             'bx lr'])                   # 9
+        function, resolver = function_of(code, returns={START+24, START+36})
+        function.jump_tables = {START+4: [START+20, START+28]}
+        facts = analyze_function(function, resolver, FlagSummaries())
+        self.assertEqual(facts.live_out[0], C)
+        self.assertEqual(facts.live_out[1], C)
+        self.assertEqual(facts.live_in[7], 0)
+
+    def test_fpscr_flag_effects_follow_vmrs_vcmp_and_vmsr(self):
+        from armport.sr_guest_flags import fpscr_flag_effects
+        def effects(text):
+            code = assemble_arm([text])
+            return fpscr_flag_effects(decode_instance(TemplateInstance('A32', code, None, {}),
+                                                      BASE+START))
+        for text, expected in (('vcmpe.f32 s0, s1', (0, ALL)), ('vcmp.f64 d2, #0', (0, ALL)),
+                               ('vmrs APSR_nzcv, fpscr', (ALL, 0)), ('vmrs r0, fpscr', (ALL, 0)),
+                               ('vmsr fpscr, r0', (0, ALL)), ('vadd.f32 s0, s1, s2', (0, 0)),
+                               ('cmp r0, #0', (0, 0)), ('mrs r0, apsr', (0, 0)),
+                               ('ldr r0, [r1]', (0, 0)),
+                               # Near misses: conditional writers write nothing,
+                               # unmodelled instructions and SVC read every bit.
+                               ('vcmpgt.f32 s0, s1', (0, 0)), ('vmsrne fpscr, r0', (0, 0)),
+                               ('vmrs r0, fpexc', (ALL, 0)), ('svc #0', (ALL, 0)),
+                               ('mcr p15, 0, r0, c7, c10, 5', (ALL, 0))):
+            self.assertEqual(effects(text), expected, text)
+
+    def test_fpscr_flags_are_dead_after_their_observer_under_aapcs(self):
+        from armport.sr_guest_flags import FPSCR_DOMAIN
+        def live_out(lines, summaries=None, **facts):
+            code = assemble_arm(lines)
+            function, resolver = function_of(code, **facts)
+            return analyze_function(function, resolver, summaries or FlagSummaries(),
+                                    domain=FPSCR_DOMAIN).live_out
+        out = live_out(['vcmpe.f32 s0, s1', 'vmrs APSR_nzcv, fpscr', 'movgt r0, #1',
+                        'vcmp.f32 s2, #0', 'vmrs APSR_nzcv, fpscr', 'vmrs r1, fpscr',
+                        'bx lr'], returns={START+24})
+        self.assertEqual((out[0], out[1], out[4], out[5]), (ALL, 0, ALL, 0))
+        # Near misses: a conditional compare keeps the earlier result live,
+        # and a direct callee that reads FPSCR on entry keeps it live.
+        out = live_out(['vcmpe.f32 s0, s1', 'vmrs APSR_nzcv, fpscr', 'vcmpgt.f32 s2, s3',
+                        'vmrs APSR_nzcv, fpscr', 'bx lr'], returns={START+16})
+        self.assertEqual(out[1], ALL)
+        call = ['vcmpe.f32 s0, s1', 'vmrs APSR_nzcv, fpscr', 'bl 1f', 'bx lr', '1: bx lr']
+        self.assertEqual(live_out(call, returns={START+12, START+16})[1], 0)
+        needy = FlagSummaries(entry_live={START+16: ALL})
+        self.assertEqual(live_out(call, needy, returns={START+12, START+16})[1], ALL)
+        for transfer in ('blx r3', 'bx r3', 'mov lr, pc; ldr pc, [r3]'):
+            with self.subTest(transfer=transfer):
+                lines = ['vcmpe.f32 s0, s1', 'vmrs APSR_nzcv, fpscr', *transfer.split('; '), 'bx lr']
+                code = assemble_arm(lines)
+                function, resolver = function_of(code, returns={START+4*(len(lines)-1)})
+                if transfer.startswith('mov'):
+                    function.indirect_call_idioms.add(START+12)
+                flags = analyze_function(function, resolver, FlagSummaries(), domain=FPSCR_DOMAIN)
+                self.assertEqual(flags.live_out[1], ALL)
+
+    def test_core_register_effects_track_caller_saved_reads_and_definite_writes(self):
+        from armport.sr_guest_registers import ALL_CORE, R0, R1, R2, R3, R12, core_register_effects
+        def effects(text, isa='A32'):
+            code = assemble_arm([text])
+            return core_register_effects(decode_instance(TemplateInstance('A32', code, None, {}),
+                                                         BASE+START))
+        for text, expected in (
+                ('add r0, r1, r2', (R1 | R2, R0)), ('mov r12, r3', (R3, R12)),
+                ('mla r0, r1, r2, r3', (R1 | R2 | R3, R0)), ('umull r0, r1, r2, r3', (R2 | R3, R0 | R1)),
+                ('umlal r0, r1, r2, r3', (ALL_CORE & ~R12, R0 | R1)),
+                ('movt r1, #2', (R1, R1)), ('bfi r2, r3, #4, #2', (R2 | R3, R2)),
+                ('ldr r0, [r1, r2, lsl #2]', (R1 | R2, R0)), ('ldr r3, [r1], #4', (R1, R1 | R3)),
+                ('str r0, [r1, #4]!', (R0 | R1, R1)), ('strd r2, r3, [r12]', (R2 | R3 | R12, 0)),
+                ('ldrd r0, r1, [r2]', (R2, R0 | R1)), ('ldm r12!, {r0, r1}', (R12, R0 | R1 | R12)),
+                ('push {r0, r4, lr}', (R0, 0)), ('pop {r1, r4}', (0, R1)),
+                ('strex r2, r0, [r1]', (R0 | R1, R2)), ('cmp r0, r12', (R0 | R12, 0)),
+                ('vmov r0, s3', (0, R0)), ('vmov r2, r3, d1', (0, R2 | R3)),
+                ('vmov s1, r1', (R1, 0)), ('vdup.32 q0, r3', (R3, 0)),
+                ('vld1.32 {d0}, [r0]!', (R0, R0)), ('vmrs r1, fpscr', (0, R1)),
+                ('mov r4, r5', (0, 0)), ('bx r3', (R3, 0)),
+                # Near misses: conditional writes keep the old value live,
+                # unknown instructions and SVC read every tracked register.
+                ('addeq r0, r1, r2', (R1 | R2, 0)), ('svc #0', (ALL_CORE, 0)),
+                ('mcr p15, 0, r0, c7, c10, 5', (ALL_CORE, 0))):
+            self.assertEqual(effects(text), expected, text)
+
+    def test_caller_saved_registers_are_dead_after_calls_until_read(self):
+        from armport.sr_guest_registers import R0, R1, R2, R3, R12, REGISTER_DOMAIN
+        def facts(lines, summaries=None, **known):
+            code = assemble_arm(lines)
+            function, resolver = function_of(code, **known)
+            return analyze_function(function, resolver, summaries or FlagSummaries(),
+                                    domain=REGISTER_DOMAIN)
+        # After the call only r0 (the result) and r2 (read later) are live.
+        out = facts(['bl 1f', 'add r4, r0, #1', 'ldr r5, [r4]', 'mov r1, r2', 'mov r0, r4',
+                     'mov r2, #0', 'mov r3, #0', 'pop {r4, pc}', '1: bx lr'],
+                    returns={START+28, START+32}).live_out
+        self.assertEqual(out[0], R0 | R2)
+        self.assertEqual(out[1] & (R1 | R3 | R12), 0)
+        # Returns read r0-r3; r12 is dead at the return.
+        self.assertEqual(out[6], R0 | R1 | R2 | R3)
+        # Near misses: a later public call reads every argument register, and
+        # a direct callee reading r3 on entry keeps it live.
+        code = ['bl 1f', 'mov r0, #1', 'bl 2f', 'bx lr', '1: bx lr', '2: bx lr']
+        plain = facts(code, returns={START+12, START+16, START+20}).live_out
+        self.assertEqual(plain[0], 0)
+        needy = facts(code, FlagSummaries(entry_live={START+20: R3}),
+                      returns={START+12, START+16, START+20}).live_out
+        self.assertEqual(needy[0], R3)
+
     def test_vfp_code_is_transparent_to_integer_flag_liveness(self):
         code = assemble_arm([
             'ands r2, r0, r1',            # 0: dead: VMRS overwrites every flag
@@ -151,6 +273,43 @@ class FlagFacts(unittest.TestCase):
         code = assemble_arm(['tst r0, #1', 'bx r3'])
         function, resolver = function_of(code)
         self.assertEqual(analyze_function(function, resolver, FlagSummaries()).live_out[0], ALL)
+
+    def test_terminal_boundary_keeps_every_tracked_bit_on_calls_and_tails(self):
+        from armport.sr_guest_flags import APSR_DOMAIN, FPSCR_DOMAIN
+        from armport.sr_guest_registers import REGISTER_DOMAIN
+
+        target = START + 12
+        for branch in ('bl', 'b'):
+            code = assemble_arm(['tst r0, #1', f'{branch} 1f', 'bx lr', '1: nop'])
+            for domain in (APSR_DOMAIN, FPSCR_DOMAIN, REGISTER_DOMAIN):
+                ordinary_import = domain.public_reads if branch == 'bl' else domain.return_reads
+                ordinary_function = 0 if branch == 'bl' else domain.return_reads
+                for symbol, terminal, expected in (
+                    ('siglongjmp', True, domain.all), ('memcmp', False, ordinary_import),
+                    (None, True, domain.all), (None, False, ordinary_function),
+                ):
+                    with self.subTest(branch=branch, domain=domain, symbol=symbol, terminal=terminal):
+                        function, resolver = function_of(code, returns={START+8}, count=3)
+                        if symbol is None:
+                            resolver.entries[target] = (1, 'arm')
+                            function.tail_edges[START+4] = 'function_entry'
+                            if terminal:
+                                resolver.noreturn_entries = frozenset({target})
+                        else:
+                            resolver.plt[target] = symbol
+                        flags = analyze_function(function, resolver, FlagSummaries(), domain=domain)
+                        self.assertEqual(flags.live_out[0], expected)
+
+    def test_overlapping_terminal_entry_publishes_state_before_its_first_write(self):
+        for edge in ('nop', 'b 1f'):
+            with self.subTest(edge=edge):
+                code = assemble_arm(['tst r0, #1', edge, '1: cmp r1, #2', 'bx lr'])
+                function, resolver = function_of(code, returns={START+12})
+                self.assertEqual(analyze_function(function, resolver, FlagSummaries()).live_out[0], 0)
+                resolver.noreturn_entries = frozenset({START+8})
+                flags = analyze_function(function, resolver, FlagSummaries())
+                self.assertEqual(flags.live_out[0], ALL)
+                self.assertEqual(flags.live_in[2], ALL)
 
     def test_proved_indirect_calls_have_return_edges_and_public_flag_boundaries(self):
         from armport.sr_guest_flags import boundary_review, decode_library
@@ -426,6 +585,29 @@ class FlagExecution(unittest.TestCase):
             result.append(replace(state, core=tuple(core), nzcv=index % 16))
         return result
 
+    def test_partial_flag_rebuilds_match_arm_with_every_flag_live(self):
+        # Logical and multiply flag setters keep C and/or V from the entry
+        # flags. Every entry NZCV value and shifter-carry shape is compared.
+        shapes = ('ands r4, r0, r1', 'ands r4, r0, r1, lsl #3', 'movs r4, r0, lsr #1',
+                  'orrs r4, r0, r1, ror #31', 'movs r4, r1, lsl r0', 'eors r4, r0, r1, rrx',
+                  'tst r0, r1, lsl #1', 'teq r0, #0x80000000', 'bics r4, r1, r0, asr #2',
+                  'muls r4, r0, r1', 'umulls r4, r5, r0, r1', 'smlals r4, r5, r0, r1',
+                  # Non-flag-setting long multiplies preserve every flag.
+                  'umull r4, r5, r0, r1', 'smull r5, r4, r1, r0', 'umlal r4, r5, r0, r1',
+                  'smlal r0, r1, r0, r1', 'umullne r4, r5, r0, r1')
+        rebuilt = 0
+        for text in shapes:
+            with self.subTest(text=text):
+                code, assembled, _ = self.lower([text], ALL)
+                pc = function_of(code)[0].pcs[0]
+                instance = TemplateInstance('A32', pc.encoding, None,
+                                            {'base_mnemonic': decoded(pc).mnemonic})
+                lines = self.registry.emit(instance, TemplateContext.create(
+                    pc.rva, guest_pc=BASE+pc.rva)).lines
+                rebuilt += any(line.startswith('bfxil x13, x14') for line in lines)
+                self.run_both(code, assembled, self.states(64), 0xf)
+        self.assertGreaterEqual(rebuilt, 8)
+
     def test_computed_call_fetch_fault_preserves_all_arm_flags(self):
         import unicorn
         from unicorn import arm_const as arm
@@ -511,7 +693,7 @@ class VfpFlagExecution(unittest.TestCase):
                              outline_cold=True)
         return pcs, bodies, plan
 
-    def check(self, pcs, plan):
+    def check(self, pcs, plan, fpscr_mask=0xffffffff):
         import struct
         from tests import test_sr_optimization_delivery as delivery
         values = (0x3f800000, 0xc0000000, 0, 0x7fc00000, 0x80000000, 0x3f800001, 0x7f800000)
@@ -522,7 +704,7 @@ class VfpFlagExecution(unittest.TestCase):
                                            for _ in range(7))]
         checker = delivery.AllocationDelivery()
         checker.executor = self.executor
-        checker.check_arm(pcs, plan, states)
+        checker.check_arm(pcs, plan, states, fpscr_mask=fpscr_mask)
 
     @classmethod
     def setUpClass(cls):
@@ -538,6 +720,55 @@ class VfpFlagExecution(unittest.TestCase):
                                           'movgt r2, #1', 'vadd.f32 s5, s3, s4', 'movmi r3, #2'])
         self.assertFalse(any('x14' in line for line in bodies[1]))
         self.assertTrue(any(line.startswith('fcmpe') for line in bodies[1]))
+        self.check(pcs, plan)
+
+    def forwarded(self, source):
+        """The product's compare forwarding (sr_function._forward_compare)."""
+        from armport.sr_engine_compare import apsr_observer
+        from armport.sr_engine_lowering import lower_regions
+        from armport.sr_guest_flags import FPSCR_DOMAIN
+        from armport.sr_guest_optimizations import forward_compare, forwarded_observer
+        from tests import test_sr_optimization_delivery as delivery
+        code = assemble_arm([*source, 'bx lr'])
+        function, resolver = function_of(code, returns={START+4*len(source)})
+        apsr = analyze_function(function, resolver, FlagSummaries())
+        fpscr = analyze_function(function, resolver, FlagSummaries(), domain=FPSCR_DOMAIN)
+        pcs, results, decoded, _ = delivery.source_sequence(source)
+        dropped = 0
+        for index, (pc, following) in enumerate(zip(pcs, pcs[1:])):
+            if (apsr_observer(decoded[following.rva]) and not apsr.live_in[index]
+                    and not apsr.live_out[index]):
+                forwarded = forward_compare(decoded[pc.rva], results[pc.rva].lines,
+                                            not fpscr.live_out[index + 1])
+                if forwarded is None:
+                    continue
+                dropped += forwarded[2]
+                results[pc.rva] = replace(results[pc.rva], lines=forwarded[0])
+                observer = results[following.rva]
+                results[following.rva] = replace(observer,
+                                                 lines=forwarded_observer(observer.lines))
+        bodies = [results[pc.rva].lines for pc in pcs]
+        plan = lower_regions(pcs, bodies, results, decoded=decoded, version='region-v2',
+                             outline_cold=True)
+        return pcs, bodies, plan, dropped, fpscr.live_out[len(source) - 1]
+
+    def test_forwarded_compares_match_arm_and_drop_only_dead_fpscr_stores(self):
+        pcs, bodies, plan, dropped, final = self.forwarded([
+            'cmp r0, r1', 'vcmpe.f32 s3, s4', 'vmrs APSR_nzcv, fpscr', 'movgt r2, #1',
+            'vcmp.f64 d2, #0', 'vmrs APSR_nzcv, fpscr', 'movmi r3, #2', 'moveq r4, #3'])
+        self.assertEqual((dropped, final), (2, 0))
+        self.assertEqual((bodies[2], bodies[5]), (('nop',), ('nop',)))
+        self.assertFalse(any('mrs x11, nzcv' in line for line in (*bodies[1], *bodies[4])))
+        # FPSCR.NZCV is dead at the end; everything else stays exact.
+        self.check(pcs, plan, fpscr_mask=0x0fffffff)
+        # Near miss: a later full FPSCR read keeps the second store, and the
+        # whole FPSCR is compared.
+        pcs, bodies, plan, dropped, final = self.forwarded([
+            'vcmpe.f32 s3, s4', 'vmrs APSR_nzcv, fpscr', 'movgt r2, #1',
+            'vcmp.f64 d2, #0', 'vmrs APSR_nzcv, fpscr', 'movmi r3, #2', 'vmrs r5, fpscr'])
+        self.assertEqual(dropped, 1)
+        self.assertEqual(bodies[4], ('nop',))
+        self.assertTrue(any('mrs x11, nzcv' in line for line in bodies[3]))
         self.check(pcs, plan)
 
     def test_compare_before_a_live_integer_reader_keeps_flag_save(self):
@@ -761,6 +992,123 @@ class ObservationContract(unittest.TestCase):
             self.event('call', 0x10002000, flags), self.event('import', 'sqrtf', flags)))
         self.assertEqual(compare_function_results(call(0b1010), call(0b0011), observation=contract), ())
         self.assertTrue(compare_function_results(call(0b0010), call(0b0000), observation=contract))
+
+    def test_fpscr_flags_compare_only_where_live(self):
+        import gzip
+        from armport.errors import InputError
+        from armport.io import write_json
+        from armport.sr_verify_fn import (compare_function_results, load_observation_contracts,
+                                          observation_contract_label, observation_perturbations)
+        flags = {'contract': 'aapcs-guest-flag-liveness-v1', 'live_entries': {},
+                 'live_returns': {}}
+        fpscr = {'contract': 'aapcs-fpscr-flag-liveness-v1',
+                 'live_entries': {'0x10002000': 0, '0x10003000': 15}, 'live_returns': {}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_json(root/'emit-summary.json', {'guest_optimizations': {
+                'flags': flags, 'fpscr_flags': fpscr}})
+            with gzip.open(root/'sr-map.jsonl.gz', 'wt') as handle:
+                handle.write('{"function": "f0", "guest_pc": 268439568, "nzcv_live": 255,'
+                             ' "fpscr_nzcv_live": 128}\n'
+                             '{"function": "f0", "guest_pc": 268439572, "nzcv_live": 255,'
+                             ' "fpscr_nzcv_live": 0}\n')
+            contract = load_observation_contracts(root)('f0')
+            self.assertEqual(observation_contract_label(root), 'aapcs-guest-flag-liveness-v1+'
+                             'callsite-flag-observation-v2+aapcs-fpscr-flag-liveness-v1')
+            # The source oracle accepts only cumulative-status perturbations.
+            self.assertEqual(observation_perturbations(contract, 0x10002000), ())
+            write_json(root/'emit-summary.json', {'guest_optimizations': {'fpscr_flags': fpscr}})
+            with self.assertRaises(InputError):
+                load_observation_contracts(root)
+        stale, exact = 0x60000010, 0x20000010
+        returned = lambda value: self.result(nzcv=0, fpscr=value,
+                                             events=(self.event('return', 0, 0),))
+        fault = lambda value, pc: self.result(nzcv=0, fpscr=value, guest_pc=pc)
+        # AAPCS: nothing reads FPSCR.NZCV after a return or at a dead fault PC.
+        self.assertEqual(compare_function_results(returned(exact), returned(stale),
+                                                  observation=contract), ())
+        self.assertEqual(compare_function_results(fault(exact, 0x10001014),
+                                                  fault(stale, 0x10001014),
+                                                  observation=contract), ())
+        # Near misses: N is live at the first PC, unknown PCs and other FPSCR
+        # bits stay exact.
+        self.assertEqual(compare_function_results(fault(exact, 0x10001010),
+                                                  fault(stale, 0x10001010),
+                                                  observation=contract), ())
+        self.assertTrue(compare_function_results(fault(exact, 0x10001010),
+                                                 fault(exact | 1 << 31, 0x10001010),
+                                                 observation=contract))
+        self.assertTrue(compare_function_results(fault(exact, 0x10001018),
+                                                 fault(stale, 0x10001018),
+                                                 observation=contract))
+        self.assertTrue(compare_function_results(returned(exact), returned(exact | 0x400000),
+                                                 observation=contract))
+        # A composed helper without FPSCR proofs makes the final FPSCR exact.
+        from armport.sr_verify_fn import compose_observation_contracts
+        from dataclasses import replace as with_fields
+        helper = with_fields(contract, pc_fpscr_nzcv=None)
+        composed = compose_observation_contracts(contract, [helper])
+        self.assertTrue(compare_function_results(fault(exact, 0x10001014),
+                                                 fault(stale, 0x10001014), observation=composed))
+        composed = compose_observation_contracts(contract, [contract])
+        self.assertEqual(compare_function_results(fault(exact, 0x10001014),
+                                                  fault(stale, 0x10001014),
+                                                  observation=composed), ())
+
+    def test_dead_caller_saved_registers_compare_only_where_live(self):
+        import gzip
+        from armport.io import write_json
+        from armport.sr_qualify import SrObservation
+        from armport.sr_verify_fn import (SrFunctionVectorResult, compare_function_results,
+                                          compose_observation_contracts,
+                                          load_observation_contracts, observation_contract_label)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_json(root/'emit-summary.json', {'guest_optimizations': {
+                'flags': {'contract': 'aapcs-guest-flag-liveness-v1', 'live_entries': {},
+                          'live_returns': {}},
+                'registers': {'contract': 'aapcs-core-register-liveness-v1',
+                              'live_entries': {'0x10002000': 1}, 'live_returns': {}}}})
+            with gzip.open(root/'sr-map.jsonl.gz', 'wt') as handle:
+                # 0x10001010: r1 live-in; 0x10001014: nothing live-in.
+                handle.write('{"function": "f0", "guest_pc": 268439568, "nzcv_live": 255,'
+                             ' "core_live": 512}\n'
+                             '{"function": "f0", "guest_pc": 268439572, "nzcv_live": 255,'
+                             ' "core_live": 0}\n')
+            contract = load_observation_contracts(root)('f0')
+            self.assertTrue(observation_contract_label(root).endswith(
+                '+aapcs-core-register-liveness-v1'))
+        def result(core, *, events=(), guest_pc=0x10001014):
+            fields = {name: 0 for name in SrObservation.__dataclass_fields__}
+            fields.update(core=tuple(core) + (0,) * (16 - len(core)), vectors=bytes(256),
+                          memory_delta=(), guest_pc=guest_pc)
+            return SrFunctionVectorResult(0, 0, tuple(events), SrObservation(**fields))
+        def call(kind, target, arguments):
+            from armport.sr_verify_fn import SrFunctionEvent
+            return SrFunctionEvent(0, 0, kind, target, 0x10001008, arguments, 0, 0, bytes(64))
+        exact, stale = [1, 2, 3, 4] + [0] * 8 + [5], [1, 9, 9, 9] + [0] * 8 + [9]
+        same = lambda left, right: compare_function_results(left, right, observation=contract)
+        # A fault where no caller-saved register is live; a return compares
+        # r0-r3 but not r12; a direct call compares its callee's arguments.
+        self.assertEqual(same(result(exact), result(stale)), ())
+        self.assertEqual(same(result(exact, events=(call('return', 0, (0,) * 4),)),
+                              result(exact[:12] + [7], events=(call('return', 0, (0,) * 4),))), ())
+        self.assertEqual(same(result([], events=(call('call', 0x10002000, (1, 2, 3, 4)),)),
+                              result([], events=(call('call', 0x10002000, (1, 9, 9, 9)),))), ())
+        # Near misses: a live fault register, a return value, an import's
+        # arguments and an unknown PC stay exact.
+        self.assertTrue(same(result(exact, guest_pc=0x10001010),
+                             result(stale, guest_pc=0x10001010)))
+        self.assertTrue(same(result(exact, events=(call('return', 0, (0,) * 4),)),
+                             result(stale, events=(call('return', 0, (0,) * 4),))))
+        self.assertTrue(same(result([], events=(call('import', 'f', (1, 2, 3, 4)),)),
+                             result([], events=(call('import', 'f', (1, 9, 3, 4)),))))
+        self.assertTrue(same(result(exact, guest_pc=0x10001018),
+                             result(stale, guest_pc=0x10001018)))
+        from dataclasses import replace as with_fields
+        composed = compose_observation_contracts(contract, [with_fields(contract, pc_core=None)])
+        self.assertTrue(compare_function_results(result(exact), result(stale),
+                                                 observation=composed))
 
     def test_conservative_boundary_compares_every_public_interface(self):
         from armport.errors import InputError

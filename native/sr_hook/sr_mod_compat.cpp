@@ -124,9 +124,36 @@ bool resolve_symbol(const char* library, const char* symbol, uint64_t* offset, u
     }
     return false;
 }
+#ifdef SR_MOD_EMBEDDED_RUNTIME
+// libfmodex (Alternative Audio replaces its FMOD entries): by offset through the
+// runtime's own entry table, not the bound game image. The entries handed out
+// are the ones is_entry() accepts there.
+constexpr char kAudioLibrary[] = "libfmodex.so";
+void* audio_entries[64];
+size_t audio_entry_count;
+void* resolve_audio(uint64_t offset) {
+    const uint32_t base = sr_rt_guest_base(kAudioLibrary);
+    if (!base || offset > UINT32_MAX - base) return nullptr;
+    void* entry = sr_rt_guest_entry(base + static_cast<uint32_t>(offset));
+    if (!entry) return nullptr;
+    for (size_t i = 0; i < audio_entry_count; ++i)
+        if (audio_entries[i] == entry) return entry;
+    if (audio_entry_count == sizeof(audio_entries) / sizeof(audio_entries[0])) return nullptr;
+    audio_entries[audio_entry_count++] = entry;
+    return entry;
+}
+bool is_audio_entry(const void* address) {
+    for (size_t i = 0; i < audio_entry_count; ++i)
+        if (audio_entries[i] == address) return true;
+    return false;
+}
+#endif
 void* resolve(const char* library, const char* symbol, uint64_t offset) {
     uint64_t size = 0;
     bool function = false;
+#ifdef SR_MOD_EMBEDDED_RUNTIME
+    if (!symbol && library && !std::strcmp(library, kAudioLibrary)) return resolve_audio(offset);
+#endif
     if (symbol && (!resolve_symbol(library, symbol, &offset, &size, &function) || !function)) return nullptr;
     if (!bound_library || !library || std::strcmp(library, bound_library) ||
         offset > UINT32_MAX - bound_guest_base) return nullptr;
@@ -142,6 +169,9 @@ void* resolve(const char* library, const char* symbol, uint64_t offset) {
     return lookup_entry(guest) == expected ? expected : nullptr;
 }
 bool is_entry(const void* address) {
+#ifdef SR_MOD_EMBEDDED_RUNTIME
+    if (is_audio_entry(address)) return true;
+#endif
     for (size_t i = 0; i < bound_count; ++i)
         if (bound_host_base + bound_entries[i].host_offset == reinterpret_cast<uintptr_t>(address))
             return lookup_entry(bound_entries[i].guest) == address;

@@ -5,6 +5,7 @@ import signal
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 from armport.sr_target_exec import (
@@ -19,7 +20,7 @@ from armport.sr_target_exec import (
 from armport.sr_template_core import TemplateContext, TemplateInstance
 from armport.sr_template_lint import lint_template_text
 from armport.sr_template_lint import assemble_template_batch
-from armport.sr_templates_mem import emit_memory, memory_template_registry
+from armport.sr_templates_mem import emit_memory, memory_template_registry, pair_block_transfers
 from armport.sr_templates_fp import emit_fp
 from armport.sr_memory_alignment import memory_alignment_guard, structure_memory_alignment
 
@@ -93,6 +94,24 @@ class SrMemoryTemplateTests(unittest.TestCase):
                     self.assertEqual(result.core[:15], tuple(core))
                     self.assertEqual(result.nzcv, 0xA)
                     self.assertEqual(result.memory_delta, ())
+
+    def test_single_stack_transfer_preserves_frozen_scalar_form(self):
+        for isa, push, pop in (("A32", "04202de5", "04309de4"),
+                               ("T32", "4df8042d", "5df8043b")):
+            with self.subTest(isa=isa):
+                core = [0] * 15
+                core[2], core[13] = 0x12345678, 0x20010
+                stored = self._execute(_instance(push, "str", isa=isa), tuple(core), page=bytes(4096))
+                self.assertEqual(stored.core[13], 0x2000c)
+                value = bytes.fromhex("78563412")
+                self.assertEqual(stored.memory_delta, tuple((0x2000c+i, b) for i, b in enumerate(value)))
+                core[13] = 0x2000c
+                loaded = self._execute(_instance(pop, "ldr", isa=isa), tuple(core),
+                                       page=bytes(12) + value + bytes(4096-16))
+                self.assertEqual((loaded.core[3], loaded.core[13]), (core[2], 0x20010))
+        # The multi-register opcode is not a scalar STR in the frozen census.
+        context = TemplateContext.create(7, guest_pc=0x10001000)
+        self.assertIsNotNone(emit_memory(_instance("0c002de9", "str"), context).trap_code)
 
     def test_vfp_word_alignment_allows_half_aligned_double_and_conditional_skip(self) -> None:
         core = [0] * 15
@@ -194,6 +213,53 @@ class SrMemoryTemplateTests(unittest.TestCase):
         self.assertTrue(all(result.trap_code is None for result in results))
         self.assertTrue(all(not lint_template_text(result) for result in results))
         self.assertEqual(len(assemble_template_group(results)), len(results))
+
+    def test_paired_block_transfers_keep_exact_fault_state(self):
+        from armport.sr_qualify import compare_observations
+        from tests.test_sr_guest_optimizations import assemble_arm
+
+        cases = (
+            ('stmia r12!, {r0-r10}', 'stm', emit_memory, 12, 0),
+            ('ldmia r12!, {r0-r10}', 'ldm', emit_memory, 12, 0),
+            ('ldmia r3, {r0-r10}', 'ldm', emit_memory, 3, 0),
+            ('push {r0-r11,lr}', 'push', emit_memory, 13, 52),
+            ('pop {r0-r11,lr}', 'pop', emit_memory, 13, 0),
+            ('vpush {d3-d13}', 'vpush', emit_fp, 13, 88),
+            ('vpop {d3-d13}', 'vpop', emit_fp, 13, 0),
+        )
+        data = bytes(range(256)) * 16
+        for source, mnemonic, emit, base, bias in cases:
+            instance = _instance(assemble_arm([source]).hex(), mnemonic)
+
+            def paired(instance, context):
+                result = emit(instance, context)
+                lines = pair_block_transfers(result, context.decode(instance), context)
+                self.assertTrue(any(line.startswith(('ldp ', 'stp ')) for line in lines))
+                return replace(result, lines=lines)
+
+            for address, page, signal_kind, fault in (
+                    (0x20004, data, 0, None),
+                    (0x20004, None, signal.SIGSEGV, 0x20004),
+                    (0x20ff8, data, signal.SIGSEGV, 0x21000),
+                    (0x20003, data, signal.SIGBUS, 0x20003)):
+                with self.subTest(source=source, address=address, signal=signal_kind):
+                    core = [0x11110000 + index for index in range(15)]
+                    core[base] = address + bias
+                    original = self._execute(instance, tuple(core), page=page, generator=emit)
+                    actual = self._execute(instance, tuple(core), page=page, generator=paired)
+                    self.assertEqual(compare_observations(original, actual), ())
+                    self.assertEqual(actual.signal_number, signal_kind)
+                    if fault is not None:
+                        self.assertEqual(actual.fault_guest_address, fault)
+
+        context = TemplateContext.create(7, guest_pc=0x10001000)
+        for source, mnemonic, emit in (
+                ('ldmia r12!, {r0-r8}', 'ldm', emit_memory),
+                ('vpush {s0-s15}', 'vpush', emit_fp),
+                ('vpop {d0-d8}', 'vpop', emit_fp)):
+            instance = _instance(assemble_arm([source]).hex(), mnemonic)
+            result = emit(instance, context)
+            self.assertEqual(pair_block_transfers(result, context.decode(instance), context), result.lines)
 
     def test_exclusive_success_and_compare_failure(self) -> None:
         address = 0x0002_0000

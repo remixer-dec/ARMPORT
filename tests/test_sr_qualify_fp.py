@@ -89,6 +89,7 @@ class SrFpQualificationTests(unittest.TestCase):
             self.assertIn("ldr d16, [x12]", result.lines)
             self.assertIn("d23", result.writes)
             self.assertEqual(fp_literal_guest_address(instance, context), 0xFF8)
+            self.assertIsNone(_fp_memory_vector_profile(instance, context))
             # Setting W changes this to a multiple transfer. The scalar
             # template must reject it even if the census still says vldr.
             near_miss = TemplateInstance("T32", bytes.fromhex("7fed037b"), "ne",

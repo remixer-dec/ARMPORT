@@ -13,7 +13,7 @@ import sys
 from armport.errors import InputError
 from armport.io import read_json, write_json
 from armport.locks import acquire_lock
-from armport.sr_guest_optimizations import OPTIMIZATIONS
+from armport.sr_guest_optimizations import DEFAULT_OPTIMIZATIONS
 from armport.sr_pipeline import Pipeline, supervise
 from armport.sr_qualification_source import require_translator_digest
 
@@ -31,9 +31,8 @@ def prepare(source, output, through, engine_intrinsics=None):
     for key in ('construction_root', 'reuse_construction', 'preparation_root', 'target_runner'):
         config.pop(key, None)
     config.update(OPTIONS, progress_through=through)
-    # New product candidates enable every supported source-fact rewrite.
-    # Explicit lists (including []) remain useful for controlled A/B runs.
-    config.setdefault('guest_optimizations', sorted(OPTIMIZATIONS))
+    # Explicit lists (including []) override defaults for controlled A/B runs.
+    config.setdefault('guest_optimizations', sorted(DEFAULT_OPTIMIZATIONS))
     if 'flag-liveness' in config['guest_optimizations']:
         config.setdefault('guest_flag_boundary', 'aapcs')
     if engine_intrinsics is not None:

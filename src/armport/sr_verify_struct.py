@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
@@ -189,7 +189,7 @@ def _instruction_map_contract(
 
 def _verify_structural_function(task, context):
     """Audit one independent function; return evidence without publishing it."""
-    (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment, stack_alignment) = context
+    (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment, stack_alignment, reentrant_regions) = context
     violations = _Violations()
     f_missing_required = f_held_out = f_checked = mapped_pcs = object_count = 0
     function_records = []
@@ -237,6 +237,8 @@ def _verify_structural_function(task, context):
             stack_alignment=stack_alignment,
         )
         source_pcs = {pc.rva: pc for pc in function.pcs}
+        _audit_reentry(records, source, violations, function_id,
+                       enabled=reentrant_regions and single_region_guard)
         for record in records:
             if record.get('vfp_alignment') is not None and (
                     record['vfp_alignment'] != 'host' or vfp_alignment is None
@@ -321,6 +323,7 @@ def _verify_structural_function(task, context):
             batch_counts['functions'] += 1
         if status_batches or any(
             record.get('engine_lowering') is not None
+            or 'engine_reentry' in record
             or record.get('fp_status_liveness') is not None
             or record.get('vfp_alignment') is not None
             or bool(record.get('peephole', {}).get('rewritten'))
@@ -541,6 +544,8 @@ def verify_structural_library(
     stack_alignment = (isinstance(guest_optimizations, Mapping)
                        and 'stack-alignment' in guest_optimizations.get('enabled', ())
                        and guest_optimizations.get('stack_alignment_contract') == STACK_ALIGNMENT_CONTRACT)
+    reentrant_regions = (isinstance(guest_optimizations, Mapping)
+                         and 'reentrant-regions' in guest_optimizations.get('enabled', ()))
     engine_summary = read_json(summary_path).get('engine_lowering') if summary_path.is_file() else None
     if engine_summary is not None:
         if not valid_lowering_contract(engine_summary.get('version'), engine_summary.get('contract')):
@@ -595,7 +600,7 @@ def verify_structural_library(
     _structural_progress(progress_callback, "objects", 0, len(functions), workers=workers,
                          span=_OBJECTS_SPAN)
     objects_started = time.monotonic()
-    context = (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment, stack_alignment)
+    context = (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment, stack_alignment, reentrant_regions)
     groups = iter_map_groups(emit_library / "sr-map.jsonl.gz")
     for (symbol, records), result in _structural_results(groups, context, workers):
         function_id = str(records[0].get("function", ""))
@@ -845,12 +850,16 @@ def _audit_object(
         data_ranges = mapping_data_ranges(symtab.iter_symbols(), text_index, len(text))
         data_offsets = {offset for start, end in data_ranges for offset in range(start, end, 4)}
         eh_data = eh_section.data() if eh_section is not None else None
+    permission_references = _intrinsic_permission_relocations(
+        text, records, local_data_relocations,
+    )
     literal_references = local_literal_references(
         text, local_data_relocations, text_index, data_ranges, register=16)
     for relocation_offset, relocation_type, symbol_name, symbol_section, symbol_type, addend in local_data_relocations:
         if _ALLOWED_EXTERNAL.fullmatch(symbol_name):
             continue
-        if (relocation_offset, relocation_type) in literal_references:
+        if ((relocation_offset, relocation_type) in literal_references
+                or (relocation_offset, relocation_type) in permission_references):
             continue
         violations.add("external_branch", function_id, symbol_name or "<anonymous>")
     if catch_owner != (eh_data is not None):
@@ -928,6 +937,7 @@ def _audit_object(
         text, records, spans, text_relocations, violations, function_id,
     )
 
+    host_starts = {int(record["rva"]): int(record["host_start"]) for record in records}
     allowed = bytearray(len(text))
     for start, end in all_spans:
         allowed[start:end] = b"\x01" * (end - start)
@@ -944,14 +954,20 @@ def _audit_object(
         offset = int(symbol["st_value"])
         push = (((0xB90017BB, 0xFFFFFFFF),) if local_subroutines else ()) + (
             _CATCH_PUSH_WORDS if catch_owner else ())
-        stub_bytes = 4 * (len(_ENTRY_WORDS) + len(push) + 1)
+        prefix_bytes = 4 * (len(_ENTRY_WORDS) + len(push))
+        # A stub whose entry PC starts right after the frame falls through;
+        # every other stub ends with its `B` to the entry PC.
+        entry_rva = entry.get("rva", (int(symbol_name[5:], 16) - image_base) & 0xFFFF_FFFF)
+        falls_through = host_starts.get(entry_rva) == offset + prefix_bytes
+        stub_bytes = prefix_bytes + (0 if falls_through else 4)
         if offset + stub_bytes > len(text):
             violations.add("entry_frame", function_id, str(symbol_name))
             continue
         words = struct.unpack_from(f"<{stub_bytes // 4}I", text, offset)
-        if (words[:4] != _ENTRY_WORDS or words[-1] & 0x7C00_0000 != 0x1400_0000
+        if (words[:4] != _ENTRY_WORDS
+                or not falls_through and words[-1] & 0x7C00_0000 != 0x1400_0000
                 or any(word & mask != value
-                       for word, (value, mask) in zip(words[4:-1], push, strict=True))):
+                       for word, (value, mask) in zip(words[4:], push))):
             violations.add("entry_frame", function_id, str(symbol_name))
         allowed[offset:offset + stub_bytes] = b"\x01" * stub_bytes
     offset = 0
@@ -967,6 +983,13 @@ def _audit_object(
                 continue
         violations.add("unmapped_host_instruction", function_id, f"offset=0x{offset:x}")
         offset += 4
+    from .sr_engine_remat import reentry_groups
+    try:
+        hot_only = sorted((group[0]['host_start'], group[-1]['host_end'])
+                          for group in reentry_groups(records))
+    except (AttributeError, KeyError, ValueError, TypeError):
+        hot_only = []  # The record-level audit reports the malformed metadata.
+    hot_only_starts = [start for start, _ in hot_only]
     for offset in range(0, len(text), 4):
         if offset in data_offsets or offset in relocation_offsets:
             continue
@@ -975,7 +998,29 @@ def _audit_object(
             target < 0 or target >= len(text) or target % 4 or target in data_offsets
         ):
             violations.add("branch_target", function_id, f"offset=0x{offset:x}")
+        if target is not None and hot_only:
+            at = bisect_right(hot_only_starts, target) - 1
+            if at >= 0:
+                start, end = hot_only[at]
+                if start < target < end and not start <= offset < end:
+                    violations.add('engine_reentry', function_id, 'external branch into hot member')
+        if offset and offset - 4 not in data_offsets and _a53_835769_pair(
+                int.from_bytes(text[offset - 4:offset], "little"),
+                int.from_bytes(text[offset:offset + 4], "little")):
+            violations.add("a53_erratum_835769", function_id, f"offset=0x{offset:x}")
     return text, tuple(all_spans)
+
+
+def _a53_835769_pair(previous: int, word: int) -> bool:
+    """Cortex-A53 erratum 835769: a memory access falling into a 64-bit MAC.
+
+    Matches binutils' fix: MADD/MSUB/[SU]MADDL/[SU]MSUBL with an X result and
+    a non-XZR accumulator, directly after any load, store or prefetch. LLD
+    does not repair assembly input, so the translated object must avoid it.
+    """
+    multiply_accumulate = (word & 0xFF00_0000 == 0x9B00_0000
+                           and (word >> 21) & 7 in (0, 1, 5) and (word >> 10) & 31 != 31)
+    return multiply_accumulate and previous & 0x0A00_0000 == 0x0800_0000
 
 
 def _audit_pad_table(
@@ -1077,6 +1122,35 @@ def _source_body_lookup(source: str) -> Callable[[int], str]:
     return body_at
 
 
+def _audit_reentry(records, source, violations, function_id, *, enabled):
+    from .sr_engine_remat import encode_recipes, reentry_groups, reentry_recipes
+
+    try:
+        groups = tuple(reentry_groups(records))
+    except (KeyError, AttributeError, ValueError, TypeError):
+        violations.add('engine_reentry', function_id, 'invalid region members')
+        return
+    if not groups:
+        return
+    if not enabled:
+        violations.add('engine_reentry', function_id, 'undeclared re-entry policy')
+        return
+    body_at = _source_body_lookup(source)
+    for members in groups:
+        # B2 also reassembles this source and checks the object bytes and
+        # relocations. Re-derive scratch state from the bound hot bodies.
+        bodies = [_product_body_lines(body_at(row['rva']), row) for row in members]
+        last = members[-1]['rva']
+        derived = reentry_recipes(bodies, f'.Lge_{last:08x}') if all(bodies) else None
+        try:
+            expected = None if derived is None else [tuple(encode_recipes(row)) for row in derived]
+            actual = [tuple(encode_recipes(row['engine_reentry']['recipes'])) for row in members]
+        except (KeyError, ValueError, TypeError, IndexError):
+            actual, expected = (), None
+        if actual != expected:
+            violations.add('engine_reentry', function_id, 'hot scratch recipes differ')
+
+
 def _private_capture_relocation(text, records, offset, kind, addend):
     """Only a private call's captured resume at its own mapped end is local data."""
     record = next((record for record in records if record.get('transfer') == 'local_call'
@@ -1125,6 +1199,60 @@ def _audit_binding_object_bytes(source, product, workspace, violations, function
             violations.add('product_binding_assembly', function_id, 'assembly failed')
         elif _binding_object_facts(expected) != _binding_object_facts(product):
             violations.add('product_binding_object_bytes', function_id, 'text or relocation differs')
+
+
+def _intrinsic_permission_relocations(text, records, relocations):
+    """Bind GOT loads of the runtime permission table to guarded intrinsic code."""
+    symbol = 'sr_rt_window_permissions'
+    candidates = {offset: kind for offset, kind, name, section, _, addend in relocations
+                  if name == symbol and section == -1 and addend == 0}
+    if not candidates:
+        return set()
+    relocation_counts = Counter(offset for offset, *_ in relocations)
+    accepted = set()
+    for record in records:
+        region = record.get('engine_region')
+        lowering = record.get('engine_lowering')
+        if (not isinstance(region, Mapping) or not isinstance(lowering, Mapping)
+                or region.get('entry_rva') != record['rva'] or region.get('last_rva') != record['rva']
+                or region.get('guard_offset') != 0
+                or not any(isinstance(rule, str) and rule.startswith('native-intrinsic:')
+                           for rule in lowering.get('rules', ()))):
+            continue
+        start, end = record['host_start'], record['host_end']
+        cold_offset = region.get('cold_offset')
+        if (type(cold_offset) is not int or not 0 <= start < end <= len(text)
+                or not 0 < cold_offset < len(text) - start or cold_offset % 4):
+            continue
+        cold = start + cold_offset
+        if region.get('outlined') is True:
+            if cold < end:
+                continue
+        elif cold >= end:
+            continue
+        else:
+            end = cold
+        for offset in range(start + 4, end - 32, 4):
+            if (candidates.get(offset) != 311 or candidates.get(offset + 4) != 312
+                    or relocation_counts[offset] != 1 or relocation_counts[offset + 4] != 1
+                    or relocation_counts[offset - 4]
+                    or any(relocation_counts[at] for at in range(offset + 8, offset + 36, 4))):
+                continue
+            before, page, load, pointer, high, index, acquire, low, shift, after = (
+                struct.unpack_from('<10I', text, offset - 4))
+            address = (high >> 5) & 31
+            if (page == 0x9000000B and load == 0xF940016B
+                    and pointer in {0xF940016B, 0xF940056B}
+                    and address in {0, 1, 13}
+                    and high == 0x53167C0C | (address << 5)
+                    and low == 0x53107C0C | (address << 5)
+                    and index == 0x8B2C4D6B and acquire == 0xC8DFFD6B and shift == 0x9ACC256B
+                    and before & 0xFFF8001F == 0x3760000B
+                    and after & 0xFFF8001F == 0x3600000B
+                    and _direct_branch_target(before, offset - 4) == cold
+                    and _direct_branch_target(after, offset + 32) == cold):
+                accepted.update(((offset, 311), (offset + 4, 312)))
+    return accepted
 
 
 def _audit_product_transfer_relocations(
@@ -1340,7 +1468,9 @@ def _template_control_lines(
                        and pc.rva + pc.size not in labels)
     if template.elided and not boundary_branch:
         return None
-    long_function = index.long_function
+    # Large owners may keep direct local branches when emission recorded a
+    # bounded fit; a forged form cannot assemble out of range or match.
+    long_function = index.long_function and record.get('branch_form') != 'short'
     transfer_lines: tuple[str, ...]
     long_form = True
     if transfer in {"call", "local", "continuation", "local_call", "tail"}:

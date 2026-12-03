@@ -63,6 +63,144 @@ class SrSelfEntryTests(unittest.TestCase):
 
 
 class SrB3PreparationTests(unittest.TestCase):
+    def test_coverage_snapshot_budget_charges_writable_bytes_and_final_snapshot(self):
+        mib = 1024**2
+        pages = (
+            SimpleNamespace(byte_count=4 * mib, permissions=3, guard=False),
+            SimpleNamespace(byte_count=2 * mib, permissions=1, guard=False),
+            SimpleNamespace(byte_count=8 * mib, permissions=3, guard=True),
+        )
+        budget = pilot_runner.coverage_snapshot_event_limit
+        self.assertEqual(budget(pages, 32768, 64), (15, 4 * mib))
+        self.assertEqual(budget(pages, 4, 64), (4, 4 * mib))
+        self.assertEqual(budget(pages[1:], 32768, 64), (32768, 0))
+        with self.assertRaisesRegex(InputError, 'scan the writable fixture twice'):
+            budget(pages, 32768, 7)
+        for invalid in (0, True, 3.5):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(InputError, 'positive MiB'):
+                budget(pages, 32768, invalid)
+
+    def test_copy_range_fixture_selects_from_the_source_loop_shape(self):
+        def reg(name):
+            return dict(type='register', name=name)
+
+        def target(label):
+            return dict(type='target', label=label)
+
+        def instruction(offset, mnemonic, *operands, writes=()):
+            return dict(offset=offset, mnemonic=mnemonic, operands=operands,
+                        registers_written=writes)
+
+        sequence = (
+            instruction(12, 'bl', target('__aeabi_memcpy')),
+            instruction(16, 'add', reg('r7'), reg('r7'), reg('r6'), writes=('r7',)),
+            instruction(20, 'cmp', reg('fp'), reg('r7'), writes=('cpsr',)),
+            instruction(24, 'nop'),
+            instruction(28, 'bne', target('.Lsrc_000c')),
+        )
+        policy = pilot_runner.RANGE_MIXED_INPUT_POLICY
+        select = pilot_runner.function_input_policy
+        self.assertEqual(select(policy, {'instructions': sequence}), 'bounded-arguments-v1')
+        immediate = instruction(16, 'add', reg('r7'), reg('r7'),
+                                dict(type='immediate', value=72), writes=('r7',))
+        self.assertEqual(select(policy, {'instructions': (sequence[0], immediate, *sequence[2:])}),
+                         'bounded-arguments-v1')
+        for near_miss in (
+            (instruction(12, 'bl', target('opaque_call')), *sequence[1:]),
+            (*sequence[:-1], instruction(28, 'blo', target('.Lsrc_000c'))),
+            (*sequence[:3], instruction(24, 'tst', reg('r0'), reg('r0'), writes=('cpsr',)), sequence[4]),
+            (*sequence[:3], instruction(24, 'mov', reg('r11'), reg('r0'), writes=('r11',)), sequence[4]),
+        ):
+            self.assertEqual(select(policy, {'instructions': near_miss}), 'mixed-arguments-v1')
+        self.assertEqual(select(pilot_runner.FP_MIXED_INPUT_POLICY, {'instructions': sequence}),
+                         'mixed-arguments-v1')
+
+    def test_loaded_bound_call_loop_uses_bounded_fixture(self):
+        def reg(name):
+            return dict(type='register', name=name)
+
+        def target(label):
+            return dict(type='target', label=label)
+
+        def instruction(offset, mnemonic, *operands, writes=()):
+            return dict(offset=offset, mnemonic=mnemonic, operands=operands,
+                        registers_written=writes)
+
+        sequence = (
+            instruction(32, 'mov', reg('r0'), reg('r4'), writes=('r0',)),
+            instruction(36, 'bl', target('free')),
+            instruction(40, 'ldr.w', reg('r2'), dict(type='memory', base='r6'), writes=('r2',)),
+            instruction(44, 'cmp', reg('r2'), reg('r4'), writes=('cpsr',)),
+            instruction(48, 'mov', reg('r4'), reg('r1'), writes=('r4',)),
+            instruction(52, 'bgt.w', target('.Lsrc_0020')),
+        )
+        policy = pilot_runner.LOOP_MIXED_INPUT_POLICY
+        select = pilot_runner.function_input_policy
+        self.assertEqual(select(policy, {'instructions': sequence}), 'bounded-arguments-v1')
+        for near_miss in (
+            (sequence[0], *sequence[2:]),
+            (*sequence[:3], instruction(42, 'mov', reg('r2'), reg('r3'), writes=('r2',)), *sequence[3:]),
+            (*sequence[:-1], instruction(52, 'bgt', target('.Lsrc_0038'))),
+            (*sequence[:2], instruction(40, 'ldr', reg('r2'), dict(type='memory', base='pc'),
+                                        writes=('r2',)), *sequence[3:]),
+        ):
+            self.assertEqual(select(policy, {'instructions': near_miss}), 'mixed-arguments-v1')
+        self.assertEqual(select(pilot_runner.RANGE_MIXED_INPUT_POLICY, {'instructions': sequence}),
+                         'mixed-arguments-v1')
+
+    def test_coverage_variants_preserve_relocated_words(self):
+        from armport.sr_verify_fn import SrFunctionPage
+        base = 0x14000000
+        pages = (SrFunctionPage(base, b'x' * 4096),
+                 SrFunctionPage(base + 4096, b'y' * 4096))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root/'sr-c2-summary.json').write_text(json.dumps({
+                'images': [{'library': 'lib.so', 'guest_base': base}]}))
+            with gzip.open(root/'lib.so.relocations.jsonl.gz', 'wt') as audit:
+                audit.write(json.dumps({'library': 'lib.so', 'offset': 4094}) + '\n')
+            slices = pilot_runner.prelinked_relocation_slices(root)
+        variants = pilot_runner.coverage_variant_pages
+        self.assertIs(variants(pages, base, 0, slices), pages)
+        self.assertEqual(variants(pages, base, 1, slices)[0].contents, bytes(4094) + b'xx')
+        self.assertEqual(variants(pages, base, 2, slices)[1].contents, b'yy' + bytes(4094))
+
+    def test_coverage_allowance_requires_fixed_counter_and_straight_line_loop(self):
+        def reg(name):
+            return dict(type='register', name=name)
+
+        def imm(value):
+            return dict(type='immediate', value=value)
+
+        def target(label):
+            return dict(type='target', label=label)
+
+        def op(offset, mnemonic, *operands, writes=()):
+            return dict(offset=offset, mnemonic=mnemonic, operands=operands,
+                        registers_written=writes)
+
+        loop = [op(0, 'mov', reg('r4'), imm(2), writes=('r4',)),
+                op(4, 'b', target('.Lsrc_000c'), writes=('pc',)),
+                op(8, 'bl', target('cos'), writes=('pc', 'lr')),
+                op(12, 'add', reg('r4'), reg('r4'), imm(1), writes=('r4',)),
+                op(16, 'cmp', reg('r4'), imm(4096), writes=('cpsr',)),
+                op(20, 'bne', target('.Lsrc_0008'), writes=('pc',)),
+                op(24, 'bx', reg('lr'), writes=('pc',))]
+        exits = {'control_exit_summary': {'return_instruction_offsets': [24]}}
+
+        def allowance(instructions):
+            return pilot_runner.fixed_call_loop_events(dict(
+                instructions=instructions, extraction_evidence=exits))
+
+        self.assertEqual(allowance(loop), 4095)
+        for index, near_miss in (
+            (1, op(4, 'b', target('.Lsrc_0010'), writes=('pc',))),
+            (2, op(8, 'blx', reg('r0'), writes=('pc', 'lr'))),
+            (3, op(12, 'addeq', reg('r4'), reg('r4'), imm(1), writes=('r4',))),
+            (4, op(16, 'cmp', reg('r4'), reg('r5'), writes=('cpsr',))),
+        ):
+            self.assertEqual(allowance([*loop[:index], near_miss, *loop[index+1:]]), 0)
+
     def test_packet_string_sharing_preserves_content_and_container_ownership(self):
         from armport.sr_b3 import packet_index
         instruction = dict(mnemonic='load_shared_value', operands=[
@@ -894,7 +1032,8 @@ class SrB3PreparationTests(unittest.TestCase):
             output = Path(raw) / "run"
             args = Namespace(output_dir=output, start=0, limit=300, workers=4, no_remote_progress=True,stage_checkpoint_cache=None)
             record = {"function_id": "passed", "decision": "PASS", "exact_pcs": 10,
-                      "vectors": 2, "event_differences": 0, "coverage": {"ratio": 1.0}}
+                      "vectors": 2, "event_differences": 0, "masked_only_differences": 0,
+                      "coverage": {"ratio": 1.0, "uncovered_blocks": []}}
 
             def fail(_, state):
                 state["evidence"].append(record)

@@ -486,6 +486,26 @@ def _signed_accumulate(lines, at, live):
             f'smaddl {destination}, {left}, {right}, {destination}')
 
 
+def _tested_commit(lines, at, live):
+    """Produce directly into a commit destination across its own TST.
+
+    ``op wT, ...; tst wT, wT; mov wD, wT`` becomes ``op wD, ...; tst wD, wD``
+    when wT is a dead scratch after the commit. The test sees the same value
+    and sets the same flags. Read/modify/write producers are excluded.
+    """
+    if at+2 >= len(lines):
+        return None
+    producer = re.fullmatch(r'(\w+) ('+_W+r'), (.+)', instruction_code(lines[at]))
+    test = re.fullmatch(r'tst ('+_W+r'), \1', instruction_code(lines[at+1]))
+    commit = re.fullmatch(r'mov ('+_W+r'), ('+_W+r')', instruction_code(lines[at+2]))
+    if (producer is None or test is None or commit is None
+            or producer[1] not in PURE_GPR_OPS - {'movk', 'bfi', 'bfxil'}
+            or not producer[2] == test[1] == commit[2] or commit[1] == commit[2]
+            or not _dead(producer[2], live)):
+        return None
+    return (f'{producer[1]} {commit[1]}, {producer[3]}', f'tst {commit[1]}, {commit[1]}')
+
+
 def _merge_nzcv_word(lines, at, live):
     """Publish NZCV into a word's top nibble with one bit-field insert.
 
@@ -607,6 +627,12 @@ def optimize_instruction(lines, *, fold_memory=True, live_out=frozenset()):
             if accumulate is not None:
                 rewritten.extend(accumulate)
                 counts['signed-wide-accumulate'] += 1
+                changed, i = True, i+3
+                continue
+            tested = _tested_commit(output, i, live[i+2]) if i+2 < len(output) else None
+            if tested is not None:
+                rewritten.extend(tested)
+                counts['tested-destination'] += 1
                 changed, i = True, i+3
                 continue
             shuffle = combine_lane_copies(output, i)

@@ -68,6 +68,17 @@ def known_noreturn_call(target_name: str | None) -> bool:
     )
 
 
+def proved_noreturn_function(exits: dict[str, Any]) -> bool:
+    """Recognize the extraction proof used for opaque terminal boundaries."""
+    return (
+        exits.get('proved_noreturn') is True
+        and exits.get('proof') == 'all_reachable_exits_are_exact_noreturn_calls_or_tails'
+        and exits.get('return_instruction_offsets') == []
+        and exits.get('other_exit_instruction_offsets') == []
+        and bool(exits.get('noreturn_instruction_offsets'))
+    )
+
+
 def _single_architecture_attribute(
     architecture: dict[str, Any] | None, tag: str
 ) -> int | str | None:

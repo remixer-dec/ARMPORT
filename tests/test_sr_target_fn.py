@@ -594,6 +594,19 @@ class SrFunctionTargetTests(unittest.TestCase):
                     self.assertEqual({r.final.guest_pc for r in result.results}, {FUNCTION_PAGE + 4})
                     self.assertEqual({r.final.fault_guest_address for r in result.results}, {0xFFFFFFFF})
 
+    def test_high_guard_fault_recovers_the_wrapped_guest_address(self) -> None:
+        sentinel = SrFunctionIntercept(SENTINEL, 1, SR_FUNCTION_INTERCEPT_SENTINEL, SENTINEL)
+        encoded = source_canary_batch(92, bytes.fromhex("a41185e51eff2fe1"), (sentinel,))
+        start = self._symbol("sr_target_fixture_wrap_fault")
+        access = self._symbol("sr_target_fixture_wrap_fault_access")
+        for pc_map, expected in (((), 0xffffffff),
+                                 ((SrTargetPcRange(access, access+4, FUNCTION_PAGE),), 419)):
+            result = self.runner.execute(encoded, function_entry=start, intercepts=(), pc_map=pc_map)
+            self.assertEqual((result.status, result.vector_runs), (0, 8))
+            self.assertEqual({r.final.signal_number for r in result.results}, {signal.SIGSEGV})
+            self.assertEqual({r.final.fault_guest_address for r in result.results}, {expected})
+            self.assertTrue(all(not r.final.memory_delta for r in result.results))
+
     def test_dynamic_dispatch_accepts_only_predeclared_source_target(self) -> None:
         call_batch = next(batch for label, batch, _ in canaries() if label == "call")
         binding = SrTargetIntercept(

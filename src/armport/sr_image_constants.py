@@ -293,6 +293,33 @@ def fold_function(function, resolver, words, *, entries, decoded=None):
     return _fold_function(function, resolver, words, entries=entries, decoded=decoded)
 
 
+def lower_patch_safe_constant(result, pc, instruction, context):
+    """Fold only PC-derived values and addresses that need no guest snapshot."""
+    if instruction is None or instruction.unpredictable is not None or instruction.control is not None:
+        return None
+    mnemonic, operands = instruction.mnemonic, instruction.operands
+    if mnemonic in {'add', 'sub'}:
+        fold = _evaluate(pc, instruction, {}, None)
+        return replace(result, lines=fold_lines(fold)) if fold is not None else None
+    if (mnemonic not in _LOADS or len(operands) != 2 or not isinstance(operands[0], Reg)
+            or operands[0].n == _PC or not isinstance(operands[1], Mem)):
+        return None
+    memory = operands[1]
+    if memory.base != _PC or memory.wback or not memory.index or memory.reg is not None:
+        return None
+    # The address is fixed by this instruction. The loaded bytes stay in
+    # guest memory so mod data access and later code patches take effect.
+    base = _pc_value(pc, instruction) & ~3
+    offset = (memory.imm or 0) * (1 if memory.add else -1)
+    address = (base + offset) & 0xffff_ffff
+    from .sr_engine_values import materialize_constant
+    from .sr_template_core import wrap_condition_skip
+    destination = GUEST_INDEX_TO_HOST_W[operands[0].n]
+    lines = (*materialize_constant(32, address, 'w8'),
+             f'{mnemonic} {destination}, [x28, w8, uxtw]')
+    return wrap_condition_skip(replace(result, lines=lines), instruction.cond, context)
+
+
 def baseline_call_targets(function, resolver, words, *, entries, call_sites):
     """Find snapshot call targets for native composition, never rewrites.
 

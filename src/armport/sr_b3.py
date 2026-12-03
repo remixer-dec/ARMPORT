@@ -554,14 +554,10 @@ def source_noreturn_contract(packets):
     """
     functions = set()
     imports = set()
-    from .extract_decode import known_noreturn_call
+    from .extract_decode import known_noreturn_call, proved_noreturn_function
     for packet in packets:
         exits = packet.get('extraction_evidence', {}).get('control_exit_summary', {})
-        if (exits.get('proved_noreturn') is True
-            and exits.get('proof') == 'all_reachable_exits_are_exact_noreturn_calls_or_tails'
-            and exits.get('return_instruction_offsets') == []
-            and exits.get('other_exit_instruction_offsets') == []
-            and exits.get('noreturn_instruction_offsets')):
+        if proved_noreturn_function(exits):
             functions.add(packet['function_id'])
         offsets = set(exits.get('noreturn_instruction_offsets', ()))
         for instruction in packet.get('instructions', ()):

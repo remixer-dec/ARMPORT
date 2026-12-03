@@ -173,7 +173,7 @@ def _instruction_record(record: Mapping[str, Any]) -> dict[str, Any]:
         "instruction", "function", "symbol", "shared_tail",
         "engine_lowering",
         "fp_status_batch",
-        "engine_region", "fp_status_liveness", "vfp_alignment",
+        "engine_region", "engine_reentry", "fp_status_liveness", "vfp_alignment",
     )
     result: dict[str, Any] = {}
     for field in fields:

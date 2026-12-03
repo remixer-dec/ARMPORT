@@ -115,7 +115,7 @@ def materialize_constant(width, value, register):
 
 
 
-def reuse_region_constants(bodies):
+def reuse_region_constants(bodies, *, live_across_pcs=()):
     occurrences, uses = {}, Counter()
     for index, lines in bodies.items():
         if index < 0:
@@ -127,7 +127,8 @@ def reuse_region_constants(bodies):
             logical = _LOGICAL.fullmatch(lines[at])
             if logical is not None:
                 first = ('mov','mov',logical[1],logical[2],logical[3],None)
-            if first is None or first[1]=='movk' or int(first[3]) not in _CONSTANT_SCRATCH:
+            if (first is None or first[1]=='movk' or int(first[3]) not in _CONSTANT_SCRATCH
+                    or int(first[3]) in live_across_pcs):
                 at+=1; continue
             width = 32 if first[2]=='w' else 64
             shift = int(first[5] or 0)
