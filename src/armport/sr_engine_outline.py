@@ -81,6 +81,16 @@ def compact_cold_bodies(pcs, lowering, originals, results, compacted):
                    'cold_local_instructions_saved': total_saved})
 
 
+def cold_falls_through(body):
+    """True when an outlined cold body can continue into the next emitted bytes."""
+    for line in reversed(body):
+        code = instruction_code(line)
+        if not code or code.endswith(':') or code.startswith('.'):
+            continue
+        return code.partition(' ')[0] not in {'b', 'br', 'ret', 'brk'}
+    return True
+
+
 def _remove_cold_routes(pcs, regions, bodies):
     """Keep distinct entry and end labels while letting adjacent bodies fall through."""
     removed = 0

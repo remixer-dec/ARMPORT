@@ -217,6 +217,51 @@ def inspect_binding(blob, loads, functions=()):
                 first_layout_rejection=first_bad)
 
 
+# Shared by the native patch audits (defined inside their extern "C" block).
+# The image is mapped like a loaded library, with a reserved gap after it. A
+# Python heap buffer can sit inside a heap larger than the 128 MiB B range,
+# leaving no page for patch islands. Release the gap just before patching so
+# unrelated allocations cannot take it first.
+IMAGE_HARNESS = r'''
+static uint8_t* audit_image;
+static size_t audit_image_bytes, audit_gap_bytes;
+uintptr_t audit_map_image(const void* data,size_t bytes) {
+    const size_t page=static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    audit_image_bytes=(bytes+page-1)&~(page-1);
+    audit_gap_bytes=size_t{16}<<20;
+    void* at=mmap(nullptr,audit_image_bytes+audit_gap_bytes,PROT_READ|PROT_WRITE,
+                  MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
+    if (at==MAP_FAILED) { audit_gap_bytes=0; return 0; }
+    audit_image=static_cast<uint8_t*>(at);
+    if (mprotect(audit_image+audit_image_bytes,audit_gap_bytes,PROT_NONE)) {
+        munmap(audit_image,audit_image_bytes+audit_gap_bytes);
+        audit_image=nullptr; audit_gap_bytes=0; return 0;
+    }
+    std::memcpy(audit_image,data,bytes);
+    return reinterpret_cast<uintptr_t>(audit_image);
+}
+void audit_release_gap() {
+    if (audit_gap_bytes) munmap(audit_image+audit_image_bytes,audit_gap_bytes);
+    audit_gap_bytes=0;
+}
+void audit_unmap_image() {
+    audit_release_gap();
+    if (audit_image) munmap(audit_image,audit_image_bytes);
+    audit_image=nullptr;
+}
+'''
+
+
+def map_native_image(native, image):
+    """Copy an assembled image into the harness mapping; return its host address."""
+    native.audit_map_image.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    native.audit_map_image.restype = ctypes.c_size_t
+    host = native.audit_map_image(bytes(image), len(image))
+    if not host:
+        raise OSError('NATIVE_DIAGNOSTIC_IMAGE_MAP_FAILED')
+    return host
+
+
 def native_bind(blob, loads, header, starter):
     """Use the shipping binder's code, not a Python reimplementation of it."""
     text = header.read_text()
@@ -230,9 +275,9 @@ def native_bind(blob, loads, header, starter):
     image_size = max(begin + size for begin, size, _ in loads)
     if image_size > 512 * 1024 * 1024:
         raise ValueError('NATIVE_DIAGNOSTIC_IMAGE_LIMIT')
-    image = ctypes.create_string_buffer(image_size)
+    image = bytearray(image_size)
     for begin, _, data in loads:
-        ctypes.memmove(ctypes.addressof(image) + begin, data, len(data))
+        image[begin:begin + len(data)] = data
     guests = (ctypes.c_uint32 * len(entries))(*(int(g, 16) for g, _ in entries))
     hosts = (ctypes.c_size_t * len(entries))(*(int(h, 16) for _, h in entries))
     with tempfile.TemporaryDirectory(prefix='sr-binding-audit-') as temporary:
@@ -242,7 +287,15 @@ def native_bind(blob, loads, header, starter):
             'extern "C" int __android_log_print(int,const char*,const char*,...);\n')
         (folder/'audit.cpp').write_text('''
 #include "sr_mod_patch.cpp"
+#include <cstdarg>
+#include <cstdio>
 static uint8_t* audit_window;
+// The patcher reports rejections only through the Android log.
+static char audit_reason[192];
+static int audit_fail(const char* why) {
+    std::snprintf(audit_reason,sizeof(audit_reason),"%s",why);
+    return 0;
+}
 extern "C" {
 uint32_t sr_rt_region_cache_enabled = 1;
 void sr_hook_entry_common() {}
@@ -252,7 +305,15 @@ int sr_rt_window_readable(uint32_t at,uint32_t bytes) {
 }
 void* sr_rt_guest_entry(uint32_t) { return nullptr; }
 sr_thread_context* sr_rt_thread_context_current() { return nullptr; }
-int __android_log_print(int,const char*,const char*,...) { return 0; }
+int __android_log_print(int,const char*,const char* format,...) {
+    va_list arguments;
+    va_start(arguments,format);
+    std::vsnprintf(audit_reason,sizeof(audit_reason),format,arguments);
+    va_end(arguments);
+    return 0;
+}
+const char* audit_failure() { return audit_reason; }
+'''+IMAGE_HARNESS+'''
 int audit_bind(const void* blob,size_t bytes,uintptr_t host,uint32_t guest,
                const uint32_t* guests,const uintptr_t* hosts,size_t count) {
     return sr_mod_patch_bind(blob,bytes,host,guest,guests,hosts,count);
@@ -260,19 +321,26 @@ int audit_bind(const void* blob,size_t bytes,uintptr_t host,uint32_t guest,
 int audit_patches(const uint32_t* guests,size_t count) {
     audit_window=static_cast<uint8_t*>(mmap(nullptr,size_t{1}<<32,PROT_READ|PROT_WRITE,
         MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0));
-    if (audit_window==MAP_FAILED) { audit_window=nullptr; return 0; }
+    if (audit_window==MAP_FAILED) { audit_window=nullptr; return audit_fail("audit-window-unavailable"); }
+    audit_reason[0]=0;
+    audit_release_gap();
     const uint32_t expected=0xe1a00000,replacement=0xe3a00007;
     bool success=true;
     for (size_t i=0;i<count && success;++i) {
         std::memcpy(audit_window+guests[i],&expected,4);
         modframework::GamePatchPlan plan{};
-        if (sr_mod_patch_resolve("game",guests[i]-bound_guest,&expected,&replacement,4,&plan)!=MF_OK ||
-            plan.count<2 || sr_rt_region_cache_enabled!=1) { success=false; break; }
+        if (sr_mod_patch_resolve("game",guests[i]-bound_guest,&expected,&replacement,4,&plan)!=MF_OK) {
+            success=false; break;
+        }
+        if (plan.count<2 || sr_rt_region_cache_enabled!=1) {
+            success=audit_fail("transaction-without-region-edits"); break;
+        }
         // Validate the complete transaction before publishing any edit, then
         // verify repeated planning against the already deoptimized guard.
         for (size_t j=0;j<plan.count;++j) {
             const auto& edit=plan.edits[j];
-            if (std::memcmp(edit.address,edit.expected_bytes,edit.byte_count)) success=false;
+            if (std::memcmp(edit.address,edit.expected_bytes,edit.byte_count))
+                success=audit_fail("edit-expected-bytes-differ");
         }
         if (!success) break;
         for (size_t j=0;j<plan.count;++j) {
@@ -280,7 +348,7 @@ int audit_patches(const uint32_t* guests,size_t count) {
             std::memcpy(edit.address,edit.replacement_bytes,edit.byte_count);
         }
         if (sr_mod_patch_resolve("game",guests[i]-bound_guest,&replacement,&expected,4,&plan)!=MF_OK)
-            success=false;
+            success=false;  // The patcher logged its reason.
     }
     munmap(audit_window,size_t{1}<<32); audit_window=nullptr;
     return success;
@@ -298,7 +366,8 @@ uintptr_t sr_mod_compat_import_host(uint32_t) { return 0; }
         native.audit_bind.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
             ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
         native.audit_bind.restype = ctypes.c_int
-        accepted = native.audit_bind(blob, len(blob), ctypes.addressof(image), int(base[1], 16),
+        host = map_native_image(native, image)
+        accepted = native.audit_bind(blob, len(blob), host, int(base[1], 16),
                                      guests, hosts, len(entries))
         # Preselect a small deterministic spread of nonterminal cold PCs and
         # patch sites whose islands resume at a member with live scratch.
@@ -317,14 +386,18 @@ uintptr_t sr_mod_compat_import_host(uint32_t) { return 0; }
             return {valid[i*(len(valid)-1)//7] for i in range(8)} if valid else set()
         selected = sorted(spread(guest for guest, *_ in cold)
                           | spread(guest-4 for guest, _, count in reentry if count and guest >= 4))
-        patches = 'NOT_APPLICABLE'
+        patches, failure = 'NOT_APPLICABLE', None
         if accepted and selected and version >= 3:
             native.audit_patches.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
             native.audit_patches.restype = ctypes.c_int
+            native.audit_failure.restype = ctypes.c_char_p
             sites = (ctypes.c_uint32 * len(selected))(*selected)
             patches = 'PASS' if native.audit_patches(sites, len(selected)) else 'FAIL'
+            if patches == 'FAIL':
+                failure = native.audit_failure().decode(errors='replace') or 'unreported'
+        native.audit_unmap_image()
     return dict(result='ACCEPTED' if accepted else 'REJECTED', entry_count=len(entries),
-                patch_transactions=patches, patch_sites=len(selected),
+                patch_transactions=patches, patch_failure=failure, patch_sites=len(selected),
                 game_code_executed=False, implementation='native/sr_hook/sr_mod_patch.cpp')
 
 

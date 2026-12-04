@@ -18,7 +18,8 @@ from elftools.elf.elffile import ELFFile
 
 from armport.io import stable_digest
 from armport.workflow_progress import WorkflowProgress
-from sr_mod_patch_binding_audit import ROOT, decode_map, embedded_block, embedded_map, linked_loads
+from sr_mod_patch_binding_audit import (IMAGE_HARNESS, ROOT, decode_map, embedded_block,
+                                        embedded_map, linked_loads, map_native_image)
 
 
 HARNESS = r'''
@@ -57,6 +58,7 @@ void* audit_start() {
     if (audit_window==MAP_FAILED) audit_window=nullptr;
     return audit_window;
 }
+'''+IMAGE_HARNESS+r'''
 int audit_load(uint32_t guest,uint64_t memsz,const void* data,size_t bytes) {
     if (!audit_window || bytes>memsz || uint64_t{guest}+memsz>(uint64_t{1}<<32)) return 0;
     std::memcpy(audit_window+guest,data,bytes);
@@ -75,6 +77,7 @@ uint32_t audit_token() { return sr_mod_patch_callout(diagnostic_adapter); }
 int audit_patch(uint32_t offset,const void* before,const void* after,size_t size) {
     error_text[0]=0;
     edit_kind=0;
+    audit_release_gap();
     if (!sr_rt_window_readable(bound_guest+offset,size) ||
         std::memcmp(audit_window+bound_guest+offset,before,size)) return -2;
     modframework::GamePatchPlan plan{};
@@ -189,9 +192,9 @@ def audit(game, source, code_map, header, reports, starter, *, literals=(), laun
     image_size = max(at+size for at,size,_ in loads)
     if image_size > 512*1024*1024:
         raise ValueError('DIAGNOSTIC_IMAGE_SIZE_REJECTED')
-    image = ctypes.create_string_buffer(image_size)
+    image = bytearray(image_size)
     for at,_,data in loads:
-        ctypes.memmove(ctypes.addressof(image)+at,data,len(data))
+        image[at:at+len(data)] = data
     with tempfile.TemporaryDirectory(prefix='sr-source-patch-audit-') as temporary:
         folder = Path(temporary)
         (folder/'android').mkdir()
@@ -222,7 +225,7 @@ def audit(game, source, code_map, header, reports, starter, *, literals=(), laun
         native.audit_bind.argtypes = [ctypes.c_void_p,ctypes.c_size_t,ctypes.c_void_p,
             ctypes.c_size_t,ctypes.c_size_t,ctypes.c_uint32,ctypes.c_void_p,ctypes.c_void_p,ctypes.c_size_t]
         if not native.audit_bind(map_buffer,len(map_data),fact_buffer,len(fact_data),
-                ctypes.addressof(image),guest_base,guests,hosts,len(entries)):
+                map_native_image(native,image),guest_base,guests,hosts,len(entries)):
             raise ValueError('QUALIFIED_MAP_AND_FACTS_BINDING_FAILED')
         native.audit_token.restype = ctypes.c_uint32
         token = native.audit_token()

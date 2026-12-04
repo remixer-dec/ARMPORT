@@ -60,16 +60,15 @@ def lower_address_regions(pcs,bodies,results,decoded,entries,protected=(),*,rout
     def cold(i):
         return region_cold_label(pcs[i].rva, 'address')
 
-    def reentrant_plan(indices, optimized, literals=None, *, labels=None):
+    def reentrant_plan(indices, optimized, *, labels=None):
         if any(pcs[index].isa != 'A32' for index in indices):
             return None
         first = indices[0]
+        # Literal bases are window-relative constants. Re-entry recipes have
+        # no such row, so a shared literal base would reject the whole plan.
         rewritten = {i: optimized[i] for i in indices}
-        rewritten, literal_setup, literal_saved = cache_literal_addresses(rewritten, literals or {})
         rewritten,address_setup,address_saved=cache_region_addresses(
             rewritten,results,pcs,None,labels=labels)
-        address_setup = (*literal_setup, *address_setup)
-        address_saved += literal_saved
         folded,constant_setup,constant_saved=hoist_region_constants({**rewritten,-1:address_setup})
         folded.pop(-1)
         before=sum(local_cost(pcs[i],bodies[i],results.get(pcs[i].rva)) for i in indices)
@@ -137,8 +136,8 @@ def lower_address_regions(pcs,bodies,results,decoded,entries,protected=(),*,rout
         if not run: return
         optimized={i:optimize_instruction(bodies[i],fold_memory=False)[0] for i in run}
         literals = {i: literal for i, body in optimized.items()
-                    if (literal := literal_load_address(body, decoded[pcs[i].rva])) is not None}
-        plan_of=lambda indices: ((reentrant and reentrant_plan(indices, optimized, literals))
+                    if (literal := literal_load_address(body, decoded.get(pcs[i].rva))) is not None}
+        plan_of=lambda indices: ((reentrant and reentrant_plan(indices, optimized))
                                  or candidate(indices, optimized, literals))
         whole=plan_of(tuple(run))
         best=[whole] if whole else []

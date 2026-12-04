@@ -16,7 +16,7 @@ from armport.sr_engine_ir import force_cold_region_guards
 from armport.sr_function import product_registry
 from armport.sr_fp_liveness import lower_lazy_status, materialize_status
 from armport.sr_engine_lowering import lower_regions
-from armport.sr_engine_outline import outline_cold_fragments
+from armport.sr_engine_outline import cold_falls_through, outline_cold_fragments
 from armport.sr_template_core import TemplateContext, TemplateInstance, TemplateResult
 from armport.sr_templates_ctl import decode_instance, control_template, bind_control
 from armport.sr_target_exec import (NativeTargetExecutor, SrMappedPage, assemble_template,
@@ -423,6 +423,17 @@ class AllocationDelivery(unittest.TestCase):
             decoded=decoded, entries={pcs[1].rva}, version='region-v2', outline_cold=True)
         self.assertFalse(split.regions)
 
+    def test_reentrant_regions_keep_literal_loads_local(self):
+        # Re-entry recipes cannot rebuild a window-relative literal base. A
+        # shared literal base must not reject the guest-base plan around it.
+        source = ['ldr r0,[r1]', 'ldr r2,[r1,#4]', 'ldr r3,[r1,#8]',
+                  'ldr r4,[pc,#-64]', 'ldr r5,[pc,#-64]', 'ldr r6,[r1,#12]']
+        pcs, plan = self.plan(source, reentrant=True)
+        self.assertEqual(sorted(plan.reentry), list(range(len(pcs))))
+        self.assertNotIn('address_reentry_rejections', plan.counts)
+        self.assertFalse(any(f'x{reg}, x28, w{reg}, uxtw' in line for body in plan.bodies
+                             for line in body for reg in range(4, 8)))
+
     def test_literal_address_reuse_keeps_a_cross_page_fault_after_the_first_load(self):
         pcs, plan = self.plan(['ldr r4,[pc,#-28]', 'ldr r5,[pc,#-13]'])
         self.assertEqual(set(plan.regions), {0, 1})
@@ -809,14 +820,22 @@ class OutlineDelivery(unittest.TestCase):
         from armport.sr_image_constants import Fold, fold_lines
 
         value = 0x00ff00ff
+        source = ['vldr s3,[pc,#128]', 'ldr r4,[pc,#128]', 'nop']
         with tempfile.TemporaryDirectory() as directory:
-            emitted = self.emitted_fixture(['vldr s3,[pc,#128]', 'ldr r4,[pc,#128]', 'nop'],
-                Path(directory), guest_facts={'image_words': SimpleNamespace(read=lambda *_: value)})
+            emitted = self.emitted_fixture(source, Path(directory),
+                guest_facts={'image_words': SimpleNamespace(read=lambda *_: value)})
         fp, integer = emitted.records[:2]
         self.assertIn('orr w11, wzr, #16711935', emitted.text)
         self.assertEqual(fp['folded_words'], [0x10001088])
-        self.assertNotIn('folded_words', integer)
-        self.assertIn('ldr', emitted.text.split('.Lg_00001004:\n')[1].split('.Lge_00001004:')[0])
+        # Opt-in image words fold integer and FP literals alike. The mod patch
+        # layer rejects edits to every recorded word.
+        self.assertEqual(integer['folded_words'], [0x1000108c])
+        # Product image constants fold only the address and load live bytes.
+        with tempfile.TemporaryDirectory() as directory:
+            live = self.emitted_fixture(source, Path(directory),
+                guest_facts={'patch_safe_image_constants': True})
+        self.assertFalse(any('folded_words' in row for row in live.records))
+        self.assertIn('ldr', live.text.split('.Lg_00001004:\n')[1].split('.Lge_00001004:')[0])
         fold = Fold('s', 3, value, (0x10001088,), 0)
         canonical = TemplateResult(lines=fold_lines(fold), writes=frozenset({'s3'}))
         self.assertTrue(fp['template_hash'] == template_identity_hash(canonical, fp['guest_pc']))
@@ -921,6 +940,13 @@ class OutlineDelivery(unittest.TestCase):
                 outlined = outline_cold_fragments(source_pcs, plan)
                 self.assertEqual(outlined.counts['cold_routing_branches_removed'], int(reason == 'adjacent'))
                 self.assertEqual(f'b {target}' in outlined.cold_bodies[0], reason != 'adjacent')
+                # The emitter rejects a falling body without its next cold entry.
+                self.assertEqual(cold_falls_through(outlined.cold_bodies[0]), reason == 'adjacent')
+        for body, falls in ((('nop', 'sr_region_cold_end_00001000:'), True),
+                            (('nop', 'b .Lge_00001000', 'sr_region_cold_end_00001000:'), False),
+                            (('brk #0x1', '.word 0x10001000', 'sr_region_cold_end_00001000:'), False),
+                            (('b.eq .Lge_00001000', 'sr_region_cold_end_00001000:'), True)):
+            self.assertEqual(cold_falls_through(body), falls)
 
     def test_production_emitter_binds_nonlocal_cold_signal_and_mod_maps(self):
         emitted = self.check_production_maps(['vadd.f32 s3,s3,s3']*12+['nop'])
@@ -943,14 +969,13 @@ class OutlineDelivery(unittest.TestCase):
 
     def test_literal_address_regions_keep_production_patch_transactions(self):
         self.check_production_maps(
-            ['ldr r0,[pc,#48]', 'ldr r1,[pc,#48]', 'ldrsh r2,[pc,#48]'],
-            image_words=SimpleNamespace(read=lambda *_: 0x1234))
+            ['ldr r0,[pc,#48]', 'ldr r1,[pc,#48]', 'ldrsh r2,[pc,#48]'], patch_safe_constants=True)
 
     def test_loop_addresses_keep_production_patch_transactions_and_coverage(self):
         self.check_production_maps(address_loop_source(), loop_addresses=True)
 
     def check_production_maps(self, source, *, write_through=False, unobserved=False,
-                              address_lifetimes=False, image_words=None, loop_addresses=False):
+                              address_lifetimes=False, patch_safe_constants=False, loop_addresses=False):
         from armport.sr_function import (EmitLibrary,_Function,_FunctionEmitter,_Pc,
                                          _Resolver,_attach_host_ranges)
         from armport.sr_contract import get_sr_contract
@@ -969,8 +994,8 @@ class OutlineDelivery(unittest.TestCase):
         emitted=_FunctionEmitter(resolver,function,census,product_registry(),get_sr_contract(),
             engine_lowering_version='region-v2',fp_status_liveness=True,
             fp_status_unobserved=unobserved,
-            guest_facts={'image_words': image_words} if image_words is not None else None).emit()
-        if image_words is not None:
+            guest_facts={'patch_safe_image_constants': True} if patch_safe_constants else None).emit()
+        if patch_safe_constants:
             self.assertFalse(any('folded_words' in row for row in emitted.records))
             self.assertGreater(emitted.engine_counts['cached_address_instructions_saved'], 0)
         if unobserved:
@@ -1050,6 +1075,6 @@ class OutlineDelivery(unittest.TestCase):
             checked=native_bind(blob,loads,header,
                                 Path('/workspace/android-mod-starter'))
         self.assertEqual(checked['result'],'ACCEPTED')
-        self.assertEqual(checked['patch_transactions'],'PASS')
+        self.assertEqual(checked['patch_transactions'], 'PASS', checked['patch_failure'])
         self.assertGreater(checked['patch_sites'],1)
         return emitted

@@ -67,7 +67,7 @@ from elftools.elf.sections import SymbolTableSection
 from .errors import InputError, ToolchainError
 from .sr_emission_options import EmissionOptions
 from .sr_engine_labels import CONDITIONAL_BRANCH_REACH, relax_cold_conditional_branches
-from .sr_engine_outline import size_bound
+from .sr_engine_outline import cold_falls_through, size_bound
 from .sr_emission_batch import BatchObject, batch_source
 from .sr_emission_object import emission_object_map
 from .sr_compact_index import (
@@ -1064,8 +1064,7 @@ class _FunctionEmitter:
             roots.update(function.catch_pads)
             roots.update(self.local_subroutines)
             self.folds, relied_in, relied_out = fold_function(
-                function, resolver, self.image_words, entries=roots,
-                live_integer_literals=self.engine_lowering_version == 'region-v2')
+                function, resolver, self.image_words, entries=roots)
             self.relied = (relied_in, relied_out)
         self.compare_pairs, self.forwarded = self._compare_pairs(continuation), set()
         # A dropped FPSCR.NZCV store leaves the context image stale where
@@ -1145,8 +1144,13 @@ class _FunctionEmitter:
                 lines += self.trap_lines("SR_UNOWNED", resolver.guest(pc.rva + pc.size))
         lines += self.trailer
         if lowering is not None:
-            for index in sorted(lowering.cold_bodies):
+            cold_indices = sorted(lowering.cold_bodies)
+            for index, following in zip(cold_indices, (*cold_indices[1:], None)):
                 cold = lowering.cold_bodies[index]
+                # Cold fallthrough enters the next PC's cold entry. That body
+                # must be emitted immediately after this one.
+                if following != index + 1 and cold_falls_through(cold):
+                    raise InputError('SR_ENGINE_OUTLINE: cold fallthrough has no adjacent cold entry')
                 if self.fp_status_unobserved:
                     cold = strip_fp_status(cold)[0]
                 original, record = pc_bodies[index]

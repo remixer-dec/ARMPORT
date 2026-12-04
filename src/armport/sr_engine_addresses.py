@@ -70,6 +70,8 @@ def literal_load_address(lines, instruction):
     if address is None or instruction.conditional:
         return None
     target, memory = instruction.operands
+    if target.n not in GUEST_INDEX_TO_HOST_W:
+        return None
     displacement = memory.imm or 0
     destination = GUEST_INDEX_TO_HOST_W[target.n]
     load = f'{instruction.mnemonic} {destination}, [x12]'

@@ -5,6 +5,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,6 +30,7 @@ from armport.sr_verify_struct import (
 )
 from armport.io import write_gzip_jsonl
 from armport.sr_engine_lowering import lowering_contract
+from armport.sr_templates_ctl import _INVERSE
 
 
 class SrStructuralVerifierTests(unittest.TestCase):
@@ -473,9 +475,14 @@ class SrStructuralVerifierTests(unittest.TestCase):
             root = Path(temporary)
             functions = root/'functions'
             functions.mkdir()
-            owner, emitted, _, obj, entries, _ = self._product_fixture(
-                functions, 0x1000, words, {0x101c}, engine_lowering_version='region-v2',
-                range_optimizer_version='v2', guest_facts={'reentrant_regions': True})
+            # Direct lane moves make each local VMOV read one instruction, so
+            # read-only promotion no longer wins on cost. This test covers the
+            # re-entry contract, so the local baseline keeps the two-step read.
+            with mock.patch('armport.sr_instruction_optimizer._combine_lane_moves',
+                            return_value=None):
+                owner, emitted, _, obj, entries, _ = self._product_fixture(
+                    functions, 0x1000, words, {0x101c}, engine_lowering_version='region-v2',
+                    range_optimizer_version='v2', guest_facts={'reentrant_regions': True})
             self.assertEqual(emitted.engine_counts['promoted_loop_reentrant_pcs'], 7)
             self.assertEqual(emitted.engine_counts['promoted_reentrant_readonly_homes'], 1)
             members, = reentry_groups(emitted.records)
@@ -584,7 +591,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
             + ['vadd.f64 d1,d1,d1']*7,
             ['vadd.f32 s3,s3,s3']*12 + ['1: vadd.f32 s2,s2,s3']
             + ['vadd.f32 s2,s2,s3']*11 + ['subs r0,r0,#1','bne 1b'],
-            ['cmp r0,#0', '1: vmovne r1,s31'] + ['vmovne r1,s31']*5
+            ['cmp r0,#0', '1: vmovne r1,s31'] + ['vstrne s31,[r4]']*5
             + ['subs r6,r6,#1', 'bgt 1b'],
         )
         for instructions in shapes:
@@ -615,7 +622,7 @@ class SrStructuralVerifierTests(unittest.TestCase):
                 self.assertIn(hot,emitted.text)
                 self.assertIn(cold,emitted.text)
                 legacy_skip = f'.Lsr_far_cold_skip_{branch["guest_pc"]:08x}_000000'
-                legacy = emitted.text.replace(cold, f'b.{wrong_condition} {legacy_skip}\n'
+                legacy = emitted.text.replace(cold, f'b.{_INVERSE[condition]} {legacy_skip}\n'
                     f'b .Lsr_promoted_cold_{target:08x}\n{legacy_skip}:')
                 violations = _Violations()
                 verified = _audit_transfer_rules(owner, emitted.records, legacy, violations,

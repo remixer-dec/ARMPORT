@@ -10,8 +10,6 @@ immutable data (.rodata, vtables and typeinfo in .data.rel.ro, init arrays)
 stays a load, so mods can still patch it as data; on the game library this
 gives up 12 of 94,451 folds. A library importing a protection-changing call
 gets no image constants at all: its image words could become writable.
-Patchable regions also keep immediate integer literal loads live so data
-edits remain visible to the load and all of its consumers.
 
 Facts propagate forward over decoded edges. Only unconditional, flag-free
 forms fold, every folded PC still writes its exact guest value, and calls
@@ -30,7 +28,6 @@ from elftools.elf.relocation import RelocationSection
 
 from .sr_contract import GUEST_INDEX_TO_HOST_W
 from .sr_decode import Imm, Mem, Reg, RegList, Shifted, VReg
-from .sr_templates_mem import immediate_literal_load_address
 from .sr_guest_flags import _decode, is_call_site
 from .sr_image import reject_packed_relocations
 
@@ -291,10 +288,9 @@ def _copy(instruction, known):
     return None
 
 
-def fold_function(function, resolver, words, *, entries, decoded=None, live_integer_literals=False):
+def fold_function(function, resolver, words, *, entries, decoded=None):
     """Forward must-constants; return {pc index: Fold} and relied-register masks."""
-    return _fold_function(function, resolver, words, entries=entries, decoded=decoded,
-                          live_integer_literals=live_integer_literals)
+    return _fold_function(function, resolver, words, entries=entries, decoded=decoded)
 
 
 def lower_patch_safe_constant(result, pc, instruction, context):
@@ -360,17 +356,11 @@ def baseline_call_targets(function, resolver, words, *, entries, call_sites):
 
 
 def _fold_function(function, resolver, words, *, entries, decoded=None,
-                   call_writes=None, observe=None, live_integer_literals=False):
+                   call_writes=None, observe=None):
     pcs = function.pcs
     index = {pc.rva: i for i, pc in enumerate(pcs)}
     if decoded is None:
         decoded = [_decode(pc, resolver.library.image_base) for pc in pcs]
-    # Patchable regions can cache an address while preserving live literal
-    # edits. Neither the load nor its consumers may use a snapshot value.
-    live_literals = set()
-    if live_integer_literals:
-        live_literals = {i for i, instruction in enumerate(decoded)
-                         if immediate_literal_load_address(instruction) is not None}
     # Source-proved calls also include non-linking branches and MOV LR,PC /
     # LDR PC pairs. Their decoded transfer alone looks terminal, but execution
     # returns to the following instruction with unknown register values.
@@ -410,7 +400,7 @@ def _fold_function(function, resolver, words, *, entries, decoded=None,
         queued.discard(i)
         known = dict(state_in[i]) if i not in roots else {}
         instruction = decoded[i]
-        fold = None if i in live_literals else _evaluate(pcs[i], instruction, known, words)
+        fold = _evaluate(pcs[i], instruction, known, words)
         written = call_writes if calls[i] else _register_writes(instruction)
         if fold is not None:
             folds[i] = fold
