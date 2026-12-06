@@ -1,4 +1,4 @@
-"""Exercise actual near-allocation gap scanning without reserving a process range."""
+"""Exercise near-allocation gap scanning and the early reserve without reserving a process range."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -53,6 +53,25 @@ int main() {
     assert(!sr_map_near(2, 1, 4096));
     assert(!sr_map_near(0x40000000, 0x40000000, 0));
     assert(!sr_map_near(0x40000000, 0x40000000, SIZE_MAX));
+    for (size_t page : {4096U, 16384U}) {
+        const uintptr_t at = 0x40000000, reach = uintptr_t{128} << 20;
+        uint8_t* const base = reinterpret_cast<uint8_t*>(at);
+        sr_near_reserve reserve{base, 3 * page, 0};
+        assert(sr_near_take(&reserve, at + 0x100000, at + 0x100040, 100, page) == base);
+        assert(sr_near_take(&reserve, at + 0x100000, at + 0x100040, page + 1, page) == base + page);
+        assert(reserve.used == 3 * page); // Whole pages, in order, each once.
+        assert(!sr_near_take(&reserve, at + 0x100000, at + 0x100040, 1, page) && reserve.used == 3 * page);
+        sr_near_reserve edge{base, 4 * page, 0};
+        assert(!sr_near_take(&edge, at + reach + page, at + reach + page, 1, page));
+        assert(sr_near_take(&edge, at + reach, at + reach, 1, page) == base); // Last backward B.
+        assert(!sr_near_take(&edge, at - reach, at - reach, 1, page) && edge.used == page);
+        assert(sr_near_take(&edge, at - reach + 2 * page + 4, at - reach + 2 * page + 4, 1, page) ==
+               base + page); // The page's last byte within forward reach.
+        sr_near_reserve none{nullptr, 0, 0};
+        assert(!sr_near_take(&none, at, at, 1, page));
+        sr_near_reserve wide{base, 4 * page, 0};
+        assert(!sr_near_take(&wide, at, at + 2 * reach, 1, page) && wide.used == 0); // No common range.
+    }
 }
 '''
         with tempfile.TemporaryDirectory(prefix='sr-near-memory-') as folder:

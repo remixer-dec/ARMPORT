@@ -1044,9 +1044,16 @@ const char* validate_span(const Span& span, const uint32_t* original) {
 }
 
 // One fresh page per patch within B reach of every site: islands are never
-// rewritten while another thread may execute them.
+// rewritten while another thread may execute them. Late in a large session
+// no free page may be left in reach (Engine Parity's script-feature rewrites
+// were rejected 3.5 minutes into a 3 GiB Perisno session), so bind reserves
+// a range in reach of all translated code, taken from only then.
+constexpr size_t kIslandReserveBytes = size_t{4} << 20;
+sr_near_reserve island_reserve{};
+
 uint8_t* map_near(uintptr_t low, uintptr_t high, size_t bytes) {
-    return sr_map_near(low, high, bytes);
+    if (uint8_t* page = sr_map_near(low, high, bytes)) return page;
+    return sr_near_take(&island_reserve, low, high, bytes, sr_near_page());
 }
 
 struct StoredPlan {
@@ -1128,7 +1135,7 @@ bool sr_mod_patch_bind(const void* blob, size_t bytes, uintptr_t host_base, uint
     struct Extent { uint32_t begin, end; };
     std::vector<Extent> hot_extents, cold_extents;
     std::vector<Extent> owners(header->function_count, {UINT32_MAX,0});
-    uint64_t previous_guest_end = 0;
+    uint64_t previous_guest_end = 0, code_end = 0;
     for (uint32_t i = 0; i < header->run_count; ++i) {
         const auto& run = map_runs[i];
         if (!run.count || run.guest % 4 || run.host_offset % 4 ||
@@ -1144,6 +1151,7 @@ bool sr_mod_patch_bind(const void* blob, size_t bytes, uintptr_t host_base, uint
         }
         if (host_end > UINTPTR_MAX-bound_host) { map_header=nullptr; return false; }
         hot_extents.push_back({run.host_offset,static_cast<uint32_t>(host_end)});
+        code_end = std::max(code_end, host_end);
         auto& owner=owners[run.function];
         owner.begin=std::min(owner.begin,run.host_offset);
         owner.end=std::max(owner.end,static_cast<uint32_t>(host_end));
@@ -1171,6 +1179,7 @@ bool sr_mod_patch_bind(const void* blob, size_t bytes, uintptr_t host_base, uint
             // Inline legacy bodies are contained in their own PC span. An
             // outlined body must be disjoint from every hot span and cold PC.
             cold_extents.push_back({entry.host_offset,entry.host_end});
+            code_end = std::max<uint64_t>(code_end, entry.host_end);
             if (entry.host_offset >= hot_end) hot_extents.push_back({entry.host_offset,entry.host_end});
             auto& owner=owners[location.function];
             owner.end=std::max(owner.end,entry.host_end);
@@ -1239,6 +1248,11 @@ bool sr_mod_patch_bind(const void* blob, size_t bytes, uintptr_t host_base, uint
     }
     if (!covered || framed * 10 < covered * 9) map_header = nullptr;
     if (map_header) index_source_edges(entry_guests, entry_count);
+    // Never released: islands taken from it may still be executing.
+    if (map_header && !island_reserve.base) {
+        if (uint8_t* reserve = sr_map_near(bound_host, bound_host + code_end, kIslandReserveBytes))
+            island_reserve = {reserve, kIslandReserveBytes, 0};
+    }
     return map_header != nullptr;
 }
 

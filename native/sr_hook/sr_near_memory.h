@@ -1,6 +1,7 @@
 #ifndef ARMPORT_SR_NEAR_MEMORY_H
 #define ARMPORT_SR_NEAR_MEMORY_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/mman.h>
@@ -45,19 +46,32 @@ static inline uint8_t *sr_near_gaps(FILE *maps, size_t size,
         sr_near_try(cursor, size, begin, end) : NULL;
 }
 
-static inline uint8_t *sr_map_near(uintptr_t low, uintptr_t high, size_t bytes) {
+static inline size_t sr_near_page(void) {
     const long configured_page = sysconf(_SC_PAGESIZE);
-    const size_t page = configured_page > 0 ? (size_t)configured_page : 4096U;
+    return configured_page > 0 ? (size_t)configured_page : 4096U;
+}
+
+/* The page-rounded size and the [begin, end) range every site in
+   [low, high] reaches with one B; false when there is none. */
+static inline bool sr_near_bounds(uintptr_t low, uintptr_t high, size_t bytes, size_t page,
+                                  size_t *size, uintptr_t *begin, uintptr_t *end) {
     const uintptr_t backward = (uintptr_t)128 << 20;
     const uintptr_t forward = backward - 4;
-    if (low > high || !bytes || bytes > SIZE_MAX - (page - 1)) return NULL;
-    const size_t size = (bytes + page - 1) & ~(page - 1);
-    uintptr_t begin = high > backward ? high - backward : page;
-    if (begin > UINTPTR_MAX - (page - 1)) return NULL;
-    begin = (begin + page - 1) & ~(uintptr_t)(page - 1);
+    if (low > high || !bytes || bytes > SIZE_MAX - (page - 1)) return false;
+    *size = (bytes + page - 1) & ~(page - 1);
+    *begin = high > backward ? high - backward : page;
+    if (*begin > UINTPTR_MAX - (page - 1)) return false;
+    *begin = (*begin + page - 1) & ~(uintptr_t)(page - 1);
     /* End is exclusive, including all bytes of the reservation. */
-    uintptr_t end = low > UINTPTR_MAX - forward - 1 ? UINTPTR_MAX : low + forward + 1;
-    if (begin >= end || size > end - begin) return NULL;
+    *end = low > UINTPTR_MAX - forward - 1 ? UINTPTR_MAX : low + forward + 1;
+    return *begin < *end && *size <= *end - *begin;
+}
+
+static inline uint8_t *sr_map_near(uintptr_t low, uintptr_t high, size_t bytes) {
+    const size_t page = sr_near_page();
+    size_t size;
+    uintptr_t begin, end;
+    if (!sr_near_bounds(low, high, bytes, page, &size, &begin, &end)) return NULL;
     FILE *maps = fopen("/proc/self/maps", "r");
     if (maps) {
         uint8_t *mapped = sr_near_gaps(maps, size, begin, end);
@@ -66,7 +80,7 @@ static inline uint8_t *sr_map_near(uintptr_t low, uintptr_t high, size_t bytes) 
     }
     /* Retain the portable fallback if procfs is unavailable or changed. */
     const uintptr_t origin = high & ~(uintptr_t)(page - 1);
-    for (uintptr_t distance = page; distance < backward; distance += (uintptr_t)1 << 20) {
+    for (uintptr_t distance = page; distance < ((uintptr_t)128 << 20); distance += (uintptr_t)1 << 20) {
         for (int side = 0; side < 2; ++side) {
             if ((!side && origin < distance) || (side && origin > UINTPTR_MAX - distance)) continue;
             const uintptr_t hint = side ? origin + distance : origin - distance;
@@ -76,5 +90,27 @@ static inline uint8_t *sr_map_near(uintptr_t low, uintptr_t high, size_t bytes) 
         }
     }
     return NULL;
+}
+
+/* Address space near the code fills as the process allocates (a 3 GiB
+   session found no free page in B reach after a few minutes), so a range
+   is reserved early, in reach of all code. Its pages go out in order, each
+   once: like sr_map_near's, a page is never rewritten once published. */
+struct sr_near_reserve {
+    uint8_t *base;
+    size_t size, used;
+};
+
+static inline uint8_t *sr_near_take(struct sr_near_reserve *reserve, uintptr_t low,
+                                    uintptr_t high, size_t bytes, size_t page) {
+    size_t size;
+    uintptr_t begin, end;
+    if (!reserve->base || !sr_near_bounds(low, high, bytes, page, &size, &begin, &end) ||
+        size > reserve->size - reserve->used) return NULL;
+    uint8_t *taken = reserve->base + reserve->used;
+    const uintptr_t at = (uintptr_t)taken;
+    if (at < begin || at > end || size > end - at) return NULL;
+    reserve->used += size;
+    return taken;
 }
 #endif
