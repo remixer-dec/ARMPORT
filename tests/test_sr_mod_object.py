@@ -147,7 +147,11 @@ class SrModObjectTests(unittest.TestCase):
                         self.assertNotIn(b'word', composed)
                         with patch('armport.sr_mod_pointer_views.plan_pointer_views',
                                    return_value=([(begin-1, a+4, field)], set(), {'indirect_game_calls': []})):
-                            with self.assertRaisesRegex(ModObjectError, 'SOURCE_EDITS_OVERLAP'):
+                            # The error names both edits: line, original text, replacement.
+                            with self.assertRaisesRegex(ModObjectError,
+                                    r'SOURCE_EDITS_OVERLAP mods/builtin/fixture\.cpp:\d+ \[.*\] -> '
+                                    r'\[sr_mod::guest_field<unsigned int>\(base, offset\)\] overlaps '
+                                    r'mods/builtin/fixture\.cpp:\d+ \[.*\] -> \[sr_mod::guest_pointer_cast<void \*>\('):
                                 plan_builtin(source, root, 'mods/builtin/fixture.cpp')
                     if expected:
                         # A float-to-integer conversion containing a word is

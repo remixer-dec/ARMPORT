@@ -137,6 +137,20 @@ def supported_type(value, *, result=False):
     return value in SCALARS and (result or value != 'void')
 
 
+def overlap_error(source_bytes, source, edit, applied):
+    """Name the rejected edit and the already applied one it overlaps.
+
+    Offsets index the original source: line, original text, replacement.
+    """
+    def label(begin, end, data):
+        line = source_bytes.count(b'\n', 0, max(begin, 0)) + 1
+        text = ' '.join(source_bytes[max(begin, 0):max(end, 0)].decode(errors='replace').split())[:120]
+        replacement = ' '.join(data.decode(errors='replace').split())[:120]
+        return f'{source}:{line} [{text}] -> [{replacement}]'
+    detail = label(*edit)+(' overlaps '+label(*applied) if applied else ' (empty or outside the source)')
+    return ModObjectError('SOURCE_EDITS_OVERLAP '+detail)
+
+
 def one_reference(node, kind):
     refs = [row['referencedDecl'] for row in nodes(node)
             if row.get('kind') == 'DeclRefExpr' and row.get('referencedDecl', {}).get('kind') in
@@ -727,12 +741,12 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
     for begin, end, arg_begin, arg_end, value in sorted(set(pointer_wraps), reverse=True):
         argument = source_bytes[arg_begin:arg_end]
         nested = {(a, b, data) for a, b, data in edits if arg_begin <= a < b <= arg_end}
-        previous = arg_end
+        previous, applied = arg_end, None
         for a, b, data in sorted(nested, reverse=True):
             if b > previous:
-                raise ModObjectError('SOURCE_EDITS_OVERLAP')
+                raise overlap_error(source_bytes, source, (a, b, data), applied)
             argument = argument[:a-arg_begin] + data + argument[b-arg_begin:]
-            previous = a
+            previous, applied = a, (a, b, data)
         edits[:] = [edit for edit in edits if edit not in nested]
         edits.append((begin, end, ('sr_mod::guest_pointer_cast<'+value+'>(').encode()+argument+b')'))
     # Order-independent, nonoverlapping edits; every original check still exists.
@@ -740,11 +754,12 @@ def plan_builtin(source_bytes, root, source, layouts=None, abi_types=None):
     previous = len(source_bytes)
     # Concrete template instantiations share their original spelling. Equal
     # edits are one operation; differing edits to that spelling still reject.
+    applied = None
     for begin, end, replacement in sorted(set(edits), reverse=True):
         if not 0 <= begin < end <= previous:
-            raise ModObjectError('SOURCE_EDITS_OVERLAP')
+            raise overlap_error(source_bytes, source, (begin, end, replacement), applied)
         transformed = transformed[:begin] + replacement + transformed[end:]
-        previous = begin
+        previous, applied = begin, (begin, end, replacement)
     checks = []
     for name, (record, layout) in guest_records.items():
         qualified = record_index.qualified_namespace+'::'+name
