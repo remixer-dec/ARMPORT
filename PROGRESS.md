@@ -1,3 +1,16 @@
+# Patch island reserve — 2026-12-06
+
+- `SOURCE_EDITS_OVERLAP` now names both edits (`overlap_error` in `src/armport/sr_mod_object.py`): source line, original text and replacement of the rejected edit and of the applied one it overlaps. Example: a checked `read_game` field rewrite whose argument holds a game-pointer cast. `tests/test_sr_mod_object.py` asserts the message. `sr_mod_object.py` is outside the qualification digest.
+- Product `no-island-memory`: a 3 GiB Perisno session (ARM64, Android 11) rejected Engine Parity's script-feature rewrites (0x6080c, 0x1c4d3c) 3.5 minutes in. Like the 2026-12-03 audit harness case, process allocations had filled the 128 MiB B range around the translated code. `sr_mod_patch_bind` now reserves 4 MiB (RW, lazily committed) in reach of all translated code. `map_near` takes whole pages from it in order, each once, only when `sr_map_near` finds no free page. The reserve is never released. `sr_near_bounds`/`sr_near_take` in `native/sr_hook/sr_near_memory.h`; positive and near-miss cases (rounding, exhaustion, both reach edges, no reserve, no common range) in `tests/test_sr_near_memory.py`. Near-memory, patchable-region and patch-transfer tests pass on the host. No device run yet.
+
+# SR optimization merge review — 2026-12-03
+
+- The merge of the SR translation optimizations caused three test regressions, now fixed. The image-words (T6) opt-in folds integer literal-pool loads again, so dead guest writes are eliminated again. Product literal loads stay live through `patch_safe_image_constants`, and literal-address reuse still applies there.
+- Reentrant address plans no longer cache literal bases. Re-entry recipes cannot rebuild a window-relative constant, so a literal group had rejected the whole reentrant plan.
+- New safeguards: a literal-target home check, a fail-closed `decoded` lookup, and an emitter error when a cold body falls through without its adjacent cold entry (`cold_falls_through`).
+- Test fixes: the far-skip test rewrite now uses the inverse condition, and the CFG `vmovne` loop shape adds `vstrne` uses. Direct lane moves make each read-only VMOV a single instruction, so read-only lane promotion no longer pays for VMOV-only loops. The FP-loop re-entry test keeps the two-step read through a scoped patch.
+- Fixed the intermittent production-maps `patch_transactions` failure (`no-island-memory`). The audit harnesses bound the image inside a Python heap buffer. Once a long test process grows its heap past the 128 MiB B range, no page is free for patch islands. Both native patch audits now map the image like a loaded library, keep a gap after it, and release that gap just before patching (`IMAGE_HARNESS`). The binding audit also reports the patcher's rejection reason (`patch_failure`). Two combined runs of the eight SR modules passed all 267 tests.
+
 # SR translation optimization changes — 2026-12-03
 
 - **Live integer literal addresses.** Reuse the rebased address across eligible PC-relative loads. Each load still reads the guest window at its own ARMv7 PC. See `src/armport/sr_engine_addresses.py`, `src/armport/sr_engine_address_regions.py`, `src/armport/sr_templates_mem.py`, `src/armport/sr_image_constants.py`, `src/armport/sr_function.py`.
@@ -12,6 +25,155 @@
 - **Folded immediates.** Use the shared constant encoder for folded core, S, and D values. Retain the canonical template identity and the folded-word patch metadata. See `src/armport/sr_image_constants.py`, `src/armport/sr_engine_values.py`, `src/armport/sr_function.py`.
 
 The test changes are in `tests/test_sr_cfg_available.py`, `tests/test_sr_coverage_fn.py`, `tests/test_sr_function.py`, `tests/test_sr_guest_optimizations.py`, `tests/test_sr_instruction_optimizer.py`, `tests/test_sr_optimization_delivery.py`, `tests/test_sr_templates_mem.py`, `tests/test_sr_verify_struct.py`.
+
+# Warband targeted release APK — 2026-12-02
+
+- Merged seven recovered ARM functions and 48 call-site bindings in 38 callers into qualified V6. Both emissions retained 5,518 MBExp objects and reused FMOD and support. The curl Thumb call remains deferred. All 19 targeted qualification gates passed. Forward and reverse replay passed for 45 functions and 93,711/93,711 exact PCs with zero differences. The release link matched 8,573 functions byte for byte.
+- Rebuilt the launcher and native mods. The published cohort has 71 compatible objects and 48 registered descriptors with no stale fallbacks. All four AI libraries rebuilt. The existing ARM64 packaging rule excludes those engines.
+- The official worker built the APK from 252 current frontend inputs, including the Khronos OpenXR loader. All nine ARM64 libraries matched their declared bytes. Signature and 16 KiB alignment passed. The 40,561,827-byte APK is ready for manual installation at `/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug/mbwarband-arm64-debug.apk`. Packaged device checks await installation.
+
+# Warband targeted release continuation — 2026-12-02
+
+- Stopped the broad retry at the user's direction. The append-only MBExp source supplement retains 5,556 V6 packets and adds seven ARM entries covering 1,863 source PCs. The previously documented curl Thumb call remains deferred. The source closure check passed on the merged emission.
+- Both targeted emission passes retained 5,518 MBExp objects, changed 38 callers at 48 call sites, and added seven bodies. FMOD and support use the V6 objects. Static affected scope is 45 functions at 93,711 exact PCs. Runtime promotion remains pending.
+- The instruction extension validates V6's ledgers, carries forward matching replay contracts, and runs fresh cases for new or changed contracts. A5 and A6 passed their extensions. The targeted release driver uses the existing progress reporter and will proceed through canonical A9, determinism, changed function qualification, source-bound linking, mod builds and APK audit.
+
+# Warband release binding retry — 2026-12-02
+
+- V6 passed `build-check`. Canary forward and replay each covered 357,397/357,397 exact PCs. Campaign forward and replay each covered 887,181/887,181 exact PCs with zero differences. The release link matched all 8,566 functions byte for byte, and the Android candidate link passed.
+- Publication stopped on 49 calls to eight recoverable entries absent from the November 7 MBExp survey. The same source closure check now runs before optimized execution and again at publication. The read-only V6 precheck reproduced the MBExp failure and found no recoverable omissions in FMOD or support. The release and recovery component checks passed 18 tests.
+- The supervisor is refreshing only the MBExp survey from the current extractor, then will carry its dependent stages through `mod-apk-audit`. Previous qualification and link receipts, rejection evidence, and shared caches are retained.
+
+# Warband coverage fixture and fixed call loop — 2026-11-30
+
+- V5 passed both canaries and the previous NZCV case. Campaign forward stopped after 5,679/6,433 functions, 812,461 exact PCs in diagnostic scope and zero completed comparison differences. A writable fixture variant zeroed the `cos` jump slot. Fresh ARMv7 replay faulted at address zero before any events, while the ARMv8 thunk reached its event limit.
+- Coverage variants now preserve prelinked relocation bytes. A static limit for a literal counter gives the fixed loop an 8,193-event guide budget. Exactly one owner needed the larger limit. The focused replay matched ARMv7 and ARMv8 across 8,192 events and covered all five blocks. The two component suites passed 66 tests. Qualification restarted through `build-check` with the original failure evidence retained.
+
+# Warband construction worker retry — 2026-11-30
+
+- V4 stored the FP status proof for the corrected translator, then lost a worker during APSR liveness. The generated config used the graph's eight workers instead of Warband's four. V5 overrides construction and determinism to four workers, with the shared caches and gates preserved.
+
+# Warband terminal entry audit — 2026-11-30
+
+- The boundary review found that the runner also intercepts terminal primary entries reached inside a different owner. Liveness now observes the incoming state there for branches and fallthrough. Four exact terminal relocations bind to translated code. Two unwind entries in `libfmodex.so` had no packet terminal proof, so the loader also checks defined ABI symbols by ELF address and ISA.
+- The rebuilt template for the retained Thumb `MOVS` matched the ARM source across all 16 incoming NZCV values, including `3`. V3 stopped during construction so the combined fix could start in a fresh namespace. V4 is running from optimized construction through `build-check`.
+
+# Warband terminal call liveness — 2026-11-30
+
+- V2 passed both canaries. Forward stopped after 3,080/6,433 functions with 624,654 exact PCs in diagnostic scope and one difference. The retained vector reproduced final NZCV `3` on ARMv7 and `0` on ARMv8 at a `siglongjmp` boundary with fresh source execution. The Thumb `MOVS` before the call had omitted the carry and overflow restoration.
+- The translator now keeps tracked state live at calls and tails to exact noreturn ABI imports and extraction-proved terminal primary entries. The retained replay can apply the same source-proved import veneer effects as the campaign. V3 restarted from `opt-construct` through `build-check` using the worker at `192.168.56.61:49321`.
+
+# Warband coverage confirmation limit — 2026-11-30
+
+- The first November 30 attempt passed both canaries at 357,397/357,397 exact PCs. Map reset passed with five fresh comparisons. Campaign forward stopped on a merge routine after 1,728/6,433 owners, with 321,640 PCs in scope and zero recorded mismatches. Its 17 exact ARMv7 resource confirmations consumed 906 seconds against the 900-second search deadline.
+- The previous search reset its rejection streak after a completed probe even when that probe added no coverage. The new deterministic search counts source resource confirmations across the search and stops after the existing eight-rejection allowance once it has the four required comparison inputs. The deadline still fails the gate, and an incomplete comparison set cannot pass. All 17 coverage tests passed. The next run is bound to the new search policy and is scheduled through `build-check`.
+
+# Warband coverage snapshot budget — 2026-11-30
+
+- V5 passed both canaries at 357,397/357,397 exact PCs. Campaign forward stopped at 1,072/6,433 owners, with 212,597 PCs in scope and zero recorded differences. `Multiplayer_data::init_for_new_map` walked a 192-byte stride toward an unreachable seeded end pointer and repeatedly called `free`.
+- ARMv7 compared 39 MiB of writable memory per event. The old 32,768-event guide could demand about 1.2 TiB of snapshot scans before returning its event limit. Warband now predeclares a 64 GiB snapshot work budget for coverage vectors. It permits 1,676 events and reserves a final snapshot. Every rejected guide still needs an exact fresh ARMv7 match, and every selected vector is compared and replayed at the full 32,768-event limit.
+- Four fresh ARMv7 probes of the retained V3, V4 and V5 cases reproduced the event limit at the candidate guide budget in 32–46 seconds, with zero cache hits. Run `sr-opt-qualification-20261130-v1` is running through `build-check` with the same affected cohort, static admission and release gates.
+- The map reset diagnostic recorded a matching target and fresh ARMv7 guide rejection at the configured limit, with zero PC promotion. The original rejected run is retained.
+
+# Warband memory loop fixture retry — 2026-11-29
+
+- V4 passed forward and reverse canary gates at 357,397/357,397 exact PCs. Campaign forward passed the earlier copy range cases and stopped at 886/6,433 completed owners with zero recorded differences. The stopped prefix covered 180,024 PCs in scope with no campaign promotion.
+- The retained terrain grid input used a seeded cleanup count of 2,043,087,497. Coverage hit event limit 32,768. The ARMv7 worker timed out on the same input even when replayed alone. The predeclared fixture policy now bounds decoded call loops that reload their comparison bound from memory. It changes fixture selection for 647 of the same campaign owners. The resource limits, static admission, and forward and reverse comparisons keep their existing contracts.
+- The terrain owner replay passed four fresh ARMv7 comparisons with zero differences and zero cache hits. It reached 2/19 blocks, with 76 exact PCs in scope and no promotion from the diagnostic slice. V5 restarted through `build-check` at `192.168.146.130:49321`. V4 failure artifacts are retained.
+
+# Warband copy range qualification retry — 2026-11-29
+
+- V3 passed both canary gates at 357,397/357,397 exact PCs and statically admitted 887,181/887,181 campaign PCs. Campaign forward stopped at 377/6,433 owners with no recorded differential mismatches, before its exact-PC gate.
+- Two preserved seeded fixtures put unrelated words in the start and end fields. One end is unreachable with its 4,280-byte step. The other requires 114,978,826 iterations with its 72-byte step. The target reached its event limit, and the original ARMv7 job timed out. The versioned fixture policy selects bounded inputs from decoded copy loops that step to an exact endpoint. It matches 22 campaign owners and leaves resource rejection and forward/reverse comparison unchanged.
+- V4 is rebuilding the source binding from `opt-construct` through `build-check`. The old failed run and shared caches remain available. The worker at `192.168.45.24:49321` currently refuses connections, so the fresh source replays are pending.
+
+# Warband wrapped fault replay — 2026-11-29
+
+- MBExp coverage passed. Forward canary stopped on a wrapped store in `rglTable_widget::create_table()`. ARMv7 reported guest address `0x1a3`. The AArch64 function runner discarded the address in its existing high guard. It now decodes the wrapped address for faults at mapped guest instructions. ARMv7 oracle and comparison gates are unchanged.
+- The original canary owner replayed with 1,099/1,099 mapped PCs in scope, four comparison vectors, zero differences and zero source cache hits. That diagnostic promotes no PCs. Restarted full optimized qualification through `build-check` in a fresh source-bound run.
+
+# Warband coverage build retry — 2026-11-29
+
+- A5 through A9 passed. Optimized construction and structural gates passed before MBExp coverage assembly stopped at 48/69 pipeline stages. Added branch range handling for instrumented copies and preserved the live scratch registers used by counters. The failing owner assembled with 60,636 mapped PCs, 9,473 block leaders, and 146 branch expansions. All 15 coverage tests passed.
+- Restarted the optimized construction and dependent gates through `build-check` so the repaired coverage source is included in the run binding. The original failure, published A9 evidence, and shared caches remain available.
+
+# Warband full requalification recovery — 2026-11-29
+
+- The worker at `192.168.45.24:49321` answered the authenticated health and capabilities checks and admitted all three censuses. The old A9 ledger lacked current census bindings and the old baseline emission directory was incomplete. The canonical pipeline is regenerating the prerequisites through `build-check`.
+- The binding precheck now accepts the census-only invocation. The memory template preserves scalar addressing for frozen census entries spelled LDR or STR that the decoder names POP or PUSH. The FP plan maps PC-relative literals at their decoded guest addresses. The directed A32, T32, and FP literal checks passed.
+- The old A8 ordering census is missing. The new run predeclares A8 directly from the current censuses, and A9 derives the same plan for publication. All four binding plans passed and baseline emission passed. The recovery supervisor at `/workspace/work/scratch/sr-requal-reconnect.Giw0TT` hands the validated precheck to the canonical pipeline when the baseline checks finish.
+- The previous loop address diagnostic found zero structural violations at 840,573 mapped PCs and replayed 45/45 mod patches with identical edit kinds. Two loops cover 156 source PCs. Static instruction count fell by 7 and the diagnostic ZIP grew by 543 bytes versus the VFP layout baseline.
+
+# SR loop address reuse directed checkpoint — 2026-11-28
+
+- Default re-entry can reuse exact wrapped guest addresses across closed A32 loops. Existing patch islands rebuild scratch from live guest registers. Loads and stores remain at their original guest PCs.
+- Directed re-entry passed 14/14 member PCs. Wrap faults retained their exact address, guest PC and preceding store. The focused host and native suites passed 151 tests. The MBExp structural audit, linked mod replay and payload comparison run is tracked in `docs/SR_OPTIMIZATION_REMAINING_TASKS.md`.
+
+# SR VFP register layout complete — 2026-11-28
+
+- Compact signal descriptors cover writable cached lanes. Read-only lanes keep canonical homes. Closed FP loops can re-enter when all predecessors agree on scratch recipes. The native planner passed S31 re-entry and two chained FP patches in both installation orders. The directed loop matched A32 at all seven exact PCs, the fixed-lane fixture matched interruption and fault observations, and the final focused run passed 256 tests.
+- The first-pass and extended MBExp builds both emitted 5,563 owners and mapped 840,573 PCs with zero B2 structural violations. Both passed the same 45 linked patch replays with identical edit kinds. FP re-entry increased from 41,577 to 51,781 mapped PCs, including 1,032 loop PCs. The full static census dropped from 1,963,010 to 1,920,014 instructions and the frozen S-only cohort shrank by 16,908 object-text bytes.
+- The diagnostic ZIP shrank from 4,707,642 to 4,679,335 bytes while the uncompressed code map and facts grew from 4,823,180 to 5,244,912 bytes. The comparison and artifact paths are in `SR_REGISTER_LAYOUT_HANDOFF.md`. Release qualification starts at SR-A9 and packaged device checks follow.
+
+# SR optimization closeout and first VFP pass — 2026-11-28
+
+- Product defaults fold PC-derived constants and literal addresses while loading live guest bytes. Dead guest writes remain opt-in. Forward address re-entry passed all seven member PCs on both branch outcomes.
+- The pre-FP MBExp probe emitted 5,563 owners with 840,573 mapped PCs. B2 reported zero structural violations and awaits SR-A9. Linked native replay passed 45 declarations, preserving all 44 original edit kinds and accepting a live literal data patch. The diagnostic ZIP measured 4,719,930 bytes, down 10.94% from the frozen reference and 15.91% from C3. The focused milestone suites passed 212 tests.
+- The first VFP pass extends canonical write-through across proved forward branches. A32 execution matched at all eight exact re-entry PCs on both branch outcomes, and the assembled fixture passed B2 structural checks. Full-library measurement of this pass and wider register work are recorded in `SR_REGISTER_LAYOUT_HANDOFF.md`. Release qualification follows the register work.
+
+# SR optimization milestone checkpoint — 2026-11-28
+
+- Re-entry remains enabled by default. The frozen MBExp probe had zero structural violations across 840,573 mapped PCs. S-tier remains pending SR-A9. The linked diagnostic bound SRCM v7 and admitted 44/44 declared patches, including both sky and both server sites.
+- SRCM v7 shares recipe lists and omits empty runtime entries. The frozen re-entry probe's stripped native payload plus map and facts compressed to 5,299,476 bytes versus 5,613,165 for C3 (−5.6%). This is a diagnostic ZIP measurement taken before pairing and region growth.
+- Unconditional MOVT now writes its guest home directly. Default product emission pairs profitable GPR and D-register block transfers within a page and retains the scalar sequence on page crossings. All 28 directed paired transfer cases matched the scalar state, memory delta, signal and fault address.
+- Re-entry now uses x13 and x14 when free and rederives recipes after constant reuse. The six-base fixture passed 18/18 re-entry PCs. The focused validation passed 208/208 tests.
+- Opt-in dead-write windows keep their original cold definitions. Native replay patched the definer and overwrite in both orders. Folded-register and folded-image patch support, wider CFG re-entry, and measurement of the combined candidate remain open. Q and FPSCR.NZCV stay live at the documented runtime boundaries. Release qualification follows the deferred register layout rework.
+
+# SR re-entry enabled by default — 2026-11-28
+
+- New product pipeline builds and performance candidates select re-entry by default. Explicit optimization lists still control A/B runs. All 12 performance-pipeline tests passed.
+- The structural probe reported 30 external-branch violations for `sr_rt_window_permissions`. Production qualification remains gated.
+
+# SR re-entry delivery checkpoint — 2026-11-28
+
+- Added opt-in SRCM v6, native recipe emission on both patch-island exits, and B2 recipe re-derivation from assembly bound to the object. Alignment checks stay at their guest PCs because repeating a later check in an island can move a fault ahead of a guest effect or trap before another patch.
+- Directed re-entry passed 10/10 exact PCs across integer and FP regions with two states per PC. Native fixtures passed recipe byte comparison, cached-base replacement, chained patches, and malformed-map rejection. The high-guard fixture verified the preceding guest store. The current planner replayed 40/40 archived mod patches against the matching legacy linked image.
+- MBExp static probe assembled 5,563 owners covering 840,573 PCs. C3 to re-entry was 2,166,437 to 1,899,616 instructions (−12.3%), with hot −0.23% and cold −57.1%. The 133,341 re-entry PCs are static map coverage. The uncompressed code-map plus instruction bytes grew from 11,766,960 to 13,044,404 (+10.9%); APK size was not measured.
+- The first full suite passed 2,458/2,546. The focused performance-pipeline suite passed after correcting its default-option assertion. B2 structural-only and the confirmation suite were still running at the pause, with logs in `/workspace/work/scratch/sr-reentry-delivery`. Candidate mod replay, production qualification, and worker build remain pending. Register rework is deferred.
+
+# SR re-entrant regions (cold-copy removal), step 1 — 2026-11-28
+
+- New opt-in emitter fact `reentrant_regions` (off by default; default output is byte-identical on the sample). Address regions and write-through FP regions whose hot code writes every guest home at every PC are emitted with no cold copy, no patch guard and no wrap/hoisted-alignment guards. A positive fold past 2^32 faults in the high guard (existing SR contract); negative offsets keep their exact form. The first use of a base keeps its exact alignment trap and proves the residue for later uses.
+- `src/armport/sr_engine_remat.py` derives, per member PC, the scratch "recipes" (window address, wrapped address, constant, guest-lane copy, GPR→FP copy) live at its hot entry, plus repeated alignment checks; anything else keeps the region classic with cold copies. `reentry_assembly` is the reference A64 sequence a patch island must run before entering a member.
+- Sample (every 20th function, 279): hot 77,449 → 76,326 (−1.45%), cold 22,256 → 5,287 (−76%), total −18.1%. Recipe coverage: 99% of address-region PCs, 82% of write-through PCs.
+- Tests: execution re-entry of every member (A32 vs A64 from an arbitrary state, scratch scrambled, mutation-checked), near-miss unit test. Affected suites pass with the option off.
+- Not done (blocks enabling it): SRCM v6 recipe table in `tools/sr_mod_code_map.py`, `sr_mod_patch.cpp` emitting recipes on every island exit into a member, native tests, B2 acceptance of `engine_reentry` records, whole-library probe, phone qualification. Open contract question: `test_address_lifetime_partition_preserves_wrap_faults_and_source_order` maps the guest high-guard page and expects exact wrapping; re-entrant mode follows the high-guard deviation instead.
+- `dead-guest-writes` (previous entry) still makes patches in its windows refuse (`rewrite-definer`); it must not be enabled until patches can extend back to the dropped write.
+
+# SR optimization P0-C and expansion audit — 2026-11-28
+
+- C-1 (FPSCR flag liveness, compare forwarding) and the APSR branch-liveness fix: hot 1,715,387 → 1,704,750.
+- C-3 (AAPCS caller-saved register liveness): 74 of 603 native intrinsics admitted (was 0). Static size +1,945, because each intrinsic keeps its source call as the fallback.
+- I-2 step 1, `dead-guest-writes` option: erases a pure guest register write when straight-line, non-faulting PCs overwrite it before any host read. Folded PIC chains die. The window PCs are published as patch definers. On an every-20th-function sample: hot −1.84% (1,630 writes).
+- Fixed `tools/sr_opt_census.py`: hot keys were printed with their cold values whenever the last scanned body was cold.
+- Expansion audit of the C-3 build: 2,166,437 instructions for 840,573 ARM32 PCs is 2.58×. Hot code is 1.96×. Outlined cold copies are 460k (21%) and buy only ~65k hot instructions: address regions save 16.6k over 51.5k PCs, FP promotion saves 48.6k over 56.2k PCs.
+- Deferred:
+  - I-4 needs the device oracle (`function_target.c`) to map guard-page faults modulo 2^32.
+  - Dead-write windows across loads/stores (+0.3%) need fault masks.
+
+# SR optimization P0 stage — 2026-11-28
+
+- Implemented the P0 stage of `docs/SR_OPTIMIZATION_PRODUCTION_PROPOSAL.md`, with status in its §0. On the static MBExp census, hot instructions went from 1,752,173 to 1,715,387 (−2.10%) against a current-source baseline. All instructions went from 2,226,100 to 2,182,742. Assembly passed. No qualification, link or device run yet.
+- Landed:
+  - Entry stubs fall through into their first PC.
+  - Bounded direct conditional branches to cold code and in large owners. B2 regenerates from the recorded form.
+  - MOVI/MVNI/FMOV vector and scalar immediates.
+  - SMLA<x><y> without flag writes, with sticky Q updated only on overflow.
+  - Producer-into-destination across its own TST.
+  - A 4–5 instruction C/V-preserving flag rebuild.
+  - The A53 835769 B2 lint.
+- Q widening is blocked by fault-address exactness, STP/LDP pairing by D-1, and the UMULL high word by the guest-width lint. Trap-stub outlining is deferred as a template ABI change. Intrinsics select 0 of 603 candidates; C-3 is the fix.
+- Added `tools/sr_opt_census.py` (works on emission objects) and `tools/sr_opt_emit_probe.py` (static-only emissions). D-5 is approved. C-1, C-2 and C-3 are judged safe; C-4 is not.
 
 # SR optimization production proposal — 2026-11-27
 
