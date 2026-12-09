@@ -645,6 +645,11 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         (run/'built-ins.txt').write_text(','.join(ids)+'\n')
         (run/'native-result.txt').write_text('native=PASS sources=%d descriptors=%d stale_fallbacks=0 game_verified=NOT_RUN\n' % (len(sources),len(ids)))
         print((run/'native-result.txt').read_text().strip())
+        # The libraries are published and kept in the run; drop this refresh's
+        # remote build outputs. Never fail here: an error would roll back the publish.
+        for path in (runtime_output, product_output):
+            if re.fullmatch(re.escape(WORK)+r'/launcher-(?:runtime|product)-[0-9]+', path):
+                remote('rm -rf -- '+q(path)+' || true')
 
 
 def main():

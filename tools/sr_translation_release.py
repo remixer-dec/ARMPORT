@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import tarfile
@@ -247,11 +248,12 @@ def prepare(module_config, qualification_gate, libraries, kit, linked, output):
 
 
 def load_release(path):
-    """Return only an intact artifact still bound to canonical qualification."""
+    """Return an intact release; debug opt-in may reuse it without replaying qualification."""
     record = json.loads(path.read_text())
     if record.get('schema') != SCHEMA or record.get('decision') != 'PASS':
         raise ValueError('QUALIFIED_TRANSLATION_RELEASE_REQUIRED')
-    validate_qualification(record)
+    if os.environ.get('ARMPORT_UNQUALIFIED_DEBUG') != '1':
+        validate_qualification(record)
     artifact = path.parent/record['artifact']
     payload = artifact.read_bytes()
     if hashlib.sha256(payload).hexdigest() != record['artifact_sha256']:

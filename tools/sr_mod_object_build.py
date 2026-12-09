@@ -8,6 +8,7 @@ files live in the existing worker scratch, never another remote build root.
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 
 from armport.remote_builder import RemoteBuilder
@@ -84,6 +85,25 @@ def native_compile_flags(source, native_tls=False):
 AST_SCOPE = "shared-builtins-v1"
 
 
+def _frozen_headers(cpp, source):
+    """The headers under cpp reachable from source through quoted includes, searched
+    next to the including file, then in cpp and cpp/mods/builtin (the starter's
+    arm64-full-rebuild.py includes() uses the same rule to detect stale units)."""
+    root, seen, pending = cpp.resolve(), set(), [(cpp/source).resolve()]
+    while pending:
+        path = pending.pop()
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        for name in re.findall(r'^\s*#\s*include\s+"([^"]+)"', path.read_text(errors='replace'), re.M):
+            for base in (path.parent, cpp, cpp/'mods/builtin'):
+                candidate = Path(os.path.abspath(base/name))
+                if candidate.is_file() and root in candidate.parents:
+                    pending.append(candidate)
+                    break
+    return sorted(path for path in seen if path.suffix == '.h')
+
+
 def build(run, source, *, native_tls=False):
     run.mkdir(exist_ok=False)
     cpp = STARTER/'src/app/src/main/cpp'
@@ -117,7 +137,7 @@ def build(run, source, *, native_tls=False):
                   translation_defines={'MF_TRANSLATED_ARM64': 1})
     (run/'declared-source.json').write_text(json.dumps(report, indent=2)+'\n')
     with tarfile.open(run/'object-sources.tar', 'w') as archive:
-        for path in sorted(cpp.rglob('*.h')):
+        for path in _frozen_headers(cpp, source):
             # The remote source tree is flat. Preserve include names and
             # bundle the contents of headers linked into the public SDK.
             archive.add(path.resolve(), arcname=str(path.relative_to(cpp)), recursive=False)
