@@ -1123,9 +1123,10 @@ def build_product_link_kit(
     runtime_kit = kit / "runtime"
     for name in (
         "sr_log.c", "sr_live.c", "sr_window.c", "sr_heap.c", "sr_thread.c", "sr_dispatch.c",
-        "sr_ehabi.c", "sr_trap.c", "sr_init.c", "sr_runtime_layout.c", "sr_entry.S",
+        "sr_ehabi.c", "sr_trap.c", "sr_init.c", "sr_runtime_layout.c", "sr_variants.c", "sr_entry.S",
         "sr_stubs.S", "sr_library_ctor.c", "sr_lookup_forwarders.S", "sr_runtime.h",
         "sr_runtime_internal.h", "sr_fp_status.h", "sr_fp_status_asm.h", "sr_tls29.h", "sr_pc_map.h",
+        "sr_variants.h",
     ):
         _copy_file(runtime / name, runtime_kit / name)
     native_module = root / "native" / "sr_module"
@@ -1666,7 +1667,8 @@ def build_linux_flavor(link_kit: Path, output: Path) -> dict[str, Any]:
     runtime_objects: list[Path] = []
     for name in (
         "sr_log.c", "sr_live.c", "sr_window.c", "sr_heap.c", "sr_thread.c", "sr_dispatch.c",
-        "sr_ehabi.c", "sr_trap.c", "sr_init.c", "sr_runtime_layout.c", "sr_entry.S",
+        "sr_ehabi.c", "sr_trap.c", "sr_init.c", "sr_runtime_layout.c", "sr_variants.c",
+        "sr_entry.S",
     ):
         target = objects / f"runtime-{Path(name).stem}.o"
         _compile_native(

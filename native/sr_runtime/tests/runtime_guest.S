@@ -27,6 +27,8 @@
     .word \guest_pc
     .endm
 
+    /* Own pages: feature-variant tests make this text writable. */
+    .balign 65536
     .global runtime_guest_text_begin
     .hidden runtime_guest_text_begin
 runtime_guest_text_begin:
@@ -48,6 +50,28 @@ runtime_guest_arm_end:
     SR_RETURN 0x10001100
 runtime_guest_lazy_status_end:
     .size runtime_guest_lazy_status, .-runtime_guest_lazy_status
+
+/* r0 = AND operands' flags after "TST r0, r1" that keeps the entry C and V
+   (entry NZCV in r2 bits 3:0), as the logical-S template rebuilds them; r1 =
+   the same value read from x13, which the rebuild leaves behind. The three
+   words at runtime_guest_flag_window are FlagM rule R1's baseline. */
+    SR_BEGIN runtime_guest_flag_rebuild
+    lsl w12, w2, #28
+    msr nzcv, x12
+    mrs x14, nzcv
+    tst w0, w1
+    .global runtime_guest_flag_window
+    .hidden runtime_guest_flag_window
+runtime_guest_flag_window:
+    mrs x13, nzcv
+    bfxil x13, x14, #0, #30
+    msr nzcv, x13
+    mrs x0, nzcv
+    lsr x0, x0, #28
+    lsr x1, x13, #28
+    SR_RETURN 0x10001808
+runtime_guest_flag_rebuild_end:
+    .size runtime_guest_flag_rebuild, .-runtime_guest_flag_rebuild
 
     SR_BEGIN runtime_guest_thumb
     eor w0, w0, w1
@@ -395,6 +419,7 @@ runtime_guest_import_landing_end:
     .global runtime_guest_text_end
     .hidden runtime_guest_text_end
 runtime_guest_text_end:
+    .balign 65536
 
     .section .data.rel.ro,"aw",%progbits
     .p2align 3

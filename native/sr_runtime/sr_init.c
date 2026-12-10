@@ -328,6 +328,8 @@ int sr_rt_register(const struct sr_runtime_tables *tables) {
         pthread_mutex_unlock(&sr_initialize_lock);
         return result;
     }
+    /* Before publication: no thread can enter this library's text yet. */
+    sr_variants_apply(tables);
     sr_state.registrations[count] = tables;
     atomic_store_explicit(&sr_state.registration_count, count + 1U, memory_order_release);
     sr_log(SR_LOG_INFO, "runtime registered: library=%s images=%u dispatch=%u",

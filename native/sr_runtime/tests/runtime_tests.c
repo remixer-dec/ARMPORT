@@ -1,4 +1,5 @@
 #include "sr_runtime_internal.h"
+#include "sr_variants.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -9,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <unistd.h>
 
 #define CHECK(condition) do { \
@@ -31,6 +33,7 @@ static uint8_t compact_map_bytes[8192];
 
 extern const uint8_t runtime_guest_text_begin[];
 extern const uint8_t runtime_guest_text_end[];
+extern const uint8_t runtime_guest_flag_window[];
 extern const uint8_t runtime_guest_library_b_begin[];
 
 #define DECLARE_GUEST(name) \
@@ -38,6 +41,7 @@ extern const uint8_t runtime_guest_library_b_begin[];
     extern const uint8_t name##_end[]
 DECLARE_GUEST(runtime_guest_arm);
 DECLARE_GUEST(runtime_guest_lazy_status);
+DECLARE_GUEST(runtime_guest_flag_rebuild);
 DECLARE_GUEST(runtime_guest_thumb);
 DECLARE_GUEST(runtime_guest_trampoline);
 DECLARE_GUEST(runtime_guest_import_native);
@@ -80,6 +84,8 @@ static const struct guest_definition guest_definitions[] = {
     {0x10001000, SR_ISA_ARM, SR_DISPATCH_FUNCTION, runtime_guest_arm, runtime_guest_arm_end},
     {0x10001100, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
      runtime_guest_lazy_status, runtime_guest_lazy_status_end},
+    {0x10001800, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_flag_rebuild, runtime_guest_flag_rebuild_end},
     {0x10002000, SR_ISA_THUMB, SR_DISPATCH_FUNCTION, runtime_guest_thumb, runtime_guest_thumb_end},
     {0x10003000, SR_ISA_ARM | SR_ISA_THUMB, SR_DISPATCH_TRAMPOLINE,
      runtime_guest_trampoline, runtime_guest_trampoline_end},
@@ -826,7 +832,123 @@ static int test_dispatch(void) {
     CHECK(call_guest(adapter,1,2,NULL)==SR_CALL_INDIRECT_MISS);
     CHECK(call_guest(0x10015000,adapter,12,&result)==SR_CALL_OK && result==19);
     CHECK(call_guest(0x10015000,adapter,30,&result)==SR_CALL_OK && result==37);
+    /* Library-stub probes (sr_stubs.S): ARM and Thumb forms of one target
+       share a cache slot, so alternating them replaces the slot each time and
+       a stale record of the other form must never be taken as a hit. */
+    for (int round = 0; round < 3; ++round) {
+        CHECK(call_guest(0x10015000,0x10003001,round,&result)==SR_CALL_OK && result==(uint32_t)round+7);
+        CHECK(call_guest(0x10015000,0x10003000,round,&result)==SR_CALL_OK && result==(uint32_t)round+7);
+    }
+#ifdef SR_DISPATCH_PROFILE
+    sr_rt_dispatch_profile_dump();
+#endif
     return 0;
+}
+
+#ifdef SR_VARIANTS_TEST
+extern unsigned long sr_variants_test_hwcap;
+
+static int flag_rebuild_grid(uint32_t results[64][2]) {
+    static const uint32_t operands[4][2] = {{0, 0}, {1, 1}, {0x80000000U, 0x80000000U}, {1, 2}};
+    for (uint32_t nzcv = 0; nzcv < 16; ++nzcv) {
+        for (uint32_t pair = 0; pair < 4; ++pair) {
+            struct sr_guest_call call = {.target = 0x10001800,
+                .arguments = {operands[pair][0], operands[pair][1], nzcv, 0}};
+            CHECK(sr_call_guest(&call) == SR_CALL_OK);
+            results[nzcv * 4 + pair][0] = call.result[0];
+            results[nzcv * 4 + pair][1] = call.result[1];
+        }
+    }
+    return 0;
+}
+
+/* sr_variants.c: binding words, all-or-nothing rejection, the HWCAP gate,
+   identity tables, and the edited code's results (FlagM rule R1). */
+static int test_feature_variants(void) {
+    CHECK(setup_runtime(false, false, false) == 0);
+    uint8_t *window = (uint8_t *)runtime_guest_flag_window;
+    const uint32_t offset = (uint32_t)(window - runtime_guest_text_begin);
+    uint32_t baseline[3];
+    memcpy(baseline, window, sizeof(baseline));
+    CHECK(baseline[0] == 0xd53b420dU && baseline[1] == 0xb34075cdU && baseline[2] == 0xd51b420dU);
+    uint32_t before[64][2], after[64][2];
+    CHECK(flag_rebuild_grid(before) == 0);
+    for (uint32_t row = 0; row < 64; ++row) CHECK(before[row][0] == before[row][1]);
+    const struct sr_fv_edit r1 = {.offset = offset, .words = 3,
+        .expected = {baseline[0], baseline[1], baseline[2]},
+        .variant = {0xba0e05c3U /* rmif x14, #28, #3 */, 0xd53b420dU, 0xd503201fU}};
+    struct sr_fv_edit other = {.offset = (uint32_t)(runtime_guest_arm + 4 - runtime_guest_text_begin),
+                               .words = 1, .variant = {0xd503201fU}};
+    memcpy(other.expected, runtime_guest_arm + 4, 4);
+    const uint32_t size = tables.translated_text_size;
+    uint32_t applied = 0;
+    size_t pages = 0;
+    const char *reason;
+
+    sr_variants_test_hwcap = 0;
+    struct sr_fv_table table = {SR_FV_ABI, SR_FV_FEATURE_FLAGM, size, 1, &r1};
+    reason = sr_variants_apply_table(&tables, &table, &applied, &pages);
+    CHECK(reason != NULL && strcmp(reason, "CPU lacks FlagM") == 0 && applied == 0);
+    sr_variants_test_hwcap = 1UL << 27;
+    table.text_size = size + 4;
+    reason = sr_variants_apply_table(&tables, &table, &applied, &pages);
+    CHECK(reason != NULL && strcmp(reason, "text size differs") == 0);
+    table.text_size = size;
+    /* One stale word anywhere rejects every edit. */
+    struct sr_fv_edit two[2] = {other, r1};
+    two[0].expected[0] ^= 1U;
+    table.edits = two;
+    table.edit_count = 2;
+    reason = sr_variants_apply_table(&tables, &table, &applied, &pages);
+    CHECK(reason != NULL && strcmp(reason, "expected words differ") == 0 && applied == 0);
+    CHECK(memcmp(window, baseline, sizeof(baseline)) == 0);
+    two[0] = r1;
+    reason = sr_variants_apply_table(&tables, &table, &applied, &pages);
+    CHECK(reason != NULL && strcmp(reason, "edit outside text or unordered") == 0);
+    struct sr_fv_edit outside = r1;
+    outside.offset = size - 8;
+    table.edits = &outside;
+    table.edit_count = 1;
+    reason = sr_variants_apply_table(&tables, &table, &applied, &pages);
+    CHECK(reason != NULL && strcmp(reason, "edit outside text or unordered") == 0);
+    table.feature = 7;
+    table.edits = &r1;
+    reason = sr_variants_apply_table(&tables, &table, &applied, &pages);
+    CHECK(reason != NULL && strcmp(reason, "unknown feature") == 0);
+
+    /* Identity: the full write path without a FlagM CPU, words unchanged. */
+    sr_variants_test_hwcap = 0;
+    struct sr_fv_edit identity[2] = {other, r1};
+    memcpy(identity[0].variant, identity[0].expected, 4);
+    memcpy(identity[1].variant, identity[1].expected, 12);
+    table = (struct sr_fv_table){SR_FV_ABI, SR_FV_FEATURE_IDENTITY, size, 2, identity};
+    CHECK(sr_variants_apply_table(&tables, &table, &applied, &pages) == NULL);
+    CHECK(applied == 2 && pages >= 1 && memcmp(window, baseline, sizeof(baseline)) == 0);
+    identity[1].variant[2] ^= 1U;
+    reason = sr_variants_apply_table(&tables, &table, &applied, &pages);
+    CHECK(reason != NULL && strcmp(reason, "identity table changes words") == 0);
+
+    /* The real rule executes only on a FlagM CPU. */
+    if ((getauxval(AT_HWCAP) & (1UL << 27)) == 0) return 0;
+    sr_variants_test_hwcap = 1UL << 27;
+    table = (struct sr_fv_table){SR_FV_ABI, SR_FV_FEATURE_FLAGM, size, 1, &r1};
+    CHECK(sr_variants_apply_table(&tables, &table, &applied, &pages) == NULL && applied == 1);
+    CHECK(memcmp(window, r1.variant, sizeof(baseline)) == 0);
+    CHECK(flag_rebuild_grid(after) == 0);
+    CHECK(memcmp(before, after, sizeof(before)) == 0);
+    /* Applied once, the baseline no longer matches: a second load is refused. */
+    reason = sr_variants_apply_table(&tables, &table, &applied, &pages);
+    CHECK(reason != NULL && strcmp(reason, "expected words differ") == 0);
+    return 0;
+}
+#endif
+
+/* A computed transfer to address 0 misses in every probe and traps. */
+static int trap_dispatch_zero(void) {
+    CHECK(setup_runtime(true, false, false) == 0);
+    uint32_t ignored = 0;
+    (void)call_guest(0x10015000, 0, 0, &ignored);
+    return 2;
 }
 
 static int test_ehabi(void) {
@@ -1140,6 +1262,10 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "trap_library_b") == 0) return two_library_trap(0x10014000);
     if (strcmp(argv[1], "trap_dispatch_miss") == 0) return trap_case(0x10007000);
     if (strcmp(argv[1], "trap_dispatch_isa") == 0) return trap_case(0x10008000);
+    if (strcmp(argv[1], "trap_dispatch_zero") == 0) return trap_dispatch_zero();
+#ifdef SR_VARIANTS_TEST
+    if (strcmp(argv[1], "feature_variants") == 0) return test_feature_variants();
+#endif
     if (strcmp(argv[1], "trap_return") == 0) return trap_case(0x10005000);
     if (strcmp(argv[1], "trap_guest_fault") == 0) return trap_case(0x10006000);
     if (strcmp(argv[1], "trap_crash_reporter") == 0) return trap_case_with_crash_reporter(true);

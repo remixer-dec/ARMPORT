@@ -61,6 +61,12 @@ SR_HIDDEN int sr_thread_initialize(void);
 SR_HIDDEN struct sr_thread_context *sr_thread_context_peek(void);
 SR_HIDDEN bool sr_thread_context_registered(const struct sr_thread_context *context);
 SR_HIDDEN int sr_dispatch_initialize(void);
+/* Optional feature-variant text edits (sr_variants.h); never fails. */
+SR_HIDDEN void sr_variants_apply(const struct sr_runtime_tables *tables);
+struct sr_fv_table;
+SR_HIDDEN const char *sr_variants_apply_table(const struct sr_runtime_tables *tables,
+                                              const struct sr_fv_table *table, uint32_t *applied,
+                                              size_t *pages);
 SR_HIDDEN int sr_dispatch_prepare_records(const struct sr_runtime_tables *tables,
                                           uint32_t registration_index);
 SR_HIDDEN extern _Atomic uintptr_t sr_dispatch_cache[SR_DISPATCH_CACHE_ENTRIES];

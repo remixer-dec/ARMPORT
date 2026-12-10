@@ -14,7 +14,7 @@ import zipfile
 from armport.io import write_json
 from armport.progress_reporting import ProgressReporter
 from sr_apk_current_frontend import APK, OPENXR_LOADER
-from sr_mod_object_build import remote
+from sr_mod_object_build import TC, remote
 
 INPUTS = '/workspace/android-mod-starter-inputs/jniLibs'
 BUILD_TOOLS = '/opt/android-sdk/build-tools'
@@ -51,6 +51,11 @@ def main():
     for name, data in frontend_libraries.items():
         if remote(shlex.join(['unzip', '-p', APK, 'lib/arm64-v8a/' + name])).stdout != data:
             raise SystemExit('APK frontend library bytes differ: ' + name)
+    # Diagnostic builds (dispatch counters) are never shipped.
+    defined = remote('cd ' + q(INPUTS) + ' && ' + TC + 'llvm-nm -D --defined-only '
+                     + ' '.join(q(name) for name in native_inputs)).stdout.decode()
+    if 'sr_rt_dispatch_profile_dump' in defined:
+        raise SystemExit('APK contains a diagnostic dispatch-profile build')
     if any(name.startswith('lib/armeabi-v7a/') for name in listed):
         raise SystemExit('ARM64 mod APK still contains armeabi-v7a libraries')
     reporter.report(stage='mod APK audit', phase='alignment and signature', progress=60)

@@ -35,6 +35,11 @@ fi
 
 mkdir -p "$output/objects/runtime" "$output/libraries"
 flags="-D_GNU_SOURCE -march=armv8-a -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror"
+if [ "${SR_DISPATCH_PROFILE:-0}" = 1 ]; then
+    # Diagnostic dispatch counters (sr_dispatch.c); never shipped. Library
+    # stubs need it too, so that every transfer reaches the recorder.
+    flags="$flags -DSR_DISPATCH_PROFILE"
+fi
 library_flags=$flags
 if [ "${SR_ENABLE_LIVE_LOG:-0}" = 1 ]; then
     flags="$flags -DSR_ENABLE_LIVE_LOG"
@@ -56,7 +61,7 @@ sr_compile() {
 
 set --
 for source in sr_log.c sr_live.c sr_window.c sr_heap.c sr_thread.c sr_dispatch.c \
-              sr_ehabi.c sr_trap.c sr_init.c sr_runtime_layout.c; do
+              sr_ehabi.c sr_trap.c sr_init.c sr_runtime_layout.c sr_variants.c; do
     object=$output/objects/runtime/${source%.c}.o
     sr_compile -std=c11 -fno-builtin -pthread -c "$kit/runtime/$source" -o "$object"
     set -- "$@" "$object"

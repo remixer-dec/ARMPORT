@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -20,11 +21,13 @@ from armport.sr_native_product import native_source_inventory
 from armport.workflow_progress import WorkflowProgress
 
 if __package__:
+    from .sr_feature_variants import FEATURES as FEATURE_VARIANTS, TABLE as FEATURE_TABLE, build as build_feature_variants
     from .sr_mod_patch_binding_audit import audit_product_isolated as audit_patch_binding
     from .sr_direct_audit import audit as audit_direct
     from .sr_mod_object_build import REPO, STARTER, REMOTE, TC, SAFE_STACK_FLAGS, remote, RemoteBuildError
     from .sr_product_pair_audit import translated_text
 else:
+    from sr_feature_variants import FEATURES as FEATURE_VARIANTS, TABLE as FEATURE_TABLE, build as build_feature_variants
     from sr_mod_patch_binding_audit import audit_product_isolated as audit_patch_binding
     from sr_direct_audit import audit as audit_direct
     from sr_mod_object_build import REPO, STARTER, REMOTE, TC, SAFE_STACK_FLAGS, remote, RemoteBuildError
@@ -273,6 +276,16 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
                 raise ValueError('QUALIFIED_TRANSLATION_WORKER_KIT_DIFFERS')
         if set(release['translated_libraries']) != set(declaration['translated_libraries']):
             raise ValueError('QUALIFIED_TRANSLATION_LIBRARY_SET_DIFFERS')
+    # Optional feature-variant sublib (docs/SR_EXTERNAL_IDEAS_PLAN_20261211.md
+    # §4): "none" (or unset) leaves it unbuilt and removes a published copy.
+    # Its table is generated from the release's emissions, so a release is
+    # required.
+    feature_variants = os.environ.get('ARMPORT_FEATURE_VARIANTS', 'none')
+    feature_variants = '' if feature_variants == 'none' else feature_variants
+    if feature_variants not in ('', *FEATURE_VARIANTS):
+        raise ValueError('FEATURE_VARIANTS_UNKNOWN '+feature_variants)
+    if feature_variants and release is None:
+        raise ValueError('FEATURE_VARIANTS_REQUIRE_TRANSLATION_RELEASE')
     # Freeze exact binding inputs alongside the admitted cohort. A translation
     # release supplies fresh maps; ordinary runtime refreshes use current maps.
     binding_names=('sr-mod-product-binding.h','sr_mod_code_map.S','sr-product-code-map.bin')
@@ -409,6 +422,8 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         for name in ('sr_tls29.c','build-android.sh'):
             tar.add(REPO/'native/sr_tls'/name,arcname='sr_tls/'+name,recursive=False)
         tar.add(REPO/'native/sr_runtime/sr_tls29.h',arcname='sr_runtime/sr_tls29.h',recursive=False)
+        tar.add(REPO/'native/sr_flagm/build-android.sh',arcname='sr_flagm/build-android.sh',recursive=False)
+        tar.add(REPO/'native/sr_runtime/sr_variants.h',arcname='sr_runtime/sr_variants.h',recursive=False)
         # ABI-neutral texture producer, compiled for the current target.
         retexcon = (cpp/'third_party/retexcon').resolve()
         for sub in ('include','src'):
@@ -428,6 +443,8 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         labels += ['cxa_exception_storage-native-tls-build', 'cxa_thread_atexit-native-tls-build',
                    'native-tls-abi-archive']
     labels += ['texture-build', 'threadbooster-build']
+    if feature_variants:
+        labels.append('flagbooster-build')
     labels += [Path(name).stem+'-build' for name in
                ('sr_hook.c','sr_hook_trampoline.S','sr_mod_code_map.S','sr_mod_window.S','sr_mod_window_view.c')]
     labels += [Path(source).stem+'-direct-build' for source in direct_sources]
@@ -453,7 +470,10 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
     tls_flags=['-fno-emulated-tls'] if native_tls else []
     recipe_path=WORK+'/build-native-tls.sh' if native_tls else runtime_kit+'/build-android.sh'
     runtime_output=WORK+'/launcher-runtime-'+str(time.time_ns())
-    execute(['env','SR_RUNTIME_ONLY=1','bash',recipe_path,runtime_kit,
+    # SR_DISPATCH_PROFILE=1 makes a diagnostic dispatch-counters build; the
+    # APK audit rejects it (sr_rt_dispatch_profile_dump is exported).
+    profile_env=['SR_DISPATCH_PROFILE=1'] if os.environ.get('SR_DISPATCH_PROFILE')=='1' else []
+    execute(['env',*profile_env,'SR_RUNTIME_ONLY=1','bash',recipe_path,runtime_kit,
              '/workspace/android-ndk-r23',runtime_output],'runtime-build')
     remote('cp '+q(runtime_kit+'/sr-runtime-provider.h')+' '+q(WORK+'/sr-runtime-provider.h'))
     tls_abi=[]
@@ -487,6 +507,17 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         '-Wl,-soname,libmbtextures.so',
         '-o','libmbtextures-refresh.so'],'texture-build')
     execute(['sh','sr_tls/build-android.sh','/workspace/android-ndk-r23','threadbooster-refresh'],'threadbooster-build')
+    if feature_variants:
+        # The release's linked libraries carry the translated text the final
+        # link reproduces (LINKED_TRANSLATED_TEXT_CHANGED below); the runtime
+        # re-checks every expected word before applying.
+        emissions = {row['name']: Path(row['emit']) for row in release['qualification_libraries']}
+        variants = run/('feature-variants.attempt%d' % attempt)
+        build_feature_variants([(name, baseline/name, emissions[name]) for name in names],
+                               feature_variants, variants)
+        remote('cat > '+q(WORK+'/flagbooster-table.c'),input=(variants/FEATURE_TABLE).read_bytes())
+        execute(['sh','sr_flagm/build-android.sh','/workspace/android-ndk-r23','flagbooster-refresh',
+                 'flagbooster-table.c'],'flagbooster-build')
     for name in ('sr_hook.c','sr_hook_trampoline.S','sr_mod_code_map.S','sr_mod_window.S','sr_mod_window_view.c'):
         execute([TC+'aarch64-linux-android24-clang','-c','-O2','-fPIC','-I.',name,'-o',Path(name).stem+'.o'],Path(name).stem+'-build')
     direct_objects=[]
@@ -542,7 +573,7 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
     execute(host_command,'host-build')
     remote('cp '+q(WORK+'/libmodlauncher-refresh.so')+' '+q(runtime_output+'/libmodlauncher.so'))
     product_output=WORK+'/launcher-product-'+str(time.time_ns())
-    execute(['env','SR_NATIVE_PROVIDER='+WORK+'/libmodlauncher-refresh.so','bash',recipe_path,
+    execute(['env',*profile_env,'SR_NATIVE_PROVIDER='+WORK+'/libmodlauncher-refresh.so','bash',recipe_path,
         runtime_kit,'/workspace/android-ndk-r23',product_output],'product-build')
     with workflow.stage('audit-and-publish'):
         exports=remote(shlex.join([TC+'llvm-nm','-D',WORK+'/libmodlauncher-refresh.so'])).stdout.decode()
@@ -563,8 +594,11 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
                 audit_load_alignment((evidence/name).read_bytes(), name)
         support = run/('support-libraries.attempt%d' % attempt)
         support.mkdir()
-        for name, source in (('libmbtextures.so', WORK+'/libmbtextures-refresh.so'),
-                             ('libthreadbooster.so', WORK+'/threadbooster-refresh/libthreadbooster.so')):
+        support_libraries = [('libmbtextures.so', WORK+'/libmbtextures-refresh.so'),
+                             ('libthreadbooster.so', WORK+'/threadbooster-refresh/libthreadbooster.so')]
+        if feature_variants:
+            support_libraries.append(('libflagbooster.so', WORK+'/flagbooster-refresh/libflagbooster.so'))
+        for name, source in support_libraries:
             data = remote('cat '+q(source)).stdout
             (support/name).write_bytes(data)
             audit_load_alignment(data, name)
@@ -634,6 +668,8 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         for name in ('mbtextures',):
             commands.append('cp '+q('lib'+name+'-refresh.so')+' '+q(INPUTS+'/jniLibs/lib'+name+'.so'))
         commands.append('cp threadbooster-refresh/libthreadbooster.so '+q(INPUTS+'/jniLibs/libthreadbooster.so'))
+        commands.append('cp flagbooster-refresh/libflagbooster.so '+q(INPUTS+'/jniLibs/libflagbooster.so')
+                        if feature_variants else 'rm -f -- '+q(INPUTS+'/jniLibs/libflagbooster.so'))
         for name in library_names:
             commands.append('cp '+q(product_output+'/libraries/'+name)+' '+q(INPUTS+'/jniLibs/'+name))
         # Retain the previous standalone loader outside the APK input set.

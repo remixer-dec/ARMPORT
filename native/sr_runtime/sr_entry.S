@@ -7,6 +7,9 @@
 
     .hidden sr_dispatch_cache
     .hidden sr_dispatch_resolve
+#ifdef SR_DISPATCH_PROFILE
+    .hidden sr_dispatch_profile_note
+#endif
     .hidden sr_resume_prepare
     .hidden sr_svc_dispatch
 
@@ -65,34 +68,53 @@
     .hidden sr_entry_text_begin
 sr_entry_text_begin:
 
-    .macro SR_DISPATCH name, kind
+    .if SR_DISPATCH_CACHE_RECORD_GUEST != 0 || SR_DISPATCH_CACHE_RECORD_HOST != 8
+    .error "SR_DISPATCH: the hit path loads a record with one ldp"
+    .endif
+
+/* Hit path: two dependent loads (slot, then the record pair) and one indirect
+   branch. A plain ldr suffices for the slot: records are immutable before
+   their release publication, and reading one through the loaded pointer is an
+   address dependency, which AArch64 orders. Only the low 32 bits of the
+   record's first word are compared, so its padding is irrelevant. The kind
+   (call or jump) is set only on the slow path. */
+    .macro SR_DISPATCH name, kind, slow
     .global \name
     .type \name, %function
 \name:
-    mov x11, #\kind
+#ifdef SR_DISPATCH_PROFILE
+    str w27, [x15, #SR_CTX_GUEST_SP]
+    SR_SPILL_STORE
+    mov w0, w16
+    mov x1, #\kind
+    ldr x2, [sp, #SR_SPILL_HOST_LR]
+    bl sr_dispatch_profile_note
+    SR_SPILL_LOAD
+#endif
     adrp x17, sr_dispatch_cache
     add x17, x17, :lo12:sr_dispatch_cache
     lsr w13, w16, #1
     eor w13, w13, w16, lsr #13
     and w13, w13, #SR_DISPATCH_CACHE_MASK
-    add x17, x17, x13, lsl #3
-    ldar x14, [x17]
-    cbz x14, sr_dispatch_slow
-    ldr w12, [x14, #SR_DISPATCH_CACHE_RECORD_GUEST]
+    ldr x14, [x17, x13, lsl #3]
+    cbz x14, \slow
+    ldp x12, x14, [x14]
     sub w12, w12, w16
-    cbnz w12, sr_dispatch_slow
-    ldr x14, [x14, #SR_DISPATCH_CACHE_RECORD_HOST]
+    cbnz w12, \slow
     br x14
     .size \name, .-\name
     .endm
 
-    SR_DISPATCH sr_rt_dispatch_call, 0
-    SR_DISPATCH sr_rt_dispatch_jump, 1
+    SR_DISPATCH sr_rt_dispatch_call, 0, sr_dispatch_slow_call
+    SR_DISPATCH sr_rt_dispatch_jump, 1, sr_dispatch_slow_jump
 
+/* x11 holds the kind on entry. The per-kind entries below set it off the
+   hit path; they lie inside this function so its symbol covers them. */
     .global sr_dispatch_slow
     .hidden sr_dispatch_slow
     .type sr_dispatch_slow, %function
 sr_dispatch_slow:
+1:
     /* Host code runs below: publish the live ARM32 sp as thunks do. */
     str w27, [x15, #SR_CTX_GUEST_SP]
     SR_SPILL_STORE
@@ -103,6 +125,12 @@ sr_dispatch_slow:
     mov x17, x0
     SR_SPILL_LOAD
     br x17
+sr_dispatch_slow_jump:
+    mov x11, #1
+    b 1b
+sr_dispatch_slow_call:
+    mov x11, #0
+    b 1b
     .size sr_dispatch_slow, .-sr_dispatch_slow
 
     .global sr_enter_guest

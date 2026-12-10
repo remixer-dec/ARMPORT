@@ -31,6 +31,7 @@ _RUNTIME_SOURCES = (
     "sr_trap.c",
     "sr_init.c",
     "sr_runtime_layout.c",
+    "sr_variants.c",
     "sr_entry.S",
 )
 

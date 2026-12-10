@@ -20,6 +20,7 @@ _RUNTIME_CORE_SOURCES = (
     "sr_trap.c",
     "sr_init.c",
     "sr_runtime_layout.c",
+    "sr_variants.c",
     "sr_entry.S",
 )
 
@@ -31,8 +32,11 @@ _RUNTIME_SOURCES = (
 )
 
 
-def build_sr_runtime_tests(output: Path) -> Path:
-    """Build the Linux-flavor runtime and its single-case test driver."""
+def build_sr_runtime_tests(output: Path, *, defines: tuple[str, ...] = ()) -> Path:
+    """Build the Linux-flavor runtime and its single-case test driver.
+
+    ``defines`` selects diagnostic builds, e.g. ``SR_DISPATCH_PROFILE``.
+    """
 
     compiler = shutil.which("gcc")
     if compiler is None:
@@ -51,6 +55,7 @@ def build_sr_runtime_tests(output: Path) -> Path:
         "-Wextra",
         "-Werror",
         "-pthread",
+        *(f"-D{name}" for name in defines),
         "-I",
         str(native),
         *(str(native / source) for source in _RUNTIME_SOURCES),

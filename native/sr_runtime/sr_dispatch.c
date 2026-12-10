@@ -8,6 +8,10 @@
 
 _Atomic uintptr_t sr_dispatch_cache[SR_DISPATCH_CACHE_ENTRIES]
     __attribute__((aligned(64), visibility("hidden")));
+/* Each translated library probes this cache from its own sr_dispatch_call
+   (sr_stubs.S) through one GOT load, so a hit never enters the runtime. */
+extern _Atomic uintptr_t sr_rt_dispatch_cache[SR_DISPATCH_CACHE_ENTRIES]
+    __attribute__((alias("sr_dispatch_cache"), visibility("default")));
 
 static uint32_t sr_dispatch_cache_index(uint32_t target) {
     return ((target >> 1) ^ (target >> 13)) & SR_DISPATCH_CACHE_MASK;
@@ -301,3 +305,76 @@ uint32_t sr_host_to_guest(const void *host_pc) {
     struct sr_host_map_entry entry;
     return sr_host_map_lookup((uintptr_t)host_pc,NULL,&entry) ? entry.guest_pc & ~1U : 0;
 }
+
+#ifdef SR_DISPATCH_PROFILE
+/* Diagnostic-only dispatch recorder (never shipped). The runtime stubs call
+   it before probing the cache. It counts cache hits, cold misses and
+   conflict misses, and a (call-site guest PC, target) histogram. A jump has
+   no return address, so its site is 0. sr_rt_dispatch_profile_dump writes
+   one aggregate block to the log at error level, so that no log level hides
+   it; tools/sr_dispatch_profile_report.py reads it. */
+#define SR_PROFILE_SLOTS 65536U
+#define SR_PROFILE_DUMP_PERIOD (UINT64_C(1) << 26)
+static _Atomic uint64_t sr_profile_keys[SR_PROFILE_SLOTS];
+static _Atomic uint64_t sr_profile_counts[SR_PROFILE_SLOTS];
+static _Atomic uint64_t sr_profile_calls, sr_profile_hits, sr_profile_cold, sr_profile_conflict,
+    sr_profile_dropped;
+static pthread_mutex_t sr_profile_dump_lock = PTHREAD_MUTEX_INITIALIZER;
+
+
+SR_HIDDEN void sr_dispatch_profile_note(uint32_t target, uint64_t kind, uint64_t host_lr) {
+    const uintptr_t slot =
+        atomic_load_explicit(&sr_dispatch_cache[sr_dispatch_cache_index(target)],
+                             memory_order_acquire);
+    if (slot == 0) atomic_fetch_add_explicit(&sr_profile_cold, 1, memory_order_relaxed);
+    else if (((const struct sr_dispatch_cache_record *)slot)->guest == target)
+        atomic_fetch_add_explicit(&sr_profile_hits, 1, memory_order_relaxed);
+    else atomic_fetch_add_explicit(&sr_profile_conflict, 1, memory_order_relaxed);
+    uint32_t site = 0;
+    struct sr_host_map_entry entry;
+    if (kind == 0 && host_lr >= 4 && sr_host_map_lookup((uintptr_t)host_lr - 4, NULL, &entry))
+        site = entry.guest_pc;
+    /* Key 0 marks a free slot; a (site 0, target 0) pair is never recorded. */
+    const uint64_t key = (uint64_t)site << 32 | target;
+    uint32_t index = (uint32_t)((key * UINT64_C(0x9e3779b97f4a7c15)) >> 48);
+    bool stored = false;
+    for (uint32_t probe = 0; key != 0 && probe < 64; ++probe, index = (index + 1) % SR_PROFILE_SLOTS) {
+        uint64_t current = atomic_load_explicit(&sr_profile_keys[index], memory_order_acquire);
+        if (current == 0 && atomic_compare_exchange_strong_explicit(
+                &sr_profile_keys[index], &current, key, memory_order_acq_rel, memory_order_acquire))
+            current = key;
+        if (current == key) {
+            atomic_fetch_add_explicit(&sr_profile_counts[index], 1, memory_order_relaxed);
+            stored = true;
+            break;
+        }
+    }
+    if (!stored) atomic_fetch_add_explicit(&sr_profile_dropped, 1, memory_order_relaxed);
+    if (atomic_fetch_add_explicit(&sr_profile_calls, 1, memory_order_relaxed) % SR_PROFILE_DUMP_PERIOD
+            == SR_PROFILE_DUMP_PERIOD - 1)
+        sr_rt_dispatch_profile_dump();
+}
+
+SR_API void sr_rt_dispatch_profile_dump(void) {
+    if (pthread_mutex_trylock(&sr_profile_dump_lock) != 0) return;
+    static uint32_t generation;
+    ++generation;
+    uint32_t used = 0;
+    for (uint32_t index = 0; index < SR_PROFILE_SLOTS; ++index) {
+        const uint64_t key = atomic_load_explicit(&sr_profile_keys[index], memory_order_acquire);
+        const uint64_t count = atomic_load_explicit(&sr_profile_counts[index], memory_order_relaxed);
+        if (key == 0 || count == 0) continue;
+        ++used;
+        sr_log(SR_LOG_ERROR, "sr-dispatch-site dump=%u site=0x%08x target=0x%08x count=%llu",
+               generation, (uint32_t)(key >> 32), (uint32_t)key, (unsigned long long)count);
+    }
+    sr_log(SR_LOG_ERROR, "sr-dispatch-profile dump=%u calls=%llu hits=%llu cold=%llu conflict=%llu "
+           "sites=%u dropped=%llu", generation,
+           (unsigned long long)atomic_load(&sr_profile_calls),
+           (unsigned long long)atomic_load(&sr_profile_hits),
+           (unsigned long long)atomic_load(&sr_profile_cold),
+           (unsigned long long)atomic_load(&sr_profile_conflict), used,
+           (unsigned long long)atomic_load(&sr_profile_dropped));
+    pthread_mutex_unlock(&sr_profile_dump_lock);
+}
+#endif

@@ -50,9 +50,10 @@ NATIVE_HEADERS = ("sr_hle/sr_hle.h", "sr_hle/sr_hle_internal.h", "sr_hle/sr_gues
                   "sr_export/sr_export.h")
 RUNTIME_SOURCES = (
     "sr_log.c", "sr_live.c", "sr_window.c", "sr_heap.c", "sr_thread.c", "sr_dispatch.c",
-    "sr_ehabi.c", "sr_trap.c", "sr_init.c", "sr_runtime_layout.c", "sr_entry.S",
+    "sr_ehabi.c", "sr_trap.c", "sr_init.c", "sr_runtime_layout.c", "sr_variants.c", "sr_entry.S",
     "sr_stubs.S", "sr_library_ctor.c", "sr_lookup_forwarders.S", "sr_runtime.h",
     "sr_runtime_internal.h", "sr_fp_status.h", "sr_fp_status_asm.h", "sr_tls29.h", "sr_pc_map.h",
+    "sr_variants.h",
 )
 
 

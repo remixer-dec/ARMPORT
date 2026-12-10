@@ -201,7 +201,15 @@ int main() {
     assert(sr_mod_patch_resolve("game",0x1008,&expected,&replacement,4,&plan)!=MF_OK);
     assert(host[1568/4]==nop);
     host[148/4]=nop;
+    // Feature-variant words (sr_variants.h) sit inside a PC's hot and cold
+    // ranges, never on a first word or a guard: patching that PC neither
+    // reads nor writes them.
+    const uint32_t variant[] = {0xba0e05c3, 0xd53b420d, nop};  // rmif; mrs x13, nzcv; nop
+    std::memcpy(host+88/4,variant,sizeof(variant));
+    std::memcpy(host+1572/4,variant,sizeof(variant));
     commit(0x1008,3);
+    assert(!std::memcmp(host+88/4,variant,sizeof(variant)));
+    assert(!std::memcmp(host+1572/4,variant,sizeof(variant)));
     assert(host[148/4]==jump(148,1536) && host[152/4]==nop && host[404/4]==nop);
     assert(host[1568/4]!=nop && host[276/4]==nop);
     commit(0x1004,2);

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import signal
 import gzip
 import json
@@ -191,6 +192,57 @@ class SrRuntimeTests(unittest.TestCase):
 
     def test_dispatch_isa_report(self) -> None:
         self.assert_trap("trap_dispatch_isa", "SR_ISA_MISMATCH")
+
+    def test_dispatch_profile_build_counts_hits_misses_and_sites(self) -> None:
+        binary = build_sr_runtime_tests(Path(self._temporary.name) / "sr_runtime_profile",
+                                        defines=("SR_DISPATCH_PROFILE",))
+        completed = subprocess.run([str(binary), "dispatch"], check=False, capture_output=True,
+                                   text=True, timeout=60)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        summary = re.search(r"sr-dispatch-profile dump=1 calls=(\d+) hits=(\d+) cold=(\d+) "
+                            r"conflict=(\d+) sites=(\d+) dropped=0", completed.stderr)
+        self.assertIsNotNone(summary, completed.stderr)
+        calls, hits, cold, conflict, sites = map(int, summary.groups())
+        self.assertEqual(calls, hits + cold + conflict)
+        # The hostcall caller's site alternates ARM and Thumb forms of one
+        # target: both are recorded, and each switch is a conflict miss.
+        site = "site=0x10015000"
+        self.assertIn(f"{site} target=0x10003001 count=3", completed.stderr)
+        self.assertIn(f"{site} target=0x10003000 count=3", completed.stderr)
+        self.assertGreaterEqual(conflict, 5)
+        self.assertGreater(hits, 0)
+        self.assertGreaterEqual(sites, 3)
+        from tools.sr_dispatch_profile_report import report
+        lines = report(completed.stderr)
+        self.assertTrue(lines[0].startswith(f"dispatch_profile calls={calls} "), lines)
+        self.assertIn("site=0x10015000 calls=8 targets=3", "\n".join(lines))
+
+    def test_feature_variant_tables_bind_reject_and_apply(self) -> None:
+        binary = build_sr_runtime_tests(Path(self._temporary.name) / "sr_runtime_variants",
+                                        defines=("SR_VARIANTS_TEST",))
+        completed = subprocess.run([str(binary), "feature_variants"], check=False,
+                                   capture_output=True, text=True, timeout=60)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_feature_variant_helper_binding_and_setting(self) -> None:
+        root = Path(__file__).resolve().parents[1] / "native" / "sr_runtime"
+        cases = (("current", "SR_FV_ABI", {}, True), ("off", "SR_FV_ABI",
+                 {"ARMPORT_SR_FEATURE_VARIANTS": "off"}, False), ("other-abi", "99U", {}, False))
+        for name, abi, environment, looked_up in cases:
+            with self.subTest(case=name):
+                directory = Path(self._temporary.name) / f"variants-{name}"
+                directory.mkdir()
+                subprocess.run(["gcc", "-shared", "-fPIC", "-O2", f"-DFIXTURE_ABI={abi}",
+                                "-I", str(root), str(root / "tests" / "variants_fixture.c"),
+                                "-o", str(directory / "libflagbooster.so")], check=True)
+                completed = subprocess.run(
+                    [str(self.binary), "dispatch"], check=False, capture_output=True, text=True,
+                    timeout=60, env={"LD_LIBRARY_PATH": str(directory), **environment})
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual("fixture lookup " in completed.stderr, looked_up, completed.stderr)
+
+    def test_dispatch_to_zero_reports_a_miss(self) -> None:
+        self.assert_trap("trap_dispatch_zero", "SR_INDIRECT_MISS")
 
     def test_return_mismatch_report(self) -> None:
         self.assert_trap("trap_return", "SR_RET_MISMATCH", "source=brk-word")

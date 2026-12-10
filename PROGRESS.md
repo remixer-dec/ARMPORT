@@ -1,3 +1,9 @@
+# External-ideas plan (a32rt, FEX) — 2026-12-11
+
+- Plan only, nothing implemented: `docs/SR_EXTERNAL_IDEAS_PLAN_20261211.md`. Owner order is 3 → 4 → 5 → 1: indirect dispatch, FlagM patch-list sublib (off by default, libthreadbooster-style), NEON FPCR coalescing, header-driven ABI probe. Golden per-shape template files were not approved.
+- Measured on `sr-mod-release-20261201-v1`. `msr fpcr`: all 144 in fmodex are in the NEON resamplers, 36 per loop iteration in `sr_f_1409ae64`, the hottest audio-thread function of the 2026-10-23 profile; MBExp has 16. Template waste: 633 no-op `mrs x14/msr nzcv, x14` pairs (mostly UMULL/SMULL). FlagM-addressable NZCV rebuilds: 1,688 + 423 sites. Dispatch: 7,204 call and 280 jump sites; the shared stub's hit path does 3 serial loads.
+- Existing `tools/sr_bionic_abi_check.py` already compares declared LP32/LP64 layouts on the remote NDK. Still missing: checking the hand-typed prototypes against the headers, a completeness check for differing pointees, and wiring it into the pipeline.
+
 # x86_64 host route — 2026-12-11
 
 - New optional route for x86_64 hosts in `docker/` (see `docker/README.md`). The supervisor, WebUI and host-neutral stages run natively in a `linux/amd64` container; stages that execute or build AArch64 code run one by one in a `linux/arm64` container under QEMU (binfmt). AArch64 hosts are unchanged: without `ARMPORT_AARCH64_PYTHON`, `{python}` is still the supervisor's own interpreter.

@@ -548,6 +548,10 @@ struct sr_guest_spill {
 
 SR_API void sr_log(int level, const char *format, ...) __attribute__((format(printf, 2, 3)));
 SR_API void sr_log_set_level(int level);
+#ifdef SR_DISPATCH_PROFILE
+/* Diagnostic dispatch-profile builds only: log the aggregate counters. */
+SR_API void sr_rt_dispatch_profile_dump(void);
+#endif
 
 /* Observations count successful native swaps; sample heartbeat also covers stalls. */
 SR_API void sr_live_start(void);

@@ -37,7 +37,8 @@
     "CHIHUAI_BUILD": "",
     "OPT_B2_WORKERS": "{half_cpus}",
     "OPT_DETERMINISM_WORKERS": "{half_cpus}",
-    "QUALIFICATION_RUNNER_LIBRARY": ""
+    "QUALIFICATION_RUNNER_LIBRARY": "",
+    "FEATURE_VARIANTS": "none"
   },
   "env_vars": {
     "REMOTE_BUILD_HOST": "ARMPORT_WORKER_HOST",
@@ -2006,6 +2007,7 @@
       "command": [
         "env",
         "ARM64_BASE_RELEASE={dir}/translation-release",
+        "ARMPORT_FEATURE_VARIANTS={FEATURE_VARIANTS}",
         "{python}",
         "{MOD_STARTER}/tools/arm64-full-rebuild.py"
       ],

@@ -29,7 +29,7 @@ fi
 mkdir -p "$output/objects"
 source_root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 flags="-std=c11 -D_GNU_SOURCE -march=armv8-a -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror -pthread -I$source_root"
-sources="sr_log.c sr_live.c sr_window.c sr_heap.c sr_thread.c sr_dispatch.c sr_ehabi.c sr_trap.c sr_init.c sr_runtime_layout.c"
+sources="sr_log.c sr_live.c sr_window.c sr_heap.c sr_thread.c sr_dispatch.c sr_ehabi.c sr_trap.c sr_init.c sr_runtime_layout.c sr_variants.c"
 objects=
 for source in $sources; do
     object=$output/objects/${source%.c}.o
