@@ -64,6 +64,28 @@ python3 -m pip install -e '.[dev]'
 The `apk` extra adds APK inspection (`androguard`). Provider keys and the
 compiler path are read from the environment; `.env.example` lists the names.
 
+### Host
+
+The default host is AArch64 Linux, because verification executes translated
+code natively. On x86_64, use `docker/`: the supervisor and host-neutral stages
+run in an amd64 container, and stages that execute or compile AArch64 code run
+one by one in an arm64 container under QEMU. See [docker/README.md](docker/README.md).
+
+### Requirements
+
+Measured on the MBExp/Warband product:
+
+| Resource | Need |
+|---|---|
+| Disk, checkout | about 0.8 GB |
+| Disk, one full pipeline | about 1.2 GB of run directories; every restart adds a new versioned run |
+| Disk, shared cache | 2.3 GB after many runs, plus 2 GiB kept free (the cache stops storing below that) |
+| Disk, x86_64 images | about 1 GB for both (estimated from package sizes) |
+| RAM / CPU | tested in a 16 GiB, 10-CPU container with 8 local workers; smaller budgets are unmeasured |
+
+Runs are kept as evidence, so plan for growth: this workspace holds 13 GB of
+runs. Under QEMU, routed stages also need memory for the emulator.
+
 ## Run the SR pipeline
 
 Each pipeline is a directory with a `pipeline.json`. One detached supervisor
