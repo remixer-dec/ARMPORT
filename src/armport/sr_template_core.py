@@ -8,6 +8,7 @@ the default generator remains a fail-closed trap.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -244,7 +245,81 @@ class TemplateRegistry:
     ) -> TemplateResult:
         mnemonic = str(instance.form_key.get("base_mnemonic", "")).lower()
         generator = self._generators.get(mnemonic, emit_unsupported_trap)
-        return generator(instance, context)
+        result = generator(instance, context)
+        lines = normalize_flag_lines(result.lines)
+        return result if lines == result.lines else replace(result, lines=lines)
+
+
+# Operations that neither read nor write NZCV and have no control effect.
+# Anything else (S forms, compares, MSR, branches, calls, labels, directives
+# and unknown spellings) ends a candidate save/restore window.
+_NZCV_NEUTRAL_OPS = frozenset(
+    "mov movz movk movn mvn add sub and orr eor bic orn eon lsl lsr asr ror "
+    "lslv lsrv asrv rorv ubfx sbfx ubfiz sbfiz bfi bfxil bfc extr clz rev rev16 "
+    "rev32 rbit uxtb uxth sxtb sxth sxtw mul madd msub mneg umull smull umaddl "
+    "smaddl umsubl smsubl umulh smulh udiv sdiv nop ldr ldrb ldrh ldrsb ldrsh "
+    "ldrsw ldur ldurb ldurh ldursb ldursh ldursw ldp str strb strh stur sturb "
+    "sturh stp".split())
+_LOGICAL_TEST = frozenset({"and", "bic"})
+
+
+def normalize_flag_lines(lines: tuple[str, ...]) -> tuple[str, ...]:
+    """Template-core flag cleanups that apply to every generator's output.
+
+    1. An NZCV save ``mrs xS, nzcv`` and its restore ``msr nzcv, xS`` are
+       dropped when every line between them is NZCV-neutral and leaves xS
+       untouched, and xS is named nowhere else in the body: the restore then
+       writes the flags they already hold, and xS (contract scratch) carries
+       no value to the next guest PC.
+    2. ``and|bic wD, ...`` immediately followed by ``tst wD, wD`` becomes
+       ``ands|bics wD, ...``: both set N and Z from wD and clear C and V.
+    """
+    ops = [parse_line(line) for line in lines]
+    removed: set[int] = set()
+    for start, op in enumerate(ops):
+        if op.kind != "instruction" or op.op != "mrs" or len(op.operands) != 2 \
+                or op.operands[1].strip() != "nzcv":
+            continue
+        saved = op.operands[0].strip()
+        number = saved[1:]
+        if saved[:1] != "x" or not number.isdigit():
+            continue
+        names = re.compile(rf"(?<![A-Za-z0-9_])[wx]{number}(?![A-Za-z0-9_])")
+        end = None
+        for index in range(start + 1, len(ops)):
+            other = ops[index]
+            if other.kind == "empty":
+                continue
+            if (other.kind == "instruction" and other.op == "msr"
+                    and [part.strip() for part in other.operands] == ["nzcv", saved]):
+                end = index
+                break
+            if (other.kind != "instruction" or other.op not in _NZCV_NEUTRAL_OPS
+                    or names.search(",".join(other.operands))):
+                break
+        if end is None:
+            continue
+        if any(names.search(",".join(other.operands))
+               for index, other in enumerate(ops) if index not in (start, end)):
+            continue
+        removed |= {start, end}
+    output = [line for index, line in enumerate(lines) if index not in removed]
+    if not output:
+        # Every PC keeps at least one host word (its patch word).
+        return tuple(lines)
+    index = 0
+    while index + 1 < len(output):
+        first, second = parse_line(output[index]), parse_line(output[index + 1])
+        destination = first.operands[0].strip() if first.operands else ""
+        if (first.kind == second.kind == "instruction" and first.op in _LOGICAL_TEST
+                and destination[:1] == "w" and len(first.operands) in (3, 4)
+                and not (first.op == "bic" and first.operands[2].strip().startswith("#"))
+                and second.op == "tst"
+                and [part.strip() for part in second.operands] == [destination, destination]):
+            output[index:index + 2] = [
+                first.leading + first.op + "s" + output[index].strip()[len(first.op):]]
+        index += 1
+    return tuple(output)
 
 
 def trap_immediate(trap_code: str, contract: Mapping[str, Any]) -> int:

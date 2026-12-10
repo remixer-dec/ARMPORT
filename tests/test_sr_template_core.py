@@ -19,6 +19,7 @@ from armport.sr_template_core import (
     form_guest_address_with_immediate,
     fp_lane_extract,
     fp_lane_insert,
+    normalize_flag_lines,
     trap_immediate,
     wrap_condition_csel,
     wrap_condition_skip,
@@ -174,6 +175,74 @@ class SrTemplateCoreTests(unittest.TestCase):
         self.assertEqual(report["decision"], "READY_FOR_SR_A2")
         self.assertEqual(report["form_records"], 2)
         self.assertEqual(report["lint_failures"], 0)
+
+    def test_flag_save_pairs_around_neutral_bodies_are_dropped(self) -> None:
+        # Positive generalization: any saved register, any neutral body
+        # (multiply, moves, memory, shifts), several pairs in one body, an
+        # empty pair, and a conditional skip wrapper around the pair.
+        cases = (
+            (("mrs x14, nzcv", "umull x4, w2, w3", "msr nzcv, x14",
+              "mov w0, w4", "lsr x5, x4, #32", "mov w1, w5"),
+             ("umull x4, w2, w3", "mov w0, w4", "lsr x5, x4, #32", "mov w1, w5")),
+            (("mrs x13, nzcv", "ldr w5, [x28, w1, uxtw]", "sxth w5, w5",
+              "mul w4, w5, w6", "msr nzcv, x13", "str w4, [x28, w2, uxtw]"),
+             ("ldr w5, [x28, w1, uxtw]", "sxth w5, w5", "mul w4, w5, w6",
+              "str w4, [x28, w2, uxtw]")),
+            (("mrs x14, nzcv", "msr nzcv, x14", "add w0, w0, #1"), ("add w0, w0, #1",)),
+            (("b.ne .Lskip", "mrs x14, nzcv", "smull x4, w0, w1", "msr nzcv, x14",
+              "mov w2, w4", ".Lskip:"),
+             ("b.ne .Lskip", "smull x4, w0, w1", "mov w2, w4", ".Lskip:")),
+        )
+        for lines, expected in cases:
+            with self.subTest(lines=lines):
+                self.assertEqual(normalize_flag_lines(lines), expected)
+
+    def test_flag_save_pairs_that_carry_or_change_state_are_kept(self) -> None:
+        # Near misses: a flag write, a read or write of the saved register in
+        # or after the window, a label, a branch, a different restore
+        # register, an unknown operation, and a body that would become empty.
+        kept = (
+            ("mrs x14, nzcv", "adds w4, w0, w1", "msr nzcv, x14"),
+            ("mrs x14, nzcv", "cmp w0, w1", "msr nzcv, x14"),
+            ("mrs x14, nzcv", "umull x4, w2, w3", "msr nzcv, x14", "mov w0, w14"),
+            ("mrs x14, nzcv", "mov w14, w0", "msr nzcv, x14"),
+            ("mrs x14, nzcv", ".Lmid:", "mul w4, w0, w1", "msr nzcv, x14"),
+            ("mrs x14, nzcv", "cbz w0, .Lout", "msr nzcv, x14", ".Lout:"),
+            ("mrs x14, nzcv", "umull x4, w2, w3", "msr nzcv, x13"),
+            ("mrs x14, nzcv", "fadd s16, s16, s17", "msr nzcv, x14"),
+            ("mrs x14, nzcv", "bfxil x13, x14, #0, #30", "msr nzcv, x14"),
+            ("mrs x14, nzcv", "msr nzcv, x14"),
+        )
+        for lines in kept:
+            with self.subTest(lines=lines):
+                self.assertEqual(normalize_flag_lines(lines), lines)
+
+    def test_logical_result_test_becomes_one_flag_setting_operation(self) -> None:
+        cases = (
+            (("and w4, w0, w5", "tst w4, w4"), ("ands w4, w0, w5",)),
+            (("and w4, w0, w5, lsl #3", "tst w4, w4", "mrs x13, nzcv"),
+             ("ands w4, w0, w5, lsl #3", "mrs x13, nzcv")),
+            (("and w4, w0, #0xff", "tst w4, w4"), ("ands w4, w0, #0xff",)),
+            (("bic w4, w0, w5, ror #7", "tst w4, w4"), ("bics w4, w0, w5, ror #7",)),
+        )
+        for lines, expected in cases:
+            with self.subTest(lines=lines):
+                self.assertEqual(normalize_flag_lines(lines), expected)
+        # Near misses: no S form (orr/eor), another register, not adjacent,
+        # a 64-bit destination, and BIC with an immediate (an AND alias).
+        for lines in (("orr w4, w0, w5", "tst w4, w4"), ("eor w4, w0, w5", "tst w4, w4"),
+                      ("and w4, w0, w5", "tst w5, w5"),
+                      ("and w4, w0, w5", "mov w6, w4", "tst w4, w4"),
+                      ("and x4, x0, x5", "tst x4, x4"), ("bic w4, w0, #0xff", "tst w4, w4")):
+            with self.subTest(lines=lines):
+                self.assertEqual(normalize_flag_lines(lines), lines)
+
+    def test_registry_applies_the_flag_cleanups_to_every_generator(self) -> None:
+        registry = TemplateRegistry()
+        registry.register("fixture", lambda instance, context: TemplateResult(
+            lines=("mrs x14, nzcv", "mul w4, w0, w1", "msr nzcv, x14", "mov w2, w4")))
+        result = registry.emit(_instance("fixture"), TemplateContext.create(1))
+        self.assertEqual(result.lines, ("mul w4, w0, w1", "mov w2, w4"))
 
     def test_contract_copy_is_validated(self) -> None:
         contract = get_sr_contract()

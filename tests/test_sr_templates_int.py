@@ -57,7 +57,9 @@ class SrIntegerTemplateTests(unittest.TestCase):
         q_flag: int = 0,
     ):
         context = TemplateContext.create(7, guest_pc=guest_pc)
-        emitted = emit_integer(instance, context)
+        # Production emits through a registry, which applies the template-core
+        # flag cleanups; execute exactly that body.
+        emitted = integer_template_registry().emit(instance, context)
         self.assertIsNone(emitted.trap_code)
         base = deterministic_selftest_state(1)
         state = SrExecutionState(
@@ -211,6 +213,26 @@ class SrIntegerTemplateTests(unittest.TestCase):
         product = self._execute(_instance("900181e0", "umull"), tuple(core), 9)
         self.assertEqual((product.core[0], product.core[1]), (0xFFFFFFFE, 1))
         self.assertEqual(product.nzcv, 9)
+
+    def test_non_flag_multiplies_carry_no_nzcv_save(self) -> None:
+        # Template-core cleanup: UMULL/SMULL/SMULxy bodies never touch host
+        # flags, so their save/restore pair is gone and NZCV is preserved.
+        core = [0] * 15
+        core[0], core[1] = 0xFFFFFFFF, 2
+        for encoding, mnemonic in (("900181e0", "umull"), ("9001c1e0", "smull"),
+                                   ("810260e1", "smulbb"), ("90018100", "umull")):
+            with self.subTest(mnemonic=mnemonic, encoding=encoding):
+                lines = integer_template_registry().emit(
+                    _instance(encoding, mnemonic), TemplateContext.create(3)).lines
+                self.assertFalse(any("nzcv" in line for line in lines), lines)
+                for nzcv in (0x0, 0x4, 0xF):
+                    self.assertEqual(self._execute(_instance(encoding, mnemonic),
+                                                   tuple(core), nzcv).nzcv, nzcv)
+        # umulleq commits only when Z is set.
+        passed = self._execute(_instance("90018100", "umull"), tuple(core), 0x4)
+        failed = self._execute(_instance("90018100", "umull"), tuple(core), 0x0)
+        self.assertEqual((passed.core[0], passed.core[1]), (0xFFFFFFFE, 1))
+        self.assertEqual((failed.core[0], failed.core[1]), (0xFFFFFFFF, 2))
 
     def test_smlabb_sets_sticky_q_without_changing_nzcv(self) -> None:
         # smlabb r0, r0, r2, r1
