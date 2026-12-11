@@ -353,6 +353,12 @@ def _lower_regions(pcs, bodies, results, *, entries=frozenset(),
     reentry.update(address_reentry)
     for name,value in address_counts.items():
         counts[name]=counts.get(name,0)+value
+    from .sr_engine_fpcr import lower_fpcr_runs
+    changed, fpcr_rules, fpcr_regions, fpcr_counts = lower_fpcr_runs(
+        pcs, changed, results, decoded or {}, entries, {**regions, **reentry}, routing_cost=routing_cost)
+    region_rules.update(fpcr_rules)
+    regions.update(fpcr_regions)
+    counts.update(fpcr_counts)
     if fp_status_liveness:
         from .sr_fp_liveness import lower_lazy_status
         changed = list(changed)

@@ -1,3 +1,67 @@
+# External-ideas implementation, part 3 — 2026-12-11
+
+- §5 N1 is implemented as designed in plan §5.3a. `src/armport/sr_engine_fpcr.py`: `lower_fpcr_runs`, called from `_lower_regions` after address regions.
+  - Runs of NEON float operations, separated only by PCs that don't use the FP mode, switch FPCR once on the hot path. The last restore stays `msr fpcr, x14`, the original's exact restore: no member may name `x14`, and the optimizer keeps `x14` live.
+  - Each run is a guarded region whose cold PCs keep the per-operation switches. New rule `coalesced-fpcr-run`, added to the code-map region rules.
+  - `tests/test_sr_fpcr_runs.py` passes. It compares against unicorn and the per-op code in all rounding/FZ/DN modes with denormal, NaN and infinity lanes, with a stop after every PC and a cold entry at every member. Near misses: scalar VFP, VMRS, a call, a branch target, unowned PCs, an `x14` writer. A mutation that leaves FZ set after the run fails the test.
+  - L2/N3 is closed.
+- §5.4 checklist: `tests/test_sr_semantics_checklist.py` runs the product templates against unicorn.
+  - Pass: logical-S carry and overflow, RRX, Thumb LDR/VLDR literal alignment, MOV Rd, PC, FPSCR.QC round trip.
+  - Thumb ADR is unsupported and traps; that is fail-closed, and the test asserts it.
+  - Not applicable, or holding by construction: the IT block at a fault (faults are fatal), LDREX/STREX (logical monitor), LEN/STRIDE (the ARMv8 AArch32 choice "behave as if 0").
+  - Table in plan §5.4.
+- §1, extending `tools/sr_bionic_abi_check.py`:
+  - **A1:** 290 rows, PASS.
+  - **A2:** 431 header-assigned prototypes compiled as typed assignments on both NDK targets: 0 mismatches. `__stack_chk_fail` is absent and has a written reason.
+  - **A3:** 59 pass-through pointer parameters/results over 11 pointee types have identical complete layouts, from clang record-layout dumps: 0 problems.
+  - **A4:** graph stage `abi-check` before `thunks`, cached under `{CACHE}/sr-abi-check` by one input identity. A rerun is a `cache=hit`.
+  - Offline tests in `tests/test_sr_bionic_abi.py`. Injected mismatches are reported, both offline and on the NDK.
+- FlagM graph var: `FEATURE_VARIANTS` now defaults to `"none"`, because the pipeline treats an empty var as missing and blocked `mod-native-refresh`.
+- Full suite against a clean HEAD checkout: one new failure, `test_sr_guest_sp_publication`, now fixed.
+  - The cause: the profile build called the recorder before publishing the guest sp, and the per-kind slow entries tail-branched before publication.
+  - The per-kind slow entries now live inside `sr_dispatch_slow`, after its publication, and the profile build publishes first.
+  - Other failures are pre-existing at HEAD, for example `test_sr_link_layout`, `test_sr_product` static GL scope, the FP address-caching test and the Thumb NEON near-miss test.
+- `warband-sr`: ENDPOINT set to `http://192.168.8.180:49321`. WebUI restarted on :40960. Restarted from `emit` through `mod-apk-audit` (`translation-20261211-v1`).
+
+# External-ideas implementation, part 2 — 2026-12-11
+
+- §3: the owner skipped phone profiling (battles are not repeatable). D2 (guarded direct calls) and D3 (packed slot) are closed as OD-3b in the plan. The counters build stays as an unshipped diagnostic.
+- §4 FlagM is complete in source. Only the POCO identity-table smoke (F5) is left, and it is phone-only.
+  - `tests/test_sr_feature_variants.py`:
+    - native exhaustive proofs of both rules over their whole domains, and near misses showing each precondition is needed (x14 not from MRS; carry set on entry; x12 = 2);
+    - matcher positive and near-miss tests: an x14 write, a definition outside the extent, an extent's first word, a guard or branch target, a non-single-bit x12, a missing ANDS;
+    - the rendered table compiles and answers lookups.
+  - `tools/sr_feature_variants.py` (CLI, `--feature flagm|identity`). On the 12-01 candidate: MBExp 1,896 edits on 146 16K pages, fmodex 533 on 64.
+  - `native/sr_flagm/build-android.sh` builds `libflagbooster.so` and audits it: exports = 2, dependencies libc/libdl.
+  - `sr_m1p_refresh` builds and publishes it when `ARMPORT_FEATURE_VARIANTS` is `flagm` or `identity`, generating the table from the release's linked libraries and emissions. Otherwise it removes a published copy.
+  - The graph var `FEATURE_VARIANTS` (default empty) is passed to `mod-native-refresh`.
+  - Starter `GameRuntime.kt`: the marker file `feature-variants-off` in the app's files folder sets `ARMPORT_SR_FEATURE_VARIANTS=off` before `libfmodex.so` loads (uncommitted in the starter).
+  - `mod_patch_region_tests.cpp`: patching a PC whose hot and cold ranges hold variant words leaves those words untouched.
+- §5 N1: design written (plan §5.3a), code not started. Decisions:
+  - the last leave keeps `msr fpcr, x14`, and runs split at `x14` writers, so the restore is the baseline's exact one;
+  - L2/N3 is closed.
+- Tests run and passing: feature variants (15), patchable regions, m1p refresh, pipeline graph (35). The full suite has not run.
+- Next session, in order:
+  1. N1 per plan §5.3a.
+  2. The §5.4 checklist.
+  3. §1 A1–A4.
+  4. Full suite.
+  5. Update `ENDPOINT` to `http://192.168.8.180:49321`.
+  6. Rerun `warband-sr` from emit through `mod-apk-audit`. F1 and N1 are re-qualified per owner; report exact-PC.
+  7. The FlagM device smoke stays phone-only.
+
+# External-ideas implementation, part 1 — 2026-12-11
+
+- §3 dispatch D-A, runtime only. Translated calls reached the runtime stub through a `--wrap` veneer and a GOT stub: two indirect branches and four serial loads. Each library's `sr_dispatch_call/jump` (`native/sr_runtime/sr_stubs.S`) now probes the shared cache itself, via the new export `sr_rt_dispatch_cache`, an alias of the hidden cache. A miss enters the runtime stub. The runtime stub (`sr_entry.S`) uses `ldr` instead of `ldar` and loads the record with one `ldp`; the kind is set only on per-kind slow entries. Container microbenchmark: 2.27 → 1.89 ns per call; a direct call is 1.13.
+- D0 tooling: `SR_DISPATCH_PROFILE=1` makes a diagnostic counters build (`build-android.sh`, `sr_m1p_refresh.py`). `tools/sr_dispatch_profile_report.py` summarizes its log. `sr_mod_apk_audit.py` rejects such builds. No phone profile yet (phone steps skipped by the owner), so D2/D3 remain conditional.
+- §4 F0: `native/sr_bench` + `tools/sr_microbench.py`, M1 Max container. NZCV rebuild: 2.26 ns baseline vs 1.62 with FlagM `rmif` (no rebuild: 1.13). A run of 18 NEON ops: 23.8 ns with no FPCR writes, 494.5 with per-op toggles, 49.6 with one toggle pair per run.
+- §4 F1, a template-core rule in `TemplateRegistry.emit` (`normalize_flag_lines`): no-op `mrs xS, nzcv … msr nzcv, xS` pairs are dropped, and an adjacent `and|bic wD; tst wD, wD` becomes `ands|bics`. This changes the baseline emission, so the next pipeline run re-qualifies the affected instances. Positive and near-miss tests are in `test_sr_template_core`, plus execution tests in `test_sr_templates_int`.
+- §4 F2–F4 in source:
+  - The runtime apply path is `native/sr_runtime/sr_variants.{h,c}`. It runs inside `sr_rt_register` before publication. It requires the FlagM HWCAP (or an identity table) and rejects the whole table on any mismatched word. It writes page-batched, and the setting `ARMPORT_SR_FEATURE_VARIANTS=off` disables it. Native tests cover the HWCAP gate, rejection, identity tables, real `rmif` results, and helper binding with a fixture sublib.
+  - The rules and generator are in `src/armport/sr_feature_variants.py`, with byte-level emission binding. On the 12-01 candidate: MBExp 1,896 edits on 146 16K pages; fmodex 533 edits on 64 pages.
+  - Still missing: exhaustive rule-proof tests and matcher tests, the CLI and sublib build script, pipeline/package wiring with `feature_variants` and the frontend kill switch.
+- Not started: §5 NEON FPCR coalescing (L1; F0 suggests L2 also pays off on M1), the §5.4 checklist, §1 ABI probe. Full test suite and the pipeline qualification run are pending. A pre-existing `test_sr_link_layout` failure (fixture `c5r_fmod` returns 13) also fails at HEAD.
+
 # External-ideas plan (a32rt, FEX) — 2026-12-11
 
 - Plan only, nothing implemented: `docs/SR_EXTERNAL_IDEAS_PLAN_20261211.md`. Owner order is 3 → 4 → 5 → 1: indirect dispatch, FlagM patch-list sublib (off by default, libthreadbooster-style), NEON FPCR coalescing, header-driven ABI probe. Golden per-shape template files were not approved.

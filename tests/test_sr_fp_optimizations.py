@@ -265,6 +265,19 @@ class FpOptimizationContracts(unittest.TestCase):
         row['engine_lowering']['rules'] = ['lazy-scalar-status']
         build_rows([row], engine_lowering=summary)
 
+    def test_code_map_admits_neon_fpcr_runs_only_with_cold_entries(self):
+        # lower_fpcr_runs (sr_engine_fpcr) regions: a mod patch must reach the
+        # member's cold body, which keeps the per-operation FPCR switches.
+        row = dict(guest_pc=0x10001000, host_start=0x100, host_end=0x180, isa='A32', size=4, function='f',
+                   engine_lowering=dict(version='region-v2', rules=['coalesced-fpcr-run']),
+                   engine_region=dict(entry_rva=0x1000, last_rva=0x1000, cold_offset=64))
+        summary = dict(version='region-v2', contract=lowering_contract('region-v2', legacy_region_guard=True), changed_pc_copies=1)
+        blob, _ = build_rows([row], engine_lowering=summary)
+        self.assertEqual(struct.unpack_from('<2I', blob, len(blob)-8), (0x10001000, 0x140))
+        row.pop('engine_region')
+        with self.assertRaisesRegex(ValueError, 'COLD_ENTRY_REQUIRED'):
+            build_rows([row], engine_lowering=summary)
+
     def test_scoped_code_map_requires_complete_region_entry_metadata(self):
         row=dict(rva=0x2000,guest_pc=0x12002000,host_start=0x80,host_end=0x100,
             isa='A32',size=4,function='other-owner',
