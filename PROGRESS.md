@@ -1,3 +1,8 @@
+# Bionic ABI check: report builder transport failures — 2026-12-11
+
+- `tools/sr_bionic_abi_check.py` mapped every non-zero ssh result to "NDK release unknown on the builder", so an unreachable NDK builder (`No route to host`) looked like a missing NDK. All four builder calls now go through `remote_execute`. It fails closed on ssh's reserved exit 255 with `SR_BIONIC_ABI_REMOTE: <ssh diagnostic>`. A reachable builder without the NDK still reports "NDK release unknown". The identity inputs are unchanged, so existing `sr-abi-check` cache records stay valid.
+- `tests/test_sr_bionic_abi.py` adds `tools/` to `sys.path` like the other tool tests, so it runs under `PYTHONPATH=src`. New tests in `SrBionicAbiRemoteTests` cover the transport failure and the missing-NDK near miss.
+
 # Mod release fixes for the 12-11 rerun — 2026-12-11
 
 - `mod-candidate-link` linked against the published `libmodlauncher.so`, which only `mod-native-refresh` (a later stage) republishes. D-A's new export `sr_rt_dispatch_cache` was therefore undefined. `tools/sr_launcher_candidate_link.py` now builds a link-only provider from the staged kit's runtime sources by default (same soname and `SR_PRODUCT_1` node; never loaded or shipped). `--provider` still takes an existing one. `audit_launcher_libraries(..., host=False)` skips only the host-only checks (embedded window, bind/JNI exports); `sr_m1p_refresh` still runs the full host audit on the real provider before publishing.

@@ -977,6 +977,37 @@
       "description": "Builds a small probe library and reads the phone's libc character tables through it; translated code uses these exact tables."
     },
     {
+      "id": "abi-check",
+      "title": "Bionic ABI and prototype check",
+      "group": "product",
+      "family": "sr-abi-check",
+      "resources": [
+        "remote-builder"
+      ],
+      "command": [
+        "{python}",
+        "tools/sr_bionic_abi_check.py",
+        "--host",
+        "{REMOTE_BUILD_HOST}",
+        "--cache-root",
+        "{CACHE}/sr-abi-check",
+        "--output",
+        "{dir}/abi-check.json"
+      ],
+      "description": "Compiles the runtime's declared layouts, every header-assigned import prototype and every pass-through pointee against the NDK's ARM32 and AArch64 headers. Reuses a result recorded for identical inputs.",
+      "gate": {
+        "json": [
+          {
+            "file": "{dir}/abi-check.json",
+            "field": "decision",
+            "in": [
+              "PASS"
+            ]
+          }
+        ]
+      }
+    },
+    {
       "id": "thunks",
       "host": "aarch64",
       "title": "SR-D2 thunk kit",
@@ -984,7 +1015,8 @@
       "family": "sr-d2-thunks",
       "after": [
         "prelink",
-        "device-data"
+        "device-data",
+        "abi-check"
       ],
       "command": [
         "{python}",
