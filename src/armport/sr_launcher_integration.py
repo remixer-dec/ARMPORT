@@ -90,8 +90,12 @@ def configure_launcher_integration(kit: Path, output: Path, provider='libmodlaun
     return declaration
 
 
-def audit_launcher_libraries(libraries: Path, declaration: dict) -> dict:
-    """Reject missing services, duplicate owners and accidental loader edges."""
+def audit_launcher_libraries(libraries: Path, declaration: dict, *, host: bool = True) -> dict:
+    """Reject missing services, duplicate owners and accidental loader edges.
+
+    ``host=False`` audits a link-only provider (runtime services only); the
+    embedded window and host bindings are then checked by the real host link.
+    """
     provider = declaration['runtime_owner']
     rows = {r['name']:r for r in declaration['libraries']}
     if provider not in rows or rows[provider]['dependencies']:
@@ -114,7 +118,7 @@ def audit_launcher_libraries(libraries: Path, declaration: dict) -> dict:
                 raise InputError('SR_LAUNCHER_AUDIT: SONAME or dependency graph differs '+name)
             if any(n.startswith('libsr') for n in needed[name]):
                 raise InputError('SR_LAUNCHER_AUDIT: separate SR dependency '+name)
-            if name == provider:
+            if name == provider and host:
                 audit_embedded_window(elf)
     services = {n for n in definitions[provider] if n.startswith('sr_rt_')}
     required = {'sr_rt_register', 'sr_rt_process_runtime', 'sr_rt_window_base', 'sr_rt_call_guest',
@@ -124,8 +128,10 @@ def audit_launcher_libraries(libraries: Path, declaration: dict) -> dict:
         required.add('sr_rt_marshal_dispatch_import')
     required |= {'sr_rt_'+n for n in ('thread_context_current', 'heap_malloc', 'heap_memalign',
                  'heap_realloc', 'heap_free', 'window_readable', 'window_writable', 'window_commit', 'window_release')}
-    required |= {'sr_mod_launcher_bind_'+n for n in ('memory', 'game', 'handles', 'creation', 'threads')}
-    required |= {'Java_com_taleworlds_mbwarband_game_NativeCompatibility_'+n for n in ('loadHost', 'bindGame', 'lastError')}
+    if host:
+        required |= {'sr_mod_launcher_bind_'+n for n in ('memory', 'game', 'handles', 'creation', 'threads')}
+        required |= {'Java_com_taleworlds_mbwarband_game_NativeCompatibility_'+n
+                     for n in ('loadHost', 'bindGame', 'lastError')}
     if not required <= definitions[provider]:
         raise InputError('SR_LAUNCHER_AUDIT: provider services missing')
     for name in rows:

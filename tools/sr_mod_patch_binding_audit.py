@@ -132,14 +132,32 @@ def linked_functions(path):
             and s['st_size'] and s['st_shndx'] != 'SHN_UNDEF'))
 
 
+def outer_function_owner(functions):
+    """Map an address to the outermost sized function containing it.
+
+    A nested entry symbol (a secondary entry inside an emitted body) belongs
+    to its parent body, including code after the nested symbol's end.
+    Partially overlapping functions have no single owner and are rejected.
+    """
+    outer = []
+    for low, high in sorted(functions):
+        if outer and low < outer[-1][1]:
+            if high > outer[-1][1]:
+                raise ValueError('OVERLAPPING_LINKED_FUNCTIONS')
+            continue
+        outer.append((low, high))
+    starts = [low for low, _ in outer]
+
+    def owner_at(address):
+        at = bisect_right(starts, address)-1
+        return outer[at] if at >= 0 and address < outer[at][1] else None
+    return owner_at
+
+
 def inspect_binding(blob, loads, functions=()):
     version, runs, lengths, longs, cold = decode_map(blob)
     starts = [r[0] for r in runs]
-    function_starts = [low for low, _ in functions]
-
-    def owner_at(address):
-        at = bisect_right(function_starts, address)-1
-        return functions[at] if at >= 0 and address < functions[at][1] else None
+    owner_at = outer_function_owner(functions)
 
     def locate(guest):
         index = bisect_right(starts, guest) - 1

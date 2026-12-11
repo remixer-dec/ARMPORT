@@ -952,6 +952,16 @@ class OutlineDelivery(unittest.TestCase):
         emitted = self.check_production_maps(['vadd.f32 s3,s3,s3']*12+['nop'])
         self.assertGreater(emitted.engine_counts['lane_descriptor_instructions_saved'], 0)
 
+    def test_cold_owner_is_the_outermost_linked_body(self):
+        from tools.sr_mod_patch_binding_audit import outer_function_owner
+        owner_at = outer_function_owner(((0x100, 0x200), (0x110, 0x120), (0x200, 0x240)))
+        self.assertEqual(owner_at(0x118), (0x100, 0x200))
+        self.assertEqual(owner_at(0x180), (0x100, 0x200))  # after the nested entry ends
+        self.assertEqual(owner_at(0x200), (0x200, 0x240))
+        self.assertIsNone(owner_at(0x240))
+        with self.assertRaisesRegex(ValueError, 'OVERLAPPING_LINKED_FUNCTIONS'):
+            outer_function_owner(((0x100, 0x200), (0x180, 0x220)))
+
     def test_write_through_production_maps_keep_native_patch_transactions(self):
         source = []
         for i in range(7):
@@ -1068,6 +1078,16 @@ class OutlineDelivery(unittest.TestCase):
         struct.pack_into('<I', changed, guard, 0x14000000)  # B to self
         rejected = inspect_binding(blob, ((0, len(changed), changed),))
         self.assertEqual(rejected['runtime_layout_issues'], {'guard_encoding_rejected': 1})
+        # Cold extents belong to the outermost linked body: a nested entry
+        # stub ending before the region keeps hot and cold PCs with its parent.
+        from tools.sr_mod_patch_binding_audit import decode_map
+        body = (0, len(emitted_code))
+        nested = inspect_binding(blob, loads, (body, (4, 8)))
+        self.assertEqual(nested['runtime_layout_issues'], {})
+        # Near miss: a function boundary between a hot PC and its cold extent.
+        split = decode_map(blob)[4][0][1]
+        divided = inspect_binding(blob, loads, ((0, split), (split, len(emitted_code))))
+        self.assertGreater(divided['runtime_layout_issues'].get('cold_function_owner_mismatch', 0), 0)
         with tempfile.TemporaryDirectory() as directory:
             header=Path(directory)/'binding.h'
             header.write_text('sr_product_guest_base = 0x10000000;\n'

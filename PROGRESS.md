@@ -1,3 +1,8 @@
+# Mod release fixes for the 12-11 rerun — 2026-12-11
+
+- `mod-candidate-link` linked against the published `libmodlauncher.so`, which only `mod-native-refresh` (a later stage) republishes. D-A's new export `sr_rt_dispatch_cache` was therefore undefined. `tools/sr_launcher_candidate_link.py` now builds a link-only provider from the staged kit's runtime sources by default (same soname and `SR_PRODUCT_1` node; never loaded or shipped). `--provider` still takes an existing one. `audit_launcher_libraries(..., host=False)` skips only the host-only checks (embedded window, bind/JNI exports); `sr_m1p_refresh` still runs the full host audit on the real provider before publishing.
+- `sr_mod_patch_binding_audit.inspect_binding` resolved function ownership to the latest symbol start, so code after a nested entry stub (a 20-byte `sr_f_10338ad0` inside `sr_f_103389f8`) had no owner. The rerun is the first emission with guarded-region cold entries in such a body: 11 false `cold_function_owner_mismatch`. The new `outer_function_owner` uses the outermost linked body and rejects partially overlapping functions. Tests in `test_sr_optimization_delivery` (`OutlineDelivery`): a nested entry inside a real emitted product (positive); near misses: a function boundary between hot and cold, and a partial overlap.
+
 # External-ideas implementation, part 3 — 2026-12-11
 
 - §5 N1 is implemented as designed in plan §5.3a. `src/armport/sr_engine_fpcr.py`: `lower_fpcr_runs`, called from `_lower_regions` after address regions.
