@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Container side of docker/stage-python. Runs the stage in its own process
+# group, forwards SIGTERM to it, and stops it once the caller's lifetime lock
+# is released, which covers a caller killed with SIGKILL.
+set -u
+
+alive=${ARMPORT_STAGE_ALIVE:?ARMPORT_STAGE_ALIVE is required}
+# An unshared lock file would be free immediately and stop every stage.
+[ -e "$alive" ] || { echo "stage-entry: $alive is not shared with the caller" >&2; exit 2; }
+trap 'rm -f "$alive"' EXIT
+
+# Stages here consume artifacts the caller's image produced (e.g. emission).
+toolchain=${ARMPORT_TOOLCHAIN_MANIFEST:-/opt/armport/toolchain}
+if [ "${ARMPORT_CALLER_TOOLCHAIN-}" != "$(cat "$toolchain")" ]; then
+  echo "stage-entry: toolchain differs from the calling image; rebuild both images" >&2
+  diff <(printf '%s\n' "${ARMPORT_CALLER_TOOLCHAIN-}") "$toolchain" >&2
+  exit 2
+fi
+
+# Background jobs of a non-interactive shell are not group leaders, so setsid
+# runs in place and $! is the new process group id.
+setsid "$@" &
+child=$!
+stop() { kill -TERM -- "-$child" 2>/dev/null; }
+trap stop TERM INT HUP
+
+while kill -0 "$child" 2>/dev/null; do
+  if flock -n "$alive" true; then
+    stop
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$child" 2>/dev/null || break
+      sleep 1
+    done
+    kill -KILL -- "-$child" 2>/dev/null
+    break
+  fi
+  sleep 2
+done
+wait "$child"

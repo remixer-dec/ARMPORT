@@ -49,6 +49,7 @@ options.
 | `native/sr_*/` | Native SR pieces: runtime, thunks, hooks, TLS, image and module builds, trace shim, oracle |
 | `android-remote-worker/` | Android app that executes functions on the ARM32 device and serves the verification API |
 | `tools/` | Stage tools, audits, probes and the test runner |
+| `docker/` | Optional x86_64 host route: amd64 supervisor container, AArch64 stages in an emulated arm64 container |
 | `tests/` | Unit and integration tests |
 | `PROGRESS.md` | Prepend-only work log |
 

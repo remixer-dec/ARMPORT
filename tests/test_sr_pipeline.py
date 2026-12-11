@@ -277,6 +277,48 @@ class SrPipelineTests(unittest.TestCase):
         self.assertEqual(records["continues"]["status"], "passed")
         self.assertEqual(records["blocked"]["attempts"], [])
 
+    def host_pipeline(self) -> Path:
+        """emit runs anywhere; link (via a template) and qualify are AArch64 stages."""
+        def python_stage(sid, **extra):
+            item = {**stage(sid), **extra}
+            item["command"] = ["{python}", *item["command"][1:]]
+            return item
+        template = python_stage("template", host="aarch64")
+        del template["id"]
+        directory = self.make([
+            python_stage("emit"),
+            {"id": "link", "extends": "aarch64-stage", "after": ["emit"], "family": "link"},
+            python_stage("qualify", host="aarch64"),
+        ])
+        definition = json.loads((directory / "pipeline.json").read_text())
+        definition["templates"] = {"aarch64-stage": template}
+        (directory / "pipeline.json").write_text(json.dumps(definition))
+        return directory
+
+    def test_python_routes_only_aarch64_stages_when_configured(self) -> None:
+        pipeline = Pipeline(self.host_pipeline())
+        with patch.dict("os.environ", {}, clear=False) as environment:
+            environment.pop("ARMPORT_AARCH64_PYTHON", None)
+            self.assertEqual({sid: pipeline.render("{python}", {}, sid, None) for sid in pipeline.by_id},
+                             {"emit": PY, "link": PY, "qualify": PY})
+            environment["ARMPORT_AARCH64_PYTHON"] = "/opt/stage-python"
+            self.assertEqual({sid: pipeline.render("{python}", {}, sid, None) for sid in pipeline.by_id},
+                             {"emit": PY, "link": "/opt/stage-python", "qualify": "/opt/stage-python"})
+
+    def test_stage_host_rejects_unknown_architectures(self) -> None:
+        item = stage("emit")
+        item["host"] = "x86_64"
+        with self.assertRaisesRegex(InputError, "emit host must be aarch64"):
+            Pipeline(self.make([item]))
+
+    def test_aarch64_stage_runs_through_the_configured_interpreter(self) -> None:
+        wrapper = self.root / "stage-python"
+        wrapper.write_text(f"#!/bin/sh\necho routed >> {self.root / 'routed.log'}\nexec {PY} \"$@\"\n")
+        wrapper.chmod(0o755)
+        with patch.dict("os.environ", {"ARMPORT_AARCH64_PYTHON": str(wrapper)}):
+            self.assertEqual(supervise(self.host_pipeline(), progress=False), "complete")
+        self.assertEqual((self.root / "routed.log").read_text().split(), ["routed", "routed"])
+
     def test_render_failure_records_a_failed_attempt_without_reserving_a_run(self) -> None:
         broken = stage("broken")
         broken["files"] = {"{dir}/config.json": {"value": {"$int": ""}}}

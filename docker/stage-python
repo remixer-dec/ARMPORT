@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Run one pipeline stage's Python in the linux/arm64 image (QEMU via binfmt).
+# The SR supervisor uses this in place of {python} for stages marked
+# "host": "aarch64" when ARMPORT_AARCH64_PYTHON points here.
+set -euo pipefail
+
+image=${ARMPORT_ARM64_IMAGE:-armport:arm64}
+main=${ARMPORT_MAIN_CONTAINER:-armport}
+root=${ARMPORT_MOUNT_ROOT:-/workspace}
+locks=${ARMPORT_LOCK_DIR:-/dev/shm/armport-locks}
+toolchain=${ARMPORT_TOOLCHAIN_MANIFEST:-/opt/armport/toolchain}
+
+[ -f "$toolchain" ] || { echo "stage-python: $toolchain is missing" >&2; exit 2; }
+
+# The host daemon resolves -v, so the mount must sit at the same path on both sides.
+case $PWD/ in
+  "$root"/*) ;;
+  *) echo "stage-python: $PWD is outside $root" >&2; exit 2 ;;
+esac
+
+# Held until docker exits; stage-entry stops the stage once it is released.
+mkdir -p "$locks"
+alive=$locks/stage-$$.alive
+exec 9>"$alive"
+flock -n 9
+# Some shared filesystems accept flock without enforcing it (see armport.locks).
+if flock -n "$alive" true; then
+  echo "stage-python: exclusive locks do not conflict in $locks" >&2
+  exit 2
+fi
+
+# Forward the stage environment by name; docker reads the values from ours.
+env_args=()
+while IFS= read -r -d '' entry; do
+  name=${entry%%=*}
+  [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+  case $name in
+    PATH|HOME|HOSTNAME|PWD|OLDPWD|SHLVL|_|ARMPORT_AARCH64_PYTHON|ARMPORT_TOOLCHAIN_MANIFEST) ;;
+    *) env_args+=(-e "$name") ;;
+  esac
+done < <(env -0)
+
+exec docker run --rm -i --init --platform linux/arm64 \
+  --name "armport-stage-$$" \
+  --network "container:$main" --ipc "container:$main" \
+  -v "$root:$root" -w "$PWD" \
+  "${env_args[@]}" -e ARMPORT_STAGE_ALIVE="$alive" \
+  -e ARMPORT_CALLER_TOOLCHAIN="$(cat "$toolchain")" \
+  "$image" /opt/armport/stage-entry python3 "$@"

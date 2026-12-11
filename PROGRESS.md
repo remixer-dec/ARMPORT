@@ -1,3 +1,11 @@
+# x86_64 host route — 2026-12-11
+
+- New optional route for x86_64 hosts in `docker/` (see `docker/README.md`). The supervisor, WebUI and host-neutral stages run natively in a `linux/amd64` container; stages that execute or build AArch64 code run one by one in a `linux/arm64` container under QEMU (binfmt). AArch64 hosts are unchanged: without `ARMPORT_AARCH64_PYTHON`, `{python}` is still the supervisor's own interpreter.
+- Graph stages and templates marked `"host": "aarch64"` take `{python}` from `ARMPORT_AARCH64_PYTHON` (`Pipeline.python_for`). Marked: the A5-A8 instruction templates, `opt-qualified-gate`, `thunks`, `link-kit`, `native`, `opt-link-kit`, `opt-native` (23 of 69 stages in `warband-sr`). Static tracing found in-process AArch64 execution only in these qualification stages, the Linux loader run in link-kit, and bare `gcc` builds in thunks/native.
+- The amd64 image carries no host compiler or binutils, so an unmarked stage that needs AArch64 fails instead of building x86 objects. `stage-python`/`stage-entry` share the main container's network and IPC namespace (locks in `/dev/shm`), forward SIGTERM, and stop the stage when the caller dies (lifetime `flock`); verified with a stub `docker`. Not yet run on a real x86_64 host.
+- The arm64 container is the AArch64 executor for this route; its results are ordinary evidence with no separate executor identity.
+- Mixed-architecture runs: emission stays on amd64 and is host-independent (`test_emission_bytes_do_not_depend_on_the_host_architecture`: identical bytes when the host reports x86_64; static and emission cache keys already include the architecture, so caches never cross). Routed stages re-check only source digests and emit-summary contracts, which carry no host data. Both images record Python, capstone, pyelftools, unicorn, ijson and binutils versions; `stage-entry` rejects a stage when they differ. Compilers exist only in the arm64 image.
+
 # Patch island reserve — 2026-12-06
 
 - `SOURCE_EDITS_OVERLAP` now names both edits (`overlap_error` in `src/armport/sr_mod_object.py`): source line, original text and replacement of the rejected edit and of the applied one it overlaps. Example: a checked `read_game` field rewrite whose argument holds a game-pointer cast. `tests/test_sr_mod_object.py` asserts the message. `sr_mod_object.py` is outside the qualification digest.

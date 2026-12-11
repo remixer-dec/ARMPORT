@@ -1,0 +1,36 @@
+# x86_64 host route. The host needs arm64 binfmt registered once (README.md).
+name: armport
+
+services:
+  armport:
+    build: .
+    image: armport:amd64
+    platform: linux/amd64
+    container_name: ${ARMPORT_MAIN_CONTAINER:-armport}
+    init: true
+    # Routed stages join this IPC namespace, so /dev/shm locks are shared.
+    ipc: shareable
+    working_dir: ${ARMPORT_REPO:-/workspace/work/PORT_ENGINE}
+    command: sleep infinity
+    env_file:
+      - path: ${ARMPORT_REPO:-/workspace/work/PORT_ENGINE}/.env
+        required: false
+    environment:
+      PYTHONPATH: ${ARMPORT_REPO:-/workspace/work/PORT_ENGINE}/src
+      ARMPORT_AARCH64_PYTHON: ${ARMPORT_REPO:-/workspace/work/PORT_ENGINE}/docker/stage-python
+      ARMPORT_ARM64_IMAGE: armport:arm64
+      ARMPORT_MAIN_CONTAINER: ${ARMPORT_MAIN_CONTAINER:-armport}
+      ARMPORT_MOUNT_ROOT: ${ARMPORT_MOUNT_ROOT:-/workspace}
+    volumes:
+      - ${ARMPORT_MOUNT_ROOT:-/workspace}:${ARMPORT_MOUNT_ROOT:-/workspace}
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${HOME}/.ssh:/root/.ssh:ro
+    ports:
+      - "40960:40960"
+
+  # Build-only: docker/stage-python starts one container per routed stage.
+  armport-arm64:
+    build: .
+    image: armport:arm64
+    platform: linux/arm64
+    profiles: [stage]

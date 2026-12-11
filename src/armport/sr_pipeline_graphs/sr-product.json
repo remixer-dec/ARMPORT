@@ -977,6 +977,7 @@
     },
     {
       "id": "thunks",
+      "host": "aarch64",
       "title": "SR-D2 thunk kit",
       "group": "product",
       "family": "sr-d2-thunks",
@@ -1048,6 +1049,7 @@
     },
     {
       "id": "link-kit",
+      "host": "aarch64",
       "title": "SR-C5 link kit",
       "group": "product",
       "family": "sr-c5-link-kit",
@@ -1093,6 +1095,7 @@
     },
     {
       "id": "native",
+      "host": "aarch64",
       "title": "SR-D3/D4/D5 native product boundary",
       "group": "product",
       "family": "sr-native-product",
@@ -1701,6 +1704,7 @@
     },
     {
       "id": "opt-link-kit",
+      "host": "aarch64",
       "title": "Optimized C5 link kit",
       "family": "sr-opt-link-kit",
       "after": [
@@ -1785,6 +1789,7 @@
     },
     {
       "id": "opt-native",
+      "host": "aarch64",
       "title": "Optimized native product",
       "group": "release",
       "family": "sr-opt-native",
@@ -2152,6 +2157,7 @@
       }
     },
     "opt-qualified-gate": {
+      "host": "aarch64",
       "command": [
         "{python}",
         "tools/sr_fp_status_qualify.py",
@@ -2175,6 +2181,7 @@
       }
     },
     "instruction-integer": {
+      "host": "aarch64",
       "command": [
         "{python}",
         "{instruction_script}",
@@ -2225,6 +2232,7 @@
       ]
     },
     "instruction-data": {
+      "host": "aarch64",
       "command": [
         "{python}",
         "{instruction_script}",
@@ -2282,6 +2290,7 @@
       ]
     },
     "instruction-control": {
+      "host": "aarch64",
       "command": [
         "{python}",
         "{instruction_script}",

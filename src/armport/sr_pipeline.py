@@ -241,6 +241,8 @@ def _stage_templates(definition, graph):
             stage = _substitute_template_vars(stage, variables)
         if not _ID.fullmatch(str(stage.get("id", ""))):
             raise InputError("SR_PIPELINE: every stage needs a valid id")
+        if stage.get("host", "aarch64") != "aarch64":
+            raise InputError(f"SR_PIPELINE: {stage['id']} host must be aarch64")
         stages.append(stage)
     return _apply_optional_stages(stages, definition)
 
@@ -739,6 +741,17 @@ class Pipeline:
             stage_id = self.by_id[stage_id]["dir_of"]
         return stage_id
 
+    def python_for(self, stage_id: str) -> str:
+        """Interpreter for a stage's ``{python}``.
+
+        Stages marked ``"host": "aarch64"`` execute or build AArch64 code; on other
+        hosts ``ARMPORT_AARCH64_PYTHON`` runs them elsewhere (docker/stage-python).
+        """
+        routed = os.environ.get("ARMPORT_AARCH64_PYTHON")
+        if routed and self.by_id.get(stage_id, {}).get("host") == "aarch64":
+            return routed
+        return sys.executable
+
     def render(
         self, text: str, state: Mapping[str, Any], stage_id: str, directory: Path | None
     ) -> str:
@@ -749,7 +762,7 @@ class Pipeline:
             if name == "runs":
                 return str(self.runs_root)
             if name == "python":
-                return sys.executable
+                return self.python_for(stage_id)
             if name == "nproc":
                 return str(min(self.host_cpus, self.cpu_budget))
             if name == "half_cpus":

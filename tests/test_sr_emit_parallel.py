@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,6 +19,51 @@ from armport.sr_emission_object import emission_object_map
 from armport.sr_function import _Emitted, _emit_parallel, _share_record_values
 from armport.sr_verify_struct import _binding_object_facts
 from armport.sr_work_cache import BoundedWorkCache
+
+
+def _fixture_functions(*_args, **_kwargs):
+    """Two A32 functions (mov; bx lr) standing in for a loaded library."""
+    functions = []
+    for ordinal, start in enumerate((0x1000, 0x2000)):
+        pcs = [sr_function._Pc(start + 4 * offset, "A32", 4, bytes.fromhex(encoding),
+                               None, "owned_packet")
+               for offset, encoding in enumerate(("0100a0e3", "1eff2fe1"))]
+        functions.append(sr_function._Function(
+            ordinal, f"fixture-{ordinal}", "original-symbol", start, "arm", pcs,
+            [(start, "arm", "primary_function_entry")], returns={start + 4}))
+    return functions, {}, {}
+
+
+def _fixture_library(directory):
+    artifact = directory / "fixture-input"
+    artifact.write_bytes(b"frozen fixture")
+    library = sr_function.EmitLibrary("fixture", artifact, artifact, artifact, 0x10000000)
+    policy = sr_function.EmissionOptions(
+        engine_lowering_version="region-v2", guest_optimizations=("flag-liveness",),
+        guest_flag_boundary="aapcs", fp_status_liveness="auto")
+    return library, policy
+
+
+def _patch_fixture_emission(stack):
+    """Make emit_library emit the fixture; returns the status-proof and cache-bind mocks."""
+    census = {("A32", encoding, None):
+              sr_function.TemplateInstance("A32", bytes.fromhex(encoding), None,
+                                           {"base_mnemonic": name})
+              for encoding, name in (("0100a0e3", "mov"), ("1eff2fe1", "bx"))}
+    proof = {"schema": "armport_fp_status_liveness_v1", "decision": "EAGER"}
+    stack.enter_context(patch.object(sr_function, "load_library_functions",
+                                     side_effect=_fixture_functions))
+    stack.enter_context(patch.object(sr_function, "_DECODE_CACHE_BATCH_SIZE", 2))
+    stack.enter_context(patch.object(sr_function, "load_census_templates", return_value=census))
+    stack.enter_context(patch.object(sr_function, "attach_landing_pads",
+                                     return_value=SimpleNamespace(summary=lambda: {})))
+    stack.enter_context(patch("armport.sr_guest_flags.flag_helper_entries", return_value={}))
+    prove_status = stack.enter_context(patch("armport.sr_fp_liveness.library_status_proof",
+                                             return_value=proof))
+    bind = stack.enter_context(patch(
+        "armport.sr_static_stage_cache.BoundedWorkCache",
+        side_effect=lambda path, **_: BoundedWorkCache(path, reserve_bytes=0)))
+    return prove_status, bind
 
 
 class _StubEmitter:
@@ -128,41 +174,13 @@ ret
             self.assertTrue(sources[0].with_suffix(".o").is_file())
 
     def test_function_emission_cache_replays_source_and_map_across_worker_counts(self):
-        def load(*args, **kwargs):
-            functions = []
-            for ordinal, start in enumerate((0x1000, 0x2000)):
-                pcs = [sr_function._Pc(start + 4 * offset, "A32", 4, bytes.fromhex(encoding),
-                                       None, "owned_packet")
-                       for offset, encoding in enumerate(("0100a0e3", "1eff2fe1"))]
-                functions.append(sr_function._Function(
-                    ordinal, f"fixture-{ordinal}", "original-symbol", start, "arm", pcs,
-                    [(start, "arm", "primary_function_entry")], returns={start + 4}))
-            return functions, {}, {}
-
-        census = {("A32", encoding, None):
-                  sr_function.TemplateInstance("A32", bytes.fromhex(encoding), None,
-                                               {"base_mnemonic": name})
-                  for encoding, name in (("0100a0e3", "mov"), ("1eff2fe1", "bx"))}
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            artifact = directory / "fixture-input"
-            artifact.write_bytes(b"frozen fixture")
-            library = sr_function.EmitLibrary("fixture", artifact, artifact, artifact, 0x10000000)
+            library, policy = _fixture_library(directory)
+            artifact = library.source
             cache = directory / "cache"
-            policy = sr_function.EmissionOptions(
-                engine_lowering_version="region-v2", guest_optimizations=("flag-liveness",),
-                guest_flag_boundary="aapcs", fp_status_liveness="auto")
-            proof = {"schema": "armport_fp_status_liveness_v1", "decision": "EAGER"}
-            with patch.object(sr_function, "load_library_functions", side_effect=load), \
-                    patch.object(sr_function, "_DECODE_CACHE_BATCH_SIZE", 2), \
-                    patch.object(sr_function, "load_census_templates", return_value=census), \
-                    patch.object(sr_function, "attach_landing_pads",
-                                 return_value=SimpleNamespace(summary=lambda: {})), \
-                    patch("armport.sr_guest_flags.flag_helper_entries", return_value={}), \
-                    patch("armport.sr_fp_liveness.library_status_proof",
-                          return_value=proof) as prove_status, \
-                    patch("armport.sr_static_stage_cache.BoundedWorkCache",
-                          side_effect=lambda path, **_: BoundedWorkCache(path, reserve_bytes=0)) as bind:
+            with ExitStack() as stack:
+                prove_status, bind = _patch_fixture_emission(stack)
                 cold = sr_function.emit_library(library, directory / "cold", workers=1,
                                                 emission_workers=2, static_cache_root=cache,
                                                 options=policy)
@@ -182,7 +200,7 @@ ret
                 from armport.sr_emission_cache import FunctionEmissionCache
 
                 invalidated = FunctionEmissionCache(library, policy, cache)
-                functions, _, _ = load()
+                functions, _, _ = _fixture_functions()
                 keys = [(pc.rva, pc.isa, pc.encoding, pc.it_cond) for pc in functions[0].pcs]
                 self.assertIsNotNone(invalidated.restore_decodes(
                     invalidated.decode_binding(keys), 0, keys))
@@ -201,6 +219,34 @@ ret
                 if artifact.is_file():
                     self.assertEqual(artifact.read_bytes(),
                                      (replay / artifact.relative_to(original)).read_bytes())
+
+    def test_emission_bytes_do_not_depend_on_the_host_architecture(self):
+        # The x86_64 route emits on amd64 and qualifies on arm64 (docker/).
+        # Emitted bytes must not vary with the host, and the shared cache must
+        # not replay one architecture's work for the other.
+        emit = sr_function._FunctionEmitter.emit
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            directory = Path(tmp)
+            library, policy = _fixture_library(directory)
+            _patch_fixture_emission(stack)
+            cache = directory / "cache"
+            native = sr_function.emit_library(library, directory / "native", workers=1,
+                                              emission_workers=1, static_cache_root=cache,
+                                              options=policy)
+            with patch("platform.machine", return_value="x86_64"), \
+                    patch.object(sr_function._FunctionEmitter, "emit", autospec=True,
+                                 side_effect=emit) as emitted:
+                foreign = sr_function.emit_library(library, directory / "x86_64", workers=1,
+                                                   emission_workers=1, static_cache_root=cache,
+                                                   options=policy)
+            self.assertEqual(emitted.call_count, 2)
+            self.assertEqual(native, foreign)
+            original, other = directory / "native" / library.name, directory / "x86_64" / library.name
+            files = sorted(path.relative_to(original) for path in original.rglob("*") if path.is_file())
+            self.assertEqual(files, sorted(path.relative_to(other) for path in other.rglob("*")
+                                           if path.is_file()))
+            for name in files:
+                self.assertEqual((original / name).read_bytes(), (other / name).read_bytes(), name)
 
     def test_emission_workers_use_prepared_decodes_without_changing_output(self):
         from armport.sr_contract import get_sr_contract
