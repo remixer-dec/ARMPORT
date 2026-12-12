@@ -92,6 +92,7 @@ from .sr_guest_optimizations import (COMPARE_FORWARD_RULE, CONSTANT_RULE, DEAD_W
 
 from .sr_eh import analyze_exception_tables, bind_landing_pads, pad_records
 from .sr_forms import _CONDITION_NAMES, _next_it_state
+from .sr_map_records import MapRecords, OwnerRecords
 from .sr_range_optimizer import legacy_optimizer_keywords
 from .sr_range_optimizer import (
     count_instructions,
@@ -891,7 +892,7 @@ def require_compatible_private_continuations(resolver: _Resolver, function: _Fun
 @dataclass(slots=True)
 class _Emitted:
     text: str
-    records: list[dict[str, Any]]
+    records: list[dict[str, Any]] | OwnerRecords
     symbol: str
     counters: Counter[str]
     engine_counts: dict[str, int] = field(default_factory=dict)
@@ -1814,7 +1815,9 @@ def _range_optimizer_summary(
 ) -> dict[str, Any]:
     """Aggregate SR-B4 by exact guest PC, never by duplicated owner copy."""
 
-    exact: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
+    # Exact PC -> (first owner's instruction, every owner's peephole); rows
+    # themselves are not retained.
+    exact: dict[int, tuple[str, list[Mapping[str, Any]]]] = {}
     pc_copies_rewritten = 0
     rewritten_functions: set[str] = set()
     for record in records:
@@ -1824,15 +1827,19 @@ def _range_optimizer_summary(
         if item.get("rewritten") is True:
             pc_copies_rewritten += 1
             rewritten_functions.add(str(record["function"]))
-        exact[int(record["rva"])].append(record)
+        rva = int(record["rva"])
+        if rva in exact:
+            exact[rva][1].append(item)
+        else:
+            exact[rva] = str(record.get("instruction", "unknown")), [item]
 
     rewrite_identity_fields = (
         "version", "rewritten", "rules", "shape", "pc_derived_immediates",
     )
-    for owners in exact.values():
-        first = owners[0]["peephole"]
+    for _family, owners in exact.values():
+        first = owners[0]
         if any(
-            any(owner["peephole"].get(field) != first.get(field)
+            any(owner.get(field) != first.get(field)
                 for field in rewrite_identity_fields)
             for owner in owners[1:]
         ):
@@ -1845,17 +1852,15 @@ def _range_optimizer_summary(
     pc_derived = 0
     before = after = 0
     top_before = top_after = top_pcs = 0
-    for owners in exact.values():
-        record = owners[0]
-        item = record["peephole"]
+    for family, owners in exact.values():
+        item = owners[0]
         # A shared control PC can bind different function-local exits while
         # retaining the same instruction-template identity.  B4 never rewrites
         # control ranges.  Count the longest owner conservatively for an exact
         # PC instead of pretending those function tails have equal size.
-        old = max(int(owner["peephole"]["instructions_before"]) for owner in owners)
-        new = max(int(owner["peephole"]["instructions_after"]) for owner in owners)
+        old = max(int(owner["instructions_before"]) for owner in owners)
+        new = max(int(owner["instructions_after"]) for owner in owners)
         shape = str(item["shape"])
-        family = str(record.get("instruction", "unknown"))
         changed = item.get("rewritten") is True
         before += old
         after += new
@@ -1926,6 +1931,11 @@ def _range_optimizer_summary(
 
 _EMISSION_WORKER_CONTEXT = None
 _DISCOVERY_WORKER_CONTEXT = None
+# A forked emitter copies every inherited page its chunks touch (refcounts,
+# allocator reuse), so a long-lived worker grows toward the parent's heap.
+# Recycling after a few chunks returns those copies; output is merged by
+# ordinal, so it does not depend on which process emitted a chunk.
+_EMISSION_WORKER_TASKS = 8
 
 
 def _function_chunks(functions, workers):
@@ -2037,6 +2047,14 @@ def _share_record_values(records, shared):
                 record[key] = shared.setdefault(_value_key(value), value)
 
 
+def _compact_records(item, shared, schemas):
+    """Keep a finished owner's records with shared values in compact form."""
+    if not isinstance(item.records, OwnerRecords):
+        _share_record_values(item.records, shared)
+        item.records = OwnerRecords(item.records, schemas)
+    return item
+
+
 def _emit_parallel(resolver, census, registry, contract, *, options, linter, workers, progress,
                    function_dir=None, functions=None):
     """Fork only after discovery; balance by PC count and merge by source order.
@@ -2061,16 +2079,18 @@ def _emit_parallel(resolver, census, registry, contract, *, options, linter, wor
     # writes to (and copy-on-write duplicates) the inherited heap.
     gc.freeze()
     try:
-        pool = multiprocessing.get_context('fork').Pool(workers)
+        # Replacement workers fork after the parent has allocated results;
+        # freezing in the child keeps its collector off those inherited objects.
+        pool = multiprocessing.get_context('fork').Pool(
+            workers, initializer=gc.freeze, maxtasksperchild=_EMISSION_WORKER_TASKS)
         progress(0, len(functions), workers)
         results = {}
-        shared = {}
+        shared, schemas = {}, {}
         for chunk in pool.imap_unordered(_emit_function_chunk, chunks, chunksize=1):
             for ordinal, item in chunk:
                 if ordinal in results:
                     raise InputError('SR_EMIT_WORKERS: duplicate result')
-                _share_record_values(item.records, shared)
-                results[ordinal] = item
+                results[ordinal] = _compact_records(item, shared, schemas)
             progress(len(results), len(functions), workers)
         pool.close()
         pool.join()
@@ -2377,6 +2397,7 @@ def emit_library(
 
     restored = {}
     pending = []
+    shared, schemas = {}, {}
     cache_lookup_started = time.monotonic()
     for function in functions:
         item = (function_cache.restore(function, entry_symbol(resolver.guest(function.entries[0][0])))
@@ -2388,7 +2409,7 @@ def emit_library(
             (function_dir / f"{cached.symbol}.s").write_text(cached.text, encoding="utf-8")
             cached.imports = tuple(_referenced_imports(cached.text))
             cached.text = ""
-            restored[function.ordinal] = cached
+            restored[function.ordinal] = _compact_records(cached, shared, schemas)
     if function_cache is not None:
         function_cache.require_unchanged("function emission cache lookup")
         _progress(progress_callback, started=started, stage=stage,
@@ -2422,8 +2443,9 @@ def emit_library(
             function_dir=function_dir, functions=pending)
     else:
         for completed, function in enumerate(pending, 1):
-            emitted.append(_FunctionEmitter(resolver, function, census, registry, contract,
-                           template_linter=linter, **options).emit())
+            emitted.append(_compact_records(_FunctionEmitter(
+                resolver, function, census, registry, contract, template_linter=linter,
+                **options).emit(), shared, schemas))
             emission_progress(completed, len(pending), 1)
     if (
         {key: set(value) for key, value in resolver.extra_entries.items()} != extra_snapshot
@@ -2468,7 +2490,7 @@ def emit_library(
     imports_referenced: set[str] = set()
     counters: Counter[str] = Counter()
     engine_counts: Counter[str] = Counter()
-    map_records: list[dict[str, Any]] = []
+    owners: list[OwnerRecords] = []
     _progress(progress_callback, started=started, stage=stage, phase="write",
               progress=40.0, total=total_functions)
     for completed, item in enumerate(emitted, 1):
@@ -2482,13 +2504,14 @@ def emit_library(
         item.text = ""  # on disk now; the largest per-function object
         counters.update(item.counters)
         engine_counts.update(item.engine_counts)
-        for record in item.records:
-            record["symbol"] = item.symbol  # in place: map records are not copied
-            map_records.append(record)
+        # Preserved baseline owners arrive as plain rows.
+        _compact_records(item, shared, schemas).records.symbol = item.symbol
+        owners.append(item.records)
         if _progress_due(completed, total_functions):
             _progress(progress_callback, started=started, stage=stage, phase="write",
                       progress=40.0 + 10.0 * completed / total_functions,
                       completed=completed, total=total_functions)
+    map_records = MapRecords(owners)
 
     assembly = {"assembled": 0, "failures": []}
     stripped_maps = 0
@@ -2511,9 +2534,9 @@ def emit_library(
             ) if _progress_due(completed, total) else None,
         )
         if not assembly["failures"]:
-            _attach_host_ranges(
+            _attach_owner_host_ranges(
                 function_dir,
-                map_records,
+                owners,
                 object_maps=assembly.pop("object_maps"),
                 progress_callback=lambda completed, total: _progress(
                     progress_callback,
@@ -2688,16 +2711,22 @@ def emit_library(
         from .sr_engine_lowering import lowering_contract
         for key in INTRINSIC_COUNT_KEYS:
             engine_counts.setdefault(key, 0)
-        changed = [record for record in map_records if 'engine_lowering' in record]
+        changed, changed_pcs, changed_functions, changed_rules = 0, set(), set(), Counter()
+        for record in map_records:
+            if 'engine_lowering' in record:
+                changed += 1
+                changed_pcs.add(record['rva'])
+                changed_functions.add(record['function'])
+                for rule in record['engine_lowering']['rules']:
+                    changed_rules[rule] += 1
         summary['engine_lowering'] = {
             'version': engine_lowering_version,
             'qualification': 'REQUIRED',
             'contract': lowering_contract(engine_lowering_version),
-            'changed_pc_copies': len(changed),
-            'unique_changed_pcs': len({record['rva'] for record in changed}),
-            'functions': len({record['function'] for record in changed}),
-            'rules': dict(sorted(Counter(rule for record in changed
-                for rule in record['engine_lowering']['rules']).items())),
+            'changed_pc_copies': changed,
+            'unique_changed_pcs': len(changed_pcs),
+            'functions': len(changed_functions),
+            'rules': dict(sorted(changed_rules.items())),
             'counts': dict(sorted(engine_counts.items())),
         }
     summary["entries"] = dict(sorted(summary["entries"].items()))
@@ -2948,42 +2977,66 @@ def _attach_host_ranges(
     if progress_callback is not None:
         progress_callback(0, len(by_symbol))
     for completed, (symbol, items) in enumerate(by_symbol.items(), 1):
-        bound = object_maps.get(symbol) if object_maps is not None else None
-        data, text_size, region_symbols = bound if bound is not None else emission_object_map(
-            function_dir / f"{symbol}.o")
-        if len(data) != 20 * len(items):
-            raise ToolchainError(f"SR_EMIT_MAP: {symbol}.o map size differs")
-        for (guest, _isa, _size, _reserved, start, end, _template), record in zip(
-            struct.iter_unpack("<IBBHIII", data), items, strict=True,
-        ):
-            if guest != record["guest_pc"]:
-                raise ToolchainError(f"SR_EMIT_MAP: {symbol}.o map order differs")
-            record["host_start"] = start
-            record["host_end"] = end
-            if 'engine_region' in record:
-                region = record['engine_region']
-                if 'guard_symbol' in region:
-                    guard = region_symbols.get(region.pop('guard_symbol'))
-                    if guard != start or end - start < 4:
-                        raise ToolchainError(f'SR_EMIT_MAP: {symbol}.o has invalid region guard')
-                    region['guard_offset'] = guard - start
-                cold = region_symbols.get(region.pop('cold_symbol'))
-                outlined = region.get('outlined') is True
-                cold_end = (region_symbols.get(region.pop('cold_end_symbol')) if outlined else None)
-                if (cold is None or (not outlined and not record['host_start'] <= cold < record['host_end'])
-                        or (outlined and (cold_end is None or not record['host_end'] <= cold < cold_end <= text_size))):
-                    raise ToolchainError(f'SR_EMIT_MAP: {symbol}.o has invalid cold entry')
-                region['cold_offset'] = cold - record['host_start']
-                if outlined:
-                    region['cold_end_offset'] = cold_end-record['host_start']
-                if 'observation_symbol' in region:
-                    observed = region_symbols.get(region.pop('observation_symbol'))
-                    if (observed is None or not record['host_start'] < observed <
-                            (record['host_end'] if outlined else cold)):
-                        raise ToolchainError(f'SR_EMIT_MAP: invalid SIMD observation point in {symbol}')
-                    region['observation_offset'] = observed - record['host_start']
+        _bind_object_map(function_dir, symbol, items, object_maps)
         if progress_callback is not None:
             progress_callback(completed, len(by_symbol))
+
+
+def _attach_owner_host_ranges(
+    function_dir: Path,
+    owners: Sequence[OwnerRecords],
+    *,
+    object_maps=None,
+    progress_callback: Callable[[int, int], object] | None = None,
+) -> None:
+    """``_attach_host_ranges`` for compact owners, one materialized owner at a time."""
+    owners = [owner for owner in owners if len(owner)]
+    if progress_callback is not None:
+        progress_callback(0, len(owners))
+    for completed, owner in enumerate(owners, 1):
+        rows = list(owner)
+        _bind_object_map(function_dir, owner.symbol, rows, object_maps)
+        owner.bind_host(rows)
+        if progress_callback is not None:
+            progress_callback(completed, len(owners))
+
+
+def _bind_object_map(function_dir: Path, symbol: str, items: Sequence[dict[str, Any]],
+                     object_maps) -> None:
+    bound = object_maps.get(symbol) if object_maps is not None else None
+    data, text_size, region_symbols = bound if bound is not None else emission_object_map(
+        function_dir / f"{symbol}.o")
+    if len(data) != 20 * len(items):
+        raise ToolchainError(f"SR_EMIT_MAP: {symbol}.o map size differs")
+    for (guest, _isa, _size, _reserved, start, end, _template), record in zip(
+        struct.iter_unpack("<IBBHIII", data), items, strict=True,
+    ):
+        if guest != record["guest_pc"]:
+            raise ToolchainError(f"SR_EMIT_MAP: {symbol}.o map order differs")
+        record["host_start"] = start
+        record["host_end"] = end
+        if 'engine_region' in record:
+            region = record['engine_region']
+            if 'guard_symbol' in region:
+                guard = region_symbols.get(region.pop('guard_symbol'))
+                if guard != start or end - start < 4:
+                    raise ToolchainError(f'SR_EMIT_MAP: {symbol}.o has invalid region guard')
+                region['guard_offset'] = guard - start
+            cold = region_symbols.get(region.pop('cold_symbol'))
+            outlined = region.get('outlined') is True
+            cold_end = (region_symbols.get(region.pop('cold_end_symbol')) if outlined else None)
+            if (cold is None or (not outlined and not record['host_start'] <= cold < record['host_end'])
+                    or (outlined and (cold_end is None or not record['host_end'] <= cold < cold_end <= text_size))):
+                raise ToolchainError(f'SR_EMIT_MAP: {symbol}.o has invalid cold entry')
+            region['cold_offset'] = cold - record['host_start']
+            if outlined:
+                region['cold_end_offset'] = cold_end-record['host_start']
+            if 'observation_symbol' in region:
+                observed = region_symbols.get(region.pop('observation_symbol'))
+                if (observed is None or not record['host_start'] < observed <
+                        (record['host_end'] if outlined else cold)):
+                    raise ToolchainError(f'SR_EMIT_MAP: invalid SIMD observation point in {symbol}')
+                region['observation_offset'] = observed - record['host_start']
 
 
 def _write_jsonl_gz(path: Path, records: Iterable[Mapping[str, Any]]) -> None:

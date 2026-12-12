@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import pickle
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -284,7 +286,7 @@ ret
             prepared = _emit_parallel(resolver, census, registry, contract,
                                       options={}, linter=linter, workers=2, progress=lambda *_: None)
         self.assertEqual([item.text for item in prepared], [item.text for item in baseline])
-        self.assertEqual([item.records for item in prepared], [item.records for item in baseline])
+        self.assertEqual([list(item.records) for item in prepared], [item.records for item in baseline])
 
     def test_prepared_decode_reuses_shared_copies_and_rejections(self):
         def pc(rva, encoding):
@@ -311,10 +313,31 @@ ret
                 self.assertEqual(item.text, "")
                 self.assertEqual((directory / f"{item.symbol}.s").read_text(), expected.text)
                 self.assertEqual(item.imports, (f"sr_thunk_{function.ordinal % 3}", "sr_thunk_x"))
-                self.assertEqual(item.records, expected.records)
+                self.assertEqual(list(item.records), expected.records)
             # Equal values are one object across chunks.
             self.assertIs(items[0].records[0]["peephole"], items[-1].records[2]["peephole"])
             self.assertIs(items[0].records[0]["template_hash"], items[-1].records[0]["template_hash"])
+
+    def test_recycled_workers_emit_identical_items(self):
+        class PidEmitter(_StubEmitter):
+            def emit(self):
+                item = super().emit()
+                item.engine_counts = {"pid": os.getpid()}
+                return item
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(sr_function, "_FunctionEmitter", PidEmitter), \
+                patch.object(sr_function, "_EMISSION_WORKER_TASKS", 1):
+            directory = Path(tmp)
+            resolver = _resolver(40)
+            chunks = sr_function._function_chunks(resolver.functions, 3)
+            items = _emit_parallel(resolver, {}, None, None, options={}, linter=None, workers=3,
+                                   progress=lambda *args: None, function_dir=directory)
+            self.assertEqual(len({item.engine_counts["pid"] for item in items}), len(chunks))
+            for function, item in zip(resolver.functions, items, strict=True):
+                expected = _StubEmitter(None, function).emit()
+                self.assertEqual((directory / f"{item.symbol}.s").read_text(), expected.text)
+                self.assertEqual(list(item.records), expected.records)
 
     def test_without_directory_text_is_returned(self):
         with patch.object(sr_function, "_FunctionEmitter", _StubEmitter):
@@ -338,6 +361,52 @@ class ShareRecordValuesTests(unittest.TestCase):
         self.assertIsNot(copies[1]["a"], copies[2]["a"])
         self.assertIs(type(copies[2]["a"]["x"]), float)
         self.assertIs(copies[6]["b"], copies[7]["b"])
+
+
+class CompactMapRecordTests(unittest.TestCase):
+    @staticmethod
+    def rows():
+        region = {"cold_symbol": "cold", "outlined": False}
+        return [{"guest_pc": 0x1000, "rva": 0x1000, "peephole": {"rules": []}, "transfer": "next"},
+                {"guest_pc": 0x1004, "rva": 0x1004, "engine_region": region, "nzcv_live": 3},
+                # Preserved baseline rows already carry the bound fields.
+                {"symbol": "old", "guest_pc": 0x1008, "host_start": 9, "host_end": 9, "rva": 0x1008}]
+
+    def test_rows_round_trip_with_key_order_and_shared_values(self):
+        rows, schemas = self.rows(), {}
+        owner = sr_function.OwnerRecords(rows, schemas)
+        self.assertEqual([list(row.items()) for row in owner], [list(row.items()) for row in rows])
+        self.assertIs(owner[1]["engine_region"], rows[1]["engine_region"])
+        self.assertEqual((len(owner), owner[-1], owner[0]), (3, rows[2], rows[0]))
+        self.assertIs(sr_function.OwnerRecords(self.rows()[:1], schemas)._schemas[0], owner._schemas[0])
+
+    def test_bound_fields_match_in_place_assignment(self):
+        expected = self.rows()
+        owner = sr_function.OwnerRecords(self.rows(), {})
+        owner.symbol = "sr_f"
+        for index, row in enumerate(expected):
+            row["symbol"] = "sr_f"
+            row["host_start"], row["host_end"] = 4 * index, 4 * index + 4
+        owner.bind_host(expected)
+        self.assertEqual([list(row.items()) for row in owner], [list(row.items()) for row in expected])
+        with self.assertRaises(ValueError):
+            owner.bind_host(expected[:2])
+        library = sr_function.MapRecords([owner, sr_function.OwnerRecords(self.rows()[:1], {})])
+        self.assertEqual((len(library), len(list(library))), (4, 4))
+
+    def test_owner_host_binding_equals_record_binding(self):
+        data = b"".join(struct.pack("<IBBHIII", row["guest_pc"], 0, 0, 0, 8 * index, 8 * index + 8, 0)
+                        for index, row in enumerate(self.rows()))
+        maps = {"sr_f": (data, 64, {"cold": 12})}
+        plain = self.rows()
+        for row in plain:
+            row["symbol"] = "sr_f"
+        sr_function._attach_host_ranges(Path("/unused"), plain, object_maps=maps)
+        owner = sr_function.OwnerRecords(self.rows(), {})
+        owner.symbol = "sr_f"
+        sr_function._attach_owner_host_ranges(Path("/unused"), [owner], object_maps=maps)
+        self.assertEqual([list(row.items()) for row in owner], [list(row.items()) for row in plain])
+        self.assertEqual(owner[1]["engine_region"], {"outlined": False, "cold_offset": 4})
 
 
 class RuntimeOwnerPreservationTests(unittest.TestCase):

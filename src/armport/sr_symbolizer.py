@@ -94,8 +94,9 @@ def build_function_table(
     """
 
     primary = _entry_by_function(entries)
-    grouped: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
-    symbols: dict[str, str] = {}
+    # Per function: host start/end bounds, symbol, outlined rows and declared
+    # entries. Other rows are not retained, so a streamed map stays streamed.
+    grouped: dict[str, list[Any]] = {}
     for record in records:
         function = str(record.get("function", ""))
         symbol = str(record.get("symbol", ""))
@@ -105,29 +106,28 @@ def build_function_table(
         end = _positive_int(record.get("host_end"), "host_end")
         if end <= start:
             raise InputError(f"SR_C7_MAP: empty instruction range in {function}")
-        grouped[function].append(record)
-        old_symbol = symbols.setdefault(function, symbol)
-        if old_symbol != symbol:
+        group = grouped.get(function)
+        if group is None:
+            group = grouped[function] = [start, end, symbol, [], []]
+        elif group[2] != symbol:
             raise InputError(f"SR_C7_MAP: function has multiple symbols: {function}")
+        group[0], group[1] = min(group[0], start), max(group[1], end)
+        if record.get('engine_region', {}).get('outlined'):
+            group[3].append(record)
+        if record.get("function_entry") is not None:
+            group[4].append(record["function_entry"])
 
     table: list[FunctionRange] = []
-    for function, items in grouped.items():
-        start = min(int(item["host_start"]) for item in items)
-        end = max(int(item["host_end"]) for item in items)
+    for function, (start, end, symbol, outlined, function_entries) in grouped.items():
         from .sr_engine_observation import cold_extent
-        end = max([end]+[cold_extent(item)[1] for item in items
-                         if item.get('engine_region',{}).get('outlined')])
+        end = max([end]+[cold_extent(item)[1] for item in outlined])
         guest_entry = primary.get(function)
         if guest_entry is None:
-            values = {
-                _positive_int(item.get("function_entry"), "function_entry")
-                for item in items
-                if item.get("function_entry") is not None
-            }
+            values = {_positive_int(value, "function_entry") for value in function_entries}
             if len(values) != 1:
                 raise InputError(f"SR_C7_MAP: no unique primary entry for {function}")
             guest_entry = values.pop()
-        table.append(FunctionRange(start, end, guest_entry, function, symbols[function]))
+        table.append(FunctionRange(start, end, guest_entry, function, symbol))
 
     table.sort(key=lambda item: (item.host_start, item.host_end, item.guest_entry))
     if validate_nonoverlap:
