@@ -338,6 +338,9 @@
     },
     {
       "id": "emit",
+      "resources": [
+        "memory:heavy"
+      ],
       "title": "Standalone emission",
       "group": "construction",
       "family": "translation",
@@ -394,6 +397,9 @@
     },
     {
       "id": "b2",
+      "resources": [
+        "memory:heavy"
+      ],
       "each": "LIBRARIES",
       "title": "B2 structural {item.name} (pre-A9)",
       "group": "construction",
@@ -892,6 +898,9 @@
     },
     {
       "id": "b2-s",
+      "resources": [
+        "memory:heavy"
+      ],
       "each": "LIBRARIES",
       "title": "B2 S-tier {item.name}",
       "group": "publication",
@@ -1247,6 +1256,9 @@
     },
     {
       "id": "opt-construct",
+      "resources": [
+        "memory:heavy"
+      ],
       "title": "Opt-in first emission",
       "group": "optimization",
       "family": "sr-opt-qualification",
@@ -1344,6 +1356,9 @@
     },
     {
       "id": "opt-determinism",
+      "resources": [
+        "memory:heavy"
+      ],
       "title": "Opt-in determinism and size",
       "group": "optimization",
       "family": "sr-opt-determinism",
@@ -1448,6 +1463,9 @@
     },
     {
       "id": "opt-b2",
+      "resources": [
+        "memory:heavy"
+      ],
       "each": "LIBRARIES",
       "title": "Opt B2 structural {item.name}",
       "group": "optimization",
