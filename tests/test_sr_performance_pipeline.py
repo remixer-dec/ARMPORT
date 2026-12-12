@@ -10,6 +10,7 @@ from unittest import mock
 from unittest.mock import patch
 
 from armport.errors import InputError
+from tests.sr_filesystem import ample_disk
 from tools.sr_performance_pipeline import prepare
 
 
@@ -137,7 +138,8 @@ class PerformancePipelineTests(unittest.TestCase):
             failing.pid = 123
             failing.poll.return_value = 7
             with patch('sys.argv',['pipeline','--run-prepared','--output',str(output)]), \
-                    patch('armport.sr_pipeline.subprocess.Popen', return_value=failing) as launch:
+                    patch('armport.sr_pipeline.subprocess.Popen', return_value=failing) as launch, \
+                    patch('armport.sr_pipeline.shutil.disk_usage', ample_disk):
                 self.assertEqual(main(),7)
             self.assertEqual(launch.call_count,1)
             self.assertEqual((output/'construction-config.json').read_bytes(),before)

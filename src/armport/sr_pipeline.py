@@ -58,6 +58,11 @@ _LOG_TAIL_BYTES = 16384
 _WAIT_SECONDS = 15
 _STORAGE_SECONDS = 3 * 3600  # Hashing a large frozen history is slow on the host mount.
 _TEMP_MIN_BYTES = 16 * 1024 * 1024
+# One emission writes ~1.4 GiB of run tree and the supervisor must still save
+# state.json afterwards. Below this free space on the runs-root filesystem,
+# ready stages are held instead of launched; running stages finish normally.
+# A pipeline or graph may set "min_free_gib" (0 disables the floor).
+_RUNS_MIN_FREE_GIB = 2
 
 
 class SupervisorBusy(InputError):
@@ -288,6 +293,12 @@ class Pipeline:
         )
         if type(self.cpu_budget) is not int or self.cpu_budget < 1:
             raise InputError("SR_PIPELINE: cpu_budget must be a positive integer")
+        min_free_gib = self.definition.get(
+            "min_free_gib", graph.get("min_free_gib", _RUNS_MIN_FREE_GIB)
+        )
+        if type(min_free_gib) is not int or min_free_gib < 0:
+            raise InputError("SR_PIPELINE: min_free_gib must be a non-negative integer")
+        self.min_free_bytes = min_free_gib * 1024**3
         variables = {**graph.get("vars", {}), **self.definition.get("vars", {})}
         if not all(_ID.fullmatch(k) and k not in _BUILTIN for k in variables):
             raise InputError("SR_PIPELINE: invalid variable name")
@@ -1290,6 +1301,20 @@ def _child_environment(pipeline: Pipeline) -> dict[str, str]:
     return environment
 
 
+def _low_disk_reason(pipeline: Pipeline) -> str | None:
+    """Hold reason when the runs-root filesystem is below the free-space floor."""
+    root = pipeline.runs_root
+    while not root.exists() and root != root.parent:
+        root = root.parent
+    free = shutil.disk_usage(root).free
+    if free >= pipeline.min_free_bytes:
+        return None
+    return (
+        f"SR_PIPELINE_DISK_LOW: {free // 2**20} MiB free for runs, "
+        f"{pipeline.min_free_bytes // 2**20} MiB required"
+    )
+
+
 def _check_temporary_directory(path: Path) -> None:
     if not path.is_absolute():
         raise InputError("SR_PIPELINE: TMPDIR must be absolute")
@@ -1756,6 +1781,7 @@ def _schedule_stages(pipeline, state, allowed, through, reporter, stopping, acti
         budget = pipeline.cpu_budget - sum(
             item.stage["cpu"] for item in active.values()
         )
+        low_disk = _low_disk_reason(pipeline)
         for stage in pipeline.ready_stages(state, allowed):
             if stopping.requested:
                 break
@@ -1767,6 +1793,9 @@ def _schedule_stages(pipeline, state, allowed, through, reporter, stopping, acti
                     imported = True
                 else:
                     waiting[sid] = "waiting for upstream supervisor"
+                continue
+            if low_disk:
+                held[sid] = low_disk
                 continue
             if stage["cpu"] > budget:
                 waiting[sid] = "waiting for CPU budget"

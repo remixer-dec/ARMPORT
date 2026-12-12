@@ -1,3 +1,10 @@
+# Pipeline free-space floor for the runs filesystem — 2026-12-12
+
+- The supervisor launched link-kit, native, android and package while `/workspace` was already below opt-construct's own 2 GiB reserve, and then died on ENOSPC saving `state.json`. Storage consolidation only runs on a clean supervisor exit, so a duplicate 1.4 GiB emission tree had stayed unlinked.
+- `sr_pipeline` now holds ready stages instead of launching them when the runs-root filesystem has less free space than `min_free_gib` (pipeline or graph; default 2, 0 disables). The hold uses reason `SR_PIPELINE_DISK_LOW`; it reserves no run directory, uses no attempt, and lets running stages finish. Because a held exit is a clean exit, the existing consolidation still runs.
+- TMPDIR stays `/tmp`. The workspace mount rejects the multiprocessing socket chmod, and `/tmp` did not grow during the incident.
+- Tests in `tests/test_sr_pipeline.py`: `test_low_free_space_holds_ready_stages_before_reserving_a_run` (one byte below the floor), `test_free_space_exactly_at_the_floor_launches_stages` (near miss) and `test_free_space_floor_rejects_invalid_values`. Fixtures set `min_free_gib: 0`, and the in-process supervisor test in `test_sr_performance_pipeline` patches `ample_disk`, so host free space is not under test there.
+
 # Emit stage memory: recycled emitters and compact map records — 2026-12-12
 
 - EMIT_WORKERS=4 was OOM-killed during UE3 emission. Long-lived `fork` emitters copied every inherited parent page they touched (at 2 workers: ~1.8 GB private each by the end, flat RSS), on top of the parent's growing map records. `_emit_parallel` now recycles workers after `_EMISSION_WORKER_TASKS = 8` chunks and freezes GC in each child. Output is merged by ordinal, so it doesn't depend on which process emitted a chunk. Python 3.14 warns about forking from Pool's handler thread; the child only uses the queues' process-shared semaphores.

@@ -7,11 +7,12 @@ import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from armport.errors import InputError
 from armport.sr_pipeline import (
-    Pipeline, adopt, approve, frozen_run_directories, reserve_run_directory, restart, snapshot, start,
+    _RUNS_MIN_FREE_GIB, Pipeline, adopt, approve, frozen_run_directories, reserve_run_directory, restart, snapshot, start,
     stop, supervise,
 )
 
@@ -49,7 +50,8 @@ class SrPipelineTests(unittest.TestCase):
         directory.mkdir(parents=True)
         (directory / "pipeline.json").write_text(json.dumps({
             "schema": "sr_pipeline_v1", "id": name, "repo": str(self.root),
-            "runs_root": str(self.runs), "vars": variables or {}, "stages": stages}))
+            "runs_root": str(self.runs), "vars": variables or {}, "stages": stages,
+            "min_free_gib": 0}))  # Host free space is not under test here.
         return directory
 
     def test_reservation_counts_every_existing_version_of_the_family(self) -> None:
@@ -441,7 +443,8 @@ class SrPipelineTests(unittest.TestCase):
         directory.mkdir(parents=True)
         (directory / "pipeline.json").write_text(json.dumps({
             "schema": "sr_pipeline_v1", "id": name, "repo": str(self.root), "graph": str(graph),
-            "runs_root": str(self.runs), "vars": variables or {}, **product}))
+            "runs_root": str(self.runs), "vars": variables or {}, "min_free_gib": 0,
+            **product}))
         return directory
 
     def test_shared_graph_expands_libraries_and_argument_groups(self) -> None:
@@ -556,6 +559,43 @@ class SrPipelineTests(unittest.TestCase):
             socket_class.return_value.__enter__.return_value.bind.side_effect = OSError("bind rejected")
             self.assertEqual(supervise(pipeline, progress=False), "failed")
         self.assertIn("TMPDIR cannot host Unix sockets", snapshot(pipeline)["stages"][0]["gate"]["detail"])
+
+    def default_floor(self, pipeline: Path) -> int:
+        definition = json.loads((pipeline / "pipeline.json").read_text())
+        del definition["min_free_gib"]
+        (pipeline / "pipeline.json").write_text(json.dumps(definition))
+        self.assertEqual(_RUNS_MIN_FREE_GIB, 2)
+        return Pipeline(pipeline).min_free_bytes
+
+    def test_low_free_space_holds_ready_stages_before_reserving_a_run(self) -> None:
+        pipeline = self.make([stage("emit"), stage("b2", after=["emit"])])
+        floor = self.default_floor(pipeline)
+        low = SimpleNamespace(free=floor - 1)
+        with patch("armport.sr_pipeline.shutil.disk_usage", return_value=low):
+            self.assertEqual(supervise(pipeline, progress=False), "held")
+        document = snapshot(pipeline)
+        self.assertEqual(document["stages"][0]["status"], "held")
+        self.assertIn("SR_PIPELINE_DISK_LOW", document["stop_reason"])
+        self.assertFalse(self.runs.exists() and any(self.runs.iterdir()))
+        with patch("armport.sr_pipeline.shutil.disk_usage", return_value=SimpleNamespace(free=floor)):
+            self.assertEqual(supervise(pipeline, progress=False), "complete")  # Space freed.
+
+    def test_free_space_exactly_at_the_floor_launches_stages(self) -> None:
+        pipeline = self.make([stage("emit")])
+        at_floor = SimpleNamespace(free=self.default_floor(pipeline))
+        with patch("armport.sr_pipeline.shutil.disk_usage", return_value=at_floor):
+            self.assertEqual(supervise(pipeline, progress=False), "complete")
+        self.assertEqual(snapshot(pipeline)["stages"][0]["status"], "passed")
+
+    def test_free_space_floor_rejects_invalid_values(self) -> None:
+        pipeline = self.make([stage("emit")])
+        definition = json.loads((pipeline / "pipeline.json").read_text())
+        for value in (-1, 1.5, "2", True):
+            with self.subTest(value=value):
+                definition["min_free_gib"] = value
+                (pipeline / "pipeline.json").write_text(json.dumps(definition))
+                with self.assertRaisesRegex(InputError, "min_free_gib"):
+                    Pipeline(pipeline)
 
     def test_hold_waits_for_another_pipeline_and_stops_if_it_failed(self) -> None:
         first = self.make([stage("x", decision="STOP")], name="first")
