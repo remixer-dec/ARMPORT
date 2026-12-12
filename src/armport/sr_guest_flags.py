@@ -28,10 +28,12 @@ its PC. The masks below use the CPSR order: N=8, Z=4, C=2, V=1.
 """
 from __future__ import annotations
 
+import gc
 import heapq
 import multiprocessing
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 
 from .sr_decode import Imm, Reg, Shifted, SysReg, UnsupportedEncoding
@@ -232,6 +234,30 @@ def _balanced_chunks(functions_by_ordinal, ordinals, workers, chunks_per_worker=
         chunks[index].append(ordinal)
         heapq.heappush(heap, (weight + max(1, len(functions_by_ordinal[ordinal].pcs)), index))
     return [sorted(chunk) for chunk in chunks if chunk]
+
+
+@contextmanager
+def _inherited_state_pool(workers, initializer, initargs):
+    """Fork workers that inherit the library state copy-on-write.
+
+    The default forkserver context pickles ``initargs`` into every worker. For
+    the game image the parent peaked at 8.8 GB while pickling and each worker
+    unpickled a 6.8 GB resolver/graph copy, so two workers exceeded a 16 GiB
+    cgroup. Freezing keeps the workers' collector off the inherited heap.
+    """
+    gc.freeze()
+    try:
+        executor = ProcessPoolExecutor(
+            max_workers=workers, mp_context=multiprocessing.get_context('fork'),
+            initializer=initializer, initargs=initargs)
+        try:
+            yield executor
+        except BaseException:
+            executor.shutdown(wait=True, cancel_futures=True)
+            raise
+        executor.shutdown(wait=True)
+    finally:
+        gc.unfreeze()
 
 
 def _bounded_chunk_results(executor, worker, chunks, *, max_pending):
@@ -732,13 +758,9 @@ def decode_library(functions, resolver, *, workers=1, progress=None):
 
     chunks = _balanced_chunks(by_ordinal, ordinals, workers)
     active_workers = min(workers, len(chunks))
-    executor = None
     decoded = {}
-    try:
-        executor = ProcessPoolExecutor(
-            max_workers=active_workers, mp_context=multiprocessing.get_context(),
-            initializer=_init_flag_decode_worker,
-            initargs=(by_ordinal, resolver.library.image_base))
+    with _inherited_state_pool(active_workers, _init_flag_decode_worker,
+                               (by_ordinal, resolver.library.image_base)) as executor:
         for _chunk_id, rows in _bounded_chunk_results(
                 executor, _decode_flag_chunk, chunks,
                 max_pending=max(2, active_workers * 2)):
@@ -748,15 +770,9 @@ def decode_library(functions, resolver, *, workers=1, progress=None):
                 decoded[ordinal] = instructions
             if progress is not None:
                 progress(len(decoded), len(ordinals), active_workers, active_workers)
-        executor.shutdown(wait=True)
-        executor = None
-        if set(decoded) != set(ordinals):
-            raise ValueError('guest flag decode returned an incomplete ordinal set')
-        return {ordinal: decoded[ordinal] for ordinal in ordinals}
-    except BaseException:
-        if executor is not None:
-            executor.shutdown(wait=True, cancel_futures=True)
-        raise
+    if set(decoded) != set(ordinals):
+        raise ValueError('guest flag decode returned an incomplete ordinal set')
+    return {ordinal: decoded[ordinal] for ordinal in ordinals}
 
 
 def _initial_flag_summaries(functions, resolver, flag_helpers, boundary):
@@ -963,13 +979,13 @@ def library_flag_liveness(functions, resolver, *, local_subroutines_of=lambda f:
         for ordinal in ordinals
     }
 
-    context = multiprocessing.get_context()
     entry_indexes = {rva: index for index, rva in enumerate(sorted({
         rva for function in functions for rva, _mode, _kind in function.entries
     } | {rva for rows in resolver.extra_entries.values() for rva in rows}))}
     return_indexes = {ordinal: index for index, ordinal in enumerate(ordinals)}
-    entry_values = context.RawArray('B', max(1, len(entry_indexes)))
-    return_values = context.RawArray('B', max(1, len(return_indexes)))
+    # Shared mappings survive fork: workers read each wave's published masks.
+    entry_values = multiprocessing.RawArray('B', max(1, len(entry_indexes)))
+    return_values = multiprocessing.RawArray('B', max(1, len(return_indexes)))
     for rva, mask in summaries.entry_live.items():
         entry_values[entry_indexes[rva]] = mask
     for ordinal, mask in summaries.return_live.items():
@@ -979,16 +995,13 @@ def library_flag_liveness(functions, resolver, *, local_subroutines_of=lambda f:
         _SharedMaskView(return_indexes, return_values))
 
     active_workers = min(workers, len(ordinals)) if ordinals else 1
-    executor = None
     results = {}
     dirty = set(ordinals)
     analyses = 0
-    try:
-        if workers > 1 and len(ordinals) > 1:
-            executor = ProcessPoolExecutor(
-                max_workers=active_workers, mp_context=context,
-                initializer=_init_flag_analysis_worker,
-                initargs=(by_ordinal, resolver, worker_summaries, boundary, prepared))
+    pool = (_inherited_state_pool(active_workers, _init_flag_analysis_worker,
+                                  (by_ordinal, resolver, worker_summaries, boundary, prepared))
+            if workers > 1 and len(ordinals) > 1 else nullcontext())
+    with pool as executor:
         while dirty:
             wave = sorted(dirty)
             # Tail-call return propagation belongs to this immutable snapshot,
@@ -1036,16 +1049,9 @@ def library_flag_liveness(functions, resolver, *, local_subroutines_of=lambda f:
             if progress is not None:
                 progress(len(results), len(functions))
 
-        if executor is not None:
-            executor.shutdown(wait=True)
-            executor = None
-        if set(results) != set(ordinals):
-            raise ValueError('guest flag analysis returned an incomplete ordinal set')
-        return summaries, {ordinal: results[ordinal] for ordinal in ordinals}, analyses
-    except BaseException:
-        if executor is not None:
-            executor.shutdown(wait=True, cancel_futures=True)
-        raise
+    if set(results) != set(ordinals):
+        raise ValueError('guest flag analysis returned an incomplete ordinal set')
+    return summaries, {ordinal: results[ordinal] for ordinal in ordinals}, analyses
 
 
 _PURE_SETTERS = frozenset({'cmp', 'cmn', 'tst', 'teq'})
@@ -1145,15 +1151,11 @@ def boundary_review(functions, resolver, summaries, *, decoded, local_subroutine
 
     chunks = _balanced_chunks(by_ordinal, ordinals, workers)
     active_workers = min(workers, len(chunks))
-    executor = None
     findings_by_ordinal = {}
     completed = 0
-    try:
-        executor = ProcessPoolExecutor(
-            max_workers=active_workers, mp_context=multiprocessing.get_context(),
-            initializer=_init_flag_boundary_worker,
-            initargs=(by_ordinal, resolver, summaries, decoded,
-                      prepared, boundary))
+    with _inherited_state_pool(active_workers, _init_flag_boundary_worker,
+                               (by_ordinal, resolver, summaries, decoded,
+                                prepared, boundary)) as executor:
         for _chunk_id, rows in _bounded_chunk_results(
                 executor, _review_flag_chunk, chunks,
                 max_pending=max(2, active_workers * 2)):
@@ -1164,12 +1166,6 @@ def boundary_review(functions, resolver, summaries, *, decoded, local_subroutine
                 completed += 1
             if progress is not None:
                 progress(completed, len(ordinals), active_workers, active_workers)
-        executor.shutdown(wait=True)
-        executor = None
-        if set(findings_by_ordinal) != set(ordinals):
-            raise ValueError('guest flag review returned an incomplete ordinal set')
-        return [finding for ordinal in ordinals for finding in findings_by_ordinal[ordinal]]
-    except BaseException:
-        if executor is not None:
-            executor.shutdown(wait=True, cancel_futures=True)
-        raise
+    if set(findings_by_ordinal) != set(ordinals):
+        raise ValueError('guest flag review returned an incomplete ordinal set')
+    return [finding for ordinal in ordinals for finding in findings_by_ordinal[ordinal]]

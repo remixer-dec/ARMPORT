@@ -427,6 +427,49 @@ class FlagBoundary(unittest.TestCase):
                              **options)
 
 
+class FlagWorkers(unittest.TestCase):
+    """Library flag pools inherit their state; nothing is pickled into workers."""
+
+    def library(self):
+        # The resolver's ``guest`` lambda cannot be pickled, so these pools
+        # only work when workers inherit the library state by fork.
+        code = assemble_arm(['tst r0, #1', 'blx r3', 'adc r1, r1, #0', 'bx lr'])
+        first, resolver = function_of(code, returns={START+12})
+        second = SimpleNamespace(**{**vars(first), 'ordinal': 1, 'function_id': 'f1',
+            'pcs': [SimpleNamespace(**{**vars(pc), 'rva': pc.rva+0x100}) for pc in first.pcs],
+            'entries': [(START+0x100, 'arm', 'entry')], 'returns': {START+0x10c}})
+        return [first, second], resolver
+
+    def test_parallel_pools_match_serial_results_on_inherited_state(self):
+        import gc
+        from armport.sr_guest_flags import boundary_review, decode_library, library_flag_liveness
+        functions, resolver = self.library()
+        runs = {}
+        for workers in (1, 2):
+            decoded = decode_library(functions, resolver, workers=workers)
+            summaries, flags, rounds = library_flag_liveness(
+                functions, resolver, decoded=decoded, workers=workers)
+            findings = boundary_review(functions, resolver, summaries, decoded=decoded,
+                                       workers=workers)
+            runs[workers] = (summaries, flags, rounds, findings)
+        self.assertEqual(runs[2], runs[1])
+        self.assertEqual(len(runs[2][3]), 2)
+        self.assertEqual(gc.get_freeze_count(), 0)
+
+    def test_worker_failure_propagates_and_releases_the_inherited_heap(self):
+        import gc
+        from armport.sr_guest_flags import (boundary_review, decode_library,
+                                            prepare_library_flag_analysis)
+        functions, resolver = self.library()
+        decoded = decode_library(functions, resolver)
+        prepared = prepare_library_flag_analysis(functions, resolver, decoded)
+        # Near miss: a decoded set missing one ordinal fails in the worker.
+        with self.assertRaises(KeyError):
+            boundary_review(functions, resolver, FlagSummaries(), decoded={0: decoded[0]},
+                            workers=2, prepared_analysis=prepared)
+        self.assertEqual(gc.get_freeze_count(), 0)
+
+
 class FpStatusProduct(unittest.TestCase):
     """T2 holds per thread, so every translated library must be PROVED."""
 

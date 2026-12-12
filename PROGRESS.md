@@ -1,3 +1,9 @@
+# Guest flag pools inherit library state by fork — 2026-12-12
+
+- opt-construct (UE3 emission-1) was OOM-killed in `guest NZCV liveness`. The three `sr_guest_flags` pools (decode, liveness, boundary review) used Python 3.14's default forkserver context, which pickles the initializer arguments (functions, resolver, prepared graphs) into every worker. Measured at 2 workers: the parent rose from 3.4 to 8.8 GB while pickling, and the first worker alone reached 6.8 GB before the second started (cgroup 14.6 GB). The pools only run when the cached flag result misses, so the bug surfaced after the `sr_function.py` binding change.
+- `_inherited_state_pool` forks workers that inherit that state copy-on-write, with GC frozen while the pool lives (same pattern as discovery and emission). Shared `RawArray` summaries survive fork. Same bounded reproduction after the fix: liveness parent 3.6 GB RSS, workers 1.45 GB PSS each, cgroup peak 7.7 GB; boundary review peak 9.8 GB; emission (first 240 s) peak 7.9 GB. Results and worker counts are unchanged.
+- Tests in `tests/test_sr_guest_optimizations.py` (`FlagWorkers`): parallel decode/liveness/review equal the serial results with an unpicklable resolver (fails on the old code with `PicklingError`). The near miss is an incomplete decoded set: the worker's `KeyError` propagates and GC is unfrozen.
+
 # Pipeline free-space floor for the runs filesystem — 2026-12-12
 
 - The supervisor launched link-kit, native, android and package while `/workspace` was already below opt-construct's own 2 GiB reserve, and then died on ENOSPC saving `state.json`. Storage consolidation only runs on a clean supervisor exit, so a duplicate 1.4 GiB emission tree had stayed unlinked.
