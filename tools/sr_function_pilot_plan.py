@@ -295,6 +295,10 @@ def main() -> int:
         selected.update((key,members[key]) for key in required)
         pilot = tuple(sorted(selected.values(), key=lambda c:(c.library,c.entry,c.function_id)))
     promotion = pilot_promotion_report(pilot, cohort)
+    if sampling is not None:
+        # Inside the promotion record, the standard plan identity binds it.
+        sampling['selected_functions'] = len(pilot)
+        promotion['sampling'] = sampling
     if affected is not None:
         promotion['affected_functions'] = affected
     if deferral is not None:
@@ -332,10 +336,7 @@ def main() -> int:
         "artifact_identity": stable_digest({"pilot": records, "cohort": promotion}),
     }
     if sampling is not None:
-        sampling['selected_functions'] = len(pilot)
         summary['sampling'] = sampling
-        summary['artifact_identity'] = stable_digest(
-            {"pilot": records, "cohort": promotion, "sampling": sampling})
     args.output_dir.mkdir(parents=True, exist_ok=True)
     write_jsonl(args.output_dir / "pilot-functions.jsonl", records)
     write_json(args.output_dir / "pilot-summary.json", summary)

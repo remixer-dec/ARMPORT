@@ -370,6 +370,14 @@ def prior_failed_functions(root, cohort_records):
     return sorted(failed)
 
 
+def runner_plan_identity(plan):
+    """The identity sr_function_pilot_run validates for a frozen plan."""
+    summary = read_json(plan/'pilot-summary.json')
+    expected = stable_digest({'pilot': list(read_jsonl(plan/'pilot-functions.jsonl')),
+                              'cohort': summary.get('pilot', {})})
+    return summary.get('artifact_identity') if summary.get('artifact_identity') == expected else None
+
+
 def freeze_campaign_sample(root, config, emit, admission):
     """Freeze the sampled campaign plan once, before campaign execution.
 
@@ -393,7 +401,7 @@ def freeze_campaign_sample(root, config, emit, admission):
         # A stop inside this sample adds a required owner it already contains.
         if (summary_path.is_file()
                 and dict(record['request'], require_functions=[]) == dict(request, require_functions=[])
-                and read_json(summary_path)['artifact_identity'] == record['artifact_identity']
+                and runner_plan_identity(plan) == record['artifact_identity']
                 and required <= {row['library']+':'+row['function_id']
                                  for row in read_jsonl(plan/'pilot-functions.jsonl')}):
             return plan.name
@@ -419,6 +427,8 @@ def freeze_campaign_sample(root, config, emit, admission):
     with log_path.open('x') as log:
         subprocess.run(command, check=True, stdout=log, stderr=subprocess.STDOUT)
     sample = read_json(plan/'pilot-summary.json')
+    if runner_plan_identity(plan) is None:
+        raise InputError('SR_FP_QUALIFICATION: campaign sample plan identity is not runnable')
     if (sample['pilot']['affected_functions'] != cohort['pilot']['affected_functions']
             or sample['cohort'] != cohort['cohort'] or 'sampling' not in sample):
         raise InputError('SR_FP_QUALIFICATION: campaign sample scope differs from affected cohort')

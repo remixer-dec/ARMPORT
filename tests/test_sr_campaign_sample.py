@@ -10,7 +10,9 @@ from armport.errors import InputError
 
 with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]/'tools'), *sys.path]):
     from sr_function_pilot_plan import change_cover, change_features, instruction_shape
-    from sr_fp_status_qualify import campaign_sample_settings, prior_failed_functions
+    from sr_fp_status_qualify import campaign_sample_settings, prior_failed_functions, runner_plan_identity
+
+from armport.io import stable_digest, write_json, write_jsonl
 
 
 class InstructionShapeTests(unittest.TestCase):
@@ -103,6 +105,22 @@ class CampaignSampleSettingsTests(unittest.TestCase):
                       dict(library='lib.so', function_id='lib.so:2:g')]
             self.assertEqual(prior_failed_functions(root, cohort),
                              ['lib.so:lib.so:1:f', 'lib.so:lib.so:2:g'])
+
+
+class RunnerPlanIdentityTests(unittest.TestCase):
+    def test_sampling_must_be_bound_inside_the_pilot_record(self):
+        rows = [dict(library='lib.so', function_id='lib.so:1:f')]
+        pilot = dict(functions=dict(selected=1, total=9), sampling=dict(policy='change-cover-v1'))
+        with tempfile.TemporaryDirectory() as folder:
+            plan = Path(folder)
+            write_jsonl(plan/'pilot-functions.jsonl', rows)
+            runnable = stable_digest({'pilot': rows, 'cohort': pilot})
+            write_json(plan/'pilot-summary.json', dict(pilot=pilot, artifact_identity=runnable))
+            self.assertEqual(runner_plan_identity(plan), runnable)
+            # The first sampled planner also folded sampling into the digest.
+            write_json(plan/'pilot-summary.json', dict(pilot=pilot, artifact_identity=stable_digest(
+                {'pilot': rows, 'cohort': pilot, 'sampling': pilot['sampling']})))
+            self.assertIsNone(runner_plan_identity(plan))
 
 
 if __name__ == '__main__':
