@@ -580,6 +580,7 @@ def build_real_batch(
     max_events_per_vector: int = 512,
     stack_bytes: int = STACK_HIGH - STACK_LOW,
     input_profile: str = "seeded",
+    entry_argument_adapter: bool = False,
 ) -> SrFunctionBatch:
     isa = _packet_isa(packet)
     entry = candidate.entry | (1 if isa == 2 else 0)
@@ -602,6 +603,7 @@ def build_real_batch(
         heap_high=HEAP_HIGH,
         max_events_per_vector=max_events_per_vector,
         input_profile=input_profile,
+        entry_argument_adapter=entry_argument_adapter,
     )
 
 

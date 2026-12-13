@@ -450,6 +450,216 @@ def has_dynamic_stack_adjustment(packet):
     return False
 
 
+ENTRY_ARGUMENT_CLOBBERS = ('r0', 'r1', 'r2', 'r3', 'r12', 'lr')
+CONDITION_SUFFIXES = ('eq', 'ne', 'cs', 'hs', 'cc', 'lo', 'mi', 'pl', 'vs', 'vc',
+                      'hi', 'ls', 'ge', 'lt', 'gt', 'le')
+ORIGIN_ALU = re.compile(r'(add|adc|sub|sbc|rsb|rsc|lsl|lsr|asr|ror|rrx|and|orr|orn|eor|bic|'
+                        r'mul|mla|mls|[us]bfx|[us]xt[bh]|[us]xta[bh]|clz|rev|rev16|revsh|rbit|'
+                        r'bfi|bfc|movt|neg|mvn|sdiv|udiv)s?')
+
+
+def _split_condition(mnemonic):
+    """Split a decoded A32/T32 mnemonic into its base and whether it is predicated."""
+    base = mnemonic.lower().split('.')[0]
+    for suffix in CONDITION_SUFFIXES:
+        stem = base[:-2]
+        if base.endswith(suffix) and stem and (
+                stem in ('b', 'bl', 'blx', 'bx') or ORIGIN_ALU.fullmatch(stem)
+                or stem.startswith(('mov', 'ldr', 'str', 'pop', 'push', 'ldm', 'stm', 'cmp',
+                                    'cmn', 'tst', 'teq'))):
+            return stem, True
+    return base, False
+
+
+def entry_r0_sized_stack(packet, step_limit=200_000):
+    """Prove that entry r0 reaches a register-sized SP allocation, before execution.
+
+    Every bounded fixture places an object pointer in r0 and small scalars in
+    r1-r3, so `sub sp, sp, rX` sized by r0 can never fit the stack fixture
+    (e.g. a leading `unsigned n` sizing a VLA). Forward dataflow tracks the
+    origins of every core register and every frame slot addressed through an
+    entry-SP-relative SP or FP. Unmodeled writers mark their registers unknown.
+    A miss leaves the fixture unchanged, so admission still stops visibly; an
+    over-approximation makes r0 small, which a pointer use faults on both sides.
+    """
+    instructions = packet.get('instructions', ())
+    by_offset = {item.get('offset'): index for index, item in enumerate(instructions)}
+    unknown = frozenset({'other'})
+
+    def name(operand):
+        value = operand.get('name')
+        return {'ip': 'r12', **CORE_ALIASES}.get(value, value)
+
+    states = {0: {**{('reg', f'r{n}'): frozenset({f'a{n}'}) for n in range(4)}, 'sp': 0}}
+    work = [0]
+    steps = 0
+    while work:
+        steps += 1
+        if steps > step_limit:
+            return False
+        index = work.pop()
+        state = dict(states[index])
+        item = instructions[index]
+        mnemonic, predicated = _split_condition(str(item.get('mnemonic', '')))
+        operands = item.get('operands', ())
+        pending_call = state.pop('pending_call', False)
+        following = [index + 1] if index + 1 < len(instructions) else []
+
+        def origins(operand):
+            if operand.get('type') != 'register':
+                return frozenset({'const'})
+            return state.get(('reg', name(operand)), unknown)
+
+        def write(register, value):
+            if register in ('pc', 'sp'):
+                return
+            key = ('reg', register)
+            state[key] = value | state.get(key, frozenset()) if predicated else value
+            if register == 'r11':
+                state['fp'] = 'dyn' if predicated else None
+
+        def frame(memory):
+            base = {'ip': 'r12', **CORE_ALIASES}.get(memory.get('base'), memory.get('base'))
+            anchor = state.get('sp') if base == 'sp' else state.get('fp') if base == 'r11' else None
+            if memory.get('index') is not None or type(anchor) is not int:
+                return None
+            return anchor + int(memory.get('displacement', 0))
+
+        def call():
+            for register in ENTRY_ARGUMENT_CLOBBERS:
+                state[('reg', register)] = frozenset({'call'})
+
+        registers = [name(operand) for operand in operands if operand.get('type') == 'register']
+        memory = next((operand for operand in operands if operand.get('type') == 'memory'), None)
+        if mnemonic in ('push', 'pop', 'vpush', 'vpop'):
+            width = 8 if mnemonic.startswith('v') and registers and registers[0].startswith('d') else 4
+            sp = state.get('sp')
+            if mnemonic == 'push' and type(sp) is int:
+                sp -= 4 * len(registers)
+                for slot, register in enumerate(registers):
+                    state[('slot', sp + 4 * slot)] = state.get(('reg', register), unknown)
+            elif mnemonic == 'pop':
+                for slot, register in enumerate(registers):
+                    write(register, state.get(('slot', sp + 4 * slot), unknown)
+                          if type(sp) is int else unknown)
+                if type(sp) is int:
+                    sp += 4 * len(registers)
+                if 'pc' in registers and not predicated:
+                    following = []
+            elif type(sp) is int:
+                sp += (-width if mnemonic == 'vpush' else width) * len(registers)
+            state['sp'] = sp
+        elif mnemonic in ('mov', 'movw', 'mvn') and len(operands) == 2 and operands[0].get('type') == 'register':
+            destination = name(operands[0])
+            if destination == 'r11' and registers[1:] == ['sp']:
+                state['fp'] = state.get('sp') if not predicated else 'dyn'
+            elif destination == 'sp':
+                state['sp'] = 'dyn'
+            elif destination == 'lr' and registers[1:] == ['pc']:
+                state['pending_call'] = True
+            elif destination == 'pc':
+                if pending_call:
+                    call()
+                elif not predicated:
+                    following = []
+            else:
+                write(destination, origins(operands[1]) if mnemonic != 'movw' else frozenset({'const'}))
+        elif ORIGIN_ALU.fullmatch(mnemonic) and operands and operands[0].get('type') == 'register':
+            destination = name(operands[0])
+            sources = operands[1:] if len(operands) > 2 or mnemonic not in ('add', 'adds', 'sub', 'subs') else operands
+            source_registers = [name(operand) for operand in sources if operand.get('type') == 'register']
+            values = [name(operand) for operand in sources
+                      if operand.get('type') == 'register' and name(operand) != 'sp']
+            immediate = next((operand.get('value') for operand in sources
+                              if operand.get('type') == 'immediate'), None)
+            from_sp = 'sp' in source_registers
+            if destination == 'sp':
+                sp = state.get('sp')
+                if from_sp and not values and type(sp) is int and type(immediate) is int \
+                        and mnemonic.startswith(('add', 'sub')) and not predicated:
+                    state['sp'] = sp + (immediate if mnemonic.startswith('add') else -immediate)
+                elif from_sp and values and any(
+                        'a0' in state.get(('reg', register), unknown) for register in values):
+                    return True
+                else:
+                    state['sp'] = 'dyn'
+            elif destination == 'r11' and from_sp and not values and type(immediate) is int \
+                    and mnemonic.startswith(('add', 'sub')):
+                sp = state.get('sp')
+                state['fp'] = ('dyn' if predicated or type(sp) is not int
+                               else sp + (immediate if mnemonic.startswith('add') else -immediate))
+            else:
+                value = frozenset().union(*(state.get(('reg', register), unknown) for register in values)) \
+                    if values else frozenset({'const'})
+                if from_sp:
+                    value |= frozenset({'stack-address'})
+                if mnemonic in ('movt', 'bfi', 'bfc'):
+                    value |= state.get(('reg', destination), unknown)
+                write(destination, value)
+        elif mnemonic.startswith('ldr') and memory is not None and registers:
+            offset = frame(memory)
+            if 'pc' in registers[:1]:
+                if pending_call:
+                    call()
+                elif not predicated:
+                    following = []
+            else:
+                for slot, register in enumerate(registers[:2] if mnemonic.startswith('ldrd') else registers[:1]):
+                    write(register, state.get(('slot', offset + 4 * slot), unknown)
+                          if offset is not None else frozenset({'memory'}))
+            if item.get('writeback') and memory.get('base') == 'sp':
+                state['sp'] = 'dyn'
+        elif mnemonic.startswith('str') and memory is not None and registers:
+            offset = frame(memory)
+            if offset is not None:
+                for slot, register in enumerate(registers[:2] if mnemonic.startswith('strd') else registers[:1]):
+                    key = ('slot', offset + 4 * slot)
+                    value = state.get(('reg', register), unknown)
+                    state[key] = value | state.get(key, frozenset()) if predicated else value
+            if item.get('writeback') and memory.get('base') == 'sp':
+                state['sp'] = 'dyn'
+        elif mnemonic in ('bl', 'blx'):
+            call()
+        elif mnemonic == 'bx':
+            if pending_call:
+                call()
+            elif not predicated:
+                following = []
+        elif mnemonic in ('b', 'cbz', 'cbnz'):
+            label = next((operand.get('label') for operand in operands if operand.get('type') == 'target'), '')
+            target = re.fullmatch(r'\.Lsrc_([0-9a-fA-F]+)', label or '')
+            successor = by_offset.get(int(target[1], 16)) if target else None
+            following = ([successor] if successor is not None else []) + (
+                following if predicated or mnemonic != 'b' else [])
+        else:
+            written = {({'ip': 'r12', **CORE_ALIASES}.get(value, value))
+                       for value in item.get('registers_written', ())}
+            if 'sp' in written:
+                state['sp'] = 'dyn'
+            if 'pc' in written and not predicated:
+                following = []
+            for register in written - {'sp', 'pc'}:
+                if re.fullmatch(r'r\d+|lr', register):
+                    write(register, unknown)
+        for successor in following:
+            previous = states.get(successor)
+            if previous is None:
+                states[successor] = state
+                work.append(successor)
+                continue
+            merged = dict(previous)
+            for key, value in state.items():
+                if key in ('sp', 'fp'):
+                    if merged.get(key) != value:
+                        merged[key] = 'dyn'
+                elif key != 'pending_call':
+                    merged[key] = merged.get(key, frozenset()) | value
+            if merged != previous:
+                states[successor] = merged
+                work.append(successor)
+    return False
+
+
 def has_copy_range_loop(packet):
     """Find copy loops that step a pointer until it equals a separate end."""
     instructions = packet.get('instructions', ())
@@ -969,6 +1179,7 @@ def execute_coverage_worker(key: tuple[str, str], batch: SrCoverageInputBatch):
             max_events_per_vector=ctx['fixed_loop_event_limits'].get(function_id, ctx['max_events']),
             stack_bytes=ctx["stack_bytes"],
             input_profile=batch_input_profile(ctx["function_input_profiles"][function_id], batch.vector_seed),
+            entry_argument_adapter=function_id in ctx["entry_argument_adapters"],
         )
         template = replace(template, call_returns=composed_call_returns(ctx, library, owners),
                            max_output_bytes=ctx['max_output_bytes'])
@@ -1234,6 +1445,15 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
     input_profile = getattr(args, "input_profile", "seeded")
     function_input_profiles = {function: function_input_policy(input_profile, packet)
                                for function, packet in packets.items()}
+    # Bounded fixtures cannot size an entry-r0 stack allocation; those
+    # functions enter through the A32 r0 <- r1 adapter on both sides.
+    # Contracts without such a function keep their exact shape.
+    entry_argument_adapters = frozenset(
+        function for function, packet in packets.items()
+        if function_input_profiles[function] != 'seeded'
+        and has_dynamic_stack_adjustment(packet) and entry_r0_sized_stack(packet))
+    if entry_argument_adapters:
+        input_contract['entry_argument_adapter'] = 'a32-r0-from-r1-for-entry-r0-sized-stack-v1'
     coverage_stop_policy = getattr(args, 'coverage_stop_policy', 'wall-time-v1')
     if coverage_stop_policy != 'wall-time-v1':
         # Bind changed input selection at the existing contract/cache boundary.
@@ -1310,6 +1530,8 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
         raise InputError('SR_FUNCTION_PILOT: rebuild target runner for deterministic coverage budget')
     if runner.coverage_stack_budget_version != 2:
         raise InputError('SR_FUNCTION_PILOT: rebuild target runner for coverage stack budget')
+    if entry_argument_adapters and runner.entry_adapter_version != 1:
+        raise InputError('SR_FUNCTION_PILOT: rebuild target runner for the entry argument adapter')
     if runner._set_native_entries is not None:
         input_contract['self_entry_policy'] = SELF_ENTRY_POLICY
     output_budget = getattr(args,'max_output_bytes',SR_FUNCTION_HTTP_OUTPUT_BYTES)
@@ -1585,6 +1807,7 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
         "input_contract": input_contract,
         "input_profile": input_profile,
         "function_input_profiles": function_input_profiles,
+        "entry_argument_adapters": entry_argument_adapters,
         "relocation_slices": relocation_slices,
         "fixed_loop_event_limits": fixed_loop_event_limits,
         "pages": pages,
@@ -1807,7 +2030,8 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                        "max_output_bytes": args.max_output_bytes,
                        "stack_bytes": stack_plan["stack_bytes"],
                        "input_contract": input_contract,
-                       "function_input_profiles": context['function_input_profiles']},),
+                       "function_input_profiles": context['function_input_profiles'],
+                       "entry_argument_adapters": context['entry_argument_adapters']},),
         )
     state["preparation_pool"] = preparation_pool
     state["preparation_workers"] = args.preparation_workers
@@ -1893,6 +2117,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
             max_events_per_vector=args.max_events_per_vector,
             stack_bytes=stack_plan["stack_bytes"],
             input_profile=batch_input_profile(input_profile, initial.vector_seed),
+            entry_argument_adapter=function_id in context['entry_argument_adapters'],
         )
         comparison_batch = replace(comparison_batch, call_returns=composed_call_returns(context, library, owners),
                                  max_output_bytes=args.max_output_bytes)

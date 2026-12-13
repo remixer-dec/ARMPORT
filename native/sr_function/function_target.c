@@ -1352,6 +1352,38 @@ static bool validate_intercepts(
     return true;
 }
 
+/* Entry argument adapter: a header entry at this page names original A32
+   code `mov r0, r1; ldr pc, [pc, #-4]; .word entry` that the source executes
+   before the function. The target starts at the translated function, so it
+   applies the identical r0 <- r1 copy to the generated state. Any other
+   content at this entry is rejected; batches entering elsewhere are unchanged. */
+#define SR_FUNCTION_ENTRY_ADAPTER_ADDRESS UINT32_C(0x2bffe000)
+
+uint32_t sr_function_target_entry_adapter_version_v1(void) { return 1U; }
+
+static int entry_adapter(const uint8_t* input, size_t input_size,
+                         const struct sr_function_input_header_v1* header) {
+    if (header->function_entry != SR_FUNCTION_ENTRY_ADAPTER_ADDRESS) return 0;
+    const struct sr_function_page_v1* records =
+        (const struct sr_function_page_v1*)(input + header->pages_offset);
+    for (uint32_t index = 0U; index < header->page_count; ++index) {
+        const struct sr_function_page_v1* record = &records[index];
+        if (record->guest_address != SR_FUNCTION_ENTRY_ADAPTER_ADDRESS) continue;
+        uint32_t words[3];
+        if (record->permissions != (SR_FUNCTION_PAGE_READ | SR_FUNCTION_PAGE_EXECUTE) ||
+            record->size < sizeof(words) ||
+            record->content_offset == SR_FUNCTION_GENERATED_CONTENT ||
+            record->content_offset == SR_FUNCTION_GUARD_CONTENT ||
+            !range_fits(input_size, record->content_offset, sizeof(words), 1U)) return -1;
+        memcpy(words, input + record->content_offset, sizeof(words));
+        const uint32_t target = words[2] & ~UINT32_C(1);
+        return words[0] == UINT32_C(0xe1a00001) && words[1] == UINT32_C(0xe51ff004) &&
+            target >= header->function_low && target < header->function_high &&
+            (target >> 12U) != (SR_FUNCTION_ENTRY_ADAPTER_ADDRESS >> 12U) ? 1 : -1;
+    }
+    return -1;
+}
+
 static bool validate_input(const uint8_t* input, size_t input_size,
                            const struct sr_function_input_header_v1** header_out,
                            const struct sr_function_intercept_v1** intercepts_out,
@@ -1504,11 +1536,13 @@ int sr_function_target_batch_v1(
         (intercept_count != 0U && intercepts == NULL) ||
         !validate_input(input, input_size, &header, &source_intercepts, &call_returns) ||
         header->max_output_bytes > output_capacity ||
-        !validate_intercepts(header, source_intercepts, intercepts, intercept_count)) {
+        !validate_intercepts(header, source_intercepts, intercepts, intercept_count) ||
+        entry_adapter(input, input_size, header) < 0) {
         result_code = emit_failure(SR_FUNCTION_INPUT_INVALID, 0U, &started,
                                    output, output_capacity, output_size);
         goto done;
     }
+    const bool copy_entry_r1 = entry_adapter(input, input_size, header) == 1;
     void* reservation = mmap(NULL, SR_EXEC_WINDOW_BYTES, PROT_NONE,
                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (reservation == MAP_FAILED) {
@@ -1617,6 +1651,7 @@ int sr_function_target_batch_v1(
             failure_vector = run.vector_index;
             break;
         }
+        if (copy_entry_r1) state.core[0] = state.core[1];
         struct sr_exec_context_v1 native_context;
         if (!restore_vector_pages(&run,state.core[13])) {
             failure_status = SR_FUNCTION_MAPPING_FAILED;

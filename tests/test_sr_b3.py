@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import gzip
 import contextlib
+import struct
+from dataclasses import replace
 import io
 import json
 import os
@@ -79,6 +81,98 @@ class SrB3PreparationTests(unittest.TestCase):
         for invalid in (0, True, 3.5):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(InputError, 'positive MiB'):
                 budget(pages, 32768, invalid)
+
+    def test_entry_r0_sized_stack_follows_registers_frame_slots_and_paths(self):
+        def reg(name, **shift):
+            return dict(type='register', name=name, **shift)
+
+        def imm(value):
+            return dict(type='immediate', value=value)
+
+        def mem(base, displacement=0):
+            return dict(type='memory', base=base, displacement=displacement, index=None)
+
+        def ins(offset, mnemonic, *operands, writes=()):
+            return dict(offset=offset, mnemonic=mnemonic, operands=operands, registers_written=writes)
+
+        def sized(*body):
+            return pilot_runner.entry_r0_sized_stack({'instructions': tuple(
+                ins(index * 4, *item[:-1], writes=item[-1]) for index, item in enumerate(body))})
+
+        prologue = (('push', reg('r4'), reg('fp'), reg('lr'), ('sp',)),
+                    ('add', reg('fp'), reg('sp'), imm(8), ('fp',)),
+                    ('sub', reg('sp'), reg('sp'), imm(0x2c), ('sp',)))
+        epilogue = (('sub', reg('sp'), reg('fp'), imm(8), ('sp',)),
+                    ('pop', reg('r4'), reg('fp'), reg('pc'), ('sp', 'r4', 'fp', 'pc')))
+        # hidden_39d1b582a901: the count is spilled, reloaded and scaled.
+        spilled = (('str', reg('r0'), mem('fp', -0x58), ()),
+                   ('ldr', reg('ip'), mem('fp', -0x58), ('ip',)),
+                   ('bl', dict(type='target', label='memset'), ('r0', 'r1', 'r2', 'r3', 'ip', 'lr')),
+                   ('ldr', reg('ip'), mem('fp', -0x58), ('ip',)),
+                   ('lsl', reg('r1'), reg('ip', shift_type=2, shift_value=1), ('r1',)),
+                   ('add', reg('r1'), reg('r1'), imm(14), ('r1',)),
+                   ('bic', reg('r1'), reg('r1'), imm(7), ('r1',)),
+                   ('sub', reg('sp'), reg('sp'), reg('r1'), ('sp',)))
+        self.assertTrue(sized(*prologue, *spilled, *epilogue))
+        # hidden_e2b68f895272: a callee-saved copy scaled by a shifted operand.
+        self.assertTrue(sized(*prologue, ('mov', reg('r7'), reg('r0'), ('r7',)),
+                              ('rsb', reg('r2'), reg('r7'), reg('r7', shift_type=2, shift_value=8), ('r2',)),
+                              ('sub', reg('sp'), reg('sp'), reg('r2'), ('sp',)), *epilogue))
+        clobbered = list(spilled)
+        clobbered[0] = ('str', reg('r1'), mem('fp', -0x58), ())
+        for near_miss in (
+            clobbered,  # r1 is already bounded
+            [spilled[2], ('lsl', reg('r1'), reg('r0', shift_type=2, shift_value=1), ('r1',)), spilled[-1]],
+            [('umull', reg('r0'), reg('r3'), reg('r3'), reg('r2'), ('r0', 'r3')),
+             ('sub', reg('sp'), reg('sp'), reg('r0'), ('sp',))],
+            [('str', reg('r0'), mem('fp', -0x58), ()), ('ldr', reg('r3'), mem('fp', -0x54), ('r3',)),
+             ('sub', reg('sp'), reg('sp'), reg('r3'), ('sp',))],
+            [('mov', reg('r3'), reg('r0'), ('r3',)), ('sub', reg('sp'), reg('sp'), imm(16), ('sp',))],
+        ):
+            with self.subTest(near_miss=near_miss[0]):
+                self.assertFalse(sized(*prologue, *near_miss, *epilogue))
+        # A conditional overwrite keeps r0 as a possible origin; a branch
+        # around the copy joins both paths.
+        self.assertTrue(sized(('movne', reg('r3'), imm(4), ('r3',)), ('moveq', reg('r3'), reg('r0'), ('r3',)),
+                              ('sub', reg('sp'), reg('sp'), reg('r3'), ('sp',))))
+        self.assertTrue(sized(('mov', reg('r3'), imm(4), ('r3',)),
+                              ('beq', dict(type='target', label='.Lsrc_000c'), ()),
+                              ('mov', reg('r3'), reg('r0'), ('r3',)),
+                              ('sub', reg('sp'), reg('sp'), reg('r3'), ('sp',))))
+        self.assertFalse(sized(('mov', reg('r3'), imm(4), ('r3',)),
+                               ('b', dict(type='target', label='.Lsrc_000c'), ()),
+                               ('mov', reg('r3'), reg('r0'), ('r3',)),
+                               ('sub', reg('sp'), reg('sp'), reg('r3'), ('sp',))))
+
+    def test_entry_adapter_batch_enters_through_a32_copy_page(self):
+        from armport.sr_verify_fn import (
+            SR_FUNCTION_ENTRY_ADAPTER_ADDRESS, SR_FUNCTION_INTERCEPT_SENTINEL, SrFunctionBatch,
+            SrFunctionIntercept, SrFunctionPage, encode_function_batch)
+        code = SrFunctionPage(0x1400_1000, bytes(4096), permissions=5)
+        batch = SrFunctionBatch(
+            function_id=1, function_entry=0x1400_1001, function_low=0x1400_1000, function_high=0x1400_1008,
+            return_sentinel=0x10000, vector_seed=1, first_vector_index=0, vector_count=1,
+            pages=(SrFunctionPage(0x10000, bytes(4096), permissions=5), code,
+                   SrFunctionPage(0x1801_0000, None, size=4096), SrFunctionPage(0x2800_0000, None, size=4096)),
+            intercepts=(SrFunctionIntercept(0x10000, 1, SR_FUNCTION_INTERCEPT_SENTINEL, 0x10000),),
+            call_returns=(), stack_low=0x1801_0000, stack_high=0x1801_1000,
+            heap_low=0x2800_0000, heap_high=0x2800_1000, input_profile='bounded-arguments-v1')
+        plain = encode_function_batch(batch)
+        adapted = encode_function_batch(replace(batch, entry_argument_adapter=True))
+        header, adapted_header = struct.unpack_from('<16I', plain), struct.unpack_from('<16I', adapted)
+        self.assertEqual(header[8:11], (0x1400_1001, 0x1400_1000, 0x1400_1008))
+        self.assertEqual(adapted_header[8:11], (SR_FUNCTION_ENTRY_ADAPTER_ADDRESS, 0x1400_1000,
+                                                SR_FUNCTION_ENTRY_ADAPTER_ADDRESS + 12))
+        self.assertEqual((header[13], adapted_header[13]), (4, 5))
+        rows = [struct.unpack_from('<4I', adapted, 128 + 16 * index) for index in range(5)]
+        self.assertEqual([row[0] for row in rows], [0x10000, 0x1400_1000, 0x1801_0000, 0x2800_0000,
+                                                    SR_FUNCTION_ENTRY_ADAPTER_ADDRESS])
+        self.assertEqual(rows[4][2], 5)
+        self.assertEqual(struct.unpack_from('<3I', adapted, rows[4][3]), (0xE1A00001, 0xE51FF004, 0x1400_1001))
+        self.assertEqual(plain, encode_function_batch(batch))
+        with self.assertRaisesRegex(InputError, 'adapter page is not free'):
+            replace(batch, entry_argument_adapter=True,
+                    pages=(*batch.pages, SrFunctionPage(0x2BFF_D000, None, size=8192)))
 
     def test_copy_range_fixture_selects_from_the_source_loop_shape(self):
         def reg(name):

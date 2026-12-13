@@ -366,6 +366,35 @@ class SrFunctionTargetTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception, 'unsupported input profile'):
             self.runner.execute(raw, function_entry=self._symbol('sr_target_fixture_return'), intercepts=())
 
+    def test_entry_adapter_copies_bounded_r1_into_r0_and_rejects_other_adapter_code(self):
+        sentinel = SrFunctionIntercept(SENTINEL, 1, SR_FUNCTION_INTERCEPT_SENTINEL, SENTINEL)
+        code = bytes.fromhex("010080e21eff2fe1")
+        plain = SrFunctionBatch(
+            function_id=1, function_entry=FUNCTION_PAGE, function_low=FUNCTION_PAGE,
+            function_high=FUNCTION_PAGE + len(code), return_sentinel=SENTINEL,
+            vector_seed=0xB300_0000_0000_0001, first_vector_index=0, vector_count=8,
+            pages=(page(SENTINEL), page(FUNCTION_PAGE, code), SrFunctionPage(STACK, None, size=4096),
+                   SrFunctionPage(HEAP, None, size=4096)),
+            intercepts=(sentinel,), call_returns=(), stack_low=STACK, stack_high=STACK + 4096,
+            heap_low=HEAP, heap_high=HEAP + 4096, max_events_per_vector=8,
+            input_profile='bounded-arguments-v1')
+        entry = self._symbol("sr_target_fixture_return")
+        self.assertEqual(self.runner.entry_adapter_version, 1)
+        unchanged = self.runner.execute(encode_function_batch(plain), function_entry=entry, intercepts=())
+        adapted = encode_function_batch(replace(plain, entry_argument_adapter=True))
+        result = self.runner.execute(adapted, function_entry=entry, intercepts=())
+        self.assertEqual((unchanged.status, result.status, result.vector_runs), (0, 0, 8))
+        for before, vector in zip(unchanged.results, result.results, strict=True):
+            self.assertGreaterEqual(before.final.core[0], HEAP + 1)
+            self.assertIn(vector.final.core[1], (0, 1, 2, 7, 8, 15, 16, 31, 32, 63, 127, 255))
+            self.assertEqual(vector.final.core[0], vector.final.core[1] + 1)
+        stub = struct.pack("<3I", 0xE1A00001, 0xE51FF004, FUNCTION_PAGE)
+        self.assertEqual(adapted.count(stub), 1)
+        for forged in (struct.pack("<3I", 0xE1A00002, 0xE51FF004, FUNCTION_PAGE),
+                       struct.pack("<3I", 0xE1A00001, 0xE51FF004, SENTINEL)):
+            rejected = self.runner.execute(adapted.replace(stub, forged), function_entry=entry, intercepts=())
+            self.assertEqual((rejected.status, rejected.vector_runs), (1, 0))
+
     def test_bounded_stack_argument_fixture_reads_edges_and_rejects_unavailable_profile(self):
         raw = bytearray(canaries()[0][1])
         struct.pack_into('<I',raw,16,2)

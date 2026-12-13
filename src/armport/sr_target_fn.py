@@ -481,6 +481,12 @@ class NativeFunctionTargetRunner:
             source_image_version.argtypes = []
             source_image_version.restype = ctypes.c_uint32
             self.source_image_version = source_image_version()
+        entry_adapter_version = getattr(self._library, 'sr_function_target_entry_adapter_version_v1', None)
+        self.entry_adapter_version = 0
+        if entry_adapter_version is not None:
+            entry_adapter_version.argtypes = []
+            entry_adapter_version.restype = ctypes.c_uint32
+            self.entry_adapter_version = entry_adapter_version()
         try:
             abi_version = self._library.sr_function_target_abi_version_v1
             semantics_version = (

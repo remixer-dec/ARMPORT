@@ -171,6 +171,20 @@ SR_FUNCTION_PAGE_READ: Final = 1
 SR_FUNCTION_PAGE_WRITE: Final = 2
 SR_FUNCTION_PAGE_EXECUTE: Final = 4
 
+# Entry argument adapter: original A32 code `mov r0, r1; ldr pc, [pc, #-4];
+# .word entry`. Bounded fixtures put an object pointer in r0; a function sized
+# by an entry r0 count instead receives the bounded scalar r1. The source
+# executes this page; the local target applies the identical copy natively
+# (function_target.c). Lies above the heap and below the control landings.
+SR_FUNCTION_ENTRY_ADAPTER_ADDRESS: Final = 0x2BFF_E000
+SR_FUNCTION_ENTRY_ADAPTER_WORDS: Final = (0xE1A0_0001, 0xE51F_F004)
+
+
+def entry_adapter_page(function_entry: int) -> "SrFunctionPage":
+    code = struct.pack("<3I", *SR_FUNCTION_ENTRY_ADAPTER_WORDS, function_entry)
+    return SrFunctionPage(SR_FUNCTION_ENTRY_ADAPTER_ADDRESS, code + bytes(4096 - len(code)),
+                          permissions=SR_FUNCTION_PAGE_READ | SR_FUNCTION_PAGE_EXECUTE)
+
 SR_FUNCTION_INTERCEPT_FUNCTION: Final = 1
 SR_FUNCTION_INTERCEPT_IMPORT: Final = 2
 SR_FUNCTION_INTERCEPT_SVC: Final = 3
@@ -309,10 +323,16 @@ class SrFunctionBatch:
     input_profile: str = "seeded"
     entry_nzcv_xor: int = 0
     entry_fpscr_xor: int = 0
+    # Enter through SR_FUNCTION_ENTRY_ADAPTER_ADDRESS (see entry_adapter_page).
+    entry_argument_adapter: bool = False
 
     def __post_init__(self) -> None:
         if self.input_profile not in SR_FUNCTION_INPUT_PROFILES:
             raise InputError("SR_FUNCTION_BATCH: unsupported input profile")
+        if self.entry_argument_adapter and any(
+                page.guest_address <= SR_FUNCTION_ENTRY_ADAPTER_ADDRESS
+                < page.guest_address + page.byte_count for page in self.pages):
+            raise InputError("SR_FUNCTION_BATCH: entry adapter page is not free")
         if (not 0 <= self.entry_nzcv_xor <= 0xF or self.entry_fpscr_xor < 0
                 or self.entry_fpscr_xor & ~FP_CUMULATIVE_STATUS_BITS):
             raise InputError("SR_FUNCTION_BATCH: invalid entry observation perturbation")
@@ -465,14 +485,22 @@ def encode_function_batch(batch: SrFunctionBatch) -> bytes:
         for item in batch.intercepts
     )
     return_bytes = b"".join(struct.pack("<I", value) for value in batch.call_returns)
+    pages = batch.pages
+    entry, low, high = batch.function_entry, batch.function_low, batch.function_high
+    if batch.entry_argument_adapter:
+        # Both executors generate state from the header entry; only the
+        # source runs the adapter code, which then branches to the function.
+        pages = tuple(sorted((*pages, entry_adapter_page(entry)), key=lambda page: page.guest_address))
+        entry = SR_FUNCTION_ENTRY_ADAPTER_ADDRESS
+        low, high = min(low, entry), max(high, entry + 12)
     pages_offset = SR_FUNCTION_INPUT_HEADER_BYTES
-    intercepts_offset = pages_offset + len(batch.pages) * SR_FUNCTION_PAGE_BYTES
+    intercepts_offset = pages_offset + len(pages) * SR_FUNCTION_PAGE_BYTES
     returns_offset = intercepts_offset + len(intercept_bytes)
     data_offset = returns_offset + len(return_bytes)
     data = bytearray()
     rewritten_pages = bytearray()
     content_offsets: dict[bytes, int] = {}
-    for page in batch.pages:
+    for page in pages:
         content_offset = (
             SR_FUNCTION_GUARD_CONTENT if page.guard
             else SR_FUNCTION_GENERATED_CONTENT
@@ -499,12 +527,12 @@ def encode_function_batch(batch: SrFunctionBatch) -> bytes:
         SR_FUNCTION_VECTOR_GENERATOR_VERSION,
         SR_FUNCTION_EXECUTION_SEMANTICS_VERSION,
         batch.function_id,
-        batch.function_entry,
-        batch.function_low,
-        batch.function_high,
+        entry,
+        low,
+        high,
         batch.return_sentinel,
         batch.vector_count,
-        len(batch.pages),
+        len(pages),
         len(batch.intercepts),
         len(batch.call_returns),
         batch.vector_seed,
