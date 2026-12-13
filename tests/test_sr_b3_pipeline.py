@@ -69,7 +69,8 @@ def fake_driver(args, state):
                                   compared_vectors=1, decision='PASS', library='fixture',
                                   function_id=f'f{args.start}', entry=4096+args.start*4,
                                   input_contract=context['input_contract'],
-                                  event_differences=0, coverage=dict(ratio=1.0,
+                                  event_differences=0, masked_only_differences=0,
+                                  coverage=dict(ratio=1.0,
                                       covered_blocks=1, total_blocks=1, uncovered_blocks=[]),
                                   unknown_store_memory_comparisons=contract_usage.get('store_abort_memory_vectors',0)))
     args.output_dir.mkdir(parents=True)
@@ -406,16 +407,18 @@ class SrB3PipelineTests(unittest.TestCase):
     def run_fake_pipeline(self,root,fail_at,payload_bytes=1,hang_at=None,call_timeout=300,
                           fault_fixture=None,source_isas=None,checkpoint_cache=None,cohort_size=6,
                           function_workers=3,remote_workers=2,client=None,memory_bytes=9*1024**3,
-                          crash_at=None,headroom_low=lambda: False):
+                          crash_at=None,headroom_low=lambda: False,input_contract=None,
+                          work_environment='fixture',carry_keys=''):
         args = Namespace(function_workers=function_workers,output_dir=root,start=0,limit=cohort_size,cohort_mode='pilot',fail_at=fail_at,payload_bytes=payload_bytes,hang_at=hang_at,crash_at=crash_at,coverage_call_timeout_seconds=call_timeout,
                          stage_checkpoint_cache=checkpoint_cache, execution_pass='campaign-forward',
-                         max_output_bytes=64*1024**2)
+                         max_output_bytes=64*1024**2, checkpoint_carry_over_keys=carry_keys)
         state = dict(evidence=[],cohort_size=cohort_size,setup_seconds=0)
-        context = dict(client=client if client is not None else Client(source_isas),coverage_images={},product_images={},input_contract={'test':True},
+        context = dict(client=client if client is not None else Client(source_isas),coverage_images={},product_images={},
+                       input_contract={'test':True} if input_contract is None else input_contract,
                        fault_fixture=fault_fixture,
                        plan_summary={'artifact_identity':'unit-test'},
                        pilot_records=[dict(function_id=f'f{i}', library='fixture') for i in range(cohort_size)],
-                       work_environment='fixture',capability_identity='fixture',
+                       work_environment=work_environment,capability_identity='fixture',
                        candidates={('fixture',f'f{i}'): SimpleNamespace(entry=4096+4*i,exact_pcs=2)
                                    for i in range(cohort_size)},
                        coverage_blocks={('fixture',f'f{i}'): (None,) for i in range(cohort_size)})
@@ -548,6 +551,30 @@ class SrB3PipelineTests(unittest.TestCase):
             restored = StageCheckpointCache(base/'cache', reserve_bytes=0).load(records[0]['binding'])
             self.assertEqual(restored['evidence'], state['evidence'])
             self.assertFalse(restored['complete'])
+
+    def test_carry_over_admits_prefixes_lacking_any_subset_of_carry_keys(self):
+        old = {'test': True, 'event': 'v1'}
+        new = {**old, 'svc': 'v1'}
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            code, state, _, _ = self.run_fake_pipeline(base/'failed', 18,
+                checkpoint_cache=base/'cache', cohort_size=20, input_contract=old)
+            self.assertEqual(code, 2)
+            saved = len(state['evidence'])
+            self.assertGreater(saved, 0)
+            # A recorded carry key must keep its value; this prefix never carries.
+            _, _, summary, _ = self.run_fake_pipeline(base/'differs', None,
+                checkpoint_cache=base/'cache', cohort_size=20, work_environment='fixed',
+                input_contract={**new, 'event': 'v2'}, carry_keys='event,svc')
+            self.assertEqual(summary['stage_checkpoint_hits'], 0)
+            # The current contract adds only `svc`; `event` is recorded equal.
+            code, carried, summary, _ = self.run_fake_pipeline(base/'carried', None,
+                checkpoint_cache=base/'cache', cohort_size=20, work_environment='fixed',
+                input_contract=new, carry_keys='event,svc')
+            self.assertEqual(code, 0)
+            self.assertEqual(summary['stage_checkpoint_hits'], saved)
+            self.assertEqual(summary['stage_checkpoint_lookup']['reason'], 'carried_over_prefix')
+            self.assertTrue(all(item['input_contract'] == new for item in carried['evidence']))
 
     def test_process_pipeline_preserves_source_bound_fault_contract_and_rejects_near_misses(self):
         from dataclasses import replace

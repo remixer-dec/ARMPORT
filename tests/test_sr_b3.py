@@ -384,23 +384,34 @@ class SrB3PreparationTests(unittest.TestCase):
         self.assertEqual(tuple(i.guest_address for i in source if i.intercept_kind == SR_FUNCTION_INTERCEPT_SVC),
                          tuple(entry+4*i for i in range(len(conditions))))
         primary = SimpleNamespace(symbol='sr_f_fixture', function_id='fixture', host_address=0x4000)
-        image = SimpleNamespace(primary_by_function={'fixture': primary}, entries_by_symbol={},
-                                symbol_address=lambda name: 0x8000)
+        def image_with(shift):
+            # A coverage image's counters shift each site; ranges carry that.
+            ranges = {primary.symbol: tuple((12+4*i+shift, 20+4*i+shift, entry+4*i)
+                                            for i in range(len(conditions)))}
+            return SimpleNamespace(primary_by_function={'fixture': primary}, entries_by_symbol={},
+                                   symbol_address=lambda name: 0x8000,
+                                   instruction_ranges=lambda emit, target_map: ranges)
+        image = image_with(0)
         transfers = tuple(SrTargetTransfer('fixture', primary.symbol, entry+4*i, 4, 20+4*i, 'svc')
                           for i in range(len(conditions)))
-        target_entry, bindings = pilot_runner.target_bindings(image,
-            SimpleNamespace(function_id='fixture', entry=entry,code_size=packet['code_size']), packet, source, (), transfers,
-            Path('.'), Path('.'), references=frozenset({'sr_svc'}))
+        candidate = SimpleNamespace(function_id='fixture', entry=entry, code_size=packet['code_size'])
+        def bind(image, source, transfers):
+            return pilot_runner.target_bindings(image, candidate, packet, source, (), transfers,
+                Path('.'), Path('.'), references=frozenset({'sr_svc'}), target_map=SimpleNamespace())
+        target_entry, bindings = bind(image, source, transfers)
         self.assertEqual(target_entry, primary.host_address)
         self.assertEqual(tuple((b.target, b.resume_address, b.caller_return_address) for b in bindings),
                          tuple((entry+4*i, entry+4*i+4, 0x4000+20+4*i) for i in range(len(conditions))))
+        _, shifted = bind(image_with(160), source, transfers)
+        self.assertEqual(tuple(b.caller_return_address for b in shifted),
+                         tuple(0x4000+180+4*i for i in range(len(conditions))))
+        with self.assertRaisesRegex(InputError, 'SVC host site is absent'):
+            bind(SimpleNamespace(**{**vars(image), 'instruction_ranges': lambda emit, target_map: {}}),
+                 source, transfers)
         with self.assertRaisesRegex(InputError, 'source site is absent'):
-            pilot_runner.target_bindings(image, SimpleNamespace(function_id='fixture', entry=entry,code_size=packet['code_size']),
-                packet, (), (), transfers, Path('.'), Path('.'), references=frozenset({'sr_svc'}))
+            bind(image, (), transfers)
         with self.assertRaisesRegex(InputError, 'source size differs'):
-            pilot_runner.target_bindings(image, SimpleNamespace(function_id='fixture', entry=entry,code_size=packet['code_size']),
-                packet, source, (), (SrTargetTransfer('fixture', primary.symbol, entry, 2, 20, 'svc'),),
-                Path('.'), Path('.'), references=frozenset({'sr_svc'}))
+            bind(image, source, (SrTargetTransfer('fixture', primary.symbol, entry, 2, 20, 'svc'),))
 
     def test_svc_source_sites_reject_near_misses_bad_extents_and_unqualified_thumb_it(self) -> None:
         index = SrSourceInterceptIndex((), frozenset(), {})
@@ -433,10 +444,11 @@ class SrB3PreparationTests(unittest.TestCase):
         self.assertEqual(tuple((i.guest_address,i.isa) for i in svc), ((0x2000,2),(0x2002,2)))
         primary = SimpleNamespace(symbol='sr_f_fixture',function_id='fixture',host_address=0x4000)
         image = SimpleNamespace(primary_by_function={'fixture':primary},entries_by_symbol={},
-                                symbol_address=lambda name:0x8000)
+                                symbol_address=lambda name:0x8000,
+                                instruction_ranges=lambda emit,target_map:{primary.symbol:((12,20,0x2000),)})
         _, bindings = pilot_runner.target_bindings(image, SimpleNamespace(function_id='fixture',entry=0x2000,code_size=2),
             packet, source, (), (SrTargetTransfer('fixture',primary.symbol,0x2000,2,20,'svc'),),
-            Path('.'),Path('.'),references=frozenset({'sr_svc'}))
+            Path('.'),Path('.'),references=frozenset({'sr_svc'}),target_map=SimpleNamespace())
         self.assertEqual(bindings[0].resume_address,0x2003)
 
     def test_link_return_sites_include_all_conditions_but_not_nonlink_near_misses(self) -> None:

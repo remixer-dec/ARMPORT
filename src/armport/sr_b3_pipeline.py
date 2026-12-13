@@ -649,10 +649,17 @@ def carry_over_checkpoint(cache, binding, selected, context, carry_keys):
     hit it directly.
     """
     import gzip
-    legacy_contract = {key: value for key, value in binding['input_contract'].items()
-                       if key not in carry_keys}
-    if legacy_contract == binding['input_contract']:
+    current = binding['input_contract']
+    shared = {key: value for key, value in current.items() if key not in carry_keys}
+    if shared == current:
         return None
+
+    def carried(contract):
+        # A prefix may predate any subset of the carry keys, but a carry key
+        # it does record must equal the current value, and it must lack one.
+        return (isinstance(contract, dict) and contract != current
+                and {key: value for key, value in contract.items() if key not in carry_keys} == shared
+                and all(current.get(key) == value for key, value in contract.items() if key in carry_keys))
     fixed = ('schema', 'plan', 'cohort_mode', 'execution_pass', 'first_ordinal', 'functions')
     best = []
     for directory in sorted(cache.root.glob('*/*')):
@@ -665,11 +672,12 @@ def carry_over_checkpoint(cache, binding, selected, context, carry_keys):
                 legacy = json.loads(handle.read()).get('binding')
         except (OSError, EOFError, ValueError):
             continue
-        if (not isinstance(legacy, dict) or legacy.get('input_contract') != legacy_contract
+        if (not isinstance(legacy, dict) or not carried(legacy.get('input_contract'))
                 or any(legacy.get(key) != binding[key] for key in fixed)):
             continue
         record = cache.load(legacy)
-        evidence = validate_checkpoint_prefix(record, selected, {**context, 'input_contract': legacy_contract})
+        evidence = validate_checkpoint_prefix(record, selected,
+                                              {**context, 'input_contract': legacy['input_contract']})
         if len(evidence) > len(best):
             best = evidence
     if not best:

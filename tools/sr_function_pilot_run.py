@@ -367,6 +367,7 @@ def target_bindings(
     instruction_by_offset = {
         int(item["offset"]): item for item in packet.get("instructions", ())
     }
+    svc_returns = None
     for transfer in transfers:
         if transfer.owner_symbol != primary.symbol:
             raise InputError("SR_FUNCTION_TARGET_BINDING: transfer owner differs")
@@ -388,11 +389,23 @@ def target_bindings(
                 raise InputError("SR_FUNCTION_TARGET_BINDING: SVC source size differs")
             if source_item.isa != 1:
                 resume |= 1
+            if svc_returns is None:
+                # Coverage counters shift an instrumented image's code, so the
+                # product map's offset does not locate its `bl sr_svc` return.
+                # Each image's own instruction map does, product or coverage.
+                if target_map is None:
+                    target_map = load_target_map_index(emit_library_dir)
+                svc_returns = {}
+                for _, end, guest in image.instruction_ranges(
+                        emit_library_dir, target_map).get(primary.symbol, ()):
+                    svc_returns[guest] = max(end, svc_returns.get(guest, 0))
+            if transfer.guest_pc not in svc_returns:
+                raise InputError("SR_FUNCTION_TARGET_BINDING: SVC host site is absent")
             bindings.append(SrTargetIntercept(
                 image.symbol_address("sr_svc"), transfer.guest_pc,
                 SR_FUNCTION_INTERCEPT_SVC, transfer.guest_pc,
                 resume_address=resume,
-                caller_return_address=primary.host_address + transfer.host_return_offset,
+                caller_return_address=primary.host_address + svc_returns[transfer.guest_pc],
             ))
             continue
         offset = transfer.guest_pc - candidate.entry
@@ -1214,6 +1227,9 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
         # on both sides are compared up to the shorter recorded event prefix;
         # they promote no PCs.
         "event_limit_comparison": "cutoff-min-prefix-v1",
+        # SVC returns are bound from each image's own instruction map. Coverage
+        # previously trapped every SVC owner, so no stored PASS depends on it.
+        "coverage_svc_return_binding": "image-instruction-map-v1",
     }
     input_profile = getattr(args, "input_profile", "seeded")
     function_input_profiles = {function: function_input_policy(input_profile, packet)
