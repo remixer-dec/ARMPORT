@@ -403,6 +403,8 @@ class SrFunctionBatchResult:
     vector_runs: int
     failure_vector_index: int
     results: tuple[SrFunctionVectorResult, ...]
+    # Event-limit cutoff only: the cut-off vector's recorded event prefix.
+    partial_events: tuple[SrFunctionEvent, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -696,12 +698,18 @@ def parse_function_output(
         results.append(SrFunctionVectorResult(vector_index, result_status, selected, observation))
     if len({item.vector_index for item in results}) != len(results):
         raise InputError("SR_FUNCTION_OUTPUT: duplicate vector result")
+    partial = tuple(event_values[sum(len(item.events) for item in results):])
+    if partial and (status != SR_FUNCTION_EVENT_LIMIT or any(
+            item.vector_index != failure_vector or item.event_index != ordinal
+            for ordinal, item in enumerate(partial))):
+        raise InputError("SR_FUNCTION_OUTPUT: cutoff event prefix is invalid")
     return SrFunctionBatchResult(
         status=status,
         elapsed_nanoseconds=elapsed_nanoseconds,
         vector_runs=vector_runs,
         failure_vector_index=failure_vector,
         results=tuple(results),
+        partial_events=partial,
     )
 
 
@@ -976,14 +984,60 @@ def observation_contract_label(emit_library_dir: Path) -> str | None:
 _CORE_BITS = ((0, 1), (1, 2), (2, 4), (3, 8), (12, 16))
 
 
-def _apply_observation_contract(reference, target, contract):
-    """Clear unobservable bits identically on both sides before comparing."""
+def _mask_events(events, contract):
+    """Clear unobservable event bits; applied identically to both sides."""
     def arguments(values, live):
         return tuple(value if live & (1 << n) else 0 for n, value in enumerate(values))
+    return tuple(replace(event, nzcv=event.nzcv & contract.event_nzcv(event),
+                         arguments=arguments(event.arguments, contract.event_core(event)))
+                 for event in events)
+
+
+def _event_differences(vector_index, reference_events, target_events):
+    differences = []
+    for event_index, (expected, actual) in enumerate(zip(reference_events, target_events)):
+        fields = (
+            ("kind", expected.kind, actual.kind),
+            ("target", expected.target, actual.target),
+            ("resume_address", expected.resume_address, actual.resume_address),
+            ("r0-r3", expected.arguments, actual.arguments),
+            ("sp", expected.sp, actual.sp),
+            ("nzcv", expected.nzcv, actual.nzcv),
+            ("stack_64", expected.stack, actual.stack),
+            ("memory_delta", expected.memory_delta, actual.memory_delta),
+        )
+        differences.extend(
+            SrFunctionDifference(vector_index, event_index, field, left, right)
+            for field, left, right in fields if left != right
+        )
+    return differences
+
+
+def compare_cutoff_prefixes(reference, target, *, observation=None):
+    """Compare two event-limit cutoffs up to the shorter recorded prefix.
+
+    A cutoff has no final state; only the events both sides recorded are
+    comparable. Both sides must be cutoffs of the same vector.
+    """
+    if (reference.status != SR_FUNCTION_EVENT_LIMIT or target.status != SR_FUNCTION_EVENT_LIMIT
+            or reference.failure_vector_index != target.failure_vector_index):
+        return ()
+    length = min(len(reference.partial_events), len(target.partial_events))
+    left, right = reference.partial_events[:length], target.partial_events[:length]
+    if observation is not None:
+        left, right = _mask_events(left, observation), _mask_events(right, observation)
+    return tuple(_event_differences(reference.failure_vector_index, left, right))
+
+
+def cutoff_prefix_length(reference, target):
+    """Events compared by compare_cutoff_prefixes; zero means nothing was checked."""
+    return min(len(reference.partial_events), len(target.partial_events))
+
+
+def _apply_observation_contract(reference, target, contract):
+    """Clear unobservable bits identically on both sides before comparing."""
     def events(result):
-        return tuple(replace(event, nzcv=event.nzcv & contract.event_nzcv(event),
-                             arguments=arguments(event.arguments, contract.event_core(event)))
-                     for event in result.events)
+        return _mask_events(result.events, contract)
     def final(result, mask, fpscr, core):
         registers = list(result.final.core)
         for number, bit in _CORE_BITS:
@@ -1025,21 +1079,7 @@ def compare_function_results(
             reference.vector_index, None, "event_count",
             len(reference.events), len(target.events),
         ))
-    for event_index, (expected, actual) in enumerate(zip(reference.events, target.events)):
-        fields = (
-            ("kind", expected.kind, actual.kind),
-            ("target", expected.target, actual.target),
-            ("resume_address", expected.resume_address, actual.resume_address),
-            ("r0-r3", expected.arguments, actual.arguments),
-            ("sp", expected.sp, actual.sp),
-            ("nzcv", expected.nzcv, actual.nzcv),
-            ("stack_64", expected.stack, actual.stack),
-            ("memory_delta", expected.memory_delta, actual.memory_delta),
-        )
-        differences.extend(
-            SrFunctionDifference(reference.vector_index, event_index, field, left, right)
-            for field, left, right in fields if left != right
-        )
+    differences.extend(_event_differences(reference.vector_index, reference.events, target.events))
     differences.extend(
         SrFunctionDifference(
             reference.vector_index, None, f"final.{item.field}", item.reference, item.target
@@ -1071,7 +1111,8 @@ def compare_function_batches(reference, target, *, batch=None, source_isas=None,
     return count + sum(len(compare_function_results(a,b,batch=batch,source_isas=source_isas,
                                                     contract_usage=contract_usage,
                                                     observation=observation))
-                       for a,b in zip(reference.results,target.results))
+                       for a,b in zip(reference.results,target.results)) + len(
+        compare_cutoff_prefixes(reference, target, observation=observation))
 
 
 def function_cache_results_equivalent(reference, target, *, batch, source_isas=None):

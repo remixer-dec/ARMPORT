@@ -54,6 +54,8 @@ def build_function_run_settings(config):
         settings['init_cache_read_policy'] = config['init_cache_read_policy']
     if config.get('coverage_stop_policy'):
         settings['coverage_stop_policy'] = config['coverage_stop_policy']
+    if config.get('checkpoint_carry_over_keys'):
+        settings['checkpoint_carry_over_keys'] = ','.join(config['checkpoint_carry_over_keys'])
     if 'coverage_snapshot_budget_mib' in config:
         budget = config['coverage_snapshot_budget_mib']
         if type(budget) is not int or budget <= 0:
@@ -74,7 +76,8 @@ def validate_reused_construction(config, constructed, construction_root=None, *,
     execution_keys = {'progress_through', 'endpoint', 'construction_root', 'prelinked_dir',
                       'preparation_root', 'target_runner', 'target_runner_library',
                       'remote_workers', 'remote_devices',
-                      'init_cache_read_policy', 'function_workers', 'f_tier', 'cache_root'}
+                      'init_cache_read_policy', 'function_workers', 'f_tier', 'cache_root',
+                      'checkpoint_carry_over_keys'}
     # Compare both directions: a newly requested emission option absent from
     # the frozen config must not silently reuse older construction bytes.
     if any(config.get(key) != constructed.get(key)

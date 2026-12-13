@@ -637,6 +637,49 @@ def stage_checkpoint_binding(args, context, selected):
         functions=len(ordinals))
 
 
+def carry_over_checkpoint(cache, binding, selected, context, carry_keys):
+    """Restore the longest prefix checkpointed under an earlier verifier revision.
+
+    carry_keys (configured per run) names input-contract keys added since the
+    prefix was stored. A candidate must match the plan, cohort, pass and
+    extent exactly; its code environment and worker capability may differ,
+    and its input contract may differ only by carry_keys. Every restored
+    function is checked against the current plan, rebound to the current
+    contract and republished under the current binding so later restarts
+    hit it directly.
+    """
+    import gzip
+    legacy_contract = {key: value for key, value in binding['input_contract'].items()
+                       if key not in carry_keys}
+    if legacy_contract == binding['input_contract']:
+        return None
+    fixed = ('schema', 'plan', 'cohort_mode', 'execution_pass', 'first_ordinal', 'functions')
+    best = []
+    for directory in sorted(cache.root.glob('*/*')):
+        sample = next(iter(sorted(directory.glob('chunks/*.json.gz'))), None) or next(
+            iter(sorted(directory.glob('*.json.gz'))), None)
+        if sample is None:
+            continue
+        try:
+            with gzip.open(sample, 'rb') as handle:
+                legacy = json.loads(handle.read()).get('binding')
+        except (OSError, EOFError, ValueError):
+            continue
+        if (not isinstance(legacy, dict) or legacy.get('input_contract') != legacy_contract
+                or any(legacy.get(key) != binding[key] for key in fixed)):
+            continue
+        record = cache.load(legacy)
+        evidence = validate_checkpoint_prefix(record, selected, {**context, 'input_contract': legacy_contract})
+        if len(evidence) > len(best):
+            best = evidence
+    if not best:
+        return None
+    rebound = [{**item, 'input_contract': binding['input_contract']} for item in best]
+    cache.store_chunk(binding, 0, rebound)
+    return dict(schema='sr-stage-checkpoint-v1', binding=binding, evidence=rebound,
+                complete=len(rebound) == binding['functions'])
+
+
 def validate_checkpoint_prefix(record, selected, context):
     if record is None:
         return []
@@ -735,11 +778,18 @@ def _run_function_pipeline(args, state, context, selected, remote_workers, *, ru
         from .sr_stage_checkpoint import StageCheckpointCache
         checkpoint_cache = StageCheckpointCache(args.stage_checkpoint_cache)
         checkpoint_record = checkpoint_cache.load(checkpoint_binding)
+    carried = False
+    carry_keys = frozenset(filter(None, (getattr(args, 'checkpoint_carry_over_keys', '') or '').split(',')))
+    if checkpoint_cache is not None and checkpoint_record is None and carry_keys:
+        checkpoint_record = carry_over_checkpoint(checkpoint_cache, checkpoint_binding, selected,
+                                                  context, carry_keys)
+        carried = checkpoint_record is not None
     resumed_evidence = validate_checkpoint_prefix(checkpoint_record, selected, context)
     resumed = len(resumed_evidence)
     checkpoint_lookup = dict(enabled=checkpoint_cache is not None,
         decision='HIT' if checkpoint_record is not None else 'MISS' if checkpoint_cache is not None else 'DISABLED',
-        reason='exact_binding' if checkpoint_record is not None else 'no_matching_binding',
+        reason=('carried_over_prefix' if carried else 'exact_binding' if checkpoint_record is not None
+                else 'no_matching_binding'),
         restored_functions=resumed, functions_planned=len(selected),
         next_function_ordinal=selected[0][0]+resumed+1 if resumed < len(selected) else None,
         execution_pass=getattr(args, 'execution_pass', None))

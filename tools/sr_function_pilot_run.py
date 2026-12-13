@@ -94,6 +94,7 @@ from armport.sr_ledger import (
 from armport.sr_verify_fn import (
     SR_FUNCTION_COVERAGE_STACK_BUDGET,
     SR_FUNCTION_COVERAGE_BLOCK_BUDGET,
+    SR_FUNCTION_EVENT_LIMIT,
     SR_FUNCTION_INTERCEPT_FUNCTION,
     SR_FUNCTION_INTERCEPT_SVC,
     SR_FUNCTION_MAX_EVENTS_PER_VECTOR,
@@ -107,6 +108,8 @@ from armport.sr_verify_fn import (
     add_target_fault_guards,
     compare_function_results,
     compare_function_batches,
+    compare_cutoff_prefixes,
+    cutoff_prefix_length,
     load_observation_contracts,
     compose_observation_contracts,
     observation_contract_label,
@@ -140,6 +143,9 @@ def parser() -> argparse.ArgumentParser:
                        help='stable compact cache written only at stage termination')
     value.add_argument('--execution-pass',
                        help='identity separating forward and replay stage checkpoints')
+    value.add_argument('--checkpoint-carry-over-keys', default='',
+                       help='comma-separated input-contract keys added since a stored stage '
+                            'checkpoint; its completed prefix is restored under the current contract')
     value.add_argument('--control-timeout-seconds',type=float,default=3.0,
                        help='idempotent metadata request timeout; does not shorten native execution/uploads')
     value.add_argument("--pilot", type=Path, required=True)
@@ -968,6 +974,13 @@ def execute_coverage_worker(key: tuple[str, str], batch: SrCoverageInputBatch):
             ctx["runner"].last_failure_context)
 
 
+def is_cutoff(result, batch) -> bool:
+    """A single-vector event-limit cutoff that recorded an event prefix."""
+    return (result.status == SR_FUNCTION_EVENT_LIMIT and result.vector_runs == 0
+            and batch.vector_count == 1 and result.failure_vector_index == batch.first_vector_index
+            and bool(result.partial_events))
+
+
 def first_comparison_difference(reference, actual, *, batch=None, source_isas=None,
                                 observation=None) -> dict[str, Any]:
     """Keep a bounded, hash-free diagnostic for the first failing field."""
@@ -995,6 +1008,12 @@ def first_comparison_difference(reference, actual, *, batch=None, source_isas=No
                             index=index, reference=left, target=right)
                         break
             return diagnostic
+    cutoff = compare_cutoff_prefixes(reference, actual, observation=observation)
+    if cutoff:
+        item = cutoff[0]
+        return {"vector_index": item.vector_index, "event_index": item.event_index,
+                "field": "cutoff." + item.field, "reference": repr(item.reference)[:512],
+                "target": repr(item.target)[:512]}
     return {"field": "batch_structure"}
 
 
@@ -1191,6 +1210,10 @@ def load_pilot_context(args, token: str, progress=None) -> dict[str, Any]:
         "abort_memory_contract": STORE_ABORT_MEMORY_POLICY,
         "writable_data_variants":
             "one-nearest-writable-nonexec-page-preserve-loader-slots-v3",
+        # Functions whose every admitted input is cut off at the event limit
+        # on both sides are compared up to the shorter recorded event prefix;
+        # they promote no PCs.
+        "event_limit_comparison": "cutoff-min-prefix-v1",
     }
     input_profile = getattr(args, "input_profile", "seeded")
     function_input_profiles = {function: function_input_policy(input_profile, packet)
@@ -1862,6 +1885,13 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                           else replace(comparison_batch, max_events_per_vector=owner_event_limit))
         coverage_encoded = bytearray(encode_function_batch(coverage_batch))
         phase_timings['construction_seconds'] += time.monotonic()-function_started
+        # Inputs both sides cut off at the event limit, in attempt order.
+        cutoff_batches: list[SrCoverageInputBatch] = []
+
+        def note_cutoff(batch, unavailable):
+            if (unavailable is not None and unavailable.reason == 'resource'
+                    and unavailable.status == SR_FUNCTION_EVENT_LIMIT):
+                cutoff_batches.append(batch)
 
         def execute_coverage(batch: SrCoverageInputBatch):
             nonlocal coverage_attempts
@@ -1889,6 +1919,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                     context['coverage_checkpoint_end']()
             unavailable = screen_coverage_resource_input(result, batch, attempt_encoded,args.output_dir,state,
                 client,attempt=coverage_attempts,failure_context=runner.last_failure_context)
+            note_cutoff(batch, unavailable)
             coverage_attempts += 1
             if coverage_attempts == 1 or coverage_attempts % 64 == 0:
                 report(
@@ -1924,6 +1955,7 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                 unavailable = screen_coverage_resource_input(SimpleNamespace(status=status,vector_runs=runs,
                     failure_vector_index=failure_index),batch,attempt_encoded,args.output_dir,state,client,
                     attempt=coverage_attempts,failure_context=failure_context)
+                note_cutoff(batch, unavailable)
                 coverage_attempts += 1
                 observations.append(unavailable if unavailable is not None else observed)
             return tuple(observations)
@@ -1950,11 +1982,15 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
         phase_timings['coverage_batches'] += guidance.attempted_batches
         phase_started = time.monotonic()
         state["phase"] = "target-preparation"
-        if not guidance.selected and guidance.rejected_batches:
+        # Without any completing input, inputs cut off at the event limit on
+        # both sides are compared up to the shorter prefix and promote nothing.
+        cutoff_mode = not guidance.selected and bool(cutoff_batches)
+        if not guidance.selected and guidance.rejected_batches and not cutoff_mode:
             raise InputError('coverage input admission exhausted without an executable source input; '
                              f'attempts={guidance.attempted_batches} rejected={guidance.rejected_batches} '
                              f'elapsed_seconds={guidance.elapsed_seconds:.3f}')
-        selected = guidance.selected or (initial,)
+        selected = guidance.selected or tuple(cutoff_batches) or (initial,)
+        cutoff_vectors = cutoff_events = 0
         del coverage_encoded
 
         product_image = product_images[library]
@@ -1993,7 +2029,8 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                 intercepts=product_intercepts, pc_map=product_pc_map,
                 native_entries=product_native_entries,
             )
-            if discovery.status != 0 or discovery.vector_runs != batch.vector_count:
+            completed = discovery.status == 0 and discovery.vector_runs == batch.vector_count
+            if not (completed or cutoff_mode and is_cutoff(discovery, batch)):
                 failure = {
                     "stage": "target_guard_discovery",
                     "status": discovery.status,
@@ -2002,9 +2039,10 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                     "failure_vector_index": discovery.failure_vector_index,
                 }
                 break
+            # A cutoff never faulted, so it discovers no undeclared pages.
             guarded = add_target_fault_guards(
                 portable, discovery, page_addresses=page_addresses,
-            )
+            ) if completed else portable
             guard_pages = tuple(
                 page.guest_address for page in guarded.pages if page.guard
             )
@@ -2014,7 +2052,8 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                 intercepts=product_intercepts, pc_map=product_pc_map,
                 native_entries=product_native_entries,
             )
-            if target.status != 0 or target.vector_runs != batch.vector_count:
+            if not (target.status == 0 and target.vector_runs == batch.vector_count
+                    or cutoff_mode and is_cutoff(target, batch)):
                 failure = {
                     "stage": "target_forward",
                     "status": target.status,
@@ -2056,7 +2095,8 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                 encoded = lambda portable=portable: encode_function_batch(portable)
                 cache_hits += int(hit)
                 source_hits += int(hit)
-                if source.status != 0 or source.vector_runs != batch.vector_count:
+                if not (source.status == 0 and source.vector_runs == batch.vector_count
+                        or cutoff_mode and is_cutoff(source, batch)):
                     failure = {
                         "stage": "source_forward",
                         "status": source.status,
@@ -2131,6 +2171,10 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                     if failure is not None:
                         break
                 vectors += source.vector_runs
+                if source.status == SR_FUNCTION_EVENT_LIMIT:
+                    vectors += 1
+                    cutoff_vectors += 1
+                    cutoff_events += cutoff_prefix_length(source, target)
                 forward.append((portable, source))
                 prepared[index] = (batch, portable, None, guard_pages)
             # Source observations remain available for the complete reverse
@@ -2164,7 +2208,8 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
                 encoded = lambda portable=portable: encode_function_batch(portable)
                 cache_hits += int(hit)
                 source_hits += int(hit)
-                if replay.status != 0 or replay.vector_runs != expected.vector_runs:
+                if not (replay.status == expected.status and replay.vector_runs == expected.vector_runs
+                        and (replay.status == 0 or is_cutoff(replay, portable))):
                     failure = {
                         "stage": "source_reverse",
                         "status": replay.status,
@@ -2230,6 +2275,8 @@ def run_pilot(args: argparse.Namespace, state: dict[str, Any]) -> int:
         if "observation_canary" in input_contract:
             item["observation_canary_vectors"] = observation_canary_vectors
         item["coverage_rejected_inputs"] = guidance.rejected_batches
+        if cutoff_mode:
+            item["event_limit_cutoffs"] = dict(vectors=cutoff_vectors, compared_events=cutoff_events)
         item["input_contract"] = input_contract
         if differences:
             item["decision"] = "FAIL"

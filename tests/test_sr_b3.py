@@ -253,6 +253,17 @@ class SrB3PreparationTests(unittest.TestCase):
                 self.assertFalse((output/'failure-coverage.json').exists())
             self.assertTrue(client.execute.call_args.kwargs['force_fresh'])
 
+    def test_cutoff_requires_one_vector_cut_off_with_a_recorded_prefix(self):
+        batch = SimpleNamespace(vector_count=1, first_vector_index=7)
+        good = dict(status=6, vector_runs=0, failure_vector_index=7, partial_events=(object(),))
+        self.assertTrue(pilot_runner.is_cutoff(SimpleNamespace(**good), batch))
+        for change in (dict(status=0), dict(status=5), dict(vector_runs=1),
+                       dict(failure_vector_index=8), dict(partial_events=())):
+            with self.subTest(change=change):
+                self.assertFalse(pilot_runner.is_cutoff(SimpleNamespace(**{**good, **change}), batch))
+        self.assertFalse(pilot_runner.is_cutoff(SimpleNamespace(**good),
+                                                SimpleNamespace(vector_count=2, first_vector_index=7)))
+
     def test_source_resource_admission_rejects_unsupported_near_misses(self):
         from unittest.mock import Mock
         batch = SimpleNamespace(vector_count=1,vector_seed=55,first_vector_index=7,writable_page_variant=0)

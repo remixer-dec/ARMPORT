@@ -1426,6 +1426,35 @@ static bool validate_input(const uint8_t* input, size_t input_size,
     return true;
 }
 
+/* Bound an event-limit output: completed vectors whole, then the longest
+   prefix of the cut-off vector's events (with their memory changes) that
+   fits. False when even the completed vectors do not fit. */
+static bool cutoff_prefix_extent(const struct target_run_v1* run, uint32_t vector_runs,
+                                 uint64_t limit, size_t* event_count, size_t* change_count) {
+    const size_t first = run->vector_event_base;
+    size_t changes = first < run->event_count
+        ? run->events[first].memory_change_offset : run->change_count;
+    uint64_t size = sizeof(struct sr_function_output_header_v1) +
+        (uint64_t)vector_runs * sizeof(struct sr_function_result_v1) +
+        (uint64_t)first * sizeof(struct sr_function_event_v1) +
+        (uint64_t)changes * sizeof(struct sr_exec_memory_change_v1);
+    if (size > limit) return false;
+    size_t events = first;
+    while (events < run->event_count) {
+        const struct sr_function_event_v1* event = &run->events[events];
+        const size_t end = (size_t)event->memory_change_offset + event->memory_change_count;
+        const uint64_t next = size + sizeof(struct sr_function_event_v1) +
+            (uint64_t)(end - changes) * sizeof(struct sr_exec_memory_change_v1);
+        if (next > limit) break;
+        size = next;
+        changes = end;
+        ++events;
+    }
+    *event_count = events;
+    *change_count = changes;
+    return true;
+}
+
 static int emit_failure(uint32_t status, uint64_t vector_index,
                         const struct timespec* started, uint8_t* output,
                         size_t capacity, size_t* output_size) {
@@ -1656,7 +1685,18 @@ int sr_function_target_batch_v1(
         }
     }
     restore_handlers(previous);
-    if (failure_status != SR_FUNCTION_OK) {
+    size_t event_count = run.event_count;
+    size_t change_count = run.change_count;
+    /* An event-limit cutoff still publishes the completed vectors plus the
+       cut-off vector's recorded event prefix, trimmed to the output limit, so
+       both sides can be compared up to the shorter cutoff. */
+    bool publish = failure_status == SR_FUNCTION_OK;
+    if (failure_status == SR_FUNCTION_EVENT_LIMIT) {
+        publish = cutoff_prefix_extent(&run, vector_runs,
+            header->max_output_bytes < output_capacity ? header->max_output_bytes : output_capacity,
+            &event_count, &change_count);
+    }
+    if (!publish) {
         result_code = emit_failure(failure_status, failure_vector, &started,
                                    output, output_capacity, output_size);
     } else {
@@ -1667,28 +1707,32 @@ int sr_function_target_batch_v1(
         output_header.magic = SR_FUNCTION_OUTPUT_MAGIC;
         output_header.abi_version = SR_FUNCTION_ABI_VERSION;
         output_header.header_size = sizeof(output_header);
-        output_header.status = SR_FUNCTION_OK;
+        output_header.status = failure_status;
         output_header.result_count = vector_runs;
-        output_header.event_count = (uint32_t)run.event_count;
-        output_header.memory_change_count = (uint32_t)run.change_count;
+        output_header.event_count = (uint32_t)event_count;
+        output_header.memory_change_count = (uint32_t)change_count;
         output_header.vector_runs = vector_runs;
         output_header.results_offset = sizeof(output_header);
         output_header.events_offset = output_header.results_offset +
             vector_runs * sizeof(struct sr_function_result_v1);
         output_header.memory_changes_offset = output_header.events_offset +
-            (uint32_t)run.event_count * sizeof(struct sr_function_event_v1);
+            (uint32_t)event_count * sizeof(struct sr_function_event_v1);
         output_header.total_size = output_header.memory_changes_offset +
-            (uint32_t)run.change_count * sizeof(struct sr_exec_memory_change_v1);
+            (uint32_t)change_count * sizeof(struct sr_exec_memory_change_v1);
+        if (failure_status != SR_FUNCTION_OK) {
+            output_header.failure_vector_index_low = (uint32_t)failure_vector;
+            output_header.failure_vector_index_high = (uint32_t)(failure_vector >> 32U);
+        }
         output_header.elapsed_nanoseconds = elapsed_nanoseconds(&started, &ended);
         uint8_t* cursor = output;
         memcpy(cursor, &output_header, sizeof(output_header));
         cursor += sizeof(output_header);
         memcpy(cursor, results, vector_runs * sizeof(*results));
         cursor += vector_runs * sizeof(*results);
-        memcpy(cursor, events, run.event_count * sizeof(*events));
-        cursor += run.event_count * sizeof(*events);
-        memcpy(cursor, changes, run.change_count * sizeof(*changes));
-        cursor += run.change_count * sizeof(*changes);
+        memcpy(cursor, events, event_count * sizeof(*events));
+        cursor += event_count * sizeof(*events);
+        memcpy(cursor, changes, change_count * sizeof(*changes));
+        cursor += change_count * sizeof(*changes);
         *output_size = (size_t)(cursor - output);
     }
     free(page_index); free(dirty_pages);

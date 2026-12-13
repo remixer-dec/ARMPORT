@@ -883,6 +883,18 @@ class SrFunctionTargetTests(unittest.TestCase):
         self.assertEqual(result.status, 6)
         self.assertEqual(result.vector_runs, 0)
 
+    def test_event_limit_cutoff_publishes_the_recorded_event_prefix(self) -> None:
+        call_batch = next(batch for label, batch, _ in canaries() if label == "call")
+        limited = bytearray(call_batch)
+        struct.pack_into("<I", limited, 12 * 4, 1)  # vector_count
+        struct.pack_into("<I", limited, 28 * 4, 1)  # max_events_per_vector
+        result = self.runner.execute(bytes(limited), function_entry=self._symbol("sr_target_fixture_call"),
+                                     intercepts=self._bindings("call"))
+        self.assertEqual((result.status, result.vector_runs, len(result.partial_events)), (6, 0, 1))
+        event = result.partial_events[0]
+        self.assertEqual((event.vector_index, event.event_index, event.kind),
+                         (result.failure_vector_index, 0, "call"))
+
     def test_large_frame_event_capture_requires_declared_stack_and_restores_vectors(self) -> None:
         for size, status in ((1024*1024, 7), (2*1024*1024, 0)):
             with self.subTest(stack_bytes=size):

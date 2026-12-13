@@ -880,6 +880,26 @@ int main() {
         VectorCapture captured = execute_vector(
             header, intercepts, svc_conditions, call_returns, trampoline.run, &mapped,
             writable_pages, vector_index, &valid);
+        if (valid && captured.result.status == SR_FUNCTION_EVENT_LIMIT) {
+            // Publish the cut-off vector's event prefix (trimmed to the output
+            // limit) so both sides can be compared up to the shorter cutoff.
+            const uint32_t change_base = static_cast<uint32_t>(changes.size());
+            size_t change_end = 0U;
+            for (sr_function_event_v1 event : captured.events) {
+                const size_t end = static_cast<size_t>(event.memory_change_offset) +
+                    event.memory_change_count;
+                if (!output_fits(header.max_output_bytes, results.size(), events.size() + 1U,
+                                 change_base + end)) break;
+                event.memory_change_offset += change_base;
+                events.push_back(event);
+                change_end = end;
+            }
+            changes.insert(changes.end(), captured.changes.begin(),
+                           captured.changes.begin() + static_cast<std::ptrdiff_t>(change_end));
+            failure_status = SR_FUNCTION_EVENT_LIMIT;
+            failure_vector = vector_index;
+            break;
+        }
         if (!valid || captured.result.status != SR_FUNCTION_OK) {
             failure_status = !valid ? SR_FUNCTION_INTERNAL_ERROR : captured.result.status;
             failure_vector = vector_index;
@@ -904,7 +924,9 @@ int main() {
     }
     restore_signal_capture(previous, previous_stack, signal_mapping);
     release_trampoline(&trampoline);
-    if (failure_status != SR_FUNCTION_OK) {
+    const bool cutoff = failure_status == SR_FUNCTION_EVENT_LIMIT &&
+        output_fits(header.max_output_bytes, results.size(), events.size(), changes.size());
+    if (failure_status != SR_FUNCTION_OK && !cutoff) {
         return emit_failure(failure_status, failure_vector, started) ? 0 : 74;
     }
     timespec ended{};
@@ -913,11 +935,15 @@ int main() {
     output.magic = SR_FUNCTION_OUTPUT_MAGIC;
     output.abi_version = SR_FUNCTION_ABI_VERSION;
     output.header_size = sizeof(output);
-    output.status = SR_FUNCTION_OK;
+    output.status = failure_status;
     output.result_count = static_cast<uint32_t>(results.size());
     output.event_count = static_cast<uint32_t>(events.size());
     output.memory_change_count = static_cast<uint32_t>(changes.size());
-    output.vector_runs = header.vector_count;
+    output.vector_runs = static_cast<uint32_t>(results.size());
+    if (cutoff) {
+        output.failure_vector_index_low = static_cast<uint32_t>(failure_vector);
+        output.failure_vector_index_high = static_cast<uint32_t>(failure_vector >> 32U);
+    }
     output.results_offset = sizeof(output);
     output.events_offset = output.results_offset +
         static_cast<uint32_t>(results.size() * sizeof(results[0]));

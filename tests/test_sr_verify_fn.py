@@ -614,6 +614,47 @@ class SrFunctionVerificationTests(unittest.TestCase):
         self.assertEqual({item.field for item in differences}, {"target", "final.r0-r15"})
         self.assertEqual({item.event_index for item in differences}, {0, None})
 
+    def test_cutoff_output_exposes_only_a_well_formed_event_prefix(self) -> None:
+        from armport.sr_verify_fn import (_EVENT, _OUTPUT_HEADER, SR_FUNCTION_ABI_VERSION,
+                                          SR_FUNCTION_OUTPUT_MAGIC, parse_function_output)
+        def output(status, events, failure=7):
+            body = b"".join(_EVENT.pack(vector, index, 1, 0x14002000, 0x14001008, 1, 2, 3, 4,
+                                        0x18010FC0, 4, bytes(64), 0, 0) for vector, index in events)
+            size = 96 + len(body)
+            return _OUTPUT_HEADER.pack(SR_FUNCTION_OUTPUT_MAGIC, SR_FUNCTION_ABI_VERSION, 96, size,
+                                       status, 0, len(events), 0, 0, 96, 96, size, failure, 0, 0, 0,
+                                       0, *(0,) * 6) + body
+        parsed = parse_function_output(output(6, ((7, 0), (7, 1))))
+        self.assertEqual((parsed.status, parsed.vector_runs, len(parsed.partial_events)), (6, 0, 2))
+        self.assertEqual(parse_function_output(output(6, ())).partial_events, ())
+        # Near misses: a prefix with another status, another vector or a gap.
+        for status, events in ((0, ((7, 0),)), (7, ((7, 0),)), (6, ((8, 0),)), (6, ((7, 1),))):
+            with self.subTest(status=status, events=events), self.assertRaises(InputError):
+                parse_function_output(output(status, events))
+
+    def test_cutoff_prefixes_compare_up_to_the_shorter_cutoff(self) -> None:
+        from armport.sr_verify_fn import (SrFunctionBatchResult, compare_cutoff_prefixes,
+                                          compare_function_batches, cutoff_prefix_length)
+        def event(index, target=0x14002000):
+            return SrFunctionEvent(vector_index=7, event_index=index, kind="call", target=target,
+                                   resume_address=0x14001008, arguments=(1, 2, 3, 4),
+                                   sp=0x18010FC0, nzcv=4, stack=bytes(64))
+        def cutoff(*events, vector=7):
+            return SrFunctionBatchResult(6, 0, 0, vector, (), events)
+        long, short = cutoff(event(0), event(1), event(2)), cutoff(event(0), event(1))
+        self.assertEqual(compare_cutoff_prefixes(long, short), ())
+        self.assertEqual(cutoff_prefix_length(long, short), 2)
+        self.assertEqual(compare_function_batches(long, short), 0)
+        changed = cutoff(event(0), event(1, target=0x14002004))
+        self.assertEqual([(item.event_index, item.field) for item in compare_cutoff_prefixes(long, changed)],
+                         [(1, "target")])
+        self.assertEqual(compare_function_batches(long, changed), 1)
+        # Events past the shorter cutoff are outside the comparable prefix.
+        self.assertEqual(compare_cutoff_prefixes(cutoff(event(0), event(1), event(2, target=1)), short), ())
+        # A cutoff never matches a completed run or a cutoff of another vector.
+        self.assertEqual(compare_function_batches(long, SrFunctionBatchResult(0, 0, 1, 0, ())), 1)
+        self.assertEqual(compare_function_batches(long, cutoff(event(0), vector=8)), 1)
+
     def test_pilot_represents_shape_strata_and_is_deterministic(self) -> None:
         candidates = []
         for index in range(400):

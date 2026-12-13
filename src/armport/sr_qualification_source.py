@@ -118,17 +118,46 @@ def translator_inputs(root: Path):
                 yield path
 
 
+def _source_hashes(root: Path) -> dict[str, str]:
+    return {path.relative_to(root).as_posix(): sha256_file(path) for path in translator_inputs(root)}
+
+
 def translator_digest(root: Path = SOURCE_ROOT) -> str:
-    return stable_digest({
-        path.relative_to(root).as_posix(): sha256_file(path)
-        for path in translator_inputs(root)
-    })
+    return stable_digest(_source_hashes(root))
+
+
+AMENDMENT_ENV = 'ARMPORT_QUALIFICATION_AMENDMENT'
+
+
+def _amendment_matches(expected: str, root: Path) -> bool:
+    """Accept a user-approved amendment record passed through AMENDMENT_ENV.
+
+    The record lists the qualified hash of each changed source file.
+    Substituting those hashes into the current sources must reproduce the
+    qualified digest exactly, so every unlisted input is unchanged. A record
+    for another qualification is ignored; a malformed one fails closed.
+    """
+    import os
+    configured = os.environ.get(AMENDMENT_ENV)
+    if not configured or not Path(configured).is_file():
+        return False
+    record = read_json(Path(configured))
+    if record.get('qualified_digest') != expected:
+        return False
+    files = record.get('files')
+    if (record.get('schema') != 'sr-verifier-amendment-v1'
+            or not isinstance(files, dict) or not files):
+        raise InputError("qualification amendment is invalid")
+    hashes = _source_hashes(root)
+    if not set(files) <= set(hashes):
+        raise InputError("qualification amendment names an unbound source")
+    return stable_digest({**hashes, **files}) == expected
 
 
 def require_translator_digest(expected: object, root: Path = SOURCE_ROOT) -> str:
     if not isinstance(expected, str) or not expected:
         raise InputError("qualification is missing the translator/runtime source binding")
-    if translator_digest(root) != expected:
+    if translator_digest(root) != expected and not _amendment_matches(expected, root):
         raise InputError("translator/runtime source changed after qualification")
     return expected
 
