@@ -54,7 +54,29 @@ def read_json(path: Path) -> dict:
     return value
 
 
-def validate(run: Path, source_root: Path) -> tuple[int, int]:
+def campaign_scope(run: Path, config: dict, status: dict) -> dict:
+    """Bind campaign gates to the declared full or sampled campaign plan."""
+    gates = [read_json(run / name) for name in GATES if name.startswith("campaign-")]
+    if not config.get("campaign_sample"):
+        if any(gate.get("scope") != "affected_functions" for gate in gates):
+            raise ValueError("campaign gates do not cover every affected function")
+        return dict(mode="affected_functions")
+    record = read_json(run / "campaign-sample.json")
+    plan = (run / "campaign-sample-plan").resolve()
+    summary = read_json(plan / "pilot-summary.json")
+    declared = status.get("campaign_scope")
+    if (any(gate.get("scope") != "frozen_pilot" or Path(gate.get("plan", "")).resolve() != plan
+            for gate in gates)
+            or "sampling" not in summary
+            or summary.get("artifact_identity") != record.get("artifact_identity")
+            or not isinstance(declared, dict) or declared.get("mode") != "sampled"
+            or declared.get("artifact_identity") != record.get("artifact_identity")):
+        raise ValueError("sampled campaign gates do not bind the declared sample plan")
+    return dict(mode="sampled", functions=record["functions"], exact_pc=record["exact_pc"],
+                sampling=record["sampling"])
+
+
+def validate(run: Path, source_root: Path) -> tuple[int, int, dict]:
     status_path = run / "qualification-status.json"
     status = read_json(status_path)
     config = read_json(run / "qualification-config.json")
@@ -87,13 +109,14 @@ def validate(run: Path, source_root: Path) -> tuple[int, int]:
         previous = expected_by_scope.setdefault(scope, denominator)
         if denominator != previous:
             raise ValueError(f"qualification exact-PC scope differs between {scope} gates")
+    scope = campaign_scope(run, config, status)
 
     try:
         require_translator_digest(status.get("translator_digest"), source_root)
     except InputError as exc:
         raise ValueError(str(exc)) from exc
     campaign = read_json(run / "campaign-replay-gate.json")["exact_pc"]
-    return campaign["numerator"], campaign["denominator"]
+    return campaign["numerator"], campaign["denominator"], scope
 
 
 def main() -> int:
@@ -103,14 +126,20 @@ def main() -> int:
     parser.add_argument("--gate-output", type=Path)
     args = parser.parse_args()
     try:
-        numerator, denominator = validate(args.run.resolve(), args.source_root.resolve())
+        numerator, denominator, scope = validate(args.run.resolve(), args.source_root.resolve())
     except ValueError as exc:
         print(f"ARM64_BUILD_QUALIFICATION: REJECTED: {exc}", file=sys.stderr)
         return 2
     if args.gate_output is not None:
         write_json(args.gate_output, dict(
-            decision="PASS", exact_pc=dict(numerator=numerator, denominator=denominator)))
-    print(f"ARM64_BUILD_QUALIFICATION: PASS campaign exact-PC={numerator}/{denominator}")
+            decision="PASS", exact_pc=dict(numerator=numerator, denominator=denominator),
+            campaign_scope=scope))
+    detail = ""
+    if scope["mode"] == "sampled":
+        functions = scope["functions"]
+        detail = (f" SAMPLED functions={functions['selected']}/{functions['total']}"
+                  f" cohort-exact-PC={scope['exact_pc']['numerator']}/{scope['exact_pc']['denominator']}")
+    print(f"ARM64_BUILD_QUALIFICATION: PASS campaign exact-PC={numerator}/{denominator}{detail}")
     return 0
 
 

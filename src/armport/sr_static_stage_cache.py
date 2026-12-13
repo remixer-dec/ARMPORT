@@ -228,8 +228,21 @@ class StaticStageCache:
         legacy_stats = self._path_stats(legacy_paths)
         source, self._legacy_source = work_environment_identities(
             (paths, legacy_paths), progress=progress)
-        if self._stats() != self.stats or self._path_stats(legacy_paths) != legacy_stats:
-            raise InputError('SR_STATIC_CACHE: inputs changed while binding')
+        current, legacy_current = self._stats(), self._path_stats(legacy_paths)
+        if current != self.stats or legacy_current != legacy_stats:
+            # Reading many inputs under memory pressure lets the shared host
+            # mount reassign inode numbers (see _require_unchanged_inputs).
+            # Accept only inode-only drift, and only after both identities
+            # bind the same bytes again with size and times still unchanged.
+            def inode_only(before, after):
+                return all(after[name][2:] == value[2:] for name, value in before.items())
+            if not (inode_only(self.stats, current) and inode_only(legacy_stats, legacy_current)
+                    and work_environment_identities((paths, legacy_paths)) == [
+                        source, self._legacy_source]
+                    and inode_only(self.stats, self._stats())
+                    and inode_only(legacy_stats, self._path_stats(legacy_paths))):
+                raise InputError('SR_STATIC_CACHE: inputs changed while binding')
+            self.stats = self._stats()
         packages = {}
         for name in ('pyelftools', 'capstone'):
             try:

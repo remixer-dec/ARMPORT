@@ -2,6 +2,7 @@
 """Qualify guarded FP status batching; stop at the first failed gate."""
 import argparse
 import errno
+import math
 import os
 import shutil
 import subprocess
@@ -77,7 +78,7 @@ def validate_reused_construction(config, constructed, construction_root=None, *,
                       'preparation_root', 'target_runner', 'target_runner_library',
                       'remote_workers', 'remote_devices',
                       'init_cache_read_policy', 'function_workers', 'f_tier', 'cache_root',
-                      'checkpoint_carry_over_keys'}
+                      'checkpoint_carry_over_keys', 'campaign_sample'}
     # Compare both directions: a newly requested emission option absent from
     # the frozen config must not silently reuse older construction bytes.
     if any(config.get(key) != constructed.get(key)
@@ -314,6 +315,121 @@ def freeze_canaries(root, config, emit_root):
     finally:
         if temporary.exists():
             shutil.rmtree(temporary)
+
+
+def campaign_sample_settings(config, cohort_functions):
+    """Normalize the opt-in sampled campaign declaration.
+
+    A sampled campaign executes a frozen subset instead of every affected
+    owner: the cover of every emitted change shape, earlier failures of this
+    run and a stratified fill. Its gates promote only the sampled owners.
+    """
+    raw = config['campaign_sample']
+    known = {'fraction', 'functions', 'change_cover', 'exclude_canary', 'include_prior_failures',
+             'require_functions', 'min_exact_pc_ratio', 'workers'}
+    if not isinstance(raw, dict) or not raw.keys() <= known or ('fraction' in raw) == ('functions' in raw):
+        raise InputError('SR_FP_QUALIFICATION: campaign_sample needs exactly one of fraction or functions')
+    if 'fraction' in raw:
+        fraction = raw['fraction']
+        if type(fraction) not in (int, float) or not 0 < fraction <= 1:
+            raise InputError('SR_FP_QUALIFICATION: campaign_sample fraction must be in (0, 1]')
+        functions = math.ceil(fraction * cohort_functions)
+    else:
+        functions = raw['functions']
+        if type(functions) is not int or functions < 1:
+            raise InputError('SR_FP_QUALIFICATION: campaign_sample functions must be positive')
+    settings = dict(functions=min(functions, cohort_functions),
+                    change_cover=raw.get('change_cover', 2),
+                    exclude_canary=raw.get('exclude_canary', True),
+                    include_prior_failures=raw.get('include_prior_failures', True),
+                    require_functions=sorted(raw.get('require_functions', [])),
+                    min_exact_pc_ratio=raw.get('min_exact_pc_ratio', 0.05),
+                    workers=raw.get('workers', config.get('workers', 4)))
+    if (type(settings['change_cover']) is not int or settings['change_cover'] < 1
+            or type(settings['workers']) is not int or settings['workers'] < 1
+            or type(settings['exclude_canary']) is not bool
+            or type(settings['include_prior_failures']) is not bool
+            or not all(isinstance(item, str) and ':' in item for item in settings['require_functions'])
+            or type(settings['min_exact_pc_ratio']) not in (int, float)
+            or not 0 < settings['min_exact_pc_ratio'] <= 1):
+        raise InputError('SR_FP_QUALIFICATION: campaign_sample settings are invalid')
+    return settings
+
+
+def prior_failed_functions(root, cohort_records):
+    """Owners that stopped an earlier execution attempt in this namespace."""
+    libraries = {row['function_id']: row['library'] for row in cohort_records}
+    failed = set()
+    for summary in root.glob('*-*.rejected-v*/pilot-summary.json'):
+        try:
+            function = read_json(summary).get('stopped_at')
+        except (OSError, ValueError):
+            continue
+        if function in libraries:
+            failed.add(libraries[function] + ':' + function)
+    return sorted(failed)
+
+
+def freeze_campaign_sample(root, config, emit, admission):
+    """Freeze the sampled campaign plan once, before campaign execution.
+
+    Selection reads only emitted sources, the frozen canary and recorded
+    earlier stops, never results of the campaign it declares. A changed
+    declaration retains the previous plan as rejected and freezes a new one.
+    """
+    cohort = read_json(root/'affected-plan/pilot-summary.json')
+    settings = campaign_sample_settings(config, cohort['cohort']['functions'])
+    required = set(settings['require_functions'])
+    if settings['include_prior_failures']:
+        required.update(prior_failed_functions(root, read_jsonl(root/'affected-plan/pilot-functions.jsonl')))
+    exclude = (root/admission['canary_plan']
+               if settings['exclude_canary'] and admission['canary_plan'] != 'affected-plan' else None)
+    request = dict(settings, require_functions=sorted(required),
+                   exclude_plan=exclude.name if exclude else None)
+    record_path, plan = root/'campaign-sample.json', root/'campaign-sample-plan'
+    if record_path.is_file():
+        record = read_json(record_path)
+        summary_path = plan/'pilot-summary.json'
+        # A stop inside this sample adds a required owner it already contains.
+        if (summary_path.is_file()
+                and dict(record['request'], require_functions=[]) == dict(request, require_functions=[])
+                and read_json(summary_path)['artifact_identity'] == record['artifact_identity']
+                and required <= {row['library']+':'+row['function_id']
+                                 for row in read_jsonl(plan/'pilot-functions.jsonl')}):
+            return plan.name
+        preserve_rejected(record_path)
+    preserve_rejected(plan)
+    command = [sys.executable, 'tools/sr_function_pilot_plan.py', '--canary',
+               '--change-cover', str(settings['change_cover']), '--count', str(settings['functions']),
+               '--min-exact-pc-ratio', str(settings['min_exact_pc_ratio']),
+               '--workers', str(settings['workers']), '-o', str(plan)]
+    if exclude is not None:
+        command += ['--exclude-plan', str(exclude)]
+    if config.get('include_source_additions'):
+        command += ['--include-source-additions']
+    for owner in sorted(required):
+        command += ['--require-function', owner]
+    for library in config['libraries']:
+        name = library['name']
+        command += ['--library', ':'.join(map(str, (name, library['packets'], emit/name,
+            root/'b2'/name/'sr-s-tier-functions.jsonl'))),
+            '--affected-baseline', name+':'+str(Path(config['baseline_emission'])/name)]
+    log_path = root/'campaign-sample-plan.log'
+    preserve_rejected(log_path)
+    with log_path.open('x') as log:
+        subprocess.run(command, check=True, stdout=log, stderr=subprocess.STDOUT)
+    sample = read_json(plan/'pilot-summary.json')
+    if (sample['pilot']['affected_functions'] != cohort['pilot']['affected_functions']
+            or sample['cohort'] != cohort['cohort'] or 'sampling' not in sample):
+        raise InputError('SR_FP_QUALIFICATION: campaign sample scope differs from affected cohort')
+    write_json(record_path, dict(schema='sr-campaign-sample-v1', request=request,
+        artifact_identity=sample['artifact_identity'], sampling=sample['sampling'],
+        functions=sample['pilot']['functions'], exact_pc=sample['pilot']['exact_pc']))
+    print('campaign_sample=FROZEN functions=%d/%d change_features=%d cover=%d exact_pc=%d/%d' % (
+        sample['pilot']['functions']['selected'], sample['pilot']['functions']['total'],
+        sample['sampling']['change_features'], sample['sampling']['cover_functions'],
+        sample['pilot']['exact_pc']['numerator'], sample['pilot']['exact_pc']['denominator']), flush=True)
+    return plan.name
 
 
 class _GateDone(Exception):
@@ -640,6 +756,11 @@ def main():
                 state['current_stage'] = next(label for label in labels if label in missing)
                 raise InputError('SR_FP_QUALIFICATION: required gate receipt missing')
             state['completed'] = labels
+            if args.through == 'campaign' and config.get('campaign_sample'):
+                # The verdict names its sampled scope; build checks bind it.
+                sample = read_json(root/'campaign-sample.json')
+                state['campaign_scope'] = dict(mode='sampled', artifact_identity=sample['artifact_identity'],
+                    functions=sample['functions'], exact_pc=sample['exact_pc'], sampling=sample['sampling'])
             require_translator_digest(source_digest)
             raise _VerdictReady()
         if args.gate is not None and args.gate in state['completed']:
@@ -745,7 +866,11 @@ def main():
             for phase in ('canary', 'campaign'):
                 if phase == 'campaign' and args.through != 'campaign':
                     break
-                plan = root/(admission['canary_plan'] if phase == 'canary' else 'affected-plan')
+                campaign_plan = 'affected-plan'
+                if phase == 'campaign' and config.get('campaign_sample'):
+                    state['current_stage'] = args.gate or 'campaign-forward'
+                    campaign_plan = freeze_campaign_sample(root, config, emit, admission)
+                plan = root/(admission['canary_plan'] if phase == 'canary' else campaign_plan)
                 scope = read_json(plan/'pilot-summary.json')['scope']
                 if not config.get('prelinked_dir'):
                     raise InputError('SR_FP_QUALIFICATION: prelinked_dir is required for execution')

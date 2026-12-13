@@ -63,6 +63,49 @@ class StaticStageCacheTests(unittest.TestCase):
                         self.assertEqual(cache.stats, remapped)
                         self.assertEqual(cache.binding, binding)
 
+    def test_binding_accepts_inode_drift_only_for_the_same_bytes(self):
+        import armport.sr_static_stage_cache as module
+        real_identities, real_stats = module.work_environment_identities, StaticStageCache._path_stats
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            driver = root/'driver.py'
+            driver.write_text('')
+            source = root/'input.s'
+            source.write_text('original')
+            def bind():
+                return StaticStageCache(stage='fixture', parameters={},
+                    inputs={'assembly': source}, script=driver, files=('summary.json',),
+                    summary='summary.json', decision='PASS', cache_root=root/'cache')
+            expected = bind().binding
+            for altered_bytes in (False, True):
+                source.write_text('original')
+                drift = []
+                def identities(maps, **kwargs):
+                    result = real_identities(maps, **kwargs)
+                    if not drift:  # The mount renumbers inodes during the first full read.
+                        drift.append(True)
+                        if altered_bytes:
+                            source.write_text('modified')  # Equal size; synthetic stats hide times.
+                    return result
+                def stats(paths):
+                    values = real_stats(paths)
+                    if not drift:
+                        return values
+                    return {name: (value[0], value[1]+100, *value[2:]) if name.endswith('assembly')
+                            else value for name, value in values.items()}
+                with patch.object(module, 'work_environment_identities', identities), \
+                        patch.object(StaticStageCache, '_path_stats', staticmethod(stats)), \
+                        patch.object(StaticStageCache, '_stats',
+                                     lambda self: StaticStageCache._path_stats(self.paths)):
+                    if altered_bytes:
+                        with self.assertRaisesRegex(InputError, 'inputs changed while binding'):
+                            bind()
+                    else:
+                        cache = bind()
+                        self.assertEqual(cache.binding, expected)
+                        self.assertEqual(cache.stats['input/assembly'][1],
+                                         real_stats({'a': source})['a'][1] + 100)
+
     def test_publication_rejects_changed_inputs_with_bounded_diagnostics(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

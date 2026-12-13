@@ -13,6 +13,9 @@ with patch.object(sys, 'path', [str(Path(__file__).resolve().parents[1]/'tools')
     from check_arm64_build_qualification import QUALIFICATION_DRIVERS, required_stages, validate
 
 
+FULL = dict(mode='affected_functions')
+
+
 class SrApkQualificationTests(unittest.TestCase):
     def fixture(self, folder):
         root = Path(folder)
@@ -41,7 +44,8 @@ class SrApkQualificationTests(unittest.TestCase):
         for phase in ('canary', 'campaign'):
             for side in ('forward', 'replay'):
                 gate = dict(decision='PASS', fresh_replay='PASS' if side == 'replay' else 'NOT_RUN',
-                            exact_pc=dict(numerator=17, denominator=17))
+                            exact_pc=dict(numerator=17, denominator=17),
+                            scope='frozen_pilot' if phase == 'canary' else 'affected_functions')
                 write('run/'+phase+'-'+side+'-gate.json', json.dumps(gate))
         return root, write
 
@@ -49,7 +53,7 @@ class SrApkQualificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root, write = self.fixture(folder)
             write('src/armport/sr_mod_object.py', 'def construct_mod(): return 1\n')
-            self.assertEqual(validate(root/'run', root), (17, 17))
+            self.assertEqual(validate(root/'run', root), (17, 17, FULL))
 
     def test_nested_lowering_verifier_tool_and_runtime_changes_still_reject(self):
         for name in ('src/armport/lowering.py', 'src/armport/verifier.py',
@@ -86,7 +90,7 @@ class SrApkQualificationTests(unittest.TestCase):
             status['translator_digest'] = translator_digest(root)
             write('run/qualification-status.json', json.dumps(status))
             write('src/armport/sr_mod_object.py', 'def construct_mod(): return 1\n')
-            self.assertEqual(validate(root/'run', root), (17, 17))
+            self.assertEqual(validate(root/'run', root), (17, 17, FULL))
 
     def test_dependency_scope_cannot_hide_incomplete_replay_or_stage_gate(self):
         for name in ('run/campaign-replay-gate.json', 'run/qualification-status.json'):
@@ -97,3 +101,49 @@ class SrApkQualificationTests(unittest.TestCase):
                 (root/name).write_text(json.dumps(value))
                 with self.assertRaises(ValueError):
                     validate(root/'run', root)
+
+    def sampled(self, root, write, *, declare=True, plan='campaign-sample-plan'):
+        config = json.loads((root/'run/qualification-config.json').read_text())
+        config['campaign_sample'] = dict(fraction=0.1)
+        write('run/qualification-config.json', json.dumps(config))
+        sampling = dict(policy='change-cover-v1', change_cover=2)
+        write('run/campaign-sample-plan/pilot-summary.json',
+              json.dumps(dict(artifact_identity='sample', sampling=sampling)))
+        record = dict(artifact_identity='sample', sampling=sampling,
+                      functions=dict(selected=4, total=40), exact_pc=dict(numerator=17, denominator=170))
+        write('run/campaign-sample.json', json.dumps(record))
+        status = json.loads((root/'run/qualification-status.json').read_text())
+        if declare:
+            status['campaign_scope'] = dict(mode='sampled', artifact_identity='sample')
+        write('run/qualification-status.json', json.dumps(status))
+        for side in ('forward', 'replay'):
+            path = root/('run/campaign-'+side+'-gate.json')
+            gate = json.loads(path.read_text())
+            gate.update(scope='frozen_pilot', plan=str(root/'run'/plan))
+            write('run/campaign-'+side+'-gate.json', json.dumps(gate))
+        return record
+
+    def test_declared_sampled_campaign_passes_and_names_its_scope(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root, write = self.fixture(folder)
+            record = self.sampled(root, write)
+            self.assertEqual(validate(root/'run', root), (17, 17, dict(
+                mode='sampled', functions=record['functions'], exact_pc=record['exact_pc'],
+                sampling=record['sampling'])))
+
+    def test_sampled_gates_reject_without_declaration_or_bound_plan(self):
+        for declare, plan in ((False, 'campaign-sample-plan'), (True, 'canary-plan')):
+            with self.subTest(declare=declare, plan=plan), tempfile.TemporaryDirectory() as folder:
+                root, write = self.fixture(folder)
+                self.sampled(root, write, declare=declare, plan=plan)
+                with self.assertRaisesRegex(ValueError, 'sample plan'):
+                    validate(root/'run', root)
+
+    def test_frozen_pilot_campaign_without_sample_declaration_rejects(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root, write = self.fixture(folder)
+            gate = json.loads((root/'run/campaign-replay-gate.json').read_text())
+            gate['scope'] = 'frozen_pilot'
+            write('run/campaign-replay-gate.json', json.dumps(gate))
+            with self.assertRaisesRegex(ValueError, 'every affected function'):
+                validate(root/'run', root)
