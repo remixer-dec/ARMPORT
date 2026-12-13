@@ -1528,6 +1528,21 @@ def validate_function_plan(
             from .sr_affected_functions import validate_affected_function_cohort
             affected = validate_affected_function_cohort(
                 tuple(candidates.values()), promotion['affected_functions'])
+            sampling = promotion.get('sampling')
+            if sampling is not None:
+                # A sampled campaign plan is frozen from emitted sources before
+                # execution (sr_function_pilot_plan --change-cover). Bind its
+                # members and report to the reconstructed affected cohort.
+                if (not isinstance(sampling, dict) or sampling.get('policy') != 'change-cover-v1'
+                        or not seen <= {(c.library, c.function_id) for c in affected}
+                        or promotion != {
+                            **pilot_promotion_report(selected, affected),
+                            'affected_functions': promotion['affected_functions'],
+                            'sampling': sampling,
+                        }
+                        or summary.get('cohort', {}).get('functions') != len(affected)):
+                    raise InputError('SR_FUNCTION_PLAN: sampled affected campaign membership differs')
+                return tuple(selected)
             expected = select_stratified_pilot(affected, count=300)
             if (seen != {(c.library, c.function_id) for c in expected}
                     or promotion != {
