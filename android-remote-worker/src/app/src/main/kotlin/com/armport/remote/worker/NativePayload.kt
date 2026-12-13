@@ -28,13 +28,20 @@ internal object NativePayloadMemory : PayloadMemory {
     private external fun nativeFree(handle: Long)
     private external fun nativeExtent(handle: Long): Long
 
-    fun adoptResult(handle: Long, limit: Int, lease: NativeMemoryBudget.Lease): NativePayload {
+    fun adoptResult(handle: Long, limit: Int, lease: NativeMemoryBudget.Lease,
+                    reclaim: () -> Boolean = { false }): NativePayload {
         try {
             val extent = nativeExtent(handle)
             val size = (extent and 0xffffffffL).toInt()
             val capacity = extent ushr 32
             check(size > 0 && size.toLong() <= capacity && capacity <= limit.toLong()) {
-                "native result allocation exceeds its reservation"
+                "native result allocation exceeds its output limit"
+            }
+            // A running job is charged only the initial output buffer. Charge
+            // the actual capacity now, reclaiming idle memory first.
+            if (capacity > lease.charged) {
+                while (!lease.budget.fits(capacity - lease.charged) && reclaim()) { /* idle memory only */ }
+                lease.grow(capacity)
             }
             return NativePayload.adopt(this, handle, size, lease, capacity)
         } catch (failure: Throwable) {
@@ -112,7 +119,17 @@ internal class NativeMemoryBudget(val maximum: Long) {
         return Lease(bytes)
     }
     internal inner class Lease(private var bytes: Long) : AutoCloseable {
+        val budget: NativeMemoryBudget get() = this@NativeMemoryBudget
         private var closed = false
+        val charged: Long get() = synchronized(this@NativeMemoryBudget) { bytes }
+        /** Charge a running job's actual output after the fact. A full ledger
+         * rejects with the retryable label and leaves the charge unchanged. */
+        fun grow(to: Long) = synchronized(this@NativeMemoryBudget) {
+            check(!closed && to >= bytes) { "native lease cannot shrink by growth" }
+            if (reserved > maximum - (to - bytes)) throw ProtocolFailure("RESOURCE_LIMIT", NATIVE_ADMISSION_FULL)
+            reserved += to - bytes
+            bytes = to
+        }
         /** A finished job keeps only its actual output. Never grows. */
         fun shrink(to: Long) = synchronized(this@NativeMemoryBudget) {
             check(!closed && to in 0..bytes) { "native lease cannot grow" }

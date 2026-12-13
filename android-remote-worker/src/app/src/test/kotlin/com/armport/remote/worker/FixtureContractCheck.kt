@@ -610,6 +610,13 @@ private fun runNativePayloadChecks(base: ByteArray, copy: FunctionArtifactCopy, 
     running.shrink(5)
     check(small.reservedBytes() == 5L && small.fits(95) && !small.fits(96))
     check(runCatching { running.shrink(6) }.isFailure) // Never grows.
+    // Late output charge: grows within the ledger, rejects retryably when full.
+    running.grow(20)
+    check(small.reservedBytes() == 20L)
+    val late = small.acquire(70)
+    val tooLate = runCatching { running.grow(31) }.exceptionOrNull() as ProtocolFailure
+    check(tooLate.shortLabel == NATIVE_ADMISSION_FULL && small.reservedBytes() == 90L)
+    late.close()
     running.close(); running.close()
     check(small.reservedBytes() == 0L)
     // A moved result owns its buffer capacity, not just its logical bytes.

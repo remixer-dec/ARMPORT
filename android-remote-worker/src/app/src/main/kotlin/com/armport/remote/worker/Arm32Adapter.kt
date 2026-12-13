@@ -162,8 +162,9 @@ internal object Arm32Adapter {
         fixturePath: String,
         timeoutMs: Int,
         cancellation: AtomicBoolean,
+        reclaim: () -> Boolean,
     ): NativePayload {
         val handle = nativeExecuteFunctionPayload(input, outputLimit, fixturePath, timeoutMs, cancellation)
-        return NativePayloadMemory.adoptResult(handle, outputLimit, lease)
+        return NativePayloadMemory.adoptResult(handle, outputLimit, lease, reclaim)
     }
 }

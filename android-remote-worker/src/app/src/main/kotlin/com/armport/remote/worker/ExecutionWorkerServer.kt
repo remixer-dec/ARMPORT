@@ -1269,40 +1269,66 @@ class ExecutionWorkerServer(
     private fun copyFunctionArtifact(body: ByteArray, offset: Int = 0,
         size: Int = body.size): JObject {
         val copy = parseFunctionArtifactCopy(body,offset,size)
-        synchronized(lock) {
-            ensureOperationalLocked()
-            expireArtifactsLocked()
-            val upload = functionUploads[copy.identity]
-                ?: throw ProtocolFailure("ARTIFACT_BYTES_REQUIRED", "function artifact upload was not begun")
-            val base = touchFunctionArtifactLocked("function_batch:${copy.baseIdentity}")
-                ?: throw ProtocolFailure("ARTIFACT_BASE_REQUIRED", "function artifact base is no longer retained")
+        return rebuildFunctionArtifact(copy.identity, copy.baseIdentity, { upload, base ->
             if (upload.nextOffset != 0 || upload.size != copy.size ||
                 copy.baseOffset > base.size || copy.size - copy.prefixSize != base.size - copy.baseOffset) {
                 throw ProtocolFailure("PROTOCOL_REQUEST_INVALID", "function artifact copy binding differs")
             }
-            reconstructFunctionArtifact(copy,base,upload.payload)
-            upload.nextOffset = upload.size
-            upload.deadlineMs = workerSession.wallTime() + WorkerConfig.retainedJobLifetimeSeconds * 1000L
-            return commitFunctionUploadLocked(copy.identity,upload)
-        }
+        }) { base, destination -> reconstructFunctionArtifact(copy,base,destination) }
     }
 
     private fun patchFunctionArtifact(body: ByteArray, offset: Int = 0,
         size: Int = body.size): JObject {
         val patch = parseFunctionArtifactPatch(body,offset,size)
-        synchronized(lock) {
-            ensureOperationalLocked()
-            expireArtifactsLocked()
-            val upload = functionUploads[patch.identity]
-                ?: throw ProtocolFailure("ARTIFACT_BYTES_REQUIRED", "function artifact upload was not begun")
-            val base = touchFunctionArtifactLocked("function_batch:${patch.baseIdentity}")
-                ?: throw ProtocolFailure("ARTIFACT_BASE_REQUIRED", "function artifact base is no longer retained")
+        return rebuildFunctionArtifact(patch.identity, patch.baseIdentity, { upload, _ ->
             if (upload.nextOffset != 0 || upload.size != patch.size)
                 throw ProtocolFailure("PROTOCOL_REQUEST_INVALID", "function artifact patch binding differs")
-            reconstructFunctionArtifact(patch,base,upload.payload)
+        }) { base, destination -> reconstructFunctionArtifact(patch,base,destination) }
+    }
+
+    /** Rebuild a begun upload from a retained base, outside [lock].
+     * Reconstruction and the full-artifact SHA-256 dominate patch and copy
+     * submissions; under the server lock they serialized every wait, ack and
+     * job request behind one artifact. The claimed upload leaves
+     * [functionUploads] and the base holds an extra owner, so eviction, expiry
+     * or a concurrent sender cannot free or rewrite either meanwhile. A failed
+     * rebuild drops the claim; its sender re-begins from offset 0.
+     */
+    private fun rebuildFunctionArtifact(
+        identity: String, baseIdentity: String,
+        validate: (FunctionArtifactUpload, NativePayload) -> Unit,
+        rebuild: (NativePayload, NativePayload) -> Unit,
+    ): JObject {
+        val (upload, base) = synchronized(lock) {
+            ensureOperationalLocked()
+            expireArtifactsLocked()
+            val upload = functionUploads[identity]
+                ?: throw ProtocolFailure("ARTIFACT_BYTES_REQUIRED", "function artifact upload was not begun")
+            val base = touchFunctionArtifactLocked("function_batch:$baseIdentity")
+                ?: throw ProtocolFailure("ARTIFACT_BASE_REQUIRED", "function artifact base is no longer retained")
+            validate(upload, base)
+            functionUploads.remove(identity)
+            Pair(upload, base.retain())
+        }
+        try {
+            rebuild(base, upload.payload)
+            requireFunctionArtifactIdentity(identity, upload.payload)
+        } catch (failure: Throwable) {
+            upload.payload.release()
+            throw failure
+        } finally {
+            base.release()
+        }
+        synchronized(lock) {
+            try {
+                ensureOperationalLocked()
+            } catch (failure: ProtocolFailure) {
+                upload.payload.release()
+                throw failure
+            }
             upload.nextOffset = upload.size
             upload.deadlineMs = workerSession.wallTime() + WorkerConfig.retainedJobLifetimeSeconds * 1000L
-            return commitFunctionUploadLocked(patch.identity,upload)
+            return publishFunctionArtifactLocked(identity, upload)
         }
     }
 
@@ -1375,13 +1401,17 @@ class ExecutionWorkerServer(
                 upload.payload.release()
                 throw failure
             }
+            functionUploads.remove(identity)
+            return publishFunctionArtifactLocked(identity,upload)
+    }
+
+    /** Move a verified upload's ownership to the artifact map. */
+    private fun publishFunctionArtifactLocked(identity: String, upload: FunctionArtifactUpload): JObject {
             val key = "function_batch:$identity"
-            // Ownership moves from the upload to the artifact map.
             functionArtifacts.remove(key)?.release()
             functionArtifacts[key] = upload.payload
             artifactDeadlines[key] = upload.deadlineMs
             artifactAdmissionLeases.renew(key,workerSession.wallTime())
-            functionUploads.remove(identity)
             return jObject(
                 "state" to jString("complete"),
                 "next_offset" to jNumber(upload.size.toLong()),
@@ -1474,10 +1504,14 @@ class ExecutionWorkerServer(
                 throw ProtocolFailure("ARTIFACT_IDENTITY_CONFLICT", "function artifact size differs")
             // Own the input first: reservation below may evict idle batches.
             val ownedInput = input.retain()
-            // The child's output and its result are native-resident. Reserve
-            // the declared worst case while running; completion shrinks it to
-            // the actual size. Nothing here is charged to the Java heap.
-            val outputLease = try { reserveNativeLocked(limits.number("max_output_bytes")) }
+            // The child's output and its result are native-resident. A queued
+            // or running job is charged the native initial output buffer;
+            // completion charges the actual capacity or fails the job with the
+            // retryable RESOURCE_LIMIT. Charging the declared 64 MiB worst
+            // case let a few running jobs fill the 32-bit ledger and evict the
+            // resident batches. Nothing here is charged to the Java heap.
+            val outputLease = try { reserveNativeLocked(minOf(limits.number("max_output_bytes"),
+                    WorkerConfig.functionOutputInitialBytes)) }
                 catch (failure: Throwable) { ownedInput.release(); throw failure }
             val jobId = functionJobId(generation, nextFunctionJobNumber++)
             val job = OracleJob(
@@ -1515,7 +1549,7 @@ class ExecutionWorkerServer(
             val queueWaitMs = ((started - job.queuedAtNanos) / 1_000_000L).coerceAtLeast(0L)
             val output = Arm32Adapter.executeFunctionPayload(
                 input.live(), job.maximumOutputBytes, lease, fixturePath, job.timeoutMs, job.cancellation,
-            )
+            ) { synchronized(lock) { reclaimNativeLocked() } }
             block = output
             val elapsed = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(0L)
             synchronized(lock) {

@@ -159,6 +159,9 @@ internal object WorkerConfig {
         minOf(if (is64Bit) maxNativePayloadBytes else maxNativePayloadBytes32, availableMemory / 3L)
             .coerceAtLeast(minNativePayloadBytes)
     const val requestDeadlineMs = 10_000L
+    // Matches the native function runner's initial output reserve
+    // (run_batch_child): the charge of a queued or running job.
+    const val functionOutputInitialBytes = 64L * 1024L
 
     // Concurrency is an operational scheduler limit, not a result-semantic
     // property.  The original v1 capability identity included the value 2;
