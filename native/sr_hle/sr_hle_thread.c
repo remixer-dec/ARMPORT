@@ -2,6 +2,7 @@
 #include "sr_fp_status.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>

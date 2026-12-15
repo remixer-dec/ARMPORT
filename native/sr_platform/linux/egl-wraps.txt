@@ -1,0 +1,14 @@
+# EGL imports bound to SDL-owned objects (sr_platform_egl.c). Importer
+# libraries link with --wrap for each; the runtime owner keeps real EGL.
+eglGetDisplay
+eglInitialize
+eglTerminate
+eglGetConfigs
+eglGetConfigAttrib
+eglCreateWindowSurface
+eglDestroySurface
+eglCreateContext
+eglDestroyContext
+eglMakeCurrent
+eglQuerySurface
+eglSwapBuffers

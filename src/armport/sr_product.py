@@ -184,9 +184,23 @@ def profile_from_manifest(manifest: Mapping[str, Any], profile: Mapping[str, Any
     return value
 
 
-def render_android_product_config(profile: Mapping[str, Any], *, legacy_layout: bool = False) -> str:
-    """Emit a trusted shell input for NDK hosts without a Python interpreter."""
+# Linux link names for the Android host libraries a profile declares. The
+# NDK subset and liblog come from the platform backend in the runtime owner
+# (native/sr_platform/linux); unknown libraries fail closed.
+LINUX_HOST_LIBRARIES = {"m": "m", "dl": "dl", "EGL": "EGL", "GLESv2": "GLESv2",
+                        "log": None, "android": None}
 
+
+def linux_host_libraries(android_libraries: list[str]) -> list[str]:
+    unknown = sorted(set(android_libraries) - set(LINUX_HOST_LIBRARIES))
+    if unknown:
+        raise InputError(f"SR_PRODUCT_PROFILE: no Linux mapping for host libraries {unknown}")
+    return [LINUX_HOST_LIBRARIES[name] for name in android_libraries
+            if LINUX_HOST_LIBRARIES[name] is not None]
+
+
+def _render_product_config(profile: Mapping[str, Any], host_libraries, *,
+                           legacy_layout: bool = False) -> str:
     validate_product_profile(profile)
     records = {item["name"]: item for item in profile["libraries"]}
     lines = ["# Generated from the validated product profile.", "sr_build_product() {"]
@@ -199,13 +213,25 @@ def render_android_product_config(profile: Mapping[str, Any], *, legacy_layout: 
                 raise InputError("SR_PRODUCT_PROFILE: legacy kit requires version-script paths")
         args = (name, item["tag"], safe_library_name(name),
                 " ".join(item["dependencies"]),
-                " ".join(f"-l{dep}" for dep in item["android_libraries"]),
+                " ".join(f"-l{dep}" for dep in host_libraries(item["android_libraries"])),
                 str(int(name == profile["runtime_owner"])),
                 str(int(name in profile["lookup_owners"])),
                 str(int(name == profile["boundary_owner"])), version_script)
         lines.append("    sr_link_owner " + " ".join(shlex.quote(v) for v in args))
     lines += ["}", f"sr_product_library_count={len(records)}", ""]
     return "\n".join(lines)
+
+
+def render_android_product_config(profile: Mapping[str, Any], *, legacy_layout: bool = False) -> str:
+    """Emit a trusted shell input for NDK hosts without a Python interpreter."""
+
+    return _render_product_config(profile, list, legacy_layout=legacy_layout)
+
+
+def render_linux_product_config(profile: Mapping[str, Any]) -> str:
+    """Emit build-linux.sh input: the same owner graph with Linux host libraries."""
+
+    return _render_product_config(profile, linux_host_libraries)
 
 
 def render_product_version_script(profile: Mapping[str, Any], name: str, *,

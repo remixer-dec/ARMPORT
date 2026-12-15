@@ -1,0 +1,13 @@
+# Runtime-owner exports added by the Linux link: the NDK subset the importer
+# libraries bind, the EGL binding (--wrap targets) and the launcher interface.
+AConfiguration_*
+AInputEvent_*
+AInputQueue_*
+AKeyEvent_*
+ALooper_*
+AMotionEvent_*
+ANativeActivity_finish
+ANativeWindow_*
+AStorageManager_*
+__wrap_egl*
+sr_platform_*
