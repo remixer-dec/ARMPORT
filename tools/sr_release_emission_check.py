@@ -152,6 +152,8 @@ def check_artifacts(args: argparse.Namespace) -> dict:
         libraries[directory.name] = {
             "range_optimizer": optimizer_version, "engine_lowering": lowering,
             "guest_optimizations": summary.get("guest_optimizations", {}).get("enabled", []),
+            # Options that are not exact and mod-safe on every ARMv8.0 CPU.
+            "option_disclaimers": summary.get("guest_optimizations", {}).get("disclaimers", {}),
             "functions": summary.get("functions"),
         }
     manifest = read_json(args.link_kit / "manifest.json")

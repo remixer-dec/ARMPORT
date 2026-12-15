@@ -68,7 +68,7 @@ def instruction_facts(line, *, available=False):
     if parsed.separator and not parsed.separator.startswith(' '):
         return set(ALL_HOST_REGISTERS), set(), False
     operands = ','.join(parsed.operands)
-    if code == 'brk #32800':
+    if code in {'brk #32800', 'brk #32802'}:
         # Architectural alignment faults observe guest homes, the fault
         # address, and the published lane descriptors. Other GPR temporaries
         # are not part of this trap ABI. Unknown traps remain fully opaque.

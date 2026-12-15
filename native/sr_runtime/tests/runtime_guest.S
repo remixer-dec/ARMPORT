@@ -137,6 +137,15 @@ runtime_guest_alignment_fault_end:
 runtime_guest_undefined_fault_end:
     .size runtime_guest_undefined_fault, .-runtime_guest_undefined_fault
 
+    SR_BEGIN runtime_guest_mapped_alignment_fault
+    movz w2, #1
+    movk w2, #2, lsl #16
+    add x12, x28, w2, uxtw
+    /* No guest-PC word follows: the host map names the PC. */
+    brk #SR_MAPPED_ALIGNMENT_BRK
+runtime_guest_mapped_alignment_fault_end:
+    .size runtime_guest_mapped_alignment_fault, .-runtime_guest_mapped_alignment_fault
+
     SR_BEGIN runtime_guest_dispatch_miss
     movz w10, #0x7020
     movk w10, #0x1000, lsl #16

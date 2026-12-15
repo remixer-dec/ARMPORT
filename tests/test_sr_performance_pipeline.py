@@ -246,9 +246,8 @@ class PerformancePipelineTests(unittest.TestCase):
             self.assertEqual(construction['engine_lowering'], 'region-v2')
             self.assertEqual(construction['fp_status_liveness'], 'auto')
             self.assertEqual(construction['vfp_alignment'], 'host')
-            from armport.sr_guest_optimizations import OPTIMIZATIONS
-            self.assertEqual(set(construction['guest_optimizations']),
-                             OPTIMIZATIONS - {'dead-guest-writes'})
+            from armport.sr_guest_optimizations import DEFAULT_OPTIMIZATIONS
+            self.assertEqual(set(construction['guest_optimizations']), DEFAULT_OPTIMIZATIONS)
             self.assertEqual(construction['guest_flag_boundary'], 'aapcs')
             self.assertEqual(construction['progress_through'], 'canary')
             self.assertEqual(construction['baseline_emission'], 'qualified')
@@ -283,6 +282,13 @@ class PerformancePipelineTests(unittest.TestCase):
         self.assertIn('image-constants', requested)
         self.assertIn('reentrant-regions', requested)
         self.assertIn('pair-block-transfers', requested)
+        # The product graph enables only exact, mod-safe options by default.
+        from armport.sr_guest_optimizations import DEFAULT_OPTIMIZATIONS, OPTION_PROPERTIES
+        self.assertTrue(requested <= DEFAULT_OPTIMIZATIONS)
+        for name in ('unreachable-fall-off-traps', 'paired-word-transfers', 'mapped-alignment-traps'):
+            self.assertIn(name, requested)
+            self.assertEqual((OPTION_PROPERTIES[name].mods, OPTION_PROPERTIES[name].arch),
+                             ('safe', 'armv8.0'))
         for library in ('game.so', 'audio.so'):
             self.assertEqual(set(guest_optimization_settings(config, library)['guest_optimizations']),
                              requested)

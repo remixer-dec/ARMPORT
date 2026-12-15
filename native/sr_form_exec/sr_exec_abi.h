@@ -29,6 +29,8 @@ enum sr_exec_outcome {
 #define SR_EXEC_ALIGNMENT_BRK UINT32_C(0x8020)
 /* Architectural guest undefined instruction; next word is its guest PC. */
 #define SR_EXEC_UNDEFINED_BRK UINT32_C(0x8021)
+/* SR_EXEC_ALIGNMENT_BRK without the word: the PC map names the guest PC. */
+#define SR_EXEC_MAPPED_ALIGNMENT_BRK UINT32_C(0x8022)
 
 enum sr_exec_page_permissions {
     SR_EXEC_PAGE_READ = 1,

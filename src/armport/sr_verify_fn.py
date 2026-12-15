@@ -960,7 +960,7 @@ def load_observation_contracts(emit_library_dir: Path):
             # Only these forms cannot generate a tail event. Unknown transfer
             # forms remain in the union, and absent liveness stays fully live.
             if transfer not in {'template', 'local', 'elided', 'return',
-                                'call', 'call_import', 'dispatch_call'}:
+                                'call', 'call_import', 'dispatch_call', 'image_call'}:
                 tails[owner] |= (mask if transfer in {
                     'tail', 'tail_import', 'dispatch_jump_or_return', 'resume',
                     'continuation', 'jump_table', 'local_subroutine_return'} else 0xF)

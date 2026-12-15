@@ -276,6 +276,17 @@ class SrRuntimeTests(unittest.TestCase):
         self.assertIn("source=brk-word", completed.stderr)
         self.assertIn("SR-REPORT end", completed.stderr)
 
+    def test_mapped_alignment_marker_takes_its_pc_from_the_host_map(self) -> None:
+        completed = self.run_case("trap_mapped_alignment_fault")
+        self.assertEqual(completed.returncode, -signal.SIGABRT, completed.stderr)
+        self.assertIn("name=SR_FATAL_GUEST_FAULT", completed.stderr)
+        self.assertIn("reason=guest alignment fault", completed.stderr)
+        self.assertIn("guest=0x00020001", completed.stderr)
+        self.assertIn("guest=0x100060c0", completed.stderr)
+        self.assertIn("source=host-map", completed.stderr)
+        self.assertNotIn("source=brk-word", completed.stderr)
+        self.assertIn("SR-REPORT end", completed.stderr)
+
     def test_architectural_undefined_marker_reports_guest_sigill(self) -> None:
         completed = self.run_case("trap_undefined_fault")
         self.assertEqual(completed.returncode, -signal.SIGABRT, completed.stderr)

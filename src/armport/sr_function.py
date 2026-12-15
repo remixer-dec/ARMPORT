@@ -89,6 +89,9 @@ from .sr_guest_optimizations import (COMPARE_FORWARD_RULE, CONSTANT_RULE, DEAD_W
                                      drop_stack_alignment, flag_rewrite_candidate,
                                      forward_compare, forwarded_observer,
                                      stack_word_aligned, strip_fp_status)
+from .sr_size_rewrites import (IMAGE_CALL_RULE, IMAGE_WORDS_CONTRACT, SIZE_RULES,
+                               TRUSTED_RETURN_RULE, apply_body_rules,
+                               ends_without_fallthrough, referenced_labels)
 
 from .sr_eh import analyze_exception_tables, bind_landing_pads, pad_records
 from .sr_forms import _CONDITION_NAMES, _next_it_state
@@ -951,10 +954,18 @@ class _FunctionEmitter:
         self.register_live = facts.get('registers') if facts is not None else None
         self.compare_pairs, self.forwarded, self.fpscr_relied = {}, set(), frozenset()
         self.image_words = (guest_facts or {}).get('image_words')
+        # image-words: AAPCS facts across calls and proved indirect call targets.
+        self.aapcs_calls = bool((guest_facts or {}).get('aapcs_calls'))
+        self.image_calls = {}
         self.patch_safe_image_constants = bool((guest_facts or {}).get('patch_safe_image_constants'))
         self.dead_writes = bool((guest_facts or {}).get('dead_writes'))
         self.reentrant_regions = bool((guest_facts or {}).get('reentrant_regions'))
         self.pair_block_transfers = bool((guest_facts or {}).get('pair_block_transfers'))
+        from .sr_size_rewrites import enabled_body_rules
+        size_options = frozenset((guest_facts or {}).get('size_options', ()))
+        self.body_rules = enabled_body_rules(size_options)
+        self.trusted_returns = 'trusted-returns' in size_options
+        self.unreachable_fall_off = 'unreachable-fall-off-traps' in size_options
         spans = resolver.library.patchable_spans
         self.patchable_pcs = frozenset(i for i, pc in enumerate(function.pcs)
             if any(start < pc.rva+pc.size and pc.rva < start+size for start, size in spans)) if spans else frozenset()
@@ -962,6 +973,7 @@ class _FunctionEmitter:
             self.image_words = None
             self.dead_writes = False
             self.reentrant_regions = False
+            self.trusted_returns = False
         # T7: AAPCS word-aligned SP (opt-in, qualified at function level).
         self.stack_alignment = bool((guest_facts or {}).get('stack_alignment'))
         self.folds, self.relied = {}, None
@@ -1064,8 +1076,16 @@ class _FunctionEmitter:
             roots.update(continuation)
             roots.update(function.catch_pads)
             roots.update(self.local_subroutines)
-            self.folds, relied_in, relied_out = fold_function(
-                function, resolver, self.image_words, entries=roots)
+            if self.aapcs_calls:
+                # Every product entry inside this owner starts without facts;
+                # B2 derives the same roots from the published entries.
+                roots.update(rva for rva in resolver.entries if rva in self.labels)
+                self.folds, relied_in, relied_out, calls = fold_function(
+                    function, resolver, self.image_words, entries=roots, aapcs_calls=True)
+                self.image_calls = {pcs[i].rva: target for i, target in calls.items()}
+            else:
+                self.folds, relied_in, relied_out = fold_function(
+                    function, resolver, self.image_words, entries=roots)
             self.relied = (relied_in, relied_out)
         self.compare_pairs, self.forwarded = self._compare_pairs(continuation), set()
         # A dropped FPSCR.NZCV store leaves the context image stale where
@@ -1109,6 +1129,7 @@ class _FunctionEmitter:
                 reentrant=self.reentrant_regions, dead_writes=self.dead_writes)
             if 'dead_guest_writes' in lowering.counts:
                 self.counters['dead_guest_writes'] += lowering.counts['dead_guest_writes']
+        size_rules, fall_off = {}, {}
         for index, (pc, (body, record)) in enumerate(zip(pcs, pc_bodies, strict=True)):
             guest = resolver.guest(pc.rva)
             lines.append(f".Lg_{pc.rva:08x}:")
@@ -1135,6 +1156,11 @@ class _FunctionEmitter:
                 body, changed = strip_fp_status(body)
                 if changed:
                     record['fp_status_liveness'] = FP_UNOBSERVED_RULE
+            body_rules = self._body_rules(pc, index, record, lowering)
+            if body_rules:
+                body, applied = apply_body_rules(body, guest, body_rules)
+                size_rules[index] = body_rules
+                self._record_size_rules(record, applied)
             self._lint_lowered(pc, body, record, pc_bodies[index][0], "hot")
             lines += body
             lines.append(f".Lge_{pc.rva:08x}:")
@@ -1142,7 +1168,12 @@ class _FunctionEmitter:
             following = pcs[index + 1].rva if index + 1 < len(pcs) else None
             if following != pc.rva + pc.size:
                 # The guest would fall into bytes this function does not own.
-                lines += self.trap_lines("SR_UNOWNED", resolver.guest(pc.rva + pc.size))
+                # Without a fall-through, only a branch to the end label can.
+                trap = self.trap_lines("SR_UNOWNED", resolver.guest(pc.rva + pc.size))
+                if self.unreachable_fall_off and ends_without_fallthrough(body):
+                    fall_off[len(lines)] = (f".Lge_{pc.rva:08x}", trap)
+                else:
+                    lines += trap
         lines += self.trailer
         if lowering is not None:
             cold_indices = sorted(lowering.cold_bodies)
@@ -1155,8 +1186,20 @@ class _FunctionEmitter:
                 if self.fp_status_unobserved:
                     cold = strip_fp_status(cold)[0]
                 original, record = pc_bodies[index]
+                if index in size_rules:
+                    cold, applied = apply_body_rules(cold, resolver.guest(pcs[index].rva),
+                                                     size_rules[index])
+                    self._record_size_rules(record, applied)
                 self._lint_lowered(pcs[index], cold, record, original, "cold")
                 lines += cold
+        if fall_off:
+            referenced = referenced_labels(lines)
+            for at in sorted(fall_off, reverse=True):
+                label, trap = fall_off[at]
+                if label in referenced:
+                    lines[at:at] = trap
+                else:
+                    self.counters['fall_off_traps_dropped'] += 1
         text_bytes = size_bound(lines)
         lines, relaxed = relax_cold_conditional_branches(lines, resolver.guest(primary_rva))
         self.counters['cold_conditional_branches_relaxed'] += relaxed
@@ -1182,6 +1225,29 @@ class _FunctionEmitter:
         lines.append('.section .note.GNU-stack,"",%progbits')
         return _Emitted("\n".join(lines) + "\n", records, symbol, self.counters,
                         lowering.counts if lowering is not None else {})
+
+    def _body_rules(self, pc, index, record, lowering):
+        """Size rewrites allowed on this PC's final hot and cold bodies."""
+        if not self.body_rules or pc.ownership != 'owned_packet':
+            return frozenset()
+        from .sr_size_rewrites import MAPPED_TRAP_RULE
+        if lowering is not None and index in lowering.reentry:
+            # Patch re-entry recipes are derived from these exact hot bodies,
+            # and the re-entry verifier executes them without a host map.
+            return frozenset()
+        rules = set(self.body_rules)
+        if 'observation_offset' in (record.get('engine_region') or {}):
+            # Two guest PCs share this body: a trap word names which one.
+            rules.discard(MAPPED_TRAP_RULE)
+        return frozenset(rules)
+
+    def _record_size_rules(self, record, applied):
+        if not applied:
+            return
+        lowering = record.setdefault('engine_lowering', {'version': self.engine_lowering_version,
+                                                         'rules': []})
+        lowering['rules'] = [*lowering['rules'],
+                             *(rule for rule in applied if rule not in lowering['rules'])]
 
     def _lint_lowered(self, pc, body, record, original, layout):
         control = not (record["transfer"] == "template" or
@@ -1309,6 +1375,12 @@ class _FunctionEmitter:
         if decoded is not None and decoded.control is not None and template is not None:
             harness = harness_binding(template, guest)[0]
             transfer, kind = self.transfer(pc, guest, template)
+            if kind == "return" and self.trusted_returns:
+                guest_rules.append(TRUSTED_RETURN_RULE)
+            if kind == "image_call":
+                guest_rules.append(IMAGE_CALL_RULE)
+                if self.image_calls[pc.rva].words:
+                    record['folded_words'] = list(self.image_calls[pc.rva].words)
             boundary_branch = (
                 template.elided and not template.links
                 and pc.rva + pc.size not in self.labels
@@ -1339,6 +1411,14 @@ class _FunctionEmitter:
                     )
                 kind = "call_fallthrough_entry"
                 result = replace(result, lines=(*template.value, *call), control_kind="call")
+            if kind == "image_call" and decoded.mnemonic == "ldr":
+                # The proved PC load reads an immutable word: nothing but the
+                # call is left of it (no address, alignment check or dispatch).
+                result = replace(result, lines=transfer)
+            if self.relied is not None and index is not None:
+                relied = (self.relied[0][index] << 16) | self.relied[1][index]
+                if relied:
+                    record['fact_regs'] = relied
             identity = harness
             record["instruction"] = decoded.mnemonic
         else:
@@ -1634,10 +1714,16 @@ class _FunctionEmitter:
     def dynamic_transfer(self, pc: _Pc, guest: int, template: ControlTemplate) -> tuple[tuple[str, ...], str]:
         function = self.function
         if template.links or pc.rva in function.indirect_call_idioms:
+            image_call = self.image_call(pc)
+            if image_call is not None:
+                return image_call, "image_call"
             return ("bl sr_dispatch_call",), "dispatch_call"
         if pc.rva in function.returns:
             if uses_private_call_frame(self.resolver, function):
                 return self.local_subroutine_return(pc, guest), "local_subroutine_return"
+            if self.trusted_returns:
+                # trusted-returns: no SR_RET_MISMATCH check (mod-breaking).
+                return (*self.frame_exit(), "ldp x29, x30, [sp], #32", "ret"), "return"
             label = f".Lsr_ret_mismatch_{pc.rva:08x}"
             if self.long_branches:
                 ok = f".Lsr_ret_ok_{pc.rva:08x}"
@@ -1680,6 +1766,18 @@ class _FunctionEmitter:
             "ldp x29, x30, [sp], #32",
             "b sr_dispatch_jump",
         ), "dispatch_jump_or_return"
+
+    def image_call(self, pc: _Pc) -> tuple[str, ...] | None:
+        """A direct call for a proved image-word target that is a product entry."""
+        proof = self.image_calls.get(pc.rva)
+        if proof is None or pc.ownership != 'owned_packet':
+            return None
+        resolver = self.resolver
+        target_rva = ((proof.target & ~1) - resolver.library.image_base) & 0xFFFF_FFFF
+        if (target_rva not in resolver.entries or target_rva in resolver.plt
+                or (resolver.pc_isa.get(target_rva) != "A32") != bool(proof.target & 1)):
+            return None
+        return (f"bl {entry_symbol(resolver.guest(target_rva))}",)
 
     def local_subroutine_return(self, pc: _Pc, guest: int) -> tuple[str, ...]:
         """Return only through a dynamically active, stack-matched local call.
@@ -2394,6 +2492,21 @@ def emit_library(
         guest_facts = {**(guest_facts or {}), 'reentrant_regions': True}
     if 'pair-block-transfers' in guest_optimizations:
         guest_facts = {**(guest_facts or {}), 'pair_block_transfers': True}
+    size_options = guest_optimizations & {
+        'unreachable-fall-off-traps', 'paired-word-transfers', 'mapped-alignment-traps',
+        'trusted-returns', 'ldar-alignment-checks'}
+    if size_options:
+        guest_facts = {**(guest_facts or {}), 'size_options': tuple(sorted(size_options))}
+    image_words_summary = None
+    if 'image-words' in guest_optimizations:
+        from .sr_image_constants import ImageWords
+        writable_got = 'writable-got-words' in guest_optimizations
+        image_words = ImageWords(library.source, library.image_base, writable_got=writable_got)
+        if image_words.protection_imports:
+            raise InputError('SR_GUEST_OPT: image-words: the library imports '
+                             + ', '.join(image_words.protection_imports))
+        guest_facts = {**(guest_facts or {}), 'image_words': image_words, 'aapcs_calls': True}
+        image_words_summary = {'contract': IMAGE_WORDS_CONTRACT, 'writable_got': writable_got}
 
     restored = {}
     pending = []
@@ -2683,15 +2796,19 @@ def emit_library(
                               for rule in record.get('engine_lowering', {}).get('rules', ())
                               if rule in {'guest-flag-liveness', 'image-constant', 'cached-guest-base',
                                           STACK_RULE, COMPARE_FORWARD_RULE, FPSCR_FLAG_RULE,
-                                          DEAD_WRITE_RULE})
+                                          DEAD_WRITE_RULE, *SIZE_RULES})
+        from .sr_guest_optimizations import option_disclaimers
         summary['guest_optimizations'] = {
             'version': _GUEST_VERSION, 'enabled': sorted(guest_optimizations),
+            'disclaimers': option_disclaimers(guest_optimizations),
             'changed_pcs': dict(sorted(rule_counts.items())),
             'unobserved_status_pcs': sum(record.get('fp_status_liveness') == 'unobserved-status'
                                          for record in map_records),
             **({'flags': guest_flag_summary} if 'flag-liveness' in guest_optimizations else {}),
             **aapcs_summaries,
         }
+        if image_words_summary is not None:
+            summary['guest_optimizations']['image_words'] = image_words_summary
         if 'stack-alignment' in guest_optimizations:
             from .sr_guest_optimizations import STACK_ALIGNMENT_CONTRACT
             summary['guest_optimizations']['stack_alignment_contract'] = STACK_ALIGNMENT_CONTRACT

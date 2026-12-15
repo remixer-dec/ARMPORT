@@ -91,6 +91,8 @@
 #define SR_FATAL_GUEST_FAULT 0x100
 #define SR_MEMORY_ALIGNMENT_BRK 0x8020
 #define SR_GUEST_UNDEFINED_BRK 0x8021
+/* Alignment trap without the guest-PC word: the host map names the PC. */
+#define SR_MAPPED_ALIGNMENT_BRK 0x8022
 #define SR_FATAL_HEAP_CORRUPTION 0x101
 #define SR_FATAL_RUNTIME 0x102
 

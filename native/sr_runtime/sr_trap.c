@@ -112,9 +112,13 @@ static bool sr_decode_brk(uintptr_t pc, bool owns_guest_word,
     if ((instruction & UINT32_C(0xffe0001f)) != UINT32_C(0xd4200000)) return false;
     const uint32_t value = (instruction >> 5) & 0xffffU;
     if (value != SR_MEMORY_ALIGNMENT_BRK && value != SR_GUEST_UNDEFINED_BRK &&
+        value != SR_MAPPED_ALIGNMENT_BRK &&
         (value < 1 || value > SR_TRAP_CODE_COUNT)) return false;
     *immediate = value;
-    *word = owns_guest_word ? *(const volatile uint32_t *)(pc + 4U) : 0;
+    /* A mapped alignment trap has no word after it; it may be the last
+       instruction of the generated text. */
+    *word = owns_guest_word && value != SR_MAPPED_ALIGNMENT_BRK ?
+        *(const volatile uint32_t *)(pc + 4U) : 0;
     return true;
 }
 
@@ -512,8 +516,9 @@ static void sr_signal_handler(int signal_number, siginfo_t *info, void *opaque) 
 
     struct sr_guest_snapshot snapshot;
     sr_snapshot_ucontext(&snapshot, context, pc);
-    /* Native thunk BRKs have instructions, not ARM32 literals, after them. */
-    if (contract_brk && owns_guest_word) {
+    /* Native thunk BRKs have instructions, not ARM32 literals, after them.
+       A mapped alignment trap keeps the host-map guest PC of the snapshot. */
+    if (contract_brk && owns_guest_word && immediate != SR_MAPPED_ALIGNMENT_BRK) {
         snapshot.r[15] = brk_word;
         snapshot.guest_pc_known = 1;
         snapshot.guest_pc_source = SR_PC_BRK_WORD;
@@ -537,7 +542,7 @@ static void sr_signal_handler(int signal_number, siginfo_t *info, void *opaque) 
             snapshot.fault_address = brk_word;
             sr_trap_fatal(SR_FATAL_GUEST_FAULT, "guest undefined instruction", SIGILL, &snapshot);
         }
-        if (immediate == SR_MEMORY_ALIGNMENT_BRK) {
+        if (immediate == SR_MEMORY_ALIGNMENT_BRK || immediate == SR_MAPPED_ALIGNMENT_BRK) {
             const uintptr_t address = (uintptr_t)context->uc_mcontext.regs[12];
             uint32_t guest_address;
             if (!sr_guest_address_in_window(address, &guest_address)) {

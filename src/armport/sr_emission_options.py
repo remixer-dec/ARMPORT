@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass, replace
 from .errors import InputError
 from .io import stable_digest
 from .sr_guest_flags import BOUNDARIES
-from .sr_guest_optimizations import OPTIMIZATIONS
+from .sr_guest_optimizations import OPTIMIZATIONS, OPTION_PROPERTIES
 from .sr_range_optimizer import require_range_optimizer_version
 
 
@@ -43,6 +43,10 @@ class EmissionOptions:
         rewrites = set(self.guest_optimizations)
         if not rewrites <= OPTIMIZATIONS:
             raise InputError("SR_GUEST_OPT: unknown source-fact rewrite")
+        for name in sorted(rewrites):
+            missing = OPTION_PROPERTIES[name].requires - rewrites
+            if missing:
+                raise InputError(f"SR_GUEST_OPT: {name} needs " + ", ".join(sorted(missing)))
         if ("flag-liveness" in rewrites) != (self.guest_flag_boundary is not None):
             raise InputError(
                 "SR_GUEST_OPT: flag-liveness and a declared flag boundary go together"

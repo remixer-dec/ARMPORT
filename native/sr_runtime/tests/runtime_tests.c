@@ -53,6 +53,7 @@ DECLARE_GUEST(runtime_guest_fault);
 DECLARE_GUEST(runtime_guest_fault_caller);
 DECLARE_GUEST(runtime_guest_alignment_fault);
 DECLARE_GUEST(runtime_guest_undefined_fault);
+DECLARE_GUEST(runtime_guest_mapped_alignment_fault);
 DECLARE_GUEST(runtime_guest_dispatch_miss);
 DECLARE_GUEST(runtime_guest_dispatch_mismatch);
 DECLARE_GUEST(runtime_guest_svc);
@@ -101,6 +102,8 @@ static const struct guest_definition guest_definitions[] = {
      runtime_guest_alignment_fault, runtime_guest_alignment_fault_end},
     {0x10006080, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
      runtime_guest_undefined_fault, runtime_guest_undefined_fault_end},
+    {0x100060c0, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_mapped_alignment_fault, runtime_guest_mapped_alignment_fault_end},
     {0x10007000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
      runtime_guest_dispatch_miss, runtime_guest_dispatch_miss_end},
     {0x10008000, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
@@ -1279,6 +1282,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "trap_alignment_fault") == 0) return trap_case(0x10006040);
     if (strcmp(argv[1], "trap_undefined_fault") == 0) return trap_case(0x10006080);
+    if (strcmp(argv[1], "trap_mapped_alignment_fault") == 0) return trap_case(0x100060c0);
     if (strcmp(argv[1], "trap_svc") == 0) return trap_case(0x10009000);
     if (strcmp(argv[1], "trap_eh_cross") == 0) return trap_case(0x1000c000);
     if (strcmp(argv[1], "host_crash") == 0) return test_host_crash();

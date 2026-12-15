@@ -89,7 +89,7 @@ _EH_SECTION: Final = ".data.rel.ro.sr_eh"
 _CATCH_EXITS: Final = frozenset({"return", "tail", "tail_import", "dispatch_jump", "dispatch_jump_or_return", "continuation"})
 _PRODUCT_PREFIX_TRANSFERS: Final = frozenset(
     {"call", "call_fallthrough_entry", "dispatch_call", "dispatch_jump", "local", "continuation",
-     "dispatch_jump_or_return", "local_call", "local_subroutine_return", "tail"}
+     "dispatch_jump_or_return", "local_call", "local_subroutine_return", "tail", "image_call"}
 )
 _R_AARCH64_JUMP26: Final = 282
 _R_AARCH64_CALL26: Final = 283
@@ -189,7 +189,10 @@ def _instruction_map_contract(
 
 def _verify_structural_function(task, context):
     """Audit one independent function; return evidence without publishing it."""
-    (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment, stack_alignment, reentrant_regions) = context
+    (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment, stack_alignment, reentrant_regions) = context[:16]
+    # Libraries emitted before the size options declare none of them.
+    size_options = context[16] if len(context) > 16 else frozenset()
+    image_words = context[17] if len(context) > 17 else None
     violations = _Violations()
     f_missing_required = f_held_out = f_checked = mapped_pcs = object_count = 0
     function_records = []
@@ -221,6 +224,10 @@ def _verify_structural_function(task, context):
                            if resolver is not None else frozenset())
         private_frame = resolver is not None and uses_private_call_frame(resolver, function)
         if resolver is not None:require_compatible_private_continuations(resolver,function)
+        image_calls = None
+        if any(record.get('transfer') == 'image_call' for record in records):
+            image_calls = _image_call_proofs(library, resolver, function, image_words,
+                                             entries_by_function.get(function_id, ()))
         text, spans = _audit_object(
             object_path, records, entries_by_function.get(function_id, ()),
             violations, function_id, function, library.image_base,
@@ -235,6 +242,8 @@ def _verify_structural_function(task, context):
             private_frame=private_frame,
             tail_targets=tail_targets,
             stack_alignment=stack_alignment,
+            size_options=size_options,
+            image_calls=image_calls,
         )
         source_pcs = {pc.rva: pc for pc in function.pcs}
         _audit_reentry(records, source, violations, function_id,
@@ -546,6 +555,13 @@ def verify_structural_library(
                        and guest_optimizations.get('stack_alignment_contract') == STACK_ALIGNMENT_CONTRACT)
     reentrant_regions = (isinstance(guest_optimizations, Mapping)
                          and 'reentrant-regions' in guest_optimizations.get('enabled', ()))
+    from .sr_size_rewrites import RULE_OPTIONS
+    image_words = (guest_optimizations.get('image_words')
+                   if isinstance(guest_optimizations, Mapping) else None)
+    size_options = frozenset(
+        name for name in (guest_optimizations.get('enabled', ())
+                          if isinstance(guest_optimizations, Mapping) else ())
+        if name in RULE_OPTIONS.values())
     engine_summary = read_json(summary_path).get('engine_lowering') if summary_path.is_file() else None
     if engine_summary is not None:
         if not valid_lowering_contract(engine_summary.get('version'), engine_summary.get('contract')):
@@ -600,7 +616,7 @@ def verify_structural_library(
     _structural_progress(progress_callback, "objects", 0, len(functions), workers=workers,
                          span=_OBJECTS_SPAN)
     objects_started = time.monotonic()
-    context = (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment, stack_alignment, reentrant_regions)
+    context = (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment, stack_alignment, reentrant_regions, size_options, image_words)
     groups = iter_map_groups(emit_library / "sr-map.jsonl.gz")
     for (symbol, records), result in _structural_results(groups, context, workers):
         function_id = str(records[0].get("function", ""))
@@ -1336,6 +1352,7 @@ def _audit_product_transfer_relocations(
             expected = {
                 "call": (_R_AARCH64_CALL26, None, 0x9400_0000),
                 "call_fallthrough_entry": (_R_AARCH64_CALL26, None, 0x9400_0000),
+                "image_call": (_R_AARCH64_CALL26, None, 0x9400_0000),
                 "dispatch_call": (_R_AARCH64_CALL26, "sr_dispatch_call", 0x9400_0000),
                 "dispatch_jump": (_R_AARCH64_JUMP26, "sr_dispatch_jump", 0x1400_0000),
                 "dispatch_jump_or_return": (_R_AARCH64_JUMP26, "sr_dispatch_jump", 0x1400_0000),
@@ -1349,7 +1366,7 @@ def _audit_product_transfer_relocations(
                     re.fullmatch(r"sr_fc_[0-9a-f]{8}", symbol) is not None
                     if transfer == "continuation" else symbol == expected[1]
                 )
-                if transfer in {"call", "call_fallthrough_entry", "tail"}:
+                if transfer in {"call", "call_fallthrough_entry", "tail", "image_call"}:
                     symbol_ok = re.fullmatch(r"sr_f_[0-9a-f]{8}", symbol) is not None
                 valid = (
                     kind == expected[0]
@@ -1387,28 +1404,38 @@ def _expected_product_control_lines(
     stack_alignment: bool = False,
     private_frame: bool | None = None,
     source_index: _SourceControlIndex | None = None,
+    size_options: frozenset[str] = frozenset(),
+    image_calls: Mapping[int, Any] | None = None,
 ) -> tuple[str, ...] | None:
-    """Regenerate the exact binding, applying only a declared SP rewrite."""
+    """Regenerate the exact binding, applying only declared rewrites."""
 
     private_frame = bool(local_subroutines) if private_frame is None else private_frame
     index = source_index or _SourceControlIndex.for_function(function)
     lines = _template_control_lines(function, record, product_entries, local_subroutines, tail_targets,
-                                   private_frame=private_frame, source_index=index)
+                                   private_frame=private_frame, source_index=index,
+                                   size_options=size_options, image_calls=image_calls)
     from .sr_guest_optimizations import STACK_RULE
+    from .sr_size_rewrites import BODY_RULES, RULE_OPTIONS, apply_body_rules
+    rules = record.get('engine_lowering', {}).get('rules', ())
     # Runtime owners may retain their complete guarded baseline bodies even
     # when the library enables stack optimization. A library option alone
     # does not establish that this instruction was rewritten. The annotation
     # selects the expected form; source decoding still proves eligibility.
-    if (lines is None or not stack_alignment
-            or STACK_RULE not in record.get('engine_lowering', {}).get('rules', ())
-            or not _stack_aligned_access(index, record)):
+    if (lines is not None and stack_alignment and STACK_RULE in rules
+            and _stack_aligned_access(index, record)):
+        from .sr_guest_optimizations import drop_stack_alignment
+        from .sr_memory_alignment import memory_alignment_guard
+        guest = record["guest_pc"]
+        guard = memory_alignment_guard(4, TemplateContext(guest, get_sr_contract(), guest_pc=guest))
+        lines = tuple(drop_stack_alignment(list(lines), guard)[0])
+    body_rules = frozenset(rule for rule in rules if rule in BODY_RULES)
+    if lines is None or not body_rules:
         return lines
-    from .sr_guest_optimizations import drop_stack_alignment
-    from .sr_memory_alignment import memory_alignment_guard
-    guest = record["guest_pc"]
-    guard = memory_alignment_guard(4, TemplateContext(guest, get_sr_contract(), guest_pc=guest))
-    dropped, _ = drop_stack_alignment(list(lines), guard)
-    return tuple(dropped)
+    # Size rewrites are pure functions of the lines: reapply exactly the
+    # recorded ones, each only when the library declares its option.
+    if not {RULE_OPTIONS[rule] for rule in body_rules} <= size_options:
+        return None
+    return apply_body_rules(lines, record["guest_pc"], body_rules)[0]
 
 
 def _stack_aligned_access(index: _SourceControlIndex, record: Mapping[str, Any]) -> bool:
@@ -1432,6 +1459,8 @@ def _template_control_lines(
     local_subroutines: frozenset[int] = frozenset(),
     tail_targets: Mapping[int, str] | None = None,
     *, private_frame: bool | None = None, source_index: _SourceControlIndex | None = None,
+    size_options: frozenset[str] = frozenset(),
+    image_calls: Mapping[int, Any] | None = None,
 ) -> tuple[str, ...] | None:
     """Rebuild one prefix-only binding from decoded semantics and packet facts."""
 
@@ -1526,6 +1555,24 @@ def _template_control_lines(
                 *(() if not function.catch_owner else CATCH_POP_LINES),
                 f"b {symbol}",
             )
+    elif transfer == "image_call":
+        # image-words: B2 re-derived the proof from the image and the owner.
+        proof = (image_calls or {}).get(rva)
+        if (proof is None or 'image-words' not in size_options
+                or template.static_target is not None
+                or not (template.links or rva in function.indirect_call_idioms)):
+            return None
+        image_base = (guest - rva) & 0xFFFF_FFFF
+        target_rva = ((proof.target & ~1) - image_base) & 0xFFFF_FFFF
+        symbol = entry_symbol(proof.target & ~1)
+        if symbol not in product_entries or (tail_targets is not None and (
+                target_rva not in tail_targets
+                or (tail_targets[target_rva] != "A32") != bool(proof.target & 1))):
+            return None
+        transfer_lines = (f"bl {symbol}",)
+        if template.value and _is_pc_load(instance, guest):
+            # A proved PC load keeps nothing but the call.
+            return _with_status_observation(record, rva, transfer_lines)
     elif transfer == "dispatch_call":
         if (
             template.static_target is not None
@@ -1562,7 +1609,12 @@ def _template_control_lines(
         check = ('ldr w17, [x29, #16]', 'eor w17, w17, w16')
         exit_lines = (*(() if not function.catch_owner else CATCH_POP_LINES),
                       'ldp x29, x30, [sp], #32', 'ret')
-        if long_function:
+        from .sr_size_rewrites import TRUSTED_RETURN_RULE
+        if TRUSTED_RETURN_RULE in record.get('engine_lowering', {}).get('rules', ()):
+            if 'trusted-returns' not in size_options:
+                return None
+            transfer_lines = exit_lines
+        elif long_function:
             ok = f'.Lsr_ret_ok_{rva:08x}'
             transfer_lines = (*check, f'cbz w17, {ok}',
                 f"brk #{trap_immediate('SR_RET_MISMATCH', get_sr_contract())}",
@@ -1613,6 +1665,47 @@ def _template_control_lines(
         elide_fallthrough=not boundary_branch,
         long_form=long_form,
     ).lines
+    return _with_status_observation(record, rva, bound)
+
+
+def _is_pc_load(instance: TemplateInstance, guest: int) -> bool:
+    try:
+        return decode_instance(instance, guest).mnemonic == 'ldr'
+    except (UnsupportedEncoding, ControlUnsupported):
+        return False
+
+
+def _image_call_proofs(library, resolver, function, declared, entries):
+    """Re-derive the emitter's image-word call targets for one owner.
+
+    The roots are every published entry of the owner, its pads and local
+    subroutines, and every product entry inside it: the same set the emitter
+    used. Without a declared contract there is no proof.
+    """
+    from .sr_image_constants import ImageWords, fold_function
+    from .sr_size_rewrites import IMAGE_WORDS_CONTRACT
+    if (resolver is None or not isinstance(declared, Mapping)
+            or declared.get('contract') != IMAGE_WORDS_CONTRACT):
+        return {}
+    key = (str(library.source), int(library.image_base), declared.get('writable_got') is True)
+    words = _IMAGE_WORDS.get(key)
+    if words is None:
+        words = _IMAGE_WORDS[key] = ImageWords(library.source, library.image_base,
+                                               writable_got=key[2])
+    labels = {pc.rva for pc in function.pcs}
+    roots = {rva for rva, _mode, _kind in function.entries}
+    roots.update(int(row['rva']) for row in entries if isinstance(row.get('rva'), int))
+    roots.update(function.catch_pads)
+    roots.update(local_subroutine_targets(resolver, function))
+    roots.update(rva for rva in resolver.entries if rva in labels)
+    *_, calls = fold_function(function, resolver, words, entries=roots, aapcs_calls=True)
+    return {function.pcs[i].rva: proof for i, proof in calls.items()}
+
+
+_IMAGE_WORDS: dict = {}
+
+
+def _with_status_observation(record, rva, bound):
     if record.get('fp_status_liveness') == 'fp-status-observation':
         # Independently specify the observer ABI. Do not strip an arbitrary
         # prefix or trust its annotation: the complete status merge, marker
@@ -1624,7 +1717,7 @@ def _template_control_lines(
                  'and w11, w11, w13', 'bic w12, w12, w13',
                  'orr w12, w12, w11', 'str w12, [x15, #0]',
                  'str wzr, [x15, #12]', label+':', *bound)
-    return bound
+    return tuple(bound)
 
 
 _W_REG = r'w(?:[0-9]|[12][0-9]|30)'
@@ -1712,6 +1805,8 @@ def _audit_transfer_rules(
     tail_targets: Mapping[int, str] | None = None,
     stack_alignment: bool = False,
     private_frame: bool | None = None,
+    size_options: frozenset[str] = frozenset(),
+    image_calls: Mapping[int, Any] | None = None,
 ) -> frozenset[int]:
     private_frame = bool(local_subroutines) if private_frame is None else private_frame
     by_rva = {int(record["rva"]): record for record in records}
@@ -1736,6 +1831,7 @@ def _audit_transfer_rules(
             expected = _expected_product_control_lines(
                 function, record, product_entries, local_subroutines, tail_targets,
                 stack_alignment=stack_alignment, private_frame=private_frame, source_index=source_index,
+                size_options=size_options, image_calls=image_calls,
             )
             actual = _product_body_lines(body, record)
             if (expected is not None and actual != expected
@@ -1761,11 +1857,14 @@ def _audit_transfer_rules(
     for rva in function.returns:
         record = by_rva.get(rva)
         body = body_at(rva)
+        from .sr_size_rewrites import TRUSTED_RETURN_RULE
+        trusted = (record is not None and 'trusted-returns' in size_options and not private_frame
+                   and TRUSTED_RETURN_RULE in record.get('engine_lowering', {}).get('rules', ()))
         required = (
-            "ldr w17, [x29, #16]", "eor w17, w17, w16",
+            *(() if trusted else ("ldr w17, [x29, #16]", "eor w17, w17, w16")),
             "ldp x29, x30, [sp], #32", "ret",
         )
-        check = "cbnz w17," in body or "cbz w17," in body
+        check = trusted or "cbnz w17," in body or "cbz w17," in body
         expected_return = 'local_subroutine_return' if private_frame else 'return'
         valid_return = not (
             record is None or record.get("transfer") != expected_return or not check
@@ -1779,7 +1878,8 @@ def _audit_transfer_rules(
             # replay without being admitted as old F-tier evidence.
             expected = _expected_product_control_lines(
                 function, record, product_entries, local_subroutines, tail_targets,
-                stack_alignment=stack_alignment, private_frame=private_frame, source_index=source_index)
+                stack_alignment=stack_alignment, private_frame=private_frame, source_index=source_index,
+                size_options=size_options, image_calls=image_calls)
             if expected is None or _product_body_lines(body, record) != expected:
                 violations.add('return_binding', function.function_id, f'rva=0x{rva:x}')
             else:
@@ -1815,7 +1915,8 @@ def _audit_transfer_rules(
         if require_product_bindings and record is not None:
             expected = _expected_product_control_lines(
                 function, record, product_entries, local_subroutines, tail_targets,
-                stack_alignment=stack_alignment, private_frame=private_frame, source_index=source_index)
+                stack_alignment=stack_alignment, private_frame=private_frame, source_index=source_index,
+                size_options=size_options, image_calls=image_calls)
             valid = expected is not None and _product_body_lines(body, record) == expected
         else:
             actual = {int(value, 16) for value in re.findall(

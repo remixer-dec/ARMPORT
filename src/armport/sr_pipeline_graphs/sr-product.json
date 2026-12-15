@@ -20,7 +20,10 @@
       "image-constants",
       "stack-alignment",
       "reentrant-regions",
-      "pair-block-transfers"
+      "pair-block-transfers",
+      "unreachable-fall-off-traps",
+      "paired-word-transfers",
+      "mapped-alignment-traps"
     ],
     "GUEST_FLAG_BOUNDARY": "aapcs",
     "GUEST_OPTIMIZATION_LIBRARIES": null,

@@ -168,6 +168,18 @@ sr_target_fixture_wrap_fault_access:
     .word 0x14001004
 .size sr_target_fixture_wrap_fault, .-sr_target_fixture_wrap_fault
 
+.global sr_target_fixture_mapped_alignment
+.type sr_target_fixture_mapped_alignment, %function
+sr_target_fixture_mapped_alignment:
+    sr_frame
+    add x12, x28, #0x402
+.global sr_target_fixture_mapped_alignment_access
+sr_target_fixture_mapped_alignment_access:
+    brk #0x8022
+    brk #5
+    .word 0x14001004
+.size sr_target_fixture_mapped_alignment, .-sr_target_fixture_mapped_alignment
+
 .macro sr_return guest
     ldr w16, [x29, #16]
     ldr w17, [x29, #16]

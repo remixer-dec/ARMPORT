@@ -6,6 +6,9 @@ from .sr_template_core import TemplateContext
 # Execution ABI marker, not a new unsupported-template trap or cache version.
 # x12 holds the effective host address; the following word is the guest PC.
 SR_MEMORY_ALIGNMENT_BRK = 0x8020
+# The same trap without the guest-PC word: the handler takes the guest PC
+# from the host map (``mapped-alignment-traps``). 0x8021 is the undefined trap.
+SR_MAPPED_ALIGNMENT_BRK = 0x8022
 
 
 def memory_alignment_guard(alignment: int, context: TemplateContext) -> tuple[str, ...]:

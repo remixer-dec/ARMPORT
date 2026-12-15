@@ -623,6 +623,20 @@ class SrFunctionTargetTests(unittest.TestCase):
                     self.assertEqual({r.final.guest_pc for r in result.results}, {FUNCTION_PAGE + 4})
                     self.assertEqual({r.final.fault_guest_address for r in result.results}, {0xFFFFFFFF})
 
+    def test_mapped_alignment_trap_takes_its_guest_pc_from_the_pc_map(self) -> None:
+        sentinel = SrFunctionIntercept(SENTINEL, 1, SR_FUNCTION_INTERCEPT_SENTINEL, SENTINEL)
+        encoded = source_canary_batch(92, bytes.fromhex("010080e21eff2fe1"), (sentinel,))
+        start = self._symbol("sr_target_fixture_mapped_alignment")
+        access = self._symbol("sr_target_fixture_mapped_alignment_access")
+        for pc_map, guest_pc in (((SrTargetPcRange(access, access + 4, FUNCTION_PAGE + 4),),
+                                  FUNCTION_PAGE + 4), ((), 0xFFFFFFFF)):
+            result = self.runner.execute(encoded, function_entry=start, intercepts=(), pc_map=pc_map)
+            self.assertEqual((result.status, result.vector_runs), (0, 8))
+            self.assertEqual({r.final.signal_number for r in result.results}, {signal.SIGBUS})
+            self.assertEqual({r.final.fault_guest_address for r in result.results}, {0x402})
+            self.assertEqual({r.final.guest_pc for r in result.results}, {guest_pc})
+            self.assertEqual({r.final.core[15] for r in result.results}, {guest_pc})
+
     def test_high_guard_fault_recovers_the_wrapped_guest_address(self) -> None:
         sentinel = SrFunctionIntercept(SENTINEL, 1, SR_FUNCTION_INTERCEPT_SENTINEL, SENTINEL)
         encoded = source_canary_batch(92, bytes.fromhex("a41185e51eff2fe1"), (sentinel,))

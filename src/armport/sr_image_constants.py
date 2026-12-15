@@ -40,9 +40,15 @@ _PC = 15
 
 
 class ImageWords:
-    """Bytes that are fixed for the whole process lifetime."""
+    """Bytes that are fixed for the whole process lifetime.
 
-    def __init__(self, source, image_base):
+    ``writable_got`` (option ``writable-got-words``) also admits the
+    R_ARM_RELATIVE slots of a ``.got`` in a writable segment outside
+    PT_GNU_RELRO. Only relocated words fold there: the loader writes them
+    once, before any guest code runs, and the program never rewrites them.
+    """
+
+    def __init__(self, source, image_base, *, writable_got=False):
         self.image_base = image_base
         with open(source, 'rb') as handle:
             data = handle.read()
@@ -58,6 +64,10 @@ class ImageWords:
                 for section in elf.iter_sections()
                 if section['sh_type'] != 'SHT_NOBITS' and section['sh_flags'] & _SHF_ALLOC
                 and (section['sh_flags'] & _SHF_EXECINSTR or section.name in _GOT_SECTIONS))
+            got = [(section['sh_addr'], section['sh_addr'] + section['sh_size'], section['sh_offset'])
+                   for section in elf.iter_sections()
+                   if section.name == '.got' and section['sh_type'] != 'SHT_NOBITS'
+                   and section['sh_flags'] & _SHF_ALLOC]
             symbols = elf.get_section_by_name('.dynsym')
             self.protection_imports = tuple(sorted({
                 symbol.name for symbol in (symbols.iter_symbols() if symbols else ())
@@ -73,18 +83,25 @@ class ImageWords:
                 elif isinstance(section, RelocationSection):
                     for relocation in section.iter_relocations():
                         other.add(relocation['r_offset'])
-        self.ranges = []  # (start, end, file offset, relocated)
+        self.ranges = []  # (start, end, file offset, relocated, writable)
         for segment in loads:
             start, size = segment['p_vaddr'], segment['p_filesz']
             if segment['p_flags'] & 1 and not segment['p_flags'] & 2:
-                self.ranges.append((start, start + size, segment['p_offset'], False))
+                self.ranges.append((start, start + size, segment['p_offset'], False, False))
         for segment in relro:
             start, size = segment['p_vaddr'], segment['p_memsz']
             owner = next((s for s in loads if s['p_vaddr'] <= start
                           and start + size <= s['p_vaddr'] + s['p_filesz']), None)
             if owner is not None:
                 self.ranges.append((start, start + size,
-                                    owner['p_offset'] + start - owner['p_vaddr'], True))
+                                    owner['p_offset'] + start - owner['p_vaddr'], True, False))
+        if writable_got:
+            for start, end, offset in got:
+                covered = any(low <= start and end <= high for low, high, *_ in self.ranges)
+                writable = any(s['p_flags'] & 2 and s['p_vaddr'] <= start
+                               and end <= s['p_vaddr'] + s['p_filesz'] for s in loads)
+                if writable and not covered:
+                    self.ranges.append((start, end, offset, True, True))
         self.ranges.sort()
         self.starts = [row[0] for row in self.ranges]
         self.foldable = foldable
@@ -99,8 +116,11 @@ class ImageWords:
         at = bisect_right(self.starts, rva) - 1
         if at < 0 or size not in (1, 2, 4, 8) or rva % min(size, 4):
             return None
-        start, end, offset, relocated = self.ranges[at]
+        start, end, offset, relocated, writable = self.ranges[at]
         if not start <= rva or rva + size > end:
+            return None
+        if writable and (rva % 4 or size % 4 or any(
+                word not in self.relative for word in range(rva, rva + size, 4))):
             return None
         section = bisect_right(self.foldable_starts, rva) - 1
         if section < 0 or rva + size > self.foldable[section][1]:
@@ -288,9 +308,55 @@ def _copy(instruction, known):
     return None
 
 
-def fold_function(function, resolver, words, *, entries, decoded=None):
-    """Forward must-constants; return {pc index: Fold} and relied-register masks."""
-    return _fold_function(function, resolver, words, entries=entries, decoded=decoded)
+# AAPCS: a call may change r0-r3, r12 and lr; r4-r11 and sp survive it.
+AAPCS_CALL_WRITES = frozenset((0, 1, 2, 3, 12, 14))
+
+
+@dataclass(frozen=True)
+class CallTarget:
+    target: int         # guest interworking address (bit 0: Thumb)
+    words: tuple        # immutable guest words the target was read from
+    uses: int           # guest registers the proof relies on
+
+
+def fold_function(function, resolver, words, *, entries, decoded=None, aapcs_calls=False):
+    """Forward must-constants; return {pc index: Fold} and relied-register masks.
+
+    ``aapcs_calls`` (option ``image-words``) keeps facts about r4-r11 across
+    calls and proves the targets of indirect calls; the targets come back as
+    a fourth value, {pc index: CallTarget}.
+    """
+    if not aapcs_calls:
+        return _fold_function(function, resolver, words, entries=entries, decoded=decoded)
+    targets = {}
+    folds, relied_in, relied_out = _fold_function(
+        function, resolver, words, entries=entries, decoded=decoded,
+        call_writes=AAPCS_CALL_WRITES, call_targets=targets)
+    return folds, relied_in, relied_out, targets
+
+
+def call_target(pc, instruction, known, words):
+    """The proved target of one unconditional indirect call, or None.
+
+    ``ldr pc, [...]`` must read an immutable image word; ``blx rN`` needs a
+    known rN. The caller has already proved that this PC is a call site.
+    """
+    if (instruction is None or instruction.conditional or instruction.unpredictable is not None
+            or instruction.control is None):
+        return None
+    operands = instruction.operands
+    if (instruction.mnemonic == 'ldr' and len(operands) == 2 and isinstance(operands[0], Reg)
+            and operands[0].n == _PC and isinstance(operands[1], Mem)):
+        fold = _evaluate(pc, replace(instruction, control=None, operands=(Reg(0), operands[1])),
+                         known, words)
+        if fold is None or not fold.words:
+            return None
+        return CallTarget(fold.value, fold.words, fold.uses)
+    register = instruction.control.target_register
+    if (instruction.mnemonic == 'blx' and len(operands) == 1 and isinstance(operands[0], Reg)
+            and register == operands[0].n and register in known):
+        return CallTarget(known[register], (), 1 << register)
+    return None
 
 
 def lower_patch_safe_constant(result, pc, instruction, context):
@@ -356,7 +422,7 @@ def baseline_call_targets(function, resolver, words, *, entries, call_sites):
 
 
 def _fold_function(function, resolver, words, *, entries, decoded=None,
-                   call_writes=None, observe=None):
+                   call_writes=None, observe=None, call_targets=None):
     pcs = function.pcs
     index = {pc.rva: i for i, pc in enumerate(pcs)}
     if decoded is None:
@@ -435,6 +501,12 @@ def _fold_function(function, resolver, words, *, entries, decoded=None,
         for i, known in enumerate(state_in):
             if known is not None:
                 observe(pcs[i], decoded[i], dict(known) if i not in roots else {})
+    if call_targets is not None:
+        for i, known in enumerate(state_in):
+            if known is not None and calls[i]:
+                target = call_target(pcs[i], decoded[i], dict(known) if i not in roots else {}, words)
+                if target is not None:
+                    call_targets[i] = target
     # Registers a later fold relies on, live backwards to their definers.
     relied_in = [0] * len(pcs)
     relied_out = [0] * len(pcs)
@@ -453,6 +525,9 @@ def _fold_function(function, resolver, words, *, entries, decoded=None,
         written = call_writes if calls[i] else _register_writes(decoded[i])
         kills = 0x7FFF if written is None else sum(1 << r for r in written if r < 15)
         uses = folds[i].uses if i in folds else 0
+        if call_targets is not None and i in call_targets:
+            # The call reads its proved registers before it clobbers any.
+            uses |= call_targets[i].uses
         value = uses | (out & ~kills)
         relied_out[i] = out
         if value != relied_in[i]:

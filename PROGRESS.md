@@ -1,3 +1,44 @@
+# SR size options with mod/arch properties — 2026-12-13
+
+- `docs/SR_SIZE_WASTE_OPTIMIZERS.md` items 2–7. Every guest option now has properties in `sr_guest_optimizations.OPTION_PROPERTIES`:
+  - `mods` (`safe` / `limits` / `breaking`), `arch` (`armv8.0` / `pre-lse2`), `goal`, `disclaimer`, `hold`, `requires`.
+  - `DEFAULT_OPTIMIZATIONS` = not breaking, ARMv8.0-exact, no hold. That is the old default set plus the three new safe options.
+  - The `sr-product` graph default gains the same three.
+  - `EmissionOptions.validate` enforces `requires`. Emit summaries record `guest_optimizations.disclaimers`, and `sr_release_emission_check.py` reports them.
+- New options. Body rewrites live in `src/armport/sr_size_rewrites.py` and are shared by the emitter and B2:
+  - `unreachable-fall-off-traps` (safe, default): no `SR_UNOWNED` packet-end trap after a body that cannot fall through, unless something branches to its `.Lge_` label.
+  - `paired-word-transfers` (safe, default): adjacent same-base word/doubleword `ldr`/`str` at consecutive offsets become `ldp`/`stp`. Rejected when the first load's destination is the base, when destinations repeat, and for x29/sp bases.
+  - `mapped-alignment-traps` (safe, default): `brk #0x8020; .word pc` becomes `brk #0x8022` when the word names the PC whose host range holds the trap (0x8021 is the undefined trap).
+    - `sr_trap.c` and the qualification runner (`function_target.c`) take the guest PC from the host/PC map. The runtime no longer reads a word after this BRK.
+  - `trusted-returns` (breaking): return PCs drop the `SR_RET_MISMATCH` check.
+  - `ldar-alignment-checks` (`pre-lse2`): `and/cbz/brk/.word` + `ldr|str wN, [x12]` becomes `ldar`/`stlr`.
+    - Unicorn and this host (FEAT_LSE2) never fault on unaligned LDAR, so the fault path is untested here.
+  - `image-words` (breaking) wires the existing T6 fold to an option. It adds AAPCS facts across calls (calls kill only r0-r3, r12 and lr).
+    - Proved unconditional `ldr pc, [...]` / `blx rN` calls whose target is a product entry of the right ISA become `bl sr_f_<target>`. The PC-load form keeps no load, alignment check or dispatch.
+    - New transfer kind `image_call` with rule `image-call`. Its `folded_words` and `fact_regs` go to the code map.
+  - `writable-got-words` (breaking, requires `image-words`): `ImageWords` also folds `R_ARM_RELATIVE` slots of a `.got` in a writable segment outside RELRO. Only relocated whole words fold.
+- Where the body rewrites stop:
+  - They skip re-entry members, because recipes are derived from those bodies and the re-entry verifier runs them without a host map.
+  - They apply only to owned PCs.
+  - Mapped traps skip observation-split records.
+  - Trusted returns are off in patchable spans.
+- B2 (`sr_verify_struct.py`) reapplies exactly the recorded rules to its regenerated control lines, and only when the summary declares the option.
+  - It accepts trusted returns only under `trusted-returns`.
+  - It re-derives image-call proofs from the source ELF with the same roots: published entries, pads, local subroutines, and product entries inside the owner.
+  - Rewritten PCs are held out of F-tier.
+  - The structural context gains optional `size_options` and `image_words` slots, so older 16-tuple contexts still work.
+- Estimate on dmtest `emission-1` (hot PC bodies; 49.6 MB): paired 1.16 MB, mapped traps 0.86 MB, fall-off traps 0.44 MB, trusted returns 1.25 MB, LDAR 2.81 MB (overlaps mapped traps). Image calls are not measured yet: that needs a new emission.
+- Tests:
+  - `tests/test_sr_size_rewrites.py` (new):
+    - properties and requirements;
+    - every rewrite with its near misses;
+    - Unicorn A32 parity of LDM/STM/LDRD/STRD/PUSH/POP owners under each option set;
+    - misaligned blocks stop at `brk #0x8022`, and each mapped trap lies in the host range of the PC its old word named;
+    - B2 accepts declared rewrites and rejects undeclared ones;
+    - a `-Bsymbolic -z norelro` ARM library: writable GOT reads, three proved GOT calls and the ip-after-call call kept dynamic, parity with ARM, near misses (Thumb bit, non-entry), B2 re-derivation and rejection.
+  - `tests/test_sr_target_fn.py` and `tests/test_sr_runtime.py`: `brk #0x8022` gives SIGBUS with the PC-map/host-map guest PC.
+  - Function, verify-struct, guest-optimization, performance-pipeline, emit-parallel, delivery, templates, verify-fn, runtime and target suites pass.
+
 # Entry adapter for stack allocations sized by entry r0 — 2026-12-13
 
 - Bounded fixtures put an object pointer in r0 and small scalars in r1-r3. A function whose register-sized stack allocation comes from r0 (`f(unsigned n, …)` with a VLA) asks for gigabytes, so every coverage input hits the stack budget. The v3 sample stopped on `hidden_39d1b582a901` (`sub sp, sp, (r0*2+14)&~7`, r0 = `0x28000000`+): 64/64 inputs rejected at 4,140/4,426, 0 differences before it. The full plan has it at 42,172.

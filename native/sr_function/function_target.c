@@ -729,8 +729,11 @@ static void finish_with_signal(int signal_number, siginfo_t* info,
     if (signal_number == SIGTRAP &&
         (instruction & UINT32_C(0xffe0001f)) == UINT32_C(0xd4200000)) {
         uint32_t data_word = SR_EXEC_INVALID_GUEST_ADDRESS;
-        memcpy(&data_word, (const void*)(host_pc + 4U), sizeof(data_word));
-        if (((instruction >> 5U) & UINT32_C(0xffff)) == SR_EXEC_ALIGNMENT_BRK &&
+        const bool mapped_alignment =
+            ((instruction >> 5U) & UINT32_C(0xffff)) == SR_EXEC_MAPPED_ALIGNMENT_BRK;
+        if (mapped_alignment) data_word = guest_pc;
+        else memcpy(&data_word, (const void*)(host_pc + 4U), sizeof(data_word));
+        if ((mapped_alignment || ((instruction >> 5U) & UINT32_C(0xffff)) == SR_EXEC_ALIGNMENT_BRK) &&
             context->uc_mcontext.regs[12] >= run->window &&
             context->uc_mcontext.regs[12] - run->window <= UINT32_MAX) {
             output->outcome = SR_EXEC_OUTCOME_SIGNAL;

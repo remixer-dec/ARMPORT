@@ -10,6 +10,8 @@ drop the FPSCR.NZCV store when AAPCS FPSCR liveness proves it dead.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from .errors import InputError
 from .sr_fp_status_asm import fp_status_lines
 from .sr_contract import GUEST_TO_HOST_W, get_sr_contract
@@ -29,11 +31,88 @@ DEAD_WRITE_WINDOW = 'dead-write-window'
 RULES = frozenset({FLAG_RULE, CONSTANT_RULE, BASE_RULE, STACK_RULE, COMPARE_FORWARD_RULE,
                    FPSCR_FLAG_RULE, DEAD_WRITE_RULE, DEAD_WRITE_WINDOW})
 FP_STATUS_CONTRACT = 'cumulative-status-unobserved-v1'
-OPTIMIZATIONS = frozenset({'fp-status-unobserved', 'flag-liveness', 'image-constants',
-                           'guest-base-registers', 'stack-alignment', 'fpscr-flag-liveness',
-                           'register-liveness', 'dead-guest-writes', 'reentrant-regions',
-                           'pair-block-transfers'})
-DEFAULT_OPTIMIZATIONS = OPTIMIZATIONS - {'dead-guest-writes'}
+
+
+@dataclass(frozen=True)
+class OptionProperties:
+    """What enabling one option costs, beyond executing correct programs exactly.
+
+    ``mods``: ``safe`` (every patch keeps working), ``limits`` (the patch
+    layer refuses some patches and names the reason; nothing is lost
+    silently) or ``breaking`` (a mod edit or a safety check is lost
+    silently). ``arch``: ``armv8.0`` (exact on every ARMv8.0 CPU) or
+    ``pre-lse2`` (exact only on CPUs without FEAT_LSE2, i.e. before ARMv8.4).
+    ``hold`` keeps an otherwise default option off and says why.
+    """
+    goal: str
+    mods: str = 'safe'
+    arch: str = 'armv8.0'
+    disclaimer: str | None = None
+    hold: str | None = None
+    requires: frozenset = frozenset()
+
+    @property
+    def default(self):
+        return self.mods != 'breaking' and self.arch == 'armv8.0' and self.hold is None
+
+
+OPTION_PROPERTIES = {
+    'fp-status-unobserved': OptionProperties('size+speed'),
+    'flag-liveness': OptionProperties(
+        'size+speed', mods='limits',
+        disclaimer='Patches that rely on dead guest NZCV are refused (nzcv_live).'),
+    'image-constants': OptionProperties('size+speed'),
+    'guest-base-registers': OptionProperties('speed'),
+    'stack-alignment': OptionProperties('size+speed'),
+    'fpscr-flag-liveness': OptionProperties(
+        'size+speed', mods='limits',
+        disclaimer='Patches that enter a forwarded VFP compare or read a dropped '
+                   'FPSCR.NZCV are refused (fact_regs).'),
+    'register-liveness': OptionProperties(
+        'speed', mods='limits',
+        disclaimer='Patches that rely on AAPCS-dead caller-saved registers are refused.'),
+    'dead-guest-writes': OptionProperties(
+        'size', mods='limits',
+        disclaimer='Patches inside a dead-write window are refused (rewrite-definer).',
+        hold='patches cannot yet extend back to the dropped write'),
+    'reentrant-regions': OptionProperties('size'),
+    'pair-block-transfers': OptionProperties('speed'),
+    # Size options (docs/SR_SIZE_WASTE_OPTIMIZERS.md).
+    'unreachable-fall-off-traps': OptionProperties('size'),
+    'paired-word-transfers': OptionProperties('size+speed'),
+    'mapped-alignment-traps': OptionProperties('size'),
+    'trusted-returns': OptionProperties(
+        'size+speed', mods='breaking',
+        disclaimer='Return PCs no longer compare the guest return address with the '
+                   'host frame: a patched or corrupted return address continues at the '
+                   'host caller instead of stopping with SR_RET_MISMATCH.'),
+    'ldar-alignment-checks': OptionProperties(
+        'size', arch='pre-lse2',
+        disclaimer='Word-alignment checks become LDAR/STLR. On CPUs with FEAT_LSE2 '
+                   '(ARMv8.4+) a misaligned access inside a 16-byte block no longer '
+                   'stops with a guest alignment fault; it reads or writes the '
+                   'unaligned word. Qualification hosts with FEAT_LSE2 cannot observe '
+                   'the fault path.'),
+    'image-words': OptionProperties(
+        'size+speed', mods='breaking',
+        disclaimer='Literal-pool words and RELRO GOT slots fold into code, and AAPCS '
+                   'callee-saved registers are assumed to survive calls. Data patches '
+                   'over folded words are refused, and a callee that breaks AAPCS '
+                   'leaves later folded values stale.'),
+    'writable-got-words': OptionProperties(
+        'size+speed', mods='breaking', requires=frozenset({'image-words'}),
+        disclaimer='R_ARM_RELATIVE slots of a .got outside PT_GNU_RELRO also fold: '
+                   'the program or a mod must never rewrite its own GOT.'),
+}
+OPTIMIZATIONS = frozenset(OPTION_PROPERTIES)
+DEFAULT_OPTIMIZATIONS = frozenset(name for name, item in OPTION_PROPERTIES.items() if item.default)
+
+
+def option_disclaimers(names):
+    """Disclaimers of every enabled option that is not exact and mod-safe."""
+    return {name: {'mods': OPTION_PROPERTIES[name].mods, 'arch': OPTION_PROPERTIES[name].arch,
+                   'disclaimer': OPTION_PROPERTIES[name].disclaimer}
+            for name in sorted(names) if OPTION_PROPERTIES[name].disclaimer}
 # SRCF relied bits (sr_mod_patch.cpp): the patch planner neither rewrites a
 # PC whose body defines a host-state cache nor enters one that relies on it.
 HOST_STATE_DEFINER = 0x8000

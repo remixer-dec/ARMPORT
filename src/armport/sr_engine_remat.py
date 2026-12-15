@@ -43,8 +43,8 @@ def _facts(code):
         return {int(match[2])}, {int(match[1])}, True
     if match := _ZERO_VECTOR.fullmatch(code):
         return set(), {int(match[1]) + 32}, True
-    if code == 'brk #32800':
-        # A fatal alignment trap: the runtime reads only the address in x12
+    if code in {'brk #32800', 'brk #32802'}:
+        # A fatal alignment trap (32802: guest PC from the host map): the runtime reads only the address in x12
         # (guest homes are exact in a parity region).
         return {12}, set(), False
     return instruction_facts(code, available=True)
