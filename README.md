@@ -112,7 +112,7 @@ Single stages are also available as `armport sr ...` subcommands (`funnel`,
 ## Dashboard
 
 ```sh
-armport ui --workspace armport-workspace
+armport ui
 ```
 
 Shows runs, functions, problems, live events, pipeline status, and opcode
@@ -121,7 +121,7 @@ coverage, with safe pipeline controls.
 ## Rule and model translation
 
 ```sh
-armport run libfoo.so --config armport-release.json
+armport run libfoo.so
 ```
 
 The one-command pipeline inventories the ELF, extracts code with evidence,
