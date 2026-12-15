@@ -80,6 +80,7 @@ from .extract_elf import collect_plt_symbols
 from .io import read_json, read_jsonl, sha256_files, stable_digest, write_json
 from .sr_contract import GUEST_INDEX_TO_HOST_W, get_sr_contract, validate_sr_contract
 from .sr_decode import Decoded, UnsupportedEncoding, decode
+from .sr_decode_records import share_decoded
 from .sr_fp_liveness import FP_STATUS_LIVENESS_RULES
 from .sr_guest_flags import flag_effects
 from .sr_guest_optimizations import (COMPARE_FORWARD_RULE, CONSTANT_RULE, DEAD_WRITE_RULE,
@@ -288,6 +289,13 @@ def _prepare_decodes(functions: Sequence[_Function], image_base: int, *, cache=N
             report(hits, misses, skipped, len(by_pc))
     if cache is not None:
         cache.require_unchanged("prepared decode cache lookup")
+    # Decodes stay inherited by every forked emitter: equal operands and
+    # strings become one object (about 40% of the decode heap on UE3).
+    shared: dict = {}
+    for record, value in by_pc.items():
+        if not isinstance(value, str):
+            by_pc[record] = share_decoded(value, shared)
+    shared.clear()
     for function in functions:
         for pc in function.pcs:
             pc.decoded = by_pc[key(pc)]
@@ -966,6 +974,10 @@ class _FunctionEmitter:
         self.body_rules = enabled_body_rules(size_options)
         self.trusted_returns = 'trusted-returns' in size_options
         self.unreachable_fall_off = 'unreachable-fall-off-traps' in size_options
+        self.shared_return_tails = 'shared-return-tails' in size_options
+        self.cross_pc_pairs = 'cross-pc-pairs' in size_options
+        from .sr_vfp_layout import PACKED, require_layout
+        self.vfp_layout = require_layout((guest_facts or {}).get('vfp_layout', PACKED))
         spans = resolver.library.patchable_spans
         self.patchable_pcs = frozenset(i for i, pc in enumerate(function.pcs)
             if any(start < pc.rva+pc.size and pc.rva < start+size for start, size in spans)) if spans else frozenset()
@@ -1064,6 +1076,7 @@ class _FunctionEmitter:
                       *catch_lines, *(() if falls_through else (f"b .Lg_{rva:08x}",))]
             if index:
                 lines.append(f".size {name}, .-{name}")
+        stub_lines = len(lines)
         records: list[dict[str, Any]] = []
         continuation = resolver.continuations.get(function.ordinal, set())
         pcs = function.pcs
@@ -1079,7 +1092,7 @@ class _FunctionEmitter:
             if self.aapcs_calls:
                 # Every product entry inside this owner starts without facts;
                 # B2 derives the same roots from the published entries.
-                roots.update(rva for rva in resolver.entries if rva in self.labels)
+                roots.update(rva for rva in self.labels if rva in resolver.entries)
                 self.folds, relied_in, relied_out, calls = fold_function(
                     function, resolver, self.image_words, entries=roots, aapcs_calls=True)
                 self.image_calls = {pcs[i].rva: target for i, target in calls.items()}
@@ -1112,30 +1125,19 @@ class _FunctionEmitter:
         lowering = None
         if self.engine_lowering_version is not None:
             from .sr_engine_lowering import lower_regions
-            lowering = lower_regions(pcs, [body for body, _record in pc_bodies],
-                self.engine_results, entries=frozenset(batch_entries),
-                allocation_entries=allocation_entries,
-                patchable_pcs=self.patchable_pcs,
-                version=self.engine_lowering_version, decoded=self.engine_decoded,
-                intrinsic_contracts=self.engine_intrinsic_contracts,
-                call_dead=self._call_dead(),
-                fp_status_liveness=self.fp_status_liveness and not self.fp_status_unobserved,
-                fp_status_unobserved=self.fp_status_unobserved,
-                fp_status_call_boundaries=self.fp_status_liveness
-                    and not self.fp_status_unobserved
-                    and self.engine_lowering_version == 'region-v2',
-                status_bindings=self.fp_status_bindings,
-                outline_cold=self.engine_lowering_version == 'region-v2',
-                reentrant=self.reentrant_regions, dead_writes=self.dead_writes)
+            from .sr_vfp_layout import EMISSION_LAYOUT
+            # Re-entry recipes must survive the layout rewrite (sr_vfp_layout).
+            layout_token = EMISSION_LAYOUT.set(self.vfp_layout)
+            try:
+                lowering = self._lower_regions(lower_regions, pcs, pc_bodies, batch_entries,
+                                               allocation_entries)
+            finally:
+                EMISSION_LAYOUT.reset(layout_token)
             if 'dead_guest_writes' in lowering.counts:
                 self.counters['dead_guest_writes'] += lowering.counts['dead_guest_writes']
-        size_rules, fall_off = {}, {}
+        size_rules, fall_off, final = {}, {}, []
         for index, (pc, (body, record)) in enumerate(zip(pcs, pc_bodies, strict=True)):
             guest = resolver.guest(pc.rva)
-            lines.append(f".Lg_{pc.rva:08x}:")
-            if pc.rva in continuation:
-                name = continuation_symbol(guest)
-                lines += [f".globl {name}", f"{name}:"]
             if lowering is not None and lowering.rules[index]:
                 body = lowering.bodies[index]
                 record['engine_lowering'] = {
@@ -1158,10 +1160,31 @@ class _FunctionEmitter:
                     record['fp_status_liveness'] = FP_UNOBSERVED_RULE
             body_rules = self._body_rules(pc, index, record, lowering)
             if body_rules:
-                body, applied = apply_body_rules(body, guest, body_rules)
+                # Region members may carry scratch values into the next PC.
+                body, applied = apply_body_rules(body, guest, body_rules,
+                                                 independent=record.get('engine_region') is None)
                 size_rules[index] = body_rules
                 self._record_size_rules(record, applied)
             self._lint_lowered(pc, body, record, pc_bodies[index][0], "hot")
+            final.append(body)
+        outside = (*lines, *self.trailer,
+                   *(line for body in (lowering.cold_bodies.values() if lowering else ())
+                     for line in body))
+        final = self._vfp_layout_hot(
+            final, [record for _body, record in pc_bodies], pcs, entries=batch_entries,
+            outside=outside)
+        final = self._cross_pc_pairs(final, [record for _body, record in pc_bodies], pcs,
+                                     entries=batch_entries, outside=outside)
+        self._map_reentry_recipes(final, [record for _body, record in pc_bodies])
+        shared_tails = self._share_return_tails(
+            final, [record for _body, record in pc_bodies], lowering)
+        for index, (pc, body) in enumerate(zip(pcs, final, strict=True)):
+            record = pc_bodies[index][1]
+            guest = resolver.guest(pc.rva)
+            lines.append(f".Lg_{pc.rva:08x}:")
+            if pc.rva in continuation:
+                name = continuation_symbol(guest)
+                lines += [f".globl {name}", f"{name}:"]
             lines += body
             lines.append(f".Lge_{pc.rva:08x}:")
             records.append(record)
@@ -1174,7 +1197,12 @@ class _FunctionEmitter:
                     fall_off[len(lines)] = (f".Lge_{pc.rva:08x}", trap)
                 else:
                     lines += trap
+        if self.vfp_layout != 'packed':
+            # Bodies are rewritten above; stubs and trap stubs never name a home.
+            from .sr_vfp_layout import require_layout_text
+            require_layout_text((*lines[:stub_lines], *self.trailer))
         lines += self.trailer
+        lines += shared_tails
         if lowering is not None:
             cold_indices = sorted(lowering.cold_bodies)
             for index, following in zip(cold_indices, (*cold_indices[1:], None)):
@@ -1188,10 +1216,11 @@ class _FunctionEmitter:
                 original, record = pc_bodies[index]
                 if index in size_rules:
                     cold, applied = apply_body_rules(cold, resolver.guest(pcs[index].rva),
-                                                     size_rules[index])
+                                                     size_rules[index], cold=True,
+                                                     independent=record.get('engine_region') is None)
                     self._record_size_rules(record, applied)
                 self._lint_lowered(pcs[index], cold, record, original, "cold")
-                lines += cold
+                lines += self._vfp_layout_body(cold, record, cold=True)
         if fall_off:
             referenced = referenced_labels(lines)
             for at in sorted(fall_off, reverse=True):
@@ -1226,6 +1255,91 @@ class _FunctionEmitter:
         return _Emitted("\n".join(lines) + "\n", records, symbol, self.counters,
                         lowering.counts if lowering is not None else {})
 
+    def _lower_regions(self, lower_regions, pcs, pc_bodies, batch_entries, allocation_entries):
+        return lower_regions(pcs, [body for body, _record in pc_bodies],
+            self.engine_results, entries=frozenset(batch_entries),
+            allocation_entries=allocation_entries,
+            patchable_pcs=self.patchable_pcs,
+            version=self.engine_lowering_version, decoded=self.engine_decoded,
+            intrinsic_contracts=self.engine_intrinsic_contracts,
+            call_dead=self._call_dead(),
+            fp_status_liveness=self.fp_status_liveness and not self.fp_status_unobserved,
+            fp_status_unobserved=self.fp_status_unobserved,
+            fp_status_call_boundaries=self.fp_status_liveness
+                and not self.fp_status_unobserved
+                and self.engine_lowering_version == 'region-v2',
+            status_bindings=self.fp_status_bindings,
+            outline_cold=self.engine_lowering_version == 'region-v2',
+            reentrant=self.reentrant_regions, dead_writes=self.dead_writes)
+
+    def _vfp_layout_body(self, body, record, *, cold=False):
+        """The body in the library's VFP layout (sr_vfp_layout), recording the rule.
+
+        Hot region and re-entry members are mapped line by line: their
+        scratch values and recipes cross PCs. Independent bodies, and the
+        outlined cold copies of value templates (independent PCs), also read
+        and write the standalone homes directly. Control bodies keep the
+        mapped form B2 regenerates.
+        """
+        from .sr_vfp_layout import PACKED, RULE, scalar_lanes
+        if self.vfp_layout == PACKED:
+            return body
+        if cold:
+            optimize = record['transfer'] == 'template'
+        else:
+            optimize = 'engine_region' not in record and 'engine_reentry' not in record
+        mapped, changed = scalar_lanes(body, optimize=optimize)
+        if changed:
+            self._record_size_rules(record, (RULE,))
+        return list(mapped)
+
+    def _vfp_layout_hot(self, bodies, records, pcs, *, entries, outside):
+        """Hot bodies in the library layout; eligible region members fold together."""
+        from .sr_vfp_layout import PACKED, RULE, fold_region_members
+        final = [self._vfp_layout_body(body, record) for body, record in zip(bodies, records)]
+        if self.vfp_layout == PACKED:
+            return final
+        final, changed = fold_region_members(
+            final, records, [(pc.rva, pc.size) for pc in pcs], entries=entries, outside=outside)
+        for index in changed:
+            self._record_size_rules(records[index], (RULE,))
+        self.counters['vfp_layout_region_folds'] += len(changed)
+        return final
+
+    def _cross_pc_pairs(self, final, records, pcs, *, entries, outside):
+        """cross-pc-pairs: merge transfers that straddle two hot region members."""
+        if not self.cross_pc_pairs:
+            return final
+        from .sr_size_rewrites import CROSS_PC_PAIR_RULE, pair_cross_pc_transfers
+        final, pairs = pair_cross_pc_transfers(
+            final, records, [(pc.rva, pc.size) for pc in pcs], entries=entries, outside=outside)
+        for index in pairs:
+            self._record_size_rules(records[index], (CROSS_PC_PAIR_RULE,))
+            self._record_size_rules(records[index + 1], (CROSS_PC_PAIR_RULE,))
+        self.counters['cross_pc_pairs'] += len(pairs)
+        return final
+
+    def _map_reentry_recipes(self, final, records):
+        """Move re-entry recipes with the homes; B2 re-derives them from ``final``."""
+        from .sr_vfp_layout import PACKED, VfpLayoutRefused, map_recipe_rows
+        if self.vfp_layout == PACKED:
+            return
+        from .sr_engine_remat import reentry_recipes
+        groups = {}
+        for index, record in enumerate(records):
+            if 'engine_reentry' in record:
+                groups.setdefault(record['engine_reentry']['entry_rva'], []).append(index)
+        for members in groups.values():
+            rows = map_recipe_rows([records[index]['engine_reentry']['recipes']
+                                    for index in members])
+            last = records[members[-1]]['rva']
+            derived = reentry_recipes([final[index] for index in members], f'.Lge_{last:08x}')
+            if rows is None or derived is None or tuple(map(tuple, derived)) != rows:
+                raise VfpLayoutRefused('re-entry recipes', f'0x{records[members[0]]["rva"]:x}')
+            for index, row in zip(members, rows, strict=True):
+                records[index]['engine_reentry'] = {**records[index]['engine_reentry'],
+                                                    'recipes': [list(item) for item in row]}
+
     def _body_rules(self, pc, index, record, lowering):
         """Size rewrites allowed on this PC's final hot and cold bodies."""
         if not self.body_rules or pc.ownership != 'owned_packet':
@@ -1240,6 +1354,32 @@ class _FunctionEmitter:
             # Two guest PCs share this body: a trap word names which one.
             rules.discard(MAPPED_TRAP_RULE)
         return frozenset(rules)
+
+    def _share_return_tails(self, final, records, lowering):
+        """shared-return-tails: replace grouped return bodies in ``final``; tail lines."""
+        if not self.shared_return_tails or self.long_branches:
+            return ()
+        from .sr_size_rewrites import SHARED_RETURN_RULE, share_return_tails
+        pcs, resolver = self.function.pcs, self.resolver
+        candidates = {}
+        for index, pc in enumerate(pcs):
+            record = records[index]
+            # A cold copy keeps its own epilogue and mismatch trap.
+            if (record.get('transfer') != 'return' or pc.ownership != 'owned_packet'
+                    or (lowering is not None and (index in lowering.reentry
+                                                  or index in lowering.cold_bodies))):
+                continue
+            candidates[index] = (final[index], pc.rva, resolver.guest(pc.rva))
+        replaced, tails, unused = share_return_tails(candidates)
+        for index, body in replaced.items():
+            final[index] = body
+            self._record_size_rules(records[index], (SHARED_RETURN_RULE,))
+        for rva in unused:
+            label = f".Lsr_ret_mismatch_{rva:08x}:"
+            at = self.trailer.index(label)
+            del self.trailer[at:at + 3]
+        self.counters['shared_return_pcs'] += len(replaced)
+        return tails
 
     def _record_size_rules(self, record, applied):
         if not applied:
@@ -2494,7 +2634,8 @@ def emit_library(
         guest_facts = {**(guest_facts or {}), 'pair_block_transfers': True}
     size_options = guest_optimizations & {
         'unreachable-fall-off-traps', 'paired-word-transfers', 'mapped-alignment-traps',
-        'trusted-returns', 'ldar-alignment-checks'}
+        'trusted-returns', 'ldar-alignment-checks', 'scratch-temporaries', 'shared-return-tails',
+        'cross-pc-pairs'}
     if size_options:
         guest_facts = {**(guest_facts or {}), 'size_options': tuple(sorted(size_options))}
     image_words_summary = None
@@ -2507,59 +2648,85 @@ def emit_library(
                              + ', '.join(image_words.protection_imports))
         guest_facts = {**(guest_facts or {}), 'image_words': image_words, 'aapcs_calls': True}
         image_words_summary = {'contract': IMAGE_WORDS_CONTRACT, 'writable_got': writable_got}
-
-    restored = {}
-    pending = []
-    shared, schemas = {}, {}
-    cache_lookup_started = time.monotonic()
-    for function in functions:
-        item = (function_cache.restore(function, entry_symbol(resolver.guest(function.entries[0][0])))
-                if function_cache is not None else None)
-        if item is None:
-            pending.append(function)
+    from .sr_vfp_layout import (OPTION as VFP_LAYOUT_OPTION, PACKED as VFP_PACKED,
+                                SCALAR_LANES, VERSION as VFP_LAYOUT_VERSION, VfpLayoutRefused,
+                                library_gate)
+    vfp_layout_summary = None
+    if VFP_LAYOUT_OPTION in guest_optimizations:
+        refusal = library_gate(library.source)
+        if refusal is None:
+            guest_facts = {**(guest_facts or {}), 'vfp_layout': SCALAR_LANES}
+            vfp_layout_summary = {'layout': SCALAR_LANES, 'version': VFP_LAYOUT_VERSION}
         else:
-            cached = _Emitted(**item)
-            (function_dir / f"{cached.symbol}.s").write_text(cached.text, encoding="utf-8")
-            cached.imports = tuple(_referenced_imports(cached.text))
-            cached.text = ""
-            restored[function.ordinal] = _compact_records(cached, shared, schemas)
-    if function_cache is not None:
-        function_cache.require_unchanged("function emission cache lookup")
-        _progress(progress_callback, started=started, stage=stage,
-                  phase=f"function emission cache: {len(restored)} hits, {len(pending)} misses "
-                        f"({time.monotonic() - cache_lookup_started:.2f}s)",
-                  progress=20.0, completed=len(restored), total=len(functions))
+            vfp_layout_summary = {'layout': VFP_PACKED, 'refused': refusal}
 
-    emitted: list[_Emitted] = []
-    _progress(progress_callback, started=started, stage=stage, phase="emit",
-              progress=20.0, total=total_functions)
-    def emission_progress(completed, total, active):
-        completed += len(restored)
-        total += len(restored)
-        if _progress_due(completed, total) or active > 1:
+    for vfp_attempt in range(2):
+        try:
+            restored = {}
+            pending = []
+            shared, schemas = {}, {}
+            cache_lookup_started = time.monotonic()
+            for function in functions:
+                item = (function_cache.restore(function, entry_symbol(resolver.guest(function.entries[0][0])))
+                        if function_cache is not None else None)
+                if item is None:
+                    pending.append(function)
+                else:
+                    cached = _Emitted(**item)
+                    (function_dir / f"{cached.symbol}.s").write_text(cached.text, encoding="utf-8")
+                    cached.imports = tuple(_referenced_imports(cached.text))
+                    cached.text = ""
+                    restored[function.ordinal] = _compact_records(cached, shared, schemas)
+            if function_cache is not None:
+                function_cache.require_unchanged("function emission cache lookup")
+                _progress(progress_callback, started=started, stage=stage,
+                          phase=f"function emission cache: {len(restored)} hits, {len(pending)} misses "
+                                f"({time.monotonic() - cache_lookup_started:.2f}s)",
+                          progress=20.0, completed=len(restored), total=len(functions))
+
+            emitted: list[_Emitted] = []
             _progress(progress_callback, started=started, stage=stage, phase="emit",
-                      progress=20.0 + 20.0 * completed / max(1, total),
-                      completed=completed, total=total, cpus_active=active, cpus_total=emission_workers)
+                      progress=20.0, total=total_functions)
+            def emission_progress(completed, total, active):
+                completed += len(restored)
+                total += len(restored)
+                if _progress_due(completed, total) or active > 1:
+                    _progress(progress_callback, started=started, stage=stage, phase="emit",
+                              progress=20.0 + 20.0 * completed / max(1, total),
+                              completed=completed, total=total, cpus_active=active, cpus_total=emission_workers)
 
-    options = dict(range_optimizer_version=range_optimizer_version,
-                   vfp_alignment=vfp_alignment,
-                   fp_status_liveness=fp_liveness is not None and fp_liveness['decision'] == 'PROVED',
-                   engine_lowering_version=engine_lowering_version,
-                   engine_intrinsic_contracts=engine_intrinsic_contracts)
-    if 'fp-status-unobserved' in guest_optimizations:
-        options['fp_status_unobserved'] = True
-    if guest_facts is not None:
-        options['guest_facts'] = guest_facts
-    if emission_workers > 1 and pending:
-        emitted = _emit_parallel(resolver, census, registry, contract, options=options,
-            linter=linter, workers=emission_workers, progress=emission_progress,
-            function_dir=function_dir, functions=pending)
-    else:
-        for completed, function in enumerate(pending, 1):
-            emitted.append(_compact_records(_FunctionEmitter(
-                resolver, function, census, registry, contract, template_linter=linter,
-                **options).emit(), shared, schemas))
-            emission_progress(completed, len(pending), 1)
+            options = dict(range_optimizer_version=range_optimizer_version,
+                           vfp_alignment=vfp_alignment,
+                           fp_status_liveness=fp_liveness is not None and fp_liveness['decision'] == 'PROVED',
+                           engine_lowering_version=engine_lowering_version,
+                           engine_intrinsic_contracts=engine_intrinsic_contracts)
+            if 'fp-status-unobserved' in guest_optimizations:
+                options['fp_status_unobserved'] = True
+            if guest_facts is not None:
+                options['guest_facts'] = guest_facts
+            if emission_workers > 1 and pending:
+                emitted = _emit_parallel(resolver, census, registry, contract, options=options,
+                    linter=linter, workers=emission_workers, progress=emission_progress,
+                    function_dir=function_dir, functions=pending)
+            else:
+                for completed, function in enumerate(pending, 1):
+                    emitted.append(_compact_records(_FunctionEmitter(
+                        resolver, function, census, registry, contract, template_linter=linter,
+                        **options).emit(), shared, schemas))
+                    emission_progress(completed, len(pending), 1)
+        except VfpLayoutRefused as refused:
+            if vfp_attempt or guest_facts is None or guest_facts.get('vfp_layout') != SCALAR_LANES:
+                raise
+            # Some owner cannot take the layout: emit the whole library packed,
+            # without reusing or publishing scalar-lanes cache entries.
+            guest_facts = {**guest_facts, 'vfp_layout': VFP_PACKED}
+            vfp_layout_summary = {'layout': VFP_PACKED, 'refused': str(refused)}
+            function_cache = None
+            _progress(progress_callback, started=started, stage=stage,
+                      phase=f"VFP scalar lanes refused, emitting packed: {refused}",
+                      progress=20.0)
+            continue
+        break
     if (
         {key: set(value) for key, value in resolver.extra_entries.items()} != extra_snapshot
         or {key: set(value) for key, value in resolver.continuations.items()} != continuation_snapshot
@@ -2598,6 +2765,14 @@ def emit_library(
         for function, original, final in zip(functions, candidates, emitted, strict=True):
             if original is not final:
                 cache_regions.pop(function.ordinal, None)
+                if (vfp_layout_summary is not None
+                        and vfp_layout_summary['layout'] == SCALAR_LANES):
+                    from .sr_vfp_layout import names_layout_homes
+                    if names_layout_homes(final.text.splitlines()):
+                        # Unchanged baseline bytes stay packed. S8-S15 are
+                        # caller-saved, so no value crosses its boundaries.
+                        vfp_layout_summary.setdefault('packed_owners', []).append(
+                            function.function_id)
 
     sources: list[Path] = []
     imports_referenced: set[str] = set()
@@ -2812,6 +2987,11 @@ def emit_library(
         if 'stack-alignment' in guest_optimizations:
             from .sr_guest_optimizations import STACK_ALIGNMENT_CONTRACT
             summary['guest_optimizations']['stack_alignment_contract'] = STACK_ALIGNMENT_CONTRACT
+    if vfp_layout_summary is not None:
+        from .sr_vfp_layout import RULE as VFP_LAYOUT_RULE
+        summary['vfp_layout'] = {**vfp_layout_summary, 'changed_pcs': sum(
+            VFP_LAYOUT_RULE in record.get('engine_lowering', {}).get('rules', ())
+            for record in map_records)}
     if vfp_alignment != 'strict':
         from .sr_vfp_alignment import VFP_ALIGNMENT_CONTRACT
         summary['vfp_alignment'] = dict(policy=vfp_alignment, qualification='REQUIRED',

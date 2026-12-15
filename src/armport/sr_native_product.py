@@ -53,7 +53,7 @@ RUNTIME_SOURCES = (
     "sr_ehabi.c", "sr_trap.c", "sr_init.c", "sr_runtime_layout.c", "sr_variants.c", "sr_entry.S",
     "sr_stubs.S", "sr_library_ctor.c", "sr_lookup_forwarders.S", "sr_runtime.h",
     "sr_runtime_internal.h", "sr_fp_status.h", "sr_fp_status_asm.h", "sr_tls29.h", "sr_pc_map.h",
-    "sr_variants.h",
+    "sr_variants.h", "sr_vfp_layout.h",
 )
 
 
@@ -63,7 +63,7 @@ def native_source_inventory(root: Path) -> dict[str, Path]:
     paths.update({'runtime/'+name: root/'native/sr_runtime'/name for name in RUNTIME_SOURCES})
     paths.update({'include/'+name: root/'native/sr_runtime'/name
                   for name in ('sr_runtime.h', 'sr_runtime_internal.h', 'sr_fp_status.h',
-                               'sr_fp_status_asm.h', 'sr_pc_map.h', 'sr_tls29.h')})
+                               'sr_fp_status_asm.h', 'sr_pc_map.h', 'sr_tls29.h', 'sr_vfp_layout.h')})
     paths['frontend/org/armport/runtime/SrEgl.java'] = root/'native/sr_marshal/frontend/org/armport/runtime/SrEgl.java'
     paths['frontend/sr_gl_frontend_jni.c'] = root/'native/sr_marshal/frontend/sr_gl_frontend_jni.c'
     return paths
@@ -314,7 +314,8 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
         # compile current runtime sources alongside its current boundary code.
         for name in RUNTIME_SOURCES:
             shutil.copyfile(root / "native/sr_runtime" / name, output / "runtime" / name)
-        for name in ("sr_runtime.h", "sr_runtime_internal.h", "sr_fp_status.h", "sr_fp_status_asm.h", "sr_tls29.h"):
+        for name in ("sr_runtime.h", "sr_runtime_internal.h", "sr_fp_status.h", "sr_fp_status_asm.h", "sr_tls29.h",
+                     "sr_vfp_layout.h"):
             shutil.copyfile(root / "native/sr_runtime" / name, output / "include" / name)
         for name in ("marshal-plan.json",):
             shutil.copyfile(work / "d4" / name, output / name)

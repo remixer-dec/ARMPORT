@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import InputError, ToolchainError
-from .io import read_jsonl
+from .io import read_json, read_jsonl
 from .sr_verify_fn import (
     SR_FUNCTION_ABI_VERSION,
     SR_FUNCTION_EXECUTION_SEMANTICS_VERSION,
@@ -236,6 +236,15 @@ class SrProductFunctionImage:
             for function_id in self.function_ids
         }
         self._active_function_ids: frozenset[str] | None = None
+        # The emission declares its guest VFP layout (sr_vfp_layout); the
+        # runner converts state at the boundary of every execution entered here.
+        from .sr_vfp_layout import PACKED, require_layout
+        summary_path = entries_path.parent / 'emit-summary.json'
+        declared = (read_json(summary_path).get('vfp_layout') or {}) if summary_path.is_file() else {}
+        self.vfp_layout = require_layout(declared.get('layout', PACKED))
+        if self.vfp_layout != PACKED:
+            hosts = [item.host_address for item in (*self.entries, *continuations)]
+            runner.register_vfp_layout(min(hosts), max(hosts), self.vfp_layout)
         self._runner.patch_entries(tuple(
             (item.host_address, True) for item in self.entries
         ))
@@ -519,6 +528,11 @@ class NativeFunctionTargetRunner:
             ctypes.POINTER(ctypes.c_size_t),
         ]
         self._execute.restype = ctypes.c_int
+        self._vfp_ranges: list[tuple[int, int, str]] = []
+        self._set_vfp_layout = getattr(self._library, 'sr_function_target_set_vfp_layout_v1', None)
+        if self._set_vfp_layout is not None:
+            self._set_vfp_layout.argtypes = [ctypes.c_uint32]
+            self._set_vfp_layout.restype = ctypes.c_int
         self._set_coverage_cpu_budget = getattr(
             self._library, 'sr_function_target_set_coverage_cpu_budget_v1', None)
         if self._set_coverage_cpu_budget is not None:
@@ -642,12 +656,15 @@ class NativeFunctionTargetRunner:
         pc_map: Sequence[SrTargetPcRange] = (),
         native_entries: Sequence[SrTargetNativeEntry] = (),
         coverage_cpu_budget_us: int = 0,
+        vfp_layout: str | None = None,
     ) -> SrFunctionBatchResult:
         # Native execution is process-global and installs signal handlers.
         # Fail closed on concurrent use before touching reusable scratch space.
         if not self._execution_lock.acquire(blocking=False):
             raise InputError("SR_FUNCTION_TARGET: runner is already executing")
         try:
+            self._bind_vfp_layout(self.vfp_layout_at(function_entry)
+                                  if vfp_layout is None else vfp_layout)
             return self._execute_serial(
                 batch, function_entry=function_entry, intercepts=intercepts, pc_map=pc_map,
                 native_entries=native_entries,
@@ -655,6 +672,29 @@ class NativeFunctionTargetRunner:
             )
         finally:
             self._execution_lock.release()
+
+    def register_vfp_layout(self, low: int, high: int, layout: str) -> None:
+        """Declare the VFP layout of the loaded image spanning [low, high]."""
+        from .sr_vfp_layout import require_layout
+        self._vfp_ranges = [item for item in self._vfp_ranges if item[1] < low or item[0] > high]
+        self._vfp_ranges.append((low, high, require_layout(layout)))
+
+    def vfp_layout_at(self, address: int) -> str:
+        for low, high, layout in self._vfp_ranges:
+            if low <= address <= high:
+                return layout
+        return 'packed'
+
+    def _bind_vfp_layout(self, layout: str) -> None:
+        """Results stay in the packed guest view whatever the library layout."""
+        from .sr_vfp_layout import native_code
+        code = native_code(layout)
+        if self._set_vfp_layout is None:
+            if code:
+                raise InputError('SR_FUNCTION_TARGET: rebuild runner for the VFP scalar-lanes layout')
+            return
+        if self._set_vfp_layout(code):
+            raise InputError('SR_FUNCTION_TARGET: VFP layout rejected')
 
     def _execute_serial(
         self, batch: bytes | bytearray, *, function_entry: int,

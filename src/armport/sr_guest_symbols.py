@@ -34,6 +34,7 @@ _ENTRY = re.compile(rb'sr_f_([0-9a-f]{8})')
 _SHDR = struct.Struct('<IIQQQQIIQQ')
 _SYM = struct.Struct('<IBBHQQ')
 _SHT_SYMTAB, _SHT_NOBITS, _STT_FUNC = 2, 8, 2
+_SHF_ALLOC = 0x2
 _BIND_PREFERENCE = {'STB_GLOBAL': 0, 'STB_WEAK': 1, 'STB_LOCAL': 2}
 _SOURCE_FILE = re.compile(rb'[\w./\\-]*\.(?:c|cc|cpp|cxx|h|hpp)$')
 _R_ARM_RELATIVE = 23
@@ -183,8 +184,15 @@ def translated_entries(library: bytes) -> list[int]:
 
 
 def name_guest_symbols(library: bytes, functions: list[tuple[int, int, str, bool]],
-                       image_base: int, hints: dict[int, str] | None = None) -> tuple[bytes, dict[str, int]]:
-    """Return the renamed library bytes and compact counts."""
+                       image_base: int, hints: dict[int, str] | None = None, *,
+                       original_names_only: bool = False) -> tuple[bytes, dict[str, int]]:
+    """Return the renamed library bytes and compact counts.
+
+    ``original_names_only`` (products without mod support) rebuilds
+    ``.symtab`` with only the entries that start a source-named function, under
+    that name; every other symbol (mapping, file, runtime, unnamed and inner
+    entries) is dropped.
+    """
     hints = hints or {}
     if (library[:4] != b'\x7fELF' or library[4] != 2 or library[5] != 1
             or struct.unpack_from('<H', library, 0x12)[0] != 183):
@@ -231,8 +239,10 @@ def name_guest_symbols(library: bytes, functions: list[tuple[int, int, str, bool
         else:
             counts['unnamed'] += 1
             continue
+        if original_names_only and start != rva:
+            continue
         inner = start is not None and start != rva and rva < start + size
-        if inner or guest in defined or guest in used:
+        if inner or (guest in defined and not original_names_only) or guest in used:
             guest += b'.' + match.group(0)
         used.add(guest)
         renamed[index] = len(names) + len(appended)
@@ -241,6 +251,10 @@ def name_guest_symbols(library: bytes, functions: list[tuple[int, int, str, bool
         raise InputError('SR_GUEST_SYMBOLS: no translated entry starts a source function '
                          '(wrong image base or source library)')
 
+    if original_names_only:
+        counts['renamed'] = len(renamed)
+        return _original_names_only(library, headers, symtabs[0], symbols, renamed,
+                                    names + appended), counts
     output = bytearray(library)
     for index, offset in renamed.items():
         struct.pack_into('<I', output, symtab[4] + index * _SYM.size, offset)
@@ -266,11 +280,72 @@ def name_guest_symbols(library: bytes, functions: list[tuple[int, int, str, bool
     return bytes(output), counts
 
 
-def write_named_library(library: Path, source: Path, output: Path, image_base: int) -> dict[str, int]:
+def _original_names_only(library, headers, symtab_index, symbols, renamed, names) -> bytes:
+    """Rebuild .symtab/.strtab with the renamed symbols only and re-lay the
+    sections no segment loads after the loaded content, so nothing is left
+    behind in the file."""
+    symtab = headers[symtab_index]
+    strtab_index = symtab[6]
+    strings, table = bytearray(b'\0'), bytearray(_SYM.size)
+    kept = sorted(renamed, key=lambda index: (symbols[index][1] >> 4 != 0, index))
+    for index in kept:
+        offset = renamed[index]
+        _, info, other, shndx, value, size = symbols[index]
+        table += _SYM.pack(len(strings), info, other, shndx, value, size)
+        strings += names[offset:names.index(b'\0', offset) + 1]
+    contents = {symtab_index: bytes(table), strtab_index: bytes(strings)}
+    symtab[7] = 1 + sum(1 for index in kept if symbols[index][1] >> 4 == 0)
+    phoff, = struct.unpack_from('<Q', library, 0x20)
+    phentsize, phnum = struct.unpack_from('<HH', library, 0x36)
+    loaded_end = max(0x40, phoff + phentsize * phnum, *(
+        struct.unpack_from('<Q', library, phoff + i * phentsize + 8)[0] +
+        struct.unpack_from('<Q', library, phoff + i * phentsize + 32)[0] for i in range(phnum)),
+        *(h[4] + h[5] for h in headers if h[2] & _SHF_ALLOC and h[1] != _SHT_NOBITS))
+    moved = sorted((i for i, h in enumerate(headers) if i and h[1] != _SHT_NOBITS and not h[2] & _SHF_ALLOC),
+                   key=lambda i: headers[i][4])
+    if any(headers[i][4] < loaded_end for i in moved):
+        raise InputError('SR_GUEST_SYMBOLS: unloaded section inside the loaded image')
+    output = bytearray(library[:loaded_end])
+    for index in moved:
+        header = headers[index]
+        data = contents.get(index, library[header[4]:header[4] + header[5]])
+        output += b'\0' * (-len(output) % max(1, header[8]))
+        header[4], header[5] = len(output), len(data)
+        output += data
+    output += b'\0' * (-len(output) % 8)
+    struct.pack_into('<Q', output, 0x28, len(output))
+    for header in headers:
+        output += _SHDR.pack(*header)
+    return bytes(output)
+
+
+def write_unnamed_library(library: Path, output: Path) -> None:
+    """A copy whose .symtab is empty (products without mod support and
+    without source names to keep)."""
+    if output.exists():
+        raise InputError('SR_GUEST_SYMBOLS: fresh output path required')
+    data = library.read_bytes()
+    shoff, = struct.unpack_from('<Q', data, 0x28)
+    shentsize, shnum = struct.unpack_from('<HH', data, 0x3a)
+    if shentsize != _SHDR.size or shoff == 0 or shoff + shnum * _SHDR.size > len(data):
+        raise InputError('SR_GUEST_SYMBOLS: unsupported section header table')
+    headers = [list(_SHDR.unpack_from(data, shoff + i * _SHDR.size)) for i in range(shnum)]
+    symtabs = [i for i, h in enumerate(headers) if h[1] == _SHT_SYMTAB]
+    if len(symtabs) != 1:
+        raise InputError('SR_GUEST_SYMBOLS: exactly one .symtab required')
+    output.write_bytes(_original_names_only(data, headers, symtabs[0], [], {}, b''))
+
+
+def write_named_library(library: Path, source: Path, output: Path, image_base: int, *,
+                        original_names_only: bool = False) -> dict[str, int]:
     if output.exists():
         raise InputError('SR_GUEST_SYMBOLS: fresh output path required')
     data = library.read_bytes()
     functions = source_functions(source)
+    if original_names_only:
+        data, counts = name_guest_symbols(data, functions, image_base, original_names_only=True)
+        output.write_bytes(data)
+        return counts
     covered = [rva for rva, size, _, _ in functions]
     unnamed = []
     for guest in translated_entries(data):

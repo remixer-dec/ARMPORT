@@ -193,6 +193,7 @@ def _verify_structural_function(task, context):
     # Libraries emitted before the size options declare none of them.
     size_options = context[16] if len(context) > 16 else frozenset()
     image_words = context[17] if len(context) > 17 else None
+    vfp_layout = context[18] if len(context) > 18 else 'packed'
     violations = _Violations()
     f_missing_required = f_held_out = f_checked = mapped_pcs = object_count = 0
     function_records = []
@@ -228,11 +229,16 @@ def _verify_structural_function(task, context):
         if any(record.get('transfer') == 'image_call' for record in records):
             image_calls = _image_call_proofs(library, resolver, function, image_words,
                                              entries_by_function.get(function_id, ()))
+        return_tails = {}
+        if 'shared-return-tails' in size_options:
+            from .sr_size_rewrites import shared_return_tail_sizes
+            return_tails = shared_return_tail_sizes(
+                records, tuple(line.strip() for line in source.splitlines()))
         text, spans = _audit_object(
             object_path, records, entries_by_function.get(function_id, ()),
             violations, function_id, function, library.image_base,
             instruction_map_product=map_contract.product,
-            local_subroutines=private_frame,
+            local_subroutines=private_frame, return_tails=return_tails,
         )
         product_bindings = _audit_transfer_rules(
             function, records, source, violations,
@@ -248,6 +254,16 @@ def _verify_structural_function(task, context):
         source_pcs = {pc.rva: pc for pc in function.pcs}
         _audit_reentry(records, source, violations, function_id,
                        enabled=reentrant_regions and single_region_guard)
+        from .sr_size_rewrites import RULE_OPTIONS
+        from .sr_vfp_layout import RULE as VFP_LAYOUT_RULE, SCALAR_LANES
+        for record in records:
+            # Template bodies are not regenerated here; a recorded size rule
+            # still needs its option declared by the library.
+            recorded = record.get('engine_lowering', {}).get('rules', ())
+            if any(RULE_OPTIONS[rule] not in size_options for rule in recorded if rule in RULE_OPTIONS):
+                violations.add('size_rule', function_id, 'undeclared size option')
+            if VFP_LAYOUT_RULE in recorded and vfp_layout != SCALAR_LANES:
+                violations.add('vfp_layout', function_id, 'rewrite without a declared layout')
         for record in records:
             if record.get('vfp_alignment') is not None and (
                     record['vfp_alignment'] != 'host' or vfp_alignment is None
@@ -616,7 +632,11 @@ def verify_structural_library(
     _structural_progress(progress_callback, "objects", 0, len(functions), workers=workers,
                          span=_OBJECTS_SPAN)
     objects_started = time.monotonic()
-    context = (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment, stack_alignment, reentrant_regions, size_options, image_words)
+    from .sr_vfp_layout import PACKED as VFP_PACKED
+    summary_layout = read_json(summary_path).get('vfp_layout') if summary_path.is_file() else None
+    vfp_layout = (summary_layout.get('layout', VFP_PACKED)
+                  if isinstance(summary_layout, Mapping) else VFP_PACKED)
+    context = (library, emit_library, output_dir, functions_by_id, resolver, map_contract, entries_by_function, product_entries, tail_targets, engine_summary, batching_enabled, f_records, fp_liveness, vfp_alignment, stack_alignment, reentrant_regions, size_options, image_words, vfp_layout)
     groups = iter_map_groups(emit_library / "sr-map.jsonl.gz")
     for (symbol, records), result in _structural_results(groups, context, workers):
         function_id = str(records[0].get("function", ""))
@@ -790,6 +810,7 @@ def _audit_object(
     *,
     instruction_map_product: str = "embedded",
     local_subroutines: bool = False,
+    return_tails: Mapping[str, int] | None = None,
 ) -> tuple[bytes, tuple[tuple[int, int], ...]]:
     catch_owner = bool(function is not None and function.catch_owner)
     with path.open("rb") as handle:
@@ -986,6 +1007,16 @@ def _audit_object(
                        for word, (value, mask) in zip(words[4:], push))):
             violations.add("entry_frame", function_id, str(symbol_name))
         allowed[offset:offset + stub_bytes] = b"\x01" * stub_bytes
+    for name, size in (return_tails or {}).items():
+        # shared-return-tails: the source tail, already proved to be the
+        # complete return of each member, owns exactly its instructions.
+        symbol = symbols.get(name)
+        start = int(symbol["st_value"]) if symbol is not None else -1
+        if (symbol is None or symbol["st_shndx"] != text_index or start % 4
+                or start + size > len(text) or any(allowed[start:start + size])):
+            violations.add("shared_return_tail", function_id, name)
+            continue
+        allowed[start:start + size] = b"\x01" * size
     offset = 0
     while offset < len(text):
         if allowed[offset]:
@@ -1429,13 +1460,24 @@ def _expected_product_control_lines(
         guard = memory_alignment_guard(4, TemplateContext(guest, get_sr_contract(), guest_pc=guest))
         lines = tuple(drop_stack_alignment(list(lines), guard)[0])
     body_rules = frozenset(rule for rule in rules if rule in BODY_RULES)
-    if lines is None or not body_rules:
+    from .sr_vfp_layout import OPTION as VFP_LAYOUT_OPTION, RULE as VFP_LAYOUT_RULE, scalar_lanes
+    layout = VFP_LAYOUT_RULE in rules
+    if lines is None or not body_rules and not layout:
         return lines
     # Size rewrites are pure functions of the lines: reapply exactly the
     # recorded ones, each only when the library declares its option.
     if not {RULE_OPTIONS[rule] for rule in body_rules} <= size_options:
         return None
-    return apply_body_rules(lines, record["guest_pc"], body_rules)[0]
+    if body_rules:
+        lines = apply_body_rules(lines, record["guest_pc"], body_rules,
+                                 independent=record.get('engine_region') is None)[0]
+    if layout:
+        # The emitter rewrites every body after its size rules (sr_vfp_layout).
+        if VFP_LAYOUT_OPTION not in size_options:
+            return None
+        lines = scalar_lanes(lines, optimize='engine_region' not in record
+                             and 'engine_reentry' not in record)[0]
+    return lines
 
 
 def _stack_aligned_access(index: _SourceControlIndex, record: Mapping[str, Any]) -> bool:
@@ -1793,6 +1835,36 @@ def _product_body_lines(
     return lines[2:] if lines[:2] == alias else lines
 
 
+def _shared_return_bodies(body_at, source, by_rva, size_options):
+    """Read a shared-return-tail PC as the complete return its branch stands for.
+
+    Only under the declared option; an undeclared or malformed shared body
+    reads as empty, so every return and binding check rejects it.
+    """
+    from .sr_size_rewrites import SHARED_RETURN_RULE, expand_shared_return
+    source_lines = None
+
+    def expanded(rva: int) -> str:
+        nonlocal source_lines
+        body = body_at(rva)
+        record = by_rva.get(rva)
+        if record is None or SHARED_RETURN_RULE not in record.get('engine_lowering', {}).get('rules', ()):
+            return body
+        if 'shared-return-tails' not in size_options:
+            return ''
+        if source_lines is None:
+            source_lines = tuple(line.strip() for line in source.splitlines())
+        lines = tuple(line.strip() for line in body.splitlines() if line.strip())
+        # A continuation entry keeps its alias label ahead of the branch.
+        alias = lines[:2] if len(lines) == 3 and lines[0].startswith('.globl ') else ()
+        if alias and alias[1] != alias[0][len('.globl '):] + ':':
+            return ''
+        full = expand_shared_return(lines[len(alias):], rva, int(record['guest_pc']), source_lines)
+        return '' if full is None else '\n'.join((*alias, *full)) + '\n'
+
+    return expanded
+
+
 def _audit_transfer_rules(
     function: Any,
     records: Sequence[Mapping[str, Any]],
@@ -1811,15 +1883,16 @@ def _audit_transfer_rules(
     private_frame = bool(local_subroutines) if private_frame is None else private_frame
     by_rva = {int(record["rva"]): record for record in records}
     source_index = _SourceControlIndex.for_function(function)
-    body_at = _source_body_lookup(source)
+    body_at = _shared_return_bodies(_source_body_lookup(source), source, by_rva, size_options)
     verified_product_bindings: set[int] = set()
     from .sr_verify_region_cfg import regional_branch_bindings
     regional_expected = {int(record['rva']):_expected_product_control_lines(
         function,record,product_entries,local_subroutines,tail_targets, private_frame=private_frame,
-        source_index=source_index)
+        source_index=source_index, size_options=size_options)
         for record in records if record.get('transfer') == 'local'
         and record.get('engine_region',{}).get('control_flow') is True}
-    regional_bindings = regional_branch_bindings(function,records,source,regional_expected,product_entries)
+    regional_bindings = regional_branch_bindings(function,records,source,regional_expected,product_entries,
+        scalar_lanes='vfp-scalar-lanes' in size_options)
     pop = "\n".join(CATCH_POP_LINES)
     for record in records:
         transfer = record.get("transfer")

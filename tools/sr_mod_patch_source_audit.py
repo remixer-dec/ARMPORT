@@ -19,7 +19,8 @@ from elftools.elf.elffile import ELFFile
 from armport.io import stable_digest
 from armport.workflow_progress import WorkflowProgress
 from sr_mod_patch_binding_audit import (IMAGE_HARNESS, ROOT, decode_map, embedded_block,
-                                        embedded_map, linked_loads, map_native_image)
+                                        embedded_map, linked_loads, linked_vfp_layout,
+                                        map_native_image)
 
 
 HARNESS = r'''
@@ -45,6 +46,9 @@ void* sr_rt_guest_entry(uint32_t at) {
         [](const auto& row,uint32_t pc){return row.first<pc;});
     return i!=entries.end() && i->first==at ? reinterpret_cast<void*>(i->second) : nullptr;
 }
+static uint32_t audit_vfp_layout;
+uint32_t sr_rt_guest_vfp_layout(uint32_t) { return audit_vfp_layout; }
+void audit_set_vfp_layout(uint32_t layout) { audit_vfp_layout=layout; }
 sr_thread_context* sr_rt_thread_context_current() { return nullptr; }
 int __android_log_print(int,const char*,const char* format,...) {
     va_list args; va_start(args,format);
@@ -208,6 +212,8 @@ def audit(game, source, code_map, header, reports, starter, *, literals=(), laun
             capture_output=True,text=True,timeout=90)
         native = ctypes.CDLL(str(library))
         native.audit_start.restype = ctypes.c_void_p
+        native.audit_set_vfp_layout.argtypes = [ctypes.c_uint32]
+        native.audit_set_vfp_layout(linked_vfp_layout(game, guest_base))
         if not native.audit_start():
             raise ValueError('DIAGNOSTIC_WINDOW_UNAVAILABLE')
         native.audit_load.argtypes = [ctypes.c_uint32,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_size_t]

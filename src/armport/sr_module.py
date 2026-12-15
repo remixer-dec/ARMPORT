@@ -34,9 +34,10 @@ from elftools.elf.elffile import ELFFile
 from .errors import InputError, ToolchainError
 from .io import read_json, read_jsonl, stable_digest, tree_identity, write_json
 from .sr_thunkgen import load_thunk_plan
-from .sr_product import (load_product_profile, profile_from_manifest, product_link_order,
-                         render_android_product_config, render_product_version_script,
-                         safe_library_name, validate_product_profile)
+from .sr_product import (exports_translated_entries, load_product_profile, profile_from_manifest,
+                         product_link_order, render_android_product_config,
+                         render_product_version_script, safe_library_name,
+                         validate_product_profile)
 
 
 SR_RUNTIME_ABI_VERSION: Final = 3
@@ -311,6 +312,22 @@ def _boundary_ranges(boundary: ModuleBoundary, size: int,
     return ranges
 
 
+def _image_vfp_layout(image: ModuleImage, emit_dirs: Sequence[Path]) -> int:
+    """The runtime code of the image's VFP layout (sr_runtime.h vfp_layout)."""
+    from .sr_vfp_layout import PACKED, native_code, require_layout
+
+    def declared(directory: Path) -> str:
+        path = directory / "emit-summary.json"
+        summary = read_json(path) if path.is_file() else {}
+        return require_layout((summary.get("vfp_layout") or {}).get("layout", PACKED))
+
+    if image.emit_dir is not None:
+        return native_code(declared(image.emit_dir))
+    if any(declared(directory) != PACKED for directory in emit_dirs):
+        raise InputError(f"SR_MODULE_IMAGE: {image.name} has no emission to attribute its VFP layout")
+    return native_code(PACKED)
+
+
 def _emit_directories(library: ModuleLibrary) -> tuple[Path, ...]:
     values = (library.emit_dir, *library.emit_dirs)
     if len(set(values)) != len(values):
@@ -479,7 +496,8 @@ def render_library_tables(
             f"{facts['init_array_count']}",
             f".word 0x{facts['exidx']:08x}, {facts['exidx_count']}, 0, 0",
             (f".xword {prefix}_image_runs_{index}" if index in sparse else ".xword 0"),
-            f".word {len(sparse[index][0]) if index in sparse else 0}, 0",
+            f".word {len(sparse[index][0]) if index in sparse else 0}, "
+            f"{_image_vfp_layout(image, emit_dirs)}",
         ]
     lines.append(f"{prefix}_libraries:")
     lines += [f".xword {prefix}_library_name_{index}" for index in range(len(expected))]
@@ -1118,7 +1136,8 @@ def build_product_link_kit(
         _copy_file(inputs.thunk_kit / name, shared / name)
     _copy_file(inputs.thunk_kit / "thunk-plan.json", kit / "thunk-plan.json")
     include = kit / "include"
-    for name in ("sr_runtime.h", "sr_runtime_internal.h", "sr_fp_status.h", "sr_fp_status_asm.h", "sr_pc_map.h"):
+    for name in ("sr_runtime.h", "sr_runtime_internal.h", "sr_fp_status.h", "sr_fp_status_asm.h", "sr_pc_map.h",
+                 "sr_vfp_layout.h"):
         _copy_file(runtime / name, include / name)
     runtime_kit = kit / "runtime"
     for name in (
@@ -1126,7 +1145,7 @@ def build_product_link_kit(
         "sr_ehabi.c", "sr_trap.c", "sr_init.c", "sr_runtime_layout.c", "sr_variants.c", "sr_entry.S",
         "sr_stubs.S", "sr_library_ctor.c", "sr_lookup_forwarders.S", "sr_runtime.h",
         "sr_runtime_internal.h", "sr_fp_status.h", "sr_fp_status_asm.h", "sr_tls29.h", "sr_pc_map.h",
-        "sr_variants.h",
+        "sr_variants.h", "sr_vfp_layout.h",
     ):
         _copy_file(runtime / name, runtime_kit / name)
     native_module = root / "native" / "sr_module"
@@ -1339,6 +1358,7 @@ def audit_product_link(
         reasons["library_set"] += 1
     expected_functions = {
         name: int(manifest["tables"][name]["dispatch_functions"])
+        if exports_translated_entries(product, name) else 0
         for name in product_libraries
     }
     sr_functions: dict[str, set[str]] = {}

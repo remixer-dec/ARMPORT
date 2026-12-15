@@ -370,6 +370,9 @@ def reentry_recipes(bodies, exit_label):
         for row in recipes:
             if not all(_encodable(register, recipe) for register, recipe in row):
                 return _unsafe('encoding', str(row))
+        from .sr_vfp_layout import reentrant_under_layout
+        if not reentrant_under_layout(bodies, recipes):
+            return _unsafe('vfp-layout', exit_label)
     return recipes
 
 

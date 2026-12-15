@@ -23,9 +23,10 @@ from armport.errors import InputError
 from armport.progress_reporting import ProgressReporter
 from armport.remote_builder import RemoteBuilder
 from armport.sr_module import audit_product_link
-from armport.sr_guest_symbols import write_named_library
+from armport.sr_guest_symbols import write_named_library, write_unnamed_library
 from armport.io import read_json, write_json
-from armport.sr_product import load_product_profile, profile_from_manifest, render_android_product_config
+from armport.sr_product import (load_product_profile, mod_support, profile_from_manifest,
+                                 render_android_product_config)
 
 
 
@@ -95,7 +96,8 @@ def main() -> int:
     parser.add_argument(
         "--guest-symbols", action="append", default=[], metavar="NAME=SOURCE:BASE",
         help="opt-in: after the audit, write named-libraries/NAME whose .symtab carries the "
-             "ARM32 source function names (libraries/ keeps sr_f_ names)",
+             "ARM32 source function names (libraries/ keeps sr_f_ names). Without mod support "
+             "the copy keeps only those names; other libraries get a copy without symbols",
     )
     args = parser.parse_args()
 
@@ -178,7 +180,7 @@ def main() -> int:
             product=product,
             progress_callback=lambda event: _report_audit_progress(reporter, event),
         )
-        if report["decision"] == "PASS" and args.guest_symbols:
+        if report["decision"] == "PASS" and (args.guest_symbols or not mod_support(product)):
             named = output / "named-libraries"
             named.mkdir()
             for item in args.guest_symbols:
@@ -187,10 +189,16 @@ def main() -> int:
                 if not (output / "libraries" / name).is_file() or not source or not base:
                     raise InputError(f"SR_GUEST_SYMBOLS: invalid or unbuilt library: {item}")
                 counts = write_named_library(output / "libraries" / name, Path(source),
-                                             named / name, int(base, 0))
+                                             named / name, int(base, 0),
+                                             original_names_only=not mod_support(product))
                 print(f"guest-symbols={name} function_starts={counts['function_starts']} "
                       f"inner_entries={counts['inner_entries']} hinted={counts['hinted']} "
                       f"unnamed={counts['unnamed']}")
+            if not mod_support(product):
+                for name in sorted({v["name"] for v in product["libraries"]} - {
+                        item.partition("=")[0] for item in args.guest_symbols}):
+                    write_unnamed_library(output / "libraries" / name, named / name)
+                    print(f"guest-symbols={name} stripped")
     except (InputError, OSError) as failure:
         print(f"sr-c5-android=FAIL reason={failure}", file=sys.stderr)
         return 2

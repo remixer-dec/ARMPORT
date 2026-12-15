@@ -172,6 +172,34 @@ static void sr_field_hex(struct sr_text *text, const char *label, uint64_t value
     sr_text_hex(text, value, digits);
 }
 
+static bool sr_any_scalar_lanes(void) {
+    const uint32_t count = atomic_load_explicit(&sr_state.registration_count,
+                                                memory_order_acquire);
+    for (uint32_t table = 0; table < count; ++table) {
+        const struct sr_runtime_tables *tables = sr_state.registrations[table];
+        for (uint32_t index = 0; index < tables->image_count; ++index)
+            if (tables->images[index].vfp_layout != SR_VFP_LAYOUT_PACKED) return true;
+    }
+    return false;
+}
+
+void sr_snapshot_guest_vectors(struct sr_guest_snapshot *snapshot) {
+    snapshot->vfp_layout = UINT32_MAX;
+    if (!sr_any_scalar_lanes()) {
+        snapshot->vfp_layout = SR_VFP_LAYOUT_PACKED;
+        return;
+    }
+    if (!snapshot->guest_pc_known) return;
+    const uint32_t guest = snapshot->r[15] & ~1U;
+    const struct sr_runtime_tables *tables =
+        snapshot->tables != NULL ? snapshot->tables : sr_tables_for_guest(guest);
+    if (tables == NULL) return;
+    const uint32_t layout = sr_image_vfp_layout(tables, guest);
+    if (layout > SR_VFP_LAYOUT_SCALAR_LANES) return;
+    sr_vfp_guest_view(snapshot->q, layout);
+    snapshot->vfp_layout = layout;
+}
+
 static void sr_snapshot_ucontext(struct sr_guest_snapshot *snapshot, ucontext_t *context,
                                  uintptr_t pc) {
     memset(snapshot, 0, sizeof(*snapshot));
@@ -209,6 +237,8 @@ static void sr_snapshot_ucontext(struct sr_guest_snapshot *snapshot, ucontext_t 
         if (header->magic == SR_FPSIMD_MAGIC && header->size >= 16U + 32U * 16U) {
             memcpy(snapshot->q, cursor + 16U, sizeof(snapshot->q));
             snapshot->vectors_known = 1;
+            /* Lane descriptors below name guest homes. */
+            sr_snapshot_guest_vectors(snapshot);
             break;
         }
         cursor += header->size;
@@ -219,6 +249,9 @@ static void sr_snapshot_ucontext(struct sr_guest_snapshot *snapshot, ucontext_t 
         snapshot->context = thread;
         snapshot->fpscr = sr_fp_status_signal(thread->fpscr_image, thread->reserved0,
             machine->__reserved, sizeof(machine->__reserved));
+        if (snapshot->vfp_layout == UINT32_MAX && (thread->reserved0 &
+                (SR_FP_LANES_CACHED | SR_FP_SIMD_PENDING | SR_FP_VECTOR_PENDING)) != 0)
+            snapshot->vectors_known = 0;
         if (snapshot->vectors_known && !sr_fp_lanes_materialized(snapshot->q,
                 cursor+16U, machine->regs[14], machine->regs[17], thread->reserved0)) {
             snapshot->vectors_known = 0;
@@ -319,7 +352,18 @@ static void sr_emit_registers(const struct sr_guest_snapshot *snapshot) {
     sr_field_hex(&flags, "FPSCR", snapshot->fpscr, 8);
     sr_emit_line(&flags, 1);
     if (!snapshot->vectors_known) return;
-    for (uint32_t index = 0; index < 16; ++index) {
+    struct sr_text view;
+    sr_line_start(&view, "vectors");
+    if (snapshot->vfp_layout == SR_VFP_LAYOUT_PACKED) {
+        sr_text_string(&view, " layout=packed");
+    } else if (snapshot->vfp_layout == SR_VFP_LAYOUT_SCALAR_LANES) {
+        sr_text_string(&view, " layout=scalar-lanes unrepresented=q8-q15");
+    } else {
+        sr_text_string(&view, " layout=unknown view=host-v0-v15");
+    }
+    sr_emit_line(&view, 1);
+    const uint32_t count = snapshot->vfp_layout == SR_VFP_LAYOUT_SCALAR_LANES ? 8U : 16U;
+    for (uint32_t index = 0; index < count; ++index) {
         struct sr_text vector;
         sr_line_start(&vector, "vector q");
         sr_text_decimal(&vector, index);

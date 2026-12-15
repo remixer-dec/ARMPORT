@@ -32,15 +32,18 @@ def _templates(members, text):
         yield AssembledTemplate(code + assembled[-1].code, len(code) + assembled[-1].template_size)
 
 
-def check_region(executor, members, text, source_bytes, states, pages=()):
+def check_region(executor, members, text, source_bytes, states, pages=(), *, vfp_layout='packed'):
     """Compare each A32 member through the same region exit.
 
     The caller supplies one structurally verified region, the object text,
     its consecutive ARM32 bytes, and predeclared states and data pages.
     This checker accepts completed executions. Directed fault fixtures have
     their own exact fault checks. Every member counts once, including those
-    whose recipe row is empty.
+    whose recipe row is empty. ``vfp_layout`` is the emission's guest VFP
+    layout: states enter as its host image and results compare as guest views.
     """
+    from dataclasses import replace
+    from .sr_vfp_layout import comparable_view, guest_view, host_image
     from unicorn import UC_ARCH_ARM, UC_MODE_ARM, UC_PROT_READ, UC_PROT_WRITE, Uc, UcError
     from unicorn import arm_const as arm
 
@@ -62,7 +65,8 @@ def check_region(executor, members, text, source_bytes, states, pages=()):
     passed = 0
     for member, target in zip(members, _templates(members, text), strict=True):
         pc = member['guest_pc']
-        observed = executor.execute(target, states, guest_pc=pc, guest_instruction_size=4, pages=pages)
+        hosted = [replace(state, vectors=host_image(state.vectors, vfp_layout)) for state in states]
+        observed = executor.execute(target, hosted, guest_pc=pc, guest_instruction_size=4, pages=pages)
         member_reasons = set()
         for state, actual in zip(states, observed, strict=True):
             for page in pages:
@@ -89,7 +93,9 @@ def check_region(executor, members, text, source_bytes, states, pages=()):
             if (actual.nzcv, actual.q_flag, actual.ge_bits, actual.fpscr) != (
                     cpsr >> 28, (cpsr >> 27) & 1, (cpsr >> 16) & 15, arm32.reg_read(arm.UC_ARM_REG_FPSCR)):
                 member_reasons.add('flags')
-            if actual.vectors != b''.join(arm32.reg_read(register).to_bytes(16, 'little') for register in vectors):
+            expected = b''.join(arm32.reg_read(register).to_bytes(16, 'little') for register in vectors)
+            if (comparable_view(guest_view(actual.vectors, vfp_layout), vfp_layout)
+                    != comparable_view(expected, vfp_layout)):
                 member_reasons.add('vectors')
             memory_delta = tuple((page.guest_address + offset, value)
                                  for page in pages

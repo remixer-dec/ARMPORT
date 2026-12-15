@@ -9,10 +9,12 @@
    In v5, this is a single NOP replaced with B to the entry's cold body.
    Supported forms are the ones byte patches use:
    data processing, MOVW/MOVT, loads/stores, VLDR/VSTR, B/BL, hints and the
-   literal `ldr pc` callout. Anything else rejects the patch. */
+   literal `ldr pc` callout. Anything else rejects the patch. VFP homes follow
+   the bound image's layout (sr_vfp_layout.h). */
 #include "sr_mod_patch.h"
 #include "sr_near_memory.h"
 #include "sr_runtime.h"
+#include "sr_vfp_layout.h"
 #include "modframework/runtime.h"
 #include <android/log.h>
 #include <sys/mman.h>
@@ -25,6 +27,7 @@
 
 extern "C" void sr_hook_entry_common(void);
 extern "C" void* sr_rt_guest_entry(uint32_t guest);
+extern "C" uint32_t sr_rt_guest_vfp_layout(uint32_t guest);
 extern "C" void* sr_rt_window_base();
 extern "C" int sr_rt_window_readable(uint32_t, uint32_t);
 extern "C" sr_thread_context* sr_rt_thread_context_current();
@@ -75,6 +78,17 @@ const ReentryRecipe* map_recipes;
 uint32_t map_reentry_count;
 uintptr_t bound_host;
 uint32_t bound_guest;
+uint32_t bound_vfp_layout;
+
+struct VfpHome { unsigned vector, lane; };
+// Guest s(n): lane n%4 of v(n/4), except that the scalar-lanes layout keeps
+// s9-s11 and s13-s15 in lane 0 of v8-v13.
+VfpHome single_home(unsigned number) {
+    static const uint8_t moved[8] = {0, 8, 9, 10, 0, 11, 12, 13};
+    if (bound_vfp_layout == SR_VFP_LAYOUT_SCALAR_LANES && number >= 8 && number < 16 &&
+        number % 4) return {moved[number - 8], 0};
+    return {number / 4, number % 4};
+}
 std::mutex patch_mutex;
 
 // Hook-record layout read by sr_hook_entry_common: function, next, window.
@@ -761,12 +775,17 @@ struct Translator {
     }
 
     // VLDR/VSTR, as the translator lowers them: ARM32 s(n) is lane n%4 of
-    // v(n/4), d(n) lane n%2 of v(n/2). Both widths need word alignment.
+    // v(n/4), d(n) lane n%2 of v(n/2), moved by the layout (single_home).
+    // Both widths need word alignment.
     Step vfp_transfer(uint32_t word, uint32_t pc) {
         const bool up = word & (1u << 23), load = word & (1u << 20), wide = word & (1u << 8);
         const unsigned vd = (word >> 12) & 15, d = (word >> 22) & 1;
         const unsigned number = wide ? (d << 4 | vd) : (vd << 1 | d);
         const unsigned lanes = wide ? 2 : 4, lane = number % lanes;
+        const bool scalar_lanes = bound_vfp_layout == SR_VFP_LAYOUT_SCALAR_LANES;
+        if (scalar_lanes && wide && number >= 16) return reject("vfp-layout-unrepresented");
+        // d4-d7 are two separate single homes; VLDR.64 is two word accesses.
+        const bool split = scalar_lanes && wide && number >= 4 && number < 8;
         const unsigned base = read((word >> 16) & 15, pc, 16);
         code.mov32(17, (word & 0xff) * 4);
         code.shifted(up ? kAdd : kSub, 16, base, 17);
@@ -776,24 +795,35 @@ struct Translator {
         code.put(0xd4200000u | 32800u << 5);                 // the runtime's alignment BRK
         code.put(pc);
         // LD1/ST1 (single lane) {v.s|d}[lane], [x12]; sibling lanes keep.
-        const uint32_t q = wide ? lane : lane >> 1, s = wide ? 0 : lane & 1;
-        code.put((load ? 0x0d408000u : 0x0d008000u) | (wide ? 0x400u : 0) |
-                 q << 30 | s << 12 | 12u << 5 | number / lanes);
+        const auto single = [&](VfpHome home, unsigned address) {
+            code.put((load ? 0x0d408000u : 0x0d008000u) |
+                     (home.lane >> 1) << 30 | (home.lane & 1) << 12 | address << 5 | home.vector);
+        };
+        if (split) {
+            single(single_home(2 * number), 12);
+            code.put(0x91001191u);                           // add x17, x12, #4
+            single(single_home(2 * number + 1), 17);
+        } else if (!wide) {
+            single(single_home(number), 12);
+        } else {
+            code.put((load ? 0x0d408000u : 0x0d008000u) | 0x400u |
+                     lane << 30 | 12u << 5 | number / lanes);
+        }
         return Step::kNext;
     }
 
     Step vfp_move(uint32_t word) {
-        const unsigned dest = ((word >> 12) & 15) * 2 + ((word >> 22) & 1);
+        const VfpHome dest = single_home(((word >> 12) & 15) * 2 + ((word >> 22) & 1));
         if ((word & 0x0fbf0fd0) == 0x0eb00a40) {
-            const unsigned source = (word & 15) * 2 + ((word >> 5) & 1);
-            code.put(0x0e003c00u | ((source % 4) * 8 + 4) << 16 | (source / 4) << 5 | 16u);
+            const VfpHome source = single_home((word & 15) * 2 + ((word >> 5) & 1));
+            code.put(0x0e003c00u | (source.lane * 8 + 4) << 16 | source.vector << 5 | 16u);
         } else {
             const unsigned imm = ((word >> 16) & 15) * 16 + (word & 15);
             const uint32_t value = (imm & 0x80) << 24 | ((~imm & 0x40) << 24) |
                 ((imm & 0x40) ? 0x3e000000u : 0) | (imm & 0x3f) << 19;
             code.mov32(16, value);
         }
-        code.put(0x4e001c00u | ((dest % 4) * 8 + 4) << 16 | 16u << 5 | dest / 4);
+        code.put(0x4e001c00u | (dest.lane * 8 + 4) << 16 | 16u << 5 | dest.vector);
         return Step::kNext;
     }
 
@@ -1087,6 +1117,9 @@ bool sr_mod_patch_bind(const void* blob, size_t bytes, uintptr_t host_base, uint
     bound_guards.clear();
     if (!blob || bytes < sizeof(*header) || header->magic != kMapMagic ||
         header->version < 1 || header->version > 7) return false;
+    // Patch islands lower VFP accesses themselves, in the image's layout.
+    bound_vfp_layout = sr_rt_guest_vfp_layout(guest_base);
+    if (bound_vfp_layout > SR_VFP_LAYOUT_SCALAR_LANES) return false;
     const size_t counts_bytes = header->version >= 6 ? 16 : header->version >= 2 ? 8 : 0;
     const size_t header_bytes = sizeof(*header) + counts_bytes;
     if (bytes < header_bytes) return false;

@@ -12,6 +12,9 @@ from .sr_decode import UnsupportedEncoding
 
 _TOKEN = re.compile(r'(?<![A-Za-z0-9_.$])\.L[A-Za-z0-9_.$]+')
 _STORE = re.compile(r'mov v(?:[0-9]|1[0-5])\.(?:s\[[0-3]\], v(?:1[6-9]|2[0-9]|3[01])\.s|d\[[01]\], v(?:1[6-9]|2[0-9]|3[01])\.d)\[0\]')
+# Under scalar lanes (sr_vfp_layout) a D store into d4-d7 ends by moving the
+# written packed lanes of v2/v3 into their homes in v8-v13.
+_HOME_MOVE = re.compile(r'mov v(?:[89]|1[0-3])\.s\[0\], v[23]\.s\[[1-3]\]')
 _INVERSE = dict(zip(('eq','ne','cs','cc','mi','pl','vs','vc','hi','ls','ge','lt','gt','le'),
                     ('ne','eq','cc','cs','pl','mi','vc','vs','ls','hi','lt','ge','le','gt')))
 _COMMITS = (
@@ -45,7 +48,8 @@ def _unrelax(lines, uses, cold_prefix):
     return tuple(output)
 
 
-def regional_branch_bindings(function, records, source, expected, product_entries):
+def regional_branch_bindings(function, records, source, expected, product_entries, *,
+                             scalar_lanes=False):
     """Return only local branch PCs with complete, source-closed bindings."""
     if not expected:
         return frozenset()
@@ -194,7 +198,8 @@ def regional_branch_bindings(function, records, source, expected, product_entrie
                         sound = False; break
                     continue
                 at = 0
-                while at<len(tail) and _STORE.fullmatch(tail[at]):
+                while at<len(tail) and (_STORE.fullmatch(tail[at]) or (
+                        scalar_lanes and _HOME_MOVE.fullmatch(tail[at]))):
                     at += 1
                 commits = _COMMITS + (_UNOBSERVED_COMMITS
                     if rows[rva].get('fp_status_liveness') == 'unobserved-status' else ())

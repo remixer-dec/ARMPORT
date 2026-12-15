@@ -418,6 +418,7 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         tar.add(REPO/'native/sr_runtime/sr_fp_status.h',arcname='sr_fp_status.h',recursive=False)
         tar.add(REPO/'native/sr_runtime/sr_fp_status_asm.h',arcname='sr_fp_status_asm.h',recursive=False)
         tar.add(REPO/'native/sr_runtime/sr_pc_map.h',arcname='sr_pc_map.h',recursive=False)
+        tar.add(REPO/'native/sr_runtime/sr_vfp_layout.h',arcname='sr_vfp_layout.h',recursive=False)
         # Native TLS helper for Android 10+, built for API 29 (sr_tls29.h).
         for name in ('sr_tls29.c','build-android.sh'):
             tar.add(REPO/'native/sr_tls'/name,arcname='sr_tls/'+name,recursive=False)

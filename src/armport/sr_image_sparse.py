@@ -15,6 +15,11 @@ versions), which only a loader reads. The prelink already applied relocations.
 The window is committed zero-filled, so only nonzero runs are stored. Guest
 reads of its own instruction bytes (none in compiled code) and mod patches that
 verify or rewrite guest code bytes need ``guest_code: embed``.
+
+sr_image_address_proof checks every address the code forms from the PC and
+every relocated pointer. Addresses into dropped bytes that are not code
+entries keep those bytes; an address it cannot bound keeps the whole image
+(the stats then say ``embed`` and name the unresolved PCs).
 """
 from __future__ import annotations
 
@@ -115,13 +120,22 @@ def sparse_image(data: bytes, source: Path, emit_dir: Path, image_base: int) -> 
             if section["sh_type"] in _LOADER_TYPES or section.name == ".dynstr":
                 low = int(section["sh_addr"])
                 loader.append((low, min(len(image), low + int(section["sh_size"]))))
+    dropped = bytearray(len(image))
     for low, high in loader:
-        image[low:high] = bytes(high - low)
+        dropped[low:high] = b"\2" * (high - low)
     for rva, size in code:
-        image[rva:rva + size] = bytes(size)
-    # A word decoded as code but read as a literal stays readable.
+        dropped[rva:rva + size] = b"\1" * size
+    from .sr_image_address_proof import prove_code_omission
+    proof = prove_code_omission(source, emit_dir, image_base, dropped)
+    if not proof.unresolved:
+        for low, high in loader:
+            image[low:high] = bytes(high - low)
+        for rva, size in code:
+            image[rva:rva + size] = bytes(size)
+    # A word decoded as code but read as a literal or through a formed
+    # address stays readable.
     overlap = 0
-    for address, size in keep:
+    for address, size in (*keep, *proof.keep):
         original = data[address:address + size]
         if image[address:address + size] != original:
             overlap += 1
@@ -135,13 +149,20 @@ def sparse_image(data: bytes, source: Path, emit_dir: Path, image_base: int) -> 
             runs.append([low, high])
     payload = b"".join(bytes(image[low:high]) for low, high in runs)
     stats = {
-        "guest_code": "omit",
+        "guest_code": "omit" if not proof.unresolved else "embed",
         "image_bytes": len(data),
         "payload_bytes": len(payload),
         "runs": len(runs),
-        "code_bytes_dropped": sum(size for _, size in code),
-        "loader_bytes_dropped": sum(high - low for low, high in loader),
+        "code_bytes_dropped": 0 if proof.unresolved else sum(size for _, size in code),
+        "loader_bytes_dropped": 0 if proof.unresolved else sum(high - low for low, high in loader),
         "literal_reads": len(keep),
         "literal_reads_over_code": overlap,
+        "address_proof": {
+            "decision": "PASS" if not proof.unresolved else "UNRESOLVED",
+            "kept_ranges": len(proof.keep),
+            "unresolved": len(proof.unresolved),
+            "unresolved_rvas": [f"0x{rva:x}" for rva in proof.unresolved[:16]],
+            "counts": dict(sorted(proof.counts.items())),
+        },
     }
     return [(low, high - low) for low, high in runs], payload, stats

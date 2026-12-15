@@ -14,6 +14,7 @@ void sr_hook_entry_common() {}
 void* sr_rt_window_base() { return window; }
 int sr_rt_window_readable(uint32_t at,uint32_t size) { return at<=sizeof(window) && size<=sizeof(window)-at; }
 void* sr_rt_guest_entry(uint32_t) { return nullptr; }
+uint32_t sr_rt_guest_vfp_layout(uint32_t) { return 0; }
 sr_thread_context* sr_rt_thread_context_current() { return nullptr; }
 int __android_log_print(int,const char*,const char*,...) { return 0; }
 }

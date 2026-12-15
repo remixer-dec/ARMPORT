@@ -301,6 +301,11 @@ void *sr_rt_guest_entry(uint32_t guest_address) {
     return (void *)sr_dispatch_host(tables, entry);
 }
 
+uint32_t sr_rt_guest_vfp_layout(uint32_t guest_address) {
+    const struct sr_runtime_tables *tables = sr_tables_for_guest(guest_address);
+    return tables != NULL ? sr_image_vfp_layout(tables, guest_address) : UINT32_MAX;
+}
+
 uint32_t sr_host_to_guest(const void *host_pc) {
     struct sr_host_map_entry entry;
     return sr_host_map_lookup((uintptr_t)host_pc,NULL,&entry) ? entry.guest_pc & ~1U : 0;

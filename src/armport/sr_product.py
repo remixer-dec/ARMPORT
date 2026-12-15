@@ -28,6 +28,20 @@ def safe_library_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", name)
 
 
+def mod_support(profile: Mapping[str, Any]) -> bool:
+    """``"mod_support": false`` ships the libraries without the mod surface."""
+    return profile.get("mod_support", True)
+
+
+def exports_translated_entries(profile: Mapping[str, Any], name: str) -> bool:
+    """Whether ``name`` exports its ``sr_f_*`` entries dynamically.
+
+    Mods bind translated entries by name. Without mod support only libraries
+    that another product library links against export them.
+    """
+    return mod_support(profile) or any(name in item["dependencies"] for item in profile["libraries"])
+
+
 def validate_product_profile(profile: Mapping[str, Any]) -> None:
     def fail(reason: str) -> None:
         raise InputError(f"SR_PRODUCT_PROFILE: {reason}")
@@ -37,6 +51,8 @@ def validate_product_profile(profile: Mapping[str, Any]) -> None:
     libraries, images = profile.get("libraries"), profile.get("images")
     if not isinstance(libraries, list) or not libraries or not isinstance(images, list) or not images:
         fail("libraries and images must be nonempty lists")
+    if not isinstance(profile.get("mod_support", True), bool):
+        fail("mod_support must be a boolean")
     names: set[str] = set()
     tags: set[str] = set()
     safe_names: set[str] = set()
@@ -237,7 +253,7 @@ def render_linux_product_config(profile: Mapping[str, Any]) -> str:
 def render_product_version_script(profile: Mapping[str, Any], name: str, *,
                                   native_exports: list[str] | None = None) -> str:
     validate_product_profile(profile)
-    exports = ["sr_f_*", "sr_c5_m0_*"]
+    exports = ["sr_f_*", "sr_c5_m0_*"] if exports_translated_entries(profile, name) else []
     if name == profile["runtime_owner"]:
         exports.append("sr_rt_*")
     if name == profile["runtime_owner"] or name in profile["lookup_owners"]:
@@ -246,4 +262,6 @@ def render_product_version_script(profile: Mapping[str, Any], name: str, *,
         if not _TAG.fullmatch(symbol):
             raise InputError("SR_PRODUCT_PROFILE: invalid native export symbol")
         exports.append(symbol)
+    if not exports:
+        return "SR_PRODUCT_1 {\n    local: *;\n};\n"
     return "SR_PRODUCT_1 {\n    global:\n" + "".join(f"        {v};\n" for v in exports) + "    local: *;\n};\n"

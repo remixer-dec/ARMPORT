@@ -2,6 +2,7 @@
 #include "function_target_abi.h"
 #include "function_svc_intercept.h"
 #include "../sr_runtime/sr_fp_status.h"
+#include "../sr_runtime/sr_vfp_layout.h"
 
 #include <asm/sigcontext.h>
 #include <errno.h>
@@ -155,6 +156,17 @@ static const int k_signals[6] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGVT
 static atomic_flag g_in_use = ATOMIC_FLAG_INIT;
 static __thread struct target_run_v1* g_run;
 static volatile sig_atomic_t g_coverage_cpu_budget_us;
+/* The executed library's guest VFP layout (sr_vfp_layout.h). Results and
+   inputs stay in the packed guest view; only the host image differs. */
+static uint32_t g_vfp_layout = SR_VFP_LAYOUT_PACKED;
+
+uint32_t sr_function_target_vfp_layout_version_v1(void) { return 1U; }
+
+int sr_function_target_set_vfp_layout_v1(uint32_t layout) {
+    if (layout != SR_VFP_LAYOUT_PACKED && layout != SR_VFP_LAYOUT_SCALAR_LANES) return EINVAL;
+    g_vfp_layout = layout;
+    return 0;
+}
 
 uint32_t sr_function_target_coverage_stack_budget_version_v1(void) {
     return 2U;
@@ -558,6 +570,7 @@ static bool state_from_context(const ucontext_t* context,
     }
     if (fpsimd != NULL) {
         memcpy(state->vectors, fpsimd->vregs, sizeof(state->vectors));
+        sr_vfp_guest_view(state->vectors, g_vfp_layout);
         state->fpscr = sr_fp_status_materialized(state->fpscr, fpsimd->fpsr, native->reserved);
         if (!sr_fp_lanes_materialized(state->vectors, fpsimd->vregs,
                 registers[14], registers[17], native->reserved)) {
@@ -587,6 +600,7 @@ static bool state_to_context(const struct sr_exec_state_v1* state,
     struct fpsimd_context* fpsimd = find_fpsimd(context);
     if (fpsimd == NULL) return false;
     memcpy(fpsimd->vregs, state->vectors, sizeof(state->vectors));
+    sr_vfp_host_image((uint8_t*)fpsimd->vregs, g_vfp_layout);
     return true;
 }
 
@@ -1684,6 +1698,8 @@ int sr_function_target_batch_v1(
         uint64_t host_fpcr, host_fpsr;
         __asm__ volatile("mrs %0, fpcr\n\tmrs %1, fpsr"
                          : "=r"(host_fpcr), "=r"(host_fpsr));
+        /* The generated guest view enters as the library's host image. */
+        sr_vfp_host_image(state.vectors, g_vfp_layout);
         g_run = &run;
         if (sigsetjmp(run.recovery, 1) == 0) {
             if (g_coverage_cpu_budget_us != 0U &&
@@ -1693,6 +1709,9 @@ int sr_function_target_batch_v1(
                 sr_exec_invoke_v1((const uint8_t*)function_entry, &state,
                                   run.window, &native_context,
                                   &run.result->final_observation);
+                /* A native return stores the host image; signal paths
+                   already publish the guest view (state_from_context). */
+                sr_vfp_guest_view(run.result->final_observation.vectors, g_vfp_layout);
             }
         }
         if (g_coverage_cpu_budget_us != 0U && !set_coverage_timer(0U))

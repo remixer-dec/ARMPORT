@@ -7,7 +7,8 @@ from pathlib import Path
 from elftools.elf.elffile import ELFFile
 
 from armport.errors import InputError
-from armport.sr_guest_symbols import name_guest_symbols, source_functions, write_named_library
+from armport.sr_guest_symbols import (name_guest_symbols, source_functions, write_named_library,
+                                      write_unnamed_library)
 
 BASE = 0x10000000
 
@@ -90,6 +91,34 @@ gamma: bx lr
                                              if section.name else section.data())
                     self.assertEqual([s.header for s in first.iter_segments()],
                                      [s.header for s in second.iter_segments()])
+
+    def test_without_mod_support_only_source_named_starts_remain(self):
+        for strip_source in (False, True):
+            with self.subTest(strip_source=strip_source), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                entries = self.build(root, strip_source=strip_source)
+                counts = write_named_library(root/'translated.so', root/'source.so', root/'named.so', BASE,
+                                             original_names_only=True)
+                kept = {row[0]: row[1:] for row in self.names(root/'named.so') if row[0]}
+                before = {row[0]: row[1:] for row in self.names(root/'translated.so') if row[0]}
+                names = {'alpha', 'beta'} | (set() if strip_source else {'gamma'})
+                self.assertEqual(set(kept), names)
+                for name in names:
+                    self.assertEqual(kept[name], before[f'sr_f_{BASE + entries[name]:08x}'])
+                self.assertEqual(counts['renamed'], len(names))
+                old, new = (root/'translated.so').read_bytes(), (root/'named.so').read_bytes()
+                self.assertLess(len(new), len(old))
+                with (root/'translated.so').open('rb') as a, (root/'named.so').open('rb') as b:
+                    first, second = ELFFile(a), ELFFile(b)
+                    for section in first.iter_sections():
+                        if section.name not in ('.symtab', '.strtab'):
+                            self.assertEqual(section.data(), second.get_section_by_name(section.name).data()
+                                             if section.name else section.data())
+                    self.assertEqual([s.header for s in first.iter_segments()],
+                                     [s.header for s in second.iter_segments()])
+                    self.assertEqual(second.get_section_by_name('.symtab')['sh_info'], 1)
+                write_unnamed_library(root/'translated.so', root/'unnamed.so')
+                self.assertEqual([row[0] for row in self.names(root/'unnamed.so')], [''])
 
     def test_wrong_image_base_and_unnamed_source_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:

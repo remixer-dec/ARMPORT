@@ -121,6 +121,7 @@ def main():
     parser.add_argument('--library', help=argparse.SUPPRESS)
     parser.add_argument('--emission', help=argparse.SUPPRESS)
     parser.add_argument('--progress-file', type=Path, help=argparse.SUPPRESS)
+    parser.add_argument('--progress-scope', choices=('first', 'second', 'all'), help=argparse.SUPPRESS)
     args = parser.parse_args()
     config = read_json(args.config)
     if (not isinstance(config.get('emissions'), list) or len(config['emissions']) != 2
@@ -146,8 +147,13 @@ def main():
     # five-function dependency is seconds, the game image is most of the run);
     # the determinism/size gate re-reads both emissions.
     library_weights = [max(1, Path(row['packets']).stat().st_size) for row in config['libraries']]
-    stage_weights = library_weights * len(config['emissions'])
-    stage_weights.append(sum(library_weights) / 4)
+    # Progress and ETA cover this invocation's work only: --first-only never
+    # runs the second emission or the gate, --determinism-only never the first.
+    scope = ('first' if args.first_only else 'second' if args.determinism_only
+             else args.progress_scope or 'all')
+    stage_weights = [weight if scope in ('all', emission) else 0
+                     for emission in ('first', 'second') for weight in library_weights]
+    stage_weights.append(sum(library_weights) / 4 if scope != 'first' else 0)
     stage_offsets = [sum(stage_weights[:index]) for index in range(stage_count)]
 
     def progress(payload, index):
@@ -315,7 +321,8 @@ def main():
                 with (root / (label + '.log')).open('w') as log:
                     command = [sys.executable, __file__, '--config', str(args.config),
                         '--library', library['name'], '--emission', emission,
-                        '--progress-file', str(child_progress_path), '--work-dir', str(root)]
+                        '--progress-file', str(child_progress_path), '--work-dir', str(root),
+                        '--progress-scope', scope]
                     if engine_lowering:
                         command.extend(('--engine-lowering', engine_lowering))
                     if args.workers:

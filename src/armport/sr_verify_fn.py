@@ -779,6 +779,9 @@ class SrObservationContract:
     pc_core: Mapping[int, int] | None = None
     entry_core: Mapping[int, int] | None = None
     return_core: int = 0x1F
+    # The emission's VFP layout (sr_vfp_layout). Under scalar lanes guest
+    # d16-d31 have no storage; the final state compares q0-q7 only.
+    vfp_layout: str = 'packed'
 
     def event_nzcv(self, event: "SrFunctionEvent") -> int:
         if self.pc_nzcv is None:
@@ -861,7 +864,7 @@ def compose_observation_contracts(root, helpers):
     if root is None or not helpers:
         return root
     if any(helper is None for helper in helpers):
-        return SrObservationContract()
+        return SrObservationContract(vfp_layout=root.vfp_layout)
     contracts = (root, *helpers)
     if any(helper.public_nzcv != root.public_nzcv for helper in helpers):
         raise InputError('SR_OBSERVATION_CONTRACT: mixed public flag contracts')
@@ -918,7 +921,10 @@ def load_observation_contracts(emit_library_dir: Path):
     flags = summary.get('guest_optimizations', {}).get('flags')
     fpscr_flags = summary.get('guest_optimizations', {}).get('fpscr_flags')
     registers = summary.get('guest_optimizations', {}).get('registers')
-    if fp_mask == 0xFFFF_FFFF and flags is None and fpscr_flags is None and registers is None:
+    from .sr_vfp_layout import PACKED, require_layout
+    layout = require_layout((summary.get('vfp_layout') or {}).get('layout', PACKED))
+    if (fp_mask == 0xFFFF_FFFF and flags is None and fpscr_flags is None and registers is None
+            and layout == PACKED):
         return lambda function_id: None
     if fpscr_flags is not None and (flags is None
                                     or fpscr_flags['contract'] != 'aapcs-fpscr-flag-liveness-v1'):
@@ -973,7 +979,7 @@ def load_observation_contracts(emit_library_dir: Path):
 
     def contract(function_id):
         if flags is None:
-            return SrObservationContract(fpscr_mask=fp_mask)
+            return SrObservationContract(fpscr_mask=fp_mask, vfp_layout=layout)
         fpscr = {}
         if fpscr_flags is not None and function_id in fpscr_pcs:
             fpscr = dict(pc_fpscr_nzcv=fpscr_pcs[function_id],
@@ -983,6 +989,7 @@ def load_observation_contracts(emit_library_dir: Path):
             fpscr |= dict(pc_core=core_pcs[function_id], entry_core=core_entries,
                           return_core=0xF | core_returns.get(function_id, 0))
         return SrObservationContract(fpscr_mask=fp_mask, **fpscr, entry_nzcv=entry_nzcv,
+                                     vfp_layout=layout,
                                      pc_nzcv=pcs.get(function_id, {}),
                                      return_nzcv=returns.get(function_id, public),
                                      public_nzcv=public,
@@ -1006,6 +1013,9 @@ def observation_contract_label(emit_library_dir: Path) -> str | None:
         facts = summary.get('guest_optimizations', {}).get(key)
         if facts is not None:
             parts.append(facts['contract'])
+    layout = (summary.get('vfp_layout') or {}).get('layout', 'packed')
+    if layout != 'packed':
+        parts.append(f'{layout}-unrepresented-d16-d31')
     return '+'.join(parts) or None
 
 
@@ -1071,8 +1081,10 @@ def _apply_observation_contract(reference, target, contract):
         for number, bit in _CORE_BITS:
             if not core & bit:
                 registers[number] = 0
+        from .sr_vfp_layout import comparable_view
         return replace(result.final, nzcv=result.final.nzcv & mask,
-                       fpscr=result.final.fpscr & fpscr, core=tuple(registers))
+                       fpscr=result.final.fpscr & fpscr, core=tuple(registers),
+                       vectors=comparable_view(result.final.vectors, contract.vfp_layout))
     mask, fpscr = contract.final_nzcv(reference), contract.final_fpscr(reference)
     core = contract.final_core(reference)
     return (replace(reference, events=events(reference),

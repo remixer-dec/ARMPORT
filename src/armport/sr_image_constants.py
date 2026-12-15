@@ -367,6 +367,8 @@ def lower_patch_safe_constant(result, pc, instruction, context):
     if mnemonic in {'add', 'sub'}:
         fold = _evaluate(pc, instruction, {}, None)
         return replace(result, lines=fold_lines(fold)) if fold is not None else None
+    if mnemonic == 'vldr':
+        return _patch_safe_literal(result, pc, instruction, context)
     if (mnemonic not in _LOADS or len(operands) != 2 or not isinstance(operands[0], Reg)
             or operands[0].n == _PC or not isinstance(operands[1], Mem)):
         return None
@@ -383,6 +385,32 @@ def lower_patch_safe_constant(result, pc, instruction, context):
     destination = GUEST_INDEX_TO_HOST_W[operands[0].n]
     lines = (*materialize_constant(32, address, 'w8'),
              f'{mnemonic} {destination}, [x28, w8, uxtw]')
+    return wrap_condition_skip(replace(result, lines=lines), instruction.cond, context)
+
+
+def _patch_safe_literal(result, pc, instruction, context):
+    """VLDR from a PC-relative literal: the address folds, the word still loads.
+
+    The address is Align(PC, 4) plus a multiple of four, so it is always
+    word-aligned. Bodies that keep their alignment check (``vfp-alignment
+    strict``) are left alone.
+    """
+    operands = instruction.operands
+    if (len(operands) != 2 or not isinstance(operands[0], VReg)
+            or operands[0].kind not in {'s', 'd'} or not isinstance(operands[1], Mem)):
+        return None
+    memory = operands[1]
+    if (memory.base != _PC or memory.wback or not memory.index or memory.reg is not None
+            or (memory.imm or 0) % 4 or any(line.startswith('brk ') for line in result.lines)):
+        return None
+    base = _pc_value(pc, instruction) & ~3
+    offset = (memory.imm or 0) * (1 if memory.add else -1)
+    address = (base + offset) & 0xffff_ffff
+    from .sr_engine_values import materialize_constant
+    from .sr_template_core import fp_lane_insert, wrap_condition_skip
+    kind, number = operands[0].kind, operands[0].n
+    lines = (*materialize_constant(32, address, 'w8'), f'ldr {kind}16, [x28, w8, uxtw]',
+             *fp_lane_insert(f'{kind}{number}', 'v16'))
     return wrap_condition_skip(replace(result, lines=lines), instruction.cond, context)
 
 
@@ -554,10 +582,15 @@ def fold_lines(fold, *, shorten=False):
         return lines
     if fold.kind == 'core':
         return tuple(constant(GUEST_INDEX_TO_HOST_W[fold.register], fold.value, 32))
-    if fold.kind == 's':
-        vector, lane = divmod(fold.register, 4)
-        return (*constant('w11', fold.value, 32), 'fmov s16, w11',
-                f'mov v{vector}.s[{lane}], v16.s[0]')
-    vector, lane = divmod(fold.register, 2)
-    return (*constant('x11', fold.value, 64), 'fmov d16, x11',
-            f'mov v{vector}.d[{lane}], v16.d[0]')
+    kind, width, general = ('s', 32, 'w') if fold.kind == 's' else ('d', 64, 'x')
+    vector, lane = divmod(fold.register, 4 if kind == 's' else 2)
+    insert = f'mov v{vector}.{kind}[{lane}], v16.{kind}[0]'
+    if shorten:
+        # One SIMD word without a GPR transfer: MOVI zero, or FMOV's 8-bit
+        # float immediate.
+        from .sr_templates_fp import _fmov_literal
+        if fold.value == 0:
+            return ('movi d16, #0', insert)
+        if (literal := _fmov_literal(fold.value, width)) is not None:
+            return (f'fmov {kind}16, #{literal}', insert)
+    return (*constant(f'{general}11', fold.value, width), f'fmov {kind}16, {general}11', insert)

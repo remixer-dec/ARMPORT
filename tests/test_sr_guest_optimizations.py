@@ -1256,13 +1256,19 @@ class ImageConstantExecution(unittest.TestCase):
         from armport.sr_image_constants import Fold, fold_lines
 
         states = [deterministic_selftest_state(5)]
+        # Zero and FMOV 8-bit float immediates need no GPR: 1.5, -2.25.
         for kind, register, value in (('core', 4, 0x00ff00ff), ('s', 3, 0xffff8001),
-                                      ('d', 7, 0x00ff00ff00ff00ff)):
+                                      ('d', 7, 0x00ff00ff00ff00ff), ('s', 2, 0),
+                                      ('s', 13, 0x3fc00000), ('d', 3, 0),
+                                      ('d', 5, 0xc002000000000000)):
             with self.subTest(kind=kind):
                 fold = Fold(kind, register, value, (), 0)
                 canonical = fold_lines(fold)
                 compact = fold_lines(fold, shorten=True)
                 self.assertLess(len(compact), len(canonical))
+                if value in {0, 0x3fc00000, 0xc002000000000000}:
+                    self.assertEqual(len(compact), 2)
+                    self.assertNotIn('11', compact[0])
                 original, shortened = [
                     self.executor.execute(assemble_template(TemplateResult(lines=lines)), states,
                         guest_pc=BASE+START, guest_instruction_size=4)

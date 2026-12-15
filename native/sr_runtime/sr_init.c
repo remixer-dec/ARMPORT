@@ -155,6 +155,7 @@ int sr_validate_tables(const struct sr_runtime_tables *tables) {
               !sr_u32_range_inside(image->exidx, (uint64_t)image->exidx_count * 8,
                                    image->guest_base, image->span))) ||
             (image->exidx == 0 && image->exidx_count != 0) ||
+            image->vfp_layout > SR_VFP_LAYOUT_SCALAR_LANES ||
             !sr_table_owns_guest(tables, image->guest_base) ||
             !sr_table_owns_guest(tables, (uint32_t)(end - 1U)) ||
             (image->readonly_high > image->readonly_low &&
@@ -698,6 +699,7 @@ void sr_snapshot_from_spill(struct sr_guest_snapshot *snapshot,
         snapshot->guest_pc_known = 1;
         snapshot->guest_pc_source = SR_PC_HOST_MAP;
     }
+    sr_snapshot_guest_vectors(snapshot);
     const struct sr_thread_context *context = (const void *)(uintptr_t)spill->x15;
     if (sr_thread_context_registered(context)) {
         snapshot->context = context;

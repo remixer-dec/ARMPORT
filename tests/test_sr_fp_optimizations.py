@@ -125,9 +125,8 @@ class FpOptimizationContracts(unittest.TestCase):
         results = {p.rva:TemplateResult(lines=('nop',), writes=frozenset()) for p in rows}
         after, setup, saved = cache_region_addresses(bodies, results, rows, '.Lcold')
         self.assertGreater(saved, 0)
-        self.assertIn('lsr x11, x11, #32', setup)
-        self.assertIn('cbnz x11, .Lcold', setup)
-        self.assertIn('add x4, x28, w19, uxtw', setup)
+        self.assertEqual(setup, ('uxtw x11, w19', 'add x11, x11, #44',
+                                 'tbnz x11, #32, .Lcold', 'add x4, x28, w19, uxtw'))
         self.assertEqual(after[5], ('ldr s16, [x4, #20]',))
         results[rows[4].rva] = TemplateResult(lines=('nop',), writes=frozenset({'r4'}))
         self.assertEqual(cache_region_addresses(bodies, results, rows, '.Lcold'), (bodies, (), 0))

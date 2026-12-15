@@ -226,7 +226,7 @@ struct sr_image_descriptor {
        bytes is the image prefix [0, byte_count). */
     const struct sr_image_run *runs;
     uint32_t run_count;
-    uint32_t reserved;
+    uint32_t vfp_layout;         /* SR_VFP_LAYOUT_* (sr_vfp_layout.h); 0 is packed */
 };
 
 #define SR_ISA_ARM 1u
@@ -323,6 +323,9 @@ SR_API void *sr_rt_guest_to_host(uint32_t guest_address);
    FUNCTION with a matching ISA), else NULL.  These are the hookable
    addresses (SR-M1). */
 SR_API void *sr_rt_guest_entry(uint32_t guest_address);
+/* The VFP layout of the registered image that owns guest_address, else
+   UINT32_MAX. Code that lowers guest VFP accesses itself must use it. */
+SR_API uint32_t sr_rt_guest_vfp_layout(uint32_t guest_address);
 SR_API uint32_t sr_rt_host_to_guest(const void *host_pc);
 /* Register an ABI adapter, never a raw host API pointer. The returned ARM
    callable token has immutable process lifetime and cannot alias source code. */

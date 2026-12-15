@@ -56,6 +56,9 @@ extern "C" {
 /* Emergency coverage watchdog. Expiry is a failed gate, never input admission.
    Zero disables coverage-only limits for ordinary product execution. */
 int sr_function_target_set_coverage_cpu_budget_v1(uint32_t microseconds);
+/* Guest VFP layout of the executed library: 0 packed, 1 scalar lanes. */
+int sr_function_target_set_vfp_layout_v1(uint32_t layout);
+uint32_t sr_function_target_vfp_layout_version_v1(void);
 /* Coverage mode reserves the final 4 KiB of generated stack for search limits. */
 uint32_t sr_function_target_coverage_stack_budget_version_v1(void);
 uint32_t sr_function_target_coverage_block_budget_version_v1(void);

@@ -10,9 +10,12 @@ import unittest
 from unicorn import Uc, UC_ARCH_ARM, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_INTR
 from unicorn import arm_const as arm, arm64_const as a64
 
+from armport.sr_vfp_layout import PACKED, SCALAR_LANES, comparable_view, guest_view, host_image
+
 ROOT = Path(__file__).resolve().parents[1]
 CPP = Path('/workspace/android-mod-starter/src/app/src/main/cpp')
 HOST_REGS = (0, 1, 2, 3, 19, 20, 21, 22, 23, 24, 25, 26, 9, 27, 10)
+LAYOUTS = {0: PACKED, 1: SCALAR_LANES}
 
 
 @unittest.skipUnless(shutil.which('g++') and CPP.exists(), 'native compiler and starter required')
@@ -31,9 +34,11 @@ void sr_hook_entry_common() {}
 void* sr_rt_window_base() { return nullptr; }
 int sr_rt_window_readable(uint32_t,uint32_t) { return 0; }
 void* sr_rt_guest_entry(uint32_t) { return nullptr; }
+uint32_t sr_rt_guest_vfp_layout(uint32_t) { return 0; }
 sr_thread_context* sr_rt_thread_context_current() { return nullptr; }
 int __android_log_print(int,const char*,const char*,...) { return 0; }
-int lower(uint32_t instruction, uint32_t* output) {
+int lower(uint32_t instruction, uint32_t layout, uint32_t* output) {
+    bound_vfp_layout = layout;
     Span span{0x1000,&instruction,1,0,{false}};
     Translator translator{span};
     if (translator.one(instruction,0x1000,0)==Step::kReject) return 0;
@@ -52,18 +57,18 @@ uintptr_t sr_mod_compat_import_host(uint32_t) { return 0; }
             cls.tmp.cleanup()
             raise AssertionError(result.stderr[-4000:])
         cls.library = ctypes.CDLL(str(library))
-        cls.library.lower.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+        cls.library.lower.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
 
     @classmethod
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def lower(self, word):
+    def lower(self, word, layout=0):
         output = (ctypes.c_uint32*1024)()
-        size = self.library.lower(word, output)
+        size = self.library.lower(word, layout, output)
         return bytes(output)[:size]
 
-    def execute(self, word, lowered, base, *, flags=0xA0000000, address=0x28080):
+    def execute(self, word, lowered, base, *, flags=0xA0000000, address=0x28080, layout=0):
         initial = bytes((i*37+5)&255 for i in range(0x10000))
         values = [0x10203040+i*0x101 for i in range(15)]
         if base < 15: values[base] = address
@@ -85,9 +90,15 @@ uintptr_t sr_mod_compat_import_host(uint32_t) { return 0; }
         doubles = [0x0123456789abcdef ^ i*0x1010101010101 for i in range(32)]
         for index, value in enumerate(doubles):
             source.reg_write(getattr(arm, f'UC_ARM_REG_D{index}'), value)
+        view = b''.join(value.to_bytes(8, 'little') for value in doubles)
+        image = bytearray(host_image(view, LAYOUTS[layout]))
+        if layout:
+            # Vacated packed lanes hold unrelated values on hardware.
+            for vector, lane in ((2, 1), (2, 2), (2, 3), (3, 1), (3, 2), (3, 3)):
+                image[16*vector+4*lane:16*vector+4*lane+4] = (0xdead0000 | 16*vector+lane).to_bytes(4, 'little')
         for index in range(16):
             target.reg_write(getattr(a64, f'UC_ARM64_REG_Q{index}'),
-                             doubles[2*index] | doubles[2*index+1] << 64)
+                             int.from_bytes(image[16*index:16*index+16], 'little'))
         # Select the ARM user register bank before initializing SP/LR.
         source.reg_write(arm.UC_ARM_REG_CPSR, flags|0x10)
         for index, value in enumerate(values):
@@ -105,11 +116,14 @@ uintptr_t sr_mod_compat_import_host(uint32_t) { return 0; }
                              f'guest r{index} for {word:08x}')
         self.assertEqual(source.reg_read(arm.UC_ARM_REG_CPSR)&0xf0000000, target.reg_read(a64.UC_ARM64_REG_NZCV))
         self.assertEqual(bytes(source.mem_read(0x20000,len(initial))), bytes(target.mem_read(0x100020000,len(initial))))
-        for index in range(16):
-            vector = target.reg_read(getattr(a64, f'UC_ARM64_REG_Q{index}'))
-            self.assertEqual((source.reg_read(getattr(arm, f'UC_ARM_REG_D{2*index}')),
-                              source.reg_read(getattr(arm, f'UC_ARM_REG_D{2*index+1}'))),
-                             (vector & (1 << 64)-1, vector >> 64), f'guest d{2*index}/d{2*index+1} for {word:08x}')
+        final = guest_view(b''.join(target.reg_read(getattr(a64, f'UC_ARM64_REG_Q{index}'))
+                                    .to_bytes(16, 'little') for index in range(16)), LAYOUTS[layout])
+        expected = b''.join(source.reg_read(getattr(arm, f'UC_ARM_REG_D{index}')).to_bytes(8, 'little')
+                            for index in range(32))
+        expected = comparable_view(expected, LAYOUTS[layout])
+        for index in range(32):
+            self.assertEqual(final[8*index:8*index+8], expected[8*index:8*index+8],
+                             f'guest d{index} for {word:08x}')
 
     def test_all_address_modes_load_store_writeback_and_base_alias(self):
         for up in (0,1):
@@ -179,6 +193,62 @@ uintptr_t sr_mod_compat_import_host(uint32_t) { return 0; }
                             lowered = self.lower(word)
                             self.assertTrue(lowered)
                             self.execute(word, lowered, base)
+
+    def test_scalar_lanes_transfers_reach_every_moved_home(self):
+        for load in (0, 1):
+            for wide, numbers in ((0, range(32)), (1, range(16))):
+                for number in numbers:
+                    vd, d = (number & 15, number >> 4) if wide else (number >> 1, number & 1)
+                    for base, up, imm in ((3, 1, 0), (13, 0, 0x20), (15, 1, 0xf5)):
+                        if base == 15 and not load: continue
+                        word = 0xed000a00 | up<<23 | d<<22 | load<<20 | base<<16 | vd<<12 | wide<<8 | imm
+                        with self.subTest(word=hex(word)):
+                            lowered = self.lower(word, 1)
+                            self.assertTrue(lowered)
+                            self.execute(word, lowered, base, layout=1)
+        # Guest d16-d31 have no storage in the scalar-lanes layout.
+        for word in (0xedd30b00, 0xedc30b00, 0xeddf0b02):
+            with self.subTest(word=hex(word)):
+                self.assertTrue(self.lower(word))
+                self.assertFalse(self.lower(word, 1))
+
+    def test_scalar_lanes_moves_follow_both_homes(self):
+        pairs = ((9, 2), (2, 9), (13, 15), (8, 12), (11, 0), (31, 10), (14, 14))
+        for layout in (0, 1):
+            for dest, source in pairs:
+                word = (0xeeb00a40 | (dest & 1) << 22 | (dest >> 1) << 12 |
+                        (source & 1) << 5 | source >> 1)
+                with self.subTest(layout=layout, word=hex(word)):
+                    self.execute(word, self.lower(word, layout), 3, layout=layout)
+            for dest in (8, 9, 10, 11, 12, 13, 14, 15):
+                word = 0xeeb70a00 | (dest & 1) << 22 | (dest >> 1) << 12  # vmov.f32 sD, #1.0
+                with self.subTest(layout=layout, word=hex(word)):
+                    self.execute(word, self.lower(word, layout), 3, layout=layout)
+
+    def test_scalar_lanes_split_double_traps_before_either_half(self):
+        for word in (0xed935b00, 0xed836b00):  # vldr d5, [r3]; vstr d6, [r3]
+            machine = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+            lowered = self.lower(word, 1)
+            machine.mem_map(0x1000, 4096)
+            machine.mem_write(0x1000, lowered)
+            machine.mem_map(0x100020000, 4096)
+            initial = bytes([0xa5])*4096
+            machine.mem_write(0x100020000, initial)
+            machine.reg_write(a64.UC_ARM64_REG_W3, 0x20002)
+            machine.reg_write(a64.UC_ARM64_REG_X28, 0x100000000)
+            vectors = [0x1111_0000_2222_0000_3333_0000_4444_0000 + index for index in range(16)]
+            for index, value in enumerate(vectors):
+                machine.reg_write(getattr(a64, f'UC_ARM64_REG_Q{index}'), value)
+            traps = []
+            def trap(uc, number, data):
+                traps.append(uc.reg_read(a64.UC_ARM64_REG_PC))
+                uc.emu_stop()
+            machine.hook_add(UC_HOOK_INTR, trap)
+            machine.emu_start(0x1000, 0x1000+len(lowered))
+            self.assertEqual(len(traps), 1)
+            self.assertEqual(bytes(machine.mem_read(0x100020000, 4096)), initial)
+            for index, value in enumerate(vectors):
+                self.assertEqual(machine.reg_read(getattr(a64, f'UC_ARM64_REG_Q{index}')), value)
 
     def test_pistol_aim_patch_pair_runs_under_both_predicates(self):
         # engine_parity: cmpne r0, #16; vldreq s2, [pc, #0x3d4].

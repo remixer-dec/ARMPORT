@@ -124,6 +124,31 @@ def linked_loads(path):
                      for p in elf.iter_segments() if p['p_type'] == 'PT_LOAD')
 
 
+def linked_vfp_layout(path, guest_base):
+    """The runtime-table VFP layout code (sr_runtime.h) of the image at guest_base."""
+    with path.open('rb') as stream:
+        elf = ELFFile(stream)
+        table = elf.get_section_by_name('.symtab')
+        symbols = {s.name: s['st_value'] for s in table.iter_symbols()
+                   if s.name in ('sr_library_tables', 'sr_library_tables_images')}
+        loads = [(p['p_vaddr'], p.data()) for p in elf.iter_segments() if p['p_type'] == 'PT_LOAD']
+    if len(symbols) != 2:
+        raise ValueError('RUNTIME_IMAGE_TABLE_REQUIRED')
+
+    def word(address):
+        for begin, data in loads:
+            if begin <= address and address + 4 <= begin + len(data):
+                return struct.unpack_from('<I', data, address - begin)[0]
+        raise ValueError('RUNTIME_IMAGE_TABLE_NOT_FILE_BACKED')
+
+    # struct sr_runtime_tables image_count; struct sr_image_descriptor is 72 bytes.
+    for index in range(word(symbols['sr_library_tables'] + 72)):
+        descriptor = symbols['sr_library_tables_images'] + 72 * index
+        if word(descriptor + 20) == guest_base:
+            return word(descriptor + 68)
+    raise ValueError('RUNTIME_IMAGE_DESCRIPTOR_REQUIRED')
+
+
 def linked_functions(path):
     with path.open('rb') as stream:
         table = ELFFile(stream).get_section_by_name('.symtab')
@@ -280,7 +305,14 @@ def map_native_image(native, image):
     return host
 
 
-def native_bind(blob, loads, header, starter):
+def product_guest_base(header):
+    base = re.search(r'sr_product_guest_base\s*=\s*(0x[0-9a-fA-F]+)', header.read_text())
+    if base is None:
+        raise ValueError('PRODUCT_ENTRY_TABLE_REQUIRED')
+    return int(base[1], 16)
+
+
+def native_bind(blob, loads, header, starter, vfp_layout=0):
     """Use the shipping binder's code, not a Python reimplementation of it."""
     text = header.read_text()
     table = re.search(r'sr_product_entries\[\]\s*=\s*\{(.*?)\};', text, re.S)
@@ -322,6 +354,9 @@ int sr_rt_window_readable(uint32_t at,uint32_t bytes) {
     return audit_window && uint64_t{at}+bytes <= (uint64_t{1}<<32);
 }
 void* sr_rt_guest_entry(uint32_t) { return nullptr; }
+static uint32_t audit_vfp_layout;
+uint32_t sr_rt_guest_vfp_layout(uint32_t) { return audit_vfp_layout; }
+void audit_set_vfp_layout(uint32_t layout) { audit_vfp_layout = layout; }
 sr_thread_context* sr_rt_thread_context_current() { return nullptr; }
 int __android_log_print(int,const char*,const char* format,...) {
     va_list arguments;
@@ -385,6 +420,8 @@ uintptr_t sr_mod_compat_import_host(uint32_t) { return 0; }
             ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
         native.audit_bind.restype = ctypes.c_int
         host = map_native_image(native, image)
+        native.audit_set_vfp_layout.argtypes = [ctypes.c_uint32]
+        native.audit_set_vfp_layout(vfp_layout)
         accepted = native.audit_bind(blob, len(blob), host, int(base[1], 16),
                                      guests, hosts, len(entries))
         # Preselect a small deterministic spread of nonterminal cold PCs and
@@ -425,7 +462,8 @@ def audit_product(game, launcher, header, starter, output):
         raise ValueError('RETAIN_EXISTING_BINDING_AUDIT')
     blob = embedded_map(launcher)
     result = inspect_binding(blob, linked_loads(game), linked_functions(game))
-    result['native_binder'] = native_bind(blob, linked_loads(game), header, starter)
+    result['native_binder'] = native_bind(blob, linked_loads(game), header, starter,
+                                          linked_vfp_layout(game, product_guest_base(header)))
     native = result['native_binder']
     result['decision'] = ('PASS' if not result['runtime_layout_issues']
         and native['result'] == 'ACCEPTED' and native['patch_transactions'] != 'FAIL' else 'STOP')

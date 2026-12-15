@@ -4,6 +4,7 @@
 #include "sr_runtime.h"
 #include "sr_fp_status.h"
 #include "sr_pc_map.h"
+#include "sr_vfp_layout.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -71,6 +72,16 @@ SR_HIDDEN int sr_dispatch_prepare_records(const struct sr_runtime_tables *tables
                                           uint32_t registration_index);
 SR_HIDDEN extern _Atomic uintptr_t sr_dispatch_cache[SR_DISPATCH_CACHE_ENTRIES];
 SR_HIDDEN const struct sr_runtime_tables *sr_tables_for_guest(uint32_t guest);
+/* The layout of the image in tables owning guest; UINT32_MAX outside images. */
+static inline uint32_t sr_image_vfp_layout(const struct sr_runtime_tables *tables,
+                                           uint32_t guest) {
+    for (uint32_t index = 0; index < tables->image_count; ++index) {
+        const struct sr_image_descriptor *image = &tables->images[index];
+        if (guest >= image->guest_base && guest - image->guest_base < image->span)
+            return image->vfp_layout;
+    }
+    return UINT32_MAX;
+}
 SR_HIDDEN const struct sr_runtime_tables *sr_tables_for_host(uintptr_t host_pc);
 SR_HIDDEN const struct sr_dispatch_entry *sr_dispatch_find(
     uint32_t guest_without_isa, const struct sr_runtime_tables **owner);
@@ -121,6 +132,7 @@ struct sr_guest_snapshot {
     uint32_t fault_known;
     uint32_t fault_is_guest;
     uint32_t reserved;
+    uint32_t vfp_layout;             /* view of q; UINT32_MAX: unconverted host image */
     uint64_t fault_address;
     const struct sr_thread_context *context;
     const struct sr_runtime_tables *tables;
@@ -135,6 +147,8 @@ SR_HIDDEN void sr_trap_install(void);
 /* Build the native executable-range index under the registration lock, before
    publication. Signal handlers only read this immutable index. */
 SR_HIDDEN int sr_trap_register_native_image(const struct sr_runtime_tables *tables);
+/* q holds host v0-v15: convert it to the guest view of the faulting image. */
+SR_HIDDEN void sr_snapshot_guest_vectors(struct sr_guest_snapshot *snapshot);
 SR_HIDDEN void sr_snapshot_from_spill(struct sr_guest_snapshot *snapshot,
                                       const struct sr_guest_spill *spill, uintptr_t host_pc,
                                       uintptr_t host_fp, uintptr_t host_sp);

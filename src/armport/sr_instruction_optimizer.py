@@ -30,6 +30,9 @@ _DEST = PURE_GPR_OPS | frozenset('mrs adds subs ands bics adc adcs sbc sbcs lslv
 _READ = frozenset('str strb strh st1 st2 st3 st4 msr cmp cmn tst fcmp fcmpe'.split())
 _AVAILABLE_DEST = frozenset('ldur ldurb ldurh ldursb ldursh ldursw bfc'.split())
 _AVAILABLE_READ = frozenset('stur sturb sturh'.split())
+# Acquire/release word transfers that size rewrites emit after this pass.
+_ORDERED_DEST = frozenset('ldar ldarb ldarh'.split())
+_ORDERED_READ = frozenset('stlr stlrb stlrh'.split())
 # Flag-setting forms whose zero-register destination makes them cmp/cmn/tst.
 _ZR_COMPARE = re.compile(r'(?:adds|subs|ands|bics) [wx]zr, ')
 _BRANCH = frozenset({'b', 'cbz', 'cbnz', 'tbz', 'tbnz'})
@@ -52,7 +55,7 @@ def _registers(text):
             for kind, number in numbered_registers(text)}
 
 
-def instruction_facts(line, *, available=False):
+def instruction_facts(line, *, available=False, ordered=False):
     # Richer facts belong to the post-selection availability pass. Letting
     # them change the established admission parser can make a formerly
     # opaque run profitable and introduce unbudgeted cold copies.
@@ -79,9 +82,11 @@ def instruction_facts(line, *, available=False):
     if '!' in operands or re.search(r'\[(?:[wx]\d+|sp)\b[^]]*\]\s*,', operands):
         return set(ALL_HOST_REGISTERS), set(), False
     if (op in _BRANCH or op.startswith('b.') or op in _READ
-            or available and (op in _AVAILABLE_READ or _ZR_COMPARE.match(code))):
+            or available and (op in _AVAILABLE_READ or _ZR_COMPARE.match(code))
+            or ordered and op in _ORDERED_READ):
         return _registers(operands), set(), False
-    if op not in _DEST and not (available and op in _AVAILABLE_DEST):
+    if (op not in _DEST and not (available and op in _AVAILABLE_DEST)
+            and not (ordered and op in _ORDERED_DEST)):
         return set(ALL_HOST_REGISTERS), set(), False
     first, *remaining = parsed.operands or ('',)
     rest = ','.join(remaining)
@@ -100,24 +105,42 @@ def instruction_facts(line, *, available=False):
     return uses, definitions, removable
 
 
-def instruction_liveness(lines, *, live_out=frozenset()):
-    """Worklist liveness over labels in this PC body; external edges exit it."""
+def instruction_liveness(lines, *, live_out=frozenset(), ordered=False, label_live=None,
+                         terminal=frozenset(), return_live=None, refine=None):
+    """Worklist liveness over labels in this PC body; external edges exit it.
+
+    ``label_live`` gives the live-in of external labels; other external
+    edges, and the fall-through end, see ``live_out``. Lines in ``terminal``
+    (fatal traps) read only their own uses; ``ret`` sees ``return_live``.
+    ``refine(line, facts)`` may narrow conservative instruction facts.
+    """
     exits = _EXIT | frozenset(live_out)
     labels = {instruction_code(line)[:-1]: i for i, line in enumerate(lines) if instruction_code(line).endswith(':')}
+    external = []
     successors, predecessors, facts = [], [[] for _ in lines], []
     for i, line in enumerate(lines):
         code = instruction_code(line)
         op = code.partition(' ')[0]
         following = i + 1 if i + 1 < len(lines) else -1
-        if op in _BRANCH or op.startswith('b.'):
-            target = labels.get(code.rsplit(' ', 1)[-1], -1)
+        if i in terminal:
+            edges = set()
+        elif op == 'ret' and return_live is not None:
+            external.append(_EXIT | frozenset(return_live))
+            edges = {-1 - len(external)}
+        elif op in _BRANCH or op.startswith('b.'):
+            name = code.rsplit(' ', 1)[-1]
+            target = labels.get(name, -1)
+            if target < 0 and label_live is not None and name in label_live:
+                external.append(_EXIT | frozenset(label_live[name]))
+                target = -1 - len(external)
             edges = {target} if op == 'b' else {following, target}
         elif op in {'br', 'blr', 'bl', 'ret', 'brk'}:
             edges = {-1}
         else:
             edges = {following}
         successors.append(edges)
-        facts.append(instruction_facts(line))
+        fact = instruction_facts(line, ordered=ordered)
+        facts.append(refine(line, fact) if refine is not None else fact)
         for edge in edges:
             if edge >= 0:
                 predecessors[edge].append(i)
@@ -126,7 +149,8 @@ def instruction_liveness(lines, *, live_out=frozenset()):
     while work:
         i = work.popleft()
         queued.remove(i)
-        out = set().union(*(exits if edge < 0 else before[edge] for edge in successors[i]))
+        out = set().union(*(before[edge] if edge >= 0 else exits if edge == -1
+                            else external[-2 - edge] for edge in successors[i]))
         uses, definitions, _ = facts[i]
         incoming = uses | (out - definitions)
         after[i] = out

@@ -15,6 +15,7 @@
     "VFP_ALIGNMENT": "host",
     "GUEST_OPTIMIZATIONS": [
       "flag-liveness",
+      "fpscr-flag-liveness",
       "fp-status-unobserved",
       "guest-base-registers",
       "image-constants",
@@ -23,7 +24,10 @@
       "pair-block-transfers",
       "unreachable-fall-off-traps",
       "paired-word-transfers",
-      "mapped-alignment-traps"
+      "mapped-alignment-traps",
+      "scratch-temporaries",
+      "shared-return-tails",
+      "cross-pc-pairs"
     ],
     "GUEST_FLAG_BOUNDARY": "aapcs",
     "GUEST_OPTIMIZATION_LIBRARIES": null,

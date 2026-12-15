@@ -1,3 +1,106 @@
+# No-mods product preset, omit address proof, emission memory — 2026-12-16
+
+- Product profile `"mod_support": false` (`sr_product.mod_support`, `exports_translated_entries`). The version script drops `sr_f_*` / `sr_c5_m0_*` unless another product library depends on the library, the Android audit expects no exports, and `sr_module_android_build` writes named libraries with `original_names_only=True` (`write_unnamed_library` without `guest_symbols`). On the 12-12 DMTest lib the symbol cut is 119.9 → 85.9 MB with 51,122 original names.
+- `sr_image_address_proof.py`, called by `sr_image_sparse` under `guest_code: omit`, checks every PC-formed address and relocated pointer against the dropped bytes. Any unresolved address keeps the whole image (stats say `embed` and list the PCs). Product validation still rejects `omit`; on UE3 the proof leaves 3,796 unresolved sites.
+- Emission memory: `share_decoded` makes equal decoded operands, tuples and strings one object before the emitters fork (about 40% of the UE3 decode heap). The AAPCS fold roots scan the owner's labels instead of every library entry. The construct's progress and ETA cover only the emissions the invocation runs (`--progress-scope`).
+
+# Speed review of the size options, cross-PC pairs (#21), #22 S1/S2 measurement — 2026-12-16
+
+- `ldar-alignment-checks` (#3/#13) now rewrites cold region copies only (`apply_body_rules(cold=True)`). On the M1 host, LDAR/STLR forms were slower than `and/cbz/brk`: +31% integer, +80% FP, +42% on a dependent load chain. Hot bodies and B2's regenerated control lines keep the check.
+- `vfp-scalar-lanes`: split D views of d4–d7 no longer go through the vacated packed lanes. `mov dT, vS.d[k]` → `zip1` of both homes, `mov vS.d[k], vT.d[0]` → two lane moves, `ld1/st1 {vS.d}[k]` → `ldp/stp` of both homes. `classify` reports multi-line native forms as `expanded`, which keeps such regions out of re-entry like `wrapped` does. `_direct_write` folds `movi d16, #0` into a whole home.
+- `image-words` zero VFP literals use `movi d16, #0` instead of `fmov s16, wzr`.
+- New option `cross-pc-pairs` (#21; safe, default, in the `sr-product` graph default; rule `cross-pc-pair`):
+  - `pair_cross_pc_transfers` merges a hot region member's last transfer with the next member's first into one LDP/STP. It covers S, W and X registers at consecutive offsets of one base.
+  - The second PC must be reached only by fallthrough: same region, cold copy, no dispatch entry, and none of its labels named anywhere.
+  - The moved transfer crosses no memory or control instruction, and no instruction that touches the base or its data register.
+  - Estimate on 1/20 of DMTest: 974 pairs, ≈78 KB.
+- #22 S1/S2 (fills/copies) measured and not implemented. After #12 and #21 the remaining runs would save 2–3 KB with `ld1/st1`, which take only `[xN]`.
+- Tests: split-D forms (mapping plus Unicorn equivalence), MOVI folds, cold-only LDAR, cross-PC pair cases and near misses, and a `pairs` A32 program plus pair-biased random programs in both layouts. The pair pass is mutation-checked: swapped load order and a disabled window check are both caught.
+- Known HEAD test drift, not fixed: the `tests/test_sr_pilot_memory.py` fixture lacks `entry_argument_adapters` and `coverage_comparison_batch_floor` (added by 6fd9c46). That breaks `test_sr_function_prepare` and `test_sr_pilot_memory`.
+
+# VFP scalar-lanes layout (#12) — 2026-12-15
+
+- `sr_vfp_layout.py`: s9–s11/s13–s15 move to lane 0 of v8–v13 (s8/s12 stay in v2/v3 lane 0). Packed bodies are rewritten per line: known lane forms map directly, other v2/v3 instructions get copied in and out of the packed lanes, and v8–v15 use refuses. Independent bodies and cold template copies fold extracts and write homes directly.
+- New option `vfp-scalar-lanes` (mods: breaking, off by default). `emit_library` checks `Tag_ABI_VFP_args`, falls back to packed on any refusal (also from parallel workers, without cache publication), and records `vfp_layout` in the emit summary.
+- Re-entry: regions are re-entrant only when their members map one to one; recipes are remapped and checked against B2's re-derivation. B2 replays the rule on control lines, requires the declared layout, and accepts staged home moves in region tails.
+- Qualification: `function_target.c` converts host image ↔ guest view (`native/sr_runtime/sr_vfp_layout.h`, `sr_function_target_set_vfp_layout_v1`). `SrProductFunctionImage` reads the layout from the emission. The observation contract masks unrepresented q8–q15. `check_region` takes `vfp_layout`.
+- Tests: `tests/test_sr_vfp_layout.py` (form mapping, Unicorn AArch64 equivalence of every census form, A32 programs in both layouts, B2, re-entry, emit_library fallback, native runner).
+- Follow-up, same day:
+  - Mods: the patcher reads each image's layout from the runtime (`sr_rt_guest_vfp_layout`; `sr_image_descriptor.vfp_layout`, the former reserved word, written by `sr_module.py`). VLDR/VSTR/VMOV.F32 map s homes, d4–d7 split into two word transfers, d16–d31 are refused (`vfp-layout-unrepresented`). The option is now mods `limits` with a hold (off by default until DMTest measures it). Binding/source audits read the layout from the linked runtime tables.
+  - Trap reports convert the snapshot to the guest view of the faulting image before lane materialization (`sr_snapshot_guest_vectors`), print `vectors layout=…`, and omit unrepresented q8–q15.
+  - Hot write-through region members fold across PCs (`fold_region_members`): available-copy dataflow between scratch and whole homes over the function's hot text, closed only at labels reached by its own direct branches. Liveness narrows exits: fatal alignment traps and returns do not read scratch, opaque writeback forms read only named vectors (`instruction_liveness` `terminal`/`return_live`/`label_live`/`refine`). Members with lane descriptors (promoted homes, DAG, SIMD), observation points and re-entry members are excluded.
+  - Estimate on every 20th dmtest function (`scratch/size-waste/scalar-lanes/simulate.py`): hot 37.27 → 36.67 MB (region folds 0.33 MB of that), cold copies 13.52 → 11.48 MB, no refusals.
+  - `test_address_caching_guards_wrap…` expected the pre-a68e8a8 `lsr/cbnz` guard; it now checks the `tbnz #32` sequence.
+
+# FP alignment checks as LDAR/STLR, VFP literal addresses, FPSCR flag liveness default — 2026-12-15
+
+- `docs/SR_SIZE_WASTE_OPTIMIZERS.md` items 13, 15 and 19.
+- Item 13, `ldar-alignment-checks` (still pre-lse2, off by default):
+  - The rule now also takes the x16 check of promoted members, single-precision `ldr/str sN, [x12(, #0)]` (a store may extract its lane into the stored register first) and `ld1/st1 {vN.s}[k], [x12]`. The word moves through the check register: `ldar wT; fmov sN, wT`, `ldar wT; mov vN.s[k], wT`, `fmov wT, sN; stlr wT`, `mov wT, vN.s[k]; stlr wT`. D accesses keep their check.
+  - Every form needs the check register dead after the access (`_check_register_dead`). Fall-through, RET and direct guest branches leave it dead. Calls leave x17 dead and keep x16 live. Backward branches and unknown instructions keep it live. The integer forms check this too, unless the load writes the check register itself.
+  - `scratch-temporaries` gains two FP folds for a dead S/D scratch. `fmov kS, G; mov vH.k[l], vS.k[0]` becomes `mov vH.k[l], G`, and `mov kS, vH.k[l]` or `mov vS.k[0], vH.k[l]` followed by `fmov G, kS` becomes `mov G, vH.k[l]`. A partial lane write later in the body keeps the scratch live.
+  - `instruction_facts` / `instruction_liveness` take `ordered=True` for LDAR/STLR. Only the size rewrites pass it, so the existing optimizer is unchanged.
+  - B2 now rejects any recorded size rule whose option the library does not declare (`size_rule`). Template bodies are not regenerated, so before this nothing checked it.
+  - Estimate: FP bodies save 1.10 MB on every 20th function of dmtest `emission-1`, on top of mapped traps and scratch temporaries (`scratch/size-waste/fp-align/estimate13.py`).
+- Item 19:
+  - The dmtest emission had no VFP literal folds, because the product's `image-constants` is the patch-safe form.
+  - `lower_patch_safe_constant` now lowers a literal `vldr` to its final address and keeps the load: `movz/movk w8; ldr sN|dN, [x28, w8, uxtw]` plus the lane insert. That is one word less than the template, and inside regions it becomes `add w8, wBase, #k`. No check is needed, since the address is Align(PC,4) plus a multiple of 4. Bodies that kept their check (strict VFP alignment) stay as they were.
+  - Under `image-words`, the shortened S/D fold writes `fmov kN, wzr|xzr` or `fmov kN, #imm8` instead of a GPR constant. The canonical identity form does not change.
+- Item 15: `fpscr-flag-liveness` is now in the `sr-product` default list. The nearest-VMRS extension was not done. It is worth about 20–40 KB, and windows that contain memory accesses would leave a stale FPSCR.NZCV image at faults. The doc has the measurement.
+- Tests:
+  - `tests/test_sr_size_rewrites.py`:
+    - FP LDAR forms with their dead-register near misses;
+    - FP lane folds;
+    - AArch64 equivalence of both;
+    - A32 parity with Q0–Q15 for a VFP owner under each option set;
+    - B2 replay of FP LDAR bodies;
+    - patch-safe literals (conditional `vldrne d` both ways), with A32 parity.
+  - `tests/test_sr_guest_optimizations.py`: the zero and imm8 folds execute like the canonical form.
+
+# Shared return tails — 2026-12-15
+
+- `docs/SR_SIZE_WASTE_OPTIMIZERS.md` item 14. New option `shared-return-tails` (safe, ARMv8.0, default, in the `sr-product` graph default), with rule `shared-return-tail`.
+- How it works:
+  - After every hot body is final, return PCs in the same function are grouped by identical return code. The return code must be a complete epilogue: no labels, data words or traps; it ends in `ret`; its only label use is its own mismatch trap. A conditional return must have exactly the `b.X .Lsr_cond_skip_<pc>` … `.Lsr_cond_skip_<pc>:` wrapper.
+  - Groups of two or more get one tail, `sr_ret_tail_<first rva>`, after the trailer. Each member keeps a one-instruction body of its own (`b` or `b.<!X>` to the tail), so patching a return replaces only its branch.
+  - Only the first member's `SR_RET_MISMATCH` trap stays, and the tail's mismatch report names that PC.
+- Where it does not apply:
+  - long-branch owners;
+  - re-entry members;
+  - return PCs with a cold copy, which keeps its own epilogue and trap;
+  - epilogues that keep a per-PC alignment trap, which happens without `stack-alignment`.
+- The emit loop now finalizes all hot bodies before laying them out.
+- B2:
+  - `_audit_transfer_rules` reads a recorded shared return as the complete return its branch stands for, with the tail's mismatch label renamed to the PC's own, so the existing return and product-binding checks run unchanged. Without the declared option, or with a malformed branch or tail, the body reads as empty and fails `return_binding`.
+  - `_audit_object` counts each tail's instructions from its local symbol as owned code; a missing symbol or an overlap fails `shared_return_tail`.
+- Cost: diagnostics only. A fault on a guest stack load inside a tail has no host-map entry, so it reports no guest PC.
+- Estimate on dmtest `emission-1` (every 10th function, hot text): 0.57 MB (1.08%). 1,836 of 6,236 returns share a tail, in 662 functions.
+- Tests (`tests/test_sr_size_rewrites.py`):
+  - grouping, condition inversion, expansion round trip, near misses (labels, traps, foreign label uses, foreign skip labels) and trusted-return tails;
+  - A32 parity of a three-return owner;
+  - B2 accepts declared tails and rejects all three returns when the option is undeclared.
+
+# Dead scratch temporaries folded into their consumer — 2026-12-15
+
+- `docs/SR_SIZE_WASTE_OPTIMIZERS.md` item 16. New option `scratch-temporaries` (safe, ARMv8.0, default, in the `sr-product` graph default), with rule `scratch-temporary`. It is a body rule in `sr_size_rewrites.py`, so B2 reapplies exactly the recorded rule.
+- Root cause of the waste: the per-PC combinations in `sr_instruction_optimizer` run only on bodies with engine results. Plain template PCs get only the range optimizer, and `_combine_select` folds a constant arm only when the other arm is `wzr`.
+- Each fold removes a dead scratch temporary between two adjacent instructions:
+  - `movz/movn/mov/orr wzr` 0, 1 or -1 into one `csel` arm → `csel …wzr` / `csinc` / `csinv`;
+  - `ldr* wT, [..]; mov wD, wT` → `ldr* wD, [..]` (also inside conditional skips);
+  - `movz|orr wT, #i; mvn wD, wT` → `movn wD, #i`;
+  - `add|sub wT, wB, #i; add|sub wD, wT, #j` → one `add`/`sub`/`mov` when the sum encodes;
+  - `add xT, xB, wI, uxtw|sxtw` (or `xI`) + `ldr/str [xT]` → register-offset access;
+  - `mov wT, wB` / `add wT, wB, #0` used as a register-offset index → `wB`.
+- Liveness comes from `instruction_liveness`. PC-independent bodies keep no scratch at their exits. Region members (`engine_region` recorded) keep every scratch register live at their exits, so a fold there needs the temporary to be overwritten inside the body. Alignment BRKs keep x12 live.
+- Not done: `b.c skip; cmp; skip:` → `ccmp`. It needs guest flag liveness at the PC, which B2 cannot replay from the lines.
+- Estimate on dmtest `emission-1` (every 10th function, hot bodies): 0.35 MB, all from PC-independent bodies. Counts: load-destination 2.9k, constant-select 2.6k, register-address 1.5k, inverted-constant 0.7k, immediate-chain 0.7k, copied-index 0.2k (×10).
+- Tests (`tests/test_sr_size_rewrites.py`):
+  - every fold and its near misses;
+  - Unicorn equivalence of each fold against the original for all 16 NZCV values, including identical faults;
+  - region members' exit liveness;
+  - the A32 parity programs gain a conditional constant/load/`mvn` program, with `scratch-temporaries` in the safe option set.
+- Performance-pipeline, guest-optimization, verify-struct and function suites pass.
+
 # SR size options with mod/arch properties — 2026-12-13
 
 - `docs/SR_SIZE_WASTE_OPTIMIZERS.md` items 2–7. Every guest option now has properties in `sr_guest_optimizations.OPTION_PROPERTIES`:
@@ -660,7 +763,6 @@ Instead of re-translating curl, Request::SendHTTP (curl_easy_perform's only call
 ## 2026-11-09 — v6 APK; MP curl far-jump ownership fix ready (rebuild paused)
 
 v6 (stat output-only marshal + legacy st_ino low bits; launcher exports built-in mod symbols such as mb_gamma_api) fixed the launch crash. The game now reaches MP and traps SR_UNOWNED at 0x1034b68e: Curl_readwrite calls Curl_http_readwrite_headers, which was never owned. Root cause: GCC Thumb-1 far jumps (`bl label` inside a large function) were decoded as calls with fallthrough into literal pools. extract_decode now treats an interior Thumb BL as a jump with no fallthrough. sr_function/sr_verify_struct make a return to a missing fallthrough trap. Recovery check: Curl_http_readwrite_headers PASS, 1,397 PCs, 0 deferred bytes. Also affected: Curl_http, Curl_connect, Curl_setopt, Curl_readwrite (owned, mis-owned pools). NEXT: source-entry recovery into a new source-closure, targeted emission, qualification, then the usual build chain (see armport-workspace/tmp/sr_heal_wait_mods_v2.py pattern). Still pending: c5r_fmod fixture patch (armport-workspace/tmp/c5r_fmod-initializer-on-entry.patch, requires requalification), parallel mod unit builds, and pre-existing test failures (E2 trace overlay census vs GL register thunks, b3 pipeline under pytest only, wide_runtime, native_product).
-
 
 After host-result-repair-v3 the game reached the multiplayer window; the server-list thread then faulted (SR_FATAL_GUEST_FAULT, guest PC 0x10346218 in Curl_connect, address 0x92): inline bionic tolower `_tolower_tab_[c+1]` read the `_tolower_tab_` object at 0x11490 = 0. Root cause: on Android nothing ever called sr_boundary_data_initialize; registration maps only the prelinked boundary image, whose four DATA objects (__sF, __stack_chk_guard, _ctype_, _tolower_tab_) are zero, and the 1536-byte device tables at 0x800c80/0x801280 were never written. Only the Linux M0 loader called it. Every inline ctype/tolower use in the game read through a null pointer; the stack guard was 0; __sF views were never pre-bound.
 Fix (D4 overlay only; runtime unchanged, so v2 qualification stays valid): sr_marshal._wrap_boundary_data makes the D2 initializer a one-time entry that commits the backing granule (0x800000-0x810000) if needed, initializes, then pre-binds __sF; an Android-only unprioritized constructor in the boundary owner (libfmodex.so) calls it after runtime registration (verified in the linked library: init_array = sr_library_constructor, sr_boundary_data_constructor) and aborts if the boundary is unmapped. Test: test_sr_marshal test_boundary_data_entry_commits_backing_and_initializes_once (native: pointers, tables, tolower('A')='a', guard, once). An attempted runtime-constructor variant was reverted (byte-identical to HEAD; mtime restored from an untouched sibling so the mtime-based freshness gate reflects content).
@@ -2127,7 +2229,6 @@ historical failed/interrupted run remain retained. The next semantic repair must
 the callback's source boundary and control flow independently before a fresh full survey;
 it must preserve unexplained bytes and the existing admission gates.
 
-
 ## 2026-10-29 — DMTest ISA repair and standalone translation retry PASS
 
 The general control-consensus rule now counts only reachable instruction boundaries;
@@ -2153,7 +2254,6 @@ library translation or execution equivalence. JNI/application startup also remai
 blocked before runnable packaging. No execution campaign, accepted exact-PC promotion,
 APK build or installation occurred; cache reads/hits are zero. Changes are confined to
 offline extraction/diagnostic tooling and add no Android entry or TLS checks.
-
 
 ## 2026-10-29 — DMTest standalone translation: stopped at callback ISA conflict
 
@@ -10518,7 +10618,6 @@ work for ARMv7 game compatibility on modern devices. SR-E2 remains paused.
 SR-B3 remains IN PROGRESS. The v16 failure at function 76 is not accepted;
 the next complete pilot must start at function 1 on refreshed product bytes
 and prerequisites. No D-tier publication or all-function closure occurred.
-
 
 ## 2026-10-04 — SR-E2 final component recheck: 134/134 PASS; no M1 execution
 

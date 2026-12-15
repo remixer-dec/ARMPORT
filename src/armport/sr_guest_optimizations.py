@@ -81,6 +81,9 @@ OPTION_PROPERTIES = {
     'unreachable-fall-off-traps': OptionProperties('size'),
     'paired-word-transfers': OptionProperties('size+speed'),
     'mapped-alignment-traps': OptionProperties('size'),
+    'scratch-temporaries': OptionProperties('size+speed'),
+    'shared-return-tails': OptionProperties('size'),
+    'cross-pc-pairs': OptionProperties('size+speed'),
     'trusted-returns': OptionProperties(
         'size+speed', mods='breaking',
         disclaimer='Return PCs no longer compare the guest return address with the '
@@ -99,6 +102,13 @@ OPTION_PROPERTIES = {
                    'callee-saved registers are assumed to survive calls. Data patches '
                    'over folded words are refused, and a callee that breaks AAPCS '
                    'leaves later folded values stale.'),
+    'vfp-scalar-lanes': OptionProperties(
+        'size+speed', mods='limits',
+        disclaimer='Guest s9-s11 and s13-s15 live in lane 0 of v8-v13 and guest d16-d31 '
+                   'have no storage (sr_vfp_layout). Patch islands follow the layout and '
+                   'refuse VLDR/VSTR of d16-d31. Libraries that pass FP values in VFP '
+                   'registers stay packed.',
+        hold='size effect on hot region code is unmeasured; DMTest opts in first'),
     'writable-got-words': OptionProperties(
         'size+speed', mods='breaking', requires=frozenset({'image-words'}),
         disclaimer='R_ARM_RELATIVE slots of a .got outside PT_GNU_RELRO also fold: '

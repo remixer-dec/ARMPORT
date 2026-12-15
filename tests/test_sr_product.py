@@ -16,8 +16,8 @@ from armport.sr_boundary import PROTOTYPES, _image_bindings, _import_entry, _sum
 from armport.sr_module import (_g2g_requires_dispatch, audit_product_link,
                                build_product_link_kit, load_product_module_inputs)
 from armport.sr_product import (load_product_profile, product_link_order, profile_from_manifest,
-                                render_android_product_config, safe_library_name,
-                                validate_product_profile)
+                                render_android_product_config, render_product_version_script,
+                                safe_library_name, validate_product_profile)
 from armport.sr_thunkgen import ThunkDataInputs, audit_prebuilt_linkage, generate_thunk_kit, marshal_overlay_assembly
 from armport.sr_marshal import generate_marshal_kit
 from armport.sr_wide import _hostcall_body, audit_w0_android, check_w0_boundary
@@ -99,6 +99,30 @@ class SrProductProfileTests(unittest.TestCase):
         self.assertNotIn("libfmodex", config)
         subprocess.run(["sh", "-n"], input=config, text=True, check=True)
 
+    def test_without_mod_support_only_linked_libraries_export_translated_entries(self) -> None:
+        profile = product()
+        for name in ("libclient.so", "libmiddle.so", "libengine.so"):
+            self.assertIn("sr_f_*;", render_product_version_script(profile, name))
+        profile["mod_support"] = False
+        validate_product_profile(profile)
+        client = render_product_version_script(profile, "libclient.so")
+        self.assertNotIn("sr_f_", client)
+        self.assertIn("sr_guest_to_host;", client)  # Lookup owners keep the window exports.
+        profile["lookup_owners"] = []
+        self.assertEqual(render_product_version_script(profile, "libclient.so"),
+                         "SR_PRODUCT_1 {\n    local: *;\n};\n")
+        self.assertIn("sr_f_*;", render_product_version_script(profile, "libmiddle.so"))
+        engine = render_product_version_script(profile, "libengine.so")
+        self.assertIn("sr_f_*;", engine)
+        self.assertIn("sr_rt_*;", engine)
+        single = product()
+        single.update(mod_support=False, libraries=single["libraries"][2:], images=single["images"][2:],
+                      lookup_owners=[], gl_uploads={"libengine.so": []})
+        validate_product_profile(single)
+        engine = render_product_version_script(single, "libengine.so")
+        self.assertNotIn("sr_f_", engine)
+        self.assertIn("sr_rt_*;", engine)
+
     def test_malformed_and_ambiguous_profiles_fail_closed(self) -> None:
         mutations = [
             (lambda p: p["libraries"][0]["dependencies"].append("libunknown.so"), "unknown"),
@@ -110,6 +134,7 @@ class SrProductProfileTests(unittest.TestCase):
             (lambda p: p["libraries"][0].update(android_libraries=["m; touch injected"]), "Android"),
             (lambda p: p["libraries"][0].update(dependencies=[]), "link to the runtime"),
             (lambda p: p["gl_uploads"].update({"libunknown.so": []}), "GL importer"),
+            (lambda p: p.update(mod_support="no"), "mod_support"),
         ]
         for mutate, reason in mutations:
             with self.subTest(reason=reason):
