@@ -143,8 +143,8 @@ class FunctionEmissionCache:
             raise InputError("SR_EMIT_CACHE: invalid function emission record; bytes preserved")
         return record
 
-    def publish(self, function, item, records, source):
-        record = {"text": source.read_text(), "records": records, "symbol": item.symbol,
+    def publish(self, function, item, records, text):
+        record = {"text": text, "records": records, "symbol": item.symbol,
                   "counters": dict(item.counters), "engine_counts": item.engine_counts}
         return self._publish(self._binding(function), record)
 

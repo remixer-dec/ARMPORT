@@ -1,3 +1,10 @@
+# Resumable function emission, pipeline stages bound to their checkout — 2026-12-20
+
+- `emit_library` publishes each function to the function emission cache as soon as it is emitted. Workers report through `_emit_parallel(on_emitted=…)`; the serial loop publishes inline. Records are taken before range binding, so the saved `engine_region` copies and the end-of-library publication pass are gone. An interrupted opt-construct now resumes from every function it finished. Before, the cache was written only after the whole library passed, so a stop at 50% of UE3 kept nothing.
+- Owners with a template internal error are not published. Owners later replaced by runtime-baseline preservation now publish their own emitted text, which is what a cache hit has to replay. `FunctionEmissionCache.publish` takes the text instead of reading it from disk.
+- `sr_pipeline`: the supervisor and every stage import `armport` from `pipeline.repo/src` (`Pipeline.source_root`). Before, they used the checkout that launched the supervisor, so a pipeline pointed at a frozen checkout ran that checkout's `tools/` with the launcher's package. A missing `repo` now fails with `repo checkout is missing`.
+- Tests: an emission stopped on its second function resumes by emitting only that function and matches a fresh emission byte for byte; pipeline children get the checkout's `src` first on `PYTHONPATH`.
+
 # No-mods product preset, omit address proof, emission memory — 2026-12-16
 
 - Product profile `"mod_support": false` (`sr_product.mod_support`, `exports_translated_entries`). The version script drops `sr_f_*` / `sr_c5_m0_*` unless another product library depends on the library, the Android audit expects no exports, and `sr_module_android_build` writes named libraries with `original_names_only=True` (`write_unnamed_library` without `guest_symbols`). On the 12-12 DMTest lib the symbol cut is 119.9 → 85.9 MB with 51,122 original names.

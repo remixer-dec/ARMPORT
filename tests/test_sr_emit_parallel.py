@@ -222,6 +222,47 @@ ret
                     self.assertEqual(artifact.read_bytes(),
                                      (replay / artifact.relative_to(original)).read_bytes())
 
+    def test_interrupted_emission_resumes_from_published_functions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            library, policy = _fixture_library(directory)
+            cache = directory / "cache"
+            emit = sr_function._FunctionEmitter.emit
+            emitted = []
+
+            def interrupt_second(self):
+                emitted.append(self.function.ordinal)
+                if self.function.ordinal == 1:
+                    raise KeyboardInterrupt
+                return emit(self)
+
+            def record(self):
+                emitted.append(self.function.ordinal)
+                return emit(self)
+
+            with ExitStack() as stack:
+                _patch_fixture_emission(stack)
+                with patch.object(sr_function._FunctionEmitter, "emit", interrupt_second), \
+                        self.assertRaises(KeyboardInterrupt):
+                    sr_function.emit_library(library, directory / "stopped", workers=1,
+                                             emission_workers=1, static_cache_root=cache,
+                                             options=policy)
+                emitted.clear()
+                with patch.object(sr_function._FunctionEmitter, "emit", record):
+                    resumed = sr_function.emit_library(library, directory / "resumed", workers=1,
+                                                       emission_workers=1, static_cache_root=cache,
+                                                       options=policy)
+                self.assertEqual(emitted, [1])
+                fresh = sr_function.emit_library(library, directory / "fresh", workers=1,
+                                                 emission_workers=1, options=policy)
+            self.assertEqual(resumed, fresh)
+            original = directory / "fresh" / library.name
+            replay = directory / "resumed" / library.name
+            for artifact in original.rglob("*"):
+                if artifact.is_file():
+                    self.assertEqual(artifact.read_bytes(),
+                                     (replay / artifact.relative_to(original)).read_bytes())
+
     def test_emission_bytes_do_not_depend_on_the_host_architecture(self):
         # The x86_64 route emits on amd64 and qualifies on arm64 (docker/).
         # Emitted bytes must not vary with the host, and the shared cache must

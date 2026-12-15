@@ -54,6 +54,20 @@ class SrPipelineTests(unittest.TestCase):
             "min_free_gib": 0}))  # Host free space is not under test here.
         return directory
 
+    def test_stages_import_armport_from_the_pipeline_checkout(self) -> None:
+        from armport.sr_pipeline import _child_environment
+        directory = self.make([stage("emit")])
+        (self.root / "src" / "armport").mkdir(parents=True)
+        pipeline = Pipeline(directory)
+        self.assertEqual(pipeline.source_root, self.root / "src")
+        self.assertEqual(_child_environment(pipeline)["PYTHONPATH"].split(":")[0],
+                         str(self.root / "src"))
+        definition = json.loads((directory / "pipeline.json").read_text())
+        (directory / "pipeline.json").write_text(json.dumps(
+            {**definition, "repo": str(self.root / "removed-checkout")}))
+        with self.assertRaisesRegex(InputError, "repo checkout is missing"):
+            Pipeline(directory)
+
     def test_reservation_counts_every_existing_version_of_the_family(self) -> None:
         now = datetime(2026, 11, 2, tzinfo=timezone.utc)
         self.runs.mkdir()

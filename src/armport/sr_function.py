@@ -2294,11 +2294,12 @@ def _compact_records(item, shared, schemas):
 
 
 def _emit_parallel(resolver, census, registry, contract, *, options, linter, workers, progress,
-                   function_dir=None, functions=None):
+                   function_dir=None, functions=None, on_emitted=None):
     """Fork only after discovery; balance by PC count and merge by source order.
 
     With ``function_dir`` workers write each function's source themselves and
-    return it cleared (see ``_Emitted.imports``).
+    return it cleared (see ``_Emitted.imports``). ``on_emitted(function, item)``
+    sees each result in the parent as it arrives, before compaction.
     """
     global _EMISSION_WORKER_CONTEXT
     if _EMISSION_WORKER_CONTEXT is not None:
@@ -2328,6 +2329,8 @@ def _emit_parallel(resolver, census, registry, contract, *, options, linter, wor
             for ordinal, item in chunk:
                 if ordinal in results:
                     raise InputError('SR_EMIT_WORKERS: duplicate result')
+                if on_emitted is not None:
+                    on_emitted(resolver.functions[ordinal], item)
                 results[ordinal] = _compact_records(item, shared, schemas)
             progress(len(results), len(functions), workers)
         pool.close()
@@ -2652,6 +2655,23 @@ def emit_library(
                                 SCALAR_LANES, VERSION as VFP_LAYOUT_VERSION, VfpLayoutRefused,
                                 library_gate)
     vfp_layout_summary = None
+    publication_counts = Counter()
+
+    def publish_emitted(function, item):
+        # Publish each owner as it finishes, so an interrupted emission resumes
+        # from every function it already emitted. Records are taken before
+        # range binding adds host offsets; the source is the emitter's own text
+        # (on disk when a worker wrote it), not a later runtime-baseline copy.
+        if function_cache is None:
+            return
+        if any('template_internal_error' in record for record in item.records):
+            publication_counts['template_error'] += 1
+            return
+        records = [{key: value for key, value in record.items()
+                    if key not in {'symbol', 'host_start', 'host_end'}}
+                   for record in item.records]
+        text = item.text or (function_dir / f"{item.symbol}.s").read_text(encoding="utf-8")
+        publication_counts[function_cache.publish(function, item, records, text)] += 1
     if VFP_LAYOUT_OPTION in guest_optimizations:
         refusal = library_gate(library.source)
         if refusal is None:
@@ -2707,18 +2727,22 @@ def emit_library(
             if emission_workers > 1 and pending:
                 emitted = _emit_parallel(resolver, census, registry, contract, options=options,
                     linter=linter, workers=emission_workers, progress=emission_progress,
-                    function_dir=function_dir, functions=pending)
+                    function_dir=function_dir, functions=pending, on_emitted=publish_emitted)
             else:
                 for completed, function in enumerate(pending, 1):
-                    emitted.append(_compact_records(_FunctionEmitter(
+                    item = _FunctionEmitter(
                         resolver, function, census, registry, contract, template_linter=linter,
-                        **options).emit(), shared, schemas))
+                        **options).emit()
+                    publish_emitted(function, item)
+                    emitted.append(_compact_records(item, shared, schemas))
                     emission_progress(completed, len(pending), 1)
         except VfpLayoutRefused as refused:
             if vfp_attempt or guest_facts is None or guest_facts.get('vfp_layout') != SCALAR_LANES:
                 raise
             # Some owner cannot take the layout: emit the whole library packed,
-            # without reusing or publishing scalar-lanes cache entries.
+            # without the cache. Scalar-lanes entries published before the
+            # refusal are only restored by a scalar-lanes attempt, which meets
+            # the same refusing owner (never published) and falls back again.
             guest_facts = {**guest_facts, 'vfp_layout': VFP_PACKED}
             vfp_layout_summary = {'layout': VFP_PACKED, 'refused': str(refused)}
             function_cache = None
@@ -2734,13 +2758,11 @@ def emit_library(
     ):
         raise InputError("SR_EMIT_FIXPOINT: entry discovery did not converge in two passes")
 
-    # Save the region symbols that range binding replaces with offsets.
-    cache_regions = {}
-    if function_cache is not None:
-        for function, item in zip(pending, emitted, strict=True):
-            cache_regions[function.ordinal] = {
-                index: dict(record['engine_region']) for index, record in enumerate(item.records)
-                if 'engine_region' in record}
+    if function_cache is not None and pending:
+        _progress(progress_callback, started=started, stage=stage,
+                  phase=f"function emission cache publication: {publication_counts['stored']} stored, "
+                        f"{publication_counts['budget']} skipped for budget",
+                  progress=40.0, completed=len(pending), total=len(pending))
     restored.update((function.ordinal, item)
                     for function, item in zip(pending, emitted, strict=True))
     emitted = [restored[function.ordinal] for function in functions]
@@ -2764,7 +2786,6 @@ def emit_library(
                 completed=completed, total=total, cpus_active=workers, cpus_total=workers))
         for function, original, final in zip(functions, candidates, emitted, strict=True):
             if original is not final:
-                cache_regions.pop(function.ordinal, None)
                 if (vfp_layout_summary is not None
                         and vfp_layout_summary['layout'] == SCALAR_LANES):
                     from .sr_vfp_layout import names_layout_homes
@@ -3043,29 +3064,6 @@ def emit_library(
                   progress=99.5)
         summary["jsonl_indexes"] = {map_path.name: publish_compact_index(map_path)}
     write_json(library_dir / "emit-summary.json", summary)
-    if function_cache is not None and summary["decision"] == "PASS" and not template_errors:
-        function_cache.require_unchanged("function emission cache publication")
-        publication_counts = Counter()
-        publication_started = time.monotonic()
-        for function, item in zip(functions, emitted, strict=True):
-            if (regions := cache_regions.get(function.ordinal)) is None:
-                continue
-            records = [
-                {key: value for key, value in record.items()
-                 if key not in {'symbol', 'host_start', 'host_end'}}
-                for record in item.records
-            ]
-            for index, region in regions.items():
-                records[index]['engine_region'] = region
-            result = function_cache.publish(function, item, records, function_dir / f"{item.symbol}.s")
-            publication_counts[result] += 1
-            completed = sum(publication_counts.values())
-            if _progress_due(completed, len(cache_regions)):
-                _progress(progress_callback, started=started, stage=stage,
-                          phase=f"function emission cache publication: {publication_counts['stored']} stored, "
-                                f"{publication_counts['budget']} skipped for budget "
-                                f"({time.monotonic() - publication_started:.2f}s)",
-                          progress=99.8, completed=completed, total=len(cache_regions))
     _progress(progress_callback, started=started, stage=stage, phase="complete",
               progress=100.0, completed=total_functions, total=total_functions)
     return summary

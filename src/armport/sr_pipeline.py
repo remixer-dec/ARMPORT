@@ -284,6 +284,14 @@ class Pipeline:
         if not _ID.fullmatch(self.id) or self.id != self.directory.name:
             raise InputError("SR_PIPELINE: pipeline id must match its directory name")
         self.repo = (repo or Path(self.definition.get("repo") or REPO_ROOT)).resolve()
+        if not self.repo.is_dir():
+            raise InputError(f"SR_PIPELINE: {self.id} repo checkout is missing: {self.repo}")
+        # The supervisor and its stages import armport from the pipeline's
+        # checkout, the tree their tools/ scripts run from (cwd), never from
+        # the checkout that launched them. A repo without its own package
+        # (a bare test namespace) keeps the launcher's.
+        source = self.repo / "src"
+        self.source_root = source if (source / "armport").is_dir() else REPO_ROOT / "src"
         self.runs_root = self._path(self.definition.get("runs_root"), "runs_root")
         graph = self._graph(self.definition.get("graph"))
         self.graph_id = graph.get("id")
@@ -1281,7 +1289,7 @@ class _StopRequest:
 def _child_environment(pipeline: Pipeline) -> dict[str, str]:
     environment = dict(os.environ)
     environment["PYTHONPATH"] = os.pathsep.join(
-        filter(None, [str(REPO_ROOT / "src"), environment.get("PYTHONPATH")])
+        filter(None, [str(pipeline.source_root), environment.get("PYTHONPATH")])
     )
     environment.setdefault("PYTHONUNBUFFERED", "1")  # Live log tails.
     for (
@@ -2035,7 +2043,7 @@ def start(directory: Path, *, through: str | None = None, queue: bool = False) -
         command.append("--queue")
     environment = dict(os.environ)
     environment["PYTHONPATH"] = os.pathsep.join(
-        filter(None, [str(REPO_ROOT / "src"), environment.get("PYTHONPATH")])
+        filter(None, [str(pipeline.source_root), environment.get("PYTHONPATH")])
     )
     log = pipeline.directory / "supervisor.log"
     # The launcher spawns the supervisor in its own session and exits, so the
