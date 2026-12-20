@@ -62,6 +62,12 @@ def _code(line):
     return line.partition('//')[0].strip()
 
 
+def _instruction(line):
+    """Whether ``line`` emits host bytes (not a label or comment)."""
+    code = _code(line)
+    return bool(code) and not code.endswith(':')
+
+
 def _references(lines, label):
     """Uses of ``label`` other than its definition."""
     pattern = re.compile(rf'(?<![\w.$]){re.escape(label)}(?![\w.$])')
@@ -325,8 +331,10 @@ def pair_cross_pc_transfers(bodies, records, pcs, *, entries, outside):
     offsets. A load pair takes the first load's place; a store pair takes the
     second store's place. The lines the moved transfer crosses touch no
     memory, no control flow, and neither the base nor its data register.
-    Patches disable the whole region, so they never see the merged
-    pair. A fault in the pair reports the PC that holds it.
+    The PC that gives up its transfer keeps another instruction: every
+    mapped PC owns a non-empty host range. Patches disable the whole region,
+    so they never see the merged pair. A fault in the pair reports the PC
+    that holds it.
     """
     final = [list(body) for body in bodies]
     referenced = referenced_labels((*(line for body in final for line in body), *outside))
@@ -352,6 +360,9 @@ def pair_cross_pc_transfers(bodies, records, pcs, *, entries, outside):
         moved = _register_number(later[2] if earlier[1] == 'ldr' else earlier[2])
         fixed = {int(earlier[3][1:])} | ({moved} if moved is not None else set())
         if not _movable_window((*first[at + 1:], *second[:to]), referenced, fixed):
+            continue
+        donor, given = (second, to) if earlier[1] == 'ldr' else (first, at)
+        if not any(_instruction(line) for i, line in enumerate(donor) if i != given):
             continue
         if earlier[1] == 'ldr':
             first[at] = paired

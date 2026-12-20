@@ -283,11 +283,18 @@ class BodyRewrites(unittest.TestCase):
              (['mov s16, v3.s[3]'], ['.Lsr_promoted_104:', 'stp s16, s16, [x4, #16]'])),
             ((['ldr s17, [x5]', 'mov v0.s[1], v17.s[0]'], ['ldr s18, [x5, #4]', 'mov v0.s[2], v18.s[0]']),
              (['ldp s17, s18, [x5]', 'mov v0.s[1], v17.s[0]'], ['mov v0.s[2], v18.s[0]'])),
-            ((['str w2, [x4, #-8]'], ['add w3, w3, #1', 'str w3, [x4, #-4]']),
-             ([], ['add w3, w3, #1', 'stp w2, w3, [x4, #-8]'])),
-            ((['ldr x1, [x6, #8]'], ['ldr x2, [x6, #16]']), (['ldp x1, x2, [x6, #8]'], [])),
-            ((['ldr s12, [x4, #252]'], ['// note', 'ldr s13, [x4, #256]']),
-             (['ldp s12, s13, [x4, #252]'], ['// note'])),
+            ((['add w9, w9, #1', 'str w2, [x4, #-8]'], ['add w3, w3, #1', 'str w3, [x4, #-4]']),
+             (['add w9, w9, #1'], ['add w3, w3, #1', 'stp w2, w3, [x4, #-8]'])),
+            ((['ldr x1, [x6, #8]'], ['ldr x2, [x6, #16]', 'add x3, x3, #1']),
+             (['ldp x1, x2, [x6, #8]'], ['add x3, x3, #1'])),
+            ((['ldr s12, [x4, #252]'], ['// note', 'ldr s13, [x4, #256]', 'add x3, x3, #1']),
+             (['ldp s12, s13, [x4, #252]'], ['// note', 'add x3, x3, #1'])),
+            # The PC giving up its transfer would own no host instruction.
+            ((['str w2, [x4, #-8]'], ['add w3, w3, #1', 'str w3, [x4, #-4]']), None),
+            ((['ldr x1, [x6, #8]'], ['ldr x2, [x6, #16]']), None),
+            ((['ldr s12, [x4, #252]'], ['// note', 'ldr s13, [x4, #256]']), None),
+            ((['mov s16, v3.s[3]', 'str s16, [x4, #8]'], ['.Lsr_promoted_104:', 'str s16, [x4, #12]']),
+             (['mov s16, v3.s[3]'], ['.Lsr_promoted_104:', 'stp s16, s16, [x4, #8]'])),
             ((['ldr s12, [x4, #256]'], ['ldr s13, [x4, #260]']), None),  # beyond LDP's offset
             ((['ldr w4, [x4]'], ['ldr w5, [x4, #4]']), None),         # first load replaces the base
             ((['ldr s16, [x4]'], ['ldr s16, [x4, #4]']), None),       # one destination
@@ -309,7 +316,7 @@ class BodyRewrites(unittest.TestCase):
                     self.assertEqual((final, pairs), (list(expected), [0]))
 
     def test_cross_pc_pairs_need_a_private_fallthrough(self):
-        first, second = ['str s16, [x4]'], ['str s17, [x4, #4]']
+        first, second = ['add w9, w9, #1', 'str s16, [x4]'], ['str s17, [x4, #4]']
         self.assertEqual(self.pair(first, second)[1], [0])
         reentry = {**self.MEMBER, 'engine_reentry': {'entry_rva': 0x100}}
         other = {'transfer': 'template', 'engine_region': {'entry_rva': 0x104, 'cold_offset': 8}}

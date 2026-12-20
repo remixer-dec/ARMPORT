@@ -1,3 +1,9 @@
+# Packed VFP fallback resumes from the cache; cross-PC pairs keep every PC non-empty — 2026-12-20
+
+- `pair_cross_pc_transfers` refuses a pair when the PC that gives up its transfer has no other instruction. DMTest opt-construct `20261220-v1` stopped at the UE3 function table with `SR_C7_MAP: empty instruction range`: 1,866 pair members in 804 functions owned 0 host bytes (all `cross-pc-pair` members of outlined regions). On UE3 about 855 of 2,721 pairs remain, so the option loses ~7.5 KB.
+- VFP scalar-lanes refusal: `emit_library` publishes the refusal (bound to the owner set) and keeps publishing the packed re-emission under a `vfp_layout: packed` binding (`FunctionEmissionCache.with_vfp_layout`). A resumed emission restores the refusal and goes straight to the packed entries. Before, the packed fallback ran without the cache, so UE3 (refused after 2,204 functions) had nothing to resume from.
+- Tests: the size-rewrite pair cases cover refused empty donors; a refused library's second emission restores every owner without emitting and matches byte for byte.
+
 # Resumable function emission, pipeline stages bound to their checkout — 2026-12-20
 
 - `emit_library` publishes each function to the function emission cache as soon as it is emitted. Workers report through `_emit_parallel(on_emitted=…)`; the serial loop publishes inline. Records are taken before range binding, so the saved `engine_region` copies and the end-of-library publication pass are gone. An interrupted opt-construct now resumes from every function it finished. Before, the cache was written only after the whole library passed, so a stop at 50% of UE3 kept nothing.

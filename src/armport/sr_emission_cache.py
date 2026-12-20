@@ -1,4 +1,5 @@
 """Input-bound reuse of complete function emission intermediates."""
+import copy
 import json
 from pathlib import Path
 
@@ -44,6 +45,34 @@ class FunctionEmissionCache:
 
     def _binding(self, function):
         return {**self.binding, "owner": [function.ordinal, function.function_id]}
+
+    def with_vfp_layout(self, layout):
+        """The same cache for owners emitted in the fallback ``layout``.
+
+        The policy digest names the requested layout, so fallback entries are
+        bound apart from the requested layout's entries.
+        """
+        cache = copy.copy(self)
+        cache.binding = {**self.binding, "parameters": {**self.binding["parameters"],
+                                                        "vfp_layout": layout}}
+        return cache
+
+    def _refusal_binding(self, functions):
+        return {**self.binding, "analysis": "vfp-layout-refusal", "owners": stable_digest(
+            [[function.ordinal, function.function_id] for function in functions])}
+
+    def restore_vfp_refusal(self, functions):
+        record = self.stage.cache.load_prepared(self._refusal_binding(functions))
+        if record is None:
+            return None
+        if not isinstance(record, dict) or set(record) != {"refused"} \
+                or not isinstance(record["refused"], str):
+            raise InputError("SR_EMIT_CACHE: invalid VFP layout refusal; bytes preserved")
+        return record["refused"]
+
+    def publish_vfp_refusal(self, functions, refused):
+        self.require_unchanged("VFP layout refusal publication")
+        return self._publish(self._refusal_binding(functions), {"refused": refused})
 
     def require_unchanged(self, phase):
         self.stage._require_unchanged_inputs(phase)

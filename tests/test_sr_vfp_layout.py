@@ -498,8 +498,9 @@ class EmittedPrograms(unittest.TestCase):
                              for rule in record.get('engine_lowering', {}).get('rules', ())}
                     self.assertEqual('vfp-scalar-lane' in rules, layout == SCALAR_LANES)
                     if name == 'pairs':
-                        self.assertGreaterEqual(emitted.counters['cross_pc_pairs'],
-                                                4 if layout == SCALAR_LANES else 3)
+                        # Most members here hold only their transfer; a pair
+                        # never leaves a PC without a host instruction.
+                        self.assertGreaterEqual(emitted.counters['cross_pc_pairs'], 1)
                     sizes[name, layout] = len(text)
                     for seed in range(3):
                         self.run_both(owner, text, symbols, layout,
@@ -874,10 +875,16 @@ class LibraryLayout(unittest.TestCase):
                 self.assertEqual(layout['changed_pcs'], 0)
                 text = ''.join(path.read_text() for path in (output / 'functions').glob('*.s'))
                 self.assertRegex(text, r'v2\.s\[[123]\]|v3\.s\[[123]\]')
-                # Nothing scalar was published: the next run refuses the same way.
-                again, _ = self.emit(directory, (*self.FUNCTIONS, self.D16), workers=workers,
-                                     cache=cache, name='again')
-                self.assertEqual(again['vfp_layout']['layout'], PACKED)
+                # The refusal and the packed owners were published: the next run
+                # restores them without emitting.
+                from armport import sr_function
+                with patch.object(sr_function._FunctionEmitter, 'emit',
+                                  side_effect=AssertionError('emitted')):
+                    again, replay = self.emit(directory, (*self.FUNCTIONS, self.D16),
+                                              workers=workers, cache=cache, name='again')
+                self.assertEqual(again['vfp_layout'], layout)
+                for path in (output / 'functions').glob('*.s'):
+                    self.assertEqual(path.read_bytes(), (replay / 'functions' / path.name).read_bytes())
                 # A scalar library sharing the cache root is unaffected.
                 clean, _ = self.emit(directory, self.FUNCTIONS, workers=workers, cache=cache,
                                      name='clean')

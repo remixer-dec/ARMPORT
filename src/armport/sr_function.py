@@ -2674,6 +2674,12 @@ def emit_library(
         publication_counts[function_cache.publish(function, item, records, text)] += 1
     if VFP_LAYOUT_OPTION in guest_optimizations:
         refusal = library_gate(library.source)
+        if refusal is None and function_cache is not None:
+            # An owner refused the layout in an earlier, interrupted emission:
+            # resume the packed emission it fell back to.
+            refusal = function_cache.restore_vfp_refusal(functions)
+            if refusal is not None:
+                function_cache = function_cache.with_vfp_layout(VFP_PACKED)
         if refusal is None:
             guest_facts = {**(guest_facts or {}), 'vfp_layout': SCALAR_LANES}
             vfp_layout_summary = {'layout': SCALAR_LANES, 'version': VFP_LAYOUT_VERSION}
@@ -2739,13 +2745,14 @@ def emit_library(
         except VfpLayoutRefused as refused:
             if vfp_attempt or guest_facts is None or guest_facts.get('vfp_layout') != SCALAR_LANES:
                 raise
-            # Some owner cannot take the layout: emit the whole library packed,
-            # without the cache. Scalar-lanes entries published before the
-            # refusal are only restored by a scalar-lanes attempt, which meets
-            # the same refusing owner (never published) and falls back again.
+            # Some owner cannot take the layout: emit the whole library packed.
+            # The refusal is published so a resumed emission skips straight to
+            # the packed entries, which are bound apart from scalar-lanes ones.
             guest_facts = {**guest_facts, 'vfp_layout': VFP_PACKED}
             vfp_layout_summary = {'layout': VFP_PACKED, 'refused': str(refused)}
-            function_cache = None
+            if function_cache is not None:
+                function_cache.publish_vfp_refusal(functions, str(refused))
+                function_cache = function_cache.with_vfp_layout(VFP_PACKED)
             _progress(progress_callback, started=started, stage=stage,
                       phase=f"VFP scalar lanes refused, emitting packed: {refused}",
                       progress=20.0)
