@@ -5,13 +5,12 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from armport.errors import InputError
-from armport.sr_boundary import PROTOTYPES, Prototype, generate_prototype_proof
+from armport.sr_boundary import Prototype, generate_prototype_proof
 from armport.sr_gl_abi import GL_UNIFORM_ARRAYS
 from armport.sr_thunkgen import _assembly, _direct_c, _uniform_array_contract
-from tests.sr_boundary_fixtures import import_ledger
+from tests.sr_boundary_fixtures import import_ledger, patch_prototypes
 
 
 UNIFORM_APIS = (
@@ -61,7 +60,7 @@ class SrGlUniformBufferTests(unittest.TestCase):
         entry = next(e for e in self.entries if e["symbol"] == "glUniform3fv")
         near = Prototype("GLES2/gl2.h", "void", (("GLint", "p0"), ("GLsizei", "p1"),
                                                 ("const GLdouble *", "p2")))
-        with patch.dict(PROTOTYPES, {"glUniform3fv": near}):
+        with patch_prototypes({"glUniform3fv": near}):
             with self.assertRaisesRegex(InputError, "SR_D2_UNIFORM_CONTRACT"):
                 _direct_c("fixture.so", [entry])
         self.assertIsNone(_uniform_array_contract({"symbol": "unregistered_extension_uniform"}))

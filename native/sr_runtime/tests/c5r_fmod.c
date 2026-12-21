@@ -70,7 +70,8 @@ int Java_org_fmod_FMODAudioDevice_fmodGetInfo(void) {
         .arguments = {5, 0, 0, 0},
     };
     if (sr_rt_call_guest(&call) != SR_CALL_OK || call.result[0] != 23) return 12;
-    if (log[0] != 1) return 13;
+    /* The first call into MBExp completes its initializer before the callee. */
+    if (log[0] != 2 || log[2] != 2) return 13;
     return 0;
 }
 

@@ -68,11 +68,11 @@ class SrPilotMemoryTests(unittest.TestCase):
 
         image=SimpleNamespace(primary_by_function={'f':SimpleNamespace(symbol='sr_f_fixture',host_address=4)},
                               native_library=None,restore=Mock())
-        blocks=tuple(SimpleNamespace(guest_pc=0x10000+4*i) for i in range(3))
+        blocks=tuple(SimpleNamespace(guest_pc=0x10000+4*i,counter_index=i) for i in range(3))
         packet=dict(source_isa='arm',instructions=[dict(offset=0,size=4,mnemonic='bx',
                     operands=[dict(type='register',name='lr')])])
         cache=SimpleNamespace(store=Mock(),snapshot=lambda:{})
-        context=dict(input_contract={},specs=[('lib',root,root,root,root)],
+        context=dict(input_contract={'coverage_comparison_batch_floor':3},specs=[('lib',root,root,root,root)],
             spec_by_library={'lib':('lib',root,root,root,root)},packets={'f':packet},
             stack_plan={'stack_bytes':1024**2},pages=(
                 SrFunctionPage(0x10000,bytes.fromhex('1eff2fe1')+bytes(4092),permissions=5),
@@ -80,7 +80,8 @@ class SrPilotMemoryTests(unittest.TestCase):
                 SrFunctionPage(0x18010000,None,size=1024**2,permissions=3),
                 SrFunctionPage(0x28000000,None,size=1024**2,permissions=3)),
             page_contents={},page_addresses=frozenset((0x10000,0x11000)),client=Client(),runner=Runner(),
-            candidates={('lib','f'):SrFunctionCandidate('lib','f',0x10000,1,4,3)},
+            candidates={('lib','f'):SrFunctionCandidate('lib','f',0x10000,3,12,3,
+                exact_pc_values=(0x10000,0x10004,0x10008))},
             product_images={'lib':image},coverage_images={'lib':image},
             coverage_blocks={('lib','f'):blocks},target_boundaries={'lib':()},
             target_maps={'lib':SrTargetMapIndex({}, {}, {})},
@@ -88,7 +89,7 @@ class SrPilotMemoryTests(unittest.TestCase):
             source_index=SrSourceInterceptIndex((),frozenset(),{}),
             pilot_records=[dict(library='lib',function_id='f')],
             plan_summary=dict(artifact_identity='fixture-plan',scope='frozen_pilot'),
-            function_input_profiles={'f':'seeded'},work_cache=cache,
+            function_input_profiles={'f':'seeded'},entry_argument_adapters=frozenset(),work_cache=cache,
             work_environment='fixture-environment',capability_identity='fixture-capability')
         if native_library is not None:
             from armport.sr_function_prepare import NativeInterceptIndex

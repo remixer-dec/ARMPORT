@@ -82,8 +82,9 @@ class SrProductProfileTests(unittest.TestCase):
             source = root / "d4/libmiddle_so/sr_thunks.c"
             text = source.read_text()
             body = "\n".join(_hostcall_body(text, "glBufferSubData"))
-            source.write_text(text.replace(body, body.replace("sr_guest_pointer_checked(", "unproved_pointer("), 1))
-            with self.assertRaisesRegex(InputError, "glBufferSubData does not convert"):
+            self.assertIn(" = sr_guest_span_checked(", body)
+            source.write_text(text.replace(body, body.replace(" = sr_guest_span_checked(", " = unproved_span("), 1))
+            with self.assertRaisesRegex(InputError, "glBufferSubData does not validate its upload extent"):
                 check_w0_boundary(root / "d4")
 
     def test_three_library_dependency_order_and_transitive_g2g(self) -> None:

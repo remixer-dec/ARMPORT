@@ -43,7 +43,8 @@ def _map(emit: Path, rows) -> None:
     emit.mkdir()
     with gzip.open(emit / "sr-map.jsonl.gz", "wt", encoding="utf-8") as handle:
         for rva, word in rows:
-            handle.write(json.dumps({"guest_pc": BASE + rva, "rva": rva, "size": 4, "isa": "A32",
+            handle.write(json.dumps({"function": "fixture", "guest_pc": BASE + rva, "rva": rva,
+                                     "size": 4, "isa": "A32",
                                      "encoding": word.to_bytes(4, "little").hex()}) + "\n")
 
 

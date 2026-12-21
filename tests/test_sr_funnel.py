@@ -16,12 +16,19 @@ from armport.sr_boundary import BoundaryImage, build_boundary_ledger, survey_bou
 from armport.sr_funnel import run_static_funnel
 from elftools.elf.elffile import ELFFile
 
+from tests.sr_filesystem import ample_disk
+
 
 class SrFunnelTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
+        # The stage cache keeps a 2 GiB disk reserve; these tests store a few
+        # kilobytes and must not depend on the host's free space.
+        free = patch('armport.sr_work_cache.shutil.disk_usage', ample_disk)
+        free.start()
+        self.addCleanup(free.stop)
         if not all(shutil.which(name) for name in ('arm-linux-gnueabihf-as', 'arm-linux-gnueabihf-ld')):
             self.skipTest('ARM binutils required for independent shared ELF fixture')
         asm = self.root/'source.s'

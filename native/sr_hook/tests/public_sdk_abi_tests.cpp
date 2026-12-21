@@ -36,7 +36,9 @@ mf_result_v1 execute(const mf_mod_context_v1* ctx, void (*callback)(void*), void
 mf_result_v1 install(const mf_mod_context_v1*, const mf_function_hook_v1*, const mf_game_hook_adapter_v1*) {
     return MF_OK;
 }
-mf_game_services_v1 game{sizeof(game), MF_GAME_ABI_ARM32_BASE, read, write, decode, encode, nullptr};
+// Later members off: no window base, no word-run stack access, deferred callbacks.
+mf_game_services_v1 game{sizeof(game), MF_GAME_ABI_ARM32_BASE, read, write, decode, encode, nullptr,
+                         0, nullptr, nullptr, 0};
 const mf_game_services_v1* services(const mf_mod_context_v1* ctx) { assert(ctx == &context); return &game; }
 mf_api_v1 api{};
 

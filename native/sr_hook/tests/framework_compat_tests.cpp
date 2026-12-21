@@ -35,6 +35,8 @@ extern "C" int bytehook_get_mode() { return BYTEHOOK_MODE_MANUAL; }
 extern "C" bytehook_stub_t bytehook_hook_single(const char*, const char*, const char*, void*,
                                                 bytehook_hooked_t, void*) { return nullptr; }
 extern "C" int bytehook_unhook(bytehook_stub_t) { return 0; }
+extern "C" void* bytehook_get_prev_func(void*) { return nullptr; }
+extern "C" void bytehook_pop_stack(void*) {}
 
 namespace {
 using modframework::Runtime;

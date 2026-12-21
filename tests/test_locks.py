@@ -12,6 +12,12 @@ from armport.errors import InputError
 from armport.locks import acquire_lock, validate_lock_directory
 
 
+def lock_root():
+    # Like the default ARMPORT_LOCK_DIR: TMPDIR may be a shared mount where
+    # advisory locks do not conflict.
+    return tempfile.TemporaryDirectory(prefix="armport-lock-tests-", dir="/dev/shm")
+
+
 class LockTests(unittest.TestCase):
     def test_shared_lock_directory_excludes_another_process(self) -> None:
         probe = """
@@ -25,7 +31,7 @@ try:
 except BlockingIOError:
     print("contended")
 """
-        with tempfile.TemporaryDirectory() as temporary:
+        with lock_root() as temporary:
             root = Path(temporary)
             target = root / "artifact"
             pythonpath = str(Path(__file__).resolve().parents[1] / "src")
@@ -42,7 +48,7 @@ except BlockingIOError:
                 self.assertEqual(child(), "acquired")
 
     def test_forked_child_does_not_keep_a_released_lock(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
+        with lock_root() as temporary:
             root = Path(temporary)
             target = root / "artifact"
             with patch.dict(os.environ, {"ARMPORT_LOCK_DIR": str(root / "locks")}):

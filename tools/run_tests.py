@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import io
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -19,6 +20,12 @@ if str(SOURCE_ROOT) not in sys.path:
 
 
 def main(arguments: list[str] | None = None) -> int:
+    # The container's /tmp is small; keep test scratch in the workspace.
+    if "TMPDIR" not in os.environ:
+        temporary = PROJECT_ROOT / "armport-workspace" / "tmp"
+        temporary.mkdir(parents=True, exist_ok=True)
+        os.environ["TMPDIR"] = str(temporary)
+        tempfile.tempdir = None
     parser = argparse.ArgumentParser(description="Run unit tests with a compact summary")
     parser.add_argument("--start-directory", default="tests")
     parser.add_argument("--pattern", default="test*.py")
@@ -31,8 +38,9 @@ def main(arguments: list[str] | None = None) -> int:
         str(start), pattern=args.pattern, top_level_dir=str(PROJECT_ROOT)
     )
     result = unittest.TestResult()
-    captured = io.StringIO()
-    with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
+    # A real file: process-pool workers need a stream with a descriptor.
+    with (tempfile.TemporaryFile("w+") as captured, contextlib.redirect_stdout(captured),
+          contextlib.redirect_stderr(captured)):
         suite.run(result)
 
     failed = [test for test, _ in (*result.failures, *result.errors)]

@@ -311,6 +311,7 @@ class WideRuntimeTests(unittest.TestCase):
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 struct contract_record {
@@ -343,8 +344,8 @@ static long mapping_resident_pages(void *logical, uint64_t length) {
 
 int main(void) {
     const uint64_t flags = 1;
-    const struct contract_record *state = __armport_wide_runtime_contract();
-    unsigned char *first = __armport_wide_malloc(64, 1, flags);
+    const struct contract_record *state;
+    unsigned char *first;
     unsigned char *zeroed;
     unsigned char *resized;
     void *large[3];
@@ -353,6 +354,11 @@ int main(void) {
     uint64_t before_live, before_logical;
     long resident_pages = 0;
     int index;
+    /* Count base pages: transparent huge pages would fill whole 2 MiB
+       extents around each touched byte on hosts where THP is "always". */
+    if (prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) return 25;
+    state = __armport_wide_runtime_contract();
+    first = __armport_wide_malloc(64, 1, flags);
     if (!first) return 77;
     if ((uintptr_t)first <= UINT32_MAX || ((uintptr_t)first & 15)) return 10;
     first[0] = 0x35; first[63] = 0xa7;

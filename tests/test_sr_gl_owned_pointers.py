@@ -7,7 +7,6 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 from elftools.elf.elffile import ELFFile
 
 from armport.errors import InputError
@@ -17,7 +16,7 @@ from armport.sr_marshal import (_marshal_calls_c, build_marshal_plan,
                                 validate_marshal_plan)
 from armport.sr_thunkgen import marshal_overlay_assembly
 from armport.sr_product import load_product_profile, render_product_version_script
-from tests.sr_boundary_fixtures import import_ledger
+from tests.sr_boundary_fixtures import import_ledger, patch_prototypes
 
 
 class SrGlOwnedPointerTests(unittest.TestCase):
@@ -69,7 +68,7 @@ class SrGlOwnedPointerTests(unittest.TestCase):
             with self.assertRaisesRegex(InputError, "SR_D4_GL_OWNED"):
                 _marshal_calls_c("bad", [changed])
         prototype = PROTOTYPES["glMapBufferOES"]
-        with patch.dict(PROTOTYPES, {"glMapBufferOES": Prototype(
+        with patch_prototypes({"glMapBufferOES": Prototype(
                 prototype.header, "uint32_t", prototype.parameters)}):
             with self.assertRaisesRegex(InputError, "SR_D4_GL_OWNED"):
                 build_marshal_plan(self.ledger, self.thunks)

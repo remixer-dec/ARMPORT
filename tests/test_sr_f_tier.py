@@ -68,7 +68,7 @@ class SrFTierTests(unittest.TestCase):
         registry = product_registry()
         for base in (0x11001000, 0x14004800):
             for isa, raw in (("A32", "ffffffea"), ("A32", "ffffff0a"),
-                             ("T16", "ffe7"), ("T16", "ffd0")):
+                             ("T16", "ffe7"), ("T16", "ffd0"), ("T32", "00f000b8")):
                 instance = TemplateInstance(isa, bytes.fromhex(raw), None, {"base_mnemonic":"b"})
                 with self.subTest(base=base,isa=isa,raw=raw):
                     self.assertEqual(_binding_prefix(instance,base), b"")
@@ -79,7 +79,7 @@ class SrFTierTests(unittest.TestCase):
             prefix = _binding_prefix(link,base)
             self.assertIsInstance(prefix, TemplateResult)
             self.assertTrue(assemble_template(prefix).code)
-            unsupported = TemplateInstance("T32",bytes.fromhex("00f000b8"),None,{"base_mnemonic":"b"})
+            unsupported = TemplateInstance("A32",bytes.fromhex("20ff2fe1"),None,{"base_mnemonic":"bxj"})
             self.assertIsNone(_binding_prefix(unsupported,base))
             integer = TemplateInstance("A32", bytes.fromhex("000080e0"),None,{"base_mnemonic":"add"})
             self.assertIsNone(_binding_prefix(integer,base))
@@ -142,11 +142,10 @@ class SrFTierTests(unittest.TestCase):
             actual = _assemble_encoding_jobs(((result, (), frozenset()),))
         self.assertEqual(actual, [expected.code[:expected.template_size]])
         group.assert_not_called()
-        with self.assertRaises(ToolchainError):
-            _assemble_encoding_jobs((
-                (TemplateResult(lines=("b 1f",)), (), frozenset()),
-                (TemplateResult(lines=("1:", "nop")), (), frozenset()),
-            ))
+        # Templates cannot define numeric labels, so no job can satisfy
+        # another job's numeric reference.
+        with self.assertRaisesRegex(ValueError, "unsupported assembly opcode"):
+            TemplateResult(lines=("1:", "nop"))
 
     def test_grouped_fault_records_reduce_assembler_launches_without_losing_pc_data(self) -> None:
         instance = TemplateInstance("A32", bytes.fromhex("000a90ed"), None,

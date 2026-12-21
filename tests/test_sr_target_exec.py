@@ -150,7 +150,7 @@ class SrTargetExecutorTests(unittest.TestCase):
         # changed. Both vectors must observe the same initial page.
         result = TemplateResult(
             lines=("add x4, x28, w0, uxtw", "strb w1, [x4]"),
-            reads=frozenset({"w0", "w1", "x28"}),
+            reads=frozenset({"w0", "w1"}),
             memory_effects=frozenset({"write"}),
         )
         original = bytes(4096)
@@ -210,7 +210,7 @@ class SrTargetExecutorTests(unittest.TestCase):
             {"isa": "A32", "base_mnemonic": "mrc"}, "fixture",
         )
         context = TemplateContext.create(11)
-        result = TemplateResult(lines=("ldr w0, [x15, #16]",), reads=frozenset({"x15"}), writes=frozenset({"w0"}))
+        result = TemplateResult(lines=("ldr w0, [x15, #16]",), writes=frozenset({"w0"}))
         base = deterministic_selftest_state(3)
         state = SrExecutionState(
             base.core, base.nzcv, base.fpscr, base.q_flag, base.ge_bits,
@@ -229,7 +229,6 @@ class SrTargetExecutorTests(unittest.TestCase):
     def test_fault_reports_guest_address_and_guest_pc(self) -> None:
         result = TemplateResult(
             lines=("ldr w0, [x28]",),
-            reads=frozenset({"x28"}),
             writes=frozenset({"w0"}),
             memory_effects=frozenset({"read"}),
         )

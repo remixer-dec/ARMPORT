@@ -74,6 +74,22 @@ TRACE_MACRO = r'''
 '''
 
 
+# Register-only GL and math thunks are emitted inline. The kit's C source still
+# defines their checked frame helper, which the trace build calls instead.
+_INLINE_THUNK = re.compile(
+    r"^    \.global sr_thunk_([A-Za-z_][A-Za-z0-9_]*)\n(?:.*\n)*?"
+    r"    \.size sr_thunk_\1, \.-sr_thunk_\1\n", re.M)
+
+
+def _frame_thunks(assembly: str, helpers: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        helper = f"sr_hostcall_{_safe_name(match[1])}"
+        if f" void {helper}(struct sr_thunk_frame *f)" not in helpers:
+            raise TraceError("SR_E2_OVERLAY_SHAPE: inline thunk has no frame helper")
+        return f"    SR_DIRECT_THUNK sr_thunk_{match[1]}, {helper}\n"
+    return _INLINE_THUNK.sub(replace, assembly)
+
+
 def _ledger_binding(plan: dict[str, Any], thunk_plan: dict[str, Any],
                     trace_ledger: Path | None, thunk_ledger: Path | None) -> str:
     if plan["boundary_ledger_id"] == thunk_plan["boundary_ledger_id"]:
@@ -135,7 +151,7 @@ def generate_trace_overlay(plan_path: Path, thunk_kit: Path, output: Path, *,
     counts = {"instrumented": 0, "passthrough": 0, "unsupported_stubs": 0, "uncensused": 0}
     for image in thunk_plan["libraries"]:
         source = thunk_kit / _safe_name(image) / "sr_thunks.S"
-        assembly = source.read_text()
+        assembly = _frame_thunks(source.read_text(), (source.parent / "sr_thunks.c").read_text())
         calls = list(re.finditer(r"^    (SR_DIRECT_THUNK|SR_NATIVE_THUNK|SR_TRAP_THUNK) (sr_thunk_([A-Za-z_][A-Za-z0-9_]*))(?:, ([A-Za-z0-9_]+))?$", assembly, re.M))
         expected = {r["symbol"] for r in thunk_plan["trampolines"] if r["image"] == image}
         if {m[3] for m in calls} != expected or len(calls) != len(expected):

@@ -6,7 +6,6 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from elftools.elf.elffile import ELFFile
 
@@ -15,7 +14,7 @@ from armport.sr_boundary import (
     generate_prototype_proof,
 )
 from armport.sr_thunkgen import _assembly, _direct_c, _register_gl_arguments
-from tests.sr_boundary_fixtures import import_ledger
+from tests.sr_boundary_fixtures import import_ledger, patch_prototypes
 
 
 def gl_entry(symbol):
@@ -69,7 +68,7 @@ class SrGlesScalarContractTests(unittest.TestCase):
         ):
             prototype = Prototype("GLES2/gl2.h", result,
                                   tuple((c_type, f"p{i}") for i in range(count)))
-            with patch.dict(PROTOTYPES, {"fixture_gl": prototype}):
+            with patch_prototypes({"fixture_gl": prototype}):
                 entry = _import_entry("fixture_gl", ["independent.so"], "HLE_DIRECT", prototype)
                 self.assertEqual(_register_gl_arguments(entry) is not None, accepted, (c_type, result, count))
         for entry in self.entries:

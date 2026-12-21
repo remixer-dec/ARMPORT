@@ -1305,8 +1305,16 @@ def _child_environment(pipeline: Pipeline) -> dict[str, str]:
     ) or pipeline.variables.get("PROGRESS")
     if progress_server:
         environment.setdefault("LOG_SERVER", str(progress_server))
-    environment["TMPDIR"] = pipeline.environment.get("TMPDIR", "/tmp")
+    # The container's root filesystem (/tmp) is small. Keep the default short:
+    # stages bind Unix sockets below it (108-byte path limit).
+    environment["TMPDIR"] = pipeline.environment.get("TMPDIR") or str(_default_temporary())
     return environment
+
+
+def _default_temporary() -> Path:
+    path = REPO_ROOT / "armport-workspace" / "tmp"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def _low_disk_reason(pipeline: Pipeline) -> str | None:

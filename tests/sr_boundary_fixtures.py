@@ -19,3 +19,24 @@ def import_ledger(root: Path, symbols):
     subprocess.run(["arm-linux-gnueabihf-ld", "-shared", str(obj), "-o", str(library)],
                    check=True, capture_output=True)
     return build_boundary_ledger([BoundaryImage(library.name, library)])
+
+
+def patch_prototypes(overrides):
+    """Replace ``PROTOTYPES`` in every loaded armport module for a ``with`` block.
+
+    The catalog is a read-only mapping that each module imports by name, so
+    ``patch.dict`` cannot change it.
+    """
+    import contextlib
+    import sys
+    from types import MappingProxyType
+    from unittest.mock import patch
+
+    from armport.sr_import_contracts import PROTOTYPES
+
+    replacement = MappingProxyType({**PROTOTYPES, **overrides})
+    stack = contextlib.ExitStack()
+    for name, module in list(sys.modules.items()):
+        if name.startswith("armport.") and getattr(module, "PROTOTYPES", None) is PROTOTYPES:
+            stack.enter_context(patch.object(module, "PROTOTYPES", replacement))
+    return stack

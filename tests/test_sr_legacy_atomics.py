@@ -5,13 +5,12 @@ import platform
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from armport.errors import InputError
 from armport.sr_atomic_abi import LEGACY_ATOMICS
 from armport.sr_boundary import PROTOTYPES, Prototype, generate_prototype_proof
 from armport.sr_marshal import _marshal_calls_c, build_marshal_plan, run_sr_marshal_linux_gate
-from tests.sr_boundary_fixtures import import_ledger
+from tests.sr_boundary_fixtures import import_ledger, patch_prototypes
 
 
 class SrLegacyAtomicTests(unittest.TestCase):
@@ -61,7 +60,7 @@ class SrLegacyAtomicTests(unittest.TestCase):
                     with self.assertRaisesRegex(InputError,'SR_D4_ATOMIC'):
                         build_marshal_plan(single,self.thunks)
             p=PROTOTYPES[e['symbol']]
-            with patch.dict(PROTOTYPES,{e['symbol']:Prototype(p.header,'long long',p.parameters)}):
+            with patch_prototypes({e['symbol']:Prototype(p.header,'long long',p.parameters)}):
                 with self.assertRaisesRegex(InputError,'SR_D4_ATOMIC'):
                     _marshal_calls_c('near-miss',[e])
 

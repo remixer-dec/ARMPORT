@@ -41,7 +41,7 @@ static void check_stat(const uint8_t *bytes, const struct stat *native) {
     assert(guest.size == native->st_size && guest.block_size == (uint64_t)native->st_blksize);
     assert(guest.blocks == (uint64_t)native->st_blocks);
 #define CHECK_TIME(guest_field, host_field) \
-    assert(guest.guest_field.seconds == native->host_field.tv_sec && \
+    assert(guest.guest_field.seconds == (int32_t)(uint32_t)native->host_field.tv_sec && \
            guest.guest_field.nanoseconds == native->host_field.tv_nsec)
     CHECK_TIME(accessed, st_atim); CHECK_TIME(modified, st_mtim); CHECK_TIME(changed, st_ctim);
 #undef CHECK_TIME
@@ -261,11 +261,16 @@ int sr_test_extra_contracts(uint8_t *memory, size_t capacity, struct sr_thread_c
         }
         memset(memory+output,0xa5,104);seed(memory,context);f=frame(memory,context,input,output);
         sr_rt_marshal_dispatch_import(&f,SR_MARSHAL_OP_LSTAT,(void *)synthetic_lstat);
-        assert(!f.status && f.result[0]==UINT32_MAX);assert_errno(memory,context,EOVERFLOW);
-        for(unsigned j=0;j<104;++j)assert(memory[output+j]==0xa5);
+        if(kind<3 || kind==8) {
+            /* Timestamp seconds keep their low 32 bits, like the legacy inode. */
+            assert(!f.status && !f.result[0]);check_stat(memory+output,&synthetic);
+        } else {
+            assert(!f.status && f.result[0]==UINT32_MAX);assert_errno(memory,context,EOVERFLOW);
+            for(unsigned j=0;j<104;++j)assert(memory[output+j]==0xa5);
+        }
         ++cases;
     }
-    f=frame(memory,context,input,output);seed(memory,context);
+    memset(memory+output,0xa5,104);f=frame(memory,context,input,output);seed(memory,context);
     sr_rt_marshal_dispatch_import(&f,SR_MARSHAL_OP_LSTAT,(void *)failing_lstat);
     assert(!f.status && f.result[0]==UINT32_MAX);assert_errno(memory,context,ENOENT);
     for(unsigned j=0;j<104;++j)assert(memory[output+j]==0xa5);

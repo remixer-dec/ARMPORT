@@ -97,14 +97,16 @@ class StructureMemoryExecutionTests(unittest.TestCase):
                     else:
                         self.assertFalse(actual.memory_delta)
 
-    def test_thumb_near_misses_remain_unsupported(self):
+    def test_thumb_transfers_lower_exactly_like_arm(self):
+        # Neither form reads the PC, so the ISA changes only the encoding.
         for mnemonic in ('vld1','vst1'):
             for registers in ('d7, d8','d3, d4, d5','d28, d29, d30, d31'):
                 instruction=f'{mnemonic}.32 {{{registers}}}, [r0]!'
-                code=source_code(instruction,HEAP,self.directory,isa='T32')[8:12]
-                result=emit_fp(TemplateInstance('T32',code,None,{'base_mnemonic':mnemonic}),
-                    TemplateContext.create(1,guest_pc=FUNCTION_PAGE+8))
-                self.assertEqual(result.trap_code,'SR_UNSUPPORTED_INSTANCE',instruction)
+                results=[emit_fp(TemplateInstance(isa,source_code(instruction,HEAP,self.directory,
+                    isa=isa)[8:12],None,{'base_mnemonic':mnemonic}),
+                    TemplateContext.create(1,guest_pc=FUNCTION_PAGE+8)) for isa in ('T32','A32')]
+                self.assertIsNone(results[0].trap_code,instruction)
+                self.assertEqual(results[0].lines,results[1].lines,instruction)
 
 
 if __name__=='__main__':

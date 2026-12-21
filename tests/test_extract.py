@@ -21,10 +21,10 @@ from armport.extract import (
     _function_identity,
     _load_dependencies,
     _merge_discovered_targets,
-    _proven_plt_layout,
     _runtime_layout_for_bounded_size,
     scan_elf,
 )
+from armport.extract_elf import _proven_plt_layout
 from armport.extract_models import _DecodedFunction, _Entry
 from armport.extract_runtime import RuntimeLayoutRegion
 

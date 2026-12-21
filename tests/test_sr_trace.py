@@ -179,7 +179,7 @@ class SrTracePlanTests(unittest.TestCase):
     def test_manual_launch_is_an_uninstrumented_baseline(self) -> None:
         runtime = (ROOT / "native/sr_trace/sr_e1_trace.c").read_text()
         token = "bool capture=sr_e1_start_control_server(activity);"
-        direct = "if(!capture){original(activity,saved_state,saved_state_size);return;}"
+        direct = "if(!capture){errno=incoming_errno;original(activity,saved_state,saved_state_size);return;}"
         patch = "if(!sr_e1_patch_image(&find.mb))"
         self.assertIn(token, runtime)
         self.assertIn(direct, runtime)
