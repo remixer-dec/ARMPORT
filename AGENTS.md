@@ -126,14 +126,4 @@
 - Try to increase use of parallel tools when they do not depend on each other to reduce amount of turns needed to complete the task
 - Never use this exact syntax "from armport.mango import". U cannot directly import from mango, but you can do it from sub-modules.
 - Be efficient in work: parallel tool calls instead of multi-turn operations are preffered.
-- When built-in tools are not enough, we have a python ../../solab/armso-mcp/.venv env with some extra tools:
-| Backend | Use |
-|---|---|
-| **pyelftools** | Fast ELF metadata, symbols, sections, segments, address conversion |
-| **Rizin + rzpipe** | RE commands, xrefs, strings, disassembly |
-| **angr** | Block lifting, CFG, function discovery, bounded symbolic execution |
-| **Miasm** | Independent ARM/Thumb/AArch64 disassembly, CFG, IR lifting |
-| **AndroidNativeEmu (ANE)** | Lightweight ARMv7 Android emulation, JNI calls |
-| **Qiling** | Fuller Android/Linux emulation using a rootfs |
-These are for edge cases and can be used directly not via mcp
 PROGRESS.md is PREPEND only
