@@ -1,0 +1,10 @@
+__pycache__
+.env
+.DS_Store
+docs/
+.worktrees/
+ENV_HELP.md
+*.so
+*.apk
+samples/
+reports/
