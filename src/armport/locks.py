@@ -6,11 +6,25 @@ import fcntl
 import hashlib
 import os
 import tempfile
+import weakref
 from functools import lru_cache
 from pathlib import Path
 from typing import BinaryIO, TextIO
 
 from .errors import InputError
+
+# flock belongs to the open file description, which a fork shares: a child
+# forked while a handle is open (a pool replacing a worker from its own
+# thread) would keep the lock after the parent releases it.
+_OPEN_HANDLES: weakref.WeakSet = weakref.WeakSet()
+
+
+def _close_inherited_handles() -> None:
+    for handle in list(_OPEN_HANDLES):
+        handle.close()
+
+
+os.register_at_fork(after_in_child=_close_inherited_handles)
 
 
 @lru_cache
@@ -40,6 +54,7 @@ def acquire_lock(
     path: Path, *, blocking: bool = True, binary: bool = False, shared: bool = False
 ) -> BinaryIO | TextIO:
     handle = open(lock_file(path), "a+b" if binary else "a+", opener=_lock_opener)
+    _OPEN_HANDLES.add(handle)
     try:
         mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         fcntl.flock(handle, mode | (0 if blocking else fcntl.LOCK_NB))

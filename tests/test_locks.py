@@ -41,6 +41,30 @@ except BlockingIOError:
                     self.assertEqual(child(), "contended")
                 self.assertEqual(child(), "acquired")
 
+    def test_forked_child_does_not_keep_a_released_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root / "artifact"
+            with patch.dict(os.environ, {"ARMPORT_LOCK_DIR": str(root / "locks")}):
+                read, write = os.pipe()
+                ready_read, ready_write = os.pipe()
+                with acquire_lock(target):
+                    child = os.fork()
+                    if child == 0:
+                        os.close(write)
+                        os.write(ready_write, b"1")
+                        os.read(read, 1)
+                        os._exit(0)
+                    os.read(ready_read, 1)
+                for descriptor in (read, ready_read, ready_write):
+                    os.close(descriptor)
+                try:
+                    with acquire_lock(target, blocking=False):
+                        pass
+                finally:
+                    os.close(write)
+                    os.waitpid(child, 0)
+
     def test_directory_self_check_rejects_non_conflicting_flock(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)

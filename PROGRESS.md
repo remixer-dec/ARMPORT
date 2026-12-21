@@ -1,3 +1,8 @@
+# Lock handles do not survive into forked workers — 2026-12-21
+
+- `acquire_lock` registers each lock handle; an `os.register_at_fork` child hook closes the child's copies. flock belongs to the open file description, so a pool worker forked (by the pool's own thread, replacing a worker at `maxtasksperchild`) while the parent held the work-cache budget lock kept that lock alive after the parent released it. DMTest opt-construct `20261220-v2` deadlocked this way at 9,903/53,320 UE3 functions: since functions are published as they finish, the parent takes the budget lock while the fork-context pool replaces workers.
+- Tests: a child forked inside a held lock does not keep it once the parent releases it.
+
 # Packed VFP fallback resumes from the cache; cross-PC pairs keep every PC non-empty — 2026-12-20
 
 - `pair_cross_pc_transfers` refuses a pair when the PC that gives up its transfer has no other instruction. DMTest opt-construct `20261220-v1` stopped at the UE3 function table with `SR_C7_MAP: empty instruction range`: 1,866 pair members in 804 functions owned 0 host bytes (all `cross-pc-pair` members of outlined regions). On UE3 about 855 of 2,721 pairs remain, so the option loses ~7.5 KB.
