@@ -16,13 +16,12 @@ from typing import Any
 
 from .apk import inventory_apk
 from .errors import InputError
-from .io import read_json, write_json
+from .io import env_setting, read_json, write_json
 from .sr_product import LEGACY_PROFILE, load_product_profile, product_image_bases, product_image_ranges
 from .sr_unsupported import scan_unsupported_elf
 
 PROJECT_SCHEMA = "armport_sr_project_v1"
 LEGACY_ID = "warband"
-LEGACY_BUILD_SCRIPT = Path("/workspace/android-mod-starter/remote-build.sh")
 _PROJECT_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _LIBRARY_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*\.so$")
 
@@ -47,7 +46,7 @@ def load_sr_project(workspace: Path, project_id: str) -> dict[str, Any]:
             "status": "LEGACY",
             "root": str(workspace.resolve()),
             "product_profile": str(LEGACY_PROFILE),
-            "build_script": str(LEGACY_BUILD_SCRIPT),
+            "build_script": env_setting("ARMPORT_WARBAND_BUILD_SCRIPT"),
             "sources": {},
             "source_apk": None,
             "inputs": str(workspace.resolve() / "inputs"),

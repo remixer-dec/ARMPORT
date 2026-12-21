@@ -8,11 +8,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from armport.io import env_setting
 from armport.sr_hook import build_sr_hook_tests
 
 
-@unittest.skipUnless(platform.machine() == "aarch64" and shutil.which("gcc"),
-                     "the SR-M1 trampoline gate runs on native AArch64 with gcc")
+@unittest.skipUnless(platform.machine() == "aarch64" and shutil.which("gcc")
+                     and env_setting("ARMPORT_MOD_CPP_DIR"),
+                     "the SR-M1 trampoline gate runs on native AArch64 with gcc and "
+                     "ARMPORT_MOD_CPP_DIR")
 class SrHookTrampolineTests(unittest.TestCase):
     def test_pending_status_crosses_guest_edges_and_observes_at_every_hook_backend(self):
         completed = self.run_case('status_boundaries')

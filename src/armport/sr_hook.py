@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 from .errors import ToolchainError
+from .io import env_setting
 from .sr_module import ModuleImage
 from .sr_runtime import _RUNTIME_CORE_SOURCES
 
@@ -22,7 +23,10 @@ def build_sr_hook_tests(output: Path) -> Path:
     hook = root / "native" / "sr_hook"
     output = output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    cpp = Path('/workspace/android-mod-starter/src/app/src/main/cpp')
+    configured_cpp = env_setting("ARMPORT_MOD_CPP_DIR")
+    if configured_cpp is None:
+        raise ToolchainError("SR_HOOK_MOD_SOURCES_MISSING: set ARMPORT_MOD_CPP_DIR")
+    cpp = Path(configured_cpp).expanduser()
     typed_objects = []
     for source in (hook / 'tests/stack_native_tests.cpp', hook / 'tests/leaf_adapter_tests.cpp',
                    hook / 'tests/detached_original_tests.cpp',

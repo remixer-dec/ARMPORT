@@ -138,6 +138,7 @@ class SrEnvironmentProbeTests(unittest.TestCase):
             host="remote.test",
             port=2222,
             identity_file=None,
+            ndk_root="/workspace/android-ndk-r23",
             command_runner=runner,
         )
         self.assertEqual(result["status"], "ready")

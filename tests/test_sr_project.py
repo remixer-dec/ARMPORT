@@ -16,9 +16,11 @@ from armport.sr_contract import serialize_sr_contract
 from armport.sr_function import EmitLibrary, run_sr_emit
 from armport.sr_product import LEGACY_PROFILE, load_product_profile, product_image_bases
 from armport.sr_project import (
-    LEGACY_BUILD_SCRIPT, init_sr_project, inspect_sr_project, list_sr_projects, load_sr_project,
+    init_sr_project, inspect_sr_project, list_sr_projects, load_sr_project,
 )
 from tests.fixtures.sr_patch_elf import elf_bytes
+
+BUILD_SCRIPT = "/builder/remote-build.sh"
 
 
 def product(name="libothergame.so"):
@@ -48,14 +50,15 @@ class SrProjectTests(unittest.TestCase):
 
     def test_legacy_adapter_keeps_paths_and_official_builder_without_writes(self):
         before = serialize_sr_contract()
-        projects = list_sr_projects(self.workspace)
+        with patch.dict("os.environ", {"ARMPORT_WARBAND_BUILD_SCRIPT": BUILD_SCRIPT}):
+            projects = list_sr_projects(self.workspace)
         self.assertEqual(len(projects), 1)
         legacy = projects[0]
         self.assertEqual(legacy["id"], "warband")
         self.assertEqual(legacy["runs"], str(self.workspace / "runs"))
         self.assertEqual(legacy["configs"], str(self.workspace / "configs"))
         self.assertEqual(legacy["product_profile"], str(LEGACY_PROFILE))
-        self.assertEqual(legacy["build_script"], str(LEGACY_BUILD_SCRIPT))
+        self.assertEqual(legacy["build_script"], BUILD_SCRIPT)
         self.assertEqual(serialize_sr_contract(), before)
         self.assertFalse(self.workspace.exists())
 
@@ -162,12 +165,13 @@ class SrProjectTests(unittest.TestCase):
     def test_cli_commands_are_explicit_and_output_omits_hashes(self):
         workspace = ["--workspace", str(self.workspace)]
         stdout, stderr = io.StringIO(), io.StringIO()
-        with redirect_stdout(stdout), redirect_stderr(stderr):
+        with redirect_stdout(stdout), redirect_stderr(stderr), patch.dict(
+                "os.environ", {"ARMPORT_WARBAND_BUILD_SCRIPT": BUILD_SCRIPT}):
             self.assertEqual(main(["sr", "project", "init", "cli", *workspace]), 0)
             self.assertEqual(main(["sr", "project", "show", "warband", *workspace]), 0)
             self.assertEqual(main(["sr", "project", "list", *workspace]), 0)
             self.assertEqual(main(["sr", "project", "init", "warband", *workspace]), EXIT_INPUT)
-        self.assertIn(str(LEGACY_BUILD_SCRIPT), stdout.getvalue())
+        self.assertIn(BUILD_SCRIPT, stdout.getvalue())
         self.assertNotIn("sha256", stdout.getvalue())
 
 

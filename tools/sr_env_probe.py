@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from armport.io import write_json
+from armport.io import env_setting, write_json
 from armport.sr_env import (
     build_sr_environment_report,
     load_external_evidence,
@@ -20,13 +20,19 @@ def main() -> int:
     parser.add_argument("--remote-host")
     parser.add_argument("--remote-port", type=int, default=2222)
     parser.add_argument("--remote-identity-file", type=Path)
-    parser.add_argument("--remote-ndk-root", default="/workspace/android-ndk-r23")
+    parser.add_argument("--remote-ndk-root", default=env_setting("ARMPORT_WORKER_NDK_ROOT"),
+                        help="default: ARMPORT_WORKER_NDK_ROOT")
+    parser.add_argument("--remote-sdk-root", default=env_setting("ARMPORT_WORKER_SDK_ROOT") or "",
+                        help="default: ARMPORT_WORKER_SDK_ROOT, else the builder's "
+                             "ANDROID_SDK_ROOT/ANDROID_HOME or /opt/android-sdk")
     parser.add_argument("--remote-report", type=Path)
     parser.add_argument("--genymotion-report", type=Path)
     parser.add_argument("--arm32-report", type=Path)
     args = parser.parse_args()
     if args.remote_host and args.remote_report:
         parser.error("--remote-host and --remote-report are mutually exclusive")
+    if args.remote_host and not args.remote_ndk_root:
+        parser.error("--remote-host needs --remote-ndk-root or ARMPORT_WORKER_NDK_ROOT")
 
     remote = None
     if args.remote_report:
@@ -37,6 +43,7 @@ def main() -> int:
             port=args.remote_port,
             identity_file=args.remote_identity_file,
             ndk_root=args.remote_ndk_root,
+            sdk_root=args.remote_sdk_root,
         )
     genymotion = (
         load_external_evidence(args.genymotion_report)

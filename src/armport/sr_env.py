@@ -271,7 +271,8 @@ def probe_remote_build_over_ssh(
     host: str,
     port: int,
     identity_file: Path | None,
-    ndk_root: str = "/workspace/android-ndk-r23",
+    ndk_root: str,
+    sdk_root: str = "",
     command_runner: CommandRunner = subprocess.run,
 ) -> dict[str, Any]:
     """Read the pinned remote toolchain inventory without changing remote state."""
@@ -281,7 +282,7 @@ def probe_remote_build_over_ssh(
     try:
         remote = RemoteBuilder(host, port, identity_file, connect_timeout=5)
         completed = remote.execute(
-            shlex.join(["sh", "-s", "--", ndk_root]),
+            shlex.join(["sh", "-s", "--", ndk_root, sdk_root]),
             runner=command_runner,
             input=_REMOTE_PROBE.encode("utf-8"),
             stdout=subprocess.PIPE,
@@ -642,6 +643,7 @@ def _arm32_gap(reason: str) -> dict[str, Any]:
 
 _REMOTE_PROBE = r'''set -eu
 probe_ndk=$1
+probe_sdk=${2:-}
 probe_tc=$probe_ndk/toolchains/llvm/prebuilt/linux-aarch64/bin
 
 first_line() {
@@ -652,8 +654,8 @@ first_line() {
 
 latest_tool() {
   probe_name=$1
-  for probe_root in /opt/android-sdk /workspace/android-sdk /root/Android/Sdk; do
-    if [ -d "$probe_root/build-tools" ]; then
+  for probe_root in "$probe_sdk" "${ANDROID_SDK_ROOT:-}" "${ANDROID_HOME:-}" /opt/android-sdk; do
+    if [ -n "$probe_root" ] && [ -d "$probe_root/build-tools" ]; then
       find "$probe_root/build-tools" -mindepth 2 -maxdepth 2 -type f -name "$probe_name" 2>/dev/null
     fi
   done | sort -V | tail -n 1
