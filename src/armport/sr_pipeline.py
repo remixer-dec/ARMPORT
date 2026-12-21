@@ -1305,16 +1305,10 @@ def _child_environment(pipeline: Pipeline) -> dict[str, str]:
     ) or pipeline.variables.get("PROGRESS")
     if progress_server:
         environment.setdefault("LOG_SERVER", str(progress_server))
-    # The container's root filesystem (/tmp) is small. Keep the default short:
-    # stages bind Unix sockets below it (108-byte path limit).
-    environment["TMPDIR"] = pipeline.environment.get("TMPDIR") or str(_default_temporary())
+    # Stages' process pools (forkserver) create and chmod Unix sockets below
+    # TMPDIR, which the host-shared /workspace mount rejects; /tmp hosts them.
+    environment["TMPDIR"] = pipeline.environment.get("TMPDIR") or "/tmp"
     return environment
-
-
-def _default_temporary() -> Path:
-    path = REPO_ROOT / "armport-workspace" / "tmp"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
 
 
 def _low_disk_reason(pipeline: Pipeline) -> str | None:
@@ -1342,6 +1336,8 @@ def _check_temporary_directory(path: Path) -> None:
         with tempfile.TemporaryDirectory(prefix="sr-ipc-", dir=path) as probe:
             with socket.socket(socket.AF_UNIX) as listener:
                 listener.bind(str(Path(probe) / "socket"))
+                # The forkserver also chmods its socket (EINVAL on host mounts).
+                os.chmod(Path(probe) / "socket", 0o600)
     except OSError as error:
         raise InputError(
             f"SR_PIPELINE: TMPDIR cannot host Unix sockets: {path}: {error}"

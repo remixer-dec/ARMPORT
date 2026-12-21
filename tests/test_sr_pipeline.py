@@ -574,6 +574,23 @@ class SrPipelineTests(unittest.TestCase):
             self.assertEqual(supervise(pipeline, progress=False), "failed")
         self.assertIn("TMPDIR cannot host Unix sockets", snapshot(pipeline)["stages"][0]["gate"]["detail"])
 
+    def test_pipeline_temporary_directory_preflight_chmods_the_socket(self) -> None:
+        # The host-shared /workspace mount binds sockets but rejects chmod,
+        # which the forkserver of every stage process pool needs.
+        import os
+
+        chmod = os.chmod
+
+        def rejecting(path, mode, *args, **kwargs):
+            if Path(path).name == "socket":
+                raise OSError(22, "Invalid argument")
+            return chmod(path, mode, *args, **kwargs)
+
+        pipeline = self.make_graph([stage("one")], environment={"TMPDIR": str(self.root)})
+        with patch("armport.sr_pipeline.os.chmod", side_effect=rejecting):
+            self.assertEqual(supervise(pipeline, progress=False), "failed")
+        self.assertIn("TMPDIR cannot host Unix sockets", snapshot(pipeline)["stages"][0]["gate"]["detail"])
+
     def default_floor(self, pipeline: Path) -> int:
         definition = json.loads((pipeline / "pipeline.json").read_text())
         del definition["min_free_gib"]

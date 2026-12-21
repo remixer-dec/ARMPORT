@@ -1,3 +1,8 @@
+# Pipeline TMPDIR must host forkserver sockets — 2026-12-21
+
+- `sr_pipeline` gives stages `/tmp` again when `pipeline.json` sets no `TMPDIR`. The `armport-workspace/tmp` default from e5d4c70 is on the host-shared `/workspace` mount, which binds Unix sockets but rejects `chmod` on them (EINVAL). Python 3.14's forkserver chmods its socket, so DMTest opt-construct `20261221-v2` failed in `load_library_functions` before emitting anything. The TMPDIR preflight now chmods its probe socket too, so such a directory fails at launch with `TMPDIR cannot host Unix sockets`. The three workspace pipelines no longer set `TMPDIR` to `armport-workspace/tmp`.
+- Tests: a TMPDIR whose sockets cannot be chmodded fails the preflight.
+
 # Cross-PC store pairs fault at the first store — 2026-12-21
 
 - `pair_cross_pc_transfers` puts store pairs at the first store's place, as load pairs already were. At the second store's place, a fault on the first word reported the second guest PC, after the crossed lines had run. DMTest opt-campaign-forward `20261221-v1` stopped at 1,036/5,333 with `differential_mismatch` in `UCylinderComponent::LineCheck`: `vstr s15, [r1, #0x1c]` with `r1 = 0` faulted on address 28 at `0x109aeb50` in the source but one PC later in the target. The second store's data register now must not be written between the two stores, and the second PC must keep another instruction. Since a hot region member usually holds only its transfer, few store pairs remain. A fault on only the second word (a pair at 4 mod 8 next to an unmapped page) still reports the first PC.
