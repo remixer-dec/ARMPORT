@@ -31,7 +31,8 @@ class ProgressReporterTests(unittest.TestCase):
             context.update(context_values)
             path.write_text(json.dumps(context))
             with patch.dict('os.environ', {'ARMPORT_PROGRESS_CONTEXT':str(path)}):
-                reporter = ProgressReporter(script_name='sr-c5', clock=lambda:12, opener=opener)
+                reporter = ProgressReporter(script_name='sr-c5', server='http://logger.invalid',
+                    clock=lambda:12, opener=opener)
                 self.assertTrue(reporter.report(event))
         return captured[-1]
 
@@ -158,23 +159,38 @@ class ProgressReporterTests(unittest.TestCase):
                                          "items_completed": 2, "items_total": 3})
         self.assertEqual(variant["stage"], "sr-c5r-link-kit")
 
-    def test_default_server_uses_remote_progress_host_first(self) -> None:
+    def _configured_calls(self, environment: dict[str, str], env_file: str | None) -> list[str]:
         calls: list[str] = []
 
         def opener(request, *, timeout):
             calls.append(request.full_url)
             return _Response()
 
-        with patch.dict("os.environ", {}, clear=True):
-            reporter = ProgressReporter(opener=opener)
-            self.assertTrue(reporter.report(stage="stage", phase="phase"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            if env_file is not None:
+                path.write_text(env_file)
+            with patch.dict("os.environ", environment, clear=True), patch(
+                "armport.progress_reporting._ENV_FILE", path
+            ):
+                reporter = ProgressReporter(opener=opener)
+                reporter.report(stage="stage", phase="phase")
+        return calls
 
+    def test_unconfigured_server_disables_reporting(self) -> None:
+        self.assertEqual(self._configured_calls({}, None), [])
+        self.assertEqual(self._configured_calls({}, "ARMPORT_TOKEN=x\n"), [])
+
+    def test_server_comes_from_environment_before_env_file(self) -> None:
         self.assertEqual(
-            calls,
-            [
-                "http://192.168.64.1:8765/health",
-                "http://192.168.64.1:8765/progress",
-            ],
+            self._configured_calls({}, "LOG_SERVER='http://file.invalid:8765/'\n"),
+            ["http://file.invalid:8765/health", "http://file.invalid:8765/progress"],
+        )
+        self.assertEqual(
+            self._configured_calls(
+                {"LOG_SERVER": "http://env.invalid"}, "LOG_SERVER=http://file.invalid\n"
+            ),
+            ["http://env.invalid/health", "http://env.invalid/progress"],
         )
 
     def test_transient_health_failure_is_retried_after_cooldown(self) -> None:

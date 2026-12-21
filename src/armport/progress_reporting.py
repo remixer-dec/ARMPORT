@@ -20,13 +20,12 @@ from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from .io import read_env_file
+
 
 _DEFAULT_TIMEOUT_SECONDS = 0.5
 _HEALTH_RETRY_SECONDS = 30.0
-_DEFAULT_LOG_SERVERS = (
-    "http://192.168.64.1:8765",
-    "http://host.docker.internal:8765",
-)
+_ENV_FILE = Path(".env")
 
 
 def _write_progress_snapshot(path: Path, value: Mapping[str, Any]) -> None:
@@ -242,12 +241,13 @@ def make_progress_payload(
 
 
 class ProgressReporter:
-    """Send progress to the configured/default log server best-effort.
+    """Send progress to the configured log server best-effort.
 
-    The first report performs one ``GET /health`` probe.  If that probe fails,
-    the sender tries the next default address, if any.  Failed probes and
-    requests are retried after a bounded cooldown so a transient logger outage
-    cannot freeze the remote bar for the rest of a long run.
+    The server is ``server``, else ``LOG_SERVER`` from the environment, else
+    ``LOG_SERVER`` from ``.env``; without one, reporting is off.  The first
+    report performs one ``GET /health`` probe.  Failed probes and requests are
+    retried after a bounded cooldown so a transient logger outage cannot freeze
+    the remote bar for the rest of a long run.
     """
 
     def __init__(
@@ -264,21 +264,10 @@ class ProgressReporter:
             raise ValueError("timeout_seconds must be positive")
         self.script_name = _text(script_name, default=_default_script_name())
         if server is None:
-            configured_server = os.environ.get("LOG_SERVER")
-            configured_servers = (
-                (configured_server,)
-                if configured_server and configured_server.strip()
-                else _DEFAULT_LOG_SERVERS
+            server = os.environ.get("LOG_SERVER") or read_env_file(_ENV_FILE).get(
+                "LOG_SERVER"
             )
-        else:
-            configured_servers = (server,)
-        self._server_candidates = tuple(
-            candidate
-            for candidate in (
-                self._normalize_server(value) for value in configured_servers
-            )
-            if candidate is not None
-        )
+        self._configured_server = self._normalize_server(server)
         self.server: str | None = None
         self.timeout_seconds = float(timeout_seconds)
         self.clock = clock
@@ -341,16 +330,15 @@ class ProgressReporter:
             return False
         self._last_health_check_at = now
         self._health_checked = True
-        if not self._server_candidates:
+        if self._configured_server is None:
             return False
-        for candidate in self._server_candidates:
-            self.server = candidate
-            try:
-                if self._request("/health", method="GET"):
-                    self._available = True
-                    return True
-            except Exception:
-                pass
+        self.server = self._configured_server
+        try:
+            if self._request("/health", method="GET"):
+                self._available = True
+                return True
+        except Exception:
+            pass
         self.server = None
         self._available = False
         return self._available

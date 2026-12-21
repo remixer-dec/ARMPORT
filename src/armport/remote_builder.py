@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from .errors import InputError
+from .io import read_env_file
 
 DEFAULT_TIMEOUT_SECONDS = 1800
 _ENVIRONMENT_FIELDS = {
@@ -35,12 +36,8 @@ class RemoteBuilder:
     def from_env(cls, *, host: str | None = None, port: int | None = None,
                  key: Path | None = None, error_code: str = "SR_REMOTE_BUILDER",
                  env_file: Path = Path(".env")) -> RemoteBuilder:
-        values: dict[str, str] = {}
-        if env_file.is_file():
-            for line in env_file.read_text().splitlines():
-                name, separator, value = line.strip().partition("=")
-                if separator and name in _ENVIRONMENT_FIELDS:
-                    values.setdefault(name, value.strip().strip("'\""))
+        values = {name: value for name, value in read_env_file(env_file).items()
+                  if name in _ENVIRONMENT_FIELDS}
 
         def setting(name: str, default: str = "") -> str:
             return os.environ.get(name) or values.get(name) or default

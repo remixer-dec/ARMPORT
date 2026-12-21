@@ -18,7 +18,7 @@ class WorkflowProgressTests(unittest.TestCase):
             if request.data:
                 events.append(json.loads(request.data))
             return Response()
-        reporter = ProgressReporter(opener=opener)
+        reporter = ProgressReporter(server='http://logger.invalid', opener=opener)
         with tempfile.TemporaryDirectory() as directory, patch.dict('os.environ', {}, clear=True):
             root = Path(directory)
             parent = WorkflowProgress(root/'parent.json', campaign='pipeline',
@@ -75,7 +75,7 @@ class WorkflowProgressTests(unittest.TestCase):
         def opener(request,**kwargs):
             if request.data:events.append(json.loads(request.data))
             return Response()
-        reporter=ProgressReporter(opener=opener)
+        reporter=ProgressReporter(server='http://logger.invalid',opener=opener)
         with tempfile.TemporaryDirectory() as directory, patch.dict('os.environ',{},clear=True):
             root=Path(directory)
             parent=WorkflowProgress(root/'parent.json',campaign='APK pipeline',
@@ -141,7 +141,7 @@ class WorkflowProgressTests(unittest.TestCase):
         def opener(request,**kwargs):
             if request.data:events.append(json.loads(request.data))
             return Response()
-        reporter=ProgressReporter(opener=opener)
+        reporter=ProgressReporter(server='http://logger.invalid',opener=opener)
         def build(folder,source,**kwargs):
             reporter.report(phase='source lowering',progress=40)
             if source=='second.cpp':raise RuntimeError('construction rejected')

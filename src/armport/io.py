@@ -29,6 +29,18 @@ def read_json(path: Path) -> dict[str, Any]:
     return value
 
 
+def read_env_file(path: Path) -> dict[str, str]:
+    """``NAME=value`` lines of a dotenv file; the first value of a name wins."""
+
+    values: dict[str, str] = {}
+    if path.is_file():
+        for line in path.read_text().splitlines():
+            name, separator, value = line.strip().partition("=")
+            if separator and name.isidentifier():
+                values.setdefault(name, value.strip().strip("'\""))
+    return values
+
+
 def write_json(path: Path, value: Any) -> None:
     _atomic_text(path, json.dumps(value, indent=2, sort_keys=True) + "\n")
 
