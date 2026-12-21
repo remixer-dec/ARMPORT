@@ -9,6 +9,7 @@ import mimetypes
 import os
 import re
 import socket
+import sys
 import threading
 import time
 from bisect import bisect_right
@@ -22,9 +23,10 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import urlopen
 
 from .contracts import PROJECT_SERVICE_SCHEMA_VERSION
-from .errors import InputError
+from .errors import InputError, ToolchainError
 from .opcode_families import arm_mnemonic_family
-from . import sr_pipeline
+from .verify import resolve_assembler
+from . import sr_pipeline, sr_runs_view
 from .io import read_json, read_jsonl, sha256_file, stable_digest, write_json
 from .project_jobs import (
     JOB_EVENTS_FILENAME,
@@ -156,7 +158,12 @@ def initialize_project_workspace(
     }
     if sysroot is not None:
         ndk_identity["sysroot"] = str(sysroot)
-    write_json(
+    def write_json_once(path: Path, value: dict[str, Any]) -> None:
+        # Defaults are written once; later edits survive a dashboard restart.
+        if not path.is_file():
+            write_json(path, value)
+
+    write_json_once(
         target_profile,
         {
             "schema_version": 1,
@@ -180,7 +187,7 @@ def initialize_project_workspace(
         },
     )
     default_config = resolved / "configs" / "local-rules.json"
-    write_json(
+    write_json_once(
         default_config,
         {
             "schema_version": 1,
@@ -277,6 +284,16 @@ def _discover_android_ndk_sysroot() -> Path | None:
     return None
 
 
+def _translation_toolchain() -> dict[str, Any]:
+    """Whether ``armport run`` can assemble here (the same lookup verify uses)."""
+
+    try:
+        resolve_assembler(None, target="aarch64-linux-android21", sysroot=None)
+    except ToolchainError as error:
+        return {"available": False, "reason": f"{error}. Rule translation jobs stop at the translate stage."}
+    return {"available": True, "reason": None}
+
+
 def _configured_runtime_roots() -> list[str]:
     value = os.environ.get("ARMPORT_ANDROID_RUNTIME_ROOTS", "")
     return [
@@ -345,6 +362,18 @@ class ProjectWorkspace:
         except InputError as error:
             raise ValueError(str(error)) from error
 
+    def sr_runs(self) -> dict[str, Any]:
+        return self._pipeline_view(sr_runs_view.pipeline_runs(self.pipelines_root))
+
+    def sr_run(self, ref: str, *, stage: str | None = None) -> dict[str, Any]:
+        return self._pipeline_view(sr_runs_view.run_detail(self.pipelines_root, ref, stage=stage))
+
+    def sr_run_result(self, ref: str, path: str) -> dict[str, Any]:
+        return self._pipeline_view(sr_runs_view.run_result(self.pipelines_root, ref, path))
+
+    def sr_opcodes(self, pipeline_id: str) -> dict[str, Any]:
+        return self._pipeline_view(sr_runs_view.opcode_coverage(self.pipelines_root, pipeline_id))
+
     def sr_pipeline_action(self, pipeline_id: str, action: str, body: dict[str, Any]) -> dict[str, Any]:
         """Start, stop, restart or approve; the same operations as ``sr_pipeline`` CLI."""
         directory = self._pipeline_directory(pipeline_id)
@@ -405,6 +434,7 @@ class ProjectWorkspace:
             "runs": runs,
             "source_of_truth": "workspace_artifacts",
             "persistent_service_database": False,
+            "translation_toolchain": _translation_toolchain(),
             "job_lifecycle": {
                 "enabled": self.jobs is not None,
                 "source_of_truth": "run_directory_artifacts",
@@ -1169,6 +1199,27 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/v1/sr-pipelines":
             self._json(workspace.sr_pipelines())
             return
+        if path == "/api/v1/sr-runs":
+            self._json(workspace.sr_runs())
+            return
+        if path == "/api/v1/sr-runs/detail":
+            ref = _query_text(query, "ref")
+            if not ref:
+                raise ValueError("ref query parameter is required")
+            self._json(workspace.sr_run(ref, stage=_query_text(query, "stage")))
+            return
+        if path == "/api/v1/sr-runs/result":
+            ref, result = _query_text(query, "ref"), _query_text(query, "path")
+            if not ref or not result:
+                raise ValueError("ref and path query parameters are required")
+            self._json(workspace.sr_run_result(ref, result))
+            return
+        if path == "/api/v1/sr-opcodes":
+            pipeline_id = _query_text(query, "pipeline")
+            if not pipeline_id:
+                raise ValueError("pipeline query parameter is required")
+            self._json(workspace.sr_opcodes(pipeline_id))
+            return
         parts = [unquote(item) for item in path.split("/") if item]
         if len(parts) == 4 and parts[:3] == ["api", "v1", "sr-pipelines"]:
             self._json(workspace.sr_pipeline(parts[3]))
@@ -1508,7 +1559,12 @@ def serve_dashboard(
     allow_remote: bool = False,
     pipelines: Path | None = None,
 ) -> None:
-    signing = initialize_project_workspace(workspace, download_test_keys=True)
+    try:
+        signing = initialize_project_workspace(workspace, download_test_keys=True)
+    except ValueError as error:
+        # Offline: serve without the AOSP development key; APK jobs need a custom one.
+        print(f"armport ui: {error}", file=sys.stderr, flush=True)
+        signing = initialize_project_workspace(workspace)
     server = create_project_server(
         workspace,
         host=host,

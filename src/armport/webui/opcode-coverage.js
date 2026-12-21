@@ -1,35 +1,24 @@
 "use strict";
 
-const runSelect = document.querySelector("#run-select");
+// SR opcode coverage: census exact PCs per instruction family against the
+// device-qualified form ledger of the selected pipeline (/api/v1/sr-opcodes).
+const pipelineSelect = document.querySelector("#pipeline-select");
 const filterInput = document.querySelector("#opcode-filter");
+const sortSelect = document.querySelector("#sort");
 const rowsElement = document.querySelector("#opcode-rows");
 const messageElement = document.querySelector("#message");
-const coverageFileInput = document.querySelector("#coverage-file");
-const opcodeCountElement = document.querySelector("#opcode-count");
-const instructionCountElement = document.querySelector("#instruction-count");
-const coveragePercentElement = document.querySelector("#coverage-percent");
-let allRows = [];
+const sourcesElement = document.querySelector("#sources");
+let report = null;
 
-// The catalog keeps common ARMv7 families visible even when a selected binary
-// does not contain them. Unusual or vendor-specific mnemonics are appended
-// from the run's decoded instruction records below.
-let ARM_OPCODE_CATALOG = [];
-let mnemonicFamily;
-const familyRulesReady = getJson("/opcode-families.json").then((rules) => {
-  ARM_OPCODE_CATALOG = rules.families;
-  mnemonicFamily = createArmMnemonicClassifier(rules);
-});
+const number = (value) => Number(value || 0).toLocaleString();
+const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (character) => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;",
+})[character]);
 
-function escapeHtml(value) {
-  return String(value).replace(/[&<>\"']/g, (character) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;",
-  })[character]);
-}
-
-function selectedRunId(runs) {
-  let saved = "";
-  try { saved = window.localStorage.getItem("armport.selectedRun") || ""; } catch (_) {}
-  return runs.some((run) => run.run_id === saved) ? saved : (runs[0]?.run_id || "");
+function percent(value) {
+  if (value === null || value === undefined) return "—";
+  // Round down so a family with one fallback PC never reads as 100%.
+  return value >= 100 || value === 0 ? `${value.toFixed(0)}%` : `${(Math.floor(value * 100) / 100).toFixed(2)}%`;
 }
 
 async function getJson(url) {
@@ -40,121 +29,84 @@ async function getJson(url) {
 }
 
 function renderRows() {
+  if (!report) return;
   const query = filterInput.value.trim().toLowerCase();
-  const rows = allRows.filter((row) => row.opcode.toLowerCase().includes(query));
+  const order = {
+    pcs: (a, b) => b.pcs - a.pcs || a.opcode.localeCompare(b.opcode),
+    coverage: (a, b) => (a.coverage_percent ?? 101) - (b.coverage_percent ?? 101) || b.pcs - a.pcs,
+    name: (a, b) => a.opcode.localeCompare(b.opcode),
+  }[sortSelect.value];
+  const rows = report.items.filter((row) => row.opcode.toLowerCase().includes(query)).sort(order);
   rowsElement.innerHTML = rows.length ? rows.map((row) => {
-    const percent = Number(row.coverage_percent || 0);
-    const notObserved = !row.instructions;
-    const complete = !notObserved && percent >= 100;
-    const partial = row.covered > 0 && !complete;
-    const status = notObserved ? "not-observed" : complete ? "covered" : partial ? "partial" : "uncovered";
-    return `<tr class="${status}"><td>${escapeHtml(row.opcode)}</td>`
-      + `<td>${row.instructions}</td><td>${row.covered}</td>`
-      + `<td><meter class="coverage-meter" min="0" max="100" value="${percent}">${percent.toFixed(0)}%</meter>${percent.toFixed(0)}%</td>`
-      + `<td><span class="status-pill">${status.replace("-", " ")}</span></td></tr>`;
-  }).join("") : '<tr><td class="opcode-empty" colspan="5">No opcodes match this filter.</td></tr>';
-  messageElement.textContent = `${rows.length} opcode${rows.length === 1 ? "" : "s"} shown`;
+    const share = row.coverage_percent;
+    // Waived PCs are accepted by rule (e.g. hle_native: svc runs as native code)
+    // and fallback PCs through qualified lookup; only PCs outside all three are a gap.
+    const gap = row.pcs - row.qualified_pcs - row.waived_pcs - row.held_out_pcs;
+    const state = share === null ? "not-in-census" : gap > 0 ? "uncovered" : share >= 100 ? "covered"
+      : row.waived_pcs > row.qualified_pcs ? "waived" : "partial";
+    const libraries = Object.entries(row.libraries).map(([name, pcs]) => `${name}: ${number(pcs)}`).join(" · ");
+    const reasons = Object.entries(row.waived_reasons || {}).map(([reason, pcs]) => `${reason} ${number(pcs)}`).join(", ");
+    return `<tr class="${state}" title="${escapeHtml(libraries || "not in the census")}">`
+      + `<td>${escapeHtml(row.opcode)}</td><td>${number(row.pcs)}</td><td>${number(row.forms)}</td>`
+      + `<td>${number(row.qualified_pcs)}</td><td>${number(row.waived_pcs)}${reasons ? `<small class="waived-reason">${escapeHtml(reasons)}</small>` : ""}</td><td>${number(row.held_out_pcs)}</td>`
+      + `<td><span class="coverage-track"><i data-width="${share ?? 0}"></i></span><b>${percent(share)}</b></td></tr>`;
+  }).join("") : '<tr><td class="opcode-empty" colspan="7">No families match this filter.</td></tr>';
+  // The CSP drops inline style attributes; set bar widths through the CSSOM.
+  for (const fill of rowsElement.querySelectorAll("i[data-width]")) fill.style.width = `${Math.min(100, Number(fill.dataset.width))}%`;
+  messageElement.textContent = `${rows.length} of ${report.items.length} families shown`;
 }
 
-function rowsWithCatalog(items) {
-  const observed = new Map((items || []).map((row) => [row.opcode, row]));
-  return [...new Set([...ARM_OPCODE_CATALOG, ...observed.keys()])]
-    .sort()
-    .map((opcode) => observed.get(opcode) || {
-      opcode, instructions: 0, covered: 0, verified: 0, translated: 0, coverage_percent: 0,
-    });
+function showSummary() {
+  const total = report.total_pcs;
+  document.querySelector("#family-count").textContent = number(report.items.length);
+  document.querySelector("#pc-count").textContent = number(total);
+  document.querySelector("#qualified").textContent = number(report.qualified_pcs);
+  document.querySelector("#qualified-share").textContent = total ? percent(100 * report.qualified_pcs / total) : "";
+  document.querySelector("#unqualified").textContent = `${number(report.waived_pcs)} · ${number(report.held_out_pcs)}`;
+  const census = report.census.map((item) => item.library).join(", ") || "none";
+  const ledgers = report.ledgers.map((item) => item.stage).join(", ") || "none yet";
+  sourcesElement.textContent = `Census: ${census} · device ledger: ${ledgers}`;
 }
 
-function showCoverage(items, totalInstructions, coveredInstructions) {
-  allRows = rowsWithCatalog(items);
-  opcodeCountElement.textContent = allRows.length;
-  instructionCountElement.textContent = `${coveredInstructions || 0} / ${totalInstructions || 0}`;
-  coveragePercentElement.textContent = `${totalInstructions ? (100 * coveredInstructions / totalInstructions).toFixed(1) : "0.0"}%`;
-  renderRows();
-}
-
-function aggregateRecords(records) {
-  const aggregate = new Map();
-  for (const record of records) {
-    const opcode = mnemonicFamily(record?.mnemonic);
-    if (!opcode) continue;
-    const row = aggregate.get(opcode) || { opcode, instructions: 0, covered: 0, verified: 0, translated: 0 };
-    row.instructions += 1;
-    if (record.status === "verified") row.verified += 1;
-    if (record.status === "translated") row.translated += 1;
-    row.covered = row.verified + row.translated;
-    row.coverage_percent = 100 * row.covered / row.instructions;
-    aggregate.set(opcode, row);
-  }
-  return [...aggregate.values()];
-}
-
-async function loadCoverage(runId) {
-  if (!runId) {
-    allRows = [];
-    rowsElement.innerHTML = '<tr><td class="opcode-empty" colspan="5">No runs are available yet.</td></tr>';
-    messageElement.textContent = "Upload an ARMv7 library from the dashboard to collect coverage.";
-    opcodeCountElement.textContent = "0";
-    instructionCountElement.textContent = "0";
-    coveragePercentElement.textContent = "0%";
-    return;
-  }
+async function loadCoverage(pipelineId) {
+  report = null;
+  rowsElement.innerHTML = "";
   messageElement.textContent = "Loading coverage…";
-  const report = await getJson(`/api/v1/runs/${encodeURIComponent(runId)}/opcode-coverage`);
-  showCoverage(report.items, report.total_instructions, report.covered_instructions);
-}
-
-async function loadLocalCoverage(file) {
   try {
-    await familyRulesReady;
-    const text = await file.text();
-    let records;
-    try {
-      const value = JSON.parse(text);
-      records = Array.isArray(value) ? value : value.items || [];
-    } catch (_) {
-      records = text.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+    report = await getJson(`/api/v1/sr-opcodes?pipeline=${encodeURIComponent(pipelineId)}`);
+    if (!report.census.length) {
+      messageElement.textContent = "This pipeline has no passed funnel stage yet, so there is no instruction census.";
+      return;
     }
-    const items = aggregateRecords(records);
-    const total = items.reduce((sum, row) => sum + row.instructions, 0);
-    const covered = items.reduce((sum, row) => sum + row.covered, 0);
-    showCoverage(items, total, covered);
-    messageElement.textContent = `${file.name} · ${allRows.length} opcodes listed`;
+    showSummary();
+    renderRows();
   } catch (error) {
-    messageElement.textContent = `Could not read ${file.name}: ${error.message}`;
+    messageElement.textContent = error.message;
   }
 }
 
 async function start() {
   try {
-    await familyRulesReady;
+    const { pipelines } = await getJson("/api/v1/sr-pipelines");
+    if (!pipelines.length) {
+      messageElement.textContent = "No SR pipelines under <workspace>/pipelines/.";
+      return;
+    }
+    let saved = "";
+    try { saved = window.localStorage.getItem("armport.opcodePipeline") || ""; } catch (_) {}
+    pipelineSelect.innerHTML = pipelines.map((item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.title || item.id)}</option>`).join("");
+    pipelineSelect.value = pipelines.some((item) => item.id === saved) ? saved
+      : (pipelines.find((item) => item.passed > 0) || pipelines[0]).id;
+    await loadCoverage(pipelineSelect.value);
   } catch (error) {
-    coverageFileInput.disabled = true;
-    runSelect.disabled = true;
-    messageElement.textContent = `Could not load opcode families: ${error.message}`;
-    return;
-  }
-  try {
-    const workspace = await getJson("/api/v1/workspace");
-    const runs = workspace.workspace?.runs || [];
-    runSelect.innerHTML = runs.map((run) => `<option value="${escapeHtml(run.run_id)}">${escapeHtml(run.relative_path || run.name || run.run_id)}</option>`).join("");
-    runSelect.value = selectedRunId(runs);
-    await loadCoverage(runSelect.value);
-  } catch (error) {
-    runSelect.innerHTML = '<option>Static file mode</option>';
-    runSelect.disabled = true;
-    showCoverage([], 0, 0);
-    messageElement.textContent = "Static server detected. Choose a translation-coverage.jsonl file above, or run `armport ui` for live coverage.";
+    messageElement.textContent = error.message;
   }
 }
 
-runSelect.addEventListener("change", () => {
-  try { window.localStorage.setItem("armport.selectedRun", runSelect.value); } catch (_) {}
-  loadCoverage(runSelect.value).catch((error) => { messageElement.textContent = error.message; });
+pipelineSelect.addEventListener("change", () => {
+  try { window.localStorage.setItem("armport.opcodePipeline", pipelineSelect.value); } catch (_) {}
+  loadCoverage(pipelineSelect.value);
 });
 filterInput.addEventListener("input", renderRows);
-coverageFileInput.addEventListener("change", () => {
-  const file = coverageFileInput.files?.[0];
-  if (file) loadLocalCoverage(file);
-});
+sortSelect.addEventListener("change", renderRows);
 start();

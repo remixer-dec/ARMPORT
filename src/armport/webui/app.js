@@ -57,8 +57,8 @@ createApp({
       { key: "eligibility", label: "eligibility" },
       { key: "analyze", label: "analyze" },
       { key: "layout", label: "layout" },
-      { key: "translate", label: "translate" },
-      { key: "verify", label: "verify" },
+      { key: "function_production", label: "translate" },
+      { key: "function_publication", label: "verify" },
       { key: "link", label: "link" },
       { key: "elf_audit", label: "ELF audit" },
       { key: "loader_validate", label: "load" },
@@ -78,6 +78,7 @@ createApp({
     const workspaceLayout = computed(() => workspace.value?.workspace_layout || {});
     const availableConfigs = computed(() => workspaceLayout.value.configs || []);
     const defaultSigning = computed(() => workspaceLayout.value.default_signing || { available: false, warning: "Default signing key has not been provisioned." });
+    const toolchain = computed(() => workspace.value?.translation_toolchain || { available: true });
     const selectedRun = computed(() => runs.value.find((item) => item.run_id === selectedRunId.value) || null);
     const stages = computed(() => runInputPath(selectedRun.value).toLowerCase().endsWith(".apk") ? apkStages : pipelineStages);
     const selectedProblem = computed(() => problems.value.find((item) => item.block_id === selectedProblemId.value) || null);
@@ -114,16 +115,18 @@ createApp({
         percent: verifiedTotal.value ? (100 * verifiedByEngine.value[name]) / verifiedTotal.value : 0,
       }));
     });
-    const completedStageSet = computed(() => new Set(selectedRun.value?.progress?.completed_stages || []));
+    // The CLI labels progress stages with their position ("scan [3/16]").
+    const stageKey = (value) => String(value || "").replace(/ \[\d+\/\d+\]$/, "");
+    const currentStage = computed(() => stageKey(selectedRun.value?.progress?.current_stage));
+    const completedStageSet = computed(() => new Set((selectedRun.value?.progress?.completed_stages || []).map(stageKey)));
     const completionPercent = computed(() => {
       if (effectiveStatus(selectedRun.value) === "linked" || selectedRun.value?.job?.status === "succeeded") return 100;
       const complete = stages.value.filter((stage) => completedStageSet.value.has(stage.key)).length;
-      const current = selectedRun.value?.progress?.current_stage ? 0.35 : 0;
+      const current = currentStage.value ? 0.35 : 0;
       return Math.min(99, 100 * (complete + current) / stages.value.length);
     });
     const currentStageLabel = computed(() => {
-      const current = selectedRun.value?.progress?.current_stage;
-      if (current) return `working: ${humanize(current)}`;
+      if (currentStage.value) return `working: ${humanize(currentStage.value)}`;
       if (selectedRun.value?.job?.status === "interrupted") return "interrupted — verified resume available when inputs still match";
       if (releaseReady.value) return "all release evidence passed";
       return humanize(effectiveStatus(selectedRun.value));
@@ -420,12 +423,18 @@ createApp({
       const input = run?.input ?? run?.job?.launch?.input;
       return typeof input === "string" ? input : String(input?.path || "");
     }
+    // A failed run stops after its last completed stage; mark the next one as the failure.
+    const failedStage = computed(() => {
+      if (effectiveStatus(selectedRun.value) !== "failed") return "";
+      if (currentStage.value) return currentStage.value;
+      return stages.value.find((stage) => !completedStageSet.value.has(stage.key))?.key || "";
+    });
     function stageClass(stage) {
-      const current = selectedRun.value?.progress?.current_stage;
-      return { seen: completedStageSet.value.has(stage) || current === stage, current: current === stage, failed: effectiveStatus(selectedRun.value) === "failed" && current === stage };
+      const current = currentStage.value;
+      return { seen: completedStageSet.value.has(stage) || current === stage, current: current === stage, failed: failedStage.value === stage };
     }
     function stageDuration(stage) {
-      const item = selectedRun.value?.stage_timings?.find((entry) => entry.stage === stage);
+      const item = selectedRun.value?.stage_timings?.find((entry) => stageKey(entry.stage) === stage);
       return item ? formatDuration(item.duration_ms) : "";
     }
 
@@ -468,7 +477,7 @@ createApp({
       selectedProblemId, selectedProblem, recentEvents, lastEventId,
       streamConnected, showLaunch, launchForm, inputFile, configFile,
       inputDragActive, configDragActive,
-      availableConfigs, defaultSigning, busy, error, notice, targetName,
+      availableConfigs, defaultSigning, toolchain, busy, error, notice, targetName,
       gateEntries, passedGateCount, releaseReady, methodMix, verifiedTotal,
       functionCounts, completionPercent, currentStageLabel, topProblemReason,
       engineNames, activeJob, selectFunction, selectProblem, startJob,

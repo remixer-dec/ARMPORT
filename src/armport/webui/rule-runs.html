@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="dark">
+    <title>ARMport Rule Translation</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <header class="site-header"></header>
+    <script src="/site-nav.js"></script>
+    <div id="app" v-cloak>
+        <div class="page-intro rule-intro">
+          <div>
+            <p class="eyebrow">Rule translation runs (armport run)</p>
+            <h1>Rule translation</h1>
+          </div>
+          <div class="header-actions">
+            <button class="quiet" @click="showLaunch = true">＋ Upload APK / SO</button>
+            <div v-if="runs.length" class="run-picker">
+              <label for="run">Run</label>
+              <select id="run" v-model="selectedRunId">
+                <option v-for="run in runs" :key="run.run_id" :value="run.run_id">
+                  {{ run.relative_path }} · {{ effectiveStatus(run) }}
+                </option>
+              </select>
+              <span class="live" :class="{ connected: streamConnected }"><i></i>{{ streamConnected ? 'live' : 'snapshot' }}</span>
+            </div>
+          </div>
+        </div>
+
+        <main v-if="selectedRun" class="shell">
+          <section class="run-identity panel">
+            <div>
+              <p class="kicker">{{ selectedRun.project_id }}</p>
+              <h2>{{ selectedRun.name }}</h2>
+              <p class="muted mono">{{ selectedRun.relative_path }}</p>
+              <p v-if="selectedRun.failure" class="job-diagnostic"><b>{{ selectedRun.failure.reason_code }}</b> · {{ selectedRun.failure.reason }}</p>
+              <p v-if="selectedRun.job?.diagnostics?.length" class="job-diagnostic">{{ selectedRun.job.diagnostics[selectedRun.job.diagnostics.length - 1] }}</p>
+            </div>
+            <div class="run-actions">
+              <button
+                v-if="selectedRun.job && activeJob"
+                class="danger"
+                :disabled="busy"
+                @click="cancelJob"
+              >Cancel job</button>
+              <button
+                v-else
+                class="primary"
+                :disabled="busy || !selectedRun.resume?.eligible"
+                :title="selectedRun.resume?.reason"
+                @click="resumeRun"
+              >Resume safely</button>
+              <div class="status-block">
+                <span class="status" :data-status="effectiveStatus(selectedRun)">{{ effectiveStatus(selectedRun) }}</span>
+                <strong>{{ targetName }}</strong>
+              </div>
+            </div>
+          </section>
+
+          <section class="progress-panel panel">
+            <div class="progress-copy">
+              <p class="kicker">Pipeline progress</p>
+              <strong>{{ completionPercent.toFixed(0) }}%</strong>
+              <span>{{ currentStageLabel }}</span>
+            </div>
+            <div class="progress-track"><i :style="{ width: completionPercent + '%' }"></i></div>
+            <div class="pipeline" aria-label="Pipeline stages">
+              <div v-for="(stage, index) in stages" :key="stage.key" class="stage" :class="stageClass(stage.key)">
+                <span>{{ String(index + 1).padStart(2, '0') }}</span>
+                <b>{{ stage.label }}</b>
+                <small>{{ stageDuration(stage.key) }}</small>
+              </div>
+            </div>
+          </section>
+
+          <section class="metric-grid">
+            <article class="panel metric"><span>Functions</span><strong>{{ functionCounts.verified }}</strong><small>verified of {{ functionCounts.total }}</small></article>
+            <article class="panel metric alert"><span>Problem blocks</span><strong>{{ problemsTotal }}</strong><small>{{ topProblemReason }}</small></article>
+            <article class="panel metric"><span>Release gates</span><strong>{{ passedGateCount }}/{{ gateEntries.length }}</strong><small>{{ releaseReady ? 'release ready' : 'evidence incomplete' }}</small></article>
+            <article class="panel metric"><span>Live cursor</span><strong>#{{ lastEventId }}</strong><small>{{ selectedRun.job?.attempt ? `attempt ${selectedRun.job.attempt}` : 'artifact replay' }}</small></article>
+          </section>
+
+          <section class="overview-grid">
+            <article class="panel method-card">
+              <div class="section-heading"><div><p class="kicker">Verified attribution</p><h3>Method mix</h3></div><span>{{ verifiedTotal }} instructions</span></div>
+              <div class="mix-bar" aria-label="Method mix"><i v-for="item in methodMix" :key="item.name" :class="'engine-' + item.name" :style="{ width: item.percent + '%' }"></i></div>
+              <div class="mix-list">
+                <div v-for="item in methodMix" :key="item.name"><span><i :class="'engine-' + item.name"></i>{{ item.name }}</span><b>{{ item.percent.toFixed(2) }}%</b><small>{{ item.count }}</small></div>
+              </div>
+            </article>
+
+            <article class="panel gates-card">
+              <div class="section-heading"><div><p class="kicker">Compatibility</p><h3>Release gates</h3></div><span>{{ passedGateCount }}/{{ gateEntries.length }} passed</span></div>
+              <div class="gate-grid">
+                <div v-for="gate in gateEntries" :key="gate[0]" :class="{ pass: gate[1] }"><i>{{ gate[1] ? '✓' : '!' }}</i><span>{{ humanize(gate[0]) }}</span></div>
+              </div>
+            </article>
+          </section>
+
+          <section class="problem-grid">
+            <article class="panel problem-queue">
+              <div class="section-heading sticky-heading"><div><p class="kicker">Fail-closed evidence</p><h3>Problematic code blocks</h3></div><span>{{ problemsTotal }} found</span></div>
+              <div class="filters problem-filters">
+                <input v-model="problemQuery" type="search" placeholder="Search reason, symbol, diagnostic">
+                <select v-model="problemReason"><option value="">Every reason</option><option v-for="entry in problemReasonEntries" :key="entry[0]" :value="entry[0]">{{ entry[0] }} · {{ entry[1] }}</option></select>
+              </div>
+              <div class="problem-list">
+                <button v-for="problem in problems" :key="problem.block_id" :class="['severity-' + problem.severity, { selected: selectedProblemId === problem.block_id }]" @click="selectProblem(problem)">
+                  <span class="problem-title"><b>{{ problem.symbol }}</b><small>{{ problem.kind }} · {{ offsetRange(problem) }}</small></span>
+                  <span class="reason-stack"><em v-for="code in problem.reason_codes.slice(0, 2)" :key="code">{{ code }}</em><small>{{ problem.instruction_count }} insn</small></span>
+                </button>
+                <p v-if="!problems.length" class="empty-inline">No unresolved code blocks match these filters.</p>
+              </div>
+            </article>
+
+            <article class="panel problem-detail">
+              <template v-if="selectedProblem">
+                <div class="section-heading"><div><p class="kicker">{{ selectedProblem.severity }} · {{ selectedProblem.kind }}</p><h3>{{ selectedProblem.symbol }}</h3></div><span>{{ offsetRange(selectedProblem) }}</span></div>
+                <div class="reason-chips"><span v-for="code in selectedProblem.reason_codes" :key="code">{{ code }}</span></div>
+                <ul class="diagnostics"><li v-for="message in selectedProblem.diagnostics" :key="message">{{ message }}</li></ul>
+                <div v-if="selectedProblem.attempts?.length" class="attempts">
+                  <div v-for="attempt in selectedProblem.attempts" :key="attempt.attempt_id"><b>{{ attempt.engine }}</b><span>{{ attempt.status }}</span><small>{{ attempt.region_id }} · {{ attempt.duration_ms || 0 }} ms</small></div>
+                </div>
+                <div class="mini-code">
+                  <div v-for="insn in selectedProblem.instructions" :key="insn.offset"><code>{{ hex(insn.offset) }}</code><b>{{ insn.mnemonic }}</b><span>{{ operandText(insn) }}</span></div>
+                </div>
+              </template>
+              <div v-else class="empty-state"><span>!</span><p>Select a problem block to inspect its decline reasons, attempts, and exact source span.</p></div>
+            </article>
+          </section>
+
+          <section class="work-grid">
+            <article class="panel functions-card">
+              <div class="section-heading sticky-heading"><div><p class="kicker">Source map</p><h3>Functions</h3></div><span>{{ functionsTotal }} found</span></div>
+              <div class="filters function-filters">
+                <input v-model="functionQuery" type="search" placeholder="Filter symbol or ID">
+                <select v-model="functionStatus"><option value="">Any status</option><option value="verified">Verified</option><option value="translation_failed">Failed</option><option value="unsupported">Unsupported</option><option value="not_attempted">Not attempted</option></select>
+                <select v-model="functionEngine"><option value="">Any engine</option><option v-for="engine in engineNames" :key="engine" :value="engine">{{ engine }}</option></select>
+              </div>
+              <div class="function-list">
+                <button v-for="fn in functions" :key="fn.function_id" :class="{ selected: selectedFunctionId === fn.function_id, problematic: fn.problem_count }" @click="selectFunction(fn.function_id)">
+                  <span class="fn-main"><b>{{ fn.symbol }}</b><small>{{ fn.lane || 'unclassified' }}<template v-if="fn.top_reason"> · {{ fn.top_reason }}</template></small></span>
+                  <span class="fn-meta"><i>{{ fn.instructions }} insn</i><em>{{ fn.status }}</em></span>
+                </button>
+              </div>
+            </article>
+
+            <article class="panel detail-card">
+              <template v-if="functionDetail">
+                <div class="section-heading"><div><p class="kicker">Selected function</p><h3>{{ functionDetail.packet.symbol }}</h3></div><span>{{ functionDetail.packet.source_isa }}</span></div>
+                <dl class="facts"><div><dt>Status</dt><dd>{{ functionDetail.manifest?.status || 'not attempted' }}</dd></div><div><dt>Instructions</dt><dd>{{ functionDetail.packet.instructions?.length || 0 }}</dd></div><div><dt>Calls</dt><dd>{{ functionDetail.packet.calls?.length || 0 }}</dd></div><div><dt>Problems</dt><dd>{{ functionDetail.problems?.length || 0 }}</dd></div></dl>
+                <div v-if="functionDetail.problems?.length" class="inline-warning"><b>{{ functionDetail.problems[0].reason_codes.join(' · ') }}</b><span>{{ functionDetail.problems[0].diagnostics[0] || 'Translation remains unresolved.' }}</span></div>
+                <div class="code-list">
+                  <div v-for="insn in functionDetail.packet.instructions" :key="insn.offset" :class="instructionClass(insn)"><i></i><code>{{ hex(insn.offset) }}</code><b>{{ insn.mnemonic }}</b><span>{{ operandText(insn) }}</span><em>{{ insn.coverage?.engine || insn.coverage?.status || 'uncovered' }}</em></div>
+                </div>
+              </template>
+              <div v-else class="empty-state"><span>↳</span><p>Select a function to inspect source instructions, route attribution, and problem markers.</p></div>
+            </article>
+          </section>
+
+          <section class="lower-grid">
+            <article class="panel dependency-card">
+              <div class="section-heading"><div><p class="kicker">ARMv7 → AArch64</p><h3>Dependencies</h3></div><span>{{ dependencies.length }} targets</span></div>
+              <div v-if="dependencies.length" class="dependency-list"><div v-for="dep in dependencies" :key="dep.target_dependency || dep.source_dependency"><span><b>{{ dep.source_dependency || 'transitive' }}</b><i>→</i><b>{{ dep.target_dependency || 'unresolved' }}</b></span><em :class="{ resolved: dep.status === 'resolved' }">{{ dep.status }}</em></div></div>
+              <p v-else class="muted">No target profile or dependency graph was recorded.</p>
+            </article>
+            <article class="panel events-card">
+              <div class="section-heading"><div><p class="kicker">Append-only</p><h3>Recent events</h3></div><span>cursor {{ lastEventId }}</span></div>
+              <div class="event-list"><div v-for="event in recentEvents" :key="event.event_id"><b>#{{ event.event_id }}</b><span>{{ event.stage ? `${humanize(event.type)} · ${humanize(event.stage)}` : humanize(event.type) }}</span><small>{{ event.session_id || event.job_id || '' }}</small></div><p v-if="!recentEvents.length" class="muted">No events recorded.</p></div>
+            </article>
+            <article class="panel artifacts-card">
+              <div class="section-heading"><div><p class="kicker">Evidence</p><h3>Artifacts</h3></div><span>{{ artifacts.length }} safe files</span></div>
+              <div class="artifact-list"><a v-for="artifact in artifacts" :key="artifact.name" :href="artifact.download"><span>{{ humanize(artifact.name) }}</span><small>{{ formatBytes(artifact.size_bytes) }}</small></a></div>
+            </article>
+          </section>
+        </main>
+
+        <main v-else class="welcome panel"><p class="eyebrow">Rule translation (armport run)</p><h2>No rule translation runs in this workspace.</h2><p class="muted">This page shows runs of the rule-based translator. SR pipeline runs are on the <a href="/">SR runs</a> page.</p><p v-if="!toolchain.available" class="muted">{{ toolchain.reason }}</p><button class="primary" @click="showLaunch = true">Upload APK or SO</button></main>
+
+        <div v-if="showLaunch" class="modal-backdrop" @click.self="showLaunch = false">
+          <form class="panel launch-card" @submit.prevent="startJob">
+            <div class="section-heading"><div><p class="kicker">Managed pipeline</p><h3>Upload APK or SO</h3></div><button type="button" class="icon-button" @click="showLaunch = false">×</button></div>
+            <p class="muted">Files are stored under the managed input and config directories. ARMport chooses a fresh run directory automatically.</p>
+            <label class="upload-field" :class="{ dragging: inputDragActive }" @dragenter.prevent="inputDragActive = true" @dragover.prevent="inputDragActive = true" @dragleave.prevent="inputDragActive = false" @drop.prevent.stop="dropInputFile"><span>Android input</span><input type="file" accept=".apk,.so,application/vnd.android.package-archive,application/octet-stream" @change="chooseInputFile"><b>{{ inputFile?.name || 'Drop an .apk or ARMv7 .so here, or click to browse' }}</b><small v-if="inputFile">{{ formatBytes(inputFile.size) }}</small></label>
+            <label v-if="availableConfigs.length" class="select-field"><span>Release configuration</span><select v-model="launchForm.config"><option value="">Choose a saved config</option><option v-for="path in availableConfigs" :key="path" :value="path">{{ path.split('/').pop() }}</option></select></label>
+            <label class="upload-field secondary" :class="{ dragging: configDragActive }" @dragenter.prevent="configDragActive = true" @dragover.prevent="configDragActive = true" @dragleave.prevent="configDragActive = false" @drop.prevent.stop="dropConfigFile"><span>{{ availableConfigs.length ? 'Or upload another config' : 'Release configuration' }}</span><input type="file" accept=".json,application/json" @change="chooseConfigFile"><b>{{ configFile?.name || 'Drop a release .json here, or click to browse' }}</b></label>
+            <div v-if="!toolchain.available" class="signing-note"><i>!</i><div><b>Translation cannot finish on this machine</b><small>{{ toolchain.reason }}</small></div></div>
+            <div class="signing-note" :class="{ available: defaultSigning.available }"><i>{{ defaultSigning.available ? '✓' : '!' }}</i><div><b>{{ defaultSigning.available ? 'AOSP testkey ready' : 'Default signing key unavailable' }}</b><small>{{ defaultSigning.warning || 'A custom signing identity can be set in the release config.' }}</small></div></div>
+            <div class="managed-paths"><span>inputs/</span><span>configs/</span><span>runs/</span><span>keys/</span></div>
+            <div class="modal-actions"><button type="button" class="quiet" @click="showLaunch = false">Close</button><button class="primary" type="submit" :disabled="busy || !toolchain.available || !inputFile || (!launchForm.config && !configFile)">{{ busy ? 'Uploading…' : 'Start pipeline' }}</button></div>
+          </form>
+        </div>
+      <div v-if="notice" class="notice-banner">{{ notice }}</div>
+      <div v-if="error" class="error-banner" role="alert">{{ error }}</div>
+    </div>
+    <script src="/vendor/vue.global.prod.js"></script>
+    <script src="/ui-core.js"></script>
+    <script src="/app.js"></script>
+  </body>
+</html>

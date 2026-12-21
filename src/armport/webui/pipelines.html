@@ -9,19 +9,14 @@
     <link rel="stylesheet" href="/pipelines.css">
   </head>
   <body class="pipeline-page">
+    <header class="site-header" data-live></header>
+    <script src="/site-nav.js"></script>
+    <div class="page-intro">
+      <p class="eyebrow">Static recompilation stages</p>
+      <h1>SR pipelines</h1>
+      <p class="muted">Passed gates advance automatically. The first failed gate stops the pipeline; restart re-runs a stage and everything after it in new run versions.</p>
+    </div>
     <main class="pipeline-shell">
-      <header class="pipeline-header">
-        <div>
-          <p class="eyebrow">Static recompilation stages</p>
-          <h1>SR pipelines</h1>
-          <p class="muted">Passed gates advance automatically. The first failed gate stops the pipeline; restart re-runs a stage and everything after it in new run versions.</p>
-        </div>
-        <div class="pipeline-nav">
-          <span id="live" class="live"><i></i><span>polling</span></span>
-          <a class="quiet header-link" href="/opcode-coverage.html">Opcode coverage</a>
-          <a class="quiet header-link" href="/">Dashboard</a>
-        </div>
-      </header>
       <div id="message" class="pipeline-message" role="status" aria-live="polite"></div>
       <div id="pipelines" class="pipeline-list"><div class="panel pipeline-empty">Loading pipelines…</div></div>
     </main>

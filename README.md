@@ -117,8 +117,19 @@ Single stages are also available as `armport sr ...` subcommands (`funnel`,
 armport ui
 ```
 
-Shows runs, functions, problems, live events, pipeline status, and opcode
-coverage, with safe pipeline controls.
+Pages, all under one header:
+
+- **SR runs** (`/`): every pipeline stage with its attempts and the runs in the
+  pipeline's runs root, each run's gate decision, result summaries drawn as
+  figures, and log tails.
+- **Pipelines**: stage status with start, stop, restart and approve controls.
+- **Opcode coverage**: census exact PCs per instruction family against the
+  device-qualified, waived and fallback PCs of the pipeline's form ledger.
+- **Rule translation**: `armport run` jobs, their functions, problems and
+  events. Jobs need Android Clang (`ARMPORT_CLANG`); the page says when it is
+  missing.
+
+Pipelines are read from `WORKSPACE/pipelines` unless `--pipelines DIR` is given.
 
 ## Rule and model translation
 

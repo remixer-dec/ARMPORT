@@ -9,48 +9,49 @@
     <link rel="stylesheet" href="/opcode-coverage.css">
   </head>
   <body class="opcode-page">
+    <header class="site-header"></header>
+    <script src="/site-nav.js"></script>
+    <div class="page-intro">
+      <p class="eyebrow">ARMv7 source instructions</p>
+      <h1>Opcode coverage</h1>
+      <p class="muted">Every instruction family in the pipeline's libraries (SR census, exact PCs) against the PCs the ARM32 device qualified. Waived PCs are accepted by rule (the reason is listed); fallback PCs run through qualified fallback lookup.</p>
+    </div>
     <main class="opcode-shell">
-      <header class="opcode-header">
-        <div>
-          <p class="eyebrow">ARMv7 source instructions</p>
-          <h1>Opcode coverage</h1>
-          <p class="muted">Green means every observed instance of the opcode has translated coverage.</p>
-        </div>
-        <div class="opcode-nav">
-          <label for="run-select">Run</label>
-          <select id="run-select" aria-label="Select run"></select>
-          <a class="quiet header-link" href="/pipelines.html">SR pipelines</a>
-          <a class="quiet header-link" href="/">Dashboard</a>
-        </div>
-      </header>
-
+      <label class="opcode-pipeline">Pipeline <select id="pipeline-select" aria-label="Select pipeline"></select></label>
       <section class="opcode-summary panel" aria-live="polite">
-        <div><span>Opcodes listed</span><strong id="opcode-count">—</strong></div>
-        <div><span>Covered instructions</span><strong id="instruction-count">—</strong></div>
-        <div><span>Overall coverage</span><strong id="coverage-percent">—</strong></div>
+        <div><span>Instruction families</span><strong id="family-count">—</strong></div>
+        <div><span>Exact PCs in the libraries</span><strong id="pc-count">—</strong></div>
+        <div><span>Device-qualified</span><strong id="qualified">—</strong><small id="qualified-share"></small></div>
+        <div><span>Waived · fallback lookup</span><strong id="unqualified">—</strong></div>
       </section>
 
       <section class="panel opcode-card">
         <div class="opcode-toolbar">
           <div>
-            <p class="kicker">Instruction families</p>
-            <h2>ARM opcode inventory</h2>
+            <p class="kicker">By instruction family</p>
+            <h2>Device qualification</h2>
+            <p id="sources" class="opcode-sources muted"></p>
           </div>
-          <input id="opcode-filter" type="search" placeholder="Filter opcodes" aria-label="Filter opcodes">
+          <div class="opcode-controls">
+            <select id="sort" aria-label="Sort">
+              <option value="pcs">Most PCs first</option>
+              <option value="coverage">Lowest coverage first</option>
+              <option value="name">Name</option>
+            </select>
+            <input id="opcode-filter" type="search" placeholder="Filter families" aria-label="Filter families">
+          </div>
         </div>
-        <label class="coverage-file">Static coverage file <input id="coverage-file" type="file" accept=".jsonl,.json,application/json"></label>
         <div id="message" class="opcode-message">Loading coverage…</div>
         <div class="opcode-table-wrap">
           <table>
             <thead>
-              <tr><th>Opcode</th><th>Instances</th><th>Covered</th><th>Coverage</th><th>Status</th></tr>
+              <tr><th>Family</th><th>Exact PCs</th><th>Forms</th><th>Qualified</th><th>Waived</th><th>Fallback</th><th>Coverage</th></tr>
             </thead>
             <tbody id="opcode-rows"></tbody>
           </table>
         </div>
       </section>
     </main>
-    <script src="/opcode-families.js"></script>
     <script src="/opcode-coverage.js"></script>
   </body>
 </html>

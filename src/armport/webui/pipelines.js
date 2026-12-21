@@ -146,7 +146,9 @@
                                        stage.description ? el("p", { class: "stage-about", text: stage.description }) : null]),
       el("td", {}, [el("span", { class: "status", "data-status": stage.status, text: stage.status }),
                     stage.adopted ? el("span", { class: "adopted", text: stage.timing_source_run ? "reused" : "adopted" }) : null]),
-      el("td", { class: "run", text: stage.run || "—" }),
+      el("td", { class: "run" }, stage.run
+        ? el("a", { href: `/#${new URLSearchParams({ p: pipeline.id, s: stage.id })}`, title: "Show this run's results and logs", text: stage.run })
+        : "—"),
       el("td", { class: "time", text: stage.attempts ? String(stage.attempts) : "—" }),
       resultCell,
       el("td", { class: "time" }, timeCell(stage)),
@@ -208,8 +210,9 @@
       ]),
       el("div", { class: "pipeline-progress" }, [
         el("div", { class: current ? "progress-track live" : "progress-track" }, [bar(percent)]),
-        el("small", { text: `${pipeline.passed}/${pipeline.total} stages passed`
-          + (pipeline.skipped ? ` (${pipeline.skipped} skipped)` : "")
+        // The pipeline's "passed" count includes skipped stages.
+        el("small", { text: `${pipeline.passed - (pipeline.skipped || 0)} passed`
+          + (pipeline.skipped ? ` + ${pipeline.skipped} skipped` : "") + ` of ${pipeline.total} stages`
           + (pipeline.blocked ? ` · ${pipeline.blocked} blocked` : "") + ` · ${percent.toFixed(1)}%` }),
       ]),
       el("div", { class: "stage-rail" }, pipeline.stages.map((stage) =>
