@@ -4,7 +4,8 @@
 (() => {
   const header = document.querySelector("header.site-header");
   const pages = [["/", "SR runs"], ["/pipelines.html", "Pipelines"],
-    ["/opcode-coverage.html", "Opcode coverage"], ["/rule-runs.html", "Rule translation"]];
+    ["/opcode-coverage.html", "Opcode coverage"], ["/rule-runs.html", "Rule translation"],
+    ["/new-pipeline.html", "New pipeline"]];
   const here = location.pathname === "/index.html" ? "/" : location.pathname;
   const brand = document.createElement("a");
   brand.className = "site-brand";

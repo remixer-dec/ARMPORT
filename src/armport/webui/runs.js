@@ -360,7 +360,7 @@
       documentRuns = await getJson("/api/v1/sr-runs");
       const pipelines = documentRuns.pipelines;
       if (!pipelines.length) {
-        runElement.replaceChildren(el("div", { class: "panel runs-empty", text: "No SR pipelines under <workspace>/pipelines/." }));
+        runElement.replaceChildren(el("div", { class: "panel runs-empty" }, ["No SR pipelines yet. ", el("a", { href: "/new-pipeline.html", text: "Create one from an APK" }), "."]));
         return;
       }
       if (!pipelines.some((item) => item.id === selection.pipeline)) {

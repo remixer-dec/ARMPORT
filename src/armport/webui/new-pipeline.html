@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="dark">
+    <title>ARMport New SR Pipeline</title>
+    <link rel="stylesheet" href="/styles.css">
+    <link rel="stylesheet" href="/new-pipeline.css">
+  </head>
+  <body>
+    <header class="site-header"></header>
+    <script src="/site-nav.js"></script>
+    <div class="page-intro">
+      <p class="eyebrow">Static recompilation</p>
+      <h1>New SR pipeline</h1>
+      <p class="muted">Pick an APK, choose its ARMv7 libraries and review the proposed product layout, device and stage settings. Creating writes the project inputs, a product profile and <code>pipelines/&lt;id&gt;/pipeline.json</code>; nothing existing is overwritten.</p>
+    </div>
+    <main class="new-shell">
+      <section class="panel new-step" id="step-apk">
+        <h2><span>1</span>Source APK</h2>
+        <div class="new-row">
+          <label class="new-field grow"><span>APK in the workspace</span>
+            <input id="apk" list="apk-list" placeholder="projects/NAME/inputs/source.apk or an absolute path">
+            <datalist id="apk-list"></datalist>
+          </label>
+          <label class="new-field"><span>or upload</span><input id="apk-upload" type="file" accept=".apk"></label>
+          <button id="inspect" class="primary">Inspect</button>
+        </div>
+        <p id="apk-note" class="muted"></p>
+      </section>
+      <div id="steps" hidden>
+        <section class="panel new-step">
+          <h2><span>2</span>Libraries to translate</h2>
+          <table class="new-table" id="libraries"></table>
+          <ul id="warnings" class="new-warnings"></ul>
+        </section>
+        <section class="panel new-step">
+          <h2><span>3</span>Names</h2>
+          <div class="new-grid">
+            <label class="new-field"><span>Project</span><input id="project"></label>
+            <label class="new-field"><span>Pipeline id</span><input id="pipeline"></label>
+            <label class="new-field grow"><span>Title</span><input id="title"></label>
+          </div>
+          <p id="names-note" class="muted"></p>
+        </section>
+        <section class="panel new-step">
+          <h2><span>4</span>Product layout</h2>
+          <p class="muted">Each library gets a fixed guest image base in the 0x10000000–0x18000000 region; the support image follows them. Every other library must link directly to the runtime owner.</p>
+          <table class="new-table" id="layout"></table>
+          <div class="new-grid">
+            <label class="new-field"><span>Runtime owner</span><select id="runtime"></select></label>
+            <label class="new-field"><span>Qualification runner</span><select id="runner"></select></label>
+            <label class="new-field"><span>Support image base</span><input id="support-base" class="mono"></label>
+            <label class="new-check"><input id="mod-support" type="checkbox"> Mod support (export translated entries for mods)</label>
+          </div>
+        </section>
+        <section class="panel new-step">
+          <h2><span>5</span>Device and stages</h2>
+          <div class="new-grid">
+            <label class="new-field grow"><span>Device worker endpoint</span><input id="endpoint" class="mono" placeholder="http://HOST:49321"></label>
+            <label class="new-check"><input id="canaries" type="checkbox"> Instruction canaries before each A5–A8 campaign</label>
+          </div>
+          <div id="groups" class="new-groups"></div>
+        </section>
+        <section class="panel new-step">
+          <h2><span>6</span>Guest optimizations</h2>
+          <p class="muted">Pre-selected: the <code>sr-product</code> graph defaults. Options that limit or break mods, or need a pre-ARMv8.4 CPU, say so.</p>
+          <div id="optimizations" class="new-options"></div>
+        </section>
+        <section class="panel new-step new-create">
+          <h2><span>7</span>Create</h2>
+          <label class="new-check"><input id="start" type="checkbox"> Start the pipeline right away</label>
+          <button id="create" class="primary">Create pipeline</button>
+          <p id="result" class="muted"></p>
+        </section>
+      </div>
+    </main>
+    <div id="message" class="error-banner" role="alert" hidden></div>
+    <script src="/new-pipeline.js"></script>
+  </body>
+</html>

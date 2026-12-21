@@ -232,7 +232,7 @@
       // Rebuilt rows restart their animations; a negative delay resumes the shared cycle.
       list.style.setProperty("--phase", `-${Math.round(performance.now() % CYCLE_MS)}ms`);
       list.replaceChildren(...(pipelines.length ? pipelines.map(renderPipeline)
-        : [el("div", { class: "panel pipeline-empty", text: "No pipelines under <workspace>/pipelines/." })]));
+        : [el("div", { class: "panel pipeline-empty" }, ["No pipelines yet. ", el("a", { href: "/new-pipeline.html", text: "Create one from an APK" }), "."])]));
       live.classList.add("connected");
       live.lastElementChild.textContent = `updated ${new Date().toLocaleTimeString()}`;
     } catch (reason) {

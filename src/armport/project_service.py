@@ -26,7 +26,7 @@ from .contracts import PROJECT_SERVICE_SCHEMA_VERSION
 from .errors import InputError, ToolchainError
 from .opcode_families import arm_mnemonic_family
 from .verify import resolve_assembler
-from . import sr_pipeline, sr_runs_view
+from . import sr_pipeline, sr_pipeline_create, sr_runs_view
 from .io import read_json, read_jsonl, sha256_file, stable_digest, write_json
 from .project_jobs import (
     JOB_EVENTS_FILENAME,
@@ -1152,6 +1152,9 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
                     )
                 self._json(job, status=HTTPStatus.ACCEPTED)
                 return
+            if parsed.path.startswith("/api/v1/sr-new/"):
+                self._sr_new(parsed.path.rsplit("/", 1)[-1], body)
+                return
             parts = [unquote(item) for item in parsed.path.split("/") if item]
             if len(parts) == 5 and parts[:3] == ["api", "v1", "sr-pipelines"]:
                 try:
@@ -1188,6 +1191,33 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
         except (OSError, ValueError, json.JSONDecodeError) as error:
             self._json_error(HTTPStatus.BAD_REQUEST, str(error))
 
+    def _sr_new(self, action: str, body: dict[str, Any]) -> None:
+        """New SR pipeline: inspect an APK, re-propose a selection, create."""
+        root = self.server.workspace.pipelines_root
+        apk = body.get("apk")
+        if isinstance(apk, str) and not Path(apk).is_absolute() and (self.server.workspace.root / apk).is_file():
+            body = {**body, "apk": str((self.server.workspace.root / apk).resolve())}  # An upload.
+        try:
+            if action == "inspect":
+                result = sr_pipeline_create.inspect_apk(root, _body_text(body, "apk"))
+            elif action == "propose":
+                libraries, selected = body.get("libraries"), body.get("selected")
+                if not isinstance(libraries, list) or not isinstance(selected, list):
+                    raise ValueError("libraries and selected must be lists")
+                result = sr_pipeline_create.propose(libraries, selected, project=_body_text(body, "project"))
+            elif action == "create":
+                proposal = body.get("proposal")
+                if not isinstance(proposal, dict):
+                    raise ValueError("proposal must be an object")
+                result = sr_pipeline_create.create_pipeline(
+                    root, _body_text(body, "apk"), proposal, start=body.get("start") is True)
+            else:
+                raise KeyError(action)
+        except InputError as error:
+            self._json_error(HTTPStatus.CONFLICT, str(error))
+            return
+        self._json(self.server.workspace._pipeline_view(result))
+
     def _get_api(self, path: str, query: dict[str, list[str]]) -> None:
         workspace = self.server.workspace
         if path == "/api/v1/workspace":
@@ -1198,6 +1228,10 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/v1/sr-pipelines":
             self._json(workspace.sr_pipelines())
+            return
+        if path == "/api/v1/sr-new/options":
+            self._json(workspace._pipeline_view(
+                sr_pipeline_create.options(workspace.pipelines_root, workspace.root / "inputs")))
             return
         if path == "/api/v1/sr-runs":
             self._json(workspace.sr_runs())

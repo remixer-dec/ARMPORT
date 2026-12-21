@@ -4,6 +4,8 @@
 .runs-field { display: grid; gap: 5px; }
 .runs-field span { color: var(--muted); font-size: .62rem; text-transform: uppercase; letter-spacing: .12em; font-weight: 700; }
 .runs-side select, .runs-side input { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #0b1017; color: var(--ink); }
+.runs-new { justify-self: start; padding: 6px 10px; border: 1px solid rgba(72, 215, 207, .32); border-radius: 8px; background: rgba(72, 215, 207, .1); color: #baf8f2; font-size: .72rem; text-decoration: none; }
+.runs-new:hover { background: rgba(72, 215, 207, .18); }
 .runs-summary { margin: 0; font-size: .68rem; line-height: 1.45; }
 .runs-stages { display: grid; gap: 2px; }
 .runs-stage-head { width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 5px 6px; border: 0; border-radius: 8px; background: transparent; cursor: pointer; text-align: left; }
