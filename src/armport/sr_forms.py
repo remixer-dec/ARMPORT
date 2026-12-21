@@ -144,12 +144,8 @@ class _FormAggregate:
     ownership_pc_counts: collections.Counter[str] = field(
         default_factory=collections.Counter
     )
-    dynarmic_opcodes: set[str] = field(default_factory=set)
-    dynarmic_statuses: collections.Counter[str] = field(
-        default_factory=collections.Counter
-    )
 
-    def as_record(self, *, ir_joined: bool) -> dict[str, Any]:
+    def as_record(self) -> dict[str, Any]:
         record: dict[str, Any] = {
             "schema_version": SR_CENSUS_SCHEMA_VERSION,
             "form_key": self.form_key,
@@ -160,12 +156,6 @@ class _FormAggregate:
                 for key in sorted(self.ownership_pc_counts)
             },
         }
-        if ir_joined:
-            record["dynarmic_opcodes"] = sorted(self.dynarmic_opcodes)
-            record["dynarmic_records"] = {
-                key: self.dynarmic_statuses[key]
-                for key in sorted(self.dynarmic_statuses)
-            }
         return record
 
 
@@ -177,7 +167,6 @@ def run_sr_form_census(
     output_dir: Path,
     structural_scope: Path | None = None,
     executable_ownership: Path | None = None,
-    ir_census: Path | None = None,
     expected_packet_pcs: int | None = None,
     expected_structural_pcs: int | None = None,
     expected_base_instances: int | None = None,
@@ -195,7 +184,6 @@ def run_sr_form_census(
         if executable_ownership is not None
         else None
     )
-    ir_census = ir_census.resolve() if ir_census is not None else None
     if not library or not library.strip():
         raise InputError("SR_CENSUS_LIBRARY: library must be non-empty")
     if expected_packet_pcs is not None and expected_packet_pcs < 0:
@@ -207,8 +195,6 @@ def run_sr_form_census(
     for label, path in (("source", source), ("packets", packets)):
         if not path.is_file():
             raise InputError(f"SR_CENSUS_INPUT: {label} does not exist: {path}")
-    if ir_census is not None and not ir_census.is_file():
-        raise InputError(f"SR_CENSUS_INPUT: IR census does not exist: {ir_census}")
     if structural_scope is not None and not structural_scope.is_file():
         raise InputError(
             f"SR_CENSUS_INPUT: structural scope does not exist: {structural_scope}"
@@ -233,7 +219,6 @@ def run_sr_form_census(
             output_dir=temporary,
             structural_scope=structural_scope,
             executable_ownership=executable_ownership,
-            ir_census=ir_census,
             expected_packet_pcs=expected_packet_pcs,
             expected_structural_pcs=expected_structural_pcs,
             expected_base_instances=expected_base_instances,
@@ -253,7 +238,6 @@ def _build_census(
     output_dir: Path,
     structural_scope: Path | None,
     executable_ownership: Path | None,
-    ir_census: Path | None,
     expected_packet_pcs: int | None,
     expected_structural_pcs: int | None,
     expected_base_instances: int | None,
@@ -406,13 +390,12 @@ def _build_census(
     for instance in instances.values():
         forms[instance.form_sort_key].instance_count += 1
 
-    ir_summary = _join_dynarmic_ir(ir_census, pc_to_form, forms)
     instance_records = [
         instances[key].as_record()
         for key in sorted(instances, key=lambda value: (value[0], value[1], value[2] or ""))
     ]
     form_records = [
-        forms[key].as_record(ir_joined=ir_census is not None) for key in sorted(forms)
+        forms[key].as_record() for key in sorted(forms)
     ]
     instance_path = output_dir / "instances.jsonl.gz"
     form_path = output_dir / "forms.jsonl"
@@ -494,11 +477,6 @@ def _build_census(
                 if executable_ownership is not None
                 else {}
             ),
-            **(
-                {"dynarmic_ir_census": {"sha256": sha256_file(ir_census)}}
-                if ir_census is not None
-                else {}
-            ),
         },
         "counts": {
             "packets": packet_count,
@@ -526,7 +504,6 @@ def _build_census(
             "unknown_or_undecodable": unmapped_pc_count,
         },
         "unknown_or_undecodable": unknown,
-        "dynarmic_ir_join": ir_summary,
         "artifacts": {
             "instances": {
                 "name": instance_path.name,
@@ -1420,49 +1397,6 @@ def _memory_width_signedness(base: str) -> dict[str, Any] | None:
     if base in {"ldm", "stm", "push", "pop", "swp", "swpb"}:
         return {"bits": 8 if base == "swpb" else 32, "extension": "none"}
     return None
-
-
-def _join_dynarmic_ir(
-    ir_census: Path | None,
-    pc_to_form: dict[tuple[int, str, int], str],
-    forms: dict[str, _FormAggregate],
-) -> dict[str, Any]:
-    if ir_census is None:
-        return {"status": "not_provided"}
-    joined = 0
-    missing = 0
-    duplicates = 0
-    seen: set[tuple[int, str, int]] = set()
-    statuses: collections.Counter[str] = collections.Counter()
-    for record in read_jsonl(ir_census):
-        key = (int(record["pc"]), str(record["mode"]), int(record["size"]))
-        if key in seen:
-            duplicates += 1
-            continue
-        seen.add(key)
-        form_key = pc_to_form.get(key)
-        if form_key is None:
-            missing += 1
-            continue
-        joined += 1
-        status = str(record.get("status") or "unknown")
-        reason = str(record.get("reason_code") or status)
-        statuses[reason] += 1
-        forms[form_key].dynarmic_statuses[reason] += 1
-        if status == "ok":
-            for operation in (record.get("block") or {}).get("operations", ()):
-                if isinstance(operation, dict):
-                    opcode = operation.get("opcode") or operation.get("kind")
-                    if opcode:
-                        forms[form_key].dynarmic_opcodes.add(str(opcode))
-    return {
-        "status": "joined" if not duplicates else "joined_with_duplicate_records",
-        "joined_packet_pcs": joined,
-        "ir_records_without_packet_pc": missing,
-        "duplicate_ir_records": duplicates,
-        "census_pcs_without_ir_record": len(pc_to_form) - joined,
-        "reason_counts": dict(sorted(statuses.items())),
-    }
 
 
 def _expectation_gate(actual: int, expected: int | None) -> dict[str, Any]:

@@ -44,7 +44,6 @@ WIDE_REJECTED_SHAPE_MATRIX: tuple[tuple[str, str, str], ...] = (
     ("serialization", "storage_escape", "POINTER_ESCAPE_OPAQUE"),
     ("pointer_hash", "comparison_arithmetic", "POINTER_TRUNCATION_OBSERVABLE"),
     ("mproj_boundary", "call_argument", "CALL_LAYOUT_CONTRACT_MISSING"),
-    ("dynarmic_boundary", "call_argument", "CALL_LAYOUT_CONTRACT_MISSING"),
     ("recursion", "call_argument", "UNRESOLVED_POINTER_USE"),
     ("atomic_access", "field_access", "UNRESOLVED_POINTER_USE"),
     ("mixed_code_data_pointer", "storage_escape", "MIXED_CODE_DATA_POINTER"),
@@ -2424,7 +2423,7 @@ def _adapter_for_target(
 ) -> dict[str, Any] | None:
     if (target.startswith("Java_") or target.startswith("JNI")
             or target.startswith("JNIEnv_")
-            or target in {"mproj_bridge", "dynarmic_dispatch"}):
+            or target in {"mproj_bridge"}):
         return None
     declared = indexes["adapters_by_target"].get(target)
     if declared is not None:

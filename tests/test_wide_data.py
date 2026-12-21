@@ -80,7 +80,7 @@ class WideDataPlanTests(unittest.TestCase):
                 for queue in report["handoff"].values()
                 for item in queue
             ),
-            16,
+            15,
         )
 
         forbidden = (
@@ -486,7 +486,6 @@ class WideDataPlanTests(unittest.TestCase):
             "serialization": (_pilot_call(24, "serialize_blob"), "CALL_LAYOUT_CONTRACT_MISSING"),
             "pointer_hash": (_pilot_call(24, "hash_pointer"), "CALL_LAYOUT_CONTRACT_MISSING"),
             "mproj_boundary": (_pilot_call(24, "mproj_bridge"), "CALL_LAYOUT_CONTRACT_MISSING"),
-            "dynarmic_boundary": (_pilot_call(24, "dynarmic_dispatch"), "CALL_LAYOUT_CONTRACT_MISSING"),
             "recursion": (_pilot_call(24, "entry"), "UNRESOLVED_POINTER_USE"),
             "atomic_load": ({**_pilot_load(24, "r7", "r4", 4), "mnemonic": "ldrex"}, "UNRESOLVED_POINTER_USE"),
             "global_escape": ({

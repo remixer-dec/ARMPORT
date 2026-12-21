@@ -374,9 +374,6 @@ def build_parser() -> argparse.ArgumentParser:
     sr_census.add_argument("--library", required=True, help="source library label")
     sr_census.add_argument("-o", "--output-dir", type=Path, required=True)
     sr_census.add_argument(
-        "--ir-census", type=Path, help="optional P3 Dynarmic IR census JSONL"
-    )
-    sr_census.add_argument(
         "--structural-scope",
         type=Path,
         help="canonical exact-PC scope, including explicitly unowned PCs",
@@ -1194,7 +1191,6 @@ def main(arguments: list[str] | None = None) -> int:
                 output_dir=args.output_dir,
                 structural_scope=args.structural_scope,
                 executable_ownership=args.executable_ownership,
-                ir_census=args.ir_census,
                 expected_packet_pcs=args.expected_packet_pcs,
                 expected_structural_pcs=args.expected_structural_pcs,
                 expected_base_instances=args.expected_base_instances,

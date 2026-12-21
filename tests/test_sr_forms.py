@@ -11,7 +11,6 @@ from armport.io import (
     read_json,
     read_jsonl,
     sha256_file,
-    write_gzip_jsonl,
     write_json,
     write_jsonl,
 )
@@ -169,45 +168,6 @@ class SrFormCensusTests(unittest.TestCase):
 
         self.assertEqual(summary["status"], "passed")
         self.assertTrue({"vmov", "vmrs", "bx"}.issubset(bases))
-
-    def test_optional_dynarmic_join_aggregates_opcodes_by_form(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            source, packets = _thumb_fixture(root)
-            ir = root / "ir.jsonl.gz"
-            write_gzip_jsonl(
-                ir,
-                [
-                    {
-                        "pc": 0,
-                        "mode": "thumb",
-                        "size": 2,
-                        "status": "ok",
-                        "block": {"operations": [{"opcode": "Add"}]},
-                    },
-                    {
-                        "pc": 2,
-                        "mode": "thumb",
-                        "size": 2,
-                        "status": "classified_failure",
-                        "reason_code": "IT_CONTEXT_MISMATCH",
-                        "block": {"operations": []},
-                    },
-                ],
-            )
-            output = root / "census"
-            summary = run_sr_form_census(
-                source=source,
-                packets=packets,
-                library="fixture.so",
-                output_dir=output,
-                ir_census=ir,
-            )
-            forms = list(read_jsonl(output / "forms.jsonl"))
-
-        self.assertEqual(summary["dynarmic_ir_join"]["joined_packet_pcs"], 2)
-        self.assertEqual(summary["dynarmic_ir_join"]["census_pcs_without_ir_record"], 2)
-        self.assertTrue(any(item["dynarmic_opcodes"] == ["Add"] for item in forms))
 
     def test_structural_scope_covers_unowned_pcs_without_admitting_ownership(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

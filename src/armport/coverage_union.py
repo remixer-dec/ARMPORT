@@ -130,25 +130,6 @@ def _resolve_rvas(
     return validated_exact_pcs(result, source=source)
 
 
-def load_dynarmic_accepted(path: Path, structural: set[ExactPC]) -> set[ExactPC]:
-    record = read_json(path)
-    rows = record.get("source_instruction_keys")
-    if not isinstance(rows, list):
-        raise CoverageUnionError(f"{path} has no source_instruction_keys")
-    exact: list[ExactPC] = []
-    rvas: list[int] = []
-    for row in rows:
-        if not isinstance(row, list) or len(row) not in {2, 4}:
-            raise CoverageUnionError(f"malformed Dynarmic key in {path}")
-        if len(row) == 4:
-            exact.append((int(row[1]), normalize_isa(str(row[2])), int(row[3])))
-        else:
-            rvas.append(int(row[1]))
-    result = validated_exact_pcs(exact, source=str(path))
-    result.update(_resolve_rvas(rvas, structural, source=str(path)))
-    return validated_exact_pcs(result, source=str(path))
-
-
 def packet_exact_pcs(
     packet: Mapping[str, Any], sections: Mapping[int, Mapping[str, int | str]]
 ) -> list[ExactPC]:

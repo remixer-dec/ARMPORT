@@ -17,7 +17,6 @@ from armport.coverage_union import (  # noqa: E402
     ensure_within_structural_set,
     executable_sections,
     input_identity,
-    load_dynarmic_accepted,
     load_mproj_accepted_units,
     load_packets,
     load_structural_exact_pcs,
@@ -56,7 +55,6 @@ def main(arguments=None):
     parser.add_argument("--mbexp-packets", type=Path, required=True)
     parser.add_argument("--mbexp-structural", type=Path, required=True)
     parser.add_argument("--mproj-units", type=Path, required=True)
-    parser.add_argument("--dynarmic", type=Path, required=True)
     parser.add_argument("--verified-rules", type=Path, required=True)
     parser.add_argument("--fmod-scope", type=Path, required=True)
     parser.add_argument("--fmod-mproj-units", type=Path, required=True)
@@ -80,7 +78,6 @@ def main(arguments=None):
     mbexp_structural = load_structural_exact_pcs(args.mbexp_structural)
     mbexp_backends = {
         "mproj": load_mproj_accepted_units(args.mproj_units),
-        "dynarmic_a32": load_dynarmic_accepted(args.dynarmic, mbexp_structural),
         "rules_verified": load_verified_rules(args.verified_rules, mbexp_packet_index),
     }
     sr_columns = {}

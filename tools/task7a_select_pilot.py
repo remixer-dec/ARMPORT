@@ -2,7 +2,7 @@
 """Reproduce the bounded Task 7A scalar-VFP pilot selection.
 
 This is a planning check only.  It builds an in-memory four-part-key index and
-static single-instruction execution plans; it does not invoke Dynarmic, execute
+static single-instruction execution plans; it does not execute
 the corpus, create evidence, or write an identity-bearing artifact.
 """
 

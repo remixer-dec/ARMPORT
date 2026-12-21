@@ -113,14 +113,14 @@ class SrLedgerPublicationTests(unittest.TestCase):
             item, a9, rows, b2 = self.fixture(root)
             self.publish(item, a9, b2, root / "publication")
             inputs = {}
-            for name in ("mproj", "dynarmic", "rules", "fmod-mproj"):
+            for name in ("mproj", "rules", "fmod-mproj"):
                 inputs[name] = root / name
                 inputs[name].write_text("producer adapter fixture\n")
             fmod_scope = root / "fmod-scope.json"
             write_json(fmod_scope, {"eligible_source_instructions": [1, 2]})
             arguments = ["--mbexp-source", str(item.library.source), "--mbexp-packets", str(item.library.packets),
                          "--mbexp-structural", str(item.structural), "--mproj-units", str(inputs["mproj"]),
-                         "--dynarmic", str(inputs["dynarmic"]), "--verified-rules", str(inputs["rules"]),
+                         "--verified-rules", str(inputs["rules"]),
                          "--fmod-scope", str(fmod_scope), "--fmod-mproj-units", str(inputs["fmod-mproj"]),
                          "--sr-ledger", str(root / "publication/sr-ledger.json"), "--sr-mbexp-library", NAME]
             baseline = {(0x100, "arm", 4)}
@@ -129,7 +129,6 @@ class SrLedgerPublicationTests(unittest.TestCase):
                 stack.enter_context(patch("tools.coverage_union_report.executable_sections", return_value={}))
                 stack.enter_context(patch("tools.coverage_union_report.packet_index", return_value=({}, {})))
                 stack.enter_context(patch("tools.coverage_union_report.load_mproj_accepted_units", return_value=baseline))
-                stack.enter_context(patch("tools.coverage_union_report.load_dynarmic_accepted", return_value=baseline))
                 stack.enter_context(patch("tools.coverage_union_report.load_verified_rules", return_value=set()))
                 stack.enter_context(redirect_stdout(StringIO()))
                 for name in ("first", "second"):

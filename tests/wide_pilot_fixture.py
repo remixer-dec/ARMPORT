@@ -36,7 +36,7 @@ PILOT_DECLARATION: dict[str, Any] = {
         "indirect_call", "callback", "unresolved_recursion", "source_stack_object",
         "variadic_call", "atomic", "union", "overlapping_bitfield",
         "pointer_ordering", "pointer_integer_conversion", "pointer_hash",
-        "opaque_serialization", "JNI", "Mproj", "Dynarmic",
+        "opaque_serialization", "JNI", "Mproj",
         "thread_shared_allocator", "self_modifying_code", "unadapted_external_call",
         "layout_bearing_bulk_copy",
     ],
