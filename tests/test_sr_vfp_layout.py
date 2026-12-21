@@ -415,7 +415,8 @@ class EmittedPrograms(unittest.TestCase):
         'pairs': ['vstr s15, [r1, #16]', 'vstr s15, [r1, #20]', 'vldr s9, [r0]',
                   'vldr s13, [r0, #4]', 'vldr s1, [r0, #8]', 'vmov.f32 s2, s9', 'vldr s3, [r0, #12]',
                   'vadd.f32 s10, s9, s13', 'vstr s10, [r1]', 'vstr s13, [r1, #4]', 'ldr r2, [r0, #16]',
-                  'ldr r3, [r0, #20]', 'str r3, [r1, #24]', 'str r2, [r1, #28]', 'bx lr'],
+                  'ldr r3, [r0, #20]', 'str r3, [r1, #24]', 'str r2, [r1, #28]',
+                  'vldr s2, [r0, #24]', 'vldr s3, [r0, #28]', 'vadd.f32 s4, s2, s3', 'bx lr'],
         # FLinearColor(FColor): a write-through region through s15 (DMTest).
         'table': ['ldrb r12, [r1, #2]', 'add r12, r0, r12, lsl #2', 'vldr s15, [r12]',
                   'vstr s15, [r1, #16]', 'ldrb r12, [r1, #1]', 'add r12, r0, r12, lsl #2',
@@ -499,7 +500,7 @@ class EmittedPrograms(unittest.TestCase):
                     self.assertEqual('vfp-scalar-lane' in rules, layout == SCALAR_LANES)
                     if name == 'pairs':
                         # Most members here hold only their transfer; a pair
-                        # never leaves a PC without a host instruction.
+                        # never leaves the second PC without a host instruction.
                         self.assertGreaterEqual(emitted.counters['cross_pc_pairs'], 1)
                     sizes[name, layout] = len(text)
                     for seed in range(3):

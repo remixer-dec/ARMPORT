@@ -278,29 +278,37 @@ class BodyRewrites(unittest.TestCase):
 
     def test_cross_pc_pairs_merge_transfers_that_straddle_members(self):
         cases = (
-            # Stores move down to the second store; loads move up to the first.
-            ((['mov s16, v3.s[3]', 'str s16, [x4, #16]'], ['.Lsr_promoted_104:', 'str s16, [x4, #20]']),
-             (['mov s16, v3.s[3]'], ['.Lsr_promoted_104:', 'stp s16, s16, [x4, #16]'])),
+            # The pair takes the first transfer's place, so a fault on the
+            # first word reports the first PC.
+            ((['mov s16, v3.s[3]', 'str s16, [x4, #16]'],
+              ['.Lsr_promoted_104:', 'str s16, [x4, #20]', 'mov s17, v3.s[2]']),
+             (['mov s16, v3.s[3]', 'stp s16, s16, [x4, #16]'], ['.Lsr_promoted_104:', 'mov s17, v3.s[2]'])),
             ((['ldr s17, [x5]', 'mov v0.s[1], v17.s[0]'], ['ldr s18, [x5, #4]', 'mov v0.s[2], v18.s[0]']),
              (['ldp s17, s18, [x5]', 'mov v0.s[1], v17.s[0]'], ['mov v0.s[2], v18.s[0]'])),
-            ((['add w9, w9, #1', 'str w2, [x4, #-8]'], ['add w3, w3, #1', 'str w3, [x4, #-4]']),
-             (['add w9, w9, #1'], ['add w3, w3, #1', 'stp w2, w3, [x4, #-8]'])),
+            ((['add w9, w9, #1', 'str w2, [x4, #-8]'], ['add w2, w2, #1', 'str w3, [x4, #-4]']),
+             (['add w9, w9, #1', 'stp w2, w3, [x4, #-8]'], ['add w2, w2, #1'])),
             ((['ldr x1, [x6, #8]'], ['ldr x2, [x6, #16]', 'add x3, x3, #1']),
              (['ldp x1, x2, [x6, #8]'], ['add x3, x3, #1'])),
             ((['ldr s12, [x4, #252]'], ['// note', 'ldr s13, [x4, #256]', 'add x3, x3, #1']),
              (['ldp s12, s13, [x4, #252]'], ['// note', 'add x3, x3, #1'])),
-            # The PC giving up its transfer would own no host instruction.
-            ((['str w2, [x4, #-8]'], ['add w3, w3, #1', 'str w3, [x4, #-4]']), None),
+            # The second PC would own no host instruction (DMTest
+            # UCylinderComponent::LineCheck: a null-page fault on the first
+            # store must not report the second PC).
+            ((['str s15, [x1, #28]'], ['str s15, [x1, #32]']), None),
+            ((['add w9, w9, #1', 'str w2, [x4, #-8]'], ['str w3, [x4, #-4]']), None),
+            # The second store's data is computed after the first store.
+            ((['str w2, [x4, #-8]'], ['add w3, w3, #1', 'str w3, [x4, #-4]', 'nop']), None),
             ((['ldr x1, [x6, #8]'], ['ldr x2, [x6, #16]']), None),
             ((['ldr s12, [x4, #252]'], ['// note', 'ldr s13, [x4, #256]']), None),
-            ((['mov s16, v3.s[3]', 'str s16, [x4, #8]'], ['.Lsr_promoted_104:', 'str s16, [x4, #12]']),
-             (['mov s16, v3.s[3]'], ['.Lsr_promoted_104:', 'stp s16, s16, [x4, #8]'])),
+            ((['mov s16, v3.s[3]', 'str s16, [x4, #8]'],
+              ['.Lsr_promoted_104:', 'str s16, [x4, #12]', 'fmov s3, s16']),
+             (['mov s16, v3.s[3]', 'stp s16, s16, [x4, #8]'], ['.Lsr_promoted_104:', 'fmov s3, s16'])),
             ((['ldr s12, [x4, #256]'], ['ldr s13, [x4, #260]']), None),  # beyond LDP's offset
             ((['ldr w4, [x4]'], ['ldr w5, [x4, #4]']), None),         # first load replaces the base
             ((['ldr s16, [x4]'], ['ldr s16, [x4, #4]']), None),       # one destination
             ((['str s16, [x4]'], ['str s17, [x5, #4]']), None),       # two bases
             ((['str s16, [x4]'], ['str s17, [x4, #8]']), None),       # a gap
-            ((['str s16, [x4]'], ['fmov s16, s3', 'str s16, [x4, #4]']), None),  # data rewritten
+            ((['str s16, [x4]'], ['fmov s17, s3', 'str s17, [x4, #4]']), None),  # data computed later
             ((['ldr s16, [x4]', 'fmov s3, s17'], ['ldr s17, [x4, #4]']), None),  # old value read
             ((['str s16, [x4]'], ['add x4, x4, #4', 'str s17, [x4, #4]']), None),  # base moves
             ((['str s16, [x4]'], ['ldr w1, [x12]', 'str s17, [x4, #4]']), None),  # memory between
@@ -316,7 +324,7 @@ class BodyRewrites(unittest.TestCase):
                     self.assertEqual((final, pairs), (list(expected), [0]))
 
     def test_cross_pc_pairs_need_a_private_fallthrough(self):
-        first, second = ['add w9, w9, #1', 'str s16, [x4]'], ['str s17, [x4, #4]']
+        first, second = ['add w9, w9, #1', 'str s16, [x4]'], ['str s17, [x4, #4]', 'add w3, w3, #1']
         self.assertEqual(self.pair(first, second)[1], [0])
         reentry = {**self.MEMBER, 'engine_reentry': {'entry_rva': 0x100}}
         other = {'transfer': 'template', 'engine_region': {'entry_rva': 0x104, 'cold_offset': 8}}

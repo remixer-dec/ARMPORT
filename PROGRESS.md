@@ -1,3 +1,8 @@
+# Cross-PC store pairs fault at the first store — 2026-12-21
+
+- `pair_cross_pc_transfers` puts store pairs at the first store's place, as load pairs already were. At the second store's place, a fault on the first word reported the second guest PC, after the crossed lines had run. DMTest opt-campaign-forward `20261221-v1` stopped at 1,036/5,333 with `differential_mismatch` in `UCylinderComponent::LineCheck`: `vstr s15, [r1, #0x1c]` with `r1 = 0` faulted on address 28 at `0x109aeb50` in the source but one PC later in the target. The second store's data register now must not be written between the two stores, and the second PC must keep another instruction. Since a hot region member usually holds only its transfer, few store pairs remain. A fault on only the second word (a pair at 4 mod 8 next to an unmapped page) still reports the first PC.
+- Tests: pair cases cover the null-page store pair from DMTest and stores whose second value is computed after the first store; the VFP `pairs` program keeps a load pair in both layouts.
+
 # Lock handles do not survive into forked workers — 2026-12-21
 
 - `acquire_lock` registers each lock handle; an `os.register_at_fork` child hook closes the child's copies. flock belongs to the open file description, so a pool worker forked (by the pool's own thread, replacing a worker at `maxtasksperchild`) while the parent held the work-cache budget lock kept that lock alive after the parent released it. DMTest opt-construct `20261220-v2` deadlocked this way at 9,903/53,320 UE3 functions: since functions are published as they finish, the parent takes the budget lock while the fork-context pool replaces workers.

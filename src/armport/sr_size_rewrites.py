@@ -328,13 +328,16 @@ def pair_cross_pc_transfers(bodies, records, pcs, *, entries, outside):
     ``.Lg_`` label nor the first PC's ``.Lge_`` label is named by the hot text
     or ``outside``, so only the first PC runs into it. The first PC's last
     transfer and the second PC's first transfer use one base at consecutive
-    offsets. A load pair takes the first load's place; a store pair takes the
-    second store's place. The lines the moved transfer crosses touch no
-    memory, no control flow, and neither the base nor its data register.
-    The PC that gives up its transfer keeps another instruction: every
-    mapped PC owns a non-empty host range. Patches disable the whole region,
-    so they never see the merged pair. A fault in the pair reports the PC
-    that holds it.
+    offsets. The pair takes the first transfer's place, so a fault on the
+    first word reports the first PC with the crossed lines not yet run, as
+    the source faults. (A store pair at the second store's place reported
+    the second PC.) The lines the second transfer crosses touch no memory,
+    no control flow, and neither the base nor its data register. The second
+    PC keeps another instruction: every mapped PC owns a non-empty host
+    range. Patches disable the whole region, so they never see the merged
+    pair. Only a fault on the second word alone, a pair at 4 mod 8 next to
+    an unmapped page, still reports the first PC where the source reports
+    the second.
     """
     final = [list(body) for body in bodies]
     referenced = referenced_labels((*(line for body in final for line in body), *outside))
@@ -357,19 +360,14 @@ def pair_cross_pc_transfers(bodies, records, pcs, *, entries, outside):
         if paired is None:
             continue
         # The moved transfer's data register and the base must keep their values.
-        moved = _register_number(later[2] if earlier[1] == 'ldr' else earlier[2])
+        moved = _register_number(later[2])
         fixed = {int(earlier[3][1:])} | ({moved} if moved is not None else set())
         if not _movable_window((*first[at + 1:], *second[:to]), referenced, fixed):
             continue
-        donor, given = (second, to) if earlier[1] == 'ldr' else (first, at)
-        if not any(_instruction(line) for i, line in enumerate(donor) if i != given):
+        if not any(_instruction(line) for i, line in enumerate(second) if i != to):
             continue
-        if earlier[1] == 'ldr':
-            first[at] = paired
-            del second[to]
-        else:
-            second[to] = paired
-            del first[at]
+        first[at] = paired
+        del second[to]
         pairs.append(index)
     return final, pairs
 
