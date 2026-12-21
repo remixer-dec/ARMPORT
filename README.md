@@ -1,5 +1,7 @@
 # ARMport
 
+<img src="logo.jpg" alt="ARMport logo" width="240" align="right">
+
 > Short tour: [README.lite.md](README.lite.md).
 
 ARMport converts ARMv7 Android native libraries into AArch64 libraries without
