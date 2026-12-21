@@ -1,13 +1,15 @@
 import io
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 import sys
+from unittest.mock import patch
 from urllib.error import URLError
 
 from tools.sr_adb_mcp_push_remote_apk import (
-    CANONICAL, RecoveringShell, append_command, source_stream, stream, validate_paths,
+    RecoveringShell, append_command, source_stream, stream, validate_paths,
 )
 
 
@@ -77,13 +79,14 @@ class RemoteApkPushTests(unittest.TestCase):
         self.assertEqual(t.recoveries, 0)
 
     def test_canonical_source_and_private_device_destination_required(self):
-        source = str(CANONICAL/'X0.apk')
-        self.assertEqual(validate_paths(source, '/data/local/tmp/x0/X0.apk')[0], source)
-        for origin, target in (('/tmp/X0.apk','/data/local/tmp/x0/X0.apk'),
-                               (source, '/sdcard/X0.apk'),
-                               (source, '/data/local/tmp/x0/../X0.apk')):
-            with self.assertRaises(ValueError):
-                validate_paths(origin, target)
+        source = '/builder/apk/X0.apk'
+        with patch.dict(os.environ, {'ARMPORT_WORKER_APK_DIR': '/builder/apk/'}):
+            self.assertEqual(validate_paths(source, '/data/local/tmp/x0/X0.apk')[0], source)
+            for origin, target in (('/tmp/X0.apk','/data/local/tmp/x0/X0.apk'),
+                                   (source, '/sdcard/X0.apk'),
+                                   (source, '/data/local/tmp/x0/../X0.apk')):
+                with self.assertRaises(ValueError):
+                    validate_paths(origin, target)
 
     def test_stream_preserves_arbitrary_binary_bytes_and_rejects_incomplete_input(self):
         with tempfile.TemporaryDirectory() as temporary:

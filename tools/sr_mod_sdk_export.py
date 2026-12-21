@@ -9,6 +9,8 @@ import ast
 from pathlib import Path
 import tarfile
 
+from armport.io import env_setting
+
 ROOT = Path(__file__).resolve().parents[1]
 SELECTIONS = {
     'sr_mod_object': ('ModObjectError', 'nodes', 'compiler_roots', 'span',
@@ -52,10 +54,13 @@ def distribution():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--public', type=Path, default=Path('/workspace/android-mod-starter/public'))
+    parser.add_argument('--public', type=Path, default=env_setting('ARMPORT_MOD_SDK_DIR'),
+                        help='public mod SDK folder (default: ARMPORT_MOD_SDK_DIR)')
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--archive', type=Path, help='write a standalone SDK tar.gz after exporting/checking')
     args = parser.parse_args()
+    if args.public is None:
+        parser.error('set ARMPORT_MOD_SDK_DIR or pass --public')
     target = args.public/'_compiler'
     files = distribution()
     if args.check:

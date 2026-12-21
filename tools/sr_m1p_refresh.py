@@ -16,6 +16,7 @@ import shlex
 import tarfile
 import time
 
+from armport.machine_paths import mod_cpp_dir, mod_frontend_dir, mod_sdk_dir, worker_mod_inputs_dir, worker_ndk_root, worker_toolchain_bin, worker_variant_dir
 from armport.sr_launcher_integration import audit_launcher_libraries, rebind_import_header, verified_dispatch
 from armport.sr_native_product import native_source_inventory
 from armport.workflow_progress import WorkflowProgress
@@ -24,17 +25,18 @@ if __package__:
     from .sr_feature_variants import FEATURES as FEATURE_VARIANTS, TABLE as FEATURE_TABLE, build as build_feature_variants
     from .sr_mod_patch_binding_audit import audit_product_isolated as audit_patch_binding
     from .sr_direct_audit import audit as audit_direct
-    from .sr_mod_object_build import REPO, STARTER, REMOTE, TC, SAFE_STACK_FLAGS, remote, RemoteBuildError
+    from .sr_mod_object_build import REPO, SAFE_STACK_FLAGS, remote, RemoteBuildError
     from .sr_product_pair_audit import translated_text
 else:
     from sr_feature_variants import FEATURES as FEATURE_VARIANTS, TABLE as FEATURE_TABLE, build as build_feature_variants
     from sr_mod_patch_binding_audit import audit_product_isolated as audit_patch_binding
     from sr_direct_audit import audit as audit_direct
-    from sr_mod_object_build import REPO, STARTER, REMOTE, TC, SAFE_STACK_FLAGS, remote, RemoteBuildError
+    from sr_mod_object_build import REPO, SAFE_STACK_FLAGS, remote, RemoteBuildError
     from sr_product_pair_audit import translated_text
 
-WORK = REMOTE+'/launcher-revive'
-INPUTS = '/workspace/android-mod-starter-inputs'
+
+def _work():
+    return worker_variant_dir()+'/launcher-revive'
 
 
 
@@ -172,7 +174,7 @@ def builtin_exports():
     """Symbols built-in mods export to packaged mods (BuiltInMods.kt `exports`).
     resolve_mod_symbol finds them with dlsym in libmodlauncher.so, so the
     launcher's version script must keep each one global."""
-    text = (STARTER/'src/app/src/main/kotlin/com/taleworlds/mbwarband/mods/BuiltInMods.kt').read_text()
+    text = (mod_frontend_dir()/'src/app/src/main/kotlin/com/taleworlds/mbwarband/mods/BuiltInMods.kt').read_text()
     names = [name for group in re.findall(r'\bexports\s*=\s*listOf\(([^)]*)\)', text)
              for name in re.findall(r'"([A-Za-z_][A-Za-z_0-9]*)"', group)]
     if not names or len(names) != len(set(names)):
@@ -185,7 +187,7 @@ def declare_plan(path):
     excluded = {
         'mods/builtin/renderdoc_capture.cpp': 'ARMv7 capture layer only',
     }
-    build = (STARTER/'build-native.sh').read_text()
+    build = (mod_frontend_dir()/'build-native.sh').read_text()
     sources = re.findall(r'\$CPP/(mods/builtin/[A-Za-z_0-9]+\.cpp)', build)
     if len(sources) != len(set(sources)):
         raise ValueError('UNIQUE_BUILD_SOURCE_LIST_REQUIRED')
@@ -193,7 +195,7 @@ def declare_plan(path):
     # Keep the formerly stale objects as the first construction canaries.
     first = ['mods/builtin/frame_clear_fix.cpp', 'mods/builtin/memory_fixes.cpp']
     sources = [source for source in first if source in sources]+[source for source in sources if source not in first]
-    cpp = STARTER/'src/app/src/main/cpp'
+    cpp = mod_cpp_dir()
     direct = [source for source in sources if DIRECT_MARKER in (cpp/source).read_text()]
     leaf = [source for source in sources if LEAF_MARKER in (cpp/source).read_text()]
     sources = [source for source in sources if source not in direct and source not in leaf]
@@ -224,25 +226,25 @@ def _native_with_recovery(run, objects, runtime_kit=None, translation_release=No
     # A rejected release must not leave candidate maps or a partially copied
     # native set for a later ordinary refresh. Retain both sides for recovery.
     names=('sr-mod-product-binding.h','sr_mod_code_map.S','sr-product-code-map.bin')
-    previous={name:remote('cat '+shlex.quote(WORK+'/'+name)).stdout for name in names}
-    published=remote('cd '+shlex.quote(INPUTS)+' && tar -cf - jniLibs built-ins.txt launcher-runtime.txt').stdout
+    previous={name:remote('cat '+shlex.quote(_work()+'/'+name)).stdout for name in names}
+    published=remote('cd '+shlex.quote(worker_mod_inputs_dir())+' && tar -cf - jniLibs built-ins.txt launcher-runtime.txt').stdout
     (run/('native-inputs-before-'+str(time.time_ns())+'.tar')).write_bytes(published)
     try:
         return _native(run, objects, runtime_kit, translation_release, native_tls=native_tls)
     except BaseException:
         # Overlay extraction alone leaves newly published libraries behind.
         # Retain the rejected set and restore the exact original directory.
-        rejected = WORK+'/rejected-native-inputs-'+str(time.time_ns())
-        remote('set -e\nmkdir '+shlex.quote(rejected)+' && cd '+shlex.quote(INPUTS)
+        rejected = _work()+'/rejected-native-inputs-'+str(time.time_ns())
+        remote('set -e\nmkdir '+shlex.quote(rejected)+' && cd '+shlex.quote(worker_mod_inputs_dir())
                +' && if [ -e jniLibs ]; then mv jniLibs '+shlex.quote(rejected+'/jniLibs')
-               +'; fi\ntar -xf - -C '+shlex.quote(INPUTS), input=published)
+               +'; fi\ntar -xf - -C '+shlex.quote(worker_mod_inputs_dir()), input=published)
         for name,data in previous.items():
-            remote('cat > '+shlex.quote(WORK+'/'+name),input=data)
+            remote('cat > '+shlex.quote(_work()+'/'+name),input=data)
         raise
 
 
 def _native(run, objects, runtime_kit=None, translation_release=None, *, native_tls=False):
-    runtime_kit = runtime_kit or WORK+'/launcher-provider-kit'
+    runtime_kit = runtime_kit or _work()+'/launcher-provider-kit'
     declaration = json.loads(remote('cat '+shlex.quote(runtime_kit+'/launcher-integration.json')).stdout)
     if declaration.get('runtime_owner') != 'libmodlauncher.so':
         raise ValueError('LAUNCHER_RUNTIME_OWNER_REQUIRED')
@@ -290,7 +292,7 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
     # release supplies fresh maps; ordinary runtime refreshes use current maps.
     binding_names=('sr-mod-product-binding.h','sr_mod_code_map.S','sr-product-code-map.bin')
     binding_inputs=({name:release_files[name] for name in binding_names} if release else
-                    {name:remote('cat '+shlex.quote(WORK+'/'+name)).stdout for name in binding_names})
+                    {name:remote('cat '+shlex.quote(_work()+'/'+name)).stdout for name in binding_names})
     thunk_plan=json.loads(remote('cat '+shlex.quote(runtime_kit+'/thunk-plan.json')).stdout)
     baseline = run/'baseline-translated-libraries'
     baseline.mkdir(exist_ok=True)
@@ -298,7 +300,7 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
     if release:
         baseline_bytes={name:release_files['libraries/'+name] for name in names}
     else:
-        payload = remote('cd '+shlex.quote(INPUTS+'/jniLibs')+' && tar -cf - '+shlex.join(names)).stdout
+        payload = remote('cd '+shlex.quote(worker_mod_inputs_dir()+'/jniLibs')+' && tar -cf - '+shlex.join(names)).stdout
         with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
             baseline_bytes={name:archive.extractfile(name).read() for name in names}
     for name,data in baseline_bytes.items():
@@ -315,7 +317,7 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         raise ValueError('COMPLETE_CURRENT_SOURCE_COHORT_REQUIRED')
     if report.get('native_tls', False) != native_tls:
         raise ValueError('COHORT_TLS_MODE_DIFFERS')
-    cpp = STARTER/'src/app/src/main/cpp'
+    cpp = mod_cpp_dir()
     excluded = {Path(s).stem for s in plan['static_exclusions']}
     registry = (cpp/'mods/game_mods.cpp').read_text()
     for unit in excluded:
@@ -407,7 +409,7 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         tar.add(cpp/'third_party/stb_vorbis/stb_vorbis.c', arcname='third_party/stb_vorbis/stb_vorbis.c', recursive=False)
         tar.add(cpp/'textures/texture_native.exports', arcname='textures/texture_native.exports', recursive=False)
         tar.add(cpp/'native_mods.cpp',arcname='native_mods.cpp',recursive=False)
-        tar.add(STARTER/'public/mod_api.h',arcname='modsdk/mod_api.h',recursive=False)
+        tar.add(mod_sdk_dir()/'mod_api.h',arcname='modsdk/mod_api.h',recursive=False)
         for path in sorted((REPO/'native/sr_hook').iterdir()):
             if path.is_file() and path.suffix in ('.h','.hpp','.cpp','.c','.S','.ld'):
                 tar.add(path,arcname=path.name,recursive=False)
@@ -438,7 +440,7 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
             item=tarfile.TarInfo(name);item.size=len(data);tar.addfile(item,io.BytesIO(data))
     q=shlex.quote
     with archive.open('rb') as stream:
-        remote('cd '+q(WORK)+' && tar -xf -',stdin=stream)
+        remote('cd '+q(_work())+' && tar -xf -',stdin=stream)
     labels = ['runtime-build']
     if native_tls:
         labels += ['cxa_exception_storage-native-tls-build', 'cxa_thread_atexit-native-tls-build',
@@ -459,30 +461,30 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
                 # This conditional link belongs to the already active audit
                 # interval; it must not create another zero-to-100 workflow.
                 workflow.reporter.report(phase='import rebinding: '+label, progress=50)
-                result=remote('cd '+q(WORK)+' && '+shlex.join(arguments))
+                result=remote('cd '+q(_work())+' && '+shlex.join(arguments))
             else:
                 with workflow.stage(label):
-                    result=remote('cd '+q(WORK)+' && '+shlex.join(arguments))
+                    result=remote('cd '+q(_work())+' && '+shlex.join(arguments))
         except RemoteBuildError as error:
             (run/(label+'.attempt%d.log' % attempt)).write_text(error.stderr)
             raise
         (run/(label+'.attempt%d.log' % attempt)).write_bytes(result.stdout+result.stderr)
-    target=TC+('aarch64-linux-android29-clang++' if native_tls else 'aarch64-linux-android24-clang++')
+    target=worker_toolchain_bin()+('aarch64-linux-android29-clang++' if native_tls else 'aarch64-linux-android24-clang++')
     tls_flags=['-fno-emulated-tls'] if native_tls else []
-    recipe_path=WORK+'/build-native-tls.sh' if native_tls else runtime_kit+'/build-android.sh'
-    runtime_output=WORK+'/launcher-runtime-'+str(time.time_ns())
+    recipe_path=_work()+'/build-native-tls.sh' if native_tls else runtime_kit+'/build-android.sh'
+    runtime_output=_work()+'/launcher-runtime-'+str(time.time_ns())
     # SR_DISPATCH_PROFILE=1 makes a diagnostic dispatch-counters build; the
     # APK audit rejects it (sr_rt_dispatch_profile_dump is exported).
     profile_env=['SR_DISPATCH_PROFILE=1'] if os.environ.get('SR_DISPATCH_PROFILE')=='1' else []
     execute(['env',*profile_env,'SR_RUNTIME_ONLY=1','bash',recipe_path,runtime_kit,
-             '/workspace/android-ndk-r23',runtime_output],'runtime-build')
-    remote('cp '+q(runtime_kit+'/sr-runtime-provider.h')+' '+q(WORK+'/sr-runtime-provider.h'))
+             worker_ndk_root(),runtime_output],'runtime-build')
+    remote('cp '+q(runtime_kit+'/sr-runtime-provider.h')+' '+q(_work()+'/sr-runtime-provider.h'))
     tls_abi=[]
     if native_tls:
         # The NDK's static libc++abi archive was built with emulated TLS.
         # Recompile its two TLS owners from this same NDK, without modifying
         # their implementation or replacing the exception/destructor ABI.
-        abi_root='/workspace/android-ndk-r23/sources/cxx-stl/llvm-libc++abi'
+        abi_root=worker_ndk_root()+'/sources/cxx-stl/llvm-libc++abi'
         abi_objects=[]
         for name in ('cxa_exception_storage', 'cxa_thread_atexit'):
             source=abi_root+'/src/'+name+'.cpp'
@@ -493,7 +495,7 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
                 '-D_LIBCXXABI_BUILDING_LIBRARY','-I'+abi_root+'/include',
                 '-c',source,'-o',output],name+'-native-tls-build')
             abi_objects.append(output)
-        execute([TC+'llvm-ar','rcsD','native-tls-abi.a',*abi_objects],'native-tls-abi-archive')
+        execute([worker_toolchain_bin()+'llvm-ar','rcsD','native-tls-abi.a',*abi_objects],'native-tls-abi-archive')
         tls_abi=['-Wl,--whole-archive,native-tls-abi.a,--no-whole-archive']
     textures=['textures/mbtextures.cpp','textures/texture_cache_jni.cpp',
               'textures/texture_native_alloc.cpp','textures/texture_native_store.cpp']
@@ -507,7 +509,7 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         '-Wl,--version-script=textures/texture_native.exports','-Wl,-Bsymbolic-functions',
         '-Wl,-soname,libmbtextures.so',
         '-o','libmbtextures-refresh.so'],'texture-build')
-    execute(['sh','sr_tls/build-android.sh','/workspace/android-ndk-r23','threadbooster-refresh'],'threadbooster-build')
+    execute(['sh','sr_tls/build-android.sh',worker_ndk_root(),'threadbooster-refresh'],'threadbooster-build')
     if feature_variants:
         # The release's linked libraries carry the translated text the final
         # link reproduces (LINKED_TRANSLATED_TEXT_CHANGED below); the runtime
@@ -516,19 +518,19 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         variants = run/('feature-variants.attempt%d' % attempt)
         build_feature_variants([(name, baseline/name, emissions[name]) for name in names],
                                feature_variants, variants)
-        remote('cat > '+q(WORK+'/flagbooster-table.c'),input=(variants/FEATURE_TABLE).read_bytes())
-        execute(['sh','sr_flagm/build-android.sh','/workspace/android-ndk-r23','flagbooster-refresh',
+        remote('cat > '+q(_work()+'/flagbooster-table.c'),input=(variants/FEATURE_TABLE).read_bytes())
+        execute(['sh','sr_flagm/build-android.sh',worker_ndk_root(),'flagbooster-refresh',
                  'flagbooster-table.c'],'flagbooster-build')
     for name in ('sr_hook.c','sr_hook_trampoline.S','sr_mod_code_map.S','sr_mod_window.S','sr_mod_window_view.c'):
-        execute([TC+'aarch64-linux-android24-clang','-c','-O2','-fPIC','-I.',name,'-o',Path(name).stem+'.o'],Path(name).stem+'-build')
+        execute([worker_toolchain_bin()+'aarch64-linux-android24-clang','-c','-O2','-fPIC','-I.',name,'-o',Path(name).stem+'.o'],Path(name).stem+'-build')
     direct_objects=[]
-    remote('mkdir -p '+q(WORK+'/direct'))
+    remote('mkdir -p '+q(_work()+'/direct'))
     for source in direct_sources:
         unit=Path(source).stem
         output='direct/'+unit+'.o'
         execute([target,*tls_flags,*DIRECT_FLAGS,'-c',source,'-o',output],unit+'-direct-build')
-        listing=remote(shlex.join([TC+'llvm-objdump','-dr','--no-show-raw-insn','-j','sr_direct_text',
-                                   WORK+'/'+output])).stdout.decode()
+        listing=remote(shlex.join([worker_toolchain_bin()+'llvm-objdump','-dr','--no-show-raw-insn','-j','sr_direct_text',
+                                   _work()+'/'+output])).stdout.decode()
         (run/(unit+'-direct.attempt%d.txt' % attempt)).write_text(listing)
         violations=audit_direct(listing)
         if violations:
@@ -538,7 +540,7 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         unit=Path(source).stem
         output='direct/'+unit+'.o'
         execute([target,*tls_flags,*LEAF_FLAGS,*leaf_kernel_flags(source),'-c',source,'-o',output],unit+'-leaf-build')
-        undefined=remote(shlex.join([TC+'llvm-nm','-u','--format=just-symbols',WORK+'/'+output])).stdout.decode().split()
+        undefined=remote(shlex.join([worker_toolchain_bin()+'llvm-nm','-u','--format=just-symbols',_work()+'/'+output])).stdout.decode().split()
         (run/(unit+'-leaf.attempt%d.txt' % attempt)).write_text('\n'.join(undefined)+'\n')
         violations=audit_leaf(undefined)
         if violations:
@@ -569,15 +571,15 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         '-Wl,-soname,libmodlauncher.so',
         '-Wl,-T,'+('sr_mod_window_tls.ld' if native_tls else 'sr_mod_window.ld'),*host,*tls_abi,
         runtime_output+'/sr_runtime.o','-L.','-l:libmbtextures-refresh.so',
-        '-L'+REMOTE+'/libraries','-lbytehook','-lshadowhook','-llog','-lEGL','-lGLESv3','-landroid','-lz','-ldl',
+        '-L'+worker_variant_dir()+'/libraries','-lbytehook','-lshadowhook','-llog','-lEGL','-lGLESv3','-landroid','-lz','-ldl',
         '-o','libmodlauncher-refresh.so']
     execute(host_command,'host-build')
-    remote('cp '+q(WORK+'/libmodlauncher-refresh.so')+' '+q(runtime_output+'/libmodlauncher.so'))
-    product_output=WORK+'/launcher-product-'+str(time.time_ns())
-    execute(['env',*profile_env,'SR_NATIVE_PROVIDER='+WORK+'/libmodlauncher-refresh.so','bash',recipe_path,
-        runtime_kit,'/workspace/android-ndk-r23',product_output],'product-build')
+    remote('cp '+q(_work()+'/libmodlauncher-refresh.so')+' '+q(runtime_output+'/libmodlauncher.so'))
+    product_output=_work()+'/launcher-product-'+str(time.time_ns())
+    execute(['env',*profile_env,'SR_NATIVE_PROVIDER='+_work()+'/libmodlauncher-refresh.so','bash',recipe_path,
+        runtime_kit,worker_ndk_root(),product_output],'product-build')
     with workflow.stage('audit-and-publish'):
-        exports=remote(shlex.join([TC+'llvm-nm','-D',WORK+'/libmodlauncher-refresh.so'])).stdout.decode()
+        exports=remote(shlex.join([worker_toolchain_bin()+'llvm-nm','-D',_work()+'/libmodlauncher-refresh.so'])).stdout.decode()
         for name in ('memory','game','handles','creation','threads'):
             if not re.search(r'\bT sr_mod_launcher_bind_'+name+r'(?:@@?\S+)?$',exports,re.M):
                 raise ValueError('REQUIRED_BINDING_EXPORT_MISSING '+name)
@@ -595,16 +597,16 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
                 audit_load_alignment((evidence/name).read_bytes(), name)
         support = run/('support-libraries.attempt%d' % attempt)
         support.mkdir()
-        support_libraries = [('libmbtextures.so', WORK+'/libmbtextures-refresh.so'),
-                             ('libthreadbooster.so', WORK+'/threadbooster-refresh/libthreadbooster.so')]
+        support_libraries = [('libmbtextures.so', _work()+'/libmbtextures-refresh.so'),
+                             ('libthreadbooster.so', _work()+'/threadbooster-refresh/libthreadbooster.so')]
         if feature_variants:
-            support_libraries.append(('libflagbooster.so', WORK+'/flagbooster-refresh/libflagbooster.so'))
+            support_libraries.append(('libflagbooster.so', _work()+'/flagbooster-refresh/libflagbooster.so'))
         for name, source in support_libraries:
             data = remote('cat '+q(source)).stdout
             (support/name).write_bytes(data)
             audit_load_alignment(data, name)
             if name == 'libmbtextures.so':
-                texture_audit = runpy.run_path(str(STARTER/'tools/texture-native-memory/audit.py'))
+                texture_audit = runpy.run_path(str(mod_frontend_dir()/'tools/texture-native-memory/audit.py'))
                 retained = texture_audit['audit'](data)
                 (run/'texture-owner-audit.txt').write_text(
                     'native_texture_owner=PASS retained_local_operator_forms=%d\n' % retained)
@@ -635,10 +637,10 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         (run/('sr-mod-product-binding.attempt%d.h' % attempt)).write_text(header)
         if rebound:
             (run/('initial-host.attempt%d.so' % attempt)).write_bytes((evidence/'libmodlauncher.so').read_bytes())
-            remote('cat > '+q(WORK+'/sr-mod-product-binding.h'),input=header.encode())
+            remote('cat > '+q(_work()+'/sr-mod-product-binding.h'),input=header.encode())
             execute(host_command,'bound-host-build')
-            remote('cp '+q(WORK+'/libmodlauncher-refresh.so')+' '+q(product_output+'/libraries/libmodlauncher.so'))
-            (evidence/'libmodlauncher.so').write_bytes(remote('cat '+q(WORK+'/libmodlauncher-refresh.so')).stdout)
+            remote('cp '+q(_work()+'/libmodlauncher-refresh.so')+' '+q(product_output+'/libraries/libmodlauncher.so'))
+            (evidence/'libmodlauncher.so').write_bytes(remote('cat '+q(_work()+'/libmodlauncher-refresh.so')).stdout)
             audit=audit_launcher_libraries(evidence,declaration)
         (run/'launcher-audit.txt').write_text('linkage=%s libraries=%d runtime_owners=%d services=%d separate_sr_dependencies=0\n' %
             (audit['decision'],audit['libraries'],audit['runtime_owners'],audit['runtime_services']))
@@ -662,30 +664,30 @@ def _native(run, objects, runtime_kit=None, translation_release=None, *, native_
         # Exercise the actual binder and patch transaction planner against the
         # final linked bytes before this native set can become APK inputs.
         audit_patch_binding(evidence/'libMBExpMobile.so', evidence/'libmodlauncher.so',
-            run/('sr-mod-product-binding.attempt%d.h' % attempt), STARTER,
+            run/('sr-mod-product-binding.attempt%d.h' % attempt), mod_cpp_dir(),
             run/('mod-patch-binding.attempt%d.json' % attempt))
         # Publish only once the whole native input set has linked and audited.
-        commands=['set -e','cd '+q(WORK)]
+        commands=['set -e','cd '+q(_work())]
         for name in ('mbtextures',):
-            commands.append('cp '+q('lib'+name+'-refresh.so')+' '+q(INPUTS+'/jniLibs/lib'+name+'.so'))
-        commands.append('cp threadbooster-refresh/libthreadbooster.so '+q(INPUTS+'/jniLibs/libthreadbooster.so'))
-        commands.append('cp flagbooster-refresh/libflagbooster.so '+q(INPUTS+'/jniLibs/libflagbooster.so')
-                        if feature_variants else 'rm -f -- '+q(INPUTS+'/jniLibs/libflagbooster.so'))
+            commands.append('cp '+q('lib'+name+'-refresh.so')+' '+q(worker_mod_inputs_dir()+'/jniLibs/lib'+name+'.so'))
+        commands.append('cp threadbooster-refresh/libthreadbooster.so '+q(worker_mod_inputs_dir()+'/jniLibs/libthreadbooster.so'))
+        commands.append('cp flagbooster-refresh/libflagbooster.so '+q(worker_mod_inputs_dir()+'/jniLibs/libflagbooster.so')
+                        if feature_variants else 'rm -f -- '+q(worker_mod_inputs_dir()+'/jniLibs/libflagbooster.so'))
         for name in library_names:
-            commands.append('cp '+q(product_output+'/libraries/'+name)+' '+q(INPUTS+'/jniLibs/'+name))
+            commands.append('cp '+q(product_output+'/libraries/'+name)+' '+q(worker_mod_inputs_dir()+'/jniLibs/'+name))
         # Retain the previous standalone loader outside the APK input set.
-        commands.append('if [ -f '+q(INPUTS+'/jniLibs/libsrmodloader.so')+' ]; then mv '+
-            q(INPUTS+'/jniLibs/libsrmodloader.so')+' '+q(WORK+'/libsrmodloader-retired-'+str(time.time_ns())+'.so')+'; fi')
+        commands.append('if [ -f '+q(worker_mod_inputs_dir()+'/jniLibs/libsrmodloader.so')+' ]; then mv '+
+            q(worker_mod_inputs_dir()+'/jniLibs/libsrmodloader.so')+' '+q(_work()+'/libsrmodloader-retired-'+str(time.time_ns())+'.so')+'; fi')
         remote('\n'.join(commands))
-        remote('cat > '+q(INPUTS+'/built-ins.txt'),input=(','.join(ids)+'\n').encode())
-        remote('cat > '+q(INPUTS+'/launcher-runtime.txt'),input=b'libmodlauncher.so\n')
+        remote('cat > '+q(worker_mod_inputs_dir()+'/built-ins.txt'),input=(','.join(ids)+'\n').encode())
+        remote('cat > '+q(worker_mod_inputs_dir()+'/launcher-runtime.txt'),input=b'libmodlauncher.so\n')
         (run/'built-ins.txt').write_text(','.join(ids)+'\n')
         (run/'native-result.txt').write_text('native=PASS sources=%d descriptors=%d stale_fallbacks=0 game_verified=NOT_RUN\n' % (len(sources),len(ids)))
         print((run/'native-result.txt').read_text().strip())
         # The libraries are published and kept in the run; drop this refresh's
         # remote build outputs. Never fail here: an error would roll back the publish.
         for path in (runtime_output, product_output):
-            if re.fullmatch(re.escape(WORK)+r'/launcher-(?:runtime|product)-[0-9]+', path):
+            if re.fullmatch(re.escape(_work())+r'/launcher-(?:runtime|product)-[0-9]+', path):
                 remote('rm -rf -- '+q(path)+' || true')
 
 

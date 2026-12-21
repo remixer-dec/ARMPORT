@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 
+from armport.machine_paths import worker_apk_dir
 from armport.remote_builder import RemoteBuilder
 import re
 import shlex
@@ -14,14 +15,13 @@ if __package__:
 else:
     from sr_adb_mcp_pull import AdbMcp
 
-CANONICAL = PurePosixPath('/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug')
 NAMES = ('libMBExpMobile.so', 'libfmodex.so')
 PACKAGE = 'com.taleworlds.mbwarband'
 
 
 def candidate(remote_apk, libraries, build_id, remote):
     path = PurePosixPath(remote_apk)
-    if path.parent != CANONICAL or path.suffix != '.apk' or '..' in path.parts:
+    if path.parent != PurePosixPath(worker_apk_dir()) or path.suffix != '.apk' or '..' in path.parts:
         raise ValueError('CANONICAL_REMOTE_APK_REQUIRED')
     if set(p.name for p in libraries.glob('*.so')) != set(NAMES):
         raise ValueError('EXACT_LIBRARY_SET_REQUIRED')

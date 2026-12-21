@@ -17,7 +17,8 @@ import tarfile
 from pathlib import Path
 
 from armport.errors import InputError
-from armport.remote_builder import RemoteBuilder
+from armport.io import required_setting
+from armport.remote_builder import RemoteBuilder, builder_work_dir
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "tools"))
@@ -25,8 +26,6 @@ from sr_d2_device_data import capture  # noqa: E402
 
 SOURCES = ("sr_thunk/build-device-data-probe.sh", "sr_thunk/device_data_probe.c",
            "sr_guest_support/support_oracle_abi.h", "sr_guest_support/sr_guest_support_abi.h")
-REMOTE_ROOT = "/workspace/armport-sr-d2-probe"
-NDK = "/workspace/android-ndk-r23"
 
 
 def build_probe(builder: RemoteBuilder, name: str, destination: Path) -> None:
@@ -34,12 +33,12 @@ def build_probe(builder: RemoteBuilder, name: str, destination: Path) -> None:
     with tarfile.open(fileobj=buffer, mode="w") as archive:
         for source in SOURCES:
             archive.add(REPO / "native" / source, arcname=source)
-    remote = shlex.quote(f"{REMOTE_ROOT}/{name}")
+    remote = shlex.quote(builder_work_dir(f"armport-sr-d2-probe/{name}"))
 
     builder.run(f"test ! -e {remote} && mkdir -p {remote}/.tmp && tar -C {remote} -xf -",
                 stdin=buffer.getvalue())
     builder.run(f"cd {remote} && TMPDIR={remote}/.tmp sh sr_thunk/build-device-data-probe.sh "
-                f"$PWD/sr_thunk {shlex.quote(NDK)} $PWD/out")
+                f"$PWD/sr_thunk {shlex.quote(required_setting("ARMPORT_WORKER_NDK_ROOT"))} $PWD/out")
     destination.write_bytes(builder.run(f"cat {remote}/out/libsr_d2_data_probe.so"))
 
 

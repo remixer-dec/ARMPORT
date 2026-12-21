@@ -20,7 +20,7 @@ import shutil
 from statistics import median
 
 from elftools.elf.elffile import ELFFile
-from armport.io import read_json
+from armport.io import env_setting, read_json
 from armport.progress_reporting import ProgressReporter
 from armport.sr_coverage_fn import iter_map_groups
 from armport.sr_engine_observation import observation_records
@@ -251,11 +251,14 @@ def main():
     parser.add_argument('--baseline-emission',type=Path,required=True)
     parser.add_argument('--report',type=Path,required=True)
     parser.add_argument('--baseline-library',type=Path,required=True)
-    parser.add_argument('--bench-root',type=Path,default=Path('/workspace/android-mod-starter/tools/arm64_fp_bench'))
+    parser.add_argument('--bench-root',type=Path,default=env_setting('ARMPORT_MOD_FP_BENCH_DIR'),
+        help='ARM64 floating-point bench harness (default: ARMPORT_MOD_FP_BENCH_DIR)')
     parser.add_argument('--iterations',type=int,default=1000000)
     parser.add_argument('--artifacts',type=Path,
         help='retain assemblies, executables and replay output in a new directory')
     args=parser.parse_args()
+    if args.bench_root is None:
+        parser.error('set ARMPORT_MOD_FP_BENCH_DIR or pass --bench-root')
     if not 10000<=args.iterations<=5000000:raise ValueError('bounded timing iteration limit')
     config=read_json(args.config)
     if (config.get('engine_lowering')!='region-v2' or config.get('fp_status_liveness')!='auto'

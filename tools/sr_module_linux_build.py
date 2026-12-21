@@ -19,28 +19,32 @@ import tempfile
 from pathlib import Path
 
 from armport.errors import ArmportError, InputError
-from armport.io import write_json
+from armport.io import env_setting, write_json
 from armport.progress_reporting import ProgressReporter
-from armport.remote_builder import RemoteBuilder
+from armport.remote_builder import RemoteBuilder, builder_work_dir
 from armport.sr_linux_build import (
     GLIBC_FLOOR, audit_linux_elf, audit_linux_product, build_linux_product,
     run_headless_boot, stage_linux_build, write_headless_gl_stubs,
 )
 
-# TrimUI builder layout (its /workspace/BUILD.md): device mirror for linking,
-# SDK headers for SDL2 only. glibc/libstdc++ come from the container (2.31).
-TRIMUI_ENVIRONMENT = {
-    "SR_LINUX_LIBRARY_PATH": "/opt/trimui-device/devlinks",
-    "SR_LINUX_RPATH_LINK": "/opt/trimui-device/rpathlink",
-    "SR_LINUX_LAUNCHER_CFLAGS": "-I/opt/trimui-sysroot/usr/include/SDL2",
-    "SR_LINUX_LAUNCHER_LIBS": "-L/opt/trimui-device/devlinks "
-                              "-Wl,-rpath-link,/opt/trimui-device/rpathlink -lSDL2 -lEGL",
-    "SR_LINUX_INCLUDE_PATH": "./host-include",
-}
-# Only these SDK headers are exposed; the rest of the sysroot is glibc 2.23-era.
-# zlib 1.2.8 matches the device's libz.so.1.2.8 (dlopen'ed by the marshal bridge).
-TRIMUI_SDK_HEADERS = ("/opt/trimui-sysroot/usr/include/zlib.h",
-                      "/opt/trimui-sysroot/usr/include/zconf.h")
+
+
+def _trimui_layout() -> tuple[dict[str, str], tuple[str, ...]]:
+    """TrimUI builder layout: device mirror for linking, SDK headers for SDL2
+    only. glibc/libstdc++ come from the container (2.31)."""
+
+    device = (env_setting("ARMPORT_LINUX_BUILDER_DEVICE_DIR") or "/opt/trimui-device").rstrip("/")
+    sysroot = (env_setting("ARMPORT_LINUX_BUILDER_SYSROOT") or "/opt/trimui-sysroot").rstrip("/")
+    environment = {
+        "SR_LINUX_LIBRARY_PATH": f"{device}/devlinks",
+        "SR_LINUX_RPATH_LINK": f"{device}/rpathlink",
+        "SR_LINUX_LAUNCHER_CFLAGS": f"-I{sysroot}/usr/include/SDL2",
+        "SR_LINUX_LAUNCHER_LIBS": f"-L{device}/devlinks -Wl,-rpath-link,{device}/rpathlink -lSDL2 -lEGL",
+        "SR_LINUX_INCLUDE_PATH": "./host-include",
+    }
+    # Only these SDK headers are exposed; the rest of the sysroot is glibc 2.23-era.
+    # zlib 1.2.8 matches the device's libz.so.1.2.8 (dlopen'ed by the marshal bridge).
+    return environment, (f"{sysroot}/usr/include/zlib.h", f"{sysroot}/usr/include/zconf.h")
 
 
 def _summary(audit: dict) -> str:
@@ -53,7 +57,8 @@ def _remote_build(args: argparse.Namespace, output: Path) -> None:
     remote = RemoteBuilder.from_env(host=args.remote_host, port=args.remote_port,
                                     key=args.ssh_key, error_code="SR_LINUX_REMOTE",
                                     prefix="ARMPORT_LINUX_BUILDER")
-    remote_dir = f"{args.remote_root.rstrip('/')}/{output.parent.name}-{output.name}"
+    remote_root = args.remote_root or builder_work_dir("armport-linux", prefix="ARMPORT_LINUX_BUILDER")
+    remote_dir = f"{remote_root.rstrip('/')}/{output.parent.name}-{output.name}"
     quoted = shlex.quote(remote_dir)
     staging = output / "staging"
     with tempfile.TemporaryFile(dir=output) as buffer:
@@ -61,16 +66,16 @@ def _remote_build(args: argparse.Namespace, output: Path) -> None:
             archive.add(staging, arcname=".")
         buffer.seek(0)
         remote.run(f"test ! -e {quoted} && mkdir -p {quoted} && tar -C {quoted} -xf -", stdin=buffer)
-    # The builder's /workspace shares a nearly full host disk: the directory created
-    # above is removed on every exit; logs and results come back first.
+    # The builder's work directory shares a nearly full host disk: the directory
+    # created above is removed on every exit; logs and results come back first.
     shutil.rmtree(staging)
     try:
-        environment = " ".join(f"{name}={shlex.quote(value)}"
-                               for name, value in TRIMUI_ENVIRONMENT.items())
+        layout, sdk_headers = _trimui_layout()
+        environment = " ".join(f"{name}={shlex.quote(value)}" for name, value in layout.items())
         try:
             remote.run(
                 f"cd {quoted} && mkdir -p compiler-temp host-include && "
-                f"cp {' '.join(TRIMUI_SDK_HEADERS)} host-include/ && "
+                f"cp {shlex.join(sdk_headers)} host-include/ && "
                 f"TMPDIR={quoted}/compiler-temp {environment} sh ./build-linux.sh ./kit ./platform "
                 "./out ./product-build.conf >build.stdout.log 2>build.stderr.log; result=$?; "
                 f"cat {quoted}/build.stderr.log >&2; exit $result")
@@ -100,7 +105,8 @@ def main() -> int:
     parser.add_argument("--remote-port", type=int,
                         help="default: ARMPORT_LINUX_BUILDER_PORT or 2222")
     parser.add_argument("--ssh-key", type=Path, help="default: ARMPORT_LINUX_BUILDER_SSH_KEY")
-    parser.add_argument("--remote-root", default="/workspace/armport-linux")
+    parser.add_argument("--remote-root", help="builder directory for build namespaces "
+                        "(default: armport-linux in ARMPORT_LINUX_BUILDER_WORK_DIR)")
     parser.add_argument("--headless", action="store_true",
                         help="local mode: boot to the first EGL call (LX-05 headless gate)")
     parser.add_argument("--game-files", type=Path, help="unpacked game folder for --headless")

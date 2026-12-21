@@ -13,15 +13,15 @@ import shlex
 import tarfile
 
 from elftools.elf.elffile import ELFFile
+from armport.machine_paths import mod_cpp_dir, mod_sdk_dir, worker_variant_dir
 from armport.sr_hook import build_hook_map
 from armport.sr_mod_imports import product_import_calls
 from armport.sr_activity_startup import product_activity_startup
 if __package__:
-    from .sr_mod_memory_verify import remote, REPO, STARTER, COMPILER
+    from .sr_mod_memory_verify import remote, REPO, android_compiler
 else:
-    from sr_mod_memory_verify import remote, REPO, STARTER, COMPILER
+    from sr_mod_memory_verify import remote, REPO, android_compiler
 
-REMOTE = '/workspace/armport-android-remote-worker/m1p-variant/launcher-memory'
 SOURCES = ('sr_hook.c', 'sr_hook.h', 'sr_near_memory.h', 'sr_hook_trampoline.S', 'sr_mod_memory.cpp',
            'sr_mod_memory.h', 'sr_mod_new.cpp', 'sr_mod_library.cpp',
            'sr_mod_library.h', 'sr_mod_compat.cpp', 'sr_mod_compat.h', 'sr_mod_host_api.h',
@@ -132,14 +132,14 @@ def prepare(run, product_proof, baseline, map_path):
         Path(configuration['prelink_dir']) / 'libMBExpMobile.so.srimg', hook_map)
     header = binding_header(plan, hook_map, imports, startup)
     (run / 'sr-mod-product-binding.h').write_text(header)
-    cpp = STARTER / 'src/app/src/main/cpp'
+    cpp = mod_cpp_dir()
     with tarfile.open(run / 'launcher-memory-sources.tar', 'x') as frozen:
         freeze_hook_sources(frozen)
         for folder, names in (('modframework', ('runtime.cpp', 'runtime.h', 'elf_loader.cpp', 'elf_loader.h',
                                                 'policy.cpp', 'policy.h', 'text_template.cpp', 'text_template.h')),
                               ('modding', ('hooks.cpp', 'hooks.h', 'callbacks.h', 'callbacks.cpp', 'game_threads.h'))):
             for name in names: frozen.add(cpp / folder / name, arcname=folder + '/' + name, recursive=False)
-        frozen.add(STARTER / 'public/mod_api.h', arcname='mod_api_public.h', recursive=False)
+        frozen.add(mod_sdk_dir() / 'mod_api.h', arcname='mod_api_public.h', recursive=False)
         for name, data in (
                 ('modframework/mod_api.h', '#pragma once\n#include "../mod_api_public.h"\n'),
                 ('sr-mod-product-binding.h', header),
@@ -154,34 +154,35 @@ def prepare(run, product_proof, baseline, map_path):
 
 
 def build(run):
+    remote_dir, compiler = worker_variant_dir() + '/launcher-memory', android_compiler()
     archive = run / 'launcher-memory-sources.tar'
     report = dict(schema='armport_launcher_memory_build_v1', decision='STOP',
                   source_artifact_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
                   game_verified=False, apk_built=False, promotion=0)
     try:
         with archive.open('rb') as stream:
-            remote('mkdir -p ' + shlex.quote(REMOTE) + ' && cd ' + shlex.quote(REMOTE) + ' && tar -xf -', stdin=stream)
-        dependencies = '/workspace/armport-android-remote-worker/m1p-variant/libraries'
+            remote('mkdir -p ' + shlex.quote(remote_dir) + ' && cd ' + shlex.quote(remote_dir) + ' && tar -xf -', stdin=stream)
+        dependencies = worker_variant_dir() + '/libraries'
         flags = ['-std=c++17', '-O2', '-fPIC', '-fno-exceptions', '-fno-rtti', '-mno-outline-atomics',
                  '-fvisibility=hidden', '-Wall', '-Wextra', '-Werror', '-I.', '-fuse-ld=lld', '-static-libstdc++',
                  '-Wl,--no-undefined', '-Wl,--exclude-libs,ALL', '-Wl,--build-id=none', '-Wl,--fatal-warnings']
         commands = [
-            [COMPILER.replace('clang++', 'clang'), '-O2', '-fPIC', '-I.', '-c', 'sr_hook.c', '-o', 'sr_hook.o'],
-            [COMPILER.replace('clang++', 'clang'), '-O2', '-fPIC', '-I.', '-c', 'sr_hook_trampoline.S', '-o', 'sr_hook_trampoline.o'],
-            [COMPILER, *flags, '-shared', '-Wl,--wrap=fclose', '-Wl,--version-script=host-exports.map',
+            [compiler.replace('clang++', 'clang'), '-O2', '-fPIC', '-I.', '-c', 'sr_hook.c', '-o', 'sr_hook.o'],
+            [compiler.replace('clang++', 'clang'), '-O2', '-fPIC', '-I.', '-c', 'sr_hook_trampoline.S', '-o', 'sr_hook_trampoline.o'],
+            [compiler, *flags, '-shared', '-Wl,--wrap=fclose', '-Wl,--version-script=host-exports.map',
              '-Wl,-z,separate-loadable-segments,-z,max-page-size=65536,-z,common-page-size=65536',
              'sr_mod_launcher.cpp', 'sr_mod_compat.cpp', 'sr_mod_memory.cpp', 'sr_mod_new.cpp', 
              'sr_mod_handle.cpp',
              'modframework/runtime.cpp', 'modframework/elf_loader.cpp', 'modframework/policy.cpp',
              'modframework/text_template.cpp', 'modding/hooks.cpp', 'modding/callbacks.cpp', 'sr_hook.o', 'sr_hook_trampoline.o',
              '-L' + dependencies, '-lbytehook', '-lshadowhook', '-llog', '-lEGL', '-ldl', '-o', 'libmodlauncher.so'],
-            [COMPILER, *flags, '-shared', '-Wl,--version-script=bootstrap-exports.map',
+            [compiler, *flags, '-shared', '-Wl,--version-script=bootstrap-exports.map',
              'sr_mod_android_bootstrap.cpp', 'sr_mod_library.cpp', '-llog', '-ldl', '-o', 'libsrmodloader.so'],
-            [COMPILER, *flags, 'sr_mod_library.cpp', 'tests/mod_library_admit.cpp', '-ldl', '-o', 'native-library-admit'],
+            [compiler, *flags, 'sr_mod_library.cpp', 'tests/mod_library_admit.cpp', '-ldl', '-o', 'native-library-admit'],
         ]
-        for command in commands: remote('cd ' + shlex.quote(REMOTE) + ' && ' + shlex.join(command))
+        for command in commands: remote('cd ' + shlex.quote(remote_dir) + ' && ' + shlex.join(command))
         members = ('libmodlauncher.so', 'libsrmodloader.so', 'native-library-admit')
-        artifact = remote('cd ' + shlex.quote(REMOTE) + ' && tar -cf - ' + shlex.join(members)).stdout
+        artifact = remote('cd ' + shlex.quote(remote_dir) + ' && tar -cf - ' + shlex.join(members)).stdout
         if len(artifact) > 8 * 1024 * 1024: raise ValueError('LAUNCHER_FOUNDATION_ARTIFACT_SIZE')
         with tarfile.open(fileobj=io.BytesIO(artifact)) as sealed:
             for name in members[:2]:
@@ -197,7 +198,7 @@ def build(run):
                     raise ValueError('NATIVE_LAUNCHER_BINDING_MISSING')
         (run / 'launcher-memory-artifact.tar').write_bytes(artifact)
         report.update(decision='PASS', artifact_sha256=hashlib.sha256(artifact).hexdigest(),
-                      artifact_bytes=len(artifact), remote_directory=REMOTE)
+                      artifact_bytes=len(artifact), remote_directory=remote_dir)
         print('native_launcher_foundation=PASS native_libraries=2 apk_built=no game_verified=no')
     finally:
         (run / 'launcher-memory-build-report.json').write_text(json.dumps(report, indent=2) + '\n')

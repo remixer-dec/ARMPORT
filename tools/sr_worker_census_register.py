@@ -47,8 +47,8 @@ def main() -> int:
                 # HTTP 404 on the registration route: the installed worker predates it.
                 if "census-bindings failed with HTTP 404" in failure and time.monotonic() < deadline:
                     print(f"waiting for worker upgrade: {library} needs runtime census registration; "
-                          "install the worker APK built on the remote builder "
-                          "(/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug/app-debug.apk)",
+                          "install the worker APK built by android-remote-worker/deploy-build.sh "
+                          "(app-debug.apk in the builder's ARMPORT_WORKER_APK_DIR)",
                           flush=True)
                     time.sleep(60)
                     continue

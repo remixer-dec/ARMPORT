@@ -12,6 +12,7 @@ import base64
 import hashlib
 from pathlib import Path, PurePosixPath
 
+from armport.machine_paths import worker_apk_dir
 from armport.remote_builder import RemoteBuilder
 import shlex
 import subprocess
@@ -25,7 +26,6 @@ else:
     from sr_adb_mcp_pull import AdbMcp
 
 
-CANONICAL = PurePosixPath('/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug')
 # ADB shell transports reject commands near 64 KiB. Leave room for the
 # destination and validation command around the base64 payload.
 CHUNK_BYTES = 16 * 1024
@@ -85,7 +85,7 @@ def append_command(partial, offset, chunk):
 
 def validate_paths(remote_apk, device_apk):
     source, destination = PurePosixPath(remote_apk), PurePosixPath(device_apk)
-    if source.parent != CANONICAL or source.suffix != '.apk' or '..' in source.parts:
+    if source.parent != PurePosixPath(worker_apk_dir()) or source.suffix != '.apk' or '..' in source.parts:
         raise ValueError('ADB_MCP_APK_SOURCE_MUST_BE_CANONICAL_REMOTE_HANDOFF')
     if (destination.parts[:4] != ('/', 'data', 'local', 'tmp') or len(destination.parts) < 6
             or destination.suffix != '.apk' or '..' in destination.parts):

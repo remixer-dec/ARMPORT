@@ -20,6 +20,7 @@ import tempfile
 
 from elftools.elf.elffile import ELFFile
 
+from armport.io import env_setting
 from armport.progress_reporting import ProgressReporter
 from armport.sr_engine_remat import recipe_destination
 
@@ -456,14 +457,13 @@ uintptr_t sr_mod_compat_import_host(uint32_t) { return 0; }
                 game_code_executed=False, implementation='native/sr_hook/sr_mod_patch.cpp')
 
 
-def audit_product(game, launcher, header, starter, output):
+def audit_product(game, launcher, header, cpp, output):
     """Fail publication unless the linked map binds and patch plans validate."""
     if output.exists():
         raise ValueError('RETAIN_EXISTING_BINDING_AUDIT')
     blob = embedded_map(launcher)
     result = inspect_binding(blob, linked_loads(game), linked_functions(game))
-    result['native_binder'] = native_bind(blob, linked_loads(game), header,
-                                          starter/'src/app/src/main/cpp',
+    result['native_binder'] = native_bind(blob, linked_loads(game), header, cpp,
                                           linked_vfp_layout(game, product_guest_base(header)))
     native = result['native_binder']
     result['decision'] = ('PASS' if not result['runtime_layout_issues']
@@ -474,7 +474,7 @@ def audit_product(game, launcher, header, starter, output):
     return result
 
 
-def audit_product_isolated(game, launcher, header, starter, output):
+def audit_product_isolated(game, launcher, header, cpp, output):
     # The native planner allocates executable islands near the fixture's
     # linked image. Keep that address space independent of the build process.
     env = os.environ.copy()
@@ -482,7 +482,7 @@ def audit_product_isolated(game, launcher, header, starter, output):
     subprocess.run([
         sys.executable, str(Path(__file__).resolve()), '--require-linked-product',
         '--game', str(game), '--launcher', str(launcher), '--binding-header', str(header),
-        '--starter', str(starter), '--output', str(output),
+        '--mod-cpp-dir', str(cpp), '--output', str(output),
     ], env=env, check=True, timeout=120)
     return json.loads(output.read_text())
 
@@ -492,16 +492,19 @@ def main():
     parser.add_argument('--game', type=Path, required=True)
     parser.add_argument('--launcher', type=Path, required=True)
     parser.add_argument('--binding-header', type=Path)
-    parser.add_argument('--starter', type=Path, default=Path('/workspace/android-mod-starter'))
+    parser.add_argument('--mod-cpp-dir', type=Path, default=env_setting('ARMPORT_MOD_CPP_DIR'),
+                        help='mod frontend C++ sources (default: ARMPORT_MOD_CPP_DIR)')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--require-linked-product', action='store_true')
     args = parser.parse_args()
     if args.output.exists():
         parser.error('use a new output file; retain earlier evidence')
+    if args.binding_header is not None and args.mod_cpp_dir is None:
+        parser.error('--binding-header requires --mod-cpp-dir or ARMPORT_MOD_CPP_DIR')
     if args.require_linked_product:
         if args.binding_header is None:
             parser.error('--require-linked-product requires --binding-header')
-        audit_product(args.game, args.launcher, args.binding_header, args.starter, args.output)
+        audit_product(args.game, args.launcher, args.binding_header, args.mod_cpp_dir, args.output)
         return
     reporter = ProgressReporter(script_name='SR mod patch binding audit')
     reporter.report(stage='Mod patch binding audit [1/1]', phase='Linked map audit', progress=0)
@@ -509,8 +512,7 @@ def main():
     loads = linked_loads(args.game)
     result = inspect_binding(blob, loads, linked_functions(args.game))
     if args.binding_header:
-        result['native_binder'] = native_bind(blob, loads, args.binding_header,
-                                              args.starter/'src/app/src/main/cpp')
+        result['native_binder'] = native_bind(blob, loads, args.binding_header, args.mod_cpp_dir)
     else:
         result['native_binder'] = dict(result='NOT_RUN')
     result['decision'] = ('STOP' if result['runtime_layout_issues']

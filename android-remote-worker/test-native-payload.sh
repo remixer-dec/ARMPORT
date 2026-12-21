@@ -12,7 +12,7 @@ includes=(-I"$test_tmp")
 native_root="$root/native"
 if [ "${1:-}" = --android ]; then
   [ "$#" -eq 1 ] || { echo "usage: $0 [--android]" >&2; exit 2; }
-  test_ndk="${ANDROID_NDK_ROOT:-/workspace/android-ndk-r23}"
+  test_ndk="${ANDROID_NDK_ROOT:?set ANDROID_NDK_ROOT to the NDK r23 root}"
   test_cxx="$test_ndk/toolchains/llvm/prebuilt/linux-aarch64/bin/armv7a-linux-androideabi24-clang++"
   native_root="${ARMPORT_SHARED_NATIVE_ROOT:-$worker_root/shared-native}"
   flags=(-O2 -static-libstdc++ -fuse-ld=lld)

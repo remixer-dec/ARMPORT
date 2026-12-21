@@ -11,22 +11,22 @@ import shutil
 import statistics
 import subprocess
 
+from armport.machine_paths import mod_cpp_dir, mod_thread_state_fixture
 from armport.progress_reporting import ProgressReporter
 
 ROOT = Path(__file__).resolve().parents[1]
-STARTER = Path('/workspace/android-mod-starter')
 
 
 def benchmark(output, probes, rounds, passes):
     output.mkdir(parents=True, exist_ok=False)
     source = output/'sources'
     source.mkdir()
-    cpp = STARTER/'src/app/src/main/cpp'
+    cpp = mod_cpp_dir()
     (source/'modframework').mkdir()
     for name in ('thread_state.h', 'thread_state.cpp'):
         shutil.copyfile(cpp/'modframework'/name, source/'modframework'/name)
     shutil.copyfile(ROOT/'native/sr_tls/sr_mod_thread_state_bench.cpp', source/'bench.cpp')
-    shutil.copytree(STARTER/'tests/thread-state/android', source/'android')
+    shutil.copytree(mod_thread_state_fixture()/'android', source/'android')
     for name in ('emulated.so', 'native.so', 'libthreadbooster.so'):
         shutil.copyfile(probes/name, output/name)
     # These probe DSOs are the same retained inputs used by the original TLS

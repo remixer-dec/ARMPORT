@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 
+from armport.machine_paths import mod_cpp_dir, mod_sdk_dir, worker_toolchain_bin, worker_variant_dir
 from armport.remote_builder import RemoteBuilder
 import re
 import shlex
@@ -26,9 +27,6 @@ from armport.sr_mod_types import compiler_probe, resolve_signatures, signature_r
 from armport.sr_mod_records import RecordIndex
 
 REPO = Path(__file__).resolve().parents[1]
-STARTER = Path('/workspace/android-mod-starter')
-REMOTE = '/workspace/armport-android-remote-worker/m1p-variant'
-TC = '/workspace/android-ndk-r23/toolchains/llvm/prebuilt/linux-aarch64/bin/'
 # Mod code keeps sp on the thread's own stack: locals whose address may escape
 # go to the launcher's per-thread unsafe stack in the game window
 # (__safestack_pointer_address, native/sr_hook/sr_mod_memory.cpp).
@@ -54,11 +52,11 @@ def remote(command, **kwargs):
 
 def put(path, relative):
     with path.open('rb') as stream:
-        remote('cat > '+shlex.quote(REMOTE+'/'+relative), stdin=stream)
+        remote('cat > '+shlex.quote(worker_variant_dir()+'/'+relative), stdin=stream)
 
 
 def pull(relative, path):
-    path.write_bytes(remote('cat '+shlex.quote(REMOTE+'/'+relative)).stdout)
+    path.write_bytes(remote('cat '+shlex.quote(worker_variant_dir()+'/'+relative)).stdout)
 
 
 SOURCE_FLAGS = ['-std=c++17', '-DANDROID', '-DMF_TRANSLATED_ARM64=1', '-I.', '-Imods/builtin', '-fno-exceptions',
@@ -105,8 +103,9 @@ def _frozen_headers(cpp, source):
 
 
 def build(run, source, *, native_tls=False):
+    cpp = mod_cpp_dir()
+    workdir, tc = worker_variant_dir(), worker_toolchain_bin()
     run.mkdir(exist_ok=False)
-    cpp = STARTER/'src/app/src/main/cpp'
     if Path(source).parent != Path('mods/builtin') or not source.endswith('.cpp'):
         raise ValueError('EXISTING_BUILTIN_SOURCE_REQUIRED')
     source_bytes = (cpp/source).read_bytes()
@@ -142,7 +141,7 @@ def build(run, source, *, native_tls=False):
             # bundle the contents of headers linked into the public SDK.
             archive.add(path.resolve(), arcname=str(path.relative_to(cpp)), recursive=False)
         archive.add(cpp/source, arcname=source, recursive=False)
-        archive.add(STARTER/'public/mod_api.h', arcname='modsdk/mod_api.h', recursive=False)
+        archive.add(mod_sdk_dir()/'mod_api.h', arcname='modsdk/mod_api.h', recursive=False)
         for name in ('sr_mod_abi.hpp', 'sr_mod_data.hpp', 'sr_mod_object_support.hpp', 'sr_mod_guest_pointer.hpp', 'sr_mod_handle.hpp', 'sr_mod_resource_abi.hpp', 'sr_mod_call.hpp', 'sr_hook.h'):
             archive.add(REPO/'native/sr_hook'/name, arcname=name, recursive=False)
         archive.add(REPO/'native/sr_runtime/sr_runtime.h', arcname='sr_runtime.h', recursive=False)
@@ -154,18 +153,18 @@ def build(run, source, *, native_tls=False):
         info = tarfile.TarInfo('modframework/mod_api.h'); info.size = len(data)
         archive.addfile(info, io.BytesIO(data))
     with (run/'object-sources.tar').open('rb') as stream:
-        remote('cd '+shlex.quote(REMOTE)+' && tar -xf - && mkdir -p '+shlex.quote(folder), stdin=stream)
+        remote('cd '+shlex.quote(workdir)+' && tar -xf - && mkdir -p '+shlex.quote(folder), stdin=stream)
     q = shlex.quote
     flags = SOURCE_FLAGS + _unit_warning_flags(source)
     compile_flags = native_compile_flags(source, native_tls)
-    native_target = TC+('aarch64-linux-android29-clang++' if native_tls else 'aarch64-linux-android24-clang++')
+    native_target = tc+('aarch64-linux-android29-clang++' if native_tls else 'aarch64-linux-android24-clang++')
     workflow = WorkflowProgress(run/'progress-context.json', campaign='M1P / SR-M1 compatible ARM64 object',
                                 stages=STAGES, reporter=ProgressReporter(script_name='M1P / SR-M1 object compatibility'))
     try:
         with workflow.stage(STAGES[0]):
-            command = [TC+'armv7a-linux-androideabi24-clang++', *flags, '-fsyntax-only',
+            command = [tc+'armv7a-linux-androideabi24-clang++', *flags, '-fsyntax-only',
                        '-Xclang', '-ast-dump=json', '-Xclang', '-ast-dump-filter', '-Xclang', ast_filter, source]
-            output = remote('cd '+q(REMOTE)+' && '+shlex.join(command)).stdout.decode()
+            output = remote('cd '+q(workdir)+' && '+shlex.join(command)).stdout.decode()
             roots = compiler_roots(output)
             root = source_root(roots, source, namespace_parent=namespace_parent, namespace=namespace)
             # Shared-header helpers are analysed at their call sites: expand
@@ -178,17 +177,17 @@ def build(run, source, *, native_tls=False):
                 source_bytes = expanded
                 (run/'expanded-source.cpp').write_bytes(source_bytes)
                 put(run/'expanded-source.cpp', source)
-                output = remote('cd '+q(REMOTE)+' && '+shlex.join(command)).stdout.decode()
+                output = remote('cd '+q(workdir)+' && '+shlex.join(command)).stdout.decode()
                 roots = compiler_roots(output)
                 root = source_root(roots, source, namespace_parent=namespace_parent, namespace=namespace)
             requests = signature_requests(root)
             abi_probe = run/'abi-probe.cpp'
             abi_probe.write_bytes(compiler_probe(source_bytes, root, requests))
             put(abi_probe, folder+'/abi-probe.cpp')
-            abi_command = [TC+'armv7a-linux-androideabi24-clang++', *flags, '-fsyntax-only',
+            abi_command = [tc+'armv7a-linux-androideabi24-clang++', *flags, '-fsyntax-only',
                            '-Xclang', '-ast-dump=json', '-Xclang', '-ast-dump-filter',
                            '-Xclang', PROBE, folder+'/abi-probe.cpp']
-            abi_output = remote('cd '+q(REMOTE)+' && '+shlex.join(abi_command)).stdout.decode()
+            abi_output = remote('cd '+q(workdir)+' && '+shlex.join(abi_command)).stdout.decode()
             abi_types = resolve_signatures(compiler_roots(abi_output), requests, source_model=True)
             (run/'abi-signatures.json').write_text(json.dumps([
                 dict(expression=expression, **abi_types[identifier])
@@ -201,9 +200,9 @@ def build(run, source, *, native_tls=False):
             probe = run/'layout-probe.cpp'
             probe.write_bytes(source_bytes+('\n'+'\n'.join(probes)+'\n').encode())
             put(probe, folder+'/layout-probe.cpp')
-            layout_command = [TC+'armv7a-linux-androideabi24-clang++', *flags, '-fsyntax-only',
+            layout_command = [tc+'armv7a-linux-androideabi24-clang++', *flags, '-fsyntax-only',
                               '-Xclang', '-fdump-record-layouts', folder+'/layout-probe.cpp']
-            layout_output = remote('cd '+q(REMOTE)+' && ulimit -c 0 && '+shlex.join(layout_command)).stdout.decode()
+            layout_output = remote('cd '+q(workdir)+' && ulimit -c 0 && '+shlex.join(layout_command)).stdout.decode()
             plan, transformed = plan_builtin(source_bytes, root, source,
                 record_layouts(layout_output, namespace, names=records.layout_names(),
                                namespace_parent=namespace_parent), abi_types)
@@ -237,13 +236,13 @@ def build(run, source, *, native_tls=False):
             (run/'adapters.cpp').write_text(companion_source(plan))
         with workflow.stage(STAGES[1]):
             with view_archive.open('rb') as stream:
-                remote('cd '+q(REMOTE)+' && tar -xf -', stdin=stream)
+                remote('cd '+q(workdir)+' && tar -xf -', stdin=stream)
             put(run/'compilation-view.cpp', folder+'/compilation-view.cpp')
             put(run/'adapters.cpp', folder+'/adapters.cpp')
             for name in ('compilation-view', 'adapters'):
                 command = [native_target, *compile_flags,
                            folder+'/'+name+'.cpp', '-o', folder+'/'+name+'.o']
-                remote('cd '+q(REMOTE)+' && '+shlex.join(command))
+                remote('cd '+q(workdir)+' && '+shlex.join(command))
             pull(folder+'/compilation-view.o', run/'native.o')
             # ARM32 mangled names are not native object identities. Obtain the
             # actual ARM64 declarations and independently compare their ABI.
@@ -251,7 +250,7 @@ def build(run, source, *, native_tls=False):
             native_command = [native_target, *flags, '-fsyntax-only',
                               '-Xclang', '-ast-dump=json', '-Xclang', '-ast-dump-filter',
                               '-Xclang', ast_filter, native_source]
-            native_roots = compiler_roots(remote('cd '+q(REMOTE)+' && '+shlex.join(native_command)).stdout.decode())
+            native_roots = compiler_roots(remote('cd '+q(workdir)+' && '+shlex.join(native_command)).stdout.decode())
             native_root = source_root(native_roots, native_source, namespace_parent=namespace_parent, namespace=namespace)
             native_requests = signature_requests(native_root)
             native_probe = run/'native-abi-probe.cpp'
@@ -259,7 +258,7 @@ def build(run, source, *, native_tls=False):
             put(native_probe, folder+'/native-abi-probe.cpp')
             native_command[-3:] = ['-Xclang', PROBE, folder+'/native-abi-probe.cpp']
             native_types = resolve_signatures(compiler_roots(remote(
-                'cd '+q(REMOTE)+' && '+shlex.join(native_command)).stdout.decode()), native_requests)
+                'cd '+q(workdir)+' && '+shlex.join(native_command)).stdout.decode()), native_requests)
             (run/'native-abi-signatures.json').write_text(json.dumps([
                 dict(expression=expression, **native_types[identifier])
                 for identifier, expression in native_requests], indent=2)+'\n')
@@ -271,7 +270,7 @@ def build(run, source, *, native_tls=False):
             put(run/'adapters.cpp', folder+'/adapters.cpp')
             command = [native_target, *compile_flags,
                        folder+'/adapters.cpp', '-o', folder+'/adapters.o']
-            remote('cd '+q(REMOTE)+' && '+shlex.join(command))
+            remote('cd '+q(workdir)+' && '+shlex.join(command))
         with workflow.stage(STAGES[2]):
             with (run/'native.o').open('rb') as stream:
                 elf = ELFFile(stream)
@@ -283,7 +282,7 @@ def build(run, source, *, native_tls=False):
             # would leave a local definition beside an unresolved global.
             hook_symbols={hook.get('native_symbol', hook['symbol']) for hook in plan['hooks']}
             # Symbol lists can exceed the worker's SSH command-length limit.
-            command = [TC+'llvm-objcopy']
+            command = [tc+'llvm-objcopy']
             if routes:
                 names = run/'redefine-symbols.txt'
                 names.write_text(''.join(f'{old} {new}\n' for old, new in routes))
@@ -296,8 +295,8 @@ def build(run, source, *, native_tls=False):
                 put(names, folder+'/'+names.name)
                 command.append('--globalize-symbols='+folder+'/'+names.name)
             command += [folder+'/compilation-view.o', folder+'/routed.o']
-            remote('cd '+q(REMOTE)+' && '+shlex.join(command))
-            remote('cd '+q(REMOTE)+' && '+shlex.join([TC+'ld.lld', '-r', folder+'/routed.o',
+            remote('cd '+q(workdir)+' && '+shlex.join(command))
+            remote('cd '+q(workdir)+' && '+shlex.join([tc+'ld.lld', '-r', folder+'/routed.o',
                                                     folder+'/adapters.o', '-o', folder+'/compatible.o']))
             pull(folder+'/compatible.o', run/'compatible.o')
         with workflow.stage(STAGES[3]):
@@ -329,7 +328,7 @@ def build(run, source, *, native_tls=False):
                           hooks=len(plan['hooks']), pointer_guards=plan['pointer_guards_retargeted'],
                           guest_pointer_views=plan['guest_pointer_views'], indirect_game_calls=len(plan['indirect_game_calls']),
                           guest_field_accessors=plan.get('guest_field_accessors', 0),
-                          object_bytes=(run/'compatible.o').stat().st_size, remote_object=REMOTE+'/'+folder+'/compatible.o')
+                          object_bytes=(run/'compatible.o').stat().st_size, remote_object=workdir+'/'+folder+'/compatible.o')
             # One identity protects the admitted immutable artifact boundary,
             # including source, compiler contract and both executable objects.
             artifact = run/'object-artifact.tar'
@@ -341,7 +340,7 @@ def build(run, source, *, native_tls=False):
                     archive.add(run/name, arcname=name, recursive=False)
             report.update(artifact=artifact.name, artifact_sha256=hashlib.sha256(artifact.read_bytes()).hexdigest())
             # Originals and archive remain; native/adapter scratch is rebuildable.
-            remote('rm -- '+shlex.join([REMOTE+'/'+folder+'/'+name for name in
+            remote('rm -- '+shlex.join([workdir+'/'+folder+'/'+name for name in
                    ('compilation-view.o', 'adapters.o', 'routed.o')]))
     except Exception as error:
         if isinstance(error, RemoteBuildError):

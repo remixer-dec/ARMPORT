@@ -10,6 +10,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from armport.io import env_setting
+from armport.machine_paths import worker_apk_dir, worker_sdk_root, worker_toolchain_bin, worker_variant_dir
 from armport.remote_builder import RemoteBuilder
 
 from elftools.elf.elffile import ELFFile
@@ -18,8 +20,6 @@ from armport.progress_reporting import ProgressReporter
 from sr_dex_class_audit import defined_classes
 
 REPO = Path(__file__).resolve().parents[1]
-REMOTE = '/workspace/armport-android-remote-worker/m1p-variant'
-CANONICAL = '/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug'
 
 
 def prepare(run, baseline, framework, binaries):
@@ -109,23 +109,26 @@ def build(run, baseline):
     if shutil.disk_usage(run).free < 2 * 1024**3: raise ValueError('M1P_WORKSPACE_RESERVE_REQUIRED')
     builder = RemoteBuilder.from_env()
     q = shlex.quote
+    remote_dir, apk_dir = worker_variant_dir(), worker_apk_dir()
+    keystore = env_setting('ARMPORT_WORKER_KEYSTORE')
+    toolchain = (f'tc={q(worker_toolchain_bin().rstrip("/"))}\nsdk={q(worker_sdk_root())}\n'
+                 f'keystore={q(keystore) if keystore else "$HOME/.android/debug.keystore"}\n')
     reporter = ProgressReporter(script_name='M1P / SR-M1')
     def remote(command):
         return builder.run(command).decode()
-    remote('mkdir -p '+q(REMOTE))
+    remote('mkdir -p '+q(remote_dir))
     with tempfile.TemporaryFile() as archive:
         subprocess.run(['tar', '-C', str(run/'variant-input'), '-cf', '-', '.'],
                        stdout=archive, check=True)
         archive.seek(0)
-        builder.run('cd '+q(REMOTE)+' && tar -xf -', stdin=archive)
-    source_apk = CANONICAL + '/mbwarband-x18-o2-product.apk'
-    output_apk = CANONICAL + '/mbwarband-x18-o2-m1p-hooks-' + run.name + '.apk'
+        builder.run('cd '+q(remote_dir)+' && tar -xf -', stdin=archive)
+    source_apk = apk_dir + '/mbwarband-x18-o2-product.apk'
+    output_apk = apk_dir + '/mbwarband-x18-o2-m1p-hooks-' + run.name + '.apk'
     script = f'''set -eu
-cd {q(REMOTE)}
+{toolchain}cd {q(remote_dir)}
 mkdir objects classes dex apkstage
 unzip -p {q(source_apk)} lib/arm64-v8a/libMBExpMobile.so > libraries/libMBExpMobile.so
 unzip -p {q(source_apk)} lib/arm64-v8a/libfmodex.so > libraries/libfmodex.so
-tc=/workspace/android-ndk-r23/toolchains/llvm/prebuilt/linux-aarch64/bin
 cc=$tc/aarch64-linux-android24-clang
 cxx=$tc/aarch64-linux-android24-clang++
 "$cc" -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror -I. -c sr_hook.c -o objects/sr_hook.o
@@ -140,23 +143,23 @@ cxx=$tc/aarch64-linux-android24-clang++
 # Require a defined entry point in the helper itself, not its dependencies.
 "$tc/llvm-readelf" --dyn-symbols --wide libraries/libsr_m1p.so | \\
  awk '$8 == "JNI_OnLoad" && $7 != "UND" {{ n++ }} END {{ exit n == 1 ? 0 : 1 }}'
-android=/opt/android-sdk/platforms/android-35/android.jar
+android=$sdk/platforms/android-35/android.jar
 javac -source 8 -target 8 -Xlint:-options -bootclasspath "$android" -cp shadowhook.jar:bytehook.jar -d classes MBNativeActivity.java
-java -cp /opt/android-sdk/build-tools/35.0.0/lib/d8.jar com.android.tools.r8.D8 --lib "$android" --min-api 24 \
+java -cp $sdk/build-tools/35.0.0/lib/d8.jar com.android.tools.r8.D8 --lib "$android" --min-api 24 \
  --output dex classes/com/taleworlds/mbwarband/m1p/MBNativeActivity.class shadowhook.jar bytehook.jar
 # M1P_LOCAL_DEX_AUDIT_BOUNDARY
-/opt/android-sdk/build-tools/35.0.2/aapt2 link --manifest AndroidManifest.xml -I "$android" -o manifest.apk
+$sdk/build-tools/35.0.2/aapt2 link --manifest AndroidManifest.xml -I "$android" -o manifest.apk
 mkdir -p apkstage/lib/arm64-v8a
 cp libraries/*.so apkstage/lib/arm64-v8a/
 cp dex/classes.dex apkstage/
 cp manifest.apk unsigned.apk
 jar uf unsigned.apk -C apkstage .
-/opt/android-sdk/build-tools/35.0.2/zipalign -f -P 16 4 unsigned.apk aligned.apk
+$sdk/build-tools/35.0.2/zipalign -f -P 16 4 unsigned.apk aligned.apk
 test ! -e {q(output_apk)}
-/opt/android-sdk/build-tools/35.0.0/apksigner sign --ks /root/.android/debug.keystore --ks-key-alias androiddebugkey \
+$sdk/build-tools/35.0.0/apksigner sign --ks "$keystore" --ks-key-alias androiddebugkey \
  --ks-pass pass:android --key-pass pass:android --v4-signing-enabled false --out {q(output_apk)} aligned.apk
-/opt/android-sdk/build-tools/35.0.0/apksigner verify {q(output_apk)}
-/opt/android-sdk/build-tools/35.0.2/zipalign -c -P 16 4 {q(output_apk)}
+$sdk/build-tools/35.0.0/apksigner verify {q(output_apk)}
+$sdk/build-tools/35.0.2/zipalign -c -P 16 4 {q(output_apk)}
 echo M1P_REMOTE_BUILD_PASS
 '''
     (run / 'remote-build.sh').write_text(script)
@@ -166,19 +169,19 @@ echo M1P_REMOTE_BUILD_PASS
         builder.execute(compile_script,stdout=log,stderr=subprocess.STDOUT,check=True)
         # Read only the bounded DEX output here; the remote build image has no
         # Python, and its native SDK dexdump cannot run in this AArch64 container.
-        dex = builder.run('cat '+q(REMOTE+'/dex/classes.dex'))
+        dex = builder.run('cat '+q(remote_dir+'/dex/classes.dex'))
         required = {'com/taleworlds/mbwarband/m1p/MBNativeActivity',
                     'com/bytedance/shadowhook/ShadowHook',
                     'com/bytedance/android/bytehook/ByteHook'}
         if not required.issubset(defined_classes(dex)):
             raise ValueError('M1P_OFFICIAL_JAVA_APIS_MISSING')
         log.write('JNI DEX audit=PASS required_classes=3\n'); log.flush()
-        package_script = 'set -eu\ncd '+q(REMOTE)+'\nandroid=/opt/android-sdk/platforms/android-35/android.jar\n'+package_script
+        package_script = 'set -eu\n'+toolchain+'cd '+q(remote_dir)+'\nandroid=$sdk/platforms/android-35/android.jar\n'+package_script
         builder.execute(package_script,stdout=log,stderr=subprocess.STDOUT,check=True)
     plan = json.loads((run/'plan.json').read_text())
     boundaries = {}
     for name in ['libMBExpMobile.so','libfmodex.so','libshadowhook.so','libshadowhook_nothing.so','libbytehook.so','libsr_m1p.so']:
-        text = remote('sha256sum '+q(REMOTE+'/libraries/'+name)).split()[0]
+        text = remote('sha256sum '+q(remote_dir+'/libraries/'+name)).split()[0]
         boundaries[name] = text
     for row in plan['libraries'] + plan['native_dependencies']:
         if boundaries[row['name']] != row['sha256']: raise ValueError('M1P_LINKED_INPUT_CHANGED')
@@ -198,10 +201,12 @@ def main():
     parser.add_argument('action',choices=['prepare','build'])
     parser.add_argument('--run',type=Path,required=True)
     parser.add_argument('--baseline',type=Path,required=True)
-    parser.add_argument('--framework',type=Path,default=Path('/workspace/android-mod-starter'))
+    parser.add_argument('--framework',type=Path,default=env_setting('ARMPORT_MOD_FRONTEND_DIR'),
+                        help='mod frontend project (default: ARMPORT_MOD_FRONTEND_DIR)')
     parser.add_argument('--binaries',type=Path,default=REPO/'armport-workspace/tmp/live-m1p')
     args=parser.parse_args()
     if args.action=='prepare':
+        if args.framework is None: parser.error('set ARMPORT_MOD_FRONTEND_DIR or pass --framework')
         subprocess.run([sys.executable,'-m','unittest','tests.test_sr_hook'],check=True)
         prepare(args.run,args.baseline,args.framework,args.binaries)
     else: build(args.run,args.baseline)

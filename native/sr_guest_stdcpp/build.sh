@@ -4,7 +4,7 @@ set -euo pipefail
 [ "$#" -eq 2 ] || { echo 'usage: build.sh SOURCE_DIR OUTPUT_DIR' >&2; exit 2; }
 SRC="$(cd "$1" && pwd)"
 OUT="$2"
-NDK="${ANDROID_NDK_ROOT:-/workspace/android-ndk-r23}"
+NDK="${ANDROID_NDK_ROOT:?set ANDROID_NDK_ROOT to the NDK r23 root}"
 TC="$NDK/toolchains/llvm/prebuilt/linux-aarch64"
 [ ! -e "$OUT" ] || { echo 'output already exists' >&2; exit 1; }
 mkdir -p "$OUT/work"

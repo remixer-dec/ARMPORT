@@ -171,8 +171,8 @@ class NativeRefreshRecoveryTests(unittest.TestCase):
                     (inputs/'built-ins.txt').write_text('changed')
                     (work/bindings[0]).write_text('changed')
                     raise RuntimeError('publication interrupted')
-                with patch.object(refresh, 'remote', remote), patch.object(refresh, 'WORK', str(work)), \
-                        patch.object(refresh, 'INPUTS', str(inputs)), patch.object(refresh, '_native', fail):
+                with patch.object(refresh, 'remote', remote), patch.object(refresh, '_work', lambda: str(work)), \
+                        patch.object(refresh, 'worker_mod_inputs_dir', lambda: str(inputs)), patch.object(refresh, '_native', fail):
                     with self.assertRaisesRegex(RuntimeError, 'publication interrupted'):
                         refresh._native_with_recovery(run, root/'objects', translation_release=release)
                 self.assertEqual(sorted(p.name for p in (inputs/'jniLibs').iterdir()), ['original.so'])

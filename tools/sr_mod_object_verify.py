@@ -8,11 +8,11 @@ import subprocess
 import tempfile
 import tarfile
 
+from armport.machine_paths import mod_cpp_dir
 from armport.progress_reporting import ProgressReporter
 from armport.workflow_progress import WorkflowProgress
 
 REPO = Path(__file__).resolve().parents[1]
-STARTER = Path('/workspace/android-mod-starter')
 
 
 def main():
@@ -36,7 +36,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix='sr-mod-replay-', dir=REPO/'armport-workspace/tmp/live-m1p') as temp:
             temp = Path(temp)
             flags = ['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
-                     '-I'+str(STARTER/'src/app/src/main/cpp'), '-I'+str(REPO/'native/sr_hook'),
+                     '-I'+str(mod_cpp_dir()), '-I'+str(REPO/'native/sr_hook'),
                      '-I'+str(REPO/'native/sr_runtime')]
             harness = REPO/'native/sr_hook/tests/mod_object_gpu_tests.cpp'
             with tarfile.open(artifact) as archive:
@@ -46,7 +46,7 @@ def main():
             for index, (object_name, mode) in enumerate((('native.o','control'), ('compatible.o','candidate'))):
                 with workflow.stage(workflow.stages[index]):
                     binary = temp/mode
-                    result = subprocess.run([*flags, str(harness), str(temp/object_name), str(STARTER/'src/app/src/main/cpp/modding/callbacks.cpp'), '-o', str(binary)],
+                    result = subprocess.run([*flags, str(harness), str(temp/object_name), str(mod_cpp_dir()/'modding/callbacks.cpp'), '-o', str(binary)],
                                             capture_output=True, text=True)
                     (out/(mode+'-link.log')).write_text(result.stdout+result.stderr)
                     if result.returncode: raise RuntimeError('SOURCE_CONTROL_LINK_FAILED '+result.stderr[-1200:])

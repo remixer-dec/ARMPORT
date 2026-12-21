@@ -18,12 +18,11 @@ import zipfile
 from contextlib import contextmanager
 
 from armport.io import write_json
+from armport.machine_paths import mod_frontend_dir, worker_apk_dir, worker_frontend_dir
 from armport.progress_reporting import ProgressReporter
 from armport.workflow_progress import WorkflowProgress
-from sr_mod_object_build import STARTER, remote
+from sr_mod_object_build import remote
 
-PROJECT = '/workspace/android-mod-starter-arm64'
-APK = '/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug/mbwarband-arm64-debug.apk'
 OPENXR_LOADER = 'src/app/src/main/cpp/third_party/openxr/lib/arm64-v8a/libopenxr_loader.so'
 # Complete frontend roots, including absent roots: a removed source directory
 # must not silently survive in the persistent builder checkout.
@@ -44,10 +43,15 @@ EXCLUDED = {'node_modules', 'dist', 'dist-single', 'dist-single-modern',
             '.vite', '.git', '.DS_Store'}
 
 
+def frontend_apk():
+    """The builder's published debug APK of the current frontend."""
+    return worker_apk_dir() + '/mbwarband-arm64-debug.apk'
+
+
 def local_sources():
     files = {}
     for name in ROOTS:
-        path = STARTER / name
+        path = mod_frontend_dir() / name
         if path.is_file():
             files[name] = path.read_bytes()
         elif path.is_dir():
@@ -58,14 +62,14 @@ def local_sources():
                     if leaf not in EXCLUDED:
                         if leaf == '.env' or leaf.startswith('.env.'):
                             raise ValueError('SECRET_FILE_IN_FRONTEND_COHORT')
-                        files[str(item.relative_to(STARTER))] = item.read_bytes()
+                        files[str(item.relative_to(mod_frontend_dir()))] = item.read_bytes()
     return files
 
 
 def remote_sources():
     roots = shlex.join(ROOTS)
     exclusions = ' '.join('--exclude=' + shlex.quote(n) for n in sorted(EXCLUDED))
-    command = ('cd ' + shlex.quote(PROJECT) + ' && for p in ' + roots +
+    command = ('cd ' + shlex.quote(worker_frontend_dir()) + ' && for p in ' + roots +
                '; do if test -e "$p"; then printf \'%s\\0\' "$p"; fi; done | '
                'tar ' + exclusions + ' --null -T - -cf -')
     files = {}
@@ -89,7 +93,7 @@ def require_equal(expected, actual, label):
 
 
 def apk_identity():
-    return remote(shlex.join(['sha256sum', APK])).stdout.decode().split()[0]
+    return remote(shlex.join(['sha256sum', frontend_apk()])).stdout.decode().split()[0]
 
 
 def build(output, *, thread_booster=False, native_tls=False, full_apk=False):
@@ -110,7 +114,7 @@ def build(output, *, thread_booster=False, native_tls=False, full_apk=False):
             reporter.report(phase=name, progress=(0, 10, 90)[names.index(name)])
             yield
     state = dict(decision='RUNNING', contract='current-source-frontend-v1',
-                 canonical_remote_apk=APK, source_roots=list(ROOTS), dex_transplanted=False,
+                 canonical_remote_apk=frontend_apk(), source_roots=list(ROOTS), dex_transplanted=False,
                  installation='NOT_RUN', thread_booster=thread_booster, native_tls=native_tls,
                  min_sdk=29 if native_tls else 24, small_apk=not full_apk)
     write_json(output/'build-receipt.json', state)
@@ -129,11 +133,11 @@ def build(output, *, thread_booster=False, native_tls=False, full_apk=False):
         with stage('Fresh remote APK build'):
             # Clear only generated app outputs. Shared dependency/result caches,
             # source snapshots and rejected release artifacts remain intact.
-            result = remote('cd '+shlex.quote(PROJECT+'/src')+' && ./gradlew :app:clean --no-daemon')
+            result = remote('cd '+shlex.quote(worker_frontend_dir()+'/src')+' && ./gradlew :app:clean --no-daemon')
             (output/'clean.log').write_bytes(result.stdout+result.stderr)
             environment = dict(os.environ, SMALL_APK='0' if full_apk else '1', FETCH_APK='0')
             with (output/'remote-build.log').open('xb') as log:
-                command = ['bash', str(STARTER/'remote-build.sh'), '--arm64', '--debug']
+                command = ['bash', str(mod_frontend_dir()/'remote-build.sh'), '--arm64', '--debug']
                 if thread_booster:
                     command.append('--thread-booster')
                 if native_tls:
@@ -143,16 +147,16 @@ def build(output, *, thread_booster=False, native_tls=False, full_apk=False):
         with stage('Bind sources and APK'):
             require_equal(sources, local_sources(), 'FRONTEND_CHANGED_DURING_BUILD')
             require_equal(sources, remote_sources(), 'REMOTE_FRONTEND_SOURCE_MISMATCH')
-            emitted = PROJECT+'/src/app/build/outputs/apk/debug/app-debug.apk'
-            remote(shlex.join(['cmp', '-s', emitted, APK]))
-            page = (STARTER/'src/app/src/main/assets/webview/index.html').read_bytes()
-            if remote(shlex.join(['unzip', '-p', APK, 'assets/webview/index.html'])).stdout != page:
+            emitted = worker_frontend_dir()+'/src/app/build/outputs/apk/debug/app-debug.apk'
+            remote(shlex.join(['cmp', '-s', emitted, frontend_apk()]))
+            page = (mod_frontend_dir()/'src/app/src/main/assets/webview/index.html').read_bytes()
+            if remote(shlex.join(['unzip', '-p', frontend_apk(), 'assets/webview/index.html'])).stdout != page:
                 raise ValueError('CURRENT_WEBVIEW_APK_BYTES_DIFFER')
             asset_roots = ('src/app/src/main/assets/module-edits/', 'src/app/src/main/assets/ai/')
             declared_assets = {name: data for name, data in sources.items() if name.startswith(asset_roots)}
             for name, data in declared_assets.items():
                 entry = name.removeprefix('src/app/src/main/')
-                if remote(shlex.join(['unzip', '-p', APK, entry])).stdout != data:
+                if remote(shlex.join(['unzip', '-p', frontend_apk(), entry])).stdout != data:
                     raise ValueError('CURRENT_ASSET_APK_BYTES_DIFFER '+entry)
             state.update(decision='PASS', apk_sha256=apk_identity(),
                          local_source_bytes_equal=True, remote_source_bytes_equal=True,

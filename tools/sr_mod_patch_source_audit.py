@@ -16,7 +16,7 @@ import tempfile
 
 from elftools.elf.elffile import ELFFile
 
-from armport.io import stable_digest
+from armport.io import env_setting, stable_digest
 from armport.workflow_progress import WorkflowProgress
 from sr_mod_patch_binding_audit import (IMAGE_HARNESS, ROOT, decode_map, embedded_block,
                                         embedded_map, linked_loads, linked_vfp_layout,
@@ -162,7 +162,7 @@ def literal_patch(value):
     return dict(source=label, rva=rva, expected=before.hex(), replacement=list(after), literal=True)
 
 
-def audit(game, source, code_map, header, reports, starter, *, literals=(), launcher=None):
+def audit(game, source, code_map, header, reports, cpp, *, literals=(), launcher=None):
     text = header.read_text()
     table = re.search(r'sr_product_entries\[\]\s*=\s*\{(.*?)\};', text, re.S)
     base = re.search(r'sr_product_guest_base\s*=\s*(0x[0-9a-fA-F]+)', text)
@@ -206,7 +206,7 @@ def audit(game, source, code_map, header, reports, starter, *, literals=(), laun
         (folder/'audit.cpp').write_text(HARNESS)
         library = folder/'audit.so'
         subprocess.run(['g++','-std=c++17','-shared','-fPIC','-O2',
-            '-I'+str(folder),'-I'+str(starter/'src/app/src/main/cpp'),
+            '-I'+str(folder),'-I'+str(cpp),
             '-I'+str(ROOT/'native/sr_hook'),'-I'+str(ROOT/'native/sr_runtime'),
             str(folder/'audit.cpp'),'-pthread','-o',str(library)],check=True,
             capture_output=True,text=True,timeout=90)
@@ -277,8 +277,11 @@ if __name__ == '__main__':
     parser.add_argument('--patch-report',type=Path,action='append',default=[])
     parser.add_argument('--literal',type=literal_patch,action='append',default=[],
         metavar='NAME:RVA:STOCK_HEX:REPLACEMENT_HEX',help='compare ARMv7 stock bytes and try both ARM64 patch directions')
-    parser.add_argument('--starter',type=Path,default=Path('/workspace/android-mod-starter'))
+    parser.add_argument('--mod-cpp-dir',type=Path,default=env_setting('ARMPORT_MOD_CPP_DIR'),
+        help='mod frontend C++ sources (default: ARMPORT_MOD_CPP_DIR)')
     args = parser.parse_args()
+    if args.mod_cpp_dir is None:
+        parser.error('set ARMPORT_MOD_CPP_DIR or pass --mod-cpp-dir')
     if not (args.patch_report or args.literal):
         parser.error('specify --literal or --patch-report')
     if args.output.exists():
@@ -286,7 +289,7 @@ if __name__ == '__main__':
     workflow = WorkflowProgress(args.output.with_suffix('.progress.json'),
         campaign='Warband actual source patch admission',stages=['Native source/map/facts admission'])
     with workflow.stage(workflow.stages[0]):
-        result = audit(args.game,args.source,args.code_map,args.binding_header,args.patch_report,args.starter,
+        result = audit(args.game,args.source,args.code_map,args.binding_header,args.patch_report,args.mod_cpp_dir,
                        literals=args.literal,launcher=args.launcher)
         args.output.write_text(json.dumps(result,indent=2)+'\n')
         counts = Counter(row['decision'] for row in result['patches'])

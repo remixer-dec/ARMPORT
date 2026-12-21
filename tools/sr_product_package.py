@@ -17,11 +17,9 @@ import tempfile
 from pathlib import Path
 
 from armport.errors import InputError
-from armport.io import read_json, write_json
+from armport.io import read_json, required_setting, write_json
 from armport.progress_reporting import ProgressReporter
-from armport.remote_builder import RemoteBuilder
-
-HANDOFF = "/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug"
+from armport.remote_builder import RemoteBuilder, android_tool_env, builder_work_dir
 
 
 def main() -> int:
@@ -37,7 +35,8 @@ def main() -> int:
     parser.add_argument("--remote-host")
     parser.add_argument("--remote-port", type=int)
     parser.add_argument("--ssh-key", type=Path)
-    parser.add_argument("--remote-root", default="/workspace/armport-sr-c5")
+    parser.add_argument("--remote-root", help="builder directory for package work "
+                        "(default: armport-sr-c5 in ARMPORT_WORKER_WORK_DIR)")
     parser.add_argument("--progress-server", default=None)
     args = parser.parse_args()
     reporter = ProgressReporter(script_name="sr-product-package", server=args.progress_server)
@@ -67,9 +66,10 @@ def main() -> int:
                    for name in names}
         remote = RemoteBuilder.from_env(host=args.remote_host, port=args.remote_port,
                                         key=args.ssh_key, error_code="SR_PACKAGE_REMOTE")
-        remote_dir = f"{args.remote_root.rstrip('/')}/package-{args.build_id}"
+        remote_root = args.remote_root or builder_work_dir("armport-sr-c5")
+        remote_dir = f"{remote_root.rstrip('/')}/package-{args.build_id}"
         apk_name = f"{args.build_id}.apk"
-        published = f"{HANDOFF}/{apk_name}"
+        published = f"{required_setting('ARMPORT_WORKER_APK_DIR').rstrip('/')}/{apk_name}"
         progress("upload", 0.0)
         # The root overlay is small; stage beside the output on the workspace.
         with tempfile.TemporaryFile(dir=args.output.resolve().parent) as buffer:
@@ -84,7 +84,7 @@ def main() -> int:
             remote.run(f"test ! -e {quoted} && test ! -e {shlex.quote(published)} && "
                        f"mkdir -p {quoted} && tar -C {quoted} -xf -", stdin=buffer)
         progress("package", 40.0)
-        result = remote.run(f"cd {quoted} && bash tools/package-android.sh original.apk libraries work "
+        result = remote.run(f"cd {quoted} && {android_tool_env()}bash tools/package-android.sh original.apk libraries work "
                             f"{shlex.quote(published)} {shlex.quote(' '.join(names))}")
         lines = result.decode("utf-8", "replace").strip().splitlines()
         if not lines:

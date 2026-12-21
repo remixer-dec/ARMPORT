@@ -13,22 +13,23 @@ import posixpath
 import tarfile
 import io
 
+from armport.machine_paths import mod_cpp_dir, mod_frontend_dir, mod_sdk_dir, worker_toolchain_bin, worker_variant_dir
 from armport.io import sha256_file, stable_digest
 from armport.sr_mod_object import compiler_roots, source_root
 from armport.sr_mod_patch_declarations import extract_patch_buffers
 from armport.sr_patch import _Elf
 from armport.workflow_progress import WorkflowProgress
 if __package__:
-    from .sr_mod_object_build import STARTER, REMOTE, TC, remote
+    from .sr_mod_object_build import remote
     from .sr_mod_readiness_inventory import audit_builtin_patch_spans
 else:
-    from sr_mod_object_build import STARTER, REMOTE, TC, remote
+    from sr_mod_object_build import remote
     from sr_mod_readiness_inventory import audit_builtin_patch_spans
 
 
 def platform_header(path):
     """Only declared NDK system/resource headers may sit outside the archive."""
-    root = Path(TC).parent
+    root = Path(worker_toolchain_bin()).parent
     try:
         parts = Path(posixpath.normpath(path)).relative_to(root).parts
     except ValueError:
@@ -45,7 +46,7 @@ def extract(config, output):
     if set(record_arrays) - set(sources) or record_arrays and config.get('require_complete_metadata'):
         raise ValueError('RECORD_ARRAY_SCOPE_IS_NOT_COMPLETE_API_EXTRACTION')
     package = config.get('package_root')
-    cpp = Path(package).resolve() if package else STARTER/'src/app/src/main/cpp'
+    cpp = Path(package).resolve() if package else mod_cpp_dir()
     include_dirs = config.get('include_dirs', ['.']) if package else ['.', 'mods/builtin']
     def owned(name, *, directory=False):
         path = Path(name)
@@ -67,7 +68,7 @@ def extract(config, output):
             owned(str(path.relative_to(cpp)))
             if path.name == 'mod_api.h' or path.relative_to(cpp).parts[0] == 'modsdk':
                 raise ValueError('PUBLIC_SDK_SHADOWING_DENIED')
-    metadata_path = STARTER/'src/app/src/main/kotlin/com/taleworlds/mbwarband/mods/BuiltInMods.kt'
+    metadata_path = mod_frontend_dir()/'src/app/src/main/kotlin/com/taleworlds/mbwarband/mods/BuiltInMods.kt'
     metadata = metadata_path.read_bytes() if config.get('require_complete_metadata') else None
     source = Path(config['game_source'])
     before = sha256_file(source)
@@ -81,7 +82,7 @@ def extract(config, output):
             if not package and (Path(name).parent != Path('mods/builtin') or Path(name).suffix != '.cpp'):
                 raise ValueError('EXISTING_BUILTIN_SOURCE_REQUIRED')
             archive.add(cpp/name, arcname=name, recursive=False)
-        archive.add(STARTER/'public/mod_api.h', arcname='modsdk/mod_api.h', recursive=False)
+        archive.add(mod_sdk_dir()/'mod_api.h', arcname='modsdk/mod_api.h', recursive=False)
         if metadata is not None:
             info = tarfile.TarInfo('launcher/BuiltInMods.kt'); info.size = len(metadata)
             archive.addfile(info, io.BytesIO(metadata))
@@ -98,7 +99,7 @@ def extract(config, output):
         stages=['Frozen original source and SDK', 'Complete predeclared patch-source extraction'])
     try:
         with workflow.stage(workflow.stages[0]):
-            workdir = REMOTE+'/public-package-patches' if package else REMOTE
+            workdir = worker_variant_dir()+'/public-package-patches' if package else worker_variant_dir()
             if package:
                 # This fixed, session-owned staging directory must contain only
                 # frozen inputs; stale headers cannot affect a new contract.
@@ -110,7 +111,7 @@ def extract(config, output):
                 report['current_source'] = name
                 language = ['-x', 'c', '-std=c11'] if Path(name).suffix == '.c' else ['-std=c++17', '-fno-exceptions', '-fno-rtti']
                 includes = ['-Imodsdk', *['-I'+directory for directory in include_dirs]] if package else ['-I.', '-Imods/builtin']
-                command = [TC+'armv7a-linux-androideabi24-clang++', *language, '-DANDROID', *includes,
+                command = [worker_toolchain_bin()+'armv7a-linux-androideabi24-clang++', *language, '-DANDROID', *includes,
                     '-fsyntax-only', '-Xclang', '-ast-dump=json']
                 if package:
                     command.extend(['-MD', '-MF', 'public-patch-inputs.d', '-MT', 'armport_patch_contract'])

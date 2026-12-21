@@ -20,7 +20,7 @@ class SrApkFrontendSourceTests(unittest.TestCase):
                 path = project/name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text('original')
-            with patch.object(frontend, 'STARTER', root), patch.object(
+            with patch.object(frontend, 'mod_frontend_dir', lambda: root), patch.object(
                     frontend, 'ROOTS', ('webview/vue-project',)):
                 before = frontend.local_sources()
                 self.assertEqual(set(before), {'webview/vue-project/'+n for n in files[:3]})

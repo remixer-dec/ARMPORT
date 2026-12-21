@@ -24,7 +24,7 @@ cp "$work/dex/classes.dex" "$work/stage/classes.dex"
 cp "$work/manifest.apk" "$work/base.apk"
 jar uf "$work/base.apk" -C "$work/stage" .
 "$sdk/build-tools/35.0.2/zipalign" -f -P 16 4 "$work/base.apk" "$work/aligned.apk"
-"$tools/apksigner" sign --ks "${ANDROID_DEBUG_KEYSTORE:-/root/.android/debug.keystore}" \
+"$tools/apksigner" sign --ks "${ANDROID_DEBUG_KEYSTORE:-$HOME/.android/debug.keystore}" \
     --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android \
     --v4-signing-enabled false --out "$work/signed.apk" "$work/aligned.apk"
 "$tools/apksigner" verify "$work/signed.apk"

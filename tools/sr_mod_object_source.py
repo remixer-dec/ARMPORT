@@ -12,14 +12,15 @@ from pathlib import Path
 import shlex
 import struct
 import subprocess
+import sys
 import tarfile
 
 from elftools.elf.elffile import ELFFile
+from armport.machine_paths import mod_cpp_dir, worker_toolchain_bin, worker_variant_dir
 from armport.progress_reporting import ProgressReporter
 from armport.workflow_progress import WorkflowProgress
-from sr_mod_object_build import REPO, STARTER, REMOTE, TC, remote, put, pull
+from sr_mod_object_build import REPO, remote, put, pull
 
-EXTRA_PYTHON = '/workspace/solab/armso-mcp/.venv/bin/python'
 STAGES = ('Frozen source artifact admission', 'Original ARM32 source compilation',
           'Native ARM64 candidate observations', 'Bounded ARM32 source execution and comparison')
 PROFILES = {
@@ -95,7 +96,7 @@ def run(build, out, native_replay):
                 for name in ('sr_runtime.h','sr_hook.h'):
                     (headers/name).write_bytes(archive.extractfile(name).read())
             with (out/'object-sources.tar').open('rb') as source:
-                remote('cd '+shlex.quote(REMOTE)+' && tar -xf -',stdin=source)
+                remote('cd '+shlex.quote(worker_variant_dir())+' && tar -xf -',stdin=source)
         with workflow.stage(STAGES[1]):
             folder='compat-objects/'+profile['unit']
             fixture=REPO/'native/sr_hook/tests'/profile['fixture']
@@ -108,10 +109,10 @@ def run(build, out, native_replay):
             flags=['-std=c++17','-DANDROID','-I.','-Imods/builtin','-fno-exceptions',
                    '-fno-rtti','-fno-strict-aliasing','-fno-pic','-fno-pie','-fno-stack-protector',
                    '-fno-unwind-tables','-fno-asynchronous-unwind-tables','-marm','-O2']
-            command=[TC+'armv7a-linux-androideabi24-clang++',*flags,'-fuse-ld='+TC+'ld.lld','-nostdlib','-static',
+            command=[worker_toolchain_bin()+'armv7a-linux-androideabi24-clang++',*flags,'-fuse-ld='+worker_toolchain_bin()+'ld.lld','-nostdlib','-static',
                      '-Wl,-Ttext=0x01000000','-Wl,-e,run_reference',
                      admitted['source'],folder+'/source-fixture.cpp','-o',folder+'/source-arm32.elf']
-            remote('cd '+shlex.quote(REMOTE)+' && '+shlex.join(command))
+            remote('cd '+shlex.quote(worker_variant_dir())+' && '+shlex.join(command))
             pull(folder+'/source-arm32.elf',out/'source-arm32.elf')
         with workflow.stage(STAGES[2]):
             if profile['native_replay']:
@@ -125,7 +126,7 @@ def run(build, out, native_replay):
                 expected=tuple(int(v) for v in native_observations[0].split(','))
             else:
                 native=out/'native-source-fixture'
-                command=['g++','-std=c++17','-O2','-fno-strict-aliasing','-I'+str(headers),str(out/'source-fixture.cpp'),str(out/'compatible.o'), str(STARTER/'src/app/src/main/cpp/modding/callbacks.cpp'),'-o',str(native)]
+                command=['g++','-std=c++17','-O2','-fno-strict-aliasing','-I'+str(headers),str(out/'source-fixture.cpp'),str(out/'compatible.o'), str(mod_cpp_dir()/'modding/callbacks.cpp'),'-o',str(native)]
                 result=subprocess.run(command,capture_output=True,text=True,timeout=30)
                 (out/'native-link.log').write_text(result.stdout+result.stderr)
                 if result.returncode: raise ValueError('NATIVE_SOURCE_FIXTURE_LINK_FAILED '+result.stderr[-600:])
@@ -142,7 +143,7 @@ def run(build, out, native_replay):
         with workflow.stage(STAGES[3]):
             observations=[]
             for disabled in (False,True):
-                command=[EXTRA_PYTHON,str(Path(__file__).resolve()),'--execute',str(out/'source-arm32.elf'),'--source',admitted['source']]
+                command=[sys.executable,str(Path(__file__).resolve()),'--execute',str(out/'source-arm32.elf'),'--source',admitted['source']]
                 if disabled: command+=['--disabled']
                 process=subprocess.run(command,capture_output=True,text=True,timeout=15)
                 if process.returncode: raise ValueError('ARM32_ORACLE_FAILED '+process.stderr[-1000:])

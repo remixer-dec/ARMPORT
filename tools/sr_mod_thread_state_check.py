@@ -14,11 +14,12 @@ import tarfile
 
 from elftools.elf.elffile import ELFFile
 
+from armport.machine_paths import mod_cpp_dir, mod_sdk_dir, worker_toolchain_bin, worker_variant_dir
 from armport.progress_reporting import ProgressReporter
 if __package__:
-    from .sr_mod_object_build import remote, TC, REMOTE, STARTER
+    from .sr_mod_object_build import remote
 else:
-    from sr_mod_object_build import remote, TC, REMOTE, STARTER
+    from sr_mod_object_build import remote
 
 OWNERS = ('frame_clear_fix', 'fast_loading_shaders', 'flaw_audit_fixes',
           'simulation_diagnostics', 'failed_file_diagnostics', 'flaw_audit_saves',
@@ -38,16 +39,16 @@ def audit_owners(output, objects, work):
             unit = Path(source).stem
             folder = objects/report['artifact_folders'][source]
             with tarfile.open(folder/'object-sources.tar') as frozen:
-                if frozen.extractfile(source).read() != (STARTER/'src/app/src/main/cpp'/source).read_bytes():
+                if frozen.extractfile(source).read() != (mod_cpp_dir()/source).read_bytes():
                     raise RuntimeError('CURRENT_OWNER_SOURCE_CHANGED '+unit)
                 for header in ('modframework/thread_state.h', 'mods/builtin/flaw_audit_saves.h'):
-                    if frozen.extractfile(header).read() != (STARTER/'src/app/src/main/cpp'/header).read_bytes():
+                    if frozen.extractfile(header).read() != (mod_cpp_dir()/header).read_bytes():
                         raise RuntimeError('CURRENT_OWNER_HEADER_CHANGED '+unit)
             name = 'owner-'+unit+'.o'
             staged.add(folder/'compatible.o', arcname=name, recursive=False)
             names.append(name)
     remote('tar -xf - -C '+shlex.quote(work), input=payload.getvalue())
-    command = [TC+'ld.lld', '-r', *names, 'aarch64-linux-android24-thread_state.o',
+    command = [worker_toolchain_bin()+'ld.lld', '-r', *names, 'aarch64-linux-android24-thread_state.o',
                '-o', 'thread-state-linked.o']
     remote('cd '+shlex.quote(work)+' && '+shlex.join(command))
     linked = remote('cat '+shlex.quote(work+'/thread-state-linked.o')).stdout
@@ -67,16 +68,16 @@ def audit_owners(output, objects, work):
 
 def check(output, objects=None):
     output.mkdir(parents=True, exist_ok=False)
-    cpp = STARTER/'src/app/src/main/cpp'
+    cpp = mod_cpp_dir()
     sources = ['mods/builtin/'+name+'.cpp' for name in OWNERS]+['modframework/thread_state.cpp']
-    work = REMOTE+'/thread-state-check'
+    work = worker_variant_dir()+'/thread-state-check'
     archive = output/'sources.tar'
     with tarfile.open(archive, 'w') as frozen:
         for path in sorted(cpp.rglob('*.h')):
             frozen.add(path, arcname=str(path.relative_to(cpp)), recursive=False)
         for name in sources:
             frozen.add(cpp/name, arcname=name, recursive=False)
-        frozen.add(STARTER/'public/mod_api.h', arcname='modsdk/mod_api.h', recursive=False)
+        frozen.add(mod_sdk_dir()/'mod_api.h', arcname='modsdk/mod_api.h', recursive=False)
     with tarfile.open(archive, 'a') as frozen:
         data = b'#pragma once\n#include "../modsdk/mod_api.h"\n'
         info = tarfile.TarInfo('modframework/mod_api.h')
@@ -99,7 +100,7 @@ def check(output, objects=None):
                      '-Ithird_party/bytehook/include', '-Ithird_party/shadowhook/include']
             if target.startswith('aarch64'):
                 flags += ['-DMF_TRANSLATED_ARM64=1', '-mno-outline-atomics']
-            command = [TC+target+'-clang++', *flags, *extra, '-c', name, '-o', object_name]
+            command = [worker_toolchain_bin()+target+'-clang++', *flags, *extra, '-c', name, '-o', object_name]
             reporter.report(phase=label, items_completed=builds, items_total=len(sources)+2)
             try:
                 built = remote('cd '+q(work)+' && '+shlex.join(command))
@@ -107,7 +108,7 @@ def check(output, objects=None):
                 (output/(label+'.log')).write_text(str(error)+'\n')
                 raise
             (output/(label+'.log')).write_bytes(built.stdout+built.stderr)
-            audit = remote('cd '+q(work)+' && '+shlex.join([TC+'llvm-readelf', '-sW', '-SW', object_name])).stdout.decode()
+            audit = remote('cd '+q(work)+' && '+shlex.join([worker_toolchain_bin()+'llvm-readelf', '-sW', '-SW', object_name])).stdout.decode()
             # TLS symbol type and compiler controls are absent, rather than
             # merely changing from emulated TLS to a native TLS model.
             if '__emutls_' in audit or any(' TLS ' in line for line in audit.splitlines()):

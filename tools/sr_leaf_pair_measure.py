@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 from elftools.elf.elffile import ELFFile
 
+from armport.io import env_setting
 from armport.progress_reporting import ProgressReporter
 
 if __package__:
@@ -36,9 +37,11 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--iterations', type=int, default=1000000)
     parser.add_argument('--samples', type=int, default=7)
-    parser.add_argument('--bench-root', type=Path,
-        default=Path('/workspace/android-mod-starter/tools/arm64_fp_bench'))
+    parser.add_argument('--bench-root', type=Path, default=env_setting('ARMPORT_MOD_FP_BENCH_DIR'),
+        help='ARM64 floating-point bench harness (default: ARMPORT_MOD_FP_BENCH_DIR)')
     args = parser.parse_args()
+    if args.bench_root is None:
+        parser.error('set ARMPORT_MOD_FP_BENCH_DIR or pass --bench-root')
     if not 10000 <= args.iterations <= 5000000 or not 1 <= args.samples <= 15:
         parser.error('bounded timing limits: iterations 10000..5000000, samples 1..15')
     for name in ('source', 'before', 'after', 'output', 'bench_root'):

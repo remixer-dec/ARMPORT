@@ -2,14 +2,33 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 from pathlib import Path
 from typing import BinaryIO
 
 from .errors import InputError
-from .io import env_setting
+from .io import env_setting, required_setting
 
 DEFAULT_TIMEOUT_SECONDS = 1800
+
+# Builder scripts read these variables; the values come from .env.
+_ANDROID_TOOL_SETTINGS = (("ANDROID_NDK_ROOT", "ARMPORT_WORKER_NDK_ROOT"),
+                          ("ANDROID_SDK_ROOT", "ARMPORT_WORKER_SDK_ROOT"),
+                          ("ANDROID_DEBUG_KEYSTORE", "ARMPORT_WORKER_KEYSTORE"))
+
+
+def android_tool_env(env_file: Path = Path(".env")) -> str:
+    """Shell assignments, ending in a space, for the configured builder toolchain."""
+
+    return "".join(f"{variable}={shlex.quote(value)} " for variable, name in _ANDROID_TOOL_SETTINGS
+                   if (value := env_setting(name, env_file)))
+
+
+def builder_work_dir(name: str, env_file: Path = Path(".env"), prefix: str = "ARMPORT_WORKER") -> str:
+    """``name`` inside the builder's scratch directory, ``<prefix>_WORK_DIR``."""
+
+    return f"{required_setting(f'{prefix}_WORK_DIR', env_file).rstrip('/')}/{name}"
 
 
 class RemoteBuilder:

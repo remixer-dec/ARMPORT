@@ -1,19 +1,18 @@
 #!/usr/bin/env bash
 # Execute in the remote builder; publish only after signature and payload audits.
 set -euo pipefail
-[ "$#" -eq 4 ] || [ "$#" -eq 5 ] || { echo 'usage: package-android.sh ORIGINAL_APK LIBRARY_DIR NEW_WORK_DIR OUTPUT_APK [PRODUCT_LIBRARIES]' >&2; exit 2; }
+[ "$#" -eq 5 ] || { echo 'usage: package-android.sh ORIGINAL_APK LIBRARY_DIR NEW_WORK_DIR OUTPUT_APK PRODUCT_LIBRARIES' >&2; exit 2; }
 root="$(cd "$(dirname "$0")" && pwd)"
 original=$1
 libraries=$2
 work=$3
 output=$4
-# The product profile's library names, space separated. The legacy default is
-# the Warband product, so existing four-argument recipes keep their contract.
-expected=$(printf '%s\n' ${5:-${SR_PACKAGE_LIBRARIES:-libMBExpMobile.so libfmodex.so}} | sort | tr '\n' ' ')
+# The product profile's library names, space separated.
+expected=$(printf '%s\n' $5 | sort | tr '\n' ' ')
 sdk="${ANDROID_SDK_ROOT:-/opt/android-sdk}"
 zipalign="$sdk/build-tools/35.0.2/zipalign"
 apksigner="$sdk/build-tools/35.0.0/apksigner"
-keystore="${ANDROID_DEBUG_KEYSTORE:-/root/.android/debug.keystore}"
+keystore="${ANDROID_DEBUG_KEYSTORE:-$HOME/.android/debug.keystore}"
 [ ! -e "$work" ] && [ ! -e "$output" ] || { echo 'SR_E3_OUTPUT_EXISTS' >&2; exit 2; }
 mapfile -t names < <(find "$libraries" -maxdepth 1 -name '*.so' -printf '%f\n' | sort)
 [ -n "${names[*]}" ] && [ "${names[*]} " = "$expected" ] || { echo 'SR_E3_LIBRARY_ALLOWLIST' >&2; exit 2; }

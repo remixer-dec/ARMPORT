@@ -9,13 +9,13 @@ from collections import Counter
 import json
 from pathlib import Path
 
+from armport.machine_paths import worker_toolchain_bin
 from armport.remote_builder import RemoteBuilder
 import shlex
 import struct
 
 from elftools.elf.elffile import ELFFile
 
-READELF = "/workspace/android-ndk-r23/toolchains/llvm/prebuilt/linux-aarch64/bin/llvm-readelf"
 
 
 def summarize(label, symbols, native=False, api=None, symbol_table=False, needs_helper=False):
@@ -54,6 +54,7 @@ def local(path):
 
 def remote(args):
     q = shlex.quote
+    readelf = worker_toolchain_bin() + "llvm-readelf"
     patterns = []
     if args.remote_images:
         patterns.append(q(args.remote_images) + "/*.so")
@@ -62,11 +63,11 @@ def remote(args):
     script = "\n".join([
         "set -euo pipefail", "for path in " + " ".join(patterns) + "; do", "test -f \"$path\" || continue",
         "printf 'FILE %s\\n' \"$path\"",
-        q(READELF) + " -sW \"$path\" | awk '$4 == \"TLS\" || $8 ~ /^(__emutls_|__tls_get_addr|pthread_getspecific|pthread_setspecific)/ {print \"SYM\",$4,$5,$6,$7,$8}'",
-        q(READELF) + " -lW \"$path\" | awk '$1 == \"TLS\" {print \"SEG_TLS\"}'",
-        q(READELF) + " -SW \"$path\" | awk '/[ ]\\.symtab[ ]/ {print \"SYMTAB\"}'",
-        q(READELF) + " -dW \"$path\" | awk '/NEEDED/ && /libthreadbooster.so/ {print \"NEEDS_HELPER\"}'",
-        "case \"$path\" in *.so) " + q(READELF) + " -x .note.android.ident \"$path\" 2>/dev/null | awk '$1 ~ /^0x/ {print \"NOTE\",$2,$3,$4,$5}' ;; esac",
+        q(readelf) + " -sW \"$path\" | awk '$4 == \"TLS\" || $8 ~ /^(__emutls_|__tls_get_addr|pthread_getspecific|pthread_setspecific)/ {print \"SYM\",$4,$5,$6,$7,$8}'",
+        q(readelf) + " -lW \"$path\" | awk '$1 == \"TLS\" {print \"SEG_TLS\"}'",
+        q(readelf) + " -SW \"$path\" | awk '/[ ]\\.symtab[ ]/ {print \"SYMTAB\"}'",
+        q(readelf) + " -dW \"$path\" | awk '/NEEDED/ && /libthreadbooster.so/ {print \"NEEDS_HELPER\"}'",
+        "case \"$path\" in *.so) " + q(readelf) + " -x .note.android.ident \"$path\" 2>/dev/null | awk '$1 ~ /^0x/ {print \"NOTE\",$2,$3,$4,$5}' ;; esac",
         "done",
     ])
     result = RemoteBuilder.from_env(host=args.remote_host, port=args.remote_port,

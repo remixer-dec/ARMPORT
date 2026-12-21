@@ -14,7 +14,8 @@ import shlex
 import shutil
 from pathlib import Path
 
-from armport.remote_builder import RemoteBuilder
+from armport.io import required_setting
+from armport.remote_builder import RemoteBuilder, android_tool_env, builder_work_dir
 
 from armport.progress_reporting import ProgressReporter
 from sr_adb_mcp_pull import AdbMcp
@@ -32,8 +33,9 @@ def package(args):
     if shutil.disk_usage(repo).free < 2*1024**3:
         raise ValueError('WORKSPACE_RESERVE_REQUIRED')
     builder = RemoteBuilder.from_env(host=args.host, port=args.port, key=args.ssh_key)
-    remote_root = '/workspace/armport-sr-c5/o1-'+args.build_id.lower()+'-pair-package'
-    handoff = '/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug'
+    remote_root = builder_work_dir('armport-sr-c5/o1-'+args.build_id.lower()+'-pair-package')
+    handoff = required_setting('ARMPORT_WORKER_APK_DIR').rstrip('/')
+    toolchain = android_tool_env()
     source = repo/'armport-workspace/tmp/live-o1'/('frontend-'+args.build_id+'.apk')
     source.parent.mkdir(parents=True,exist_ok=True)
     if source.exists() or (run/'pair-package-status.json').exists():
@@ -82,12 +84,12 @@ def package(args):
     send(source,remote_root+'/original.apk')
     for name in ('package-android.sh','SrApkPackage.java'):
         send(repo/'native/sr_module'/name,remote_root+'/tools/'+name)
-    signer = remote('set -eu; source_cert=$(/opt/android-sdk/build-tools/35.0.0/apksigner '
+    signer = remote(toolchain+'sh -c '+shlex.quote('set -eu; source_cert=$("${ANDROID_SDK_ROOT:-/opt/android-sdk}"/build-tools/35.0.0/apksigner '
         'verify --print-certs '+shlex.quote(remote_root+'/original.apk')+
         " 2>/dev/null | sed -n 's/^Signer #1 certificate SHA-256 digest: //p'); "
-        'key_cert=$(keytool -exportcert -keystore /root/.android/debug.keystore '
+        'key_cert=$(keytool -exportcert -keystore "${ANDROID_DEBUG_KEYSTORE:-$HOME/.android/debug.keystore}" '
         '-storepass android -alias androiddebugkey 2>/dev/null | sha256sum | cut -d " " -f 1); '
-        'test -n "$source_cert" && test "$source_cert" = "$key_cert" && echo signer=PASS')
+        'test -n "$source_cert" && test "$source_cert" = "$key_cert" && echo signer=PASS'))
     if signer != 'signer=PASS':
         raise ValueError('UPDATE_SIGNER_MATCH_REQUIRED')
     rows = []
@@ -99,8 +101,9 @@ def package(args):
             send(libs/name,remote_libs+'/'+name)
         apk = handoff+'/mbwarband-'+args.build_id.lower()+'-'+mode+'.apk'
         reporter.report(stage='O1',phase=mode+'-apk-package',progress=0)
-        log = remote('bash '+' '.join(shlex.quote(s) for s in [remote_root+'/tools/package-android.sh',
-                     remote_root+'/original.apk',remote_libs,remote_root+'/'+mode+'/work',apk]))
+        log = remote(toolchain+'bash '+' '.join(shlex.quote(s) for s in [remote_root+'/tools/package-android.sh',
+                     remote_root+'/original.apk',remote_libs,remote_root+'/'+mode+'/work',apk,
+                     'libMBExpMobile.so libfmodex.so']))
         if 'sr-e3-package=PASS' not in log or 'sr-apk-payload=PASS' not in log:
             raise ValueError('SIGNED_APK_PAYLOAD_ADMISSION_FAILED')
         (run/(mode+'-package-build.txt')).write_text(log+'\n')

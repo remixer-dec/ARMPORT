@@ -10,6 +10,7 @@ from armport.remote_builder import RemoteBuilder
 import shlex
 import tarfile
 
+from armport.machine_paths import mod_cpp_dir, worker_toolchain_bin, worker_variant_dir
 from armport.progress_reporting import ProgressReporter
 if __package__:
     from .sr_adb_mcp_pull import AdbMcp
@@ -21,9 +22,10 @@ else:
     from sr_mod_object_build import SAFE_STACK_FLAGS
 
 REPO=Path(__file__).resolve().parents[1]
-STARTER=Path('/workspace/android-mod-starter')
-REMOTE='/workspace/armport-android-remote-worker/m1p-variant/memory-contract'
-COMPILER='/workspace/android-ndk-r23/toolchains/llvm/prebuilt/linux-aarch64/bin/aarch64-linux-android24-clang++'
+
+
+def android_compiler():
+    return worker_toolchain_bin()+'aarch64-linux-android24-clang++'
 
 
 def remote(command, **kwargs):
@@ -34,6 +36,7 @@ def remote(command, **kwargs):
 
 
 def build(run):
+    remote_dir,compiler=worker_variant_dir()+'/memory-contract',android_compiler()
     archive=run/'memory-sources.tar'
     with tarfile.open(archive,'x') as frozen:
         for name in ('sr_mod_memory.h','sr_mod_memory.cpp',
@@ -41,8 +44,8 @@ def build(run):
                      'sr_mod_new.cpp','tests/mod_memory_tests.cpp'):
             frozen.add(REPO/'native/sr_hook'/name,arcname=name,recursive=False)
         frozen.add(REPO/'native/sr_runtime/sr_runtime.h',arcname='sr_runtime.h',recursive=False)
-        frozen.add(STARTER/'src/app/src/main/cpp/modding/callbacks.h',arcname='modding/callbacks.h',recursive=False)
-        frozen.add(STARTER/'src/app/src/main/cpp/modding/callbacks.cpp',arcname='modding/callbacks.cpp',recursive=False)
+        frozen.add(mod_cpp_dir()/'modding/callbacks.h',arcname='modding/callbacks.h',recursive=False)
+        frozen.add(mod_cpp_dir()/'modding/callbacks.cpp',arcname='modding/callbacks.cpp',recursive=False)
     report=dict(schema='armport_native_mod_memory_build_v1',decision='STOP',
                 target='aarch64-linux-android24',sources=str(archive),
                 source_artifact_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
@@ -50,20 +53,20 @@ def build(run):
     reporter=ProgressReporter(script_name='M1P / SR-M1 Android memory admission')
     try:
         with archive.open('rb') as stream:
-            remote('mkdir -p '+shlex.quote(REMOTE)+' && tar -xf - -C '+shlex.quote(REMOTE),stdin=stream)
+            remote('mkdir -p '+shlex.quote(remote_dir)+' && tar -xf - -C '+shlex.quote(remote_dir),stdin=stream)
         reporter.report(phase='Android API 24 native compilation',progress=25)
         flags=['-std=c++17','-O2','-fno-exceptions','-fno-rtti','-fPIC','-fuse-ld=lld',
                *SAFE_STACK_FLAGS,
                '-mno-outline-atomics','-Wall','-Wextra','-Werror','-I.',
                '-static-libstdc++','-Wl,--exclude-libs,ALL','-Wl,--build-id=none']
-        command=[COMPILER,*flags,'sr_mod_memory.cpp','sr_mod_new.cpp',
+        command=[compiler,*flags,'sr_mod_memory.cpp','sr_mod_new.cpp',
                  'modding/callbacks.cpp','tests/mod_memory_tests.cpp','-pthread','-o','memory-tests']
-        result=remote('cd '+shlex.quote(REMOTE)+' && '+shlex.join(command))
+        result=remote('cd '+shlex.quote(remote_dir)+' && '+shlex.join(command))
         (run/'android-compiler.txt').write_bytes(result.stdout+result.stderr)
-        binary=remote('cat '+shlex.quote(REMOTE+'/memory-tests')).stdout
+        binary=remote('cat '+shlex.quote(remote_dir+'/memory-tests')).stdout
         if not binary.startswith(b'\x7fELF\x02\x01') or len(binary)>4*1024*1024:
             raise RuntimeError('ANDROID_NATIVE_MEMORY_BINARY_CONTRACT')
-        report.update(decision='PASS',remote_binary=REMOTE+'/memory-tests',
+        report.update(decision='PASS',remote_binary=remote_dir+'/memory-tests',
                       binary_bytes=len(binary),binary_sha256=hashlib.sha256(binary).hexdigest())
         reporter.report(phase='Android native memory proof compiled',progress=100)
         print('android_memory_build=PASS target=arm64-v8a api=24 game_verified=no')

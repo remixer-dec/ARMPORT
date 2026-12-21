@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 GENERATED="${1:?usage: build-android.sh GENERATED_DIR OUTPUT_DIR}"
 OUTPUT="${2:?usage: build-android.sh GENERATED_DIR OUTPUT_DIR}"
-NDK="${ANDROID_NDK_ROOT:-/workspace/android-ndk-r23}"
+NDK="${ANDROID_NDK_ROOT:?set ANDROID_NDK_ROOT to the NDK r23 root}"
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-aarch64"
 API="${ANDROID_API:-24}"
 CC="$TOOLCHAIN/bin/armv7a-linux-androideabi${API}-clang"

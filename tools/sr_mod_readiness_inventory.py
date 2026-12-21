@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 
+from armport.io import env_setting
 from armport.progress_reporting import ProgressReporter
 
 
@@ -124,10 +125,13 @@ def inventory(framework, hook_map):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--framework', type=Path, default=Path('/workspace/android-mod-starter'))
+    parser.add_argument('--framework', type=Path, default=env_setting('ARMPORT_MOD_FRONTEND_DIR'),
+                        help='mod frontend project (default: ARMPORT_MOD_FRONTEND_DIR)')
     parser.add_argument('--hook-map', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
+    if args.framework is None:
+        parser.error('set ARMPORT_MOD_FRONTEND_DIR or pass --framework')
     reporter = ProgressReporter(script_name='ARM64 existing starter mods')
     reporter.report(stage='Read-only declaration inventory', phase='running', progress=0)
     result = inventory(args.framework, json.loads(args.hook_map.read_text()))

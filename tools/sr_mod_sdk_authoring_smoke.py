@@ -13,7 +13,8 @@ import subprocess
 import sys
 import tarfile
 
-from sr_mod_object_build import remote, REMOTE, TC, STARTER, RemoteBuildError
+from armport.machine_paths import mod_sdk_dir, worker_toolchain_bin, worker_variant_dir
+from sr_mod_object_build import remote, RemoteBuildError
 
 
 def compiler_proxy(tool, local_root, workdir, arguments):
@@ -33,7 +34,7 @@ def compiler_proxy(tool, local_root, workdir, arguments):
         destination = str(path).replace(str(local_root), workdir)
         remote('mkdir -p '+q(str(Path(destination).parent))+' && cat > '+q(destination), input=path.read_bytes())
     try:
-        result = remote(shlex.join([TC+tool, *mapped]))
+        result = remote(shlex.join([worker_toolchain_bin()+tool, *mapped]))
     except RemoteBuildError as error:
         sys.stderr.write(error.stderr)
         raise SystemExit(1)
@@ -136,7 +137,7 @@ int main() {
 
 def run(output):
     output.mkdir(exist_ok=False)
-    sdk = STARTER/'public'
+    sdk = mod_sdk_dir()
     archive = output/'public-sdk-inputs.tar'
     with tarfile.open(archive, 'x') as tar:
         for name in ('build-mod.sh', 'generate-bindings.py', 'mod_api.h', 'mod_compat.hpp', 'README.md'):
@@ -149,7 +150,7 @@ def run(output):
                             ('independent/manifest.json', '{"schemaVersion":1,"id":"independent.sdk","name":"Independent","version":"1","modAbi":1}')):
             entry = tarfile.TarInfo(name); data = value.encode(); entry.size = len(data)
             tar.addfile(entry, io.BytesIO(data))
-    workdir = REMOTE+'/public-sdk-authoring'
+    workdir = worker_variant_dir()+'/public-sdk-authoring'
     q = shlex.quote
     remote('mkdir -p '+q(workdir))
     with archive.open('rb') as stream: remote('cd '+q(workdir)+' && tar -xf -', stdin=stream)

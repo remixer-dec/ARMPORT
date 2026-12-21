@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 
+from armport.machine_paths import worker_ndk_root
 from armport.remote_builder import RemoteBuilder
 import platform
 import re
@@ -24,7 +25,6 @@ from armport.progress_reporting import ProgressReporter
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "native/sr_tls"
-TC = "/workspace/android-ndk-r23/toolchains/llvm/prebuilt/linux-aarch64"
 
 
 def main():
@@ -75,14 +75,15 @@ def main():
         return builder.run(script, stdin=data)
 
     try:
+        toolchain = worker_ndk_root() + "/toolchains/llvm/prebuilt/linux-aarch64"
         # The non-Android builtins object calls glibc; Android's mutex/key ABI
         # must never be linked into the host harness.
-        archive = TC + "/lib64/clang/14.0.0/lib/linux/libclang_rt.builtins-aarch64.a"
-        runtime = remote([TC + "/bin/llvm-ar", "p", archive, "emutls.c.o"])
+        archive = toolchain + "/lib64/clang/14.0.0/lib/linux/libclang_rt.builtins-aarch64.a"
+        runtime = remote([toolchain + "/bin/llvm-ar", "p", archive, "emutls.c.o"])
         (output / "emutls-host.o").write_bytes(runtime)
-        compiler = remote([TC + "/bin/clang", "--version"]).decode()
+        compiler = remote([toolchain + "/bin/clang", "--version"]).decode()
         for name, flag in (("emulated", "-femulated-tls"), ("native", "-fno-emulated-tls")):
-            command = [TC + "/bin/clang", "--target=aarch64-linux-gnu", "-std=c11", "-O2",
+            command = [toolchain + "/bin/clang", "--target=aarch64-linux-gnu", "-std=c11", "-O2",
                        "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra", "-Werror",
                        flag, "-x", "c", "-c", "-", "-o", "-"]
             (output / (name + ".o")).write_bytes(remote(command, data=(source / "sr_tls_probe.c").read_bytes()))

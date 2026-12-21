@@ -111,7 +111,8 @@ static const sr_mod_import_call sr_product_import_calls[] = {
     @unittest.skipUnless(platform.machine() == 'aarch64' and os.environ.get('SR_LAUNCHER_TEST_REMOTE') == '1',
                          'AArch64 host and existing remote NDK linker required')
     def test_platform_loaded_window_preserves_native_data_permissions_and_guards(self):
-        from tools.sr_mod_object_build import remote, TC, REMOTE
+        from armport.machine_paths import worker_toolchain_bin, worker_variant_dir
+        from tools.sr_mod_object_build import remote
         with tempfile.TemporaryDirectory(prefix='sr-launcher-window-') as tmp:
             work = Path(tmp)
             for source, name in ((ROOT/'native/sr_runtime/sr_window.c','window.o'),
@@ -127,9 +128,9 @@ static const sr_mod_import_call sr_product_import_calls[] = {
             with tarfile.open(fileobj=archive,mode='w') as tar:
                 for name in ('window.o','test.o','reserve.o'):tar.add(work/name,arcname=name)
                 tar.add(ROOT/'native/sr_hook/sr_mod_window.ld',arcname='window.ld')
-            scratch = REMOTE+'/launcher-window-check'
+            scratch = worker_variant_dir()+'/launcher-window-check'
             remote('mkdir -p '+shlex.quote(scratch)+' && cd '+shlex.quote(scratch)+' && tar -xf -',input=archive.getvalue())
-            command = [TC+'ld.lld','-shared','-z','separate-loadable-segments','-z','max-page-size=65536',
+            command = [worker_toolchain_bin()+'ld.lld','-shared','-z','separate-loadable-segments','-z','max-page-size=65536',
                        '-z','common-page-size=65536','-T','window.ld','window.o','test.o','reserve.o','-o','window.so']
             remote('cd '+shlex.quote(scratch)+' && '+shlex.join(command))
             library=work/'window.so'

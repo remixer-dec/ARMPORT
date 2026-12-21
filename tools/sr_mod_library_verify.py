@@ -8,28 +8,30 @@ from pathlib import Path
 import shlex
 import tarfile
 
+from armport.machine_paths import mod_cpp_dir, worker_variant_dir
+
 if __package__:
-    from .sr_mod_memory_verify import remote, SSH, COMPILER, STARTER, REPO, SAFE_STACK_FLAGS
+    from .sr_mod_memory_verify import remote, android_compiler, REPO, SAFE_STACK_FLAGS
     from .sr_adb_mcp_pull import AdbMcp
     from .sr_adb_mcp_push_remote_apk import stream as stream_adb_binary
 else:
-    from sr_mod_memory_verify import remote, SSH, COMPILER, STARTER, REPO, SAFE_STACK_FLAGS
+    from sr_mod_memory_verify import remote, android_compiler, REPO, SAFE_STACK_FLAGS
     from sr_adb_mcp_pull import AdbMcp
     from sr_adb_mcp_push_remote_apk import stream as stream_adb_binary
 
-REMOTE = '/workspace/armport-android-remote-worker/m1p-variant/native-host-contract'
 FILES = ('host-tests', 'libnative-host-fixture.so')
 
 
 def build(run):
+    remote_dir, compiler = worker_variant_dir() + '/native-host-contract', android_compiler()
     archive = run / 'host-sources.tar'
     with tarfile.open(archive, 'x') as frozen:
         for name in ('sr_mod_memory.h', 'sr_mod_memory.cpp',
                      'sr_mod_new.cpp', 'sr_mod_library.h', 'sr_mod_library.cpp',
                      'tests/mod_library_fixture.cpp', 'tests/mod_library_android_tests.cpp'):
             frozen.add(REPO / 'native/sr_hook' / name, arcname=name, recursive=False)
-        frozen.add(STARTER / 'src/app/src/main/cpp/modding/callbacks.h', arcname='modding/callbacks.h', recursive=False)
-        frozen.add(STARTER / 'src/app/src/main/cpp/modding/callbacks.cpp', arcname='modding/callbacks.cpp', recursive=False)
+        frozen.add(mod_cpp_dir() / 'modding/callbacks.h', arcname='modding/callbacks.h', recursive=False)
+        frozen.add(mod_cpp_dir() / 'modding/callbacks.cpp', arcname='modding/callbacks.cpp', recursive=False)
         data = b'{ global: sr_mod_fixture_bind; sr_mod_fixture_run; local: *; };\n'
         info = tarfile.TarInfo('exports.map'); info.size = len(data)
         frozen.addfile(info, io.BytesIO(data))
@@ -38,21 +40,21 @@ def build(run):
                   target='aarch64-linux-android24', game_verified=False, promotion=0)
     try:
         with archive.open('rb') as source:
-            remote('mkdir -p ' + shlex.quote(REMOTE) + ' && cd ' + shlex.quote(REMOTE) + ' && tar -xf -', stdin=source)
+            remote('mkdir -p ' + shlex.quote(remote_dir) + ' && cd ' + shlex.quote(remote_dir) + ' && tar -xf -', stdin=source)
         flags = ['-std=c++17', '-O2', '-fPIC', '-fno-exceptions', '-fno-rtti',
                  *SAFE_STACK_FLAGS,
                  '-mno-outline-atomics', '-fvisibility=hidden', '-Wall', '-Wextra', '-Werror',
                  '-I.', '-fuse-ld=lld', '-static-libstdc++', '-Wl,--exclude-libs,ALL',
                  '-Wl,--build-id=none', '-Wl,--no-undefined', '-Wl,--fatal-warnings']
-        host = [COMPILER, *flags, '-shared', '-Wl,--version-script=exports.map',
+        host = [compiler, *flags, '-shared', '-Wl,--version-script=exports.map',
                 '-Wl,-z,separate-loadable-segments,-z,max-page-size=65536,-z,common-page-size=65536',
                 'sr_mod_memory.cpp', 'sr_mod_new.cpp',
                 'modding/callbacks.cpp', 'tests/mod_library_fixture.cpp', '-o', FILES[1]]
-        proof = [COMPILER, *flags, 'sr_mod_library.cpp', 'tests/mod_library_android_tests.cpp',
+        proof = [compiler, *flags, 'sr_mod_library.cpp', 'tests/mod_library_android_tests.cpp',
                  '-ldl', '-o', FILES[0]]
         for command in (host, proof):
-            remote('cd ' + shlex.quote(REMOTE) + ' && ' + shlex.join(command))
-        artifact = remote('cd ' + shlex.quote(REMOTE) + ' && tar -cf - ' + shlex.join(FILES)).stdout
+            remote('cd ' + shlex.quote(remote_dir) + ' && ' + shlex.join(command))
+        artifact = remote('cd ' + shlex.quote(remote_dir) + ' && tar -cf - ' + shlex.join(FILES)).stdout
         if len(artifact) > 8 * 1024 * 1024: raise RuntimeError('NATIVE_HOST_PROOF_ARTIFACT_SIZE')
         with tarfile.open(fileobj=io.BytesIO(artifact)) as sealed:
             if sorted(sealed.getnames()) != sorted(FILES): raise RuntimeError('NATIVE_HOST_PROOF_MEMBERS')
@@ -61,7 +63,7 @@ def build(run):
                 if data[:6] != b'\x7fELF\x02\x01': raise RuntimeError('NATIVE_HOST_PROOF_ARCHITECTURE')
         (run / 'android-host-artifact.tar').write_bytes(artifact)
         report.update(decision='PASS', artifact_sha256=hashlib.sha256(artifact).hexdigest(),
-                      artifact_bytes=len(artifact), remote_directory=REMOTE)
+                      artifact_bytes=len(artifact), remote_directory=remote_dir)
         print('android_native_host_build=PASS members=2 game_verified=no')
     finally:
         (run / 'android-host-build-report.json').write_text(json.dumps(report, indent=2) + '\n')

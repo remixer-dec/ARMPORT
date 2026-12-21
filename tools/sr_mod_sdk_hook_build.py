@@ -14,16 +14,17 @@ from pathlib import Path
 import shlex
 import tarfile
 
+from armport.machine_paths import mod_sdk_dir, worker_toolchain_bin, worker_variant_dir
 from armport.workflow_progress import WorkflowProgress
 from armport.sr_mod_object import compiler_roots, nodes
 from armport.sr_mod_types import PROBE, resolve_signatures
 from armport.sr_mod_sdk_hooks import extract_public_hooks, public_adapter_view
 from armport.sr_mod_patch_declarations import extract_patch_buffers
 if __package__:
-    from .sr_mod_object_build import remote, STARTER, REMOTE, TC
+    from .sr_mod_object_build import remote
     from .sr_mod_patch_sources import platform_header
 else:
-    from sr_mod_object_build import remote, STARTER, REMOTE, TC
+    from sr_mod_object_build import remote
     from sr_mod_patch_sources import platform_header
 
 STAGES = ('Freeze package and public SDK', 'Derive ARM32 public hook contracts',
@@ -61,7 +62,7 @@ def construct(config, output):
     report = dict(decision='STOP', component='PUBLIC_TYPED_GAME_HOOKS',
                   full_package_compatible=False, game_verified=False, apk_built=False,
                   original_mod_source_changes=False, public_headers_only=True, promotion=0)
-    workdir = REMOTE+'/public-package-hooks'
+    workdir = worker_variant_dir()+'/public-package-hooks'
     q = shlex.quote
     flags = ['-std=c++17', '-DMF_TRANSLATED_ARM64=1', '-I.', '-Imodsdk', '-I'+str(Path(source).parent), *['-I'+name for name in include_dirs],
              '-fno-exceptions', '-fno-rtti', '-Wall', '-Wextra', '-Werror']
@@ -71,7 +72,7 @@ def construct(config, output):
                 for path in inputs:
                     archive.add(path, arcname=str(path.relative_to(package)), recursive=False)
                 for name in ('mod_api.h', 'mod_compat.hpp'):
-                    archive.add(STARTER/'public'/name, arcname='modsdk/'+name, recursive=False)
+                    archive.add(mod_sdk_dir()/name, arcname='modsdk/'+name, recursive=False)
                 for name in aliases:
                     data = b'#pragma once\n#include <modsdk/mod_api.h>\n'
                     entry = tarfile.TarInfo(name); entry.size = len(data)
@@ -84,7 +85,7 @@ def construct(config, output):
                 source_bytes = archive.extractfile(source).read()
             frozen = {str(path.relative_to(package)) for path in inputs} | set(aliases) | {'modsdk/mod_api.h', 'modsdk/mod_compat.hpp'}
         with workflow.stage(STAGES[1]):
-            command = [TC+'armv7a-linux-androideabi24-clang++', *flags, '-fsyntax-only',
+            command = [worker_toolchain_bin()+'armv7a-linux-androideabi24-clang++', *flags, '-fsyntax-only',
                        '-MD', '-MF', 'original-inputs.d', '-MT', 'public_hook_contract',
                        '-Xclang', '-ast-dump=json', source]
             roots = compiler_roots(remote('cd '+q(workdir)+' && '+shlex.join(command)).stdout.decode())
@@ -141,7 +142,7 @@ def construct(config, output):
             report['constructed_hook_contracts'] = len(contracts)
         with workflow.stage(STAGES[2]):
             remote('cat > '+q(workdir+'/compilation-view.cpp'), input=view)
-            command = [TC+'aarch64-linux-android24-clang++', *flags, '-O2', '-fPIC',
+            command = [worker_toolchain_bin()+'aarch64-linux-android24-clang++', *flags, '-O2', '-fPIC',
                 '-mno-outline-atomics', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables',
                 '-c', 'compilation-view.cpp', '-o', 'public-hook-component.arm64.o']
             remote('cd '+q(workdir)+' && '+shlex.join(command))

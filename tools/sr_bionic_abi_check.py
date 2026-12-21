@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
 
 from armport.errors import InputError
+from armport.io import env_setting, required_setting
 from armport.remote_builder import RemoteBuilder
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,8 +32,11 @@ HLE = ROOT / "native/sr_hle"
 PROBE_FILES = ("sr_guest_abi32.h", "tests/bionic_abi_probe.c",
                "tests/bionic_abi_rows.inc", "tests/bionic_abi_guest32.inc")
 TARGETS = {"arm32": "armv7a-linux-androideabi16", "arm64": "aarch64-linux-android21"}
-NDK = "/workspace/android-ndk-r23"
 SSH_TRANSPORT_FAILURE = 255
+
+
+def _ndk() -> str:
+    return shlex.quote(required_setting("ARMPORT_WORKER_NDK_ROOT"))
 
 
 def remote_execute(host: str, script: str, **options):
@@ -67,8 +71,8 @@ def compile_probe(host: str, target: str, root: Path = ROOT) -> str:
     """Compile on the NDK builder; any ARM32 guest constant mismatch fails here."""
     tar = subprocess.run(["tar", "-C", str(root / "native/sr_hle"), "-cf", "-", *PROBE_FILES],
                          check=True, capture_output=True).stdout
-    remote = (f"D=$(mktemp -d /workspace/sr-abi-probe.XXXXXX) && tar -C $D -xf - && "
-              f"{NDK}/toolchains/llvm/prebuilt/linux-*/bin/clang --target={target} -std=c11 "
+    remote = (f"D=$(mktemp -d -t sr-abi-probe.XXXXXX) && tar -C $D -xf - && "
+              f"{_ndk()}/toolchains/llvm/prebuilt/linux-*/bin/clang --target={target} -std=c11 "
               f"-O0 -S -o - $D/tests/bionic_abi_probe.c; s=$?; rm -rf $D; exit $s")
     result = remote_execute(host, remote, input=tar, timeout=300)
     if result.returncode != 0:
@@ -228,8 +232,8 @@ def pointer_problems(layouts: dict[str, dict[int, str]], rows, pointees: list[st
 
 
 def compile_layouts(host: str, target: str, source: str) -> str:
-    remote = (f"D=$(mktemp -d /workspace/sr-layout-probe.XXXXXX) && cat > $D/probe.c && "
-              f"{NDK}/toolchains/llvm/prebuilt/linux-*/bin/clang --target={target} -std=gnu11 "
+    remote = (f"D=$(mktemp -d -t sr-layout-probe.XXXXXX) && cat > $D/probe.c && "
+              f"{_ndk()}/toolchains/llvm/prebuilt/linux-*/bin/clang --target={target} -std=gnu11 "
               f"-fsyntax-only -Wno-everything -Xclang -fdump-record-layouts $D/probe.c 2>&1; "
               f"rm -rf $D; exit 0")
     result = remote_execute(host, remote, input=source.encode(), timeout=300)
@@ -238,8 +242,8 @@ def compile_layouts(host: str, target: str, source: str) -> str:
 
 def compile_prototypes(host: str, target: str, source: str) -> str:
     """Compile the prototype probe on the NDK builder; returns its diagnostics."""
-    remote = (f"D=$(mktemp -d /workspace/sr-proto-probe.XXXXXX) && cat > $D/probe.c && "
-              f"{NDK}/toolchains/llvm/prebuilt/linux-*/bin/clang --target={target} -std=gnu11 "
+    remote = (f"D=$(mktemp -d -t sr-proto-probe.XXXXXX) && cat > $D/probe.c && "
+              f"{_ndk()}/toolchains/llvm/prebuilt/linux-*/bin/clang --target={target} -std=gnu11 "
               f"-fsyntax-only -ferror-limit=0 -Wno-everything -Werror=incompatible-function-pointer-types "
               f"-Werror=incompatible-pointer-types $D/probe.c; rm -rf $D; exit 0")
     result = remote_execute(host, remote, input=source.encode(), timeout=300)
@@ -323,7 +327,7 @@ def inputs_identity(host: str, root: Path = ROOT) -> str:
     (catalog and header set) and this checker."""
     import hashlib
     from armport.sr_import_contracts import PROTOTYPES
-    ndk = remote_execute(host, f"cat {NDK}/source.properties", timeout=60)
+    ndk = remote_execute(host, f"cat {_ndk()}/source.properties", timeout=60)
     if ndk.returncode != 0:
         raise RuntimeError("NDK release unknown on the builder")
     rows, _ = pointer_rows(PROTOTYPES)
@@ -365,7 +369,7 @@ def run(host: str, root: Path = ROOT, asm_dir: Path | None = None) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", default=os.environ.get("ARMPORT_WORKER_HOST"))
+    parser.add_argument("--host", default=env_setting("ARMPORT_WORKER_HOST"))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--cache-root", type=Path,
                         help="reuse a complete result recorded for identical inputs")

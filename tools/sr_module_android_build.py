@@ -21,10 +21,10 @@ from typing import Any, BinaryIO
 
 from armport.errors import InputError
 from armport.progress_reporting import ProgressReporter
-from armport.remote_builder import RemoteBuilder
+from armport.remote_builder import RemoteBuilder, builder_work_dir
 from armport.sr_module import audit_product_link
 from armport.sr_guest_symbols import write_named_library, write_unnamed_library
-from armport.io import read_json, write_json
+from armport.io import env_setting, read_json, write_json
 from armport.sr_product import (load_product_profile, mod_support, profile_from_manifest,
                                  render_android_product_config)
 
@@ -84,8 +84,10 @@ def main() -> int:
     parser.add_argument("--remote-host")
     parser.add_argument("--remote-port", type=int)
     parser.add_argument("--ssh-key", type=Path)
-    parser.add_argument("--remote-root", default="/workspace/armport-sr-c5")
-    parser.add_argument("--ndk-root", default="/workspace/android-ndk-r23")
+    parser.add_argument("--remote-root", help="builder directory for build namespaces "
+                        "(default: armport-sr-c5 in ARMPORT_WORKER_WORK_DIR)")
+    parser.add_argument("--ndk-root", default=env_setting("ARMPORT_WORKER_NDK_ROOT"),
+                        help="NDK on the builder (default: ARMPORT_WORKER_NDK_ROOT)")
     parser.add_argument(
         "--progress-server",
         default=None,
@@ -136,7 +138,10 @@ def main() -> int:
         output.parent.mkdir(parents=True, exist_ok=True)
         remote = RemoteBuilder.from_env(host=args.remote_host, port=args.remote_port,
                                         key=args.ssh_key, error_code="SR_C5_REMOTE")
-        remote_dir = f"{args.remote_root.rstrip('/')}/{output.parent.name}-{output.name}"
+        if not args.ndk_root:
+            raise InputError("SR_C5_REMOTE: set ARMPORT_WORKER_NDK_ROOT or pass --ndk-root")
+        remote_root = args.remote_root or builder_work_dir("armport-sr-c5")
+        remote_dir = f"{remote_root.rstrip('/')}/{output.parent.name}-{output.name}"
         quoted = shlex.quote(remote_dir)
         with tempfile.TemporaryFile(dir=output.parent) as buffer:
             _write_link_kit_tar(link_kit, buffer)

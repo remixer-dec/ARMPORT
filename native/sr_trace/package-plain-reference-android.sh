@@ -12,7 +12,7 @@ sdk="${ANDROID_SDK_ROOT:-/opt/android-sdk}"
 aapt2="$sdk/build-tools/35.0.2/aapt2"
 zipalign="$sdk/build-tools/35.0.2/zipalign"
 apksigner="$sdk/build-tools/35.0.0/apksigner"
-keystore="${ANDROID_DEBUG_KEYSTORE:-/root/.android/debug.keystore}"
+keystore="${ANDROID_DEBUG_KEYSTORE:-$HOME/.android/debug.keystore}"
 [ ! -e "$work" ] && [ ! -e "$output" ] || { echo 'SR_V1_OUTPUT_EXISTS' >&2; exit 2; }
 for input in "$plain" "$product" "$shim" "$root/AndroidManifest.plain-reference.xml" "$keystore"; do
   [ -r "$input" ] || { echo "SR_V1_INPUT_MISSING name=$(basename "$input")" >&2; exit 2; }

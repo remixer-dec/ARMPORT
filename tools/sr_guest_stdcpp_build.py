@@ -12,7 +12,7 @@ from elftools.elf.elffile import ELFFile
 
 from armport.errors import InputError
 from armport.io import write_json
-from armport.remote_builder import RemoteBuilder
+from armport.remote_builder import RemoteBuilder, android_tool_env, builder_work_dir
 from armport.sr_image import SrGuestImageSpec, _relocations
 from armport.workflow_progress import WorkflowProgress
 
@@ -76,14 +76,14 @@ def main() -> int:
             for name in FILES:
                 archive.add(SOURCE / name, arcname=name)
         for index in (1, 2):
-            directory = shlex.quote('/workspace/armport-sr-guest-stdcpp/' + output.parent.name
+            directory = shlex.quote(builder_work_dir('armport-sr-guest-stdcpp/') + output.parent.name
                                     + '-' + output.name + '-' + str(index))
             remote.run(f'test ! -e {directory} && mkdir -p {directory} && tar -C {directory} -xf -',
                        stdin=buffer.getvalue())
             try:
                 # Compiler temporaries stay on the build volume; the root overlay can be full.
                 remote.run(f'cd {directory} && mkdir -p .tmp && TMPDIR=$PWD/.tmp '
-                           f'bash build.sh . out > build.log 2>&1')
+                           f'{android_tool_env()}bash build.sh . out > build.log 2>&1')
             finally:
                 log = remote.run(f'cat {directory}/build.log')
                 (output / ('remote-build-' + str(index) + '.log')).write_bytes(log)

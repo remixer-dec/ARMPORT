@@ -25,16 +25,17 @@ for arg in "$@"; do
   esac
 done
 
-# APK handoffs have one stable location on the remote builder.
-if [ "$(cd "$SCRIPT_DIR" && pwd -P)" != /workspace/armport-android-remote-worker ]; then
+# APK handoffs have one stable location on the remote builder, the
+# ARMPORT_WORKER_APP_DIR that deploy-build.sh passes.
+canonical="${ARMPORT_WORKER_APP_DIR:-}"
+if [ -z "$canonical" ] || [ "$(cd "$SCRIPT_DIR" && pwd -P)" != "$(cd "$canonical" 2>/dev/null && pwd -P)" ]; then
   echo "worker-build=REJECTED reason=NON_CANONICAL_BUILD_ROOT" >&2
-  echo "Use android-remote-worker/deploy-build.sh; APKs are built in /workspace/armport-android-remote-worker." >&2
+  echo "Use android-remote-worker/deploy-build.sh; APKs are built in the builder's ARMPORT_WORKER_APP_DIR." >&2
   exit 1
 fi
 
 # ── Native worker build ───────────────────────────────────────────────────────
-ANDROID_NDK_ROOT="${ANDROID_NDK_ROOT:-/workspace/android-ndk-r23}" \
-  bash "$SCRIPT_DIR/build-native.sh"
+bash "$SCRIPT_DIR/build-native.sh"
 
 # ── Android build ─────────────────────────────────────────────────────────────
 # AGP owns the debug output directory and may remove extra APKs there. Preserve

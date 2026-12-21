@@ -15,7 +15,7 @@ SRC="$(cd "$1" && pwd)"
 REQUIRED="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
 OUT="$3"
 
-NDK="${ANDROID_NDK_ROOT:-/workspace/android-ndk-r23}"
+NDK="${ANDROID_NDK_ROOT:?set ANDROID_NDK_ROOT to the NDK r23 root}"
 TC="$NDK/toolchains/llvm/prebuilt/linux-aarch64"
 # The support image stands in for the guest-era libc: build at the lowest
 # armeabi-v7a API level NDK r23 supports (the original APK declares 15).

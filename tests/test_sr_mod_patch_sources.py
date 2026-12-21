@@ -91,7 +91,12 @@ class SrModPatchSourceTests(unittest.TestCase):
         self.assertEqual(report['declarations'], [])
 
     def test_platform_includes_are_limited_to_ndk_system_and_resource_headers(self):
-        root = Path(pipeline.TC).parent
+        bin_dir = '/ndk/toolchains/llvm/prebuilt/linux-aarch64/bin/'
+        root = Path(bin_dir).parent
+        with patch.object(pipeline, 'worker_toolchain_bin', lambda: bin_dir):
+            self.check_platform_headers(root)
+
+    def check_platform_headers(self, root):
         self.assertTrue(pipeline.platform_header(str(root/'sysroot/usr/include/stdint.h')))
         self.assertTrue(pipeline.platform_header(str(root/'lib64/clang/14.0.6/include/stddef.h')))
         self.assertFalse(pipeline.platform_header('/usr/include/stdint.h'))

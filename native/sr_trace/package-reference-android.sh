@@ -12,8 +12,8 @@ AAPT2="$BUILD_TOOLS/aapt2"
 ZIPALIGN="$BUILD_TOOLS/zipalign"
 APKSIGNER="${ANDROID_APKSIGNER:-$SDK/build-tools/35.0.0/apksigner}"
 ANDROID_JAR="${ANDROID_PLATFORM_JAR:-$SDK/platforms/android-35/android.jar}"
-KEYSTORE="${ANDROID_DEBUG_KEYSTORE:-/root/.android/debug.keystore}"
-MOD_SIGNED_APK="${ARMPORT_MOD_SIGNED_APK:-/workspace/android-mod-starter/src/app/build/outputs/apk/release/app-release.apk}"
+KEYSTORE="${ANDROID_DEBUG_KEYSTORE:-$HOME/.android/debug.keystore}"
+MOD_SIGNED_APK="${ARMPORT_MOD_SIGNED_APK:?set ARMPORT_MOD_SIGNED_APK to the signed mod frontend APK}"
 D8="${ANDROID_D8:-$SDK/build-tools/35.0.0/d8}"
 
 for input in "$INPUT_APK" "$SHIM" "$ROOT/AndroidManifest.reference.xml" "$ANDROID_JAR" "$KEYSTORE" "$MOD_SIGNED_APK"; do

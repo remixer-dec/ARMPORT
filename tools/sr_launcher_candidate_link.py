@@ -19,14 +19,16 @@ import tarfile
 
 from elftools.elf.elffile import ELFFile
 
+from armport.machine_paths import worker_ndk_root, worker_toolchain_bin, worker_variant_dir
 from armport.progress_reporting import ProgressReporter
 from armport.sr_launcher_integration import audit_launcher_libraries
 from armport.sr_module import _audit_translated_text_bounds
 from armport.sr_product import safe_library_name
-from sr_mod_object_build import REMOTE, TC, RemoteBuildError, remote
+from sr_mod_object_build import RemoteBuildError, remote
 
-REMOTE_KIT = REMOTE + '/launcher-revive/launcher-provider-kit'
-NDK = '/workspace/android-ndk-r23'
+
+def remote_kit():
+    return worker_variant_dir() + '/launcher-revive/launcher-provider-kit'
 
 
 def link_provider(directory):
@@ -39,11 +41,11 @@ def link_provider(directory):
     here and are checked by the real host link.
     """
     q = shlex.quote
-    remote(shlex.join(['env', 'SR_RUNTIME_ONLY=1', 'bash', REMOTE_KIT + '/build-android.sh',
-                       REMOTE_KIT, NDK, directory]))
+    remote(shlex.join(['env', 'SR_RUNTIME_ONLY=1', 'bash', remote_kit() + '/build-android.sh',
+                       remote_kit(), worker_ndk_root(), directory]))
     remote('printf %s ' + q('SR_PRODUCT_1 { global: sr_rt_*; local: *; };\n') + ' > '
            + q(directory + '/provider-exports.map'))
-    remote(shlex.join([TC + 'aarch64-linux-android24-clang', '-shared', '-fuse-ld=lld',
+    remote(shlex.join([worker_toolchain_bin() + 'aarch64-linux-android24-clang', '-shared', '-fuse-ld=lld',
                        '-Wl,-soname,libmodlauncher.so',
                        '-Wl,--version-script=' + directory + '/provider-exports.map',
                        directory + '/sr_runtime.o',
@@ -69,19 +71,19 @@ def main():
     declaration = json.loads((args.kit/'launcher-integration.json').read_text())
     reporter = ProgressReporter(script_name='SR launcher candidate link')
     reporter.report(stage='candidate native link', phase='remote NDK link', progress=0)
-    target = REMOTE + '/launcher-revive/' + args.remote_output
+    target = worker_variant_dir() + '/launcher-revive/' + args.remote_output
     q = shlex.quote
     try:
         # The staged kit is this run's kit: compare its declaration first.
-        staged = remote('cat ' + q(REMOTE_KIT + '/launcher-integration.json')).stdout
+        staged = remote('cat ' + q(remote_kit() + '/launcher-integration.json')).stdout
         if json.loads(staged) != declaration:
             raise SystemExit('staged launcher kit is not this run\'s kit; rerun sr_launcher_integrate.py --stage-worker')
         remote('test ! -e ' + q(target) + ' && test ! -e ' + q(target + '-provider'))
         host_provider = args.provider is not None
         args.provider = args.provider or link_provider(target + '-provider')
         result = remote(shlex.join(['env', 'SR_NATIVE_PROVIDER=' + args.provider, 'bash',
-                                    REMOTE_KIT + '/build-android.sh', REMOTE_KIT,
-                                    '/workspace/android-ndk-r23', target]))
+                                    remote_kit() + '/build-android.sh', remote_kit(),
+                                    worker_ndk_root(), target]))
     except RemoteBuildError as error:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         (args.output.parent/'candidate-link-failure.log').write_text(error.stderr)

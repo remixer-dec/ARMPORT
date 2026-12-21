@@ -11,7 +11,7 @@ runtime=$2
 marshal=$3
 export_source=$4
 output=$5
-ndk=${ANDROID_NDK_ROOT:-/workspace/android-ndk-r23}
+ndk=${ANDROID_NDK_ROOT:?set ANDROID_NDK_ROOT to the NDK r23 root}
 toolchain=$ndk/toolchains/llvm/prebuilt/linux-aarch64/bin
 clang=$toolchain/aarch64-linux-android24-clang
 

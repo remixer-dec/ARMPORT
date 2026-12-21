@@ -47,6 +47,16 @@ def env_setting(name: str, env_file: Path = Path(".env")) -> str | None:
     return os.environ.get(name) or read_env_file(env_file).get(name) or None
 
 
+def required_setting(name: str, env_file: Path = Path(".env")) -> str:
+    """``env_setting`` for values a command cannot run without (see .env.example)."""
+
+    value = env_setting(name, env_file)
+    if value is None:
+        from .errors import InputError
+        raise InputError(f"SR_SETTING_MISSING: set {name} in .env or the environment")
+    return value
+
+
 def write_json(path: Path, value: Any) -> None:
     _atomic_text(path, json.dumps(value, indent=2, sort_keys=True) + "\n")
 

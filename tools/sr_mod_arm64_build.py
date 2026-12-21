@@ -15,12 +15,11 @@ import subprocess
 import tarfile
 import tempfile
 
+from armport.machine_paths import mod_cpp_dir, mod_frontend_dir, mod_sdk_dir, worker_toolchain_bin, worker_variant_dir
 from armport.progress_reporting import ProgressReporter
 from armport.workflow_progress import WorkflowProgress
 
 REPO = Path(__file__).resolve().parents[1]
-STARTER = Path('/workspace/android-mod-starter')
-REMOTE = '/workspace/armport-android-remote-worker/m1p-variant'
 PACKAGES = ('mods/debug-overlay', 'mods/dynamic-clouds', 'mods/postfx-restore',
             'mods/screen-hdr', 'mods/taa', 'mods/wind', 'diagnostics/memory-diagnostics')
 STAGES = ('ARM64 SDK canary build', 'ARM64 loader canary admission',
@@ -32,10 +31,10 @@ def remote(command, **kwargs):
 
 
 def build_one(package, run):
-    tc = '/workspace/android-ndk-r23/toolchains/llvm/prebuilt/linux-aarch64/bin'
+    tc = worker_toolchain_bin()
     q = shlex.quote
-    command = ('cd '+q(REMOTE)+' && ANDROID_ABI=arm64-v8a CXX='+q(tc+'/aarch64-linux-android24-clang++')+
-               ' OBJCOPY='+q(tc+'/llvm-objcopy')+' READELF='+q(tc+'/llvm-readelf')+
+    command = ('cd '+q(worker_variant_dir())+' && ANDROID_ABI=arm64-v8a CXX='+q(tc+'aarch64-linux-android24-clang++')+
+               ' OBJCOPY='+q(tc+'llvm-objcopy')+' READELF='+q(tc+'llvm-readelf')+
                ' CXXFLAGS="-I. -Werror" bash modsdk/build-mod.sh '+q(package)+' '+q('mod-objects/'+Path(package).name))
     result = RemoteBuilder.from_env().execute(command, capture_output=True, text=True)
     (run/(Path(package).name+'-build.log')).write_text(result.stdout+result.stderr)
@@ -44,7 +43,7 @@ def build_one(package, run):
                       'see frozen build log')
         raise RuntimeError('ARM64_BUILD_FAILED '+package+' '+detail[:240])
     # Direct binary stream; no textual encoding and no local APK handoff.
-    data = remote('cat '+q(REMOTE+'/mod-objects/'+Path(package).name+'/mod.arm64.o')).stdout
+    data = remote('cat '+q(worker_variant_dir()+'/mod-objects/'+Path(package).name+'/mod.arm64.o')).stdout
     path = run/'objects'/Path(package).name/'mod.arm64.o'
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('xb') as stream: stream.write(data)
@@ -76,15 +75,15 @@ def main():
                 inventory=str(args.inventory.resolve()))
     (run/'object-build-plan.json').write_text(json.dumps(plan, indent=2)+'\n')
     # Freeze one source artifact at the build boundary, including the loader.
-    cpp = STARTER/'src/app/src/main/cpp'
-    files = [(STARTER/'public/build-mod.sh', 'modsdk/build-mod.sh'),
-             (STARTER/'public/mod_api.h', 'modsdk/mod_api.h'),
+    cpp, sdk, frontend = mod_cpp_dir(), mod_sdk_dir(), mod_frontend_dir()
+    files = [(sdk/'build-mod.sh', 'modsdk/build-mod.sh'),
+             (sdk/'mod_api.h', 'modsdk/mod_api.h'),
              (cpp/'modframework/elf_loader.cpp', 'modframework/elf_loader.cpp'),
              (cpp/'modframework/elf_loader.h', 'modframework/elf_loader.h')]
     for package in packages:
-        folder = STARTER/package
+        folder = frontend/package
         files.append((folder/'manifest.json', package+'/manifest.json'))
-        files += [(p, str(p.relative_to(STARTER))) for p in sorted((folder/'native').rglob('*')) if p.is_file()]
+        files += [(p, str(p.relative_to(frontend))) for p in sorted((folder/'native').rglob('*')) if p.is_file()]
     files += [(p, str(p.relative_to(cpp))) for p in sorted((cpp/'mods/builtin').glob('*.h'))]
     files.append((REPO/'native/sr_hook/tests/mod_elf_admit.cpp', 'mod_elf_admit.cpp'))
     source = run/'arm64-object-sources.tar'
@@ -95,7 +94,7 @@ def main():
         item = tarfile.TarInfo('modframework/mod_api.h'); item.size = len(forward)
         archive.addfile(item, io.BytesIO(forward))
     with source.open('rb') as stream:
-        result = RemoteBuilder.from_env().execute('cd '+shlex.quote(REMOTE)+' && tar -xf -', stdin=stream, capture_output=True)
+        result = RemoteBuilder.from_env().execute('cd '+shlex.quote(worker_variant_dir())+' && tar -xf -', stdin=stream, capture_output=True)
     if result.returncode: raise RuntimeError('ARM64_SOURCE_TRANSFER_FAILED')
     reporter = ProgressReporter(script_name='M1P / SR-M1 ARM64 mod objects')
     workflow = WorkflowProgress(run/'progress-context.json', campaign='M1P / SR-M1 ARM64 mod objects', stages=STAGES,

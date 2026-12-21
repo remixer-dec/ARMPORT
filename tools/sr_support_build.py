@@ -17,7 +17,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from armport.remote_builder import RemoteBuilder
+from armport.remote_builder import RemoteBuilder, android_tool_env, builder_work_dir
 from armport.errors import InputError
 from armport.io import read_json
 from armport.progress_reporting import ProgressReporter
@@ -60,7 +60,7 @@ def _remote_build(remote: RemoteBuilder, remote_dir: str, plan_dir: Path, destin
     # Compiler temporaries stay on the build volume; the builder's root overlay can be full.
     temporary = shlex.quote(remote_dir + ".tmp")
     remote.run(f"mkdir -p {temporary} && cd {quoted} && TMPDIR={temporary} "
-               f"bash ./build.sh . ./required-symbols.txt ./out; status=$?; rmdir {temporary} 2>/dev/null; exit $status")
+               f"{android_tool_env()}bash ./build.sh . ./required-symbols.txt ./out; status=$?; rmdir {temporary} 2>/dev/null; exit $status")
     payload = remote.run(f"tar -C {quoted}/out -cf - .")
     destination.mkdir(parents=True)
     with tempfile.TemporaryFile() as buffer:
@@ -81,7 +81,8 @@ def main() -> int:
     parser.add_argument("--remote-host")
     parser.add_argument("--remote-port", type=int)
     parser.add_argument("--ssh-key", type=Path)
-    parser.add_argument("--remote-root", default="/workspace/armport-sr-guest-support")
+    parser.add_argument("--remote-root", help="builder directory for build namespaces "
+                        "(default: armport-sr-guest-support in ARMPORT_WORKER_WORK_DIR)")
     parser.add_argument("--builds", type=int, default=2, choices=(1, 2),
                         help="independent remote builds; two prove byte identity")
     parser.add_argument("--progress-server",
@@ -113,10 +114,11 @@ def main() -> int:
         progress("plan", 10.0)
         remote = RemoteBuilder.from_env(host=args.remote_host, port=args.remote_port,
                                         key=args.ssh_key, error_code="SR_SUPPORT_REMOTE")
+        remote_root = args.remote_root or builder_work_dir("armport-sr-guest-support")
         builds = []
         for index in range(1, args.builds + 1):
             destination = output / f"build-{index}"
-            _remote_build(remote, f"{args.remote_root}/{output.parent.name}/{output.name}-build{index}",
+            _remote_build(remote, f"{remote_root}/{output.parent.name}/{output.name}-build{index}",
                           output / "plan", destination)
             builds.append(destination)
             progress("remote-build", 10.0 + 70.0 * index / args.builds)

@@ -6,6 +6,7 @@ import shlex
 import tarfile
 import time
 
+from armport.machine_paths import worker_variant_dir
 from armport.progress_reporting import ProgressReporter
 from armport.sr_launcher_integration import configure_launcher_integration
 
@@ -22,8 +23,8 @@ def main():
     try:
         result = configure_launcher_integration(args.kit, args.output, args.provider)
         if args.stage_worker:
-            from sr_mod_object_build import remote, REMOTE
-            target=REMOTE+'/launcher-revive/launcher-provider-kit'
+            from sr_mod_object_build import remote
+            target=worker_variant_dir()+'/launcher-revive/launcher-provider-kit'
             pending=target+'.next'
             archive=args.output.with_suffix('.tar')
             with tarfile.open(archive,'x') as stream:stream.add(args.output,arcname='.')

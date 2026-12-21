@@ -27,7 +27,7 @@ from pathlib import Path
 from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
 
-from armport.remote_builder import RemoteBuilder
+from armport.remote_builder import RemoteBuilder, android_tool_env, builder_work_dir
 from armport.errors import InputError
 from armport.io import read_json
 
@@ -65,7 +65,7 @@ def _remote_build(remote: RemoteBuilder, remote_dir: str, fmodex: Path, destinat
     quoted = shlex.quote(remote_dir)
     remote.run(f"test ! -e {quoted} && mkdir -p {quoted} && tar -C {quoted} -xf -",
                stdin=_source_tar(fmodex))
-    remote.run(f"cd {quoted} && bash ./build.sh . ./libfmodex.so ./out")
+    remote.run(f"cd {quoted} && {android_tool_env()}bash ./build.sh . ./libfmodex.so ./out")
     payload = remote.run(f"tar -C {quoted}/out -cf - .")
     destination.mkdir(parents=True)
     with tempfile.TemporaryFile() as buffer:
@@ -213,7 +213,8 @@ def main() -> int:
     parser.add_argument("--remote-host")
     parser.add_argument("--remote-port", type=int)
     parser.add_argument("--ssh-key", type=Path)
-    parser.add_argument("--remote-root", default="/workspace/port-engine-sr-c4-fixture")
+    parser.add_argument("--remote-root", help="builder directory for build namespaces "
+                        "(default: port-engine-sr-c4-fixture in ARMPORT_WORKER_WORK_DIR)")
     args = parser.parse_args()
 
     output = args.output_dir.resolve()
@@ -223,10 +224,11 @@ def main() -> int:
         ledger = read_json(args.boundary_ledger)
         remote = RemoteBuilder.from_env(host=args.remote_host, port=args.remote_port,
                                         key=args.ssh_key, error_code="SR_C4_FIXTURE_REMOTE")
+        remote_root = args.remote_root or builder_work_dir("port-engine-sr-c4-fixture")
         builds = []
         for index in (1, 2):
             destination = output / f"build-{index}"
-            _remote_build(remote, f"{args.remote_root}/{output.name}-build{index}",
+            _remote_build(remote, f"{remote_root}/{output.name}-build{index}",
                           args.libfmodex, destination)
             builds.append(destination)
         audit = audit_fixture(builds[0], ledger)
