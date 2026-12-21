@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Bind canonical remote APK and installed bytes without a local APK copy."""
-import os
 import argparse
 import hashlib
 import json
@@ -71,12 +70,12 @@ def main():
     c.add_argument('--remote-apk', required=True)
     c.add_argument('--libraries', required=True, type=Path)
     c.add_argument('--build-id', required=True)
-    c.add_argument('--host', default=os.environ.get("ARMPORT_WORKER_HOST"))
-    c.add_argument('--port', default=2222, type=int)
-    c.add_argument('--ssh-key', type=Path, default=Path('/root/.ssh/id_dropbear'))
+    c.add_argument('--host', help='default: ARMPORT_WORKER_HOST')
+    c.add_argument('--port', type=int, help='default: ARMPORT_WORKER_PORT or 2222')
+    c.add_argument('--ssh-key', type=Path, help='default: ARMPORT_WORKER_SSH_KEY')
     i = sub.add_parser('installed')
     i.add_argument('--admission', required=True, type=Path)
-    i.add_argument('--config', type=Path, default=Path('/root/.codex_2/config.toml'))
+    i.add_argument('--adb-mcp-url', help='default: ARMPORT_ADB_MCP_URL')
     for parser in (c, i):
         parser.add_argument('--output', required=True, type=Path)
     a = p.parse_args()
@@ -86,7 +85,7 @@ def main():
         result = candidate(a.remote_apk, a.libraries, a.build_id,
                            RemoteBuilder.from_env(host=a.host, port=a.port, key=a.ssh_key))
     else:
-        result = verify_installed(AdbMcp(a.config), json.loads(a.admission.read_text()))
+        result = verify_installed(AdbMcp(a.adb_mcp_url), json.loads(a.admission.read_text()))
     a.output.write_text(json.dumps(result, indent=2)+'\n')
     print('artifact_boundary=%s build_id=%s bytes=%d libraries=%d' % (
         result['decision'], result['build_id'], result['apk_bytes'], len(result['library_sha256'])))

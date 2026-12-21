@@ -43,12 +43,12 @@ def main():
     expected={'libMBExpMobile.so','libfmodex.so','libsr_m1p.so','libshadowhook.so',
               'libshadowhook_nothing.so','libbytehook.so'}
     if set(candidate['library_sha256'])!=expected: raise ValueError('M1P_EXACT_LIBRARY_SET_REQUIRED')
-    client=AdbMcp(Path('/root/.codex_2/config.toml'))
+    client=AdbMcp()
     verify(client,PRODUCT,product)
     destination='/data/local/tmp/sr-m1p-x18-install/variant.apk'
     subprocess.run([sys.executable,'tools/sr_adb_mcp_push_remote_apk.py',
                     '--remote-apk',candidate['apk_path'],'--device-apk',destination],check=True)
-    client=AdbMcp(Path('/root/.codex_2/config.toml'))
+    client=AdbMcp()
     output=client.shell('pm install -r '+shlex.quote(destination)).strip()
     if output!='Success': raise ValueError('M1P_VARIANT_INSTALL_FAILED '+output[:150])
     verify(client,VARIANT,candidate)

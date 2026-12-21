@@ -14,7 +14,7 @@ def main():
     args=parser.parse_args()
     boundary=json.loads((args.run/'variant-installed-boundary.json').read_text())
     plan=json.loads((args.run/'plan.json').read_text())
-    client=AdbMcp(Path('/root/.codex_2/config.toml'))
+    client=AdbMcp()
     verify(client,VARIANT,boundary)
     response=client.shell(f'''set -eu
 am force-stop {PRODUCT}

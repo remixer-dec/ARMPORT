@@ -41,6 +41,12 @@ def read_env_file(path: Path) -> dict[str, str]:
     return values
 
 
+def env_setting(name: str, env_file: Path = Path(".env")) -> str | None:
+    """A machine-local setting: the environment first, then ``env_file``."""
+
+    return os.environ.get(name) or read_env_file(env_file).get(name) or None
+
+
 def write_json(path: Path, value: Any) -> None:
     _atomic_text(path, json.dumps(value, indent=2, sort_keys=True) + "\n")
 

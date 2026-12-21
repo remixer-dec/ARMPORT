@@ -77,7 +77,7 @@ def main():
     output = args.gate_output or run/'hooked-m4-gate.json'
     if args.evaluate_only:
         return evaluate(run, output)
-    AdbMcp(Path('/root/.codex_2/config.toml')).shell('am force-stop ' + VARIANT)
+    AdbMcp().shell('am force-stop ' + VARIANT)
     command = [sys.executable, 'tools/sr_live_capture.py', '--package', VARIANT,
                '--build-id', 'X18-O2-M1P', '--admission', str(run/'variant-installed-boundary.json'),
                '--device-dir', '/data/local/tmp/'+run.name+'-m4', '--output', str(run/'hooked-m4-capture'),

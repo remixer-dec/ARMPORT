@@ -2,18 +2,14 @@
 
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 from typing import BinaryIO
 
 from .errors import InputError
-from .io import read_env_file
+from .io import env_setting
 
 DEFAULT_TIMEOUT_SECONDS = 1800
-_ENVIRONMENT_FIELDS = {
-    "ARMPORT_WORKER_HOST", "ARMPORT_WORKER_PORT", "ARMPORT_WORKER_SSH_KEY",
-}
 
 
 class RemoteBuilder:
@@ -35,20 +31,22 @@ class RemoteBuilder:
     @classmethod
     def from_env(cls, *, host: str | None = None, port: int | None = None,
                  key: Path | None = None, error_code: str = "SR_REMOTE_BUILDER",
-                 env_file: Path = Path(".env")) -> RemoteBuilder:
-        values = {name: value for name, value in read_env_file(env_file).items()
-                  if name in _ENVIRONMENT_FIELDS}
+                 env_file: Path = Path(".env"), prefix: str = "ARMPORT_WORKER") -> RemoteBuilder:
+        """Fill unset arguments from ``<prefix>_HOST``/``_PORT``/``_SSH_KEY``.
 
-        def setting(name: str, default: str = "") -> str:
-            return os.environ.get(name) or values.get(name) or default
+        Without a configured key, ssh uses its default identities.
+        """
+
+        def setting(name: str) -> str:
+            return env_setting(f"{prefix}_{name}", env_file) or ""
 
         try:
-            selected_port = port if port is not None else int(setting("ARMPORT_WORKER_PORT", "2222"))
+            selected_port = port if port is not None else int(setting("PORT") or "2222")
         except ValueError as failure:
             raise InputError(f"{error_code}: invalid SSH port") from failure
-        return cls(host or setting("ARMPORT_WORKER_HOST"), selected_port,
-                   key or Path(setting("ARMPORT_WORKER_SSH_KEY",
-                                       str(Path.home() / ".ssh" / "id_dropbear"))).expanduser(),
+        configured_key = setting("SSH_KEY")
+        return cls(host or setting("HOST"), selected_port,
+                   key or (Path(configured_key).expanduser() if configured_key else None),
                    error_code=error_code)
 
     def execute(self, script: str, *, timeout: float = DEFAULT_TIMEOUT_SECONDS,

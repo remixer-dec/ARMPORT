@@ -125,6 +125,24 @@ class SrModuleAndroidBuildTests(unittest.TestCase):
             with self.assertRaisesRegex(InputError, "SSH key is unavailable"):
                 RemoteBuilder("worker.invalid", 2222, key)
 
+    def test_builder_settings_come_from_prefixed_configuration(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sr-c5-remote-") as temporary:
+            key = Path(temporary) / "key"
+            key.touch()
+            env_file = Path(temporary) / ".env"
+            env_file.write_text("ARMPORT_LINUX_BUILDER_HOST=file.invalid\n"
+                                "ARMPORT_LINUX_BUILDER_PORT=2200\n"
+                                f"ARMPORT_LINUX_BUILDER_SSH_KEY='{key}'\n")
+            with patch.dict(os.environ, {"ARMPORT_LINUX_BUILDER_HOST": "env.invalid"}, clear=True):
+                remote = RemoteBuilder.from_env(env_file=env_file, prefix="ARMPORT_LINUX_BUILDER")
+            self.assertEqual(remote.command[-1], "env.invalid")
+            self.assertEqual(remote.command[remote.command.index("-p") + 1], "2200")
+            self.assertEqual(remote.command[remote.command.index("-i") + 1], str(key))
+            with patch.dict(os.environ, {"ARMPORT_WORKER_HOST": "worker.invalid"}, clear=True):
+                remote = RemoteBuilder.from_env(env_file=env_file)
+            self.assertNotIn("-i", remote.command)
+            self.assertEqual(remote.command[remote.command.index("-p") + 1], "2222")
+
     def test_remote_link_failure_reports_error_after_ssh_banner(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sr-c5-remote-") as temporary:
             key = Path(temporary) / "key"

@@ -6,7 +6,6 @@ in memory; local scratch contains binary bytes and is removed on completion.
 """
 from __future__ import annotations
 
-import os
 import argparse
 import atexit
 import json
@@ -56,7 +55,7 @@ def package(args):
             builder.execute('rm -rf -- '+shlex.quote(remote_root), capture_output=True, timeout=20)
 
     atexit.register(cleanup)
-    client = AdbMcp(args.config)
+    client = AdbMcp(args.adb_mcp_url)
     path = client.shell('pm path com.taleworlds.mbwarband').strip()
     if not path.startswith('package:/data/app/') or '\n' in path:
         raise ValueError('INSTALLED_FRONTEND_BOUNDARY_REQUIRED')
@@ -125,8 +124,8 @@ if __name__ == '__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run',required=True,type=Path)
     parser.add_argument('--build-id',required=True)
-    parser.add_argument('--config',type=Path,default=Path('/root/.codex_2/config.toml'))
-    parser.add_argument('--ssh-key',type=Path,default=Path('/root/.ssh/id_dropbear'))
-    parser.add_argument('--host',default=os.environ.get("ARMPORT_WORKER_HOST"))
-    parser.add_argument('--port',type=int,default=2222)
+    parser.add_argument('--adb-mcp-url',help='default: ARMPORT_ADB_MCP_URL')
+    parser.add_argument('--ssh-key',type=Path,help='default: ARMPORT_WORKER_SSH_KEY')
+    parser.add_argument('--host',help='default: ARMPORT_WORKER_HOST')
+    parser.add_argument('--port',type=int,help='default: ARMPORT_WORKER_PORT or 2222')
     package(parser.parse_args())

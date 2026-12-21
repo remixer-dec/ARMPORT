@@ -14,6 +14,7 @@ from pathlib import Path
 from elftools.elf.elffile import ELFFile
 
 from armport.errors import InputError
+from armport.remote_builder import RemoteBuilder
 from armport.sr_product_layout import branch_targets, write_layout_assets
 from tools.sr_product_pair_audit import translated_text
 
@@ -45,8 +46,7 @@ class SrProductLayoutTests(unittest.TestCase):
                 + link_flags + ' -T sr_translation_layout.ld '
                 '--defsym=sr_opaque_text_end_size=sr_opaque_text_end-sr_opaque_text_begin '
                 + names + ' -o fixture.so && cat fixture.so')
-            result = subprocess.run(['ssh', '-i', '/root/.ssh/id_dropbear', '-p', '2222',
-                '-o', 'BatchMode=yes', os.environ['ARMPORT_WORKER_HOST'], script], input=buffer.getvalue(),
+            result = RemoteBuilder.from_env().execute(script, input=buffer.getvalue(),
                 capture_output=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', 'replace')[-2000:])
             image.write_bytes(result.stdout)

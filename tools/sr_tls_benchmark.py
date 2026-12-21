@@ -33,9 +33,9 @@ def main():
     parser.add_argument("--rounds", type=int, default=5000000)
     parser.add_argument("--passes", type=int, default=11)
     parser.add_argument("--cpu", type=int, default=min(os.sched_getaffinity(0)))
-    parser.add_argument("--remote-host", default=os.environ.get("ARMPORT_WORKER_HOST"))
-    parser.add_argument("--ssh-key", default="/root/.ssh/id_dropbear")
-    parser.add_argument("--remote-port", default="2222")
+    parser.add_argument("--remote-host", help="default: ARMPORT_WORKER_HOST")
+    parser.add_argument("--ssh-key", type=Path, help="default: ARMPORT_WORKER_SSH_KEY")
+    parser.add_argument("--remote-port", type=int, help="default: ARMPORT_WORKER_PORT or 2222")
     args = parser.parse_args()
     if platform.machine() != "aarch64":
         parser.error("requires native Linux AArch64")
@@ -48,7 +48,7 @@ def main():
     for name in ("sr_tls_probe.c", "sr_tls_cache_probe.c", "sr_tls_array_probe.c", "sr_tls29.c", "sr_tls_host_bench.c"):
         shutil.copyfile(SOURCE / name, source / name)
     shutil.copyfile(ROOT / "native/sr_runtime/sr_tls29.h", source / "sr_tls29.h")
-    builder = RemoteBuilder.from_env(host=args.remote_host, port=int(args.remote_port), key=Path(args.ssh_key))
+    builder = RemoteBuilder.from_env(host=args.remote_host, port=args.remote_port, key=args.ssh_key)
     reporter = ProgressReporter(script_name="TLS host benchmark", server=None)
     state = {"stage": "TLS benchmark", "phase": "probe construction"}
     stopped = threading.Event()

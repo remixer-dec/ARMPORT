@@ -4,7 +4,6 @@
 Full symbol tables and note data stay inside this process. No hashes are read
 or reported. Remote inspection uses the already provisioned NDK readelf.
 """
-import os
 import argparse
 from collections import Counter
 import json
@@ -70,8 +69,8 @@ def remote(args):
         "case \"$path\" in *.so) " + q(READELF) + " -x .note.android.ident \"$path\" 2>/dev/null | awk '$1 ~ /^0x/ {print \"NOTE\",$2,$3,$4,$5}' ;; esac",
         "done",
     ])
-    result = RemoteBuilder.from_env(host=args.remote_host, port=int(args.remote_port),
-                                    key=Path(args.ssh_key)).execute(
+    result = RemoteBuilder.from_env(host=args.remote_host, port=args.remote_port,
+                                    key=args.ssh_key).execute(
         script, capture_output=True, text=True, check=True)
     rows = []
     label, symbols, native, note, symbol_table, needs_helper = None, set(), False, bytearray(), False, False
@@ -108,9 +107,9 @@ def main():
     parser.add_argument("--objects", type=Path, help="scan compatible.o under one frozen cohort")
     parser.add_argument("--remote-images")
     parser.add_argument("--remote-packages")
-    parser.add_argument("--remote-host", default=os.environ.get("ARMPORT_WORKER_HOST"))
-    parser.add_argument("--remote-port", default="2222")
-    parser.add_argument("--ssh-key", default="/root/.ssh/id_dropbear")
+    parser.add_argument("--remote-host", help="default: ARMPORT_WORKER_HOST")
+    parser.add_argument("--remote-port", type=int, help="default: ARMPORT_WORKER_PORT or 2222")
+    parser.add_argument("--ssh-key", type=Path, help="default: ARMPORT_WORKER_SSH_KEY")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     rows = [local(path) for path in args.paths]

@@ -2,22 +2,24 @@
 """Save a bounded device artifact as binary through ADB MCP, with compact output.
 
 Base64 exists only in protocol memory; it is never printed or stored as text.
-No container ADB process is used. The configured MCP URL is read from Codex.
+No container ADB process is used. The MCP URL is ARMPORT_ADB_MCP_URL from the
+environment or .env.
 """
 import argparse
 import base64
 import json
 from pathlib import Path
 import shlex
-import tomllib
 from urllib.request import Request, urlopen
+
+from armport.io import env_setting
 
 
 class AdbMcp:
-    def __init__(self, config):
-        settings = tomllib.loads(Path(config).read_text())["mcp_servers"]["adb"]
-        self.url = settings["url"]
-        self.headers = settings.get("http_headers", {})
+    def __init__(self, url=None):
+        self.url = url or env_setting("ARMPORT_ADB_MCP_URL")
+        if not self.url:
+            raise ValueError("ADB MCP URL is not configured; set ARMPORT_ADB_MCP_URL")
         self.session = None
         self.serial = 0
         self.request("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
@@ -29,7 +31,7 @@ class AdbMcp:
         value = {"jsonrpc": "2.0", "method": method}
         if not notification: value["id"] = self.serial
         if params is not None: value["params"] = params
-        headers = {**self.headers, "Content-Type": "application/json",
+        headers = {"Content-Type": "application/json",
                    "Accept": "application/json, text/event-stream"}
         if self.session: headers["Mcp-Session-Id"] = self.session
         with urlopen(Request(self.url, data=json.dumps(value).encode(), headers=headers), timeout=45) as response:
@@ -78,12 +80,12 @@ class AdbMcp:
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--config", type=Path, default=Path("/root/.codex_2/config.toml"))
+    p.add_argument("--adb-mcp-url", help="default: ARMPORT_ADB_MCP_URL")
     p.add_argument("--remote", required=True)
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
     if args.output.exists(): p.error("artifact output already exists")
-    data = AdbMcp(args.config).pull(args.remote)
+    data = AdbMcp(args.adb_mcp_url).pull(args.remote)
     if args.output.suffix.lower() == ".png" and not data.startswith(b"\x89PNG\r\n\x1a\n"):
         raise ValueError("Device screenshot is not a complete PNG input")
     args.output.parent.mkdir(parents=True, exist_ok=True)

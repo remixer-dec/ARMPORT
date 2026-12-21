@@ -6,7 +6,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REMOTE_HOST="${ARMPORT_WORKER_HOST:?set ARMPORT_WORKER_HOST}"
 REMOTE_PORT="${ARMPORT_WORKER_PORT:-2222}"
-SSH_KEY="${ARMPORT_WORKER_SSH_KEY:-$HOME/.ssh/id_dropbear}"
+SSH_KEY="${ARMPORT_WORKER_SSH_KEY:-}"
 REMOTE_DIR=/workspace/armport-android-remote-worker
 BUILD_TYPE="${1:---debug}"
 SKIP_TESTS="${ARMPORT_WORKER_SKIP_TESTS:-0}"
@@ -24,7 +24,7 @@ case "$BUILD_TYPE" in
   *) echo "usage: bash ./deploy-build.sh [--debug|--release]" >&2; exit 2 ;;
 esac
 [ "$#" -le 1 ] || { echo "usage: bash ./deploy-build.sh [--debug|--release]" >&2; exit 2; }
-[ -r "$SSH_KEY" ] || { echo "SSH key is unavailable: $SSH_KEY" >&2; exit 1; }
+[ -z "$SSH_KEY" ] || [ -r "$SSH_KEY" ] || { echo "SSH key is unavailable: $SSH_KEY" >&2; exit 1; }
 for product_image in libfmodex.so libMBExpMobile.so; do
   [ -r "$C2_INPUT_ROOT/$product_image" ] || {
     echo "missing SR-C2 product image: $C2_INPUT_ROOT/$product_image" >&2
@@ -34,7 +34,8 @@ done
 
 [ -r "$C4_FIXTURE" ] || { echo "missing SR-C4 fixture image: $C4_FIXTURE" >&2; exit 1; }
 
-ssh_options=(-i "$SSH_KEY" -p "$REMOTE_PORT" -o BatchMode=yes)
+ssh_options=(-p "$REMOTE_PORT" -o BatchMode=yes)
+[ -z "$SSH_KEY" ] || ssh_options+=(-i "$SSH_KEY")
 ssh "${ssh_options[@]}" "$REMOTE_HOST" "test -d '$REMOTE_DIR'" || {
   echo "dedicated remote workspace is unavailable: $REMOTE_DIR" >&2
   exit 1

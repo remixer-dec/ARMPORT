@@ -72,7 +72,7 @@ def device(run):
     artifact = (run / 'android-host-artifact.tar').read_bytes()
     if report['decision'] != 'PASS' or hashlib.sha256(artifact).hexdigest() != report['artifact_sha256']:
         raise RuntimeError('ADMITTED_NATIVE_HOST_ARTIFACT_REQUIRED')
-    client = AdbMcp(Path('/root/.codex_2/config.toml'))
+    client = AdbMcp()
     folder = '/data/local/tmp/' + run.name
     result = dict(schema='armport_native_mod_library_device_v1', decision='STOP', game_verified=False, promotion=0)
     try:

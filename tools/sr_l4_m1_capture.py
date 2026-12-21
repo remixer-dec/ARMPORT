@@ -45,7 +45,7 @@ def main() -> int:
     parser.add_argument("--seconds", type=float, default=10.0)
     parser.add_argument("--first-load-minimum-seconds", type=float, default=40.0)
     parser.add_argument("--package", default=PACKAGE)
-    parser.add_argument("--config", type=Path, default=Path("/root/.codex_2/config.toml"))
+    parser.add_argument("--adb-mcp-url", help="default: ARMPORT_ADB_MCP_URL")
     args = parser.parse_args()
     if (not SESSION_RE.fullmatch(args.session) or args.package != PACKAGE or
             not 0 < args.seconds <= 60 or not args.seconds.is_integer() or
@@ -59,7 +59,7 @@ def main() -> int:
     output = args.output_dir
     output.mkdir(parents=True, exist_ok=False)
     reporter = ProgressReporter(script_name="sr-live-l4-m1")
-    client = AdbMcp(args.config)
+    client = AdbMcp(args.adb_mcp_url)
     root = f"/data/user/0/{args.package}/files/sr-e2-record"
     session_dir = f"{root}/{args.session}"
     device_control = f"/data/local/tmp/armport-l4/sr-record-control-{args.session}"

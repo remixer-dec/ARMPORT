@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from .io import read_env_file
+from .io import env_setting
 
 
 _DEFAULT_TIMEOUT_SECONDS = 0.5
@@ -264,9 +264,7 @@ class ProgressReporter:
             raise ValueError("timeout_seconds must be positive")
         self.script_name = _text(script_name, default=_default_script_name())
         if server is None:
-            server = os.environ.get("LOG_SERVER") or read_env_file(_ENV_FILE).get(
-                "LOG_SERVER"
-            )
+            server = env_setting("LOG_SERVER", _ENV_FILE)
         self._configured_server = self._normalize_server(server)
         self.server: str | None = None
         self.timeout_seconds = float(timeout_seconds)

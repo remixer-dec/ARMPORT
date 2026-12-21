@@ -50,8 +50,9 @@ def _summary(audit: dict) -> str:
 
 
 def _remote_build(args: argparse.Namespace, output: Path) -> None:
-    remote = RemoteBuilder(args.remote_host, args.remote_port, args.ssh_key,
-                           error_code="SR_LINUX_REMOTE")
+    remote = RemoteBuilder.from_env(host=args.remote_host, port=args.remote_port,
+                                    key=args.ssh_key, error_code="SR_LINUX_REMOTE",
+                                    prefix="ARMPORT_LINUX_BUILDER")
     remote_dir = f"{args.remote_root.rstrip('/')}/{output.parent.name}-{output.name}"
     quoted = shlex.quote(remote_dir)
     staging = output / "staging"
@@ -93,9 +94,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--link-kit", type=Path, required=True)
     parser.add_argument("-o", "--output-dir", type=Path, required=True)
-    parser.add_argument("--remote-host", help="TrimUI builder address (changes per session)")
-    parser.add_argument("--remote-port", type=int, default=2222)
-    parser.add_argument("--ssh-key", type=Path, default=Path.home() / ".ssh" / "client_ed25519")
+    parser.add_argument("--remote", action="store_true",
+                        help="link on the TrimUI builder (implied by --remote-host)")
+    parser.add_argument("--remote-host", help="default: ARMPORT_LINUX_BUILDER_HOST")
+    parser.add_argument("--remote-port", type=int,
+                        help="default: ARMPORT_LINUX_BUILDER_PORT or 2222")
+    parser.add_argument("--ssh-key", type=Path, help="default: ARMPORT_LINUX_BUILDER_SSH_KEY")
     parser.add_argument("--remote-root", default="/workspace/armport-linux")
     parser.add_argument("--headless", action="store_true",
                         help="local mode: boot to the first EGL call (LX-05 headless gate)")
@@ -103,6 +107,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--progress-server", default=None)
     args = parser.parse_args()
+    args.remote = args.remote or args.remote_host is not None
 
     output = args.output_dir.resolve()
     if output.exists():
@@ -115,11 +120,11 @@ def main() -> int:
                          "total_progress_all_tasks": value, "cpus_active": 1, "cpus_total": 1})
 
     try:
-        if args.headless and (args.remote_host or args.game_files is None):
+        if args.headless and (args.remote or args.game_files is None):
             raise InputError("SR_LINUX_HEADLESS: local mode with --game-files required")
         output.parent.mkdir(parents=True, exist_ok=True)
         progress("stage", 0.0)
-        if args.remote_host:
+        if args.remote:
             output.mkdir()
             product = stage_linux_build(args.link_kit, output / "staging")
             progress("remote-link", 20.0)

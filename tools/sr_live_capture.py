@@ -234,7 +234,7 @@ def run(args):
         raise ValueError('ARTIFACT_ADMISSION_INVALID')
     artifact=load_symbolizer_artifact(args.map) if args.map else None
     if artifact and artifact['build_id']!=args.build_id: raise ValueError('MAP_BUILD_MISMATCH')
-    client = AdbMcp(args.config); q=shlex.quote; device=q(str(remote))
+    client = AdbMcp(args.adb_mcp_url); q=shlex.quote; device=q(str(remote))
     gl_session = getattr(args, 'gl_file_session', None)
     gl_prepare = ''
     if gl_session:
@@ -399,7 +399,7 @@ printf 'capture=STOPPED\n'
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--config',type=Path,default=Path('/root/.codex_2/config.toml'))
+    p.add_argument('--adb-mcp-url',help='default: ARMPORT_ADB_MCP_URL')
     p.add_argument('--device-dir',required=True)
     p.add_argument('--output',type=Path,required=True)
     p.add_argument('--build-id',required=True)

@@ -50,12 +50,12 @@ def run(a):
         raise ValueError('PROBE_BUILD_MISMATCH')
     reporter = ProgressReporter(script_name='sr-L1-Android-thunk')
     reporter.report(stage='sr-L1', phase='thunk-injection', progress=0, cpus_active=1, cpus_total=1)
-    client = AdbMcp(a.config)
+    client = AdbMcp(a.adb_mcp_url)
     q = shlex.quote
     destination = str(remote/'sr-thunk-probe')
     with a.driver.open('rb') as binary:
         stream(client, binary, destination, a.driver.stat().st_size,
-               client_factory=lambda: AdbMcp(a.config))
+               client_factory=lambda: AdbMcp(a.adb_mcp_url))
     device = q(str(remote))
     byte_gate = '\n'.join(f'test "$(sha256sum "$libdir/{name}" | cut -d " " -f 1)" = {q(value)}'
                           for name, value in admission['library_sha256'].items())
@@ -132,7 +132,7 @@ printf 'probe_pid=%s exit_status=%s\n' "$(cat "$out/driver-pid.txt")" "$status"
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--config', type=Path, default=Path('/root/.codex_2/config.toml'))
+    p.add_argument('--adb-mcp-url', help='default: ARMPORT_ADB_MCP_URL')
     for name in ('driver', 'plan', 'admission', 'map', 'output'):
         p.add_argument('--'+name, type=Path, required=True)
     p.add_argument('--device-dir', required=True)

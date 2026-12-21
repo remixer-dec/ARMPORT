@@ -78,7 +78,7 @@ def device(run):
     if (len(binary)!=report['binary_bytes'] or
             hashlib.sha256(binary).hexdigest()!=report['binary_sha256']):
         raise RuntimeError('REMOTE_NATIVE_MEMORY_BINARY_CHANGED')
-    client=AdbMcp(Path('/root/.codex_2/config.toml'))
+    client=AdbMcp()
     target='/data/local/tmp/'+run.name+'/memory-tests'
     result=dict(schema='armport_native_mod_memory_device_v1',decision='STOP',
                 game_verified=False,promotion=0,deliberate_faults=False)

@@ -7,7 +7,6 @@ Installation is a separate ADB MCP action after complete byte validation.
 """
 from __future__ import annotations
 
-import os
 import argparse
 import base64
 import hashlib
@@ -188,10 +187,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--remote-apk', required=True)
     parser.add_argument('--device-apk', required=True)
-    parser.add_argument('--host', default=os.environ.get("ARMPORT_WORKER_HOST"))
-    parser.add_argument('--port', type=int, default=2222)
-    parser.add_argument('--ssh-key', type=Path, default=Path('/root/.ssh/id_dropbear'))
-    parser.add_argument('--config', type=Path, default=Path('/root/.codex_2/config.toml'))
+    parser.add_argument('--host', help='default: ARMPORT_WORKER_HOST')
+    parser.add_argument('--port', type=int, help='default: ARMPORT_WORKER_PORT or 2222')
+    parser.add_argument('--ssh-key', type=Path, help='default: ARMPORT_WORKER_SSH_KEY')
+    parser.add_argument('--adb-mcp-url', help='default: ARMPORT_ADB_MCP_URL')
     parser.add_argument('--resume', action='store_true',
                         help='validate every preserved prefix byte before continuing a partial transfer')
     parser.add_argument('--recovery-budget', type=int, default=8)
@@ -205,7 +204,7 @@ def main():
     size = int(before.split()[0])
     if not 0 < size <= 256*1024**2:
         raise ValueError('ADB_MCP_APK_SOURCE_EXCEEDS_BUDGET')
-    client = AdbMcp(args.config)
+    client = AdbMcp(args.adb_mcp_url)
     from armport.progress_reporting import ProgressReporter
     reporter = ProgressReporter(script_name='sr-live-apk-transfer')
     def progress(completed, total):
@@ -217,7 +216,7 @@ def main():
     stats = {}
     with source_stream([*builder.command, 'cat '+shlex.quote(source)]) as reader:
         transferred, requests = stream(client, reader, destination, size, resume=args.resume, progress=progress,
-            client_factory=lambda: AdbMcp(args.config), recovery_budget=args.recovery_budget,
+            client_factory=lambda: AdbMcp(args.adb_mcp_url), recovery_budget=args.recovery_budget,
             recovery_event=recovery, stats=stats)
     after = builder.run(check, timeout=30)
     if after != before:
