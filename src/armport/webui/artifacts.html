@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="dark">
+    <title>ARMport Artifacts</title>
+    <link rel="stylesheet" href="/styles.css">
+    <link rel="stylesheet" href="/artifacts.css">
+  </head>
+  <body>
+    <header class="site-header"></header>
+    <script src="/site-nav.js"></script>
+    <div class="page-intro">
+      <p class="eyebrow">Inputs and outputs</p>
+      <h1>Artifacts</h1>
+      <p class="muted">Compare a pipeline's ARMv7 input libraries with the ARM64 libraries its stages built, and its APKs. Packaged APKs stay on the builder; their package record is shown.</p>
+    </div>
+    <main class="artifacts-shell">
+      <div class="artifacts-bar">
+        <label class="artifacts-field">Pipeline <select id="pipeline"></select></label>
+        <span class="artifacts-legend"><i class="side-a"></i>A <i class="side-b"></i>B</span>
+      </div>
+      <h2 class="artifacts-section">Libraries</h2>
+      <div id="libraries" class="artifacts-list"><div class="panel artifacts-empty">Loading…</div></div>
+      <h2 class="artifacts-section">APKs</h2>
+      <div id="apks" class="artifacts-list"></div>
+    </main>
+    <div id="message" class="error-banner" role="alert" hidden></div>
+    <script src="/artifacts.js"></script>
+  </body>
+</html>

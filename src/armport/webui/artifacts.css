@@ -1,0 +1,53 @@
+/* Artifacts: A/B comparison. A is blue, B orange (dataviz reference slots 1-2, validated on #111720). */
+:root { --side-a: #3987e5; --side-b: #d95926; }
+.artifacts-shell { width: min(1480px, 100%); margin: 0 auto; padding: 16px clamp(14px, 3vw, 48px) 80px; display: grid; gap: 14px; }
+.artifacts-bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.artifacts-field { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: .65rem; text-transform: uppercase; letter-spacing: .12em; }
+.artifacts-field select { min-width: 320px; text-transform: none; letter-spacing: 0; font-size: .8rem; }
+.artifacts-legend { display: flex; align-items: center; gap: 6px; font-size: .72rem; color: var(--muted); }
+.artifacts-legend i { width: 12px; height: 8px; border-radius: 2px; margin-left: 8px; }
+.artifacts-section { margin: 8px 0 -4px; color: var(--muted); font-size: .64rem; text-transform: uppercase; letter-spacing: .14em; }
+.artifacts-list { display: grid; gap: 14px; }
+.artifacts-empty { padding: 22px; color: var(--muted); text-align: center; font-size: .76rem; }
+.artifacts-empty a { color: var(--blue); }
+.artifacts-error { color: var(--pink); font-size: .72rem; }
+i.side-a { background: var(--side-a); }
+i.side-b { background: var(--side-b); }
+.side-a-text { color: #8fbcf3; }
+.side-b-text { color: #f0a27f; }
+.compare-card { padding: 14px 16px; display: grid; gap: 12px; }
+.compare-card header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.compare-card h3 { margin: 0; font-size: .9rem; }
+.compare-card header label { display: flex; align-items: center; gap: 6px; font-size: .72rem; font-weight: 700; }
+.compare-card header label:first-of-type { margin-left: auto; }
+.compare-card header select { padding: 6px 8px; font-size: .7rem; font-weight: 400; max-width: 340px; }
+.compare-body { display: grid; gap: 12px; }
+.compare-paths { display: grid; gap: 2px; font-size: .6rem; overflow-wrap: anywhere; }
+.compare-columns { display: grid; grid-template-columns: minmax(300px, 420px) minmax(0, 1fr); gap: 18px; align-items: start; }
+.compare-facts, .compare-diff { width: 100%; border-collapse: collapse; font-size: .7rem; }
+.compare-facts th, .compare-facts td, .compare-diff th, .compare-diff td { padding: 5px 8px; border-top: 1px solid rgba(255, 255, 255, .055); text-align: left; }
+.compare-facts tbody th { color: var(--muted); font-weight: 400; }
+.compare-facts td { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.compare-diff th { color: var(--muted); font-size: .6rem; text-transform: uppercase; letter-spacing: .08em; }
+.compare-diff td:first-child { overflow-wrap: anywhere; }
+.compare-diff tr.only-in-a td:nth-child(2) { color: #8fbcf3; }
+.compare-diff tr.only-in-b td:nth-child(2) { color: #f0a27f; }
+.compare-figure { display: grid; gap: 6px; min-width: 0; }
+.figure-label { margin: 0; color: var(--muted); font-size: .6rem; text-transform: uppercase; letter-spacing: .1em; }
+.pair-bars { display: grid; gap: 7px; }
+.pair-row { display: grid; grid-template-columns: minmax(90px, 160px) minmax(0, 1fr); gap: 10px; align-items: center; }
+.pair-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .64rem; color: #c5cedb; }
+.pair-values { display: grid; gap: 2px; }
+.pair-values > div { display: grid; grid-template-columns: minmax(0, 1fr) 84px; gap: 8px; align-items: center; }
+.pair-values b { font-size: .6rem; font-weight: 600; font-variant-numeric: tabular-nums; color: #c5cedb; }
+.pair-track { display: block; height: 7px; }
+.pair-track i { display: block; height: 100%; border-radius: 0 4px 4px 0; }
+.compare-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.compare-chips span { padding: 2px 7px; border-radius: 6px; font: .62rem ui-monospace, monospace; background: rgba(255, 255, 255, .05); color: #c5cedb; }
+.compare-chips span.only-a { box-shadow: inset 0 0 0 1px var(--side-a); color: #8fbcf3; }
+.compare-chips span.only-b { box-shadow: inset 0 0 0 1px var(--side-b); color: #f0a27f; }
+.package-facts { margin: 0; display: grid; gap: 5px; font-size: .7rem; }
+.package-facts div { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 10px; }
+.package-facts dt { color: var(--muted); }
+.package-facts dd { margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 900px) { .compare-columns { grid-template-columns: 1fr; } .compare-card header label:first-of-type { margin-left: 0; } }

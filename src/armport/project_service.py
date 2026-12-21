@@ -26,7 +26,7 @@ from .contracts import PROJECT_SERVICE_SCHEMA_VERSION
 from .errors import InputError, ToolchainError
 from .opcode_families import arm_mnemonic_family
 from .verify import resolve_assembler
-from . import sr_pipeline, sr_pipeline_create, sr_runs_view
+from . import sr_artifacts, sr_pipeline, sr_pipeline_create, sr_runs_view
 from .io import read_json, read_jsonl, sha256_file, stable_digest, write_json
 from .project_jobs import (
     JOB_EVENTS_FILENAME,
@@ -1228,6 +1228,16 @@ class ProjectRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/v1/sr-pipelines":
             self._json(workspace.sr_pipelines())
+            return
+        if path in {"/api/v1/sr-artifacts", "/api/v1/sr-artifacts/elf", "/api/v1/sr-artifacts/apk"}:
+            name = "pipeline" if path == "/api/v1/sr-artifacts" else "path"
+            value = _query_text(query, name)
+            if not value:
+                raise ValueError(f"{name} query parameter is required")
+            build = {"/api/v1/sr-artifacts": sr_artifacts.pipeline_artifacts,
+                     "/api/v1/sr-artifacts/elf": sr_artifacts.elf_summary,
+                     "/api/v1/sr-artifacts/apk": sr_artifacts.apk_summary}[path]
+            self._json(workspace._pipeline_view(build(workspace.pipelines_root, value)))
             return
         if path == "/api/v1/sr-new/options":
             self._json(workspace._pipeline_view(

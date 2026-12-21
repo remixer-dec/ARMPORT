@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from armport import sr_pipeline, sr_pipeline_create
+from armport import sr_artifacts, sr_pipeline, sr_pipeline_create
 from armport.errors import InputError
 
 from tests.helpers import write_arm_elf
@@ -71,6 +71,21 @@ class SrPipelineCreateTests(unittest.TestCase):
             sr_pipeline_create.create_pipeline(self.pipelines, str(self.apk), proposal)
         self.assertFalse((self.pipelines / "game-sr").exists())
         self.assertFalse((self.workspace / "projects/game/configs").exists())
+
+    def test_artifacts_describe_the_inputs_and_refuse_outside_paths(self) -> None:
+        sr_pipeline_create.create_pipeline(self.pipelines, str(self.apk), self.proposal())
+        document = sr_artifacts.pipeline_artifacts(self.pipelines, "game-sr")
+        game = document["libraries"][0]
+        self.assertEqual([(item["label"], item["exists"]) for item in game["artifacts"]], [("ARMv7 input", True)])
+        self.assertEqual(sr_artifacts.elf_summary(self.pipelines, game["artifacts"][0]["path"])["machine"], "EM_ARM")
+        apk = sr_artifacts.apk_summary(self.pipelines, document["apks"][0]["path"])
+        self.assertEqual((apk["abis"], apk["signature"]["v1"]), (["arm64-v8a", "armeabi-v7a"], False))
+        outside = Path(self.temporary.name) / "elsewhere" / "libgame.so"
+        outside.parent.mkdir()
+        outside.write_bytes(b"")
+        for value in (str(outside), "../elsewhere/libgame.so", "projects/game/inputs/source.apk"):
+            with self.assertRaises(KeyError):
+                sr_artifacts.elf_summary(self.pipelines, value)
 
 
 if __name__ == "__main__":

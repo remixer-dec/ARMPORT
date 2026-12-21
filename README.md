@@ -125,6 +125,12 @@ Pages, all under one header:
 - **Pipelines**: stage status with start, stop, restart and approve controls.
 - **Opcode coverage**: census exact PCs per instruction family against the
   device-qualified, waived and fallback PCs of the pipeline's form ledger.
+- **Artifacts**: a pipeline's ARMv7 input libraries against the ARM64
+  libraries its stages built (size, sections, symbols, needed libraries), and
+  its local APKs entry by entry; packaged APKs are shown from their record.
+- **New pipeline**: inspect an APK's ARMv7 libraries, review the proposed
+  product profile, device endpoint, stage groups and guest optimizations, and
+  create (optionally start) the pipeline.
 - **Rule translation**: `armport run` jobs, their functions, problems and
   events. Jobs need Android Clang (`ARMPORT_CLANG`); the page says when it is
   missing.
