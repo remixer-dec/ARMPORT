@@ -11,6 +11,9 @@
 #if defined(__ANDROID__)
 #include <android/native_activity.h>
 #include <android/log.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
 #endif
 
 #define SR_D5_ACTIVITY_CAPACITY 16U
@@ -78,6 +81,92 @@ CHECK_ACTIVITY_FIELD(obb_path, obbPath);
 #endif
 _Static_assert(sizeof(struct sr_d5_host_callbacks) == 128,
                "ANativeActivityCallbacks LP64 layout");
+
+#if defined(__ANDROID__)
+/* LICENSE Exhibit B: every application containing this code shows the ARMPORT
+ * attribution once, as a toast. An empty file in the app's private files
+ * directory records the display; it is written only after show() succeeds. */
+static const char sr_attribution_text[] =
+    "Translated with ARMPORT\nCopyright (c) 2026 Remixer Dec\n"
+    "https://github.com/remixer-dec/ARMPORT";
+static const char sr_attribution_state[] = "armport-attribution-shown";
+static int sr_attribution_done;
+
+static int sr_attribution_failed(JNIEnv *env) {
+    if (!(*env)->ExceptionCheck(env)) return 0;
+    (*env)->ExceptionClear(env);
+    return 1;
+}
+
+/* Library loads without an activity use the process Application. */
+static jobject sr_attribution_context(JNIEnv *env, jobject context) {
+    if (context != NULL) return context;
+    jclass thread = (*env)->FindClass(env, "android/app/ActivityThread");
+    jmethodID current = thread == NULL ? NULL : (*env)->GetStaticMethodID(
+        env, thread, "currentApplication", "()Landroid/app/Application;");
+    jobject application = current == NULL ? NULL
+        : (*env)->CallStaticObjectMethod(env, thread, current);
+    return sr_attribution_failed(env) ? NULL : application;
+}
+
+static int sr_attribution_path(JNIEnv *env, jobject context, const char *files_dir,
+                               char *path, size_t size) {
+    if (files_dir != NULL)
+        return snprintf(path, size, "%s/%s", files_dir, sr_attribution_state) < (int)size ? 0 : -1;
+    jclass type = (*env)->GetObjectClass(env, context);
+    jmethodID files = (*env)->GetMethodID(env, type, "getFilesDir", "()Ljava/io/File;");
+    jobject directory = files == NULL ? NULL : (*env)->CallObjectMethod(env, context, files);
+    if (sr_attribution_failed(env) || directory == NULL) return -1;
+    jclass file = (*env)->GetObjectClass(env, directory);
+    jmethodID absolute = (*env)->GetMethodID(env, file, "getAbsolutePath", "()Ljava/lang/String;");
+    jstring name = absolute == NULL ? NULL : (*env)->CallObjectMethod(env, directory, absolute);
+    if (sr_attribution_failed(env) || name == NULL) return -1;
+    const char *chars = (*env)->GetStringUTFChars(env, name, NULL);
+    if (chars == NULL) return sr_attribution_failed(env), -1;
+    int written = snprintf(path, size, "%s/%s", chars, sr_attribution_state);
+    (*env)->ReleaseStringUTFChars(env, name, chars);
+    return written < (int)size ? 0 : -1;
+}
+
+/* Toast needs a Looper on the calling thread; the main thread has one. */
+static int sr_attribution_toast(JNIEnv *env, jobject context) {
+    jclass looper = (*env)->FindClass(env, "android/os/Looper");
+    jmethodID mine = looper == NULL ? NULL : (*env)->GetStaticMethodID(
+        env, looper, "myLooper", "()Landroid/os/Looper;");
+    jobject current = mine == NULL ? NULL : (*env)->CallStaticObjectMethod(env, looper, mine);
+    if (sr_attribution_failed(env) || current == NULL) return -1;
+    jclass toast = (*env)->FindClass(env, "android/widget/Toast");
+    jmethodID make = toast == NULL ? NULL : (*env)->GetStaticMethodID(env, toast, "makeText",
+        "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;");
+    jmethodID show = make == NULL ? NULL : (*env)->GetMethodID(env, toast, "show", "()V");
+    jstring text = show == NULL ? NULL : (*env)->NewStringUTF(env, sr_attribution_text);
+    jobject shown = text == NULL ? NULL : (*env)->CallStaticObjectMethod(
+        env, toast, make, context, text, (jint)1 /* Toast.LENGTH_LONG */);
+    if (sr_attribution_failed(env) || shown == NULL) return -1;
+    (*env)->CallVoidMethod(env, shown, show);
+    return sr_attribution_failed(env) ? -1 : 0;
+}
+
+/* Context and files directory are optional; failures retry at the next entry. */
+static void sr_attribution_show(void *env_pointer, void *context, const char *files_dir) {
+    JNIEnv *env = env_pointer;
+    if (env == NULL || __atomic_load_n(&sr_attribution_done, __ATOMIC_ACQUIRE) ||
+        (*env)->ExceptionCheck(env) || (*env)->PushLocalFrame(env, 16) != 0) return;
+    char path[PATH_MAX];
+    jobject owner = sr_attribution_context(env, context);
+    if (owner != NULL && sr_attribution_path(env, owner, files_dir, path, sizeof(path)) == 0 &&
+        (access(path, F_OK) == 0 || sr_attribution_toast(env, owner) == 0)) {
+        int descriptor = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+        if (descriptor >= 0) close(descriptor);
+        __atomic_store_n(&sr_attribution_done, 1, __ATOMIC_RELEASE);
+    }
+    (*env)->PopLocalFrame(env, NULL);
+}
+#else
+static void sr_attribution_show(void *env, void *context, const char *files_dir) {
+    (void)env; (void)context; (void)files_dir;
+}
+#endif
 
 struct sr_d5_activity_state {
     struct sr_d5_host_activity *host;
@@ -455,6 +544,8 @@ void sr_rt_export_activity_jni(const struct sr_runtime_tables *tables,
                            const void *saved_state, size_t saved_state_size,
                            const struct sr_d5_jni_slot *slots, uint32_t slot_count) {
     struct sr_d5_host_activity *activity = activity_pointer;
+    if (activity != NULL)
+        sr_attribution_show(activity->env, activity->clazz, activity->internal_data);
     if (activity!=NULL && activity->internal_data!=NULL && sr_rt_hle_set_private_directory) {
         int error=sr_rt_hle_set_private_directory(activity->internal_data);
         if (error) sr_rt_log(SR_LOG_WARN,"HLE private snapshot directory unavailable: error=%d",error);
@@ -1577,6 +1668,7 @@ int32_t sr_rt_export_jni_onload(struct sr_d5_surface *surface, uint32_t value,
         return -1;
     sr_rt_export_surface_register(surface);
     if (sr_d5_process_bind(env) != 0) return -1;
+    sr_attribution_show(env, NULL, NULL);
     if (value == 0) return 0x10006;  /* JNI_VERSION_1_6 */
     uint32_t base = sr_d5_image_base(surface->tables);
     if (sr_rt_enter(surface->tables) != 0 || base == 0 || value > UINT32_MAX - base) return -1;
