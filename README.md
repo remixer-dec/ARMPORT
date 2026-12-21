@@ -10,6 +10,10 @@ every translated function must be proven equal to the original on real ARM32
 hardware, and anything ARMport cannot explain stops the run instead of being
 guessed.
 
+> **Pre-release:** ARMport is still early and only covers a handful of titles
+> for now. Wider support is coming, and easy-to-use guides will follow, so
+> stay tuned.
+
 There are two translation paths in this repository:
 
 - **Static recompilation (SR)** is the main path. It recompiles whole libraries
