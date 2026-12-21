@@ -2618,6 +2618,9 @@ def emit_library(
     if 'flag-liveness' in guest_optimizations:
         flag_started = time.monotonic()
         flags = emission_cache.restore_flags(functions) if emission_cache is not None else None
+        if flags is None and previous_cache is not None:
+            # Carry-over changes never touch the flag analyses.
+            flags = previous_cache.restore_flags(functions)
         flag_cache_result = "hit"
         if flags is None:
             flags = _prepare_emission_flags(
@@ -2646,6 +2649,8 @@ def emit_library(
         flag_started = time.monotonic()
         flags = (emission_cache.restore_flags(functions, analysis, limit=limit)
                  if emission_cache is not None else None)
+        if flags is None and previous_cache is not None:
+            flags = previous_cache.restore_flags(functions, analysis, limit=limit)
         flag_cache_result = "hit"
         if flags is None:
             flags = _prepare_emission_flags(resolver, None, load_workers, progress_callback,
