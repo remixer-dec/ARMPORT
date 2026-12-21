@@ -218,7 +218,7 @@ on-device evidence is summarized in Current status and `CD_TODO.md`.
 
 ## Endpoint attempt checkpoint — 2026-09-19
 
-The configured endpoint `192.168.173.103:49321` was contacted with the supplied
+The configured endpoint was contacted with the supplied
 authentication token. Authentication and capability retrieval passed, but the
 capability snapshot reported `execution=false` with no executable observation
 shapes. The freezer stopped before artifact upload or job submission with
@@ -252,7 +252,7 @@ After installing the instrumented APK on the ARM32 endpoint, run:
 ```text
 set -a; . .env; set +a
 curl -H "Authorization: Bearer $ARMPORT_TOKEN" \
-  http://192.168.173.103:49321/v1/readiness
+  "$ARMPORT_WORKER_ENDPOINT/v1/readiness"
 ```
 
 The returned `readiness_code` is the first native gate that failed. At this
@@ -377,8 +377,8 @@ AArch64 libraries or actual 16-KB Android behavior.
 
 - Do not install Android dependencies in the local AArch64 container.
 - When build validation is authorized, use the provisioned remote container
-  through `ssh -i ~/.ssh/id_dropbear -p 2222 root@172.17.0.3` and work only in
-  `/workspace/armport-android-remote-worker`. Preserve other remote projects.
+  through `ssh` with the `ARMPORT_WORKER_HOST`, `_PORT` and `_SSH_KEY` settings
+  and work only in `ARMPORT_WORKER_APP_DIR`. Preserve other remote projects.
 - Use the configured, already installed toolchain with offline dependency
   resolution. Keep SDK/NDK selection configurable; do not trigger downloads to
   satisfy missing prerequisites.

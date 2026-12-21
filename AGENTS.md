@@ -1,7 +1,7 @@
 # Repository agent policy
 
-- Publish every long-running stage to `http://192.168.64.1:8765` using the
-  existing progress reporter. Keep reporting enabled unless the user explicitly
+- Publish every long-running stage to the progress tracker (`LOG_SERVER`; see
+  `ENV_HELP.md`) using the existing progress reporter. Keep reporting enabled unless the user explicitly
   requests otherwise. Waiting without polling does not disable tracker updates.
 
 - Environment: this repository is being worked on in an AArch64 (`aarch64`) container.
@@ -11,7 +11,7 @@
 - Run the WebUI on port `40960`; preserve this port when restarting it.
 
 - Build Android APK updates in the remote container and hand them off from
-  `/workspace/armport-android-remote-worker/src/app/build/outputs/apk/debug`.
+  its `ARMPORT_WORKER_APK_DIR` (see `ENV_HELP.md`).
   Use `bash android-remote-worker/deploy-build.sh --debug` for the worker;
   do not create per-run worker build roots or local APK installation handoffs.
   The user installs APK updates manually; a successful build is not installation.

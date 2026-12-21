@@ -416,13 +416,16 @@ authenticated remote mode submits one bounded concurrent cohort, then verifies
 through aggregate child counts that queued cancellations never start, running
 cancellations reach `CANCELLED` only after every started child is reaped, a
 committed completion wins a later cancel, and no non-completed state publishes
-a result. It needs only the endpoint and token; `--control adb` remains an
+a result. It needs only the endpoint and token (`ARMPORT_WORKER_ENDPOINT`,
+the worker URL such as `http://<host>:49321`, set in `.env`; see
+`.env.example`); `--control adb` remains an
 optional deterministic local-device mode.
 
 ```bash
+set -a; . .env; set +a
 ARMPORT_TOKEN="$(adb shell run-as com.armport.remote.worker cat files/auth-token)" \
   PYTHONPATH=src python3 tools/armport_android_cd1_cancellation_check.py \
-  --endpoint http://192.168.250.93:49321 \
+  --endpoint "$ARMPORT_WORKER_ENDPOINT" \
   --profile android-arm32-source \
   --auth-token-env ARMPORT_TOKEN \
   --cohort-tag cd1-cancel-20260921 \
@@ -445,7 +448,7 @@ requires the independent job after each failure to complete with a bound result.
 ```bash
 set -a; . .env; set +a
 PYTHONPATH=src:tools python3 tools/armport_android_cd1_failure_recovery_check.py \
-  --endpoint http://192.168.250.93:49321 \
+  --endpoint "$ARMPORT_WORKER_ENDPOINT" \
   --profile android-arm32-source \
   --auth-token-env ARMPORT_TOKEN \
   --cohort-tag cd1-failure-20260921-01 \
@@ -467,7 +470,7 @@ then run the command a third time.
 ```bash
 set -a; . .env; set +a
 PYTHONPATH=src:tools python3 tools/armport_android_cd1_nonterminal_restart_check.py \
-  --endpoint http://192.168.250.93:49321 \
+  --endpoint "$ARMPORT_WORKER_ENDPOINT" \
   --profile android-arm32-source \
   --auth-token-env ARMPORT_TOKEN \
   --cohort-tag cd1-nonterminal-20260921-02 \
@@ -493,7 +496,7 @@ polling, and a post-restart sentinel.
 ```bash
 set -a; . .env; set +a
 PYTHONPATH=src:tools python3 tools/armport_android_cd1_lifecycle_remaining_check.py \
-  --endpoint http://192.168.244.103:49321 \
+  --endpoint "$ARMPORT_WORKER_ENDPOINT" \
   --profile android-arm32-source \
   --auth-token-env ARMPORT_TOKEN \
   --cohort-tag cd1-life-20260922-04 \

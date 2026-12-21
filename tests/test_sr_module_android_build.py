@@ -151,7 +151,7 @@ class SrModuleAndroidBuildTests(unittest.TestCase):
             completed = subprocess.CompletedProcess(
                 [], 1, stdout=b"", stderr=(
                     b" Welcome. This is a temporary dropbear server.\n"
-                    b" See /workspace/android-mod-starter/BUILD_.md for commands.\n"
+                    b" See /srv/builder/README for commands.\n"
                     b"clang: warning: unrelated warning\n"
                     b"ld.lld: error: undefined symbol: acos\n"
                 ),
@@ -159,6 +159,14 @@ class SrModuleAndroidBuildTests(unittest.TestCase):
             with patch("armport.remote_builder.subprocess.run", return_value=completed):
                 with self.assertRaisesRegex(InputError, "ld.lld: error: undefined symbol: acos"):
                     remote.run("link")
+
+    def test_remote_failure_without_error_marker_reports_last_line_after_banner(self) -> None:
+        remote = RemoteBuilder("worker.invalid", 2222, None)
+        completed = subprocess.CompletedProcess(
+            [], 127, stdout=b"", stderr=b"Any banner text\nSee /srv/x for help\nbash: tool: command not found\n")
+        with patch("armport.remote_builder.subprocess.run", return_value=completed):
+            with self.assertRaisesRegex(InputError, "bash: tool: command not found"):
+                remote.run("tool")
 
     def test_remote_non_link_failure_keeps_meaningful_transport_diagnostic(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sr-c5-remote-") as temporary:

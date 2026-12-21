@@ -84,12 +84,11 @@ class RemoteBuilder:
         }
         result = self.execute(script, timeout=timeout, capture_output=True, check=False, **input_options)
         if result.returncode:
-            lines = [
-                line.strip() for line in result.stderr.decode("utf-8", "replace").splitlines()
-                if line.strip() and "dropbear" not in line and "Welcome" not in line
-                and not line.strip().startswith("See /workspace/")
-            ]
+            # Login banners precede the command's own output, so without an
+            # explicit "error:" line the last line is the diagnostic.
+            lines = [line.strip() for line in result.stderr.decode("utf-8", "replace").splitlines()
+                     if line.strip()]
             detail = next((line for line in lines if "error:" in line),
-                          lines[0] if lines else "remote command failed")
+                          lines[-1] if lines else "remote command failed")
             raise InputError(f"{self.error_code}: {detail[:240]}")
         return result.stdout
