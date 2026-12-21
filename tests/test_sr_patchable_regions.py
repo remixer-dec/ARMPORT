@@ -6,11 +6,13 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.configured_paths import MOD_CPP_DIR, available
+
 ROOT = Path(__file__).resolve().parents[1]
-CPP = Path('/workspace/android-mod-starter/src/app/src/main/cpp')
+CPP = MOD_CPP_DIR
 
 
-@unittest.skipUnless(shutil.which('g++') and CPP.exists(), 'requires starter and native compiler')
+@unittest.skipUnless(shutil.which('g++') and available(CPP), 'requires ARMPORT_MOD_CPP_DIR and native compiler')
 class PatchableRegions(unittest.TestCase):
     def run_resolver_fixture(self, output, fixture, *args):
         (output/'android').mkdir()

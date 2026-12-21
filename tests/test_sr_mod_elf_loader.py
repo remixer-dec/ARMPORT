@@ -9,8 +9,9 @@ import unittest
 
 from elftools.elf.elffile import ELFFile
 
+from tests.configured_paths import MOD_CPP_DIR, available
+
 REPO = Path(__file__).resolve().parents[1]
-STARTER = Path('/workspace/android-mod-starter')
 FIXTURE = '''#include <stdint.h>
 extern "C" uint64_t external_add(uint64_t);
 asm(".section .comment\\n.local $d.compat\\n$d.compat:\\n.byte 0\\n.previous");
@@ -26,7 +27,7 @@ uint64_t loader_entry(uint64_t value) {
 '''
 
 
-@unittest.skipUnless(platform.machine() == 'aarch64' and shutil.which('g++') and STARTER.exists(),
+@unittest.skipUnless(platform.machine() == 'aarch64' and shutil.which('g++') and available(MOD_CPP_DIR),
                      'requires native ARM64 and existing starter')
 class SrModElfLoaderTests(unittest.TestCase):
     @classmethod
@@ -41,7 +42,7 @@ class SrModElfLoaderTests(unittest.TestCase):
         subprocess.run([*flags, '-fno-pic', '-fno-pie', '-fno-exceptions', '-fno-rtti',
                         '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-c', str(cls.source),
                         '-o', str(cls.object)], check=True, capture_output=True)
-        cpp = STARTER/'src/app/src/main/cpp'
+        cpp = MOD_CPP_DIR
         subprocess.run([*flags, '-I'+str(cpp), str(cpp/'modframework/elf_loader.cpp'),
                         str(REPO/'native/sr_hook/tests/mod_elf_loader_tests.cpp'), str(cls.object),
                         '-o', str(cls.binary)], check=True, capture_output=True)

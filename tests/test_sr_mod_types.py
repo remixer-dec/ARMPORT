@@ -8,6 +8,7 @@ import unittest
 from armport.sr_mod_object import ModObjectError, plan_builtin, companion_source, object_routes
 from armport.sr_mod_types import resolve_type, resolve_signatures, bind_native_contract, compiler_probe
 from armport.sr_marshal import _HANDLE_ENUM
+from tests.configured_paths import MOD_CPP_DIR, available
 from tests.test_sr_mod_object import fixture
 
 REPO=Path(__file__).resolve().parents[1]
@@ -186,14 +187,15 @@ class SrModTypeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ModObjectError,'UNSUPPORTED_GUEST_CALL_PROTOTYPE'):
                     plan_builtin(source,root,'mods/builtin/fixture.cpp',abi_types={'resource-call':bad})
 
-    @unittest.skipUnless(shutil.which('g++') and shutil.which('gcc'),'requires native compilers')
+    @unittest.skipUnless(shutil.which('g++') and shutil.which('gcc') and available(MOD_CPP_DIR),
+                         'requires native compilers and ARMPORT_MOD_CPP_DIR')
     def test_resource_calls_hooks_chains_and_returns_against_real_handle_table(self):
         with tempfile.TemporaryDirectory(prefix='sr-resource-abi-') as temporary:
             folder=Path(temporary); table=folder/'table.o'; binary=folder/'abi-tests'
-            include=['-I'+str(REPO/'native/sr_hook'),'-I'+str(REPO/'native/sr_runtime'),'-I'+str(REPO/'native/sr_marshal'),'-I/workspace/android-mod-starter/src/app/src/main/cpp']
+            include=['-I'+str(REPO/'native/sr_hook'),'-I'+str(REPO/'native/sr_runtime'),'-I'+str(REPO/'native/sr_marshal'),'-I'+str(MOD_CPP_DIR)]
             c=subprocess.run(['gcc','-std=c11','-O2','-Wall','-Wextra','-Werror',*include,'-c',str(REPO/'native/sr_marshal/sr_marshal_handle.c'),'-o',str(table)],capture_output=True,text=True,timeout=30)
             self.assertEqual(c.returncode,0,c.stderr[-2000:])
-            built=subprocess.run(['g++','-std=c++17','-O2','-Wall','-Wextra','-Werror',*include,str(REPO/'native/sr_hook/sr_mod_handle.cpp'),str(REPO/'native/sr_hook/tests/mod_resource_abi_tests.cpp'),'/workspace/android-mod-starter/src/app/src/main/cpp/modding/callbacks.cpp',str(table),'-pthread','-o',str(binary)],capture_output=True,text=True,timeout=30)
+            built=subprocess.run(['g++','-std=c++17','-O2','-Wall','-Wextra','-Werror',*include,str(REPO/'native/sr_hook/sr_mod_handle.cpp'),str(REPO/'native/sr_hook/tests/mod_resource_abi_tests.cpp'),str(MOD_CPP_DIR/'modding/callbacks.cpp'),str(table),'-pthread','-o',str(binary)],capture_output=True,text=True,timeout=30)
             self.assertEqual(built.returncode,0,built.stderr[-4000:])
             run=subprocess.run([str(binary)],capture_output=True,text=True,timeout=30)
             self.assertEqual(run.returncode,0,run.stderr[-2000:])

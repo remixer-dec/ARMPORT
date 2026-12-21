@@ -8,17 +8,18 @@ import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
-STARTER = Path('/workspace/android-mod-starter')
+from tests.configured_paths import MOD_CPP_DIR, MOD_THREAD_STATE_FIXTURE, available
 
 
-@unittest.skipUnless(platform.machine() == 'aarch64' and shutil.which('g++') and STARTER.exists(),
+@unittest.skipUnless(platform.machine() == 'aarch64' and shutil.which('g++')
+                     and available(MOD_CPP_DIR, MOD_THREAD_STATE_FIXTURE),
                      'requires AArch64 compiler and mod sources')
 class SrModThreadStateTests(unittest.TestCase):
     def test_records_helper_fallback_alignment_reentry_growth_and_cleanup(self):
         with tempfile.TemporaryDirectory(prefix='sr-mod-thread-state-') as temporary:
             root = Path(temporary)
-            cpp = STARTER/'src/app/src/main/cpp'
-            fixture = STARTER/'tests/thread-state'
+            cpp = MOD_CPP_DIR
+            fixture = MOD_THREAD_STATE_FIXTURE
             binary = root/'thread-state-tests'
             # Compile the Android binding against a fixture API-level query;
             # all storage, dlopen, pthread and record code is production code.

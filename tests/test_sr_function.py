@@ -1548,7 +1548,7 @@ class ProgressReportingTests(unittest.TestCase):
             })
             return {"library": library.name, "decision": "PASS"}
 
-        with tempfile.TemporaryDirectory(dir="/workspace") as temporary:
+        with tempfile.TemporaryDirectory() as temporary:
             with patch("armport.sr_function.emit_library", side_effect=fake_emit):
                 report = run_sr_emit(
                     libraries, Path(temporary) / "out", progress_callback=events.append,

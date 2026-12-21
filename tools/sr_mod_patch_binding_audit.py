@@ -312,7 +312,7 @@ def product_guest_base(header):
     return int(base[1], 16)
 
 
-def native_bind(blob, loads, header, starter, vfp_layout=0):
+def native_bind(blob, loads, header, cpp, vfp_layout=0):
     """Use the shipping binder's code, not a Python reimplementation of it."""
     text = header.read_text()
     table = re.search(r'sr_product_entries\[\]\s*=\s*\{(.*?)\};', text, re.S)
@@ -411,7 +411,7 @@ uintptr_t sr_mod_compat_import_host(uint32_t) { return 0; }
 ''')
         library = folder/'audit.so'
         subprocess.run(['g++', '-std=c++17', '-shared', '-fPIC', '-O2',
-            '-I'+str(folder), '-I'+str(starter/'src/app/src/main/cpp'),
+            '-I'+str(folder), '-I'+str(cpp),
             '-I'+str(ROOT/'native/sr_hook'), '-I'+str(ROOT/'native/sr_runtime'),
             str(folder/'audit.cpp'), '-pthread', '-o', str(library)],
             check=True, capture_output=True, text=True, timeout=60)
@@ -462,7 +462,8 @@ def audit_product(game, launcher, header, starter, output):
         raise ValueError('RETAIN_EXISTING_BINDING_AUDIT')
     blob = embedded_map(launcher)
     result = inspect_binding(blob, linked_loads(game), linked_functions(game))
-    result['native_binder'] = native_bind(blob, linked_loads(game), header, starter,
+    result['native_binder'] = native_bind(blob, linked_loads(game), header,
+                                          starter/'src/app/src/main/cpp',
                                           linked_vfp_layout(game, product_guest_base(header)))
     native = result['native_binder']
     result['decision'] = ('PASS' if not result['runtime_layout_issues']
@@ -508,7 +509,8 @@ def main():
     loads = linked_loads(args.game)
     result = inspect_binding(blob, loads, linked_functions(args.game))
     if args.binding_header:
-        result['native_binder'] = native_bind(blob, loads, args.binding_header, args.starter)
+        result['native_binder'] = native_bind(blob, loads, args.binding_header,
+                                              args.starter/'src/app/src/main/cpp')
     else:
         result['native_binder'] = dict(result='NOT_RUN')
     result['decision'] = ('STOP' if result['runtime_layout_issues']

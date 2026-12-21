@@ -6,15 +6,15 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.configured_paths import MOD_CPP_DIR, available
 from tools.sr_mod_object_build import SAFE_STACK_FLAGS
 
 REPO = Path(__file__).resolve().parents[1]
-STARTER = Path('/workspace/android-mod-starter')
 COMPILER = shutil.which('clang++') or shutil.which('clang++-19')
 
 
-@unittest.skipUnless(platform.machine() == 'aarch64' and COMPILER and STARTER.exists(),
-                     'requires native AArch64 Clang SafeStack compiler and starter')
+@unittest.skipUnless(platform.machine() == 'aarch64' and COMPILER and available(MOD_CPP_DIR),
+                     'requires native AArch64 Clang SafeStack compiler and ARMPORT_MOD_CPP_DIR')
 class SrModMemoryTests(unittest.TestCase):
     def test_native_stack_heap_guards_reentry_and_thread_lifetime(self):
         with tempfile.TemporaryDirectory(prefix='sr-mod-memory-') as temporary:
@@ -27,10 +27,10 @@ class SrModMemoryTests(unittest.TestCase):
                      *SAFE_STACK_FLAGS,'-fno-sanitize-link-runtime',
                      '-Wall','-Wextra','-Werror','-Wno-attributes','-I'+str(root),
                      '-I'+str(REPO/'native/sr_runtime'),
-                     '-I'+str(STARTER/'src/app/src/main/cpp'),
+                     '-I'+str(MOD_CPP_DIR),
                      *(str(root/name) for name in ('sr_mod_memory.cpp','sr_mod_new.cpp',
                                                    'tests/mod_memory_tests.cpp')),
-                     str(STARTER/'src/app/src/main/cpp/modding/callbacks.cpp'), '-pthread','-o',str(binary)]
+                     str(MOD_CPP_DIR/'modding/callbacks.cpp'), '-pthread','-o',str(binary)]
             built=subprocess.run(command,capture_output=True,text=True,timeout=60)
             self.assertEqual(built.returncode,0,built.stderr[-3000:])
             result=subprocess.run([str(binary)],capture_output=True,text=True,timeout=30)

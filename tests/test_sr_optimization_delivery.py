@@ -1088,12 +1088,14 @@ class OutlineDelivery(unittest.TestCase):
         split = decode_map(blob)[4][0][1]
         divided = inspect_binding(blob, loads, ((0, split), (split, len(emitted_code))))
         self.assertGreater(divided['runtime_layout_issues'].get('cold_function_owner_mismatch', 0), 0)
+        from tests.configured_paths import MOD_CPP_DIR, available
+        if not available(MOD_CPP_DIR):
+            self.skipTest('the native binder requires ARMPORT_MOD_CPP_DIR')
         with tempfile.TemporaryDirectory() as directory:
             header=Path(directory)/'binding.h'
             header.write_text('sr_product_guest_base = 0x10000000;\n'
                 'sr_product_entries[] = {{0x10001000, 0x0}};\n')
-            checked=native_bind(blob,loads,header,
-                                Path('/workspace/android-mod-starter'))
+            checked=native_bind(blob,loads,header,MOD_CPP_DIR)
         self.assertEqual(checked['result'],'ACCEPTED')
         self.assertEqual(checked['patch_transactions'], 'PASS', checked['patch_failure'])
         self.assertGreater(checked['patch_sites'],1)

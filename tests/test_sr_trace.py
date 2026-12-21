@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from armport.io import stable_digest, write_json
+from tests.configured_paths import GAME_LIB_DIR, available
 from armport.sr_trace import (
     BUFFER,
     HEADER,
@@ -32,8 +33,10 @@ from armport.sr_trace import (
 
 ROOT = Path(__file__).resolve().parents[1]
 LEDGER = ROOT / "armport-workspace/configs/sr-boundary-ledger-v2.json"
-IMAGE_ROOT = Path("/workspace/android-mod-starter/src/app/src/main/jniLibs/armeabi-v7a")
-IMAGES = {name: IMAGE_ROOT / name for name in ("libMBExpMobile.so", "libfmodex.so")}
+IMAGES = ({name: GAME_LIB_DIR / name for name in ("libMBExpMobile.so", "libfmodex.so")}
+          if GAME_LIB_DIR else {})
+requires_images = unittest.skipUnless(IMAGES and available(*IMAGES.values()),
+                                      "requires the original libraries in ARMPORT_GAME_LIB_DIR")
 
 
 def _plan() -> dict:
@@ -74,6 +77,7 @@ def _trace(path: Path, *, span: int = 61_000_000_000, input_call: bool = True) -
 
 
 class SrTracePlanTests(unittest.TestCase):
+    @requires_images
     def test_real_ledger_closes_over_all_traceable_memberships(self) -> None:
         plan = build_trace_plan(LEDGER, IMAGES)
         self.assertEqual(plan["summary"]["imports"], 326)
@@ -100,6 +104,7 @@ class SrTracePlanTests(unittest.TestCase):
                          ((0, 1), (2, 2), (4, 1)))
         self.assertEqual(_parameter_words(["f64_softfp", "f64_softfp"]), ((0, 2), (2, 2)))
 
+    @requires_images
     def test_generated_runtime_metadata_declares_return_width(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary)
@@ -110,6 +115,7 @@ class SrTracePlanTests(unittest.TestCase):
             self.assertIn("result_words", (ROOT / "native/sr_trace/sr_e1_trace_internal.h").read_text())
             self.assertIn("if (meta->result_words == 2u)", (ROOT / "native/sr_trace/sr_e1_trace.c").read_text())
 
+    @requires_images
     def test_generated_kit_is_deterministic_and_has_every_wrapper(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             first, second = Path(temporary) / "a", Path(temporary) / "b"
@@ -143,6 +149,7 @@ class SrTracePlanTests(unittest.TestCase):
         self.assertNotIn("skip_depth", runtime)
         self.assertNotIn("skip_lr", runtime)
 
+    @requires_images
     def test_gles_driver_entries_are_validated_passthroughs(self) -> None:
         plan = build_trace_plan(LEDGER, IMAGES)
         gles = [item for item in plan["imports"] if item["symbol"].startswith("gl")]
@@ -153,6 +160,7 @@ class SrTracePlanTests(unittest.TestCase):
         self.assertIn("trace_policy==SR_E1_TRACE_PASSTHROUGH)", runtime)
         self.assertIn("if(!sr_e1_gl_active() || !sr_e1_gl_symbol(name))continue", runtime)
 
+    @requires_images
     def test_nonlocal_control_entries_are_validated_passthroughs(self) -> None:
         plan = build_trace_plan(LEDGER, IMAGES)
         by_name = {item["symbol"]: item for item in plan["imports"]}

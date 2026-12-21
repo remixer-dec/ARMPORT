@@ -4,6 +4,7 @@ import ctypes
 import io
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -16,6 +17,7 @@ from elftools.elf.elffile import ELFFile
 from armport.errors import InputError
 from armport.remote_builder import RemoteBuilder
 from armport.sr_product_layout import branch_targets, write_layout_assets
+from tests.configured_paths import configured_path
 from tools.sr_product_pair_audit import translated_text
 
 
@@ -38,10 +40,11 @@ class SrProductLayoutTests(unittest.TestCase):
             names = ' '.join(str(p.relative_to(kit)) for p in objects)
             link_flags = ' '.join(line.removeprefix('-Wl,') for line in
                 (objects[0].parent/'sr_translation_wrap.rsp').read_text().splitlines())
-            script = ('mkdir -p /workspace/armport-o1-fixtures; '
-                'task_dir=$(mktemp -d /workspace/armport-o1-fixtures/check.XXXXXX); '
+            lld = shlex.quote(str(configured_path('ARMPORT_WORKER_NDK_ROOT')
+                                  / 'toolchains/llvm/prebuilt/linux-aarch64/bin/ld.lld'))
+            script = ('task_dir=$(mktemp -d); '
                 'trap \'rm -rf -- "$task_dir"\' EXIT; cd "$task_dir"; '
-                'tar -xf - && /workspace/android-ndk-r23/toolchains/llvm/prebuilt/linux-aarch64/bin/ld.lld '
+                'tar -xf - && ' + lld + ' '
                 '-shared --no-undefined -z relro -z now -z max-page-size=16384 '
                 + link_flags + ' -T sr_translation_layout.ld '
                 '--defsym=sr_opaque_text_end_size=sr_opaque_text_end-sr_opaque_text_begin '
@@ -186,7 +189,8 @@ native_omega:
         self.assertEqual(uc.reg_read(arm.UC_ARM64_REG_SP), stack+4096)
         return uc.reg_read(arm.UC_ARM64_REG_W0)
 
-    @unittest.skipUnless(os.environ.get('SR_LAYOUT_TEST_REMOTE') == '1',
+    @unittest.skipUnless(os.environ.get('SR_LAYOUT_TEST_REMOTE') == '1'
+                         and configured_path('ARMPORT_WORKER_NDK_ROOT'),
                          'GOT layout requires the production Android NDK LLD linker')
     def test_got_prefix_and_eh_stay_fixed_when_native_got_and_relro_grow(self):
         with tempfile.TemporaryDirectory(prefix='sr-stable-got-') as temporary:

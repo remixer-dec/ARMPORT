@@ -11,14 +11,15 @@ from unicorn import Uc, UC_ARCH_ARM, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_INTR
 from unicorn import arm_const as arm, arm64_const as a64
 
 from armport.sr_vfp_layout import PACKED, SCALAR_LANES, comparable_view, guest_view, host_image
+from tests.configured_paths import MOD_CPP_DIR, available
 
 ROOT = Path(__file__).resolve().parents[1]
-CPP = Path('/workspace/android-mod-starter/src/app/src/main/cpp')
+CPP = MOD_CPP_DIR
 HOST_REGS = (0, 1, 2, 3, 19, 20, 21, 22, 23, 24, 25, 26, 9, 27, 10)
 LAYOUTS = {0: PACKED, 1: SCALAR_LANES}
 
 
-@unittest.skipUnless(shutil.which('g++') and CPP.exists(), 'native compiler and starter required')
+@unittest.skipUnless(shutil.which('g++') and available(CPP), 'native compiler and ARMPORT_MOD_CPP_DIR required')
 class PatchTransfers(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

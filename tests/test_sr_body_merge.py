@@ -14,13 +14,13 @@ from elftools.elf.elffile import ELFFile
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM
 from unicorn import arm_const as arm
 
+from tests.configured_paths import MOD_CPP_DIR, available
 from tools.sr_body_merge_probe import BODIES, replay
 
 ROOT = Path(__file__).resolve().parents[1]
-STARTER = Path('/workspace/android-mod-starter')
-CPP = STARTER/'src/app/src/main/cpp'
+CPP = MOD_CPP_DIR
 SOURCE = ROOT/'armport-workspace/runs/sr-c4-eh-20261001-v1/inputs/libMBExpMobile.so'
-UNIT = CPP/'mods/builtin/flaw_audit_body_merge.cpp'
+UNIT = CPP/'mods/builtin/flaw_audit_body_merge.cpp' if CPP else None
 
 RUNTIME = r'''
 #pragma once
@@ -178,7 +178,7 @@ void activation(unsigned hook_failure, unsigned patch_failure, bool mismatch) {
 '''
 
 
-@unittest.skipUnless(shutil.which('g++') and UNIT.exists(), 'native compiler and starter required')
+@unittest.skipUnless(shutil.which('g++') and available(UNIT), 'native compiler and ARMPORT_MOD_CPP_DIR required')
 class BodyMerge(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -247,7 +247,7 @@ class BodyMerge(unittest.TestCase):
         self.library.activation(0, 0, False)
 
 
-@unittest.skipUnless(SOURCE.exists() and UNIT.exists(), 'frozen source and starter required')
+@unittest.skipUnless(SOURCE.exists() and available(UNIT), 'frozen source and ARMPORT_MOD_CPP_DIR required')
 class BodyMergeSourcePatches(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

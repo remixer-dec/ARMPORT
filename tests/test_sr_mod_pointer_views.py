@@ -9,6 +9,7 @@ from armport.sr_mod_object import ModObjectError
 from armport.sr_mod_pointer_views import stored_type, plan_pointer_views
 from armport.sr_mod_pointer_views import pointer_origins
 from armport.sr_mod_field_accessors import field_accessors
+from tests.configured_paths import MOD_CPP_DIR, available
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -337,13 +338,14 @@ class SrModPointerViewTests(unittest.TestCase):
                 else:
                     self.assert_checked_guest_view(source, root, {'seed'})
 
-    @unittest.skipUnless(shutil.which('g++'), 'requires C++ compiler')
+    @unittest.skipUnless(shutil.which('g++') and available(MOD_CPP_DIR),
+                         'requires C++ compiler and ARMPORT_MOD_CPP_DIR')
     def test_native_views_match_arm32_bytes_and_reject_invalid_access(self):
         with tempfile.TemporaryDirectory(prefix='sr-pointer-views-') as directory:
             binary=Path(directory)/'views'
             flags=['g++','-std=c++17','-O2','-Wall','-Wextra','-Werror','-pthread',
                    '-I'+str(REPO/'native/sr_hook'),'-I'+str(REPO/'native/sr_runtime'),
-                   '-I/workspace/android-mod-starter/src/app/src/main/cpp',
+                   '-I'+str(MOD_CPP_DIR),
                    str(REPO/'native/sr_hook/tests/mod_pointer_view_tests.cpp'),'-o',str(binary)]
             built=subprocess.run(flags,capture_output=True,text=True,timeout=60)
             self.assertEqual(built.returncode,0,built.stderr[-4000:])

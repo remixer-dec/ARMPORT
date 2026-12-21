@@ -7,11 +7,13 @@ import sys
 import tempfile
 import unittest
 
+from tests.configured_paths import MOD_CPP_DIR, MOD_SDK_DIR, available
+
 REPO = Path(__file__).resolve().parents[1]
-STARTER = Path('/workspace/android-mod-starter')
 
 
-@unittest.skipUnless(shutil.which('g++') and STARTER.exists(), 'requires existing starter and C++ compiler')
+@unittest.skipUnless(shutil.which('g++') and available(MOD_CPP_DIR, MOD_SDK_DIR),
+                     'requires ARMPORT_MOD_CPP_DIR, ARMPORT_MOD_SDK_DIR and a C++ compiler')
 class SrModCompatibilityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -29,7 +31,7 @@ extern "C" int __android_log_print(int, const char*, const char*, ...);
 extern "C" int __android_log_vprint(int, const char*, const char*, va_list);
 ''')
         (cls.root/'EGL/egl.h').write_text('extern "C" void (*eglGetProcAddress(const char*))(void);\n')
-        cpp = STARTER/'src/app/src/main/cpp'
+        cpp = MOD_CPP_DIR
         cls.flags = ['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-attributes',
                      '-I'+str(cls.root), '-I'+str(cpp), '-I'+str(REPO/'native/sr_hook'),
                      '-I'+str(REPO/'native/sr_runtime'),
@@ -62,13 +64,13 @@ extern "C" int __android_log_vprint(int, const char*, const char*, va_list);
                      '-fno-pic', '-fno-pie', '-fno-common', '-fno-exceptions', '-fno-rtti',
                      '-fno-gnu-unique',
                      '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-fno-stack-protector',
-                     '-I'+str(STARTER/'public')]
+                     '-I'+str(MOD_SDK_DIR)]
         result = subprocess.run([*sdk_flags, str(REPO/'native/sr_hook/tests/public_sdk_hook_client.cpp'),
                                  '-o', str(cls.sdk_object)], capture_output=True, text=True, timeout=30)
         if result.returncode: raise AssertionError(result.stderr[-4000:])
         cls.sdk_abi = cls.root/'public-sdk-abi-tests'
         result = subprocess.run(['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
-            '-I'+str(STARTER/'public'), str(REPO/'native/sr_hook/tests/public_sdk_abi_tests.cpp'),
+            '-I'+str(MOD_SDK_DIR), str(REPO/'native/sr_hook/tests/public_sdk_abi_tests.cpp'),
             '-o', str(cls.sdk_abi)], capture_output=True, text=True, timeout=30)
         if result.returncode: raise AssertionError(result.stderr[-4000:])
         game = cls.root/'public-sdk-game.cpp'
@@ -146,7 +148,7 @@ sys.exit(run(sys.argv[2].encode(),bool(int(sys.argv[3]))))
             with self.subTest(signature=signature):
                 source = '#include "mod_compat.hpp"\n'+declaration+'\nusing H=mf::compat::GameHook<'+signature+', replacement>;\nstatic_assert(sizeof(H)>0);\n'
                 result = subprocess.run(['g++', '-std=c++17', '-fsyntax-only', '-x', 'c++',
-                    '-I'+str(STARTER/'public'), '-'], input=source, capture_output=True, text=True, timeout=30)
+                    '-I'+str(MOD_SDK_DIR), '-'], input=source, capture_output=True, text=True, timeout=30)
                 self.assertNotEqual(result.returncode, 0, 'Unproved game ABI must reject')
 
     def test_admitted_patch_updates_all_copies_and_rejects_mismatch_overlap_or_empty_edit(self):

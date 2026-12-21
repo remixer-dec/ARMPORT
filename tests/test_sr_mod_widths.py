@@ -10,6 +10,7 @@ from armport.sr_mod_object import ModObjectError, companion_source, plan_builtin
 from armport.sr_mod_types import resolve_signatures, bind_native_contract
 from armport.sr_mod_widths import validate_width_forwarding, validate_width_call
 from armport.sr_marshal import _HANDLE_ENUM
+from tests.configured_paths import MOD_CPP_DIR, available
 from tests.test_sr_mod_types import alias, scalar, pointer
 from tests.test_sr_mod_object import fixture
 
@@ -112,7 +113,8 @@ class SrModWidthTests(unittest.TestCase):
                 with self.assertRaisesRegex(ModObjectError, 'SOURCE_WIDTH_ORIGINAL_CHAIN_ABI_REQUIRED'):
                     validate_width_forwarding(plan['hooks'][0], root['inner'][1], native, {'chain': native})
 
-    @unittest.skipUnless(shutil.which('g++'), 'requires native C++ compiler')
+    @unittest.skipUnless(shutil.which('g++') and available(MOD_CPP_DIR),
+                         'requires native C++ compiler and ARMPORT_MOD_CPP_DIR')
     def test_generated_dual_abi_adapters_against_independent_words_and_native_prototypes(self):
         arguments = ['void *', 'unsigned int', 'unsigned int', 'unsigned int', 'unsigned int', 'int', 'int', 'unsigned int *', 'unsigned long long']
         plan = dict(namespace='width_test', hooks=[], game_calls=[])
@@ -128,9 +130,9 @@ class SrModWidthTests(unittest.TestCase):
             source.write_text(companion_source(plan)+'\n'+(REPO/'native/sr_hook/tests/mod_width_abi_tests.inc').read_text())
             include = ['-I'+str(REPO/'native/sr_hook'), '-I'+str(REPO/'native/sr_runtime'),
                        '-I'+str(REPO/'native/sr_hook/tests'),
-                       '-I/workspace/android-mod-starter/src/app/src/main/cpp']
+                       '-I'+str(MOD_CPP_DIR)]
             built = subprocess.run(['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', *include,
-                str(source), '/workspace/android-mod-starter/src/app/src/main/cpp/modding/callbacks.cpp',
+                str(source), str(MOD_CPP_DIR/'modding/callbacks.cpp'),
                 '-o', str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(built.returncode, 0, built.stderr[-4000:])
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
@@ -141,7 +143,7 @@ class SrModWidthTests(unittest.TestCase):
             source.write_text(companion_source(plan)+'\n#define TEST_FILTER_REGISTRATION\n'+
                               (REPO/'native/sr_hook/tests/mod_width_abi_tests.inc').read_text())
             built = subprocess.run(['g++', '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror', *include,
-                str(source), '/workspace/android-mod-starter/src/app/src/main/cpp/modding/callbacks.cpp',
+                str(source), str(MOD_CPP_DIR/'modding/callbacks.cpp'),
                 '-o', str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(built.returncode, 0, built.stderr[-4000:])
             result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)

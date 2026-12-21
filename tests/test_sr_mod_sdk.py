@@ -11,11 +11,12 @@ import unittest
 
 from elftools.elf.elffile import ELFFile
 
-STARTER=Path('/workspace/android-mod-starter')
+from tests.configured_paths import MOD_SDK_DIR as SDK, available
 
 
 @unittest.skipUnless(platform.machine()=='aarch64' and shutil.which('g++') and
-                     shutil.which('objcopy') and STARTER.exists(), 'requires native ARM64 SDK fixture tools')
+                     shutil.which('objcopy') and available(SDK),
+                     'requires native ARM64 SDK fixture tools and ARMPORT_MOD_SDK_DIR')
 class SrModSdkTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -40,7 +41,7 @@ class SrModSdkTests(unittest.TestCase):
         environment=dict(os.environ,ANDROID_ABI='arm64-v8a',CXX=str(self.compiler),
                          MF_COMPAT_MODE='native',
                          SDK_FIXTURE=str(fixture),OBJCOPY=shutil.which('objcopy'),READELF=shutil.which('readelf'))
-        return subprocess.run(['bash',str(STARTER/'public/build-mod.sh'),str(self.mod),str(self.root/label)],
+        return subprocess.run(['bash',str(SDK/'build-mod.sh'),str(self.mod),str(self.root/label)],
                               env=environment,capture_output=True,text=True,timeout=15)
 
     def test_supported_arm64_relocations_pass_the_public_sdk_audit(self):
@@ -50,8 +51,8 @@ class SrModSdkTests(unittest.TestCase):
 
     def test_public_compiler_distribution_uses_only_the_standard_library(self):
         sdk = self.root/'standalone-producer'
-        shutil.copytree(STARTER/'public/_compiler', sdk/'_compiler', ignore=shutil.ignore_patterns('__pycache__'))
-        shutil.copyfile(STARTER/'public/generate-bindings.py', sdk/'generate-bindings.py')
+        shutil.copytree(SDK/'_compiler', sdk/'_compiler', ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copyfile(SDK/'generate-bindings.py', sdk/'generate-bindings.py')
         # Supply just the staged SDK path, with site packages disabled and no
         # repository path.
         result = subprocess.run([sys.executable, '-S', '-c',
@@ -68,7 +69,7 @@ class SrModSdkTests(unittest.TestCase):
         source.write_text('#if !defined(MF_TRANSLATED_ARM64) || MF_TRANSLATED_ARM64 != 1\n'
                           '#error translation macro missing from compiler phase\n#endif\n'
                           'extern "C" int mod_start(void*,void*) { return 0; }\n')
-        result = subprocess.run([sys.executable, str(STARTER/'public/generate-bindings.py'),
+        result = subprocess.run([sys.executable, str(SDK/'generate-bindings.py'),
             '--compiler', shutil.which('clang++'), '--source', str(source),
             '--output', str(package/'generated.cpp')], capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -83,7 +84,7 @@ class SrModSdkTests(unittest.TestCase):
     def test_third_party_client_compiles_with_only_staged_public_headers(self):
         sdk = self.root/'public-only-sdk'
         sdk.mkdir()
-        shutil.copyfile(STARTER/'public/mod_api.h', sdk/'mod_api.h')
+        shutil.copyfile(SDK/'mod_api.h', sdk/'mod_api.h')
         source = r'''#include "mod_api.h"
 static void *previous;
 static int replacement(int value) { return value + 1; }

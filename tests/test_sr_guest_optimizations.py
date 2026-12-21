@@ -1432,9 +1432,9 @@ class PatchFacts(unittest.TestCase):
     def test_patches_that_break_rewrites_are_rejected(self):
         import shutil
         root = Path(__file__).resolve().parents[1]
-        cpp = Path('/workspace/android-mod-starter/src/app/src/main/cpp')
-        if not shutil.which('g++') or not cpp.exists():
-            self.skipTest('requires starter and native compiler')
+        from tests.configured_paths import MOD_CPP_DIR as cpp, available
+        if not shutil.which('g++') or not available(cpp):
+            self.skipTest('requires ARMPORT_MOD_CPP_DIR and native compiler')
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
             (output/'android').mkdir()

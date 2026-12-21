@@ -113,7 +113,7 @@ class SrEnvironmentProbeTests(unittest.TestCase):
         revision = "ab" * 20
         lines = {
             "architecture": "aarch64",
-            "ndk_root": "/workspace/android-ndk-r23",
+            "ndk_root": "/opt/android-ndk",
             "ndk_revision": "23.2.8568313",
             "ndk_major": "23",
             "armv7a_clang_path": "/ndk/armv7a-clang",
@@ -138,7 +138,7 @@ class SrEnvironmentProbeTests(unittest.TestCase):
             host="remote.test",
             port=2222,
             identity_file=None,
-            ndk_root="/workspace/android-ndk-r23",
+            ndk_root="/opt/android-ndk",
             command_runner=runner,
         )
         self.assertEqual(result["status"], "ready")
@@ -155,7 +155,7 @@ class SrEnvironmentProbeTests(unittest.TestCase):
             "status": "ready",
             "reason_codes": [],
             "architecture": "aarch64",
-            "ndk": {"root": "/workspace/android-ndk-r23", "revision": "23.2", "major": 23},
+            "ndk": {"root": "/opt/android-ndk", "revision": "23.2", "major": 23},
             "tools": {
                 name: {"available": True, "path": f"/tools/{name}", "version": "test"}
                 for name in ("armv7a_clang", "aarch64_clang", "lld", "apksigner", "zipalign")
