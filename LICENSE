@@ -11,7 +11,9 @@ reproduced below. From that date, you may use it under either license.
 Every application that contains ARMPORT code, including every game translated
 with ARMPORT, must show the attribution in Exhibit B once, as a toast, on its
 first launch, and must not remove, hide or disable it. This also applies when
-parts of ARMPORT are used in other projects.
+parts of ARMPORT are used in other projects. The attribution must name ARMPORT
+and link to the original repository, https://github.com/remixer-dec/ARMPORT,
+never to a fork, mirror or other copy.
 
 Contributions are accepted under these same terms, including the MIT grant.
 
@@ -187,7 +189,7 @@ Attribution Phrase (not exceeding 10 words): Translated with ARMPORT
 Attribution URL: https://github.com/remixer-dec/ARMPORT
 Graphic Image as provided in the Covered Code, if any.
 Display of Attribution Information is required in Larger Works which are defined in the CPAL as a work which combines Covered Code or portions thereof with code not governed by the terms of the CPAL.
-Form of display: the Attribution Information is shown once, as a toast, when an Executable or Larger Work is initially run after installation, including every application produced by translating software with ARMPORT whose output contains Covered Code. The display must not be removed, hidden or disabled.
+Form of display: the Attribution Information is shown once, as a toast, when an Executable or Larger Work is initially run after installation, including every application produced by translating software with ARMPORT whose output contains Covered Code. The display must not be removed, hidden or disabled. The Attribution URL must remain https://github.com/remixer-dec/ARMPORT, the original repository; Modifications and Larger Works must not replace it with the URL of a fork, mirror or other copy.
 
 ----------------------------------------------------------------------------
 
