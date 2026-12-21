@@ -238,13 +238,26 @@ def main():
                 for key,value in row.items()}) for row in config['libraries']}
             intrinsic_contracts = load_intrinsic_contracts(Path(config['engine_intrinsics']),
                                                           source_libraries).get(library.name)
+        # A carry-over reuses an earlier translator's functions that its change
+        # cannot affect. The determinism emission re-emits the affected ones
+        # and a fixed sample of the carried ones, never reading this
+        # translator's own entries, so the gate compares fresh bytes.
+        first = args.emission == config['emissions'][0]
+        carry_over = None
+        if config.get('emission_carry_over'):
+            settings = config['emission_carry_over']
+            carry_over = dict(
+                binding=read_json(Path(settings['bindings']))[library.name],
+                affected=settings['affected'],
+                sample_percent=0 if first else settings.get('sample_percent', 5),
+                current=first)
         summary = emit_library(library, root / args.emission,
             workers=args.workers or config['workers'], options=options,
             emission_workers=args.workers or config.get('emission_workers', 4),
             engine_intrinsic_contracts=intrinsic_contracts,
             static_cache_root=(Path(config['cache_root']) / 'sr-static-stages'
-                               if 'cache_root' in config and args.emission == config['emissions'][0]
-                               else None),
+                               if 'cache_root' in config and (first or carry_over) else None),
+            carry_over=carry_over,
             # Qualification freezes changes against baseline_emission and
             # rejects changed live-unwind owners: preserve them from it.
             runtime_baseline_dir=(Path(runtime_baseline) / library.name

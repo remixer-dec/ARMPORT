@@ -57,6 +57,20 @@ class FunctionEmissionCache:
                                                         "vfp_layout": layout}}
         return cache
 
+    def carried_over(self, binding):
+        """The same store read under an earlier translator's ``binding``.
+
+        ``binding`` must differ from this cache's only in the translator
+        source identity (``source``); the caller decides which restored
+        functions that translator change cannot affect.
+        """
+        if not isinstance(binding, dict) or set(binding) != set(self.binding) or any(
+                binding[key] != value for key, value in self.binding.items() if key != "source"):
+            raise InputError("SR_EMIT_CACHE: carry-over binding differs beyond the translator source")
+        cache = copy.copy(self)
+        cache.binding = dict(binding)
+        return cache
+
     def _refusal_binding(self, functions):
         return {**self.binding, "analysis": "vfp-layout-refusal", "owners": stable_digest(
             [[function.ordinal, function.function_id] for function in functions])}

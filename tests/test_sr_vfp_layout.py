@@ -810,7 +810,8 @@ class LibraryLayout(unittest.TestCase):
     )
     D16 = ['vmov d16, r0, r1', 'vmov r0, r1, d16', 'bx lr']
 
-    def emit(self, directory, functions, *, workers=1, gate=None, cache=None, name='out'):
+    def emit(self, directory, functions, *, workers=1, gate=None, cache=None, name='out',
+             carry_over=None):
         from armport import sr_function
         from armport.sr_decode import decode
         from armport.sr_emission_options import EmissionOptions
@@ -848,8 +849,59 @@ class LibraryLayout(unittest.TestCase):
                 side_effect=lambda path, **_: BoundedWorkCache(path, reserve_bytes=0)))
             summary = sr_function.emit_library(library, directory / name, workers=1,
                                                emission_workers=workers, options=policy,
-                                               static_cache_root=cache)
+                                               static_cache_root=cache, carry_over=carry_over)
         return summary, directory / name / library.name
+
+    def test_carry_over_reemits_only_functions_the_change_can_affect(self):
+        from armport import sr_function
+        from armport.sr_emission_cache import FunctionEmissionCache
+        stores = ['vstr s15, [r1, #16]', 'vstr s15, [r1, #20]', 'bx lr']
+        functions = (*self.FUNCTIONS, stores)
+        bindings = []
+        bind = FunctionEmissionCache.__init__
+
+        def earlier(cache, *args, **kwargs):
+            bind(cache, *args, **kwargs)
+            bindings.append(cache.binding)
+
+        def later(cache, *args, **kwargs):
+            # Another translator: the same store, a different source identity.
+            bind(cache, *args, **kwargs)
+            cache.binding = {**cache.binding, 'source': 'later-translator'}
+
+        emit = sr_function._FunctionEmitter.emit
+        emitted = []
+
+        def counted(emitter):
+            emitted.append(emitter.function.ordinal)
+            return emit(emitter)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            cache = directory / 'cache'
+            with patch.object(FunctionEmissionCache, '__init__', earlier):
+                _, first = self.emit(directory, functions, cache=cache)
+            change = dict(binding=bindings[0], affected='cross-pc-store-pairs-first')
+            runs = (('carried', dict(sample_percent=0, current=True), [2]),
+                    # The determinism emission: affected and sampled owners afresh.
+                    ('fresh', dict(sample_percent=100, current=False), [0, 1, 2]),
+                    # The carried owners were published under the later binding.
+                    ('cached', dict(sample_percent=0, current=True), []))
+            for name, settings, expected in runs:
+                with self.subTest(name), patch.object(FunctionEmissionCache, '__init__', later), \
+                        patch.object(sr_function._FunctionEmitter, 'emit', counted):
+                    emitted.clear()
+                    summary, output = self.emit(directory, functions, cache=cache, name=name,
+                                                carry_over={**change, **settings})
+                    self.assertEqual(summary['decision'], 'PASS')
+                    self.assertEqual(sorted(emitted), expected)
+                    for path in (first / 'functions').glob('*.s'):
+                        self.assertEqual(path.read_bytes(),
+                                         (output / 'functions' / path.name).read_bytes())
+            with self.assertRaisesRegex(Exception, 'differs beyond the translator source'):
+                with patch.object(FunctionEmissionCache, '__init__', later):
+                    self.emit(directory, functions, cache=cache, name='other', carry_over={
+                        **change, 'binding': {**bindings[0], 'parameters': {}}})
 
     def test_layout_is_declared_with_its_changed_pcs(self):
         with tempfile.TemporaryDirectory() as temporary:

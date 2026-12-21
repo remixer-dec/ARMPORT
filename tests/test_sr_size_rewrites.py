@@ -323,6 +323,23 @@ class BodyRewrites(unittest.TestCase):
                 else:
                     self.assertEqual((final, pairs), (list(expected), [0]))
 
+    def test_carry_over_finds_functions_store_pairs_can_change(self):
+        from armport.sr_size_rewrites import cross_pc_store_pairs_may_change as may_change
+        body = lambda rva, *lines: [f'.Lg_{rva:08x}:', *lines, f'.Lge_{rva:08x}:']
+        stores = '\n'.join((*body(0x100, 'add w9, w9, #1', 'str s15, [x1, #28]'),
+                             *body(0x104, 'str s16, [x1, #32]', 'add w3, w3, #1')))
+        self.assertTrue(may_change(stores, {}))
+        self.assertTrue(may_change('ret', {'cross_pc_pairs': 1}))
+        for text in ('\n'.join((*body(0x100, 'str s15, [x1, #28]'), *body(0x104, 'str s16, [x1, #36]'))),
+                     '\n'.join((*body(0x100, 'ldr s15, [x1, #28]'), *body(0x104, 'ldr s16, [x1, #32]'))),
+                     '\n'.join((*body(0x100, 'str s15, [x1, #28]', 'b .Lx'),
+                                 *body(0x104, 'str s16, [x1, #32]'))),
+                     # Cold copies outside the member bodies never pair.
+                     '\n'.join((*body(0x100, 'add w9, w9, #1'), 'str s15, [x1, #28]',
+                                 *body(0x104, 'str s16, [x1, #32]')))):
+            with self.subTest(text=text):
+                self.assertFalse(may_change(text, {'cross_pc_pairs': 0}))
+
     def test_cross_pc_pairs_need_a_private_fallthrough(self):
         first, second = ['add w9, w9, #1', 'str s16, [x4]'], ['str s17, [x4, #4]', 'add w3, w3, #1']
         self.assertEqual(self.pair(first, second)[1], [0])

@@ -58,6 +58,7 @@ from concurrent.futures import (FIRST_COMPLETED, ProcessPoolExecutor, ThreadPool
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Final
 
 from elftools.elf.elffile import ELFFile
@@ -2432,6 +2433,22 @@ def _prepare_emission_flags(resolver, guest_flag_boundary, load_workers, progres
     return flags, guest_flag_summary, findings
 
 
+def _carry_over_sampled(function, percent):
+    """A fixed ``percent`` share of owners, by function id."""
+    digest = hashlib.sha256(str(function.function_id).encode()).digest()
+    return int.from_bytes(digest[:4], 'little') % 100 < percent
+
+
+def _cross_pc_store_pairs(text, counters):
+    from .sr_size_rewrites import cross_pc_store_pairs_may_change
+    return cross_pc_store_pairs_may_change(text, counters)
+
+
+# Translator changes a carry-over may name: each predicate tells, from a
+# function's earlier emission, whether the change can alter it.
+CARRY_OVER_CHANGES = {'cross-pc-store-pairs-first': _cross_pc_store_pairs}
+
+
 @legacy_optimizer_keywords
 def emit_library(
     library: EmitLibrary,
@@ -2455,8 +2472,19 @@ def emit_library(
     guest_flag_boundary: str | None = None,
     compact_map_index: bool = False,
     static_cache_root: Path | None = None,
+    carry_over: Mapping[str, Any] | None = None,
     progress_callback: Callable[[Mapping[str, Any]], object] | None = None,
 ) -> dict[str, Any]:
+    """Emit ``library`` into ``output_dir``.
+
+    ``carry_over`` reuses functions an earlier translator emitted into the
+    same cache: ``binding`` is that translator's function cache binding,
+    ``affected`` names the change (``CARRY_OVER_CHANGES``) whose predicate
+    selects the functions to emit again, and ``sample_percent`` re-emits a
+    fixed share of the others. With ``current: false`` (the determinism
+    emission) functions are neither restored from nor published to the
+    current binding, so affected and sampled functions are emitted afresh.
+    """
     started = time.monotonic()
     legacy = EmissionOptions(
         assemble=assemble, diagnostic_map=diagnostic_map,
@@ -2501,6 +2529,16 @@ def emit_library(
         emission_cache = FunctionEmissionCache(
             library, policy, static_cache_root, status_cache=status_cache)
     function_cache = emission_cache if not engine_intrinsic_contracts else None
+    previous_cache = may_change = None
+    carry_over_counts = Counter()
+    if carry_over is not None:
+        if function_cache is None:
+            raise InputError('SR_EMIT_CARRY_OVER: carry-over needs the function emission cache')
+        may_change = CARRY_OVER_CHANGES[carry_over['affected']]
+        previous_cache = function_cache.carried_over(carry_over['binding'])
+        sample_percent = int(carry_over.get('sample_percent', 0))
+        if carry_over.get('current', True) is False:
+            function_cache = None
     _progress(progress_callback, started=started, stage=stage, phase="load packets",
               progress=0.0)
     functions, plt, shared = load_library_functions(
@@ -2678,8 +2716,13 @@ def emit_library(
             # An owner refused the layout in an earlier, interrupted emission:
             # resume the packed emission it fell back to.
             refusal = function_cache.restore_vfp_refusal(functions)
-            if refusal is not None:
+        if refusal is None and previous_cache is not None:
+            refusal = previous_cache.restore_vfp_refusal(functions)
+        if refusal is not None:
+            if function_cache is not None:
                 function_cache = function_cache.with_vfp_layout(VFP_PACKED)
+            if previous_cache is not None:
+                previous_cache = previous_cache.with_vfp_layout(VFP_PACKED)
         if refusal is None:
             guest_facts = {**(guest_facts or {}), 'vfp_layout': SCALAR_LANES}
             vfp_layout_summary = {'layout': SCALAR_LANES, 'version': VFP_LAYOUT_VERSION}
@@ -2690,11 +2733,30 @@ def emit_library(
         try:
             restored = {}
             pending = []
+            carry_over_counts.clear()
             shared, schemas = {}, {}
             cache_lookup_started = time.monotonic()
             for function in functions:
-                item = (function_cache.restore(function, entry_symbol(resolver.guest(function.entries[0][0])))
+                symbol = entry_symbol(resolver.guest(function.entries[0][0]))
+                item = (function_cache.restore(function, symbol)
                         if function_cache is not None else None)
+                if item is None and previous_cache is not None:
+                    item = previous_cache.restore(function, symbol)
+                    if item is None:
+                        carry_over_counts['missing'] += 1
+                    elif may_change(item['text'], item['counters']):
+                        carry_over_counts['affected'] += 1
+                        item = None
+                    elif _carry_over_sampled(function, sample_percent):
+                        carry_over_counts['sampled'] += 1
+                        item = None
+                    else:
+                        carry_over_counts['carried'] += 1
+                        if function_cache is not None:
+                            function_cache.publish(function, SimpleNamespace(
+                                symbol=item['symbol'], counters=item['counters'],
+                                engine_counts=item['engine_counts']),
+                                item['records'], item['text'])
                 if item is None:
                     pending.append(function)
                 else:
@@ -2703,6 +2765,11 @@ def emit_library(
                     cached.imports = tuple(_referenced_imports(cached.text))
                     cached.text = ""
                     restored[function.ordinal] = _compact_records(cached, shared, schemas)
+            if carry_over_counts:
+                _progress(progress_callback, started=started, stage=stage,
+                          phase="function emission carry-over: " + ", ".join(
+                              f"{count} {name}" for name, count in sorted(carry_over_counts.items())),
+                          progress=20.0, completed=len(restored), total=len(functions))
             if function_cache is not None:
                 function_cache.require_unchanged("function emission cache lookup")
                 _progress(progress_callback, started=started, stage=stage,
@@ -2753,6 +2820,8 @@ def emit_library(
             if function_cache is not None:
                 function_cache.publish_vfp_refusal(functions, str(refused))
                 function_cache = function_cache.with_vfp_layout(VFP_PACKED)
+            if previous_cache is not None:
+                previous_cache = previous_cache.with_vfp_layout(VFP_PACKED)
             _progress(progress_callback, started=started, stage=stage,
                       phase=f"VFP scalar lanes refused, emitting packed: {refused}",
                       progress=20.0)

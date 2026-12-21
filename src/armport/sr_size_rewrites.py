@@ -372,6 +372,42 @@ def pair_cross_pc_transfers(bodies, records, pcs, *, entries, outside):
     return final, pairs
 
 
+_GUEST_START = re.compile(r'\.Lg_([0-9a-f]{8}):')
+
+
+def cross_pc_store_pairs_may_change(text, counters):
+    """Whether moving store pairs to the first store (56c2d95) can change an emission.
+
+    ``text`` and ``counters`` are a function emitted before that change. It
+    changes only functions that merged a cross-PC pair, or whose hot text
+    still has two consecutive member bodies (``.Lg_`` .. ``.Lge_``) where the
+    first's last memory or control instruction and the second's first one
+    are stores ``_cross_pair`` merges. Every other condition of
+    ``pair_cross_pc_transfers`` only refuses more, so this is a superset.
+    """
+    if counters.get('cross_pc_pairs', 0):
+        return True
+    bodies, body = [], None
+    for line in text.splitlines():
+        code = _code(line)
+        if _GUEST_START.fullmatch(code):
+            body = []
+            bodies.append(body)
+        elif code.startswith('.Lge_'):
+            body = None
+        elif body is not None and _barrier(code):
+            body.append(code)
+    for first, second in zip(bodies, bodies[1:]):
+        if not first or not second:
+            continue
+        earlier = _PAIR_TRANSFER.fullmatch(first[-1])
+        later = _PAIR_TRANSFER.fullmatch(second[0])
+        if (earlier is not None and later is not None and earlier[1] == 'str'
+                and _cross_pair(earlier, later) is not None):
+            return True
+    return False
+
+
 def mapped_alignment_traps(lines, guest_pc):
     """Drop the guest-PC word of alignment BRKs that name this PC."""
     word = f'.word 0x{guest_pc:08x}'
