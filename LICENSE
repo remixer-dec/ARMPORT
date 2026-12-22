@@ -185,11 +185,11 @@ If you wish to allow use of your version of this file only under the terms of th
 EXHIBIT B. Attribution Information
 
 Attribution Copyright Notice: Copyright (c) 2026 Remixer Dec
-Attribution Phrase (not exceeding 10 words): Translated with ARMPORT
+Attribution Phrase (not exceeding 10 words): Ported to ARM64 with ARMPORT
 Attribution URL: https://github.com/remixer-dec/ARMPORT
 Graphic Image as provided in the Covered Code, if any.
 Display of Attribution Information is required in Larger Works which are defined in the CPAL as a work which combines Covered Code or portions thereof with code not governed by the terms of the CPAL.
-Form of display: the Attribution Information is shown once, as a toast, when an Executable or Larger Work is initially run after installation, including every application produced by translating software with ARMPORT whose output contains Covered Code. The display must not be removed, hidden or disabled. The Attribution URL must remain https://github.com/remixer-dec/ARMPORT, the original repository; Modifications and Larger Works must not replace it with the URL of a fork, mirror or other copy.
+Form of display: the Attribution Phrase and the Attribution URL, with or without "https://", are shown once, as a toast, when an Executable or Larger Work is initially run after installation, including every application produced by translating software with ARMPORT whose output contains Covered Code. The Attribution Copyright Notice covers ARMPORT, not the application, and is not part of the toast. The display must not be removed, hidden or disabled. The Attribution URL must remain https://github.com/remixer-dec/ARMPORT, the original repository; Modifications and Larger Works must not replace it with the URL of a fork, mirror or other copy.
 
 ----------------------------------------------------------------------------
 

@@ -86,9 +86,10 @@ _Static_assert(sizeof(struct sr_d5_host_callbacks) == 128,
 /* LICENSE Exhibit B: every application containing this code shows the ARMPORT
  * attribution once, as a toast. An empty file in the app's private files
  * directory records the display; it is written only after show() succeeds. */
+/* Recent Android versions cut a toast after two lines. The copyright notice in
+ * the license covers ARMPORT, not the application, so it is not shown here. */
 static const char sr_attribution_text[] =
-    "Translated with ARMPORT\nCopyright (c) 2026 Remixer Dec\n"
-    "https://github.com/remixer-dec/ARMPORT";
+    "Ported to ARM64 with ARMPORT\ngithub.com/remixer-dec/ARMPORT";
 static const char sr_attribution_state[] = "armport-attribution-shown";
 static int sr_attribution_done;
 
