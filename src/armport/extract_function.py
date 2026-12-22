@@ -283,6 +283,7 @@ def _admit_reachable_with_deferred_unreachable(
     symbol: _Symbol,
     decoded: _DecodedFunction,
     mappings: list[_Mapping],
+    settled: bool = False,
 ) -> _DecodedFunction:
     """Emit exact reachable code while quarantining entry-less cold bytes.
 
@@ -292,6 +293,10 @@ def _admit_reachable_with_deferred_unreachable(
     only when no mapping symbol or independently proved alternate entry names
     any byte in those ranges.  The ranges remain explicit ownership blockers;
     this is partial-translation admission, not whole-module closure.
+
+    ``settled`` says that discovery has finished, so no further entry can name
+    the bytes. A named function is then admitted too: rejecting it would drop
+    its reachable code as well, while a jump into the bytes only traps.
     """
 
     if decoded.error is None or "unexplained range" not in decoded.error:
@@ -319,7 +324,7 @@ def _admit_reachable_with_deferred_unreachable(
             for proof in symbol.isa_state_proofs
         )
     )
-    if not scoped_candidate:
+    if not scoped_candidate and not (settled and symbol.boundary_source == "sized_symbol"):
         return decoded
     evidence = decoded.evidence
     failures = evidence.get("decode_failures")

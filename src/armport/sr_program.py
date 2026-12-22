@@ -163,6 +163,11 @@ def _init_load_packet_worker(sections, packet_path):
     _LOAD_PACKET_SECTIONS = (sections, packet_path)
 
 
+def a32_branch(source, target):
+    """Encode an unconditional A32 B between two offsets."""
+    return (0xEA000000 | (target - source - 8 >> 2) & 0xFFFFFF).to_bytes(4, "little")
+
+
 def _decode_packet_rows(rows, context):
     """Decode independent packet rows against one immutable ELF snapshot."""
     from .extract_idioms import proved_noreturn_function
@@ -199,6 +204,12 @@ def _decode_packet_rows(rows, context):
             (int(item["offset"]), int(item["offset"]) + int(item["size"]))
             for item in fallback.get("ranges", ())
         )
+        # A branch the extractor proved equal to entering a local call pair is
+        # read as that local branch by everything that follows.
+        equal_links = {
+            int(item["instruction_offset"]): int(item["target_offset"])
+            for item in evidence.get("equal_link_branches", ())
+        }
         pcs: list[_Pc] = []
         previous_end: int | None = None
         it_state = 0
@@ -208,6 +219,8 @@ def _decode_packet_rows(rows, context):
             if previous_end is not None and offset != previous_end:
                 it_state = 0
             raw = section_data[base_offset + offset:base_offset + offset + size]
+            if offset in equal_links:
+                raw = a32_branch(offset, equal_links[offset])
             it_cond = _CONDITION_NAMES[it_state >> 4] if it_state else None
             isa = "A32" if mode == "arm" else ("T16" if size == 2 else "T32")
             ownership = (

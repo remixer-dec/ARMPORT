@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from collections import Counter, defaultdict
+from dataclasses import replace
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -503,6 +504,25 @@ class RuntimeOwnerPreservationTests(unittest.TestCase):
             self.assertIs(items[1], g)
             self.assertEqual(report["preserved_owners"], 1)
             self.assertEqual(report['runtime_transfer_counts'], {transfer: 1})
+            # An owner the baseline lacks, or whose source changed, keeps its new translation.
+            added = Emitted("", [{**source, "function": "h", "guest_pc": 48, "rva": 48,
+                                  "transfer": transfer}], "sr_f_h", Counter())
+            items, report = preserve_runtime_owners([f, g, added], baseline, function_dir=current)
+            self.assertEqual(items[0].text, old_text)
+            self.assertIs(items[2], added)
+            self.assertEqual(report["owners_without_baseline"], ["h"])
+            grown = replace(f, records=[*f.records, {**source, "guest_pc": 20, "rva": 20,
+                                                     "transfer": "return"}])
+            items, report = preserve_runtime_owners([grown, g], baseline, function_dir=current)
+            self.assertIs(items[0], grown)
+            self.assertEqual((report["preserved_owners"], report["owners_without_baseline"]), (0, ["f"]))
+            if transfer != 'resume':  # the callee is translated now: never restore the trap
+                repaired = replace(f, records=[{**f.records[0], "transfer": "direct"}])
+                items, report = preserve_runtime_owners([repaired, g], baseline, function_dir=current)
+                self.assertIs(items[0], repaired)
+                self.assertEqual(report["owners_without_baseline"], ["f"])
+            with self.assertRaisesRegex(sr_function.InputError, 'same library'):
+                preserve_runtime_owners([added], baseline, function_dir=current)
             with self.assertRaises(sr_function.InputError):
                 preserve_runtime_owners([f, g], baseline)
             (current / 'sr_f_f.s').write_text(

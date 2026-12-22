@@ -7,6 +7,7 @@ from typing import Any
 
 from .extract_control_facts import a32_control_facts
 from .extract_elf import _mapping_kind_at
+from .extract_got_calls import global_offset_table, got_indexed_noreturn_calls
 from .extract_idioms import _prove_local_frame_exit_entries
 from .extract_instructions import _single_architecture_attribute, known_noreturn_call
 from .extract_isa import _candidate_entry_evidence, _decoder_contract, _entry_mode_proof
@@ -211,6 +212,19 @@ def _decode_reachable(
         if imports:
             arguments['indirect_import_calls'] = imports
             decoded = _decode_reachable_known_mode(symbol=symbol, **arguments)
+        if decoded.error is not None:
+            anchored = got_indexed_noreturn_calls(
+                entries=decoded.entries,
+                roots={symbol.address, *(e.address for e in symbol.alternate_entries),
+                    *(symbol.unwind or {}).get('landing_pads', ()),
+                    *(int(t) for table in decoded.evidence.get('jump_tables', ())
+                        for t in table['targets'])},
+                body=section.data()[offset:offset + symbol.size], start=symbol.address,
+                relocations=address_relocations, got=global_offset_table(elf),
+                capstone=capstone, arm_const=arm_const)
+            if anchored.keys() - imports.keys():
+                arguments['indirect_import_calls'] = {**anchored, **imports}
+                decoded = _decode_reachable_known_mode(symbol=symbol, **arguments)
     frame_exits: set[int] = set()
     while decoded.error is not None:
         discovered = _prove_local_frame_exit_entries(

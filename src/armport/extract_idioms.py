@@ -7,6 +7,7 @@ from typing import Any
 
 from .extract_elf import _hidden_name, _section_containing
 from .extract_instructions import (
+    _a32_immediate_control_target,
     _direct_control_target, _instruction_is_conditional, _instruction_register_access,
     _is_return_instruction, known_noreturn_call, _memory_width, _multi_stack_registers,
     _pc_literal_address, _relocation_for_instruction, _stack_adjustment, _stack_return_details,
@@ -251,6 +252,38 @@ def _a32_pc_to_lr_call_predecessor(*, entries, branch_address, arm_const):
     if int.from_bytes(raw, "little") & 0xFFFFF0FF in (0xE28FE000, 0xE24FE000):
         return producer.address
     return None
+
+
+def _a32_equal_link_call(*, entries, branch, target, body, start):
+    """Find the "set LR, branch" pair that an ADD LR,PC,#n / B equals.
+
+    Hand-written code gives several branches one return address: LR := L, then
+    a branch to X. When the words just before L are the ordinary call spelling
+    of the same transfer (LR := PC, B X), both pairs set the same LR and reach
+    the same X, so the first branch may enter the second pair instead. Returns
+    the address of that pair, whose return address is the next instruction.
+    """
+    instructions = [item for item in entries if item.kind == "instruction"][-2:]
+    if (len(instructions) != 2 or instructions[1].address != branch
+            or any(item.mode != "arm" or item.size != 4 for item in instructions)
+            or instructions[0].address + 4 != branch or instructions[0].instruction is None):
+        return None
+    word = int.from_bytes(bytes(instructions[0].instruction.bytes), "little")
+    if word & 0xFFFFF000 not in (0xE28FE000, 0xE24FE000):
+        return None
+    rotate = (word >> 8 & 15) * 2
+    value = (word & 255) >> rotate | (word & 255) << (32 - rotate) & 0xFFFFFFFF
+    link = branch + 4 + (value if word & 0x00800000 else -value) & 0xFFFFFFFF
+    pair = link - 8
+    if not value or link % 4 or not start <= pair <= start + len(body) - 12:
+        return None
+    producer, twin = (int.from_bytes(body[pair-start+n:pair-start+n+4], "little") for n in (0, 4))
+    if producer != 0xE1A0E00F and producer & 0xFFFFF0FF not in (0xE28FE000, 0xE24FE000):
+        return None
+    reached = _a32_immediate_control_target(twin.to_bytes(4, "little"), pair + 4)
+    if twin >> 24 != 0xEA or reached is None or reached[0] != target:
+        return None
+    return pair
 
 
 def _a32_mov_lr_pc_call_predecessor(

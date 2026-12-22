@@ -97,8 +97,10 @@ class RuntimeReferenceTests(unittest.TestCase):
                 source, runtime_reference=(archive, matches)
             )
 
-        self.assertFalse(plain_functions)
-        self.assertIn("unexplained range", plain_rejected[0]["reason"])
+        self.assertEqual(plain_rejected, [])
+        self.assertIn("aligned_a32_residual_lookup", {
+            region["evidence"] for region in plain_functions[0]["extraction_evidence"]["regions"]
+        })
         self.assertEqual(rejected, [])
         self.assertEqual(len(functions), 1)
         regions = functions[0]["extraction_evidence"]["regions"]

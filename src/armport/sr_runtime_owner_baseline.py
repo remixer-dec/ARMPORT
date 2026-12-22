@@ -5,6 +5,11 @@ qualified by binding sr_resume as an ordinary indirect branch. Preserve its
 complete baseline translation instead, before declaring the changed cohort.
 The same applies to unresolved code transfers: a deliberate unowned/ISA trap
 cannot stand in for executing the missing callee in differential qualification.
+
+A later survey can add, merge or extend functions, or translate the callee a
+baseline body trapped on. Such an owner has no usable baseline: it and every
+owner sharing instructions with it stay as emitted, and the report names them
+as owners that qualification must judge.
 """
 from collections import Counter, defaultdict
 from dataclasses import replace
@@ -51,6 +56,15 @@ def require_isolated_runtime_contract(candidates):
                          % len(unsupported))
 
 
+def _same_source(rows, records):
+    return len(rows) == len(records) and all(
+        a.get(key) == b.get(key) for a, b in zip(rows, records) for key in _SOURCE_FIELDS)
+
+
+def _trapped(rows):
+    return [row['guest_pc'] for row in rows if str(row.get('transfer')).startswith('trap:')]
+
+
 def preserve_runtime_owners(items, baseline_dir, function_dir=None, progress=None):
     """Return emitted owners with a statically selected baseline component.
 
@@ -81,23 +95,49 @@ def preserve_runtime_owners(items, baseline_dir, function_dir=None, progress=Non
         old[row['function']].append(row)
         owners[row['guest_pc']].add(row['function'])
     current = {item.records[0]['function']: item for item in items}
-    if len(current) != len(items) or set(current) != set(old):
-        raise InputError('SR_RUNTIME_BASELINE: complete matching owner sets required')
+    if len(current) != len(items) or not set(current) & set(old):
+        raise InputError('SR_RUNTIME_BASELINE: unique owners of the same library required')
     selected = set()
     for name, item in current.items():
         if any(row.get('transfer') in _UNISOLATABLE_TRANSFERS
-               for row in (*old[name], *item.records)):
+               for row in (*old.get(name, ()), *item.records)):
             selected.add(name)
         for row in item.records:
             owners[row['guest_pc']].add(name)
     direct = len(selected)
-    pending = list(sorted(selected))
-    while pending:
-        name = pending.pop()
-        for row in (*old[name], *current[name].records):
-            for neighbour in owners[row['guest_pc']] - selected:
-                selected.add(neighbour)
-                pending.append(neighbour)
+
+    def shared_closure(names):
+        closed, pending = set(names), sorted(names)
+        while pending:
+            name = pending.pop()
+            records = current[name].records if name in current else ()
+            for row in (*old.get(name, ()), *records):
+                for neighbour in owners[row['guest_pc']] - closed:
+                    closed.add(neighbour)
+                    pending.append(neighbour)
+        return closed
+
+    def current_text(item):
+        if item.imports is None:
+            return item.text
+        if function_dir is None:
+            raise InputError('SR_RUNTIME_BASELINE: written owner source needs its directory')
+        return (Path(function_dir) / (item.symbol + '.s')).read_text()
+
+    def replaceable(name):
+        """Whether the baseline body can still stand in for the new one."""
+        if name not in old or name not in current:
+            return False
+        rows, item = old[name], current[name]
+        if not _same_source(rows, item.records) or _trapped(rows) != _trapped(item.records):
+            return False  # restoring it would bring back a repaired trap
+        text = (baseline_dir / 'functions' / (item.symbol + '.s')).read_text()
+        return sorted(_PUBLIC.findall(text)) == sorted(_PUBLIC.findall(current_text(item)))
+
+    selected = shared_closure(selected)
+    without_baseline = shared_closure(
+        {name for name in selected if not replaceable(name)}) & set(current)
+    selected = (selected & set(current)) - without_baseline
     result = []
     exact = set()
     for item in items:
@@ -106,26 +146,17 @@ def preserve_runtime_owners(items, baseline_dir, function_dir=None, progress=Non
             result.append(item)
             continue
         rows = old[name]
-        if (len(rows) != len(item.records)
-                or any(any(a.get(key) != b.get(key) for key in _SOURCE_FIELDS)
-                       for a, b in zip(rows, item.records))
-                or [r['guest_pc'] for r in rows if r.get('transfer') == 'resume']
+        if ([r['guest_pc'] for r in rows if r.get('transfer') == 'resume']
                 != [r['guest_pc'] for r in item.records if r.get('transfer') == 'resume']
                 or any(r.get('symbol') != item.symbol for r in rows)):
-            raise InputError('SR_RUNTIME_BASELINE: source/owner/resume contract differs')
+            raise InputError('SR_RUNTIME_BASELINE: symbol or resume contract differs')
         text = (baseline_dir / 'functions' / (item.symbol + '.s')).read_text()
-        current_text = item.text
-        if item.imports is not None:
-            if function_dir is None:
-                raise InputError('SR_RUNTIME_BASELINE: written owner source needs its directory')
-            current_text = (Path(function_dir) / (item.symbol + '.s')).read_text()
-        if sorted(_PUBLIC.findall(text)) != sorted(_PUBLIC.findall(current_text)):
-            raise InputError('SR_RUNTIME_BASELINE: exported entries differ')
+        new_text = current_text(item)
         # Restoring baseline bytes removes optimizer-only runtime helpers.
         # Every retained baseline dependency must still be present, while a
         # dependency used solely by the discarded candidate body is irrelevant.
-        if (not _external_references(text) <= _external_references(current_text)
-                or _EH_DATA.findall(text) != _EH_DATA.findall(current_text)):
+        if (not _external_references(text) <= _external_references(new_text)
+                or _EH_DATA.findall(text) != _EH_DATA.findall(new_text)):
             raise InputError('SR_RUNTIME_BASELINE: runtime dependencies or catch-pad metadata differ')
         exact.update(r['guest_pc'] for r in rows)
         result.append(replace(item, text=text, records=[dict(r) for r in rows],
@@ -135,6 +166,9 @@ def preserve_runtime_owners(items, baseline_dir, function_dir=None, progress=Non
         if row.get('transfer') in _UNISOLATABLE_TRANSFERS)
     return result, dict(policy=POLICY, baseline=str(baseline_dir.resolve()),
         baseline_source_digest=summary['source_digest'], runtime_owners=direct,
-        preserved_owners=len(selected), preserved_exact_pcs=len(exact),
+        preserved_owners=len(selected),
+        # Only when there are any, so an unchanged survey reports what it did before.
+        **({'owners_without_baseline': sorted(without_baseline)} if without_baseline else {}),
+        preserved_exact_pcs=len(exact),
         runtime_transfer_counts=dict(sorted(reasons.items())),
         qualification='unchanged baseline; no new execution promotion')

@@ -9,6 +9,8 @@ from pathlib import Path
 import os
 import time
 
+from elftools.elf.elffile import ELFFile
+
 from .errors import InputError
 from .extract import scan_elf
 from .inventory import inventory_elf
@@ -16,6 +18,7 @@ from .io import _jsonl_record, read_json, read_jsonl, sha256_file, write_gzip_js
 from .ownership import build_executable_ownership
 from .progress_reporting import ProgressReporter
 from .sr_boundary import BoundaryImage, survey_boundary_imports
+from .sr_code_coverage import is_accepted, missing_code, packet_entries
 from .sr_compact_index import publish_compact_index
 from .sr_forms import run_sr_form_census
 from .sr_static_stage_cache import STATIC_CACHE, StaticStageCache
@@ -52,6 +55,7 @@ def format_static_funnel(report):
         *(f'| {name} | {count:,} |' for name, count in sorted(partition.items())), '',
         'Import records and unresolved prototypes: `boundary-survey.json`. Extraction '
         'rejections: `rejected_decode.jsonl.gz`. Machine summary: `funnel-report.json`.', '',
+        *_untranslated_section(report['untranslated']),
         'Dominant extraction reasons:', '',
         *(f'- {name}: {count:,}' for name, count in sorted(extraction['reason_counts'].items(),
                                                         key=lambda item: (-item[1], item[0]))[:5]), '',
@@ -62,10 +66,42 @@ def format_static_funnel(report):
     return '\n'.join(rows)
 
 
+def _untranslated_section(rows):
+    if not rows:
+        return []
+    return [f'**{len(rows):,} functions have no translation. The program stops if it calls one:**', '',
+            *(f"- `{row['name']}`: {row['reason']}{' (accepted)' if row['accepted'] else ''}" for row in rows[:50]),
+            *([f'- and {len(rows)-50:,} more in `funnel-report.json`'] if len(rows) > 50 else []), '']
+
+
+def _untranslated_code(source, packets, rejected, accepted=()):
+    """What the product would lack: rejected functions and code no packet enters."""
+    with source.open('rb') as handle:
+        addresses = [int(section['sh_addr']) for section in ELFFile(handle).iter_sections()]
+    entries = set()
+    for packet in packets:
+        entries |= packet_entries(packet, addresses)
+    rows, seen = [], set()
+    for item in rejected:
+        boundary = (item.get('entry_evidence') or {}).get('boundary') or {}
+        address = (addresses[boundary['section_index']]+boundary['section_offset']
+                   if 'section_offset' in boundary else None)
+        if address in entries:
+            continue  # a later recovery translated it from other evidence
+        seen.add(address)
+        rows.append(dict(address=address, name=item['symbol'], reason=item['reason']))
+    rows += [dict(address=address, name=name, reason='no extracted function starts here')
+             for address, name in missing_code(source, entries).items() if address not in seen]
+    for row in rows:
+        row['accepted'] = is_accepted(row['address'], row['name'], accepted)
+    return rows
+
+
 def run_static_funnel(source: Path, output: Path, *, library: str | None = None,
                       reporter=None, workers: int | None = None,
                       runtime_reference: tuple[Path, Path] | None = None,
-                      cache_root: Path = STATIC_CACHE, compact_index: bool = False):
+                      cache_root: Path = STATIC_CACHE, compact_index: bool = False,
+                      accepted_untranslated: tuple[str, ...] = ()):
     workers = len(os.sched_getaffinity(0)) if workers is None else workers
     if workers < 1:
         raise InputError('SR_FUNNEL_WORKERS: workers must be positive')
@@ -210,8 +246,14 @@ def run_static_funnel(source: Path, output: Path, *, library: str | None = None,
                     report['jsonl_indexes'][member] = publish_compact_index(output/member)
             report['cache']['publication'] = publication
             cache.report(reporter, hit=hit, publication=publication)
-            report['decision'] = 'SURVEY_COMPLETE'
-            report['readiness'] = 'QUALIFICATION_REQUIRED'
+            # The survey is complete either way; only a complete translation
+            # may go on to emission.
+            report['untranslated'] = untranslated = _untranslated_code(
+                source, read_jsonl(packet_path), read_jsonl(output/'rejected_decode.jsonl.gz'),
+                accepted_untranslated)
+            stopped = any(not row['accepted'] for row in untranslated)
+            report['decision'] = 'UNTRANSLATED_CODE' if stopped else 'SURVEY_COMPLETE'
+            report['readiness'] = 'EXTRACTION_INCOMPLETE' if stopped else 'QUALIFICATION_REQUIRED'
             report['phase_seconds'][phase] = round(time.monotonic()-started, 3)
             write_json(output/'funnel-report.json', report)
             (output/'README.md').write_text(format_static_funnel(report), encoding='utf-8')

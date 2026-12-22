@@ -38,6 +38,7 @@
     "APP_NAME": "app",
     "RANGE_OPTIMIZER": [],
     "RUNTIME_REFERENCES": [],
+    "ACCEPTED_UNTRANSLATED": [],
     "QUALIFICATION_BASELINE_CENSUSES": [],
     "CONTROL_BASELINE_CENSUSES": [],
     "MOD_STARTER": "",
@@ -79,6 +80,16 @@
             "--runtime-reference",
             "{each.archive}",
             "{each.matches}"
+          ]
+        },
+        {
+          "each": "ACCEPTED_UNTRANSLATED",
+          "where": {
+            "library": "{item.name}"
+          },
+          "args": [
+            "--accept-untranslated",
+            "{each.functions}"
           ]
         },
         "-o",
@@ -2182,6 +2193,11 @@
           "build_id": "{BUILD_ID}",
           "product_profile": "{PROFILE}",
           "relative_to": "{repo}",
+          "accepted_untranslated": {
+            "$each": "ACCEPTED_UNTRANSLATED",
+            "$key": "{each.library}",
+            "$item": "{each.functions}"
+          },
           "images": {
             "$each": "LIBRARIES",
             "$key": "{each.image_name}",

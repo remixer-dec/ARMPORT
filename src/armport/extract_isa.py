@@ -231,7 +231,8 @@ def _mode_evidence_sources(
             # Linked PREL31 entries establish a boundary, but do not carry
             # ARM/Thumb state.  A known state here came from another source.
             sources.add("ehabi_boundary_only")
-        elif source in ("pc_relative_thumb_code_pointer", "pc_relative_a32_code_pointer"):
+        elif source in ("pc_relative_thumb_code_pointer", "pc_relative_a32_code_pointer",
+                        "got_relative_a32_code_pointer"):
             sources.add("pc_relative_code_pointer_low_bit")
         elif source == "native_activity_callback_pointer":
             sources.add("native_activity_callback_pointer_low_bit")

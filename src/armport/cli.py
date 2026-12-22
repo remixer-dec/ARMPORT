@@ -337,6 +337,8 @@ def build_parser() -> argparse.ArgumentParser:
                            metavar=('ARCHIVE', 'MATCHES'),
                            help='independently validate linked runtime bytes and relocations for extraction')
     sr_funnel.add_argument('--library')
+    sr_funnel.add_argument('--accept-untranslated', default='', metavar='FUNCTIONS',
+                           help='comma-separated symbols or 0x addresses the project may ship without')
     sr_funnel.add_argument('--workers', type=int, default=None,
                            help='parallel source decoders (default: available CPUs)')
     sr_funnel.add_argument('--compact-index', action='store_true',
@@ -812,6 +814,8 @@ def main(arguments: list[str] | None = None) -> int:
                 result = run_static_funnel(args.source, args.output_dir, library=args.library,
                                            workers=args.workers, cache_root=args.cache_root,
                                            compact_index=args.compact_index,
+                                           accepted_untranslated=tuple(
+                                               filter(None, args.accept_untranslated.split(','))),
                                            runtime_reference=(tuple(args.runtime_reference)
                                                               if args.runtime_reference else None))
                 imports, pcs = result['imports'], result['census']['counts']

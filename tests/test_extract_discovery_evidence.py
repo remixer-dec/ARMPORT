@@ -401,7 +401,14 @@ class ExtractDiscoveryEvidenceTests(unittest.TestCase):
             functions[0]["extraction_evidence"]["regions"],
         )
 
-    def test_one_sided_literal_gap_remains_unsupported(self):
+    def _deferred(self, functions):
+        """Ranges that no control flow or literal proof explains."""
+        return [(item["offset"], item["size"])
+                for item in functions[0]["extraction_evidence"]["regions"]
+                if item["kind"] == "deferred_unreachable"
+                or item["evidence"] == "aligned_a32_residual_lookup"]
+
+    def test_one_sided_literal_gap_is_not_claimed_as_data(self):
         body = bytes.fromhex(
             "04009fe5"  # ldr r0,[pc,#4] -> offset 12
             "0010a0e3"  # mov r1,#0; no far literal proof
@@ -415,8 +422,8 @@ class ExtractDiscoveryEvidenceTests(unittest.TestCase):
             write_arm_elf(path, text=body)
             functions, rejected = scan_elf(path)
 
-        self.assertFalse(functions)
-        self.assertIn("unexplained range", rejected[0]["reason"])
+        self.assertEqual(rejected, [])
+        self.assertEqual(sum(size for _, size in self._deferred(functions)), 8)
 
     def test_runtime_mapping_layout_conflict_fails_closed(self):
         raw = bytes.fromhex("1eff2fe1010080e21eff2fe1")
@@ -475,12 +482,12 @@ class ExtractDiscoveryEvidenceTests(unittest.TestCase):
         self.assertEqual([r["reason"] for r in rejected], [])
         self.assertEqual(sum(r["size"] for r in functions[0]["extraction_evidence"]["regions"] if r["kind"] == "data"), 8)
 
-    def test_register_literal_rejects_unknown_address_and_alternate_entry(self):
+    def test_register_literal_needs_known_address_and_single_entry(self):
         for args in ({"clobber": True}, {"alternate": True}):
             with self.subTest(args=args):
                 functions, rejected = self._selected_literal(**args)
-                self.assertFalse(functions)
-                self.assertIn("unexplained", rejected[0]["reason"])
+                self.assertEqual(rejected, [])
+                self.assertTrue(self._deferred(functions))
 
     def _failed_path(self, reachable):
         raw = bytearray.fromhex("000050e30000000a03f0a0e1030000eb1eff2fe1")

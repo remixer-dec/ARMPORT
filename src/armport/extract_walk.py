@@ -8,7 +8,7 @@ from typing import Any
 from .extract_constants import PathConstants
 from .extract_elf import _mapping_kind_at, _section_containing
 from .extract_idioms import (
-    _a32_indirect_load_call_target, _a32_mov_lr_pc_call_predecessor,
+    _a32_equal_link_call, _a32_indirect_load_call_target, _a32_mov_lr_pc_call_predecessor,
     _a32_pc_to_lr_call_predecessor, _a32_unwinder_register_restore, _bounded_a32_add_jump_table,
     _bounded_thumb_jump_table, _pc_literal_entry_has_exact_definition,
     _pc_relative_thumb_code_pointer_target, _prove_direct_tail_entries,
@@ -103,6 +103,7 @@ class _Site:
     link_offset: int | None = None  # producer of LR for an A32 "set LR, branch" call
     indirect_link_offset: int | None = None  # the same for "MOV LR, PC; LDR PC"
     indirect_load: dict[str, Any] | None = None
+    equal_call: int | None = None  # the "set LR, branch" call this pair is equal to
 
     @property
     def end(self) -> int:
@@ -175,6 +176,7 @@ class CandidateWalk:
         self.jump_tables: list[dict[str, Any]] = []
         self.terminal_branches: list[dict[str, Any]] = []
         self.stack_returns: list[dict[str, Any]] = []
+        self.equal_link_branches: list[dict[str, Any]] = []
         self.global_references: list[dict[str, Any]] = []
         self.literal_chains: list[tuple[int, int, int, int]] = []
         self.dead_tails: list[tuple[int, str, str]] = []
@@ -458,6 +460,8 @@ class CandidateWalk:
         site = self.control_site(path, instruction)
         if site.indirect_link_offset is not None and not self.link_indirect_call(path, site):
             return False
+        if site.equal_call is not None:
+            return self.enter_equal_call(path, site)
         if site.target is not None and (site.is_call or site.is_jump):
             self.follow_direct_target(path, site)
         if self.dispatch_ends_path(path, site) or not self.leave(path, site):
@@ -597,7 +601,27 @@ class CandidateWalk:
             )
             if site.link_offset is not None and not self.link_call_returns(site.end):
                 site.link_offset = None
+            if site.link_offset is None and not self.contains(site.target):
+                site.equal_call = _a32_equal_link_call(
+                    entries=self.entries, branch=address, target=site.target,
+                    body=self.body, start=self.start,
+                )
         return site
+
+    def enter_equal_call(self, path: _Path, site: _Site) -> bool:
+        """Continue at the equal call; its return address is code because LR holds it."""
+
+        link = site.equal_call + 8
+        self.control_targets.update((site.equal_call, link))
+        self.worklist.append((site.equal_call, path.mode, "equal_link_call"))
+        self.worklist.append((link, path.mode, "materialized_return_address"))
+        self.equal_link_branches.append({
+            "instruction_offset": site.address - self.start,
+            "target_offset": site.equal_call - self.start,
+            "return_instruction_offset": link - self.start,
+            "proof": "same_a32_link_value_and_branch_target",
+        })
+        return path.stop()
 
     def link_call_returns(self, address: int) -> bool:
         """Prove that an A32 "set LR, branch" transfer comes back to `address`.
@@ -1038,6 +1062,11 @@ class CandidateWalk:
                 ))
 
     def admit_call_idioms(self) -> None:
+        for item in self.equal_link_branches:
+            branch = self.start + item["instruction_offset"]
+            if branch in self.control_targets or branch in self.alternate_addresses:
+                self.fail("A32 equal-link branch has an alternate entry")
+                break
         for idiom in self.call_idioms:
             branch = self.start + int(idiom["branch_instruction_offset"])
             if branch in self.control_targets or branch in self.alternate_addresses:
@@ -1397,6 +1426,10 @@ class CandidateWalk:
                 for address, proof in sorted(self.import_calls.items())
                 if address in self.instruction_starts
             ]
+        if self.equal_link_branches:
+            evidence["equal_link_branches"] = sorted(
+                self.equal_link_branches, key=lambda item: item["instruction_offset"]
+            )
         evidence["regions"] = _evidence_regions(self.roles, self.role_evidence)
         if self.failure_reasons:
             evidence["decode_failures"] = sorted(self.failure_reasons)

@@ -33,6 +33,7 @@ from elftools.elf.elffile import ELFFile
 
 from .errors import InputError, ToolchainError
 from .io import read_json, read_jsonl, stable_digest, tree_identity, write_json
+from .sr_code_coverage import require_complete, require_resolved_jumps
 from .sr_thunkgen import load_thunk_plan
 from .sr_product import (exports_translated_entries, load_product_profile, profile_from_manifest,
                          product_link_order, render_android_product_config,
@@ -91,6 +92,8 @@ class ModuleImage:
     # instruction bytes or loader tables (sr_image_sparse); needs emit_dir.
     emit_dir: Path | None = None
     guest_code: str = "embed"
+    # Functions the project ships without, as symbols or 0x addresses.
+    accepted_untranslated: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +141,7 @@ class ProductModuleInputs:
     thunk_kit: Path
     build_id: str
     function_layout_profiles: Mapping[str, Path] = field(default_factory=dict)
+    accepted_untranslated: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def load_product_module_inputs(path: Path) -> ProductModuleInputs:
@@ -193,6 +197,10 @@ def load_product_module_inputs(path: Path) -> ProductModuleInputs:
     if (not isinstance(layout_profiles, dict) or not set(layout_profiles) <= set(images)
             or any(not isinstance(value, str) or not value for value in layout_profiles.values())):
         raise InputError('SR_MODULE_CONFIG: invalid function layout profiles')
+    accepted = data.get('accepted_untranslated', {})
+    if (not isinstance(accepted, dict) or not set(accepted) <= set(images)
+            or any(not isinstance(value, str) for value in accepted.values())):
+        raise InputError('SR_MODULE_CONFIG: invalid accepted_untranslated')
     return ProductModuleInputs(
         product=product,
         images=images,
@@ -201,6 +209,8 @@ def load_product_module_inputs(path: Path) -> ProductModuleInputs:
         thunk_kit=resolve("thunk_kit"),
         build_id=str(data["build_id"]),
         function_layout_profiles={name: resolve_value(value) for name, value in layout_profiles.items()},
+        accepted_untranslated={name: tuple(filter(None, value.split(',')))
+                               for name, value in accepted.items()},
     )
 
 
@@ -396,6 +406,14 @@ def render_library_tables(
         if low_b < high_a:
             raise InputError("SR_MODULE_TABLES: guest ranges overlap")
     dispatch = _add_trampolines(_dispatch_rows(emit_dirs), library.trampolines)
+    entries = {row[0] for row in dispatch}
+    for image, _ in images:
+        require_complete(image.source, {guest - image.guest_base for guest in entries},
+                         code="SR_MODULE_DISPATCH_GAP", accepted=image.accepted_untranslated)
+        if image.emit_dir is not None:
+            require_resolved_jumps(
+                image.name, read_json(image.emit_dir / "emit-summary.json").get("untranslated_jumps", ()),
+                code="SR_MODULE_DISPATCH_GAP", accepted=image.accepted_untranslated)
     table = [
         item
         for emit_dir in emit_dirs
@@ -979,7 +997,8 @@ def build_product_link_kit(
     sources = {name: v["source"] for name, v in inputs.images.items()}
     image_specs = {
         name: ModuleImage(name, v["srimg"], v["source"], image_bases[name],
-                          v["emit_dir"], guest_code[name])
+                          v["emit_dir"], guest_code[name],
+                          tuple(inputs.accepted_untranslated.get(name, ())))
         for name, v in inputs.images.items()
     }
     boundary_path = inputs.prelink_dir / "sr-boundary-objects.bin"

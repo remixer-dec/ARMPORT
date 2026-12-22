@@ -122,11 +122,15 @@ common: bx lr
                 str(root/'source.o')], check=True, capture_output=True)
             with patch('armport.extract.sized_interior_entry_index', return_value={}):
                 baseline, rejected = scan_elf(root/'source.elf')
-            self.assertEqual(len(rejected), 1)
+            self.assertEqual(rejected, [])
             packets, rejected = scan_elf(root/'source.elf')
             self.assertEqual(rejected, [])
             by_name = {p['symbol']: p for p in packets}
-            self.assertEqual(by_name['child'], baseline[0])
+            before = {p['symbol']: p for p in baseline}
+            self.assertEqual(by_name['child'], before['child'])
+            # Without the second entry the parent keeps child's code unexplained.
+            self.assertIn('aligned_a32_residual_lookup',
+                [r['evidence'] for r in before['parent']['extraction_evidence']['regions']])
             proof = by_name['parent']['extraction_evidence']['entry_mode_proof']
             self.assertEqual([(e['offset'], e['mode']) for e in proof['entries']], [(0, 'arm'), (8, 'arm')])
             self.assertIn('elf_stt_func_low_bit', proof['entries'][1]['sources'])

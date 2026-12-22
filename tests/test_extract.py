@@ -914,9 +914,11 @@ class ExtractTests(unittest.TestCase):
             write_arm_legacy_call_elf(elf, wrong_link_register=True)
             functions, rejected = scan_elf(elf)
 
-        self.assertEqual(functions, [])
-        self.assertEqual(len(rejected), 1)
-        self.assertIn("unexplained range", rejected[0]["reason"])
+        self.assertEqual(rejected, [])
+        self.assertEqual([item["symbol"] for item in functions], ["add_one"])
+        evidence = functions[0]["extraction_evidence"]
+        self.assertEqual(evidence["direct_call_idioms"], [])
+        self.assertTrue(evidence["aligned_a32_residual_lookup"]["ranges"])
 
     def test_a32_mov_lr_pc_pair_at_owner_boundary_remains_cold_evidence(
         self,
@@ -1208,7 +1210,7 @@ class ExtractTests(unittest.TestCase):
             any("state evidence conflicts" in item["reason"] for item in rejected)
         )
 
-    def test_rejects_unreachable_bytes_that_are_not_data_or_padding(self) -> None:
+    def test_unreachable_bytes_that_are_not_data_or_padding_are_recorded(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             elf = Path(temporary) / "hole.o"
             write_arm_elf(
@@ -1221,9 +1223,10 @@ class ExtractTests(unittest.TestCase):
             )
             functions, rejected = scan_elf(elf)
 
-        self.assertEqual(functions, [])
-        self.assertEqual(len(rejected), 1)
-        self.assertIn("unexplained range", rejected[0]["reason"])
+        self.assertEqual(rejected, [])
+        self.assertEqual(len(functions), 1)
+        lookup = functions[0]["extraction_evidence"]["aligned_a32_residual_lookup"]
+        self.assertEqual([(item["offset"], item["size"]) for item in lookup["ranges"]], [(4, 4)])
 
     def test_hidden_discovery_extent_defers_entryless_unreachable_gap(self) -> None:
         decoded = _DecodedFunction(
@@ -1276,6 +1279,14 @@ class ExtractTests(unittest.TestCase):
             },
         )
         self.assertTrue(result.evidence["coverage"]["reachable_complete"])
+
+        # A named function waits for discovery to finish, then follows the same rule.
+        named = _Symbol("named", 1, 0, 12, False, False, boundary_source="sized_symbol")
+        for settled in (False, True):
+            admitted = _admit_reachable_with_deferred_unreachable(
+                symbol=named, decoded=decoded, mappings=[], settled=settled
+            )
+            self.assertEqual(admitted.error is None, settled)
 
         observed = _admit_reachable_with_deferred_unreachable(
             symbol=_Symbol(

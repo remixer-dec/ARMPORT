@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .errors import InputError
+from .extract_code_pointers import recover_code_pointer_states
 from .extract_control_facts import a32_control_facts
 from .extract_decode import _decode_reachable
 from .extract_elf import (
@@ -341,7 +342,12 @@ class _ModuleScan:
             if index % step == 0 or index == len(ranged):
                 self._report_round_decode(work, index)
         self._report_round_done(work)
-        return self._merge_round(discovered, noreturn)
+        if self._merge_round(discovered, noreturn):
+            return True
+        # Last, for the entries that no decoded code reaches directly.
+        return bool(recover_code_pointer_states(
+            elf=self.elf, candidates=self.candidates, ranged=ranged
+        ))
 
     def _recover_entry_states(self, ranged: list[_Symbol]) -> None:
         """Establish missing ISA states from evidence other than decode success.
@@ -538,6 +544,7 @@ class _ModuleScan:
                 symbol=symbol,
                 decoded=decoded,
                 mappings=mappings,
+                settled=True,
             )
             decoded = _admit_aligned_a32_residual_lookup(
                 elf=self.elf,

@@ -145,9 +145,31 @@ pop {r4,pc}
         with patch('armport.sr_funnel.ProgressReporter', side_effect=self.reporter), redirect_stdout(io.StringIO()):
             code = main(['sr', 'funnel', str(source), '--workers', '1',
                          '--runtime-reference', str(archive), str(matches), '--cache-root', str(self.root/'cache'), '-o', str(rejected_output)])
-        self.assertEqual(code, 0)  # A completed survey still reports its rejected code.
-        self.assertFalse(list(read_jsonl(rejected_output/'functions.jsonl.gz')))
-        self.assertTrue(list(read_jsonl(rejected_output/'rejected_decode.jsonl.gz')))
+        self.assertEqual(code, 0)
+        packets = list(read_jsonl(rejected_output/'functions.jsonl.gz'))
+        self.assertNotIn('runtime_object_mapping_code',
+                         [region['evidence'] for region in packets[0]['extraction_evidence']['regions']])
+
+    def test_untranslated_function_blocks_the_next_stage(self):
+        # Capstone cannot decode the reachable word, so the function is rejected.
+        assembly = self.root/'gap.s'
+        assembly.write_text('.syntax unified\n.arm\n.text\n.global good, bad\n'
+                            '.type good,%function\ngood:\nbx lr\n.size good,.-good\n'
+                            '.type bad,%function\nbad:\n.inst 0xf7f0f0f0\nbx lr\n.size bad,.-bad\n')
+        reference, source = self.root/'gap.o', self.root/'gap.so'
+        subprocess.run(['arm-linux-gnueabihf-as', '-march=armv7-a', str(assembly), '-o', str(reference)],
+                       check=True, capture_output=True)
+        subprocess.run(['arm-linux-gnueabihf-ld', '-shared', str(reference), '-o', str(source)],
+                       check=True, capture_output=True)
+        output = self.root/'gap-survey'
+        report = run_static_funnel(source, output, reporter=self.reporter(), cache_root=self.root/'cache')
+        self.assertEqual(report['decision'], 'UNTRANSLATED_CODE')
+        self.assertEqual([row['name'] for row in report['untranslated']], ['bad'])
+        self.assertIn('`bad`', (output/'README.md').read_text())
+        report = run_static_funnel(source, self.root/'gap-accepted', reporter=self.reporter(),
+                                   cache_root=self.root/'cache', accepted_untranslated=('bad',))
+        self.assertEqual(report['decision'], 'SURVEY_COMPLETE')
+        self.assertEqual([(row['name'], row['accepted']) for row in report['untranslated']], [('bad', True)])
 
     def test_cli_summary_omits_hashes_and_preserves_unknown_counts(self):
         with patch('armport.sr_funnel.ProgressReporter', side_effect=self.reporter), redirect_stdout(io.StringIO()) as captured:
