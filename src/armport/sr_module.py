@@ -35,7 +35,7 @@ from .errors import InputError, ToolchainError
 from .io import read_json, read_jsonl, stable_digest, tree_identity, write_json
 from .sr_code_coverage import require_complete, require_resolved_jumps
 from .sr_thunkgen import load_thunk_plan
-from .sr_product import (exports_translated_entries, load_product_profile, profile_from_manifest,
+from .sr_product import (exports_translated_entries, image_guest_code, load_product_profile, profile_from_manifest,
                          product_link_order, render_android_product_config,
                          render_product_version_script, safe_library_name,
                          validate_product_profile)
@@ -88,8 +88,9 @@ class ModuleImage:
     srimg: Path
     source: Path
     guest_base: int
-    # Product image policy: "omit" embeds a sparse image without translated
-    # instruction bytes or loader tables (sr_image_sparse); needs emit_dir.
+    # Product image policy (sr_image_sparse): "omit_loader" embeds the image
+    # without its loader tables, "omit" also without translated
+    # instruction bytes (needs emit_dir).
     emit_dir: Path | None = None
     guest_code: str = "embed"
     # Functions the project ships without, as symbols or 0x addresses.
@@ -358,7 +359,7 @@ def render_library_tables(
 ) -> tuple[str, dict[str, Any]]:
     """Return (assembly, summary) for one library's runtime table set.
 
-    Sparse (``guest_code: omit``) images write their run payload into
+    Sparse (``guest_code`` other than ``embed``) images write their run payload into
     ``payload_dir`` for the assembler to include.
     """
 
@@ -377,11 +378,14 @@ def render_library_tables(
         facts["guest_code"] = image.guest_code
         if image.guest_code == "embed":
             continue
-        if image.guest_code != "omit" or image.emit_dir is None or payload_dir is None:
+        from .sr_image_sparse import GUEST_CODE_POLICIES, image_without_loader_tables, sparse_image
+        if image.guest_code not in GUEST_CODE_POLICIES or payload_dir is None or (
+                image.guest_code == "omit" and image.emit_dir is None):
             raise InputError(f"SR_MODULE_IMAGE: {image.name} sparse image needs its emission")
-        from .sr_image_sparse import sparse_image
-        runs, payload, stats = sparse_image(image.srimg.read_bytes(), image.source,
-                                            image.emit_dir, image.guest_base)
+        data = image.srimg.read_bytes()
+        runs, payload, stats = (
+            image_without_loader_tables(data, image.source) if image.guest_code == "omit_loader"
+            else sparse_image(data, image.source, image.emit_dir, image.guest_base))
         path = payload_dir / f"image-{index}.bin"
         path.write_bytes(payload)
         facts.update(byte_count=len(payload), sparse=stats)
@@ -993,7 +997,7 @@ def build_product_link_kit(
         raise InputError("SR_MODULE_D2: thunk plan and boundary ledger differ")
 
     image_bases = {v["name"]: v["guest_base"] for v in product["images"]}
-    guest_code = {v["name"]: v.get("guest_code", "embed") for v in product["images"]}
+    guest_code = {v["name"]: image_guest_code(product, v) for v in product["images"]}
     sources = {name: v["source"] for name, v in inputs.images.items()}
     image_specs = {
         name: ModuleImage(name, v["srimg"], v["source"], image_bases[name],

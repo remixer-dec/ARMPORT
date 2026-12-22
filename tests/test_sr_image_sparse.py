@@ -2,16 +2,22 @@ from __future__ import annotations
 
 import gzip
 import json
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
+
+from elftools.elf.elffile import ELFFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from armport.errors import InputError
-from armport.sr_image_sparse import _a32_literal, _t32_literal, sparse_image
+from armport.sr_image_sparse import (_a32_literal, _t32_literal, image_without_loader_tables,
+                                     sparse_image)
 from armport.sr_module import ModuleImage, ModuleLibrary, render_library_tables
 
 BASE = 0x10000000
@@ -37,6 +43,29 @@ def _arm32_elf(path: Path) -> None:
         link, entsize = (3, 16) if kind == 11 else (0, 0)   # .dynsym names live in a STRTAB
         data += struct.pack("<IIIIIIIIII", name, kind, flags, address, offset, size, link, 0, 4, entsize)
     path.write_bytes(bytes(data))
+
+
+def _dynamic_elf(root: Path, body: str) -> tuple[bytes, Path]:
+    """A linked library (REL or RELA) and its image in RVA space."""
+    source = root / "fixture.so"
+    (root / "fixture.c").write_text(body)
+    subprocess.run(["gcc", "-shared", "-fPIC", "-nostdlib", "-Wl,--hash-style=sysv", "-o", str(source),
+                    str(root / "fixture.c")], check=True, capture_output=True)
+    raw = source.read_bytes()
+    with source.open("rb") as stream:
+        loads = [segment.header for segment in ELFFile(stream).iter_segments("PT_LOAD")]
+    image = bytearray(max(load.p_vaddr + load.p_filesz for load in loads))
+    for load in loads:
+        image[load.p_vaddr:load.p_vaddr + load.p_filesz] = raw[load.p_offset:load.p_offset + load.p_filesz]
+    return bytes(image), source
+
+
+def _expand(size: int, runs, payload: bytes) -> bytes:
+    rebuilt, cursor = bytearray(size), 0
+    for offset, length in runs:
+        rebuilt[offset:offset + length] = payload[cursor:cursor + length]
+        cursor += length
+    return bytes(rebuilt)
 
 
 def _map(emit: Path, rows) -> None:
@@ -107,6 +136,37 @@ class SparseImageTests(unittest.TestCase):
         self.assertEqual(stats["literal_reads_over_code"], 1)
         self.assertEqual([offset for offset, _ in runs], [0, 0x10C, 0x180])
 
+    @unittest.skipUnless(shutil.which("gcc"), "native compiler required")
+    def test_loader_tables_are_dropped_alone(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sr-sparse-") as temporary:
+            image, source = _dynamic_elf(Path(temporary), "int exported_name(void) { return 7; }")
+            runs, payload, stats = image_without_loader_tables(image, source)
+            with source.open("rb") as stream:
+                tables = [(section["sh_addr"], section["sh_size"]) for section in ELFFile(stream).iter_sections()
+                          if section.name in (".hash", ".dynsym", ".dynstr")]
+        self.assertEqual(stats["guest_code"], "omit_loader")
+        self.assertIn(b"exported_name", image)
+        self.assertNotIn(b"exported_name", payload)
+        expected = bytearray(image)
+        for low, size in tables:
+            expected[low:low + size] = bytes(size)
+        self.assertEqual(len(tables), 3)
+        self.assertEqual(_expand(len(image), runs, payload), bytes(expected))
+
+    @unittest.skipUnless(shutil.which("gcc"), "native compiler required")
+    def test_loader_tables_stay_when_the_image_can_look_itself_up(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sr-sparse-") as temporary:
+            image, source = _dynamic_elf(Path(temporary), "int dladdr(const void *, void *);"
+                                         "int who(void *info) { return dladdr((void *)who, info); }")
+            runs, payload, stats = image_without_loader_tables(image, source)
+            self.assertEqual((stats["guest_code"], stats["loader_table_uses"]), ("embed", ["import dladdr"]))
+            self.assertEqual(_expand(len(image), runs, payload), image)
+            with unittest.mock.patch("armport.sr_image_address_proof._image_bytes",
+                                     return_value=(image, [(0x900, 0), (0x908, 0x8000)])):
+                image, source = _dynamic_elf(Path(temporary), "int plain(void) { return 1; }")
+                _, _, stats = image_without_loader_tables(image, source)
+            self.assertEqual(stats["loader_table_uses"], ["pointer to ELF header at 0x900"])
+
     def test_map_that_differs_from_the_image_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sr-sparse-") as temporary:
             image, source, emit = _fixture(Path(temporary))
@@ -126,6 +186,7 @@ class SparseImageTests(unittest.TestCase):
             (emit / "functions").mkdir()
             (emit / "function-table.json").write_text(json.dumps({"functions": []}))
             (emit / "entries.jsonl").write_text("")
+            (emit / "emit-summary.json").write_text(json.dumps({"untranslated_jumps": []}))
             payloads = root / "tables"
             payloads.mkdir()
             library = ModuleLibrary("lib.so", emit, (ModuleImage("lib.so", srimg, source, BASE, emit, "omit"),))

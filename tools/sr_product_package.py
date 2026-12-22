@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Package a built SR product into its original APK on the remote builder.
 
-The original APK keeps every entry byte-for-byte; only signatures change and
-the product's ARM64 libraries are added. The signed APK is published into the
-builder's handoff directory without overwrite. It is never copied back: the
-result names its builder path for installation.
+The product's ARM64 libraries replace the original 32-bit ones, which a 64-bit
+device never loads once an APK has ARM64 libraries; every other entry keeps its
+bytes and only signatures change. Libraries are compressed unless the manifest
+has Android map them from the APK. Without mod support they ship without
+function names; the build's ``named-libraries`` resolve crash addresses, since
+stripping changes no loaded byte. The signed APK is published into the
+builder's handoff directory as ``<name>.apk``, replacing the product's previous
+APK only once the new one is complete. It is never copied back: the result
+names its builder path for installation.
 """
 from __future__ import annotations
 
@@ -20,6 +25,8 @@ from armport.errors import InputError
 from armport.io import read_json, required_setting, write_json
 from armport.progress_reporting import ProgressReporter
 from armport.remote_builder import RemoteBuilder, android_tool_env, builder_work_dir
+from armport.sr_guest_symbols import write_unnamed_library
+from armport.sr_product import mod_support
 
 
 def main() -> int:
@@ -29,8 +36,12 @@ def main() -> int:
                         help="sr_module_android_build output (libraries/ and audit)")
     parser.add_argument("--manifest", type=Path, required=True, help="native product manifest.json")
     parser.add_argument("--apk", type=Path, required=True, help="original APK")
-    parser.add_argument("--build-id", help="APK name; defaults to the (unique) run directory name")
-    parser.add_argument("--name", default="", help="APK name prefix, e.g. the product")
+    parser.add_argument("--keep-arm32", action="store_true",
+                        help="keep the original 32-bit libraries, so 32-bit-only devices can install the APK")
+    parser.add_argument("--function-names", action="store_true",
+                        help="ship the original function names, for on-device profilers and crash logs")
+    parser.add_argument("--build-id", help="unique build name; defaults to the run directory name")
+    parser.add_argument("--name", default="", help="fixed APK name, e.g. the product (default: the build id)")
     parser.add_argument("-o", "--output", type=Path, required=True, help="new local result directory")
     parser.add_argument("--remote-host")
     parser.add_argument("--remote-port", type=int)
@@ -64,32 +75,42 @@ def main() -> int:
         named = args.build / "named-libraries"
         sources = {name: (named / name if (named / name).is_file() else libraries / name)
                    for name in names}
+        strip = not args.function_names and not mod_support(manifest.get("product") or {})
         remote = RemoteBuilder.from_env(host=args.remote_host, port=args.remote_port,
                                         key=args.ssh_key, error_code="SR_PACKAGE_REMOTE")
         remote_root = args.remote_root or builder_work_dir("armport-sr-c5")
         remote_dir = f"{remote_root.rstrip('/')}/package-{args.build_id}"
-        apk_name = f"{args.build_id}.apk"
+        apk_name = f"{args.name or args.build_id}.apk"
         published = f"{required_setting('ARMPORT_WORKER_APK_DIR').rstrip('/')}/{apk_name}"
         progress("upload", 0.0)
         # The root overlay is small; stage beside the output on the workspace.
-        with tempfile.TemporaryFile(dir=args.output.resolve().parent) as buffer:
+        with (tempfile.TemporaryDirectory(dir=args.output.resolve().parent) as stripped,
+              tempfile.TemporaryFile(dir=args.output.resolve().parent) as buffer):
+            shipped = dict(sources)
+            if strip:
+                for name in names:
+                    shipped[name] = Path(stripped) / name
+                    write_unnamed_library(libraries / name, shipped[name])
+            library_bytes = {name: path.stat().st_size for name, path in shipped.items()}
             with tarfile.open(fileobj=buffer, mode="w") as archive:
                 archive.add(args.apk, arcname="original.apk")
                 for name in names:
-                    archive.add(sources[name], arcname=f"libraries/{name}")
+                    archive.add(shipped[name], arcname=f"libraries/{name}")
                 for name in ("package-android.sh", "SrApkPackage.java"):
                     archive.add(repo / "native/sr_module" / name, arcname=f"tools/{name}")
             buffer.seek(0)
             quoted = shlex.quote(remote_dir)
-            remote.run(f"test ! -e {quoted} && test ! -e {shlex.quote(published)} && "
-                       f"mkdir -p {quoted} && tar -C {quoted} -xf -", stdin=buffer)
+            remote.run(f"test ! -e {quoted} && mkdir -p {quoted} && tar -C {quoted} -xf -",
+                       stdin=buffer)
         progress("package", 40.0)
-        result = remote.run(f"cd {quoted} && {android_tool_env()}bash tools/package-android.sh original.apk libraries work "
-                            f"{shlex.quote(published)} {shlex.quote(' '.join(names))}")
+        result = remote.run(f"cd {quoted} && {android_tool_env()}"
+                            f"SR_KEEP_ARM32={int(args.keep_arm32)} bash tools/package-android.sh original.apk libraries work "
+                            f"packaged.apk {shlex.quote(' '.join(names))}")
         lines = result.decode("utf-8", "replace").strip().splitlines()
         if not lines:
             raise InputError("SR_PACKAGE_REMOTE: package result is empty")
         line = lines[-1].strip()
+        remote.run(f"mv -f {quoted}/packaged.apk {shlex.quote(published)}")
         progress("complete", 100.0)
     except (InputError, OSError, KeyError) as failure:
         print(f"sr-product-package=FAIL reason={failure}", file=sys.stderr)
@@ -97,8 +118,9 @@ def main() -> int:
     args.output.mkdir(parents=True)
     write_json(args.output / "package.json", {
         "schema": "armport_sr_product_package_v1", "decision": "PASS", "build_id": args.build_id,
-        "libraries": names, "guest_symbols": sorted(name for name, path in sources.items()
-                                                    if path.parent == named),
+        "libraries": names, "library_bytes": library_bytes,
+        "guest_symbols": [] if strip else sorted(name for name, path in sources.items()
+                                                 if path.parent == named),
         "original_apk": args.apk.name, "builder_apk": published,
         "remote_work": remote_dir, "installation": "NOT_RUN", "detail": line})
     print(f"sr-product-package=PASS libraries={len(names)} builder_apk={published}")

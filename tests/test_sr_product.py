@@ -15,7 +15,7 @@ from armport.io import read_json, stable_digest, write_json
 from armport.sr_boundary import PROTOTYPES, _image_bindings, _import_entry, _summary, load_boundary_ledger
 from armport.sr_module import (_g2g_requires_dispatch, audit_product_link,
                                build_product_link_kit, load_product_module_inputs)
-from armport.sr_product import (load_product_profile, product_link_order, profile_from_manifest,
+from armport.sr_product import (image_guest_code, load_product_profile, product_link_order, profile_from_manifest,
                                 render_android_product_config, render_product_version_script,
                                 safe_library_name, validate_product_profile)
 from armport.sr_thunkgen import ThunkDataInputs, audit_prebuilt_linkage, generate_thunk_kit, marshal_overlay_assembly
@@ -43,6 +43,18 @@ def product() -> dict:
 
 
 class SrProductProfileTests(unittest.TestCase):
+    def test_products_without_mods_embed_images_without_loader_tables(self) -> None:
+        profile = product()
+        self.assertEqual({image_guest_code(profile, v) for v in profile["images"]}, {"embed"})
+        profile["mod_support"] = False
+        self.assertEqual({image_guest_code(profile, v) for v in profile["images"]}, {"omit_loader"})
+        profile["images"][0]["guest_code"] = "embed"
+        validate_product_profile(profile)
+        self.assertEqual(image_guest_code(profile, profile["images"][0]), "embed")
+        profile["images"][0]["guest_code"] = "omit"
+        with self.assertRaisesRegex(InputError, "address-use proof"):
+            validate_product_profile(profile)
+
     def test_empty_marshal_owner_is_valid_but_unknown_symbols_fail(self) -> None:
         self.assertIn(".note.GNU-stack", marshal_overlay_assembly([], []))
         entries = [{"symbol": "example", "boundary_class": "HLE_DIRECT"}]
@@ -98,7 +110,10 @@ class SrProductProfileTests(unittest.TestCase):
         self.assertIn("sr_link_owner libmiddle.so middle libmiddle_so libengine.so", config)
         self.assertNotIn("libMBExpMobile", config)
         self.assertNotIn("libfmodex", config)
+        self.assertIn("sr_gl_hidden_extensions=\n", config)
         subprocess.run(["sh", "-n"], input=config, text=True, check=True)
+        profile["gl_hidden_extensions"] = ["GL_EXT_one", "GL_EXT_two"]
+        self.assertIn("sr_gl_hidden_extensions=GL_EXT_one,GL_EXT_two\n", render_android_product_config(profile))
 
     def test_without_mod_support_only_linked_libraries_export_translated_entries(self) -> None:
         profile = product()
@@ -136,6 +151,7 @@ class SrProductProfileTests(unittest.TestCase):
             (lambda p: p["libraries"][0].update(dependencies=[]), "link to the runtime"),
             (lambda p: p["gl_uploads"].update({"libunknown.so": []}), "GL importer"),
             (lambda p: p.update(mod_support="no"), "mod_support"),
+            (lambda p: p.update(gl_hidden_extensions=["GL_EXT_one; touch injected"]), "hidden GL"),
         ]
         for mutate, reason in mutations:
             with self.subTest(reason=reason):

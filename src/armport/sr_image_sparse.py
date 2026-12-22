@@ -1,16 +1,23 @@
 """Sparse guest images: embed only bytes translated code can still read.
 
 A prelinked ``.srimg`` copies the whole ARM32 library, but translated code
-never executes guest bytes. With ``guest_code: omit`` an image keeps
+never executes guest bytes.
+
+``guest_code: omit_loader`` (the default without mod support) drops only the
+dynamic loader tables (``.hash``, ``.gnu.hash``, ``.dynsym``, ``.dynstr``,
+relocations, symbol versions). The prelink already applied them, and no symbol
+names them, so code can reach them only through the ELF header, ``.dynamic``
+or the loader's introspection calls. An image that has a pointer to any of
+those, or imports such a call, keeps the tables.
+
+With ``guest_code: omit`` an image keeps
 
 - every byte that is not a translated instruction (literal pools, jump
   tables, data, EH tables, headers), and
 - every word a translated PC-relative literal load reads, even where the
   survey also decoded it as an instruction,
 
-and drops translated instruction bytes and the dynamic loader tables
-(``.hash``, ``.gnu.hash``, ``.dynsym``, ``.dynstr``, relocations, symbol
-versions), which only a loader reads. The prelink already applied relocations.
+and drops translated instruction bytes and the loader tables.
 
 The window is committed zero-filled, so only nonzero runs are stored. Guest
 reads of its own instruction bytes (none in compiled code) and mod patches that
@@ -32,11 +39,13 @@ from elftools.elf.elffile import ELFFile
 
 from .errors import InputError
 
-GUEST_CODE_POLICIES = ("embed", "omit")
+GUEST_CODE_POLICIES = ("embed", "omit_loader", "omit")
 # A run header costs 8 bytes, so shorter zero gaps are stored inline.
 _GAP = 16
 _LOADER_TYPES = {"SHT_HASH", "SHT_GNU_HASH", "SHT_DYNSYM", "SHT_REL", "SHT_RELA",
                  "SHT_GNU_versym", "SHT_GNU_verdef", "SHT_GNU_verneed"}
+# Calls that hand the caller a loaded image's headers or symbol names.
+_INTROSPECTION = {"dl_iterate_phdr", "dladdr", "dladdr1", "dlinfo", "_DYNAMIC", "__ehdr_start"}
 _NONZERO = re.compile(rb"[^\x00]+")
 
 
@@ -90,6 +99,73 @@ def _t32_literal(data: bytes, pc: int) -> tuple[int, int] | None:
     return None
 
 
+def _loader_tables(source: Path, image_bytes: int) -> list[tuple[int, int]]:
+    """RVA ranges only a dynamic loader reads."""
+    loader = []
+    with source.open("rb") as stream:
+        for section in ELFFile(stream).iter_sections():
+            if not section["sh_flags"] & 0x2 or section["sh_type"] == "SHT_NOBITS":
+                continue
+            if section["sh_type"] in _LOADER_TYPES or section.name == ".dynstr":
+                low = int(section["sh_addr"])
+                loader.append((low, min(image_bytes, low + int(section["sh_size"]))))
+    return loader
+
+
+def _loader_table_uses(source: Path, loader: list[tuple[int, int]]) -> list[str]:
+    """Ways the image's own code could reach its loader tables."""
+    from .sr_image_address_proof import _image_bytes
+    ranges = [("loader table", low, high) for low, high in loader]
+    uses = set()
+    with source.open("rb") as stream:
+        elf = ELFFile(stream)
+        ranges.append(("ELF header", 0, int(elf["e_phoff"]) + int(elf["e_phnum"]) * int(elf["e_phentsize"])))
+        for section in elf.iter_sections():
+            if section["sh_type"] == "SHT_DYNAMIC":
+                low = int(section["sh_addr"])
+                ranges.append((".dynamic", low, low + int(section["sh_size"])))
+            if section["sh_type"] == "SHT_DYNSYM" and section["sh_entsize"]:
+                uses |= {f"import {symbol.name}" for symbol in section.iter_symbols()
+                         if symbol["st_shndx"] == "SHN_UNDEF" and symbol.name in _INTROSPECTION}
+    _, pointers = _image_bytes(source)
+    for offset, value in pointers:
+        for label, low, high in ranges:
+            if low <= value < high:
+                uses.add(f"pointer to {label} at 0x{offset:x}")
+    return sorted(uses)
+
+
+def _nonzero_runs(image: bytes) -> tuple[list[tuple[int, int]], bytes]:
+    runs: list[list[int]] = []
+    for match in _NONZERO.finditer(image):
+        low, high = match.span()
+        if runs and low - runs[-1][1] < _GAP:
+            runs[-1][1] = high
+        else:
+            runs.append([low, high])
+    payload = b"".join(bytes(image[low:high]) for low, high in runs)
+    return [(low, high - low) for low, high in runs], payload
+
+
+def image_without_loader_tables(data: bytes, source: Path) -> tuple[list[tuple[int, int]], bytes, dict]:
+    """Return (runs, payload, stats) with every byte kept but the loader tables."""
+    image = bytearray(data)
+    loader = _loader_tables(source, len(image))
+    uses = _loader_table_uses(source, loader)
+    if not uses:
+        for low, high in loader:
+            image[low:high] = bytes(high - low)
+    runs, payload = _nonzero_runs(image)
+    return runs, payload, {
+        "guest_code": "embed" if uses else "omit_loader",
+        "image_bytes": len(data),
+        "payload_bytes": len(payload),
+        "runs": len(runs),
+        "loader_bytes_dropped": 0 if uses else sum(high - low for low, high in loader),
+        "loader_table_uses": uses[:16],
+    }
+
+
 def sparse_image(data: bytes, source: Path, emit_dir: Path, image_base: int) -> tuple[list[tuple[int, int]], bytes, dict]:
     """Return (runs, payload, stats) for one prelinked image."""
     map_path = emit_dir / "sr-map.jsonl.gz"
@@ -112,14 +188,7 @@ def sparse_image(data: bytes, source: Path, emit_dir: Path, image_base: int) -> 
                     else _a32_literal(int.from_bytes(encoding, "little"), rva))
             if read is not None and 0 <= read[0] and read[0] + read[1] <= len(image):
                 keep.append(read)
-    loader = []
-    with source.open("rb") as stream:
-        for section in ELFFile(stream).iter_sections():
-            if not section["sh_flags"] & 0x2 or section["sh_type"] == "SHT_NOBITS":
-                continue
-            if section["sh_type"] in _LOADER_TYPES or section.name == ".dynstr":
-                low = int(section["sh_addr"])
-                loader.append((low, min(len(image), low + int(section["sh_size"]))))
+    loader = _loader_tables(source, len(image))
     dropped = bytearray(len(image))
     for low, high in loader:
         dropped[low:high] = b"\2" * (high - low)
@@ -140,14 +209,7 @@ def sparse_image(data: bytes, source: Path, emit_dir: Path, image_base: int) -> 
         if image[address:address + size] != original:
             overlap += 1
             image[address:address + size] = original
-    runs: list[list[int]] = []
-    for match in _NONZERO.finditer(image):
-        low, high = match.span()
-        if runs and low - runs[-1][1] < _GAP:
-            runs[-1][1] = high
-        else:
-            runs.append([low, high])
-    payload = b"".join(bytes(image[low:high]) for low, high in runs)
+    runs, payload = _nonzero_runs(image)
     stats = {
         "guest_code": "omit" if not proof.unresolved else "embed",
         "image_bytes": len(data),
@@ -165,4 +227,4 @@ def sparse_image(data: bytes, source: Path, emit_dir: Path, image_base: int) -> 
             "counts": dict(sorted(proof.counts.items())),
         },
     }
-    return [(low, high - low) for low, high in runs], payload, stats
+    return runs, payload, stats

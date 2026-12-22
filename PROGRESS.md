@@ -1,3 +1,14 @@
+# Smaller packages — 2026-12-22
+
+- The packager stored translated libraries uncompressed. It now compresses them, unless the manifest sets `extractNativeLibs` to anything but `true`: Android then maps them from the APK, which needs stored, aligned files.
+- The original 32-bit libraries (`armeabi`, `armeabi-v7a`) are left out, because a 64-bit device never loads them once an APK has arm64 libraries. The APK then no longer installs on 32-bit-only devices; `sr_product_package.py --keep-arm32` keeps them.
+- Without mod support, libraries ship without function names. The names stay in the build's `named-libraries`; stripping changes no loaded byte, so crash addresses still resolve there. `--function-names` ships them.
+- `guest_code: omit_loader` is a new image policy and the default without mod support. It leaves out the original library's symbol, string, hash and relocation tables, which the prelink has already applied. An image that points at those tables, its ELF header or `.dynamic`, or imports `dladdr`, `dl_iterate_phdr` or similar, keeps them.
+- `guest_code: omit` (original instruction bytes) stays unavailable: its address proof still leaves some computed addresses unresolved.
+- The attribution toast now has two lines, the phrase and the repository address. Recent Android versions cut a third line, and a copyright line there read as if it covered the application.
+- Finished translations stay valid. The image policy takes effect at the next link; the rest needs only packaging.
+- Tests: `tests/test_sr_package_android.py` (real script, stand-ins for the SDK tools), additions to `test_sr_image_sparse.py` and `test_sr_product.py`.
+
 # System libraries opened by 32-bit path, and more of OpenSL ES — 2026-12-22
 
 - `dlopen` passed the guest's path and mode to the host unchanged. `/system/lib/libOpenSLES.so` is the 32-bit library, so it failed to load and an engine that opens it that way fell back to an audio device that plays nothing. The mode values also differ: 32-bit Android has `RTLD_NOW` 0 and `RTLD_GLOBAL` 2. `sr_hle_dlopen` now opens a library in a 32-bit system folder by its base name and converts the mode.

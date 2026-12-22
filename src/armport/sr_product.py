@@ -34,6 +34,12 @@ def mod_support(profile: Mapping[str, Any]) -> bool:
     return profile.get("mod_support", True)
 
 
+def image_guest_code(profile: Mapping[str, Any], image: Mapping[str, Any]) -> str:
+    """What the library embeds of ``image`` (see sr_image_sparse). Literal
+    patches from mods need the complete image."""
+    return image.get("guest_code", "embed" if mod_support(profile) else "omit_loader")
+
+
 def exports_translated_entries(profile: Mapping[str, Any], name: str) -> bool:
     """Whether ``name`` exports its ``sr_f_*`` entries dynamically.
 
@@ -106,8 +112,8 @@ def validate_product_profile(profile: Mapping[str, Any]) -> None:
                 or name in image_names or not isinstance(owner, str) or owner not in names
                 or type(base) is not int or not 0 <= base < 2**32 or base % 65536):
             fail("invalid image ownership or layout")
-        if item.get("guest_code", "embed") != "embed":
-            fail("image guest_code must be embed until sparse code omission has an address-use proof")
+        if item.get("guest_code", "embed") not in ("embed", "omit_loader"):
+            fail("image guest_code must be embed or omit_loader until sparse code omission has an address-use proof")
         image_names.add(name)
         owners.add(owner)
     if owners != names:
