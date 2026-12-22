@@ -118,7 +118,7 @@ static int saw_payload, saw_address, saw_length;
 static void observe(int fd,const void *p,size_t n,int flags,const struct sockaddr *a) {
     ++provider_calls; seen_fd=fd; seen_flags=flags; seen_size=n;
     saw_payload=p!=NULL; saw_address=a!=NULL;
-    assert(!p || (uintptr_t)p<(uintptr_t)memory || (uintptr_t)p>=(uintptr_t)memory+0x200000);
+    assert(!p || (uintptr_t)p<(uintptr_t)memory || (uintptr_t)p>=(uintptr_t)memory+0x800000);
     assert(!a || (uintptr_t)a%_Alignof(struct sockaddr_storage)==0);
 }
 static ssize_t fake_recv(int fd,void *p,size_t n,int flags,struct sockaddr *a,socklen_t *length) {
@@ -139,6 +139,23 @@ static ssize_t fake_send(int fd,const void *p,size_t n,int flags,const struct so
     if(mode==2) return (ssize_t)INT32_MAX+1;
     if(mode==3) return -2;
     return (ssize_t)n;
+}
+static ssize_t whole_recv(int fd,void *p,size_t n,int flags,struct sockaddr *a,socklen_t *length) {
+    (void)fd;(void)flags;(void)a;(void)length;memset(p,0x37,n);return (ssize_t)n;
+}
+static ssize_t whole_send(int fd,const void *p,size_t n,int flags,const struct sockaddr *a,socklen_t length) {
+    (void)fd;(void)flags;(void)a;(void)length;assert(!memcmp(p,memory+0x400000,n));return (ssize_t)n;
+}
+static void test_large_payload(void) {
+    const uint32_t size=0x180000;
+    for(unsigned receive=0;receive<2;++receive) {
+        memset(memory+0x400000,0xa5,size+1);
+        struct sr_marshal_frame f=frame(-71,0x400000,size,0,0,0);
+        seed();sr_rt_marshal_dispatch_import(&f,calls[receive?0:1].operation,
+            receive?(void *)whole_recv:(void *)whole_send);
+        assert(!f.status && f.result[0]==size);check_errno(EDOM);
+        assert(memory[0x400000+size-1]==(receive?0x37:0xa5) && memory[0x400000+size]==0xa5);++cases;
+    }
 }
 static void test_providers(void) {
     for(unsigned receive=0;receive<2;++receive) for(mode=0;mode<5;++mode) {
@@ -202,7 +219,7 @@ static void test_providers(void) {
         switch(kind) {
         case 0: f.core[1]=0; break;
         case 1: f.core[1]=UINT32_MAX-3; break;
-        case 2: f.core[2]=(1U<<20)+1; break;
+        case 2: f.core[2]=UINT32_MAX-payload_at; break;
         case 3: contract_put(memory+0x1230,UINT32_MAX-3); break;
         case 4: if(receive) contract_put(memory+length_at,(1U<<20)+1); else contract_put(memory+0x1234,(1U<<20)+1); break;
         case 5: f.guest_sp=UINT32_MAX-2; break;
@@ -321,7 +338,7 @@ int sr_test_extra_contracts(uint8_t *window,size_t capacity,struct sr_thread_con
 #endif
         assert(close(p.fd[0])==0 && close(p.fd[1])==0);
     }
-    test_providers();
+    test_providers();test_large_payload();
     printf("SOCKET_LIBC decision=PASS cases=%u families=3 guest_pcs=PASS source_oracle=PASS bounds=PASS errno=PASS\n",cases);
     return 0;
 }

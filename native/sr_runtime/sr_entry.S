@@ -356,6 +356,72 @@ sr_eh_boundary_end:
     ret
     .size sr_eh_boundary_end, .-sr_eh_boundary_end
 
+/* The ARM Linux kernel user helpers, entered through sr_dispatch_call or
+   sr_dispatch_jump like a guest function. Results, flags and preserved
+   registers are those of the kernel's ARMv7 code. The exclusives access the
+   same cells as translated LDREX/STREX, so both exclude each other. */
+    .global sr_kuser_memory_barrier
+    .hidden sr_kuser_memory_barrier
+    .type sr_kuser_memory_barrier, %function
+sr_kuser_memory_barrier:
+    dmb ish
+    ret
+    .size sr_kuser_memory_barrier, .-sr_kuser_memory_barrier
+
+    .global sr_kuser_get_tls
+    .hidden sr_kuser_get_tls
+    .type sr_kuser_get_tls, %function
+sr_kuser_get_tls:
+    ldr w0, [x15, #SR_CTX_TPIDRURO]
+    ret
+    .size sr_kuser_get_tls, .-sr_kuser_get_tls
+
+/* r0 = expected, r1 = new, r2 = address. Returns r0 = 0 with C set when the
+   word was replaced, otherwise r0 != 0 with C clear. Clobbers r3. */
+    .global sr_kuser_cmpxchg
+    .hidden sr_kuser_cmpxchg
+    .type sr_kuser_cmpxchg, %function
+sr_kuser_cmpxchg:
+    add x12, x28, w2, uxtw
+    dmb ish
+1:
+    ldxr w13, [x12]
+    subs w3, w13, w0
+    b.ne 2f
+    stxr w14, w1, [x12]
+    cbnz w14, 1b
+2:
+    dmb ish
+    /* An exclusive pair here ends any the caller had open. */
+    str wzr, [x15, #SR_CTX_EXCLUSIVE_VALID]
+    negs w0, w3
+    ret
+    .size sr_kuser_cmpxchg, .-sr_kuser_cmpxchg
+
+/* As above for a 64-bit cell; r0 and r1 point to the expected and new values. */
+    .global sr_kuser_cmpxchg64
+    .hidden sr_kuser_cmpxchg64
+    .type sr_kuser_cmpxchg64, %function
+sr_kuser_cmpxchg64:
+    ldr x11, [x28, w0, uxtw]
+    ldr x17, [x28, w1, uxtw]
+    add x12, x28, w2, uxtw
+    dmb ish
+1:
+    ldxr x13, [x12]
+    eor x14, x13, x11
+    orr x3, x14, x14, lsr #32
+    cbnz w3, 2f
+    stxr w14, x17, [x12]
+    cbnz w14, 1b
+2:
+    dmb ish
+    str wzr, [x15, #SR_CTX_EXCLUSIVE_VALID]
+    mov w3, w3
+    negs w0, w3
+    ret
+    .size sr_kuser_cmpxchg64, .-sr_kuser_cmpxchg64
+
     .global sr_rt_svc
     .type sr_rt_svc, %function
 sr_rt_svc:

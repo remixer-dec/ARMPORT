@@ -33,6 +33,11 @@ if [ -e "$output" ]; then
     exit 2
 fi
 
+# Generated locally from a validated profile. It contains data-only calls to
+# sr_link_owner in dependency order; no product names live in this runner.
+sr_gl_hidden_extensions=
+. "$product_config"
+
 mkdir -p "$output/objects/runtime" "$output/libraries"
 flags="-D_GNU_SOURCE -march=armv8-a -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror"
 if [ "${SR_DISPATCH_PROFILE:-0}" = 1 ]; then
@@ -78,7 +83,9 @@ if [ -f "$kit/native-integration.json" ]; then
     # include this owner; a missing owner makes its new operations fail closed.
     if [ -f "$kit/runtime/sr_marshal_gl.c" ]; then
         object=$output/objects/runtime/sr_marshal_gl.o
-        sr_compile -std=c11 -fno-builtin -pthread -c "$kit/runtime/sr_marshal_gl.c" -o "$object"
+        sr_compile -std=c11 -fno-builtin -pthread \
+            "-DSR_GL_HIDDEN_EXTENSIONS=\"$sr_gl_hidden_extensions\"" \
+            -c "$kit/runtime/sr_marshal_gl.c" -o "$object"
         set -- "$@" "$object"
     fi
     object=$output/objects/runtime/sr_opensl_thunks.o
@@ -201,9 +208,6 @@ sr_link_owner() {
         -o "$output/libraries/$name"
 }
 
-# Generated locally from a validated profile. It contains data-only calls to
-# sr_link_owner in dependency order; no product names live in this runner.
-. "$product_config"
 sr_build_product
 
 {

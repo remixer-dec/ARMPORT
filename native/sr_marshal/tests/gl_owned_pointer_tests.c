@@ -30,7 +30,7 @@ struct object {
     int32_t size, phase;
     int exists;
 };
-struct group { struct object objects[8]; };
+struct group { struct object objects[8]; uint32_t markers[4]; };
 struct context { struct group *group; uint32_t array, element, extra; };
 static struct group groups[32];
 static struct context native_contexts[64];
@@ -138,7 +138,23 @@ void glDeleteBuffers(int32_t count,const uint32_t *names) {
         if(current->element==names[i])current->element=0;
     }
 }
-unsigned char glIsBuffer(uint32_t name) { assert(name<8);return current->group->objects[name].exists; }
+/* The bridge may bind only its own reserved names, and must restore the binding. */
+static uint32_t bound_marker, binds;
+static int refuse_markers;
+void glBindBuffer(uint32_t target,uint32_t name) {
+    assert(target==ARRAY && current); ++binds;
+    if(name<8){current->array=name;bound_marker=0;return;}
+    assert(name>=0x7ff00000u && name<0x7fffffffu && !bound_marker); bound_marker=name;
+    if(refuse_markers)return;
+    for(unsigned i=0;i<4;++i)if(!current->group->markers[i]){current->group->markers[i]=name;return;}
+    assert(0);
+}
+unsigned char glIsBuffer(uint32_t name) {
+    assert(!bound_marker);
+    if(name<8)return current->group->objects[name].exists;
+    for(unsigned i=0;i<4;++i)if(current->group->markers[i]==name)return 1;
+    return 0;
+}
 void *eglCreateContext(void *d,void *config,void *share,const int32_t *attributes) {
     (void)config; assert(d==display && !attributes && next_context<64);
     struct context *c=&native_contexts[next_context++];
@@ -409,16 +425,68 @@ static void fallback_and_frontend(void) {
     current=NULL;frontend(SR_GL_CONTEXT_CURRENT,91,0,0,0);
     extensions="GL_OES_mapbuffer GL_EXT_map_buffer_range";
 }
+/* Contexts from the game's own Java code: no EGL call reports them. */
+static void upload(uint32_t bytes) {
+    seed(1,0);current->array=1;
+    call(sr_marshal_hostcall_glBufferData,ARRAY,bytes,0,0x88e4);
+    assert(!frame.status && current->array==1 && bound(ARRAY)->size==(int32_t)bytes);
+}
+static void *adopting_worker(void *raw) {
+    struct thread_input *input=raw;
+    current=&native_contexts[input->context];current->array=1;
+    window[input->guest+5]=0x5b;unmap(ARRAY,input->guest);return NULL;
+}
+static void unreported_contexts(void) {
+    extensions="GL_OES_mapbuffer"; /* mapping needs the tracked upload copy */
+    struct context *first=eglCreateContext(display,NULL,NULL,NULL);
+    struct context *peer=eglCreateContext(display,NULL,first,NULL);
+    struct context *other=eglCreateContext(display,NULL,NULL,NULL);
+    current=first;error=0x501;upload(32);assert(error==0x501);
+    unsigned once=binds;upload(32);assert(binds==once);
+    uint32_t guest=map(ARRAY);window[guest+2]=0x31;unmap(ARRAY,guest);assert(bound(ARRAY)->data[2]==0x31);
+    /* An unrelated context has its own object 1. */
+    guest=map(ARRAY);current=other;upload(16);
+    uint32_t second=map(ARRAY);assert(second!=guest && sr_rt_window_readable(guest,1));
+    unmap(ARRAY,second);assert(sr_rt_window_readable(guest,1));
+    /* A sharing context on another thread sees the same mapping. */
+    struct thread_input input={(uint32_t)(peer-native_contexts),guest};pthread_t worker;
+    assert(!pthread_create(&worker,NULL,adopting_worker,&input));assert(!pthread_join(worker,NULL));
+    current=first;assert(bound(ARRAY)->data[5]==0x5b && !sr_rt_window_readable(guest,1));
+    /* Pause and resume: the driver returns a new context at the same address. */
+    guest=map(ARRAY);first->group=&groups[next_group++];first->array=0;
+    upload(32);assert(!sr_rt_window_readable(guest,1));
+    seed(1,32);first->group=&groups[next_group++];first->array=1;seed(1,32);
+    call(sr_marshal_hostcall_glMapBufferOES,ARRAY,WRITE_ONLY,0,0);
+    assert(frame.status==SR_TRAP_IMPORT_UNIMPLEMENTED); /* old contents are not reused */
+    /* A reported context may share with an unreported parent. */
+    upload(32);guest=map(ARRAY);
+    struct context *child=eglCreateContext(display,NULL,first,NULL);
+    assert(!sr_rt_gl_context_event(SR_GL_CONTEXT_CREATE,display,child,first));
+    current=child;current->array=1;unmap(ARRAY,guest);
+    current=eglCreateContext(display,NULL,NULL,NULL);
+    struct context *late=eglCreateContext(display,NULL,current,NULL);
+    assert(!sr_rt_gl_context_event(SR_GL_CONTEXT_CREATE,display,late,current));
+    upload(32);guest=map(ARRAY);current=late;current->array=1;unmap(ARRAY,guest);
+    /* Without a marker nothing proves the contents, but uploads still work. */
+    current=eglCreateContext(display,NULL,NULL,NULL);refuse_markers=1;upload(32);refuse_markers=0;
+    call(sr_marshal_hostcall_glMapBufferOES,ARRAY,WRITE_ONLY,0,0);
+    assert(frame.status==SR_TRAP_IMPORT_UNIMPLEMENTED);
+    extensions="GL_OES_mapbuffer GL_EXT_map_buffer_range";guest=map(ARRAY);unmap(ARRAY,guest);
+    assert(!sr_rt_gl_context_event(SR_GL_CONTEXT_TERMINATE,display,NULL,NULL));
+    current=NULL;assert(!sr_rt_gl_context_event(SR_GL_CONTEXT_CURRENT,display,NULL,NULL));
+    /* A frontend that reports its contexts must not skip one. */
+    frontend(SR_GL_CONTEXT_CREATE,71,501,0,0);
+    current=eglCreateContext(display,NULL,NULL,NULL);current->array=1;seed(1,8);
+    call(sr_marshal_hostcall_glBufferData,ARRAY,8,0,0x88e4);assert(frame.status==SR_TRAP_IMPORT_UNIMPLEMENTED);
+    frontend(SR_GL_CONTEXT_DESTROY,71,501,0,0);current=NULL;
+}
 int main(void) {
     /* Frontend creation can precede SR window initialization. */
     frontend(SR_GL_CONTEXT_CREATE,9,9,0,0);frontend(SR_GL_CONTEXT_DESTROY,9,9,0,0);
     assert(!sr_window_reserve());window=sr_rt_window_base();assert(window);
     assert(!sr_rt_window_commit(scratch,scratch+SR_WINDOW_GRANULE,SR_PROT_READ_WRITE));
     sr_marshal_handles_reset();
-    /* External host contexts require explicit lifecycle registration. */
     current=eglCreateContext(display,NULL,NULL,NULL);current->array=1;seed(1,8);
-    call(sr_marshal_hostcall_glMapBufferOES,ARRAY,WRITE_ONLY,0,0);
-    assert(frame.status==SR_TRAP_IMPORT_UNIMPLEMENTED);
     assert(sr_rt_gl_context_event(99,display,current,NULL)==SR_TRAP_IMPORT_UNIMPLEMENTED);
     assert(!sr_rt_gl_context_event(SR_GL_CONTEXT_CREATE,display,current,NULL));
     uint32_t host_guest=map(ARRAY);unmap(ARRAY,host_guest);
@@ -434,6 +502,11 @@ int main(void) {
     renderer="PowerVR provider";
     uint32_t power=call(sr_marshal_hostcall_glGetString,0x1f01,0,0,0);
     assert(power!=render && !strcmp((char *)window+render,"Mali provider"));
+    const char *usual=extensions;
+    extensions="GL_HIDDEN_a GL_HIDDEN_ab GL_HIDDEN_b GL_OES_mapbuffer GL_HIDDEN_a";
+    uint32_t visible=call(sr_marshal_hostcall_glGetString,0x1f03,0,0,0);
+    assert(!strcmp((char *)window+visible,"GL_HIDDEN_ab GL_OES_mapbuffer "));
+    extensions=usual;
     assert(!call(sr_marshal_hostcall_glGetString,0xbad,0,0,0) && !frame.status && error==0x500);
     struct sr_host_import_scope scope={.symbol="glGetString",.target=(void *)hooked_string};
     sr_hle_import_enter(&scope);frame=(struct sr_marshal_frame){.window=window,.core={0x1f01}};
@@ -541,6 +614,7 @@ int main(void) {
     call(sr_marshal_hostcall_glMapBufferOES,ARRAY,WRITE_ONLY,0,0);assert(frame.status==SR_TRAP_IMPORT_UNIMPLEMENTED);
     assert(!call(sr_marshal_hostcall_glGetString,0x1f01,0,0,0) && !frame.status);
     fallback_and_frontend();
+    unreported_contexts();
     printf("category=GL_OWNED_POINTERS cases=%u snapshots=%u native_maps=%u native_unmaps=%u decision=PASS\n",cases,snapshots,writes,unmaps);
     return 0;
 }

@@ -282,7 +282,7 @@ static void wide_precision_boundary(void) {
 }
 
 int sr_test_extra_contracts(uint8_t *window, size_t bytes, struct sr_thread_context *ctx) {
-    assert(bytes == 2U*1024U*1024U); memory = window; context = ctx;
+    assert(bytes >= 2U*1024U*1024U); memory = window; context = ctx;
     assert(setlocale(LC_ALL, "C.UTF-8")); alarm(55);
     rejected_cases(); format_cases(); large_argument_case(); importer_cases(); error_case(); wide_precision_boundary();
     alarm(0);

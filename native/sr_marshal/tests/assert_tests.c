@@ -179,7 +179,7 @@ static void test_importers(void) {
     printf("ASSERT_IMPORTS decision=PASS importers=2 slots=2 nested_hooks=PASS restore=PASS null_fallback=PASS\n");
 }
 int sr_test_extra_contracts(uint8_t *window,size_t bytes,struct sr_thread_context *ctx) {
-    assert(bytes==2U*1024U*1024U);memory=window;context=ctx;alarm(30);
+    assert(bytes>=2U*1024U*1024U);memory=window;context=ctx;alarm(30);
     test_source_and_fatal_routes();test_validation_and_returning_hooks(bytes);test_importers();alarm(0);
     printf("ASSERT_LIBC decision=PASS cases=%u source_controls=%u fatal_routes=%u validation=PASS snapshots=PASS signed_line=PASS errno=PASS\n",cases,source_controls,fatal_routes);
     return 0;

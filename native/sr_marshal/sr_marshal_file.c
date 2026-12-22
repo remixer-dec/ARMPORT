@@ -15,6 +15,7 @@
 #include <stdio_ext.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define FILE_READ 4U
 #define FILE_WRITE 8U
@@ -211,10 +212,205 @@ done:
     return result;
 }
 
+/* Guest-owned streams: android-4.1.1_r1 __sFILE followed by its __sfileext. */
+#define FILE_LINE_BUFFERED 1U
+#define FILE_UNBUFFERED 2U
+#define FILE_OWNS_BUFFER 0x80U
+#define FILE_PLAIN_BUFFER 0x800U
+#define FILE_OFFSET_KNOWN 0x1000U
+#define FILE_DEFAULT_BUFFER 1024U
+#define FILE_EXTENSION_BYTES 28U
+enum {
+    AT_P = 0, AT_R = 4, AT_W = 8, AT_FLAGS = 12, AT_DESCRIPTOR = 14, AT_BUFFER = 16,
+    AT_BUFFER_SIZE = 20, AT_LINE_SIZE = 24, AT_COOKIE = 28, AT_CALLBACKS = 32,
+    AT_EXTENSION = 48, AT_UR = 60, AT_UNGET = 64, AT_ONE_BYTE = 67
+};
+
+static _Atomic uint32_t guest_stdio;
+struct guest_stream { uint32_t guest; struct guest_stream *next; };
+static struct guest_stream *guest_streams;
+
+static uint32_t get32(const uint8_t *at) { uint32_t v; memcpy(&v, at, 4); return v; }
+static void put32(uint8_t *at, uint32_t v) { memcpy(at, &v, 4); }
+static uint16_t get16(const uint8_t *at) { uint16_t v; memcpy(&v, at, 2); return v; }
+static void put16(uint8_t *at, uint16_t v) { memcpy(at, &v, 2); }
+
+int sr_rt_marshal_file_adopt_stdio(uint32_t guest_sf) {
+    if (guest_sf == 0 || (guest_sf & 3U) != 0) return EINVAL;
+    uint32_t previous = 0;
+    return atomic_compare_exchange_strong(&guest_stdio, &previous, guest_sf) ||
+        previous == guest_sf ? 0 : EEXIST;
+}
+
+int sr_marshal_file_guest_owned(struct sr_marshal_frame *frame, uint32_t guest) {
+    return atomic_load(&guest_stdio) != 0 && guest != 0 && (guest & 3U) == 0 &&
+        (guest & UINT32_C(0xff000000)) != SR_MARSHAL_HANDLE_MAGIC &&
+        frame != NULL && frame->window != NULL &&
+        sr_rt_window_readable(guest, SR_MARSHAL_FILE_BYTES) &&
+        sr_rt_window_writable(guest, SR_MARSHAL_FILE_BYTES);
+}
+
+/* Like bionic's __sfp: a stream whose flags the guest's fclose cleared is
+   free again. Caller holds file_lock. */
+static uint32_t claim_stream(struct sr_marshal_frame *frame) {
+    for (struct guest_stream *s = guest_streams; s != NULL; s = s->next)
+        if (get16(frame->window + s->guest + AT_FLAGS) == 0) return s->guest;
+    struct guest_stream *s = malloc(sizeof(*s));
+    uint32_t guest = s ? sr_rt_heap_malloc(SR_MARSHAL_FILE_BYTES + FILE_EXTENSION_BYTES) : 0;
+    if (guest == 0 || !sr_rt_window_writable(guest, SR_MARSHAL_FILE_BYTES + FILE_EXTENSION_BYTES)) {
+        if (guest) sr_rt_heap_free(guest);
+        free(s); errno = ENOMEM; return 0;
+    }
+    *s = (struct guest_stream){guest, guest_streams};
+    guest_streams = s;
+    return guest;
+}
+
+/* Hand the opened file to the guest and drop the native FILE, so a guest
+   close(fd) never closes a descriptor a native stream still owns. */
+static uint32_t create_guest_stream(struct sr_marshal_frame *frame, FILE *host, uint32_t table) {
+    int readable = __freadable(host), writable = __fwritable(host), source = fileno(host);
+    int mode = source < 0 ? -1 : fcntl(source, F_GETFL);
+    int inherited = source < 0 ? -1 : fcntl(source, F_GETFD);
+    int fd = mode < 0 || inherited < 0 ? -1 :
+        fcntl(source, inherited & FD_CLOEXEC ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
+    int saved = errno;
+    fclose(host);
+    errno = saved;
+    if (fd < 0) return 0;
+    uint32_t guest = 0;
+    if (fd > INT16_MAX) errno = EMFILE;
+    else if (frame == NULL || frame->window == NULL ||
+             !sr_rt_window_readable(table, SR_MARSHAL_FILE_BYTES)) reject(frame, SR_TRAP_WINDOW_RANGE);
+    else guest = claim_stream(frame);
+    if (guest == 0) { saved = errno; close(fd); errno = saved; return 0; }
+    uint16_t flags = readable && writable ? FILE_READ_WRITE : readable ? FILE_READ : FILE_WRITE;
+    if (mode & O_APPEND) { flags |= FILE_APPEND; (void)lseek(fd, 0, SEEK_END); }
+    uint8_t *at = frame->window + guest;
+    memset(at, 0, SR_MARSHAL_FILE_BYTES + FILE_EXTENSION_BYTES);
+    put16(at + AT_FLAGS, flags);
+    put16(at + AT_DESCRIPTOR, (uint16_t)fd);
+    put32(at + AT_COOKIE, guest);
+    memcpy(at + AT_CALLBACKS, frame->window + table + AT_CALLBACKS, 16);
+    put32(at + AT_EXTENSION, guest + SR_MARSHAL_FILE_BYTES);
+    errno = saved;
+    return guest;
+}
+
+static int write_all(int fd, const uint8_t *bytes, uint32_t count) {
+    while (count != 0) {
+        ssize_t done = write(fd, bytes, count);
+        if (done < 0 && errno == EINTR) continue;
+        if (done <= 0) return -1;
+        bytes += done; count -= (uint32_t)done;
+    }
+    return 0;
+}
+
+/* Move the descriptor to the stream's logical position: write out pending
+   output and give back input the guest buffered but has not consumed. */
+static int settle(struct sr_marshal_frame *frame, uint32_t guest) {
+    uint8_t *at = frame->window + guest;
+    uint16_t flags = get16(at + AT_FLAGS);
+    int fd = (int16_t)get16(at + AT_DESCRIPTOR);
+    uint32_t base = get32(at + AT_BUFFER), next = get32(at + AT_P), extension = get32(at + AT_EXTENSION);
+    int status = 0;
+    if ((flags & FILE_WRITE) && base != 0 && next > base) {
+        if (!sr_rt_window_readable(base, next - base)) { reject(frame, SR_TRAP_WINDOW_RANGE); return -1; }
+        status = write_all(fd, frame->window + base, next - base);
+        if (status != 0) flags |= FILE_ERROR;
+    }
+    if (flags & FILE_READ) {
+        int64_t unread = (int32_t)get32(at + AT_R);
+        if (extension != 0) {
+            if (!sr_rt_window_writable(extension, 8)) { reject(frame, SR_TRAP_WINDOW_RANGE); return -1; }
+            uint32_t pushed = get32(frame->window + extension);
+            if (pushed != 0) {
+                unread += (int32_t)get32(at + AT_UR);
+                if (pushed != guest + AT_UNGET) sr_rt_heap_free(pushed);
+                put32(frame->window + extension, 0);
+            }
+        }
+        if (unread > 0 && lseek(fd, -unread, SEEK_CUR) < 0) {
+            /* A pipe cannot take its buffered input back. */
+            reject(frame, SR_TRAP_IMPORT_UNIMPLEMENTED); return -1;
+        }
+    }
+    put32(at + AT_P, base); put32(at + AT_R, 0); put32(at + AT_UR, 0);
+    put32(at + AT_W, (flags & FILE_WRITE) && !(flags & (FILE_LINE_BUFFERED | FILE_UNBUFFERED)) ?
+        get32(at + AT_BUFFER_SIZE) : 0);
+    if (flags & FILE_READ_WRITE) {
+        /* Neither direction is active; the guest's next access selects one. */
+        flags &= ~(FILE_READ | FILE_WRITE);
+        put32(at + AT_W, 0); put32(at + AT_LINE_SIZE, 0);
+    }
+    put16(at + AT_FLAGS, flags & ~FILE_OFFSET_KNOWN);
+    return status;
+}
+
+void *sr_marshal_file_lend(struct sr_marshal_frame *frame, uint32_t guest) {
+    uint16_t flags = get16(frame->window + guest + AT_FLAGS);
+    if (flags == 0) { errno = EBADF; return NULL; }
+    if (settle(frame, guest) != 0) return NULL;
+    int fd = fcntl((int16_t)get16(frame->window + guest + AT_DESCRIPTOR), F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return NULL;
+    const char *mode = flags & FILE_READ_WRITE ? (flags & FILE_APPEND ? "a+" : "r+") :
+        flags & FILE_READ ? "r" : flags & FILE_APPEND ? "a" : "w";
+    FILE *host = fdopen(fd, mode);
+    if (host == NULL) { int saved = errno; close(fd); errno = saved; }
+    return host;
+}
+
+int sr_marshal_file_return(struct sr_marshal_frame *frame, uint32_t guest, void *host) {
+    uint8_t *at = frame->window + guest;
+    uint16_t set = 0;
+    int descriptor = (int16_t)get16(at + AT_DESCRIPTOR), status = 0, saved = errno;
+    if (__fwritable(host) && fflush(host) != 0) { status = -1; saved = errno; }
+    if (ferror(host)) set |= FILE_ERROR;
+    if (feof(host)) set |= FILE_EOF;
+    off_t position = ftello(host);
+    if (fclose(host) != 0 && status == 0) { status = -1; saved = errno; }
+    if (status != 0) set |= FILE_ERROR;
+    if (position >= 0) (void)lseek(descriptor, position, SEEK_SET);
+    if (sr_rt_window_writable(guest, SR_MARSHAL_FILE_BYTES))
+        put16(at + AT_FLAGS, (uint16_t)((get16(at + AT_FLAGS) & ~FILE_EOF) | set));
+    else reject(frame, SR_TRAP_WINDOW_RANGE);
+    errno = saved;
+    return status;
+}
+
+int sr_marshal_file_guest_setvbuf(struct sr_marshal_frame *frame, uint32_t guest,
+                                  uint32_t buffer, int mode, uint32_t size) {
+    uint8_t *at = frame->window + guest;
+    if ((mode != _IOFBF && mode != _IOLBF && mode != _IONBF) ||
+        (mode != _IONBF && size > INT32_MAX)) return -1;
+    if (get16(at + AT_FLAGS) == 0) { errno = EBADF; return -1; }
+    int status = settle(frame, guest);
+    if (frame->status) return -1;
+    uint16_t flags = get16(at + AT_FLAGS);
+    if (flags & FILE_OWNS_BUFFER) sr_rt_heap_free(get32(at + AT_BUFFER));
+    flags &= ~(FILE_LINE_BUFFERED | FILE_UNBUFFERED | FILE_OWNS_BUFFER | FILE_EOF);
+    flags |= FILE_PLAIN_BUFFER;
+    if (mode != _IONBF && (buffer == 0 || size == 0)) {
+        if (size == 0) size = FILE_DEFAULT_BUFFER;
+        buffer = sr_rt_heap_malloc(size);
+        if (buffer != 0) flags |= FILE_OWNS_BUFFER;
+        else { status = -1; mode = _IONBF; }
+    }
+    if (mode == _IONBF) { flags |= FILE_UNBUFFERED; buffer = guest + AT_ONE_BYTE; size = 1; }
+    if (mode == _IOLBF) flags |= FILE_LINE_BUFFERED;
+    put32(at + AT_P, buffer); put32(at + AT_BUFFER, buffer); put32(at + AT_BUFFER_SIZE, size);
+    put32(at + AT_LINE_SIZE, mode == _IOLBF && (flags & FILE_WRITE) ? 0U - size : 0);
+    put32(at + AT_W, mode == _IOFBF && (flags & FILE_WRITE) ? size : 0);
+    put16(at + AT_FLAGS, flags);
+    return status;
+}
+
 uint32_t sr_rt_marshal_file_create(struct sr_marshal_frame *frame, void *host) {
     if (host == NULL) return 0;
+    const uint32_t table = atomic_load(&guest_stdio);
     pthread_mutex_lock(&file_lock);
-    uint32_t guest = create(frame, host, 1);
+    uint32_t guest = table ? create_guest_stream(frame, host, table) : create(frame, host, 1);
     pthread_mutex_unlock(&file_lock);
     return guest;
 }

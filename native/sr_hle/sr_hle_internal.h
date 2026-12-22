@@ -8,7 +8,8 @@
 #include <stdint.h>
 
 #define SR_HLE_HIDDEN __attribute__((visibility("hidden")))
-#define SR_HLE_STRING_LIMIT (UINT32_C(1) << 20)
+/* Text is bounded by the mapped window; this is libc's own INT_MAX limit. */
+#define SR_HLE_STRING_LIMIT UINT32_C(0x7fffffff)
 
 /* Current runtime owners publish their permission bitmaps. Standalone older
  * consumers retain the canonical functions. No validity is cached across a

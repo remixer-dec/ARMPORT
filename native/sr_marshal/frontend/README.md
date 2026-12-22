@@ -54,7 +54,7 @@ can establish new contents. GPU/copy-capable sharing contexts permanently
 disable CPU shadows for that share group; readable-range snapshots remain
 available when advertised. There are no GPU vendor-name rules.
 
-This adapter is source infrastructure. DMTest's recovered Java startup must
-still adopt the acquisition hook and complete its source-bound JNI/startup
-contract before an official APK build. Retained DEX is not a replacement for
-compiling these current sources. No APK or device validation is implied.
+The adapter is optional. Without it, the runtime adopts contexts when it first
+sees them (see `docs/sr-gl-portability.md`), so an original DEX works unchanged.
+Use the adapter when you rebuild the frontend: it reports sharing and
+destruction directly. No APK or device validation is implied.

@@ -30,6 +30,9 @@ def main():
                                      fast_validation=a.fast_validation,
                                      configuration=a.configuration,
                                      jni_surface=a.jni_surface)
+        for image, numbers in r.get("unsupported_syscalls", {}).items():
+            print("%s makes system calls the runtime stops on: %s" % (image, ", ".join(
+                f"{number} ({names[0]}{', ...' if len(names) > 1 else ''})" for number, names in numbers.items())))
         print("sr-native-product decision=%s marshal_slots=%d reverse_exports=%d jni_slots=%d "
               "jni_natives=%d translated_objects=PRESERVED execution=NOT_RUN" %
               (r["decision"], r["marshal_slots"], r["reverse_exports"], r["jni_slots"], r["jni_natives"]))

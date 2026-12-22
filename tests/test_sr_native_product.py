@@ -213,6 +213,19 @@ class SrNativeProductTests(unittest.TestCase):
         with self.assertRaises(InputError):
             render_product_version_script(profile, name, native_exports=["invalid; *"])
 
+    def test_m0_controls_are_exported_only_for_the_host_load_check(self):
+        profile = dict(load_product_profile(), mod_support=False)
+        # A library nobody links against exports no translated entries without mods.
+        name = next(item["name"] for item in profile["libraries"]
+                    if not any(item["name"] in other["dependencies"] for other in profile["libraries"]))
+        self.assertNotIn("sr_c5_m0_*", render_product_version_script(profile, name))
+        checked = render_product_version_script(profile, name, m0_controls=True)
+        self.assertEqual(checked.count("sr_c5_m0_*;"), 1)
+        self.assertNotIn("sr_f_*", checked)
+        moddable = load_product_profile()
+        self.assertEqual(render_product_version_script(moddable, name, m0_controls=True),
+                         render_product_version_script(moddable, name))
+
     def test_full_boundary_composition_preserves_translated_code_and_old_identity(self):
         if not BASE.is_dir() or not APK.is_file():
             self.skipTest("accepted native product fixture unavailable")

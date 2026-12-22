@@ -305,6 +305,7 @@ int sr_rt_register(const struct sr_runtime_tables *tables) {
         sr_state.initial_fpscr = SR_INITIAL_FPSCR;
         result = sr_window_reserve();
         if (result == 0) result = sr_window_install_eh_boundary();
+        if (result == 0) result = sr_window_install_kuser_page();
         if (result == 0) result = sr_heap_initialize();
         if (result == 0) result = sr_thread_initialize();
         if (result == 0) result = sr_dispatch_initialize();

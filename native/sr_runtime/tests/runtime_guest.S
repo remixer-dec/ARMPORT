@@ -425,6 +425,113 @@ runtime_guest_import_native_end:
 runtime_guest_import_landing_end:
     .size runtime_guest_import_landing, .-runtime_guest_import_landing
 
+/* r0 = record {r0-r3, target, tail, out r0-r3, out NZCV, changed}. Calls the
+   target, or tail-jumps to it from a nested frame, with every other guest
+   register and flag set to a known value; changed collects differences in
+   r4-r12, sp, lr and d0/d1. */
+    SR_BEGIN runtime_guest_kuser_caller
+    str x27, [x29, #24]
+    mov w20, w0
+    add x11, x28, w0, uxtw
+    ldp w16, w12, [x11, #16]
+    ldp w2, w3, [x11, #8]
+    ldp w0, w1, [x11]
+    mov w19, #0x104
+    mov w21, #0x106
+    mov w22, #0x107
+    mov w23, #0x108
+    mov w24, #0x109
+    mov w25, #0x10a
+    mov w26, #0x10b
+    mov w9, #0x10c
+    movi v0.16b, #0x5a
+    SR_MOV32 w10, 0x10015a20
+    mov w11, #0x50000000
+    msr nzcv, x11
+    cbnz w12, 1f
+    bl sr_dispatch_call
+    b 2f
+1:
+    bl 3f
+2:
+    mrs x14, nzcv
+    add x11, x28, w20, uxtw
+    stp w0, w1, [x11, #24]
+    stp w2, w3, [x11, #32]
+    lsr w14, w14, #28
+    str w14, [x11, #40]
+    eor w12, w19, #0x100
+    eor w12, w12, #4
+    mov w13, #0x106
+    eor w13, w13, w21
+    orr w12, w12, w13
+    mov w13, #0x107
+    eor w13, w13, w22
+    orr w12, w12, w13
+    mov w13, #0x108
+    eor w13, w13, w23
+    orr w12, w12, w13
+    mov w13, #0x109
+    eor w13, w13, w24
+    orr w12, w12, w13
+    mov w13, #0x10a
+    eor w13, w13, w25
+    orr w12, w12, w13
+    mov w13, #0x10b
+    eor w13, w13, w26
+    orr w12, w12, w13
+    mov w13, #0x10c
+    eor w13, w13, w9
+    orr w12, w12, w13
+    ldr w13, [x29, #24]
+    eor w13, w13, w27
+    orr w12, w12, w13
+    SR_MOV32 w13, 0x10015a20
+    eor w13, w13, w10
+    orr w12, w12, w13
+    movi v1.16b, #0x5a
+    eor v1.16b, v1.16b, v0.16b
+    umaxv b1, v1.16b
+    umov w13, v1.b[0]
+    orr w12, w12, w13
+    str w12, [x11, #44]
+    SR_RETURN 0x10015a20
+3:
+    b sr_dispatch_jump
+runtime_guest_kuser_caller_end:
+    .size runtime_guest_kuser_caller, .-runtime_guest_kuser_caller
+
+/* r0 = cell, r1 = rounds, r2 = target; adds 1 to the 32-bit cell per round
+   through cmpxchg, or through an exclusive pair as translated LDREX/STREX
+   uses when the target is 0. */
+    SR_BEGIN runtime_guest_kuser_counter
+    mov w19, w0
+    mov w20, w1
+    mov w21, w2
+1:
+    cbz w21, 2f
+    ldr w0, [x28, w19, uxtw]
+    add w1, w0, #1
+    mov w2, w19
+    mov w16, w21
+    SR_MOV32 w10, 0x10015b20
+    bl sr_dispatch_call
+    b.cc 1b
+    b 3f
+2:
+    add x12, x28, w19, uxtw
+4:
+    ldaxr w11, [x12]
+    add w11, w11, #1
+    stlxr w13, w11, [x12]
+    cbnz w13, 4b
+3:
+    subs w20, w20, #1
+    b.ne 1b
+    SR_RETURN 0x10015b20
+runtime_guest_kuser_counter_end:
+    .size runtime_guest_kuser_counter, .-runtime_guest_kuser_counter
+
     .global runtime_guest_text_end
     .hidden runtime_guest_text_end
 runtime_guest_text_end:

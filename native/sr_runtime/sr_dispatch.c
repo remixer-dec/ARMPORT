@@ -32,6 +32,23 @@ static const struct sr_dispatch_cache_record *sr_hostcall_find(uint32_t target) 
     return NULL;
 }
 
+/* The kernel user helpers have fixed addresses in every process and are ARM
+   code: a target with the Thumb bit is not one. */
+static const struct sr_dispatch_cache_record sr_kuser_helpers[] = {
+    {.guest = SR_KUSER_CMPXCHG64, .host = (uintptr_t)sr_kuser_cmpxchg64},
+    {.guest = SR_KUSER_MEMORY_BARRIER, .host = (uintptr_t)sr_kuser_memory_barrier},
+    {.guest = SR_KUSER_CMPXCHG, .host = (uintptr_t)sr_kuser_cmpxchg},
+    {.guest = SR_KUSER_GET_TLS, .host = (uintptr_t)sr_kuser_get_tls},
+};
+
+/* Targets the runtime itself provides, outside every library's tables. */
+static const struct sr_dispatch_cache_record *sr_runtime_target_find(uint32_t target) {
+    if (target < SR_KUSER_PAGE) return sr_hostcall_find(target);
+    for (unsigned i = 0; i < sizeof(sr_kuser_helpers) / sizeof(sr_kuser_helpers[0]); ++i)
+        if (sr_kuser_helpers[i].guest == target) return &sr_kuser_helpers[i];
+    return NULL;
+}
+
 uint32_t sr_rt_register_hostcall(void (*adapter)(void)) {
     if (adapter == NULL || !atomic_load_explicit(&sr_state.initialized, memory_order_acquire))
         return 0;
@@ -241,7 +258,7 @@ uint64_t sr_dispatch_resolve(uint32_t target, uint64_t kind,
                              struct sr_guest_spill *spill) {
     struct sr_guest_snapshot snapshot;
     const struct sr_runtime_tables *tables = NULL;
-    const struct sr_dispatch_cache_record *adapter = sr_hostcall_find(target);
+    const struct sr_dispatch_cache_record *adapter = sr_runtime_target_find(target);
     if (adapter != NULL && kind <= 1) {
         atomic_store_explicit(&sr_dispatch_cache[sr_dispatch_cache_index(target)],
                               (uintptr_t)adapter, memory_order_release);
@@ -282,7 +299,7 @@ uint64_t sr_dispatch_resolve(uint32_t target, uint64_t kind,
 }
 
 void *sr_guest_to_host(uint32_t guest_address) {
-    const struct sr_dispatch_cache_record *adapter = sr_hostcall_find(guest_address);
+    const struct sr_dispatch_cache_record *adapter = sr_runtime_target_find(guest_address);
     if (adapter != NULL) return (void *)adapter->host;
     const struct sr_runtime_tables *tables = NULL;
     const struct sr_dispatch_entry *entry = sr_dispatch_find(guest_address & ~1U, &tables);

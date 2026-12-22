@@ -1786,8 +1786,11 @@ def build_linux_flavor(link_kit: Path, output: Path) -> dict[str, Any]:
         safe = safe_library_name(library_name)
         tag = records[library_name]["tag"]
         directory = link_kit / "libraries" / safe
-        version_script = directory / "exports.map"
-        if not version_script.is_file():
+        if (directory / "exports.map").is_file():
+            version_script = generated / f"{safe}-exports.map"
+            version_script.write_text(
+                render_product_version_script(product, library_name, m0_controls=True), encoding="utf-8")
+        else:
             version_script = link_kit / records[library_name]["legacy_version_script"]
         command = [
             compiler, "-shared", "-Wl,--no-undefined", "-Wl,-z,relro", "-Wl,-z,now",

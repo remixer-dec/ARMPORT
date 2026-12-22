@@ -39,6 +39,11 @@ if [ -e "$output" ]; then
 fi
 command -v "$cc" >/dev/null || { echo "SR_LINUX_TOOLCHAIN_MISSING: $cc" >&2; exit 2; }
 
+# Generated from the validated profile (render_linux_product_config): data-only
+# sr_link_owner calls in dependency order with Linux host libraries.
+sr_gl_hidden_extensions=
+. "$product_config"
+
 mkdir -p "$output/objects/runtime" "$output/objects/platform" "$output/libraries"
 flags="-D_GNU_SOURCE -march=armv8-a -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror"
 sr_compile() {
@@ -56,7 +61,8 @@ for source in sr_log.c sr_live.c sr_window.c sr_heap.c sr_thread.c sr_dispatch.c
               sr_marshal_activity.c sr_marshal_bridge.c sr_marshal_handle.c sr_marshal_jni.c \
               sr_marshal_wide.c sr_marshal_file.c sr_export_bridge.c sr_marshal_gl.c; do
     object=$output/objects/runtime/${source%.c}.o
-    sr_compile_c -c "$kit/runtime/$source" -o "$object"
+    sr_compile_c "-DSR_GL_HIDDEN_EXTENSIONS=\"$sr_gl_hidden_extensions\"" \
+        -c "$kit/runtime/$source" -o "$object"
     set -- "$@" "$object"
 done
 sr_compile -c "$kit/runtime/sr_opensl.S" -o "$output/objects/runtime/sr_opensl_thunks.o"
@@ -77,7 +83,7 @@ sr_compile -c "$kit/runtime/sr_stubs.S" -o "$output/objects/sr_stubs.o"
 sr_compile_c -c "$kit/runtime/sr_library_ctor.c" -o "$output/objects/sr_library_ctor.o"
 sr_compile -c "$kit/runtime/sr_lookup_forwarders.S" -o "$output/objects/sr_lookup_forwarders.o"
 sr_compile_c -c "$kit/shared/sr_thunk_support.c" -o "$output/objects/sr_thunk_support.o"
-sr_compile_c -c "$kit/shared/sr_boundary_data.c" -o "$output/objects/sr_boundary_data.o"
+sr_compile_c -DSR_LINUX_PRODUCT -c "$kit/shared/sr_boundary_data.c" -o "$output/objects/sr_boundary_data.o"
 
 wraps=$(grep -v '^#' "$platform/egl-wraps.txt")
 platform_exports=$(grep -v '^#' "$platform/exports.txt")
@@ -159,9 +165,6 @@ sr_link_owner() {
     printf '%s\n' "$name" >> "$output/libraries/load-order.txt"
 }
 
-# Generated from the validated profile (render_linux_product_config): data-only
-# sr_link_owner calls in dependency order with Linux host libraries.
-. "$product_config"
 sr_build_product
 
 # The game executable needs SDL2 headers and libraries (the TrimUI SDK and the

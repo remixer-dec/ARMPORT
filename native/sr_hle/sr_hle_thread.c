@@ -1128,7 +1128,9 @@ static void guest_signal_dispatch(uint32_t target, int signal_number,
                                      info != NULL ? info->si_code : 0};
                 memcpy(bytes, header, sizeof(header));
                 if (info != NULL && info->si_addr != NULL) {
-                    uint32_t fault = sr_rt_host_to_guest(info->si_addr);
+                    const uint8_t *address = info->si_addr, *window = sr_rt_window_base();
+                    uint32_t fault = address >= window && (uint64_t)(address - window) < (UINT64_C(1) << 32) ?
+                        (uint32_t)(address - window) : sr_rt_host_to_guest(address);
                     memcpy(bytes + 12, &fault, sizeof(fault));
                 }
             } else guest_info = 0;
@@ -1167,6 +1169,19 @@ static void guest_signal_dispatch(uint32_t target, int signal_number,
 static void guest_signal_handler(int signal_number, siginfo_t *info, void *opaque) {
     uint32_t target = signal_number >= 0 && signal_number < SR_SIGNAL_LIMIT ?
         atomic_load_explicit(&guest_handlers[signal_number], memory_order_relaxed) : 0;
+    if (signal_number == SIGSEGV || signal_number == SIGBUS || signal_number == SIGILL ||
+        signal_number == SIGFPE) {
+        /* The game's crash handler may itself stop the process; name the fault
+           it was called for first. */
+        const mcontext_t *machine = &((const ucontext_t *)opaque)->uc_mcontext;
+        const uint32_t pc = sr_rt_host_to_guest((const void *)(uintptr_t)machine->pc);
+        const uint8_t *window = sr_rt_window_base(), *fault = info->si_addr;
+        const bool inside = fault >= window && (uint64_t)(fault - window) < (UINT64_C(1) << 32);
+        sr_hle_log(SR_LOG_ERROR, "signal %d goes to the game's handler 0x%08x: pc=0x%08x lr=0x%08x"
+                   " sp=0x%08x fault=%s0x%llx", signal_number, target, pc,
+                   (uint32_t)machine->regs[10], (uint32_t)machine->regs[27], inside ? "" : "native ",
+                   (unsigned long long)(inside ? (uintptr_t)(fault - window) : (uintptr_t)fault));
+    }
     guest_signal_dispatch(target, signal_number, info, opaque, false, 0, 0);
 }
 

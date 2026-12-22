@@ -217,6 +217,21 @@ int sr_test_extra_contracts(uint8_t *memory, size_t capacity, struct sr_thread_c
         assert(!f.status && f.result[0]==output && !memcmp(memory+output,wide_samples[s],bytes));
         assert(memory[output-1]==0xa5 && memory[output+bytes]==0xa5 && errno==EBUSY);++cases;
     }
+    /* Text over 1 MiB, and callers that declare more room than they own. */
+    for(unsigned route=0;route<3;++route) {
+        const uint32_t text=0x1c0000, wide=0x300000, units=0x110000;
+        memset(memory+text,'t',units);memory[text+units]=0;
+        contract_put(memory+slot,text);memset(memory+state_at,0,4);
+        struct sr_marshal_frame f={.context=context,.window=memory,.core={wide,slot,0x7fffffff,state_at},.guest_sp=0x1230};
+        contract_invoke(calls[1],route,&f);
+        assert(!f.status && f.result[0]==units && !contract_word(memory+slot));
+        assert(contract_word(memory+wide+(units-1)*4)=='t' && !contract_word(memory+wide+units*4));
+        memset(memory+text,0,units+1);contract_put(memory+slot,wide);
+        f=(struct sr_marshal_frame){.context=context,.window=memory,.core={text,slot,units+1,state_at},.guest_sp=0x1230};
+        contract_invoke(calls[2],route,&f);
+        assert(!f.status && f.result[0]==units && !contract_word(memory+slot) && strlen((char *)memory+text)==units);
+        cases+=2;
+    }
     /* Revoke state writes before invoking a counted provider. */
     strcpy((char *)memory+input,"A");memset(memory+state_at,0,4);
     sr_test_write_low=state_at;sr_test_write_high=state_at+4;

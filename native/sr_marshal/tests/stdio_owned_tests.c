@@ -273,7 +273,7 @@ static void test_budget_and_fileno(void) {
     contract_invoke(calls[2],1,&f);assert(!f.status && f.result[0]==UINT32_MAX);check_errno(EBADF);close_stream(file,t);++cases;
 }
 int sr_test_extra_contracts(uint8_t *window,size_t bytes,struct sr_thread_context *ctx) {
-    assert(bytes==2U*1024U*1024U);memory=window;context=ctx;assert(setlocale(LC_ALL,"C.UTF-8"));
+    assert(bytes>=2U*1024U*1024U);memory=window;context=ctx;assert(setlocale(LC_ALL,"C.UTF-8"));
     reference_parse=(void *)dlsym(RTLD_DEFAULT,"sr_ref_fparseln");reference_wide=(void *)dlsym(RTLD_DEFAULT,"sr_ref_fgetwln");
     reference_fileno=(void *)dlsym(RTLD_DEFAULT,"sr_ref_fileno");reference_reset=(void *)dlsym(RTLD_DEFAULT,"sr_ref_reset");
     reference_fail_alloc=(void *)dlsym(RTLD_DEFAULT,"sr_ref_fail_alloc");

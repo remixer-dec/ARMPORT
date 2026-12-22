@@ -115,6 +115,17 @@ SR_API void sr_rt_marshal_file_sync(struct sr_marshal_frame *, uint32_t guest);
 SR_API int sr_rt_marshal_file_release(struct sr_marshal_frame *, uint32_t guest);
 SR_API int sr_rt_marshal_file_prebind(uint8_t *window, uint32_t guest);
 
+/* Guests that carry their own stdio read and write every FILE field. Their
+ * streams are complete bionic objects over a raw descriptor and use the I/O
+ * callbacks of the guest's own __sF table; no native FILE stays attached. An
+ * imported call borrows a native FILE at the stream's logical position. */
+SR_API int sr_rt_marshal_file_adopt_stdio(uint32_t guest_sf);
+int sr_marshal_file_guest_owned(struct sr_marshal_frame *, uint32_t guest);
+void *sr_marshal_file_lend(struct sr_marshal_frame *, uint32_t guest);
+int sr_marshal_file_return(struct sr_marshal_frame *, uint32_t guest, void *host);
+int sr_marshal_file_guest_setvbuf(struct sr_marshal_frame *, uint32_t guest,
+                                  uint32_t buffer, int mode, uint32_t size);
+
 enum sr_marshal_field_role {
     SR_FIELD_SIGNED = 1,
     SR_FIELD_UNSIGNED = 2,

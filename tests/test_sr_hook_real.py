@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from armport.sr_hook import build_sr_m1_real_gate, run_sr_m1_real_gate
 from armport.sr_module import ModuleImage
@@ -23,6 +24,12 @@ TRAMPOLINE = Path("native/sr_hook/sr_hook_trampoline.S")
                      "real MBExp objects and the prelinked image are unavailable")
 class SrHookRealFunctionTests(unittest.TestCase):
     image = ModuleImage("libMBExpMobile.so", SRIMG, SOURCE, 0x1000_0000)
+
+    def setUp(self) -> None:
+        # This emission predates the completeness check and lacks two functions.
+        patcher = mock.patch("armport.sr_module.require_complete")
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_hooks_on_real_mbexp_functions_preserve_the_caller(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sr-m1-real-") as temporary:

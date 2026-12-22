@@ -303,6 +303,9 @@ static void pthread_result(struct sr_marshal_frame *frame, int status) {
 }
 
 #define MARSHAL_GRAPH_LIMIT (UINT32_C(1) << 20)
+/* Data buffers and text are bounded by the mapped window, not by the graph
+ * limit. INT_MAX is libc's own limit for one formatted result. */
+#define MARSHAL_TEXT_LIMIT ((uint32_t)INT32_MAX)
 #define MARSHAL_GRAPH_ITEMS 1024U
 
 struct thread_guest_storage { uint32_t guest; uint32_t capacity; };
@@ -1013,6 +1016,18 @@ static void dispatch_fgets(struct sr_marshal_frame *frame) {
 
 static void dispatch_setvbuf(struct sr_marshal_frame *frame) {
     struct file_view *view;
+    if (sr_marshal_file_guest_owned(frame, frame->core[0])) {
+        int previous;
+        if (frame->core[1] != 0) (void)guest_span(frame, frame->core[1], frame->core[3], 1);
+        if (frame->status != 0 || !libc_errno_begin(frame, &previous)) return;
+        int status = sr_marshal_file_guest_setvbuf(frame, frame->core[0], frame->core[1],
+                                                   (int)frame->core[2], frame->core[3]);
+        int error = errno;
+        errno = previous;
+        frame->result[0] = (uint32_t)status; frame->result[1] = 0;
+        if (frame->status == 0 && status != 0) sr_rt_marshal_sync_errno(frame, error);
+        return;
+    }
     FILE *file = resolve_file(frame, frame->core[0], &view);
     char *buffer = frame->core[1] == 0 ? NULL :
         guest_span(frame, frame->core[1], frame->core[3], 1);
@@ -1298,8 +1313,9 @@ static void dispatch_stdio_owned(struct sr_marshal_frame *frame, uint32_t operat
     int saved = errno, seeded, result_errno;
     uint32_t size_at = 0, line_at = 0, flags = 0, initial_line = 0;
     char delimiters[3], *delimiter = NULL;
-    struct file_view *view;
-    FILE *file = resolve_file(frame, frame->core[0], &view);
+    struct file_view *view = NULL;
+    const int guest_owned = sr_marshal_file_guest_owned(frame, frame->core[0]);
+    FILE *file = guest_owned ? NULL : resolve_file(frame, frame->core[0], &view);
     if (frame->status) { errno = saved; return; }
     if (operation != SR_MARSHAL_OP_FILENO) {
         size_at = frame->core[1];
@@ -1337,6 +1353,26 @@ static void dispatch_stdio_owned(struct sr_marshal_frame *frame, uint32_t operat
     int owns_host = 0;
     uint32_t returned = 0, bytes = 0;
     int size_changed = 0;
+    if (guest_owned && operation == SR_MARSHAL_OP_FILENO) {
+        /* The guest's own field holds the descriptor; no native stream exists. */
+        int16_t descriptor;
+        memcpy(&descriptor, frame->window + frame->core[0] + 14, 2);
+        frame->result[0] = (uint32_t)(int32_t)descriptor; frame->result[1] = 0;
+        errno = saved;
+        return;
+    }
+    if (guest_owned) {
+        file = sr_marshal_file_lend(frame, frame->core[0]);
+        if (!file) {
+            if (!frame->status) {
+                sr_rt_marshal_sync_errno(frame, errno);
+                frame->result[0] = 0; frame->result[1] = 0;
+            }
+            errno = saved;
+            return;
+        }
+        errno = result_errno;
+    }
     /* The native stream lock protects the provider's borrowed data through the
      * snapshot. No runtime registry lock is held across a mod hook. */
     flockfile(file);
@@ -1380,7 +1416,8 @@ static void dispatch_stdio_owned(struct sr_marshal_frame *frame, uint32_t operat
     if (!frame->status && host) {
         errno = result_errno;
         returned = operation == SR_MARSHAL_OP_FGETWLN ?
-            sr_rt_marshal_file_line_reserve(frame, file, bytes) : sr_rt_heap_malloc(bytes);
+            sr_rt_marshal_file_line_reserve(frame, guest_owned ?
+                (void *)(frame->window + frame->core[0]) : (void *)file, bytes) : sr_rt_heap_malloc(bytes);
         if (!returned) {
             result_errno = errno == EMFILE ? EMFILE : ENOMEM;
             if (operation == SR_MARSHAL_OP_FGETWLN) length = 0;
@@ -1396,6 +1433,7 @@ static void dispatch_stdio_owned(struct sr_marshal_frame *frame, uint32_t operat
     }
     if (owns_host) free(host);
     funlockfile(file);
+    if (guest_owned) (void)sr_marshal_file_return(frame, frame->core[0], file);
     if (!frame->status) {
         if (line_at) put_u32(frame->window + line_at, (uint32_t)line);
         if (size_changed && (returned || !host || operation == SR_MARSHAL_OP_FGETWLN)) put_u32(frame->window + size_at, (uint32_t)length);
@@ -1759,7 +1797,6 @@ static void dispatch_socket_payload(struct sr_marshal_frame *frame, int receive)
     uint32_t capacity = frame->core[2];
     if (frame_stack_u32(frame, 0, &address_guest) ||
         frame_stack_u32(frame, 1, &length_arg)) return;
-    if (capacity > MARSHAL_GRAPH_LIMIT) { fail(frame, SR_TRAP_WINDOW_RANGE); return; }
     void *payload_guest = capacity ? guest_span(frame, frame->core[1], capacity, receive) : NULL;
     void *address_out = NULL, *length_out = NULL;
     if (address_guest) {
@@ -2160,15 +2197,14 @@ static void dispatch_wcrtomb(struct sr_marshal_frame *frame) {
 static int guest_wide_length(struct sr_marshal_frame *frame, uint32_t guest,
                              size_t *units) {
     if (guest == 0) { fail(frame, SR_TRAP_WINDOW_RANGE); return EFAULT; }
-    for (uint32_t index = 0; index < MARSHAL_GRAPH_LIMIT / 4U; ++index) {
+    for (size_t index = 0;; ++index) {
         uint64_t address = (uint64_t)guest + index * 4U;
         if (address > UINT32_MAX || !sr_rt_window_readable((uint32_t)address, 4)) {
             fail(frame, SR_TRAP_WINDOW_RANGE); return EFAULT;
         }
         uint32_t value; memcpy(&value, frame->window + (uint32_t)address, 4);
-        if (value == 0) { *units = (size_t)index + 1U; return 0; }
+        if (value == 0) { *units = index + 1U; return 0; }
     }
-    fail(frame, SR_TRAP_WINDOW_RANGE); return EOVERFLOW;
 }
 
 static void dispatch_mbrlen(struct sr_marshal_frame *frame) {
@@ -2207,8 +2243,10 @@ static void dispatch_wcscpy(struct sr_marshal_frame *frame) {
 
 /* Stage aligned native buffers. Source slots always contain four guest bytes;
  * a length-only call leaves that slot unchanged, including after errors.
- * The declared destination span is in/out so provider partial writes on error
- * and untouched tail bytes survive exactly. All permissions precede the call. */
+ * The destination span is in/out so provider partial writes on error and
+ * untouched tail bytes survive exactly. It covers what the source can produce,
+ * since callers may declare more room than they own. All permissions precede
+ * the call. */
 static void dispatch_restartable_string(struct sr_marshal_frame *frame, int to_bytes) {
     uint32_t slot = frame->core[1], source_guest;
     if (!slot || !sr_hle_window_valid(frame->window, slot, 4, false)) {
@@ -2228,7 +2266,10 @@ static void dispatch_restartable_string(struct sr_marshal_frame *frame, int to_b
     uint64_t output_bytes = (uint64_t)frame->core[2] * (to_bytes ? 1 : 4);
     void *destination = NULL;
     if (frame->core[0]) {
-        if (output_bytes > MARSHAL_GRAPH_LIMIT ||
+        const uint64_t longest = to_bytes ? (uint64_t)(input_bytes / 4) * MB_LEN_MAX :
+                                            (uint64_t)input_bytes * 4;
+        if (output_bytes > longest) output_bytes = longest;
+        if (output_bytes > UINT32_MAX ||
             !sr_hle_window_valid(frame->window, slot, 4, true)) {
             fail(frame, SR_TRAP_WINDOW_RANGE); return;
         }

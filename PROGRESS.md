@@ -1,3 +1,29 @@
+# System libraries opened by 32-bit path, and more of OpenSL ES — 2026-12-22
+
+- `dlopen` passed the guest's path and mode to the host unchanged. `/system/lib/libOpenSLES.so` is the 32-bit library, so it failed to load and an engine that opens it that way fell back to an audio device that plays nothing. The mode values also differ: 32-bit Android has `RTLD_NOW` 0 and `RTLD_GLOBAL` 2. `sr_hle_dlopen` now opens a library in a 32-bit system folder by its base name and converts the mode.
+- The OpenSL bridge gains BufferQueue, Volume, Seek, MuteSolo and PlaybackRate. A lookup of any other interface ID used to stop the program; it now succeeds, and requesting the interface returns `SL_RESULT_FEATURE_UNSUPPORTED` and logs its name. Failed creations and lookups write a null handle, as Android does.
+- Data locators other than buffer queue, output mix and I/O device (URI, file descriptor) still stop.
+- These are runtime files, so finished translations and link kits stay valid.
+- Tests: `test_dlopen_arguments` in `hle_linux_tests.c`, `test_opensl_controls` in `opensl_contract_tests.inc`. They use a stand-in for Android's library, so audible output is not covered.
+
+# OpenGL contexts created by the game's own Java — 2026-12-22
+
+- The buffer bridge accepted only contexts it had been told about: created through a translated EGL import, or reported by a Java frontend rebuilt with `SrEgl`. A game that keeps its original Java EGL code, or uses GLSurfaceView, stopped with `SR_IMPORT_UNIMPLEMENTED` at its first `glBufferData`, `glBufferSubData`, `glDeleteBuffers` or buffer mapping.
+- `sr_marshal_gl.c` now adopts such a context when it first sees it, also as the parent of a context created in translated code. EGL does not report sharing, so each adopted share group owns one unused buffer name. A context that knows the name belongs to the group; one at a known address that no longer knows it was recreated, and its old mappings and copies are dropped.
+- If a frontend does report contexts, an unreported one still stops.
+- This is a runtime file, so finished translations and link kits stay valid.
+- Tests: `unreported_contexts` in `gl_owned_pointer_tests.c` (sharing across threads, recreation at the same address, mixed reported and unreported contexts, names that cannot be placed).
+
+# Kernel helpers and raw system calls — 2026-12-22
+
+- 32-bit ARM Linux maps helper functions at fixed addresses in every process, and libgcc's `__sync_*` functions for older ARM targets call them by address. The runtime had no entry for them, so such a call stopped with `SR_INDIRECT_MISS`. `sr_dispatch.c` now resolves all four for every product: memory barrier `0xffff0fa0`, compare-and-swap `0xffff0fc0` and `0xffff0f60` (64-bit), and thread pointer `0xffff0fe0`. The version word at `0xffff0ffc` reads 5. Results, flags and preserved registers follow the kernel's ARMv7 code. Other addresses in the page still stop.
+- The helpers use the same arm64 exclusives as translated LDREX/STREX, so both can work on one variable.
+- System calls made directly with `svc` gain `sigaltstack`, `gettid`, `tkill`, `tgkill` and the four uid/gid calls. The alternate stack is recorded per thread and reported back; handlers still run on the thread's own stack.
+- The native product build lists the direct system calls the runtime does not support, with the functions that make them (`unsupported_syscalls` in the report). It does not stop the build, because crash reporters contain many that run only after a crash. It finds `mov r7, #n; svc #0` pairs only.
+- When a crash signal goes to the game's own handler, the runtime first logs the fault, PC and LR. The handler's `siginfo` now carries the ARM32 fault address; it was 0 for data faults.
+- These are runtime files, so finished translations and link kits stay valid.
+- Tests: `kuser_helpers` in `runtime_tests.c` (registers, flags, tail calls, contention with exclusives), `hle_linux_tests.c`, `test_sr_guest_objects`.
+
 # Functions the extractor gave up on — 2026-12-22
 
 - DMTest crashed with `SR_INDIRECT_MISS` at guest `0x1130d9b8`: `unzOpen2` calls `fopen_file_func` through a stored pointer. The extractor had rejected 46 UE3 functions, this one among them. They were listed in `rejected_decode.jsonl.gz`, the survey still said `SURVEY_COMPLETE`, and nothing later compared the product with the game's own function list.
@@ -11,6 +37,15 @@
 - The import bridge refused data buffers and text over 1 MiB, a limit meant for pointer structures. `inflate`, `compress`, `uncompress`, `crc32`, `gzgets`, `sendto`, `recvfrom`, the wide-string calls, `printf` strings and `sscanf` input are now limited only by mapped memory. `inflate` copies back only the bytes it produced, `sscanf` stages at most what its input can fill, and `mbsrtowcs`/`wcsrtombs` accept a declared size larger than the real buffer. Stream scans without a width keep 1 MiB per string.
 - Product profile `"gl_hidden_extensions": [...]` removes names from the `GL_EXTENSIONS` string translated code reads (Android and Linux builds, empty by default).
 - Tests: `test_extract_unowned_code`, `test_sr_code_coverage`. Six extractor policy tests expected the whole function to be rejected; they now check that the unproven bytes are recorded and not claimed as code.
+
+# Games that carry their own stdio — 2026-12-22
+
+- DMTest crashed at startup (guest `0x11315ee4`, `IsTegra2Device` → `fread` → `__srefill`). UE3 imports `fopen` but has its own bionic `fread`, `fclose` and `__sF`. `fopen` returned a `FILE` with only the flags and descriptor filled in, and the game's own `__srefill` followed its empty `_ext` pointer.
+- When the game defines `__sF`, `fopen` now returns a complete bionic 4.1 `__sFILE` with `__sfileext`, on a plain descriptor and with the I/O callbacks from the game's own `__sF`. `setvbuf`, `vfprintf`, `vfscanf`, `__svfscanf`, `_fgetwln`, `_fparseln` and `_fileno` accept these streams. Games without their own stdio (Warband) keep the previous `FILE` handling.
+- New `sr_guest_objects`: the native product build compares the imported and the game-defined functions of each object family (FILE, DIR, gzFile, zlib streams, addrinfo, pthread mutex/cond/key, semaphores). An unsupported split stops the build with `SR_NATIVE_OBJECTS`. It reads the symbol table, so a bundled libc with hidden symbols is not detected.
+- Linux products never ran the boundary-data setup; `build-linux.sh` now defines `SR_LINUX_PRODUCT` for it. The Linux link also accepts `libz.so.1` and takes the GL/EGL stub names from the platform sources. DMTest itself does not link as a supported Linux product yet.
+- None of these files are in the qualification digest; the DMTest release check passes unchanged.
+- Tests: `test_sr_guest_objects`, `guest_stdio_tests.c` (address and undefined sanitizers). The translated UE3 functions, called directly on Linux, reproduce the crash with the old build; with the new one `IsTegra2Device` returns and read, write, append, seek, scanf and 3,000 open/close cycles pass. The game itself has not been started: the headless boot (`headless_boot.c`) only runs NativeActivity apps.
 
 # NEON structure memory and arithmetic; a wrong cached register — 2026-12-22
 

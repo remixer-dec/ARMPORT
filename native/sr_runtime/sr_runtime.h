@@ -425,7 +425,8 @@ struct sr_thread_context {
     uint32_t reserved1;
     uint8_t resume_vectors[16][16];  /* 16-byte aligned for STP/LDP Q */
     uint64_t hook_stage;             /* sr_hook: stack words for the next original call */
-    uint64_t reserved2;
+    uint32_t guest_altstack;         /* sigaltstack as the guest set it; size 0: none */
+    uint32_t guest_altstack_size;
 } __attribute__((aligned(16)));
 
 /* The calling host thread's context, created on first use. */

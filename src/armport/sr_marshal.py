@@ -888,7 +888,8 @@ def build_marshal_plan(ledger: Mapping[str, Any], thunk_plan: Mapping[str, Any],
                        pointer_slots: bool = False, error_strings: bool = False,
                        file_views: bool = False, shader_sources: bool = False,
                        gl_buffer_offsets: bool = False, framebuffer_trace: bool = False,
-                       host_results: bool = False) -> dict[str, Any]:
+                       host_results: bool = False,
+                       guest_stdio: int | None = None) -> dict[str, Any]:
     """Build the complete, deterministic D4 overlay without mutating D1/D2."""
 
     _check_direct_results(ledger)
@@ -981,6 +982,8 @@ def build_marshal_plan(ledger: Mapping[str, Any], thunk_plan: Mapping[str, Any],
         body["host_results"] = "guest_copy_v1"
     if file_views:
         body["file_views"] = "bionic_ilp32_descriptor_status_v1"
+    if guest_stdio is not None:
+        body["guest_stdio"] = {"contract": "bionic_ilp32_guest_owned_stream_v1", "table": guest_stdio}
     if shader_sources:
         body['shader_sources'] = True
     if gl_buffer_offsets:
@@ -1008,6 +1011,12 @@ def validate_marshal_plan(plan: Mapping[str, Any], *, ledger: Mapping[str, Any] 
         raise InputError("SR_D4_PLAN: invalid native-result contract")
     if "file_views" in plan and plan["file_views"] != "bionic_ilp32_descriptor_status_v1":
         raise InputError("SR_D4_PLAN: invalid FILE view contract")
+    if "guest_stdio" in plan:
+        stdio = plan["guest_stdio"]
+        if ("file_views" not in plan or not isinstance(stdio, dict) or set(stdio) != {"contract", "table"}
+                or stdio["contract"] != "bionic_ilp32_guest_owned_stream_v1"
+                or type(stdio["table"]) is not int or not 0 < stdio["table"] <= 0xfffffffc or stdio["table"] % 4):
+            raise InputError("SR_D4_PLAN: invalid guest stdio contract")
     if 'shader_sources' in plan and plan['shader_sources'] is not True:
         raise InputError('SR_D4_PLAN: invalid shader-source contract')
     if 'gl_buffer_offsets' in plan and plan['gl_buffer_offsets'] != 'current_context_unsigned_offset_v1':
@@ -1102,14 +1111,15 @@ def generate_marshal_plan(ledger_path: Path, thunk_plan_path: Path, output: Path
     return plan
 
 
-def _wrap_boundary_data(path: Path, thunk_plan: Mapping[str, Any], *, file_views: bool) -> None:
+def _wrap_boundary_data(path: Path, thunk_plan: Mapping[str, Any], *, file_views: bool,
+                        guest_stdio: int | None = None) -> None:
     """Make the accepted D2 DATA initializer the product's one-time entry.
 
     The product's registration maps only the zero boundary image, so the
-    table backing granules are committed here. On Android a constructor in
-    the boundary owner calls it; the Linux M0 loader calls it explicitly.
-    Stdio views are pre-bound only when the guest imports __sF (DMTest does
-    not).
+    table backing granules are committed here. In Android and Linux products a
+    constructor in the boundary owner calls it; the M0 loader calls it explicitly.
+    Stdio views are pre-bound only when the guest imports __sF. A guest that
+    defines __sF owns its stdio and gets complete streams instead.
     """
     text = path.read_text()
     definition = ('__attribute__((visibility("hidden")))\n'
@@ -1123,6 +1133,7 @@ def _wrap_boundary_data(path: Path, thunk_plan: Mapping[str, Any], *, file_views
                for item in objects.values() if 'backing_guest_address' in item]
     lines = ['', '#include "sr_runtime.h"', '#include <errno.h>',
              'extern int sr_rt_marshal_file_prebind(unsigned char *, unsigned int);',
+             'extern int sr_rt_marshal_file_adopt_stdio(unsigned int);',
              '__attribute__((visibility("hidden")))',
              'int sr_boundary_data_initialize(uint8_t *window) {',
              '  static int initialized;',
@@ -1139,12 +1150,14 @@ def _wrap_boundary_data(path: Path, thunk_plan: Mapping[str, Any], *, file_views
     if file_views and '__sF' in objects:
         lines.append(f'  if (status == 0) status = sr_rt_marshal_file_prebind(window, '
                      f'UINT32_C(0x{int(objects["__sF"]["guest_address"]):08x}));')
+    if guest_stdio is not None:
+        lines.append(f'  if (status == 0) status = sr_rt_marshal_file_adopt_stdio(UINT32_C(0x{guest_stdio:08x}));')
     lines += ['  if (status == 0) initialized = 1;', '  return status;', '}', '']
-    # Android has no M0 loader call. This object links after the owner's
+    # Only the M0 check has a loader call; products run this constructor. This object links after the owner's
     # runtime registration constructor, which maps the boundary image first;
     # an unmapped boundary aborts instead of leaving zero libc DATA.
     first = min(int(item['guest_address']) for item in objects.values())
-    lines += ['#if defined(__ANDROID__)', '#include <stdio.h>', '#include <stdlib.h>',
+    lines += ['#if defined(__ANDROID__) || defined(SR_LINUX_PRODUCT)', '#include <stdio.h>', '#include <stdlib.h>',
               '__attribute__((constructor)) static void sr_boundary_data_constructor(void) {',
               '  uint8_t *window = (uint8_t *)sr_rt_window_base();',
               f'  int status = window != 0 && sr_rt_window_writable(UINT32_C(0x{first:08x}), 4) ?',
@@ -1163,7 +1176,8 @@ def generate_marshal_kit(ledger_path: Path, thunk_kit: Path,
                          host_results: bool = False,
                          refresh_direct_calls: bool = False,
                          math_intrinsics: bool = False,
-                         fast_validation: bool = False) -> dict[str, Any]:
+                         fast_validation: bool = False,
+                         guest_stdio: int | None = None) -> dict[str, Any]:
     """Create a D4 source kit as an immutable overlay on an accepted D2 kit."""
 
     if (math_intrinsics or fast_validation) and not refresh_direct_calls:
@@ -1185,11 +1199,13 @@ def generate_marshal_kit(ledger_path: Path, thunk_kit: Path,
     plan = build_marshal_plan(ledger, thunk_plan, pointer_slots=pointer_slots,
                               error_strings=error_strings, file_views=file_views,
                               shader_sources=shader_sources, gl_buffer_offsets=gl_buffer_offsets,
-                              framebuffer_trace=framebuffer_trace, host_results=host_results)
+                              framebuffer_trace=framebuffer_trace, host_results=host_results,
+                              guest_stdio=guest_stdio)
     output.mkdir(parents=True, exist_ok=True)
     for name in required[:4]:
         shutil.copyfile(thunk_kit / name, output / name)
-    _wrap_boundary_data(output / 'sr_boundary_data.c', thunk_plan, file_views=file_views)
+    _wrap_boundary_data(output / 'sr_boundary_data.c', thunk_plan, file_views=file_views,
+                        guest_stdio=guest_stdio)
     include = output / "include"
     include.mkdir()
     root = Path(__file__).resolve().parents[2]

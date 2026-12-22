@@ -17,7 +17,14 @@
  X(record_set,28) X(record_get,29) X(record_duration_set,30) X(record_position,31) \
  X(record_callback,32) X(record_mask_set,33) X(record_mask_get,34) \
  X(record_marker_set,35) X(record_marker_clear,36) X(record_marker_get,37) \
- X(record_period_set,38) X(record_period_get,39) X(unsupported,40)
+ X(record_period_set,38) X(record_period_get,39) \
+ X(volume_set,40) X(volume_get,41) X(volume_max,42) X(volume_mute_set,43) X(volume_mute_get,44) \
+ X(volume_stereo_set,45) X(volume_stereo_get,46) X(volume_pan_set,47) X(volume_pan_get,48) \
+ X(seek_position,49) X(seek_loop_set,50) X(seek_loop_get,51) \
+ X(channel_mute_set,52) X(channel_mute_get,53) X(channel_solo_set,54) X(channel_solo_get,55) \
+ X(channel_count,56) \
+ X(rate_set,57) X(rate_get,58) X(rate_constrain,59) X(rate_properties,60) \
+ X(rate_capabilities,61) X(rate_range,62) X(unsupported,63)
 
 #ifndef __ASSEMBLER__
 __attribute__((visibility("hidden")))

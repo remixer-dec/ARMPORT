@@ -112,11 +112,29 @@ static void *dl_handle_get(uint32_t handle, bool remove) {
     return result;
 }
 
+/* 32-bit Android spells RTLD_NOW as 0 and RTLD_GLOBAL as 2. */
+static int dl_host_mode(uint32_t guest) {
+    int mode = (int)(guest & ~3U);
+    mode |= guest & 1U ? RTLD_LAZY : RTLD_NOW;
+    if (guest & 2U) mode |= RTLD_GLOBAL;
+    return mode;
+}
+
+/* A system folder of 32-bit libraries has nothing that this process can load.
+ * The same library name selects the platform's 64-bit build. */
+static const char *dl_host_path(const char *path, const char *base) {
+    static const char *const folders[] = {"/system/lib/", "/vendor/lib/", "/system/vendor/lib/"};
+    for (size_t i = 0; i < sizeof(folders)/sizeof(folders[0]); ++i)
+        if (strlen(folders[i]) == (size_t)(base-path) && strncmp(path, folders[i], (size_t)(base-path)) == 0)
+            return base;
+    return path;
+}
+
 void sr_hle_dlopen(struct sr_hle_frame *frame) {
     char *path = sr_hle_string(frame, frame->core[0]);
     if (path == NULL) return;
-    void *host = dlopen(path, (int)frame->core[1]);
     const char *base = strrchr(path, '/'); base = base != NULL ? base+1 : path;
+    void *host = dlopen(dl_host_path(path, base), dl_host_mode(frame->core[1]));
     uint32_t handle = dl_handle_insert(host, strcmp(base,"libOpenSLES.so")==0);
     if (host != NULL && handle == 0) { dlclose(host); errno = EMFILE; }
     if (handle==0 || strcmp(base,"libOpenSLES.so")==0)
@@ -345,8 +363,44 @@ enum {
     ARM_NR_EXIT = 1, ARM_NR_READ = 3, ARM_NR_WRITE = 4, ARM_NR_CLOSE = 6,
     ARM_NR_GETPID = 20, ARM_NR_KILL = 37, ARM_NR_DUP = 41,
     ARM_NR_GETPPID = 64, ARM_NR_FSYNC = 118, ARM_NR_SCHED_YIELD = 158,
-    ARM_NR_FUTEX = 240,
+    ARM_NR_SIGALTSTACK = 186, ARM_NR_GETUID32 = 199, ARM_NR_GETGID32 = 200,
+    ARM_NR_GETEUID32 = 201, ARM_NR_GETEGID32 = 202, ARM_NR_GETTID = 224,
+    ARM_NR_TKILL = 238, ARM_NR_FUTEX = 240, ARM_NR_TGKILL = 268,
 };
+
+/* The guest's own record of its alternate stack. Guest handlers always run
+ * below the thread's live ARM32 sp (guest_signal_base), so the stack is
+ * remembered and reported, never entered; SS_ONSTACK is therefore never set. */
+struct stack32 {
+    uint32_t sp;
+    int32_t flags;
+    uint32_t size;
+};
+#define GUEST_MINSIGSTKSZ 2048U
+
+static long guest_sigaltstack(struct sr_hle_frame *frame, uint32_t next, uint32_t previous) {
+    struct sr_thread_context *context = frame->context;
+    struct stack32 staged = {0};
+    if (next != 0) {
+        const struct stack32 *input = sr_hle_guest(frame, next, sizeof(*input), false);
+        if (input == NULL) return -1;
+        staged = *input;
+    }
+    if (previous != 0) {
+        struct stack32 *output = sr_hle_guest(frame, previous, sizeof(*output), true);
+        if (output == NULL) return -1;
+        *output = (struct stack32){.sp = context->guest_altstack,
+            .flags = context->guest_altstack_size == 0 ? SS_DISABLE : 0,
+            .size = context->guest_altstack_size};
+    }
+    if (next == 0) return 0;
+    if (staged.flags == SS_DISABLE) staged.sp = staged.size = 0;
+    else if (staged.flags != 0 && staged.flags != SS_ONSTACK) { errno = EINVAL; return -1; }
+    else if (staged.size < GUEST_MINSIGSTKSZ) { errno = ENOMEM; return -1; }
+    context->guest_altstack = staged.sp;
+    context->guest_altstack_size = staged.size;
+    return 0;
+}
 
 long sr_hle_syscall_words(struct sr_hle_frame *frame, uint32_t number,
                           struct sr_hle_cursor *cursor) {
@@ -379,6 +433,30 @@ long sr_hle_syscall_words(struct sr_hle_frame *frame, uint32_t number,
     case ARM_NR_GETPPID: result = getppid(); break;
     case ARM_NR_FSYNC: result = fsync((int)sr_hle_cursor_u32(cursor)); break;
     case ARM_NR_SCHED_YIELD: result = sched_yield(); break;
+    case ARM_NR_SIGALTSTACK: {
+        uint32_t next = sr_hle_cursor_u32(cursor), previous = sr_hle_cursor_u32(cursor);
+        if (frame->status != SR_HLE_OK) return -1;
+        result = guest_sigaltstack(frame, next, previous);
+        break;
+    }
+    case ARM_NR_GETUID32: result = getuid(); break;
+    case ARM_NR_GETGID32: result = getgid(); break;
+    case ARM_NR_GETEUID32: result = geteuid(); break;
+    case ARM_NR_GETEGID32: result = getegid(); break;
+    case ARM_NR_GETTID: result = syscall(SYS_gettid); break;
+    case ARM_NR_TKILL: {
+        int thread = (int)sr_hle_cursor_u32(cursor), signal_number = (int)sr_hle_cursor_u32(cursor);
+        if (frame->status != SR_HLE_OK) return -1;
+        result = syscall(SYS_tkill, thread, signal_number);
+        break;
+    }
+    case ARM_NR_TGKILL: {
+        int process = (int)sr_hle_cursor_u32(cursor), thread = (int)sr_hle_cursor_u32(cursor);
+        int signal_number = (int)sr_hle_cursor_u32(cursor);
+        if (frame->status != SR_HLE_OK) return -1;
+        result = syscall(SYS_tgkill, process, thread, signal_number);
+        break;
+    }
     case ARM_NR_FUTEX: {
         uint32_t address = sr_hle_cursor_u32(cursor);
         int operation = (int)sr_hle_cursor_u32(cursor);

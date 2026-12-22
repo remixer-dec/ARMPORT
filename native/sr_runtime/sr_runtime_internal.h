@@ -17,6 +17,19 @@
 #define SR_WINDOW_RESERVATION (SR_WINDOW_BYTES + SR_WINDOW_HIGH_GUARD)
 #define SR_GRANULES ((uint32_t)(SR_WINDOW_BYTES / SR_WINDOW_GRANULE))
 
+/* ---- Kernel user helpers --------------------------------------------------- */
+/* ARM Linux maps one page of helpers at a fixed address in every 32-bit
+   process (Documentation/arch/arm/kernel_user_helpers.rst). libgcc's __sync_*
+   functions for older ARM targets call them by address, so code in any image
+   may. The interface is frozen at version 5; the version word is readable. */
+#define SR_KUSER_PAGE UINT32_C(0xFFFF0000)
+#define SR_KUSER_CMPXCHG64 UINT32_C(0xFFFF0F60)
+#define SR_KUSER_MEMORY_BARRIER UINT32_C(0xFFFF0FA0)
+#define SR_KUSER_CMPXCHG UINT32_C(0xFFFF0FC0)
+#define SR_KUSER_GET_TLS UINT32_C(0xFFFF0FE0)
+#define SR_KUSER_VERSION_WORD UINT32_C(0xFFFF0FFC)
+#define SR_KUSER_VERSION 5
+
 /* ---- Global state ---------------------------------------------------------- */
 
 struct sr_dispatch_cache_record {
@@ -51,6 +64,7 @@ SR_HIDDEN int sr_window_map_image(const struct sr_image_descriptor *image);
 SR_HIDDEN bool sr_image_runs_valid(const struct sr_image_descriptor *image);
 SR_HIDDEN int sr_window_map_boundary(uint32_t guest_base, const uint8_t *bytes, uint32_t size);
 SR_HIDDEN int sr_window_install_eh_boundary(void);
+SR_HIDDEN int sr_window_install_kuser_page(void);
 /* Bounds-checked guest reads for diagnostics; safe in signal handlers. */
 SR_HIDDEN bool sr_guest_read_u32(uint32_t address, uint32_t *value);
 SR_HIDDEN bool sr_guest_address_in_window(uintptr_t host, uint32_t *guest);
@@ -112,6 +126,10 @@ extern const uint8_t sr_entry_text_begin[];
 extern const uint8_t sr_entry_text_end[];
 extern const uint8_t sr_dispatch_slow[];
 extern const uint8_t sr_eh_boundary_end[];
+SR_HIDDEN void sr_kuser_cmpxchg64(void);
+SR_HIDDEN void sr_kuser_memory_barrier(void);
+SR_HIDDEN void sr_kuser_cmpxchg(void);
+SR_HIDDEN void sr_kuser_get_tls(void);
 
 /* ---- Traps --------------------------------------------------------------------- */
 

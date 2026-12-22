@@ -59,7 +59,7 @@ static unsigned sr_z_message_count;
 
 static int sr_z_span(struct sr_marshal_frame *f, uint32_t at, uint32_t bytes, int write) {
     if (!bytes) return 1;
-    if (bytes > MARSHAL_GRAPH_LIMIT || !at ||
+    if (!at ||
         !sr_hle_window_valid(f->window, at, bytes, false) ||
         (write && !sr_hle_window_valid(f->window, at, bytes, true))) {
         fail(f, SR_TRAP_WINDOW_RANGE); return 0;
@@ -207,8 +207,7 @@ static void sr_z_buffers(struct sr_marshal_frame *f, unsigned op) {
     uint32_t out=f->core[0], slot=f->core[1], in=f->core[2], bytes=f->core[3];
     if(!sr_z_span(f,slot,4,1)) return;
     uint32_t capacity=sr_z_word(f->window+slot);
-    if(capacity>MARSHAL_GRAPH_LIMIT || bytes>MARSHAL_GRAPH_LIMIT-capacity ||
-       socket_spans_overlap(out,capacity,slot,4) || socket_spans_overlap(in,bytes,out,capacity) ||
+    if(socket_spans_overlap(out,capacity,slot,4) || socket_spans_overlap(in,bytes,out,capacity) ||
        socket_spans_overlap(in,bytes,slot,4)) { fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);return; }
     uint8_t *window=f->window;
     uint8_t *source=sr_z_snapshot(f,in,bytes,0), *dest=sr_z_snapshot(f,out,capacity,1);
@@ -231,13 +230,11 @@ static void sr_z_buffers(struct sr_marshal_frame *f, unsigned op) {
 }
 static void sr_z_crc(struct sr_marshal_frame *f) {
     uint32_t in=f->core[1],bytes=f->core[2];
-    uint8_t *source=in ? sr_z_snapshot(f,in,bytes,0) : NULL;
-    if(f->status) return;
-    if(in&&!source) {fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);return;}
+    if(in && !sr_z_span(f,in,bytes,0)) return;
+    const uint8_t *source=in ? f->window+in : NULL;
     uLong (*provider)(uLong,const Bytef *,uInt)=sr_hle_import_target("crc32",(void *)sr_z_api.crc_fn);
     if(!provider) fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);
     else f->result[0]=(uint32_t)provider(f->core[0],source,bytes);
-    free(source);
 }
 static void sr_z_table(struct sr_marshal_frame *f) {
     const z_crc_t *(*provider)(void)=sr_hle_import_target("get_crc_table",(void *)sr_z_api.table_fn);
@@ -358,7 +355,7 @@ static void sr_z_stream(struct sr_marshal_frame *f,unsigned op) {
     if(!address) {f->result[0]=(uint32_t)Z_STREAM_ERROR;return;}
     if(!sr_z_span(f,address,56,1)) return;
     memcpy(bytes,window+address,56);
-    struct sr_z_owner *o=NULL;uint8_t *input=NULL,*output=NULL;
+    struct sr_z_owner *o=NULL;uint8_t *input=NULL,*output=NULL;uint32_t produced=0;
     uint32_t in=sr_z_word(bytes),in_size=sr_z_word(bytes+4),out=sr_z_word(bytes+12),out_size=sr_z_word(bytes+16);
     int result=Z_STREAM_ERROR;
     if(op==SR_MARSHAL_OP_INFLATE_INIT2) {
@@ -385,12 +382,13 @@ static void sr_z_stream(struct sr_marshal_frame *f,unsigned op) {
             if(!provider){fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);goto done;}
             o->active=f;result=provider(&o->stream);o->active=NULL;
         } else {
-            if(out_size>MARSHAL_GRAPH_LIMIT || in_size>MARSHAL_GRAPH_LIMIT-out_size ||
-               socket_spans_overlap(out,out_size,address,56) || socket_spans_overlap(in,in_size,address,56) ||
+            if(socket_spans_overlap(out,out_size,address,56) || socket_spans_overlap(in,in_size,address,56) ||
                socket_spans_overlap(in,in_size,out,out_size)) {fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);goto done;}
-            input=sr_z_snapshot(f,in,in_size,0);output=sr_z_snapshot(f,out,out_size,1);
-            if(f->status) goto done;
-            if((in&&!input)||(out&&!output)){result=Z_MEM_ERROR;goto done;}
+            if(!sr_z_span(f,in,in_size,0) || !sr_z_span(f,out,out_size,1)) goto done;
+            /* Callers feed small inputs into one large output, so only the bytes
+             * this call produces are staged and copied, never the whole buffer. */
+            input=in ? window+in : NULL;output=out ? malloc(out_size ? out_size : 1) : NULL;
+            if(out&&!output){result=Z_MEM_ERROR;goto done;}
             sr_z_read_stream(o,bytes);o->stream.next_in=input;o->stream.next_out=output;
             int (*provider)(z_streamp,int)=sr_hle_import_target("inflate",(void *)sr_z_api.inflate_fn);
             if(!provider){fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);goto done;}
@@ -400,17 +398,18 @@ static void sr_z_stream(struct sr_marshal_frame *f,unsigned op) {
                (uintptr_t)o->stream.next_out!=(uintptr_t)output+out_size-o->stream.avail_out) {
                 fail(f,SR_TRAP_IMPORT_UNIMPLEMENTED);goto done;
             }
-            put_u32(bytes,in+in_size-o->stream.avail_in);put_u32(bytes+12,out+out_size-o->stream.avail_out);
+            produced=out_size-o->stream.avail_out;
+            put_u32(bytes,in+in_size-o->stream.avail_in);put_u32(bytes+12,out+produced);
         }
     }
     if(f->status || !sr_z_window(f,window) || !sr_z_span(f,address,56,1) ||
        (output && !sr_z_span(f,out,out_size,1))) goto done;
     uint32_t msg=sr_z_message(f,o->stream.msg);
     if(f->status) goto done;
-    if(output && out_size) memcpy(window+out,output,out_size);
+    if(produced) memcpy(window+out,output,produced);
     sr_z_publish(f,o,bytes,msg);
  done:
-    free(input);free(output);
+    free(output);
     if(o) {
         o->stream.next_in=NULL;o->stream.next_out=NULL;
         if((op==SR_MARSHAL_OP_INFLATE_INIT2 && (result!=Z_OK || f->status)) || !o->stream.state) {

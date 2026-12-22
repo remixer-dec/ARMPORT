@@ -24,6 +24,7 @@ from .locks import acquire_lock
 from .io import read_json, write_json
 from .sr_boundary import load_boundary_ledger
 from .sr_exports import generate_export_kit, generate_jni_surface_kit
+from .sr_guest_objects import guest_definitions, resolve_guest_objects, unsupported_syscalls
 from .sr_marshal import generate_marshal_kit
 from .io import tree_identity
 from .sr_module import (SR_DISPATCH_TRAMPOLINE, SR_ISA_ARM, SR_ISA_THUMB,
@@ -228,6 +229,9 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
     if inputs and (inputs.build_id != base["build_id"] or
                    {r["name"] for r in inputs.product["libraries"]} != set(base["libraries"])):
         raise InputError("SR_NATIVE_CONTEXT: module input ownership/build binding differs")
+    images = {record["name"]: record["guest_base"] for record in profile["images"]}
+    guest_stdio = resolve_guest_objects(ledger, guest_definitions(apk, images))
+    syscalls = unsupported_syscalls(apk, images)
     compiler = shutil.which("gcc")
     if not compiler:
         raise ToolchainError("SR_NATIVE_COMPILER: AArch64 compiler required")
@@ -241,7 +245,8 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
                                        shader_sources=True, gl_buffer_offsets=True,
                                        framebuffer_trace=framebuffer_trace, host_results=True,
                                        refresh_direct_calls=True,
-                                       math_intrinsics=math_intrinsics, fast_validation=fast_validation)
+                                       math_intrinsics=math_intrinsics, fast_validation=fast_validation,
+                                       guest_stdio=guest_stdio)
         if jni_surface == "universal":
             exports = generate_jni_surface_kit(apk, ledger_path, work / "d4", work / "d5",
                                                libraries=base["libraries"],
@@ -330,7 +335,9 @@ def integrate_native_product(link_kit: Path, thunk_kit: Path, ledger_path: Path,
             "reverse_exports": len(exports["reverse_entries"]), "jni_slots": len(exports["jni_trampolines"]),
             "jni_surface": jni_surface, "jni_natives": len(exports.get("natives", exports.get("native_methods", []))),
             "exact_instruction_map_rows": sum(r[2] for r in tables.values()),
-            "translated_objects": "PRESERVED", "provider_admission": "NOT_RUN", "guest_execution": "NOT_RUN"}
+            "translated_objects": "PRESERVED", "provider_admission": "NOT_RUN", "guest_execution": "NOT_RUN",
+            "unsupported_syscalls": {image: {str(number): names for number, names in sorted(numbers.items())}
+                                     for image, numbers in syscalls.items()}}
         if 'gl_buffer_shadows' in marshal:
             report['frontend_egl'] = dict(contract='egl10_public_tokens_v1',
                 java_class='org.armport.runtime.SrEgl', java_source='frontend/org/armport/runtime/SrEgl.java',

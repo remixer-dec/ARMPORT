@@ -21,6 +21,7 @@ GL_IMPORT(void *, map_buffer, glMapBufferOES, (uint32_t, uint32_t));
 GL_IMPORT(unsigned char, unmap_buffer, glUnmapBufferOES, (uint32_t));
 GL_IMPORT(void, delete_buffers, glDeleteBuffers, (int32_t, const uint32_t *));
 GL_IMPORT(unsigned char, is_buffer, glIsBuffer, (uint32_t));
+GL_IMPORT(void, bind_buffer, glBindBuffer, (uint32_t, uint32_t));
 GL_IMPORT(void *, current_context, eglGetCurrentContext, (void));
 GL_IMPORT(void *, current_display, eglGetCurrentDisplay, (void));
 typedef void (*gl_proc)(void);
@@ -59,6 +60,8 @@ struct gl_group {
     unsigned contexts;
     _Atomic int shadow_unsafe;
     uint64_t external_writes;
+    uint32_t marker; /* buffer name that proves an adopted share group */
+    int unmarkable;
     struct gl_mapping *maps;
     struct gl_shadow *shadows;
 };
@@ -72,6 +75,7 @@ struct gl_context {
     struct gl_group *group;
     unsigned bindings;
     int pending;
+    int adopted; /* created outside the observed EGL calls */
     struct gl_context *next;
 };
 struct gl_string {
@@ -240,6 +244,113 @@ static void bind_context(struct sr_marshal_frame *f, struct gl_context *c) {
     if (c) ++c->bindings;
     collect_context(f, old);
 }
+/* Lock held. The driver reused this handle: the old context and its group are
+ * gone. Another thread's stale binding may keep the empty record for a while. */
+static void forget_adopted(struct sr_marshal_frame *f, struct gl_context *c) {
+    c->native = NULL; c->pending = 1;
+    while (c->group->maps) retire_map(f, &c->group->maps);
+    while (c->group->shadows) retire_shadow(&c->group->shadows);
+    if (bound_context == c) bind_context(f, NULL);
+    else collect_context(f, c);
+}
+/* A game's own Java code or GLSurfaceView creates contexts that no EGL import
+ * reports. EGL cannot tell who shares with whom, so each adopted group owns one
+ * unused buffer name: a context that knows the name belongs to the group, and a
+ * recreated context at the same address does not. ES2 and ES3 accept names that
+ * glGenBuffers did not return, so the names the game receives do not change. */
+#define MARKER_FIRST UINT32_C(0x7ff00000)
+static pthread_mutex_t adopt_lock = PTHREAD_MUTEX_INITIALIZER; /* before owned_lock */
+static uint32_t next_marker = MARKER_FIRST;
+static uint32_t place_marker(void) {
+    if (!bind_buffer || !is_buffer || !get_integer || next_marker == UINT32_C(0x7fffffff)) return 0;
+    uint32_t name = next_marker++;
+    int32_t bound = 0;
+    get_integer(0x8894, &bound);
+    bind_buffer(0x8892, name);
+    bind_buffer(0x8892, (uint32_t)bound);
+    return is_buffer(name) ? name : 0;
+}
+static struct gl_group *marked_group(uint32_t marker) {
+    for (struct gl_context *c = contexts; c; c = c->next)
+        if (marker && c->group->marker == marker) return c->group;
+    return NULL;
+}
+/* Lock held. */
+static int frontend_reports(void) {
+    for (struct gl_context *c = contexts; c; c = c->next)
+        if (c->token && !c->pending) return 1;
+    return 0;
+}
+/* The context is current on this thread. GL queries stay outside owned_lock. */
+static void adopt_current(struct sr_marshal_frame *f, void *display, void *native) {
+    pthread_mutex_lock(&adopt_lock);
+    pthread_mutex_lock(&owned_lock);
+    struct gl_context *c = find_context(display, native);
+    uint32_t marker = c && c->adopted ? c->group->marker : 0;
+    int mark = c && c->adopted && !marker && !c->group->unmarkable;
+    pthread_mutex_unlock(&owned_lock);
+    if (marker && !is_buffer(marker)) {
+        pthread_mutex_lock(&owned_lock);
+        c = find_context(display, native);
+        if (c) forget_adopted(f, c);
+        c = NULL;
+        pthread_mutex_unlock(&owned_lock);
+    }
+    if (c && !mark) { pthread_mutex_unlock(&adopt_lock); return; }
+    uint32_t shared = 0;
+    int unproven = 0;
+    if (!c) {
+        for (uint32_t last = 0;;) {
+            uint32_t next = 0;
+            pthread_mutex_lock(&owned_lock);
+            /* A frontend that reports its contexts must report all of them. */
+            if (frontend_reports()) unsupported(f);
+            for (struct gl_context *peer = contexts; peer; peer = peer->next) {
+                uint32_t name = peer->group->marker;
+                if (!name) unproven = 1;
+                else if (name > last && (!next || name < next)) next = name;
+            }
+            pthread_mutex_unlock(&owned_lock);
+            if (f->status || !next) break;
+            if (is_buffer(next)) { shared = next; break; }
+            last = next;
+        }
+    }
+    uint32_t placed = f->status || shared ? 0 : place_marker();
+    pthread_mutex_lock(&owned_lock);
+    if (!f->status) {
+        c = find_context(display, native);
+        if (!c) {
+            c = add_context(f, display, native, marked_group(shared));
+            if (c) c->adopted = 1;
+        }
+        if (c && !c->group->marker) {
+            c->group->marker = placed;
+            c->group->unmarkable = !placed;
+            if (!placed || unproven) c->group->shadow_unsafe = 1;
+        }
+    }
+    pthread_mutex_unlock(&owned_lock);
+    pthread_mutex_unlock(&adopt_lock);
+}
+static int context_known(void *display, void *native) {
+    pthread_mutex_lock(&owned_lock);
+    int known = find_context(display, native) != NULL;
+    pthread_mutex_unlock(&owned_lock);
+    return known;
+}
+/* Once per guest call: notice an adopted context that was destroyed and
+ * recreated at the same address before its old buffer records are used. */
+static void check_adopted(struct sr_marshal_frame *f) {
+    void *native = current_context ? current_context() : NULL;
+    void *display = native && current_display ? current_display() : NULL;
+    if (!display) return;
+    pthread_mutex_lock(&owned_lock);
+    struct gl_context *c = find_context(display, native);
+    int adopted = c && c->adopted;
+    pthread_mutex_unlock(&owned_lock);
+    if (adopted) adopt_current(f, display, native);
+}
 void sr_rt_marshal_gl_context(struct sr_marshal_frame *f, unsigned event,
                                void *display, void *native, void *share) {
     if (!frame_valid(f)) return;
@@ -247,10 +358,21 @@ void sr_rt_marshal_gl_context(struct sr_marshal_frame *f, unsigned event,
             (event != SR_GL_CONTEXT_CURRENT && !display) ||
             ((event == SR_GL_CONTEXT_CREATE || event == SR_GL_CONTEXT_DESTROY) && !native) ||
             (event != SR_GL_CONTEXT_CREATE && share)) { unsupported(f); return; }
+    if (event == SR_GL_CONTEXT_CURRENT && native && display && current_context && current_display &&
+            !context_known(display, native) &&
+            current_context() == native && current_display() == display)
+        adopt_current(f, display, native);
+    if (f->status) return;
     pthread_mutex_lock(&owned_lock);
     struct gl_context *c = native ? find_context(display, native) : NULL;
     if (event == SR_GL_CONTEXT_CREATE && native) {
+        /* A new context at an adopted handle: the old one was destroyed unseen. */
+        if (c && c->adopted) { forget_adopted(f, c); c = NULL; }
         struct gl_context *parent = share ? find_context(display, share) : NULL;
+        if (share && !parent && !frontend_reports()) {
+            parent = add_context(f, display, share, NULL);
+            if (parent) parent->adopted = 1;
+        }
         if (c || (share && (!parent || parent->pending))) unsupported(f);
         if (!f->status && !c) (void)add_context(f, display, native, parent ? parent->group : NULL);
     } else if (event == SR_GL_CONTEXT_CURRENT) {
@@ -340,6 +462,7 @@ static struct gl_group *current_group(struct sr_marshal_frame *f) {
 }
 uint32_t sr_rt_gl_external_buffer_write(uint32_t object) {
     struct sr_marshal_frame f = {.window = sr_rt_window_base()};
+    check_adopted(&f);
     struct gl_group *group = current_group(&f);
     if (!group) return f.status;
     pthread_mutex_lock(&owned_lock);
@@ -429,12 +552,51 @@ static uint32_t bound_object(struct sr_marshal_frame *f, uint32_t target) {
     get_integer(query, &object); return (uint32_t)object;
 }
 
+#ifndef SR_GL_HIDDEN_EXTENSIONS
+#define SR_GL_HIDDEN_EXTENSIONS ""
+#endif
+/* Comma-separated names from the product profile. */
+static int hidden_extension(const char *name, size_t length) {
+    const char *entry = SR_GL_HIDDEN_EXTENSIONS;
+    while (*entry) {
+        size_t size = strcspn(entry, ",");
+        if (size == length && !memcmp(entry, name, length)) return 1;
+        entry += size;
+        if (*entry) entry++;
+    }
+    return 0;
+}
+static void hide_extensions(char *text) {
+    char *out = text;
+    while (*text) {
+        size_t length = strcspn(text, " ");
+        size_t next = length + (text[length] == ' ');
+        if (!length || !hidden_extension(text, length)) {
+            memmove(out, text, next);
+            out += next;
+        }
+        text += next;
+    }
+    *out = 0;
+}
+
+static void publish_string(struct sr_marshal_frame *f, const char *text);
 static void dispatch_string(struct sr_marshal_frame *f) {
     __typeof__(&get_string) call = sr_hle_import_target("glGetString", (void *)get_string);
     if (!call) { unsupported(f); return; }
-    const unsigned char *text = call(f->core[0]);
+    uint32_t name = f->core[0];
+    const char *text = (const char *)call(name);
     if (!text) return; /* Keep native NULL and its error queue intact. */
-    size_t length = strnlen((const char *)text, STRING_LIMIT);
+    if (name != 0x1f03 || !*SR_GL_HIDDEN_EXTENSIONS) { publish_string(f, text); return; }
+    char *visible = strdup(text);
+    if (!visible) { fail(f, SR_TRAP_WINDOW_RANGE); return; }
+    hide_extensions(visible);
+    publish_string(f, visible);
+    free(visible);
+}
+
+static void publish_string(struct sr_marshal_frame *f, const char *text) {
+    size_t length = strnlen(text, STRING_LIMIT);
     if (length == STRING_LIMIT) { fail(f, SR_TRAP_WINDOW_RANGE); return; }
     uint32_t bytes = (uint32_t)length + 1;
     pthread_mutex_lock(&owned_lock);
@@ -785,6 +947,8 @@ static void dispatch_delete(struct sr_marshal_frame *f) {
 void sr_marshal_gl_dispatch(struct sr_marshal_frame *f, uint32_t operation) {
     if (!frame_valid(f)) return;
     f->result[0] = f->result[1] = 0;
+    if (operation != SR_MARSHAL_OP_GL_GET_STRING) check_adopted(f);
+    if (f->status) return;
     switch (operation) {
     case SR_MARSHAL_OP_GL_GET_STRING: dispatch_string(f); return;
     case SR_MARSHAL_OP_GL_MAP_BUFFER_OES: dispatch_map(f); return;

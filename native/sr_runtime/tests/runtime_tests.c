@@ -72,6 +72,8 @@ DECLARE_GUEST(runtime_guest_eh_boundary);
 DECLARE_GUEST(runtime_guest_b_add);
 DECLARE_GUEST(runtime_guest_cross_to_a);
 DECLARE_GUEST(runtime_guest_b_bad_return);
+DECLARE_GUEST(runtime_guest_kuser_caller);
+DECLARE_GUEST(runtime_guest_kuser_counter);
 
 struct guest_definition {
     uint32_t guest;
@@ -146,6 +148,10 @@ static const struct guest_definition guest_definitions[] = {
      runtime_guest_import_native, runtime_guest_import_native_end},
     {0x10015900, SR_ISA_ARM, SR_DISPATCH_LANDING,
      runtime_guest_import_landing, runtime_guest_import_landing_end},
+    {0x10015a00, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_kuser_caller, runtime_guest_kuser_caller_end},
+    {0x10015b00, SR_ISA_ARM, SR_DISPATCH_FUNCTION,
+     runtime_guest_kuser_counter, runtime_guest_kuser_counter_end},
 };
 
 static uint8_t image1[IMAGE_BYTES];
@@ -1163,6 +1169,124 @@ static int two_library_trap(uint32_t target) {
     return 2;
 }
 
+/* ---- Kernel user helpers ---- */
+
+struct kuser_record {
+    uint32_t in[4], target, tail, out[4], nzcv, changed;
+};
+
+static uint32_t kuser_cells; /* record, then 64-bit cells at +64 */
+
+static int kuser_call(uint32_t target, uint32_t tail, uint32_t r0, uint32_t r1, uint32_t r2,
+                      struct kuser_record *out) {
+    struct kuser_record *record = sr_guest_pointer(kuser_cells);
+    *record = (struct kuser_record){.in = {r0, r1, r2, 0x333}, .target = target, .tail = tail};
+    CHECK(call_guest(0x10015a00, kuser_cells, 0, NULL) == SR_CALL_OK);
+    *out = *record;
+    CHECK(out->changed == 0 && out->out[1] == r1 && out->out[2] == r2);
+    return 0;
+}
+
+struct kuser_worker {
+    uint32_t cell, rounds, target;
+    int status;
+};
+
+static void *kuser_count(void *opaque) {
+    struct kuser_worker *worker = opaque;
+    struct sr_guest_call call = {.target = 0x10015b00,
+        .arguments = {worker->cell, worker->rounds, worker->target, 0}};
+    worker->status = sr_call_guest(&call);
+    return NULL;
+}
+
+static void *kuser_thread_tls(void *opaque) {
+    struct sr_guest_call call = {.target = 0x10015000, .arguments = {SR_KUSER_GET_TLS, 0, 0, 0}};
+    if (sr_call_guest(&call) == SR_CALL_OK &&
+        call.result[0] == (uint32_t)sr_thread_context_current()->tpidruro)
+        *(uint32_t *)opaque = call.result[0];
+    return NULL;
+}
+
+static int test_kuser_helpers(void) {
+    CHECK(setup_runtime(true, false, false) == 0);
+    kuser_cells = sr_heap_memalign(64, 128);
+    CHECK(kuser_cells != 0);
+    const uint32_t cell = kuser_cells + 64, wanted = cell + 8, value = cell + 16;
+    uint32_t *word = sr_guest_pointer(cell);
+    uint64_t *pair = sr_guest_pointer(cell), *expected = sr_guest_pointer(wanted),
+             *replacement = sr_guest_pointer(value);
+    struct sr_thread_context *context = sr_thread_context_current();
+    struct kuser_record got;
+
+    CHECK(*(uint32_t *)sr_guest_pointer(SR_KUSER_VERSION_WORD) == 5);
+    CHECK(!sr_window_readable(SR_KUSER_VERSION_WORD, 4) && !sr_window_readable(UINT32_MAX, 1));
+    CHECK(sr_guest_to_host(SR_KUSER_MEMORY_BARRIER) == (void *)sr_kuser_memory_barrier);
+    CHECK(sr_guest_to_host(SR_KUSER_MEMORY_BARRIER | 1U) == NULL);
+    CHECK(sr_guest_to_host(SR_KUSER_MEMORY_BARRIER + 4U) == NULL);
+
+    /* Twice each: resolved, then from the cache; called, then tail-jumped to. */
+    for (uint32_t round = 0; round < 4; ++round) {
+        const uint32_t tail = round & 1U;
+        /* The barrier changes nothing, flags included (Z and V are set). */
+        CHECK(kuser_call(SR_KUSER_MEMORY_BARRIER, tail, 7, 8, 9, &got) == 0);
+        CHECK(got.out[0] == 7 && got.out[3] == 0x333 && got.nzcv == 5);
+        CHECK(kuser_call(SR_KUSER_GET_TLS, tail, 7, 8, 9, &got) == 0);
+        CHECK(got.out[0] == (uint32_t)context->tpidruro && got.out[3] == 0x333 && got.nzcv == 5);
+
+        *word = 5;
+        context->exclusive_valid = 1;
+        CHECK(kuser_call(SR_KUSER_CMPXCHG, tail, 5, 6, cell, &got) == 0);
+        CHECK(*word == 6 && got.out[0] == 0 && got.nzcv == 6); /* Z and C */
+        CHECK(context->exclusive_valid == 0);
+        CHECK(kuser_call(SR_KUSER_CMPXCHG, tail, 5, 9, cell, &got) == 0);
+        CHECK(*word == 6 && got.out[0] == UINT32_MAX && (got.nzcv & 2U) == 0);
+        *word = 0;
+        CHECK(kuser_call(SR_KUSER_CMPXCHG, tail, 0x80000000U, 9, cell, &got) == 0);
+        CHECK(*word == 0 && got.out[0] != 0 && (got.nzcv & 2U) == 0);
+
+        *replacement = UINT64_C(0x1122334455667788);
+        *pair = *expected = UINT64_C(0xffffffff00000001);
+        CHECK(kuser_call(SR_KUSER_CMPXCHG64, tail, wanted, value, cell, &got) == 0);
+        CHECK(*pair == *replacement && got.out[0] == 0 && got.nzcv == 6);
+        /* Either half alone must reject. */
+        *expected = *pair ^ 1U;
+        CHECK(kuser_call(SR_KUSER_CMPXCHG64, tail, wanted, value, cell, &got) == 0);
+        CHECK(got.out[0] != 0 && (got.nzcv & 2U) == 0);
+        *expected = *pair ^ (UINT64_C(1) << 63);
+        *replacement = 0;
+        CHECK(kuser_call(SR_KUSER_CMPXCHG64, tail, wanted, value, cell, &got) == 0);
+        CHECK(*pair == UINT64_C(0x1122334455667788) && got.out[0] != 0 && (got.nzcv & 2U) == 0);
+    }
+
+    /* Helper calls and translated exclusives contend for one word. */
+    *word = 0;
+    pthread_t threads[8];
+    struct kuser_worker workers[8];
+    for (uint32_t i = 0; i < 8; ++i) {
+        workers[i] = (struct kuser_worker){cell, 50000, i & 1U ? SR_KUSER_CMPXCHG : 0, -1};
+        CHECK(pthread_create(&threads[i], NULL, kuser_count, &workers[i]) == 0);
+    }
+    for (uint32_t i = 0; i < 8; ++i) {
+        CHECK(pthread_join(threads[i], NULL) == 0 && workers[i].status == SR_CALL_OK);
+    }
+    CHECK(*word == 8U * 50000U);
+
+    uint32_t other = 0;
+    CHECK(pthread_create(&threads[0], NULL, kuser_thread_tls, &other) == 0);
+    CHECK(pthread_join(threads[0], NULL) == 0);
+    CHECK(other != 0 && other != (uint32_t)context->tpidruro);
+    sr_heap_free(kuser_cells);
+    return 0;
+}
+
+/* A page address with no helper, and a helper given a bad pointer. */
+static int trap_kuser(uint32_t target) {
+    CHECK(setup_runtime(true, false, false) == 0);
+    (void)call_guest(0x10015000, target, 0, NULL);
+    return 2;
+}
+
 static int trap_case(uint32_t target) {
     CHECK(setup_runtime(true, false, false) == 0);
     uint32_t ignored = 0;
@@ -1264,6 +1388,9 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "trap_library_a") == 0) return two_library_trap(0x10005000);
     if (strcmp(argv[1], "trap_library_b") == 0) return two_library_trap(0x10014000);
     if (strcmp(argv[1], "trap_dispatch_miss") == 0) return trap_case(0x10007000);
+    if (strcmp(argv[1], "kuser_helpers") == 0) return test_kuser_helpers();
+    if (strcmp(argv[1], "trap_kuser_unknown") == 0) return trap_kuser(0xffff0f00);
+    if (strcmp(argv[1], "trap_kuser_fault") == 0) return trap_kuser(SR_KUSER_CMPXCHG);
     if (strcmp(argv[1], "trap_dispatch_isa") == 0) return trap_case(0x10008000);
     if (strcmp(argv[1], "trap_dispatch_zero") == 0) return trap_dispatch_zero();
 #ifdef SR_VARIANTS_TEST

@@ -190,6 +190,20 @@ class SrRuntimeTests(unittest.TestCase):
     def test_dispatch_miss_report(self) -> None:
         self.assert_trap("trap_dispatch_miss", "SR_INDIRECT_MISS")
 
+    def test_kernel_user_helpers(self) -> None:
+        completed = self.run_case("kuser_helpers")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
+    def test_kernel_helper_page_rejects_other_addresses(self) -> None:
+        self.assert_trap("trap_kuser_unknown", "SR_INDIRECT_MISS", "detail=0xffff0f00")
+
+    def test_fault_in_a_kernel_helper_names_the_address_and_caller(self) -> None:
+        completed = self.run_case("trap_kuser_fault")
+        self.assertEqual(completed.returncode, -signal.SIGABRT, completed.stderr)
+        self.assertIn("name=SR_FATAL_GUEST_FAULT", completed.stderr)
+        self.assertIn("fault guest=0x00000000", completed.stderr)
+        self.assertIn("r14=0x10015020", completed.stderr)
+
     def test_dispatch_isa_report(self) -> None:
         self.assert_trap("trap_dispatch_isa", "SR_ISA_MISMATCH")
 

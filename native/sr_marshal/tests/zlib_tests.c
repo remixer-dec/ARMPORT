@@ -375,6 +375,28 @@ static void limits_and_reset(void) {
  contract_put(memory+length_at,UINT32_MAX);
  assert(invoke(COMP,0,output_at,length_at,input_at,1).status==SR_TRAP_IMPORT_UNIMPLEMENTED);++cases;
 }
+/* Archives unpack whole files: buffers over 1 MiB, fed by small inputs. */
+static void large_buffers(unsigned route) {
+ const uint32_t plain_at=0x400000,packed_at=0x540000,result_at=0x600000,size=0x15cce0;
+ uint32_t state=1;for(unsigned i=0;i<size;++i) {if(!(i%5)) state=state*1103515245U+12345U;memory[plain_at+i]=(uint8_t)(state>>16);}
+ uLongf packed=0xc0000;assert(ref.compress(memory+packed_at,&packed,memory+plain_at,size)==Z_OK);++controls;
+ ok(invoke(CRC,route,0,plain_at,size,0),(int)polynomial(0,memory+plain_at,size));
+ memset(memory+result_at,0xa5,size+16);contract_put(memory+length_at,size+16);
+ ok(invoke(UNCOMP,route,result_at,length_at,packed_at,(uint32_t)packed),Z_OK);
+ assert(contract_word(memory+length_at)==size && !memcmp(memory+result_at,memory+plain_at,size));
+ memset(memory+result_at,0xa5,size+16);memset(memory+stream_at,0,56);
+ ok(invoke(INIT,route,stream_at,15,version_at,56),Z_OK);
+ put(0,packed_at);put(12,result_at);put(16,size+16);
+ int result=Z_OK;for(uint32_t fed=0;result==Z_OK;fed+=word(4)) {
+  assert(!word(4) && fed<packed);put(4,packed-fed<16384 ? (uint32_t)packed-fed : 16384);uint32_t given=word(4);
+  struct sr_marshal_frame f=invoke(INFL,route,stream_at,Z_NO_FLUSH,0,0);assert(!f.status);result=(int)f.result[0];
+  fed+=given-word(4)-word(4);
+ }
+ assert(result==Z_STREAM_END && word(20)==size && word(16)==16 && word(12)==result_at+size);
+ assert(!memcmp(memory+result_at,memory+plain_at,size));
+ for(unsigned i=0;i<16;++i) assert(memory[result_at+size+i]==0xa5);
+ ok(invoke(END,route,stream_at,0,0,0),Z_OK);++cases;
+}
 static void transparent_gzip(void) {
  char path[128];snprintf(path,sizeof(path),"/tmp/sr-zlib-plain-%ld",(long)getpid());
  FILE *plain=fopen(path,"wb");assert(plain && fwrite("plain\n",1,6,plain)==6 && !fclose(plain));
@@ -400,6 +422,7 @@ int sr_test_extra_contracts(uint8_t *window,size_t bytes,struct sr_thread_contex
  for(unsigned i=0;i<8192;++i) memory[input_at+i]=(uint8_t)((i*79U+i/13U)^0xa5);
  strcpy((char *)memory+version_at,"1.2.8");
  for(unsigned route=0;route<3;++route) {checksums(route);buffers(route);streams(route);gzip_cases(route);}
+ assert(bytes>=0x800000);for(unsigned route=0;route<3;++route) large_buffers(route);
  callbacks();near_misses();imports();publication();concurrent_owners();counter_wrap();transparent_gzip();limits_and_reset();
  printf("ZLIB decision=PASS cases=%u source_controls=%u guest_pcs=PASS ownership=PASS callbacks=PASS errno=PASS\n",cases,controls);
  return 0;

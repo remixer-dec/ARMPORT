@@ -21,13 +21,13 @@ struct sr_printf_plan {
 };
 
 static int sr_printf_bytes(struct sr_printf_plan *plan, const char *bytes, size_t size) {
-    if (size >= MARSHAL_GRAPH_LIMIT || plan->length > MARSHAL_GRAPH_LIMIT - 1 - size)
+    if (size >= MARSHAL_TEXT_LIMIT || plan->length > MARSHAL_TEXT_LIMIT - 1 - size)
         return EOVERFLOW;
     size_t need = plan->length + size + 1;
     if (need > plan->capacity) {
         size_t capacity = plan->capacity ? plan->capacity : 128;
         while (capacity < need) {
-            if (capacity >= MARSHAL_GRAPH_LIMIT/2) { capacity = MARSHAL_GRAPH_LIMIT; break; }
+            if (capacity >= MARSHAL_TEXT_LIMIT/2) { capacity = MARSHAL_TEXT_LIMIT; break; }
             capacity *= 2;
         }
         char *grown = realloc(plan->format, capacity);
@@ -214,7 +214,7 @@ static int sr_printf_string(struct sr_marshal_frame *frame, uint32_t guest, int 
                             unsigned unit, size_t *budget, void **result) {
     *result = NULL;
     if (!guest) return 0;
-    const size_t limit = MARSHAL_GRAPH_LIMIT/unit;
+    const size_t limit = MARSHAL_TEXT_LIMIT/unit;
     size_t cap = precision >= 0 && (unsigned)precision < limit ? (unsigned)precision : limit;
     size_t count = 0;
     size_t multibyte_bytes = 0;
@@ -240,7 +240,7 @@ static int sr_printf_string(struct sr_marshal_frame *frame, uint32_t guest, int 
     }
     if (!terminated && !precision_stop && (precision < 0 || (unsigned)precision > cap)) return EOVERFLOW;
     size_t bytes = (count + 1)*unit;
-    if (bytes > MARSHAL_GRAPH_LIMIT || *budget > MARSHAL_GRAPH_LIMIT - bytes) return EOVERFLOW;
+    if (bytes > MARSHAL_TEXT_LIMIT || *budget > MARSHAL_TEXT_LIMIT - bytes) return EOVERFLOW;
     void *copy = malloc(bytes);
     if (!copy) return ENOMEM;
     if (count && !sr_hle_window_valid(frame->window, guest, (uint32_t)(count*unit), false)) {
@@ -390,17 +390,35 @@ static void dispatch_vfprintf(struct sr_marshal_frame *frame) {
     }
     const uint32_t file_guest = frame->core[0];
     struct file_view *view;
-    FILE *file = resolve_file(frame, file_guest, &view);
+    FILE *lent = NULL;
+    const int guest_owned = sr_marshal_file_guest_owned(frame, file_guest);
+    FILE *file = guest_owned ? NULL : resolve_file(frame, file_guest, &view);
     if (frame->status) goto cleanup;
     error = sr_printf_prepare(frame, frame->core[1], frame->core[2], NULL, false, &prepared);
     if (error) goto cleanup;
     int ignored;
     if (!libc_errno_begin(frame, &ignored)) goto cleanup;
+    if (guest_owned) {
+        view = NULL;
+        file = lent = sr_marshal_file_lend(frame, file_guest);
+        if (frame->status) goto cleanup;
+        if (file == NULL) {
+            sr_rt_marshal_sync_errno(frame, errno);
+            frame->result[0] = UINT32_MAX; frame->result[1] = 0;
+            goto cleanup;
+        }
+    }
     const uint64_t errno_at = frame->context->errno_slot_address;
     struct sr_printf_call call = {.file = file, .format = prepared.plan.format ? prepared.plan.format : "",
         .provider = (int (*)(FILE *, const char *, va_list))sr_hle_import_target("vfprintf", (void *)&vfprintf)};
     int result = sr_va64_call(&prepared.builder, sr_printf_consume, &call);
     int result_errno = errno;
+    if (lent != NULL) {
+        if (sr_marshal_file_return(frame, file_guest, lent) != 0 && result >= 0) {
+            result = -1; result_errno = errno;
+        }
+        lent = NULL;
+    }
     if (frame->window != sr_rt_window_base() || !frame->context ||
         frame->context->errno_slot_address != errno_at ||
         !sr_hle_window_valid(frame->window, (uint32_t)errno_at, 4, true)) {

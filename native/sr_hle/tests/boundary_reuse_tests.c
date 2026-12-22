@@ -22,7 +22,7 @@ static int valid(const uint64_t *bits, uint32_t address, uint32_t size) {
 int sr_rt_window_readable(uint32_t a, uint32_t n) { return valid(readable, a, n); }
 int sr_rt_window_writable(uint32_t a, uint32_t n) { return valid(writable, a, n); }
 
-/* Independent byte-wise contract, including HLE's existing 1 MiB bound. */
+/* Independent byte-wise contract, including HLE's text bound. */
 static void *reference(uint32_t address, int bounded, int write, unsigned *status) {
     if (!address) return NULL;
     if (!sr_rt_window_readable(address, 1) || (write && !sr_rt_window_writable(address, 1))) goto fail;
@@ -101,10 +101,9 @@ int main(void) {
         removed += compare(UINT32_C(0xfffffff0), bounded, 0);
         removed += compare(0, bounded, 0);
     }
-    memset(window + 0x30000, 'c', SR_HLE_STRING_LIMIT + 1);
-    window[0x30000 + SR_HLE_STRING_LIMIT] = 0;
-    removed += compare(0x30000, 1, 0); /* NUL just beyond HLE's bound. */
-    window[0x30000 + SR_HLE_STRING_LIMIT - 1] = 0;
+    memset(window + 0x30000, 'c', 0x1e0000);
+    removed += compare(0x30000, 1, 0); /* No NUL before the mapping ends. */
+    window[0x20ffff] = 0; /* Text of any mapped length is accepted. */
     removed += compare(0x30000, 1, 0);
     assert(removed > 2000000);
     printf("boundary_reuse=PASS canonical_checks_removed=%u wrap=PASS revoke=PASS\n", removed);

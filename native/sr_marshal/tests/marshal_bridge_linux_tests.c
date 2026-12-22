@@ -21,7 +21,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-#define MEMORY_SIZE (2U * 1024U * 1024U)
+/* The upper half holds the buffers over 1 MiB; the heap grows from 1 MiB. */
+#define MEMORY_SIZE (8U * 1024U * 1024U)
 #define CHECK(value) do { if (!(value)) { \
     fprintf(stderr, "bridge check failed at line %d: %s\n", __LINE__, #value); return 1; \
 } } while (0)
@@ -539,6 +540,22 @@ static int test_file_views(void) {
     CHECK(!formatted.status && formatted.result[0] == 1);
     uint32_t scanned[2]; memcpy(scanned, memory + 0x47c0, sizeof(scanned));
     CHECK(scanned[0] == 123 && scanned[1] == 3);
+    /* Whole files are printed and scanned as one string. */
+    const uint32_t text = 0x400000, copy = 0x600000, length = 0x140000;
+    memset(memory + text, 'x', length); memcpy(memory + text, "42 ", 3); memory[text + length] = 0;
+    put_string(0x4700, "%s");
+    memset(&formatted, 0, sizeof(formatted));
+    formatted.context = &context; formatted.window = memory; formatted.guest_sp = 0x8000;
+    formatted.core[0] = copy; formatted.core[1] = 0x4700; formatted.core[2] = text;
+    sr_hle_sprintf(&formatted);
+    CHECK(!formatted.status && formatted.result[0] == length && !memcmp(memory + copy, memory + text, length + 1));
+    put_string(0x4700, "%d %s");
+    memset(memory + copy, 0, length);
+    formatted.core[0] = text; formatted.core[2] = 0x47c0; formatted.core[3] = copy;
+    sr_hle_sscanf(&formatted);
+    CHECK(!formatted.status && formatted.result[0] == 2);
+    memcpy(scanned, memory + 0x47c0, 4);
+    CHECK(scanned[0] == 42 && !memcmp(memory + copy, memory + text + 3, length - 2));
     f=frame(); f.core[0]=view; sr_marshal_hostcall_fclose(&f);
     CHECK(f.status==0 && f.result[0]==0);
     f=frame(); CHECK(sr_rt_marshal_file_resolve(&f,view)==NULL && f.status==SR_TRAP_HANDLE_INVALID);

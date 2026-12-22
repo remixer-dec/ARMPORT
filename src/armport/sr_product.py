@@ -19,6 +19,7 @@ from .io import read_json
 LEGACY_PROFILE = Path(__file__).resolve().parents[2] / "native/sr_module/products/mbexp.json"
 _BASENAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*\.so$")
 _TAG = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_GL_EXTENSION = re.compile(r"GL_[A-Za-z0-9_]+")
 _HOST_LIBRARY = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.+-]*$")
 GL_UPLOAD_SYMBOLS = ("glTexImage2D", "glCompressedTexImage2D", "glTexSubImage2D",
                      "glBufferData", "glBufferSubData")
@@ -120,6 +121,10 @@ def validate_product_profile(profile: Mapping[str, Any]) -> None:
         if (not isinstance(values, list) or any(not isinstance(v, str) or v not in GL_UPLOAD_SYMBOLS for v in values)
                 or len(set(values)) != len(values)):
             fail("invalid GL upload scope")
+    hidden = profile.get("gl_hidden_extensions", [])
+    if (not isinstance(hidden, list) or any(not isinstance(v, str) or not _GL_EXTENSION.fullmatch(v) for v in hidden)
+            or len(set(hidden)) != len(hidden)):
+        fail("invalid hidden GL extensions")
     product_link_order(profile)  # Cycles cannot become loader/linker ordering accidents.
     dependencies = {v["name"]: v["dependencies"] for v in libraries}
     for name in names:
@@ -204,7 +209,7 @@ def profile_from_manifest(manifest: Mapping[str, Any], profile: Mapping[str, Any
 # NDK subset and liblog come from the platform backend in the runtime owner
 # (native/sr_platform/linux); unknown libraries fail closed.
 LINUX_HOST_LIBRARIES = {"m": "m", "dl": "dl", "EGL": "EGL", "GLESv2": "GLESv2",
-                        "log": None, "android": None}
+                        "z": "z", "log": None, "android": None}
 
 
 def linux_host_libraries(android_libraries: list[str]) -> list[str]:
@@ -234,7 +239,8 @@ def _render_product_config(profile: Mapping[str, Any], host_libraries, *,
                 str(int(name in profile["lookup_owners"])),
                 str(int(name == profile["boundary_owner"])), version_script)
         lines.append("    sr_link_owner " + " ".join(shlex.quote(v) for v in args))
-    lines += ["}", f"sr_product_library_count={len(records)}", ""]
+    lines += ["}", f"sr_product_library_count={len(records)}",
+              f"sr_gl_hidden_extensions={','.join(profile.get('gl_hidden_extensions', ()))}", ""]
     return "\n".join(lines)
 
 
@@ -251,9 +257,13 @@ def render_linux_product_config(profile: Mapping[str, Any]) -> str:
 
 
 def render_product_version_script(profile: Mapping[str, Any], name: str, *,
-                                  native_exports: list[str] | None = None) -> str:
+                                  native_exports: list[str] | None = None,
+                                  m0_controls: bool = False) -> str:
     validate_product_profile(profile)
     exports = ["sr_f_*", "sr_c5_m0_*"] if exports_translated_entries(profile, name) else []
+    if m0_controls and not exports:
+        # The host load check looks its controls up by name; shipped links keep them local.
+        exports.append("sr_c5_m0_*")
     if name == profile["runtime_owner"]:
         exports.append("sr_rt_*")
     if name == profile["runtime_owner"] or name in profile["lookup_owners"]:

@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -66,8 +67,15 @@ int sr_rt_window_writable(uint32_t address, uint32_t size) {
 }
 void *sr_rt_window_base(void) { return memory; }
 uint32_t sr_rt_host_to_guest(const void *host) { return host != NULL ? 0x12340000 : 0; }
+static struct { uint32_t guest; void (*adapter)(void); } test_hostcalls[80];
 uint32_t sr_rt_register_hostcall(void (*adapter)(void)) {
-    return adapter != NULL ? sr_rt_heap_calloc(1,4) : 0;
+    size_t slot = 0;
+    while (slot < 80 && test_hostcalls[slot].guest != 0 && test_hostcalls[slot].adapter != adapter) ++slot;
+    if (adapter == NULL || slot == 80) return 0;
+    if (test_hostcalls[slot].guest == 0) {
+        test_hostcalls[slot].guest = sr_rt_heap_calloc(1,4); test_hostcalls[slot].adapter = adapter;
+    }
+    return test_hostcalls[slot].guest;
 }
 void *sr_rt_guest_entry(uint32_t guest) {
     return guest == 0x2000 || guest == 0x2004 || guest == 0x10001 ? (void *)(uintptr_t)guest : NULL;
@@ -161,6 +169,7 @@ static struct sr_hle_frame frame(void) {
 static uint32_t put_string(uint32_t at, const char *value) {
     memcpy(memory + at, value, strlen(value) + 1); return at;
 }
+static uint32_t get_u32(uint32_t at) { uint32_t value; memcpy(&value, memory + at, 4); return value; }
 static void put_u32(uint32_t at, uint32_t value) { memcpy(memory + at, &value, 4); }
 static void put_u64(uint32_t at, uint64_t value) { memcpy(memory + at, &value, 8); }
 
@@ -421,6 +430,37 @@ static int test_syscall_table(void) {
     sr_hle_syscall(&f);
     CHECK(f.status == 0 && (int32_t)f.result[0] >= 0);
     CHECK(sr_hle_install_svc() == 0 && installed_svc == sr_hle_svc_handler);
+    struct sr_guest_spill spill = {0};
+    spill.x19_x28[3] = 224; /* r7: gettid */
+    CHECK(installed_svc(&context, 0, &spill) == 0 && spill.x[0] == (uint64_t)syscall(SYS_gettid));
+    spill.x19_x28[3] = 268; /* tgkill, signal 0 */
+    spill.x[0] = (uint64_t)getpid(); spill.x[1] = (uint64_t)syscall(SYS_gettid); spill.x[2] = 0;
+    CHECK(installed_svc(&context, 0, &spill) == 0 && spill.x[0] == 0);
+    spill.x19_x28[3] = 199;
+    CHECK(installed_svc(&context, 0, &spill) == 0 && spill.x[0] == getuid());
+    /* sigaltstack, as a crash reporter sets it up: none, set, replaced through
+       aliased records, rejected without a change, disabled. */
+    const uint32_t next = 0x2320, old = 0x2330;
+#define ALTSTACK(a, b) (spill.x19_x28[3] = 186, spill.x[0] = (a), spill.x[1] = (b), \
+                        installed_svc(&context, 0, &spill) == 0 ? (int32_t)spill.x[0] : INT32_MIN)
+#define STACK32(at, s, f, z) (get_u32(at) == (s) && get_u32((at) + 4) == (f) && get_u32((at) + 8) == (z))
+    put_u32(old + 12, 0x5a5a5a5a);
+    CHECK(ALTSTACK(0, old) == 0 && STACK32(old, 0, SS_DISABLE, 0) && get_u32(old + 12) == 0x5a5a5a5a);
+    put_u32(next, 0x6000); put_u32(next + 4, 0); put_u32(next + 8, 0x4000);
+    CHECK(ALTSTACK(next, 0) == 0 && ALTSTACK(0, old) == 0 && STACK32(old, 0x6000, 0, 0x4000));
+    put_u32(next, 0x7000);
+    CHECK(ALTSTACK(next, next) == 0 && STACK32(next, 0x6000, 0, 0x4000));
+    put_u32(next + 8, 2047);
+    CHECK(ALTSTACK(next, 0) == -ENOMEM);
+    put_u32(next + 4, 4); put_u32(next + 8, 0x4000);
+    CHECK(ALTSTACK(next, 0) == -EINVAL);
+    CHECK(ALTSTACK(0, old) == 0 && STACK32(old, 0x7000, 0, 0x4000));
+    put_u32(next + 4, SS_DISABLE);
+    CHECK(ALTSTACK(next, 0) == 0 && ALTSTACK(0, old) == 0 && STACK32(old, 0, SS_DISABLE, 0));
+    spill.x19_x28[3] = 120;
+    CHECK(installed_svc(&context, 0, &spill) != 0);
+#undef STACK32
+#undef ALTSTACK
     return 0;
 }
 
@@ -560,7 +600,6 @@ static int test_signal_and_handle_near_misses(void) {
     return 0;
 }
 
-static uint32_t get_u32(uint32_t at) { uint32_t value; memcpy(&value, memory + at, 4); return value; }
 
 /* ARM32 Bionic struct sigaction is {handler, sa_mask, sa_flags, sa_restorer}
  * (16 bytes): mask and flags reach the host action and come back exactly. */
@@ -703,6 +742,35 @@ static int test_guest_cpuinfo(void) {
     return 0;
 }
 
+/* Interposes the host loader to observe what the guest's arguments become. */
+static char test_dl_path[128];
+static int test_dl_mode;
+void *__wrap_dlopen(const char *path, int mode) {
+    test_dl_path[0] = 0; strncat(test_dl_path, path, sizeof(test_dl_path) - 1); test_dl_mode = mode;
+    errno = ENOENT; return NULL;
+}
+static int test_dlopen_arguments(void) {
+    static const struct { const char *guest, *host; } paths[] = {
+        {"/system/lib/libOpenSLES.so", "libOpenSLES.so"}, {"/vendor/lib/libGLESv2.so", "libGLESv2.so"},
+        {"/system/vendor/lib/libGLESv2.so", "libGLESv2.so"}, {"libOpenSLES.so", "libOpenSLES.so"},
+        {"/system/lib/hw/audio.so", "/system/lib/hw/audio.so"},
+        {"/system/lib64/libOpenSLES.so", "/system/lib64/libOpenSLES.so"},
+        {"/data/data/app/lib/libgame.so", "/data/data/app/lib/libgame.so"}};
+    static const struct { uint32_t guest; int host; } modes[] = {
+        {0, RTLD_NOW}, {1, RTLD_LAZY}, {2, RTLD_NOW | RTLD_GLOBAL}, {3, RTLD_LAZY | RTLD_GLOBAL},
+        {4, RTLD_NOW | RTLD_NOLOAD}, {0x1000, RTLD_NOW | RTLD_NODELETE}};
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        struct sr_hle_frame f = frame(); f.core[0] = put_string(0x2800, paths[i].guest);
+        sr_hle_dlopen(&f);
+        CHECK(f.status == 0 && f.result[0] == 0 && strcmp(test_dl_path, paths[i].host) == 0);
+    }
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        struct sr_hle_frame f = frame(); f.core[0] = put_string(0x2800, "libm.so"); f.core[1] = modes[i].guest;
+        sr_hle_dlopen(&f); CHECK(f.status == 0 && test_dl_mode == modes[i].host);
+    }
+    return 0;
+}
+
 #include "opensl_contract_tests.inc"
 
 int main(void) {
@@ -714,12 +782,12 @@ int main(void) {
         test_pthread_create, test_syscall_table, test_width_structs,
         test_width_functions, test_attr_cond_side_tables, test_dispatch_near_miss,
         test_signal_and_handle_near_misses, test_sigaction_bionic_layout, test_ioctl_payloads,
-        test_guest_cpuinfo, test_opensl_contract};
+        test_guest_cpuinfo, test_dlopen_arguments, test_opensl_contract};
     for (size_t index = 0; index < sizeof(tests) / sizeof(tests[0]); ++index)
         if (tests[index]() != 0) return 1;
 #ifdef __ANDROID__
     if (test_android_logging()) return 1;
 #endif
-    puts("SR-D3 Linux HLE gate PASS cases=20");
+    puts("SR-D3 Linux HLE gate PASS cases=21");
     return 0;
 }

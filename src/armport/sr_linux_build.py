@@ -33,7 +33,7 @@ GLIBC_FLOOR = (2, 30)
 SYSTEM_LIBRARIES = frozenset({
     "libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1",
     "ld-linux-aarch64.so.1", "libEGL.so.1", "libEGL.so", "libGLESv2.so.2", "libGLESv2.so",
-    "libSDL2-2.0.so.0",
+    "libSDL2-2.0.so.0", "libz.so.1",
 })
 _GLIBC = re.compile(r"^GLIBC_(\d+)\.(\d+)(?:\.(\d+))?$")
 
@@ -213,13 +213,14 @@ static void reached(const char *name) {
 
 
 def write_headless_gl_stubs(link_kit: Path, directory: Path, compiler: str = "gcc") -> dict[str, int]:
-    """Build libEGL.so/libGLESv2.so stubs covering every EGL/GL name in the kit.
+    """Build libEGL.so/libGLESv2.so stubs covering every EGL/GL name in the kit
+    and the platform backend.
 
     The scan is a superset (comments included); extra stub entries are inert.
     These libraries are test fixtures for headless runs and are never shipped."""
 
     names: set[str] = set()
-    for path in sorted(link_kit.rglob("*")):
+    for path in sorted((*link_kit.rglob("*"), *PLATFORM_SOURCES.glob("*"))):
         if path.is_file() and path.suffix in {".c", ".S", ".h", ".inc"}:
             names.update(v.decode() for v in _GL_NAME.findall(path.read_bytes()))
     directory.mkdir(parents=True)

@@ -16,10 +16,10 @@ struct sr_scan_plan {
     unsigned count, block_count;
 };
 
-static unsigned sr_scan_capacity(struct sr_marshal_frame *frame, uint32_t guest) {
+static unsigned sr_scan_capacity(struct sr_marshal_frame *frame, uint32_t guest, size_t longest) {
     if (!guest) return 0;
     uint64_t left = (UINT64_C(1) << 32) - guest;
-    unsigned high = left < MARSHAL_GRAPH_LIMIT ? (unsigned)left : MARSHAL_GRAPH_LIMIT;
+    unsigned high = left < longest ? (unsigned)left : (unsigned)longest;
     unsigned low = 0;
     /* Validity of a contiguous prefix is monotone; avoid a per-byte scan. */
     while (low < high) {
@@ -31,8 +31,11 @@ static unsigned sr_scan_capacity(struct sr_marshal_frame *frame, uint32_t guest)
     return low;
 }
 
+/* A string scan cannot convert more units than its input has bytes; a stream
+ * has no known length and keeps the graph limit. */
 static int sr_scan_parse(struct sr_scan_plan *plan, struct sr_marshal_frame *frame,
-                          const char *format, struct sr_hle_cursor *incoming) {
+                          const char *format, size_t input_bytes, struct sr_hle_cursor *incoming) {
+    const size_t limit = incoming ? MARSHAL_TEXT_LIMIT : MARSHAL_GRAPH_LIMIT;
     const size_t source_bytes = strlen(format) + 1;
     struct sr_va32_cursor cursor = {.window = frame->window, .next = frame->core[2],
                                     .opaque = frame, .readable = sr_printf_readable};
@@ -122,9 +125,9 @@ static int sr_scan_parse(struct sr_scan_plan *plan, struct sr_marshal_frame *fra
         if (!scalar) {
             if (conversion == 'c' && !native_width) native_width = 1;
             if (string && !width) {
-                unsigned capacity = suppress ? MARSHAL_GRAPH_LIMIT : sr_scan_capacity(frame, arg->guest);
-                size_t available = source_bytes < MARSHAL_GRAPH_LIMIT - unit ?
-                    MARSHAL_GRAPH_LIMIT - source_bytes - unit : 0;
+                size_t longest = incoming && input_bytes < limit/unit ? input_bytes*unit : limit;
+                unsigned capacity = suppress ? (unsigned)longest : sr_scan_capacity(frame, arg->guest, longest);
+                size_t available = source_bytes < limit - unit ? limit - source_bytes - unit : 0;
                 if (!suppress && capacity > available) capacity = (unsigned)available;
                 if (capacity < unit) return EFAULT;
                 native_width = capacity/unit;
@@ -174,7 +177,7 @@ static void *sr_scan_pointer(struct sr_scan_plan *plan, uint32_t guest) {
 }
 
 static int sr_scan_storage(struct sr_scan_plan *plan, struct sr_marshal_frame *frame,
-                            size_t budget) {
+                            size_t budget, size_t limit) {
     for (unsigned i = 0; i < plan->count; ++i) {
         struct sr_scan_arg *arg = &plan->args[i];
         if (arg->bytes) plan->blocks[plan->block_count++] = (struct sr_scan_block){
@@ -192,7 +195,7 @@ static int sr_scan_storage(struct sr_scan_plan *plan, struct sr_marshal_frame *f
     for (unsigned i = 0; i < merged; ++i) {
         struct sr_scan_block *block = &plan->blocks[i];
         size_t bytes = (size_t)(block->high - block->low);
-        if (bytes > MARSHAL_GRAPH_LIMIT || budget > MARSHAL_GRAPH_LIMIT - bytes) return EOVERFLOW;
+        if (bytes > limit || budget > limit - bytes) return EOVERFLOW;
         budget += bytes;
         block->allocation = calloc(1, bytes + 16);
         if (!block->allocation) return ENOMEM;
@@ -220,17 +223,18 @@ static void dispatch_scan(struct sr_marshal_frame *frame, unsigned operation,
     struct sr_scan_plan plan = {0};
     char *source = NULL, *input = NULL;
     uint8_t *packet = NULL;
-    FILE *file = NULL;
+    FILE *file = NULL, *lent = NULL;
     struct file_view *view = NULL;
     int error = 0, old_locking = -1;
     if (!frame->window || frame->window != sr_rt_window_base()) { fail(frame, SR_TRAP_WINDOW_RANGE); return; }
     const uint32_t file_guest = incoming ? 0 : frame->core[0];
-    size_t budget = 0;
+    const int guest_owned = !incoming && sr_marshal_file_guest_owned(frame, file_guest);
+    size_t budget = 0, input_bytes = 0;
     if (incoming) {
         if (!frame->core[0]) { error = EFAULT; goto cleanup; }
-        error = sr_printf_string(frame, frame->core[0], -1, 1, &budget, (void **)&input);
+        error = sr_printf_string(frame, frame->core[0], -1, 1, &input_bytes, (void **)&input);
         if (error) goto cleanup;
-    } else {
+    } else if (!guest_owned) {
         file = resolve_file(frame, file_guest, &view);
         if (frame->status) goto cleanup;
     }
@@ -239,7 +243,7 @@ static void dispatch_scan(struct sr_marshal_frame *frame, unsigned operation,
     plan.args = calloc(MARSHAL_GRAPH_ITEMS, sizeof(*plan.args));
     plan.blocks = calloc(MARSHAL_GRAPH_ITEMS, sizeof(*plan.blocks));
     if (!plan.args || !plan.blocks) { error = ENOMEM; goto cleanup; }
-    if ((error = sr_scan_parse(&plan, frame, source, incoming))) goto cleanup;
+    if ((error = sr_scan_parse(&plan, frame, source, input_bytes, incoming))) goto cleanup;
     int ignored;
     if (!libc_errno_begin(frame, &ignored)) goto cleanup;
     const uint64_t errno_at = frame->context->errno_slot_address;
@@ -251,7 +255,8 @@ static void dispatch_scan(struct sr_marshal_frame *frame, unsigned operation,
             error = EFAULT; goto cleanup;
         }
     }
-    if ((error = sr_scan_storage(&plan, frame, budget))) goto cleanup;
+    if ((error = sr_scan_storage(&plan, frame, budget,
+                                 incoming ? MARSHAL_TEXT_LIMIT : MARSHAL_GRAPH_LIMIT))) goto cleanup;
     packet = malloc(plan.count ? plan.count*24 : 16);
     if (!packet) { error = ENOMEM; goto cleanup; }
     struct sr_va64_builder builder;
@@ -275,6 +280,16 @@ static void dispatch_scan(struct sr_marshal_frame *frame, unsigned operation,
     /* Allocations and symbol lookup precede the final errno seed. */
     const char *format = plan.text.format ? plan.text.format : "";
     struct sr_scan_string scan = {.input = input, .format = format};
+    if (guest_owned) {
+        if (!libc_errno_begin(frame, &ignored)) goto cleanup;
+        file = lent = sr_marshal_file_lend(frame, file_guest);
+        if (frame->status) goto cleanup;
+        if (file == NULL) {
+            sr_rt_marshal_sync_errno(frame, errno);
+            frame->result[0] = UINT32_MAX; frame->result[1] = 0;
+            goto cleanup;
+        }
+    }
     struct sr_printf_call call = {.file = file, .format = format};
     if (!incoming) {
         call.provider = operation == SR_MARSHAL_OP_VFSCANF ?
@@ -286,6 +301,10 @@ static void dispatch_scan(struct sr_marshal_frame *frame, unsigned operation,
     int result = incoming ? sr_va64_call(&builder, sr_scan_consume_string, &scan) :
                             sr_va64_call(&builder, sr_printf_consume, &call);
     int result_errno = errno;
+    if (lent != NULL) {
+        (void)sr_marshal_file_return(frame, file_guest, lent);
+        file = lent = NULL; old_locking = -1;
+    }
     if (frame->window != sr_rt_window_base() || !frame->context ||
         frame->context->errno_slot_address != errno_at ||
         !sr_hle_window_valid(frame->window, (uint32_t)errno_at, 4, true)) { error = EFAULT; goto cleanup; }
@@ -307,6 +326,7 @@ static void dispatch_scan(struct sr_marshal_frame *frame, unsigned operation,
     }
 cleanup:
     if (old_locking >= 0) __fsetlocking(file, old_locking);
+    if (lent != NULL) (void)sr_marshal_file_return(frame, file_guest, lent);
     if (error == ENOMEM && !frame->status) {
         int ignored;
         if (libc_errno_begin(frame, &ignored)) {

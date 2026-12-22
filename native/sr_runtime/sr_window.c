@@ -341,6 +341,20 @@ int sr_window_install_eh_boundary(void) {
     return sr_window_commit(base, base + SR_WINDOW_GRANULE, SR_PROT_READ);
 }
 
+/* The helpers themselves are dispatch targets (sr_dispatch.c); this page holds
+   the version word that code reads before it calls one. Only the host page
+   with the word is readable, and the granule stays unreadable to bridges, so
+   the top addresses remain invalid as pointers. */
+int sr_window_install_kuser_page(void) {
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || page > SR_WINDOW_GRANULE) return EINVAL;
+    uint8_t *base = sr_state.window + SR_KUSER_PAGE;
+    if (mprotect(base, (size_t)page, PROT_READ | PROT_WRITE) != 0) return errno;
+    const uint32_t version = SR_KUSER_VERSION;
+    memcpy(sr_state.window + SR_KUSER_VERSION_WORD, &version, sizeof(version));
+    return mprotect(base, (size_t)page, PROT_READ) != 0 ? errno : 0;
+}
+
 const struct sr_image_descriptor *sr_image_containing(uint32_t guest) {
     const struct sr_runtime_tables *tables = sr_tables_for_guest(guest);
     if (tables == NULL) return NULL;

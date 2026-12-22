@@ -96,6 +96,7 @@ class SrGlOwnedPointerTests(unittest.TestCase):
             (root / "bridge.S").write_text(marshal_overlay_assembly(
                 self.entries, [e["symbol"] for e in self.entries]))
             command = ["gcc", "-std=c11", "-D_GNU_SOURCE", "-O2", "-Wall", "-Wextra",
+                       '-DSR_GL_HIDDEN_EXTENSIONS="GL_HIDDEN_a,GL_HIDDEN_b"',
                        "-Werror", "-ffunction-sections", "-fdata-sections", "-pthread",
                        "-Inative/sr_runtime", "-Inative/sr_marshal", "-Inative/sr_hle",
                        str(root / "calls.c"), str(root / "bridge.S"),
